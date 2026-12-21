@@ -11,7 +11,7 @@ import { isLoopbackHost } from "../url-utils.js";
 import type { ManagedConfigEnv } from "./managed-config.js";
 import {
   isManagedAutoInstalledPlugin,
-  isManagedPluginAuthorizedForCompany,
+  isManagedPluginEnabledForCompany,
 } from "./managed-plugin-worker-env.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
@@ -149,7 +149,7 @@ export function createAiProviderFastResponseResolver(
         const worker = workerManager.getWorker?.(plugin.id);
         if (!worker?.supportedMethods?.includes("resolveFastResponseRuntime")) return false;
         if (configId !== null) return true;
-        return isManagedPluginAuthorizedForCompany(plugin.pluginKey, companyId, env);
+        return isManagedPluginEnabledForCompany(plugin.pluginKey, companyId, env);
       })
       .map(({ plugin }) => plugin);
   }

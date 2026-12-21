@@ -56,7 +56,7 @@ import { createPluginIdleDrain } from "./idle-drain.js";
  * @see PLUGIN_SPEC.md §14 — SDK Surface
  */
 
-import type { ResourceLifecycleEvent, ConnectorToolRunContext, ConnectorToolListConnection, ConnectorToolDescriptor } from "./types.js";
+import type { ResourceLifecycleEvent, ConnectorToolRunContext, ConnectorToolListConnection, ConnectorToolDescriptor, TelemetryPluginEvent } from "./types.js";
 import type { ListConnectorToolsParams, ListConnectorToolsResult } from "./protocol.js";
 import fs from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -136,6 +136,7 @@ import type {
   PluginDuplexChannelWriteParams,
   PluginDuplexChannelStopParams,
   PluginDuplexChannelCloseParams,
+  PluginAvailabilityNotice,
   PluginInvocationContext,
   WorkerToHostMethodName,
   WorkerToHostMethods,
@@ -1826,6 +1827,13 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       case "resolveFastResponseRuntime":
         if (!plugin.definition.onResolveFastResponseRuntime) throw methodNotImplemented("resolveFastResponseRuntime");
         return plugin.definition.onResolveFastResponseRuntime(params as AiProviderFastResponseRequest);
+      case "notifyPluginAvailability":
+        if (!plugin.definition.onPluginAvailabilityNotice) throw methodNotImplemented("notifyPluginAvailability");
+        return plugin.definition.onPluginAvailabilityNotice(params as PluginAvailabilityNotice);
+      case "emitTelemetryEvent":
+        if (!plugin.definition.onTelemetryEvent) throw methodNotImplemented("emitTelemetryEvent");
+        await plugin.definition.onTelemetryEvent(params as TelemetryPluginEvent);
+        return null;
       case "resolveExternalObject":
         return handleResolveExternalObject(params as ResolveExternalObjectParams);
       case "refreshExternalObjects":
@@ -1988,6 +1996,8 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     if (plugin.definition.onPrepareAiProviderRuntime) supportedMethods.push("prepareAiProviderRuntime");
     if (plugin.definition.onRevokeAiProviderRuntime) supportedMethods.push("revokeAiProviderRuntime");
     if (plugin.definition.onResolveFastResponseRuntime) supportedMethods.push("resolveFastResponseRuntime");
+    if (plugin.definition.onPluginAvailabilityNotice) supportedMethods.push("notifyPluginAvailability");
+    if (plugin.definition.onTelemetryEvent) supportedMethods.push("emitTelemetryEvent");
     if (plugin.definition.onResolveExternalObject) supportedMethods.push("resolveExternalObject");
     if (plugin.definition.onRefreshExternalObjects) supportedMethods.push("refreshExternalObjects");
     if (plugin.definition.onEnvironmentValidateConfig) supportedMethods.push("environmentValidateConfig");

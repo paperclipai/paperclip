@@ -62,7 +62,12 @@ import type {
  * ```
  */
 
-import type { PluginContext, ResourceLifecycleEvent, ResourceLifecycleResult } from "./types.js";
+import type {
+  PluginContext,
+  ResourceLifecycleEvent,
+  ResourceLifecycleResult,
+  TelemetryPluginEvent,
+} from "./types.js";
 import type {
   PluginEnvironmentAcquireLeaseParams,
   PluginEnvironmentDestroyLeaseParams,
@@ -114,6 +119,8 @@ import type {
   PluginDuplexChannelStopParams,
   PluginDuplexChannelCloseParams,
   PluginDuplexChannelCloseResult,
+  PluginAvailabilityNotice,
+  PluginAvailabilityNotifyResult,
 } from "./protocol.js";
 
 // ---------------------------------------------------------------------------
@@ -399,6 +406,24 @@ export interface PluginDefinition {
 
   /** Optional: resolve short-lived runtime credentials/endpoint for fast-response acknowledgements. Requires ai.providers.provide. */
   onResolveFastResponseRuntime?(params: AiProviderFastResponseRequest): Promise<AiProviderFastResponseResult | null>;
+
+  /** Receive sanitized server-side telemetry events emitted by the host. Requires telemetry.events.subscribe. */
+  onTelemetryEvent?(event: TelemetryPluginEvent): Promise<void>;
+
+  /**
+   * Deliver a plugin availability notification to a subscribed recipient.
+   * Requires `plugin.availability.notify`. Return `{ accepted: true }` once
+   * delivery is accepted; return `{ accepted: false }` or throw to retry later.
+   *
+   * Delivery is at-least-once: the host may retry the same notice after an RPC
+   * timeout or worker crash even if the plugin already sent the email.
+   * `notice.issueId` is a stable delivery key for the subscription, so plugin
+   * authors MUST use `notice.issueId` as the downstream provider's idempotency
+   * key to prevent duplicate emails.
+   */
+  onPluginAvailabilityNotice?(
+    notice: PluginAvailabilityNotice,
+  ): Promise<PluginAvailabilityNotifyResult>;
 
   /**
    * Called when Paperclip needs the current normalized status for one external

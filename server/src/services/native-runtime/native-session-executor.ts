@@ -70,7 +70,7 @@ import { writeExecutionControl } from "../execution-control-notifications.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { createRunUsageRecorder } from "../usage-receipts.js";
 import { syncPluginTaskCredentialHandoff, registerPluginTaskCredentialHandoff } from "../plugin-task-credential-writeback.js";
-import type { PluginTaskResumeRefusal } from "../plugin-task-resume.js";
+import { classifyPluginTaskResumeRefusal } from "../plugin-task-resume.js";
 import {
   isNonRetryablePluginTaskError,
   PLUGIN_TASK_OPERATION_FAILED_CODE,
@@ -86,7 +86,13 @@ import {
   WORKSPACE_PROVIDER_FAILED_CODE,
   type WorkspaceStorageRetryCode,
 } from "../workspace-provider-failure.js";
-import { assertAttachedPortableTask, readyPortableTaskSource, unlaunchedPortableTaskLease } from "../plugin-task-ownership.js";
+import {
+  assertAttachedPortableTask,
+  hasPortableTaskOwnershipUnverifiedError,
+  PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX,
+  readyPortableTaskSource,
+  unlaunchedPortableTaskLease,
+} from "../plugin-task-ownership.js";
 import { environmentTaskOperationSchema, environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
 import { preparePluginRunnerCredentials } from "./plugin-runner-credentials.js";
 import {
@@ -10750,7 +10756,8 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === NATIVE_SANDBOX_DISK_FULL ||
     sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE ||
     sourceFailureCode === ANTIGRAVITY_SWARM_UNAVAILABLE ||
-    sourceFailureCode === PLUGIN_TASK_OPERATION_FAILED_CODE;
+    sourceFailureCode === PLUGIN_TASK_OPERATION_FAILED_CODE ||
+    sourceFailureCode === PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX;
   const permissionDeclined = sourceFailureCode === "native_permission_declined";
   const exhausted = permanentFailure || permissionDeclined || attempt >= 3;
   return {
@@ -10869,35 +10876,8 @@ const PERMANENT_HARNESS_STATE_MISMATCH_REASONS = new Set([
   "checkpoint_identity_incomplete",
   "checkpoint_directory_missing",
 ]);
-const PLUGIN_RESUME_REFUSAL_PERMANENT: Record<PluginTaskResumeRefusal, boolean> = {
-  predecessor_candidate_missing: true,
-  predecessor_candidate_ambiguous: true,
-  predecessor_task_missing: true,
-  identity_mismatch: true,
-  provider_mismatch: true,
-  scope_mismatch: true,
-  resume_task_mismatch: true,
-  next_task_missing: true,
-  same_provider_task: true,
-  predecessor_run_active: false,
-  predecessor_not_stopped: false,
-  checkpoint_status_unconfirmed: false,
-  next_lease_inactive: false,
-  next_run_not_running: false,
-  next_lease_missing: false,
-};
-
-function hasDeterministicPluginResumeRefusal(error: unknown, depth = 0): boolean {
-  if (!error || depth > 5) return false;
-  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-  for (const match of message.matchAll(/\bPlugin Runner retained session is not authorized \(reason:\s*([a-z0-9_]+)\)/gi)) {
-    const reason = match[1]?.toLowerCase() as PluginTaskResumeRefusal | undefined;
-    if (reason && Object.hasOwn(PLUGIN_RESUME_REFUSAL_PERMANENT, reason) && PLUGIN_RESUME_REFUSAL_PERMANENT[reason]) return true;
-  }
-  if (typeof error !== "object") return false;
-  const value = error as Record<string, unknown>;
-  return hasDeterministicPluginResumeRefusal(value.cause, depth + 1)
-    || (Array.isArray(value.errors) && value.errors.slice(0, 3).some(item => hasDeterministicPluginResumeRefusal(item, depth + 1)));
+function hasDeterministicPluginResumeRefusal(error: unknown): boolean {
+  return classifyPluginTaskResumeRefusal(error) === "permanent";
 }
 const PLUGIN_RESUME_REFUSAL_ACTION =
   "The saved plugin Runner session could not be authorized against its persisted lease state, so automatic retries stopped. Retry starts a new run with a fresh provider session.";
@@ -11094,6 +11074,7 @@ function classifyNativeSessionFailure(
   | typeof WORKSPACE_PROVIDER_FAILED_CODE
   | typeof PLUGIN_TASK_OPERATION_FAILED_CODE
   | typeof PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE
+  | typeof PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX
   | "native_session_interrupted" {
   if (findNativePredecessorRetirementUnproven(error)) return NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
   if (findNativeFailedBeforeProviderTurn(error)) return NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE;
@@ -11183,6 +11164,9 @@ function classifyNativeSessionFailure(
     || hasDeterministicStagedAttachmentRefusal(error)
   ) {
     return NATIVE_HARNESS_STATE_MISMATCH;
+  }
+  if (hasPortableTaskOwnershipUnverifiedError(error)) {
+    return PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX;
   }
   if (/classification=runtime_package_missing\)/.test(message))
     return "native_provider_runtime_missing";
@@ -20237,6 +20221,7 @@ async function createRunnerdBackendWithinSessionClaim(
     input.execution.schema !== "paperclip.native-execution-input.v6" &&
     input.execution.schema !== "paperclip.native-execution-input.v8",
   );
+  const localRuntimeApiUrl = resolveLocalRuntimeApiUrl();
   const earlyPluginTaskOwner = isPluginTaskWorkspace && input.beginRetainedRunAttachment
     && input.retainedPluginTaskOwner && !input.remoteWarmRecovery && !input.restartRecovery && !input.prepareRunnerEnvironment
     ? pluginTaskOwner = preparePluginTaskOwner().then(prepared => { input.beginRetainedRunAttachment!(); return prepared; })
@@ -20338,6 +20323,25 @@ async function createRunnerdBackendWithinSessionClaim(
     pluginTaskPrefetchCancelled = true;
     await Promise.allSettled([pluginTaskDescriptionPromise, pluginTaskResumeFromPromise]);
   };
+  const adoptingPersistedRemoteRunner = remoteTarget !== null
+    && input.restartRecovery?.kind === "reattach_remote_runner"
+    && input.controllerPersistence?.runnerArtifact !== undefined;
+  const targetMatchedCodexArtifact = remoteTarget !== null && input.execution.provider.kind === "codex";
+  const canPrefetchRemoteCodexBinary = targetMatchedCodexArtifact
+    && !adoptingPersistedRemoteRunner
+    && Boolean(remoteCommandRunner)
+    && !pluginTask
+    && !input.executionContext?.signal.aborted
+    && !nativeRunsDetachingForRestart.has(input.execution.binding.runId)
+    && getStartupRecoveryState().phase !== "draining";
+  const settledRemoteCodexBinaryPromise = canPrefetchRemoteCodexBinary
+    ? toSettled(timeController("runner_binary", () =>
+        resolveRemotePaperclipRunnerBinary({
+          runner: remoteCommandRunner!,
+          remoteCwd: remoteTarget.remoteCwd,
+          configuredPath: input.runnerRemoteBinaryPath,
+        })))
+    : undefined;
   const settledRunnerEnvPromise = toSettled(
     input.prepareRunnerEnvironment
       ? timeController("runner_env", async () => (await input.prepareRunnerEnvironment!()) ?? input.runnerEnvironment)
@@ -20347,7 +20351,11 @@ async function createRunnerdBackendWithinSessionClaim(
     earlyPluginTaskOwner ?? Promise.resolve(undefined),
   );
   const drainIndependentSetup = async () => {
-    await Promise.allSettled([settledRunnerEnvPromise, settledPluginTaskOwnerPromise]);
+    await Promise.allSettled([
+      settledRunnerEnvPromise,
+      settledPluginTaskOwnerPromise,
+      settledRemoteCodexBinaryPromise,
+    ]);
     await drainPluginTaskPrefetch();
   };
   const resolveIndependentPrecedenceError = async (fallbackError: unknown, includeOwner = true): Promise<unknown> => {
@@ -20452,7 +20460,7 @@ async function createRunnerdBackendWithinSessionClaim(
     ? createRemoteWorkspaceBindings(remoteTarget.remoteCwd, remoteCommandRunner)
     : undefined;
   const authority = new PaperclipRunnerToolAuthority(input.db, {
-    apiUrl: resolveLocalRuntimeApiUrl(),
+    apiUrl: localRuntimeApiUrl,
     runAttachReservedBytes: nativeRunAttachReservedBytes(input.execution),
     responsibilitiesEnabled: input.responsibilitiesEnabled === true,
     codeModeEnabled: input.codeModeEnabled === true,
@@ -20533,8 +20541,8 @@ async function createRunnerdBackendWithinSessionClaim(
     settledRunnerEnvPromise,
     settledPluginTaskOwnerPromise,
   ]);
-  if (preparedEnvironment.status === "rejected") { authorityEpoch.revoke(); await drainPluginTaskPrefetch(); throw preparedEnvironment.reason; }
-  if (preparedPluginTaskOwner.status === "rejected") { authorityEpoch.revoke(); await drainPluginTaskPrefetch(); throw preparedPluginTaskOwner.reason; }
+  if (preparedEnvironment.status === "rejected") { authorityEpoch.revoke(); await drainIndependentSetup(); throw preparedEnvironment.reason; }
+  if (preparedPluginTaskOwner.status === "rejected") { authorityEpoch.revoke(); await drainIndependentSetup(); throw preparedPluginTaskOwner.reason; }
   const runnerEnvironment = preparedEnvironment.value;
   const assignedMcpKey = computeWarmAssignedMcpKey({
     companyId: input.execution.binding.companyId,
@@ -20547,7 +20555,7 @@ async function createRunnerdBackendWithinSessionClaim(
   });
   if (input.executionContext?.signal.aborted) {
     authorityEpoch.revoke();
-    await drainPluginTaskPrefetch();
+    await drainIndependentSetup();
     input.executionContext.signal.throwIfAborted();
   }
   const { root, durableIdentity, durableBinding } = durableState ??= readDurableState();
@@ -20656,7 +20664,7 @@ async function createRunnerdBackendWithinSessionClaim(
   function openWithCatalog(
     session: Parameters<NativeSessionBackend["openSession"]>[0],
     backend: NativeSessionBackend,
-    rebuild: () => NativeSessionBackend,
+    rebuild: () => NativeSessionBackend | Promise<NativeSessionBackend>,
     archiveSubmitted?: () => Promise<void>,
   ) {
     if (!input.toolCatalogStartup || !assignedMcpTools?.directToolNames?.length
@@ -20683,10 +20691,10 @@ async function createRunnerdBackendWithinSessionClaim(
       spawnedProcess: () => launchedProcess,
       archiveUnsent: () => archiveRunnerdStateKeepingBackup(root),
       archiveSubmitted,
-      launchFresh: tools => {
+      launchFresh: async tools => {
         assertActive();
         dynamicTools = [...tools];
-        return rebuild().openSession(session);
+        return (await rebuild()).openSession(session);
       },
     });
   }
@@ -20694,6 +20702,7 @@ async function createRunnerdBackendWithinSessionClaim(
     description?: Promise<PromiseSettledResult<Awaited<ReturnType<typeof environmentTaskResultSchema.parse>> | undefined>>;
     resumeFrom?: Promise<PromiseSettledResult<Awaited<ReturnType<typeof resolvePluginTaskResume>> | undefined>>;
     resumedStopApplied?: boolean;
+    afterRejectedBootstrap?: boolean;
   }) {
     if (!pluginTask || remoteTarget?.transport !== "sandbox" || input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8") {
       throw new Error("Plugin Runner tasks require a workspace session");
@@ -20704,9 +20713,9 @@ async function createRunnerdBackendWithinSessionClaim(
     if (input.restartRecovery?.kind === "reattach_remote_runner") {
       await assertPluginTaskReattachmentBinding(input, remoteTarget, durableBinding ? durableIdentity : null);
     }
-    let priorDescription = input.pluginTaskDescription?.taskId === remoteTarget.sandboxLeaseAcquisition?.providerLeaseId
+    let priorDescription = !prefetched?.afterRejectedBootstrap && input.pluginTaskDescription?.taskId === remoteTarget.sandboxLeaseAcquisition?.providerLeaseId
       ? input.pluginTaskDescription : undefined;
-    if (remoteTarget.sandboxLeaseAcquisition?.outcome === "resumed" && !durableBinding && !input.retainedPluginTaskOwner && !input.remoteWarmRecovery
+    if (!prefetched?.afterRejectedBootstrap && remoteTarget.sandboxLeaseAcquisition?.outcome === "resumed" && !durableBinding && !input.retainedPluginTaskOwner && !input.remoteWarmRecovery
       && !input.relaunchReleased) {
       if (!prefetched?.resumedStopApplied) {
         // A new logical session (including fresh retries) cannot inherit the old process authority.
@@ -20898,17 +20907,7 @@ async function createRunnerdBackendWithinSessionClaim(
     };
   }
   if (pluginTask && remoteTarget?.transport === "sandbox" && input.execution.schema !== "paperclip.native-execution-input.v6" && input.execution.schema !== "paperclip.native-execution-input.v8") {
-    const {
-      provider,
-      description,
-      prior,
-      adoptionIdentity,
-      adopting,
-      owner,
-      ownerInput,
-      pluginTaskCredentialKey,
-      pluginTaskLiveWriteback,
-    } = await timeController("plugin_task_owner", async () => {
+    let pluginTaskState = await timeController("plugin_task_owner", async () => {
       try {
         return await (pluginTaskOwner ??= preparePluginTaskOwner({
           description: pluginTaskDescriptionPromise,
@@ -20921,21 +20920,24 @@ async function createRunnerdBackendWithinSessionClaim(
       }
     });
     const pluginWorkspaceBindings: WarmAttachReusableState["pluginWorkspaceBindings"] = {};
-    if (description.workspaceFileReadVersion === 1) {
-      authority.binding.readRemoteApiFile = owner.readWorkspaceFile;
-      authority.binding.readRemoteTaskFile = file => owner.readWorkspaceFile(file.contentRef, file.byteSize);
-      authority.binding.extractRemoteGitPatch = createPluginGitPatchExtractor(owner.readWorkspaceFile);
-      pluginWorkspaceBindings.readRemoteApiFile = authority.binding.readRemoteApiFile;
-      pluginWorkspaceBindings.readRemoteTaskFile = authority.binding.readRemoteTaskFile;
-      pluginWorkspaceBindings.extractRemoteGitPatch = authority.binding.extractRemoteGitPatch;
-    }
-    // The plugin's create-only workspace channel is the only verified install path into
-    // its task workspace; without it the run is never offered download_artifact.
-    if (description.workspaceFileWriteVersion === 1) {
-      authority.binding.installRemoteArtifact = createPluginArtifactInstaller(owner.writeWorkspaceFile);
-      pluginWorkspaceBindings.installRemoteArtifact = authority.binding.installRemoteArtifact;
-    }
-    if (description.workspaceFileReadVersion === 1 || description.workspaceFileWriteVersion === 1) {
+    const applyPluginTaskWorkspaceBindings = (state: typeof pluginTaskState) => {
+      if (state.description.workspaceFileReadVersion === 1) {
+        authority.binding.readRemoteApiFile = state.owner.readWorkspaceFile;
+        authority.binding.readRemoteTaskFile = file => state.owner.readWorkspaceFile(file.contentRef, file.byteSize);
+        authority.binding.extractRemoteGitPatch = createPluginGitPatchExtractor(state.owner.readWorkspaceFile);
+        pluginWorkspaceBindings.readRemoteApiFile = authority.binding.readRemoteApiFile;
+        pluginWorkspaceBindings.readRemoteTaskFile = authority.binding.readRemoteTaskFile;
+        pluginWorkspaceBindings.extractRemoteGitPatch = authority.binding.extractRemoteGitPatch;
+      }
+      // The plugin's create-only workspace channel is the only verified install path into
+      // its task workspace; without it the run is never offered download_artifact.
+      if (state.description.workspaceFileWriteVersion === 1) {
+        authority.binding.installRemoteArtifact = createPluginArtifactInstaller(state.owner.writeWorkspaceFile);
+        pluginWorkspaceBindings.installRemoteArtifact = authority.binding.installRemoteArtifact;
+      }
+    };
+    applyPluginTaskWorkspaceBindings(pluginTaskState);
+    if (pluginTaskState.description.workspaceFileReadVersion === 1 || pluginTaskState.description.workspaceFileWriteVersion === 1) {
       dynamicTools = await authorityEpoch.definitions();
     }
     const executeTool = (call: Parameters<SessionAuthorityEpoch["execute"]>[0]) => {
@@ -20943,68 +20945,71 @@ async function createRunnerdBackendWithinSessionClaim(
       if (!current) throw new Error("native_session_tool_authority_unavailable");
       return current.execute(call);
     };
-    const buildBackend = () => createNativeSessionBackend(input.execution, {
-      retainedSystemInstructions,
-      // The plugin resolves the VM directory while preparing the launch. Core keeps
-      // its host environment out of the plugin and records the prepared directory.
-      runnerInstanceId: prior?.runnerInstanceId ?? effectiveRunnerInstanceId, environment: {},
-      workingDirectoryAuthority: "runner_prepared_launch", dynamicTools, dynamicToolHandler: executeTool,
-      completionFeedback: async result => {
-        const current = sessionToolAuthorityEpochs.get(sessionScopeId);
-        if (!current) throw new Error("native_session_tool_authority_unavailable");
-        await current.definitions();
-        return nativeCompletionFeedback(input.db, current.runId, result);
-      },
-      codexTransportFactory: recovery => createRunnerdCodexTransport({ provider: provider.kind, stateDirectory: root,
-        ...accountingTransportOptions,
-        ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
-        measureOperation: measureAttachOperation,
-        recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
-        ...owner.driver, get authorityRunId() { return owner.driver.authorityRunId; }, runnerArtifact: input.controllerPersistence?.runnerArtifact ?? description.runner,
-        onCredentialsUpdated: event => owner.credentialsUpdated(event),
-        controlPlaneRegistration: input.controllerPersistence ? async (authority, identity, signal) => {
-          await nativeRunnerCheckpointRegistration({
-            ...nativeRunnerCheckpointPersistence(input.db, input.controllerPersistence!.bootId,
-              () => {
-                const current = sessionToolAuthorityEpochs.get(sessionScopeId);
-                if (!current) throw new Error("native_session_tool_authority_unavailable");
-                return current.runId;
-              }, detachNativeSessionsForRestart),
-            binding: input.execution.binding,
-          })(authority, identity);
-          return owner.driver.controlPlaneRegistration!(authority, identity, signal);
-        } : owner.driver.controlPlaneRegistration,
-        recoverSemanticToolInput: input.controllerPersistence
-          ? createSessionSemanticToolInputRecovery({
-              sessionScopeId,
-              authorityEpoch,
-              remoteWarmRecoveryIdentity: input.remoteWarmRecovery?.identity,
-            })
-          : undefined,
-        ...(provider.kind === "codex" ? { disableCodexWebSearch: "webSearch" in provider && provider.webSearch === "disabled" } : {}),
-        ...(provider.kind === "acpx" ? { acpxAgent: provider.agent,
-          acpxCandidateProfile: provider.agent === "pi" ? undefined : resolveAcpxQualification(provider, process.env),
-          acpxPermissionMode: provider.permissionMode, acpxMode: provider.mode, piThinkingLevel: provider.piThinkingLevel,
-          claudeEffort: "claudeEffort" in provider ? provider.claudeEffort : undefined,
-          grokEffort: "grokEffort" in provider ? provider.grokEffort : undefined,
-          grokDisableWebSearch: "grokDisableWebSearch" in provider ? provider.grokDisableWebSearch : undefined,
-          acpxPermissionModePinned: true } : {}),
-        ...(nativeProviderStartedTurns(provider) ? { providerStartedTurns: true } : {}),
-        ...(provider.kind === "opencode" ? { opencodePermissionMode: provider.permissionMode } : {}),
-        runnerReconnectGraceMs: REMOTE_RUNNER_RECONNECT_GRACE_MS, runnerProcessReconnectGraceMs: null,
-        lifecyclePolicy: input.execution.session.lifecyclePolicy,
-        runtimeContext: "runtimeContext" in input.execution ? input.execution.runtimeContext : null,
-        externallySandboxed: true, baseInstructions: recovery?.baseInstructions,
-        resumeDynamicTools: dynamicTools, resumeCompletionContract: { revision: input.execution.completionContract.contract.revision,
-          criterionIds: input.execution.completionContract.contract.criteria.map(criterion => criterion.id) },
-        resumeActiveTurnId: recovery?.persistedSession?.activeTurnId ?? null, resumeProviderSession: recovery?.persistedSession,
-        prpIdentity: adoptionIdentity ?? { runnerInstanceId: prior?.runnerInstanceId ?? effectiveRunnerInstanceId,
-          environmentLeaseId: prior?.environmentLeaseId ?? effectiveEnvironmentLeaseId,
-          runId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
-          turnId: adopting ? prior!.turnId : `turn-${input.execution.binding.runId}`,
-          itemId: adopting ? prior!.itemId : `item-${input.execution.binding.runId}` },
-      }).transport,
-    });
+    const buildBackend = () => {
+      const { provider, description, prior, adoptionIdentity, adopting, owner } = pluginTaskState;
+      return createNativeSessionBackend(input.execution, {
+        retainedSystemInstructions,
+        // The plugin resolves the VM directory while preparing the launch. Core keeps
+        // its host environment out of the plugin and records the prepared directory.
+        runnerInstanceId: prior?.runnerInstanceId ?? effectiveRunnerInstanceId, environment: {},
+        workingDirectoryAuthority: "runner_prepared_launch", dynamicTools, dynamicToolHandler: executeTool,
+        completionFeedback: async result => {
+          const current = sessionToolAuthorityEpochs.get(sessionScopeId);
+          if (!current) throw new Error("native_session_tool_authority_unavailable");
+          await current.definitions();
+          return nativeCompletionFeedback(input.db, current.runId, result);
+        },
+        codexTransportFactory: recovery => createRunnerdCodexTransport({ provider: provider.kind, stateDirectory: root,
+          ...accountingTransportOptions,
+          ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
+          measureOperation: measureAttachOperation,
+          recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
+          ...owner.driver, get authorityRunId() { return owner.driver.authorityRunId; }, runnerArtifact: input.controllerPersistence?.runnerArtifact ?? description.runner,
+          onCredentialsUpdated: event => owner.credentialsUpdated(event),
+          controlPlaneRegistration: input.controllerPersistence ? async (authority, identity, signal) => {
+            await nativeRunnerCheckpointRegistration({
+              ...nativeRunnerCheckpointPersistence(input.db, input.controllerPersistence!.bootId,
+                () => {
+                  const current = sessionToolAuthorityEpochs.get(sessionScopeId);
+                  if (!current) throw new Error("native_session_tool_authority_unavailable");
+                  return current.runId;
+                }, detachNativeSessionsForRestart),
+              binding: input.execution.binding,
+            })(authority, identity);
+            return owner.driver.controlPlaneRegistration!(authority, identity, signal);
+          } : owner.driver.controlPlaneRegistration,
+          recoverSemanticToolInput: input.controllerPersistence
+            ? createSessionSemanticToolInputRecovery({
+                sessionScopeId,
+                authorityEpoch,
+                remoteWarmRecoveryIdentity: input.remoteWarmRecovery?.identity,
+              })
+            : undefined,
+          ...(provider.kind === "codex" ? { disableCodexWebSearch: "webSearch" in provider && provider.webSearch === "disabled" } : {}),
+          ...(provider.kind === "acpx" ? { acpxAgent: provider.agent,
+            acpxCandidateProfile: provider.agent === "pi" ? undefined : resolveAcpxQualification(provider, process.env),
+            acpxPermissionMode: provider.permissionMode, acpxMode: provider.mode, piThinkingLevel: provider.piThinkingLevel,
+            claudeEffort: "claudeEffort" in provider ? provider.claudeEffort : undefined,
+            grokEffort: "grokEffort" in provider ? provider.grokEffort : undefined,
+            grokDisableWebSearch: "grokDisableWebSearch" in provider ? provider.grokDisableWebSearch : undefined,
+            acpxPermissionModePinned: true } : {}),
+          ...(nativeProviderStartedTurns(provider) ? { providerStartedTurns: true } : {}),
+          ...(provider.kind === "opencode" ? { opencodePermissionMode: provider.permissionMode } : {}),
+          runnerReconnectGraceMs: REMOTE_RUNNER_RECONNECT_GRACE_MS, runnerProcessReconnectGraceMs: null,
+          lifecyclePolicy: input.execution.session.lifecyclePolicy,
+          runtimeContext: "runtimeContext" in input.execution ? input.execution.runtimeContext : null,
+          externallySandboxed: true, baseInstructions: recovery?.baseInstructions,
+          resumeDynamicTools: dynamicTools, resumeCompletionContract: { revision: input.execution.completionContract.contract.revision,
+            criterionIds: input.execution.completionContract.contract.criteria.map(criterion => criterion.id) },
+          resumeActiveTurnId: recovery?.persistedSession?.activeTurnId ?? null, resumeProviderSession: recovery?.persistedSession,
+          prpIdentity: adoptionIdentity ?? { runnerInstanceId: prior?.runnerInstanceId ?? effectiveRunnerInstanceId,
+            environmentLeaseId: prior?.environmentLeaseId ?? effectiveEnvironmentLeaseId,
+            runId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
+            turnId: adopting ? prior!.turnId : `turn-${input.execution.binding.runId}`,
+            itemId: adopting ? prior!.itemId : `item-${input.execution.binding.runId}` },
+        }).transport,
+      });
+    };
     let backend = buildBackend();
     input.executionContext?.signal.throwIfAborted();
     sessionToolAuthorityEpochs.get(sessionScopeId)?.revoke();
@@ -21018,13 +21023,13 @@ async function createRunnerdBackendWithinSessionClaim(
       providerAgent: input.execution.provider.kind === "acpx" ? input.execution.provider.agent : undefined,
       targetKind: target.kind,
       usesPluginTask: true,
-      pluginTaskId: description.taskId,
+      pluginTaskId: pluginTaskState.description.taskId,
       pluginTaskLeaseId: remoteTarget.leaseId ?? null,
-      pluginTaskDescription: description,
-      pluginTaskOwner: owner,
-      pluginTaskCredentialKey,
-      pluginTaskOwnerInputBase: ownerInput,
-      pluginTaskLiveWriteback,
+      pluginTaskDescription: pluginTaskState.description,
+      pluginTaskOwner: pluginTaskState.owner,
+      pluginTaskCredentialKey: pluginTaskState.pluginTaskCredentialKey,
+      pluginTaskOwnerInputBase: pluginTaskState.ownerInput,
+      pluginTaskLiveWriteback: pluginTaskState.pluginTaskLiveWriteback,
       pluginWorkspaceBindings,
       codeModeEnabled: input.codeModeEnabled === true,
       isNativeReview: Boolean(nativeReview),
@@ -21032,10 +21037,34 @@ async function createRunnerdBackendWithinSessionClaim(
       claim: () => assignedMcpHandle.claimForWarmSession(),
       release: () => assignedMcpHandle.releaseWarmSession(),
     };
-    return { ...backend, descriptor: () => backend.descriptor(), openSession: session => openWithCatalog(session, backend, () => backend = buildBackend()),
+    let submittedBootstrapRetired = false;
+    return { ...backend, descriptor: () => backend.descriptor(),
+      openSession: session => openWithCatalog(session, backend, async () => {
+        if (submittedBootstrapRetired) {
+          submittedBootstrapRetired = false;
+          pluginTaskOwner = undefined;
+          pluginTaskState = await timeController("plugin_task_owner", () => preparePluginTaskOwner({ afterRejectedBootstrap: true }));
+          applyPluginTaskWorkspaceBindings(pluginTaskState);
+          pluginWarmAttachState.pluginTaskId = pluginTaskState.description.taskId;
+          pluginWarmAttachState.pluginTaskDescription = pluginTaskState.description;
+          pluginWarmAttachState.pluginTaskOwner = pluginTaskState.owner;
+          pluginWarmAttachState.pluginTaskOwnerInputBase = pluginTaskState.ownerInput;
+          pluginWarmAttachState.pluginTaskCredentialKey = pluginTaskState.pluginTaskCredentialKey;
+          pluginWarmAttachState.pluginTaskLiveWriteback = pluginTaskState.pluginTaskLiveWriteback;
+        }
+        return backend = buildBackend();
+      }, async () => {
+        if (!pluginTaskState.owner.isRetired() && !await pluginTaskState.owner.retireSupersededTask()) {
+          throw new Error("Plugin Runner termination is unconfirmed; reconcile the saved task");
+        }
+        archiveRunnerdStateKeepingBackup(root);
+        submittedBootstrapRetired = true;
+      }),
       recoverSession: (snapshot, options) => backend.recoverSession!(snapshot, options),
       bindManagedSession: (session, options) => {
-        if (!options?.releaseResumeOnly || description.releaseResumeVersion === 1) pluginTaskSessionOwners.set(session, owner);
+        if (!options?.releaseResumeOnly || pluginTaskState.description.releaseResumeVersion === 1) {
+          pluginTaskSessionOwners.set(session, pluginTaskState.owner);
+        }
         return session;
       },
       warmAttachState: pluginWarmAttachState };
@@ -21123,9 +21152,6 @@ async function createRunnerdBackendWithinSessionClaim(
     signal: providerArtifactsSignal() });
   const restoredArtifactDirectory = artifactBackup ? join(artifactBackup.root, "provider-artifacts") : join(root, "provider-artifacts");
   let openCodeLaunchArtifacts: OpenCodeLaunchArtifacts | undefined;
-  const adoptingPersistedRemoteRunner = remoteTarget !== null
-    && input.restartRecovery?.kind === "reattach_remote_runner"
-    && input.controllerPersistence?.runnerArtifact !== undefined;
   const remoteOpenCodeArtifacts = remoteTarget?.transport === "ssh" && input.execution.provider.kind === "opencode" && !adoptingPersistedRemoteRunner
     ? await timeController("companion_selection", () => resolveRemoteOpenCodeArtifacts({
       runner: remoteCommandRunner!, remoteCwd: remoteTarget.remoteCwd,
@@ -21195,13 +21221,15 @@ async function createRunnerdBackendWithinSessionClaim(
   // filesystem; the remote launcher separately owns the sandbox command path.
   // When an explicit remote artifact is configured, prepareRemoteRunner stages
   // these exact bytes at remoteBinary before launch.
-  const targetMatchedCodexArtifact = remoteTarget !== null && input.execution.provider.kind === "codex";
-  // The persisted admission owns a surviving runner's identity. Local release
-  // files are launch inputs and may no longer exist on a replacement controller.
   const controllerRunnerBinary = adoptingPersistedRemoteRunner
     ? input.runnerRemoteBinaryPath?.trim() || await resolvePaperclipRunnerBinaryAsync()
     : targetMatchedCodexArtifact
-    ? await timeController("runner_binary", () => resolveRemotePaperclipRunnerBinary({ runner: remoteCommandRunner!, remoteCwd: remoteTarget.remoteCwd, configuredPath: input.runnerRemoteBinaryPath }))
+    ? (settledRemoteCodexBinaryPromise
+      ? await settledRemoteCodexBinaryPromise.then((res) => {
+          if (res.status === "rejected") throw res.reason;
+          return res.value;
+        })
+      : await timeController("runner_binary", () => resolveRemotePaperclipRunnerBinary({ runner: remoteCommandRunner!, remoteCwd: remoteTarget.remoteCwd, configuredPath: input.runnerRemoteBinaryPath })))
     : remoteTarget
     ? remoteOpenCodeArtifacts?.runnerBinary || remoteClaudeRunnerBinary || input.runnerRemoteBinaryPath?.trim() || remotePiCompanion?.runnerBinary || (useBundledRemoteImageAssets ? await verifiedBundledRemoteRunnerBinary() : await resolvePaperclipRunnerBinaryAsync())
     : await resolvePaperclipRunnerBinaryAsync();

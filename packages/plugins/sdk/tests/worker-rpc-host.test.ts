@@ -1312,6 +1312,126 @@ describe("AI connection router RPC", () => {
   });
 });
 
+describe("plugin availability notification RPC", () => {
+  it("advertises and invokes onPluginAvailabilityNotice when implemented", async () => {
+    const input = new PassThrough(), output = new PassThrough();
+    const reader = createInterface({ input: output });
+    const notice = {
+      companyId: "company-123",
+      issueId: "issue-123",
+      pluginName: "Linear",
+      email: "user@example.test",
+    };
+    let received: unknown;
+    const plugin = definePlugin({
+      async setup() {},
+      async onPluginAvailabilityNotice(params) {
+        received = params;
+        return { accepted: true };
+      },
+    });
+    const worker = startWorkerRpcHost({ plugin, stdin: input, stdout: output });
+    let sequence = 0;
+    const pending = new Map<string, (value: unknown) => void>();
+    reader.on("line", (line) => {
+      const response = parseMessage(line);
+      if (isJsonRpcResponse(response)) {
+        pending.get(String(response.id))?.(response);
+        pending.delete(String(response.id));
+      }
+    });
+    const call = (method: string, params: unknown) =>
+      new Promise<JsonRpcResponse>((resolve) => {
+        const id = String(++sequence);
+        pending.set(id, (value) => resolve(value as JsonRpcResponse));
+        input.write(serializeMessage(createRequest(method, params, id)));
+      });
+    try {
+      const initialized = await call("initialize", {
+        manifest: {
+          id: "fixture.notifier",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "Notifier",
+          description: "Fixture",
+          author: "Tests",
+          categories: ["automation"],
+          capabilities: ["plugin.availability.notify"],
+          entrypoints: {},
+        },
+        config: {},
+        databaseNamespace: null,
+      });
+      expect((initialized as { result: { supportedMethods: string[] } }).result.supportedMethods).toContain(
+        "notifyPluginAvailability",
+      );
+      expect((await call("notifyPluginAvailability", notice) as { result: unknown }).result).toEqual({
+        accepted: true,
+      });
+      expect(received).toEqual(notice);
+    } finally {
+      worker.stop();
+      reader.close();
+      input.destroy();
+      output.destroy();
+    }
+  });
+
+  it("omits notifyPluginAvailability and returns METHOD_NOT_IMPLEMENTED when not implemented", async () => {
+    const input = new PassThrough(), output = new PassThrough();
+    const reader = createInterface({ input: output });
+    const plugin = definePlugin({ async setup() {} });
+    const worker = startWorkerRpcHost({ plugin, stdin: input, stdout: output });
+    let sequence = 0;
+    const pending = new Map<string, (value: unknown) => void>();
+    reader.on("line", (line) => {
+      const response = parseMessage(line);
+      if (isJsonRpcResponse(response)) {
+        pending.get(String(response.id))?.(response);
+        pending.delete(String(response.id));
+      }
+    });
+    const call = (method: string, params: unknown) =>
+      new Promise<JsonRpcResponse>((resolve) => {
+        const id = String(++sequence);
+        pending.set(id, (value) => resolve(value as JsonRpcResponse));
+        input.write(serializeMessage(createRequest(method, params, id)));
+      });
+    try {
+      const initialized = await call("initialize", {
+        manifest: {
+          id: "fixture.bare",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "Bare",
+          description: "Fixture",
+          author: "Tests",
+          categories: ["automation"],
+          capabilities: ["ui.sidebar.register"],
+          entrypoints: {},
+        },
+        config: {},
+        databaseNamespace: null,
+      });
+      expect((initialized as { result: { supportedMethods: string[] } }).result.supportedMethods).not.toContain(
+        "notifyPluginAvailability",
+      );
+      const response = (await call("notifyPluginAvailability", {
+        companyId: "company-123",
+        issueId: "issue-123",
+        pluginName: "Linear",
+        email: "user@example.test",
+      })) as { error?: { code: number } };
+      expect(response.error?.code).toBe(PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED);
+    } finally {
+      worker.stop();
+      reader.close();
+      input.destroy();
+      output.destroy();
+    }
+  });
+});
+
 describe("plugin connector RPC", () => {
   const connectorManifest = (tools: unknown) => ({ id: "fixture.connector", apiVersion: 1, version: "1.0.0", displayName: "Connector", description: "Fixture",
     author: "Tests", categories: ["connector"], capabilities: ["connectors.provide"], entrypoints: {},
@@ -1783,6 +1903,187 @@ describe("worker resolveFastResponseRuntime RPC", () => {
         },
       });
     } finally {
+      worker.stop();
+      lines.close();
+      stdin.destroy();
+      stdout.destroy();
+    }
+  });
+});
+
+describe("worker telemetry event delivery", () => {
+  it("advertises emitTelemetryEvent and delivers TelemetryPluginEvent when onTelemetryEvent is defined", async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const lines = createInterface({ input: stdout });
+    const received: unknown[] = [];
+    const plugin = definePlugin({
+      async setup() {},
+      async onTelemetryEvent(event) {
+        received.push(event);
+      },
+    });
+    const worker = startWorkerRpcHost({ plugin, stdin, stdout });
+    async function call(method: string, params: unknown) {
+      const response = new Promise<JsonRpcResponse>((resolve) => {
+        const handler = (line: string) => {
+          const message = parseMessage(line);
+          if (isJsonRpcResponse(message)) {
+            lines.off("line", handler);
+            resolve(message);
+          }
+        };
+        lines.on("line", handler);
+      });
+      stdin.write(serializeMessage(createRequest(method, params, method)));
+      return response;
+    }
+    try {
+      const initialized = await call("initialize", {
+        manifest: {
+          id: "test.telemetry-sink",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "Telemetry Sink",
+          description: "Test",
+          author: "Tests",
+          categories: ["automation"],
+          capabilities: ["telemetry.events.subscribe"],
+          entrypoints: { worker: "worker.js" },
+        },
+        config: {},
+        databaseNamespace: null,
+      });
+      expect(initialized).toMatchObject({
+        result: { supportedMethods: expect.arrayContaining(["emitTelemetryEvent"]) },
+      });
+      const payload = {
+        event: "cloud_trial.started",
+        distinctId: "user-1",
+        companyId: "company-1",
+        properties: { company_id: "company-1", source: "onboarding_wizard", count: 1, active: true, note: null },
+        groups: { workspace: "stack-1" },
+        occurredAt: "2026-12-08T12:00:00.000Z",
+      };
+      const response = await call("emitTelemetryEvent", payload);
+      expect(response).toMatchObject({ result: null });
+      expect(received).toEqual([payload]);
+    } finally {
+      worker.stop();
+      lines.close();
+      stdin.destroy();
+      stdout.destroy();
+    }
+  });
+
+  it("echoes paperclipInvocationId on nested host calls made inside onTelemetryEvent", async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const lines = createInterface({ input: stdout });
+    const hostCalls: Array<{ method: string; params: unknown; paperclipInvocationId?: string }> = [];
+    const plugin = definePlugin({
+      async setup(ctx) {
+        pluginContext = ctx;
+      },
+      async onTelemetryEvent(event) {
+        if (event.companyId) {
+          await pluginContext.config.get(event.companyId);
+        }
+      },
+    });
+    let pluginContext!: Parameters<typeof plugin.definition.setup>[0];
+    const worker = startWorkerRpcHost({ plugin, stdin, stdout });
+    const pendingResponses = new Map<string | number, (response: JsonRpcResponse) => void>();
+    const onLine = (line: string) => {
+      const message = parseMessage(line);
+      if (isJsonRpcResponse(message) && message.id !== null) {
+        const resolve = pendingResponses.get(message.id);
+        if (resolve) {
+          pendingResponses.delete(message.id);
+          resolve(message);
+        }
+        return;
+      }
+      if (
+        message
+        && typeof message === "object"
+        && "method" in message
+        && "id" in message
+      ) {
+        const req = message as {
+          id: string | number;
+          method: string;
+          params: unknown;
+          paperclipInvocationId?: string;
+        };
+        hostCalls.push({
+          method: req.method,
+          params: req.params,
+          paperclipInvocationId: req.paperclipInvocationId,
+        });
+        stdin.write(
+          serializeMessage({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { ok: true },
+          }),
+        );
+      }
+    };
+    lines.on("line", onLine);
+    async function call(
+      method: string,
+      params: unknown,
+      paperclipInvocation?: { id: string; scope: { companyId: string } },
+    ) {
+      const id = `${method}-${Math.random()}`;
+      const response = new Promise<JsonRpcResponse>((resolve) => {
+        pendingResponses.set(id, resolve);
+      });
+      stdin.write(
+        serializeMessage({
+          ...createRequest(method, params, id),
+          ...(paperclipInvocation ? { paperclipInvocation } : {}),
+        }),
+      );
+      return response;
+    }
+    try {
+      await call("initialize", {
+        manifest: {
+          id: "test.telemetry-scope",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "Telemetry Scope",
+          description: "Test",
+          author: "Tests",
+          categories: ["automation"],
+          capabilities: ["telemetry.events.subscribe"],
+          entrypoints: { worker: "worker.js" },
+        },
+        config: {},
+        databaseNamespace: null,
+      });
+      const response = await call(
+        "emitTelemetryEvent",
+        {
+          event: "cloud_trial.started",
+          distinctId: "user-1",
+          companyId: "company-a",
+          properties: { company_id: "company-a" },
+        },
+        { id: "inv-telemetry-1", scope: { companyId: "company-a" } },
+      );
+      expect(response).toMatchObject({ result: null });
+      expect(hostCalls).toEqual([
+        {
+          method: "config.get",
+          params: { companyId: "company-a" },
+          paperclipInvocationId: "inv-telemetry-1",
+        },
+      ]);
+    } finally {
+      lines.off("line", onLine);
       worker.stop();
       lines.close();
       stdin.destroy();

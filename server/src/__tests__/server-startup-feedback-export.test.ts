@@ -45,7 +45,14 @@ const managedEnvironmentMocks = vi.hoisted(() => {
 const cloudMigrationMocks = vi.hoisted(() => ({ migrate: vi.fn(async () => null), qualify: vi.fn(async () => null) }));
 vi.mock("../services/cloud-configuration-migration.js", () => ({ migrateCloudConfiguration: cloudMigrationMocks.migrate }));
 vi.mock("../services/cloud-configuration-qualification.js", () => ({ qualifyCloudConfigurationForCurrentImage: cloudMigrationMocks.qualify }));
-vi.mock("../telemetry.js", () => ({ initTelemetry: cloudRuntimeStartupMocks.telemetry, getTelemetryClient: vi.fn(() => null) }));
+vi.mock("../telemetry.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../telemetry.js")>(),
+  initTelemetry: cloudRuntimeStartupMocks.telemetry,
+  getTelemetryClient: vi.fn(() => null),
+  createPluginWorkerTelemetrySink: vi.fn(() => vi.fn(() => "refused" as const)),
+  setServerTelemetryPluginSink: vi.fn(),
+  shutdownTelemetry: vi.fn(async () => {}),
+}));
 // A volume-free start (a deployment listen URL) with its data gate and the
 // cross-controller channels it opens. Off unless a test opts in.
 const volumeFreeMocks = vi.hoisted(() => ({

@@ -11,7 +11,9 @@ function managedInstalls(config: ManagedInstanceConfig, env: ManagedConfigEnv) {
     ...Object.keys(config.plugins.workerEnv ?? {}),
     ...Object.keys(config.plugins.enabledCompanies ?? {}),
   ]);
-  const installs = resolveBundledPluginInstalls([...keys], { catalogRoot, env, enforceCatalogRoot: true });
+  const installs = keys.size === 0
+    ? []
+    : resolveBundledPluginInstalls([...keys], { catalogRoot, env, enforceCatalogRoot: true });
   cache = { config, catalogRoot, installs };
   return installs;
 }
@@ -47,7 +49,7 @@ export function isManagedAutoInstalledPlugin(pluginKey: string, env: ManagedConf
   return managedAutoInstalledCatalogKey(pluginKey, env) !== null;
 }
 
-export function isManagedPluginAuthorizedForCompany(
+export function isManagedPluginEnabledForCompany(
   pluginKey: string,
   companyId: string,
   env: ManagedConfigEnv = process.env,

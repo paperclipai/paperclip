@@ -19,6 +19,7 @@ import {
 } from "@paperclipai/db";
 import { sql } from "drizzle-orm";
 import { createToolGatewayService } from "../services/tool-gateway.js";
+import { createToolAccessDecisionCache, toolAccessPolicyService } from "../services/tool-access-policy.js";
 import { runAppCatalog } from "../services/native-runtime/run-app-catalog.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { captureClientQueries } from "./helpers/query-plan.js";
@@ -537,5 +538,42 @@ describe.skipIf(!support.supported)("runAppCatalog direct-tool batching and quer
       where run_id = ${f.run.id} and revoked_at is null
     `);
     expect(Number(activeSessionsAfterFailure[0]?.count ?? 0)).toBe(0);
+  });
+
+  it("prewarms channelConnectionIds in prefetchEvaluationContext so prefetchForListing skips redundant connection and app queries", async () => {
+    const f = await createListingFixture(db, 4);
+    const policy = toolAccessPolicyService(db);
+    const cache = createToolAccessDecisionCache();
+    const connectionIds = [f.connection.id];
+    const applicationIds = [f.application.id];
+
+    await policy.prefetchEvaluationContext(
+      {
+        companyId: f.company.id,
+        agentId: f.agent.id,
+        projectId: null,
+        routineId: null,
+        issueId: f.issue.id,
+        gatewayId: null,
+        boundaryConnectionIds: connectionIds,
+        channelConnectionIds: connectionIds,
+      },
+      cache,
+    );
+
+    const { queries } = await captureClientQueries(db, () =>
+      policy.prefetchForListing(
+        {
+          companyId: f.company.id,
+          actorType: "agent",
+          agentId: f.agent.id,
+          connectionIds,
+          applicationIds,
+        },
+        cache,
+      ),
+    );
+
+    expect(queries).toHaveLength(0);
   });
 });
