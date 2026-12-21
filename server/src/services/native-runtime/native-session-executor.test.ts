@@ -32868,6 +32868,21 @@ it("classifies stopped sandbox container-IP 400 errors as provider_transport_fai
   expect(nativeSessionFailureSourceCode(new Error("generic unexpected failure"))).toBe("native_session_interrupted");
 });
 
+it("classifies dot_remote_workspace_access_unavailable as permanent configuration_incomplete instead of retryable platform interruption", () => {
+  for (const error of [
+    new Error("dot_remote_workspace_access_unavailable"),
+    new Error("native_session_recovery_failed: Error: dot_remote_workspace_access_unavailable"),
+  ]) {
+    const code = nativeSessionFailureSourceCode(error);
+    expect(code).toBe("configuration_incomplete");
+    expect(nativeSessionFailureDisposition(1, new Date(), code)).toEqual({
+      phase: "terminal_failure",
+      failureCode: "configuration_incomplete",
+      nextAttemptAt: null,
+    });
+  }
+});
+
 it("classifies saved-identity runner_harness_state_mismatch errors permanently while preserving reusable-sandbox resumed retries", () => {
   for (const message of [
     "runner_harness_state_mismatch: backup_without_reusable_lease",

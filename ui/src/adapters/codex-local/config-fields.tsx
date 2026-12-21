@@ -2,7 +2,14 @@ import { uiStyle } from "@/lib/ui-refresh";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue, SelectPopover } from "../../components/ui/select";
 import { AdapterMark } from "../../components/AdapterMark";
 import { createCloudHarnessPolicy } from "@/lib/cloud-harness-policy";
-import { useMemo } from "react";
+import { useContext, useMemo } from "react";
+import { QueryClient, QueryClientContext, useQuery } from "@tanstack/react-query";
+import { agentsApi } from "../../api/agents";
+import { environmentsApi } from "../../api/environments";
+import { healthApi } from "../../api/health";
+import { instanceSettingsApi } from "../../api/instanceSettings";
+import { agentDetailQueryKey } from "../../lib/agent-detail-query";
+import { queryKeys } from "../../lib/queryKeys";
 import { MuseRunnerConnection } from "../../components/MuseRunnerConnection";
 import { GrokBotConnection } from "../../components/GrokBotConnection";
 import { DotRunnerConnection } from "../../components/DotRunnerConnection";
@@ -55,6 +62,7 @@ const runnerHarnessOptions = [
   { value: "cursor_cloud", label: "Cursor Cloud (experimental)", adapter: "cursor_cloud" },
   { value: "grok", label: "Grok Build", adapter: "grok_local" },
 ];
+let detachedDotQueryClient: QueryClient | null = null;
 
 export function buildCodexRunnerConfig(values: CreateConfigValues): Record<string, unknown> {
   const config = buildCodexLocalConfig(values);
@@ -112,6 +120,68 @@ export function CodexLocalConfigFields({
   const isMuse = runnerProvider === "muse";
   const isCursorCloud = runnerProvider === "cursor_cloud";
   const isExternal = isMuse || runnerProvider === "openai_dot" || runnerProvider === "grok_bot";
+  const isDot = runnerManaged && runnerProvider === "openai_dot";
+  const contextClient = useContext(QueryClientContext);
+  const dotQueryClient = contextClient ?? (detachedDotQueryClient ??= new QueryClient());
+  const dotEnvironmentCheckEnabled = contextClient != null && isDot;
+  const { data: experimentalSettings } = useQuery(
+    {
+      queryKey: queryKeys.instance.experimentalSettings,
+      queryFn: () => instanceSettingsApi.getExperimental(),
+      enabled: dotEnvironmentCheckEnabled,
+    },
+    dotQueryClient,
+  );
+  const { data: generalSettings } = useQuery(
+    {
+      queryKey: queryKeys.instance.generalSettings,
+      queryFn: () => instanceSettingsApi.getGeneral(),
+      enabled: dotEnvironmentCheckEnabled,
+    },
+    dotQueryClient,
+  );
+  const { data: instanceSettings } = useQuery(
+    {
+      queryKey: queryKeys.instance.settings,
+      queryFn: () => instanceSettingsApi.get(),
+      enabled: dotEnvironmentCheckEnabled,
+    },
+    dotQueryClient,
+  );
+  const { data: health } = useQuery(
+    {
+      queryKey: queryKeys.health,
+      queryFn: () => healthApi.get(),
+      enabled: false,
+    },
+    dotQueryClient,
+  );
+  const { data: agent } = useQuery(
+    {
+      queryKey: agentId ? agentDetailQueryKey(agentId, companyId) : ["agents", "detail", "none"],
+      queryFn: () => agentsApi.get(agentId!, companyId),
+      enabled: dotEnvironmentCheckEnabled && Boolean(agentId),
+    },
+    dotQueryClient,
+  );
+  const { data: environments = [] } = useQuery(
+    {
+      queryKey: companyId ? queryKeys.environments.list(companyId) : ["environments", "none"],
+      queryFn: () => environmentsApi.list(companyId!),
+      enabled: dotEnvironmentCheckEnabled && Boolean(companyId),
+    },
+    dotQueryClient,
+  );
+  const effectiveDotEnvironmentId =
+    agent?.defaultEnvironmentId ?? instanceSettings?.defaultEnvironmentId ?? null;
+  const effectiveDotEnvironment = effectiveDotEnvironmentId
+    ? environments.find((environment) => environment.id === effectiveDotEnvironmentId) ?? null
+    : null;
+  const dotWorkspaceAccessUnavailable =
+    experimentalSettings?.enableManagedSandboxOnly === true ||
+    generalSettings?.executionMode === "kubernetes" ||
+    health?.cloud != null ||
+    (effectiveDotEnvironment !== null && effectiveDotEnvironment.driver !== "local");
   const configuredRunnerPermissionMode =
     runnerManaged && runnerPermissionCapability.configurable
       ? isCreate
@@ -341,8 +411,17 @@ export function CodexLocalConfigFields({
         </Field>
         <ToggleField label="Read task attachments" hint="Let Dot read files attached to its current assigned task. File contents are sent to OpenAI. Does not require workspace command access; off by default."
           checked={runnerSchemaValue("dotAttachmentAccess", false) === true} onChange={value => updateRunnerSchemaValue("dotAttachmentAccess", value)} />
-        <ToggleField label="Workspace files and commands" hint="Let Dot read and write its assigned workspace and publish files. Requires a local Runner. Commands are available only on Linux with bubblewrap; they cannot read your home directory or use injected credentials."
-          checked={runnerSchemaValue("dotWorkspaceAccess", false) === true} onChange={value => updateRunnerSchemaValue("dotWorkspaceAccess", value)} />
+        {(!dotWorkspaceAccessUnavailable || runnerSchemaValue("dotWorkspaceAccess", false) === true || config.dotWorkspaceAccess === true) && (
+          <>
+            <ToggleField label="Workspace files and commands" hint="Let Dot read and write its assigned workspace and publish files. Requires a local Runner. Commands are available only on Linux with bubblewrap; they cannot read your home directory or use injected credentials."
+              checked={runnerSchemaValue("dotWorkspaceAccess", false) === true} onChange={value => updateRunnerSchemaValue("dotWorkspaceAccess", value)} />
+            {dotWorkspaceAccessUnavailable && runnerSchemaValue("dotWorkspaceAccess", false) === true && (
+              <p className="text-xs text-destructive" role="alert">
+                Managed Dot runners do not expose workspace access. Turn off workspace access before assigning work.
+              </p>
+            )}
+          </>
+        )}
         <ToggleField label="Allow externally billed provider" hint="Dot does not report token usage or cost. Paperclip cannot enforce a provider spend ceiling; known company and agent budget limits still apply."
           checked={runnerSchemaValue("allowUnmeteredProvider", false) === true} onChange={value => updateRunnerSchemaValue("allowUnmeteredProvider", value)} />
       </>}

@@ -507,6 +507,39 @@ describe("agent test-environment route", () => {
     } finally { vi.unstubAllEnvs(); }
   });
 
+  it("reports a dot_workspace error when dotWorkspaceAccess is enabled on a managed or sandbox Dot environment", async () => {
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://paperclip.example");
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({
+      enableManagedSandboxOnly: true,
+      enableOpenAiDot: true,
+    });
+    const app = await createApp();
+    try {
+      const managedRes = await request(app).post("/api/companies/company-1/adapters/paperclip_runner/test-environment")
+        .send({ adapterConfig: { provider: "openai_dot", allowUnmeteredProvider: true, dotWorkspaceAccess: true } });
+      expect(managedRes.status, JSON.stringify(managedRes.body)).toBe(200);
+      expect(managedRes.body.status).toBe("fail");
+      expect(managedRes.body.checks).toContainEqual(expect.objectContaining({ code: "dot_workspace", level: "error" }));
+
+      mockInstanceSettingsService.getExperimental.mockResolvedValue({
+        enableManagedSandboxOnly: false,
+        enableOpenAiDot: true,
+      });
+      mockInstanceSettingsService.get.mockResolvedValue({ defaultEnvironmentId: "11111111-1111-4111-8111-111111111111" });
+      mockEnvironmentService.getById.mockResolvedValue({
+        id: "11111111-1111-4111-8111-111111111111",
+        companyId: "company-1",
+        driver: "local",
+        status: "active",
+        config: {},
+      });
+      const localRes = await request(app).post("/api/companies/company-1/adapters/paperclip_runner/test-environment")
+        .send({ adapterConfig: { provider: "openai_dot", allowUnmeteredProvider: true, dotWorkspaceAccess: true } });
+      expect(localRes.status, JSON.stringify(localRes.body)).toBe(200);
+      expect(localRes.body.checks.some((check: { code?: string }) => check.code === "dot_workspace")).toBe(false);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("lets an authorized agent editor discover Copilot models", async () => {
     mockAgentService.getById.mockResolvedValue({ id: "agent-1", companyId: "company-1" });
     const response = await request(await createApp()).get("/api/companies/company-1/adapters/paperclip_runner/models")

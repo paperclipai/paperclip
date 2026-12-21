@@ -8,6 +8,8 @@ import type { CreateConfigValues } from "@paperclipai/adapter-utils";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { agentDetailQueryKey } from "@/lib/agent-detail-query";
+import { queryKeys } from "@/lib/queryKeys";
 
 import { sampleHarnesses } from "@/test-support/harness-availability";
 import { CodexLocalConfigFields } from "./config-fields";
@@ -435,5 +437,84 @@ describe("Paperclip Runner Codex configuration", () => {
     expect(warmHtml).toContain('value="45000"');
     expect(warmHtml).toContain('max="86400000"');
     expect(turnHtml).not.toContain("Warm idle timeout (ms)");
+  });
+
+  it("hides Dot workspace access on managed/sandbox environments unless already enabled, while keeping local Dot intact", async () => {
+    const renderWithClient = async (
+      config: Record<string, unknown>,
+      seed: (client: QueryClient) => void,
+    ) => {
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      const client = new QueryClient();
+      seed(client);
+      await act(async () => root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <CodexLocalConfigFields
+              companyId="company-1"
+              agentId="agent-1"
+              mode="edit"
+              isCreate={false}
+              adapterType="paperclip_runner"
+              values={null}
+              set={null}
+              config={config}
+              eff={(_group, _field, original) => original}
+              mark={() => undefined}
+              models={[]}
+              hideInstructionsFile
+              managedSandboxOnly
+            />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      ));
+      const html = container.innerHTML;
+      await act(async () => root.unmount());
+      container.remove();
+      return html;
+    };
+
+    const localHtml = await renderWithClient(
+      { provider: "openai_dot", dotWorkspaceAccess: false },
+      client => {
+        client.setQueryData(queryKeys.instance.experimentalSettings, { enableManagedSandboxOnly: false });
+        client.setQueryData(queryKeys.instance.generalSettings, { executionMode: "local" });
+        client.setQueryData(queryKeys.instance.settings, { defaultEnvironmentId: null });
+        client.setQueryData(agentDetailQueryKey("agent-1", "company-1"), { id: "agent-1", defaultEnvironmentId: null });
+        client.setQueryData(queryKeys.environments.list("company-1"), []);
+      },
+    );
+    expect(localHtml).toContain("Workspace files and commands");
+
+    const managedOffHtml = await renderWithClient(
+      { provider: "openai_dot", dotWorkspaceAccess: false },
+      client => {
+        client.setQueryData(queryKeys.instance.experimentalSettings, { enableManagedSandboxOnly: true });
+      },
+    );
+    expect(managedOffHtml).not.toContain("Workspace files and commands");
+
+    const sandboxOffHtml = await renderWithClient(
+      { provider: "openai_dot", dotWorkspaceAccess: false },
+      client => {
+        client.setQueryData(queryKeys.instance.experimentalSettings, { enableManagedSandboxOnly: false });
+        client.setQueryData(queryKeys.instance.generalSettings, { executionMode: "local" });
+        client.setQueryData(queryKeys.instance.settings, { defaultEnvironmentId: "env-sandbox" });
+        client.setQueryData(agentDetailQueryKey("agent-1", "company-1"), { id: "agent-1", defaultEnvironmentId: null });
+        client.setQueryData(queryKeys.environments.list("company-1"), [{ id: "env-sandbox", driver: "sandbox" }]);
+      },
+    );
+    expect(sandboxOffHtml).not.toContain("Workspace files and commands");
+
+    const managedAlreadyOnHtml = await renderWithClient(
+      { provider: "openai_dot", dotWorkspaceAccess: true },
+      client => {
+        client.setQueryData(queryKeys.instance.experimentalSettings, { enableManagedSandboxOnly: true });
+      },
+    );
+    expect(managedAlreadyOnHtml).toContain("Workspace files and commands");
+    expect(managedAlreadyOnHtml).toContain("Managed Dot runners do not expose workspace access.");
   });
 });
