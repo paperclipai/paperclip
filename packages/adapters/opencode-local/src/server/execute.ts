@@ -645,9 +645,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       );
       const buildArgs = (resumeSessionId: string | null) => {
         const args = openCodeRunArgs(cliGeneration, { model, variant, sessionId: resumeSessionId, printLogs });
-        // OpenCode 1.x prefers the inherited PWD over process.cwd(). Use the realized
+        // OpenCode prefers the inherited PWD over process.cwd(). Use the realized
         // workspace unless the operator already selected a directory explicitly.
-        // 2.x has no --dir; the run environment's PWD points at the workspace instead.
         const optionTerminator = extraArgs.indexOf("--");
         const extraOptionArgs = optionTerminator === -1 ? extraArgs : extraArgs.slice(0, optionTerminator);
         if (cliGeneration === 1 && !extraOptionArgs.some((arg) => arg === "--dir" || arg.startsWith("--dir="))) {

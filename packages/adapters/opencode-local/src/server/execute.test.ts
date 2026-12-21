@@ -308,7 +308,6 @@ describe("OpenCode CLI generations on the host", () => {
     ["opencode v2.6.6", 2],
     ["1.19.6", 1],
   ] as const)("builds run arguments for the installed CLI (%s)", async (versionLine, generation) => {
-    // A real executable answers `--version`; only the long-running turn is mocked.
     const commandPath = path.join(root, `fake-opencode-v${generation}`);
     await fs.writeFile(
       commandPath,

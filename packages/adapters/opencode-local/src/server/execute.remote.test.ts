@@ -98,8 +98,6 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
   };
 });
 
-// The installed OpenCode on a developer machine must not decide which CLI
-// generation these tests exercise.
 const cliGeneration = vi.hoisted(() => vi.fn<() => Promise<1 | 2>>());
 vi.mock("./cli-version.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./cli-version.js")>()),
@@ -354,8 +352,6 @@ describe("opencode remote execution", () => {
     const modelProbeCall = calls.find((entry) => entry[2].includes("models"));
     const runCall = calls.find((entry) => entry[2].includes("run"));
     expect(modelProbeCall?.[2]).toEqual(["models", "--standalone"]);
-    // 2.x has no --dir or --variant; the variant rides on the model id and
-    // the workspace reaches OpenCode through the run environment's PWD.
     expect(runCall?.[2]).toEqual(["run", "--format", "json", "--standalone", "--model", "opencode/gpt-5-nano#high"]);
     expect(runCall?.[3].env.PWD).toBe(managedRemoteWorkspace);
   });

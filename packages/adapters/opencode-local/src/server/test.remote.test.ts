@@ -71,8 +71,6 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
   };
 });
 
-// The installed OpenCode on a developer machine must not decide which CLI
-// generation these tests exercise.
 const cliGeneration = vi.hoisted(() => vi.fn<() => Promise<1 | 2>>());
 vi.mock("./cli-version.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./cli-version.js")>()),
