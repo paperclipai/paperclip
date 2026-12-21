@@ -6208,7 +6208,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
         adapterType: convertingPi || convertingGrok ? existing.adapterType : requestedAdapterTypeBeforeRunner,
         adapterConfig: config, runner: runner ?? "paperclip", setupOnly: existing.lifecycleHolds?.includes("setup"),
         pluginWorkers: options.pluginWorkerManager, onConfigurationWarnings: warnings => { configurationWarnings = warnings; },
-        defaultEnvironmentId: hasOwn(patchData, "defaultEnvironmentId") ? patchData.defaultEnvironmentId as string | null : existing.defaultEnvironmentId,
+        defaultEnvironmentId: hasOwn(patchData, "defaultEnvironmentId") ? patchData.defaultEnvironmentId as string | null
+          : existing.defaultEnvironmentId ?? (isAgentSetupDraft(existing) ? undefined : null),
       }));
     }
     const nextAdapterType = hasOwn(patchData, "adapterType")

@@ -14,9 +14,12 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { createDb, agents, approvals, principalPermissionGrants, authUsers, companies, companyMemberships, dotAgentBindings, dotRunnerAssignments, dotMailboxItems, activityLog, environments, heartbeatRuns, issues, nativeRunFinalizations, mcpOauthClients, mcpOauthGrants, plugins } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { dotInvitationService } from "../services/dot-invitations.js";
+import { museInvitationService } from "../services/muse-invitations.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { dotRunnerRoutes } from "../routes/dot-runner.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { initializeAdapterSettings } from "../services/adapter-settings.js";
+import { resolveNewAgentRunnerForCompany, resolveExternalInvitationEnvironmentId } from "../services/agent-runner-selection.js";
 import { HttpError } from "../errors.js";
 import { assertNoExternalOverlap, withExternalAdmissionGuard } from "../modules/external-agents/admission.js";
 let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -39,7 +42,7 @@ async function fixture(requireApproval = false) {
   await db.insert(principalPermissionGrants).values({ companyId: company!.id, principalType: "user", principalId: userId, permissionKey: "agents:create" });
   return { userId, companyId: company!.id };
 }
-it.each(["openai_dot", "grok_bot"] as const)("invites %s into the managed sandbox when the default computer cannot run it", async provider => {
+it.each(["openai_dot", "grok_bot", "muse"] as const)("invites %s into the managed sandbox when the default computer cannot run it", async provider => {
   const f = await fixture();
   const pluginKey = `test-computer-${randomUUID()}`;
   await db.insert(plugins).values({ pluginKey, packageName: pluginKey, version: "1.0.0", status: "ready",
@@ -53,25 +56,71 @@ it.each(["openai_dot", "grok_bot"] as const)("invites %s into the managed sandbo
   const settings = instanceSettingsService(db);
   const prior = (await settings.get()).defaultEnvironmentId;
   await settings.update({ defaultEnvironmentId: computer!.id });
-  if (provider === "grok_bot") await settings.updateExperimental({ enableGrokBot: true, enableNativeRunner: true });
+  const flags = (await settings.get()).experimental;
+  await settings.updateExperimental({ enableGrokBot: true, enableMuse: true, enableNativeRunner: true });
+  const invite = provider === "muse"
+    ? () => museInvitationService(db).create(f.companyId, f.userId, { name: "Muse", role: "general" })
+    : () => dotInvitationService(db, provider).create(f.companyId, f.userId);
   try {
-    const service = dotInvitationService(db, provider);
-    await expect(service.create(f.companyId, f.userId)).rejects.toThrow("does not support the selected harness");
+    await expect(invite()).rejects.toThrow("does not support the selected harness");
     await db.update(environments).set({ status: "active" }).where(eq(environments.id, sandbox!.id));
-    const invited = await service.create(f.companyId, f.userId);
-    const resumed = await service.create(f.companyId, f.userId);
+    const invited = await invite();
+    const resumed = await invite();
     const [agent] = await db.select().from(agents).where(eq(agents.companyId, f.companyId));
     expect(agent).toMatchObject({ id: invited.agent.id, defaultEnvironmentId: sandbox!.id });
     expect(resumed.agent.id).toBe(invited.agent.id);
     expect((await settings.get()).defaultEnvironmentId).toBe(computer!.id);
   } finally {
     await settings.update({ defaultEnvironmentId: prior });
-    if (provider === "grok_bot") await settings.updateExperimental({ enableGrokBot: false, enableNativeRunner: false });
+    await settings.updateExperimental({ enableGrokBot: flags.enableGrokBot, enableMuse: flags.enableMuse, enableNativeRunner: flags.enableNativeRunner });
     await db.delete(environments).where(eq(environments.id, computer!.id));
     await db.delete(environments).where(eq(environments.id, sandbox!.id));
     await db.delete(plugins).where(eq(plugins.pluginKey, pluginKey));
   }
 });
+
+it("prefers the configured managed plugin over an inherited fleet sandbox for supported new agents", async () => {
+  const { companyId } = await fixture();
+  const pluginKey = "example.invitation-computer";
+  const driverKey = "sandbox-tasks";
+  await db.insert(plugins).values({ pluginKey, packageName: pluginKey, version: "1.0.0", status: "ready",
+    manifestJson: { capabilities: ["environment.drivers.register"], environmentDrivers: [
+      { driverKey, supportsTasks: true, supportedAdapters: ["codex_local", "openai_dot", "grok_bot", "muse"] },
+    ] } as never });
+  const [preferred] = await db.insert(environments).values({ name: "Current invitation sandbox", driver: "plugin", status: "active",
+    config: { pluginKey, driverKey, driverConfig: {} },
+    metadata: { managedByPaperclip: true, managedPluginEnvironment: `${pluginKey}:${driverKey}` } }).returning();
+  const [legacy] = await db.insert(environments).values({ name: "Existing fleet sandbox", driver: "sandbox", status: "active",
+    metadata: { managedByPaperclip: true } }).returning();
+  const settings = instanceSettingsService(db);
+  const previousDefault = (await settings.get()).defaultEnvironmentId;
+  const previousManagedConfig = process.env.PAPERCLIP_MANAGED_CONFIG;
+  vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", JSON.stringify({
+    v: 1, mode: "cloud", catalogVersion: "test", features: {}, plugins: { autoInstall: [] },
+    environments: [{ name: preferred!.name, driver: "plugin", pluginKey, driverKey, driverConfig: {}, instanceDefault: true }],
+  }));
+  try {
+    await initializeAdapterSettings(db);
+    await settings.update({ defaultEnvironmentId: legacy!.id });
+    for (const provider of ["openai_dot", "grok_bot", "muse"] as const) {
+      expect(await resolveExternalInvitationEnvironmentId(db, companyId, provider)).toBe(preferred!.id);
+    }
+    const config = { adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } };
+    expect(await resolveNewAgentRunnerForCompany(db, companyId, config)).toMatchObject({ defaultEnvironmentId: preferred!.id });
+    const explicit = await resolveNewAgentRunnerForCompany(db, companyId, { ...config, defaultEnvironmentId: legacy!.id });
+    expect(explicit.defaultEnvironmentId).toBeUndefined();
+    expect((await settings.get()).defaultEnvironmentId).toBe(legacy!.id);
+    await db.update(environments).set({ status: "archived" }).where(eq(environments.id, preferred!.id));
+    expect(await resolveExternalInvitationEnvironmentId(db, companyId, "openai_dot")).toBeUndefined();
+  } finally {
+    vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", previousManagedConfig);
+    await settings.update({ defaultEnvironmentId: previousDefault });
+    await db.delete(environments).where(eq(environments.id, preferred!.id));
+    await db.delete(environments).where(eq(environments.id, legacy!.id));
+    await db.delete(plugins).where(eq(plugins.pluginKey, pluginKey));
+  }
+});
+
 it("lets the next Dot run through admission after fencing the terminal assignment", async () => {
   const { companyId, userId } = await fixture();
   const [agent] = await db.insert(agents).values({ companyId, name: "Dot", adapterType: "paperclip_runner",

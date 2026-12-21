@@ -20,6 +20,8 @@ import { usesManagedCloudSandboxImage } from "./sandbox-snapshot-qualification.j
 import { environmentCustomImageTemplateMatchesBaseConfig } from "./environment-custom-image-runtime.js";
 import type { ExecutionPolicy } from "./execution-allowlist.js";
 import { pluginEnvironmentRunnerTaskDriver, type PluginRunnerTaskWorkers } from "./plugin-runner-ai-connection.js";
+import { getManagedInstanceConfig, type ManagedPluginEnvironmentSpec } from "./managed-config.js";
+import { managedPluginEnvironmentMarker, MANAGED_PLUGIN_ENVIRONMENT_MARKER_KEY } from "./managed-plugin-environments.js";
 
 export type RunnerTarget = {
   driver: string; platform?: string; architecture?: string; libc?: "glibc" | "musl" | "unknown"; glibcVersion?: string;
@@ -412,7 +414,8 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
 }) {
   const disabledTypes = await adapterSettingsService(db).getDisabledTypes();
   input = { ...input, disabledTypes };
-  const cursor = agentHarnessType(input.adapterType ?? "process", input.adapterConfig) === "cursor_cloud";
+  const harnessType = agentHarnessType(input.adapterType ?? "process", input.adapterConfig);
+  const cursor = harnessType === "cursor_cloud";
   const nativeCursor = cursor && input.runner !== "legacy"
     && (input.adapterType === "paperclip_runner" || input.runner === "paperclip");
   const cursorSetupDefault = cursor && input.setupOnly === true
@@ -437,16 +440,23 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
       return { ...selected, defaultEnvironmentId: null };
     }
   }
-  if (!paperclipRunnerProfileForHarness(agentHarnessType(input.adapterType ?? "process", input.adapterConfig))
+  const runnerProfile = paperclipRunnerProfileForHarness(harnessType);
+  const managedDefaultId = input.defaultEnvironmentId === undefined && input.runner !== "legacy"
+    && runnerProfile && !cursor
+    ? await resolveManagedRunnerDefaultForNewAgent(db, companyId, agentHarnessName(input.adapterType ?? "process", input.adapterConfig), input.pluginWorkers)
+    : undefined;
+  if (managedDefaultId) input = { ...input, defaultEnvironmentId: managedDefaultId };
+  const placement = managedDefaultId ? { defaultEnvironmentId: managedDefaultId } : {};
+  if (!runnerProfile
     || input.runner === "legacy" || (input.adapterType === "paperclip_runner" && (input.runner === undefined || input.runner === "paperclip"))) {
     const selected = resolveNewAgentRunner(input);
     await assertRunnerTaskEnvironmentSupportsHarness(db, companyId, { ...selected, defaultEnvironmentId: input.defaultEnvironmentId, pluginWorkers: input.pluginWorkers });
-    return selected;
+    return { ...selected, ...placement };
   }
   const target = await resolveAgentRunnerTargetForCompany(db, companyId, input.defaultEnvironmentId, input.disabledTypes, input.pluginWorkers);
   const selected = resolveNewAgentRunner({ ...input, target });
   assertRunnerTargetSupportsHarness(target, selected);
-  return selected;
+  return { ...selected, ...placement };
 }
 
 function assertRunnerTargetSupportsHarness(target: RunnerTarget, selected: { adapterType: string; adapterConfig: Record<string, unknown> }) {
@@ -521,6 +531,63 @@ export async function resolveAgentRunnerEnvironmentForCompany(db: Db, companyId:
 export async function resolveAgentRunnerTaskDriverForCompany(db: Db, companyId: string, defaultEnvironmentId?: string | null) {
   const { environment, driver } = await resolveAgentEnvironmentForCompany(db, companyId, defaultEnvironmentId);
   return driver === "plugin" && environment ? pluginEnvironmentRunnerTaskDriver(db, environment) : undefined;
+}
+
+/**
+ * Prefer the deployment's qualified default for new Runner agents while an
+ * older managed sandbox still owns the saved instance default. Existing
+ * agents continue to resolve their previously admitted environments.
+ */
+async function resolveManagedRunnerDefaultForNewAgent(db: Db, companyId: string, harness: string, workers?: PluginRunnerTaskWorkers) {
+  const spec = getManagedInstanceConfig()?.pluginEnvironments.find(environment => environment.instanceDefault);
+  if (!spec) return;
+  const { instanceSettingsService } = await import("./instance-settings.js");
+  const { environmentService } = await import("./environments.js");
+  const settings = await instanceSettingsService(db).get();
+  if (settings.general.executionMode === "kubernetes" || !settings.defaultEnvironmentId) return;
+  const environments = environmentService(db);
+  const current = await environments.getById(settings.defaultEnvironmentId);
+  if (current?.driver !== "sandbox" || current.metadata?.managedByPaperclip !== true) return;
+
+  return findQualifiedManagedPluginEnvironment(db, companyId, harness, [spec], workers);
+}
+
+async function findQualifiedManagedPluginEnvironment(db: Db, companyId: string, harness: string,
+  specs: readonly ManagedPluginEnvironmentSpec[], workers?: PluginRunnerTaskWorkers) {
+  if (!specs.length) return;
+  const { environmentService } = await import("./environments.js");
+  const environments = environmentService(db);
+  const candidates = await environments.list({ driver: "plugin", status: "active" });
+  for (const spec of specs) {
+    const marker = managedPluginEnvironmentMarker(spec);
+    const preferred = candidates.find(environment => environment.metadata?.managedByPaperclip === true
+      && environment.metadata[MANAGED_PLUGIN_ENVIRONMENT_MARKER_KEY] === marker
+      && environment.config?.pluginKey === spec.pluginKey && environment.config?.driverKey === spec.driverKey);
+    if (!preferred) continue;
+    const companies = await environments.listBoundCompanyIds(preferred.id);
+    if (companies.length && !companies.includes(companyId)) continue;
+    const driver = await pluginEnvironmentRunnerTaskDriver(db, preferred, workers);
+    if (driver?.supportedAdapters?.includes(harness)) return preferred.id;
+  }
+}
+
+export async function resolveExternalInvitationEnvironmentId(db: Db, companyId: string, provider: "openai_dot" | "grok_bot" | "muse") {
+  const { instanceSettingsService } = await import("./instance-settings.js");
+  const settings = await instanceSettingsService(db).get();
+  if (settings.general.executionMode !== "kubernetes") {
+    const specs = getManagedInstanceConfig()?.pluginEnvironments ?? [];
+    const preferred = await findQualifiedManagedPluginEnvironment(db, companyId, provider, [
+      ...specs.filter(spec => spec.instanceDefault),
+      ...specs.filter(spec => !spec.instanceDefault),
+    ]);
+    if (preferred) return preferred === settings.defaultEnvironmentId ? undefined : preferred;
+  }
+  const defaultDriver = await resolveAgentRunnerTaskDriverForCompany(db, companyId);
+  if (!defaultDriver?.supportedAdapters || defaultDriver.supportedAdapters.includes(provider)) return;
+  // Older deployments still need a controller sandbox while the task driver
+  // does not advertise the external provider.
+  const { environmentService } = await import("./environments.js");
+  return (await environmentService(db).findManagedSandboxEnvironment(companyId))?.id;
 }
 
 async function resolveAgentEnvironmentForCompany(db: Db, companyId: string, defaultEnvironmentId?: string | null) {

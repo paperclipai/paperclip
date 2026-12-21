@@ -205,7 +205,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
   // A plugin Runner-task environment runs only managed AI connections or Cloud
   // starter-trial inference. Refuse a new admission before secrets, leases, or
   // provider calls. Resumed native input keeps the contract it was admitted under.
-  if (requiresPluginRunnerAiConnection({
+  const initialHarness = agentHarnessType(agent.adapterType, sourceWorkspaceConfig);
+  if (!["openai_dot", "grok_bot", "muse"].includes(initialHarness) && requiresPluginRunnerAiConnection({
     adapterType: agent.adapterType,
     preconfiguredHome,
     hasAiBinding: Boolean(input.config.aiBinding),
@@ -217,7 +218,6 @@ async function prepareHeartbeatExecutionConfigurationInner(
         ...(preconfiguredHome ? { homeMode: "preconfigured" } : {}) },
     });
   }
-  const initialHarness = agentHarnessType(agent.adapterType, sourceWorkspaceConfig);
   const observabilityKind = (harness: string) => harness === "codex_local" ? "codex" as const
     : harness === "claude_local" ? "claude" as const
       : harness === "opencode_local" && agent.adapterType === "paperclip_runner" ? "opencode" as const : undefined;
