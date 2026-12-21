@@ -33,6 +33,7 @@ import {
 import { recordsApi, useRecordDetailMutations } from "@/api/records";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { SourceTrustBadge } from "@/components/SourceTrustBadge";
 import { IssueStatusBadge } from "@/components/StatusBadge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -278,6 +279,7 @@ export interface RecordDetailContentProps {
   onUnlinkTask: (taskId: string) => void;
   onSaveDocumentBody: (body: string, changeSummary: string | null) => void | Promise<void>;
   onRestoreDocumentRevision?: (revisionId: string) => void | Promise<void>;
+  onPromoteRecord?: () => void;
   onToggleArchive: (archived: boolean) => void;
 }
 
@@ -307,6 +309,7 @@ export function RecordDetailContent({
   onUnlinkTask,
   onSaveDocumentBody,
   onRestoreDocumentRevision,
+  onPromoteRecord,
   onToggleArchive,
 }: RecordDetailContentProps) {
   usePageContentReady(Boolean(database) || !databaseLoading, null, { enabled: mode === "page" });
@@ -524,8 +527,26 @@ export function RecordDetailContent({
           ) : null}
         </div>
 
-        {isPrivateDatabase || isArchived || record.externalRef ? (
+        {isPrivateDatabase || isArchived || record.externalRef || record.sourceTrust ? (
           <div className="flex flex-wrap items-center gap-2">
+            {record.sourceTrust ? (
+              <div className="inline-flex items-center gap-1.5">
+                <SourceTrustBadge sourceTrust={record.sourceTrust} artifactLabel="record" />
+                {record.sourceTrust.disposition === "quarantined" && canUpdate && onPromoteRecord ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={pending}
+                    onClick={() => onPromoteRecord()}
+                    className="h-6 px-2 text-xs"
+                  >
+                    Promote
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
+
             {isPrivateDatabase ? (
               <span className="inline-flex items-center gap-1 rounded border border-border px-2 py-0.5 text-xs text-muted-foreground">
                 <Lock className="size-3" aria-hidden="true" />
@@ -1053,6 +1074,7 @@ export function RecordDetailDrawer({
               onUnlinkTask={mutations.unlinkTask}
               onSaveDocumentBody={mutations.saveDocumentBody}
               onRestoreDocumentRevision={mutations.restoreDocumentRevision}
+              onPromoteRecord={mutations.promoteRecord}
               onToggleArchive={mutations.toggleArchive}
             />
           ) : null}
