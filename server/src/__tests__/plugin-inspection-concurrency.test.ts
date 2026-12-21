@@ -215,12 +215,22 @@ it("defers abandoned resolveFastResponseRuntime retirement until concurrent prep
       expiresAt: "2099-01-01T00:00:00.000Z",
     });
 
-    // 4. Once no other work remains, the worker retires cleanly, releases idle work, restarts, and passes inspectIdleSleep
+    // 4. Once no other work remains, the worker retires cleanly, releases idle work, restarts, replays saved company config, and passes inspectIdleSleep
     await vi.waitFor(() => {
       expect(idleWorkSnapshot().active).toBe(baseline);
       expect(handle.status).toBe("running");
       expect(handle.processToken).not.toBe(initialToken);
     }, { timeout: 4_000 });
+
+    expect(await manager.call(pluginId, "health", {})).toMatchObject({
+      details: {
+        activeLookups: 0,
+        activePrepares: 0,
+        companyConfigs: {
+          c1: { releasePrepare: true },
+        },
+      },
+    });
 
     const drain = startTaskDrain({ ttlMs: 5_000, purpose: "idle" });
     try {

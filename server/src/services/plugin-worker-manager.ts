@@ -999,6 +999,7 @@ export function createPluginWorkerHandle(
   const unsettledFastResponseLookups = new Set<() => void>();
   const timedOutFastResponseLookups = new Set<string | number>();
   const readyToRetireFastResponseLookups = new Set<string | number>();
+  const appliedConfigs = new Map<string, HostToWorkerMethods["configChanged"][0]>();
   let activeHostHandlers = 0;
   let idleHold: { ownerId: string; expiresAt: number; ready: boolean } | null = null;
 
@@ -3490,6 +3491,11 @@ export function createPluginWorkerHandle(
         throw new Error("Worker initialize returned ok=false");
       }
       supportedMethods = result.supportedMethods ?? [];
+      if (supportedMethods.includes("configChanged") && appliedConfigs.size > 0) {
+        for (const savedConfig of [...appliedConfigs.values()]) {
+          await callInternal("configChanged", savedConfig, INITIALIZE_TIMEOUT_MS);
+        }
+      }
     } catch (err) {
       // Initialize failed — kill the process and propagate
       const msg = err instanceof Error ? err.message : String(err);
@@ -3514,6 +3520,7 @@ export function createPluginWorkerHandle(
     }
 
     intentionalStop = true;
+    appliedConfigs.clear();
     setStatus("stopping");
 
     if (!childProcess) {
@@ -3870,6 +3877,11 @@ export function createPluginWorkerHandle(
         method,
         resolve: (response: JsonRpcResponse) => {
           if (isJsonRpcSuccessResponse(response)) {
+            if (method === "configChanged" && isRecord(params)) {
+              const configParams = params as HostToWorkerMethods["configChanged"][0];
+              const scopeKey = typeof configParams.companyId === "string" ? configParams.companyId : "";
+              appliedConfigs.set(scopeKey, structuredClone(configParams));
+            }
             settle(resolve, response.result as HostToWorkerMethods[M][1]);
           } else if ("error" in response && response.error) {
             settle(reject, new JsonRpcCallError(response.error));

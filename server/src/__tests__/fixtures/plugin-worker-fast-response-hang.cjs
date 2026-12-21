@@ -10,6 +10,7 @@ const rl = readline.createInterface({
 });
 
 let workerConfig = {};
+let companyConfigs = {};
 let activeLookups = 0;
 let activePrepares = 0;
 const heldPrepares = [];
@@ -129,6 +130,8 @@ rl.on("line", (line) => {
   }
 
   if (method === "configChanged") {
+    const scopeKey = typeof message.params?.companyId === "string" ? message.params.companyId : "";
+    companyConfigs[scopeKey] = { ...(message.params?.config ?? {}) };
     workerConfig = { ...workerConfig, ...(message.params?.config ?? {}) };
     if (message.params?.config?.releasePrepare) {
       while (heldPrepares.length > 0) {
@@ -147,7 +150,7 @@ rl.on("line", (line) => {
     send({
       jsonrpc: "2.0",
       id: message.id,
-      result: { status: "ok", details: { activeLookups, activePrepares } },
+      result: { status: "ok", details: { activeLookups, activePrepares, companyConfigs } },
     });
     return;
   }
