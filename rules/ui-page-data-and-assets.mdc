@@ -37,11 +37,12 @@ large collections.
      reconnect, and disconnected poll recovery, so `refetchOnWindowFocus: false`
      is safe on live-reconciled queries. Never combine
      `refetchOnWindowFocus: false` with a `LIVE_EVENT_FREE_QUERY_KEYS` exclusion
-     unless the read is strictly immutable after creation or invalidated directly
-     by every local mutation that can change it (`applyLiveEventFreeQueryDefaults`
-     intentionally keeps `refetchOnWindowFocus: true` with
-     `LIVE_EVENT_FREE_STALE_TIME_MS` so event-free reads still refresh
-     periodically).
+     unless the data cannot change outside this browser tab (either strictly
+     immutable after creation or modifiable only by this user's own local
+     mutations that directly invalidate the key); shared event-free reads such
+     as `instance.generalSettings` can change from another browser or admin and
+     must keep `refetchOnWindowFocus: true` (with `LIVE_EVENT_FREE_STALE_TIME_MS`
+     from `applyLiveEventFreeQueryDefaults`).
    - Do not add `staleTime` to destructive confirmation pre-checks (such as
      assigned-work counts before removing a member) unless every mutating path
      invalidates that key.
