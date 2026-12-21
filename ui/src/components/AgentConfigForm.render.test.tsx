@@ -987,4 +987,179 @@ describe("AgentConfigForm session replay masking", () => {
       }),
     );
   });
+
+  it("strips previous harness adapterConfig keys on Test and hides Thinking effort when switching Grok Runner to OpenCode Runner", async () => {
+    vi.spyOn(aiConnectionsApi, "list").mockResolvedValue({
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: [],
+      pools: [],
+    });
+    mockAdaptersApi.list.mockResolvedValue([
+      { type: "grok_local", supportedRunners: ["paperclip"], defaultRunner: "paperclip" },
+      { type: "opencode_local", supportedRunners: ["paperclip"], defaultRunner: "paperclip" },
+    ]);
+    mockAgentsApi.adapterModels.mockResolvedValue([
+      { id: "boundless/deepseek/deepseek-v4.1-flash-1214", label: "DeepSeek V4.1 Flash 1214" },
+    ]);
+    mockAgentsApi.testEnvironment.mockClear();
+    mockAgentsApi.testEnvironment.mockResolvedValue({
+      adapterType: "paperclip_runner",
+      status: "pass",
+      testedAt: "2026-12-20T00:00:00.000Z",
+      checks: [],
+    });
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    const agent = makeAgent({
+      id: "agent-leela-1",
+      adapterType: "paperclip_runner",
+      adapterConfig: {
+        provider: "acpx",
+        acpxAgent: "grok",
+        acpxPermissionMode: "approve-all",
+        codexPermissionMode: "never",
+        disableWebSearch: true,
+        graceSec: 20,
+        lifecycleMode: "per_turn",
+        model: "grok-4.7",
+        reasoningEffort: "high",
+        timeoutSec: 0,
+      },
+      defaultEnvironmentId: null,
+      runtimeConfig: {},
+    });
+
+    let triggerTest: (() => void) | null = null;
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <ToastProvider>
+              <AgentConfigForm
+                mode="edit"
+                agent={agent}
+                onSave={vi.fn()}
+                onTestActionChange={(action) => {
+                  triggerTest = action;
+                }}
+              />
+            </ToastProvider>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    // Switch Harness from Grok Build to OpenCode
+    const harnessTrigger = container.querySelector<HTMLElement>('[aria-label="Harness"]');
+    expect(harnessTrigger).not.toBeNull();
+    await act(async () => {
+      harnessTrigger!.click();
+    });
+    await flushReact();
+
+    const openCodeOption = [...document.querySelectorAll<HTMLElement>('[role="option"], button')].find(
+      (el) => el.textContent?.trim() === "OpenCode",
+    );
+    expect(openCodeOption).toBeDefined();
+    await act(async () => {
+      openCodeOption!.click();
+    });
+    await flushReact();
+
+    // Paperclip Runner OpenCode rejects thinking effort / variant settings, so Thinking effort must be hidden
+    expect(container.querySelector('[aria-label="Thinking effort"]')).toBeNull();
+
+    // Triggering Test must strip Grok-specific keys (reasoningEffort, disableWebSearch, acpxAgent, etc.)
+    // while preserving adapter-agnostic keys (graceSec, timeoutSec)
+    expect(triggerTest).not.toBeNull();
+    await act(async () => {
+      triggerTest!();
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(1);
+    const [companyId, testedAdapterType, payload] = mockAgentsApi.testEnvironment.mock.calls[0]!;
+    expect(companyId).toBe("company-1");
+    expect(testedAdapterType).toBe("opencode_local");
+    expect(payload.adapterConfig).toMatchObject({
+      graceSec: 20,
+      timeoutSec: 0,
+    });
+    expect(payload.adapterConfig.reasoningEffort || undefined).toBeUndefined();
+    expect(payload.adapterConfig.disableWebSearch).toBeUndefined();
+    expect(payload.adapterConfig.acpxAgent).toBeUndefined();
+    expect(payload.adapterConfig.acpxPermissionMode).toBeUndefined();
+    expect(payload.adapterConfig.codexPermissionMode).toBeUndefined();
+    expect(payload.adapterConfig.provider).toBeUndefined();
+  });
+
+  it("clears previous Codex modelReasoningEffort when switching to Grok Build", async () => {
+    vi.spyOn(aiConnectionsApi, "list").mockResolvedValue({
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: [],
+      pools: [],
+    });
+    mockAdaptersApi.list.mockResolvedValue([
+      { type: "codex_local", supportedRunners: ["paperclip"], defaultRunner: "paperclip" },
+      { type: "grok_local", supportedRunners: ["paperclip"], defaultRunner: "paperclip" },
+    ]);
+    mockAgentsApi.adapterModels.mockResolvedValue([{ id: "grok-4.7", label: "Grok 4.7" }]);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    const agent = makeAgent({
+      id: "agent-codex-to-grok",
+      adapterType: "paperclip_runner",
+      adapterConfig: {
+        provider: "codex",
+        model: "gpt-5.4",
+        modelReasoningEffort: "high",
+      },
+      defaultEnvironmentId: null,
+      runtimeConfig: {},
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <ToastProvider>
+              <AgentConfigForm mode="edit" agent={agent} onSave={vi.fn()} />
+            </ToastProvider>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    const harnessTrigger = container.querySelector<HTMLElement>('[aria-label="Harness"]');
+    await act(async () => {
+      harnessTrigger!.click();
+    });
+    await flushReact();
+
+    const grokOption = [...document.querySelectorAll<HTMLElement>('[role="option"], button')].find(
+      (el) => el.textContent?.trim() === "Grok Build",
+    );
+    expect(grokOption).toBeDefined();
+    await act(async () => {
+      grokOption!.click();
+    });
+    await flushReact();
+
+    const effortTrigger = container.querySelector<HTMLElement>('[aria-label="Thinking effort"]');
+    expect(effortTrigger?.textContent).toContain("Auto");
+  });
 });
