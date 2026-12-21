@@ -439,7 +439,10 @@ function createBroker(db: Db) {
         ...(directChatReply ? { directChatReply: { sender: "pairing_operator", destination: "same_paperclip_chat" } } : {}),
         completionInstructions: completionInstructions(toolPrefix),
         leaseInstructions: `Renew before expiry using ${toolPrefix}_renew and a stable requestId. Renewal is bounded to 24 hours from admission and cannot revive an expired or fenced run.`,
-        ...(grok ? { toolUsageInstructions: GROK_BOT_AGENT_TOOL_GUIDANCE } : {}),
+        ...(grok ? {
+          toolUsageInstructions: GROK_BOT_AGENT_TOOL_GUIDANCE,
+          taskLinkBaseUrl: new URL(`/${encodeURIComponent(principal.company.issuePrefix)}/issues/`, principal.grant.resource).href,
+        } : {}),
         accounting: { usage: null, cost: null } };
     },
     operation: nativeBroker.operation,
