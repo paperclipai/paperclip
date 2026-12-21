@@ -1671,15 +1671,16 @@ export async function createApp(
         // End the avatar worker pool, if a request ever started one, so no
         // render outlives the HTTP teardown.
         await agentAvatars.close();
-        // Cancel and await any in-flight agent pre-warming work before tearing
-        // down database or plugin workers.
-        await agentPrewarmCoordinator.shutdown();
+        // Signal pre-warming to abort immediately without blocking login-session
+        // lease cleanup if a plugin worker is slow to settle.
+        const prewarmShutdown = agentPrewarmCoordinator.shutdown();
         // Cancel every live setup-token login session and AWAIT the cancellation,
         // so each direct child stops and the server releases each lease before the
         // caller stops the database and the provider. A lease release that
         // fails stays a durable record for the startup reaper.
         await setupTokenLoginService?.shutdown();
         if (serverMetrics) stopServerMetrics(serverMetrics);
+        await prewarmShutdown;
       });
     });
     return appServicesShutdown;
