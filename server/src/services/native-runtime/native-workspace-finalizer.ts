@@ -57,6 +57,26 @@ function workspaceSyncFailure(
   };
 }
 
+function validateFinalizationLeaseAndEnvironment(input: {
+  lease: Awaited<ReturnType<ReturnType<typeof environmentService>["getLeaseById"]>>;
+  environment: Awaited<ReturnType<ReturnType<typeof environmentService>["getById"]>>;
+  bindingMatches: boolean;
+}) {
+  if (!input.lease) {
+    return workspaceSyncFailure("workspace_sync_out_unrecoverable", "remote_workspace_lease_missing");
+  }
+  if (!input.environment) {
+    return workspaceSyncFailure("workspace_sync_out_unrecoverable", "remote_workspace_environment_missing");
+  }
+  if (!input.bindingMatches) {
+    return workspaceSyncFailure("workspace_sync_out_unrecoverable", "remote_workspace_lease_binding_mismatch");
+  }
+  if (["expired", "failed", "pending_cleanup"].includes(input.lease.status)) {
+    return workspaceSyncFailure("workspace_sync_out_unrecoverable", `remote_workspace_lease_inactive: status=${input.lease.status}`);
+  }
+  return null;
+}
+
 async function resolveFinalizationExecutionTarget(input: {
   db: Db;
   companyId: string;
@@ -267,25 +287,24 @@ export async function attemptNativeWorkspaceFinalization(input: {
         const environmentsSvc = environmentService(input.db);
         const lease = await environmentsSvc.getLeaseById(location.leaseId);
         const environment = lease?.environmentId ? await environmentsSvc.getById(lease.environmentId) : null;
-        if (!lease) {
-          return workspaceSyncFailure("workspace_sync_out_unrecoverable", "remote_workspace_lease_missing");
-        }
-        if (!environment) {
-          return workspaceSyncFailure("workspace_sync_out_unrecoverable", "remote_workspace_environment_missing");
-        }
-        if (lease.companyId !== bound.companyId || lease.heartbeatRunId !== input.runId
-          || lease.executionWorkspaceId !== workspace.id || lease.providerLeaseId !== location.providerLeaseId
-          || environment.id !== location.environmentId) {
-          return workspaceSyncFailure("workspace_sync_out_unrecoverable", "remote_workspace_lease_binding_mismatch");
-        }
-        if (["expired", "failed", "pending_cleanup"].includes(lease.status)) {
-          return workspaceSyncFailure("workspace_sync_out_unrecoverable", `remote_workspace_lease_inactive: status=${lease.status}`);
-        }
+        const leaseFailure = validateFinalizationLeaseAndEnvironment({
+          lease,
+          environment,
+          bindingMatches: Boolean(
+            lease && environment
+            && lease.companyId === bound.companyId
+            && lease.heartbeatRunId === input.runId
+            && lease.executionWorkspaceId === workspace.id
+            && lease.providerLeaseId === location.providerLeaseId
+            && environment.id === location.environmentId,
+          ),
+        });
+        if (leaseFailure) return leaseFailure;
         const resolvedTarget = await resolveFinalizationExecutionTarget({
           db: input.db,
           companyId: bound.companyId,
-          environment,
-          lease,
+          environment: environment!,
+          lease: lease!,
           environmentRuntime: input.environmentRuntime,
           assertHeld: ownership.assertHeld,
         });
@@ -294,7 +313,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
         if (!target) return workspaceSyncFailure("workspace_sync_out_unrecoverable", "remote_workspace_target_unavailable");
         try {
           const saved = await saveRemoteWorkspace({
-            db: input.db, workspace, runId: input.runId, lease, target,
+            db: input.db, workspace, runId: input.runId, lease: lease!, target,
             assertOwned: ownership.assertHeld,
           });
           await ownership.assertHeld();
@@ -322,32 +341,23 @@ export async function attemptNativeWorkspaceFinalization(input: {
         const environment = lease?.environmentId
           ? await environmentsSvc.getById(lease.environmentId)
           : null;
-        if (!lease) {
-          return workspaceSyncFailure("workspace_sync_out_unrecoverable", "remote_workspace_lease_missing");
-        }
-        if (!environment) {
-          return workspaceSyncFailure("workspace_sync_out_unrecoverable", "remote_workspace_environment_missing");
-        }
-        if (
-          lease.companyId !== bound.companyId ||
-          environment.id !== lease.environmentId ||
-          !lease.providerLeaseId ||
-          lease.providerLeaseId !== nativeWorkspaceSync.providerLeaseId
-        ) {
-          return workspaceSyncFailure("workspace_sync_out_unrecoverable", "remote_workspace_lease_binding_mismatch");
-        }
-        if (
-          lease.status === "expired" ||
-          lease.status === "failed" ||
-          lease.status === "pending_cleanup"
-        ) {
-          return workspaceSyncFailure("workspace_sync_out_unrecoverable", `remote_workspace_lease_inactive: status=${lease.status}`);
-        }
+        const leaseFailure = validateFinalizationLeaseAndEnvironment({
+          lease,
+          environment,
+          bindingMatches: Boolean(
+            lease && environment
+            && lease.companyId === bound.companyId
+            && environment.id === lease.environmentId
+            && lease.providerLeaseId
+            && lease.providerLeaseId === nativeWorkspaceSync.providerLeaseId,
+          ),
+        });
+        if (leaseFailure) return leaseFailure;
         const resolvedTarget = await resolveFinalizationExecutionTarget({
           db: input.db,
           companyId: bound.companyId,
-          environment,
-          lease,
+          environment: environment!,
+          lease: lease!,
           environmentRuntime: input.environmentRuntime,
           assertHeld: ownership.assertHeld,
         });

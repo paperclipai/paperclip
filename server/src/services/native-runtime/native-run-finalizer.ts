@@ -1,6 +1,10 @@
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
-import { isWorkspaceGitOperationInProgress, workspaceSaveRestCause } from "./native-workspace-failure.js";
+import {
+  isWorkspaceGitOperationInProgress,
+  readWorkspaceFailureCause,
+  workspaceSaveRestCause,
+} from "./native-workspace-failure.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notifications.js";
 import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices.js";
@@ -314,15 +318,7 @@ async function claimCoordinator(input: {
   return claimed;
 }
 
-/**
- * A workspace copy-back cause is server-built text in a fixed grammar (see
- * remoteWorkspaceFailureCause and the native post-result diagnostic). Re-check the shape before it reaches the run:
- * no paths, no line breaks, bounded length.
- */
-export function readWorkspaceFailureCause(value: unknown): string | null {
-  return typeof value === "string" && value.length <= 1024
-    && /^(?:(?:remote_workspace|native_post_result|native_workspace|plugin_workspace)_[a-z_]+|native_remote_recovery_lease_mismatch)(?::[A-Za-z0-9_=;:,.() -]*)?$/.test(value) ? value : null;
-}
+export { readWorkspaceFailureCause };
 
 function terminalFinalizationFailureMessage(failureCode: string, failureScope: "provider" | "workspace" | undefined,
   failureCause?: string | null) {

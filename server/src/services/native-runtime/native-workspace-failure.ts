@@ -7,7 +7,6 @@ import {
 import { findWorkspaceProviderFailure } from "../workspace-provider-failure.js";
 import { HttpError } from "../../errors.js";
 import { isPluginWorkspaceFinalizationError } from "./native-plugin-workspace-finalization.js";
-import { isRemoteRecoveryLeaseMismatchError } from "./remote-recovery-lease-mismatch.js";
 
 export type NativeWorkspaceFailureCode =
   | "workspace_sync_out_failed"
@@ -69,7 +68,19 @@ export function classifyNativeWorkspaceFailure(error: unknown): {
 }
 
 const SAFE_INTERNAL_WORKSPACE_CAUSE_RE = /^(?:remote_workspace|native_workspace)_[a-z_]{1,80}$/;
-const SAFE_RECOVERY_LEASE_MISMATCH_RE = /^native_remote_recovery_lease_mismatch(?:: stage=[a-z_]+ field=[a-z_]+)?$/;
+const WORKSPACE_FAILURE_CAUSE_RE = /^(?:remote_workspace|native_post_result|native_workspace|plugin_workspace)_[a-z_]+(?::[A-Za-z0-9_=;:,.() -]*)?$/;
+
+/**
+ * A workspace copy-back cause is server-built text in a fixed grammar (see
+ * remoteWorkspaceFailureCause, workspaceFinalizationFailureCause, and the
+ * native post-result diagnostic). Re-check the shape before it reaches the run:
+ * no paths, no line breaks, bounded length.
+ */
+export function readWorkspaceFailureCause(value: unknown): string | null {
+  return typeof value === "string" && value.length <= 1024 && WORKSPACE_FAILURE_CAUSE_RE.test(value)
+    ? value
+    : null;
+}
 
 function readDetailsCode(details: unknown): string | null {
   if (!details || typeof details !== "object" || Array.isArray(details)) return null;
@@ -84,9 +95,6 @@ export function boundedRemoteWorkspaceCause(
   const remoteCause = remoteWorkspaceFailureCause(error);
   if (remoteCause) return remoteCause;
   const message = error instanceof Error ? error.message.trim() : "";
-  if (isRemoteRecoveryLeaseMismatchError(error) && SAFE_RECOVERY_LEASE_MISMATCH_RE.test(message)) {
-    return message;
-  }
   if (SAFE_INTERNAL_WORKSPACE_CAUSE_RE.test(message)) return message;
   if (message === "workspace_sync_out_unrecoverable") {
     return fallbackPrefix === "remote_workspace_save_failed"
