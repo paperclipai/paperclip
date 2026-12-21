@@ -29,6 +29,7 @@ export function registerGitHubBotCloudIngress(db: Db, handler: Handler) {
 export async function dispatchGitHubBotCloudEvent(
   db: Db,
   event: Event,
+  options?: { expectedCompanyId?: string },
 ): Promise<boolean> {
   const value = event.payload.githubApp;
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -63,6 +64,9 @@ export async function dispatchGitHubBotCloudEvent(
       ),
     )
     .limit(1);
+  if (options?.expectedCompanyId && endpoint && endpoint.companyId !== options.expectedCompanyId) {
+    throw new Error("Cross-company GitHub bot event rejected");
+  }
   if (
     !endpoint ||
     ["archived", "paused"].includes(endpoint.status) ||

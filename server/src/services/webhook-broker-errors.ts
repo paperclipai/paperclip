@@ -126,14 +126,28 @@ export function normalizeWebhookBrokerError(
       && data.status >= 100 && data.status <= 599
       ? data.status
       : undefined;
-    const rawRetryAt = data && typeof data.retryAt === "number" && Number.isFinite(data.retryAt) && data.retryAt > 0
-      ? data.retryAt
+    const parsedRetryAt = data
+      ? typeof data.retryAt === "number" && Number.isFinite(data.retryAt) && data.retryAt > 0
+        ? data.retryAt
+        : typeof data.retryAt === "string"
+          ? Date.parse(data.retryAt)
+          : Number.NaN
+      : Number.NaN;
+    const rawRetryAt = Number.isFinite(parsedRetryAt) && parsedRetryAt > 0
+      ? parsedRetryAt
       : undefined;
     const rawReason = data && typeof data.brokerReason === "string" && ALLOWED_BROKER_REJECTION_REASONS.has(data.brokerReason)
       ? data.brokerReason
       : UNKNOWN_BROKER_REASON;
-    const rawCode = data && typeof data.code === "string" && ALLOWED_CONNECTOR_ERROR_CODES.has(data.code)
-      ? data.code
+    const candidateCode = data
+      ? typeof data.code === "string"
+        ? data.code
+        : typeof data.brokerErrorCode === "string"
+          ? data.brokerErrorCode
+          : undefined
+      : undefined;
+    const rawCode = candidateCode && ALLOWED_CONNECTOR_ERROR_CODES.has(candidateCode)
+      ? candidateCode
       : rawStatus === 409
         ? "REAUTHORIZATION_REQUIRED"
         : rawStatus !== undefined

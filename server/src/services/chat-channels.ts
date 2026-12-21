@@ -10,7 +10,8 @@ import { withSlackCloudAcceptedAt, SlackCloudReceiptError } from "./chat-channel
 import { currentSlackFormOwnerBinding, withSlackFormSubmissionEvidence } from "./chat-channels/slack/cloud-forms.js";
 import { githubReviewCheckService } from "./chat-github-checks.js";
 import { createSlackCloudEventIngress } from "./chat-channels/slack/cloud-ingress.js";
-import { createSlackCloudEnrollment, stageSlackCloudEnrollmentIntent, registerSlackCloudEnrollmentOwner } from "./chat-channels/slack/cloud-enrollment.js";
+import { createSlackCloudEnrollment, resolveSlackEventsConnectorIdentity, stageSlackCloudEnrollmentIntent, registerSlackCloudEnrollmentOwner } from "./chat-channels/slack/cloud-enrollment.js";
+import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { isLeasedChatEndpoint, leasedChatProvider, receiverEligibleWhere } from "./chat-channels/runtime/receiver-policy.js";
 import { chatReceiverSchedule } from "./chat-channels/runtime/receiver-schedule.js";
 import { registerChatReceiverWork } from "./chat-channels/runtime/receiver-work.js";
@@ -959,9 +960,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       () => handleWebhook(publicId, "slack", request, { slackCloudGeneration: generation })),
   });
   const unregisterSlackFormWork = registerSlackFormWorkOwner(db, async now => {
-    const identity = await slackForms.identity();
     return reconcilePendingSlackFormWork(db, {
-      identity, protocol: slackForms.protocol, connector: slackForms.connector,
+      identity: companyId => slackForms.identity(companyId),
+      protocol: slackForms.protocol, connector: slackForms.connector,
       resolveBotToken: async endpointId => {
         const record = await endpointRecord(endpointId);
         if (!record || record.endpoint.provider !== "slack") throw new SlackCloudReceiptError("form_endpoint_custody_missing", "attention");
@@ -976,7 +977,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     }, now);
   });
   const unregisterSlackCloudIngress = createSlackCloudEventIngress(db, {
-    connectorIdentity: async (companyId?: string) => (await slackForms.identity(companyId)) ?? undefined,
+    connectorIdentity: async (companyId?: string) => (await resolveSlackEventsConnectorIdentity(db, companyId)) ?? undefined,
     handleFormReceipt: handleSlackFormReceipt,
     withCredentialMutationLease, resolveCredentials, runtimeGeneration: endpoint => runtimeGeneration(endpoint.setup),
     handleWebhook: (publicId, provider, request, generation) => handleWebhook(publicId, provider, request, { slackCloudGeneration: generation }),
@@ -3774,9 +3775,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   });
   const { configure, configureWithCredentialLease, runtimeConfig } = createChatConfiguration(db, {
     stageConfigurationEffects: async (tx, endpointId, actorUserId) => {
-      await stageSlackCloudEnrollmentIntent(tx, endpointId, actorUserId);
+      const workerManager = getRegisteredPluginWorkerManager(db);
+      await stageSlackCloudEnrollmentIntent(tx, endpointId, actorUserId, { workerManager });
       await stagePhotonExternalConfiguration(tx, endpointId, actorUserId);
-      const identity = await slackForms.identity();
+      const [endpointRow] = await tx.select({ companyId: chatEndpoints.companyId }).from(chatEndpoints).where(eq(chatEndpoints.id, endpointId)).limit(1);
+      const identity = await slackForms.identity(endpointRow?.companyId);
       if (identity) await stageSlackFormOwnerConfiguration(tx, endpointId, false, actorUserId ?? "", identity);
     },
     endpointRecord, get, withCredentialMutationLease, getWebhookPublicBaseUrl, invalidateRuntime,

@@ -73,12 +73,15 @@ export interface ResolveWebhookBrokerOptions {
   timeoutMs?: number;
   /** Optional clock override (used for verifying broker event attestation windows). */
   now?: () => Date;
+  /** Require an operator-managed plugin (`PAPERCLIP_MANAGED_CONFIG.plugins.autoInstall`). */
+  requireOperatorTrusted?: boolean;
 }
 
 export interface WebhookBrokerConnector {
   readonly pluginId: string;
   readonly pluginKey: string;
   readonly processToken: symbol | null;
+  readonly managed: boolean;
   instanceIdentity: () => WebhookBrokerIdentity;
   eventWakeVersion: () => 1 | null;
   setWebhookBinding(values: {
@@ -148,6 +151,43 @@ export interface WebhookBrokerConnector {
 
 const VALID_ENVIRONMENTS = new Set<CloudStackEnvironment>(["development", "test", "staging", "production"]);
 const VALID_EVENT_PROVIDERS = new Set(["github", "slack", "imessage-photon"]);
+const OPERATOR_SECRET_FIELD_KEYS = new Set(["signingSecret", "botToken", "webhookSecret"]);
+
+export function isOperatorTrustedWebhookBrokerPlugin(
+  pluginKey: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  try {
+    return isManagedAutoInstalledPlugin(pluginKey, env);
+  } catch {
+    return false;
+  }
+}
+
+function payloadContainsOperatorSecret(value: unknown, depth = 0): boolean {
+  if (depth > 6 || !value || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some((item) => payloadContainsOperatorSecret(item, depth + 1));
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    if (OPERATOR_SECRET_FIELD_KEYS.has(key) && child !== undefined && child !== null) return true;
+    if (payloadContainsOperatorSecret(child, depth + 1)) return true;
+  }
+  return false;
+}
+
+function assertOperatorTrustedForSecretOperation(
+  plugin: AuthorizedWebhookBrokerPlugin,
+  operationLabel: string,
+  payload: unknown,
+): void {
+  if (plugin.managed) return;
+  if (payloadContainsOperatorSecret(payload)) {
+    throw new PaperclipCloudConnectorError(
+      `Webhook broker plugin is not operator-trusted for secret-bearing operation (operation=${operationLabel})`,
+      "CONNECTOR_CONFIG_INVALID",
+      403,
+    );
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -390,12 +430,8 @@ export async function resolveAuthorizedWebhookBrokerPlugin(
       return [];
     }
     if (!workerSupportsMethod(workerManager, plugin.id, options.method)) return [];
-    let managed = false;
-    try {
-      managed = isManagedAutoInstalledPlugin(plugin.pluginKey, env);
-    } catch {
-      managed = false;
-    }
+    const managed = isOperatorTrustedWebhookBrokerPlugin(plugin.pluginKey, env);
+    if (options.requireOperatorTrusted && !managed) return [];
     return [{
       pluginId: plugin.id,
       pluginKey: plugin.pluginKey,
@@ -554,6 +590,7 @@ export function createWebhookBrokerConnectorFromPlugin(
     pluginId: plugin.pluginId,
     pluginKey: plugin.pluginKey,
     processToken: plugin.processToken,
+    managed: plugin.managed,
     instanceIdentity(): WebhookBrokerIdentity {
       if (!cachedIdentity) {
         cachedIdentity = readFallbackIdentity(env);
@@ -695,6 +732,7 @@ export function createWebhookBrokerConnectorFromPlugin(
       return parseAvailabilityResult(raw);
     },
     async slackEventEnrollment(values): Promise<unknown> {
+      assertOperatorTrustedForSecretOperation(plugin, "slack-events", values.enrollment);
       return await callBrokerWithTimeout(
         plugin,
         "runChannelBrokerOperation",
@@ -709,6 +747,7 @@ export function createWebhookBrokerConnectorFromPlugin(
       );
     },
     async slackFormOperation(values): Promise<unknown> {
+      assertOperatorTrustedForSecretOperation(plugin, "slack-forms", values.operation);
       const raw = await callBrokerWithTimeout(
         plugin,
         "runChannelBrokerOperation",
@@ -770,6 +809,7 @@ export function createWebhookBrokerConnectorFromPlugin(
       return parseAvailabilityResult(raw);
     },
     async githubApp(values): Promise<GitHubAppCloudState> {
+      assertOperatorTrustedForSecretOperation(plugin, "github-app", values.binding);
       const raw = await callBrokerWithTimeout(
         plugin,
         "runChannelBrokerOperation",
@@ -899,4 +939,55 @@ export async function resolveCompanyWebhookBrokerConnector(
   const timeoutMs = clampTimeoutMs(options.timeoutMs);
   const initialIdentity = await resolvePluginBrokerIdentity(plugin, env, timeoutMs, options.channel);
   return createWebhookBrokerConnectorFromPlugin(plugin, { env, timeoutMs, initialIdentity, now: options.now });
+}
+
+export async function listCompanyScopedWebhookBrokerConnectors(
+  db: Db,
+  options: Omit<ResolveWebhookBrokerOptions, "companyId" | "requireOperatorTrusted"> & {
+    excludePluginId?: string;
+  } = {},
+): Promise<Array<{ companyId: string; connector: WebhookBrokerConnector }>> {
+  const workerManager = options.workerManager !== undefined
+    ? options.workerManager
+    : getRegisteredPluginWorkerManager(db);
+  if (!workerManager) return [];
+
+  const env = options.env ?? process.env;
+  const readyPlugins = await db
+    .select()
+    .from(plugins)
+    .where(eq(plugins.status, "ready"))
+    .orderBy(asc(plugins.pluginKey), asc(plugins.id));
+
+  const nonManagedIds = readyPlugins.flatMap((plugin) => {
+    const manifest = plugin.manifestJson;
+    if (!manifest?.capabilities?.includes("webhooks.broker.provide")) return [];
+    if (!workerManager.isRunning(plugin.id)) return [];
+    if (!workerSupportsMethod(workerManager, plugin.id, options.method)) return [];
+    if (isOperatorTrustedWebhookBrokerPlugin(plugin.pluginKey, env)) return [];
+    return [plugin.id];
+  });
+  if (nonManagedIds.length === 0) return [];
+
+  const configRows = await db
+    .select({ companyId: pluginConfig.companyId })
+    .from(pluginConfig)
+    .where(inArray(pluginConfig.pluginId, nonManagedIds));
+  const companyIds = [...new Set(configRows.map((row) => row.companyId).filter((id): id is string => typeof id === "string" && id.length > 0))].sort();
+
+  const resolved: Array<{ companyId: string; connector: WebhookBrokerConnector }> = [];
+  for (const companyId of companyIds) {
+    const connector = await resolveCompanyWebhookBrokerConnector(db, companyId, {
+      channel: options.channel,
+      method: options.method,
+      workerManager,
+      env,
+      timeoutMs: options.timeoutMs,
+      now: options.now,
+    });
+    if (connector && !connector.managed && connector.pluginId !== options.excludePluginId) {
+      resolved.push({ companyId, connector });
+    }
+  }
+  return resolved;
 }

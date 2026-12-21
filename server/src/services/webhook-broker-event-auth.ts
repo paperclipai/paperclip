@@ -325,14 +325,21 @@ function verifyHostPinnedBrokerEventJws(input: {
  * `webhooks.broker.provide` plugin worker.
  *
  * Fail-closed invariant:
- * 1. Events carrying canonical provider signatures over raw bytes (`slack`
- *    events/callbacks/form-opens and `github` bot `githubApp` events) are
- *    allowed through to Core's canonical HMAC verifiers.
- * 2. All other events (ordinary normalized `github` connection events and
- *    `imessage-photon` events) MUST carry a valid host-verified Ed25519
- *    `brokerEventJws` signed by a host-pinned broker key and bound to the
- *    host's pinned instance ID, `leaseId`, and canonical event digest.
- * 3. Any event failing both checks is rejected (fail-closed) and never reaches
+ * 1. When `PAPERCLIP_WEBHOOK_BROKER_JWKS` is explicitly configured by the
+ *    operator, EVERY leased event (including Slack and GitHub App events) MUST
+ *    carry a valid host-verified Ed25519 `brokerEventJws` signed by that
+ *    host-pinned broker key.
+ * 2. Otherwise (when `PAPERCLIP_WEBHOOK_BROKER_JWKS` is unset):
+ *    - Events carrying canonical provider signatures over raw bytes (`slack`
+ *      events/callbacks/form-opens and `github` bot `githubApp` events) are
+ *      allowed through to Core's canonical HMAC verifiers (third-party plugins
+ *      never receive tenant signing secrets).
+ *    - All other events (ordinary normalized `github` connection events and
+ *      `imessage-photon` events) MUST carry a valid host-verified Ed25519
+ *      `brokerEventJws` signed by a host-pinned broker key (e.g.
+ *      `PAPERCLIP_CLOUD_RUNTIME_IDENTITY_JWKS`) and bound to the host's pinned
+ *      instance ID, `leaseId`, and canonical event digest.
+ * 3. Any event failing these checks is rejected (fail-closed) and never reaches
  *    Core's event mutation handlers.
  */
 export function verifyPluginLeasedEventAuthenticity(input: {
@@ -342,11 +349,17 @@ export function verifyPluginLeasedEventAuthenticity(input: {
   env: NodeJS.ProcessEnv;
   now?: Date;
 }): BrokerEventAuthenticityResult {
-  if (hasCoreVerifiableProviderSignature(input.event)) {
+  const dedicatedBrokerJwksConfigured = nonEmpty(input.env[WEBHOOK_BROKER_EVENT_JWKS_ENV_KEY]) !== null;
+  if (!dedicatedBrokerJwksConfigured && hasCoreVerifiableProviderSignature(input.event)) {
     return { ok: true, mode: "provider_signature" };
   }
   if (!input.brokerEventJws) {
-    return { ok: false, reason: "missing_verifiable_authenticity" };
+    return {
+      ok: false,
+      reason: dedicatedBrokerJwksConfigured
+        ? "missing_required_broker_jws"
+        : "missing_verifiable_authenticity",
+    };
   }
   return verifyHostPinnedBrokerEventJws({
     event: input.event,

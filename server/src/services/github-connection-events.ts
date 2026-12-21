@@ -37,6 +37,8 @@ import {
 } from "./paperclip-cloud-connector.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import {
+  hasRegisteredWebhookBrokerManager,
+  listCompanyScopedWebhookBrokerConnectors,
   resolveAuthorizedWebhookBrokerPlugin,
   resolveInstanceWebhookBrokerConnector,
   type WebhookBrokerConnector,
@@ -273,6 +275,11 @@ export function githubConnectionEventService(
     workerManager: PluginWorkerManager;
     connector: WebhookBrokerConnector;
   } | undefined;
+  const activeCompanyConnectors = new Map<string, {
+    pluginId: string;
+    processToken: symbol | null;
+    connector: WebhookBrokerConnector;
+  }>();
   let configuredConnector: {
     config: NonNullable<ReturnType<typeof paperclipCloudConnectorConfigFromEnv>>;
     connector: PaperclipCloudConnector;
@@ -330,6 +337,25 @@ export function githubConnectionEventService(
       activePluginConnector = undefined;
     }
     return currentLegacyConnector();
+  }
+  async function resolveCompanyConnectors(excludePluginId?: string) {
+    if (options.connector || !hasRegisteredWebhookBrokerManager(db, options.pluginWorkerManager)) {
+      activeCompanyConnectors.clear();
+      return [];
+    }
+    const discovered = await listCompanyScopedWebhookBrokerConnectors(db, {
+      method: "leaseBrokerEvents", workerManager: options.pluginWorkerManager, env: options.env, now, excludePluginId,
+    });
+    const activeIds = new Set(discovered.map((entry) => entry.companyId));
+    for (const companyId of activeCompanyConnectors.keys()) if (!activeIds.has(companyId)) activeCompanyConnectors.delete(companyId);
+    return discovered.map(({ companyId, connector }) => {
+      const cached = activeCompanyConnectors.get(companyId);
+      if (cached && cached.pluginId === connector.pluginId && cached.processToken === connector.processToken) {
+        return { companyId, connector: cached.connector };
+      }
+      activeCompanyConnectors.set(companyId, { pluginId: connector.pluginId, processToken: connector.processToken, connector });
+      return { companyId, connector };
+    });
   }
   const forcePolling = (options.env ?? process.env).PAPERCLIP_GITHUB_EVENT_POLLING === "1";
   let emptyPolls = 0;
@@ -658,35 +684,68 @@ export function githubConnectionEventService(
     return applied ? "processed" as const : "duplicate" as const;
   }
 
+  function extractScopedEventCompanyId(event: LeasedEvent): string | null {
+    if (event.provider === "imessage-photon") return stringValue(record(record(event.payload).binding).companyId);
+    if (event.provider !== "slack") return null;
+    if (event.payload.slackFormOpen !== undefined) return stringValue(record(record(record(event.payload.slackFormOpen).operation).binding).companyId);
+    if (event.payload.slackCallback !== undefined) return stringValue(record(event.payload.slackCallback).companyId);
+    return stringValue(record(event.payload.slackEvent).companyId);
+  }
+  const mergePollResult = (total: GitHubConnectionEventPollResult, part: GitHubConnectionEventPollResult) => {
+    total.leased += part.leased; total.processed += part.processed; total.duplicate += part.duplicate;
+    total.ignored += part.ignored; total.failed += part.failed;
+  };
+
   async function runPoll(): Promise<GitHubConnectionEventPollResult> {
     const pass: NegotiationPass = { id: ++passSequence, leasePending: false, negotiated: false };
     activeNegotiationPass = pass;
     let connector: EventBrokerConnector | null;
-    try { connector = await resolveCurrentConnector(); }
-    catch (error) {
+    let companyConnectors: Array<{ companyId: string; connector: WebhookBrokerConnector }> = [];
+    try {
+      connector = await resolveCurrentConnector();
+      companyConnectors = await resolveCompanyConnectors(activePluginConnector?.pluginId);
+    } catch (error) {
       settleNegotiation(pass, null, error);
       if (activeNegotiationPass === pass) activeNegotiationPass = null;
       throw error;
     }
-    if (!connector) {
+    if (!connector && companyConnectors.length === 0) {
       settleNegotiation(pass, null, new Error("Connection event connector is unavailable"));
       if (activeNegotiationPass === pass) activeNegotiationPass = null;
       nextPollAt = Number.POSITIVE_INFINITY;
       return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
     }
     try {
-      // A failed lease holds the broker call, for wakes and delivery retries
-      // too, until its backoff ends. Slack enrollment and form work below
-      // keep their own deadlines. Pending wake negotiations still lease at once.
-      if (now().getTime() < leaseBackoffUntil && !negotiations.size) return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
-      return await drainConnectorEvents(connector, pass);
+      const total: GitHubConnectionEventPollResult = { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
+      if (connector) {
+        // A failed lease holds the broker call, for wakes and delivery retries
+        // too, until its backoff ends. Slack enrollment and form work below
+        // keep their own deadlines. Pending wake negotiations still lease at once.
+        if (!(now().getTime() < leaseBackoffUntil && !negotiations.size)) {
+          mergePollResult(total, await drainConnectorEvents(connector, pass, null));
+        }
+      } else {
+        settleNegotiation(pass, null, new Error("Connection event connector is unavailable"));
+        nextPollAt = Number.POSITIVE_INFINITY;
+      }
+      for (const { companyId, connector: companyConnector } of companyConnectors) {
+        try { mergePollResult(total, await drainConnectorEvents(companyConnector, null, companyId)); }
+        catch (error) {
+          logger.warn({ companyId, pluginId: companyConnector.pluginId, err: error }, "Company-scoped webhook broker plugin lease failed");
+          nextPollAt = Math.min(nextPollAt, now().getTime() + LEASE_FAILURE_BACKOFF_BASE_MS);
+        }
+      }
+      return total;
     } catch (error) {
       if (!pass.negotiated) settleNegotiation(pass, connector, error);
       throw error;
     } finally {
       if (activeNegotiationPass === pass) activeNegotiationPass = null;
       try {
-        nextEnrollmentAt = await reconcilePendingSlackCloudEnrollments(db, now());
+        nextEnrollmentAt = await reconcilePendingSlackCloudEnrollments(db, now(), {
+          workerManager: options.pluginWorkerManager,
+          env: options.env,
+        });
       } catch {
         const time = now().getTime();
         nextEnrollmentAt = time + 5_000;
@@ -703,14 +762,21 @@ export function githubConnectionEventService(
     }
   }
 
-  async function drainConnectorEvents(connector: EventBrokerConnector, pass: NegotiationPass): Promise<GitHubConnectionEventPollResult> {
-    const bindings = await activeBindings();
-    const githubBots = await db.select().from(chatEndpoints).where(and(eq(chatEndpoints.provider, "github"), sql`${chatEndpoints.setup}->'github'->>'cloudRegistrationId' is not null`, sql`${chatEndpoints.status} not in ('archived', 'disabled')`, sql`exists (select 1 from companies where id = ${chatEndpoints.companyId} and status <> 'archived')`));
-    const slackBots = await db.select().from(chatEndpoints).where(and(eq(chatEndpoints.provider, "slack"), sql`${chatEndpoints.setup}->'slackCloudEvents' is not null`, sql`${chatEndpoints.status} in ('active','verifying','attention')`, sql`exists (select 1 from companies where id = ${chatEndpoints.companyId} and status <> 'archived')`));
+  async function drainConnectorEvents(
+    connector: EventBrokerConnector,
+    pass: NegotiationPass | null,
+    scopedCompanyId: string | null,
+  ): Promise<GitHubConnectionEventPollResult> {
+    const allBindings = await activeBindings();
+    const bindings = scopedCompanyId ? allBindings.filter((binding) => binding.companyId === scopedCompanyId) : allBindings;
+    const allGithubBots = await db.select().from(chatEndpoints).where(and(eq(chatEndpoints.provider, "github"), sql`${chatEndpoints.setup}->'github'->>'cloudRegistrationId' is not null`, sql`${chatEndpoints.status} not in ('archived', 'disabled')`, sql`exists (select 1 from companies where id = ${chatEndpoints.companyId} and status <> 'archived')`));
+    const allSlackBots = await db.select().from(chatEndpoints).where(and(eq(chatEndpoints.provider, "slack"), sql`${chatEndpoints.setup}->'slackCloudEvents' is not null`, sql`${chatEndpoints.status} in ('active','verifying','attention')`, sql`exists (select 1 from companies where id = ${chatEndpoints.companyId} and status <> 'archived')`));
+    const githubBots = scopedCompanyId ? allGithubBots.filter((bot) => bot.companyId === scopedCompanyId) : allGithubBots;
+    const slackBots = scopedCompanyId ? allSlackBots.filter((bot) => bot.companyId === scopedCompanyId) : allSlackBots;
     const bots = [...githubBots, ...slackBots];
     let identity: { subject: string; companyId: string } | null = bindings[0] ?? (bots[0] ? { subject: "github-bot-events", companyId: bots[0].companyId } : null);
     let hasConsumer = bindings.length > 0 || bots.length > 0;
-    if (!identity) {
+    if (!identity && !scopedCompanyId) {
       try {
         const retained = await readSlackFormRetainedConsumer(db, connector);
         identity = retained.owner;
@@ -728,7 +794,7 @@ export function githubConnectionEventService(
         }
       }
     }
-    if (!identity && connector.instanceIdentity) {
+    if (!identity && !scopedCompanyId && connector.instanceIdentity) {
       try {
         const retained = await readPhotonRetainedConsumer(db, connector.instanceIdentity());
         identity = retained.owner;
@@ -739,50 +805,75 @@ export function githubConnectionEventService(
     if (!identity) {
       const [history] = await db.select({ grant: connectionGrants, connection: toolConnections }).from(connectionGrants)
         .innerJoin(toolConnections, and(eq(toolConnections.id, connectionGrants.connectionId), eq(toolConnections.companyId, connectionGrants.companyId)))
-        .where(and(sql`${toolConnections.config}->>'sourceTemplateKey' = 'github'`, sql`${toolConnections.config}->'oauth'->>'connectorProfile' = 'github.code'`)).limit(1);
+        .where(and(
+          scopedCompanyId ? eq(connectionGrants.companyId, scopedCompanyId) : undefined,
+          sql`${toolConnections.config}->>'sourceTemplateKey' = 'github'`,
+          sql`${toolConnections.config}->'oauth'->>'connectorProfile' = 'github.code'`,
+        )).limit(1);
       const grant = history?.grant;
       const subject = grant?.kind === "agent" && grant.subjectAgentId ? `agent:${grant.subjectAgentId}`
         : grant?.kind === "user" ? grant.subjectUserId : null;
-      if (grant && subject) identity = { subject, companyId: grant.companyId };
+      if (grant && subject && (!scopedCompanyId || grant.companyId === scopedCompanyId)) {
+        identity = { subject, companyId: grant.companyId };
+      }
     }
     if (!identity) {
-      const [history] = await db.select().from(chatEndpoints).where(sql`(${chatEndpoints.provider} = 'github' AND ${chatEndpoints.setup}->'github'->>'cloudRegistrationId' is not null) OR (${chatEndpoints.provider} = 'slack' AND ${chatEndpoints.setup}->'slackCloudEvents' is not null)`).limit(1);
-      if (history) identity = { subject: "github-bot-events", companyId: history.companyId };
+      const [history] = await db.select().from(chatEndpoints).where(and(
+        scopedCompanyId ? eq(chatEndpoints.companyId, scopedCompanyId) : undefined,
+        sql`(${chatEndpoints.provider} = 'github' AND ${chatEndpoints.setup}->'github'->>'cloudRegistrationId' is not null) OR (${chatEndpoints.provider} = 'slack' AND ${chatEndpoints.setup}->'slackCloudEvents' is not null)`,
+      )).limit(1);
+      if (history && (!scopedCompanyId || history.companyId === scopedCompanyId)) {
+        identity = { subject: "github-bot-events", companyId: history.companyId };
+      }
     }
     if (!identity) {
-      settleNegotiation(pass, connector, new Error("Connection event consumer is unavailable"));
-      nextPollAt = Number.POSITIVE_INFINITY;
+      if (pass) {
+        settleNegotiation(pass, connector, new Error("Connection event consumer is unavailable"));
+        nextPollAt = Number.POSITIVE_INFINITY;
+      }
       return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
     }
     const first = identity;
-    pass.leasePending = true;
+    if (pass) pass.leasePending = true;
     let lease: Awaited<ReturnType<PaperclipCloudConnector["leaseEvents"]>>;
     try { lease = await connector.leaseEvents({ subject: first.subject, companyId: first.companyId, eventWakeVersion: forcePolling ? 0 : 1 }); }
     catch (error) {
-      leaseFailures += 1;
-      const time = now().getTime();
-      const retryAt = error instanceof PaperclipCloudConnectorError ? error.retryAt : undefined;
-      leaseBackoffUntil = time + connectionEventLeaseBackoffMs(leaseFailures, retryAt === undefined ? undefined : retryAt - time, options.random ?? Math.random);
-      // A failed lease still owes a retry, even for an instance that otherwise
-      // waits for event wakes, so its deadline is the end of the backoff.
-      nextPollAt = leaseBackoffUntil;
+      if (pass) {
+        leaseFailures += 1;
+        const time = now().getTime();
+        const retryAt = error instanceof PaperclipCloudConnectorError ? error.retryAt : undefined;
+        leaseBackoffUntil = time + connectionEventLeaseBackoffMs(leaseFailures, retryAt === undefined ? undefined : retryAt - time, options.random ?? Math.random);
+        // A failed lease still owes a retry, even for an instance that otherwise
+        // waits for event wakes, so its deadline is the end of the backoff.
+        nextPollAt = leaseBackoffUntil;
+      }
       throw error;
     }
-    finally { pass.leasePending = false; }
-    leaseFailures = 0;
-    leaseBackoffUntil = 0;
-    pass.negotiated = true;
-    // Settle at the signed response BEFORE any event callback can await this
-    // same handoff. The original service still owns all dispatch and ACK work.
-    settleNegotiation(pass, connector);
+    finally { if (pass) pass.leasePending = false; }
+    if (pass) {
+      leaseFailures = 0;
+      leaseBackoffUntil = 0;
+      pass.negotiated = true;
+      // Settle at the signed response BEFORE any event callback can await this
+      // same handoff. The original service still owns all dispatch and ACK work.
+      settleNegotiation(pass, connector);
+    }
     if (!lease) {
-      emptyPolls += 1;
-      nextPollAt = !hasConsumer || (!forcePolling && connector.eventWakeVersion?.() === 1) ? Number.POSITIVE_INFINITY
-        : now().getTime() + Math.min(bots.length ? 15_000 : 5 * 60_000, 5_000 * (2 ** Math.min(emptyPolls, 6)));
+      if (pass) {
+        emptyPolls += 1;
+        nextPollAt = !hasConsumer || (!forcePolling && connector.eventWakeVersion?.() === 1) ? Number.POSITIVE_INFINITY
+          : now().getTime() + Math.min(bots.length ? 15_000 : 5 * 60_000, 5_000 * (2 ** Math.min(emptyPolls, 6)));
+      } else if (hasConsumer && (forcePolling || connector.eventWakeVersion?.() !== 1)) {
+        nextPollAt = Math.min(nextPollAt, now().getTime() + 15_000);
+      }
       return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
     }
-    emptyPolls = 0;
-    nextPollAt = !hasConsumer || (!forcePolling && connector.eventWakeVersion?.() === 1) ? Number.POSITIVE_INFINITY : now().getTime() + 5_000;
+    if (pass) {
+      emptyPolls = 0;
+      nextPollAt = !hasConsumer || (!forcePolling && connector.eventWakeVersion?.() === 1) ? Number.POSITIVE_INFINITY : now().getTime() + 5_000;
+    } else if (hasConsumer && (forcePolling || connector.eventWakeVersion?.() !== 1)) {
+      nextPollAt = Math.min(nextPollAt, now().getTime() + 5_000);
+    }
     const result: GitHubConnectionEventPollResult = {
       leased: lease.events.length + (lease.failedEventIds?.length ?? 0),
       processed: 0,
@@ -794,11 +885,21 @@ export function githubConnectionEventService(
     const formCompanies = new Map<string, string>();
     for (const event of lease.events) {
       if (event.provider === "imessage-photon") {
+        if (scopedCompanyId && extractScopedEventCompanyId(event) !== scopedCompanyId) {
+          logger.warn({ companyId: scopedCompanyId, deliveryId: event.id.slice(0, 200), provider: event.provider }, "Rejected cross-company webhook event from company-scoped broker plugin");
+          result.failed += 1;
+          continue;
+        }
         try { await dispatchPhotonCloudEvent(db, event); acknowledge.push(event.id); result.processed += 1; }
         catch { result.failed += 1; }
         continue;
       }
       if (event.provider === "slack") {
+        if (scopedCompanyId && extractScopedEventCompanyId(event) !== scopedCompanyId) {
+          logger.warn({ companyId: scopedCompanyId, deliveryId: event.id.slice(0, 200), provider: event.provider }, "Rejected cross-company webhook event from company-scoped broker plugin");
+          result.failed += 1;
+          continue;
+        }
         try {
           await dispatchSlackCloudEvent(db, event);
           if (/^slack_form_[a-f0-9]{64}$/.test(event.id)) {
@@ -824,8 +925,18 @@ export function githubConnectionEventService(
         continue;
       }
       if (event.payload.githubApp !== undefined) {
-        try { await dispatchGitHubBotCloudEvent(db, event); acknowledge.push(event.id); result.processed += 1; }
-        catch { result.failed += 1; }
+        try {
+          await dispatchGitHubBotCloudEvent(db, event, scopedCompanyId ? { expectedCompanyId: scopedCompanyId } : undefined);
+          acknowledge.push(event.id);
+          result.processed += 1;
+        } catch {
+          result.failed += 1;
+        }
+        continue;
+      }
+      if (scopedCompanyId && allBindings.some((binding) => binding.companyId !== scopedCompanyId && event.bindingIds.includes(binding.id))) {
+        logger.warn({ companyId: scopedCompanyId, deliveryId: event.id.slice(0, 200), provider: event.provider }, "Rejected cross-company webhook event from company-scoped broker plugin");
+        result.failed += 1;
         continue;
       }
       const matched = bindings.filter((binding) => event.bindingIds.includes(binding.id));

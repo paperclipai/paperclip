@@ -2,9 +2,12 @@ import { randomUUID } from "node:crypto";
 import { and, eq, or, sql } from "drizzle-orm";
 import { chatEndpoints, chatSlackRegistrations, toolConnections, type Db } from "@paperclipai/db";
 import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import type { PluginWorkerManager } from "../../plugin-worker-manager.js";
 import {
+  hasRegisteredWebhookBrokerManager,
   resolveCompanyWebhookBrokerConnector,
   resolveInstanceWebhookBrokerConnector,
+  type WebhookBrokerIdentity,
 } from "../../webhook-broker-plugin.js";
 import type { CredentialMutationLeaseGuard } from "../../chat-credential-mutation-lease.js";
 import type { createChatCredentials } from "../credentials.js";
@@ -35,23 +38,60 @@ function slackCloudEnrollmentIsActive(endpoint: { status: string }, connection: 
   return ["active", "verifying", "attention"].includes(endpoint.status) && connection.status === "active" && connection.enabled;
 }
 
-export async function stageSlackCloudEnrollmentIntent(db: Db, endpointId: string, actorUserId: string | null | undefined) {
+export interface SlackEventsBrokerAccessOptions {
+  workerManager?: PluginWorkerManager | null;
+  env?: NodeJS.ProcessEnv;
+}
+
+export async function resolveSlackEventsConnectorIdentity(
+  db: Db,
+  companyId?: string,
+  options: SlackEventsBrokerAccessOptions = {},
+): Promise<WebhookBrokerIdentity | null> {
+  if (hasRegisteredWebhookBrokerManager(db, options.workerManager)) {
+    const pluginBroker = companyId
+      ? await resolveCompanyWebhookBrokerConnector(db, companyId, {
+          channel: "slack-events",
+          method: "runChannelBrokerOperation",
+          requireOperatorTrusted: true,
+          workerManager: options.workerManager,
+          env: options.env,
+        })
+      : await resolveInstanceWebhookBrokerConnector(db, {
+          channel: "slack-events",
+          method: "runChannelBrokerOperation",
+          requireOperatorTrusted: true,
+          workerManager: options.workerManager,
+          env: options.env,
+        });
+    if (pluginBroker) {
+      try {
+        return pluginBroker.instanceIdentity();
+      } catch {
+        // Fall through to legacy connector configuration when plugin identity is unavailable.
+      }
+    }
+  }
+  try {
+    const config = paperclipCloudConnectorConfigFromEnv(options.env);
+    return config ? Object.freeze({ instanceId: config.instanceId, environment: config.environment }) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function stageSlackCloudEnrollmentIntent(
+  db: Db,
+  endpointId: string,
+  actorUserId: string | null | undefined,
+  options: SlackEventsBrokerAccessOptions = {},
+) {
   const [current] = await db.select({ endpoint: chatEndpoints, connection: toolConnections }).from(chatEndpoints)
     .innerJoin(toolConnections, and(eq(toolConnections.id, chatEndpoints.connectionId), eq(toolConnections.companyId, chatEndpoints.companyId)))
     .where(eq(chatEndpoints.id, endpointId)).limit(1);
   if (!current || current.endpoint.provider !== "slack") return;
   const endpoint = current.endpoint, setup = endpoint.setup as InternalSetupState;
-  const pluginBroker = await resolveCompanyWebhookBrokerConnector(db, endpoint.companyId, {
-    channel: "slack-events",
-    method: "runChannelBrokerOperation",
-  });
-  let config: { instanceId: string; environment: string } | null = null;
-  if (pluginBroker) {
-    try { config = pluginBroker.instanceIdentity(); } catch { config = null; }
-  }
-  if (!config) {
-    try { config = paperclipCloudConnectorConfigFromEnv(); } catch { config = null; }
-  }
+  const config = await resolveSlackEventsConnectorIdentity(db, endpoint.companyId, options);
   const generation = Number(setup.runtimeGeneration ?? 0);
   const active = slackCloudEnrollmentIsActive(endpoint, current.connection);
   const custodyInstance = setup.slackCloudIntent?.instanceId ?? setup.slackCloudInstanceId;
@@ -88,49 +128,57 @@ export async function stageSlackCloudEnrollmentIntent(db: Db, endpointId: string
   if (wakePublications) await clearWaitingSlackFormPublicationDeadlines(db, { companyId: endpoint.companyId, id: endpointId });
 }
 
-export async function reconcilePendingSlackCloudEnrollments(db: Db, now: Date): Promise<number | null> {
-  const pluginBroker = await resolveInstanceWebhookBrokerConnector(db, {
-    channel: "slack-events",
-    method: "runChannelBrokerOperation",
-  });
-  let config: { instanceId: string; environment: string } | null = null;
-  if (pluginBroker) {
-    try { config = pluginBroker.instanceIdentity(); } catch { config = null; }
-  }
-  if (!config) {
-    config = paperclipCloudConnectorConfigFromEnv();
-  }
-  if (!config) return null;
+export async function reconcilePendingSlackCloudEnrollments(
+  db: Db,
+  now: Date,
+  options: SlackEventsBrokerAccessOptions = {},
+): Promise<number | null> {
+  const hasManager = hasRegisteredWebhookBrokerManager(db, options.workerManager);
+  const legacyConfig = hasManager
+    ? (() => { try { return paperclipCloudConnectorConfigFromEnv(options.env); } catch { return null; } })()
+    : paperclipCloudConnectorConfigFromEnv(options.env);
+  if (!hasManager && !legacyConfig) return null;
+  const companyConfigs = new Map<string, WebhookBrokerIdentity | null>();
+  const configForCompany = async (companyId: string): Promise<WebhookBrokerIdentity | null> => {
+    if (companyConfigs.has(companyId)) return companyConfigs.get(companyId)!;
+    const resolved = await resolveSlackEventsConnectorIdentity(db, companyId, options);
+    companyConfigs.set(companyId, resolved);
+    return resolved;
+  };
   const recoverable = and(
     sql`${chatEndpoints.setup}->'slackCloudIntent'->>'nextAttemptAt' is null`,
     sql`${chatEndpoints.setup}->'slackCloudIntent'->>'failureCode' = 'connector_configuration_unavailable'`,
-    sql`${chatEndpoints.setup}->'slackCloudIntent'->>'instanceId' = ${config.instanceId}`,
   );
   const scheduled = and(eq(chatEndpoints.provider, "slack"), or(
     sql`${chatEndpoints.setup}->'slackCloudIntent'->>'nextAttemptAt' is not null`, recoverable));
   const order = sql`coalesce(${chatEndpoints.setup}->'slackCloudIntent'->>'nextAttemptAt', '')`;
-  const pending = await db.select().from(chatEndpoints).where(scheduled).orderBy(order).limit(1);
+  const candidates = await db.select().from(chatEndpoints).where(scheduled).orderBy(order, chatEndpoints.id);
   const owner = owners.get(db);
-  const deadline = (intent: Intent | undefined) => {
-    if (!intent) return Number.POSITIVE_INFINITY;
-    if (intent.nextAttemptAt === null) return intent.failureCode === "connector_configuration_unavailable" && intent.instanceId === config.instanceId
-      ? now.getTime() : Number.POSITIVE_INFINITY;
+  const deadline = (intent: Intent | undefined, config: WebhookBrokerIdentity | null) => {
+    if (!intent || !config) return Number.POSITIVE_INFINITY;
+    if (intent.nextAttemptAt === null) {
+      return intent.failureCode === "connector_configuration_unavailable" && intent.instanceId === config.instanceId
+        ? now.getTime() : Number.POSITIVE_INFINITY;
+    }
     const parsed = Date.parse(intent.nextAttemptAt);
     return Number.isFinite(parsed) ? parsed : now.getTime();
   };
   let next = Number.POSITIVE_INFINITY;
-  for (const endpoint of pending) {
-    const intent = (endpoint.setup as InternalSetupState).slackCloudIntent!;
-    let due = deadline(intent);
+  let ranOne = false;
+  for (const endpoint of candidates) {
+    const intent = (endpoint.setup as InternalSetupState).slackCloudIntent;
+    const companyConfig = await configForCompany(endpoint.companyId);
+    let due = deadline(intent, companyConfig);
     if (!Number.isFinite(due)) continue;
-    if (due <= now.getTime()) {
+    if (!ranOne && due <= now.getTime()) {
+      ranOne = true;
       if (owner) {
         try { await owner(endpoint.id); }
         catch (error) {
           if (error instanceof HttpError && error.status === 409 && error.details && typeof error.details === "object"
             && "code" in error.details && error.details.code === "chat_endpoint_credentials_busy") {
             try {
-              if (intent.companyId === endpoint.companyId && intent.endpointId === endpoint.id
+              if (intent && intent.companyId === endpoint.companyId && intent.endpointId === endpoint.id
                 && intent.publicId === endpoint.publicId && intent.connectionId === endpoint.connectionId
                 && intent.runtimeGeneration === Number((endpoint.setup as InternalSetupState).runtimeGeneration ?? 0)) {
                 await db.transaction(async tx => {
@@ -157,14 +205,22 @@ export async function reconcilePendingSlackCloudEnrollments(db: Db, now: Date): 
       else logger.warn({ endpointId: endpoint.id, reason: "slack_enrollment_owner_not_ready" }, "Slack enrollment responsibility retained");
       const [updated] = await db.select({ setup: chatEndpoints.setup }).from(chatEndpoints).where(eq(chatEndpoints.id, endpoint.id)).limit(1);
       const retained = (updated?.setup as InternalSetupState | undefined)?.slackCloudIntent;
-      due = deadline(retained);
+      due = deadline(retained, companyConfig);
       if (!owner) due = now.getTime() + 5_000;
     }
     next = Math.min(next, due);
   }
-  if (pending.length > 0) {
-    const [earliest] = await db.select({ setup: chatEndpoints.setup }).from(chatEndpoints).where(scheduled).orderBy(order).limit(1);
-    next = Math.min(next, deadline((earliest?.setup as InternalSetupState | undefined)?.slackCloudIntent));
+  if (ranOne) {
+    const remaining = await db.select({ companyId: chatEndpoints.companyId, setup: chatEndpoints.setup })
+      .from(chatEndpoints).where(scheduled).orderBy(order, chatEndpoints.id);
+    for (const row of remaining) {
+      const companyConfig = await configForCompany(row.companyId);
+      const due = deadline((row.setup as InternalSetupState | undefined)?.slackCloudIntent, companyConfig);
+      if (Number.isFinite(due)) {
+        next = Math.min(next, due);
+        break;
+      }
+    }
   }
   return Number.isFinite(next) ? next : null;
 }
@@ -173,6 +229,8 @@ export function createSlackCloudEnrollment(db: Db, options: {
   resolveCredentials: ReturnType<typeof createChatCredentials>["resolveCredentials"];
   runtimeGeneration(setup: InternalSetupState): number;
   connector?: Pick<PaperclipCloudConnector, "slackEventsAvailable" | "slackEventEnrollment">;
+  workerManager?: PluginWorkerManager | null;
+  env?: NodeJS.ProcessEnv;
   onCommitted?(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], values: { endpointId: string; active: boolean; subject: string; instanceId: string; environment: import("../../paperclip-cloud-connector.js").PaperclipCloudConnectorEnvironment }): Promise<void>;
 }) {
   return async (endpointId: string, _actorUserId: string | null | undefined, lease: CredentialMutationLeaseGuard) => {
@@ -187,6 +245,9 @@ export function createSlackCloudEnrollment(db: Db, options: {
       : await resolveCompanyWebhookBrokerConnector(db, intent.companyId, {
           channel: "slack-events",
           method: "runChannelBrokerOperation",
+          requireOperatorTrusted: true,
+          workerManager: options.workerManager,
+          env: options.env,
         });
     const pluginIdentity = (() => {
       try {
@@ -196,7 +257,7 @@ export function createSlackCloudEnrollment(db: Db, options: {
       }
     })();
     const activePluginBroker = pluginBroker && pluginIdentity ? pluginBroker : null;
-    const config = activePluginBroker ? null : paperclipCloudConnectorConfigFromEnv();
+    const config = activePluginBroker ? null : paperclipCloudConnectorConfigFromEnv(options.env);
     const connectorIdentity = pluginIdentity ?? (config ? { instanceId: config.instanceId, environment: config.environment } : null);
     if (!connectorIdentity) return;
     const identity = { companyId: intent.companyId, endpointId: intent.endpointId, publicId: intent.publicId,
