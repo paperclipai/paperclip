@@ -2887,6 +2887,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     "args",
     "extraArgs",
     "cwd",
+    "vibeHome",
     "env",
     "filesystemSandboxCommand",
   ] as const;

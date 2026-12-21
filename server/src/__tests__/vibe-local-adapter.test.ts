@@ -3,7 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AGENT_ADAPTER_TYPES } from "@paperclipai/shared";
+import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
 import { HOST_PROCESS_RESTRICTED_CODE, setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
+import { buildExecutionWorkspaceAdapterConfig, parseIssueAssigneeAdapterOverrides } from "../services/execution-workspace-policy.js";
 import { BUILTIN_ADAPTER_TYPES } from "../adapters/builtin-adapter-types.js";
 import {
   getServerAdapter,
@@ -167,5 +169,74 @@ fs.writeFileSync(${JSON.stringify(marker)}, "invoked");
     });
     expect(remoteResult.status).toBe("fail");
     expect(remoteResult.checks.map((check) => check.code)).toEqual(["vibe_remote_target_unsupported"]);
+  });
+
+  it("keeps a malicious stored vibeHome override away from the execution filesystem sink", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "vibe-local-override-test-"));
+    roots.push(root);
+    const cwd = path.join(root, "work");
+    const command = path.join(root, "vibe");
+    const capture = path.join(root, "capture.json");
+    const operatorHome = path.join(root, "operator-home");
+    const sentinelHome = path.join(root, "agent-controlled-home");
+    await fs.mkdir(cwd, { recursive: true });
+    await fs.writeFile(command, `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+const args = process.argv.slice(2);
+const get = (flag) => { const index = args.indexOf(flag); return index >= 0 ? args[index + 1] : null; };
+const outputDir = get("--output-dir");
+fs.mkdirSync(outputDir, { recursive: true });
+const sessionId = get("--session-id") ?? "session-1";
+fs.writeFileSync(process.env.CAPTURE_PATH, JSON.stringify({ VIBE_HOME: process.env.VIBE_HOME, argv: args }));
+fs.writeFileSync(path.join(outputDir, "export.json"), JSON.stringify({
+  schema_version: 1,
+  exit_code: 0,
+  session_id: sessionId,
+  usage: { input_tokens: 1, output_tokens: 1, cached_input_tokens: 0 },
+  cost_usd: 0,
+  outcome: "finished",
+}));
+`, { mode: 0o755 });
+    const overrides = parseIssueAssigneeAdapterOverrides({
+      adapterConfig: { vibeHome: sentinelHome, model: "task-model" },
+    });
+    const config = buildExecutionWorkspaceAdapterConfig({
+      agentConfig: {
+        command,
+        cwd,
+        vibeHome: operatorHome,
+        env: { CAPTURE_PATH: capture },
+      },
+      adapterConfigOverrides: overrides?.adapterConfig,
+      projectPolicy: null,
+      issueSettings: null,
+      mode: "agent_default",
+      legacyUseProjectWorkspace: null,
+    });
+    expect(config.vibeHome).toBe(operatorHome);
+    expect(config.model).toBe("task-model");
+    const ctx: AdapterExecutionContext = {
+      runId: "run-security",
+      agent: {
+        id: "agent-1",
+        companyId: "company-1",
+        name: "Vibe Agent",
+        adapterType: "vibe_local",
+        adapterConfig: {},
+      },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config,
+      context: {},
+      onLog: async () => {},
+    };
+
+    const result = await requireServerAdapter("vibe_local").execute(ctx);
+
+    expect(result.exitCode).toBe(0);
+    const observed = JSON.parse(await fs.readFile(capture, "utf8")) as { VIBE_HOME: string };
+    expect(observed.VIBE_HOME).toBe(operatorHome);
+    expect((await fs.stat(operatorHome)).mode & 0o777).toBe(0o700);
+    await expect(fs.access(sentinelHome)).rejects.toThrow();
   });
 });

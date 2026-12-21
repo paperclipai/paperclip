@@ -53,7 +53,8 @@ Isolation:
 - Every agent runs with its own VIBE_HOME (default:
   <paperclip instance root>/companies/<companyId>/vibe/agents/<agentId>/home,
   mode 0700), overridable per agent with vibeHome (string, optional).
-  VIBE_HOME is always set by the adapter and wins over any env value.
+  Task-level adapter overrides cannot set vibeHome; only an operator can set it
+  on the agent. VIBE_HOME is always set by the adapter and wins over any env value.
 - Vibe config files, sessions, and file-based credentials ($VIBE_HOME/.env)
   are per-agent. AGENTS_HOME is also set to a private agents-home directory
   inside VIBE_HOME, so shared ~/.agents skills are not discovered. Each run
@@ -74,9 +75,9 @@ Sessions:
   VIBE_HOME, model and thinking level it belongs to. A stored session is only
   resumed when all of these match the current run; otherwise a fresh session
   starts. Vibe accepts model and thinking flags only for new sessions, so the
-  adapter omits them on an unchanged resume. If a resume fails with an
-  unknown-session error, the adapter retries once with a fresh session and
-  stores the replacement session when it succeeds.
+  adapter omits them on an unchanged resume. An unknown-session failure clears
+  the rejected session and returns that attempt's own result. The adapter never
+  starts a second process for an automatic retry; the next manual run starts fresh.
 
 Accounting:
 - Root usage and cost are read from Vibe's final export.json and reported as

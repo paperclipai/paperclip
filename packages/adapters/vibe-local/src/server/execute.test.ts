@@ -464,44 +464,34 @@ process.exit(${exitCode});
     expect(capture[0].argv[capture[0].argv.indexOf("--thinking") + 1]).toBe(thinking);
   });
 
-  it("retries fresh after an unknown session with a missing export and marks that attempt incomplete", async () => {
+  it("clears an unknown session without another process when its export is missing", async () => {
     const vibeHome = path.join(root, "paperclip-home", "instances", "default", "companies", "company-1", "vibe", "agents", "agent-1", "home");
     const fixture = createPromptContextFixture();
     const onUsage = vi.fn(async () => {});
-    const { ctx, logs } = makeCtx({
+    const { ctx } = makeCtx({
       context: { ...fixture },
       sessionParams: { sessionId: "unknown-session-id", cwd, vibeHome },
       onUsage,
     });
     const result = await execute(ctx);
-    expect(result.exitCode).toBe(0);
-    expect(result.clearSession).toBe(false);
-    const capture = await readCapture();
-    expect(capture).toHaveLength(2);
-    expect(capture[0].argv[capture[0].argv.indexOf("--resume") + 1]).toBe("unknown-session-id");
-    expect(capture[1].argv).not.toContain("--resume");
-    expect(capture[1].argv).toContain("--session-id");
-    const replacementId = capture[1].argv[capture[1].argv.indexOf("--session-id") + 1];
-    expect(result.sessionId).toBe(replacementId);
-    expect(result.sessionParams?.sessionId).toBe(replacementId);
-    expect(result.sessionParams?.cwd).toBe(cwd);
-    expect(result.sessionParams?.vibeHome).toBe(vibeHome);
-    expect(logs.join("")).toContain("retrying with a fresh session");
-    expect(onUsage).toHaveBeenCalledTimes(2);
-    expect(onUsage).toHaveBeenNthCalledWith(1, expect.objectContaining({
+    expect(result.exitCode).toBe(1);
+    expect(result.clearSession).toBe(true);
+    expect(result.sessionId).toBeNull();
+    expect(result.sessionParams).toBeNull();
+    expect(result.errorFamily).toBeNull();
+    expect(result.executionRecovery).toBeUndefined();
+    expect(await readCapture()).toHaveLength(1);
+    expect(onUsage).toHaveBeenCalledTimes(1);
+    expect(onUsage).toHaveBeenCalledWith(expect.objectContaining({
       usage: undefined,
       usageBasis: null,
       costUsd: null,
       costStatus: "unpriced",
       complete: false,
     }));
-    expect(onUsage).toHaveBeenNthCalledWith(2, expect.objectContaining({ complete: true }));
-    expect(capture[0].prompt).toContain("## Compact assignment");
-    expect(capture[1].prompt).toContain("Keep this deliberate repetition");
-    expect(capture[1].prompt).toContain("You are agent agent-1");
   });
 
-  it("uses the structured unknown-session export and never certifies its null usage as zero", async () => {
+  it("clears a structured unknown session without certifying null usage as zero", async () => {
     const vibeHome = path.join(root, "paperclip-home", "instances", "default", "companies", "company-1", "vibe", "agents", "agent-1", "home");
     const onUsage = vi.fn(async () => {});
     const unknownExport = JSON.stringify({
@@ -519,17 +509,41 @@ process.exit(${exitCode});
       onUsage,
     });
     const result = await execute(ctx);
-    expect(result.exitCode).toBe(0);
-    expect(await readCapture()).toHaveLength(2);
-    expect(onUsage).toHaveBeenCalledTimes(2);
-    expect(onUsage).toHaveBeenNthCalledWith(1, expect.objectContaining({
+    expect(result.exitCode).toBe(1);
+    expect(result.clearSession).toBe(true);
+    expect(result.sessionId).toBeNull();
+    expect(result.sessionParams).toBeNull();
+    expect(result.errorFamily).toBe("configuration");
+    expect(result.executionRecovery).toBeUndefined();
+    expect(result.usageComplete).toBe(false);
+    expect(result.costStatus).toBe("unpriced");
+    expect(await readCapture()).toHaveLength(1);
+    expect(onUsage).toHaveBeenCalledTimes(1);
+    expect(onUsage).toHaveBeenCalledWith(expect.objectContaining({
       usage: undefined,
       usageBasis: null,
       costUsd: null,
       costStatus: "unpriced",
       complete: false,
     }));
-    expect(onUsage).toHaveBeenNthCalledWith(2, expect.objectContaining({ complete: true }));
+  });
+
+  it("starts the next manual run fresh after clearing an unknown session", async () => {
+    const vibeHome = path.join(root, "paperclip-home", "instances", "default", "companies", "company-1", "vibe", "agents", "agent-1", "home");
+    const first = makeCtx({ sessionParams: { sessionId: "unknown-session-id", cwd, vibeHome } });
+    const failed = await execute(first.ctx);
+    expect(failed.exitCode).toBe(1);
+    expect(failed.clearSession).toBe(true);
+    expect(failed.sessionParams).toBeNull();
+    expect(await readCapture()).toHaveLength(1);
+
+    const next = makeCtx({ sessionParams: failed.sessionParams });
+    const result = await execute(next.ctx);
+    const capture = await readCapture();
+    expect(result.exitCode).toBe(0);
+    expect(capture).toHaveLength(2);
+    expect(capture[1].argv).not.toContain("--resume");
+    expect(capture[1].argv).toContain("--session-id");
   });
 
   it("does not retry or overwrite nonzero usage on a contradictory unknown-session failure", async () => {
@@ -582,15 +596,18 @@ process.exit(${exitCode});
     expect(onUsage).toHaveBeenCalledWith(expect.objectContaining({ complete: false, costStatus: "unpriced" }));
   });
 
-  it("clears the session when the fresh retry also fails without a replacement id", async () => {
+  it("does not start a fresh process when unknown-session evidence is only stderr", async () => {
     const alwaysFail = path.join(root, "fake-vibe-always-fail.mjs");
+    const freshMarker = path.join(root, "fresh-process-started");
     await fs.writeFile(
       alwaysFail,
       `#!/usr/bin/env node
+import fs from "node:fs";
 const args = process.argv.slice(2);
 if (args.includes("--resume")) {
   process.stderr.write("Error: unknown session saved-session\\n");
 } else {
+  fs.writeFileSync(${JSON.stringify(freshMarker)}, "started");
   process.stderr.write("Error: backend unavailable\\n");
 }
 process.exit(1);
@@ -607,6 +624,9 @@ process.exit(1);
     expect(result.clearSession).toBe(true);
     expect(result.sessionId).toBeNull();
     expect(result.sessionParams).toBeNull();
+    expect(result.errorFamily).toBeNull();
+    expect(result.executionRecovery).toBeUndefined();
+    await expect(fs.access(freshMarker)).rejects.toThrow();
   });
 
   it("prepends instructionsFilePath contents with the path directive on a fresh run", async () => {

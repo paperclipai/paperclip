@@ -474,14 +474,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     initial.exitCode !== 0 &&
     !hasReportedProviderWork &&
     isVibeUnknownSessionError(initial.summary, initial.stderr);
-  if (resumeFailed) {
-    await onLog(
-      "stdout",
-      `[paperclip] Vibe session "${storedSessionId}" is unknown; retrying with a fresh session.\n`,
-    );
-    await toResult(initial, false);
-    const retry = await runAttempt(null);
-    return toResult(retry, true);
-  }
+  if (resumeFailed) return toResult(initial, true);
   return toResult(initial, false);
 }
