@@ -41,6 +41,7 @@ import {
   findExhaustedBoundAiProviderPluginKey,
   isAiProviderBudgetExhaustedError,
   publishAiProviderBudgetExhaustedEvent,
+  shouldCheckAiProviderBudgetExhaustion,
 } from "../ai-provider-exhaustion-signal.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-task-session-publication.js";
@@ -674,8 +675,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const recordedResponsibleUserDenialCode =
       normalizeResponsibleUserDenialCode(latestRun?.errorCode);
     const exhaustedAiProviderPluginKey =
-      outcome === "failed" &&
-      (!adapterResult.errorCode || adapterResult.errorCode === "adapter_failed")
+      outcome === "failed" && shouldCheckAiProviderBudgetExhaustion(adapterResult.errorCode)
         ? await findExhaustedBoundAiProviderPluginKey(db, pluginWorkerManager, agent)
         : null;
     const runErrorCode =

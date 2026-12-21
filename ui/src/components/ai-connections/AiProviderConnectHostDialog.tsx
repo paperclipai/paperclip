@@ -48,12 +48,19 @@ type DialogPhase = "connect" | "applying" | "done" | "error";
  */
 export function AiProviderConnectHostDialog() {
   const queryClient = useQueryClient();
-  const [request, setRequest] = useState<ConnectAiProviderEventDetail | null>(null);
+  const [requestState, setRequestState] = useState<{
+    id: number;
+    detail: ConnectAiProviderEventDetail;
+  } | null>(null);
   const [phase, setPhase] = useState<DialogPhase>("connect");
   const [completion, setCompletion] = useState<ConnectAiProviderCompletionResult | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [lastBinding, setLastBinding] = useState<ConnectableAiBinding | null>(null);
   const requestIdRef = useRef(0);
+  const phaseRef = useRef<DialogPhase>(phase);
+  phaseRef.current = phase;
+  const activeRequestRef = useRef<ConnectAiProviderEventDetail | null>(null);
+  activeRequestRef.current = requestState?.detail ?? null;
 
   useEffect(() => {
     const handleOpen = (event: Event) => {
@@ -61,12 +68,18 @@ export function AiProviderConnectHostDialog() {
       if (!detail || typeof detail.companyId !== "string" || !detail.companyId.trim()) {
         return;
       }
-      requestIdRef.current += 1;
-      setRequest(detail);
+      if (phaseRef.current === "applying") {
+        return;
+      }
+      const previous = activeRequestRef.current;
+      const nextId = ++requestIdRef.current;
+      activeRequestRef.current = detail;
+      setRequestState({ id: nextId, detail });
       setPhase("connect");
       setCompletion(null);
       setErrorMessage(null);
       setLastBinding(null);
+      previous?.onClose?.();
     };
     window.addEventListener(AI_PROVIDER_CONNECT_EVENT, handleOpen);
     return () => {
@@ -74,12 +87,13 @@ export function AiProviderConnectHostDialog() {
     };
   }, []);
 
-  if (!request) return null;
+  if (!requestState) return null;
+  const request = requestState.detail;
 
   const closeDialog = () => {
-    const activeRequest = request;
+    const activeRequest = requestState.detail;
     requestIdRef.current += 1;
-    setRequest(null);
+    setRequestState(null);
     setPhase("connect");
     setCompletion(null);
     setErrorMessage(null);
@@ -137,7 +151,7 @@ export function AiProviderConnectHostDialog() {
       }}
     >
       <DialogContent
-        className="max-h-[90dvh] overflow-y-auto p-6 sm:max-w-xl"
+        className="max-h-(--sz-85dvh) overflow-y-auto p-6 sm:max-w-xl"
         showCloseButton={phase !== "applying"}
         onEscapeKeyDown={(event) => {
           if (phase === "applying") event.preventDefault();
@@ -165,6 +179,7 @@ export function AiProviderConnectHostDialog() {
             </DialogHeader>
             <div className="pt-2">
               <AiProviderSetup
+                key={requestState.id}
                 companyId={request.companyId}
                 initialAgentIds={request.agentIds}
                 providerGrid

@@ -46,6 +46,26 @@ export function isAiProviderBudgetExhaustedError(
   );
 }
 
+const AI_PROVIDER_BUDGET_CHECKABLE_ERROR_CODES = new Set([
+  "adapter_failed",
+  "acpx_turn_failed",
+  "provider_quota",
+  "provider_rate_limited",
+  "provider_error",
+  "provider_transport_failed",
+]);
+
+/**
+ * Returns true when a failed run's adapter error code could have been caused
+ * by an exhausted AI provider plugin budget (generic adapter failures or typed
+ * provider/turn quota errors), while leaving unrelated errors untouched.
+ */
+export function shouldCheckAiProviderBudgetExhaustion(
+  errorCode: string | null | undefined,
+): boolean {
+  return !errorCode || AI_PROVIDER_BUDGET_CHECKABLE_ERROR_CODES.has(errorCode);
+}
+
 export function isAiProviderBudgetExhaustedMessage(
   message: string | null | undefined,
 ): boolean {

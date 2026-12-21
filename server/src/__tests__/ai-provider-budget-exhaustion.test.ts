@@ -9,6 +9,7 @@ import {
   findExhaustedBoundAiProviderPluginKey,
   isAiProviderBudgetExhaustedError,
   isAiProviderBudgetExhaustedMessage,
+  shouldCheckAiProviderBudgetExhaustion,
 } from "../services/ai-provider-exhaustion-signal.js";
 import {
   aiProviderPluginService,
@@ -54,11 +55,20 @@ describe("ai-provider plugin generic budget exhaustion & onboarding contracts", 
     expect(catalog.budgetExhausted).toBe(true);
   });
 
-  it("matches generic budget-exhausted runtime error messages", () => {
+  it("matches generic budget-exhausted runtime error messages and checkable provider failure codes", () => {
     expect(isAiProviderBudgetExhaustedMessage("ai_provider_budget_exhausted")).toBe(true);
     expect(isAiProviderBudgetExhaustedMessage("budget_exceeded: spending limit reached")).toBe(true);
     expect(isAiProviderBudgetExhaustedMessage("Temporary upstream 503 error")).toBe(false);
     expect(isAiProviderBudgetExhaustedMessage(null)).toBe(false);
+
+    expect(shouldCheckAiProviderBudgetExhaustion(null)).toBe(true);
+    expect(shouldCheckAiProviderBudgetExhaustion(undefined)).toBe(true);
+    expect(shouldCheckAiProviderBudgetExhaustion("adapter_failed")).toBe(true);
+    expect(shouldCheckAiProviderBudgetExhaustion("provider_quota")).toBe(true);
+    expect(shouldCheckAiProviderBudgetExhaustion("acpx_turn_failed")).toBe(true);
+    expect(shouldCheckAiProviderBudgetExhaustion("provider_rate_limited")).toBe(true);
+    expect(shouldCheckAiProviderBudgetExhaustion("cancelled")).toBe(false);
+    expect(shouldCheckAiProviderBudgetExhaustion("configuration_incomplete")).toBe(false);
   });
 
   it("throws AiProviderBudgetExhaustedError and publishes ai_provider.budget_exhausted when catalog reports budgetExhausted", async () => {

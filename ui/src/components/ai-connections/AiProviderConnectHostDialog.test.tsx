@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -18,11 +18,14 @@ let capturedSetupProps: {
   onCancel?: () => void;
 } = {};
 
+let setupMountCount = 0;
+
 vi.mock("./AiProviderSetup", () => ({
   AiProviderSetup: (props: typeof capturedSetupProps) => {
     capturedSetupProps = props;
+    const [mountNumber] = useState(() => ++setupMountCount);
     return (
-      <div data-testid="mock-ai-provider-setup">
+      <div data-testid="mock-ai-provider-setup" data-mount-number={String(mountNumber)}>
         <button
           type="button"
           onClick={() =>
@@ -50,6 +53,7 @@ describe("AiProviderConnectHostDialog", () => {
   beforeEach(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     capturedSetupProps = {};
+    setupMountCount = 0;
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -182,5 +186,45 @@ describe("AiProviderConnectHostDialog", () => {
 
     expect(onConnected).toHaveBeenCalledTimes(2);
     expect(document.body.textContent).toContain("Recovered");
+  });
+
+  it("remounts AiProviderSetup when a new paperclip:connect-ai-provider event arrives", async () => {
+    await renderDialog();
+
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-1",
+            agentIds: ["agent-1"],
+          },
+        }),
+      );
+    });
+    expect(
+      document.body
+        .querySelector("[data-testid='mock-ai-provider-setup']")
+        ?.getAttribute("data-mount-number"),
+    ).toBe("1");
+    expect(capturedSetupProps.companyId).toBe("company-1");
+    expect(capturedSetupProps.initialAgentIds).toEqual(["agent-1"]);
+
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-2",
+            agentIds: ["agent-2"],
+          },
+        }),
+      );
+    });
+    expect(
+      document.body
+        .querySelector("[data-testid='mock-ai-provider-setup']")
+        ?.getAttribute("data-mount-number"),
+    ).toBe("2");
+    expect(capturedSetupProps.companyId).toBe("company-2");
+    expect(capturedSetupProps.initialAgentIds).toEqual(["agent-2"]);
   });
 });
