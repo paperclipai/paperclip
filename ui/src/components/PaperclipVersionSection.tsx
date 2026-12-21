@@ -36,13 +36,13 @@ const updateMethods = [
   {
     id: "npm",
     label: "Global npm install",
-    instruction: "Update the global package on the Paperclip host, then restart Paperclip from the same shell.",
+    instruction: "Update the global package on the Paperclip host, then restart Paperclip from the same shell with the same options.",
     command: "npm install --global paperclipai@latest",
   },
   {
     id: "npx",
     label: "npx",
-    instruction: "Stop the running instance, then start it again with the latest package.",
+    instruction: "Stop the running instance. Before running the command below, append your original options, including any --instance, --config or --data-dir values, to restart the same instance.",
     command: "npx paperclipai@latest run",
   },
   {

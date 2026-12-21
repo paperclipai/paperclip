@@ -128,6 +128,12 @@ describe("Paperclip version settings", () => {
       if (method === "managed" || method === "managed-git") {
         expect(dialog.textContent).toContain("stop it after updating and start it again with paperclipai run");
       }
+      if (method === "npx") {
+        expect(dialog.textContent).toContain("append your original options");
+        for (const option of ["--instance", "--config", "--data-dir"]) {
+          expect(dialog.textContent).toContain(option);
+        }
+      }
       if (method === "managed-git") {
         expect(dialog.textContent).toContain("keeps the same ref");
       }
