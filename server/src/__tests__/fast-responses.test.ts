@@ -195,11 +195,11 @@ async function fixture() {
   };
 }
 describe("fast response accepted turns", () => {
-  it("leaves replies in the personal Dot chat to Dot", async () => {
+  it.each(["openai_dot", "grok_bot"])("leaves personal chat replies to the paired %s agent", async provider => {
     const f = await fixture();
     await db.update(agents).set({
       adapterType: "paperclip_runner",
-      adapterConfig: { provider: "openai_dot" },
+      adapterConfig: { provider },
     }).where(eq(agents.id, f.agentId));
     await db.update(issues).set({
       conversationAgentId: f.agentId,

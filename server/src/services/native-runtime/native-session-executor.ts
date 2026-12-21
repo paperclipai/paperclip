@@ -14545,15 +14545,15 @@ async function executePaperclipNativeSessionAttempt(
           await emitStartupReuse(input.onEvent, "provider_session", { state: "reused", reason: "verified_reuse" });
           trace.setBudgetStart("warm");
         }
-        const dotAssignmentOffered = input.execution.provider.kind === "openai_dot"
+        const externalBotAssignmentOffered = (input.execution.provider.kind === "openai_dot" || input.execution.provider.kind === "grok_bot")
           && event.eventType === "external_provider.dispatch_requested"
           && event.payload.kind !== "authority_revoked";
-        if ((event.eventType === "turn.submitted" || dotAssignmentOffered) && turnSubmittedAtMs === null) {
+        if ((event.eventType === "turn.submitted" || externalBotAssignmentOffered) && turnSubmittedAtMs === null) {
           turnSubmittedAtMs = milestoneAtMs;
           // A recovered provider session does not emit session.started again. In
-          // that case the first durable turn.submitted event is the earliest
-          // transport-neutral proof that runnerd reattached to the exact
-          // provider session and is ready for work. Keep that startup time out of
+          // that case the first durable turn submission or assignment offer
+          // proves that runnerd reattached to the exact provider session and
+          // is ready for work. Keep that startup time out of
           // runner.turn.submit so cold-resume latency is visible as its own span.
           if (sessionStartedAtMs === null) {
             await trace.record({

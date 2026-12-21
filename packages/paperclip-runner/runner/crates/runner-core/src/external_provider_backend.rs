@@ -369,6 +369,31 @@ impl State {
         Ok(())
     }
 
+    fn push_agent_message(
+        &mut self,
+        id: &str,
+        text: &Value,
+        final_answer: bool,
+    ) -> Result<(), DurableRunnerError> {
+        let phase = if final_answer {
+            "final_answer"
+        } else {
+            "commentary"
+        };
+        // Core selects the final chat reply by kind and channel. Emit one
+        // canonical item for new Grok messages, preserving prior event receipts.
+        let payload = if self.codec()? == ExternalProviderCodec::Grok {
+            json!({
+                "provider": self.descriptor.kind, "itemId": id, "kind": "agentMessage",
+                "status": "completed", "channel": if final_answer { "final" } else { "progress" },
+                "providerPhase": phase, "text": text,
+            })
+        } else {
+            json!({"provider":self.descriptor.kind,"item":{"id":id,"type":"agentMessage","text":text,"phase":phase}})
+        };
+        self.push("item.completed", payload)
+    }
+
     fn binding(&self) -> Value {
         json!({"companyId":self.descriptor.company_id,"agentId":self.descriptor.agent_id,
             "bindingId":self.descriptor.binding_id,"bindingGeneration":self.descriptor.binding_generation,
@@ -685,11 +710,11 @@ impl ExternalCommandExecutor {
                 if state.lifecycle != "running" {
                     return Err(invalid("Dot turn is not running"));
                 }
-                let text = op.input["text"]
+                op.input["text"]
                     .as_str()
                     .filter(|s| !s.is_empty() && s.len() <= 12000)
                     .ok_or_else(|| invalid("Dot progress must be bounded text"))?;
-                state.push("item.completed", json!({"provider":state.descriptor.kind,"item":{"id":id,"type":"agentMessage","text":text,"phase":"commentary"}}))?;
+                state.push_agent_message(&id, &op.input["text"], false)?;
                 json!({"status":"completed"})
             }
             "finish" => {
@@ -715,7 +740,7 @@ impl ExternalCommandExecutor {
                     .settle_turn("completed")
                     .map_err(|e| invalid(e.to_string()))?;
                 state.push("run.result.proposed", result.clone())?;
-                state.push("item.completed", json!({"provider":state.descriptor.kind,"item":{"id":id,"type":"agentMessage","text":result["summary"],"phase":"final_answer"}}))?;
+                state.push_agent_message(&id, &result["summary"], true)?;
                 state.push("turn.completed", json!({"provider":state.descriptor.kind,"providerTurnId":state.turn_id,"status":"completed"}))?;
                 state.push("run.terminal", json!({"schema":"paperclip.prp.terminal.v1","turnTerminalState":"completed","runTerminalState":"succeeded","reportedWorkDisposition":result["reportedWorkDisposition"]}))?;
                 json!({"status":"completed"})
@@ -1224,6 +1249,16 @@ mod tests {
             call(&mut recovered, "external_provider.operation", progress),
             result
         );
+        let messages: Vec<_> = recovered
+            .poll_events()
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_type == "item.completed")
+            .collect();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].payload["kind"], "agentMessage");
+        assert_eq!(messages[0].payload["channel"], "progress");
+        assert_eq!(messages[0].payload["text"], "Synthetic Grok progress");
         let snapshot = call(&mut recovered, "session.snapshot", json!({}));
         assert_eq!(snapshot["provider"], "grok_bot");
         assert_eq!(snapshot["driver"], "grok_bot_mcp");
