@@ -142,13 +142,17 @@ export function createLiveAssignedMcpTools(input: {
       if (call.tool === SEARCH_TOOL) {
         const { query, cursor, limit, schemaTool, schemaOffset } = search.parse(call.arguments);
         if (schemaTool !== undefined) {
-          if (query || cursor !== undefined || limit !== undefined) throw new Error("assigned_mcp_tool_invalid_arguments");
+          if (query) throw new Error('assigned_mcp_tool_invalid_arguments: With schemaTool, set query to "".');
+          if (cursor !== undefined) throw new Error("assigned_mcp_tool_invalid_arguments: With schemaTool, omit cursor.");
+          if (limit !== undefined) throw new Error("assigned_mcp_tool_invalid_arguments: With schemaTool, omit limit.");
           return gateway.readRunToolSchema({
             ...await catalog.authenticate(), ref: schemaTool, schemaOffset: schemaOffset ?? 0,
             maxCharacters: onDemand ? 16 * 1024 : undefined,
           });
         }
-        if (schemaOffset !== undefined) throw new Error("assigned_mcp_tool_invalid_arguments");
+        if (schemaOffset !== undefined) {
+          throw new Error("assigned_mcp_tool_invalid_arguments: schemaOffset requires schemaTool. Omit schemaOffset to search.");
+        }
         return gateway.searchRunTools({
           ...await catalog.authenticate(), query, cursor, limit, directToolRefs: directRefs,
           maxBytes: onDemand ? 32 * 1024 : undefined,

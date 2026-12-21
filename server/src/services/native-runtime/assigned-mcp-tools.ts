@@ -699,12 +699,20 @@ export async function createAssignedMcpTools(input: {
       const limit = args.limit ?? 5;
       const schemaOffset = args.schemaOffset ?? 0;
       const hasSchemaTool = typeof args.schemaTool === "string" && args.schemaTool.trim().length > 0;
-      if (typeof args.query !== "string" || args.query.length > 200 ||
-        typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 ||
-        typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 20 ||
-        (args.schemaTool !== undefined && typeof args.schemaTool !== "string") ||
-        typeof schemaOffset !== "number" || !Number.isSafeInteger(schemaOffset) || schemaOffset < 0) {
-        throw new Error("assigned_mcp_tool_invalid_arguments");
+      if (typeof args.query !== "string" || args.query.length > 200) {
+        throw new Error("assigned_mcp_tool_invalid_arguments: query must be a string of at most 200 characters.");
+      }
+      if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
+        throw new Error("assigned_mcp_tool_invalid_arguments: offset must be a nonnegative safe integer.");
+      }
+      if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 20) {
+        throw new Error("assigned_mcp_tool_invalid_arguments: limit must be an integer from 1 to 20.");
+      }
+      if (args.schemaTool !== undefined && typeof args.schemaTool !== "string") {
+        throw new Error("assigned_mcp_tool_invalid_arguments: schemaTool must be a string.");
+      }
+      if (typeof schemaOffset !== "number" || !Number.isSafeInteger(schemaOffset) || schemaOffset < 0) {
+        throw new Error("assigned_mcp_tool_invalid_arguments: schemaOffset must be a nonnegative safe integer.");
       }
       if (schemaOffset > 0 && !hasSchemaTool) {
         throw new Error("assigned_mcp_tool_invalid_arguments: A positive schemaOffset requires an exact inputSchemaRef in schemaTool. Omit schemaTool and schemaOffset to search assigned tools.");
