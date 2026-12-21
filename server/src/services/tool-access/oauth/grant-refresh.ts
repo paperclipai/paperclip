@@ -295,7 +295,8 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
                   ? { refreshTokenExpiresAt: credentials.refreshTokenExpiresAt }
                   : {}),
             };
-            const updated = await db.transaction(async (tx) => {
+            const updated = await withAccountHomeSecretMutationLock(undefined, connection.companyId, () =>
+              db.transaction(async (tx) => {
               await notifyGitHubCredentialChange(tx, connection);
               const [current] = await tx
                 .select({
@@ -342,7 +343,8 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
                   .returning(),
               );
               return committed;
-            });
+            }),
+            );
             if (!updated)
               throw conflict(
                 "OAuth credentials changed while refresh was in progress",
