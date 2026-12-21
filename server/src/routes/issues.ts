@@ -17809,7 +17809,11 @@ export function issueRoutes(
       let cancelledStatusRunId: string | null = null;
       if (shouldCancelActiveRunForCancelledStatus) {
         const queuedRuns = await db
-          .select({ id: heartbeatRuns.id })
+          .select({
+            id: heartbeatRuns.id,
+            status: heartbeatRuns.status,
+            startedAt: heartbeatRuns.startedAt,
+          })
           .from(heartbeatRuns)
           .where(
             and(
@@ -17824,6 +17828,8 @@ export function issueRoutes(
           );
         for (const queuedRun of queuedRuns) {
           if (
+            queuedRun.status !== "queued" ||
+            queuedRun.startedAt != null ||
             queuedRun.id === interruptedRunId ||
             queuedRun.id === runToCancelForCancelledStatus?.id
           ) {

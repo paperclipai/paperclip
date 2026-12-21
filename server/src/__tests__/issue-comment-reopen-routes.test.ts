@@ -46,7 +46,7 @@ const mockHeartbeatService = vi.hoisted(() => ({
   getRun: vi.fn(async (): Promise<unknown> => null),
   getActiveRunForAgent: vi.fn(async () => null),
   getQueuedAssignmentRunForIssue: vi.fn(async () => null),
-  cancelRun: vi.fn(async (): Promise<unknown> => null),
+  cancelRun: vi.fn(async (..._args: unknown[]): Promise<unknown> => null),
 }));
 
 const mockExecutionWorkspaceService = vi.hoisted(() => ({
@@ -65,7 +65,7 @@ const mockAgentService = vi.hoisted(() => ({
   resolveByReference: vi.fn(),
 }));
 
-const mockLogActivity = vi.hoisted(() => vi.fn(async () => undefined));
+const mockLogActivity = vi.hoisted(() => vi.fn(async (..._args: unknown[]) => undefined));
 const mockSyncCommentReferences = vi.hoisted(() => vi.fn(async () => undefined));
 const mockTxInsertValues = vi.hoisted(() => vi.fn(async () => undefined));
 const mockTxInsert = vi.hoisted(() =>
@@ -3234,7 +3234,7 @@ describe("issue comment reopen routes", () => {
       then: (
         onFulfilled: (rows: unknown[]) => unknown,
         onRejected?: (reason: unknown) => unknown,
-      ) => Promise.resolve([{ id: "queued-run-1" }]).then(onFulfilled, onRejected),
+      ) => Promise.resolve([{ id: "queued-run-1", status: "queued", startedAt: null }]).then(onFulfilled, onRejected),
     });
     mockHeartbeatService.cancelRun.mockResolvedValue({
       id: "queued-run-1",
@@ -3283,16 +3283,20 @@ describe("issue comment reopen routes", () => {
       then: (
         onFulfilled: (rows: unknown[]) => unknown,
         onRejected?: (reason: unknown) => unknown,
-      ) => Promise.resolve([{ id: "queued-followup-1" }, { id: "queued-finished-1" }]).then(onFulfilled, onRejected),
+      ) => Promise.resolve([
+        { id: "queued-followup-1", status: "queued", startedAt: null },
+        { id: "queued-finished-1", status: "queued", startedAt: null },
+      ]).then(onFulfilled, onRejected),
     });
     const order: string[] = [];
-    mockHeartbeatService.cancelRun.mockImplementation(async (runId: string) => {
-      order.push(runId);
+    mockHeartbeatService.cancelRun.mockImplementation(async (runId: unknown) => {
+      const id = String(runId);
+      order.push(id);
       return {
-        id: runId,
+        id,
         companyId: "company-1",
         agentId: "22222222-2222-4222-8222-222222222222",
-        status: runId === "queued-finished-1" ? "succeeded" : "cancelled",
+        status: id === "queued-finished-1" ? "succeeded" : "cancelled",
       };
     });
 
@@ -3303,8 +3307,8 @@ describe("issue comment reopen routes", () => {
     expect(res.status).toBe(200);
     expect(order).toEqual(["queued-followup-1", "queued-finished-1", "active-run-1"]);
     const cancelledActivityIds = mockLogActivity.mock.calls
-      .filter((call) => call[1]?.action === "heartbeat.cancelled")
-      .map((call) => call[1]?.entityId);
+      .filter((call) => (call[1] as { action?: string } | undefined)?.action === "heartbeat.cancelled")
+      .map((call) => (call[1] as { entityId?: string } | undefined)?.entityId);
     expect(cancelledActivityIds).toContain("queued-followup-1");
     expect(cancelledActivityIds).toContain("active-run-1");
     expect(cancelledActivityIds).not.toContain("queued-finished-1");
