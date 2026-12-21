@@ -62,10 +62,11 @@
     },
     {
       "path": "rules/database-migration-snapshots.mdc",
-      "description": "Snapshot retention requirements for migration generation, rebases, and review; preserve SQL migrations and journal history.",
+      "description": "Snapshot retention, online non-blocking and retry-safe migration DDL, and shared-table index prefix/predicate safety.",
       "scope": [
         "packages/db/src/schema/**",
         "packages/db/src/migrations/**",
+        "packages/db/src/client.ts",
         "packages/db/package.json",
         "packages/db/drizzle.config.ts"
       ]
@@ -168,7 +169,7 @@
     },
     {
       "path": "rules/test-budget.mdc",
-      "description": "CI test budget: prevent unbudgeted real-clock sleeps >1s, historical SQL migration test sprawl, brittle static prose-grep tests, and tiny standalone embedded-Postgres files while keeping core invariants on PRs.",
+      "description": "CI test budget and signal quality: prevent unbudgeted sleeps >1s, historical SQL migration test sprawl, brittle prose-grep tests, tiny standalone embedded-Postgres files, vacuous absence assertions, unverified planner overrides outside EXPLAIN helpers, and leaked session state while keeping core invariants on PRs.",
       "scope": [
         "packages/db/src/**/*.test.ts",
         "server/src/**/*.test.ts",
@@ -191,6 +192,14 @@
       "scope": [
         "server/src/**",
         "packages/db/src/**"
+      ]
+    },
+    {
+      "path": "rules/caching-and-concurrency.mdc",
+      "description": "Live entrypoint reachability, cross-module writer invalidation when caching, concealed-404 vs request-scoped 401/403 access preservation, safe promise settlement, and deterministic side effects under concurrency.",
+      "scope": [
+        "ui/src/**",
+        "server/src/**"
       ]
     }
   ]
