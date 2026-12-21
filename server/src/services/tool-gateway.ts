@@ -1,3 +1,4 @@
+import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { textAsUuid } from "../database-id-filter.js";
 import { runInstallFilter, searchRunPage, type RunSearchInput } from "./run-tool-search.js";
 import { discoveryCodec, operationDigest, readRunToolReference, runToolReference, schemaChunk } from "./run-tool-reference.js";
@@ -6048,7 +6049,8 @@ export function createToolGatewayService(
           profile: connectorProfile,
           refreshToken,
         });
-        const updated = await db.transaction(async (tx) => {
+        const updated = await withAccountHomeSecretMutationLock(undefined, connection.companyId, () =>
+          db.transaction(async (tx) => {
           const [currentGrant] = await tx
             .select()
             .from(connectionGrants)
@@ -6126,7 +6128,8 @@ export function createToolGatewayService(
               .returning(),
           );
           return committed;
-        });
+        }),
+        );
         if (!updated) {
           throw new ToolGatewayHttpError(
             409,
