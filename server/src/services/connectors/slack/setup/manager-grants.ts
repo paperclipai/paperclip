@@ -64,7 +64,7 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
       const development = developmentSlackManager(() => origin(options.publicOrigin()));
       if (development) return development;
     }
-    if (!isCloud || isManagedSetupDisabled(process.env.PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED)) return null;
+    if (isManagedSetupDisabled(process.env.PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED)) return null;
     try {
       return await resolveOAuthBrokerConnector(db, {
         companyId,

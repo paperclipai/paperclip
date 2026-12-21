@@ -163,18 +163,56 @@ function validateBrokerBaseUrl(raw: unknown): string | null {
   return parsed.toString().replace(/\/+$/, "");
 }
 
+/** Must match `MAX_HANDOFF_PATH_LENGTH` in `ui/src/lib/oauthHandoff.ts`. */
+export const MAX_OAUTH_HANDOFF_PATH_LENGTH = 256;
+
+const ISO_8601_TIMESTAMP_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function normalizeIsoTimestamp(value: unknown, errorMessage: string): string {
+  if (typeof value !== "string" || value.length === 0 || value.trim() !== value || !ISO_8601_TIMESTAMP_RE.test(value)) {
+    throw new PaperclipCloudConnectorError(errorMessage, "CONNECTOR_BAD_RESPONSE");
+  }
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) {
+    throw new PaperclipCloudConnectorError(errorMessage, "CONNECTOR_BAD_RESPONSE");
+  }
+  return new Date(parsed).toISOString();
+}
+
+function normalizeNullableIsoTimestamp(value: unknown, errorMessage: string): string | null {
+  if (value === null) return null;
+  return normalizeIsoTimestamp(value, errorMessage);
+}
+
 function validateSameOriginRelativePath(value: unknown): string | undefined {
   if (value === undefined) return undefined;
   if (
     typeof value !== "string"
     || value.length === 0
-    || value.length > 512
+    || value.length > MAX_OAUTH_HANDOFF_PATH_LENGTH
     || !value.startsWith("/")
     || value.startsWith("//")
     || value.includes("\\")
     || value.includes("..")
-    || /[\u0000-\u0020\u007f#?]/.test(value)
+    || /[\u0000-\u0020\u007f\s#?]/.test(value)
   ) {
+    throw new PaperclipCloudConnectorError("OAuth broker plugin returned an invalid handoff path", "CONNECTOR_BAD_RESPONSE");
+  }
+  try {
+    const resolved = new URL(value, "https://paperclip.invalid");
+    if (
+      resolved.origin !== "https://paperclip.invalid"
+      || resolved.pathname !== value
+      || resolved.username
+      || resolved.password
+      || resolved.search
+      || resolved.hash
+    ) {
+      throw new PaperclipCloudConnectorError("OAuth broker plugin returned an invalid handoff path", "CONNECTOR_BAD_RESPONSE");
+    }
+  } catch (error) {
+    if (error instanceof PaperclipCloudConnectorError) throw error;
     throw new PaperclipCloudConnectorError("OAuth broker plugin returned an invalid handoff path", "CONNECTOR_BAD_RESPONSE");
   }
   return value;
@@ -426,8 +464,6 @@ export function normalizeCredentialsPayload(
     || candidate.accessToken.length === 0
     || !(candidate.refreshToken === null || typeof candidate.refreshToken === "string")
     || typeof candidate.tokenType !== "string"
-    || !(candidate.accessTokenExpiresAt === null || typeof candidate.accessTokenExpiresAt === "string")
-    || !(candidate.refreshTokenExpiresAt === null || typeof candidate.refreshTokenExpiresAt === "string")
     || !Array.isArray(candidate.scopes)
     || !candidate.scopes.every((scope) => typeof scope === "string")
     || typeof candidate.subject !== "string"
@@ -440,6 +476,14 @@ export function normalizeCredentialsPayload(
   ) {
     throw new PaperclipCloudConnectorError("OAuth broker plugin returned invalid credentials", "CONNECTOR_BAD_RESPONSE");
   }
+  const accessTokenExpiresAt = normalizeNullableIsoTimestamp(
+    candidate.accessTokenExpiresAt,
+    "OAuth broker plugin returned an invalid access token expiry",
+  );
+  const refreshTokenExpiresAt = normalizeNullableIsoTimestamp(
+    candidate.refreshTokenExpiresAt,
+    "OAuth broker plugin returned an invalid refresh token expiry",
+  );
   if (
     expected.instanceIdentity
     && (
@@ -492,8 +536,8 @@ export function normalizeCredentialsPayload(
     accessToken: candidate.accessToken,
     refreshToken: candidate.refreshToken,
     tokenType: candidate.tokenType,
-    accessTokenExpiresAt: candidate.accessTokenExpiresAt,
-    refreshTokenExpiresAt: candidate.refreshTokenExpiresAt,
+    accessTokenExpiresAt,
+    refreshTokenExpiresAt,
     scopes,
     subject: candidate.subject,
     companyId: candidate.companyId,

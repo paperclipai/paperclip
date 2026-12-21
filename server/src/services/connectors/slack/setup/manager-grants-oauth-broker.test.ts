@@ -18,6 +18,8 @@ import {
 } from "@paperclipai/db";
 import { SLACK_MANAGER_SCOPES } from "@paperclipai/shared";
 import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "../../../bundled-plugins.js";
+import { isCloudManagedInstance } from "../../../cloud-instance.js";
+import { getCloudRuntimeIdentity } from "../../../cloud-runtime-identity.js";
 import { distributionBundleDigest } from "../../../distribution-plugin-catalog.js";
 import { LEGACY_OAUTH_BROKER_ID, pluginOAuthBrokerId } from "../../../oauth-broker-plugin.js";
 import { registerDbPluginWorkerManager } from "../../../plugin-worker-registry.js";
@@ -182,7 +184,10 @@ function collectSqlStrings(node: unknown, out = new Set<string>(), seen = new We
   return out;
 }
 
-function createHarness(initialPlugins: Array<{ id: string; pluginKey: string; installOrder: number }>) {
+function createHarness(
+  initialPlugins: Array<{ id: string; pluginKey: string; installOrder: number }>,
+  initialPluginConfigs: Array<{ id: string; pluginId: string; companyId: string }> = [],
+) {
   const pluginRows = initialPlugins.map(p => ({
     ...p,
     status: "ready",
@@ -197,7 +202,9 @@ function createHarness(initialPlugins: Array<{ id: string; pluginKey: string; in
     let rows: unknown[] = [];
     if (table === plugins) {
       rows = [...pluginRows].sort((a, b) => a.installOrder - b.installOrder);
-    } else if (table === pluginCompanySettings || table === pluginConfig || table === chatSlackRegistrations) {
+    } else if (table === pluginConfig) {
+      rows = [...initialPluginConfigs];
+    } else if (table === pluginCompanySettings || table === chatSlackRegistrations) {
       rows = [];
     } else if (table === instanceSettings) {
       rows = [{ id: "settings-1", singletonKey: "default", general: {}, experimental: { enableChatConnectors: true } }];
@@ -220,6 +227,12 @@ function createHarness(initialPlugins: Array<{ id: string; pluginKey: string; in
         if (table === companySecrets && condition && typeof condition === "object") {
           const strings = collectSqlStrings(condition);
           rows = rows.filter(r => strings.has((r as { id: string }).id));
+        } else if (table === pluginConfig && condition && typeof condition === "object") {
+          const strings = collectSqlStrings(condition);
+          rows = rows.filter(r => {
+            const cfg = r as { pluginId: string; companyId: string };
+            return strings.has(cfg.pluginId) && strings.has(cfg.companyId);
+          });
         }
         return chain;
       },
@@ -678,5 +691,163 @@ describe("Slack manager OAuth broker pinning", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it("supports company-authorized oauth.broker.provide plugins offering slack.manager on self-hosted instances end-to-end", async () => {
+    const OTHER_COMPANY_ID = "44444444-4444-4444-8444-444444444444";
+    setEnv({
+      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: undefined,
+      PAPERCLIP_MANAGED_CONFIG: undefined,
+      [BUNDLED_CATALOG_ROOT_ENV_VAR]: undefined,
+      PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_BASE_URL: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY: undefined,
+    });
+
+    expect(isCloudManagedInstance()).toBe(false);
+    expect(getCloudRuntimeIdentity()).toBeNull();
+
+    const { fakeDb, store, grantRows, loggedActivities } = createHarness(
+      [{ id: PLUGIN_A_ID, pluginKey: PLUGIN_A_KEY, installOrder: 1 }],
+      [{ id: "cfg-self-hosted-1", pluginId: PLUGIN_A_ID, companyId: COMPANY_ID }],
+    );
+
+    const calls: string[] = [];
+    const revokedTokens: string[] = [];
+    const workerManager = {
+      isRunning: (id: string) => id === PLUGIN_A_ID,
+      getWorker: (id: string) =>
+        id === PLUGIN_A_ID
+          ? {
+              supportedMethods: [
+                "getOAuthBrokerStatus",
+                "startBrokerAuthorization",
+                "claimBrokerCredentials",
+                "refreshBrokerCredentials",
+                "revokeBrokerToken",
+              ],
+            }
+          : undefined,
+      call: async (_id: string, method: string, params: Record<string, unknown>) => {
+        calls.push(method);
+        if (method === "getOAuthBrokerStatus") {
+          return {
+            configured: true,
+            status: "active",
+            confirmed: true,
+            capabilities: ["slack.manager"],
+            slackManagerAppId: "ASELFHOST1",
+            brokerBaseUrl: "https://self-hosted-broker.example.test",
+          };
+        }
+        if (method === "startBrokerAuthorization") {
+          return {
+            authorizationUrl: `https://slack.com/oauth/v2/authorize?state=${encodeURIComponent(String(params.returnState))}`,
+            expiresAt: "2099-01-01T00:00:00.000Z",
+          };
+        }
+        if (method === "claimBrokerCredentials") {
+          return {
+            v: 1,
+            accessToken: "xoxe-self-hosted-access",
+            refreshToken: "xoxe-self-hosted-refresh",
+            tokenType: "user",
+            accessTokenExpiresAt: "2099-01-01T00:00:00.000Z",
+            refreshTokenExpiresAt: null,
+            scopes: [...SLACK_MANAGER_SCOPES],
+            subject: ACTOR.userId,
+            companyId: COMPANY_ID,
+            instanceId: "self-hosted-instance-1",
+            environment: "production",
+            provider: "slack",
+            profile: "slack.manager",
+            slackManager: {
+              appId: "ASELFHOST1",
+              workspaceId: "TSELF123",
+              workspaceName: "Self-Hosted Acme",
+              userId: "USELF123",
+            },
+          };
+        }
+        if (method === "refreshBrokerCredentials") {
+          return {
+            v: 1,
+            accessToken: "xoxe-self-hosted-rotated",
+            refreshToken: "xoxe-self-hosted-refresh-2",
+            tokenType: "user",
+            accessTokenExpiresAt: "2099-01-01T01:00:00.000Z",
+            refreshTokenExpiresAt: null,
+            scopes: [...SLACK_MANAGER_SCOPES],
+            subject: ACTOR.userId,
+            companyId: COMPANY_ID,
+            instanceId: "self-hosted-instance-1",
+            environment: "production",
+            provider: "slack",
+            profile: "slack.manager",
+          };
+        }
+        if (method === "revokeBrokerToken") {
+          revokedTokens.push(String(params.token));
+          return { outcome: "revoked" };
+        }
+        throw new Error(`Unexpected RPC ${method}`);
+      },
+    } as unknown as PluginWorkerManager;
+
+    registerDbPluginWorkerManager(fakeDb, workerManager);
+    const grants = createSlackManagerGrants(store);
+
+    // Authorized company gets managed setup; unauthorized company stays automatic on self-hosted.
+    expect(await grants.defaultMethod(COMPANY_ID)).toBe("managed");
+    expect(await grants.defaultMethod(OTHER_COMPANY_ID)).toBe("automatic");
+    expect(await grants.choices(COMPANY_ID, ACTOR)).toEqual({
+      managedAvailable: true,
+      defaultMethod: "managed",
+      workspaces: [],
+    });
+
+    // Authorize (start) + complete
+    const auth = await grants.authorize(ENDPOINT_ID, ACTOR);
+    const state = new URL(auth.authorizationUrl).searchParams.get("state")!;
+    expect(state).toMatch(/^slack-manager\./);
+
+    await grants.complete(state, "claim-self-hosted-1", null, ACTOR);
+    expect(grantRows).toHaveLength(1);
+    expect(grantRows[0]!.rateLimits[SLACK_MANAGER_BROKER_ID_METADATA_KEY]).toBe(pluginOAuthBrokerId(PLUGIN_A_KEY));
+
+    const choicesAfter = await grants.choices(COMPANY_ID, ACTOR);
+    expect(choicesAfter).toEqual({
+      managedAvailable: true,
+      defaultMethod: "managed",
+      workspaces: [{
+        grantId: grantRows[0]!.id,
+        workspaceId: "TSELF123",
+        workspaceName: "Self-Hosted Acme",
+        userId: "USELF123",
+      }],
+    });
+
+    // Token refresh routes through the self-hosted plugin
+    grantRows[0]!.expiresAt = new Date(0);
+    const refreshed = await grants.token(grantRows[0]!.id, COMPANY_ID, ACTOR);
+    expect(refreshed.token).toBe("xoxe-self-hosted-rotated");
+    expect(calls).toContain("refreshBrokerCredentials");
+
+    // Revoke routes through the self-hosted plugin and cleans up secrets
+    await grants.revoke(grantRows[0]!.id, COMPANY_ID, ACTOR);
+    expect(grantRows[0]!.status).toBe("revoked");
+    expect(secretStore.size).toBe(0);
+    expect(revokedTokens).toEqual(["xoxe-self-hosted-rotated", "xoxe-self-hosted-refresh-2"]);
+    expect(loggedActivities.at(-1)).toMatchObject({
+      action: "chat_slack.manager_revoked",
+      details: { workspaceId: "TSELF123", providerRevoked: true },
+    });
+
+    // Explicit kill-switch still disables managed setup on self-hosted
+    setEnv({ PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED: "false" });
+    expect(await grants.defaultMethod(COMPANY_ID)).toBe("automatic");
   });
 });
