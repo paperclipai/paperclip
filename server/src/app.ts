@@ -292,6 +292,7 @@ import {
 import { createPluginEventBus } from "./services/plugin-event-bus.js";
 import { setPluginEventBus } from "./services/activity-log.js";
 import { createPluginDevWatcher } from "./services/plugin-dev-watcher.js";
+import { createAgentPrewarmCoordinator } from "./services/heartbeat/agent-prewarm.js";
 import { createPluginHostServiceCleanup } from "./services/plugin-host-service-cleanup.js";
 import { pluginRegistryService } from "./services/plugin-registry.js";
 import { createHostClientHandlers } from "@paperclipai/plugin-sdk";
@@ -937,10 +938,14 @@ export async function createApp(
     // production, so a failed login leaves no log trail.
     log: (line) => logger.info(line),
   });
+  const agentPrewarmCoordinator = createAgentPrewarmCoordinator(db, {
+    pluginWorkerManager: workerManager,
+  });
   api.use(
     agentRoutes(db, {
       chatRunRetries: chatChannels,
       pluginWorkerManager: workerManager,
+      agentPrewarmCoordinator,
       deploymentMode: opts.deploymentMode,
       confidentialProxyAllowlist: setupTokenLoginProxyAllowlist,
       confidentialEdgeTlsTerminated: setupTokenLoginEdgeTlsTerminated,
@@ -1666,6 +1671,9 @@ export async function createApp(
         // End the avatar worker pool, if a request ever started one, so no
         // render outlives the HTTP teardown.
         await agentAvatars.close();
+        // Cancel and await any in-flight agent pre-warming work before tearing
+        // down database or plugin workers.
+        await agentPrewarmCoordinator.shutdown();
         // Cancel every live setup-token login session and AWAIT the cancellation,
         // so each direct child stops and the server releases each lease before the
         // caller stops the database and the provider. A lease release that

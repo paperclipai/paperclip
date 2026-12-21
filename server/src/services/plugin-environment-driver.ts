@@ -669,19 +669,23 @@ export async function probePluginEnvironmentDriver(input: {
     }
     const { plugin } = resolved;
     forwardedToWorker = true;
-    const result = await input.workerManager.call(
-      plugin.id,
-      "environmentProbe",
-      {
-        driverKey: input.config.driverKey,
-        companyId: input.companyId,
-        environmentId: input.environmentId,
-        config: input.config.driverConfig,
-      },
-      input.timeoutMs ?? 120_000,
-      undefined,
-      input.onWorkerSettled,
-    );
+    const payload = {
+      driverKey: input.config.driverKey,
+      companyId: input.companyId,
+      environmentId: input.environmentId,
+      config: input.config.driverConfig,
+    };
+    const result =
+      input.onWorkerSettled !== undefined
+        ? await input.workerManager.call(
+            plugin.id,
+            "environmentProbe",
+            payload,
+            input.timeoutMs ?? 120_000,
+            undefined,
+            input.onWorkerSettled,
+          )
+        : await input.workerManager.call(plugin.id, "environmentProbe", payload, input.timeoutMs ?? 120_000);
 
     return {
       ok: result.ok,
@@ -763,23 +767,26 @@ export async function resumePluginEnvironmentLease(input: {
   try {
     const { plugin } = await resolvePluginEnvironmentDriver(input);
     forwardedToWorker = true;
-    return await input.workerManager.call(
-      plugin.id,
-      "environmentResumeLease",
-      {
-        driverKey: input.config.driverKey,
-        companyId: input.companyId,
-        environmentId: input.environmentId,
-        issueId: input.issueId ?? null,
-        config: input.config.driverConfig,
-        providerLeaseId: input.providerLeaseId,
-        leaseMetadata: input.leaseMetadata,
-        ...(input.requestedCwd !== undefined ? { requestedCwd: input.requestedCwd } : {}),
-      },
-      input.timeoutMs,
-      undefined,
-      input.onWorkerSettled,
-    );
+    const payload = {
+      driverKey: input.config.driverKey,
+      companyId: input.companyId,
+      environmentId: input.environmentId,
+      issueId: input.issueId ?? null,
+      config: input.config.driverConfig,
+      providerLeaseId: input.providerLeaseId,
+      leaseMetadata: input.leaseMetadata,
+      ...(input.requestedCwd !== undefined ? { requestedCwd: input.requestedCwd } : {}),
+    };
+    return input.timeoutMs !== undefined || input.onWorkerSettled !== undefined
+      ? await input.workerManager.call(
+          plugin.id,
+          "environmentResumeLease",
+          payload,
+          input.timeoutMs,
+          undefined,
+          input.onWorkerSettled,
+        )
+      : await input.workerManager.call(plugin.id, "environmentResumeLease", payload);
   } finally {
     if (!forwardedToWorker) {
       input.onWorkerSettled?.();

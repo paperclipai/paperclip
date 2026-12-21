@@ -3,6 +3,7 @@ import express from "express";
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
 import {
+  agentIdentityKeys,
   agents,
   companies,
   companyMemberships,
@@ -16,6 +17,7 @@ import {
 import { DEFAULT_TRUST_PRESET } from "@paperclipai/shared";
 import { errorHandler } from "../../middleware/error-handler.js";
 import { agentRoutes } from "../../routes/agents.js";
+import { agentIdentityService } from "../agent-identity.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { environmentService } from "../environments.js";
 import { instanceSettingsService } from "../instance-settings.js";
@@ -363,6 +365,7 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
         { id: terminatedAgent, companyId: companyA, name: "Terminated", status: "terminated", adapterType: "process", adapterConfig: {} },
         { id: foreignAgent, companyId: companyB, name: "Foreign", status: "idle", adapterType: "process", adapterConfig: {} },
       ]);
+      await agentIdentityService(db).ensureAgentIdentity(companyA, activeAgent1);
 
       const app = express();
       app.use(express.json());
@@ -693,27 +696,39 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
       const userA = randomUUID();
       const userB = randomUUID();
       const aiBoundAgentId = randomUUID();
+      const unprovisionedAgentId = randomUUID();
 
       await db.insert(companies).values({
         id: companyId,
         name: "Prewarm MultiUser Co",
         issuePrefix: "PWM",
       });
-      await db.insert(agents).values({
-        id: aiBoundAgentId,
-        companyId,
-        name: "AI Bound Agent",
-        status: "idle",
-        adapterType: "process",
-        adapterConfig: {},
-        runtimeConfig: {
-          aiConnection: {
-            mode: "responsible_user",
-            provider: "openai",
-            method: "api_key",
+      await db.insert(agents).values([
+        {
+          id: aiBoundAgentId,
+          companyId,
+          name: "AI Bound Agent",
+          status: "idle",
+          adapterType: "process",
+          adapterConfig: {},
+          runtimeConfig: {
+            aiConnection: {
+              mode: "responsible_user",
+              provider: "openai",
+              method: "api_key",
+            },
           },
         },
-      });
+        {
+          id: unprovisionedAgentId,
+          companyId,
+          name: "Unprovisioned Agent",
+          status: "idle",
+          adapterType: "process",
+          adapterConfig: {},
+        },
+      ]);
+      await agentIdentityService(db).ensureAgentIdentity(companyId, aiBoundAgentId);
 
       const resolvedSettings = await instanceSettingsService(db).get();
       const selectedEnvId = resolvedSettings.defaultEnvironmentId ?? null;
@@ -776,6 +791,21 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
       );
       expect(warmCache.hasAgentSnapshot(userAKey)).toBe(true);
       expect(warmCache.hasAgentSnapshot(userBKey)).toBe(true);
+
+      // Prewarming an unprovisioned agent never creates permanent identity keys
+      await runAgentPrewarmWork(
+        db,
+        { warmPrepareCache: warmCache },
+        {
+          companyId,
+          userId: userA,
+          agentId: unprovisionedAgentId,
+          source: "composer",
+          signal: new AbortController().signal,
+        },
+      );
+      expect(await db.select().from(agentIdentityKeys)).toHaveLength(1);
+      expect(warmCache.hasAgent(companyId, unprovisionedAgentId)).toBe(false);
 
       // Zero DB side-effects (no runs, no issues, no connection intent deliveries)
       expect(await db.select().from(heartbeatRuns)).toHaveLength(0);

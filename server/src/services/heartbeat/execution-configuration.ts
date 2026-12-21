@@ -753,8 +753,17 @@ async function prepareHeartbeatExecutionConfigurationInner(
               return null;
             });
         const assignmentsPreparation = preconfiguredHome ? Promise.resolve([]) : time("configuration_connector_assignments", () => resolveConnectorAssignments(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: typeof context.issueId === "string" ? context.issueId : undefined }));
-        const agentIdentityPreparation = supportsManagedAgentIdentity(agent.adapterType, agent.adapterConfig, run.runtimeMode === "native" ? run.driverKind : undefined)
-          ? time("configuration_agent_identity", () => agentIdentityService(db).ensureAgentIdentity(agent.companyId, agent.id))
+        const needsManagedAgentIdentity = supportsManagedAgentIdentity(
+          agent.adapterType,
+          agent.adapterConfig,
+          run.runtimeMode === "native" ? run.driverKind : undefined,
+        );
+        const agentIdentityPreparation = needsManagedAgentIdentity
+          ? time("configuration_agent_identity", () =>
+              isSyntheticPrewarm
+                ? agentIdentityService(db).getExistingAgentIdentity(agent.companyId, agent.id)
+                : agentIdentityService(db).ensureAgentIdentity(agent.companyId, agent.id),
+            )
           : Promise.resolve(undefined);
         return Promise.allSettled([
           aiRuntimePreparation,
@@ -1035,11 +1044,17 @@ async function prepareHeartbeatExecutionConfigurationInner(
       const resolvedSkillVersions = patchSkillVersions ?? normalizedStoredSkillVersions ?? Object.fromEntries(
         runtimeSkillEntries.map(entry => [entry.key, entry.versionId ?? entry.currentVersionId ?? null]),
       );
+      const needsManagedAgentIdentity = supportsManagedAgentIdentity(
+        agent.adapterType,
+        agent.adapterConfig,
+        run.runtimeMode === "native" ? run.driverKind : undefined,
+      );
       const agentSnapshotEligible = Boolean(
         agentSnapshotKey &&
         runScopedMentionedSkillKeys.length === 0 &&
         !fp.issueSnapshotOverrides.hasAny &&
-        fp.fingerprint.mcpAppViewsRev === "0:",
+        fp.fingerprint.mcpAppViewsRev === "0:" &&
+        (!isSyntheticPrewarm || !needsManagedAgentIdentity || Boolean(agentIdentity)),
       );
       warmCache.set(warmCacheKey, warmInputDigest, fp.fingerprint, {
         mergedConfig,

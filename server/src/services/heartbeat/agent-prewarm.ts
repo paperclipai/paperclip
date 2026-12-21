@@ -18,6 +18,7 @@ import {
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { abandonedWorkspaceFilesParked } from "../remote-workspace-abandoned-files-hold.js";
 import { secretService } from "../secrets.js";
+import { isIdleTaskDrainActive, trackIdleWork } from "../task-admission.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { prepareHeartbeatExecutionConfiguration } from "./execution-configuration.js";
 import {
@@ -218,6 +219,15 @@ export class AgentPrewarmCoordinator {
     nowMs: number;
     cancelledPreviousAgentId: string | null;
   }): AgentPrewarmResult {
+    if (this.disposed || isIdleTaskDrainActive()) {
+      return {
+        status: "skipped",
+        agentId: input.agentId,
+        reason: "shutting_down",
+        cancelledPreviousAgentId: input.cancelledPreviousAgentId,
+      };
+    }
+
     const userKey = this.userScopeKey(input.companyId, input.userId);
     if (this.isRateLimited(userKey, input.nowMs)) {
       return {
@@ -308,33 +318,35 @@ export class AgentPrewarmCoordinator {
       pendingRestart: null,
     };
 
-    const done = runPromise
-      .catch((err) => {
-        if (!controller.signal.aborted) {
-          logger.debug(
-            { err, companyId: input.companyId, agentId: input.agentId, source: input.source },
-            "agent prewarm background task failed",
-          );
-        }
-      })
-      .finally(() => {
-        const currentInFlight = this.inFlightByUser.get(userKey);
-        if (currentInFlight?.get(input.agentId) === inFlightEntry) {
-          currentInFlight.delete(input.agentId);
-          if (currentInFlight.size === 0) {
-            this.inFlightByUser.delete(userKey);
+    const done = trackIdleWork(
+      runPromise
+        .catch((err) => {
+          if (!controller.signal.aborted) {
+            logger.debug(
+              { err, companyId: input.companyId, agentId: input.agentId, source: input.source },
+              "agent prewarm background task failed",
+            );
           }
-          const restart = inFlightEntry.pendingRestart;
-          inFlightEntry.pendingRestart = null;
-          if (restart && !this.disposed) {
-            this.startPrewarmEntry({
-              ...restart,
-              nowMs: this.now(),
-              cancelledPreviousAgentId: null,
-            });
+        })
+        .finally(() => {
+          const currentInFlight = this.inFlightByUser.get(userKey);
+          if (currentInFlight?.get(input.agentId) === inFlightEntry) {
+            currentInFlight.delete(input.agentId);
+            if (currentInFlight.size === 0) {
+              this.inFlightByUser.delete(userKey);
+            }
+            const restart = inFlightEntry.pendingRestart;
+            inFlightEntry.pendingRestart = null;
+            if (restart && !this.disposed && !isIdleTaskDrainActive()) {
+              this.startPrewarmEntry({
+                ...restart,
+                nowMs: this.now(),
+                cancelledPreviousAgentId: null,
+              });
+            }
           }
-        }
-      });
+        }),
+    );
 
     inFlightEntry.done = done;
     userInFlight.set(input.agentId, inFlightEntry);
@@ -369,6 +381,15 @@ export class AgentPrewarmCoordinator {
       if (this.cancel(input.companyId, input.userId, input.previousAgentId)) {
         cancelledPreviousAgentId = input.previousAgentId;
       }
+    }
+
+    if (this.disposed || isIdleTaskDrainActive()) {
+      return {
+        status: "skipped",
+        agentId: input.agentId,
+        reason: "shutting_down",
+        cancelledPreviousAgentId,
+      };
     }
 
     const dKey = this.debounceKey(input.companyId, input.userId, input.agentId);
@@ -439,18 +460,21 @@ export class AgentPrewarmCoordinator {
     );
   }
 
-  dispose(): void {
+  async shutdown(): Promise<void> {
     this.disposed = true;
+    const pending: Promise<void>[] = [];
     for (const userMap of this.activeByUser.values()) {
       for (const entry of userMap.values()) {
         clearTimeout(entry.idleTimer);
         entry.controller.abort();
+        pending.push(entry.done);
       }
     }
     for (const inFlightMap of this.inFlightByUser.values()) {
       for (const entry of inFlightMap.values()) {
         entry.pendingRestart = null;
         entry.controller.abort();
+        pending.push(entry.done);
       }
     }
     this.activeByUser.clear();
@@ -458,6 +482,13 @@ export class AgentPrewarmCoordinator {
     this.lastTriggeredAt.clear();
     this.lastRestartedAt.clear();
     this.recentStartsByUser.clear();
+    if (pending.length > 0) {
+      await Promise.allSettled(pending);
+    }
+  }
+
+  dispose(): void {
+    void this.shutdown();
   }
 }
 
