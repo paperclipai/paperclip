@@ -366,6 +366,7 @@ export type {
   PluginEntityRecord,
   PluginEntityQuery,
   PluginWorkspace,
+  PluginWorkspaceRepository,
   PluginProjectSnapshot,
   PluginExecutionWorkspaceMetadata,
   Company,
