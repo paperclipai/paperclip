@@ -18,7 +18,6 @@ async function writeScript(name: string, body: string) {
 beforeEach(async () => {
   tempDir = await mkdtemp(path.join(os.tmpdir(), "hermes-python-check-"));
   originalPath = process.env.PATH;
-  // An old system python3 comes first on PATH, as on stock macOS.
   await writeScript("python3", "echo 'Python 3.9.6'");
   process.env.PATH = `${tempDir}:${originalPath ?? ""}`;
 });

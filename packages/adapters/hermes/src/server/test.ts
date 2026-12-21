@@ -93,11 +93,6 @@ async function checkCliVersion(
   }
 }
 
-/**
- * The Python version Hermes runs on, as `hermes --version` reports it
- * ("Python: 3.14.9"). Hermes installs usually bring their own interpreter, so
- * this is the version that matters, not the python3 found on PATH.
- */
 export function hermesReportedPythonVersion(versionOutput: string | null): string | null {
   const match = versionOutput?.match(/^\s*Python:\s*(\d+\.\d+(?:\.\d+)?)/m);
   return match ? match[1] : null;
@@ -429,7 +424,7 @@ export async function testEnvironment(
   const versionCheck = await checkCliVersion(command);
   checks.push(versionCheck.check);
 
-  // 3. Python available? Prefer the interpreter Hermes reports it runs on.
+  // 3. Python available?
   const pythonCheck = await checkPython(versionCheck.output);
   if (pythonCheck) checks.push(pythonCheck);
 
