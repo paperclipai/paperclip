@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { LIVE_EVENT_TYPES, type LiveEventType } from "@paperclipai/shared";
 import {
   ATTENTION_NEUTRAL_LIVE_EVENT_TYPES,
+  shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert,
   shouldInvalidateAttentionSummaryForLiveEvent,
 } from "./attention-live-invalidation.js";
 
@@ -50,5 +51,43 @@ describe("shouldInvalidateAttentionSummaryForLiveEvent", () => {
     expect(shouldInvalidateAttentionSummaryForLiveEvent({ type: "" })).toBe(true);
     expect(shouldInvalidateAttentionSummaryForLiveEvent({ type: null })).toBe(true);
     expect(shouldInvalidateAttentionSummaryForLiveEvent(undefined)).toBe(true);
+  });
+});
+
+describe("shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert", () => {
+  it("skips invalidation for streaming non-exhausted heartbeatRunEvents inserts", () => {
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert({ eventType: "item.completed", message: "done" })).toBe(false);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert({ eventType: "tool.execution.started", message: null })).toBe(false);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert({ eventType: "lifecycle", message: "Run started" })).toBe(false);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert({ eventType: "lifecycle", message: null })).toBe(false);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert({ eventType: "lifecycle" })).toBe(false);
+    expect(
+      shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert([
+        { eventType: "item.completed", message: "chunk 1" },
+        { eventType: "lifecycle", message: "heartbeat tick" },
+      ]),
+    ).toBe(false);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert([])).toBe(false);
+  });
+
+  it("invalidates immediately for bounded retry exhaustion and fails closed on unknown shapes", () => {
+    expect(
+      shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert({
+        eventType: "lifecycle",
+        message: "Bounded retry exhausted after 3 scheduled attempts",
+      }),
+    ).toBe(true);
+    expect(
+      shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert([
+        { eventType: "item.completed", message: "chunk 1" },
+        { eventType: "lifecycle", message: "Bounded retry exhausted" },
+      ]),
+    ).toBe(true);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert({ eventType: "lifecycle", message: { sql: "expr" } })).toBe(true);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert({ eventType: "" })).toBe(true);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert({ eventType: 123 })).toBe(true);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert(null)).toBe(true);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert(undefined)).toBe(true);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert(new Date())).toBe(true);
   });
 });

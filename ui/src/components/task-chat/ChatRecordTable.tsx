@@ -1,6 +1,10 @@
 import type { CSSProperties, ReactNode } from "react";
 import { Database, FileText } from "lucide-react";
 import { Link } from "@/lib/router";
+import {
+  takeTaskRecordPanelClick,
+  useTaskRecordPanelOpener,
+} from "@/context/TaskRecordPanelContext";
 import { Card } from "@/components/ui/card";
 import {
   RecordColumnIcon,
@@ -122,6 +126,7 @@ export function CompactRecordTable({
   rows: ChatRecordTableRow[];
   showMutationBadge?: boolean;
 }) {
+  const openRecordInPanel = useTaskRecordPanelOpener();
   return (
     <>
       {/* Mobile stacked row layout */}
@@ -143,6 +148,9 @@ export function CompactRecordTable({
                 <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
                   <Link
                     to={row.href}
+                    onClick={(event) =>
+                      takeTaskRecordPanelClick(event, openRecordInPanel, row.id, row.title)
+                    }
                     className="break-words text-sm font-medium leading-snug text-foreground underline decoration-border underline-offset-4 transition-colors hover:decoration-foreground"
                   >
                     {row.title}
@@ -169,6 +177,14 @@ export function CompactRecordTable({
                       ) : cell?.relation ? (
                         <Link
                           to={cell.relation.href}
+                          onClick={(event) =>
+                            takeTaskRecordPanelClick(
+                              event,
+                              openRecordInPanel,
+                              cell.relation!.id,
+                              cell.relation!.title,
+                            )
+                          }
                           className="inline-flex min-w-0 items-center gap-1 text-foreground underline decoration-border underline-offset-4 hover:decoration-foreground"
                         >
                           <span className="truncate">{cell.relation.title}</span>
@@ -222,6 +238,9 @@ export function CompactRecordTable({
                   <div className="flex min-w-0 items-center gap-1.5">
                     <Link
                       to={row.href}
+                      onClick={(event) =>
+                        takeTaskRecordPanelClick(event, openRecordInPanel, row.id, row.title)
+                      }
                       className="truncate font-medium text-foreground underline decoration-border underline-offset-4 transition-colors hover:decoration-foreground"
                     >
                       {row.title}
@@ -255,6 +274,14 @@ export function CompactRecordTable({
                       ) : cell?.relation ? (
                         <Link
                           to={cell.relation.href}
+                          onClick={(event) =>
+                            takeTaskRecordPanelClick(
+                              event,
+                              openRecordInPanel,
+                              cell.relation!.id,
+                              cell.relation!.title,
+                            )
+                          }
                           className="inline-flex items-center gap-1 text-foreground underline decoration-border underline-offset-4 hover:decoration-foreground"
                         >
                           <FileText

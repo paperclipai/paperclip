@@ -550,6 +550,8 @@ export class AcpxRuntimeHost {
     }
     let admissionSucceeded = false;
     let command: VerifiedAcpxCommandLease | null = null;
+    let prefetchedCommand: Promise<VerifiedAcpxCommandLease> | null = null;
+    let prefetchedBridge: Promise<RunnerToolBridge | null> | null = null;
     let credential: AcpxProviderLifetimeLease | null = null;
     let toolBridge: RunnerToolBridge | null = null;
     let runtime: AcpxRuntimePort | null = null;
@@ -613,8 +615,65 @@ export class AcpxRuntimeHost {
           }),
         dependencies.retainAdmissionCleanup,
       ));
+      const openProviderCommand = () => acquireAbortableAdmissionResource({
+        signal: options.signal,
+        acquire: () => installation.openCommand({ signal: options.signal }),
+        resource: "command",
+        releaseLate: (lateCommand) => lateCommand.close(),
+        reportFailure: (failure) =>
+          dependencies.reportRetainedCleanupFailure(failure),
+      });
+      const startPrefetchedCommand = () => {
+        const pending = openProviderCommand();
+        void pending.catch(() => undefined);
+        return pending;
+      };
+      const startBridge = (stdioMcpServerCount = 0) => options.semanticTools
+        ? acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: () => startRunnerToolBridge({
+              ...options.semanticTools!,
+              ...(swarmRoute && options.semanticTools!.tools ? { tools: antigravitySwarmTools(options.semanticTools!.tools) } : {}),
+              preserveToolNames: options.assignedMcpTransport === "prp",
+              preloadClaudeTaskTools: options.agent === "claude",
+              // The Antigravity CLI checks tool schemas with RE2, adds ~360 B of
+              // per-tool wrapper metadata, and packs MCP declarations smallest-first
+              // under a ~90 KB global cap across all MCP servers, silently dropping
+              // large tools like `paperclip_finish` / `paperclip_block` when combined
+              // catalogs overflow. Reserve headroom for any attached stdio MCP servers
+              // and keep the Runner bridge within the remaining safe budget.
+              ...(options.agent === "antigravity"
+                ? {
+                    schemaPatternDialect: "re2" as const,
+                    compactToolSchemas: true,
+                    toolListBudget: antigravityBridgeToolListBudget(stdioMcpServerCount),
+                  }
+                : {}),
+            }),
+            resource: "tool_bridge",
+            releaseLate: (lateToolBridge) => lateToolBridge.close(),
+            reportFailure: (failure) =>
+              dependencies.reportRetainedCleanupFailure(failure),
+          })
+        : Promise.resolve(null);
       admissionStage = "credential";
-      if (options.agent === "antigravity") assertAcpxProfileEnvironment(options.agent, options.environment ?? {});
+      if (options.agent === "antigravity") {
+        assertAcpxProfileEnvironment(options.agent, options.environment ?? {});
+        antigravityStateDirectory = antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
+        // Antigravity's environment is already validated and its lazy command args
+        // only read the state-directory path; start opening the verified command
+        // closure in parallel with credential staging, configuration, and mkdir.
+        prefetchedCommand = startPrefetchedCommand();
+      } else if (options.agent === "grok" || options.agent === "claude") {
+        // Grok and Claude's verified command closures and loopback tool bridge do
+        // not depend on staged credentials/lifetime leases, owned configuration,
+        // or skill materialization; overlap them with those admission steps.
+        prefetchedCommand = startPrefetchedCommand();
+        if (options.semanticTools) {
+          prefetchedBridge = startBridge();
+          void prefetchedBridge.catch(() => undefined);
+        }
+      }
       if (options.agent === "codex" && !preconfigured) {
         credential = await acquireAbortableAdmissionResource({
           signal: options.signal,
@@ -691,11 +750,17 @@ export class AcpxRuntimeHost {
       admissionStage = "configuration";
       let launchEnvironment = sandbox.launchEnvironment;
       if (options.agent === "antigravity") {
-        antigravityStateDirectory = antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
+        antigravityStateDirectory ??= antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
         await mkdir(antigravityStateDirectory, { recursive: true, mode: 0o700 });
         if (swarmRoute) {
           launchEnvironment = Object.freeze(antigravitySwarmLaunchEnvironment(launchEnvironment, { agentHomeDirectory: sandbox.agentHomeDirectory }));
         }
+      } else if (options.agent !== "pi" && prefetchedCommand === null) {
+        // Non-Pi agents have already passed environment and lifetime admission
+        // above; overlap verified command open with post-credential setup
+        // (Copilot instruction refresh, Claude/Kimi skill materialization,
+        // and tool bridge startup).
+        prefetchedCommand = startPrefetchedCommand();
       }
       // This copy is registered by the authenticated controller for its company,
       // agent and run. Environment/config values cannot widen the grant. Each
@@ -749,6 +814,11 @@ export class AcpxRuntimeHost {
         // The lifetime lease proves the previous provider has stopped. Refresh
         // the assigned snapshot before every launch, including durable resume;
         // Claude discovers user skills beneath its isolated CLAUDE_CONFIG_DIR.
+        // Overlap loopback tool-bridge startup with skill materialization.
+        if (options.semanticTools && prefetchedBridge === null) {
+          prefetchedBridge = startBridge();
+          void prefetchedBridge.catch(() => undefined);
+        }
         const skillsHome = join(sandbox.agentHomeDirectory, "skills");
         await releaseMaterializedNativeRuntimeSkills(skillsHome);
         await materializeNativeRuntimeSkills(
@@ -760,42 +830,6 @@ export class AcpxRuntimeHost {
       const extraStdioMcpServers = options.providerPolicy?.readOnly
         ? []
         : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root);
-      const startBridge = () => options.semanticTools
-        ? acquireAbortableAdmissionResource({
-            signal: options.signal,
-            acquire: () => startRunnerToolBridge({
-              ...options.semanticTools!,
-              ...(swarmRoute && options.semanticTools!.tools ? { tools: antigravitySwarmTools(options.semanticTools!.tools) } : {}),
-              preserveToolNames: options.assignedMcpTransport === "prp",
-              preloadClaudeTaskTools: options.agent === "claude",
-              // The Antigravity CLI checks tool schemas with RE2, adds ~360 B of
-              // per-tool wrapper metadata, and packs MCP declarations smallest-first
-              // under a ~90 KB global cap across all MCP servers, silently dropping
-              // large tools like `paperclip_finish` / `paperclip_block` when combined
-              // catalogs overflow. Reserve headroom for any attached stdio MCP servers
-              // and keep the Runner bridge within the remaining safe budget.
-              ...(options.agent === "antigravity"
-                ? {
-                    schemaPatternDialect: "re2" as const,
-                    compactToolSchemas: true,
-                    toolListBudget: antigravityBridgeToolListBudget(extraStdioMcpServers.length),
-                  }
-                : {}),
-            }),
-            resource: "tool_bridge",
-            releaseLate: (lateToolBridge) => lateToolBridge.close(),
-            reportFailure: (failure) =>
-              dependencies.reportRetainedCleanupFailure(failure),
-          })
-        : Promise.resolve(null);
-      const openProviderCommand = () => acquireAbortableAdmissionResource({
-        signal: options.signal,
-        acquire: () => installation.openCommand({ signal: options.signal }),
-        resource: "command",
-        releaseLate: (lateCommand) => lateCommand.close(),
-        reportFailure: (failure) =>
-          dependencies.reportRetainedCleanupFailure(failure),
-      });
       // Pi verifies signed command bytes at the command boundary before opening
       // any tool bridge; other agents can overlap command open with tool bridge setup.
       await measureBootstrapPhase("acpx.command_and_bridge", async () => {
@@ -803,12 +837,16 @@ export class AcpxRuntimeHost {
           admissionStage = "command";
           command = await openProviderCommand();
           admissionStage = "tool_bridge";
-          toolBridge = await startBridge();
+          toolBridge = await startBridge(extraStdioMcpServers.length);
         } else {
           admissionStage = "command";
+          const commandPromise = prefetchedCommand ?? openProviderCommand();
+          prefetchedCommand = null;
+          const bridgePromise = prefetchedBridge ?? startBridge(extraStdioMcpServers.length);
+          prefetchedBridge = null;
           const [commandResult, toolBridgeResult] = await Promise.allSettled([
-            openProviderCommand(),
-            startBridge(),
+            commandPromise,
+            bridgePromise,
           ]);
           if (commandResult.status === "fulfilled") command = commandResult.value;
           if (toolBridgeResult.status === "fulfilled") toolBridge = toolBridgeResult.value;
@@ -977,6 +1015,64 @@ export class AcpxRuntimeHost {
     } catch (error) {
       error = classifyAcpxProfileError(options.agent, error) ?? error;
       recordAcpxAdmissionFailure(error, admissionStage);
+      if (prefetchedBridge !== null && toolBridge === null) {
+        const pendingBridge = prefetchedBridge;
+        prefetchedBridge = null;
+        const settledBridge = await Promise.race([
+          pendingBridge.then(
+            (bridge) => ({ status: "fulfilled" as const, value: bridge }),
+            () => ({ status: "rejected" as const }),
+          ),
+          new Promise<{ status: "pending" }>((resolve) => setTimeout(() => resolve({ status: "pending" }), 0)),
+        ]);
+        if (settledBridge.status === "fulfilled") {
+          toolBridge = settledBridge.value;
+        } else if (settledBridge.status === "pending") {
+          const lateBridgeCleanup = pendingBridge.then(
+            (bridge) =>
+              bridge === null
+                ? undefined
+                : releaseRetainedAdmissionResource({
+                    resource: bridge,
+                    resourceKind: "tool_bridge",
+                    release: (lateToolBridge) => lateToolBridge.close(),
+                    reportFailure: (failure) =>
+                      dependencies.reportRetainedCleanupFailure(failure),
+                  }),
+            () => undefined,
+          );
+          retainRuntimeHostCleanup(lateBridgeCleanup);
+          dependencies.retainAdmissionCleanup?.(lateBridgeCleanup);
+        }
+      }
+      if (prefetchedCommand !== null && command === null) {
+        const pending = prefetchedCommand;
+        prefetchedCommand = null;
+        const settled = await Promise.race([
+          pending.then(
+            (lease) => ({ status: "fulfilled" as const, value: lease }),
+            () => ({ status: "rejected" as const }),
+          ),
+          new Promise<{ status: "pending" }>((resolve) => setTimeout(() => resolve({ status: "pending" }), 0)),
+        ]);
+        if (settled.status === "fulfilled") {
+          command = settled.value;
+        } else if (settled.status === "pending") {
+          const lateCleanup = pending.then(
+            (lease) =>
+              releaseRetainedAdmissionResource({
+                resource: lease,
+                resourceKind: "command",
+                release: (lateCommand) => lateCommand.close(),
+                reportFailure: (failure) =>
+                  dependencies.reportRetainedCleanupFailure(failure),
+              }),
+            () => undefined,
+          );
+          retainRuntimeHostCleanup(lateCleanup);
+          dependencies.retainAdmissionCleanup?.(lateCleanup);
+        }
+      }
       const cleanup = cleanupRuntimeResources(
         runtime,
         toolBridge,

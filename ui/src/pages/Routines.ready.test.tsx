@@ -345,4 +345,48 @@ describe("Routines page content readiness and warm agents cache reuse", () => {
     expect(state.usePageContentReady.mock.calls.at(-1)?.[2]).toEqual({ enabled: false });
     expect(container.querySelector('[data-testid="redirected"]')).not.toBeNull();
   });
+
+  it("forwards AbortSignal and reuses warm recentRuns cache across remounts", async () => {
+    state.streamlinedUiEnabled = false;
+    state.listRoutines.mockResolvedValue([routineFixture]);
+    state.listIssues.mockResolvedValue([{ id: "issue-run-1", title: "Routine run #1" }]);
+
+    const renderRuns = () => (
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/routines?tab=runs"]}>
+          <Routines />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    await act(async () => {
+      root.render(renderRuns());
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Routine run #1");
+    });
+
+    expect(state.listIssues).toHaveBeenCalledTimes(1);
+    expect(state.listIssues).toHaveBeenCalledWith(
+      "company-1",
+      { originKind: "routine_execution" },
+      { signal: expect.any(AbortSignal) },
+    );
+
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+
+    await act(async () => {
+      root.render(renderRuns());
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Routine run #1");
+    });
+
+    expect(state.listIssues).toHaveBeenCalledTimes(1);
+  });
 });

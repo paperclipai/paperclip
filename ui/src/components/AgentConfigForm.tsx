@@ -21,7 +21,7 @@ import {
   type ManagedAiHarnessOption,
 } from "./ai-connections/managed-harness";
 import { isAiConnectionCompatibleForSelection, personalAiDefault } from "./ai-connections/model";
-import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, isAiConnectionCompatible, parseManagedAiHarnessChoiceId, type AiConnectionList } from "@paperclipai/shared";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { testAgentSetup } from "@/lib/test-agent-setup";
@@ -53,6 +53,7 @@ import { agentsApi } from "../api/agents";
 import { ApiError } from "../api/client";
 import { describeError } from "@/api/errors";
 import { environmentsApi } from "../api/environments";
+import { companyEnvironmentsQuery } from "../lib/company-environments-query";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { secretsApi } from "../api/secrets";
 import { assetsApi } from "../api/assets";
@@ -102,7 +103,7 @@ import {
 import { defaultCreateValues } from "./agent-config-defaults";
 import { getUIAdapter } from "../adapters";
 import { ClaudeLocalAdvancedFields } from "../adapters/claude-local/config-fields";
-import { MarkdownEditor } from "./MarkdownEditor";
+import { LazyMarkdownEditor as MarkdownEditor } from "./LazyMarkdownEditor";
 import { ChoosePathButton } from "./PathInstructionsModal";
 import { ReportsToPicker } from "./ReportsToPicker";
 import {
@@ -127,7 +128,7 @@ import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { getAdapterDisplay, getAdapterLabel } from "../adapters/adapter-display-registry";
 import { useDisabledAdaptersSync } from "../adapters/use-disabled-adapters";
-import { buildAgentUpdatePatch, omitUndefinedEntries, type AgentConfigOverlay } from "../lib/agent-config-patch";
+import { buildAgentUpdatePatch, buildEffectiveAdapterConfig, omitUndefinedEntries, type AgentConfigOverlay } from "../lib/agent-config-patch";
 import { useAdapterCapabilities } from "../adapters/use-adapter-capabilities";
 import { resolveForcedKubernetesEnvironment } from "../lib/forced-kubernetes-environment";
 import { codexReasoningEffortOptions } from "../lib/codex-reasoning-effort";
@@ -499,16 +500,12 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     queryFn: () => instanceSettingsApi.get(),
   });
 
-  const { data: environments = [] } = useQuery<Environment[]>({
-    queryKey: selectedCompanyId ? queryKeys.environments.list(selectedCompanyId) : ["environments", "none"],
-    queryFn: () => environmentsApi.list(selectedCompanyId!),
+  const { data: environments = [] } = useQuery(companyEnvironmentsQuery(selectedCompanyId, {
     // Load environments when the picker is enabled OR when execution is forced
     // onto Kubernetes (so we can resolve and default to the managed K8s env even
     // when the experimental environments picker is otherwise hidden).
-    enabled:
-      Boolean(selectedCompanyId) &&
-      (environmentsEnabled || !isCreate || generalSettings?.executionMode === "kubernetes"),
-  });
+    enabled: environmentsEnabled || !isCreate || generalSettings?.executionMode === "kubernetes",
+  }));
 
   // Setting-driven: resolve whether the instance forces Kubernetes execution and
   // which loaded environment is the managed Kubernetes sandbox.
@@ -789,7 +786,9 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const adapterType = isCreate
     ? props.values.adapterType
     : overlay.adapterType ?? props.agent.adapterType;
-  const effectiveConfig = isCreate ? props.values.adapterSchemaValues ?? {} : { ...config, ...overlay.adapterConfig };
+  const effectiveConfig = isCreate
+    ? props.values.adapterSchemaValues ?? {}
+    : buildEffectiveAdapterConfig(config, overlay);
   const harnessType = agentHarnessType(adapterType, effectiveConfig);
   const isCodexHarness = harnessType === "codex_local";
   const runnerProfile = paperclipRunnerProfileForHarness(harnessType);
@@ -1209,15 +1208,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const modelAiBinding = aiConnectionBindingSchema.safeParse(currentAiConnection).data;
   const [createManagedHarnessKey, setCreateManagedHarnessKey] = useState<string | null>(null);
   const editedAgentId = isCreate ? undefined : props.agent.id;
-  const aiAccounts = useQuery({
-    queryKey: editedAgentId
-      ? ["ai-connections", selectedCompanyId, editedAgentId]
-      : ["ai-connections", selectedCompanyId],
-    queryFn: () => aiConnectionsApi.list(selectedCompanyId!, editedAgentId),
-    enabled: Boolean(selectedCompanyId),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
+  const aiAccounts = useQuery(aiConnectionsQueryOptions(selectedCompanyId, { agentId: editedAgentId }));
   const selectedHarness = aiRoutingHarness(adapterType, runnerProvider, runnerAcpxAgent);
   const managedHarnesses = useMemo(() => {
     const listed = listManagedAiHarnesses(aiAccounts.data?.pluginProviders);
@@ -1428,12 +1419,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       }
       return omitUndefinedEntries(next);
     }
-    const base = config as Record<string, unknown>;
-    const next = { ...base, ...overlay.adapterConfig };
-    if (adapterConfigPatch) {
-      Object.assign(next, adapterConfigPatch);
-    }
-    return omitUndefinedEntries(next);
+    return buildEffectiveAdapterConfig(config, overlay, adapterConfigPatch);
   }
 
   const testEnvironment = useMutation({
@@ -1479,10 +1465,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 queryKey: queryKeys.instance.settings,
                 queryFn: () => instanceSettingsApi.get(),
               }),
-              queryClient.ensureQueryData({
-                queryKey: queryKeys.environments.list(selectedCompanyId),
-                queryFn: () => environmentsApi.list(selectedCompanyId),
-              }),
+              queryClient.ensureQueryData(companyEnvironmentsQuery(selectedCompanyId)),
               queryClient.ensureQueryData({
                 queryKey: queryKeys.instance.experimentalSettings,
                 queryFn: () => instanceSettingsApi.getExperimental(),
@@ -1800,6 +1783,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           ? eff("adapterConfig", "variant", String(config.variant ?? ""))
           : eff("adapterConfig", thinkingEffortKey, String(config[thinkingEffortKey] ?? ""));
   const showThinkingEffort = !(harnessType === "pi_local" && fieldsAdapterType === "paperclip_runner")
+    && !(harnessType === "opencode_local" && fieldsAdapterType === "paperclip_runner" && !currentThinkingEffort)
     && adapterType !== "gemini_local"
     && harnessType !== "cursor_cloud"
     && (adapterType !== "paperclip_runner" || isRunnerHarness);
@@ -1825,7 +1809,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       pendingConnectionModelSyncRef.current = null;
       return;
     }
-    const accounts = aiAccounts.data ?? (selectedCompanyId ? queryClient.getQueryData<AiConnectionList>(["ai-connections", selectedCompanyId]) : undefined);
+    const accounts = aiAccounts.data ?? (selectedCompanyId ? queryClient.getQueryData<AiConnectionList>(queryKeys.aiConnections.all(selectedCompanyId)) : undefined);
     const resolution = resolveModelForAiConnectionChange({
       binding,
       harness: selectedHarness,
@@ -2290,6 +2274,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                           model: nextManaged.resolvedModel,
                           effort: "",
                           modelReasoningEffort: "",
+                          reasoningEffort: "",
                           variant: "",
                           mode: "",
                         },
@@ -2366,7 +2351,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                     const activeBinding = leavingManagedHarness
                       ? undefined
                       : aiRuntimeConnectionBindingSchema.safeParse(currentAiConnection).data;
-                    const cachedAccounts = aiAccounts.data ?? (selectedCompanyId ? queryClient.getQueryData<AiConnectionList>(["ai-connections", selectedCompanyId]) : undefined);
+                    const cachedAccounts = aiAccounts.data ?? (selectedCompanyId ? queryClient.getQueryData<AiConnectionList>(queryKeys.aiConnections.all(selectedCompanyId)) : undefined);
                     const modelResolution = activeBinding
                       ? resolveModelForAiConnectionChange({
                           binding: activeBinding,
@@ -2395,6 +2380,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                           model: resolvedTransitionModel,
                           effort: dedicatedAcpx ? undefined : "",
                           modelReasoningEffort: dedicatedAcpx ? undefined : "",
+                          reasoningEffort: dedicatedAcpx ? undefined : "",
                           variant: dedicatedAcpx ? undefined : "",
                           mode: dedicatedAcpx ? undefined : "",
                           ...(external
@@ -2426,7 +2412,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
             model={String(eff("adapterConfig", "model", config.model) ?? "")} environmentId={currentDefaultEnvironmentId || undefined} legacy
             onChange={binding => {
               mark("runtime", "runtimeConfig", { ...(runtimeOverlay ?? runtimeConfig), aiConnection: binding });
-              const accounts = aiAccounts.data ?? queryClient.getQueryData<AiConnectionList>(["ai-connections", selectedCompanyId]);
+              const accounts = aiAccounts.data ?? queryClient.getQueryData<AiConnectionList>(queryKeys.aiConnections.all(selectedCompanyId));
               const resolution = resolveModelForAiConnectionChange({
                 binding,
                 harness: selectedHarness,

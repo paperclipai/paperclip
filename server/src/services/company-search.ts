@@ -1,15 +1,13 @@
 import { issueDisplayStatusSql } from "./issue-display-status.js";
 import { externalConversationStateSql } from "./slack-conversation-state.js";
-import { and, desc, eq, gte, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
   assets,
   companies,
-  documents,
   issueAttachments,
-  issueDocuments,
   issueWorkProducts,
   issues,
   projects,
@@ -23,7 +21,6 @@ import {
   ISSUE_PRIORITIES,
   ISSUE_STATUSES,
   ISSUE_DISPLAY_STATUSES,
-  SYSTEM_ISSUE_DOCUMENT_KEYS,
   type CompanyArtifact,
   type CompanySearchArtifactSummary,
   type CompanySearchCountType,
@@ -39,8 +36,8 @@ import {
 import { companyArtifactsService } from "./company-artifacts.js";
 import {
   attachmentArtifactSearchCondition,
-  dedupeWorkProductTextMatchCondition,
-  documentArtifactSearchCondition,
+  countMatchingDocumentArtifacts,
+  createDocumentArtifactSearchResolver,
   workProductArtifactSearchCondition,
 } from "./company-artifact-search.js";
 import { companySearchExtractService } from "./company-search-extract.js";
@@ -60,7 +57,7 @@ import {
   type IssueSearchRow,
 } from "./company-search-snippets.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
-import { parseTaskSearch, taskSearchCtes, taskSearchFieldMatch, taskSearchScore } from "./task-search.js";
+import { parseTaskSearch, runWithTaskSearchContextProbe, taskSearchCtes, taskSearchFieldMatch, taskSearchScore } from "./task-search.js";
 import { listIssueStatusBlockerAttention } from "./issue-status-presentation.js";
 import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 
@@ -593,7 +590,7 @@ export function companySearchService(db: Db) {
         }
 
         branches.push(sql`
-          SELECT 'facet:labelId' AS kind, matched_labels.label_id::text AS value, count(DISTINCT m.id)::int AS count ${countTail}
+          SELECT 'facet:labelId' AS kind, matched_labels.label_id::text AS value, ${issueFilters.length === 0 ? sql`count(*)::int` : sql`count(DISTINCT m.id)::int`} AS count ${countTail}
           FROM matched m
           INNER JOIN issue_labels matched_labels
             ON matched_labels.issue_id = m.id
@@ -602,13 +599,12 @@ export function companySearchService(db: Db) {
           GROUP BY 2
         `);
 
-        const resultRows = await db.execute(sql`
-          ${taskSearchCtes(companyId, taskSearch, scope !== "issues", and(...issueFilters), options?.issueReadCondition, {
-            includeDisplayStatus: true,
-            includeFieldMatchFlags: false,
-          })}
-          ${sql.join(branches, sql` UNION ALL `)}
-        `) as unknown as Array<SearchAggregateRow & Omit<IssueSearchRow, "commentSnippet" | "commentId" | "documentSnippet" | "documentTitle" | "documentKey">>;
+        const resultRows = await runWithTaskSearchContextProbe(db, companyId, taskSearch, scope !== "issues", (execDb, contextProbe) =>
+          execDb.execute(sql`
+            ${taskSearchCtes(companyId, taskSearch, scope !== "issues", and(...issueFilters), options?.issueReadCondition, { includeDisplayStatus: true, includeFieldMatchFlags: false, contextProbe })}
+            ${sql.join(branches, sql` UNION ALL `)}
+          `) as unknown as Promise<Array<SearchAggregateRow & Omit<IssueSearchRow, "commentSnippet" | "commentId" | "documentSnippet" | "documentTitle" | "documentKey">>>,
+        );
 
         const aggregates: IssueAggregates = {
           typeCounts: { issue: 0, comment: 0, document: 0 },
@@ -733,6 +729,12 @@ export function companySearchService(db: Db) {
       const artifactContainsPattern = artifactQuery.length > 0
         ? `%${artifactQuery.replace(/[\\%_]/g, (match) => `\\${match}`)}%`
         : "__paperclip_no_match__";
+      const resolveDocumentSearchCondition = createDocumentArtifactSearchResolver(
+        db,
+        companyId,
+        artifactContainsPattern,
+        { agentAuthoredOnly: true },
+      );
 
       async function countArtifacts(filters: CompanySearchQuery = query) {
         if (options?.issueResultsOnly || !hasSearchText) return 0;
@@ -743,14 +745,6 @@ export function companySearchService(db: Db) {
           ...artifactIssueFilters,
           ...(options?.issueReadCondition ? [options.issueReadCondition] : []),
         ];
-        const documentArtifactConditions = [
-          eq(issueDocuments.companyId, companyId),
-          eq(documents.companyId, companyId),
-          or(isNotNull(documents.createdByAgentId), isNotNull(documents.updatedByAgentId))!,
-          notInArray(issueDocuments.key, [...SYSTEM_ISSUE_DOCUMENT_KEYS]),
-          documentArtifactSearchCondition(companyId, artifactContainsPattern),
-          ...artifactIssueConditions,
-        ];
         const workProductConditions = [
           eq(issueWorkProducts.companyId, companyId),
           eq(issueWorkProducts.type, "artifact"),
@@ -758,33 +752,44 @@ export function companySearchService(db: Db) {
           workProductArtifactSearchCondition(companyId, artifactContainsPattern),
           ...artifactIssueConditions,
         ];
+        const dedupeWorkProductsSubquery = db
+          .select({
+            issueId: issueWorkProducts.issueId,
+            attachmentId: sql<string>`${issueWorkProducts.metadata}->>'attachmentId'`.as("attachment_id"),
+            textMatched: sql<boolean>`bool_or(${issueWorkProducts.title} ILIKE ${artifactContainsPattern} OR ${issueWorkProducts.summary} ILIKE ${artifactContainsPattern})`.as("text_matched"),
+          })
+          .from(issueWorkProducts)
+          .where(and(
+            eq(issueWorkProducts.companyId, companyId),
+            eq(issueWorkProducts.type, "artifact"),
+            eq(issueWorkProducts.provider, "paperclip"),
+            sql`${issueWorkProducts.metadata}->>'attachmentId' IS NOT NULL`,
+          ))
+          .groupBy(issueWorkProducts.issueId, sql`${issueWorkProducts.metadata}->>'attachmentId'`)
+          .as("dedupe_work_product");
         const attachmentConditions = [
           eq(issueAttachments.companyId, companyId),
           isNull(issueAttachments.issueCommentId),
           isNotNull(assets.createdByAgentId),
-          sql<boolean>`NOT EXISTS (
-            SELECT 1
-            FROM ${issueWorkProducts} AS "dedupe_work_product"
-            WHERE "dedupe_work_product"."company_id" = ${issueAttachments.companyId}
-              AND "dedupe_work_product"."issue_id" = ${issueAttachments.issueId}
-              AND "dedupe_work_product"."type" = 'artifact'
-              AND "dedupe_work_product"."provider" = 'paperclip'
-              AND "dedupe_work_product"."metadata"->>'attachmentId' = ${issueAttachments.id}::text
-              AND ${dedupeWorkProductTextMatchCondition(artifactContainsPattern)}
+          sql<boolean>`(
+            ${dedupeWorkProductsSubquery.attachmentId} IS NULL
+            OR (
+              NOT COALESCE(${dedupeWorkProductsSubquery.textMatched}, false)
+              AND NOT COALESCE(${issues.identifier} ILIKE ${artifactContainsPattern}, false)
+              AND NOT COALESCE(${issues.title} ILIKE ${artifactContainsPattern}, false)
+            )
           )`,
           attachmentArtifactSearchCondition(companyId, artifactContainsPattern),
           ...artifactIssueConditions,
         ];
-        const [documentRows, workProductRows, attachmentRows] = await Promise.all([
-          db
-            .select({ count: sql<number>`count(*)::int` })
-            .from(issueDocuments)
-            .innerJoin(documents, and(eq(issueDocuments.documentId, documents.id), eq(documents.companyId, issueDocuments.companyId)))
-            .innerJoin(issues, and(eq(issueDocuments.issueId, issues.id), eq(issues.companyId, issueDocuments.companyId)))
-            .where(and(...documentArtifactConditions)),
-          db
-            .select({ count: sql<number>`count(*)::int` })
-            .from(issueWorkProducts)
+        const [documentCount, workProductRows, attachmentRows] = await Promise.all([
+          countMatchingDocumentArtifacts(
+            db,
+            companyId,
+            resolveDocumentSearchCondition,
+            artifactIssueConditions,
+          ),
+          db.select({ count: sql<number>`count(*)::int` }).from(issueWorkProducts)
             .innerJoin(issues, and(eq(issueWorkProducts.issueId, issues.id), eq(issues.companyId, issueWorkProducts.companyId)))
             .where(and(...workProductConditions)),
           db
@@ -792,9 +797,16 @@ export function companySearchService(db: Db) {
             .from(issueAttachments)
             .innerJoin(assets, and(eq(issueAttachments.assetId, assets.id), eq(assets.companyId, issueAttachments.companyId)))
             .innerJoin(issues, and(eq(issueAttachments.issueId, issues.id), eq(issues.companyId, issueAttachments.companyId)))
+            .leftJoin(
+              dedupeWorkProductsSubquery,
+              and(
+                eq(dedupeWorkProductsSubquery.issueId, issueAttachments.issueId),
+                sql`${dedupeWorkProductsSubquery.attachmentId} = ${issueAttachments.id}::text`,
+              ),
+            )
             .where(and(...attachmentConditions)),
         ]);
-        return Number(documentRows[0]?.count ?? 0)
+        return documentCount
           + Number(workProductRows[0]?.count ?? 0)
           + Number(attachmentRows[0]?.count ?? 0);
       }
@@ -829,6 +841,7 @@ export function companySearchService(db: Db) {
           issueConditions: issueFilters,
           readCondition: options?.issueReadCondition,
           includeTotalCount: true,
+          resolveDocumentSearchCondition,
         });
         const count = result.totalCount ?? result.artifacts.length;
         return { rows: result.artifacts, count };
@@ -948,13 +961,13 @@ export function companySearchService(db: Db) {
       const paged = results.slice(offset, offset + limit).map(stripInternalSortFields);
       const issueIds = paged.flatMap((result) => result.issue ? [result.issue.id] : []);
       if (issueIds.length > 0) {
-        const states = await db.select({ id: issues.id, state: externalConversationStateSql() }).from(issues)
-          .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)));
+        const pagedIssues = paged.flatMap((result) => result.issue ? [result.issue] : []);
+        const [states, blockerAttention] = await Promise.all([
+          db.select({ id: issues.id, state: externalConversationStateSql() }).from(issues)
+            .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds))),
+          listIssueStatusBlockerAttention(db, companyId, pagedIssues),
+        ]);
         const byId = new Map(states.map((row) => [row.id, row.state]));
-        // Glyph-only blocker state (no blocker titles, IDs or identifiers), so a
-        // covered-blocked result shows the same "in queue" glyph as its task.
-        const blockerAttention = await listIssueStatusBlockerAttention(db, companyId,
-          paged.flatMap((result) => result.issue ? [result.issue] : []));
         for (const result of paged) {
           if (!result.issue) continue;
           result.issue.externalConversationState = byId.get(result.issue.id) ?? null;

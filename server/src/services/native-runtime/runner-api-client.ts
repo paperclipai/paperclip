@@ -371,7 +371,10 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
       bytes = await readBoundedResponse(response, textLimit + 2);
     } else {
       captured = await captureRunnerApiResponse(response, inlineBytes, controller, RUNNER_API_TIMEOUT_MS, io.beforeDispatch, {
-        beforeSpill: async () => { settleCapture = await reserveCapture(); },
+        beforeSpill: async () => {
+          await io.beforeDispatch?.();
+          settleCapture = await reserveCapture();
+        },
       });
       // Read only the requested window (+ one UTF-8 lookahead byte) into memory.
       bytes = await captured.read(input.responseText && response.ok ? textOffset : 0,

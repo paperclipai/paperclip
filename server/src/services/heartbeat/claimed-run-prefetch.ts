@@ -199,28 +199,32 @@ export async function loadInitialRunAttempt(params: {
   };
 }
 
-export async function settleWorkspaceAndContextWave<TWorkspace, TIssue, TDeps, TSettings>(params: {
+export async function settleWorkspaceAndContextWave<TWorkspace, TIssue, TDeps, TSettings, TTaskSession = null>(params: {
   loadWorkspaceSelection: () => Promise<TWorkspace>;
   loadIssueContext: () => Promise<TIssue>;
   loadDependencyReadiness: () => Promise<TDeps>;
   loadExperimentalSettings: () => Promise<TSettings>;
+  loadTaskSession?: () => Promise<TTaskSession>;
   shouldRefetchIssueContext: () => boolean;
 }): Promise<{
   freshWorkspace: TWorkspace;
   issueContext: TIssue;
   issueDependencyReadiness: TDeps;
   experimentalInstanceSettings: TSettings;
+  taskSession: TTaskSession;
 }> {
-  const [workspaceRes, issueContextRes, dependencyRes, settingsRes] = await Promise.allSettled([
+  const [workspaceRes, issueContextRes, dependencyRes, settingsRes, taskSessionRes] = await Promise.allSettled([
     params.loadWorkspaceSelection(),
     params.loadIssueContext(),
     params.loadDependencyReadiness(),
     params.loadExperimentalSettings(),
+    params.loadTaskSession ? params.loadTaskSession() : Promise.resolve(null as TTaskSession),
   ]);
   if (workspaceRes.status === "rejected") throw workspaceRes.reason;
   if (issueContextRes.status === "rejected") throw issueContextRes.reason;
   if (dependencyRes.status === "rejected") throw dependencyRes.reason;
   if (settingsRes.status === "rejected") throw settingsRes.reason;
+  if (taskSessionRes.status === "rejected") throw taskSessionRes.reason;
 
   let issueContext = issueContextRes.value;
   if (params.shouldRefetchIssueContext()) {
@@ -231,5 +235,69 @@ export async function settleWorkspaceAndContextWave<TWorkspace, TIssue, TDeps, T
     issueContext,
     issueDependencyReadiness: dependencyRes.value,
     experimentalInstanceSettings: settingsRes.value,
+    taskSession: taskSessionRes.value,
+  };
+}
+
+export async function executePostCheckoutPreparationWave<
+  TRoutineEnv,
+  TPlanWake,
+  TIdentity,
+  TWorkspaceBranch,
+  TSshAuth,
+>(params: {
+  loadRoutineEnv: () => Promise<TRoutineEnv>;
+  loadPlanWake: () => Promise<TPlanWake>;
+  applyPlanWakeBeforeIdentity: (decision: TPlanWake) => void;
+  waitForPlanWakeBeforeIdentity: boolean;
+  loadIdentity: (routineEnv: TRoutineEnv) => Promise<TIdentity>;
+  loadWorkspaceAndTrust: () => Promise<TWorkspaceBranch>;
+  loadEarlySshAuth?: () => Promise<TSshAuth>;
+}): Promise<{
+  routineEnvContext: TRoutineEnv;
+  acceptedPlanWakeRoutingDecision: TPlanWake;
+  identity: TIdentity;
+  workspaceAndTrust: TWorkspaceBranch;
+  earlySshAuth: TSshAuth;
+}> {
+  const routineEnvPromise = params.loadRoutineEnv();
+  const planWakePromise = params.loadPlanWake();
+  const identityPromise = (async () => {
+    const routineEnv = await routineEnvPromise;
+    if (params.waitForPlanWakeBeforeIdentity) {
+      const decision = await planWakePromise;
+      params.applyPlanWakeBeforeIdentity(decision);
+    }
+    return params.loadIdentity(routineEnv);
+  })();
+  const workspaceAndTrustPromise = params.loadWorkspaceAndTrust();
+  const earlySshAuthPromise = params.loadEarlySshAuth
+    ? params.loadEarlySshAuth()
+    : Promise.resolve(null as TSshAuth);
+
+  const [workspaceAndTrustRes, planWakeRes, routineEnvRes, identityRes, earlySshAuthRes] =
+    await Promise.allSettled([
+      workspaceAndTrustPromise,
+      planWakePromise,
+      routineEnvPromise,
+      identityPromise,
+      earlySshAuthPromise,
+    ]);
+
+  if (workspaceAndTrustRes.status === "rejected") throw workspaceAndTrustRes.reason;
+  if (planWakeRes.status === "rejected") throw planWakeRes.reason;
+  if (routineEnvRes.status === "rejected") throw routineEnvRes.reason;
+  if (!params.waitForPlanWakeBeforeIdentity) {
+    params.applyPlanWakeBeforeIdentity(planWakeRes.value);
+  }
+  if (identityRes.status === "rejected") throw identityRes.reason;
+  if (earlySshAuthRes.status === "rejected") throw earlySshAuthRes.reason;
+
+  return {
+    routineEnvContext: routineEnvRes.value,
+    acceptedPlanWakeRoutingDecision: planWakeRes.value,
+    identity: identityRes.value,
+    workspaceAndTrust: workspaceAndTrustRes.value,
+    earlySshAuth: earlySshAuthRes.value,
   };
 }

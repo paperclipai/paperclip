@@ -111,13 +111,14 @@ export function costRoutes(
   }
 
   function coalesceCostRead<T>(
-    endpoint: "by-provider" | "by-biller",
+    endpoint: "by-provider" | "by-biller" | "subscriptions",
     companyId: string,
     req: Parameters<typeof assertCompanyAccess>[0],
     range: ReturnType<typeof parseCostDateRange>,
     load: () => Promise<T>,
+    variant = "",
   ): Promise<T> {
-    const key = `${endpoint}\0${companyId}\0${costReadActorKey(req)}\0${costReadRangeKey(range)}`;
+    const key = `${endpoint}\0${companyId}\0${costReadActorKey(req)}\0${costReadRangeKey(range)}\0${variant}`;
     const existing = costReadInFlight.get(key);
     if (existing) return existing as Promise<T>;
     const pending = load().finally(() => {
@@ -162,7 +163,15 @@ export function costRoutes(
       assertCompanyCostReadAllowed(req, res, companyId),
     ]);
     if (!allowed) return;
-    res.json(await subscriptionCostReport(db, companyId, { ...reader, canManage }, parseCostDateRange(req.query)));
+    const range = parseCostDateRange(req.query);
+    res.json(await coalesceCostRead(
+      "subscriptions",
+      companyId,
+      req,
+      range,
+      () => subscriptionCostReport(db, companyId, { ...reader, canManage }, range),
+      `${canManage ? "1" : "0"}:${reader.readOnly ? "1" : "0"}`,
+    ));
   });
   router.post("/companies/:companyId/costs/subscriptions/refresh", async (req, res) => {
     const companyId = req.params.companyId as string;
