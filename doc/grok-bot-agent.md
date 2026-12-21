@@ -104,6 +104,13 @@ ID or perform dependent work first. An unknown outcome requires reconciliation. 
 the Bot reads its inbox and current task history for queued feedback. Current
 assignment reads include these instructions, including for existing connections.
 
+Once `paperclip_finish` or `paperclip_block` returns an accepted report, end the
+assignment with `paperclip_grok_finish`. Pass the report tool’s request ID as
+`reportRequestId` and a different, stable `requestId` for the finish. Paperclip
+looks up the exact saved report on that assignment and Runner validates it.
+Older clients can still pass the exact `completionReport` as `result` instead.
+If delivery is uncertain, check the finish request ID before retrying.
+
 ## Recovery and stop
 
 Inspect a rejected delivery before using **Retry rejected delivery**. An uncertain
