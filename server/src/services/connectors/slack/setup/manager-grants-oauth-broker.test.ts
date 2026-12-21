@@ -958,5 +958,44 @@ describe("Slack manager OAuth broker pinning", () => {
       defaultMethod: "managed",
       workspaces: [],
     });
+
+    // 3. Cached/unconfirmed active status (confirmed: false) or non-active suspended status keeps defaultMethod "managed".
+    running = true;
+    const unconfirmedStatusResponses = [
+      {
+        configured: true,
+        status: "active",
+        confirmed: false,
+        brokerBaseUrl: "https://slack-broker.example.test",
+        capabilities: [],
+        slackManagerAppId: null,
+      },
+      {
+        configured: true,
+        status: "suspended",
+        confirmed: true,
+        brokerBaseUrl: "https://slack-broker.example.test",
+        capabilities: [],
+        slackManagerAppId: null,
+      },
+    ];
+    for (const statusResponse of unconfirmedStatusResponses) {
+      const cachedWorkerManager = {
+        isRunning: (id: string) => id === PLUGIN_A_ID,
+        getWorker: (id: string) =>
+          id === PLUGIN_A_ID ? { supportedMethods: ["getOAuthBrokerStatus"] } : undefined,
+        call: async (_pluginId: string, method: string) => {
+          if (method === "getOAuthBrokerStatus") return statusResponse;
+          throw new Error(`Unexpected RPC ${method}`);
+        },
+      } as unknown as PluginWorkerManager;
+      registerDbPluginWorkerManager(fakeDb, cachedWorkerManager);
+      expect(await grants.defaultMethod(COMPANY_ID)).toBe("managed");
+      expect(await grants.choices(COMPANY_ID, ACTOR)).toEqual({
+        managedAvailable: false,
+        defaultMethod: "managed",
+        workspaces: [],
+      });
+    }
   });
 });

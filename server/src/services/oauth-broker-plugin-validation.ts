@@ -324,11 +324,12 @@ export function normalizeStatusResult(raw: unknown): NormalizedBrokerStatus {
     });
   }
 
+  const transientFailure = raw.transientFailure === true;
   return {
     configured: raw.configured,
     status,
-    confirmed: raw.confirmed === true,
-    transientFailure: raw.transientFailure === true,
+    confirmed: raw.confirmed === undefined ? (!transientFailure && status === "active") : raw.confirmed === true,
+    transientFailure,
     brokerBaseUrl,
     brokerOrigin,
     capabilities,

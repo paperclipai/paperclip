@@ -397,7 +397,7 @@ function createPluginOAuthBrokerAdapter(input: {
     async readCapabilities(): Promise<{ profiles: PaperclipCloudConnectorProfileId[]; confirmed: boolean }> {
       try {
         const status = await readLiveStatus();
-        const confirmed = status.confirmed || (!status.transientFailure && status.status === "active");
+        const confirmed = status.configured && status.status === "active" && !status.transientFailure && status.confirmed;
         return { profiles: status.capabilities, confirmed };
       } catch {
         return { profiles: lastStatus?.capabilities ?? [], confirmed: false };
