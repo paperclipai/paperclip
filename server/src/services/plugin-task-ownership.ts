@@ -6,6 +6,7 @@ import { nativeSha256 } from "./native-runtime/canonical.js";
 import { lockSourceRecoveryCoordinators } from "./native-runtime/native-source-recovery-ownership.js";
 import { resolveReusableLeaseChainLatest, retiredReusableLeasePredecessors } from "./environment-lease-handoff.js";
 import { resolvePluginTaskResume } from "./plugin-task-resume.js";
+import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import type { PluginTaskDescription } from "./environment-task-runtime.js";
 
 type OwnershipOperation = Extract<PluginEnvironmentTaskOperation, { kind: "ensure_ownership" }>;
@@ -374,6 +375,59 @@ function assertAttachedTargetLease(
   if (!matchesAttachedPortableTaskIdentity(target, input.identity, input.runId)) return unavailable("attached_identity_mismatch");
 }
 
+const TERMINAL_RUN_STATUSES = ["succeeded", "interrupted", "failed", "cancelled", "timed_out"];
+
+async function assertSameRunResumedRootLineage(
+  db: Db,
+  target: Lease,
+  anchor: Lease,
+  resumeFrom: string,
+  priorIdentity: { runnerInstanceId: string; environmentLeaseId: string; runId: string; normalizedSessionId: string },
+) {
+  const [runs, priorRunLeases] = await Promise.all([
+    db.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, target.companyId),
+      inArray(heartbeatRuns.id, [priorIdentity.runId, target.heartbeatRunId!]),
+    )),
+    db.select().from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, target.companyId),
+      eq(environmentLeases.heartbeatRunId, priorIdentity.runId),
+    )),
+  ]);
+  const oldRun = runs.find(run => run.id === priorIdentity.runId);
+  const targetRun = runs.find(run => run.id === target.heartbeatRunId);
+  if (!oldRun || !targetRun || oldRun.id === targetRun.id ||
+      !TERMINAL_RUN_STATUSES.includes(oldRun.status) || targetRun.status !== "running" ||
+      oldRun.agentId !== targetRun.agentId) {
+    return unavailable("resumed_lineage_unverified");
+  }
+  const candidates = priorRunLeases.filter(lease => {
+    const saved = object(lease.metadata?.runnerTaskIdentity);
+    return lease.id !== target.id && lease.id !== anchor.id &&
+      lease.metadata?.portableTaskSuccessor === undefined &&
+      saved.runnerId === priorIdentity.runnerInstanceId && saved.leaseId === priorIdentity.environmentLeaseId &&
+      saved.sessionId === priorIdentity.normalizedSessionId && saved.runId === priorIdentity.runId &&
+      !priorRunLeases.some(successor =>
+        successor.id !== target.id && successor.id !== anchor.id &&
+        successor.metadata?.runnerTaskResumeFrom === lease.providerLeaseId);
+  });
+  if (candidates.length !== 1) return unavailable("resumed_lineage_unverified");
+  const old = candidates[0]!;
+  if (old.providerLeaseId !== resumeFrom || old.providerLeaseId === target.providerLeaseId ||
+      old.metadata?.driver !== "plugin" || target.metadata?.driver !== "plugin" ||
+      old.provider !== target.provider ||
+      old.metadata?.pluginId !== target.metadata?.pluginId ||
+      old.metadata?.driverKey !== target.metadata?.driverKey ||
+      old.issueId !== target.issueId || old.executionWorkspaceId !== target.executionWorkspaceId ||
+      !old.environmentId || old.environmentId !== target.environmentId) {
+    return unavailable("resumed_lineage_unverified");
+  }
+  const otherLeases = priorRunLeases.filter(lease => lease.id !== target.id && lease.id !== anchor.id);
+  if (otherLeases.length === 0 || !otherLeases.every(lease => hasRemoteTerminationReceipt(lease))) {
+    return unavailable("resumed_lineage_unverified");
+  }
+}
+
 async function assertResumedTaskLineage(
   db: Db,
   target: Lease,
@@ -423,9 +477,12 @@ async function assertResumedTaskLineage(
     : owned;
   if (selected?.length !== 1) return unavailable("resumed_lineage_unverified");
   const priorRunId = selected[0]!.runId as string;
+  const priorIdentity = { runnerInstanceId, environmentLeaseId, runId: priorRunId, normalizedSessionId };
+  if (anchor.id !== target.id && priorRunId === anchor.heartbeatRunId) {
+    return assertSameRunResumedRootLineage(db, target, anchor, resumeFrom, priorIdentity);
+  }
   const resumed = await resolvePluginTaskResume(db, {
-    companyId: input.companyId, leaseId: target.id, inspectCheckpoint: true,
-    priorIdentity: { runnerInstanceId, environmentLeaseId, runId: priorRunId, normalizedSessionId },
+    companyId: input.companyId, leaseId: target.id, inspectCheckpoint: true, priorIdentity,
   }).catch(() => undefined);
   if (resumed !== resumeFrom) return unavailable("resumed_lineage_unverified");
 }
