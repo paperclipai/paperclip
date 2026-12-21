@@ -14,7 +14,6 @@ import {
   type PluginWebhookBrokerLeaseEventsResult,
 } from "@paperclipai/plugin-sdk";
 import { logger } from "../middleware/logger.js";
-import { cloudStackAuthConfigFromEnv, type CloudStackEnvironment } from "./cloud-stack-jws.js";
 import {
   hasManagedPluginEnabledCompaniesScope,
   isManagedAutoInstalledPlugin,
@@ -32,8 +31,14 @@ import {
   redactWebhookBrokerRpcPayload,
 } from "./webhook-broker-errors.js";
 import { verifyPluginLeasedEventAuthenticity } from "./webhook-broker-event-auth.js";
+import {
+  getCachedPluginBrokerIdentity,
+  readFallbackIdentity,
+  resolvePluginBrokerIdentity,
+  type WebhookBrokerIdentity,
+} from "./webhook-broker-identity.js";
 
-export { normalizeWebhookBrokerError, redactWebhookBrokerRpcPayload };
+export { normalizeWebhookBrokerError, redactWebhookBrokerRpcPayload, type WebhookBrokerIdentity };
 
 export const WEBHOOK_BROKER_DEFAULT_TIMEOUT_MS = 15_000;
 export const WEBHOOK_BROKER_MIN_TIMEOUT_MS = 100;
@@ -44,11 +49,6 @@ export type WebhookBrokerMethodName =
   | "leaseBrokerEvents"
   | "acknowledgeBrokerEvents"
   | "runChannelBrokerOperation";
-
-export type WebhookBrokerIdentity = Readonly<{
-  instanceId: string;
-  environment: CloudStackEnvironment;
-}>;
 
 export interface AuthorizedWebhookBrokerPlugin {
   pluginId: string;
@@ -84,6 +84,7 @@ export interface WebhookBrokerConnector {
   readonly processToken: symbol | null;
   readonly managed: boolean;
   instanceIdentity: () => WebhookBrokerIdentity;
+  ensureIdentity: () => Promise<WebhookBrokerIdentity | null>;
   eventWakeVersion: () => 1 | null;
   setWebhookBinding(values: {
     subject: string;
@@ -150,7 +151,6 @@ export interface WebhookBrokerConnector {
   }): Promise<unknown>;
 }
 
-const VALID_ENVIRONMENTS = new Set<CloudStackEnvironment>(["development", "test", "staging", "production"]);
 const VALID_EVENT_PROVIDERS = new Set(["github", "slack", "imessage-photon"]);
 
 export function isOperatorTrustedWebhookBrokerPlugin(
@@ -198,38 +198,6 @@ function badBrokerResponse(): PaperclipCloudConnectorError {
     "Webhook broker plugin returned an invalid response",
     "CONNECTOR_BAD_RESPONSE",
   );
-}
-
-function parseBrokerIdentity(value: unknown): WebhookBrokerIdentity | null {
-  if (!isRecord(value)) return null;
-  const instanceId = value.instanceId;
-  const environment = value.environment;
-  if (
-    typeof instanceId !== "string"
-    || instanceId.length === 0
-    || instanceId.length > 200
-    || typeof environment !== "string"
-    || !VALID_ENVIRONMENTS.has(environment as CloudStackEnvironment)
-  ) {
-    return null;
-  }
-  return Object.freeze({
-    instanceId,
-    environment: environment as CloudStackEnvironment,
-  });
-}
-
-function readFallbackIdentity(env: NodeJS.ProcessEnv): WebhookBrokerIdentity | null {
-  try {
-    const config = cloudStackAuthConfigFromEnv(env);
-    if (!config) return null;
-    return Object.freeze({
-      instanceId: config.instanceId,
-      environment: config.environment,
-    });
-  } catch {
-    return null;
-  }
 }
 
 function validateLeasedEvent(value: unknown): {
@@ -566,6 +534,7 @@ export function createWebhookBrokerConnectorFromPlugin(
   options: {
     env?: NodeJS.ProcessEnv;
     timeoutMs?: number;
+    channel?: WebhookBrokerChannel;
     initialIdentity?: WebhookBrokerIdentity | null;
     now?: () => Date;
   } = {},
@@ -573,8 +542,19 @@ export function createWebhookBrokerConnectorFromPlugin(
   const env = options.env ?? process.env;
   const timeoutMs = clampTimeoutMs(options.timeoutMs);
   const now = options.now ?? (() => new Date());
-  let cachedIdentity: WebhookBrokerIdentity | null = options.initialIdentity ?? readFallbackIdentity(env);
+  const cachedOnCreate = options.initialIdentity !== undefined
+    ? options.initialIdentity
+    : getCachedPluginBrokerIdentity(plugin, options.channel, now().getTime()).identity;
+  let cachedIdentity: WebhookBrokerIdentity | null = cachedOnCreate ?? readFallbackIdentity(env);
   let trackedEventWakeVersion: 1 | null = null;
+  const runChannelOp = (
+    channel: WebhookBrokerChannel,
+    subject: string,
+    companyId: string,
+    operation: Record<string, unknown>,
+  ) => callBrokerWithTimeout(plugin, "runChannelBrokerOperation", { channel, subject, companyId, operation }, timeoutMs, channel);
+  const checkChannelAvailable = async (channel: WebhookBrokerChannel) =>
+    parseAvailabilityResult(await runChannelOp(channel, "instance-capabilities", "instance-capabilities", { kind: "availability" }));
 
   return {
     pluginId: plugin.pluginId,
@@ -583,7 +563,8 @@ export function createWebhookBrokerConnectorFromPlugin(
     managed: plugin.managed,
     instanceIdentity(): WebhookBrokerIdentity {
       if (!cachedIdentity) {
-        cachedIdentity = readFallbackIdentity(env);
+        cachedIdentity = getCachedPluginBrokerIdentity(plugin, options.channel, now().getTime()).identity
+          ?? readFallbackIdentity(env);
       }
       if (!cachedIdentity) {
         throw new PaperclipCloudConnectorError(
@@ -592,6 +573,12 @@ export function createWebhookBrokerConnectorFromPlugin(
         );
       }
       return cachedIdentity;
+    },
+    async ensureIdentity(): Promise<WebhookBrokerIdentity | null> {
+      if (options.initialIdentity) return options.initialIdentity;
+      const probed = await probePluginBrokerIdentity(plugin, env, timeoutMs, options.channel, now);
+      if (probed) cachedIdentity = probed;
+      return cachedIdentity ?? readFallbackIdentity(env);
     },
     eventWakeVersion(): 1 | null {
       return trackedEventWakeVersion;
@@ -708,49 +695,15 @@ export function createWebhookBrokerConnectorFromPlugin(
       return { acknowledged: raw.acknowledged, formReceipts };
     },
     async slackEventsAvailable(): Promise<boolean> {
-      const raw = await callBrokerWithTimeout(
-        plugin,
-        "runChannelBrokerOperation",
-        {
-          channel: "slack-events",
-          subject: "instance-capabilities",
-          companyId: "instance-capabilities",
-          operation: { kind: "availability" },
-        },
-        timeoutMs,
-        "slack-events",
-      );
-      return parseAvailabilityResult(raw);
+      return await checkChannelAvailable("slack-events");
     },
     async slackEventEnrollment(values): Promise<unknown> {
       assertOperatorTrustedForSecretOperation(plugin, "slack-events", values.enrollment);
-      return await callBrokerWithTimeout(
-        plugin,
-        "runChannelBrokerOperation",
-        {
-          channel: "slack-events",
-          subject: values.subject,
-          companyId: values.companyId,
-          operation: { kind: "enrollment", enrollment: values.enrollment },
-        },
-        timeoutMs,
-        "slack-events",
-      );
+      return await runChannelOp("slack-events", values.subject, values.companyId, { kind: "enrollment", enrollment: values.enrollment });
     },
     async slackFormOperation(values): Promise<unknown> {
       assertOperatorTrustedForSecretOperation(plugin, "slack-forms", values.operation);
-      const raw = await callBrokerWithTimeout(
-        plugin,
-        "runChannelBrokerOperation",
-        {
-          channel: "slack-forms",
-          subject: values.subject,
-          companyId: values.companyId,
-          operation: values.operation,
-        },
-        timeoutMs,
-        "slack-forms",
-      );
+      const raw = await runChannelOp("slack-forms", values.subject, values.companyId, values.operation);
       if (!isRecord(raw)) throw badBrokerResponse();
       if (values.operation.kind === "receipt" && values.operation.refreshAckReceipt !== undefined) {
         if (
@@ -784,104 +737,55 @@ export function createWebhookBrokerConnectorFromPlugin(
       }
       return raw;
     },
-    async githubAppsAvailable(): Promise<boolean> {
-      const raw = await callBrokerWithTimeout(
-        plugin,
-        "runChannelBrokerOperation",
-        {
-          channel: "github-app",
-          subject: "instance-capabilities",
-          companyId: "instance-capabilities",
-          operation: { kind: "availability" },
-        },
-        timeoutMs,
-        "github-app",
-      );
-      return parseAvailabilityResult(raw);
+    githubAppsAvailable(): Promise<boolean> {
+      return checkChannelAvailable("github-app");
     },
     async githubApp(values): Promise<GitHubAppCloudState> {
       assertOperatorTrustedForSecretOperation(plugin, "github-app", values.binding);
-      const raw = await callBrokerWithTimeout(
-        plugin,
-        "runChannelBrokerOperation",
-        {
-          channel: "github-app",
-          subject: values.subject,
-          companyId: values.companyId,
-          operation: { kind: "binding", binding: values.binding },
-        },
-        timeoutMs,
-        "github-app",
-      );
+      const raw = await runChannelOp("github-app", values.subject, values.companyId, { kind: "binding", binding: values.binding });
       if (!isRecord(raw)) throw badBrokerResponse();
       return raw as unknown as GitHubAppCloudState;
     },
     async claimGitHubApp(values): Promise<Record<string, unknown>> {
-      const raw = await callBrokerWithTimeout(
-        plugin,
-        "runChannelBrokerOperation",
-        {
-          channel: "github-app",
-          subject: values.subject,
-          companyId: values.companyId,
-          operation: {
-            kind: "claim",
-            claimId: values.claimId,
-            redemptionId: values.redemptionId,
-          },
-        },
-        timeoutMs,
-        "github-app",
-      );
+      const raw = await runChannelOp("github-app", values.subject, values.companyId, {
+        kind: "claim",
+        claimId: values.claimId,
+        redemptionId: values.redemptionId,
+      });
       if (!isRecord(raw)) throw badBrokerResponse();
       return raw;
     },
-    async photonReceiverAvailable(): Promise<boolean> {
-      const raw = await callBrokerWithTimeout(
-        plugin,
-        "runChannelBrokerOperation",
-        {
-          channel: "photon-receiver",
-          subject: "instance-capabilities",
-          companyId: "instance-capabilities",
-          operation: { kind: "availability" },
-        },
-        timeoutMs,
-        "photon-receiver",
-      );
-      return parseAvailabilityResult(raw);
+    photonReceiverAvailable(): Promise<boolean> {
+      return checkChannelAvailable("photon-receiver");
     },
     async photonReceiverOperation(values): Promise<unknown> {
       assertOperatorTrustedForSecretOperation(plugin, "photon-receiver", values.operation);
-      const raw = await callBrokerWithTimeout(
-        plugin,
-        "runChannelBrokerOperation",
-        {
-          channel: "photon-receiver",
-          subject: values.subject,
-          companyId: values.companyId,
-          operation: values.operation,
-        },
-        timeoutMs,
-        "photon-receiver",
-      );
+      const raw = await runChannelOp("photon-receiver", values.subject, values.companyId, values.operation);
       if (!isRecord(raw)) throw badBrokerResponse();
       return raw;
     },
   };
 }
 
-async function resolvePluginBrokerIdentity(
+async function probePluginBrokerIdentity(
   plugin: AuthorizedWebhookBrokerPlugin,
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
   channel?: WebhookBrokerChannel,
+  now?: () => Date,
 ): Promise<WebhookBrokerIdentity | null> {
-  if (workerSupportsMethod(plugin.workerManager, plugin.pluginId, "runChannelBrokerOperation")) {
-    const probeChannel: WebhookBrokerChannel =
-      channel ?? plugin.manifest.webhookBroker?.channels?.[0] ?? "slack-events";
-    try {
-      const raw = await callBrokerWithTimeout(
+  return resolvePluginBrokerIdentity(plugin, {
+    env,
+    timeoutMs,
+    channel,
+    now,
+    supportsChannelBrokerOperation: workerSupportsMethod(
+      plugin.workerManager,
+      plugin.pluginId,
+      "runChannelBrokerOperation",
+    ),
+    callIdentityProbe: (probeChannel, probeTimeoutMs) =>
+      callBrokerWithTimeout(
         plugin,
         "runChannelBrokerOperation",
         {
@@ -890,16 +794,10 @@ async function resolvePluginBrokerIdentity(
           companyId: "instance-identity",
           operation: { kind: "identity" },
         },
-        Math.min(timeoutMs, 5_000),
+        probeTimeoutMs,
         "identity",
-      );
-      const parsed = parseBrokerIdentity(raw);
-      if (parsed) return parsed;
-    } catch {
-      // Fall back to host environment identity when the plugin does not implement identity probing.
-    }
-  }
-  return readFallbackIdentity(env);
+      ),
+  });
 }
 
 export async function resolveInstanceWebhookBrokerConnector(
@@ -913,8 +811,14 @@ export async function resolveInstanceWebhookBrokerConnector(
   if (!plugin) return null;
   const env = options.env ?? process.env;
   const timeoutMs = clampTimeoutMs(options.timeoutMs);
-  const initialIdentity = await resolvePluginBrokerIdentity(plugin, env, timeoutMs, options.channel);
-  return createWebhookBrokerConnectorFromPlugin(plugin, { env, timeoutMs, initialIdentity, now: options.now });
+  const initialIdentity = await probePluginBrokerIdentity(plugin, env, timeoutMs, options.channel, options.now);
+  return createWebhookBrokerConnectorFromPlugin(plugin, {
+    env,
+    timeoutMs,
+    channel: options.channel,
+    initialIdentity,
+    now: options.now,
+  });
 }
 
 export async function resolveCompanyWebhookBrokerConnector(
@@ -929,16 +833,26 @@ export async function resolveCompanyWebhookBrokerConnector(
   if (!plugin) return null;
   const env = options.env ?? process.env;
   const timeoutMs = clampTimeoutMs(options.timeoutMs);
-  const initialIdentity = await resolvePluginBrokerIdentity(plugin, env, timeoutMs, options.channel);
-  return createWebhookBrokerConnectorFromPlugin(plugin, { env, timeoutMs, initialIdentity, now: options.now });
+  const initialIdentity = await probePluginBrokerIdentity(plugin, env, timeoutMs, options.channel, options.now);
+  return createWebhookBrokerConnectorFromPlugin(plugin, {
+    env,
+    timeoutMs,
+    channel: options.channel,
+    initialIdentity,
+    now: options.now,
+  });
 }
 
-export async function listCompanyScopedWebhookBrokerConnectors(
+/**
+ * Discover company-scoped (non-managed) authorized webhook broker plugins
+ * without performing any worker RPC identity probes.
+ */
+export async function listCompanyScopedWebhookBrokerPlugins(
   db: Db,
-  options: Omit<ResolveWebhookBrokerOptions, "companyId" | "requireOperatorTrusted"> & {
+  options: Omit<ResolveWebhookBrokerOptions, "companyId" | "requireOperatorTrusted" | "timeoutMs" | "now"> & {
     excludePluginId?: string;
   } = {},
-): Promise<Array<{ companyId: string; connector: WebhookBrokerConnector }>> {
+): Promise<Array<{ companyId: string; plugin: AuthorizedWebhookBrokerPlugin }>> {
   const workerManager = options.workerManager !== undefined
     ? options.workerManager
     : getRegisteredPluginWorkerManager(db);
@@ -965,21 +879,56 @@ export async function listCompanyScopedWebhookBrokerConnectors(
     .select({ companyId: pluginConfig.companyId })
     .from(pluginConfig)
     .where(inArray(pluginConfig.pluginId, nonManagedIds));
-  const companyIds = [...new Set(configRows.map((row) => row.companyId).filter((id): id is string => typeof id === "string" && id.length > 0))].sort();
+  const companyIds = [...new Set(
+    configRows.map((row) => row.companyId).filter((id): id is string => typeof id === "string" && id.length > 0),
+  )].sort();
 
-  const resolved: Array<{ companyId: string; connector: WebhookBrokerConnector }> = [];
-  for (const companyId of companyIds) {
-    const connector = await resolveCompanyWebhookBrokerConnector(db, companyId, {
-      channel: options.channel,
-      method: options.method,
-      workerManager,
-      env,
-      timeoutMs: options.timeoutMs,
-      now: options.now,
-    });
-    if (connector && !connector.managed && connector.pluginId !== options.excludePluginId) {
-      resolved.push({ companyId, connector });
-    }
-  }
-  return resolved;
+  const resolved = await Promise.all(
+    companyIds.map(async (companyId) => {
+      const plugin = await resolveAuthorizedWebhookBrokerPlugin(db, {
+        companyId,
+        channel: options.channel,
+        method: options.method,
+        workerManager,
+        env,
+      });
+      if (plugin && !plugin.managed && plugin.pluginId !== options.excludePluginId) {
+        return { companyId, plugin };
+      }
+      return null;
+    }),
+  );
+  return resolved.filter((entry): entry is { companyId: string; plugin: AuthorizedWebhookBrokerPlugin } => entry !== null);
+}
+
+export async function listCompanyScopedWebhookBrokerConnectors(
+  db: Db,
+  options: Omit<ResolveWebhookBrokerOptions, "companyId" | "requireOperatorTrusted"> & {
+    excludePluginId?: string;
+    cachedConnectors?: ReadonlyMap<string, WebhookBrokerConnector>;
+  } = {},
+): Promise<Array<{ companyId: string; connector: WebhookBrokerConnector }>> {
+  const discovered = await listCompanyScopedWebhookBrokerPlugins(db, options);
+  if (discovered.length === 0) return [];
+  const env = options.env ?? process.env;
+  const timeoutMs = clampTimeoutMs(options.timeoutMs);
+  return Promise.all(
+    discovered.map(async ({ companyId, plugin }) => {
+      const cached = options.cachedConnectors?.get(companyId);
+      if (cached && cached.pluginId === plugin.pluginId && cached.processToken === plugin.processToken) {
+        return { companyId, connector: cached };
+      }
+      const initialIdentity = await probePluginBrokerIdentity(plugin, env, timeoutMs, options.channel, options.now);
+      return {
+        companyId,
+        connector: createWebhookBrokerConnectorFromPlugin(plugin, {
+          env,
+          timeoutMs,
+          channel: options.channel,
+          initialIdentity,
+          now: options.now,
+        }),
+      };
+    }),
+  );
 }

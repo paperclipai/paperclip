@@ -18,6 +18,7 @@ import {
   type PaperclipCloudConnector,
   type SealedConnectorEvents,
 } from "./paperclip-cloud-connector.js";
+import type { WebhookBrokerIdentity } from "./webhook-broker-identity.js";
 import { logger } from "../middleware/logger.js";
 
 export type LeasedEvent = SealedConnectorEvents["events"][number];
@@ -25,7 +26,9 @@ export type LeasedEvent = SealedConnectorEvents["events"][number];
 export type EventBrokerConnector = Pick<
   PaperclipCloudConnector,
   "leaseEvents" | "acknowledgeEvents" | "acknowledgeEventsWithReceipts" | "eventWakeVersion" | "instanceIdentity"
->;
+> & {
+  ensureIdentity?: () => Promise<WebhookBrokerIdentity | null>;
+};
 
 export type GitHubBinding = {
   id: string;
@@ -451,6 +454,11 @@ export async function resolveDrainConsumerIdentity(
   }
 
   if (!identity) {
+    // Only probe plugin identity lazily when a drain actually needs retained
+    // Slack-form or Photon consumer discovery (never during plan discovery or backoff).
+    if (connector.ensureIdentity) {
+      await connector.ensureIdentity();
+    }
     try {
       const retained = await readSlackFormRetainedConsumer(db, connector, filterOpts);
       identity = retained.owner;
@@ -557,7 +565,7 @@ export type NegotiationTarget =
 
 export type NegotiationPass = {
   id: number;
-  activeLeaseDrain: DrainTarget | null;
+  activeLeaseDrains: Set<DrainTarget>;
 };
 
 type Negotiation = {
@@ -607,7 +615,7 @@ export function createEventWakeNegotiator(deps: {
       return false;
     },
     beginPass(): NegotiationPass {
-      const pass: NegotiationPass = { id: ++passSequence, activeLeaseDrain: null };
+      const pass: NegotiationPass = { id: ++passSequence, activeLeaseDrains: new Set() };
       activePass = pass;
       return pass;
     },
@@ -691,8 +699,10 @@ export function createEventWakeNegotiator(deps: {
         target = { kind: "global", connector };
         targetKey = "global";
       }
-      const activeLease = activePass?.activeLeaseDrain;
-      const pass = activeLease && matchesDrain(target, activeLease) ? activePass!.id : passSequence + 1;
+      const isActiveLease = activePass
+        ? [...activePass.activeLeaseDrains].some((drain) => matchesDrain(target, drain))
+        : false;
+      const pass = isActiveLease ? activePass!.id : passSequence + 1;
       const key = `${pass}:${targetKey}`;
       const existing = negotiations.get(key);
       if (existing) return existing.promise;

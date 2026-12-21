@@ -394,7 +394,7 @@ describe("githubConnectionEventService multi-transport drains, wake enrollment, 
       });
       const result = await service.pollOnce();
       expect(result).toEqual({ leased: 4, processed: 2, duplicate: 0, ignored: 0, failed: 2 });
-      expect(delivered).toEqual([`${COMPANY_A}:${ENDPOINT_A}`, `${COMPANY_B}:${ENDPOINT_B}`]);
+      expect([...delivered].sort()).toEqual([`${COMPANY_A}:${ENDPOINT_A}`, `${COMPANY_B}:${ENDPOINT_B}`]);
       expect(pluginAcks).toEqual([["evt_plugin_a"]]);
       expect(legacyAcks).toEqual([["evt_legacy_b"]]);
     } finally {
@@ -751,5 +751,221 @@ describe("githubConnectionEventService multi-transport drains, wake enrollment, 
     await service.pollOnce();
     expect(leaseCalls).toEqual({ a: 2, b: 2 });
     expect(service.nextPollAt()).toBeNull();
+  });
+
+  it("retains per-drain retry deadlines (with and without retryAt) when push-wake acknowledgement fails on a secondary drain", async () => {
+    let time = Date.parse("2099-07-02T00:00:00.000Z");
+    const retryAt = time + 25_000;
+    const signer = makeSigner("inst_ack_sec", Math.floor(time / 1000));
+    const pluginA = {
+      id: "plug-ack-a",
+      pluginKey: COMPANY_PLUGIN_A_KEY,
+      status: "ready",
+      manifestJson: makeManifest(COMPANY_PLUGIN_A_KEY, ["github-app"]),
+    };
+    const pluginB = {
+      id: "plug-ack-b",
+      pluginKey: COMPANY_PLUGIN_B_KEY,
+      status: "ready",
+      manifestJson: makeManifest(COMPANY_PLUGIN_B_KEY, ["github-app"]),
+    };
+    const db = makeFakeDb({
+      pluginRows: [pluginA, pluginB],
+      pluginConfigs: [
+        { pluginId: "plug-ack-a", companyId: COMPANY_A },
+        { pluginId: "plug-ack-b", companyId: COMPANY_B },
+      ],
+      endpoints: [
+        { id: ENDPOINT_A, companyId: COMPANY_A, provider: "github", status: "active", setup: { github: { cloudRegistrationId: "reg_a" } } },
+        { id: ENDPOINT_B, companyId: COMPANY_B, provider: "github", status: "active", setup: { github: { cloudRegistrationId: "reg_b" } } },
+      ],
+    });
+
+    const evtA = makeBotEvent("evt_sec_ack_a", "reg_a", new Date(time).toISOString());
+    let ackAttemptsA = 0;
+    const leaseCalls = { a: 0, b: 0 };
+    const workerManager = createWorkerManager(["plug-ack-a", "plug-ack-b"], async (id, method, params) => {
+      if (method === "runChannelBrokerOperation") {
+        return { instanceId: "inst_ack_sec", environment: "production" };
+      }
+      if (method === "leaseBrokerEvents") {
+        if (id === "plug-ack-a") {
+          leaseCalls.a += 1;
+          const leaseId = `lease-a-${leaseCalls.a}`;
+          return {
+            leaseId,
+            eventWakeVersion: 1,
+            events: [{ ...evtA, brokerEventJws: signer.signEvent(evtA, leaseId) }],
+          };
+        }
+        leaseCalls.b += 1;
+        return { leaseId: `lease-b-${leaseCalls.b}`, eventWakeVersion: 1, events: [] };
+      }
+      if (method === "acknowledgeBrokerEvents") {
+        if (id === "plug-ack-a") {
+          ackAttemptsA += 1;
+          if (ackAttemptsA === 1) {
+            throw new JsonRpcCallError({
+              code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+              message: "ack rate limited",
+              data: { status: 429, brokerReason: "RATE_LIMITED", retryAt },
+            });
+          }
+          if (ackAttemptsA === 2) {
+            throw new JsonRpcCallError({
+              code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+              message: "ack transient failure",
+              data: { status: 500 },
+            });
+          }
+        }
+        return { acknowledged: (params as { deliveryIds: string[] }).deliveryIds.length };
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+
+    const unregister = registerGitHubBotCloudIngress(db, async () => {});
+    try {
+      const service = githubConnectionEventService(db, {
+        pluginWorkerManager: workerManager,
+        env: signer.env,
+        now: () => new Date(time),
+        random: () => 0.5,
+      });
+
+      // Pass 1: push-wake lease succeeds (setting nextPollAt = Infinity), then ack fails WITH retryAt
+      await service.pollOnce();
+      expect(leaseCalls).toEqual({ a: 1, b: 1 });
+      expect(service.nextPollAt()).toBe(retryAt);
+
+      // Interim wake from Company B does not hammer Company A before retryAt
+      time += 5_000;
+      await service.pollOnce({ forDelivery: true });
+      expect(leaseCalls).toEqual({ a: 1, b: 2 });
+      expect(service.nextPollAt()).toBe(retryAt);
+
+      // Pass 2 at retryAt: push-wake lease succeeds, then ack fails WITHOUT retryAt -> backoff recorded (3_750ms at random=0.5)
+      time = retryAt;
+      await service.pollOnce();
+      expect(leaseCalls).toEqual({ a: 2, b: 2 });
+      const secondDeadline = retryAt + 3_750;
+      expect(service.nextPollAt()).toBe(secondDeadline);
+
+      // Pass 3 at backoff deadline: ack succeeds -> worker goes idle (null)
+      time = secondDeadline;
+      await service.pollOnce();
+      expect(leaseCalls).toEqual({ a: 3, b: 2 });
+      expect(service.nextPollAt()).toBeNull();
+    } finally {
+      unregister();
+    }
+  });
+
+  it("retains primary drain retry deadline (with and without retryAt) when push-wake acknowledgement fails while secondary drains exist", async () => {
+    let time = Date.parse("2099-07-03T00:00:00.000Z");
+    const retryAt = time + 22_000;
+    const signer = makeSigner("inst_ack_pri", Math.floor(time / 1000));
+    const managedRow = {
+      id: "plug-managed",
+      pluginKey: MANAGED_PLUGIN_KEY,
+      status: "ready",
+      manifestJson: makeManifest(MANAGED_PLUGIN_KEY, ["github-app"]),
+    };
+    const companyBRow = {
+      id: "plug-company-b",
+      pluginKey: COMPANY_PLUGIN_B_KEY,
+      status: "ready",
+      manifestJson: makeManifest(COMPANY_PLUGIN_B_KEY, ["github-app"]),
+    };
+    const db = makeFakeDb({
+      pluginRows: [managedRow, companyBRow],
+      companySettings: [{ pluginId: "plug-managed", companyId: COMPANY_B, enabled: false }],
+      pluginConfigs: [{ pluginId: "plug-company-b", companyId: COMPANY_B }],
+      endpoints: [
+        { id: ENDPOINT_A, companyId: COMPANY_A, provider: "github", status: "active", setup: { github: { cloudRegistrationId: "reg_a" } } },
+        { id: ENDPOINT_B, companyId: COMPANY_B, provider: "github", status: "active", setup: { github: { cloudRegistrationId: "reg_b" } } },
+      ],
+    });
+
+    const evtA = makeBotEvent("evt_pri_ack_a", "reg_a", new Date(time).toISOString());
+    const evtB = makeBotEvent("evt_sec_ok_b", "reg_b", new Date(time).toISOString());
+    let primaryAckAttempts = 0;
+    let primaryLeaseCalls = 0;
+    const secondaryAcks: string[][] = [];
+    const workerManager = createWorkerManager(["plug-managed", "plug-company-b"], async (id, method, params) => {
+      if (method === "runChannelBrokerOperation") {
+        return { instanceId: "inst_ack_pri", environment: "production" };
+      }
+      if (method === "leaseBrokerEvents") {
+        if (id === "plug-managed") {
+          primaryLeaseCalls += 1;
+          const leaseId = `lease-pri-${primaryLeaseCalls}`;
+          return {
+            leaseId,
+            eventWakeVersion: 1,
+            events: [{ ...evtA, brokerEventJws: signer.signEvent(evtA, leaseId) }],
+          };
+        }
+        return {
+          leaseId: "lease-sec-b",
+          eventWakeVersion: 1,
+          events: [{ ...evtB, brokerEventJws: signer.signEvent(evtB, "lease-sec-b") }],
+        };
+      }
+      if (method === "acknowledgeBrokerEvents") {
+        const ids = (params as { deliveryIds: string[] }).deliveryIds;
+        if (id === "plug-managed") {
+          primaryAckAttempts += 1;
+          if (primaryAckAttempts === 1) {
+            throw new JsonRpcCallError({
+              code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+              message: "primary ack overloaded",
+              data: { status: 503, retryAt },
+            });
+          }
+          if (primaryAckAttempts === 2) {
+            throw new JsonRpcCallError({
+              code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+              message: "primary ack failure without retryAt",
+              data: { status: 500 },
+            });
+          }
+          return { acknowledged: ids.length };
+        }
+        secondaryAcks.push(ids);
+        return { acknowledged: ids.length };
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+
+    const unregister = registerGitHubBotCloudIngress(db, async () => {});
+    try {
+      const service = githubConnectionEventService(db, {
+        pluginWorkerManager: workerManager,
+        env: managedEnv(signer.env),
+        now: () => new Date(time),
+        random: () => 0.5,
+      });
+
+      // Pass 1: primary push-wake lease succeeds, primary ack fails WITH retryAt; secondary drain succeeds
+      const pass1 = await service.pollOnce();
+      expect(pass1.processed).toBe(1);
+      expect(secondaryAcks).toEqual([["evt_sec_ok_b"]]);
+      expect(service.nextPollAt()).toBe(retryAt);
+
+      // Pass 2 at retryAt: primary push-wake lease succeeds, primary ack fails WITHOUT retryAt -> backoff recorded
+      time = retryAt;
+      await service.pollOnce();
+      const secondDeadline = retryAt + 3_750;
+      expect(service.nextPollAt()).toBe(secondDeadline);
+
+      // Pass 3 at backoff deadline: primary ack succeeds -> idle
+      time = secondDeadline;
+      await service.pollOnce();
+      expect(primaryLeaseCalls).toBe(3);
+      expect(service.nextPollAt()).toBeNull();
+    } finally {
+      unregister();
+    }
   });
 });

@@ -35,10 +35,10 @@ import {
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import {
+  createWebhookBrokerConnectorFromPlugin,
   hasRegisteredWebhookBrokerManager,
-  listCompanyScopedWebhookBrokerConnectors,
+  listCompanyScopedWebhookBrokerPlugins,
   resolveAuthorizedWebhookBrokerPlugin,
-  resolveInstanceWebhookBrokerConnector,
   type WebhookBrokerConnector,
 } from "./webhook-broker-plugin.js";
 import {
@@ -146,21 +146,17 @@ export function githubConnectionEventService(
       || activePluginConnector.pluginId !== plugin.pluginId
       || activePluginConnector.processToken !== plugin.processToken
     ) {
-      const connector = await resolveInstanceWebhookBrokerConnector(db, {
-        method: "leaseBrokerEvents",
-        workerManager: plugin.workerManager,
+      const connector = createWebhookBrokerConnectorFromPlugin(plugin, {
         env: options.env,
         now,
       });
-      activePluginConnector = connector
-        ? {
-            pluginId: plugin.pluginId,
-            pluginKey: plugin.pluginKey,
-            processToken: plugin.processToken,
-            workerManager: plugin.workerManager,
-            connector,
-          }
-        : undefined;
+      activePluginConnector = {
+        pluginId: plugin.pluginId,
+        pluginKey: plugin.pluginKey,
+        processToken: plugin.processToken,
+        workerManager: plugin.workerManager,
+        connector,
+      };
     }
   }
   async function resolveCompanyConnectors(excludePluginId?: string) {
@@ -168,21 +164,28 @@ export function githubConnectionEventService(
       activeCompanyConnectors.clear();
       return [];
     }
-    const discovered = await listCompanyScopedWebhookBrokerConnectors(db, {
-      method: "leaseBrokerEvents", workerManager: options.pluginWorkerManager, env: options.env, now, excludePluginId,
+    const discovered = await listCompanyScopedWebhookBrokerPlugins(db, {
+      method: "leaseBrokerEvents",
+      workerManager: options.pluginWorkerManager,
+      env: options.env,
+      excludePluginId,
     });
     const activeIds = new Set(discovered.map((entry) => entry.companyId));
     for (const companyId of activeCompanyConnectors.keys()) if (!activeIds.has(companyId)) activeCompanyConnectors.delete(companyId);
     const workerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
-    return discovered.map(({ companyId, connector }) => {
+    return discovered.map(({ companyId, plugin }) => {
       const cached = activeCompanyConnectors.get(companyId);
-      if (cached && cached.pluginId === connector.pluginId && cached.processToken === connector.processToken) {
+      if (cached && cached.pluginId === plugin.pluginId && cached.processToken === plugin.processToken) {
         return { companyId, connector: cached.connector };
       }
+      const connector = createWebhookBrokerConnectorFromPlugin(plugin, {
+        env: options.env,
+        now,
+      });
       if (workerManager) {
         activeCompanyConnectors.set(companyId, {
-          pluginId: connector.pluginId,
-          processToken: connector.processToken,
+          pluginId: plugin.pluginId,
+          processToken: plugin.processToken,
           workerManager,
           connector,
         });
@@ -621,37 +624,43 @@ export function githubConnectionEventService(
       let globalError: unknown;
       let hasGlobalError = false;
 
-      if (plan.primary) {
-        if (shouldRunDrain(plan.primary, primaryRetryState)) {
+      const drainTasks: Promise<void>[] = [];
+      if (plan.primary && shouldRunDrain(plan.primary, primaryRetryState)) {
+        const primaryDrain = plan.primary;
+        drainTasks.push((async () => {
           try {
-            mergePollResult(total, await drainConnectorEvents(plan.primary, pass, primaryRetryState, loadSnapshot));
+            mergePollResult(total, await drainConnectorEvents(primaryDrain, pass, primaryRetryState, loadSnapshot));
           } catch (error) {
             hasGlobalError = true;
             globalError = error;
-            negotiator.settleForDrain(pass, plan.primary, error);
+            negotiator.settleForDrain(pass, primaryDrain, error);
             if (plan.secondary.length > 0) {
               logger.warn(
-                { drainKey: plan.primary.key, pluginId: plan.primary.pluginId, err: error },
-                "Global webhook broker lease failed; continuing company-scoped drains",
+                { drainKey: primaryDrain.key, pluginId: primaryDrain.pluginId, err: error },
+                "Global webhook broker drain failed; continuing company-scoped drains",
               );
             }
           }
-        }
+        })());
       }
 
       for (const drain of plan.secondary) {
         const state = retryStateFor(drain);
         if (!shouldRunDrain(drain, state)) continue;
-        try {
-          mergePollResult(total, await drainConnectorEvents(drain, pass, state, loadSnapshot));
-        } catch (error) {
-          negotiator.settleForDrain(pass, drain, error);
-          logger.warn(
-            { drainKey: drain.key, pluginId: drain.pluginId, err: error },
-            "Scoped webhook broker lease failed",
-          );
-        }
+        drainTasks.push((async () => {
+          try {
+            mergePollResult(total, await drainConnectorEvents(drain, pass, state, loadSnapshot));
+          } catch (error) {
+            negotiator.settleForDrain(pass, drain, error);
+            logger.warn(
+              { drainKey: drain.key, pluginId: drain.pluginId, err: error },
+              "Scoped webhook broker drain failed",
+            );
+          }
+        })());
       }
+
+      await Promise.all(drainTasks);
 
       // Reject any negotiation from this pass whose target has no active drain
       // (for example, global connector unavailable or a company without a broker).
@@ -691,170 +700,178 @@ export function githubConnectionEventService(
     loadSnapshot: () => Promise<DrainConsumerSnapshot>,
   ): Promise<GitHubConnectionEventPollResult> {
     const { connector, scope } = drain;
-    const snapshot = await loadSnapshot();
-    const { identity, hasConsumer, bindings, bots } = await resolveDrainConsumerIdentity(
-      db,
-      connector,
-      scope,
-      snapshot,
-      {
-        nowMs: now().getTime(),
-        getNextDiagnosticAt: () => nextEnrollmentDiagnosticAt,
-        setNextDiagnosticAt: (at) => { nextEnrollmentDiagnosticAt = at; },
-      },
-    );
-    if (!identity) {
-      negotiator.settleForDrain(pass, drain, new Error("Connection event consumer is unavailable"));
-      state.nextPollAt = Number.POSITIVE_INFINITY;
-      return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
-    }
-    const first = identity;
-    pass.activeLeaseDrain = drain;
-    let lease: Awaited<ReturnType<PaperclipCloudConnector["leaseEvents"]>>;
     try {
-      lease = await connector.leaseEvents({
-        subject: first.subject,
-        companyId: first.companyId,
-        eventWakeVersion: forcePolling ? 0 : 1,
+      const snapshot = await loadSnapshot();
+      const { identity, hasConsumer, bindings, bots } = await resolveDrainConsumerIdentity(
+        db,
+        connector,
+        scope,
+        snapshot,
+        {
+          nowMs: now().getTime(),
+          getNextDiagnosticAt: () => nextEnrollmentDiagnosticAt,
+          setNextDiagnosticAt: (at) => { nextEnrollmentDiagnosticAt = at; },
+        },
+      );
+      if (!identity) {
+        negotiator.settleForDrain(pass, drain, new Error("Connection event consumer is unavailable"));
+        state.nextPollAt = Number.POSITIVE_INFINITY;
+        return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
+      }
+      const first = identity;
+      pass.activeLeaseDrains.add(drain);
+      let lease: Awaited<ReturnType<PaperclipCloudConnector["leaseEvents"]>>;
+      try {
+        lease = await connector.leaseEvents({
+          subject: first.subject,
+          companyId: first.companyId,
+          eventWakeVersion: forcePolling ? 0 : 1,
+        });
+      } finally {
+        pass.activeLeaseDrains.delete(drain);
+      }
+      recordDrainLeaseSuccess(state, now().getTime(), {
+        hasConsumer,
+        forcePolling,
+        eventWakeVersion: connector.eventWakeVersion?.(),
+        hasBots: bots.length > 0,
+        hadEvents: Boolean(lease),
       });
-    } catch (error) {
-      recordDrainLeaseFailure(state, now().getTime(), error, random, connectionEventLeaseBackoffMs);
-      throw error;
-    } finally {
-      if (pass.activeLeaseDrain === drain) pass.activeLeaseDrain = null;
-    }
-    recordDrainLeaseSuccess(state, now().getTime(), {
-      hasConsumer,
-      forcePolling,
-      eventWakeVersion: connector.eventWakeVersion?.(),
-      hasBots: bots.length > 0,
-      hadEvents: Boolean(lease),
-    });
-    // Settle at the signed response BEFORE any event callback can await this
-    // same handoff. The original service still owns all dispatch and ACK work.
-    negotiator.settleForDrain(pass, drain);
-    if (!lease) {
-      return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
-    }
-    const result: GitHubConnectionEventPollResult = {
-      leased: lease.events.length + (lease.failedEventIds?.length ?? 0),
-      processed: 0,
-      duplicate: 0,
-      ignored: 0,
-      failed: lease.failedEventIds?.length ?? 0,
-    };
-    const acknowledge: string[] = [];
-    const formCompanies = new Map<string, string>();
-    const singleCompanyId = singleScopedCompanyId(scope);
-    const botDispatchOptions = scope.mode === "all"
-      ? undefined
-      : {
-          ...(singleCompanyId ? { expectedCompanyId: singleCompanyId } : {}),
-          isCompanyAllowed: (companyId: string) => companyAllowedInScope(scope, companyId),
-        };
-    for (const event of lease.events) {
-      if (event.provider === "imessage-photon") {
-        if (scope.mode !== "all") {
-          const eventCompanyId = extractScopedEventCompanyId(event);
-          if (!eventCompanyId || !companyAllowedInScope(scope, eventCompanyId)) {
-            logger.warn(
-              { drainKey: drain.key, deliveryId: event.id.slice(0, 200), provider: event.provider },
-              "Rejected cross-company webhook event from scoped broker drain",
-            );
-            result.failed += 1;
-            continue;
-          }
-        }
-        try { await dispatchPhotonCloudEvent(db, event); acknowledge.push(event.id); result.processed += 1; }
-        catch { result.failed += 1; }
-        continue;
+      // Settle at the signed response BEFORE any event callback can await this
+      // same handoff. The original service still owns all dispatch and ACK work.
+      negotiator.settleForDrain(pass, drain);
+      if (!lease) {
+        return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
       }
-      if (event.provider === "slack") {
-        if (scope.mode !== "all") {
-          const eventCompanyId = extractScopedEventCompanyId(event);
-          if (!eventCompanyId || !companyAllowedInScope(scope, eventCompanyId)) {
-            logger.warn(
-              { drainKey: drain.key, deliveryId: event.id.slice(0, 200), provider: event.provider },
-              "Rejected cross-company webhook event from scoped broker drain",
-            );
+      const result: GitHubConnectionEventPollResult = {
+        leased: lease.events.length + (lease.failedEventIds?.length ?? 0),
+        processed: 0,
+        duplicate: 0,
+        ignored: 0,
+        failed: lease.failedEventIds?.length ?? 0,
+      };
+      const acknowledge: string[] = [];
+      const formCompanies = new Map<string, string>();
+      const singleCompanyId = singleScopedCompanyId(scope);
+      const botDispatchOptions = scope.mode === "all"
+        ? undefined
+        : {
+            ...(singleCompanyId ? { expectedCompanyId: singleCompanyId } : {}),
+            isCompanyAllowed: (companyId: string) => companyAllowedInScope(scope, companyId),
+          };
+      for (const event of lease.events) {
+        if (event.provider === "imessage-photon") {
+          if (scope.mode !== "all") {
+            const eventCompanyId = extractScopedEventCompanyId(event);
+            if (!eventCompanyId || !companyAllowedInScope(scope, eventCompanyId)) {
+              logger.warn(
+                { drainKey: drain.key, deliveryId: event.id.slice(0, 200), provider: event.provider },
+                "Rejected cross-company webhook event from scoped broker drain",
+              );
+              result.failed += 1;
+              continue;
+            }
+          }
+          try { await dispatchPhotonCloudEvent(db, event); acknowledge.push(event.id); result.processed += 1; }
+          catch { result.failed += 1; }
+          continue;
+        }
+        if (event.provider === "slack") {
+          if (scope.mode !== "all") {
+            const eventCompanyId = extractScopedEventCompanyId(event);
+            if (!eventCompanyId || !companyAllowedInScope(scope, eventCompanyId)) {
+              logger.warn(
+                { drainKey: drain.key, deliveryId: event.id.slice(0, 200), provider: event.provider },
+                "Rejected cross-company webhook event from scoped broker drain",
+              );
+              result.failed += 1;
+              continue;
+            }
+          }
+          try {
+            await dispatchSlackCloudEvent(db, event);
+            if (/^slack_form_[a-f0-9]{64}$/.test(event.id)) {
+              const packet = event.payload.slackFormOpen;
+              if (!packet || typeof packet !== "object" || Array.isArray(packet)) throw new SlackCloudReceiptError("form_ack_company_missing", "attention");
+              formCompanies.set(event.id, parseSlackFormOperation(Reflect.get(packet, "operation")).binding.companyId);
+            }
+            acknowledge.push(event.id); result.processed += 1;
+          }
+          catch (error) {
+            const code = error instanceof SlackCloudReceiptError ? error.code : "owner_or_admission_unavailable";
+            const disposition = error instanceof SlackCloudReceiptError ? error.disposition : "retry";
+            const time = now().getTime();
+            if (time - (slackDiagnostics.get(event.id) ?? Number.NEGATIVE_INFINITY) >= 300_000) {
+              if (slackDiagnostics.size >= 1000) slackDiagnostics.delete(slackDiagnostics.keys().next().value!);
+              slackDiagnostics.set(event.id, time);
+              logger.warn({ deliveryId: event.id.slice(0, 200), reason: code, disposition,
+                recoveryExpiresAt: Number.isFinite(Date.parse(event.createdAt)) ? new Date(Date.parse(event.createdAt) + 30 * 24 * 60 * 60_000).toISOString() : null }, "Slack connector receipt requires attention");
+            }
+            if (disposition === "invalid") { acknowledge.push(event.id); result.ignored += 1; }
+            else result.failed += 1;
+          }
+          continue;
+        }
+        if (event.payload.githubApp !== undefined) {
+          try {
+            await dispatchGitHubBotCloudEvent(db, event, botDispatchOptions);
+            acknowledge.push(event.id);
+            result.processed += 1;
+          } catch {
             result.failed += 1;
-            continue;
           }
+          continue;
         }
-        try {
-          await dispatchSlackCloudEvent(db, event);
-          if (/^slack_form_[a-f0-9]{64}$/.test(event.id)) {
-            const packet = event.payload.slackFormOpen;
-            if (!packet || typeof packet !== "object" || Array.isArray(packet)) throw new SlackCloudReceiptError("form_ack_company_missing", "attention");
-            formCompanies.set(event.id, parseSlackFormOperation(Reflect.get(packet, "operation")).binding.companyId);
-          }
-          acknowledge.push(event.id); result.processed += 1;
+        if (
+          scope.mode !== "all"
+          && snapshot.allBindings.some(
+            (binding) => !companyAllowedInScope(scope, binding.companyId) && event.bindingIds.includes(binding.id),
+          )
+        ) {
+          logger.warn(
+            { drainKey: drain.key, deliveryId: event.id.slice(0, 200), provider: event.provider },
+            "Rejected cross-company webhook event from scoped broker drain",
+          );
+          result.failed += 1;
+          continue;
         }
-        catch (error) {
-          const code = error instanceof SlackCloudReceiptError ? error.code : "owner_or_admission_unavailable";
-          const disposition = error instanceof SlackCloudReceiptError ? error.disposition : "retry";
-          const time = now().getTime();
-          if (time - (slackDiagnostics.get(event.id) ?? Number.NEGATIVE_INFINITY) >= 300_000) {
-            if (slackDiagnostics.size >= 1000) slackDiagnostics.delete(slackDiagnostics.keys().next().value!);
-            slackDiagnostics.set(event.id, time);
-            logger.warn({ deliveryId: event.id.slice(0, 200), reason: code, disposition,
-              recoveryExpiresAt: Number.isFinite(Date.parse(event.createdAt)) ? new Date(Date.parse(event.createdAt) + 30 * 24 * 60 * 60_000).toISOString() : null }, "Slack connector receipt requires attention");
-          }
-          if (disposition === "invalid") { acknowledge.push(event.id); result.ignored += 1; }
-          else result.failed += 1;
-        }
-        continue;
-      }
-      if (event.payload.githubApp !== undefined) {
-        try {
-          await dispatchGitHubBotCloudEvent(db, event, botDispatchOptions);
+        const matched = bindings.filter((binding) => event.bindingIds.includes(binding.id));
+        if (matched.length === 0) {
+          result.ignored += 1;
           acknowledge.push(event.id);
-          result.processed += 1;
+          continue;
+        }
+        try {
+          const companies = new Map<string, GitHubBinding[]>();
+          for (const binding of matched) companies.set(binding.companyId, [...(companies.get(binding.companyId) ?? []), binding]);
+          for (const [companyId, companyBindings] of companies) {
+            const status = await processForCompany(companyId, companyBindings, event);
+            result[status] += 1;
+          }
+          acknowledge.push(event.id);
         } catch {
           result.failed += 1;
         }
-        continue;
       }
-      if (
-        scope.mode !== "all"
-        && snapshot.allBindings.some(
-          (binding) => !companyAllowedInScope(scope, binding.companyId) && event.bindingIds.includes(binding.id),
-        )
-      ) {
-        logger.warn(
-          { drainKey: drain.key, deliveryId: event.id.slice(0, 200), provider: event.provider },
-          "Rejected cross-company webhook event from scoped broker drain",
-        );
-        result.failed += 1;
-        continue;
-      }
-      const matched = bindings.filter((binding) => event.bindingIds.includes(binding.id));
-      if (matched.length === 0) {
-        result.ignored += 1;
-        acknowledge.push(event.id);
-        continue;
-      }
-      try {
-        const companies = new Map<string, GitHubBinding[]>();
-        for (const binding of matched) companies.set(binding.companyId, [...(companies.get(binding.companyId) ?? []), binding]);
-        for (const [companyId, companyBindings] of companies) {
-          const status = await processForCompany(companyId, companyBindings, event);
-          result[status] += 1;
+      if (acknowledge.length > 0) {
+        if (formCompanies.size > 0 && connector.ensureIdentity) {
+          await connector.ensureIdentity();
         }
-        acknowledge.push(event.id);
-      } catch {
-        result.failed += 1;
+        await acknowledgeSlackFormDeliveries(db, { connector,
+          values: { subject: first.subject, companyId: first.companyId, leaseId: lease.leaseId, deliveryIds: acknowledge }, companies: formCompanies });
       }
+      for (const deliveryId of lease.failedEventIds ?? []) {
+        logger.warn({ deliveryId, reason: "inner_event_authentication_failed" },
+          "GitHub connector event retained for retry");
+      }
+      return result;
+    } catch (error) {
+      // Any drain failure — including acknowledgement failures after a push-wake
+      // lease set `nextPollAt = Infinity` — must record a per-drain retry deadline
+      // (honoring broker `retryAt` when present) before the caller logs or swallows it.
+      recordDrainLeaseFailure(state, now().getTime(), error, random, connectionEventLeaseBackoffMs);
+      throw error;
     }
-    if (acknowledge.length > 0) {
-      await acknowledgeSlackFormDeliveries(db, { connector,
-        values: { subject: first.subject, companyId: first.companyId, leaseId: lease.leaseId, deliveryIds: acknowledge }, companies: formCompanies });
-    }
-    for (const deliveryId of lease.failedEventIds ?? []) {
-      logger.warn({ deliveryId, reason: "inner_event_authentication_failed" },
-        "GitHub connector event retained for retry");
-    }
-    return result;
   }
 
   return {

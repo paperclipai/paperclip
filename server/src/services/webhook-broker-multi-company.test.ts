@@ -19,6 +19,10 @@ import { distributionBundleDigest } from "./distribution-plugin-catalog.js";
 import { MANAGED_CONFIG_ENV_KEY } from "./managed-config.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { registerGitHubBotCloudIngress } from "./chat-github-cloud-ingress.js";
+import {
+  listCompanyScopedWebhookBrokerConnectors,
+  type WebhookBrokerConnector,
+} from "./webhook-broker-plugin.js";
 import { githubConnectionEventService } from "./github-connection-events.js";
 import {
   reconcilePendingSlackCloudEnrollments,
@@ -689,6 +693,259 @@ describe("webhook broker multi-company leasing, Slack work reconciliation, and s
       expect(receivedWebhooks).toEqual([commandBody]);
     } finally {
       unregisterIngress();
+    }
+  });
+
+  it("deduplicates and caches plugin broker identity probes across multiple companies and invalidates on worker restart", async () => {
+    let time = Date.parse("2099-09-01T00:00:00.000Z");
+    const sharedPlugin = {
+      id: "plug-shared-multi",
+      pluginKey: THIRD_PARTY_PLUGIN_KEY,
+      status: "ready",
+      manifestJson: makeManifest(THIRD_PARTY_PLUGIN_KEY, ["github-app"]),
+    };
+    const companies = [
+      "11111111-1111-4111-8111-111111111101",
+      "11111111-1111-4111-8111-111111111102",
+      "11111111-1111-4111-8111-111111111103",
+      "11111111-1111-4111-8111-111111111104",
+      "11111111-1111-4111-8111-111111111105",
+    ];
+    const configRows = companies.map((companyId) => ({ pluginId: sharedPlugin.id, companyId }));
+    const db = {
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === plugins) return { where: () => ({ orderBy: async () => [sharedPlugin] }) };
+          if (table === pluginCompanySettings) return { where: async () => [] };
+          if (table === pluginConfig) {
+            return {
+              where: async (cond: unknown) => {
+                const vals = extractStrings(cond);
+                const targeted = companies.filter((id) => vals.includes(id));
+                if (targeted.length > 0) {
+                  return configRows.filter((row) => targeted.includes(row.companyId));
+                }
+                return vals.includes(sharedPlugin.id) ? configRows : [];
+              },
+            };
+          }
+          return { where: () => Object.assign(Promise.resolve([]), { limit: async () => [], orderBy: async () => [] }) };
+        },
+      }),
+    } as unknown as Db;
+
+    let currentToken = Symbol("worker-gen-1");
+    let identityProbes = 0;
+    const workerManager = {
+      isRunning: (id: string) => id === sharedPlugin.id,
+      getWorker: (id: string) =>
+        id === sharedPlugin.id
+          ? ({ pluginId: id, status: "running", processToken: currentToken } as ReturnType<PluginWorkerManager["getWorker"]>)
+          : undefined,
+      call: vi.fn(async (_id: string, method: string) => {
+        if (method === "runChannelBrokerOperation") {
+          identityProbes += 1;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          return { instanceId: `inst_shared_${identityProbes}`, environment: "production" };
+        }
+        throw new Error(`unexpected ${method}`);
+      }) as PluginWorkerManager["call"],
+    } as unknown as PluginWorkerManager;
+
+    // Pass 1: 5 companies sharing 1 plugin trigger AT MOST 1 concurrent identity probe
+    const pass1 = await listCompanyScopedWebhookBrokerConnectors(db, {
+      method: "leaseBrokerEvents",
+      workerManager,
+      env: {},
+      now: () => new Date(time),
+    });
+    expect(pass1).toHaveLength(5);
+    expect(identityProbes).toBe(1);
+    for (const entry of pass1) {
+      expect(entry.connector.instanceIdentity()).toEqual({ instanceId: "inst_shared_1", environment: "production" });
+    }
+
+    // Pass 2 (within TTL): cache hit -> ZERO additional probes, and cachedConnectors reused directly
+    const cachedMap = new Map<string, WebhookBrokerConnector>(pass1.map((e) => [e.companyId, e.connector]));
+    const pass2 = await listCompanyScopedWebhookBrokerConnectors(db, {
+      method: "leaseBrokerEvents",
+      workerManager,
+      env: {},
+      now: () => new Date(time + 5_000),
+      cachedConnectors: cachedMap,
+    });
+    expect(identityProbes).toBe(1);
+    expect(pass2.map((e) => e.connector)).toEqual(pass1.map((e) => e.connector));
+
+    // Worker restart (new processToken): invalidates cache and probes once across all 5 companies
+    currentToken = Symbol("worker-gen-2");
+    time += 10_000;
+    const pass3 = await listCompanyScopedWebhookBrokerConnectors(db, {
+      method: "leaseBrokerEvents",
+      workerManager,
+      env: {},
+      now: () => new Date(time),
+      cachedConnectors: cachedMap,
+    });
+    expect(identityProbes).toBe(2);
+    for (const entry of pass3) {
+      expect(entry.connector.instanceIdentity()).toEqual({ instanceId: "inst_shared_2", environment: "production" });
+    }
+  });
+
+  it("does not let a slow/hanging broker identity probe for Company A delay Company B's webhook drain", async () => {
+    const nowDate = new Date("2099-09-02T00:00:00.000Z");
+    const nowSec = Math.floor(nowDate.getTime() / 1000);
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const jwk = { ...publicKey.export({ format: "jwk" }), kid: "k-fast-b", use: "sig", alg: "EdDSA" };
+
+    const slowPlugin = {
+      id: "plug-slow-a",
+      pluginKey: "acme.slow-broker-a",
+      status: "ready",
+      manifestJson: makeManifest("acme.slow-broker-a", ["photon-receiver"]),
+    };
+    const fastPlugin = {
+      id: "plug-fast-b",
+      pluginKey: "acme.fast-broker-b",
+      status: "ready",
+      manifestJson: makeManifest("acme.fast-broker-b", ["github-app"]),
+    };
+    const regB = "reg_fast_b";
+    const rawBodyB = JSON.stringify({ action: "opened", issue: { number: 7 } });
+    const sigB = `sha256=${createHmac("sha256", "sec-b").update(rawBodyB).digest("hex")}`;
+    const evtB = {
+      id: "evt_fast_b_1",
+      provider: "github" as const,
+      event: "issues",
+      action: "opened",
+      installationId: `gateway:${regB}`,
+      repositoryId: null,
+      createdAt: nowDate.toISOString(),
+      bindingIds: [`github-app:${regB}`],
+      payload: {
+        githubApp: {
+          registrationId: regB,
+          rawBody: Buffer.from(rawBodyB, "utf8").toString("base64"),
+          headers: { "x-github-event": "issues", "x-github-delivery": "evt_fast_b_1", "x-hub-signature-256": sigB },
+        },
+      },
+    };
+    const hdr = Buffer.from(JSON.stringify({ alg: "EdDSA", kid: "k-fast-b", typ: WEBHOOK_BROKER_EVENT_JWS_TYPE })).toString("base64url");
+    const pay = Buffer.from(JSON.stringify({
+      v: 1, iss: "fast-broker", aud: WEBHOOK_BROKER_EVENT_JWS_AUDIENCE,
+      sub: "inst_fast_b", env: "production", leaseId: "lease-fast-b", iat: nowSec - 5, exp: nowSec + 300,
+      eventSha256: computeWebhookBrokerEventDigest(evtB),
+    })).toString("base64url");
+    const signedEvtB = {
+      ...evtB,
+      brokerEventJws: `${hdr}.${pay}.${sign(null, Buffer.from(`${hdr}.${pay}`, "ascii"), privateKey).toString("base64url")}`,
+    };
+
+    const configRows = [
+      { pluginId: slowPlugin.id, companyId: COMPANY_A },
+      { pluginId: fastPlugin.id, companyId: COMPANY_B },
+    ];
+    const endpointB = { id: ENDPOINT_B, companyId: COMPANY_B, provider: "github", status: "active", setup: { github: { cloudRegistrationId: regB } } };
+    const db = {
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === plugins) return { where: () => ({ orderBy: async () => [slowPlugin, fastPlugin] }) };
+          if (table === pluginCompanySettings) return { where: async () => [] };
+          if (table === pluginConfig) {
+            return {
+              where: async (cond: unknown) => {
+                const vals = extractStrings(cond);
+                return configRows.filter((row) =>
+                  vals.includes(row.pluginId) && (!vals.some((v) => v === COMPANY_A || v === COMPANY_B) || vals.includes(row.companyId)),
+                );
+              },
+            };
+          }
+          if (table === connectionGrants) {
+            return { innerJoin: () => ({ where: () => Object.assign(Promise.resolve([]), { limit: async () => [] }) }) };
+          }
+          if (table === chatEndpoints) {
+            return {
+              where: () => Object.assign(Promise.resolve([endpointB]), {
+                limit: async () => [endpointB],
+                orderBy: async () => [endpointB],
+              }),
+            };
+          }
+          return { where: () => Object.assign(Promise.resolve([]), { limit: async () => [], orderBy: () => Object.assign(Promise.resolve([]), { limit: async () => [] }) }) };
+        },
+      }),
+    } as unknown as Db;
+
+    let releaseSlowIdentity!: () => void;
+    let slowIdentityStarted = false;
+    let slowIdentityResolved = false;
+    let slowIdentityCalls = 0;
+    const slowIdentityGate = new Promise<void>((resolve) => { releaseSlowIdentity = resolve; });
+
+    let notifyFastAcked!: () => void;
+    const fastAckedPromise = new Promise<void>((resolve) => { notifyFastAcked = resolve; });
+    const ackedB: string[][] = [];
+    const delivered: string[] = [];
+
+    const workerManager = createWorkerManager([slowPlugin.id, fastPlugin.id], async (id, method, params) => {
+      if (method === "runChannelBrokerOperation") {
+        if (id === slowPlugin.id) {
+          slowIdentityStarted = true;
+          slowIdentityCalls += 1;
+          await slowIdentityGate;
+          slowIdentityResolved = true;
+          return { instanceId: "inst_slow_a", environment: "production" };
+        }
+        return { instanceId: "inst_fast_b", environment: "production" };
+      }
+      if (method === "leaseBrokerEvents") {
+        if (id === fastPlugin.id) {
+          return { leaseId: "lease-fast-b", eventWakeVersion: 1, events: [signedEvtB] };
+        }
+        return { leaseId: null, eventWakeVersion: 1, events: [] };
+      }
+      if (method === "acknowledgeBrokerEvents") {
+        const ids = (params as { deliveryIds: string[] }).deliveryIds;
+        ackedB.push(ids);
+        notifyFastAcked();
+        return { acknowledged: ids.length };
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+
+    const unregisterGh = registerGitHubBotCloudIngress(db, async (ep) => {
+      delivered.push(ep.companyId);
+    });
+    try {
+      const service = githubConnectionEventService(db, {
+        pluginWorkerManager: workerManager,
+        env: {
+          [WEBHOOK_BROKER_EVENT_JWKS_ENV_KEY]: JSON.stringify({ keys: [jwk] }),
+          [WEBHOOK_BROKER_INSTANCE_ID_ENV_KEY]: "inst_fast_b",
+        },
+        now: () => nowDate,
+      });
+      const pollPromise = service.pollOnce();
+      // Company B MUST complete delivery and ack while Company A's identity probe is STILL blocked!
+      await fastAckedPromise;
+      expect(slowIdentityStarted).toBe(true);
+      expect(slowIdentityResolved).toBe(false);
+      expect(delivered).toEqual([COMPANY_B]);
+      expect(ackedB).toEqual([["evt_fast_b_1"]]);
+
+      releaseSlowIdentity();
+      const res = await pollPromise;
+      expect(res).toEqual({ leased: 1, processed: 1, duplicate: 0, ignored: 0, failed: 0 });
+      expect(slowIdentityResolved).toBe(true);
+
+      // Subsequent delivery pass reuses cached identity for Company A (no second identity probe)
+      await service.pollOnce({ forDelivery: true });
+      expect(slowIdentityCalls).toBe(1);
+    } finally {
+      releaseSlowIdentity();
+      unregisterGh();
     }
   });
 });
