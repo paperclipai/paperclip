@@ -83,6 +83,43 @@ async function acceptance(f: Awaited<ReturnType<typeof fixture>>, work: typeof d
 }
 
 describe("durable Grok routine qualification", () => {
+  it.each(["revoked", "missing"] as const)("reports a %s grant as disconnected and requires the exact binding for cleanup", async state => {
+    const f = await fixture();
+    const verified = await verification(f);
+    await f.service.send(f.company.id, f.agent.id, verified.id);
+    await f.service.acknowledge(f.principal, acknowledgement(verified));
+    const userId = f.principal.grant.userId;
+    const app = express();
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId, companyIds: [f.company.id] };
+      next();
+    });
+    app.use("/api", grokBotRoutes(db, f.oauth.config.resource));
+    app.use((error: { status?: number }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+      res.sendStatus(error.status ?? 500);
+    });
+    const path = `/api/companies/${f.company.id}/agents/${f.agent.id}/grok-binding`;
+    expect((await request(app).get(path).expect(200)).body.binding).toMatchObject({ connected: true, wakeVerified: true });
+    // Lose OAuth authority separately from local binding cleanup.
+    if (state === "revoked") await db.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(eq(mcpOauthGrants.id, f.principal.grant.id));
+    else await db.delete(mcpOauthGrants).where(eq(mcpOauthGrants.id, f.principal.grant.id));
+    await db.update(grokBotRoutines).set({ recoveryRequiredAt: new Date(), recoveryReason: "work_session" })
+      .where(eq(grokBotRoutines.bindingId, f.pairing.bindingId));
+    const connection = await request(app).get(path).expect(200);
+    expect(connection.body.binding).toMatchObject({ id: f.pairing.bindingId, status: "ready", connected: false, wakeVerified: false,
+      routine: { verified: false, lastExchange: state === "revoked" ? { id: verified.id, status: "acknowledged" } : null } });
+    await request(app).post(path).send({}).expect(409);
+    await request(app).delete(path).query({ expectedBindingId: f.pairing.bindingId }).expect(204);
+    const replacement = await request(app).post(path).send({}).expect(201);
+    await request(app).delete(path).query({ expectedBindingId: f.pairing.bindingId }).expect(409);
+    expect((await request(app).get(path).expect(200)).body).toMatchObject({ recoveryNeeded: true,
+      binding: { id: replacement.body.bindingId, status: "pairing", connected: false } });
+    await request(app).delete(path).expect(204);
+    await request(app).delete(path).expect(204);
+    expect((await request(app).get(path).expect(200)).body).toMatchObject({ recoveryNeeded: true, binding: null });
+    expect(f.delivery).toHaveBeenCalledTimes(1);
+  });
+
   it("preflights current connection authority without treating database failures as readiness", async () => {
     const f = await fixture();
     const broker = dotRunnerBroker(db);
@@ -158,7 +195,18 @@ describe("durable Grok routine qualification", () => {
     const reply = await invoke("tools/call", { name: "paperclip_grok_ack_wake", arguments: acknowledgement(row) });
     expect(reply.status).toBe(200);
     expect(reply.body.result.structuredContent).toMatchObject({ outcome: "completed", result: { status: "acknowledged" } });
+    expect(reply.body.result.structuredContent.result).not.toHaveProperty("assignmentId");
     expect(await f.service.state(f.company.id, f.agent.id, row.bindingId)).toMatchObject({ verified: true });
+
+    const { work } = await admittedWork(f, "offered");
+    const wake = await f.service.reserve({ companyId: f.company.id, agentId: f.agent.id, bindingId: f.pairing.bindingId,
+      assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
+    await f.service.send(f.company.id, f.agent.id, wake.id);
+    const offered = await invoke("tools/call", { name: "paperclip_grok_ack_wake", arguments: {
+      correlationId: wake.id, bindingId: wake.bindingId, bindingGeneration: wake.bindingGeneration,
+    } });
+    expect(offered.status).toBe(200);
+    expect(offered.body.result.structuredContent).toMatchObject({ outcome: "completed", result: { status: "acknowledged", assignmentId: work.id } });
   });
 
   it("rejects acknowledgement after the authorizing person loses permission to manage the agent", async () => {
@@ -204,7 +252,9 @@ describe("durable Grok routine qualification", () => {
     await db.transaction(tx => grokRoutineService(tx as unknown as typeof db).settleWorkNotifications(f.company.id, f.pairing.bindingId, work!.id));
     expect((await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.id, wake.id)))[0]!.status).toBe("cancelled");
     const ack = { correlationId: wake.id, bindingId: wake.bindingId, bindingGeneration: wake.bindingGeneration };
-    expect(await f.service.acknowledge(f.principal, ack)).toMatchObject({ status: "acknowledged", remoteTerminationConfirmed: false });
+    const receipt = await f.service.acknowledge(f.principal, ack);
+    expect(receipt).toMatchObject({ status: "acknowledged", remoteTerminationConfirmed: false });
+    expect(receipt).not.toHaveProperty("assignmentId");
     expect(await f.service.recoveryNeeded(f.company.id, f.agent.id)).toBe(reason === "work_session");
     await expect(dotRunnerBroker(db).operation(f.principal, work!.id, randomUUID(), "progress", { text: "late effect" })).rejects.toThrow("expired");
     expect((await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, work!.id)))[0]!.status).toBe("settled");
@@ -218,7 +268,7 @@ describe("durable Grok routine qualification", () => {
     await f.service.send(f.company.id, f.agent.id, row.id);
     expect(await f.service.state(f.company.id, f.agent.id, row.bindingId)).toMatchObject({ verified: false, lastExchange: { status: "accepted", httpStatus: 200, acknowledgedAt: null } });
     expect((await db.select().from(dotAgentBindings).where(eq(dotAgentBindings.id, row.bindingId)))[0]!.status).toBe("connected");
-    await f.service.acknowledge(f.principal, acknowledgement(row));
+    expect(await f.service.acknowledge(f.principal, acknowledgement(row))).not.toHaveProperty("assignmentId");
     expect(await f.service.state(f.company.id, f.agent.id, row.bindingId)).toMatchObject({ verified: true, recoveryNeeded: false, lastExchange: { status: "acknowledged" } });
     const audit = await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.company.id), eq(activityLog.action, "grok.wake_verified")));
     expect(audit).toHaveLength(1);
@@ -262,6 +312,60 @@ describe("durable Grok routine qualification", () => {
     expect(f.delivery).not.toHaveBeenCalled();
     expect(await f.service.state(f.company.id, f.agent.id, row.bindingId)).toMatchObject({ recoveryNeeded: true });
     await expect(f.service.configure({ ...f.config, expectedRevision: 1 })).rejects.toThrow("recover");
+  });
+
+  it("does not send a verification recovered and replaced while its credentials were loading", async () => {
+    const f = await fixture();
+    const row = await verification(f);
+    const replacement = { ...f.config, expectedRevision: 1, webhookKey: "replacement-synthetic-key" };
+    const duringLookup = vi.fn<() => Promise<void>>().mockResolvedValue(undefined).mockImplementationOnce(async () => {
+      await db.update(grokBotDispatches).set({ updatedAt: new Date(Date.now() - 60_000) })
+        .where(eq(grokBotDispatches.id, row.id));
+      expect(await f.service.recoveryNeeded(f.company.id, f.agent.id)).toBe(true);
+      await f.service.recover(f.company.id, f.agent.id, f.principal.grant.userId);
+      await f.service.configure(replacement);
+    });
+    const original = secretModule.secretService;
+    vi.spyOn(secretModule, "secretService").mockImplementation(database => {
+      const service = original(database);
+      return { ...service, resolveSecretValue: async (...args) => {
+        const value = await service.resolveSecretValue(...args);
+        await duringLookup();
+        return value;
+      } };
+    });
+
+    await f.service.send(f.company.id, f.agent.id, row.id);
+    expect(duringLookup).toHaveBeenCalledTimes(1);
+    expect(f.delivery).not.toHaveBeenCalled();
+    expect((await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.id, row.id)))[0]?.status).toBe("cancelled");
+    await expect(f.service.acknowledge(f.principal, acknowledgement(row))).rejects.toThrow("cancelled");
+
+    const fresh = await verification(f);
+    await f.service.send(f.company.id, f.agent.id, fresh.id);
+    expect(f.delivery).toHaveBeenCalledExactlyOnceWith({ webhookUrl: replacement.webhookUrl, webhookKey: replacement.webhookKey }, fresh.payload);
+    await f.service.acknowledge(f.principal, acknowledgement(fresh));
+    expect(await f.service.state(f.company.id, f.agent.id, row.bindingId)).toMatchObject({ verified: true, recoveryNeeded: false });
+  });
+
+  it("cancels a dispatch that expires after its claim and before transmission", async () => {
+    const f = await fixture();
+    const row = await verification(f);
+    const original = secretModule.secretService;
+    vi.spyOn(secretModule, "secretService").mockImplementation(database => {
+      const service = original(database);
+      return { ...service, resolveSecretValue: async (...args) => {
+        const value = await service.resolveSecretValue(...args);
+        await db.update(grokBotDispatches).set({ expiresAt: new Date(0) }).where(eq(grokBotDispatches.id, row.id));
+        return value;
+      } };
+    });
+
+    await f.service.send(f.company.id, f.agent.id, row.id);
+    expect(f.delivery).not.toHaveBeenCalled();
+    expect(await f.service.state(f.company.id, f.agent.id, row.bindingId)).toMatchObject({
+      verified: false, recoveryNeeded: false, lastExchange: { id: row.id, status: "cancelled", httpStatus: null },
+    });
   });
 
   it.each(["wrong nonce", "wrong binding", "wrong generation", "expired", "revoked", "personal grant", "other company"])("rejects %s without readiness or accepted late results", async condition => {
@@ -363,6 +467,53 @@ describe("durable Grok routine qualification", () => {
     expect((await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.id, queued.id)))[0]?.status).toBe("cancelled");
   });
 
+  it("retains the same prepared wake through a transient authority read failure", async () => {
+    const f = await fixture();
+    const row = await verification(f);
+    const original = externalAuthority.authorizeExternalBotBinding;
+    const interruption = new Error("Synthetic database read interruption");
+    let failRead = true;
+    vi.spyOn(externalAuthority, "authorizeExternalBotBinding").mockImplementation(async (...args) => {
+      if (failRead && args[1].grant.id === f.principal.grant.id) {
+        failRead = false;
+        throw interruption;
+      }
+      return original(...args);
+    });
+    const dispatcher = createGrokRoutineDispatcher(db, () => true, f.delivery);
+
+    await expect(dispatcher.tick()).rejects.toMatchObject({ errors: [interruption] });
+    expect(f.delivery).not.toHaveBeenCalled();
+    expect((await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.id, row.id)))[0]?.status).toBe("prepared");
+
+    await dispatcher.tick();
+    await dispatcher.tick();
+    expect(f.delivery).toHaveBeenCalledExactlyOnceWith({ webhookUrl: f.config.webhookUrl, webhookKey: f.config.webhookKey }, row.payload);
+    expect((await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.id, row.id)))[0]?.status).toBe("accepted");
+  });
+
+  it("stops retrying an expired prepared wake during a sustained authority read failure", async () => {
+    const f = await fixture();
+    const row = await verification(f);
+    const original = externalAuthority.authorizeExternalBotBinding;
+    const failedRead = vi.fn(() => { throw new Error("Synthetic database read outage"); });
+    vi.spyOn(externalAuthority, "authorizeExternalBotBinding").mockImplementation(async (...args) => {
+      if (args[1].grant.id === f.principal.grant.id) return failedRead();
+      return original(...args);
+    });
+    const dispatcher = createGrokRoutineDispatcher(db, () => true, f.delivery);
+
+    await expect(dispatcher.tick()).rejects.toThrow("Grok routine dispatch interrupted");
+    expect(failedRead).toHaveBeenCalledTimes(1);
+    await db.update(grokBotDispatches).set({ expiresAt: new Date(0) }).where(eq(grokBotDispatches.id, row.id));
+
+    await dispatcher.tick();
+    await dispatcher.tick();
+    expect(failedRead).toHaveBeenCalledTimes(1);
+    expect(f.delivery).not.toHaveBeenCalled();
+    expect((await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.id, row.id)))[0]?.status).toBe("cancelled");
+  });
+
   it("cancels an unsent wake when acceptance commits during secret lookup", async () => {
     const f = await fixture(); const { work } = await admittedWork(f, "offered");
     const queued = await f.service.reserve({ companyId: f.company.id, agentId: f.agent.id,
@@ -436,9 +587,30 @@ describe("durable Grok routine qualification", () => {
       bindingId: f.pairing.bindingId, assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
     await f.service.send(f.company.id, f.agent.id, sent.id);
     await db.update(dotRunnerAssignments).set({ status: "accepted", acceptedAt: new Date() }).where(eq(dotRunnerAssignments.id, work.id));
-    expect(await f.service.acknowledge(f.principal, { correlationId: sent.id, bindingId: f.pairing.bindingId,
-      bindingGeneration: 1 })).toMatchObject({ status: "acknowledged", remoteTerminationConfirmed: false });
+    const receipt = await f.service.acknowledge(f.principal, { correlationId: sent.id, bindingId: f.pairing.bindingId, bindingGeneration: 1 });
+    expect(receipt).toMatchObject({ status: "acknowledged", remoteTerminationConfirmed: false });
+    expect(receipt).not.toHaveProperty("assignmentId");
     expect((await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, work.id)))[0]?.status).toBe("accepted");
+  });
+
+  it("returns the exact offered assignment on acknowledgement and retries only while it can be accepted", async () => {
+    const f = await fixture();
+    const { work } = await admittedWork(f, "offered");
+    const sent = await f.service.reserve({ companyId: f.company.id, agentId: f.agent.id,
+      bindingId: f.pairing.bindingId, assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
+    await f.service.send(f.company.id, f.agent.id, sent.id);
+    const ack = { correlationId: sent.id, bindingId: sent.bindingId, bindingGeneration: sent.bindingGeneration };
+    const receipt = await f.service.acknowledge(f.principal, ack);
+    expect(receipt).toEqual({ status: "acknowledged", correlationId: sent.id, offerAvailable: true, assignmentId: work.id,
+      workSessionClosed: false, remoteTerminationConfirmed: false });
+    expect(await f.service.acknowledge(f.principal, ack)).toEqual(receipt);
+
+    await db.update(dotRunnerAssignments).set({ acceptBy: new Date(0) }).where(eq(dotRunnerAssignments.id, work.id));
+    const expired = await f.service.acknowledge(f.principal, ack);
+    expect(expired.offerAvailable).toBe(false);
+    expect(expired).not.toHaveProperty("assignmentId");
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agent.id));
+    await expect(f.service.acknowledge(f.principal, ack)).rejects.toThrow("authority is unavailable");
   });
 
   it("retries rejected offer delivery explicitly while retaining unread feedback", async () => {
@@ -454,7 +626,11 @@ describe("durable Grok routine qualification", () => {
     expect(f.delivery).toHaveBeenCalledTimes(1);
     const [rejected] = await db.select().from(grokBotDispatches).where(and(eq(grokBotDispatches.assignmentId, work!.id), eq(grokBotDispatches.sourceEventId, sourceEventId)));
     expect(rejected).toMatchObject({ status: "rejected" });
-    await f.service.retryRejected(f.company.id, f.agent.id, f.principal.grant.userId, rejected!.id);
+    const retry = await f.service.retryRejected(f.company.id, f.agent.id, f.principal.grant.userId, rejected!.id);
+    const correlationId = retry?.lastExchange?.id;
+    expect(correlationId).not.toBe(rejected!.id);
+    expect(await f.service.acknowledge(f.principal, { correlationId: correlationId!, bindingId: f.pairing.bindingId, bindingGeneration: 1 }))
+      .toMatchObject({ status: "acknowledged", assignmentId: work.id });
     await dispatcher.tick();
     expect(f.delivery).toHaveBeenCalledTimes(2);
     const [input] = await db.select().from(dotMailboxItems).where(eq(dotMailboxItems.sourceEventId, sourceEventId));

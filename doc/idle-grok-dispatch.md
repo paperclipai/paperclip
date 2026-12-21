@@ -53,12 +53,16 @@ and drain. The partial created_at/id index keeps both selection and pending-work
 lookup independent of retained completed history. The migration builds it
 concurrently, is replay-safe, and uses the normal snapshot-retention workflow.
 
-The existing send-error policy is preserved: if sending throws and the row is
-still prepared, the dispatcher cancels it. A row already claimed as sending is
-never reset or replayed. Accepted, sending, unknown, acknowledged, rejected, and
-cancelled rows do not become automatic retry work. Explicit operator retry still
-creates a new intent only for confirmed rejection. This migration does not claim
-exactly-once delivery or resolve uncertain provider outcomes automatically.
+The dispatcher cancels expired prepared rows and confirmed authority denials.
+Unexpected errors leave prepared rows eligible for the next deadline pass until
+they expire. A row already claimed as sending is never reset or replayed. Just
+before the HTTP handoff, the service checks that the durable intent is still
+sending, unexpired, and tied to the current binding and routine revision. This
+prevents a delayed credential lookup from sending an intent that recovery has
+cancelled. Accepted, sending, unknown, acknowledged, rejected, and cancelled rows
+do not become automatic retry work. Explicit operator retry creates a new intent
+only for confirmed rejection. A correlated authenticated acknowledgement can
+reconcile an uncertain provider response.
 
 ## Lifecycle and sleep boundary
 
