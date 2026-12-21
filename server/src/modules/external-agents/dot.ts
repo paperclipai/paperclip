@@ -88,6 +88,11 @@ const GROK_BLOCKED_COMPLETION_INSTRUCTIONS =
   "If you cannot fulfill a required deliverable, use paperclip_grok_tool to call paperclip_block and submit the exact accepted blocked report to paperclip_grok_finish. " +
   "End the assignment through paperclip_grok_finish before returning your final reply.";
 
+const GROK_MCP_TOOL_GUIDANCE = new Map([
+  ["paperclip_grok_request_turn", GROK_INTAKE_HANDOFF_INSTRUCTIONS],
+  ["paperclip_grok_finish", GROK_BLOCKED_COMPLETION_INSTRUCTIONS],
+]);
+
 function completionInstructions(toolPrefix: "paperclip_dot" | "paperclip_grok") {
   return (
     `Use ${toolPrefix}_tool to call paperclip_finish or paperclip_block for every accepted assignment, including a short chat reply. ` +
@@ -800,13 +805,10 @@ export function createDotRunnerMcpTools(db: Db, heartbeat?: DotHeartbeat, transf
     const [binding] = await db.select({ provider: bindings.providerKind }).from(bindings).where(and(eq(bindings.grantId, principal.grant.id), eq(bindings.companyId, principal.grant.companyId), isNull(bindings.revokedAt)));
     return binding?.provider ?? "openai_dot";
   }
-  const grokDefinitions = definitions.filter(d => d.name !== "paperclip_dot_confirm_event").map(d => {
-    const name = d.name.replace("paperclip_dot_", "paperclip_grok_");
-    let description = d.description.replaceAll("Dot", "Grok Bot").replaceAll("event", "routine wake");
-    if (name === "paperclip_grok_request_turn") description += ` ${GROK_INTAKE_HANDOFF_INSTRUCTIONS}`;
-    if (name === "paperclip_grok_finish") description += ` ${GROK_BLOCKED_COMPLETION_INSTRUCTIONS}`;
-    return { ...d, name, description };
-  });
+  const grokDefinitions = definitions.filter(d => d.name !== "paperclip_dot_confirm_event").map(d => ({ ...d,
+    name: d.name.replace("paperclip_dot_", "paperclip_grok_"),
+    description: d.description.replaceAll("Dot", "Grok Bot").replaceAll("event", "routine wake"),
+  }));
   grokDefinitions.push({ name: "paperclip_grok_ack_wake", description: "Acknowledge an exact routine wake through this fixed agent connection. Echo its correlationId, bindingId and generation; for verification also echo its challenge. For a current offer, read the returned assignmentId with paperclip_grok_read before accepting. This records contact only. Never repeat accepted, settled or fenced work.", schema: grokWakeAcknowledgementSchema });
   if (transfers) grokDefinitions.push(
     { name: "paperclip_grok_get_upload_url", description: "Get a bounded ten-minute grant to attach exact file bytes to this accepted work session's task. Use your own HTTP/file tools, not a Paperclip filesystem. Compute SHA-256 and size, PUT those bytes, and cite the returned publication.evidenceRef in your completion report. Keep requestId stable after a lost response. Revocation, pause, expiry and reassignment invalidate the grant.", schema: uploadSchema.omit({ companyId: true }).extend({ assignmentId: z.uuid() }) },
@@ -814,7 +816,8 @@ export function createDotRunnerMcpTools(db: Db, heartbeat?: DotHeartbeat, transf
   );
   return {
     async listTools(principal) { const provider = await providerFor(principal); const available = provider === "grok_bot" ? grokDefinitions : definitions;
-      return provider ? available.map(d => ({ name: d.name, description: d.description,
+      return provider ? available.map(d => ({ name: d.name,
+      description: [d.description, GROK_MCP_TOOL_GUIDANCE.get(d.name)].filter(Boolean).join(" "),
       inputSchema: z.toJSONSchema(d.schema) as { type: "object"; properties: Record<string, unknown> },
       annotations: { readOnlyHint: ["paperclip_dot_capabilities", "paperclip_dot_tasks", "paperclip_dot_inbox", "paperclip_dot_read", "paperclip_dot_operation_status"].includes(d.name.replace("paperclip_grok_", "paperclip_dot_")), destructiveHint: false, idempotentHint: true, openWorldHint: true } })) : []; },
     async callTool(principal, name, raw) {
