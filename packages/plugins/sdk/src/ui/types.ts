@@ -330,6 +330,20 @@ export interface PluginSidebarAccountMenuActionProps {
 }
 
 /**
+ * Props passed to a plugin metadata element rendered inside the sidebar
+ * account popover header beneath the user's name and email (e.g., a build
+ * or deployment badge).
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginSidebarAccountMenuHeaderMetaProps {
+  context: PluginHostContext;
+  sidebarAccountMenuHeaderMeta: {
+    menuOpen: boolean;
+  };
+}
+
+/**
  * Props passed to a plugin sidebar component.
  *
  * A sidebar entry adds a link or section to the application sidebar.

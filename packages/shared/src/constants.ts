@@ -1751,6 +1751,7 @@ export const PLUGIN_UI_SLOT_TYPES = [
   "companyMembersHeaderAction",
   "sidebarFooterAction",
   "sidebarAccountMenuAction",
+  "sidebarAccountMenuHeaderMeta",
   "toolbarButton",
   "contextMenuItem",
   "commentAnnotation",
