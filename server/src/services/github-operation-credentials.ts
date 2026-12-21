@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { isLowTrustPullRequestProposalToolAllowed, isUuidLike } from "@paperclipai/shared";
+import { isLowTrustPullRequestProposalToolAllowed, isUuidLike, LOW_TRUST_TOOL_CLASSES } from "@paperclipai/shared";
 import {
   agents,
   companyMemberships,
@@ -276,7 +276,8 @@ async function allowsLowTrustWorkspacePrepareCheckout(
   if (!normalizedRemote) return false;
   const { trust, projectId } = trustContext;
   if (trust.kind !== "low_trust_review") return false;
-  if (!(trust.boundary.allowedToolClasses ?? []).includes("git.read")) return false;
+  const effectiveToolClasses = trust.boundary.allowedToolClasses ?? LOW_TRUST_TOOL_CLASSES;
+  if (!effectiveToolClasses.includes("git.read")) return false;
   const boundaryProjectIds = (trust.boundary.projectIds ?? []).filter(
     (id): id is string => typeof id === "string" && isUuidLike(id),
   );
