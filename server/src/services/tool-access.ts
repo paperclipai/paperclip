@@ -2635,6 +2635,10 @@ export function toolAccessService(
       transport === "mcp_remote" && input.link
         ? splitRemoteUrlCredential(input.link)
         : null;
+    // A plugin could have fixed these addresses in an earlier, non-OAuth version of the method; only the person enters them.
+    if (transport === "plugin" && method?.auth === "oauth" && !input.settings && retainedConnection && retainedConnection.authKind !== "oauth") {
+      throw unprocessable("Enter this connector's sign-in addresses again.", { code: "plugin_connection_settings_required" });
+    }
     const baseConfig = transport === "plugin" && method
       ? { settings: pluginConnectionSettings(method, input.settings ?? asRecord(asRecord(retainedConnection?.config).settings)) }
       : (transport === "mcp_remote" || transport === "rest_api")

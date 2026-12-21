@@ -307,6 +307,17 @@ const support = await getEmbeddedPostgresTestSupport();
         .toEqual(["access-2", "access-3"]);
       expect(JSON.stringify(retried)).toContain("ran ");
 
+      // Settings changed while a sign-in is open cannot send the code and client secret to another token server.
+      const pending = new URL((await f.service.startOAuth(f.company.id, connected.connectionId, { redirectUri, actor })).authorizationUrl);
+      const [saved] = await db.select().from(toolConnections).where(eq(toolConnections.id, connected.connectionId));
+      await db.update(toolConnections).set({ config: { ...saved!.config, settings: { ...(saved!.config.settings as object), tokenUrl: "https://9.9.9.9/token" } } })
+        .where(eq(toolConnections.id, connected.connectionId));
+      const sent = tokenRequests.length;
+      await expect(f.service.completeOAuthCallback({ state: pending.searchParams.get("state")!, code: "code-2", redirectUri, actor }))
+        .rejects.toMatchObject({ details: { code: "credential_destination_changed" } });
+      expect(tokenRequests.length).toBe(sent);
+      await db.update(toolConnections).set({ config: saved!.config }).where(eq(toolConnections.id, connected.connectionId));
+
       // A disabled plugin is reported as unavailable, not as a connection to remove.
       await db.update(plugins).set({ status: "disabled" }).where(eq(plugins.pluginKey, PLUGIN_KEY));
       await expect(f.service.startOAuth(f.company.id, connected.connectionId, { redirectUri, actor }))
@@ -329,6 +340,21 @@ const support = await getEmbeddedPostgresTestSupport();
       await db.update(plugins).set({ version: "1.2.0", manifestJson: pluginManifestV1Schema.parse(moved) as never });
       await expect(f.service.startOAuth(f.company.id, connected.connectionId, { redirectUri, actor }))
         .rejects.toMatchObject({ status: 422, details: { code: "connection_method_transport_changed" } });
+      expect(fetchMock.mock.calls.length).toBe(fetches);
+      // Settings saved while a method did not sign in with OAuth may be the plugin's choice, so an upgrade that adds
+      // OAuth can neither sign that connection in nor reconnect it with them.
+      const keyed = await f.service.connectGalleryApp(f.company.id, { galleryKey: SLUG, connectionMethodKey: "api-key",
+        settings: { region: "us" }, credentialValues: { "credentials.apiKey": "key-one" } }, actor);
+      moved.apps![0]!.methods = [{ key: "api-key", transport: "plugin", auth: "oauth", ownershipModes: ["customer"], whenToUse: "Sign in.",
+        guidanceMd: "Enter your OAuth client.", riskTier: "S2", tools: { kind: "dynamic" },
+        settingsSchema: { type: "object", properties: { authorizationUrl: { type: "string" }, tokenUrl: { type: "string" }, region: { type: "string" } },
+          required: ["authorizationUrl", "tokenUrl"] } }];
+      await db.update(plugins).set({ version: "1.3.0", manifestJson: pluginManifestV1Schema.parse(moved) as never });
+      await expect(f.service.startOAuth(f.company.id, keyed.connectionId, { redirectUri, actor }))
+        .rejects.toMatchObject({ status: 422, details: { code: "connection_method_transport_changed" } });
+      await expect(f.service.connectGalleryApp(f.company.id, { galleryKey: SLUG, connectionMethodKey: "api-key", reconnectConnectionId: keyed.connectionId,
+        oauthClient: { clientId: "my-client", clientSecret: "my-secret" } }, actor))
+        .rejects.toMatchObject({ status: 422, details: { code: "plugin_connection_settings_required" } });
       expect(fetchMock.mock.calls.length).toBe(fetches);
     } finally {
       fetchMock.mockRestore();

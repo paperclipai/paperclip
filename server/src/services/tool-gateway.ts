@@ -6805,6 +6805,8 @@ export function createToolGatewayService(
     parameters: unknown,
     executionTimeoutMs: number,
   ) {
+    // The caller's timeout covers the whole call, retry included.
+    const deadline = Date.now() + executionTimeoutMs;
     const grant = await resolveConnectionGrant(session, connection);
     let credential: { kind: "api_key"; value: string } | { kind: "oauth"; accessToken: string } | undefined;
     if (connection.authKind === "api_key") {
@@ -6819,7 +6821,7 @@ export function createToolGatewayService(
       return { kind: "oauth" as const, accessToken: bearer[1]! };
     };
     if (connection.authKind === "oauth") credential = await oauthCredential(false);
-    const call = (sent: typeof credential) => executePluginConnectionWorkerTool(db, {
+    const call = (sent: typeof credential, timeoutMs: number) => executePluginConnectionWorkerTool(db, {
       pluginKey: identity.pluginKey,
       appSlug: identity.appSlug,
       toolName,
@@ -6838,13 +6840,18 @@ export function createToolGatewayService(
           ...(sent ? { credential: sent } : {}),
         },
       },
-      timeoutMs: executionTimeoutMs,
+      timeoutMs,
     });
     let result: Awaited<ReturnType<typeof executePluginConnectionWorkerTool>>;
     try {
-      result = await call(credential);
+      result = await call(credential, executionTimeoutMs);
       // The provider refused the token before its recorded expiry: renew it and retry once, as the remote transports do on a 401.
-      if (result?.credentialRejected && credential?.kind === "oauth") result = await call(await oauthCredential(true));
+      // No retry starts once the caller's time is up: it has already been told the call timed out.
+      if (result?.credentialRejected && credential?.kind === "oauth") {
+        const renewed = await oauthCredential(true);
+        const remainingMs = deadline - Date.now();
+        if (remainingMs > 0) result = await call(renewed, remainingMs);
+      }
     } catch (error) {
       const unavailable = findPluginWorkerUnavailableError(error);
       if (unavailable) {
