@@ -16,7 +16,6 @@ const PERSON_RECOVERY_WAKE_MARKERS = [
   "manualUserWake",
   "taskRetry",
   "recoveryActionId",
-  "approvalId",
   "resumeIntent",
   "interruptedRunId",
   "taskRetryRequestId",
@@ -68,6 +67,14 @@ export function connectionRepairSourceRunId(request: {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+// Approval-resolution wakes are deliberately not person-requested recovery.
+// Resolving an approval answers the agent's pending request; it does not
+// repair the failure that errored the agent, so the wake must not waive the
+// claim or execution-start gates. The wake still queues for a healthy agent
+// and stays deferred behind an errored one until a repair-directed action
+// clears the error. This also holds on the review-path leg, where the woken
+// agent is the assignee of a linked issue and can be a different agent than
+// the one that requested the approval.
 export function isPersonRecoveryWakeup(request: {
   requestedByActorType?: string | null;
   reason?: string | null;

@@ -14,7 +14,6 @@ describe("isPersonRecoveryWakeup", () => {
       "manualUserWake",
       "taskRetry",
       "recoveryActionId",
-      "approvalId",
       "resumeIntent",
       "interruptedRunId",
       "taskRetryRequestId",
@@ -29,6 +28,24 @@ describe("isPersonRecoveryWakeup", () => {
           payload: { [DEFERRED_WAKE_CONTEXT_KEY]: { [marker]: "value" } },
         }),
       ).toBe(true);
+    }
+  });
+
+  it("refuses a resolved approval wake as person-requested recovery", () => {
+    for (const payload of [
+      { approvalId: "approval-1", approvalStatus: "approved" },
+      { [DEFERRED_WAKE_CONTEXT_KEY]: { approvalId: "approval-1", approvalStatus: "approved" } },
+    ]) {
+      expect(isPersonRecoveryWakeup({ requestedByActorType: "user", payload })).toBe(false);
+    }
+  });
+
+  it("refuses a rejected approval as person-requested recovery", () => {
+    for (const payload of [
+      { approvalId: "approval-1", approvalStatus: "rejected" },
+      { [DEFERRED_WAKE_CONTEXT_KEY]: { approvalId: "approval-1", approvalStatus: "rejected" } },
+    ]) {
+      expect(isPersonRecoveryWakeup({ requestedByActorType: "user", payload })).toBe(false);
     }
   });
 
