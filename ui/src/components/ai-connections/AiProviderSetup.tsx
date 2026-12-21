@@ -95,6 +95,7 @@ export function AiProviderSetup({
   initialProtocol,
   initialPluginKey,
   providerLabel,
+  allowYouCom = true,
   advancedOnly = false,
   providerGrid = false,
   hideCancel = false,
@@ -111,6 +112,7 @@ export function AiProviderSetup({
   initialProtocol?: AiProviderRouting["protocol"];
   initialPluginKey?: string;
   providerLabel?: string;
+  allowYouCom?: boolean;
   advancedOnly?: boolean;
   providerGrid?: boolean;
   hideCancel?: boolean;
@@ -312,6 +314,7 @@ export function AiProviderSetup({
     const options = [
       ...pluginOptions,
       ...providers
+        .filter(p => allowYouCom || p.id !== "youcom-inference")
         .filter(p => advancedFilter === undefined || ("advanced" in p) === advancedFilter)
         .map(p => ({
           ...p,

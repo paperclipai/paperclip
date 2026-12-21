@@ -171,6 +171,13 @@ export function aiRoutingHarness(
     )[String(runner)] ?? "unsupported"
   );
 }
+/** Plugin Runner transfers a routed URL and key only for OpenCode. */
+export function supportsYouComInference(harness: string, pluginRunner: boolean): boolean {
+  return pluginRunner
+    ? harness === "opencode_local"
+    : ["claude_local", "codex_local", "opencode_local", "hermes_local"].includes(harness);
+}
+
 export function isAiRoutingCompatible(
   route: AiProviderRouting,
   harness: string,
@@ -184,7 +191,8 @@ export function isAiRoutingCompatible(
       "pi_local",
       "hermes_local",
     ].includes(harness);
-  if (route.kind === "boundless" || route.kind === "youcom-inference")
+  if (route.kind === "youcom-inference") return supportsYouComInference(harness, false);
+  if (route.kind === "boundless")
     return [
       "claude_local",
       "codex_local",

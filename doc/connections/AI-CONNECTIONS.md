@@ -915,7 +915,9 @@ Paperclip verifies the key with `GET https://api.you.com/v1/models` and saves up
 200 model IDs and display names with that connection. Reconnect to refresh the
 list if the account's access changes. Select a model on the agent and test it
 in the execution environment. Codex uses Responses, Claude uses Messages, and
-OpenCode and Hermes use Chat Completions. The separate **You.com** MCP connector
+OpenCode and Hermes use Chat Completions. For plugin-backed Runner environments,
+select OpenCode. These environments cannot pass routed credentials to Codex or
+Claude Code. The separate **You.com** MCP connector
 provides web tools and does not grant inference access.
 
 OpenRouter connections without an explicit model list automatically load its public
