@@ -91,6 +91,12 @@ const PAPERCLIP_ASSIGNMENT_INSTRUCTIONS =
   "An earlier request to create an unassigned task describes its initial state. Use this Paperclip request and its current task data for your work and answer. " +
   "A prior request about another task is separate. Honor explicit ongoing restrictions and approval gates.";
 
+const GROK_TASK_CREATION_INSTRUCTIONS =
+  "For an explicitly unassigned task, use create_coordinated_tasks when it is available in the assignment catalog. " +
+  'For one unassigned Todo, call paperclip_grok_tool with name create_coordinated_tasks and arguments {"tasks":[{"title":"Task title","status":"todo","assigneeAgentId":null}]}. ' +
+  "In create_task, an omitted or null assigneeActorId defaults to your agent unless assigneeUserId is set. " +
+  "To link to the created task, append the task identifier from its completed receipt to taskLinkBaseUrl from the assignment.";
+
 const DIRECT_CHAT_INSTRUCTIONS =
   "Paperclip verified that the person who paired this connection sent the current message directly in their chat with you. " +
   "For a routine text reply, accept this offer and return the reply to that same Paperclip chat through the completion tools without asking the sender again. " +
@@ -440,7 +446,8 @@ function createBroker(db: Db) {
         completionInstructions: completionInstructions(toolPrefix),
         leaseInstructions: `Renew before expiry using ${toolPrefix}_renew and a stable requestId. Renewal is bounded to 24 hours from admission and cannot revive an expired or fenced run.`,
         ...(grok ? {
-          toolUsageInstructions: GROK_BOT_AGENT_TOOL_GUIDANCE,
+          toolUsageInstructions: `${GROK_BOT_AGENT_TOOL_GUIDANCE}\n\n${GROK_TASK_CREATION_INSTRUCTIONS}`,
+          // The OAuth resource is validated against the configured public MCP endpoint.
           taskLinkBaseUrl: new URL(`/${encodeURIComponent(principal.company.issuePrefix)}/issues/`, principal.grant.resource).href,
         } : {}),
         accounting: { usage: null, cost: null } };
