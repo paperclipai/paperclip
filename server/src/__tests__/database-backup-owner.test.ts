@@ -28,11 +28,26 @@ async function validArchive(options: Parameters<typeof runDatabaseBackup>[0]) {
   await options.verifyBeforePrune?.(backupFile);
   return { backupFile, sizeBytes: bytes.length, prunedCount: 0 };
 }
+const openGates: Array<() => void> = [];
+const ownerRuns: Promise<unknown>[] = [];
+function holdNextDump() {
+  let finish!: () => void; let begin!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const started = new Promise<void>(resolve => { begin = resolve; });
+  openGates.push(finish);
+  vi.mocked(runDatabaseBackup).mockImplementationOnce(async options => { begin(); await gate; return validArchive(options); });
+  return { started, finish };
+}
+function settled<T>(run: Promise<T>) { ownerRuns.push(run.catch(() => undefined)); return run; }
 beforeEach(async () => {
   directory = await mkdtemp(path.join(os.tmpdir(), "backup-owner-"));
   vi.mocked(runDatabaseBackup).mockReset().mockImplementation(validArchive);
 });
-afterEach(async () => { await rm(directory, { recursive: true, force: true }); vi.restoreAllMocks(); });
+afterEach(async () => {
+  for (const finish of openGates.splice(0)) finish();
+  await Promise.all(ownerRuns.splice(0));
+  await rm(directory, { recursive: true, force: true }); vi.restoreAllMocks();
+});
 
 describe("database backup owner", () => {
   it("marks before retention access and retains the marker until a verified wake backup", async () => {
@@ -52,11 +67,10 @@ describe("database backup owner", () => {
   });
 
   it("keeps one receipt and single-flight exclusion until the actual operation settles", async () => {
-    let finish!: () => void;
-    const gate = new Promise<void>(resolve => { finish = resolve; });
-    vi.mocked(runDatabaseBackup).mockImplementationOnce(async options => { await gate; return validArchive(options); });
-    const run = owner(); const backup = run("idle");
-    await vi.waitFor(() => expect(runDatabaseBackup).toHaveBeenCalledOnce());
+    const { started, finish } = holdNextDump();
+    const run = owner(); const backup = settled(run("idle"));
+    await started;
+    expect(runDatabaseBackup).toHaveBeenCalledOnce();
     expect(idleWorkSnapshot().active).toBe(1);
     expect(await run("scheduled")).toBeNull();
     await expect(run("manual")).rejects.toMatchObject({ status: 409 });
@@ -83,12 +97,12 @@ describe("database backup owner", () => {
   it.each(["expiry", "owner", "generation"])("rejects sleep after %s changes during the production owner's backup", async change => {
     let now = Date.now();
     let hold: IdleSleepDrainStatus = { ownerId: "owner", draining: true, startedAt: new Date(now - 1), expiresAt: new Date(now + 60_000), activeRuns: 0, pendingWakes: 0 };
-    let finish!: () => void; const gate = new Promise<void>(resolve => { finish = resolve; });
-    vi.mocked(runDatabaseBackup).mockImplementationOnce(async options => { await gate; return validArchive(options); });
+    const { started, finish } = holdNextDump();
     const db = { transaction: async (fn: (tx: unknown) => unknown) => fn({ select: () => ({ from: () => ({ where: async () => [] }) }), execute: async () => [{ blocked: false }] }) } as unknown as Db;
     const run = owner();
-    const safety = readIdleSleepSafety(db, () => hold, () => now, "owner", async () => "none", undefined, async () => Boolean(await run("idle")));
-    await vi.waitFor(() => expect(runDatabaseBackup).toHaveBeenCalledOnce());
+    const safety = settled(readIdleSleepSafety(db, () => hold, () => now, "owner", async () => "none", undefined, async () => Boolean(await run("idle"))));
+    await started;
+    expect(runDatabaseBackup).toHaveBeenCalledOnce();
     expect(idleWorkSnapshot().active).toBe(1);
     if (change === "expiry") now += 60_000;
     if (change === "owner") hold = { ...hold, ownerId: "replacement" };
