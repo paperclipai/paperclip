@@ -804,6 +804,9 @@ export interface PluginWorkerHandle {
   /** Optional methods the worker reported during initialization. */
   readonly supportedMethods: string[];
 
+  /** Manifest this worker was started with, when available. */
+  readonly manifest?: PaperclipPluginManifestV1;
+
   /** Get diagnostic info about the worker. */
   diagnostics(): WorkerDiagnostics;
 }
@@ -877,6 +880,11 @@ export interface PluginWorkerManager {
    * Check if a worker is registered and running for a plugin.
    */
   isRunning(pluginId: string): boolean;
+
+  /**
+   * List handles for all currently running plugin workers.
+   */
+  listRunningWorkers?(): PluginWorkerHandle[];
 
   /**
    * Authorize the companies a plugin's worker may act on from proactive
@@ -1288,6 +1296,18 @@ export function createPluginWorkerHandle(
       const agentId = params.actorContext.type === "agent" ? readNonEmptyString(params.actorContext.agentId) : null;
       const runId = readNonEmptyString(params.actorContext.runId);
       return companyId ? { companyId, ...(agentId ? { agentOrigin: { agentId, runId } } : {}) } : null;
+    }
+
+    if (method === "emitTelemetryEvent") {
+      const companyId = readNonEmptyString(params.companyId);
+      const propertyCompanyId = isRecord(params.properties)
+        ? readNonEmptyString(params.properties.company_id)
+        : null;
+      if (companyId && propertyCompanyId && companyId !== propertyCompanyId) {
+        return null;
+      }
+      const resolved = companyId ?? propertyCompanyId;
+      return resolved ? { companyId: resolved } : null;
     }
 
     const directCompanyId = readNonEmptyString(params.companyId);
@@ -3836,6 +3856,10 @@ export function createPluginWorkerHandle(
       return supportedMethods;
     },
 
+    get manifest() {
+      return options.manifest;
+    },
+
     async start() {
       await startInternal();
     },
@@ -4249,6 +4273,10 @@ export function createPluginWorkerManager(
     isRunning(pluginId: string): boolean {
       const handle = workers.get(pluginId);
       return handle?.status === "running";
+    },
+
+    listRunningWorkers(): PluginWorkerHandle[] {
+      return Array.from(workers.values()).filter((handle) => handle.status === "running");
     },
 
     setProactiveCompanyScopes(pluginId: string, companyIds: readonly string[]): void {
