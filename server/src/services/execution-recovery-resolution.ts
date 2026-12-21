@@ -188,6 +188,7 @@ async function validateExecutionReconciliationInScope(
     !input.controllerContainment &&
     run?.runtimeMode === "legacy" &&
     ["failed", "interrupted", "timed_out", "cancelled"].includes(run.status) &&
+    task?.status !== "in_review" &&
     task?.assigneeAgentId === agentId &&
     run.agentId !== agentId;
   if (
