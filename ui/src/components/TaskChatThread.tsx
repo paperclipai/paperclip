@@ -321,13 +321,13 @@ function isRunnerResponseComment(params: {
   runId: string;
   runStartedAtMs: number | null;
   finalText: string | null;
+  requireMatchingFinalText?: boolean;
 }): boolean {
-  const { comment, runId, runStartedAtMs, finalText } = params;
+  const { comment, runId, runStartedAtMs, finalText, requireMatchingFinalText } = params;
   if (comment.deletedAt || comment.authorType === "user" || comment.origin === "fast_response") return false;
-  if (comment.runId === runId) return true;
-  if (comment.runId || !finalText) return false;
-  const commentAtMs = toMs(comment.createdAt);
-  if (runStartedAtMs != null && commentAtMs < runStartedAtMs - 5_000)
+  if (comment.runId === runId && !requireMatchingFinalText) return true;
+  if (!finalText || (comment.runId && comment.runId !== runId)) return false;
+  if (!comment.runId && runStartedAtMs != null && toMs(comment.createdAt) < runStartedAtMs - 5_000)
     return false;
   return (
     normalizedMessageText(comment.body) === normalizedMessageText(finalText)
@@ -1281,6 +1281,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const tailHasTranscript = tailOwner != null && (transcriptByRun.get(tailOwner.id)?.length ?? 0) > 0;
   const heldPaperclipRunnerRunId = tailOwner && isNativePaperclipRunnerRun(tailOwner) && (liveRun || tailHasTranscript)
     ? tailOwner.id : null;
+  const tailOwnerIsGrokBot = Boolean(tailOwner && agentMap?.get(tailOwner.agentId)?.adapterConfig?.provider === "grok_bot");
   const tailOwnerStartedAtMs = tailOwner ? toMs(tailOwner.startedAt ?? tailOwner.createdAt) : null;
   const heldPaperclipRunnerFinalText = useMemo(() => {
     if (!heldPaperclipRunnerRunId) return null;
@@ -1297,6 +1298,23 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     return null;
   }, [heldPaperclipRunnerRunId, transcriptByRun]);
+
+  const lastGrokFinal = useRef<{ runId: string; text: string } | null>(null);
+  const canRetainGrokFinal = Boolean(
+    heldPaperclipRunnerRunId && tailOwnerIsGrokBot &&
+    acceptedSemanticResultDisposition(linkedRunMetaById.get(heldPaperclipRunnerRunId)?.resultJson) !== "yielded" &&
+    !transcriptByRun.get(heldPaperclipRunnerRunId)?.some(entry => entry.kind === "run_result" && entry.disposition === "yielded") &&
+    !interactions?.some(interaction => interaction.sourceRunId === heldPaperclipRunnerRunId && interaction.status === "pending"),
+  );
+  const previousGrokFinal = canRetainGrokFinal && lastGrokFinal.current?.runId === heldPaperclipRunnerRunId
+    ? lastGrokFinal.current.text : null;
+  const finalTextForCommentDedup = previousGrokFinal && previousGrokFinal.length > (heldPaperclipRunnerFinalText?.length ?? 0)
+    ? previousGrokFinal : heldPaperclipRunnerFinalText;
+  useLayoutEffect(() => {
+    lastGrokFinal.current = canRetainGrokFinal && heldPaperclipRunnerRunId && finalTextForCommentDedup
+      ? { runId: heldPaperclipRunnerRunId, text: finalTextForCommentDedup }
+      : null;
+  }, [canRetainGrokFinal, finalTextForCommentDedup, heldPaperclipRunnerRunId]);
 
   // Runs observed non-terminal while mounted: their turns ANIMATE the fold when
   // they settle. Runs already terminal at mount collapse instantly.
@@ -1484,7 +1502,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           comment,
           runId: heldPaperclipRunnerRunId,
           runStartedAtMs: tailOwnerStartedAtMs,
-          finalText: heldPaperclipRunnerFinalText,
+          finalText: finalTextForCommentDedup,
+          requireMatchingFinalText: tailOwnerIsGrokBot,
         })
       )
         return;
@@ -1714,8 +1733,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     planDocument,
     planDocumentSourceRunId,
     heldPaperclipRunnerRunId,
+    tailOwnerIsGrokBot,
     tailOwnerStartedAtMs,
-    heldPaperclipRunnerFinalText,
+    finalTextForCommentDedup,
     queuedCommentIds,
   ]);
 
