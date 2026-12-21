@@ -69,7 +69,7 @@ patchedDependencies:
     hash: olz4onnbjnmzkp3l73buyb3day
     path: patches/@photon-ai__advanced-imessage@2.2.0.patch
   acpx@0.22.0:
-    hash: 7gp3eu4757qtsbe7zrzwgznqdm
+    hash: 7cirnxnu5r6knlf33oxlyqv52u
     path: patches/acpx@0.22.0.patch
   embedded-postgres@18.1.0-beta.16:
     hash: 55uhvnotpqyiy37rn3pqpukhei
@@ -196,7 +196,7 @@ importers:
         version: link:../shared
       acpx:
         specifier: 0.22.0
-        version: 0.22.0(patch_hash=7gp3eu4757qtsbe7zrzwgznqdm)
+        version: 0.22.0(patch_hash=7cirnxnu5r6knlf33oxlyqv52u)
       picocolors:
         specifier: ^1.1.1
         version: 1.1.1
@@ -555,7 +555,7 @@ importers:
         version: 0.177.4
       acpx:
         specifier: 0.22.0
-        version: 0.22.0(patch_hash=7gp3eu4757qtsbe7zrzwgznqdm)
+        version: 0.22.0(patch_hash=7cirnxnu5r6knlf33oxlyqv52u)
       ajv:
         specifier: ^8.20.0
         version: 8.20.0
@@ -1062,7 +1062,7 @@ importers:
         version: 8.18.0
       acpx:
         specifier: 0.22.0
-        version: 0.22.0(patch_hash=7gp3eu4757qtsbe7zrzwgznqdm)
+        version: 0.22.0(patch_hash=7cirnxnu5r6knlf33oxlyqv52u)
       ai:
         specifier: 7.0.130
         version: 7.0.130(zod@4.6.7)
@@ -14310,7 +14310,7 @@ snapshots:
 
   acorn@8.18.0: {}
 
-  acpx@0.22.0(patch_hash=7gp3eu4757qtsbe7zrzwgznqdm):
+  acpx@0.22.0(patch_hash=7cirnxnu5r6knlf33oxlyqv52u):
     dependencies:
       '@agentclientprotocol/sdk': 1.9.0(zod@4.6.7)
       '@openclaw/fs-safe': 0.27.2
