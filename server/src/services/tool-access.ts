@@ -2639,8 +2639,14 @@ export function toolAccessService(
     // so a reconnect cannot carry them over, whether omitted or sent back from the saved form.
     if (transport === "plugin" && method?.auth === "oauth" && retainedConnection && retainedConnection.authKind !== "oauth") {
       const saved = asRecord(asRecord(retainedConnection.config).settings);
-      if (!input.settings || ["authorizationUrl", "tokenUrl"].some((key) => saved[key] !== undefined && input.settings![key] === saved[key])) {
-        throw unprocessable("Enter this connector's sign-in addresses again.", { code: "plugin_connection_settings_required" });
+      // Compared as discovery reads them: trimmed and URL-normalised.
+      const address = (value: unknown) => {
+        if (typeof value !== "string") return value;
+        try { return new URL(value.trim()).toString(); } catch { return value.trim(); }
+      };
+      if (!input.settings || ["authorizationUrl", "tokenUrl"].some((key) => saved[key] !== undefined && address(input.settings![key]) === address(saved[key]))) {
+        throw unprocessable("This connector now signs in with OAuth. Remove this connection and add it again to enter its sign-in addresses.",
+          { code: "plugin_connection_settings_required" });
       }
     }
     const baseConfig = transport === "plugin" && method

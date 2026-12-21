@@ -364,6 +364,11 @@ const support = await getEmbeddedPostgresTestSupport();
       await expect(f.service.connectGalleryApp(f.company.id, { galleryKey: SLUG, connectionMethodKey: "api-key", reconnectConnectionId: keyed.connectionId,
         settings: pinned, oauthClient: { clientId: "my-client", clientSecret: "my-secret" } }, actor))
         .rejects.toMatchObject({ status: 422, details: { code: "plugin_connection_settings_required" } });
+      // So is the same address written differently.
+      await expect(f.service.connectGalleryApp(f.company.id, { galleryKey: SLUG, connectionMethodKey: "api-key", reconnectConnectionId: keyed.connectionId,
+        settings: { authorizationUrl: "https://example.org/authorize", tokenUrl: " HTTPS://9.9.9.9/token " },
+        oauthClient: { clientId: "my-client", clientSecret: "my-secret" } }, actor))
+        .rejects.toMatchObject({ status: 422, details: { code: "plugin_connection_settings_required" } });
       expect(fetchMock.mock.calls.length).toBe(fetches);
     } finally {
       fetchMock.mockRestore();
