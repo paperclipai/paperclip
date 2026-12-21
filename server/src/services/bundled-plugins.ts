@@ -71,6 +71,11 @@ export const BUNDLED_PLUGIN_CATALOG: readonly BundledPluginCatalogEntry[] = [
     relativePath: "sandbox-providers/boxd",
   },
   {
+    key: "kosa8",
+    pluginKey: "paperclip.kosa8-sandbox-provider",
+    relativePath: "sandbox-providers/kosa8",
+  },
+  {
     key: "createos",
     pluginKey: "paperclip.createos-sandbox-provider",
     relativePath: "sandbox-providers/createos",

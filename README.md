@@ -520,6 +520,7 @@ See [doc/DEVELOPING.md](doc/DEVELOPING.md) for the full development guide.
 - ✅ Better Budgeting
 - ✅ Agent Reviews and Approvals
 - ✅ Multiple Human Users
+- ✅ Cloud / Sandbox agents (e2b, Cloudflare, Daytona, Modal, Novita, boxd, kosa8, self-hosted Kubernetes)
 - ✅ Private tasks and projects
 - ✅ Cloud / Sandbox agents (e2b, Cloudflare, Daytona, Modal, Novita, boxd, exe.dev, self-hosted Kubernetes)
 - ✅ Artifacts & Work Products
