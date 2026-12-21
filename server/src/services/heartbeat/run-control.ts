@@ -1940,7 +1940,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       cancelledByUserId: options.resultJson?.cancelledByUserId,
     };
     const stopIssueId = run.nativeIssueId ?? run.issueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null);
-    const revokesTaskRunWrites = options.resultJson?.cancelledByActorType === "user" || options.errorCode === "issue_reassigned";
+    // A conditional native cancellation (for example Grok's decline) also cancels as an agent, but it is not a Stop.
+    const revokesTaskRunWrites = options.resultJson?.cancelledByActorType === "user"
+      || (options.resultJson?.cancelledByActorType === "agent" && !options.beforeNativeCancellationFence)
+      || options.errorCode === "issue_reassigned";
     if (options.beforeNativeCancellationFence && (run.runtimeMode !== "native" || options.expectedStatus !== "running" ||
       revokesTaskRunWrites || options.cancellationRequestId || options.budgetEnforcement || committedBudgetCancellation || options.nativeStopRecovery)) {
       throw conflict("A conditional native cancellation requires an active run and an independent cancellation request.");
