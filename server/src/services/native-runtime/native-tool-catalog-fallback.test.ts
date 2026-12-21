@@ -102,7 +102,8 @@ const support = await getEmbeddedPostgresTestSupport();
       const assignments = { prepareDirectTools: vi.fn(), directToolNames: direct.map(tool => tool.name), deferDirectTools: vi.fn(), close: vi.fn() };
       vi.spyOn(runtimeApi, "resolveLocalRuntimeApiUrl").mockReturnValue("http://localhost");
       vi.spyOn(live, "liveAppsForExecution").mockResolvedValue(assignments as never);
-      vi.spyOn(PaperclipRunnerToolAuthority.prototype, "definitions").mockReturnValue([...reserved, ...direct]);
+      vi.spyOn(PaperclipRunnerToolAuthority.prototype, "definitions").mockImplementation(() =>
+        assignments.deferDirectTools.mock.calls.length ? reserved : [...reserved, ...direct]);
       const accepted = vi.fn();
       const onSpawn = vi.fn(async ({ pid, processGroupId, startedAt }: { pid: number; processGroupId: number | null; startedAt: string }) => {
         await db.update(heartbeatRuns).set({ processPid: outcome === "other process" ? pid + 1 : pid, processGroupId, processStartedAt: new Date(startedAt) })
@@ -169,7 +170,7 @@ const support = await getEmbeddedPostgresTestSupport();
     vi.stubEnv("PAPERCLIP_RUNNER_BINARY", process.execPath);
     try {
       const { runId, input, profile } = await fixture();
-      const { execution, runnerInstanceId, normalizedSessionId, reserved, direct, claim } = input;
+      const { execution, runnerInstanceId, normalizedSessionId, reserved, claim } = input;
       const { companyId, issueId, agentId } = execution.binding;
       const leaseId = randomUUID();
       const root = scopedRunnerdStateRoot(execution);
@@ -177,10 +178,26 @@ const support = await getEmbeddedPostgresTestSupport();
         runId, runnerInstanceId, normalizedSessionId, environmentLeaseId: leaseId,
         turnId: `turn-${runId}`, itemId: `item-${runId}`,
       };
-      const assignments = { prepareDirectTools: vi.fn(), directToolNames: direct.map(tool => tool.name), deferDirectTools: vi.fn(), close: vi.fn() };
+      vi.stubEnv("PAPERCLIP_RUNNER_API_TOOLS_ENABLED", "true");
+      vi.stubEnv("PAPERCLIP_RUNNER_API_TOOLS_COMPANY_IDS", companyId);
+      const candidates = Array.from({ length: 256 }, (_, i) => ({
+        name: `app_${i}`, description: "Lookup", inputSchema: { type: "object" },
+      }));
+      const discovery = reserved.filter(tool => tool.name !== "get_identity");
+      let selected: typeof candidates = [];
+      const assignments = {
+        async prepareDirectTools(required: Record<string, unknown>[]) {
+          selected = await runner.selectRunnerDirectTools({
+            toolCatalog: undefined, reserved: required, authorizedCandidates: () => candidates,
+          });
+        },
+        get directToolNames() { return selected.map(tool => tool.name); },
+        definitions: () => [...discovery, ...selected],
+        deferDirectTools: vi.fn(() => { selected = []; }),
+        close: vi.fn(),
+      };
       vi.spyOn(runtimeApi, "resolveLocalRuntimeApiUrl").mockReturnValue("http://localhost");
       vi.spyOn(live, "liveAppsForExecution").mockResolvedValue(assignments as never);
-      vi.spyOn(PaperclipRunnerToolAuthority.prototype, "definitions").mockReturnValue([...reserved, ...direct]);
 
       let activeTaskId = "task-1";
       let stopped = false;
@@ -199,8 +216,7 @@ const support = await getEmbeddedPostgresTestSupport();
               taskId: activeTaskId,
               launchPreparationVersion: 1,
               projectAuthCheckVersion: 1,
-              workspaceFileReadVersion: 1,
-              workspaceFileWriteVersion: 1,
+              ...(activeTaskId === "task-1" ? { workspaceFileReadVersion: 1, workspaceFileWriteVersion: 1 } : {}),
               runner: { version: "0.3.0", digest: `sha256:${"a".repeat(64)}` },
             };
           case "prepare":
@@ -293,7 +309,7 @@ const support = await getEmbeddedPostgresTestSupport();
                 status: "failed", result: { code: "command_execution_failed", classification: "initial_tool_catalog_capacity" },
               };
               const rejected = { ...command, status: "failed", result };
-              if (options!.dynamicTools!.length > reserved.length) {
+              if (activeTaskId === "task-1") {
                 Object.assign(core.store.state.commands[0]!, rejected);
               }
               core.queueCommand("session.open", { reuse: "same_session" });
@@ -315,7 +331,7 @@ const support = await getEmbeddedPostgresTestSupport();
                 },
               });
               await vi.waitFor(() => expect(runnerTask).toHaveBeenCalledWith(expect.objectContaining({ kind: "submit" }), expect.anything()));
-              if (options!.dynamicTools!.length > reserved.length) {
+              if (activeTaskId === "task-1") {
                 await registration.release();
                 await registration.checkpoint?.("unsettled");
                 await handle.completion;
@@ -340,6 +356,7 @@ const support = await getEmbeddedPostgresTestSupport();
         execution,
         runnerInstanceId,
         runnerIngressAuthorized: true,
+        codeModeEnabled: true,
         runnerExecutionTarget: {
           kind: "remote",
           transport: "sandbox",
@@ -352,6 +369,11 @@ const support = await getEmbeddedPostgresTestSupport();
         toolCatalogStartup: { mode: "initial", claim },
       });
       const session = { identity: { companyId, issueId, agentId, runId, sessionId: normalizedSessionId } };
+      const workspaceTools = ["register_deliverable", "download_artifact", "propose_pull_request"];
+      const initial = builds.mock.calls[0]![1]!.dynamicTools!;
+      expect(initial.map(tool => tool.name)).toEqual(expect.arrayContaining([...workspaceTools, "app_0"]));
+      expect(initial.length + codexSemanticToolSpecs().length).toBe(256);
+      expect(initial.find(tool => tool.name === "run_paperclip_script")?.description).toContain("app_0");
       if (outcome === "unconfirmed") {
         await expect(backend.openSession(session)).rejects.toThrow("initial_tool_catalog_capacity");
         expect(accepted).not.toHaveBeenCalled();
@@ -363,7 +385,11 @@ const support = await getEmbeddedPostgresTestSupport();
       const opened = await backend.openSession(session);
       await opened.close({ reason: "done" });
       expect(accepted).toHaveBeenCalledOnce();
-      expect(builds.mock.calls.map(([, options]) => options!.dynamicTools)).toEqual([[...reserved, ...direct], reserved]);
+      expect(builds).toHaveBeenCalledTimes(2);
+      const retry = builds.mock.calls[1]![1]!.dynamicTools!;
+      expect(retry.map(tool => tool.name)).toEqual(initial.map(tool => tool.name)
+        .filter(name => !String(name).startsWith("app_") && !workspaceTools.includes(String(name))));
+      expect(retry.find(tool => tool.name === "run_paperclip_script")?.description).not.toContain("app_0");
       expect(assignments.deferDirectTools).toHaveBeenCalledOnce();
       expect(nativeToolCatalogFallbackMode(await profile(), runId)).toBe("deferred");
       expect(taskOperations).toContainEqual({ taskId: "task-1", kind: "stop" });

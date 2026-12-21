@@ -270,6 +270,13 @@ changes. A new grant with mandatory instructions can require a continuation.
 The live contract uses a distinct checkpoint fingerprint. Legacy runs keep
 their original names and offsets. See the [Runner guide](../packages/paperclip-runner/README.md).
 
+When a plugin describes its workspace capabilities, Core reserves space for
+the resulting tools and recalculates which direct app actions fit. If the
+Runner still rejects the initial catalog for capacity before a turn starts,
+Core can retry once with search and call after it confirms that the first
+attempt has stopped. The retry uses the replacement task's workspace tools.
+App permissions stay the same.
+
 Test questions, saved plan revisions, approval before task handoff, status
 lookups, and `/new` preserving chat history. Hiring additionally requires the
 operator-controlled [runner API tools](runner-api-tools.md) rollout; enabling

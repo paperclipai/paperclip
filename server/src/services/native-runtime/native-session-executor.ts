@@ -20524,19 +20524,20 @@ async function createRunnerdBackendWithinSessionClaim(
       ? measureRunnerOperation(name, run, attributes)
       : run();
   };
-  let dynamicTools: Awaited<
-    ReturnType<SessionAuthorityEpoch["definitions"]>
-  >;
-  try {
-    dynamicTools = await timeController("tool_authority", async () => {
-      if (assignedMcpTools?.prepareDirectTools) await authority.prepareDirectTools();
-      return authorityEpoch.definitions();
-    });
-    input.executionContext?.signal.throwIfAborted();
-  } catch (error) {
-    authorityEpoch.revoke();
-    throw await resolveIndependentPrecedenceError(error, true);
-  }
+  const prepareToolCatalog = async () => {
+    try {
+      const tools = await timeController("tool_authority", async () => {
+        if (assignedMcpTools?.prepareDirectTools) await authority.prepareDirectTools();
+        return authorityEpoch.definitions();
+      });
+      input.executionContext?.signal.throwIfAborted();
+      return tools;
+    } catch (error) {
+      authorityEpoch.revoke();
+      throw await resolveIndependentPrecedenceError(error, true);
+    }
+  };
+  let dynamicTools = await prepareToolCatalog();
   const [preparedEnvironment, preparedPluginTaskOwner] = await Promise.all([
     settledRunnerEnvPromise,
     settledPluginTaskOwnerPromise,
@@ -20691,10 +20692,12 @@ async function createRunnerdBackendWithinSessionClaim(
       spawnedProcess: () => launchedProcess,
       archiveUnsent: () => archiveRunnerdStateKeepingBackup(root),
       archiveSubmitted,
-      launchFresh: async tools => {
+      launchFresh: async () => {
         assertActive();
-        dynamicTools = [...tools];
-        return (await rebuild()).openSession(session);
+        const fresh = await rebuild();
+        assertActive();
+        session.signal?.throwIfAborted();
+        return fresh.openSession(session);
       },
     });
   }
@@ -20920,25 +20923,21 @@ async function createRunnerdBackendWithinSessionClaim(
       }
     });
     const pluginWorkspaceBindings: WarmAttachReusableState["pluginWorkspaceBindings"] = {};
-    const applyPluginTaskWorkspaceBindings = (state: typeof pluginTaskState) => {
-      if (state.description.workspaceFileReadVersion === 1) {
-        authority.binding.readRemoteApiFile = state.owner.readWorkspaceFile;
-        authority.binding.readRemoteTaskFile = file => state.owner.readWorkspaceFile(file.contentRef, file.byteSize);
-        authority.binding.extractRemoteGitPatch = createPluginGitPatchExtractor(state.owner.readWorkspaceFile);
-        pluginWorkspaceBindings.readRemoteApiFile = authority.binding.readRemoteApiFile;
-        pluginWorkspaceBindings.readRemoteTaskFile = authority.binding.readRemoteTaskFile;
-        pluginWorkspaceBindings.extractRemoteGitPatch = authority.binding.extractRemoteGitPatch;
-      }
-      // The plugin's create-only workspace channel is the only verified install path into
-      // its task workspace; without it the run is never offered download_artifact.
-      if (state.description.workspaceFileWriteVersion === 1) {
-        authority.binding.installRemoteArtifact = createPluginArtifactInstaller(state.owner.writeWorkspaceFile);
-        pluginWorkspaceBindings.installRemoteArtifact = authority.binding.installRemoteArtifact;
-      }
+    const applyPluginTaskWorkspaceBindings = ({ description, owner }: typeof pluginTaskState) => {
+      const canRead = description.workspaceFileReadVersion === 1;
+      // Replace all bindings, including capabilities the replacement task no longer offers.
+      pluginWorkspaceBindings.readRemoteApiFile = canRead ? owner.readWorkspaceFile : undefined;
+      pluginWorkspaceBindings.readRemoteTaskFile = canRead
+        ? file => owner.readWorkspaceFile(file.contentRef, file.byteSize) : undefined;
+      pluginWorkspaceBindings.extractRemoteGitPatch = canRead ? createPluginGitPatchExtractor(owner.readWorkspaceFile) : undefined;
+      pluginWorkspaceBindings.installRemoteArtifact = description.workspaceFileWriteVersion === 1
+        ? createPluginArtifactInstaller(owner.writeWorkspaceFile) : undefined;
+      Object.assign(authority.binding, pluginWorkspaceBindings);
     };
     applyPluginTaskWorkspaceBindings(pluginTaskState);
     if (pluginTaskState.description.workspaceFileReadVersion === 1 || pluginTaskState.description.workspaceFileWriteVersion === 1) {
-      dynamicTools = await authorityEpoch.definitions();
+      // Workspace tools consume slots and bytes. Reuse this run's cached candidates with the final reservations.
+      dynamicTools = await prepareToolCatalog();
     }
     const executeTool = (call: Parameters<SessionAuthorityEpoch["execute"]>[0]) => {
       const current = sessionToolAuthorityEpochs.get(sessionScopeId);
@@ -21052,6 +21051,7 @@ async function createRunnerdBackendWithinSessionClaim(
           pluginWarmAttachState.pluginTaskCredentialKey = pluginTaskState.pluginTaskCredentialKey;
           pluginWarmAttachState.pluginTaskLiveWriteback = pluginTaskState.pluginTaskLiveWriteback;
         }
+        dynamicTools = await authorityEpoch.definitions();
         return backend = buildBackend();
       }, async () => {
         if (!pluginTaskState.owner.isRetired() && !await pluginTaskState.owner.retireSupersededTask()) {
@@ -23529,7 +23529,10 @@ async function createRunnerdBackendWithinSessionClaim(
     openSession: async (sessionInput) => {
       cursorCloudRuntime?.register();
       try {
-        const session = await openWithCatalog(sessionInput, backend, () => backend = buildBackend(), async () => {
+        const session = await openWithCatalog(sessionInput, backend, async () => {
+          dynamicTools = await authorityEpoch.definitions();
+          return backend = buildBackend();
+        }, async () => {
           await archiveContinuityState();
           if (requiresRemoteProviderPack) await prepareNativeRemoteRunner({ target,
             runnerIngressAuthorized: input.runnerIngressAuthorized === true, runnerPublicUrl: input.runnerPublicUrl,
