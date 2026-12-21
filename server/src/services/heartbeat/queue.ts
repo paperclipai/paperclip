@@ -4032,10 +4032,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const initialProjectId = readNonEmptyString(enrichedContextSnapshot.projectId);
     const prefetchedIssueIdForPauseHold =
       initialIssueId && isUuidLike(initialIssueId) ? initialIssueId : null;
+    const directClaimHeartbeatPolicy = parseHeartbeatPolicy(agent);
     const isInteractiveDirectClaimCandidate = Boolean(
       prefetchedIssueIdForPauseHold &&
       opts.requestedByActorType === "user" &&
       Boolean(opts.requestedByActorId) &&
+      (directClaimHeartbeatPolicy.maxDailyRuns ?? 0) <= 0 &&
+      (directClaimHeartbeatPolicy.maxDailyCostCents ?? 0) <= 0 &&
       !durableRequest &&
       !opts.durableDotRequest &&
       !opts.durableMuseRequest &&
@@ -4119,6 +4122,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .limit(1)
             .then((rows) => rows.length > 0)
         : Promise.resolve(true),
+      isInteractiveDirectClaimCandidate
+        ? (refreshRunAdmission?.() ?? Promise.resolve())
+        : Promise.resolve(),
     ]);
 
     // Overlap read-only wake prechecks with preflightIssueWake on the normal hot path
@@ -6545,129 +6551,145 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             !isRunAdmissionClosed()
           ) {
             const directQueuedCommentIds = queuedCommentIdsFromRunContext(newRun.contextSnapshot);
+            const singleInitiatingUserCommentOnly =
+              directQueuedCommentIds.length === 0 ||
+              (directQueuedCommentIds.length === 1 &&
+                Boolean(wakeCommentId) &&
+                directQueuedCommentIds[0] === wakeCommentId);
             let chatControlProfilePatch: Record<string, unknown> = {};
-            const [proof, directCommentRows] = await Promise.all([
-              newRun.invocationSource === "automation"
-                ? readChatControlRecoveryStop(
-                    tx as unknown as Db,
-                    {
-                      companyId: agent.companyId,
-                      issueId: issue.id,
-                      agentId,
-                      sourceRunId: newRun.id,
-                    },
-                    true,
-                    { lockedInTransaction: true, run: newRun },
-                  )
-                : Promise.resolve({ kind: "clear" as const }),
-              directQueuedCommentIds.length > 0
-                ? tx
-                    .select({
-                      id: issueComments.id,
-                      deletedAt: issueComments.deletedAt,
-                    })
-                    .from(issueComments)
-                    .where(
-                      and(
-                        eq(issueComments.companyId, agent.companyId),
-                        eq(issueComments.issueId, issue.id),
-                        inArray(issueComments.id, directQueuedCommentIds),
-                      ),
+            if (singleInitiatingUserCommentOnly) {
+              const [proof, directCommentRows] = await Promise.all([
+                newRun.invocationSource === "automation"
+                  ? readChatControlRecoveryStop(
+                      tx as unknown as Db,
+                      {
+                        companyId: agent.companyId,
+                        issueId: issue.id,
+                        agentId,
+                        sourceRunId: newRun.id,
+                      },
+                      true,
+                      { lockedInTransaction: true, run: newRun },
                     )
-                : Promise.resolve([]),
-            ]);
-            const liveCommentIds = new Set(
-              directCommentRows
-                .filter((row) => !row.deletedAt)
-                .map((row) => row.id),
-            );
-            const queuedCommentsLive = directQueuedCommentIds.every((id) => liveCommentIds.has(id));
-            const chatControlClear = proof.kind === "clear" && queuedCommentsLive;
-            if (chatControlClear && newRun.invocationSource === "automation") {
-              chatControlProfilePatch = {
-                [CHAT_CONTROL_RECOVERY_ADMISSION_KEY]: chatControlRecoveryAdmission(newRun, "required"),
-              };
-            }
-            if (chatControlClear) {
-              let slotAvailable = true;
-              try {
-                await withExternalAdmissionGuard(
-                  tx as unknown as Parameters<Parameters<Db["transaction"]>[0]>[0],
-                  agent.companyId,
-                  agentId,
-                  async () => {
-                    await assertNoExternalOverlapAndRunSlotFree(
-                      tx as unknown as Parameters<Parameters<Db["transaction"]>[0]>[0],
-                      newRun,
-                    );
-                  },
-                );
-              } catch (err) {
-                if (err instanceof AgentRunSlotsFull || err instanceof HttpError) {
-                  slotAvailable = false;
-                } else {
-                  throw err;
-                }
+                  : Promise.resolve({ kind: "clear" as const }),
+                directQueuedCommentIds.length === 1
+                  ? tx
+                      .select({
+                        id: issueComments.id,
+                        deletedAt: issueComments.deletedAt,
+                        authorUserId: issueComments.authorUserId,
+                        authorAgentId: issueComments.authorAgentId,
+                      })
+                      .from(issueComments)
+                      .where(
+                        and(
+                          eq(issueComments.companyId, agent.companyId),
+                          eq(issueComments.issueId, issue.id),
+                          inArray(issueComments.id, directQueuedCommentIds),
+                        ),
+                      )
+                  : Promise.resolve([]),
+              ]);
+              const liveUserCommentIds = new Set(
+                directCommentRows
+                  .filter(
+                    (row) =>
+                      !row.deletedAt &&
+                      row.authorAgentId == null &&
+                      row.authorUserId === opts.requestedByActorId,
+                  )
+                  .map((row) => row.id),
+              );
+              const queuedCommentsLive = directQueuedCommentIds.every((id) =>
+                liveUserCommentIds.has(id),
+              );
+              const chatControlClear = proof.kind === "clear" && queuedCommentsLive;
+              if (chatControlClear && newRun.invocationSource === "automation") {
+                chatControlProfilePatch = {
+                  [CHAT_CONTROL_RECOVERY_ADMISSION_KEY]: chatControlRecoveryAdmission(newRun, "required"),
+                };
               }
-              if (slotAvailable) {
-                const claimedAt = new Date();
-                const directProfilePatchJson = JSON.stringify({
-                  ...chatControlProfilePatch,
-                  adapterDispatch: { adapterType: agent.adapterType },
-                });
-                await Promise.all([
-                  notifyChatRunMilestones(tx, {
-                    companyId: newRun.companyId,
-                    runId: newRun.id,
-                    issueId: issue.id,
-                  }),
-                  notifyStatusCardIssueChange(tx, newRun.companyId),
-                  notifyExternalConversationSettlement(tx, {
-                    companyId: newRun.companyId,
-                    issueId: issue.id,
-                    runId: newRun.id,
-                  }),
-                  notifyStrandedAgentStatus(tx, {
-                    companyId: newRun.companyId,
-                    agentId: newRun.agentId,
-                  }),
-                ]);
-                const [, [claimedRun]] = await Promise.all([
-                  tx
-                    .update(agentWakeupRequests)
-                    .set({ status: "claimed", claimedAt, updatedAt: claimedAt })
-                    .where(
-                      and(
-                        eq(agentWakeupRequests.id, newRun.wakeupRequestId!),
-                        eq(agentWakeupRequests.companyId, newRun.companyId),
-                        eq(agentWakeupRequests.agentId, newRun.agentId),
-                        ne(agentWakeupRequests.status, "cancelled"),
+              if (chatControlClear) {
+                let slotAvailable = true;
+                try {
+                  await withExternalAdmissionGuard(
+                    tx as unknown as Parameters<Parameters<Db["transaction"]>[0]>[0],
+                    agent.companyId,
+                    agentId,
+                    async () => {
+                      await assertNoExternalOverlapAndRunSlotFree(
+                        tx as unknown as Parameters<Parameters<Db["transaction"]>[0]>[0],
+                        newRun,
+                      );
+                    },
+                  );
+                } catch (err) {
+                  if (err instanceof AgentRunSlotsFull || err instanceof HttpError) {
+                    slotAvailable = false;
+                  } else {
+                    throw err;
+                  }
+                }
+                if (slotAvailable) {
+                  const claimedAt = new Date();
+                  const directProfilePatchJson = JSON.stringify({
+                    ...chatControlProfilePatch,
+                    adapterDispatch: { adapterType: agent.adapterType },
+                  });
+                  await Promise.all([
+                    notifyChatRunMilestones(tx, {
+                      companyId: newRun.companyId,
+                      runId: newRun.id,
+                      issueId: issue.id,
+                    }),
+                    notifyStatusCardIssueChange(tx, newRun.companyId),
+                    notifyExternalConversationSettlement(tx, {
+                      companyId: newRun.companyId,
+                      issueId: issue.id,
+                      runId: newRun.id,
+                    }),
+                    notifyStrandedAgentStatus(tx, {
+                      companyId: newRun.companyId,
+                      agentId: newRun.agentId,
+                    }),
+                  ]);
+                  const [, [claimedRun]] = await Promise.all([
+                    tx
+                      .update(agentWakeupRequests)
+                      .set({ status: "claimed", claimedAt, updatedAt: claimedAt })
+                      .where(
+                        and(
+                          eq(agentWakeupRequests.id, newRun.wakeupRequestId!),
+                          eq(agentWakeupRequests.companyId, newRun.companyId),
+                          eq(agentWakeupRequests.agentId, newRun.agentId),
+                          ne(agentWakeupRequests.status, "cancelled"),
+                        ),
                       ),
-                    ),
-                  tx
-                    .update(heartbeatRuns)
-                    .set({
-                      status: "running",
-                      runnerProfileJson: sql`(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object' then ${heartbeatRuns.runnerProfileJson} else '{}'::jsonb end) || ${directProfilePatchJson}::jsonb`,
-                      ...legacyControllerClaim(newRun.runtimeMode),
-                      startedAt: claimedAt,
-                      updatedAt: claimedAt,
-                    })
-                    .where(and(eq(heartbeatRuns.id, newRun.id), eq(heartbeatRuns.status, "queued")))
-                    .returning(),
-                  tx
-                    .update(issues)
-                    .set({
-                      executionRunId: newRun.id,
-                      executionAgentNameKey: agentNameKey,
-                      executionLockedAt: claimedAt,
-                      updatedAt: claimedAt,
-                    })
-                    .where(and(eq(issues.id, issue.id), eq(issues.companyId, agent.companyId))),
-                ]);
-                if (claimedRun) {
-                  directClaimedRun = claimedRun;
-                  return { kind: "queued" as const, run: claimedRun };
+                    tx
+                      .update(heartbeatRuns)
+                      .set({
+                        status: "running",
+                        runnerProfileJson: sql`(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object' then ${heartbeatRuns.runnerProfileJson} else '{}'::jsonb end) || ${directProfilePatchJson}::jsonb`,
+                        ...legacyControllerClaim(newRun.runtimeMode),
+                        startedAt: claimedAt,
+                        updatedAt: claimedAt,
+                      })
+                      .where(and(eq(heartbeatRuns.id, newRun.id), eq(heartbeatRuns.status, "queued")))
+                      .returning(),
+                    tx
+                      .update(issues)
+                      .set({
+                        executionRunId: newRun.id,
+                        executionAgentNameKey: agentNameKey,
+                        executionLockedAt: claimedAt,
+                        updatedAt: claimedAt,
+                      })
+                      .where(and(eq(issues.id, issue.id), eq(issues.companyId, agent.companyId))),
+                  ]);
+                  if (claimedRun) {
+                    directClaimedRun = claimedRun;
+                    return { kind: "queued" as const, run: claimedRun };
+                  }
                 }
               }
             }
