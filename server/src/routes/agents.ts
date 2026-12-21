@@ -7834,10 +7834,15 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }
       const issueId = existing.issueId ?? existing.nativeIssueId ??
         (typeof existing.contextSnapshot?.issueId === "string" ? existing.contextSnapshot.issueId : null);
+      const issue = issueId ? await issueService(db).getById(issueId) : null;
+      const projectId = issue?.companyId === existing.companyId ? issue.projectId ?? null : null;
+      // The scope lets a grant limited to the target agent or the task's
+      // project cover this run; without it, any scoped grant is denied.
       const decision = await access.decide({
         actor: req.actor,
         action: "tasks:manage_active_checkouts",
-        resource: { type: "issue", companyId: existing.companyId, issueId, assigneeAgentId: existing.agentId },
+        resource: { type: "issue", companyId: existing.companyId, issueId, projectId, assigneeAgentId: existing.agentId },
+        scope: { assigneeAgentId: existing.agentId, projectId },
       });
       if (!decision.allowed) {
         res.status(403).json({ error: "You do not have permission to stop this agent's runs.", reason: decision.reason });
@@ -7861,7 +7866,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           details: { agentId: run.agentId },
         });
         if (existing.status === "queued") {
-          await returnStoppedWaitingTaskToTodo(db, run, { userId: req.actor.userId ?? null });
+          await returnStoppedWaitingTaskToTodo(db, run, { agentId: actingAgent.id });
         }
       }
       res.json(run ? await runRedactions.redactForRun(run.companyId, run.id, run,

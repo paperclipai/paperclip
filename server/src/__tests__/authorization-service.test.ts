@@ -2251,6 +2251,67 @@ describeEmbeddedPostgres("authorization service", () => {
     expect(decision.explanation).toContain("another company");
   });
 
+  it("lets a checkout-management grant scoped to an agent or project cover a matching request", async () => {
+    const company = await createCompany(db, "CheckoutScope");
+    const project = await createProject(db, company.id, "Allowed");
+    const otherProject = await createProject(db, company.id, "Denied");
+    const actorAgent = await createAgent(db, company.id);
+    const targetAgent = await createAgent(db, company.id);
+    const otherAgent = await createAgent(db, company.id);
+    await grantAgentPermission(db, company.id, actorAgent.id, "tasks:manage_active_checkouts", {
+      agentIds: [targetAgent.id],
+      projectIds: [project.id],
+    });
+    const authorization = authorizationService(db);
+    const actor = { type: "agent" as const, agentId: actorAgent.id, companyId: company.id, source: "agent_jwt" as const };
+    const request = (assigneeAgentId: string, projectId: string) => authorization.decide({
+      actor,
+      action: "tasks:manage_active_checkouts",
+      resource: { type: "issue", companyId: company.id, projectId, assigneeAgentId },
+      scope: { assigneeAgentId, projectId },
+    });
+
+    await expect(request(targetAgent.id, project.id)).resolves.toMatchObject({ allowed: true });
+    await expect(request(otherAgent.id, project.id)).resolves.toMatchObject({ allowed: false });
+    await expect(request(targetAgent.id, otherProject.id)).resolves.toMatchObject({ allowed: false });
+  });
+
+  it("keeps a low-trust CEO's checkout management inside its boundary", async () => {
+    const company = await createCompany(db, "LowTrustCheckout");
+    const project = await createProject(db, company.id, "Allowed");
+    const otherProject = await createProject(db, company.id, "Denied");
+    const collaborator = await createAgent(db, company.id);
+    const outsider = await createAgent(db, company.id);
+    const actorAgent = await createAgent(db, company.id, {
+      role: "ceo",
+      permissions: {
+        trustPreset: LOW_TRUST_REVIEW_PRESET,
+        authorizationPolicy: {
+          trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, projectIds: [project.id], allowedAgentIds: [collaborator.id] },
+        },
+      },
+    });
+    const insideIssue = await createIssue(db, company.id, { projectId: project.id, assigneeAgentId: collaborator.id });
+    const outsideIssue = await createIssue(db, company.id, { projectId: otherProject.id, assigneeAgentId: collaborator.id });
+    const authorization = authorizationService(db);
+    const actor = { type: "agent" as const, agentId: actorAgent.id, companyId: company.id, source: "agent_jwt" as const };
+    const decide = (resource: { issueId?: string | null; assigneeAgentId: string }) => authorization.decide({
+      actor,
+      action: "tasks:manage_active_checkouts",
+      resource: { type: "issue", companyId: company.id, ...resource },
+    });
+
+    await expect(decide({ issueId: insideIssue.id, assigneeAgentId: collaborator.id }))
+      .resolves.toMatchObject({ allowed: true });
+    // A company-scoped run of an agent inside the boundary, as for agent:wake.
+    await expect(decide({ issueId: null, assigneeAgentId: collaborator.id }))
+      .resolves.toMatchObject({ allowed: true });
+    await expect(decide({ issueId: null, assigneeAgentId: outsider.id }))
+      .resolves.toMatchObject({ allowed: false, reason: "deny_low_trust_boundary" });
+    await expect(decide({ issueId: outsideIssue.id, assigneeAgentId: collaborator.id }))
+      .resolves.toMatchObject({ allowed: false, reason: "deny_low_trust_boundary" });
+  });
+
   it("allows scoped assignment inside a granted project and denies other projects", async () => {
     const company = await createCompany(db, "ProjectScope");
     const project = await createProject(db, company.id, "Allowed");

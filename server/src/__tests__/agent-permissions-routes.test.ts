@@ -98,6 +98,7 @@ const mockIssueApprovalService = vi.hoisted(() => ({
 
 const mockIssueService = vi.hoisted(() => ({
   list: vi.fn(),
+  getById: vi.fn(async () => null),
 }));
 
 const mockSecretService = vi.hoisted(() => ({
@@ -2958,7 +2959,32 @@ describe("agent permission routes", () => {
       expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
         actor: expect.objectContaining({ type: "agent", agentId }),
         action: "tasks:manage_active_checkouts",
-        resource: { type: "issue", companyId, issueId: expectedIssueId, assigneeAgentId: otherAgentId },
+        resource: { type: "issue", companyId, issueId: expectedIssueId, projectId: null, assigneeAgentId: otherAgentId },
+        scope: { assigneeAgentId: otherAgentId, projectId: null },
+      }));
+    });
+
+    it("asks for the target agent and the task's project as the grant scope", async () => {
+      const projectId = "99999999-9999-4999-8999-999999999999";
+      mockIssueService.getById.mockResolvedValueOnce({ id: issueId, companyId, projectId });
+      const res = await cancelAs(agentActor);
+      expect(res.status).toBe(200);
+      expect(mockIssueService.getById).toHaveBeenCalledWith(issueId);
+      expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+        action: "tasks:manage_active_checkouts",
+        resource: { type: "issue", companyId, issueId, projectId, assigneeAgentId: otherAgentId },
+        scope: { assigneeAgentId: otherAgentId, projectId },
+      }));
+    });
+
+    it("ignores a task project from another company", async () => {
+      mockIssueService.getById.mockResolvedValueOnce({ id: issueId, companyId: "33333333-3333-4333-8333-333333333333",
+        projectId: "99999999-9999-4999-8999-999999999999" });
+      const res = await cancelAs(agentActor);
+      expect(res.status).toBe(200);
+      expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+        action: "tasks:manage_active_checkouts",
+        scope: { assigneeAgentId: otherAgentId, projectId: null },
       }));
     });
 
@@ -2974,7 +3000,7 @@ describe("agent permission routes", () => {
       const res = await cancelAs(agentActor);
       expect(res.status).toBe(200);
       expect(mockReturnStoppedWaitingTaskToTodo).toHaveBeenCalledWith(expect.anything(),
-        expect.objectContaining({ id: targetRunId, status: "cancelled" }), { userId: null });
+        expect.objectContaining({ id: targetRunId, status: "cancelled" }), { agentId });
     });
 
     it("leaves a running run's task alone after an agent cancel", async () => {

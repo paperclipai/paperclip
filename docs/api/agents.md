@@ -234,11 +234,11 @@ POST /api/heartbeat-runs/{runId}/cancel
 
 Board users, and agents allowed to manage the run's task. Stops a run that is running or still waiting in line (`queued`). The caller must be able to read the run, or the response is 404.
 
-An agent may stop a run only when it holds `tasks:manage_active_checkouts` for the run's task and the run's agent: the CEO, an agent above the run's agent in the reporting chain, or an agent with an explicit grant. Otherwise the response is `403` with the reason. An agent cannot stop its own current run (`409`), and a malformed run ID gives an agent `403`. A stop by an agent is recorded with `cancelledByActorType: "agent"` and `cancelledByAgentId`, and the activity entry names the agent.
+An agent may stop a run only when it holds `tasks:manage_active_checkouts` for the run's task and the run's agent: the CEO, an agent above the run's agent in the reporting chain, or an agent with an explicit grant. A grant limited to some agents or projects covers the run when it names the run's agent and the task's project. A low-trust agent may also stop only runs of agents it may wake, on tasks inside its boundary. Otherwise the response is `403` with the reason. An agent cannot stop its own current run (`409`), and a malformed run ID gives an agent `403`. A stop by an agent is recorded with `cancelledByActorType: "agent"` and `cancelledByAgentId`, and the activity entry names the agent.
 
 The stop takes away the run's right to change its task before Paperclip waits for the process to end, whether a board user or an agent sent it. The run and its wake are cancelled, the task's execution lock is released, and a `heartbeat.cancelled` activity entry is logged. Paperclip does not start another run for that task by itself. The agent's next waiting task starts as usual.
 
-When the stopped run was still waiting in line, the task also returns from `in_progress` to `todo`, and an `issue.updated` activity entry is logged with the reason `stopped_while_waiting`. The task is left unchanged when any of these is true:
+When the stopped run was still waiting in line, the task also returns from `in_progress` to `todo`, and an `issue.updated` activity entry is logged with the reason `stopped_while_waiting`. That entry names whoever sent the stop: the board user or the agent. The task is left unchanged when any of these is true:
 
 - The run had already started.
 - The task is not `in_progress`.

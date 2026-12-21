@@ -2302,6 +2302,26 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       return lowTrustDeny("Low-trust agents cannot modify project workspaces.");
     }
 
+    if (input.action === "tasks:manage_active_checkouts") {
+      // Taking over or stopping another agent's work stays inside the boundary:
+      // the agent must be one this run may wake, and a task, when there is
+      // one, must be inside the boundary too. CEO, manager and grant paths
+      // still decide afterwards.
+      if (input.resource.type !== "issue") {
+        return lowTrustDeny("Low-trust checkout management is missing an issue resource.");
+      }
+      if (!agentWithinLowTrustBoundary(boundary, input.actorAgentId, input.resource.assigneeAgentId)) {
+        return lowTrustDeny("Target agent is outside this low-trust boundary.");
+      }
+      if (
+        (input.resource.issueId || input.resource.projectId) &&
+        !(await issueResourceWithinLowTrustBoundary(boundary, input.resource))
+      ) {
+        return lowTrustDeny("Task is outside this low-trust boundary.");
+      }
+      return null;
+    }
+
     if (input.action === "tasks:assign") {
       if (input.resource.type !== "issue") {
         return lowTrustDeny("Low-trust task assignment is missing an issue resource.");
