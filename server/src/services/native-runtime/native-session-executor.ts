@@ -7547,14 +7547,12 @@ async function rollBackUnconnectedContinuationRotation(input: {
           throw new Error("runner_state_directory_unsafe");
         }
       } else {
-        stageRoot = resolve(root, `.rollback-stage-${randomUUID()}`);
-        mkdirSync(stageRoot, { recursive: true, mode: 0o700 });
+        stageRoot = mkdtempSync(resolve(dirname(root), `.rollback-stage-${basename(root)}-`));
         stagedControlPlane = resolve(stageRoot, "control-plane");
         copySafeDirectoryFiles(resolve(diskEpoch, "control-plane"), stagedControlPlane);
       }
     } else if (recovered?.kind === "recoverable") {
-      stageRoot = resolve(root, `.rollback-stage-${randomUUID()}`);
-      mkdirSync(stageRoot, { recursive: true, mode: 0o700 });
+      stageRoot = mkdtempSync(resolve(dirname(root), `.rollback-stage-${basename(root)}-`));
       recovered.checkpoint.restoreSessionDirectory(stageRoot);
       stagedControlPlane = resolve(stageRoot, "control-plane");
     }
