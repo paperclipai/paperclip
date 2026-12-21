@@ -517,8 +517,9 @@ export function canApplyTaskWorkspaceSelectionAtAdmission(input: {
   admittedInput: unknown;
   restarting: boolean;
   hasLeaseOwner: boolean;
+  nativeReview?: boolean;
 }): boolean {
-  return input.admittedInput == null && !input.restarting && !input.hasLeaseOwner;
+  return input.admittedInput == null && !input.restarting && !input.hasLeaseOwner && !input.nativeReview;
 }
 
 export const PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE = "pending_task_workspace_recovery_settling";

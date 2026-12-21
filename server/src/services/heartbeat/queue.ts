@@ -53,7 +53,7 @@ import {
 } from "./run-preparation.js";
 import { resolveExecutionWorkspaceReuseRequestForIssue } from "./workspaces.js";
 import { canApplyTaskWorkspaceSelectionAtAdmission } from "../execution-workspace-policy.js";
-import { inspectPendingTaskWorkspaceSelectionHold } from "../execution-workspaces.js";
+import { inspectPendingTaskWorkspaceSelectionHold } from "../pending-task-workspace-recovery.js";
 import {
   CHAT_COMPLETION_WAKE_REASON,
   isCompletedOnboardingHandoffWake,

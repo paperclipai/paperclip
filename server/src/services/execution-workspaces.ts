@@ -35,21 +35,14 @@ import { readGitCacheRestoration, restoreGitCacheBase, recoverGitCacheExpiration
 
 export const GIT_RESTORE_POINT_EXPIRED_WARNING = "The saved state of this workspace expired, so it was reopened as a fresh workspace on its branch. Unpushed and uncommitted work from before it was cleaned up is no longer available.";
 import { parseObject } from "../adapters/utils.js";
+import { PendingTaskWorkspaceRecoveryHoldError } from "./execution-workspace-policy.js";
 import {
-  PendingTaskWorkspaceRecoveryHoldError,
-  type PendingTaskWorkspaceRecoveryHoldReason,
-} from "./execution-workspace-policy.js";
-export {
-  PendingTaskWorkspaceRecoveryHoldError,
-  PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE,
-  PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
-  findPendingTaskWorkspaceRecoveryHoldError,
-  type PendingTaskWorkspaceRecoveryHoldReason,
-} from "./execution-workspace-policy.js";
+  hasPendingTaskWorkspaceRecovery,
+  inspectPendingTaskWorkspaceSelectionHold,
+} from "./pending-task-workspace-recovery.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 import { CONTROLLER_PROVISION_COPY_ONLY, workspaceRequiresCopyOnlyProvisioning } from "./workspace-host-provision.js";
 import { instanceSettingsService } from "./instance-settings.js";
-import { hasRunningHeartbeatRunForIssue } from "./heartbeat-run-issue-lookup.js";
 import { taskWorkspaceSelectableCondition } from "./task-workspace-selection.js";
 import { bindsRelativesExecutionWorkspace, buildIndependentTaskWorkspaceSettings } from "./task-workspace-lineage.js";
 import { executionWorkspaceRepositoryService, canonicalRepositoryRoot } from "./execution-workspace-repositories.js";
@@ -59,8 +52,6 @@ import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { taskWorkspaceSelectionSchema, type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
 import { authorizationService, executionWorkspaceReadSqlCondition, projectReadSqlCondition, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import type { SQL } from "drizzle-orm";
-import { nativeSessionProviderEvidence } from "./native-runtime/native-session-resume.js";
-import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { notifyTerminalWorkspaceWork, TERMINAL_WORKSPACE_PLUGIN_HINT, TERMINAL_WORKSPACE_RETRY_MS, type TerminalWorkspaceTargets } from "./terminal-workspace-work.js";
 import {
   clearTerminalWorkspaceRetry, readTerminalWorkspaceRetry, recordTerminalWorkspaceFailure, terminalWorkspaceFailure,
@@ -1517,171 +1508,6 @@ type WorkspaceOverviewIssueRow = WorkspaceOverviewLinkedIssue & {
   executionWorkspaceId: string;
 };
 
-function hasSettledBootstrapNoWorkReceipt(
-  finalization: typeof nativeRunFinalizations.$inferSelect,
-  run: typeof heartbeatRuns.$inferSelect,
-): boolean {
-  if (
-    run.runtimeMode !== "native"
-    || run.status !== "failed"
-    || run.finishedAt === null
-    || finalization.leaseOwner !== null
-    || finalization.resultId !== null
-    || run.processPid !== null
-    || run.processGroupId !== null
-    || hasWorkspaceRestoreFailure(run.resultJson)
-    || run.runnerProfileJson?.nativeWorkspaceSync != null
-    || run.runnerProfileJson?.nativeWorkspaceFinalizationOwner != null
-  ) {
-    return false;
-  }
-  const recovery = parseObject(run.resultJson?.executionRecovery);
-  if (recovery.kind === "bootstrap" && recovery.providerWorkStarted === false) return true;
-  const failureDetail = parseObject(finalization.failureDetail);
-  return failureDetail.recoveryMode === "bootstrap_retry"
-    && failureDetail.providerSessionEstablished === false
-    && failureDetail.providerEventsExist === false
-    && failureDetail.checkpointExists === false;
-}
-
-type PendingTaskWorkspaceRecoveryInspection = {
-  blocked: boolean;
-  settling: boolean;
-  reason: PendingTaskWorkspaceRecoveryHoldReason | null;
-  retireableBootstrapRunIds: string[];
-};
-
-async function inspectPendingTaskWorkspaceRecovery(
-  tx: Db | DbTransaction,
-  input: { companyId: string; issueId: string; excludeRunId?: string },
-  options?: { allowSupersededBootstrapRetry?: boolean },
-): Promise<PendingTaskWorkspaceRecoveryInspection> {
-  const rows = await tx.select({ finalization: nativeRunFinalizations, run: heartbeatRuns })
-    .from(nativeRunFinalizations).innerJoin(heartbeatRuns, and(
-      eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId), eq(heartbeatRuns.id, nativeRunFinalizations.runId),
-    )).where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.issueId),
-      input.excludeRunId ? ne(nativeRunFinalizations.runId, input.excludeRunId) : undefined));
-  if (rows.length === 0) return { blocked: false, settling: false, reason: null, retireableBootstrapRunIds: [] };
-  const allowSupersededBootstrapRetry = options?.allowSupersededBootstrapRetry === true;
-  const activeRow = rows.find(({ finalization, run }) => finalization.leaseOwner ||
-      !["succeeded", "interrupted", "failed", "cancelled", "timed_out"].includes(run.status) ||
-      (!["committed", "terminal_failure"].includes(finalization.phase)
-        && !(allowSupersededBootstrapRetry
-          && finalization.phase === "retryable_failure"
-          && hasSettledBootstrapNoWorkReceipt(finalization, run))));
-  if (activeRow) {
-    const reason: PendingTaskWorkspaceRecoveryHoldReason = activeRow.finalization.leaseOwner
-      ? "recovery_lease"
-      : !["succeeded", "interrupted", "failed", "cancelled", "timed_out"].includes(activeRow.run.status)
-        ? "run_active"
-        : "finalization_pending";
-    return { blocked: true, settling: true, reason, retireableBootstrapRunIds: [] };
-  }
-  const runIds = rows.map(({ run }) => run.id);
-  const pendingLeases = await tx.select({
-    id: environmentLeases.id,
-    status: environmentLeases.status,
-    releasedAt: environmentLeases.releasedAt,
-    metadata: environmentLeases.metadata,
-  }).from(environmentLeases).where(and(
-    eq(environmentLeases.companyId, input.companyId), inArray(environmentLeases.heartbeatRunId, runIds),
-    or(and(isNull(environmentLeases.releasedAt),
-        sql`not coalesce(${environmentLeases.status} = 'retained'
-          and ${environmentLeases.leasePolicy} = 'reuse_by_environment'
-          and ${environmentLeases.cleanupStatus} = 'success', false)`),
-      eq(environmentLeases.status, "pending_cleanup"), eq(environmentLeases.cleanupStatus, "failed"),
-      sql`${environmentLeases.metadata} ? 'nativeWorkspaceExportResume'`),
-  ));
-  if (pendingLeases.length > 0) {
-    const settling = pendingLeases.some((lease) =>
-      !lease.releasedAt ||
-      lease.status === "pending_cleanup" ||
-      Object.prototype.hasOwnProperty.call(parseObject(lease.metadata), "nativeWorkspaceExportResume"));
-    return {
-      blocked: true,
-      settling,
-      reason: settling ? "environment_lease" : "environment_cleanup_failed",
-      retireableBootstrapRunIds: [],
-    };
-  }
-  const operations = await tx.select({ runId: workspaceOperations.heartbeatRunId, status: workspaceOperations.status })
-    .from(workspaceOperations).where(and(eq(workspaceOperations.companyId, input.companyId),
-      inArray(workspaceOperations.heartbeatRunId, runIds), eq(workspaceOperations.phase, "workspace_finalize")))
-    .orderBy(desc(workspaceOperations.createdAt),
-      asc(sql`case when ${workspaceOperations.status} = 'succeeded' then 1 else 0 end`));
-  const latest = new Map<string, string>();
-  for (const operation of operations) {
-    if (operation.runId && !latest.has(operation.runId)) latest.set(operation.runId, operation.status);
-  }
-  const bootstrapRunIds = rows.filter(({ finalization, run }) => {
-    if (!hasSettledBootstrapNoWorkReceipt(finalization, run)) return false;
-    const status = latest.get(run.id);
-    if (finalization.phase === "terminal_failure") return status === "failed";
-    return allowSupersededBootstrapRetry && finalization.phase === "retryable_failure" && status !== "running";
-  }).map(({ run }) => run.id);
-  const providerEvidence = await nativeSessionProviderEvidence(tx, bootstrapRunIds);
-  const noWorkFailures = new Set(bootstrapRunIds.filter(id => !providerEvidence.has(id)));
-  let nonSettlingHold: PendingTaskWorkspaceRecoveryHoldReason | null = null;
-  for (const { finalization, run } of rows) {
-    const status = latest.get(run.id);
-    if (finalization.phase === "retryable_failure") {
-      if (!noWorkFailures.has(run.id)) {
-        const reason: PendingTaskWorkspaceRecoveryHoldReason =
-          status === "running" || status === "pending" ? "workspace_finalize_running" : "finalization_pending";
-        return { blocked: true, settling: true, reason, retireableBootstrapRunIds: [] };
-      }
-      continue;
-    }
-    if (status !== undefined) {
-      if (status !== "succeeded" && !noWorkFailures.has(run.id)) {
-        if (status === "running" || status === "pending") {
-          return { blocked: true, settling: true, reason: "workspace_finalize_running", retireableBootstrapRunIds: [] };
-        }
-        nonSettlingHold ??= "workspace_finalize_failed";
-      }
-      continue;
-    }
-    if (finalization.phase === "terminal_failure" && finalization.resultId !== null) {
-      nonSettlingHold ??= "accepted_result_unfinalized";
-    }
-  }
-  if (nonSettlingHold) {
-    return { blocked: true, settling: false, reason: nonSettlingHold, retireableBootstrapRunIds: [] };
-  }
-  const retireableBootstrapRunIds = rows
-    .filter(({ finalization, run }) => finalization.phase === "retryable_failure" && noWorkFailures.has(run.id))
-    .map(({ run }) => run.id);
-  return { blocked: false, settling: false, reason: null, retireableBootstrapRunIds };
-}
-
-export async function inspectPendingTaskWorkspaceSelectionHold(
-  tx: Db | DbTransaction,
-  input: { companyId: string; issueId: string; excludeRunId?: string },
-): Promise<{
-  blocked: boolean;
-  settling: boolean;
-  reason: PendingTaskWorkspaceRecoveryHoldReason | null;
-}> {
-  const holder = await hasRunningHeartbeatRunForIssue(tx as DbTransaction, input);
-  if (holder) {
-    return { blocked: true, settling: true, reason: "running_holder" };
-  }
-  const recovery = await inspectPendingTaskWorkspaceRecovery(tx, input, {
-    allowSupersededBootstrapRetry: true,
-  });
-  return {
-    blocked: recovery.blocked,
-    settling: recovery.settling,
-    reason: recovery.reason,
-  };
-}
-
-async function hasPendingTaskWorkspaceRecovery(tx: DbTransaction, input: {
-  companyId: string; issueId: string; excludeRunId?: string;
-}) {
-  return (await inspectPendingTaskWorkspaceRecovery(tx, input)).blocked;
-}
-
 /**
  * Clears a task's binding to a relative's execution workspace that an older
  * release created, so its next run realizes its own workspace from the project
@@ -1914,30 +1740,18 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       if (!task?.workspacePendingSelection) return false;
       const pending = task.workspacePendingSelection;
       if (pending.expectedBindingRevision !== task.workspaceBindingRevision) throw conflict("Pending workspace selection is stale");
-      const holder = await hasRunningHeartbeatRunForIssue(tx, {
-        companyId: input.companyId,
-        issueId: input.issueId,
-        excludeRunId: input.runId,
-      });
-      if (holder) {
-        throw new PendingTaskWorkspaceRecoveryHoldError(
-          "Previous task run must finish persistence before changing its workspace",
-          { reason: "running_holder", settling: true },
-        );
-      }
-      const recovery = await inspectPendingTaskWorkspaceRecovery(
+      const recovery = await inspectPendingTaskWorkspaceSelectionHold(
         tx,
-        { ...input, excludeRunId: input.runId },
-        { allowSupersededBootstrapRetry: true },
+        { companyId: input.companyId, issueId: input.issueId, excludeRunId: input.runId },
       );
       if (recovery.blocked) {
-        throw new PendingTaskWorkspaceRecoveryHoldError(
-          "Previous task run still owns workspace recovery; finish recovery before changing its workspace",
-          {
-            reason: recovery.reason ?? "finalization_pending",
-            settling: recovery.settling,
-          },
-        );
+        const message = recovery.reason === "running_holder"
+          ? "Previous task run must finish persistence before changing its workspace"
+          : "Previous task run still owns workspace recovery; finish recovery before changing its workspace";
+        throw new PendingTaskWorkspaceRecoveryHoldError(message, {
+          reason: recovery.reason,
+          settling: recovery.settling,
+        });
       }
       const patch = await validateStoredSelectionForRun({ ...input, selection: pending.intent.selection }, tx);
       let assigneeAdapterOverrides = task.assigneeAdapterOverrides;
