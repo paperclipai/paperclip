@@ -60,7 +60,12 @@ import type {
  * ```
  */
 
-import type { PluginContext, ResourceLifecycleEvent, ResourceLifecycleResult } from "./types.js";
+import type {
+  PluginContext,
+  ResourceLifecycleEvent,
+  ResourceLifecycleResult,
+  TelemetryPluginEvent,
+} from "./types.js";
 import type {
   PluginEnvironmentAcquireLeaseParams,
   PluginEnvironmentDestroyLeaseParams,
@@ -394,6 +399,9 @@ export interface PluginDefinition {
 
   /** Best-effort revoke one active lease or all leases for a connection/grant/agent. Requires ai.providers.provide. */
   onRevokeAiProviderRuntime?(params: AiProviderRevokeRequest): Promise<void>;
+
+  /** Receive sanitized server-side telemetry events emitted by the host. Requires telemetry.events.subscribe. */
+  onTelemetryEvent?(event: TelemetryPluginEvent): Promise<void>;
 
   /**
    * Called when Paperclip needs the current normalized status for one external

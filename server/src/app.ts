@@ -314,6 +314,7 @@ import {
 } from "./services/server-metrics.js";
 import { chatWebhookBodyParser } from "./middleware/chat-webhook-body.js";
 import { postHogRequestContextMiddlewareForEnv } from "./services/posthog-direct/request-context.js";
+import * as serverTelemetry from "./telemetry.js";
 import { createChatWebhookDiagnostics } from "./services/chat-webhook-diagnostics.js";
 
 type UiMode = "none" | "static" | "vite-dev";
@@ -623,10 +624,15 @@ export async function createApp(
   );
   app.use("/api", apiCompression());
   app.use(httpLogger);
-  // Paperclip Cloud only: link server analytics events to the browser session
-  // that caused them. Self-hosted servers never mount this, so posthog-js
+  // Link server analytics events to the acting user, company, and browser
+  // session when direct PostHog delivery is on OR a server telemetry plugin
+  // subscriber is active (including `PAPERCLIP_POSTHOG_DIRECT=0`). Self-hosted
+  // servers without telemetry plugins skip context capture so posthog-js
   // tracing headers are ignored there.
-  const postHogRequestContext = postHogRequestContextMiddlewareForEnv();
+  const postHogRequestContext =
+    typeof serverTelemetry.resolveTelemetryRequestContextMiddleware === "function"
+      ? serverTelemetry.resolveTelemetryRequestContextMiddleware()
+      : postHogRequestContextMiddlewareForEnv();
   if (postHogRequestContext) app.use(postHogRequestContext);
   const privateHostnameGateEnabled = shouldEnablePrivateHostnameGuard({
     deploymentMode: opts.deploymentMode,
