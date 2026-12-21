@@ -90,10 +90,11 @@ export function registerNativeIngressBootstrapRetrySuite(provider: "codex" | "op
       const digest = (file: string) => `sha256:${createHash("sha256").update(readFileSync(file)).digest("hex")}`;
       const opencode = join(runtimeRoot, `fake-opencode-ingress-${scenario.suffix}`);
       const providerNode = provider === "opencode" && process.platform === "linux"
-        ? join(runtimeRoot, `node-${scenario.suffix}`) : process.execPath;
+        ? join(runtimeRoot, scenario.suffix, "node") : process.execPath;
       const providerCalls = join(sandbox, "provider-calls.log");
       if (provider === "opencode") {
         if (process.platform === "linux") {
+          await mkdir(join(runtimeRoot, scenario.suffix), { recursive: true });
           await chmod(providerNode, 0o700).catch(() => undefined);
           await copyFile(process.execPath, providerNode);
           await chmod(providerNode, 0o500);
