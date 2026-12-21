@@ -754,11 +754,6 @@ impl ExternalCommandExecutor {
     fn apply_tool_result(&mut self, payload: &Value) -> Result<Value, DurableRunnerError> {
         let mut result: ToolResult = serde_json::from_value(payload.clone())
             .map_err(|_| invalid("Dot semantic result is invalid"))?;
-        // OpenAPI schemas document fields such as projectGitAuthorization.
-        // Redact those documents before recording a replayable receipt. Otherwise
-        // the outbox correctly rejects a changed schema as a protocol mismatch.
-        // Keep operation IDs, bindings and completion contracts under the usual
-        // durable identity checks.
         if result.operation_id == "search_api" && !result.is_error {
             if let Some(entries) = result
                 .result
