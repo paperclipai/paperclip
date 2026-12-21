@@ -1058,7 +1058,7 @@ export function inspectUnclaimedBootstrapCheckpoint(
   } catch { return null; }
 }
 
-function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Partial<DurableRecoveryIdentity>): boolean {
+function isUnauthenticatedControlPlaneBase(state: StoredCoreState, expected: Partial<DurableRecoveryIdentity>): boolean {
   const history = state.bootstrapHistory;
   const matches = (candidate: DurableRecoveryIdentity | undefined) => candidate !== undefined
     && (Object.keys(expected) as Array<keyof DurableRecoveryIdentity>).every(key => candidate[key] === expected[key]);
@@ -1073,9 +1073,20 @@ function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Parti
       || Object.values(state.tickets).some(ticket => ticket.usedAt !== null || ticket.warmTransitionId !== undefined)
       || Object.keys(state.leases).length !== 0 || state.lastLeaseId !== null || state.lastLeaseExpiresAt !== null
       || state.replayDeliveries !== 0 || state.duplicateCommandResults !== 0
-      || state.commands.length < 2 || state.commands[0]?.type !== "run.prepare"
-      || state.commands[1]?.type !== "session.open"
+      || Object.keys(state.commandDeliveryCounts).length !== 0
       || state.commands.some(command => command.status !== "pending" || command.result !== null));
+}
+
+function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Partial<DurableRecoveryIdentity>): boolean {
+  return isUnauthenticatedControlPlaneBase(state, expected)
+    && state.commands.length >= 2 && state.commands[0]?.type === "run.prepare"
+    && state.commands[1]?.type === "session.open";
+}
+
+function isUnauthenticatedContinuationState(state: StoredCoreState, expected: Partial<DurableRecoveryIdentity>): boolean {
+  return isUnauthenticatedControlPlaneBase(state, expected)
+    && (state.commands.length === 0
+      || (state.commands.length === 1 && state.commands[0]?.type === "run.attach"));
 }
 
 export function inspectUnauthenticatedBootstrapCheckpoint(
@@ -1084,6 +1095,15 @@ export function inspectUnauthenticatedBootstrapCheckpoint(
   try {
     if ([...records.values()].reduce((bytes, value) => bytes + Buffer.byteLength(value), 0) > 8 * 1024 * 1024) return false;
     return isUnauthenticatedBootstrapState(checkpointState(records).state, expected);
+  } catch { return false; }
+}
+
+export function inspectUnauthenticatedContinuationCheckpoint(
+  records: ReadonlyMap<string, string>, expected: Partial<DurableRecoveryIdentity>,
+): boolean {
+  try {
+    if ([...records.values()].reduce((bytes, value) => bytes + Buffer.byteLength(value), 0) > 8 * 1024 * 1024) return false;
+    return isUnauthenticatedContinuationState(checkpointState(records).state, expected);
   } catch { return false; }
 }
 

@@ -59,6 +59,7 @@ export {
   inspectDurablePrpCheckpointRunner,
   inspectUnclaimedBootstrapCheckpoint,
   inspectUnauthenticatedBootstrapCheckpoint,
+  inspectUnauthenticatedContinuationCheckpoint,
   inspectUnclaimedBootstrapState,
   type PrpWireConnection,
   type PrpWireAttachment,
