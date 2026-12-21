@@ -52,6 +52,8 @@ import {
   isInteractionResolutionWakePayload,
 } from "./run-preparation.js";
 import { resolveExecutionWorkspaceReuseRequestForIssue } from "./workspaces.js";
+import { canApplyTaskWorkspaceSelectionAtAdmission } from "../execution-workspace-policy.js";
+import { inspectPendingTaskWorkspaceSelectionHold } from "../pending-task-workspace-recovery.js";
 import {
   CHAT_COMPLETION_WAKE_REASON,
   isCompletedOnboardingHandoffWake,
@@ -1071,6 +1073,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       statusVersion: number;
       executionRunId: string | null;
       checkoutRunId: string | null;
+      workspacePendingSelection?: typeof issues.$inferSelect["workspacePendingSelection"];
     };
     lockedRun?: typeof heartbeatRuns.$inferSelect;
     chatControlProfilePatch?: Record<string, unknown>;
@@ -1140,6 +1143,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             statusVersion: issues.statusVersion,
             executionRunId: issues.executionRunId,
             checkoutRunId: issues.checkoutRunId,
+            workspacePendingSelection: issues.workspacePendingSelection,
           })
           .from(issues)
           .where(
@@ -2125,6 +2129,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         statusVersion: number;
         executionRunId: string | null;
         checkoutRunId: string | null;
+        workspacePendingSelection?: typeof issues.$inferSelect["workspacePendingSelection"];
       },
     ) {
       const owner = prefetchedOwner
@@ -2137,6 +2142,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   statusVersion: issues.statusVersion,
                   executionRunId: issues.executionRunId,
                   checkoutRunId: issues.checkoutRunId,
+                  workspacePendingSelection: issues.workspacePendingSelection,
                 })
                 .from(issues)
                 .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
@@ -2199,6 +2205,25 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (pendingPluginCleanup) {
             return declined("predecessor_cleanup_pending", pendingPluginCleanup.heartbeatRunId ?? previousRunId);
           }
+        }
+      }
+      if (
+        issueId &&
+        owner?.workspacePendingSelection != null &&
+        canApplyTaskWorkspaceSelectionAtAdmission({
+          admittedInput: parseObject(run.runnerProfileJson).nativeExecutionInput,
+          restarting: false,
+          hasLeaseOwner: false,
+        })
+      ) {
+        const selectionHold = await inspectPendingTaskWorkspaceSelectionHold(
+          tx,
+          { companyId: run.companyId, issueId, excludeRunId: run.id },
+        );
+        if (selectionHold.blocked && selectionHold.settling) {
+          return declined(
+            `pending_workspace_selection_${selectionHold.reason ?? "recovery_settling"}`,
+          );
         }
       }
       return { ownsIssue, blocked: false };

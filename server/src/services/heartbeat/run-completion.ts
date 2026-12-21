@@ -98,6 +98,7 @@ import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyExecutionRunWork, writeExecutionControl } from "../execution-control-notifications.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
+import { findPendingTaskWorkspaceRecoveryHoldError } from "../execution-workspace-policy.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
 import { publishLiveEvent } from "../live-events.js";
 import { HttpError } from "../../errors.js";
@@ -2221,6 +2222,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const pluginWorkspaceLifecycleChanged = !providerDispatchStarted && isPluginWorkspaceLifecycleChangedError(outerErr);
     const remoteWorkspaceAuthorityChanged = !providerDispatchStarted && isRemoteWorkspaceAuthorityChangedError(outerErr);
     const portableTaskOwnershipUnverified = !providerDispatchStarted && hasPortableTaskOwnershipUnverifiedError(outerErr);
+    const pendingTaskWorkspaceRecoveryHold = !providerDispatchStarted
+      ? findPendingTaskWorkspaceRecoveryHoldError(outerErr)
+      : null;
     const sandboxDiskFull = !storageUnavailable
       && (isSandboxProviderDiskFullError(outerErr) || isRemoteWorkspaceSandboxDiskFullError(outerErr));
     // A lease lost while AI selection rejected the account does not make the
@@ -2260,6 +2264,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (remoteWorkspaceAuthorityChanged ? REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE : null) ??
       (isRemoteRecoveryLeaseMismatchError(outerErr) ? NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH : null) ??
       (portableTaskOwnershipUnverified ? PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX : null) ??
+      pendingTaskWorkspaceRecoveryHold?.code ??
       pluginTaskFailureCode ??
       "setup_failed";
     const failureCause = GENERIC_RUN_FAILURE_CODES.has(setupFailureErrorCode) ? thrownFailureCause : null;
