@@ -1755,6 +1755,162 @@ describe("worker invocation stamp lifetime", () => {
   });
 });
 
+describe("worker resolveFastResponseRuntime RPC", () => {
+  it("advertises and dispatches resolveFastResponseRuntime when implemented", async () => {
+    expect(HOST_TO_WORKER_OPTIONAL_METHODS).toContain("resolveFastResponseRuntime");
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const lines = createInterface({ input: stdout });
+    const plugin = definePlugin({
+      async setup() {},
+      async onResolveFastResponseRuntime(params) {
+        if (params.companyId === "company-empty") return null;
+        return {
+          baseUrl: "https://gateway.example.test/v1/tenant/paperclip-ai/v1",
+          apiKey: "pcai_gw_v1.payload.sig",
+          model: "fast",
+          sponsored: true,
+          headers: { "x-paperclip-source": "fast-response" },
+          expiresAt: "2099-01-01T00:00:00.000Z",
+        };
+      },
+    });
+    const worker = startWorkerRpcHost({ plugin, stdin, stdout });
+    let nextId = 1;
+    async function call(method: string, params: unknown) {
+      const id = `fr-${nextId++}`;
+      const response = new Promise<JsonRpcResponse>((resolve) => {
+        const handler = (line: string) => {
+          const message = parseMessage(line);
+          if (isJsonRpcResponse(message) && message.id === id) {
+            lines.off("line", handler);
+            resolve(message);
+          }
+        };
+        lines.on("line", handler);
+      });
+      stdin.write(serializeMessage(createRequest(method, params, id)));
+      return response;
+    }
+
+    try {
+      const initialized = await call("initialize", {
+        manifest: {
+          id: "test.ai-fast-response",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "AI Fast Response",
+          description: "Test",
+          author: "Tests",
+          categories: ["connector"],
+          capabilities: ["ai.providers.provide"],
+          entrypoints: { worker: "worker.js" },
+        },
+        config: {},
+        databaseNamespace: null,
+      });
+      expect(initialized).toMatchObject({
+        result: {
+          ok: true,
+          supportedMethods: expect.arrayContaining(["resolveFastResponseRuntime"]),
+        },
+      });
+
+      const resolved = await call("resolveFastResponseRuntime", {
+        companyId: "company-1",
+        purpose: "fast_response",
+      });
+      expect(resolved).toMatchObject({
+        result: {
+          baseUrl: "https://gateway.example.test/v1/tenant/paperclip-ai/v1",
+          apiKey: "pcai_gw_v1.payload.sig",
+          model: "fast",
+          sponsored: true,
+          headers: { "x-paperclip-source": "fast-response" },
+          expiresAt: "2099-01-01T00:00:00.000Z",
+        },
+      });
+
+      const empty = await call("resolveFastResponseRuntime", {
+        companyId: "company-empty",
+        purpose: "fast_response",
+      });
+      expect(empty).toMatchObject({ result: null });
+    } finally {
+      worker.stop();
+      lines.close();
+      stdin.destroy();
+      stdout.destroy();
+    }
+  });
+
+  it("omits resolveFastResponseRuntime from supportedMethods and returns METHOD_NOT_IMPLEMENTED when omitted", async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const lines = createInterface({ input: stdout });
+    const plugin = definePlugin({
+      async setup() {},
+    });
+    const worker = startWorkerRpcHost({ plugin, stdin, stdout });
+    let nextId = 1;
+    async function call(method: string, params: unknown) {
+      const id = `fr-unimpl-${nextId++}`;
+      const response = new Promise<JsonRpcResponse>((resolve) => {
+        const handler = (line: string) => {
+          const message = parseMessage(line);
+          if (isJsonRpcResponse(message) && message.id === id) {
+            lines.off("line", handler);
+            resolve(message);
+          }
+        };
+        lines.on("line", handler);
+      });
+      stdin.write(serializeMessage(createRequest(method, params, id)));
+      return response;
+    }
+
+    try {
+      const initialized = await call("initialize", {
+        manifest: {
+          id: "test.ai-no-fast-response",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "AI No Fast Response",
+          description: "Test",
+          author: "Tests",
+          categories: ["connector"],
+          capabilities: ["ai.providers.provide"],
+          entrypoints: { worker: "worker.js" },
+        },
+        config: {},
+        databaseNamespace: null,
+      });
+      expect(initialized).toMatchObject({
+        result: {
+          ok: true,
+          supportedMethods: expect.not.arrayContaining(["resolveFastResponseRuntime"]),
+        },
+      });
+
+      const unimplemented = await call("resolveFastResponseRuntime", {
+        companyId: "company-1",
+        purpose: "fast_response",
+      });
+      expect(unimplemented).toMatchObject({
+        error: {
+          code: PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED,
+        },
+      });
+    } finally {
+      worker.stop();
+      lines.close();
+      stdin.destroy();
+      stdout.destroy();
+    }
+  });
+});
+
 describe("worker telemetry event delivery", () => {
   it("advertises emitTelemetryEvent and delivers TelemetryPluginEvent when onTelemetryEvent is defined", async () => {
     const stdin = new PassThrough();

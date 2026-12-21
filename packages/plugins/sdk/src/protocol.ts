@@ -6,6 +6,8 @@ import type {
   AiConnectionRouterRequest,
   AiConnectionRouterResult,
   AiProviderCatalogResult,
+  AiProviderFastResponseRequest,
+  AiProviderFastResponseResult,
   AiProviderRevokeRequest,
   AiProviderRuntimeRequest,
   AiProviderRuntimeResult,
@@ -1570,6 +1572,10 @@ export interface HostToWorkerMethods {
     params: OAuthBrokerRevokeTokenParams,
     result: OAuthBrokerRevokeTokenResult,
   ];
+  resolveFastResponseRuntime: [
+    params: AiProviderFastResponseRequest,
+    result: AiProviderFastResponseResult | null,
+  ];
   notifyPluginAvailability: [
     params: PluginAvailabilityNotice,
     result: PluginAvailabilityNotifyResult,
@@ -1727,6 +1733,7 @@ const optionalWorkerMethods = [
   "claimBrokerCredentials",
   "refreshBrokerCredentials",
   "revokeBrokerToken",
+  "resolveFastResponseRuntime",
   "notifyPluginAvailability",
   "emitTelemetryEvent",
   "resolveExternalObject",

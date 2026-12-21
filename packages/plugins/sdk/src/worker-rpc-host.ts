@@ -6,6 +6,7 @@ import type { AgentLifecycleRequest, AgentLifecycleResult } from "@paperclipai/s
 import type {
   AiConnectionRouterRequest,
   AiConnectionRouterResult,
+  AiProviderFastResponseRequest,
   AiProviderRevokeRequest,
   AiProviderRuntimeRequest,
 } from "@paperclipai/shared";
@@ -1862,6 +1863,9 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       case "revokeBrokerToken":
         if (!plugin.definition.onRevokeBrokerToken) throw methodNotImplemented("revokeBrokerToken");
         return plugin.definition.onRevokeBrokerToken(params as OAuthBrokerRevokeTokenParams);
+      case "resolveFastResponseRuntime":
+        if (!plugin.definition.onResolveFastResponseRuntime) throw methodNotImplemented("resolveFastResponseRuntime");
+        return plugin.definition.onResolveFastResponseRuntime(params as AiProviderFastResponseRequest);
       case "notifyPluginAvailability":
         if (!plugin.definition.onPluginAvailabilityNotice) throw methodNotImplemented("notifyPluginAvailability");
         return plugin.definition.onPluginAvailabilityNotice(params as PluginAvailabilityNotice);
@@ -2036,6 +2040,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     if (plugin.definition.onClaimBrokerCredentials) supportedMethods.push("claimBrokerCredentials");
     if (plugin.definition.onRefreshBrokerCredentials) supportedMethods.push("refreshBrokerCredentials");
     if (plugin.definition.onRevokeBrokerToken) supportedMethods.push("revokeBrokerToken");
+    if (plugin.definition.onResolveFastResponseRuntime) supportedMethods.push("resolveFastResponseRuntime");
     if (plugin.definition.onPluginAvailabilityNotice) supportedMethods.push("notifyPluginAvailability");
     if (plugin.definition.onTelemetryEvent) supportedMethods.push("emitTelemetryEvent");
     if (plugin.definition.onResolveExternalObject) supportedMethods.push("resolveExternalObject");
