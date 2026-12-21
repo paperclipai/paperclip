@@ -1,4 +1,4 @@
-import { useContext, useEffect, useMemo, useRef } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { QueryClientContext } from "@tanstack/react-query";
 import { extractSkillMentionIds } from "@paperclipai/shared";
 import { agentsApi, type AgentPrewarmRequest, type AgentPrewarmSource } from "../api/agents";
@@ -17,6 +17,7 @@ export interface UseAgentPrewarmOptions {
   mentionedSkillKeys?: readonly string[] | null;
   source: AgentPrewarmSource;
   enabled?: boolean;
+  onlyOnMentionedSkills?: boolean;
   skillDebounceMs?: number;
 }
 
@@ -33,9 +34,20 @@ export function normalizeMentionedSkillKeys(
   return Array.from(unique).sort().slice(0, MAX_PREWARM_MENTIONED_SKILL_KEYS);
 }
 
+export function buildSkillKeyLookupMap(
+  skillLookup?: ReadonlyArray<{ id: string; key: string }>,
+): ReadonlyMap<string, string> | null {
+  if (!skillLookup || skillLookup.length === 0) return null;
+  const byId = new Map<string, string>();
+  for (const skill of skillLookup) {
+    byId.set(skill.id, skill.key);
+  }
+  return byId;
+}
+
 export function extractMentionedSkillKeys(
   sources: ReadonlyArray<string | null | undefined>,
-  skillLookup?: ReadonlyArray<{ id: string; key: string }>,
+  skillLookup?: ReadonlyArray<{ id: string; key: string }> | ReadonlyMap<string, string> | null,
 ): string[] {
   let hasSkillScheme = false;
   for (const source of sources) {
@@ -47,9 +59,11 @@ export function extractMentionedSkillKeys(
   if (!hasSkillScheme) return [];
 
   const byId =
-    skillLookup && skillLookup.length > 0
-      ? new Map(skillLookup.map((skill) => [skill.id, skill.key]))
-      : null;
+    skillLookup instanceof Map
+      ? skillLookup
+      : Array.isArray(skillLookup)
+        ? buildSkillKeyLookupMap(skillLookup)
+        : null;
   const extracted: string[] = [];
   for (const source of sources) {
     if (typeof source !== "string" || !source.includes("skill://")) continue;
@@ -65,15 +79,34 @@ export function useMentionedSkillKeys(
   companyId?: string | null,
 ): string[] {
   const queryClient = useContext(QueryClientContext);
+  const queryKey = useMemo(
+    () => companySkillsAutocompleteQueryOptions(companyId).queryKey,
+    [companyId],
+  );
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (!queryClient || !companyId) return () => {};
+      return queryClient.getQueryCache().subscribe(onStoreChange);
+    },
+    [queryClient, companyId],
+  );
+  const getSnapshot = useCallback(
+    () =>
+      queryClient && companyId
+        ? queryClient.getQueryData<CompanySkillAutocompleteItem[]>(queryKey)
+        : undefined,
+    [queryClient, companyId, queryKey],
+  );
+  const cachedSkills = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const skillLookupMap = useMemo(
+    () => buildSkillKeyLookupMap(cachedSkills),
+    [cachedSkills],
+  );
   const sourcesKey = sources.map((value) => value ?? "").join("\u001f");
-  return useMemo(() => {
-    const cachedSkills = companyId
-      ? queryClient?.getQueryData<CompanySkillAutocompleteItem[]>(
-          companySkillsAutocompleteQueryOptions(companyId).queryKey,
-        )
-      : undefined;
-    return extractMentionedSkillKeys(sources, cachedSkills);
-  }, [sourcesKey, companyId, queryClient]);
+  return useMemo(
+    () => extractMentionedSkillKeys(sources, skillLookupMap),
+    [sourcesKey, skillLookupMap],
+  );
 }
 
 export function useAgentPrewarm({
@@ -83,6 +116,7 @@ export function useAgentPrewarm({
   mentionedSkillKeys,
   source,
   enabled = true,
+  onlyOnMentionedSkills = false,
   skillDebounceMs = DEFAULT_PREWARM_SKILL_DEBOUNCE_MS,
 }: UseAgentPrewarmOptions): void {
   const lastPrewarmedRef = useRef<{
@@ -107,6 +141,16 @@ export function useAgentPrewarm({
       return;
     }
 
+    if (onlyOnMentionedSkills && normalizedSkills.length === 0) {
+      lastPrewarmedRef.current = {
+        agentId: trimmedAgentId,
+        companyId: normalizedCompanyId,
+        projectId: normalizedProjectId,
+        skillsSignature: "",
+      };
+      return;
+    }
+
     const previous = lastPrewarmedRef.current;
     if (
       previous !== null &&
@@ -119,11 +163,12 @@ export function useAgentPrewarm({
     }
 
     const isSkillOnlyChange =
-      previous !== null &&
-      previous.agentId === trimmedAgentId &&
-      previous.companyId === normalizedCompanyId &&
-      previous.projectId === normalizedProjectId &&
-      previous.skillsSignature !== skillsSignature;
+      onlyOnMentionedSkills ||
+      (previous !== null &&
+        previous.agentId === trimmedAgentId &&
+        previous.companyId === normalizedCompanyId &&
+        previous.projectId === normalizedProjectId &&
+        previous.skillsSignature !== skillsSignature);
 
     const firePrewarm = () => {
       const currentPrev = lastPrewarmedRef.current;
@@ -157,5 +202,5 @@ export function useAgentPrewarm({
     }
 
     firePrewarm();
-  }, [agentId, companyId, projectId, skillsSignature, source, enabled, skillDebounceMs]);
+  }, [agentId, companyId, projectId, skillsSignature, source, enabled, onlyOnMentionedSkills, skillDebounceMs]);
 }

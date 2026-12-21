@@ -651,7 +651,8 @@ export function TaskChatComposer({
     companyId,
     mentionedSkillKeys,
     source: "composer",
-    enabled: !creation && !disabled && mentionedSkillKeys.length > 0,
+    enabled: !creation && !disabled,
+    onlyOnMentionedSkills: true,
   });
   const assigneeAgentName = assigneeAgentId
     ? (agentMap?.get(assigneeAgentId)?.name ?? modelAgents?.get(assigneeAgentId)?.name)

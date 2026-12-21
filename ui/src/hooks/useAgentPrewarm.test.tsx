@@ -1,14 +1,20 @@
 // @vitest-environment jsdom
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildSkillMentionHref } from "@paperclipai/shared";
 import { agentsApi, type AgentPrewarmSource } from "../api/agents";
 import { api } from "../api/client";
 import {
+  companySkillsAutocompleteQueryOptions,
+  type CompanySkillAutocompleteItem,
+} from "../lib/companySkillsAutocompleteQuery";
+import {
   DEFAULT_PREWARM_SKILL_DEBOUNCE_MS,
   extractMentionedSkillKeys,
   useAgentPrewarm,
+  useMentionedSkillKeys,
 } from "./useAgentPrewarm";
 
 function Probe({
@@ -18,6 +24,7 @@ function Probe({
   mentionedSkillKeys,
   source = "composer",
   enabled = true,
+  onlyOnMentionedSkills = false,
   skillDebounceMs,
 }: {
   agentId: string | null | undefined;
@@ -26,6 +33,7 @@ function Probe({
   mentionedSkillKeys?: readonly string[] | null;
   source?: AgentPrewarmSource;
   enabled?: boolean;
+  onlyOnMentionedSkills?: boolean;
   skillDebounceMs?: number;
 }) {
   useAgentPrewarm({
@@ -35,8 +43,23 @@ function Probe({
     mentionedSkillKeys,
     source,
     enabled,
+    onlyOnMentionedSkills,
     skillDebounceMs,
   });
+  return null;
+}
+
+function MentionKeysProbe({
+  text,
+  companyId,
+  onKeys,
+}: {
+  text: string;
+  companyId: string;
+  onKeys: (keys: string[]) => void;
+}) {
+  const keys = useMentionedSkillKeys([text], companyId);
+  onKeys(keys);
   return null;
 }
 
@@ -275,5 +298,147 @@ describe("useAgentPrewarm", () => {
       "company/zeta",
     ]);
     expect(extractMentionedSkillKeys(["Plain text without scheme"])).toEqual([]);
+  });
+
+  it("debounces first, removed, and re-added mentions when onlyOnMentionedSkills is true", () => {
+    vi.useFakeTimers();
+    const prewarmSpy = vi.spyOn(agentsApi, "prewarm").mockResolvedValue({ status: "accepted" });
+
+    flushSync(() =>
+      root.render(
+        <Probe
+          agentId="agent-a"
+          companyId="co-1"
+          mentionedSkillKeys={[]}
+          source="composer"
+          onlyOnMentionedSkills
+        />,
+      ),
+    );
+    vi.advanceTimersByTime(DEFAULT_PREWARM_SKILL_DEBOUNCE_MS + 100);
+    expect(prewarmSpy).not.toHaveBeenCalled();
+
+    flushSync(() =>
+      root.render(
+        <Probe
+          agentId="agent-a"
+          companyId="co-1"
+          mentionedSkillKeys={["alpha-skill"]}
+          source="composer"
+          onlyOnMentionedSkills
+        />,
+      ),
+    );
+    expect(prewarmSpy).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(DEFAULT_PREWARM_SKILL_DEBOUNCE_MS - 1);
+    expect(prewarmSpy).not.toHaveBeenCalled();
+
+    flushSync(() =>
+      root.render(
+        <Probe
+          agentId="agent-a"
+          companyId="co-1"
+          mentionedSkillKeys={[]}
+          source="composer"
+          onlyOnMentionedSkills
+        />,
+      ),
+    );
+    vi.advanceTimersByTime(DEFAULT_PREWARM_SKILL_DEBOUNCE_MS + 100);
+    expect(prewarmSpy).not.toHaveBeenCalled();
+
+    flushSync(() =>
+      root.render(
+        <Probe
+          agentId="agent-a"
+          companyId="co-1"
+          mentionedSkillKeys={["beta-skill"]}
+          source="composer"
+          onlyOnMentionedSkills
+        />,
+      ),
+    );
+    expect(prewarmSpy).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(DEFAULT_PREWARM_SKILL_DEBOUNCE_MS);
+    expect(prewarmSpy).toHaveBeenCalledTimes(1);
+    expect(prewarmSpy).toHaveBeenCalledWith(
+      "agent-a",
+      { source: "composer", mentionedSkillKeys: ["beta-skill"] },
+      "co-1",
+    );
+  });
+
+  it("subscribes to autocomplete cache updates and bounds lookup work across a large 500-skill library", () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const getSpy = vi.spyOn(api, "get");
+    const targetId = "00000000-0000-4000-8000-000000000499";
+    const targetHref = buildSkillMentionHref(targetId, "skill-499");
+    let latestKeys: string[] = [];
+
+    try {
+      flushSync(() =>
+        root.render(
+          <QueryClientProvider client={client}>
+            <MentionKeysProbe
+              text={`Run [/skill-499](${targetHref})`}
+              companyId="co-1"
+              onKeys={(keys) => {
+                latestKeys = keys;
+              }}
+            />
+          </QueryClientProvider>,
+        ),
+      );
+      expect(latestKeys).toEqual([targetId]);
+      expect(getSpy).not.toHaveBeenCalled();
+
+      let libraryItemReads = 0;
+      const largeLibrary: CompanySkillAutocompleteItem[] = Array.from({ length: 500 }, (_, index) => {
+        const id = `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
+        const key = `company/skill-${index}`;
+        return {
+          get id() {
+            libraryItemReads += 1;
+            return id;
+          },
+          key,
+          name: `Skill ${index}`,
+          slug: `skill-${index}`,
+          description: null,
+        };
+      });
+
+      flushSync(() => {
+        client.setQueryData(
+          companySkillsAutocompleteQueryOptions("co-1").queryKey,
+          largeLibrary,
+        );
+      });
+      expect(latestKeys).toEqual(["company/skill-499"]);
+      expect(libraryItemReads).toBe(500);
+      expect(getSpy).not.toHaveBeenCalled();
+
+      for (let edit = 0; edit < 50; edit++) {
+        flushSync(() =>
+          root.render(
+            <QueryClientProvider client={client}>
+              <MentionKeysProbe
+                text={`Edit ${edit}: Run [/skill-499](${targetHref})`}
+                companyId="co-1"
+                onKeys={(keys) => {
+                  latestKeys = keys;
+                }}
+              />
+            </QueryClientProvider>,
+          ),
+        );
+      }
+      expect(latestKeys).toEqual(["company/skill-499"]);
+      expect(libraryItemReads).toBe(500);
+    } finally {
+      client.clear();
+    }
   });
 });
