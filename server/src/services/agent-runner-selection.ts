@@ -19,9 +19,9 @@ import { normalizeClaudeRunnerOptions, type AgentConfigurationWarning } from "@p
 import { usesManagedCloudSandboxImage } from "./sandbox-snapshot-qualification.js";
 import { environmentCustomImageTemplateMatchesBaseConfig } from "./environment-custom-image-runtime.js";
 import type { ExecutionPolicy } from "./execution-allowlist.js";
-import { pluginEnvironmentRunnerTaskDriver, type PluginRunnerTaskWorkers } from "./plugin-runner-ai-connection.js";
+import { declaredPluginRunnerTaskDriver, pluginEnvironmentRunnerTaskDriver, type PluginRunnerTaskWorkers } from "./plugin-runner-ai-connection.js";
 import { getManagedInstanceConfig, type ManagedPluginEnvironmentSpec } from "./managed-config.js";
-import { managedPluginEnvironmentMarker, MANAGED_PLUGIN_ENVIRONMENT_MARKER_KEY } from "./managed-plugin-environments.js";
+import { listManagedPluginEnvironmentRunnerCandidates, managedPluginEnvironmentMarker } from "./managed-plugin-environments.js";
 
 export type RunnerTarget = {
   driver: string; platform?: string; architecture?: string; libc?: "glibc" | "musl" | "unknown"; glibcVersion?: string;
@@ -559,19 +559,18 @@ async function resolveManagedRunnerDefaultForNewAgent(db: Db, companyId: string,
 async function findQualifiedManagedPluginEnvironment(db: Db, companyId: string, harness: string,
   specs: readonly ManagedPluginEnvironmentSpec[], workers?: PluginRunnerTaskWorkers) {
   if (!specs.length) return;
-  const { environmentService } = await import("./environments.js");
-  const environments = environmentService(db);
-  const candidates = await environments.list({ driver: "plugin", status: "active" });
+  const markers = specs.map(managedPluginEnvironmentMarker);
+  const candidates = await listManagedPluginEnvironmentRunnerCandidates(db, companyId, markers);
+  const byMarker = new Map(candidates.map(candidate => [candidate.marker, candidate]));
   for (const spec of specs) {
-    const marker = managedPluginEnvironmentMarker(spec);
-    const preferred = candidates.find(environment => environment.metadata?.managedByPaperclip === true
-      && environment.metadata[MANAGED_PLUGIN_ENVIRONMENT_MARKER_KEY] === marker
-      && environment.config?.pluginKey === spec.pluginKey && environment.config?.driverKey === spec.driverKey);
-    if (!preferred) continue;
-    const companies = await environments.listBoundCompanyIds(preferred.id);
-    if (companies.length && !companies.includes(companyId)) continue;
-    const driver = await pluginEnvironmentRunnerTaskDriver(db, preferred, workers);
-    if (driver?.supportedAdapters?.includes(harness)) return preferred.id;
+    const candidate = byMarker.get(managedPluginEnvironmentMarker(spec));
+    if (!candidate) continue;
+    let config;
+    try { config = parseEnvironmentDriverConfig({ driver: "plugin", config: candidate.config }); }
+    catch { continue; }
+    if (config.driver !== "plugin" || config.config.pluginKey !== spec.pluginKey || config.config.driverKey !== spec.driverKey) continue;
+    const driver = declaredPluginRunnerTaskDriver(candidate.plugin, spec.driverKey, workers);
+    if (driver?.supportedAdapters?.includes(harness)) return candidate.id;
   }
 }
 

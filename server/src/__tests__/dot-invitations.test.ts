@@ -10,9 +10,11 @@ import { join } from "node:path";
 import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
+import { inUuidArray } from "../database-id-filter.js";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { createDb, agents, approvals, principalPermissionGrants, authUsers, companies, companyMemberships, dotAgentBindings, dotRunnerAssignments, dotMailboxItems, activityLog, environments, heartbeatRuns, issues, nativeRunFinalizations, mcpOauthClients, mcpOauthGrants, plugins } from "@paperclipai/db";
+import { createDb, agents, approvals, principalPermissionGrants, authUsers, companies, companyMemberships, dotAgentBindings, dotRunnerAssignments, dotMailboxItems, activityLog, environments, heartbeatRuns, issues, nativeRunFinalizations, mcpOauthClients, mcpOauthGrants, plugins, builtInManagedResources } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { dotInvitationService } from "../services/dot-invitations.js";
 import { museInvitationService } from "../services/muse-invitations.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
@@ -120,6 +122,44 @@ it("prefers the configured managed plugin over an inherited fleet sandbox for su
     await settings.update({ defaultEnvironmentId: previousDefault });
     await db.delete(environments).where(eq(environments.id, preferred!.id));
     await db.delete(environments).where(eq(environments.id, legacy!.id));
+    await db.delete(plugins).where(eq(plugins.pluginKey, pluginKey));
+  }
+});
+
+it("selects a company-accessible managed runner with one candidate query", async () => {
+  const { companyId } = await fixture();
+  const foreignCompany = await fixture();
+  const pluginKey = `example.runner-${randomUUID()}`;
+  const drivers = ["foreign", "unsigned", "unsupported", "preferred", "later"];
+  const entries = drivers.map(driverKey => ({ name: `Runner ${driverKey} ${pluginKey}`, driver: "plugin" as const,
+    pluginKey, driverKey, driverConfig: {}, instanceDefault: driverKey === "foreign" }));
+  await db.insert(plugins).values({ pluginKey, packageName: pluginKey, version: "1.0.0", status: "ready",
+    manifestJson: { capabilities: ["environment.drivers.register"], environmentDrivers: drivers.map(driverKey => ({
+      driverKey, supportsTasks: true, supportedAdapters: ["unsigned", "unsupported"].includes(driverKey) ? ["codex_local"] : ["openai_dot"],
+    })) } as never });
+  const candidates = await db.insert(environments).values(entries.map(({ name, driver, driverKey, driverConfig }) => ({
+    name, driver, status: "active", config: { pluginKey, driverKey, driverConfig },
+    metadata: { managedByPaperclip: true, managedPluginEnvironment: `${pluginKey}:${driverKey}` },
+  }))).returning();
+  const [foreign, , , preferred] = candidates;
+  const [foreignBinding] = await db.insert(builtInManagedResources).values({ companyId: foreignCompany.companyId,
+    resourceKind: "environment", resourceId: foreign!.id, resourceKey: "runner", bundleKey: "test", stockVersion: "1", stockHash: "fixture" }).returning();
+  const previousManagedConfig = process.env.PAPERCLIP_MANAGED_CONFIG;
+  vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", JSON.stringify({ v: 1, mode: "cloud", catalogVersion: "test", features: {},
+    plugins: { autoInstall: [] }, environments: entries }));
+  const meteredDb = createDb(temporary.connectionString);
+  const meter = meterDatabaseStatements(meteredDb, temporary.connectionString);
+  try {
+    meter.startLog();
+    expect(await resolveExternalRunnerEnvironmentId(meteredDb, companyId, "openai_dot")).toBe(preferred!.id);
+    const queries = meter.stopLog().filter(statement => /"(?:environments|plugins|built_in_managed_resources)"/.test(statement.sql));
+    expect(queries).toHaveLength(1);
+  } finally {
+    meter.uninstall();
+    await meteredDb.$client.end();
+    vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", previousManagedConfig);
+    await db.delete(builtInManagedResources).where(eq(builtInManagedResources.id, foreignBinding!.id));
+    await db.delete(environments).where(inUuidArray(environments.id, candidates.map(candidate => candidate.id)));
     await db.delete(plugins).where(eq(plugins.pluginKey, pluginKey));
   }
 });
