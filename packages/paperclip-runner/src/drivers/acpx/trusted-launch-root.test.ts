@@ -1,11 +1,14 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, open, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, realpath, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { configuredEnvironmentProjection } from "../../configured-environment.js";
 import { verifyProvisionedGrokExecutable } from "./installation-integrity.js";
 import {
   createNativeAcpxDistributionSnapshot,
+  NATIVE_ACPX_BOOTSTRAP_NAME,
   type NativeAcpxDistributionEntry,
 } from "./native-distribution-integrity.js";
 import {
@@ -74,8 +77,21 @@ describe("trusted launch root (immutable ROM admission)", () => {
 
       const probe = {
         immutableMount: async (target: string) => target === rom || target.startsWith(`${rom}/`),
-        resolveDescriptorPath: async (_handle: unknown, fallbackPath?: string) => fallbackPath ?? null,
+        // On Linux, use the real `/proc/self/fd/<fd>` kernel readlink lookup.
+        ...(process.platform === "linux"
+          ? {}
+          : { resolveDescriptorPath: async (_handle: unknown, fallbackPath?: string) => fallbackPath ?? null }),
       };
+
+      // Default real mount check (no probe) must fail closed on a writable temp directory.
+      expect(await openTrustedLaunchRoot(rom, null)).toBeNull();
+      // Task-configured environment projection must reserve PAPERCLIP_TRUSTED_LAUNCH_ROOT.
+      const projected = configuredEnvironmentProjection({
+        [TRUSTED_LAUNCH_ROOT_ENV]: rom,
+        ALLOWED_TASK_VAR: "ok",
+      });
+      expect(projected[TRUSTED_LAUNCH_ROOT_ENV]).toBeUndefined();
+      expect(projected.ALLOWED_TASK_VAR).toBe("ok");
 
       expect(await openTrustedLaunchRoot(romSymlink, probe)).toBeNull();
       expect(await openTrustedLaunchRoot(`${rom}/../rom`, probe)).toBeNull();
@@ -155,7 +171,7 @@ describe("trusted launch root (immutable ROM admission)", () => {
       const dist = join(rom, "antigravity");
       await mkdir(dist, { recursive: true, mode: 0o755 });
 
-      const binBytes = Buffer.from("#!/bin/sh\necho ok\n");
+      const binBytes = Buffer.from("#!/bin/sh\nprintf 'ok:%s' \"${PAPERCLIP_TRUSTED_LAUNCH_ROOT:-unset}\"\n");
       const binPath = join(dist, "bin");
       await writeFile(binPath, binBytes, { mode: 0o555 });
 
@@ -171,7 +187,9 @@ describe("trusted launch root (immutable ROM admission)", () => {
       process.env[TRUSTED_LAUNCH_ROOT_ENV] = rom;
       setTrustedLaunchRootProbeForTests({
         immutableMount: async (target) => target === rom || target.startsWith(`${rom}/`),
-        resolveDescriptorPath: async (_handle, fallbackPath) => fallbackPath ?? null,
+        ...(process.platform === "linux"
+          ? {}
+          : { resolveDescriptorPath: async (_handle, fallbackPath) => fallbackPath ?? null }),
       });
 
       const snapshot = await createNativeAcpxDistributionSnapshot(
@@ -190,6 +208,33 @@ describe("trusted launch root (immutable ROM admission)", () => {
         expect(bootstrapSource).toContain("delete env.PAPERCLIP_TRUSTED_LAUNCH_ROOT");
         expect(bootstrapSource).toContain(`opened.size!==${BigInt(binBytes.length)}n`);
         expect(bootstrapSource).not.toContain('createHash("sha256")');
+
+        const bootstrapPath = join(snapshot.snapshot.roots[0]!, NATIVE_ACPX_BOOTSTRAP_NAME);
+        const run1 = spawnSync(process.execPath, [bootstrapPath], {
+          encoding: "utf8",
+          env: { ...process.env, [TRUSTED_LAUNCH_ROOT_ENV]: rom },
+        });
+        if (process.platform === "linux") {
+          // On Linux, the generated bootstrap enforces real statfsSync(erofs|squashfs),
+          // so a writable tmpdir fails closed even after test-probe admission.
+          expect(run1.status).not.toBe(0);
+          expect(run1.stderr).toContain("Native ACPX executable changed before spawn");
+        } else {
+          expect(run1.status).toBe(0);
+          expect(run1.stdout).toBe("ok:unset");
+        }
+
+        // Replacing the binary with a same-sized file (new inode) must be rejected by the bootstrap.
+        await unlink(binPath);
+        const replacementBytes = Buffer.from("#!/bin/sh\nprintf 'no:%s' \"${PAPERCLIP_TRUSTED_LAUNCH_ROOT:-unset}\"\n");
+        expect(replacementBytes.length).toBe(binBytes.length);
+        await writeFile(binPath, replacementBytes, { mode: 0o555 });
+        const run2 = spawnSync(process.execPath, [bootstrapPath], {
+          encoding: "utf8",
+          env: { ...process.env, [TRUSTED_LAUNCH_ROOT_ENV]: rom },
+        });
+        expect(run2.status).not.toBe(0);
+        expect(run2.stderr).toContain("Native ACPX executable changed before spawn");
       } finally {
         await snapshot.commandDirectory.close();
         await snapshot.snapshot.close();

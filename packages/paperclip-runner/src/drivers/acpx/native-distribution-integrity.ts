@@ -178,6 +178,13 @@ export async function createNativeAcpxDistributionSnapshot(input: NativeAcpxDist
   }
 }
 
+interface TrustedRomExecutablePin {
+  readonly expectedSize: number;
+  readonly expectedDev: bigint;
+  readonly expectedIno: bigint;
+  readonly trustedRootPath: string;
+}
+
 async function admitFromTrustedLaunchRoot(
   input: NativeAcpxDistributionInput,
   entries: NativeAcpxDistributionEntry[],
@@ -187,6 +194,7 @@ async function admitFromTrustedLaunchRoot(
 ): Promise<NativeAcpxDistributionSnapshot | null> {
   try {
     let allAdmitted = true;
+    let executablePin: TrustedRomExecutablePin | null = null;
     await withHeldSourceRoot(source, async () => {
       await boundedEach(entries, NATIVE_STAT_CONCURRENCY, async (entry) => {
         signal?.throwIfAborted();
@@ -210,15 +218,24 @@ async function admitFromTrustedLaunchRoot(
           }
           if (!(await admitOpenFileOnTrustedLaunchRoot(file, before, path, trustedRoot))) {
             allAdmitted = false;
+            return;
+          }
+          if (entry.path === input.executable && entry.executable) {
+            executablePin = {
+              expectedSize: entry.size,
+              expectedDev: before.dev,
+              expectedIno: before.ino,
+              trustedRootPath: trustedRoot.path,
+            };
           }
         } finally {
           await file.close();
         }
       });
     });
-    if (!allAdmitted) return null;
+    if (!allAdmitted || executablePin === null) return null;
     signal?.throwIfAborted();
-    return await createNativeLaunch(input, entries, source, { trustedRomDistribution: true });
+    return await createNativeLaunch(input, entries, source, { trustedRomExecutablePin: executablePin });
   } catch (error) {
     if (signal?.aborted) throw error;
     return null;
@@ -820,7 +837,7 @@ async function createNativeLaunch(
   input: NativeAcpxDistributionInput,
   entries: NativeAcpxDistributionEntry[],
   distributionRoot: string,
-  options?: { trustedRomDistribution?: boolean },
+  options?: { trustedRomExecutablePin?: TrustedRomExecutablePin },
 ): Promise<NativeAcpxDistributionSnapshot> {
   const privateRoot = await realpath(await mkdtemp(join(tmpdir(), "paperclip-acpx-native-")));
   const launchRoot = join(privateRoot, "launch");
@@ -867,7 +884,7 @@ async function createNativeLaunch(
       args,
       input.isolatedCacheEnvironmentName ? { name: input.isolatedCacheEnvironmentName, value: cacheRoot } : undefined,
       copilotEntryDirectory,
-      options?.trustedRomDistribution ? entries[executableIndex]!.size : undefined,
+      options?.trustedRomExecutablePin,
     ));
     pendingWrites.push({ path: join(launchRoot, BOOTSTRAP), data: bootstrap });
     digests[join(launchRoot, BOOTSTRAP)] = sha256(bootstrap);
@@ -891,7 +908,7 @@ function nativeBootstrap(
   args: string[],
   cache?: { name: string; value: string },
   copilotEntryDirectory?: string,
-  trustedRomExpectedSize?: number,
+  trustedRomExecutablePin?: TrustedRomExecutablePin,
 ): string {
   return [
     'const {spawn}=require("node:child_process");',
@@ -913,13 +930,14 @@ function nativeBootstrap(
     // Hash the exact descriptor that is spawned against the pinned digest. The
     // store's recorded identity is not trusted for this: a same-user process
     // can rewrite it. Fixed 4 MiB chunks keep a large executable out of memory.
-    // On a verified immutable ROM mount, the file cannot change under the open
-    // descriptor, so checking its file type, link count, and exact byte size
-    // replaces the 150-250 MB per-spawn SHA-256 stream.
+    // On a verified immutable ROM mount, re-verify the reopened descriptor's
+    // exact (dev, ino, size, mode) and kernel-resolved ROM mount (erofs or
+    // squashfs via /proc/self/fd and statfsSync) before skipping SHA-256.
     'const opened=fs.fstatSync(fd,{bigint:true});if(!opened.isFile()||opened.nlink!==1n)throw new Error("Native ACPX executable changed before spawn");',
-    ...(trustedRomExpectedSize !== undefined
+    ...(trustedRomExecutablePin !== undefined
       ? [
-          `if(opened.size!==${BigInt(trustedRomExpectedSize)}n||(opened.mode&0o022n)!==0n)throw new Error("Native ACPX executable changed before spawn");`,
+          `if(opened.size!==${BigInt(trustedRomExecutablePin.expectedSize)}n||opened.dev!==${trustedRomExecutablePin.expectedDev}n||opened.ino!==${trustedRomExecutablePin.expectedIno}n||(opened.mode&0o022n)!==0n)throw new Error("Native ACPX executable changed before spawn");`,
+          `if(process.platform==="linux"){const held=fs.readlinkSync("/proc/self/fd/"+fd);const root=${JSON.stringify(trustedRomExecutablePin.trustedRootPath)};const inside=root==="/"?(held.startsWith("/")&&held.length>1):held.startsWith(root+"/");const fsType=fs.statfsSync(held,{bigint:true}).type&0xffffffffn;if(held!==executable||!inside||held.split("/").includes("..")||(fsType!==0xe0f5e1e2n&&fsType!==0x73717368n))throw new Error("Native ACPX executable changed before spawn");}`,
         ]
       : [
           'const executableHash=require("node:crypto").createHash("sha256");const chunk=Buffer.allocUnsafe(4194304);let offset=0;for(let read;(read=fs.readSync(fd,chunk,0,chunk.length,offset))>0;offset+=read)executableHash.update(chunk.subarray(0,read));',
