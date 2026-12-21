@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { tailscaleConnectionService } from "./connectors/tailscale/connections.js";
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import type {
@@ -17,7 +18,7 @@ import { unprocessable } from "../errors.js";
 import { parseObject } from "../adapters/utils.js";
 import { secretService } from "./secrets.js";
 import {
-  resolvePluginSandboxProviderDriverByKey,
+  resolvePluginSandboxProviderConfigSchema,
   validatePluginEnvironmentDriverConfig,
   validatePluginSandboxProviderConfig,
 } from "./plugin-environment-driver.js";
@@ -29,7 +30,10 @@ import {
   readConfigValueAtPath,
   writeConfigValueAtPath,
 } from "./json-schema-secret-refs.js";
-import { resolveActiveEnvironmentCustomImageTemplateForRuntime } from "./environment-custom-image-runtime.js";
+import {
+  applyActiveEnvironmentCustomImageTemplateRowForRuntime,
+  fetchActiveEnvironmentCustomImageTemplateRow,
+} from "./environment-custom-image-runtime.js";
 
 const secretRefSchema = z.object({
   type: z.literal("secret_ref"),
@@ -38,6 +42,12 @@ const secretRefSchema = z.object({
 }).strict();
 
 const sshEnvironmentConfigSchema = z.object({
+  useHostAuth: z.boolean().optional(),
+  tailscaleConnectionId: z.string().uuid().optional(),
+  tailscaleDeviceId: z.string().trim().min(1).max(256).optional(),
+  network: z.enum(["direct", "tailscale"]).optional(),
+  tailscaleAuthKey: z.null().optional(),
+  tailscaleAuthKeySecretRef: secretRefSchema.extend({ version: z.literal("latest").optional().default("latest") }).optional().nullable(),
   host: z.string({ error: "SSH environments require a host." }).trim().min(1, "SSH environments require a host."),
   port: z.coerce.number().int().min(1).max(65535).default(22),
   username: z.string({ error: "SSH environments require a username." }).trim().min(1, "SSH environments require a username."),
@@ -67,6 +77,16 @@ const sshEnvironmentConfigProbeSchema = sshEnvironmentConfigSchema.extend({
 }).strict();
 
 const sshEnvironmentConfigPersistenceSchema = sshEnvironmentConfigProbeSchema;
+
+function assertTailscaleSelection(config: Record<string, unknown>) {
+  if (!config.tailscaleConnectionId || !config.tailscaleDeviceId || config.network !== "tailscale" || config.tailscaleAuthKey) {
+    throw unprocessable("Connect Tailscale and select a machine before saving this environment.");
+  }
+}
+
+function validateTailscaleSelection(config: Record<string, unknown>) {
+  if (config.network === "tailscale" || config.tailscaleConnectionId !== undefined || config.tailscaleDeviceId !== undefined) assertTailscaleSelection(config);
+}
 
 const fakeSandboxEnvironmentConfigSchema = z.object({
   provider: z.literal("fake").default("fake"),
@@ -111,6 +131,8 @@ const pluginSandboxEnvironmentConfigSchema = z.object({
 }).catchall(z.unknown());
 
 const pluginEnvironmentConfigSchema = z.object({
+  runnerLifecycleMode: z.enum(["inherit", "per_turn", "warm"]).optional(),
+  runnerIdleTimeoutMs: z.number().int().positive().max(86_400_000).optional(),
   pluginKey: z.string().min(1),
   driverKey: z.string().min(1).regex(
     /^[a-z0-9][a-z0-9._-]*$/,
@@ -118,6 +140,13 @@ const pluginEnvironmentConfigSchema = z.object({
   ),
   driverConfig: z.record(z.string(), z.unknown()).optional().default({}),
 }).strict();
+
+export const ENVIRONMENT_CONFIG_SCHEMA_KEYS = {
+  ssh: Object.keys(sshEnvironmentConfigPersistenceSchema.shape),
+  fakeSandbox: Object.keys(fakeSandboxEnvironmentConfigSchema.shape),
+  pluginSandbox: Object.keys(pluginSandboxEnvironmentConfigSchema.shape),
+  plugin: Object.keys(pluginEnvironmentConfigSchema.shape),
+} as const;
 
 export type ParsedEnvironmentConfig =
   | { driver: "local"; config: LocalEnvironmentConfig }
@@ -177,14 +206,11 @@ async function getSandboxProviderConfigSchema(
   db: Db,
   provider: string,
 ): Promise<Record<string, unknown> | null> {
-  const resolved = await resolvePluginSandboxProviderDriverByKey({
+  return resolvePluginSandboxProviderConfigSchema({
     db,
     driverKey: provider,
+    clone: false,
   });
-  const schema = resolved?.driver.configSchema;
-  return schema && typeof schema === "object" && !Array.isArray(schema)
-    ? schema as Record<string, unknown>
-    : null;
 }
 
 export async function resolveSandboxProviderSecretRefPaths(
@@ -296,6 +322,7 @@ async function resolveConfigSecretRefsForRuntime(input: {
   companyId: string;
   config: Record<string, unknown>;
   schema: Record<string, unknown> | null;
+  readOnlyInspection?: boolean;
   context: {
     consumerId: string;
     issueId?: string | null;
@@ -303,30 +330,76 @@ async function resolveConfigSecretRefsForRuntime(input: {
   };
 }): Promise<Record<string, unknown>> {
   const secrets = secretService(input.db);
-  let nextConfig = { ...input.config };
+  const targets: Array<{ path: string; secretId: string }> = [];
   for (const path of collectSecretRefPaths(input.schema)) {
-    const current = canonicalizeSecretRefValue(readConfigValueAtPath(nextConfig, path), path);
+    const current = canonicalizeSecretRefValue(readConfigValueAtPath(input.config, path), path);
     if (typeof current !== "string") continue;
     const trimmed = current.trim();
     if (!isUuidSecretRef(trimmed)) continue;
     if (!input.context.consumerId) {
       throw unprocessable("Runtime secret resolution requires an environment id");
     }
-    nextConfig = writeConfigValueAtPath(
-      nextConfig,
-      path,
-      await secrets.resolveSecretValue(input.companyId, trimmed, "latest", {
-        consumerType: "environment",
-        consumerId: input.context.consumerId,
-        actorType: "system",
-        actorId: null,
-        issueId: input.context.issueId ?? null,
-        heartbeatRunId: input.context.heartbeatRunId ?? null,
-        configPath: path,
-      }),
-    );
+    targets.push({ path, secretId: trimmed });
+  }
+  if (targets.length === 0) return { ...input.config };
+
+  const resolvedValues = await Promise.all(
+    targets.map(({ path, secretId }) =>
+      input.readOnlyInspection
+        ? secrets.resolveSecretValueForReadOnlyEnvironmentInspection(input.companyId, secretId, "latest", {
+            environmentId: input.context.consumerId,
+            configPath: path,
+            issueId: input.context.issueId,
+            heartbeatRunId: input.context.heartbeatRunId,
+          })
+        : secrets.resolveSecretValue(input.companyId, secretId, "latest", {
+            consumerType: "environment",
+            consumerId: input.context.consumerId,
+            actorType: "system",
+            actorId: null,
+            issueId: input.context.issueId ?? null,
+            heartbeatRunId: input.context.heartbeatRunId ?? null,
+            configPath: path,
+          }),
+    ),
+  );
+
+  let nextConfig = { ...input.config };
+  for (let i = 0; i < targets.length; i += 1) {
+    nextConfig = writeConfigValueAtPath(nextConfig, targets[i]!.path, resolvedValues[i]!);
   }
   return nextConfig;
+}
+
+type ProbeAccessContext = {
+  actorType: "agent" | "user";
+  actorId: string;
+  actorSource?: "local_implicit" | "session" | "board_key" | "agent_key" | "agent_jwt" | "mcp_oauth" | "cloud_tenant";
+  heartbeatRunId?: string | null;
+};
+
+async function resolveProbeSecretValue(input: {
+  db: Db;
+  companyId: string;
+  secretId: string;
+  version: number | "latest";
+  configPath: string;
+  accessContext?: ProbeAccessContext;
+}): Promise<string> {
+  return secretService(input.db).resolveSecretValueForEphemeralAccess(
+    input.companyId,
+    input.secretId,
+    input.version,
+    {
+      consumerType: "system",
+      consumerId: "environment-probe-config",
+      configPath: input.configPath,
+      actorType: input.accessContext?.actorType ?? "system",
+      actorId: input.accessContext?.actorId ?? null,
+      actorSource: input.accessContext?.actorSource,
+      heartbeatRunId: input.accessContext?.heartbeatRunId ?? null,
+    },
+  );
 }
 
 async function resolveConfigSecretRefsForProbe(input: {
@@ -334,14 +407,8 @@ async function resolveConfigSecretRefsForProbe(input: {
   companyId: string;
   config: Record<string, unknown>;
   schema: Record<string, unknown> | null;
-  accessContext?: {
-    actorType: "agent" | "user";
-    actorId: string;
-    actorSource?: "local_implicit" | "session" | "board_key" | "agent_key" | "agent_jwt" | "mcp_oauth" | "cloud_tenant";
-    heartbeatRunId?: string | null;
-  };
+  accessContext?: ProbeAccessContext;
 }): Promise<Record<string, unknown>> {
-  const secrets = secretService(input.db);
   let nextConfig = { ...input.config };
   for (const path of collectSecretRefPaths(input.schema)) {
     const current = canonicalizeSecretRefValue(readConfigValueAtPath(nextConfig, path), path);
@@ -354,14 +421,13 @@ async function resolveConfigSecretRefsForProbe(input: {
     nextConfig = writeConfigValueAtPath(
       nextConfig,
       path,
-      await secrets.resolveSecretValueForEphemeralAccess(input.companyId, trimmed, "latest", {
-        consumerType: "system",
-        consumerId: "environment-probe-config",
+      await resolveProbeSecretValue({
+        db: input.db,
+        companyId: input.companyId,
+        secretId: trimmed,
+        version: "latest",
         configPath: path,
-        actorType: input.accessContext?.actorType ?? "system",
-        actorId: input.accessContext?.actorId ?? null,
-        actorSource: input.accessContext?.actorSource,
-        heartbeatRunId: input.accessContext?.heartbeatRunId ?? null,
+        accessContext: input.accessContext,
       }),
     );
   }
@@ -373,12 +439,9 @@ export async function collectEnvironmentSecretRefs(input: {
   environment: Pick<Environment, "id" | "driver" | "config">;
 }): Promise<Array<{ secretId: string; configPath: string; versionSelector?: SecretVersionSelector }>> {
   const parsed = parseEnvironmentDriverConfig(input.environment);
-  if (parsed.driver === "ssh" && parsed.config.privateKeySecretRef) {
-    return [{
-      secretId: parsed.config.privateKeySecretRef.secretId,
-      configPath: "privateKeySecretRef",
-      versionSelector: parsed.config.privateKeySecretRef.version ?? "latest",
-    }];
+  if (parsed.driver === "ssh") {
+    const binding = parsed.config.privateKeySecretRef;
+    return binding ? [{ secretId: binding.secretId, configPath: "privateKeySecretRef", versionSelector: binding.version ?? "latest" }] : [];
   }
   if (parsed.driver === "sandbox" && parsed.config.provider !== "fake") {
     const schema = await getSandboxProviderConfigSchema(input.db, parsed.config.provider);
@@ -442,6 +505,7 @@ export function normalizeEnvironmentConfig(input: {
   }
 
   if (input.driver === "ssh") {
+    validateTailscaleSelection(parseObject(input.config));
     const parsed = sshEnvironmentConfigSchema.safeParse(parseObject(input.config));
     if (!parsed.success) {
       throw unprocessable(toErrorMessage(parsed.error), {
@@ -479,19 +543,29 @@ export function normalizeEnvironmentConfigForProbe(input: {
   companyId: string;
   driver: EnvironmentDriver;
   config: Record<string, unknown> | null | undefined;
-  accessContext?: {
-    actorType: "agent" | "user";
-    actorId: string;
-    actorSource?: "local_implicit" | "session" | "board_key" | "agent_key" | "agent_jwt" | "mcp_oauth" | "cloud_tenant";
-    heartbeatRunId?: string | null;
-  };
+  accessContext?: ProbeAccessContext;
   pluginWorkerManager?: PluginWorkerManager;
 }): Promise<Record<string, unknown>> | Record<string, unknown> {
   if (input.driver === "ssh") {
+    validateTailscaleSelection(parseObject(input.config));
     const parsed = sshEnvironmentConfigProbeSchema.safeParse(parseObject(input.config));
     if (!parsed.success) {
       throw unprocessable(toErrorMessage(parsed.error), {
         issues: parsed.error.issues,
+      });
+    }
+    if (!parsed.data.privateKey && parsed.data.privateKeySecretRef) {
+      const binding = parsed.data.privateKeySecretRef;
+      return resolveProbeSecretValue({
+        db: input.db,
+        companyId: input.companyId,
+        secretId: binding.secretId,
+        version: binding.version ?? "latest",
+        configPath: "privateKeySecretRef",
+        accessContext: input.accessContext,
+      }).then((privateKey): Record<string, unknown> => {
+        const resolved: SshEnvironmentConfig = { ...parsed.data, privateKey };
+        return { ...resolved };
       });
     }
     return parsed.data satisfies SshEnvironmentConfig;
@@ -543,6 +617,7 @@ export function normalizeEnvironmentConfigForProbe(input: {
 
 export async function normalizeEnvironmentConfigForPersistence(input: {
   db: Db;
+  operation?: "create" | "update";
   companyId: string;
   environmentName: string;
   driver: EnvironmentDriver;
@@ -552,7 +627,12 @@ export async function normalizeEnvironmentConfigForPersistence(input: {
   pluginWorkerManager?: PluginWorkerManager;
 }): Promise<Record<string, unknown>> {
   if (input.driver === "ssh") {
-    const parsed = sshEnvironmentConfigPersistenceSchema.safeParse(parseObject(input.config));
+    const raw = { ...parseObject(input.config) };
+    if (raw.network === "direct") {
+      for (const field of ["tailscaleConnectionId", "tailscaleDeviceId", "tailscaleAuthKeySecretRef", "tailscaleAuthKey"]) delete raw[field];
+    }
+    validateTailscaleSelection(raw);
+    const parsed = sshEnvironmentConfigPersistenceSchema.safeParse(raw);
     if (!parsed.success) {
       throw unprocessable(toErrorMessage(parsed.error), {
         issues: parsed.error.issues,
@@ -560,6 +640,11 @@ export async function normalizeEnvironmentConfigForPersistence(input: {
     }
     const secrets = secretService(input.db);
     const { privateKey, ...stored } = parsed.data;
+    if (stored.tailscaleConnectionId) {
+      const binding = await tailscaleConnectionService(input.db).environmentBinding(input.companyId, stored.tailscaleConnectionId, stored.tailscaleDeviceId!);
+      stored.host = binding.host;
+      stored.tailscaleAuthKeySecretRef = { type: "secret_ref", secretId: binding.secretId, version: "latest" };
+    }
     let nextPrivateKeySecretRef = stored.privateKeySecretRef;
     if (privateKey) {
       nextPrivateKeySecretRef = await createEnvironmentSecret({
@@ -581,6 +666,8 @@ export async function normalizeEnvironmentConfigForPersistence(input: {
     }
     return {
       ...stored,
+      ...(input.operation === "create" ? { useHostAuth: stored.useHostAuth ?? false } : {}),
+      ...(stored.tailscaleAuthKeySecretRef ? { tailscaleAuthKey: null } : {}),
       privateKey: null,
       privateKeySecretRef: nextPrivateKeySecretRef,
     } satisfies SshEnvironmentConfig;
@@ -661,44 +748,59 @@ export async function resolveEnvironmentDriverConfigForRuntime(
     // configuration and tooling so the test reflects what real agent runs use.
     applyCustomImageTemplate?: boolean;
     readOnlyCustomImageTemplate?: boolean;
+    readOnlyInspection?: boolean;
     onResolvedCustomImageTemplate?: (identity: { id: string; capturedAt: string | null; templateKind: string; bindingField: string }) => void;
   },
 ): Promise<ParsedEnvironmentConfig> {
   const parsed = parseEnvironmentDriverConfig(environment);
   const secrets = secretService(db);
   const environmentId = environment.id;
-  if (parsed.driver === "ssh" && parsed.config.privateKeySecretRef && !environmentId) {
-    throw unprocessable("Runtime secret resolution requires an environment id");
-  }
-
-  if (parsed.driver === "ssh" && parsed.config.privateKeySecretRef) {
-    if (!companyId) {
-      throw unprocessable("Runtime secret resolution requires a companyId context");
+  if (parsed.driver === "ssh") {
+    const config = { ...parsed.config };
+    const connectionService = config.tailscaleConnectionId ? tailscaleConnectionService(db) : null;
+    if (connectionService) {
+      if (!companyId) throw unprocessable("Tailscale requires a company context.");
+      const connection = await connectionService.get(companyId, config.tailscaleConnectionId!);
+      if (!connection.secretId || connection.status !== "connected" || connection.secretId !== config.tailscaleAuthKeySecretRef?.secretId) {
+        throw unprocessable("Reconnect Tailscale and save this environment again.", { code: "tailscale_reauthorization_required" });
+      }
     }
-    return {
-      driver: "ssh",
-      config: {
-        ...parsed.config,
-        privateKey: await secrets.resolveSecretValue(
-          companyId,
-          parsed.config.privateKeySecretRef.secretId,
-          parsed.config.privateKeySecretRef.version ?? "latest",
-          {
-            consumerType: "environment",
-            consumerId: environmentId!,
-            actorType: "system",
-            actorId: null,
-            issueId: context?.issueId ?? null,
-            heartbeatRunId: context?.heartbeatRunId ?? null,
-            configPath: "privateKeySecretRef",
-          },
-        ),
-      },
+    const bindingContext = (configPath: string) => {
+      if (!environmentId || !companyId) throw unprocessable("Runtime secret resolution requires an environment and company context");
+      return { consumerType: "environment" as const, consumerId: environmentId,
+        actorType: "system" as const, actorId: null, issueId: context?.issueId ?? null,
+        heartbeatRunId: context?.heartbeatRunId ?? null, configPath };
     };
+    if (config.privateKeySecretRef) {
+      const binding = config.privateKeySecretRef;
+      config.privateKey = await secrets.resolveSecretValue(companyId!, binding.secretId,
+        binding.version ?? "latest", bindingContext("privateKeySecretRef"));
+    }
+    if (config.network === "tailscale" && !context?.readOnlyInspection) {
+      const binding = config.tailscaleAuthKeySecretRef;
+      if (!binding) throw unprocessable("Connect Tailscale before running tasks in this environment.");
+      bindingContext("tailscaleAuthKeySecretRef");
+      if (!connectionService) throw unprocessable("Connect Tailscale and select a machine before running tasks.");
+      const connection = await connectionService.environmentBinding(companyId!, config.tailscaleConnectionId!, config.tailscaleDeviceId!, binding.secretId);
+      config.host = connection.host;
+      config.tailscaleIdentity = `${companyId}:${connection.secretId}`;
+      config.tailscaleSocket = connection.socket;
+    }
+    return { driver: "ssh", config };
   }
 
   if (parsed.driver === "sandbox" && parsed.config.provider !== "fake") {
-    const schema = await getSandboxProviderConfigSchema(db, parsed.config.provider);
+    const shouldApplyCustomImage = Boolean(
+      environmentId && (context?.issueId || context?.heartbeatRunId || context?.applyCustomImageTemplate),
+    );
+    const [schemaResult, templateRowResult] = await Promise.allSettled([
+      getSandboxProviderConfigSchema(db, parsed.config.provider),
+      shouldApplyCustomImage
+        ? fetchActiveEnvironmentCustomImageTemplateRow(db, environmentId!, parsed.config.provider)
+        : Promise.resolve(null),
+    ]);
+    if (schemaResult.status === "rejected") throw schemaResult.reason;
+    const schema = schemaResult.value;
     let runtimeConfig = parsed.config;
     if (companyId) {
       runtimeConfig = await resolveConfigSecretRefsForRuntime({
@@ -706,6 +808,7 @@ export async function resolveEnvironmentDriverConfigForRuntime(
         companyId,
         config: parsed.config as Record<string, unknown>,
         schema,
+        readOnlyInspection: context?.readOnlyInspection,
         context: {
           consumerId: environmentId!,
           issueId: context?.issueId ?? null,
@@ -720,21 +823,23 @@ export async function resolveEnvironmentDriverConfigForRuntime(
         }
       }
     }
+    if (!shouldApplyCustomImage) {
+      return { driver: "sandbox", config: runtimeConfig };
+    }
+    if (templateRowResult.status === "rejected") throw templateRowResult.reason;
     return {
       driver: "sandbox",
-      config: environmentId && (context?.issueId || context?.heartbeatRunId || context?.applyCustomImageTemplate)
-        ? await resolveActiveEnvironmentCustomImageTemplateForRuntime(db, {
-            environmentId,
-            baseConfig: parsed.config,
-            runtimeConfig,
-            // Match the capture-time fingerprint exclusions: secret-ref paths
-            // are excluded when the template's source fingerprint is computed,
-            // so they must be excluded when re-checking it here.
-            secretRefExcludePaths: collectSecretRefPaths(schema),
-            readOnly: context?.readOnlyCustomImageTemplate,
-            onResolvedTemplate: context?.onResolvedCustomImageTemplate,
-          })
-        : runtimeConfig,
+      config: await applyActiveEnvironmentCustomImageTemplateRowForRuntime(db, {
+        row: templateRowResult.value,
+        baseConfig: parsed.config,
+        runtimeConfig,
+        // Match the capture-time fingerprint exclusions: secret-ref paths
+        // are excluded when the template's source fingerprint is computed,
+        // so they must be excluded when re-checking it here.
+        secretRefExcludePaths: collectSecretRefPaths(schema),
+        readOnly: context?.readOnlyCustomImageTemplate,
+        onResolvedTemplate: context?.onResolvedCustomImageTemplate,
+      }),
     };
   }
 
@@ -800,6 +905,7 @@ export function parseEnvironmentDriverConfig(
   }
 
   if (environment.driver === "ssh") {
+    validateTailscaleSelection(parseObject(environment.config));
     const parsed = sshEnvironmentConfigSchema.parse(parseObject(environment.config));
     return {
       driver: "ssh",

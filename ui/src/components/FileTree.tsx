@@ -1,6 +1,8 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import type { CSSProperties, KeyboardEvent, ReactNode } from "react";
 import { useMemo, useRef, useState } from "react";
 import { cn } from "../lib/utils";
+import { describeError } from "../api/errors";
 import {
   ChevronDown,
   ChevronRight,
@@ -54,7 +56,7 @@ const TREE_ROW_HEIGHT_CLASS = "min-h-9";
 
 const fileTreeToneClass: Record<FileTreeTone, string | undefined> = {
   default: undefined,
-  warning: "bg-amber-500/5 text-amber-700 dark:text-amber-300",
+  warning: uiStyle("bg-amber-500/5 text-amber-700 dark:text-amber-300", "bg-warning-surface text-warning"),
   error: "bg-destructive/5 text-destructive",
   muted: "opacity-50",
 };
@@ -385,7 +387,7 @@ export function FileTree({
             >
               error
             </Badge>
-            <span className="min-w-0 text-destructive">{error.message}</span>
+            <span className="min-w-0 text-destructive">{describeError(new Error(error.message)).body}</span>
           </div>
           {error.retry && (
             <Button type="button" size="xs" variant="outline" onClick={error.retry}>

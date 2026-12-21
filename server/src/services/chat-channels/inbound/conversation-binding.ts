@@ -1,15 +1,19 @@
 import { chatConversations, issues, type Db } from "@paperclipai/db";
 import { and, desc, eq } from "drizzle-orm";
 import type { EndpointRow } from "../runtime-types.js";
+import {
+  chatConversationColumnsWithoutGuidance,
+  type ChatConversationWithoutGuidance,
+} from "../conversation-columns.js";
 
-type ConversationRow = typeof chatConversations.$inferSelect;
+type ConversationRow = ChatConversationWithoutGuidance;
 
 type ConversationBindingInput = {
   endpoint: Pick<EndpointRow, "id" | "companyId">;
   thread: { id: string; channelId: string };
   isLinear: () => boolean;
   lookupConversation?: () => Promise<ConversationRow | null>;
-  conversationIsComplete?: (conversationId: string) => Promise<boolean>;
+  conversationIsComplete?: (conversationId: string, state: ConversationRow["state"]) => Promise<boolean>;
 };
 
 export async function resolveInboundConversationBinding(
@@ -21,7 +25,7 @@ export async function resolveInboundConversationBinding(
     lookupConversation
       ? await lookupConversation()
       : await db
-          .select()
+          .select(chatConversationColumnsWithoutGuidance)
           .from(chatConversations)
           .where(
             and(
@@ -54,7 +58,7 @@ export async function resolveInboundConversationBinding(
     isLinear &&
     existingConversation &&
     (conversationIsComplete
-      ? await conversationIsComplete(existingConversation.id)
+      ? await conversationIsComplete(existingConversation.id, existingConversation.state)
       : existingConversation.state === "completed" ||
         existingIssue?.status === "done" ||
         existingIssue?.status === "cancelled")

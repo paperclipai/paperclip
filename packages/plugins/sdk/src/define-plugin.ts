@@ -1,5 +1,16 @@
+import type { PluginWorkspaceParams, PluginWorkspacePrepareParams, PluginWorkspacePrepareResult, PluginWorkspaceResult } from "./workspace-provider.js";
+import type { PluginEnvironmentTaskParams, PluginEnvironmentTaskResult } from "./environment-tasks.js";
 import type { AgentLifecycleRequest, AgentLifecycleResult } from "@paperclipai/shared";
-import type { AiConnectionRouterRequest, AiConnectionRouterResult } from "@paperclipai/shared";
+import type {
+  AiConnectionRouterRequest,
+  AiConnectionRouterResult,
+  AiProviderCatalogResult,
+  AiProviderFastResponseRequest,
+  AiProviderFastResponseResult,
+  AiProviderRevokeRequest,
+  AiProviderRuntimeRequest,
+  AiProviderRuntimeResult,
+} from "@paperclipai/shared";
 /**
  * `definePlugin` — the top-level helper for authoring a Paperclip plugin.
  *
@@ -51,10 +62,17 @@ import type { AiConnectionRouterRequest, AiConnectionRouterResult } from "@paper
  * ```
  */
 
-import type { PluginContext, ResourceLifecycleEvent, ResourceLifecycleResult } from "./types.js";
+import type {
+  PluginContext,
+  ResourceLifecycleEvent,
+  ResourceLifecycleResult,
+  TelemetryPluginEvent,
+} from "./types.js";
 import type {
   PluginEnvironmentAcquireLeaseParams,
   PluginEnvironmentDestroyLeaseParams,
+  PluginEnvironmentInspectLeaseParams,
+  PluginEnvironmentLeaseObservation,
   PluginEnvironmentExecuteParams,
   PluginEnvironmentExecuteResult,
   PluginEnvironmentRunnerIngressEndpointParams,
@@ -90,6 +108,8 @@ import type {
   PluginLoginPtyOpenParams,
   PluginLoginPtyOpenResult,
   PluginLoginPtyInputParams,
+  PluginLoginPtyReadCredentialParams,
+  PluginLoginPtyReadCredentialResult,
   PluginLoginPtyStopParams,
   PluginLoginPtyCloseParams,
   PluginLoginPtyCloseResult,
@@ -99,6 +119,8 @@ import type {
   PluginDuplexChannelStopParams,
   PluginDuplexChannelCloseParams,
   PluginDuplexChannelCloseResult,
+  PluginAvailabilityNotice,
+  PluginAvailabilityNotifyResult,
 } from "./protocol.js";
 
 // ---------------------------------------------------------------------------
@@ -178,6 +200,8 @@ export interface PluginApiRequestInput {
 }
 
 export interface PluginApiResponse {
+  /** Server-only upstream for a declared WebSocket route. Never returned as JSON. */
+  websocket?: { url: string; headers?: Record<string, string> };
   status?: number;
   headers?: Record<string, string>;
   body?: unknown;
@@ -371,6 +395,36 @@ export interface PluginDefinition {
   /** Propose a member from host-authorized candidates. Requires ai.connections.route. */
   onRouteAiConnection?(params: AiConnectionRouterRequest): Promise<AiConnectionRouterResult>;
 
+  /** Return current availability and model catalog for this AI provider. Requires ai.providers.provide. */
+  onGetAiProviderCatalog?(): Promise<AiProviderCatalogResult>;
+
+  /** Mint short-lived runtime credentials/endpoint for one authorized execution or setup probe. Requires ai.providers.provide. */
+  onPrepareAiProviderRuntime?(params: AiProviderRuntimeRequest): Promise<AiProviderRuntimeResult>;
+
+  /** Best-effort revoke one active lease or all leases for a connection/grant/agent. Requires ai.providers.provide. */
+  onRevokeAiProviderRuntime?(params: AiProviderRevokeRequest): Promise<void>;
+
+  /** Optional: resolve short-lived runtime credentials/endpoint for fast-response acknowledgements. Requires ai.providers.provide. */
+  onResolveFastResponseRuntime?(params: AiProviderFastResponseRequest): Promise<AiProviderFastResponseResult | null>;
+
+  /** Receive sanitized server-side telemetry events emitted by the host. Requires telemetry.events.subscribe. */
+  onTelemetryEvent?(event: TelemetryPluginEvent): Promise<void>;
+
+  /**
+   * Deliver a plugin availability notification to a subscribed recipient.
+   * Requires `plugin.availability.notify`. Return `{ accepted: true }` once
+   * delivery is accepted; return `{ accepted: false }` or throw to retry later.
+   *
+   * Delivery is at-least-once: the host may retry the same notice after an RPC
+   * timeout or worker crash even if the plugin already sent the email.
+   * `notice.issueId` is a stable delivery key for the subscription, so plugin
+   * authors MUST use `notice.issueId` as the downstream provider's idempotency
+   * key to prevent duplicate emails.
+   */
+  onPluginAvailabilityNotice?(
+    notice: PluginAvailabilityNotice,
+  ): Promise<PluginAvailabilityNotifyResult>;
+
   /**
    * Called when Paperclip needs the current normalized status for one external
    * object owned by a manifest-declared provider.
@@ -398,6 +452,13 @@ export interface PluginDefinition {
   onEnvironmentValidateConfig?(
     params: PluginEnvironmentValidateConfigParams,
   ): Promise<PluginEnvironmentValidationResult>;
+
+  /** Required with manifest.workspaceProvider, together with project resource lifecycle. */
+  onWorkspacePrepare?(params: PluginWorkspacePrepareParams): Promise<PluginWorkspacePrepareResult>;
+  onWorkspaceOperation?(params: PluginWorkspaceParams): Promise<PluginWorkspaceResult>;
+
+  /** Provide Runner execution: prepare resources, start Runner, connect via PRP, and manage task lifecycle. */
+  onEnvironmentTask?(params: PluginEnvironmentTaskParams): Promise<PluginEnvironmentTaskResult>;
 
   /** Called to test reachability or readiness of a plugin-hosted environment. */
   onEnvironmentProbe?(
@@ -430,6 +491,11 @@ export interface PluginDefinition {
   onEnvironmentDestroyLease?(
     params: PluginEnvironmentDestroyLeaseParams,
   ): Promise<PluginEnvironmentTerminationReceipt | void>;
+
+  /** Read provider state only. This must not start or reconnect a sandbox. */
+  onEnvironmentInspectLease?(
+    params: PluginEnvironmentInspectLeaseParams,
+  ): Promise<PluginEnvironmentLeaseObservation>;
 
   /** Called to materialize the run workspace inside the provider lease. */
   onEnvironmentRealizeWorkspace?(
@@ -505,6 +571,9 @@ export interface PluginDefinition {
 
   /** Called to write delayed input to an open login pseudo-terminal, keyed by the worker session identifier. */
   onLoginPtyInput?(params: PluginLoginPtyInputParams): Promise<void>;
+
+  /** Optional fixed credential read, advertised through supported-method discovery. */
+  onLoginPtyReadCredential?(params: PluginLoginPtyReadCredentialParams): Promise<PluginLoginPtyReadCredentialResult>;
 
   /** Called to stop an open login pseudo-terminal child, keyed by the worker session identifier. */
   onLoginPtyStop?(params: PluginLoginPtyStopParams): Promise<void>;

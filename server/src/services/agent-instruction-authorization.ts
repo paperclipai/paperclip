@@ -1,4 +1,4 @@
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import {
   agentApiKeys,
   authUsers,
@@ -59,9 +59,93 @@ export async function resolveInstructionActor(
     responsibleUserId = key.responsibleUserId;
     keyScope = key.scopeConfig ?? undefined;
   }
+  if (actor.runId && !actor.keyId) {
+    const baseQuery = db
+      .select({
+        id: heartbeatRuns.id,
+        companyId: heartbeatRuns.companyId,
+        responsibleUserId: heartbeatRuns.responsibleUserId,
+        activeIdentityContextId: heartbeatRuns.activeIdentityContextId,
+        contextResponsibleUserId: runIdentityContexts.responsibleUserId,
+        activeMemberUserId: authUsers.id,
+      })
+      .from(heartbeatRuns);
+    if (typeof (baseQuery as { leftJoin?: unknown }).leftJoin === "function") {
+      const [row] = await baseQuery
+        .leftJoin(
+          runIdentityContexts,
+          and(
+            eq(runIdentityContexts.id, heartbeatRuns.activeIdentityContextId),
+            eq(runIdentityContexts.runId, heartbeatRuns.id),
+            eq(runIdentityContexts.companyId, heartbeatRuns.companyId),
+            eq(runIdentityContexts.status, "accepted"),
+          ),
+        )
+        .leftJoin(
+          companyMemberships,
+          and(
+            eq(companyMemberships.companyId, heartbeatRuns.companyId),
+            eq(companyMemberships.principalType, "user"),
+            eq(companyMemberships.status, "active"),
+            sql`${companyMemberships.principalId} = coalesce(${runIdentityContexts.responsibleUserId}, ${heartbeatRuns.responsibleUserId})`,
+          ),
+        )
+        .leftJoin(authUsers, eq(authUsers.id, companyMemberships.principalId))
+        .where(
+          and(
+            eq(heartbeatRuns.id, actor.runId),
+            eq(heartbeatRuns.companyId, actor.companyId),
+            eq(heartbeatRuns.agentId, actor.agentId),
+          ),
+        );
+      if (!row)
+        throw forbidden("Instruction run identity does not match", {
+          code: "INSTRUCTION_IDENTITY_INVALID",
+        });
+      // Real Drizzle/Postgres rows always include the projected `activeMemberUserId`
+      // key (string or null). Hand-rolled unit-test mocks that ignore `.select()`
+      // projections omit it and fall through to the separate-query path below.
+      if ("activeMemberUserId" in row) {
+        if (row.activeIdentityContextId && !row.contextResponsibleUserId)
+          throw forbidden("Instruction run identity is unavailable", {
+            code: "INSTRUCTION_IDENTITY_INVALID",
+          });
+        const resolvedUserId = row.activeIdentityContextId
+          ? row.contextResponsibleUserId
+          : row.responsibleUserId;
+        if (
+          !resolvedUserId ||
+          (actor.onBehalfOfUserId && actor.onBehalfOfUserId !== resolvedUserId)
+        ) {
+          throw forbidden("A current server-bound responsible user is required", {
+            code: "INSTRUCTION_IDENTITY_INVALID",
+          });
+        }
+        if (!row.activeMemberUserId)
+          throw forbidden("The responsible user is unavailable in this company", {
+            code: "RESPONSIBLE_USER_UNAVAILABLE",
+          });
+        return {
+          type: "agent",
+          agentId: actor.agentId,
+          companyId: actor.companyId,
+          runId: actor.runId,
+          keyId: actor.keyId,
+          keyScope,
+          source: actor.source,
+          onBehalfOfUserId: resolvedUserId,
+        };
+      }
+    }
+  }
   if (actor.runId) {
     const [run] = await db
-      .select()
+      .select({
+        id: heartbeatRuns.id,
+        companyId: heartbeatRuns.companyId,
+        responsibleUserId: heartbeatRuns.responsibleUserId,
+        activeIdentityContextId: heartbeatRuns.activeIdentityContextId,
+      })
       .from(heartbeatRuns)
       .where(
         and(

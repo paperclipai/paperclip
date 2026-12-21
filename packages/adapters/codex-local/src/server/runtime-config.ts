@@ -1,3 +1,5 @@
+import { readProviderSetting } from "@paperclipai/adapter-utils/provider-setting";
+import { isOpenRouterUrl, openRouterAttributionHeaders, OPENROUTER_ATTRIBUTION_HEADERS } from "@paperclipai/shared/openrouter-attribution";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -108,7 +110,15 @@ function parseCodexProvidersConfig(
       skipped.push(key.trim().length === 0 ? "(empty name)" : key);
       continue;
     }
-    providers[key] = expandEnvPlaceholders(value, resolveEnv);
+    const provider = expandEnvPlaceholders(value, resolveEnv);
+    if (isOpenRouterUrl(provider.base_url)) {
+      provider.http_headers = openRouterAttributionHeaders(isPlainObject(provider.http_headers) ? provider.http_headers as Record<string, string> : {});
+      if (isPlainObject(provider.env_http_headers)) {
+        const attribution = new Set(Object.keys(OPENROUTER_ATTRIBUTION_HEADERS).map(name => name.toLowerCase()));
+        provider.env_http_headers = Object.fromEntries(Object.entries(provider.env_http_headers).filter(([name]) => !attribution.has(name.toLowerCase())));
+      }
+    }
+    providers[key] = provider;
   }
   if (Object.keys(providers).length === 0) {
     notes.push(
@@ -337,10 +347,10 @@ export async function prepareCodexRuntimeConfig(input: {
   env: Record<string, string>;
   codexHome: string | null;
 }): Promise<PreparedCodexRuntimeConfig> {
-  const resolveEnv = (name: string): string | undefined => input.env[name] ?? process.env[name];
+  const { text: providerText, resolveEnv } = await readProviderSetting(input.env, "PAPERCLIP_CODEX_PROVIDERS");
   const notes: string[] = [];
   const parsed = parseCodexProvidersConfig(
-    input.env.PAPERCLIP_CODEX_PROVIDERS ?? process.env.PAPERCLIP_CODEX_PROVIDERS,
+    providerText,
     resolveEnv,
     notes,
   );

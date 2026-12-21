@@ -3,6 +3,7 @@ import { chatConversations, chatEndpointResources, chatEndpoints, type Db } from
 import { conflict, notFound } from "../../../errors.js";
 import type { CredentialMutationLeaseGuard } from "../../chat-credential-mutation-lease.js";
 import type { ChatProviderResourceInventoryItem } from "../../chat-provider-inventory.js";
+import { normalizeChatExecutionDefaultsForProvider } from "../../chat-execution-defaults.js";
 type EndpointRow = typeof chatEndpoints.$inferSelect;
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -201,11 +202,12 @@ export async function reconcileGitHubRepositoryCoordinates(tx: DbTransaction, en
 type GitHubResourceOptions = {
   endpointRecord: (endpointId: string) => Promise<{ endpoint: EndpointRow } | null>;
   upsertProviderResourceRow: (tx: DbTransaction, endpoint: EndpointRow, item: ChatProviderResourceInventoryItem) => Promise<{ id: string } | null>;
+  restoreResourceConversations: (tx: DbTransaction, endpoint: EndpointRow, resourceId: string) => Promise<void>;
   updateResourceSelection: (endpointId: string, updates: Array<{ id: string; enabled: boolean }>, actorUserId?: string | null, options?: { allGitHubRepositoriesEnabled?: boolean }) => Promise<void>;
 };
 
 export function createGitHubResources(db: Db, options: GitHubResourceOptions) {
-  const { endpointRecord, upsertProviderResourceRow, updateResourceSelection } = options;
+  const { endpointRecord, upsertProviderResourceRow, restoreResourceConversations, updateResourceSelection } = options;
   async function reconcileGitHubWebhookRepository(
     endpoint: EndpointRow,
     payload: unknown,
@@ -220,17 +222,7 @@ export function createGitHubResources(db: Db, options: GitHubResourceOptions) {
       // A correctly signed repository callback is current provider proof. Keep
       // Paperclip's enabled choice, and reopen only conversations previously
       // quarantined for provider availability loss.
-      await tx
-        .update(chatConversations)
-        .set({ state: "active", updatedAt: new Date() })
-        .where(
-          and(
-            eq(chatConversations.companyId, endpoint.companyId),
-            eq(chatConversations.endpointId, endpoint.id),
-            eq(chatConversations.resourceId, resource.id),
-            eq(chatConversations.state, "unavailable"),
-          ),
-        );
+      await restoreResourceConversations(tx, endpoint, resource.id);
       await credentialLease.assertOwned(tx);
     });
   }
@@ -262,7 +254,10 @@ export function createGitHubResources(db: Db, options: GitHubResourceOptions) {
       }).from(chatEndpointResources).where(scope),
     ]);
     return {
-      items: rows.slice(0, query.limit),
+      items: rows.slice(0, query.limit).map((row) => ({
+        ...row,
+        executionDefaults: normalizeChatExecutionDefaultsForProvider("github", row.executionDefaults),
+      })),
       nextOffset: rows.length > query.limit ? query.offset + query.limit : null,
       totalCount: counts!.totalCount,
       enabledCount: counts!.enabledCount,

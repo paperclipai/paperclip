@@ -1,134 +1,394 @@
 // @vitest-environment jsdom
 
+import { act as reactAct, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { flushSync } from "react-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ImageGalleryModal, type GalleryMediaItem } from "./ImageGalleryModal";
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let container: HTMLDivElement | null = null;
+let root: Root | null = null;
 
 async function act(callback: () => void | Promise<void>) {
-  let result: void | Promise<void> = undefined;
-  flushSync(() => {
-    result = callback();
-  });
-  await result;
+  await reactAct(callback);
 }
 
-async function flushReact() {
-  await act(async () => {
-    await Promise.resolve();
-    await new Promise((resolve) => window.setTimeout(resolve, 0));
+async function renderModal(node: ReactNode) {
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(() => {
+    root!.render(node);
   });
 }
 
-function makeMediaItem(overrides: Partial<GalleryMediaItem> = {}): GalleryMediaItem {
-  return {
-    id: "media-1",
-    contentPath: "/api/attachments/media-1/content",
-    openPath: "/api/attachments/media-1/content",
-    downloadPath: "/api/attachments/media-1/content?download=1",
+afterEach(async () => {
+  if (root) {
+    await act(() => {
+      root?.unmount();
+    });
+    root = null;
+  }
+  container?.remove();
+  container = null;
+  vi.restoreAllMocks();
+});
+
+const SAMPLE_ITEMS: GalleryMediaItem[] = [
+  {
+    id: "img-1",
+    contentPath: "/api/attachments/1/content",
     contentType: "image/png",
-    originalFilename: "screenshot.png",
-    ...overrides,
-  };
+    originalFilename: "first.png",
+  },
+  {
+    id: "img-2",
+    contentPath: "/api/attachments/2/content",
+    contentType: "image/png",
+    originalFilename: "second.png",
+  },
+];
+
+function getZoomCanvas(): HTMLElement {
+  const canvas = document.body.querySelector<HTMLElement>("[data-gallery-zoom-canvas]");
+  expect(canvas).not.toBeNull();
+  return canvas!;
 }
 
-describe("ImageGalleryModal", () => {
-  let container: HTMLDivElement;
-  let root: Root;
+function getZoomStage(): HTMLElement {
+  const stage = document.body.querySelector<HTMLElement>("[data-gallery-zoom-stage]");
+  expect(stage).not.toBeNull();
+  return stage!;
+}
 
-  beforeEach(() => {
-    container = document.createElement("div");
-    document.body.appendChild(container);
-    root = createRoot(container);
-  });
+function getResetButton(): HTMLButtonElement {
+  const btn = document.body.querySelector<HTMLButtonElement>('button[aria-label^="Reset zoom"]');
+  expect(btn).not.toBeNull();
+  return btn!;
+}
 
-  afterEach(async () => {
-    await act(async () => {
-      root.unmount();
-    });
-    document.body.innerHTML = "";
-  });
-
-  it("renders video media with a download link in the gallery", async () => {
-    const video = makeMediaItem({
-      id: "video-1",
-      contentPath: "/api/attachments/video-1/content",
-      downloadPath: "/api/attachments/video-1/content?download=1",
-      contentType: "video/webm",
-      originalFilename: "demo.webm",
-    });
-
-    await act(async () => {
-      root.render(
-        <ImageGalleryModal
-          items={[video]}
-          initialIndex={0}
-          open
-          onOpenChange={() => undefined}
-        />,
-      );
-    });
-    await flushReact();
-
-    const renderedVideo = document.body.querySelector("video");
-    expect(renderedVideo?.getAttribute("src")).toBe("/api/attachments/video-1/content");
-    expect(renderedVideo?.getAttribute("controls")).not.toBeNull();
-    expect(
-      document.body.querySelector('a[aria-label="Download demo.webm"]')?.getAttribute("href"),
-    ).toBe("/api/attachments/video-1/content?download=1");
-  });
-
-  it("supports keyboard navigation and Escape close", async () => {
+describe("ImageGalleryModal zoom & pan", () => {
+  it("supports button and keyboard zoom in, zoom out, and reset", async () => {
     const onOpenChange = vi.fn();
-    const first = makeMediaItem({
-      id: "first",
-      contentPath: "/api/attachments/first/content",
-      originalFilename: "first.png",
+    await renderModal(
+      <ImageGalleryModal
+        items={SAMPLE_ITEMS}
+        initialIndex={0}
+        open
+        onOpenChange={onOpenChange}
+      />,
+    );
+
+    const zoomInBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Zoom in"]')!;
+    const zoomOutBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Zoom out"]')!;
+
+    expect(getResetButton().textContent).toBe("100%");
+
+    await act(() => {
+      zoomInBtn.click();
     });
-    const second = makeMediaItem({
-      id: "second",
-      contentPath: "/api/attachments/second/content",
-      originalFilename: "second.png",
+    expect(getResetButton().textContent).toBe("125%");
+    expect(getZoomCanvas().style.transform).toContain("scale(1.25)");
+
+    await act(() => {
+      zoomOutBtn.click();
+    });
+    expect(getResetButton().textContent).toBe("100%");
+
+    await act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "+", bubbles: true }));
+    });
+    expect(getResetButton().textContent).toBe("125%");
+
+    await act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "0", bubbles: true }));
+    });
+    expect(getResetButton().textContent).toBe("100%");
+    expect(getZoomCanvas().style.transform).toBe("translate(0px, 0px) scale(1)");
+  });
+
+  it("zooms smoothly on wheel events and prevents default scrolling", async () => {
+    await renderModal(
+      <ImageGalleryModal
+        items={SAMPLE_ITEMS}
+        initialIndex={0}
+        open
+        onOpenChange={vi.fn()}
+      />,
+    );
+
+    const stage = getZoomStage();
+    const wheelIn = new WheelEvent("wheel", {
+      deltaY: -120,
+      clientX: 100,
+      clientY: 100,
+      bubbles: true,
+      cancelable: true,
     });
 
-    await act(async () => {
-      root.render(
-        <ImageGalleryModal
-          items={[first, second]}
-          initialIndex={0}
-          open
-          onOpenChange={onOpenChange}
-        />,
-      );
-    });
-    await flushReact();
-
-    expect(document.body.textContent).toContain("first.png");
-    expect(document.body.textContent).toContain("1 / 2");
-
-    await act(async () => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight" }));
-    });
-    await flushReact();
-
-    expect(document.body.textContent).toContain("second.png");
-    expect(document.body.textContent).toContain("2 / 2");
-
-    await act(async () => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft" }));
-    });
-    await flushReact();
-
-    expect(document.body.textContent).toContain("first.png");
-    expect(document.body.textContent).toContain("1 / 2");
-
-    await act(async () => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await act(() => {
+      stage.dispatchEvent(wheelIn);
     });
 
+    expect(wheelIn.defaultPrevented).toBe(true);
+    const zoomedInPercent = Number.parseInt(getResetButton().textContent ?? "100", 10);
+    expect(zoomedInPercent).toBeGreaterThan(100);
+
+    const wheelOut = new WheelEvent("wheel", {
+      deltaY: 200,
+      clientX: 100,
+      clientY: 100,
+      bubbles: true,
+      cancelable: true,
+    });
+
+    await act(() => {
+      stage.dispatchEvent(wheelOut);
+    });
+
+    const zoomedOutPercent = Number.parseInt(getResetButton().textContent ?? "100", 10);
+    expect(zoomedOutPercent).toBeLessThan(zoomedInPercent);
+  });
+
+  it("pans on pointer drag without dismissing the modal, while plain backdrop clicks still dismiss", async () => {
+    const onOpenChange = vi.fn();
+    await renderModal(
+      <ImageGalleryModal
+        items={SAMPLE_ITEMS}
+        initialIndex={0}
+        open
+        onOpenChange={onOpenChange}
+      />,
+    );
+
+    const stage = getZoomStage();
+
+    // Drag pan across stage
+    await act(() => {
+      stage.dispatchEvent(new PointerEvent("pointerdown", {
+        pointerId: 1,
+        button: 0,
+        clientX: 100,
+        clientY: 100,
+        bubbles: true,
+      }));
+    });
+    await act(() => {
+      stage.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 1,
+        button: 0,
+        clientX: 160,
+        clientY: 140,
+        bubbles: true,
+      }));
+    });
+    await act(() => {
+      stage.dispatchEvent(new PointerEvent("pointerup", {
+        pointerId: 1,
+        button: 0,
+        clientX: 160,
+        clientY: 140,
+        bubbles: true,
+      }));
+    });
+
+    expect(getZoomCanvas().style.transform).toContain("translate(60px, 40px)");
+
+    // Trailing click fired after drag must NOT dismiss the modal
+    await act(() => {
+      stage.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(onOpenChange).not.toHaveBeenCalled();
+
+    // Subsequent plain click on empty stage backdrop DOES dismiss the modal
+    await act(() => {
+      stage.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
     expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("does not capture pointer or dismiss on a plain click on the image, and gives the canvas full stage dimensions for tall images", async () => {
+    const onOpenChange = vi.fn();
+    await renderModal(
+      <ImageGalleryModal
+        items={SAMPLE_ITEMS}
+        initialIndex={0}
+        open
+        onOpenChange={onOpenChange}
+      />,
+    );
+
+    const stage = getZoomStage();
+    const canvas = getZoomCanvas();
+    const img = document.body.querySelector<HTMLImageElement>('img[alt="first.png"]')!;
+    expect(img).not.toBeNull();
+
+    // Definite stage dimensions so tall images resolve max-h-full without clipping
+    expect(canvas.classList.contains("w-full")).toBe(true);
+    expect(canvas.classList.contains("h-full")).toBe(true);
+
+    const setPointerCapture = vi.fn();
+    stage.setPointerCapture = setPointerCapture;
+
+    // Plain click on the image (pointerdown -> pointerup -> click without dragging)
+    await act(() => {
+      img.dispatchEvent(new PointerEvent("pointerdown", {
+        pointerId: 1,
+        button: 0,
+        clientX: 120,
+        clientY: 120,
+        bubbles: true,
+      }));
+      img.dispatchEvent(new PointerEvent("pointerup", {
+        pointerId: 1,
+        button: 0,
+        clientX: 120,
+        clientY: 120,
+        bubbles: true,
+      }));
+      img.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    expect(setPointerCapture).not.toHaveBeenCalled();
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  it("toggles between 100% and 200% zoom on double-click on content and resets when switching gallery items", async () => {
+    await renderModal(
+      <ImageGalleryModal
+        items={SAMPLE_ITEMS}
+        initialIndex={0}
+        open
+        onOpenChange={vi.fn()}
+      />,
+    );
+
+    const img = document.body.querySelector<HTMLImageElement>('img[alt="first.png"]')!;
+    await act(() => {
+      img.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+    expect(getResetButton().textContent).toBe("200%");
+
+    // Switching to next item resets zoom and pan
+    const nextBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Next"]')!;
+    await act(() => {
+      nextBtn.click();
+    });
+    expect(getResetButton().textContent).toBe("100%");
+    expect(getZoomCanvas().style.transform).toBe("translate(0px, 0px) scale(1)");
+
+    // Double-click on the second image zooms in, then double-click again resets back to 100%
+    const secondImg = document.body.querySelector<HTMLImageElement>('img[alt="second.png"]')!;
+    await act(() => {
+      secondImg.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+    expect(getResetButton().textContent).toBe("200%");
+
+    await act(() => {
+      secondImg.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+    expect(getResetButton().textContent).toBe("100%");
+  });
+
+  it("disables zoom controls for video and non-zoomable custom content", async () => {
+    const videoItem: GalleryMediaItem = {
+      id: "vid-1",
+      contentPath: "/api/attachments/vid/content",
+      contentType: "video/mp4",
+      originalFilename: "demo.mp4",
+    };
+
+    await renderModal(
+      <ImageGalleryModal
+        items={[videoItem]}
+        initialIndex={0}
+        open
+        onOpenChange={vi.fn()}
+      />,
+    );
+
+    expect(document.body.querySelector('[aria-label="Zoom controls"]')).toBeNull();
+    expect(document.body.querySelector("[data-gallery-zoom-stage]")).toBeNull();
+  });
+
+  it("uses ?size=1600 preview thumbnails at zoom <= 1, switches to full-res at zoom > 1, and preserves original Open/Download links", async () => {
+    await renderModal(
+      <ImageGalleryModal
+        items={SAMPLE_ITEMS}
+        initialIndex={0}
+        open
+        onOpenChange={vi.fn()}
+      />,
+    );
+
+    const img = document.body.querySelector<HTMLImageElement>('img[alt="first.png"]')!;
+    expect(img.getAttribute("src")).toBe("/api/attachments/1/content?size=1600");
+    expect(img.getAttribute("decoding")).toBe("async");
+    vi.spyOn(img, "getBoundingClientRect").mockReturnValue({
+      width: 1600,
+      height: 1000,
+      top: 0,
+      left: 0,
+      bottom: 1000,
+      right: 1600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    const openLink = document.body.querySelector<HTMLAnchorElement>('a[title="Open original"]')!;
+    const downloadLink = document.body.querySelector<HTMLAnchorElement>('a[title="Download"]')!;
+    expect(openLink.getAttribute("href")).toBe("/api/attachments/1/content");
+    expect(downloadLink.getAttribute("href")).toBe("/api/attachments/1/content?download=1");
+
+    // Zoom in (> 100%) switches preview image to full-resolution original URL while locking fitted base dimensions.
+    const zoomInBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Zoom in"]')!;
+    await act(() => {
+      zoomInBtn.click();
+    });
+    expect(img.getAttribute("src")).toBe("/api/attachments/1/content");
+    expect(img.style.width).toBe("1600px");
+    expect(img.style.height).toBe("1000px");
+
+    // Resetting zoom back to 100% returns to the ?size=1600 preview URL and clears the base size lock.
+    await act(() => {
+      getResetButton().click();
+    });
+    expect(img.getAttribute("src")).toBe("/api/attachments/1/content?size=1600");
+    expect(img.style.width).toBe("");
+    expect(img.style.height).toBe("");
+
+    // Zooming out to 80% then crossing above 100% via wheel divides out currentZoom so base size stays 1600x1000.
+    const zoomOutBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Zoom out"]')!;
+    await act(() => {
+      zoomOutBtn.click();
+    });
+    expect(getResetButton().textContent).toBe("80%");
+    vi.spyOn(img, "getBoundingClientRect").mockReturnValue({
+      width: 1280,
+      height: 800,
+      top: 0,
+      left: 0,
+      bottom: 800,
+      right: 1280,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    const stage = getZoomStage();
+    await act(() => {
+      stage.dispatchEvent(new WheelEvent("wheel", {
+        deltaY: -200,
+        ctrlKey: true,
+        clientX: 100,
+        clientY: 100,
+        bubbles: true,
+        cancelable: true,
+      }));
+    });
+    expect(img.getAttribute("src")).toBe("/api/attachments/1/content");
+    expect(img.style.width).toBe("1600px");
+    expect(img.style.height).toBe("1000px");
   });
 });

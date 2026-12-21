@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AdapterModel } from "@paperclipai/adapter-utils";
-import { asString, runChildProcess } from "@paperclipai/adapter-utils/server-utils";
+import { asString, runChildProcess, sanitizeInheritedPaperclipEnv } from "@paperclipai/adapter-utils/server-utils";
 
 const MODELS_CACHE_TTL_MS = 60_000;
 
@@ -105,10 +105,11 @@ export async function discoverPiModels(input: {
   cwd?: unknown;
   env?: unknown;
 } = {}): Promise<AdapterModel[]> {
+  const paperclipOwnedCommand = input.command === undefined && input.cwd === undefined && input.env === undefined;
   const command = resolvePiCommand(input.command);
   const cwd = asString(input.cwd, process.cwd());
   const env = normalizeEnv(input.env);
-  const runtimeEnv = normalizeEnv({ ...process.env, ...env });
+  const runtimeEnv = normalizeEnv({ ...sanitizeInheritedPaperclipEnv(process.env), ...env });
 
   const result = await runChildProcess(
     `pi-models-${Date.now()}-${Math.random().toString(16).slice(2)}`,
@@ -120,6 +121,7 @@ export async function discoverPiModels(input: {
       timeoutSec: 20,
       graceSec: 3,
       onLog: async () => {},
+      paperclipOwnedCommand,
     },
   );
 
@@ -161,7 +163,7 @@ export async function discoverPiModelsCached(input: {
   const cached = discoveryCache.get(key);
   if (cached && cached.expiresAt > now) return cached.models;
 
-  const models = await discoverPiModels({ command, cwd, env });
+  const models = await discoverPiModels(input);
   discoveryCache.set(key, { expiresAt: now + MODELS_CACHE_TTL_MS, models });
   return models;
 }

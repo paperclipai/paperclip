@@ -53,6 +53,7 @@ export function createCancelStaleQueuedRun(deps: { writer: RunDispatchWriter }) 
     runId: string;
     companyId: string;
     expectedStatus: "queued" | "running";
+    issueId?: string;
     now?: Date;
   }) => deps.writer.cancelStaleQueuedRun({ ...input, now: input.now ?? new Date() });
 }
@@ -62,6 +63,9 @@ export function createDispatchResolvedInteractionIfCurrent(deps: { writer: RunDi
     runId: string;
     companyId: string;
     expectedStatus: "queued" | "running";
+    reservationId: string;
+    recoveryLeaseOwner?: string;
+    enforceContinuationOwnership?: boolean;
     dispatch: (markDispatchStarted: () => void) => Promise<T>;
     now?: Date;
   }) => deps.writer.dispatchResolvedInteractionIfCurrent({

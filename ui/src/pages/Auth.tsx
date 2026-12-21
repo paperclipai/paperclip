@@ -1,8 +1,10 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "@/lib/router";
 import { authApi } from "../api/auth";
 import { healthApi } from "../api/health";
+import { describeError } from "../api/errors";
 import { CloudSignIn } from "@/components/CloudSignIn";
 import { clearCloudSignInAttempt } from "@/lib/cloud-sign-in";
 import { tenantSignInReturnPath } from "@/lib/cloudLinks";
@@ -13,6 +15,7 @@ import { AsciiArtAnimation } from "@/components/AsciiArtAnimation";
 import { PaperclipLoading } from "@/components/AnimatedPaperclipIcon";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { PaperclipLockup } from "../components/PaperclipLockup";
+import { QueryErrorState, useQueryView } from "../components/QueryView";
 
 type AuthMode = "sign_in" | "sign_up";
 
@@ -34,13 +37,19 @@ export function AuthPage() {
   const healthQuery = useQuery({
     queryKey: queryKeys.health,
     queryFn: () => healthApi.get(),
-    retry: false,
   });
-  const { data: session, isLoading: isSessionLoading, error: sessionError } = useQuery({
+  const sessionQuery = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
-    retry: false,
   });
+  const { data: session, isLoading: isSessionLoading, error: sessionError } = sessionQuery;
+  // One boot-time answer for the sign-in page: an outage stays on the loading
+  // screen,and a no-data failure gets readable copy with Retry instead of a
+  // raw error line so a transient blip cannot be mistaken for self-hosted mode.
+
+  const bootError = healthQuery.error ?? sessionError;
+
+  const bootRefetching = healthQuery.isFetching || sessionQuery.isFetching;
 
   useEffect(() => {
     if (session) {
@@ -73,7 +82,7 @@ export function AuthPage() {
       navigate(nextPath, { replace: true });
     },
     onError: (err) => {
-      setError(err instanceof Error ? err.message : "Authentication failed");
+      setError(describeError(err).body);
     },
   });
 
@@ -89,10 +98,21 @@ export function AuthPage() {
       </div>
     );
   }
-
-  // A health/session failure must not be mistaken for a self-hosted instance.
-  if (healthQuery.error || sessionError) {
-    return <p role="alert" className="p-6 text-sm text-destructive">Unable to check sign-in. Refresh and try again.</p>;
+// A health/session failure must not be mistaken for a self-hosted instance.
+  if (bootError) {
+    return (
+      <QueryErrorState
+        size="panel"
+        className="p-6"
+        error={bootError}
+        action="check sign-in"
+        onRetry={() => {
+          void healthQuery.refetch();
+          void sessionQuery.refetch();
+        }}
+        retrying={bootRefetching}
+      />
+    );
   }
 
   if (healthQuery.data?.cloud) {
@@ -140,7 +160,7 @@ export function AuthPage() {
                 <input
                   id="name"
                   name="name"
-                  className="w-full rounded-md border border-border bg-transparent px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring placeholder:text-muted-foreground/50"
+                  className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring placeholder:text-muted-foreground/50", "field-outline bg-transparent px-3 py-2 text-sm")}`}
                   value={name}
                   onChange={(event) => setName(event.target.value)}
                   autoComplete="name"
@@ -157,7 +177,7 @@ export function AuthPage() {
               <input
                 id="email"
                 name="email"
-                className="w-full rounded-md border border-border bg-transparent px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring placeholder:text-muted-foreground/50"
+                className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring placeholder:text-muted-foreground/50", "field-outline bg-transparent px-3 py-2 text-sm")}`}
                 type="email"
                 value={email}
                 onChange={(event) => setEmail(event.target.value)}
@@ -174,7 +194,7 @@ export function AuthPage() {
               <input
                 id="password"
                 name="password"
-                className="w-full rounded-md border border-border bg-transparent px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring placeholder:text-muted-foreground/50"
+                className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring placeholder:text-muted-foreground/50", "field-outline bg-transparent px-3 py-2 text-sm")}`}
                 type="password"
                 value={password}
                 onChange={(event) => setPassword(event.target.value)}

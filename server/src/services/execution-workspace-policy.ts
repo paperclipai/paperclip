@@ -27,7 +27,10 @@ export type UnrunnableWorktreeIssueRef = {
 
 function cloneRecord(value: Record<string, unknown> | null | undefined): Record<string, unknown> | null {
   if (!value) return null;
-  return { ...value };
+  if (Object.prototype.hasOwnProperty.call(value, "__proto__")) {
+    return { ...value };
+  }
+  return Object.assign({}, value);
 }
 
 function parseExecutionWorkspaceStrategy(raw: unknown): ExecutionWorkspaceStrategy | null {
@@ -94,7 +97,11 @@ export function isUnrunnableWorktreeCombo(input: {
   resolvedStrategy: string | null | undefined;
   reusableExecutionWorkspaceAvailable?: boolean | null;
   hasResolvablePriorSessionWorkspace?: boolean | null;
+  /** The wake continues a cut-off run in a new isolated workspace that the run
+   * prepares itself (`create_new`); it never needs the task's old binding. */
+  freshIsolatedContinuation?: boolean | null;
 }): boolean {
+  if (input.freshIsolatedContinuation === true) return false;
   if (input.resolvedMode !== "isolated_workspace" && input.resolvedMode !== "operator_branch") return false;
   if (input.resolvedStrategy !== "git_worktree") return false;
   if (input.issue.projectId || input.issue.projectWorkspaceId) return false;
@@ -110,8 +117,6 @@ export function parseProjectExecutionWorkspacePolicy(raw: unknown): ProjectExecu
   const enabled = typeof parsed.enabled === "boolean" ? parsed.enabled : false;
   const workspaceStrategy = parseExecutionWorkspaceStrategy(parsed.workspaceStrategy);
   const defaultMode = asString(parsed.defaultMode, "");
-  const defaultProjectWorkspaceId =
-    typeof parsed.defaultProjectWorkspaceId === "string" ? parsed.defaultProjectWorkspaceId : undefined;
   const allowIssueOverride =
     typeof parsed.allowIssueOverride === "boolean" ? parsed.allowIssueOverride : undefined;
   const sharedWorkspaceConcurrency = parseSharedWorkspaceConcurrency(parsed.sharedWorkspaceConcurrency);
@@ -130,10 +135,10 @@ export function parseProjectExecutionWorkspacePolicy(raw: unknown): ProjectExecu
   })();
   return {
     enabled,
+    ...(typeof parsed.storageProviderPluginId === "string" || parsed.storageProviderPluginId === null ? { storageProviderPluginId: parsed.storageProviderPluginId } : {}),
     ...(sharedWorkspaceConcurrency ? { sharedWorkspaceConcurrency } : {}),
     ...(normalizedDefaultMode ? { defaultMode: normalizedDefaultMode } : {}),
     ...(allowIssueOverride !== undefined ? { allowIssueOverride } : {}),
-    ...(defaultProjectWorkspaceId ? { defaultProjectWorkspaceId } : {}),
     ...(workspaceStrategy ? { workspaceStrategy } : {}),
     ...(parsed.workspaceRuntime && typeof parsed.workspaceRuntime === "object" && !Array.isArray(parsed.workspaceRuntime)
       ? { workspaceRuntime: { ...(parsed.workspaceRuntime as Record<string, unknown>) } }
@@ -273,6 +278,7 @@ export function selectEnvironmentExecutionWorkspaceSettings(
 
 export type ExecutionWorkspaceEnvironmentSource =
   | "issue"
+  | "run"
   | "agent"
   | "instance"
   | "default"
@@ -292,6 +298,17 @@ export class ManagedSandboxUnavailableError extends Error {
     );
     this.name = "ManagedSandboxUnavailableError";
   }
+}
+
+export function lowTrustIssueEnvironmentIdForResolution(
+  trustKind: string,
+  issueExecutionWorkspaceSettings: unknown,
+): string | null {
+  return trustKind === "low_trust_review"
+    ? (parseIssueExecutionWorkspaceSettings(issueExecutionWorkspaceSettings, {
+        includeEnvironmentId: true,
+      })?.environmentId ?? null)
+    : null;
 }
 
 export function resolveExecutionWorkspaceEnvironmentId(input: {
@@ -344,7 +361,7 @@ export function resolveExecutionWorkspaceEnvironmentId(input: {
 export function defaultIssueExecutionWorkspaceSettingsForProject(
   projectPolicy: ProjectExecutionWorkspacePolicy | null,
 ): IssueExecutionWorkspaceSettings | null {
-  if (!projectPolicy?.enabled) return null;
+  if (!projectPolicy?.enabled || projectPolicy.defaultMode === undefined) return null;
   return {
     mode:
       projectPolicy.defaultMode === "isolated_workspace"
@@ -402,7 +419,9 @@ export function parseIssueAssigneeAdapterOverrides(
   raw: unknown,
 ): ParsedIssueAssigneeAdapterOverrides | null {
   const parsed = parseObject(raw);
-  const parsedAdapterConfig = parseObject(parsed.adapterConfig);
+  const parsedAdapterConfig = Object.fromEntries(
+    Object.entries(parseObject(parsed.adapterConfig)).filter(([key]) => key !== "homeMode"),
+  );
   const adapterConfig =
     Object.keys(parsedAdapterConfig).length > 0 ? parsedAdapterConfig : null;
   const useProjectWorkspace =
@@ -447,7 +466,8 @@ export function buildExecutionWorkspaceAdapterConfig(input: {
   const hasWorkspaceControl = projectHasPolicy || issueHasWorkspaceOverrides || input.legacyUseProjectWorkspace === false;
 
   if (hasWorkspaceControl) {
-    if (input.mode === "isolated_workspace") {
+    if (input.mode === "isolated_workspace" ||
+        (projectHasPolicy && input.projectPolicy?.storageProviderPluginId && input.mode !== "agent_default")) {
       const projectStrategy = projectHasPolicy ? input.projectPolicy?.workspaceStrategy : undefined;
       const issueStrategy = input.issueSettings?.workspaceStrategy;
       // An issue that changes its branch still needs the project's setup hooks.
@@ -455,8 +475,8 @@ export function buildExecutionWorkspaceAdapterConfig(input: {
       const strategy = issueStrategy && projectStrategy?.type === issueStrategy.type
         ? { ...projectStrategy, ...issueStrategy }
         : issueStrategy ?? projectStrategy ??
-        parseExecutionWorkspaceStrategy(nextConfig.workspaceStrategy) ??
-        ({ type: "git_worktree" } satisfies ExecutionWorkspaceStrategy);
+        (input.mode === "isolated_workspace" ? parseExecutionWorkspaceStrategy(nextConfig.workspaceStrategy) : undefined) ??
+        ({ type: input.mode === "isolated_workspace" ? "git_worktree" : "project_primary" } satisfies ExecutionWorkspaceStrategy);
       if (issueStrategy?.existingBranch && issueStrategy.branchTemplate === undefined && strategy !== issueStrategy) {
         delete strategy.branchTemplate;
       }
@@ -474,7 +494,14 @@ export function buildExecutionWorkspaceAdapterConfig(input: {
     }
   }
 
-  return { ...nextConfig, ...input.adapterConfigOverrides };
+  const { env: overrideEnv, ...overrideWithoutEnv } = input.adapterConfigOverrides ?? {};
+  return {
+    ...nextConfig,
+    ...overrideWithoutEnv,
+    ...(overrideEnv === undefined
+      ? {}
+      : { env: { ...parseObject(nextConfig.env), ...parseObject(overrideEnv) } }),
+  };
 }
 
 export function taskWorkspaceRuntimeSelectionEnabled(input: {

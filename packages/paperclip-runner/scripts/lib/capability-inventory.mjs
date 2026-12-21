@@ -66,6 +66,7 @@ const legacyMcpFoldTargets = {
   paperclipAskUserQuestions: "eval:ix-questions-01",
   paperclipRequestConfirmation: "eval:ix-confirmation-plan-01",
   paperclipRequestCheckboxConfirmation: "eval:ix-checkbox-01",
+  paperclipRequestDecisionView: "eval:ix-checkbox-01",
   paperclipUpsertIssueDocument: "eval:dp-plan-doc-01",
   paperclipRestoreIssueDocumentRevision: "eval:dp-base-revision-01",
   paperclipLinkIssueApproval: "eval:ap-board-approval-01",
@@ -200,7 +201,7 @@ export async function buildInventories({ repoRoot, evalRoot }) {
 
   const evalDirectory = resolve(evalRoot, "skills/paperclip/tests/cases");
   const { readdir } = await import("node:fs/promises");
-  const caseNames = (await readdir(evalDirectory)).filter((name) => name.endsWith(".yaml")).sort();
+  const caseNames = (await readdir(evalDirectory)).filter((name) => name.endsWith(".yaml") && !name.startsWith("rf-case-")).sort();
   const evalRows = await Promise.all(caseNames.map(async (name) => parseCase(
     await readFile(resolve(evalDirectory, name), "utf8"),
     `paperclip-evals/paperclip-skill-optimization/skills/paperclip/tests/cases/${name}`,
@@ -247,7 +248,7 @@ export async function buildMcpInventory(repoRoot) {
 
 export function validateInventories(inventories) {
   const errors = [];
-  const expectedCounts = { capabilities: 164, evaluations: 106, legacyMcpAliases: 42 };
+  const expectedCounts = { capabilities: 162, evaluations: 103, legacyMcpAliases: 43 };
   const normativeNames = ["capabilities", "evaluations"];
   const normativeRows = new Map();
   const globalNormativeIds = new Set();

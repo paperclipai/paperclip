@@ -23,6 +23,18 @@ export interface NativeRunResult {
   summary: string;
 }
 
+export interface NativeToolCatalog {
+  readonly maxOperations?: number;
+  readonly maxBytes?: number;
+  readonly appToolDelivery?: "deferred";
+  readonly bridge?: {
+    readonly maxBytes: number;
+    readonly perToolOverheadBytes: number;
+    readonly extraServerReserveBytes: number;
+    readonly minBytes: number;
+  };
+}
+
 export interface NativeSessionCapabilities {
   resume: boolean;
   typedEvents: boolean;
@@ -42,6 +54,7 @@ export interface NativeSessionCapabilities {
   dynamicTools?: boolean;
   /** Can replace the authorized tool declarations while recovering the same provider session. */
   toolRefreshOnResume?: boolean;
+  toolCatalog?: NativeToolCatalog;
   runtimeRequestResolution?: boolean;
   runtimeRequestHandoff?: boolean;
   goals?: boolean;

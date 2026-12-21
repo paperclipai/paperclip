@@ -2,6 +2,10 @@ import type { Message, Thread } from "chat";
 import type { EndpointRow } from "../runtime-types.js";
 import type { ChatSdkMessageCallbackEvent } from "../../chat-sdk-runtime.js";
 import { createHash } from "node:crypto";
+import {
+  extractSlackForwardedMessages,
+  extractSlackForwardedOnlyFiles,
+} from "../../connectors/slack-forwarded-messages.js";
 
 
 export function slackLifecycleFilesDigest(raw: unknown): string {
@@ -29,6 +33,17 @@ export function slackLifecycleFilesDigest(raw: unknown): string {
         ];
       })
     : [];
+  const forwardedFiles = extractSlackForwardedOnlyFiles(raw);
+  for (const row of forwardedFiles) {
+    projection.push([
+      row.id ?? null,
+      row.name ?? null,
+      row.mimetype ?? null,
+      row.size ?? null,
+      row.original_w ?? null,
+      row.original_h ?? null,
+    ]);
+  }
   return createHash("sha256").update(JSON.stringify(projection)).digest("hex");
 }
 
@@ -91,8 +106,12 @@ export function slackThreadChannelId(threadId: string): string | null {
   return channelId || null;
 }
 
+export function slackThreadRootMessageId(threadId: string): string | null {
+  return /^slack:[^:]+:([^:]+)$/.exec(threadId)?.[1] ?? null;
+}
+
 export function slackOrphanFollowUp(threadId: string, messageId: string): boolean {
-  const rootMessageId = /^slack:[^:]+:(.+)$/.exec(threadId)?.[1];
+  const rootMessageId = slackThreadRootMessageId(threadId);
   return Boolean(rootMessageId) && rootMessageId !== messageId;
 }
 
@@ -100,11 +119,79 @@ export function stripSlackTitleMentions(text: string): string {
   return text.replace(/<@[A-Z0-9]+>/gi, "");
 }
 
-export function slackMessageMeetsMentionRequirement(
-  endpoint: Pick<EndpointRow, "requireAtMention">,
-  thread: Pick<Thread, "isDM">,
-  trigger: ChatSdkMessageCallbackEvent["trigger"],
-  message: Pick<Message, "isMention">,
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function slackRawTextMentionsBot(
+  endpoint: { botExternalId: string | null; botUsername: string | null },
+  raw: Record<string, unknown>,
 ): boolean {
-  return !endpoint.requireAtMention || thread.isDM || trigger === "mention" || message.isMention === true;
+  if (raw.type === "app_mention") return true;
+  const text = typeof raw.text === "string" ? raw.text : "";
+  if (!text) return false;
+  if (
+    endpoint.botExternalId &&
+    (text.includes(`<@${endpoint.botExternalId}>`) ||
+      text.includes(`<@${endpoint.botExternalId}|`) ||
+      new RegExp(
+        `(?<!\\w)@${escapeRegExp(endpoint.botExternalId)}(?![\\w-])`,
+        "i",
+      ).test(text))
+  ) {
+    return true;
+  }
+  if (
+    endpoint.botUsername &&
+    new RegExp(
+      `(?<!\\w)@${escapeRegExp(endpoint.botUsername)}(?![\\w-])`,
+      "i",
+    ).test(text)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function slackMessageMentionedBot(
+  endpoint: Partial<Pick<EndpointRow, "botExternalId" | "botUsername">>,
+  trigger: ChatSdkMessageCallbackEvent["trigger"],
+  message: Pick<Message, "isMention"> & { raw?: unknown },
+): boolean {
+  const raw =
+    message.raw && typeof message.raw === "object" && !Array.isArray(message.raw)
+      ? (message.raw as Record<string, unknown>)
+      : null;
+  if (
+    raw &&
+    raw.type === "message" &&
+    extractSlackForwardedMessages(raw).forwardedMessages.length > 0 &&
+    (endpoint.botExternalId || endpoint.botUsername)
+  ) {
+    return slackRawTextMentionsBot(
+      {
+        botExternalId: endpoint.botExternalId ?? null,
+        botUsername: endpoint.botUsername ?? null,
+      },
+      raw,
+    );
+  }
+  return trigger === "mention" || message.isMention === true;
+}
+
+export function slackMessageMeetsMentionRequirement(
+  endpoint: Pick<EndpointRow, "requireAtMention"> &
+    Partial<Pick<EndpointRow, "botExternalId" | "botUsername">>,
+  thread: Pick<Thread, "id" | "isDM">,
+  trigger: ChatSdkMessageCallbackEvent["trigger"],
+  message: Pick<Message, "id" | "isMention"> & { raw?: unknown },
+): boolean {
+  if (
+    !endpoint.requireAtMention ||
+    thread.isDM ||
+    (Boolean(message.id) && slackOrphanFollowUp(thread.id, message.id))
+  ) {
+    return true;
+  }
+  return slackMessageMentionedBot(endpoint, trigger, message);
 }

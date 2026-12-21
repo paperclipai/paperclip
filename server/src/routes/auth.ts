@@ -1,3 +1,4 @@
+import { userDisplayName } from "../services/user-display-name.js";
 import { Router } from "express";
 import { eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -7,12 +8,22 @@ import {
   currentUserProfileSchema,
   updateCurrentUserProfileSchema,
 } from "@paperclipai/shared";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { unauthorized } from "../errors.js";
+import { boardMutationGuard } from "../middleware/board-mutation-guard.js";
 import { validate } from "../middleware/validate.js";
 import { resolveSentryDsns } from "../sentry-dsn.js";
+import { logger } from "../middleware/logger.js";
+import { loadBoardBootstrap } from "../services/board-bootstrap.js";
+import {
+  setResolvedCloudTrialInferenceEnabled,
+  setResolvedOnboardingVariant,
+} from "../services/cloud-posthog-cohort.js";
+import { getDefaultCloudTrialInferenceController } from "../services/cloud-trial-inference.js";
 
 async function loadCurrentUserProfile(db: Db, userId: string) {
-  const user = await db
+  // A read-only lookup, so a dropped pooled connection can safely replay it.
+  const user = await retryIdempotentDatabaseOperation(() => db
     .select({
       id: authUsers.id,
       email: authUsers.email,
@@ -21,7 +32,7 @@ async function loadCurrentUserProfile(db: Db, userId: string) {
     })
     .from(authUsers)
     .where(eq(authUsers.id, userId))
-    .then((rows) => rows[0] ?? null);
+    .then((rows) => rows[0] ?? null));
 
   if (!user) {
     throw unauthorized("Signed-in user not found");
@@ -30,7 +41,7 @@ async function loadCurrentUserProfile(db: Db, userId: string) {
   return currentUserProfileSchema.parse({
     id: user.id,
     email: user.email ?? null,
-    name: user.name ?? null,
+    name: userDisplayName(user.id, user.name ?? null),
     image: user.image ?? null,
   });
 }
@@ -40,11 +51,38 @@ export function authRoutes(db: Db) {
 
   router.get("/get-session", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
     }
 
-    const user = await loadCurrentUserProfile(db, req.actor.userId);
-    res.json(authSessionSchema.parse({
+    const bootstrap = (req.actor.source === "session" || req.actor.source === "cloud_tenant")
+      && Array.isArray(req.actor.companyIds)
+      ? loadBoardBootstrap(db, {
+          userId: req.actor.userId,
+          companyIds: req.actor.companyIds,
+          isInstanceAdmin: req.actor.isInstanceAdmin,
+        }).catch((err) => {
+        logger.warn({ err }, "failed to load optional board bootstrap");
+        return undefined;
+      })
+      : Promise.resolve(undefined);
+    const [user, boardBootstrap, onboardingConfig] = await Promise.all([
+      loadCurrentUserProfile(db, req.actor.userId),
+      bootstrap,
+      getDefaultCloudTrialInferenceController()
+        .resolveOnboardingConfig(db)
+        .catch(() => null),
+    ]);
+    const cloudTrialInferenceEnabled =
+      onboardingConfig !== null ? onboardingConfig.trialInferenceEnabled : undefined;
+    const onboardingVariant = onboardingConfig?.onboardingVariant;
+    if (typeof cloudTrialInferenceEnabled === "boolean") {
+      setResolvedCloudTrialInferenceEnabled(cloudTrialInferenceEnabled);
+    }
+    if (onboardingVariant) {
+      setResolvedOnboardingVariant(onboardingVariant);
+    }
+    res.setHeader("Cache-Control", "private, no-store");
+    const session = authSessionSchema.parse({
       session: {
         id: `paperclip:${req.actor.source ?? "none"}:${req.actor.userId}`,
         userId: req.actor.userId,
@@ -57,20 +95,24 @@ export function authRoutes(db: Db) {
       sentryDsn: resolveSentryDsns().frontend,
       // Match the server SDK's runtime environment, including in reused images.
       sentryEnvironment: process.env.SENTRY_ENVIRONMENT || null,
-    }));
+      browserTracing: null,
+      browserAnalytics: null,
+      ...(onboardingVariant ? { onboardingVariant } : {}),
+    });
+    res.json({ ...session, ...(boardBootstrap ? { boardBootstrap } : {}) });
   });
 
   router.get("/profile", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
     }
 
     res.json(await loadCurrentUserProfile(db, req.actor.userId));
   });
 
-  router.patch("/profile", validate(updateCurrentUserProfileSchema), async (req, res) => {
+  router.patch("/profile", boardMutationGuard(), validate(updateCurrentUserProfileSchema), async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
     }
 
     const patch = updateCurrentUserProfileSchema.parse(req.body);

@@ -22,7 +22,7 @@ const piFailure = (overrides: Record<string, unknown> = {}, eventOverrides: Reco
 });
 
 describe("paperclip runner transcript projection", () => {
-  it("keeps both pinned Pi failure facts while rendering one consecutive diagnostic", async () => {
+  it("keeps both pinned Pi failure facts in diagnostics without adding a task warning", async () => {
     const adapter = createPiProfileExtensionAdapter({ workspacePath: "/fixture", sessionId: "session-1", turnId: "turn-1" });
     const notice = { sessionId: "session-1", category: "runtime_failure", severity: "error",
       summary: "Pi process exited with code 4", details: { reason: "native_process_exited" } };
@@ -36,9 +36,9 @@ describe("paperclip runner transcript projection", () => {
       runId: "run-1", normalizedSessionId: "session-1", turnId: "turn-1", ...event,
     } }), "2026-10-03T07:00:00.000Z"));
     expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ family: "provider_notice", payload: { userActionable: false } });
     expect(transcriptToTaskChatItems(entries, { runId: "run-1", agentName: "Pi", running: false }))
-      .toEqual([expect.objectContaining({ kind: "protocol", family: "provider_notice",
-        details: expect.arrayContaining([{ label: "Severity", value: "error", mono: false }]) })]);
+      .toEqual([]);
     expect(raw).toEqual(before);
   });
 
@@ -391,5 +391,39 @@ describe("paperclip runner transcript projection", () => {
     })).toEqual([expect.objectContaining({ kind: "result", inputTokens: 240, outputTokens: 60, cachedTokens: 120 })]);
     expect(event("mcp_app.failed", { code: "host_unavailable", message: "Artifact host unavailable" }))
       .toEqual([expect.objectContaining({ kind: "system", text: "Runner: Artifact host unavailable" })]);
+  });
+
+  it("deduplicates mid-turn progress snapshots that reuse the streamed delta itemId", () => {
+    const parse = paperclipRunnerUIAdapter.createStdoutParser!().parseLine;
+    const event = (eventType: string, itemId: string, payload: Record<string, unknown>) => parse(JSON.stringify({
+      type: "paperclip.prp.event",
+      event: { eventType, itemId, payload },
+    }), "2026-08-21T12:00:00.000Z");
+
+    expect(event("item.delta", "turn-1:assistant-message", {
+      kind: "agentMessage",
+      channel: "progress",
+      text: "Cloning the repository.",
+    })).toEqual([
+      expect.objectContaining({ kind: "assistant", delta: true, text: "Cloning the repository.", itemId: "turn-1:assistant-message" }),
+    ]);
+
+    // Completed progress snapshot for the same segment shares the delta itemId,
+    // so the live transcript skips it instead of rendering duplicate prose.
+    expect(event("item.completed", "turn-1:assistant-message", {
+      kind: "agentMessage",
+      channel: "progress",
+      providerPhase: "commentary",
+      text: "Cloning the repository.",
+    })).toEqual([]);
+
+    // The next segment after a tool call uses a distinct itemId and renders normally.
+    expect(event("item.delta", "turn-1:assistant-message:segment:1", {
+      kind: "agentMessage",
+      channel: "progress",
+      text: "Running tests now.",
+    })).toEqual([
+      expect.objectContaining({ kind: "assistant", delta: true, text: "Running tests now.", itemId: "turn-1:assistant-message:segment:1" }),
+    ]);
   });
 });

@@ -1,856 +1,698 @@
 // @vitest-environment jsdom
-
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError } from "../../api/client";
-import { useLiveRunTranscripts } from "./useLiveRunTranscripts";
-import { TRANSCRIPT_REQUEST_TIMEOUT_MS } from "./read-transcript-request";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { heartbeatsApi } from "@/api/heartbeats";
+import { instanceSettingsApi } from "@/api/instanceSettings";
+import {
+  setLiveRunTranscriptsAdaptersLoaderForTest,
+  useLiveRunTranscripts,
+  type RunTranscriptSource,
+} from "./useLiveRunTranscripts";
 
-const { useQueryMock, logMock, buildTranscriptMock } = vi.hoisted(() => ({
-  useQueryMock: vi.fn(() => ({ data: { censorUsernameInLogs: false } })),
-  logMock: vi.fn(async () => ({ runId: "run-1", store: "memory", logRef: "log-1", content: "", nextOffset: 0 })),
-  buildTranscriptMock: vi.fn((chunks: unknown[]) => chunks),
+const streamState = { healthy: false, epoch: 0 };
+const visibilityState = { visible: true };
+
+vi.mock("@/context/LiveUpdatesProvider", () => ({
+  useTranscriptLiveStream: () => ({ healthy: streamState.healthy, epoch: streamState.epoch }),
 }));
 
-vi.mock("@tanstack/react-query", () => ({
-  useQuery: useQueryMock,
+vi.mock("@/lib/page-visibility", () => ({
+  usePageVisibility: () => ({ visible: visibilityState.visible }),
 }));
 
-vi.mock("../../api/instanceSettings", () => ({
-  instanceSettingsApi: {
-    getGeneral: vi.fn(),
-  },
-}));
-
-vi.mock("../../api/heartbeats", () => ({
-  heartbeatsApi: {
-    log: logMock,
-  },
-}));
-
-vi.mock("../../adapters", () => ({
-  buildTranscript: buildTranscriptMock,
-  getUIAdapter: () => null,
-  onAdapterChange: () => () => {},
-}));
-
-class FakeWebSocket {
-  static readonly CONNECTING = 0;
-  static readonly OPEN = 1;
-  static readonly CLOSING = 2;
-  static readonly CLOSED = 3;
-  static instances: FakeWebSocket[] = [];
-
-  readonly url: string;
-  readyState = FakeWebSocket.CONNECTING;
-  onopen: ((event: Event) => void) | null = null;
-  onmessage: ((event: MessageEvent) => void) | null = null;
-  onerror: ((event: Event) => void) | null = null;
-  onclose: ((event: CloseEvent) => void) | null = null;
-  closeCalls: Array<{ code?: number; reason?: string }> = [];
-
-  constructor(url: string) {
-    this.url = url;
-    FakeWebSocket.instances.push(this);
-  }
-
-  close(code?: number, reason?: string) {
-    this.closeCalls.push({ code, reason });
-    this.readyState = FakeWebSocket.CLOSING;
-  }
-
-  triggerOpen() {
-    this.readyState = FakeWebSocket.OPEN;
-    this.onopen?.(new Event("open"));
-  }
-
-  triggerClose() {
-    this.readyState = FakeWebSocket.CLOSED;
-    this.onclose?.(new CloseEvent("close"));
-  }
+function TranscriptHarness({ runs, enableRealtimeUpdates = false }: { runs: RunTranscriptSource[]; enableRealtimeUpdates?: boolean }) {
+  useLiveRunTranscripts({
+    runs,
+    companyId: "company-1",
+    enableRealtimeUpdates,
+  });
+  return null;
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-
-describe("useLiveRunTranscripts", () => {
-  const OriginalWebSocket = globalThis.WebSocket;
-
-  beforeEach(() => {
-    vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
-    FakeWebSocket.instances = [];
-    useQueryMock.mockClear();
-    logMock.mockReset();
-    logMock.mockImplementation(async () => ({ runId: "run-1", store: "memory", logRef: "log-1", content: "", nextOffset: 0 }));
-    buildTranscriptMock.mockClear();
-    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
-  });
-
+describe("useLiveRunTranscripts abort lifecycle", () => {
   afterEach(() => {
-    globalThis.WebSocket = OriginalWebSocket;
+    setLiveRunTranscriptsAdaptersLoaderForTest(null);
+    streamState.healthy = false;
+    streamState.epoch = 0;
+    visibilityState.visible = true;
     vi.restoreAllMocks();
-    vi.useRealTimers();
   });
 
-  it("pauses hidden-tab reads and resumes at the retained log offset", async () => {
-    vi.useFakeTimers();
-    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
-    logMock.mockResolvedValue({ runId: "run-1", store: "memory", logRef: "log-1", content: "", nextOffset: 42 });
-    const runs = [{ id: "run-1", status: "running", adapterType: "codex_local" }];
-    function Harness() {
-      useLiveRunTranscripts({ companyId: "company-1", runs, enableRealtimeUpdates: false });
-      return null;
-    }
-    const container = document.createElement("div");
-    const root = createRoot(container);
-    try {
-      await act(async () => root.render(<Harness />));
-      await act(async () => vi.advanceTimersByTimeAsync(10_000));
-      expect(logMock).not.toHaveBeenCalled();
-      expect(FakeWebSocket.instances).toHaveLength(0);
-      await act(async () => {
-        visibility.mockReturnValue("visible");
-        document.dispatchEvent(new Event("visibilitychange"));
-      });
-      expect(logMock).toHaveBeenCalledTimes(1);
-      await act(async () => {
-        visibility.mockReturnValue("hidden");
-        document.dispatchEvent(new Event("visibilitychange"));
-      });
-      await act(async () => vi.advanceTimersByTimeAsync(10_000));
-      expect(logMock).toHaveBeenCalledTimes(1);
-      await act(async () => {
-        visibility.mockReturnValue("visible");
-        document.dispatchEvent(new Event("visibilitychange"));
-      });
-      expect(logMock).toHaveBeenLastCalledWith("run-1", 42, 256_000, expect.anything());
-    } finally {
-      await act(async () => root.unmount());
-    }
-  });
+  it("aborts in-flight run log requests when unmounted", async () => {
+    vi.spyOn(instanceSettingsApi, "getGeneral").mockResolvedValue({
+      censorUsernameInLogs: false,
+    } as Awaited<ReturnType<typeof instanceSettingsApi.getGeneral>>);
 
-  it("waits for a connecting socket to open before closing it during cleanup", async () => {
-    function Harness() {
-      useLiveRunTranscripts({
-        companyId: "company-1",
-        runs: [{ id: "run-1", status: "running", adapterType: "codex_local" }],
-      });
-      return null;
-    }
-
-    const container = document.createElement("div");
-    document.body.appendChild(container);
-    const root = createRoot(container);
-
-    await act(async () => {
-      root.render(<Harness />);
-      await Promise.resolve();
+    const signalsByRunId = new Map<string, AbortSignal | undefined>();
+    vi.spyOn(heartbeatsApi, "log").mockImplementation((runId, _offset, _limit, options) => {
+      signalsByRunId.set(runId, options?.signal);
+      return new Promise(() => {});
     });
 
-    expect(FakeWebSocket.instances).toHaveLength(1);
-    const socket = FakeWebSocket.instances[0];
-    expect(socket.closeCalls).toHaveLength(0);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
 
-    act(() => {
+    const runs: RunTranscriptSource[] = [
+      { id: "run-1", status: "running", adapterType: "codex_local" },
+      { id: "run-2", status: "succeeded", adapterType: "codex_local" },
+    ];
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TranscriptHarness runs={runs} />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(heartbeatsApi.log).toHaveBeenCalledTimes(2);
+    });
+    expect(signalsByRunId.get("run-1")).toBeDefined();
+    expect(signalsByRunId.get("run-1")?.aborted).toBe(false);
+    expect(signalsByRunId.get("run-2")).toBeDefined();
+    expect(signalsByRunId.get("run-2")?.aborted).toBe(false);
+
+    await act(async () => {
       root.unmount();
     });
+    expect(signalsByRunId.get("run-1")?.aborted).toBe(true);
+    expect(signalsByRunId.get("run-2")?.aborted).toBe(true);
 
-    expect(socket.closeCalls).toHaveLength(0);
-
-    act(() => {
-      socket.triggerOpen();
-    });
-
-    expect(socket.closeCalls).toEqual([{ code: 1000, reason: "live_run_transcripts_unmount" }]);
     container.remove();
+    queryClient.clear();
   });
 
-  it("treats stored run output as available before transcript chunks finish loading", async () => {
-    let latestHasOutput = false;
+  it("does not abort or duplicate initial log reads when live stream connects", async () => {
+    vi.spyOn(instanceSettingsApi, "getGeneral").mockResolvedValue({
+      censorUsernameInLogs: false,
+    } as Awaited<ReturnType<typeof instanceSettingsApi.getGeneral>>);
 
-    function Harness() {
-      const { hasOutputForRun } = useLiveRunTranscripts({
-        companyId: "company-1",
-        runs: [{ id: "run-1", status: "succeeded", adapterType: "codex_local", hasStoredOutput: true }],
+    const signalsByRunId = new Map<string, AbortSignal | undefined>();
+    const resolvers = new Map<string, (value: Awaited<ReturnType<typeof heartbeatsApi.log>>) => void>();
+    vi.spyOn(heartbeatsApi, "log").mockImplementation((runId, _offset, _limit, options) => {
+      signalsByRunId.set(runId, options?.signal);
+      return new Promise((resolve) => {
+        resolvers.set(runId, resolve);
       });
-      latestHasOutput = hasOutputForRun("run-1");
-      return null;
-    }
+    });
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.body.appendChild(document.createElement("div"));
     const root = createRoot(container);
 
-    await act(async () => {
-      root.render(<Harness />);
-      await Promise.resolve();
-    });
-
-    expect(latestHasOutput).toBe(true);
-
-    act(() => {
-      root.unmount();
-    });
-    container.remove();
-  });
-
-  it("reports initial hydration until the first persisted-log read completes", async () => {
-    let latestIsInitialHydrating = false;
-    type RunLogResult = { runId: string; store: string; logRef: string; content: string; nextOffset: number };
-    let resolveLog: ((value: RunLogResult | PromiseLike<RunLogResult>) => void) | null = null;
-    logMock.mockImplementationOnce(
-      () =>
-        new Promise<RunLogResult>((resolve) => {
-          resolveLog = resolve;
-        }),
-    );
-
-    function Harness() {
-      const { isInitialHydrating } = useLiveRunTranscripts({
-        companyId: "company-1",
-        runs: [{ id: "run-1", status: "succeeded", adapterType: "codex_local" }],
-      });
-      latestIsInitialHydrating = isInitialHydrating;
-      return null;
-    }
-
-    const container = document.createElement("div");
-    document.body.appendChild(container);
-    const root = createRoot(container);
+    const runs: RunTranscriptSource[] = [
+      { id: "run-live", status: "running", adapterType: "codex_local" },
+      { id: "run-done", status: "succeeded", adapterType: "codex_local" },
+    ];
 
     await act(async () => {
-      root.render(<Harness />);
-      await Promise.resolve();
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TranscriptHarness runs={runs} enableRealtimeUpdates />
+        </QueryClientProvider>,
+      );
     });
 
-    expect(latestIsInitialHydrating).toBe(true);
+    await vi.waitFor(() => {
+      expect(heartbeatsApi.log).toHaveBeenCalledTimes(2);
+    });
+
+    streamState.healthy = true;
+    streamState.epoch = 1;
 
     await act(async () => {
-      resolveLog?.({ runId: "run-1", store: "memory", logRef: "log-1", content: "", nextOffset: 0 });
-      await Promise.resolve();
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TranscriptHarness runs={runs} enableRealtimeUpdates />
+        </QueryClientProvider>,
+      );
     });
 
-    expect(latestIsInitialHydrating).toBe(false);
+    expect(signalsByRunId.get("run-live")?.aborted).toBe(false);
+    expect(signalsByRunId.get("run-done")?.aborted).toBe(false);
+    expect(heartbeatsApi.log).toHaveBeenCalledTimes(2);
 
-    act(() => {
+    await act(async () => {
+      resolvers.get("run-live")?.({ runId: "run-live", store: "local_file", logRef: "live.log", content: "" });
+      resolvers.get("run-done")?.({ runId: "run-done", store: "local_file", logRef: "done.log", content: "" });
+    });
+
+    streamState.epoch = 2;
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TranscriptHarness runs={runs} enableRealtimeUpdates />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(heartbeatsApi.log).toHaveBeenCalledTimes(3);
+    });
+    expect(heartbeatsApi.log).toHaveBeenLastCalledWith("run-live", 0, 256_000, expect.any(Object));
+
+    await act(async () => {
       root.unmount();
     });
     container.remove();
+    queryClient.clear();
   });
 
-  it("releases stalled log hydration and permits a fresh retry without accepting late data", async () => {
-    vi.useFakeTimers();
-    const container = document.createElement("div");
-    const root = createRoot(container);
-    let latest!: ReturnType<typeof useLiveRunTranscripts>;
-    let resolveLate!: (result: Awaited<ReturnType<typeof logMock>>) => void;
-    const empty = { runId: "run-1", store: "memory", logRef: "log-1", content: "", nextOffset: 0 };
-    logMock.mockImplementationOnce(() => new Promise((resolve) => { resolveLate = resolve; }));
-    function Harness() {
-      latest = useLiveRunTranscripts({ companyId: "company-1", runs: [{ id: "run-1", status: "succeeded", adapterType: "codex_local" }] });
-      return null;
-    }
-    try {
-      await act(async () => { root.render(<Harness />); });
-      expect(latest.isInitialHydrating).toBe(true);
-      await act(async () => { await vi.advanceTimersByTimeAsync(TRANSCRIPT_REQUEST_TIMEOUT_MS); });
-      expect(latest.isInitialHydrating).toBe(false);
-      expect(latest.errorsByRun.get("run-1")?.message).toContain("too long");
-      await act(async () => { resolveLate(empty); });
-      expect(latest.errorsByRun.has("run-1")).toBe(true);
-      logMock.mockResolvedValue(empty);
-      await act(async () => { latest.retry(); });
-      expect(latest.errorsByRun.size).toBe(0);
-      expect(logMock).toHaveBeenCalledTimes(2);
-    } finally {
-      act(() => root.unmount());
-      vi.useRealTimers();
-    }
-  });
+  it("defers reconnect catch-up until stream.healthy is true and queues a follow-up when a read is in flight", async () => {
+    vi.spyOn(instanceSettingsApi, "getGeneral").mockResolvedValue({
+      censorUsernameInLogs: false,
+    } as Awaited<ReturnType<typeof instanceSettingsApi.getGeneral>>);
 
-  it("stops retrying terminal runs whose persisted log never existed", async () => {
-    logMock.mockReset();
-    logMock.mockRejectedValue(new ApiError("Run log not found", 404, { error: "Run log not found" }));
-
-    function Harness() {
-      useLiveRunTranscripts({
-        companyId: "company-1",
-        runs: [{ id: "run-404", status: "failed", adapterType: "codex_local" }],
+    const logCalls: Array<{
+      runId: string;
+      offset: number;
+      signal: AbortSignal | undefined;
+      resolve: (value: Awaited<ReturnType<typeof heartbeatsApi.log>>) => void;
+    }> = [];
+    vi.spyOn(heartbeatsApi, "log").mockImplementation((runId, offset = 0, _limit, options) => {
+      return new Promise((resolve) => {
+        logCalls.push({ runId, offset, signal: options?.signal, resolve });
       });
-      return null;
-    }
+    });
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
+    streamState.healthy = true;
+    streamState.epoch = 1;
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.body.appendChild(document.createElement("div"));
     const root = createRoot(container);
 
-    await act(async () => {
-      root.render(<Harness />);
-      await Promise.resolve();
+    const runs: RunTranscriptSource[] = [
+      { id: "run-live", status: "running", adapterType: "codex_local" },
+      { id: "run-done", status: "succeeded", adapterType: "codex_local" },
+    ];
+
+    const renderHarness = () =>
+      act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <TranscriptHarness runs={runs} enableRealtimeUpdates />
+          </QueryClientProvider>,
+        );
+      });
+
+    await renderHarness();
+    await vi.waitFor(() => {
+      expect(logCalls).toHaveLength(2);
     });
 
-    expect(logMock).toHaveBeenCalledTimes(1);
-
     await act(async () => {
-      root.render(<Harness />);
-      await Promise.resolve();
+      logCalls[1]!.resolve({ runId: "run-done", store: "local_file", logRef: "done.log", content: "" });
     });
 
-    expect(logMock).toHaveBeenCalledTimes(1);
+    streamState.healthy = false;
+    streamState.epoch = 2;
+    await renderHarness();
 
-    act(() => {
+    expect(logCalls[0]!.signal?.aborted).toBe(false);
+    expect(logCalls).toHaveLength(2);
+
+    streamState.healthy = true;
+    await renderHarness();
+
+    expect(logCalls[0]!.signal?.aborted).toBe(false);
+    expect(logCalls).toHaveLength(2);
+
+    await act(async () => {
+      logCalls[0]!.resolve({
+        runId: "run-live",
+        store: "local_file",
+        logRef: "live.log",
+        content: "",
+        nextOffset: 128,
+      });
+    });
+
+    await vi.waitFor(() => {
+      expect(logCalls).toHaveLength(3);
+    });
+    expect(logCalls[2]!.runId).toBe("run-live");
+    expect(logCalls[2]!.offset).toBe(128);
+    expect(logCalls.filter((call) => call.runId === "run-done")).toHaveLength(1);
+
+    await act(async () => {
       root.unmount();
     });
     container.remove();
+    queryClient.clear();
   });
 
-  it("does not request persisted logs until a queued run starts", async () => {
-    function Harness({ status }: { status: "queued" | "running" }) {
-      useLiveRunTranscripts({
-        companyId: "company-1",
-        runs: [{ id: "run-queued", status, adapterType: "codex_local" }],
-      });
-      return null;
-    }
+  it("retries failed terminal run reads when stream.healthy recovers without refetching succeeded terminal runs", async () => {
+    vi.spyOn(instanceSettingsApi, "getGeneral").mockResolvedValue({
+      censorUsernameInLogs: false,
+    } as Awaited<ReturnType<typeof instanceSettingsApi.getGeneral>>);
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
+    let failedRunAttempts = 0;
+    let okRunAttempts = 0;
+    vi.spyOn(heartbeatsApi, "log").mockImplementation(async (runId) => {
+      if (runId === "run-done-failed") {
+        failedRunAttempts += 1;
+        if (failedRunAttempts === 1) {
+          throw new Error("temporary failure");
+        }
+        return { runId, store: "local_file", logRef: "failed.log", content: "" };
+      }
+      okRunAttempts += 1;
+      return { runId, store: "local_file", logRef: "ok.log", content: "" };
+    });
+
+    streamState.healthy = false;
+    streamState.epoch = 0;
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.body.appendChild(document.createElement("div"));
     const root = createRoot(container);
 
-    await act(async () => {
-      root.render(<Harness status="queued" />);
-      await Promise.resolve();
+    const runs: RunTranscriptSource[] = [
+      { id: "run-done-failed", status: "succeeded", adapterType: "codex_local" },
+      { id: "run-done-ok", status: "succeeded", adapterType: "codex_local" },
+    ];
+
+    const renderHarness = () =>
+      act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <TranscriptHarness runs={runs} enableRealtimeUpdates />
+          </QueryClientProvider>,
+        );
+      });
+
+    await renderHarness();
+    await vi.waitFor(() => {
+      expect(failedRunAttempts).toBe(1);
+      expect(okRunAttempts).toBe(1);
     });
 
-    expect(logMock).not.toHaveBeenCalled();
-    expect(FakeWebSocket.instances).toHaveLength(0);
+    streamState.healthy = true;
+    streamState.epoch = 1;
+    await renderHarness();
+
+    await vi.waitFor(() => {
+      expect(failedRunAttempts).toBe(2);
+    });
+    expect(okRunAttempts).toBe(1);
 
     await act(async () => {
-      root.render(<Harness status="running" />);
-      await Promise.resolve();
-    });
-
-    expect(logMock).toHaveBeenCalledTimes(1);
-    expect(logMock).toHaveBeenCalledWith("run-queued", 0, 256_000, expect.objectContaining({ signal: expect.any(AbortSignal) }));
-    expect(FakeWebSocket.instances).toHaveLength(1);
-
-    act(() => {
       root.unmount();
     });
     container.remove();
+    queryClient.clear();
   });
 
-  it("can hydrate active runs without opening the live event socket", async () => {
-    function Harness() {
-      useLiveRunTranscripts({
-        companyId: "company-1",
-        runs: [{ id: "run-1", status: "running", adapterType: "codex_local" }],
-        enableRealtimeUpdates: false,
-        logReadLimitBytes: 64_000,
-      });
-      return null;
-    }
+  it("issues only one log read on tab resume when visibility transitions through disconnected stream state", async () => {
+    vi.spyOn(instanceSettingsApi, "getGeneral").mockResolvedValue({
+      censorUsernameInLogs: false,
+    } as Awaited<ReturnType<typeof instanceSettingsApi.getGeneral>>);
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
-    const root = createRoot(container);
-
-    await act(async () => {
-      root.render(<Harness />);
-      await Promise.resolve();
+    const logSpy = vi.spyOn(heartbeatsApi, "log").mockResolvedValue({
+      runId: "run-live",
+      store: "local_file",
+      logRef: "live.log",
+      content: "",
     });
 
-    expect(FakeWebSocket.instances).toHaveLength(0);
-    expect(logMock).toHaveBeenCalledWith("run-1", 0, 64_000, expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    streamState.healthy = true;
+    streamState.epoch = 1;
+    visibilityState.visible = true;
 
-    act(() => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+
+    const runs: RunTranscriptSource[] = [
+      { id: "run-live", status: "running", adapterType: "codex_local" },
+    ];
+
+    const renderHarness = () =>
+      act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <TranscriptHarness runs={runs} enableRealtimeUpdates />
+          </QueryClientProvider>,
+        );
+      });
+
+    await renderHarness();
+    await vi.waitFor(() => {
+      expect(logSpy).toHaveBeenCalledTimes(1);
+    });
+
+    visibilityState.visible = false;
+    streamState.healthy = false;
+    streamState.epoch = 0;
+    await renderHarness();
+    expect(logSpy).toHaveBeenCalledTimes(1);
+
+    visibilityState.visible = true;
+    streamState.healthy = false;
+    streamState.epoch = 2;
+    await renderHarness();
+    await vi.waitFor(() => {
+      expect(logSpy).toHaveBeenCalledTimes(2);
+    });
+
+    streamState.healthy = true;
+    await renderHarness();
+    expect(logSpy).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
       root.unmount();
     });
     container.remove();
+    queryClient.clear();
   });
 
-  it("starts persisted-log hydration from the newest bytes when the visible window is truncated", async () => {
-    function Harness() {
-      useLiveRunTranscripts({
-        companyId: "company-1",
-        runs: [{ id: "run-1", status: "running", adapterType: "codex_local", lastOutputBytes: 100_000 }],
-        enableRealtimeUpdates: false,
-        logReadLimitBytes: 64_000,
-      });
-      return null;
-    }
+  it("does not duplicate reads on same-epoch interest re-ack but still catches up on active epoch advance", async () => {
+    vi.spyOn(instanceSettingsApi, "getGeneral").mockResolvedValue({
+      censorUsernameInLogs: false,
+    } as Awaited<ReturnType<typeof instanceSettingsApi.getGeneral>>);
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
-    const root = createRoot(container);
-
-    await act(async () => {
-      root.render(<Harness />);
-      await Promise.resolve();
-    });
-
-    expect(logMock).toHaveBeenCalledWith("run-1", 36_000, 64_000, expect.objectContaining({ signal: expect.any(AbortSignal) }));
-
-    act(() => {
-      root.unmount();
-    });
-    container.remove();
-  });
-
-  it("keeps identical same-timestamp log records that carry distinct seq values", async () => {
-    const ts = "2026-04-20T00:00:00.000Z";
-    const tokenRow = (seq: number) =>
-      JSON.stringify({ ts, stream: "stdout", chunk: '{"type":"acpx.text_delta","text":" the"}\n', seq });
-    logMock.mockImplementationOnce(async () => ({
-      runId: "run-1",
-      store: "memory",
-      logRef: "log-1",
-      content: `${tokenRow(1)}\n${tokenRow(2)}\n${tokenRow(3)}\n`,
-      nextOffset: 300,
+    const logSpy = vi.spyOn(heartbeatsApi, "log").mockImplementation(async (runId) => ({
+      runId,
+      store: "local_file",
+      logRef: `${runId}.log`,
+      content: "",
     }));
 
-    function Harness() {
-      useLiveRunTranscripts({
-        companyId: "company-1",
-        runs: [{ id: "run-1", status: "running", adapterType: "gemini_local" }],
-        enableRealtimeUpdates: false,
-      });
-      return null;
-    }
+    streamState.healthy = true;
+    streamState.epoch = 1;
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.body.appendChild(document.createElement("div"));
     const root = createRoot(container);
 
-    await act(async () => {
-      root.render(<Harness />);
-      await Promise.resolve();
+    const initialRuns: RunTranscriptSource[] = [
+      { id: "run-1", status: "running", adapterType: "codex_local" },
+    ];
+    const expandedRuns: RunTranscriptSource[] = [
+      { id: "run-1", status: "running", adapterType: "codex_local" },
+      { id: "run-2", status: "running", adapterType: "codex_local" },
+    ];
+
+    const renderWithRuns = (runs: RunTranscriptSource[]) =>
+      act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <TranscriptHarness runs={runs} enableRealtimeUpdates />
+          </QueryClientProvider>,
+        );
+      });
+
+    await renderWithRuns(initialRuns);
+    await vi.waitFor(() => {
+      expect(logSpy).toHaveBeenCalledTimes(1);
     });
 
-    const lastCall = buildTranscriptMock.mock.calls.at(-1) as unknown[] | undefined;
-    expect(lastCall?.[0]).toEqual([
-      { ts, stream: "stdout", chunk: '{"type":"acpx.text_delta","text":" the"}\n', seq: 1 },
-      { ts, stream: "stdout", chunk: '{"type":"acpx.text_delta","text":" the"}\n', seq: 2 },
-      { ts, stream: "stdout", chunk: '{"type":"acpx.text_delta","text":" the"}\n', seq: 3 },
-    ]);
+    streamState.healthy = false;
+    await renderWithRuns(expandedRuns);
+    await vi.waitFor(() => {
+      expect(logSpy.mock.calls.filter(([id]) => id === "run-2")).toHaveLength(1);
+    });
 
-    act(() => {
+    const callsBeforeReAck = logSpy.mock.calls.length;
+    streamState.healthy = true;
+    await renderWithRuns(expandedRuns);
+    expect(logSpy).toHaveBeenCalledTimes(callsBeforeReAck);
+    expect(logSpy.mock.calls.filter(([id]) => id === "run-2")).toHaveLength(1);
+
+    streamState.healthy = false;
+    streamState.epoch = 2;
+    await renderWithRuns(expandedRuns);
+    expect(logSpy).toHaveBeenCalledTimes(callsBeforeReAck);
+
+    streamState.healthy = true;
+    await renderWithRuns(expandedRuns);
+    await vi.waitFor(() => {
+      expect(logSpy).toHaveBeenCalledTimes(callsBeforeReAck + 2);
+    });
+
+    await act(async () => {
       root.unmount();
     });
     container.remove();
+    queryClient.clear();
   });
 
-  it("keeps repeated unsequenced structured text deltas instead of content-deduping tokens", async () => {
-    const ts = "2026-04-20T00:00:00.000Z";
-    const tokenRow = JSON.stringify({
-      ts,
-      stream: "stdout",
-      chunk: '{"type":"acpx.text_delta","text":" the"}\n',
+  it("catches up incrementally at nextOffset when an initial running-run log read finishes before first live subscription", async () => {
+    vi.spyOn(instanceSettingsApi, "getGeneral").mockResolvedValue({
+      censorUsernameInLogs: false,
+    } as Awaited<ReturnType<typeof instanceSettingsApi.getGeneral>>);
+
+    const logSpy = vi.spyOn(heartbeatsApi, "log").mockImplementation(async (runId, offset = 0) => {
+      if (runId === "run-live" && offset === 0) {
+        return {
+          runId,
+          store: "local_file",
+          logRef: `${runId}.log`,
+          content: "initial-bytes\n",
+        };
+      }
+      return {
+        runId,
+        store: "local_file",
+        logRef: `${runId}.log`,
+        content: "",
+      };
     });
-    logMock.mockImplementationOnce(async () => ({
-      runId: "run-1",
-      store: "memory",
-      logRef: "log-1",
-      content: `${tokenRow}\n${tokenRow}\n${tokenRow}\n`,
-      nextOffset: 300,
+
+    streamState.healthy = false;
+    streamState.epoch = 0;
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+
+    const runs: RunTranscriptSource[] = [
+      { id: "run-live", status: "running", adapterType: "codex_local" },
+      { id: "run-done", status: "succeeded", adapterType: "codex_local" },
+    ];
+
+    const renderHarness = () =>
+      act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <TranscriptHarness runs={runs} enableRealtimeUpdates />
+          </QueryClientProvider>,
+        );
+      });
+
+    await renderHarness();
+    await vi.waitFor(() => {
+      expect(logSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(logSpy.mock.calls.filter(([id]) => id === "run-live").map(([, offset]) => offset)).toEqual([0]);
+    expect(logSpy.mock.calls.filter(([id]) => id === "run-done")).toHaveLength(1);
+
+    streamState.healthy = true;
+    streamState.epoch = 1;
+    await renderHarness();
+
+    await vi.waitFor(() => {
+      expect(logSpy).toHaveBeenCalledTimes(3);
+    });
+    expect(logSpy).toHaveBeenLastCalledWith("run-live", 14, 256_000, expect.any(Object));
+    expect(logSpy.mock.calls.filter(([id]) => id === "run-done")).toHaveLength(1);
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    queryClient.clear();
+  });
+
+  it("still arms first-subscription catch-up when a tab mounts hidden before becoming visible", async () => {
+    vi.spyOn(instanceSettingsApi, "getGeneral").mockResolvedValue({
+      censorUsernameInLogs: false,
+    } as Awaited<ReturnType<typeof instanceSettingsApi.getGeneral>>);
+
+    const logSpy = vi.spyOn(heartbeatsApi, "log").mockImplementation(async (runId, offset = 0) => ({
+      runId,
+      store: "local_file",
+      logRef: `${runId}.log`,
+      content: offset === 0 ? "initial-bytes\n" : "",
     }));
 
-    function Harness() {
-      useLiveRunTranscripts({
-        companyId: "company-1",
-        runs: [{ id: "run-1", status: "running", adapterType: "gemini_local" }],
-        enableRealtimeUpdates: false,
-      });
-      return null;
-    }
+    visibilityState.visible = false;
+    streamState.healthy = false;
+    streamState.epoch = 0;
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.body.appendChild(document.createElement("div"));
     const root = createRoot(container);
 
-    await act(async () => {
-      root.render(<Harness />);
-      await Promise.resolve();
+    const runs: RunTranscriptSource[] = [
+      { id: "run-live", status: "running", adapterType: "codex_local" },
+    ];
+
+    const renderHarness = () =>
+      act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <TranscriptHarness runs={runs} enableRealtimeUpdates />
+          </QueryClientProvider>,
+        );
+      });
+
+    await renderHarness();
+    expect(logSpy).not.toHaveBeenCalled();
+
+    visibilityState.visible = true;
+    await renderHarness();
+    await vi.waitFor(() => {
+      expect(logSpy).toHaveBeenCalledTimes(1);
     });
+    expect(logSpy).toHaveBeenLastCalledWith("run-live", 0, 256_000, expect.any(Object));
 
-    const lastCall = buildTranscriptMock.mock.calls.at(-1) as unknown[] | undefined;
-    expect(lastCall?.[0]).toEqual([
-      { ts, stream: "stdout", chunk: '{"type":"acpx.text_delta","text":" the"}\n', seq: undefined },
-      { ts, stream: "stdout", chunk: '{"type":"acpx.text_delta","text":" the"}\n', seq: undefined },
-      { ts, stream: "stdout", chunk: '{"type":"acpx.text_delta","text":" the"}\n', seq: undefined },
-    ]);
+    streamState.healthy = true;
+    streamState.epoch = 1;
+    await renderHarness();
 
-    act(() => {
+    await vi.waitFor(() => {
+      expect(logSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(logSpy).toHaveBeenLastCalledWith("run-live", 14, 256_000, expect.any(Object));
+
+    await act(async () => {
       root.unmount();
     });
     container.remove();
+    queryClient.clear();
   });
 
-  it("orders and dedupes sequenced chunks across websocket and persisted-log delivery", async () => {
-    type RunLogResult = { runId: string; store: string; logRef: string; content: string; nextOffset: number };
-    let resolveLog: ((value: RunLogResult) => void) | null = null;
-    logMock.mockImplementationOnce(
-      () =>
-        new Promise<RunLogResult>((resolve) => {
-          resolveLog = resolve;
-        }),
-    );
+  it("keeps runs hydrating until the lazy adapters chunk resolves after the log request", async () => {
+    vi.spyOn(instanceSettingsApi, "getGeneral").mockResolvedValue({
+      censorUsernameInLogs: false,
+    } as Awaited<ReturnType<typeof instanceSettingsApi.getGeneral>>);
 
-    function Harness() {
-      useLiveRunTranscripts({
-        companyId: "company-1",
-        runs: [{ id: "run-1", status: "running", adapterType: "gemini_local" }],
-      });
+    vi.spyOn(heartbeatsApi, "log").mockResolvedValue({
+      runId: "run-cold",
+      store: "local_file",
+      logRef: "run-cold.log",
+      content: `${JSON.stringify({ ts: "2026-04-06T12:00:00.000Z", stream: "stdout", chunk: "hello from cold run\n" })}\n`,
+    });
+
+    let resolveAdapters!: (mod: typeof import("../../adapters")) => void;
+    const adaptersPromise = new Promise<typeof import("../../adapters")>((resolve) => {
+      resolveAdapters = resolve;
+    });
+    setLiveRunTranscriptsAdaptersLoaderForTest(() => adaptersPromise);
+
+    let latestState: ReturnType<typeof useLiveRunTranscripts> | null = null;
+    function Probe({ runs }: { runs: RunTranscriptSource[] }) {
+      latestState = useLiveRunTranscripts({ runs, companyId: "company-1" });
       return null;
     }
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.body.appendChild(document.createElement("div"));
     const root = createRoot(container);
+    const runs: RunTranscriptSource[] = [
+      { id: "run-cold", status: "succeeded", adapterType: "process" },
+    ];
 
     await act(async () => {
-      root.render(<Harness />);
-      await Promise.resolve();
-    });
-
-    expect(FakeWebSocket.instances).toHaveLength(1);
-    const socket = FakeWebSocket.instances[0]!;
-
-    const sendLogEvent = (seq: number, chunk: string) => {
-      socket.onmessage?.(
-        new MessageEvent("message", {
-          data: JSON.stringify({
-            companyId: "company-1",
-            type: "heartbeat.run.log",
-            createdAt: "2026-04-20T00:00:01.000Z",
-            payload: {
-              runId: "run-1",
-              ts: "2026-04-20T00:00:01.000Z",
-              stream: "stdout",
-              chunk,
-              seq,
-            },
-          }),
-        }),
-      );
-    };
-
-    // The websocket races ahead of the poller and its seq-2 chunk arrives
-    // tail-truncated.
-    await act(async () => {
-      sendLogEvent(2, "rld\n");
-      sendLogEvent(3, "!\n");
-      await Promise.resolve();
-    });
-
-    const persistedRow = (seq: number, chunk: string) =>
-      JSON.stringify({ ts: "2026-04-20T00:00:00.500Z", stream: "stdout", chunk, seq });
-    await act(async () => {
-      resolveLog?.({
-        runId: "run-1",
-        store: "memory",
-        logRef: "log-1",
-        content: `${persistedRow(1, "hello\n")}\n${persistedRow(2, "world\n")}\n${persistedRow(3, "!\n")}\n`,
-        nextOffset: 300,
-      });
-      await Promise.resolve();
-    });
-
-    const lastCall = buildTranscriptMock.mock.calls.at(-1) as unknown[] | undefined;
-    expect(lastCall?.[0]).toEqual([
-      { ts: "2026-04-20T00:00:00.500Z", stream: "stdout", chunk: "hello\n", seq: 1 },
-      { ts: "2026-04-20T00:00:00.500Z", stream: "stdout", chunk: "world\n", seq: 2 },
-      { ts: "2026-04-20T00:00:01.000Z", stream: "stdout", chunk: "!\n", seq: 3 },
-    ]);
-
-    act(() => {
-      root.unmount();
-    });
-    container.remove();
-  });
-
-  it("rebuilds only the transcript for the run that receives live output", async () => {
-    function Harness() {
-      useLiveRunTranscripts({
-        companyId: "company-1",
-        runs: [
-          { id: "run-1", status: "running", adapterType: "codex_local" },
-          { id: "run-2", status: "running", adapterType: "codex_local" },
-        ],
-      });
-      return null;
-    }
-
-    const container = document.createElement("div");
-    document.body.appendChild(container);
-    const root = createRoot(container);
-
-    await act(async () => {
-      root.render(<Harness />);
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    expect(FakeWebSocket.instances).toHaveLength(1);
-    expect(buildTranscriptMock).toHaveBeenCalledTimes(2);
-    buildTranscriptMock.mockClear();
-
-    await act(async () => {
-      FakeWebSocket.instances[0]!.onmessage?.(
-        new MessageEvent("message", {
-          data: JSON.stringify({
-            companyId: "company-1",
-            type: "heartbeat.run.log",
-            createdAt: "2026-04-20T00:00:00.000Z",
-            payload: {
-              runId: "run-1",
-              ts: "2026-04-20T00:00:00.000Z",
-              stream: "stdout",
-              chunk: "hello from run 1\n",
-            },
-          }),
-        }),
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Probe runs={runs} />
+        </QueryClientProvider>,
       );
       await Promise.resolve();
+      await Promise.resolve();
     });
 
-    expect(buildTranscriptMock).toHaveBeenCalledTimes(1);
-    expect(buildTranscriptMock).toHaveBeenCalledWith(
-      [{ ts: "2026-04-20T00:00:00.000Z", stream: "stdout", chunk: "hello from run 1\n" }],
-      null,
-      { censorUsernameInLogs: false },
-    );
+    // Log fetch finished, but adapters chunk is still pending: run must NOT be marked hydrated yet.
+    expect(latestState!.hydratedRunIds.has("run-cold")).toBe(false);
+    expect(latestState!.isInitialHydrating).toBe(true);
+    expect(latestState!.errorsByRun.size).toBe(0);
 
-    act(() => {
+    const realAdapters = await import("../../adapters");
+    await act(async () => {
+      resolveAdapters(realAdapters);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(latestState!.hydratedRunIds.has("run-cold")).toBe(true);
+    expect(latestState!.isInitialHydrating).toBe(false);
+    expect(latestState!.transcriptByRun.get("run-cold")?.length).toBeGreaterThan(0);
+
+    await act(async () => {
       root.unmount();
     });
     container.remove();
+    queryClient.clear();
   });
 
-  it("retains an accumulated buffer through a transient empty poll (PAP-462 B3)", async () => {
-    const ts = "2026-08-08T00:00:00.000Z";
-    const row = JSON.stringify({
-      ts,
-      stream: "stdout",
-      chunk: '{"type":"acpx.text_delta","text":"hello"}\n',
-      seq: 1,
-    });
-    // Serve the buffered chunk on the FIRST persisted-log read only; every later
-    // read (including after the run reappears) returns nothing new. So the chunk
-    // can only be present the second time if the buffer survived the gap.
-    logMock.mockResolvedValue({ runId: "run-1", store: "memory", logRef: "log-1", content: "", nextOffset: 100 });
-    logMock.mockResolvedValueOnce({ runId: "run-1", store: "memory", logRef: "log-1", content: `${row}\n`, nextOffset: 100 });
+  it("surfaces adapter chunk load errors and recovers on retry", async () => {
+    vi.spyOn(instanceSettingsApi, "getGeneral").mockResolvedValue({
+      censorUsernameInLogs: false,
+    } as Awaited<ReturnType<typeof instanceSettingsApi.getGeneral>>);
 
-    const captured: { value: ReturnType<typeof useLiveRunTranscripts> | null } = { value: null };
-    function Harness({ runs }: { runs: Array<{ id: string; status: string; adapterType: string }> }) {
-      captured.value = useLiveRunTranscripts({ companyId: "company-1", runs, enableRealtimeUpdates: false });
+    vi.spyOn(heartbeatsApi, "log").mockResolvedValue({
+      runId: "run-err",
+      store: "local_file",
+      logRef: "run-err.log",
+      content: `${JSON.stringify({ ts: "2026-04-06T12:00:00.000Z", stream: "stdout", chunk: "recovered output\n" })}\n`,
+    });
+
+    let attempt = 0;
+    setLiveRunTranscriptsAdaptersLoaderForTest(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        throw new Error("chunk load failed");
+      }
+      return import("../../adapters");
+    });
+
+    let latestState: ReturnType<typeof useLiveRunTranscripts> | null = null;
+    function Probe({ runs }: { runs: RunTranscriptSource[] }) {
+      latestState = useLiveRunTranscripts({ runs, companyId: "company-1" });
       return null;
     }
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.body.appendChild(document.createElement("div"));
     const root = createRoot(container);
-    const runList = [{ id: "run-1", status: "running", adapterType: "gemini_local" }];
+    const runs: RunTranscriptSource[] = [
+      { id: "run-err", status: "succeeded", adapterType: "process" },
+    ];
 
     await act(async () => {
-      root.render(<Harness runs={runList} />);
-      await Promise.resolve();
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Probe runs={runs} />
+        </QueryClientProvider>,
+      );
     });
-    expect(captured.value?.transcriptByRun.get("run-1")).toHaveLength(1);
 
-    // Transient empty poll: run momentarily absent from the list.
+    await vi.waitFor(() => {
+      expect(latestState!.errorsByRun.get("run-err")?.message).toBe("chunk load failed");
+    });
+    expect(latestState!.isInitialHydrating).toBe(false);
+
     await act(async () => {
-      root.render(<Harness runs={[]} />);
-      await Promise.resolve();
+      latestState!.retry();
     });
 
-    // Run reappears within the grace window — the buffer must survive rather than
-    // re-hydrate from a (now empty) truncated read.
+    await vi.waitFor(() => {
+      expect(latestState!.errorsByRun.size).toBe(0);
+      expect(latestState!.hydratedRunIds.has("run-err")).toBe(true);
+      expect(latestState!.transcriptByRun.get("run-err")?.length).toBeGreaterThan(0);
+    });
+
     await act(async () => {
-      root.render(<Harness runs={runList} />);
-      await Promise.resolve();
-    });
-    expect(captured.value?.transcriptByRun.get("run-1")).toHaveLength(1);
-
-    act(() => {
       root.unmount();
     });
     container.remove();
-  });
-
-  it("prunes a buffer once a run stays absent past the grace window (PAP-462 B3)", async () => {
-    vi.useFakeTimers();
-    try {
-      const ts = "2026-08-08T00:00:00.000Z";
-      const row = JSON.stringify({
-        ts,
-        stream: "stdout",
-        chunk: '{"type":"acpx.text_delta","text":"hello"}\n',
-        seq: 1,
-      });
-      logMock.mockResolvedValue({ runId: "run-1", store: "memory", logRef: "log-1", content: "", nextOffset: 100 });
-      logMock.mockResolvedValueOnce({ runId: "run-1", store: "memory", logRef: "log-1", content: `${row}\n`, nextOffset: 100 });
-
-      const captured: { value: ReturnType<typeof useLiveRunTranscripts> | null } = { value: null };
-      function Harness({ runs }: { runs: Array<{ id: string; status: string; adapterType: string }> }) {
-        captured.value = useLiveRunTranscripts({ companyId: "company-1", runs, enableRealtimeUpdates: false });
-        return null;
-      }
-
-      const container = document.createElement("div");
-      document.body.appendChild(container);
-      const root = createRoot(container);
-      const runList = [{ id: "run-1", status: "running", adapterType: "gemini_local" }];
-
-      await act(async () => {
-        root.render(<Harness runs={runList} />);
-        await Promise.resolve();
-      });
-      expect(captured.value?.transcriptByRun.get("run-1")).toHaveLength(1);
-
-      await act(async () => {
-        root.render(<Harness runs={[]} />);
-        await Promise.resolve();
-      });
-
-      // Stay absent long enough for the grace window to lapse and the deferred
-      // prune to fire.
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(25_000);
-      });
-
-      // On reappear the buffer is gone, so the (now empty) read rebuilds nothing.
-      await act(async () => {
-        root.render(<Harness runs={runList} />);
-        await Promise.resolve();
-      });
-      expect(captured.value?.transcriptByRun.get("run-1") ?? []).toHaveLength(0);
-
-      act(() => {
-        root.unmount();
-      });
-      container.remove();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("keeps HTTP log polling when the socket constructor fails and retries later", async () => {
-    vi.useFakeTimers();
-    globalThis.WebSocket = class {
-      constructor() { throw new TypeError("WebSocket is not a constructor"); }
-    } as unknown as typeof WebSocket;
-    const runs = [{ id: "run-1", status: "running", adapterType: "codex_local" }];
-    function Harness() {
-      useLiveRunTranscripts({ companyId: "company-1", runs });
-      return null;
-    }
-    const root = createRoot(document.createElement("div"));
-    try {
-      await act(async () => root.render(<Harness />));
-      expect(logMock).toHaveBeenCalledTimes(1);
-      await act(async () => vi.advanceTimersByTimeAsync(30_000));
-      expect(logMock.mock.calls.length).toBeGreaterThan(1);
-      globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
-      await act(async () => vi.advanceTimersByTimeAsync(15_000));
-      expect(FakeWebSocket.instances).toHaveLength(1);
-      await act(async () => FakeWebSocket.instances[0].triggerOpen());
-      // Cleanup must not depend on the global constructor remaining available.
-      globalThis.WebSocket = undefined as unknown as typeof WebSocket;
-    } finally {
-      await act(async () => root.unmount());
-    }
-    const calls = logMock.mock.calls.length;
-    await act(async () => vi.advanceTimersByTimeAsync(30_000));
-    expect(logMock).toHaveBeenCalledTimes(calls);
-    expect(FakeWebSocket.instances[0].closeCalls).toHaveLength(1);
-  });
-
-  it("backs off exponentially when the live event socket keeps failing", async () => {
-    vi.useFakeTimers();
-    try {
-      function Harness({ lastOutputBytes }: { lastOutputBytes?: number }) {
-        useLiveRunTranscripts({
-          companyId: "company-1",
-          runs: [{ id: "run-1", status: "running", adapterType: "codex_local", lastOutputBytes }],
-        });
-        return null;
-      }
-
-      const container = document.createElement("div");
-      document.body.appendChild(container);
-      const root = createRoot(container);
-
-      await act(async () => {
-        root.render(<Harness />);
-        await Promise.resolve();
-      });
-      expect(FakeWebSocket.instances).toHaveLength(1);
-
-      // Cold backend: every handshake fails. Delays must grow 1.5s → 3s → 6s
-      // instead of hammering a flat interval.
-      await act(async () => {
-        FakeWebSocket.instances[0].triggerClose();
-        await vi.advanceTimersByTimeAsync(1_499);
-      });
-      expect(FakeWebSocket.instances).toHaveLength(1);
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1);
-      });
-      expect(FakeWebSocket.instances).toHaveLength(2);
-
-      await act(async () => {
-        FakeWebSocket.instances[1].triggerClose();
-        await vi.advanceTimersByTimeAsync(2_999);
-      });
-      expect(FakeWebSocket.instances).toHaveLength(2);
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1);
-      });
-      expect(FakeWebSocket.instances).toHaveLength(3);
-
-      await act(async () => {
-        FakeWebSocket.instances[2].triggerClose();
-        await vi.advanceTimersByTimeAsync(5_999);
-      });
-      expect(FakeWebSocket.instances).toHaveLength(3);
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1);
-      });
-      expect(FakeWebSocket.instances).toHaveLength(4);
-
-      // Run-metadata changes restart the socket effect; the progressed delay
-      // must survive the restart instead of resetting to the base delay.
-      await act(async () => {
-        root.render(<Harness lastOutputBytes={512} />);
-        await Promise.resolve();
-      });
-      expect(FakeWebSocket.instances).toHaveLength(5);
-      await act(async () => {
-        FakeWebSocket.instances[4].triggerClose();
-        await vi.advanceTimersByTimeAsync(11_999);
-      });
-      expect(FakeWebSocket.instances).toHaveLength(5);
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1);
-      });
-      expect(FakeWebSocket.instances).toHaveLength(6);
-
-      // A successful connection resets the backoff to the base delay.
-      await act(async () => {
-        FakeWebSocket.instances[5].triggerOpen();
-        FakeWebSocket.instances[5].triggerClose();
-        await vi.advanceTimersByTimeAsync(1_500);
-      });
-      expect(FakeWebSocket.instances).toHaveLength(7);
-
-      act(() => {
-        root.unmount();
-      });
-      container.remove();
-    } finally {
-      vi.useRealTimers();
-    }
+    queryClient.clear();
   });
 });

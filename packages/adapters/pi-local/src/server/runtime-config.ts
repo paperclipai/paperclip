@@ -1,3 +1,5 @@
+import { readProviderSetting } from "@paperclipai/adapter-utils/provider-setting";
+import { isOpenRouterUrl, openRouterAttributionHeaders } from "@paperclipai/adapter-utils/openrouter-attribution";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -107,9 +109,9 @@ function parseProviderConfig(
 export async function preparePiRuntimeConfig(input: {
   env: Record<string, string>;
 }): Promise<PreparedPiRuntimeConfig> {
-  const resolveEnv = (name: string): string | undefined => input.env[name] ?? process.env[name];
+  const { text: providerText, resolveEnv } = await readProviderSetting(input.env, "PAPERCLIP_PI_PROVIDERS");
   const { providers, warning } = parseProviderConfig(
-    input.env.PAPERCLIP_PI_PROVIDERS ?? process.env.PAPERCLIP_PI_PROVIDERS,
+    providerText,
     resolveEnv,
   );
   if (!providers) {
@@ -121,6 +123,19 @@ export async function preparePiRuntimeConfig(input: {
     };
   }
 
+  for (const [name, provider] of Object.entries(providers)) {
+    if (!isPlainObject(provider)) continue;
+    if (isOpenRouterUrl(provider.baseUrl) || (name === "openrouter" && provider.baseUrl === undefined)) {
+      provider.headers = openRouterAttributionHeaders(isPlainObject(provider.headers) ? provider.headers as Record<string, string> : {});
+      const models = [
+        ...(Array.isArray(provider.models) ? provider.models : []),
+        ...(isPlainObject(provider.modelOverrides) ? Object.values(provider.modelOverrides) : []),
+      ];
+      for (const model of models) {
+        if (isPlainObject(model)) model.headers = openRouterAttributionHeaders(isPlainObject(model.headers) ? model.headers as Record<string, string> : {});
+      }
+    }
+  }
   const agentConfigDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-pi-agent-config-"));
   try {
     await fs.writeFile(

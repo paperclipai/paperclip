@@ -1,7 +1,13 @@
+import { conflict } from "../../errors.js";
 import { captureEnvironmentAcquisitionDiagnostic } from "../environment-acquisition-diagnostics.js";
 import { describe, expect, it } from "vitest";
 import type { heartbeatRuns } from "@paperclipai/db";
-import { collectRunFailureDiagnostics, collectRunFailureSecretValues, redactRunFailureSecretValues, sanitizeRunFailureDiagnostics, sanitizeRunFailureText } from "../run-failure-diagnostics.js";
+import { UNCONNECTED_AUTHORITY_RELAUNCH_REFUSALS } from "../native-runtime/native-bootstrap-proof.js";
+import { attachRemoteRunnerRecoveryDiagnostic, RemoteRunnerRecoveryError } from "../native-runtime/remote-runner-recovery-diagnostics.js";
+import { nativeSupervisorBusyError } from "../native-runtime/native-supervisor-busy-diagnostics.js";
+import { attachNativeHarnessRestoreProgress } from "../native-runtime/native-harness-restore-diagnostics.js";
+import { NATIVE_STAGED_ATTACHMENT_REFUSALS, nativeStagedAttachmentRefusal } from "../native-runtime/native-staged-attachment-diagnostics.js";
+import { collectRunFailureDiagnostics, collectRunFailureHostTokenSecrets, collectRunFailureSecretValues, redactRunFailureSecretValues, sanitizeRunFailureDiagnostics, sanitizeRunFailureText } from "../run-failure-diagnostics.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 const run = (overrides: Partial<Run> = {}) => ({ resultJson: null, ...overrides }) as Run;
@@ -21,6 +27,20 @@ describe("run failure diagnostics", () => {
       originalFailureCode: "tool_name_collision", startedAt: "2026-10-14T00:00:00.000Z", finishedAt: "2026-10-14T00:00:01.000Z" });
     expect(diagnostic.exceptions[0]).toMatchObject({ code: "tool_name_collision" });
     expect(JSON.stringify(diagnostic)).not.toContain("private-token");
+  });
+  it("reads a bounded HTTP error detail code when the error has no own code", () => {
+    const code = (details?: unknown, extra: Record<string, unknown> = {}) =>
+      collect(Object.assign(conflict("Setup refused", details), extra)).exceptions[0]?.code;
+    expect(code({ code: "remote_workspace_writer_pending" })).toBe("remote_workspace_writer_pending");
+    expect(code({ code: "remote_workspace_execution_required", token: "private-token" })).toBe("remote_workspace_execution_required");
+    expect(code({ code: "remote_workspace_writer_pending" }, { code: "ECONNRESET" })).toBe("ECONNRESET");
+    expect(code({ code: "remote_workspace_writer_pending" }, { reasonCode: "tool_name_collision" })).toBe("tool_name_collision");
+    for (const details of [undefined, null, "remote_workspace_writer_pending", { code: "Bearer private-token" },
+      { code: "x".repeat(101) }, { code: 409 }, Object.defineProperty({}, "code", { get() { throw new Error("private"); } })]) {
+      expect(code(details)).toBeUndefined();
+    }
+    expect(JSON.stringify(collect(conflict("Setup refused", { code: "remote_workspace_writer_pending", token: "private-token" }))))
+      .not.toContain("private-token");
   });
   it("reports only private acquisition observations for the exact failed setup run", () => {
     const scope = { companyId: "company-fixture", environmentId: "environment-fixture", runId: "run-fixture" };
@@ -188,6 +208,206 @@ describe("run failure diagnostics", () => {
       Object.defineProperty({}, "provider", { get() { throw new Error("private"); } })]) {
       expect(collectRunFailureDiagnostics(run({ resultJson: { nativeProviderFailure: value } }), {}).provider).toEqual({});
     }
+  });
+
+  it("exports only the closed vocabulary of an unclassified native turn failure", () => {
+    const diagnostic = { provider: "codex", category: "turn_failed", codexErrorInfo: "responseStreamDisconnected", httpStatus: 502 };
+    const result = sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({ resultJson: {
+      nativeTurnFailure: { ...diagnostic, runnerFailureCode: "private_prompt_slug", message: "private-provider-response" },
+    } }), {}));
+    expect(result.provider).toEqual({ ...diagnostic, runnerFailureCode: "unrecognized" });
+    expect(JSON.stringify(result)).not.toContain("rivate");
+    for (const value of [null, [], { ...diagnostic, codexErrorInfo: "private-kind" },
+      Object.defineProperty({}, "provider", { get() { throw new Error("private"); } })]) {
+      expect(collectRunFailureDiagnostics(run({ resultJson: { nativeTurnFailure: value } }), {}).provider).toEqual({});
+    }
+  });
+
+  it("exports only the saved remote recovery stage and reason", () => {
+    const result = sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({
+      errorCode: "runner_remote_process_identity_unavailable", resultJson: {
+        remoteRunnerRecovery: { stage: "identity_marker", reason: "fingerprint_missing",
+          path: "private-path", pid: 123, nonce: "private-nonce", stderr: "private-stderr" },
+      },
+    }), {}));
+    expect(result.execution).toEqual({ remoteRunnerRecoveryStage: "identity_marker", remoteRunnerRecoveryReason: "fingerprint_missing" });
+    expect(result.exceptions).toEqual([]);
+    expect(JSON.stringify(result)).not.toContain("private");
+    for (const value of [null, { stage: "private-stage", reason: "marker_missing" },
+      { stage: "identity_marker", reason: "private-reason" },
+      Object.defineProperty({}, "stage", { get() { throw new Error("private"); } })]) {
+      expect(collectRunFailureDiagnostics(run({ errorCode: "runner_remote_process_identity_unavailable",
+        resultJson: { remoteRunnerRecovery: value } }), {}).execution).toEqual({});
+    }
+    expect(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), {}).execution).toEqual({});
+  });
+
+  it("exports only the closed reviewed-chat denial label of a setup failure", () => {
+    const result = sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({
+      errorCode: "setup_failed", error: "reviewed_chat_execution_binding_not_authorized",
+      resultJson: { reviewedChatBinding: { denialReason: "owner_mismatch", runId: "private-run", commentId: "private-comment" } },
+    }), {}));
+    expect(result.execution).toEqual({ reviewedChatBindingDenialReason: "owner_mismatch" });
+    expect(JSON.stringify(result)).not.toContain("private");
+    for (const value of [null, [], { denialReason: "private-reason" },
+      Object.defineProperty({}, "denialReason", { get() { throw new Error("private"); } })]) {
+      expect(collectRunFailureDiagnostics(run({ errorCode: "setup_failed",
+        resultJson: { reviewedChatBinding: value } }), {}).execution).toEqual({});
+    }
+    expect(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed",
+      resultJson: { reviewedChatBinding: { denialReason: "owner_mismatch" } } }), {}).execution).toEqual({});
+  });
+
+  it("exports how an exited remote runner last left its durable state", () => {
+    const thrown = new RemoteRunnerRecoveryError({ stage: "process_verification", reason: "process_not_running",
+      runnerLifecycle: "suspended", runnerSettled: true });
+    expect(sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: thrown })).execution).toEqual({
+      remoteRunnerRecoveryStage: "process_verification", remoteRunnerRecoveryReason: "process_not_running",
+      remoteRunnerLifecycle: "suspended", remoteRunnerSettled: true,
+    });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "runner_remote_process_identity_unavailable", resultJson: {
+      remoteRunnerRecovery: { stage: "process_verification", reason: "process_not_running", runnerLifecycle: "private-state", runnerSettled: "yes" },
+    } }), {}).execution).toEqual({ remoteRunnerRecoveryStage: "process_verification", remoteRunnerRecoveryReason: "process_not_running" });
+  });
+
+  it("exports why a missing remote runner state could not relaunch fresh", () => {
+    const transport = attachRemoteRunnerRecoveryDiagnostic(new Error("runner_remote_state_unavailable: exit=1 timedOut=false"),
+      { stage: "runner_state", reason: "state_read_failed", freshRelaunchRefusedBy: ["connected", "identity_mismatch:turnId"] });
+    expect(sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: transport })).execution)
+      .toEqual({ remoteRunnerRecoveryStage: "runner_state", remoteRunnerRecoveryReason: "state_read_failed",
+        remoteRunnerFreshRelaunchRefusedBy: "connected,identity_mismatch:turnId" });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "runner_remote_process_identity_unavailable", resultJson: {
+      remoteRunnerRecovery: { stage: "runner_state", reason: "state_read_failed",
+        freshRelaunchRefusedBy: ["private path /tmp/x", 7, "leases"] },
+    } }), {}).execution).toEqual({ remoteRunnerRecoveryStage: "runner_state", remoteRunnerRecoveryReason: "state_read_failed",
+      remoteRunnerFreshRelaunchRefusedBy: "leases" });
+  });
+
+  it("keeps only known relaunch refusals and never cuts the full list", () => {
+    expect(collectRunFailureDiagnostics(run({ errorCode: "runner_remote_process_identity_unavailable", resultJson: {
+      remoteRunnerRecovery: { stage: "runner_state", reason: "state_read_failed",
+        freshRelaunchRefusedBy: ["private_token", "identity_mismatch:SecretAlias", "ticket_used"] },
+    } }), {}).execution.remoteRunnerFreshRelaunchRefusedBy).toBe("ticket_used");
+    const transport = attachRemoteRunnerRecoveryDiagnostic(new Error("runner_remote_state_unavailable: exit=1 timedOut=false"),
+      { stage: "runner_state", reason: "state_read_failed", freshRelaunchRefusedBy: [...UNCONNECTED_AUTHORITY_RELAUNCH_REFUSALS] });
+    const sanitized = sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: transport }));
+    expect(sanitized.execution.remoteRunnerFreshRelaunchRefusedBy).toBe(UNCONNECTED_AUTHORITY_RELAUNCH_REFUSALS.join(","));
+    expect(sanitized.truncatedFields).toEqual([]);
+  });
+
+  it("exports target and control-plane relaunch refusals", () => {
+    const targetRefusals = ["plugin_task", "target_not_remote_sandbox", "replacement_lease", "provider_lease_mismatch",
+      "remote_cwd_mismatch", "control_plane_root_missing", "control_plane_unreadable"];
+    for (const refusal of targetRefusals) {
+      const transport = attachRemoteRunnerRecoveryDiagnostic(new Error("runner_remote_state_unavailable: exit=1 timedOut=false"),
+        { stage: "runner_state", reason: "state_read_failed", freshRelaunchRefusedBy: [refusal] });
+      expect(sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: transport }))
+        .execution.remoteRunnerFreshRelaunchRefusedBy).toBe(refusal);
+      expect(collectRunFailureDiagnostics(run({ errorCode: "runner_remote_process_identity_unavailable", resultJson: {
+        remoteRunnerRecovery: { stage: "runner_state", reason: "state_read_failed", freshRelaunchRefusedBy: [refusal] },
+      } }), {}).execution.remoteRunnerFreshRelaunchRefusedBy).toBe(refusal);
+    }
+  });
+
+  it("exports which warm owner condition made the supervisor busy", () => {
+    const busy = nativeSupervisorBusyError({ stage: "warm_retirement", owner: "ingress", reasons: ["busy", "runner_executing"] });
+    expect(busy.message).toBe("native_session_supervisor_busy");
+    expect(sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({ errorCode: "native_continuation_requires_reconciliation" }),
+      { error: new Error("wrapped", { cause: busy }) })).execution).toMatchObject({
+      nativeSupervisorBusyStage: "warm_retirement", nativeSupervisorBusyOwner: "ingress", nativeSupervisorBusyReasons: "busy,runner_executing",
+    });
+    const forged = Object.assign(new Error("native_session_supervisor_busy"), { nativeSupervisorBusy: {
+      stage: "warm_ingress_recheck", owner: "task", reasons: ["private path /tmp/x", 7, "ingress_owner_changed"] } });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "native_continuation_requires_reconciliation" }), { error: forged }).execution)
+      .toMatchObject({ nativeSupervisorBusyStage: "warm_ingress_recheck", nativeSupervisorBusyOwner: "task",
+        nativeSupervisorBusyReasons: "ingress_owner_changed" });
+    const unknownOwner = Object.assign(new Error("native_session_supervisor_busy"), { nativeSupervisorBusy: {
+      stage: "warm_retirement", owner: "someone", reasons: ["busy"] } });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "native_continuation_requires_reconciliation" }), { error: unknownOwner })
+      .execution.nativeSupervisorBusyOwner).toBeUndefined();
+  });
+
+  it("exports which staged attachment restart check refused and why", () => {
+    const thrown = nativeStagedAttachmentRefusal({ check: "restart_proof", refusedBy: ["sandbox_replaced", "provider_lease_changed"] });
+    expect(sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: thrown })).execution)
+      .toEqual({ nativeStagedAttachmentCheck: "restart_proof", nativeStagedAttachmentRefusedBy: "sandbox_replaced,provider_lease_changed" });
+    const wrapped = new Error("outer", { cause: Object.assign(new Error("native_runner_staged_attachment_recovery_unproven"),
+      { nativeStagedAttachment: { check: "connect_recheck", refusedBy: ["private path /tmp/x", 7, "target_identity_changed"] } }) });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: wrapped }).execution)
+      .toEqual({ nativeStagedAttachmentCheck: "connect_recheck", nativeStagedAttachmentRefusedBy: "target_identity_changed" });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: Object.assign(
+      new Error("native_runner_staged_attachment_recovery_unproven"), { nativeStagedAttachment: { check: "secret", refusedBy: [] } }) })
+      .execution).toEqual({});
+    const every = sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), {
+      error: nativeStagedAttachmentRefusal({ check: "restart_proof", refusedBy: [...NATIVE_STAGED_ATTACHMENT_REFUSALS] }) }));
+    expect(every.execution.nativeStagedAttachmentRefusedBy).toBe(NATIVE_STAGED_ATTACHMENT_REFUSALS.join(","));
+    expect(every.truncatedFields).toEqual([]);
+  });
+
+  it("exports which harness restore phase an interrupted start was in when its restore limit fired", () => {
+    const deadline = new Error("native_harness_storage_restore_deadline_exceeded");
+    attachNativeHarnessRestoreProgress(deadline, { phase: "provider_artifacts", receivedBytes: 4096, byteSize: 4096 });
+    const thrown = new Error("runner_harness_state_mismatch: resumed_unavailable", { cause: deadline });
+    expect(sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(
+      run({ errorCode: "native_continuation_requires_reconciliation" }), { error: thrown })).execution).toEqual({
+      nativeHarnessRestoreLimit: "native_harness_storage_restore_deadline_exceeded", nativeHarnessRestorePhase: "provider_artifacts",
+      nativeHarnessRestoreReceivedBytes: 4096, nativeHarnessRestoreByteSize: 4096,
+    });
+    const stalled = new Error("native_harness_storage_download_stalled");
+    attachNativeHarnessRestoreProgress(stalled, { phase: "download", receivedBytes: 10, byteSize: null });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "native_continuation_requires_reconciliation" }), { error: stalled }).execution)
+      .toEqual({ nativeHarnessRestoreLimit: "native_harness_storage_download_stalled", nativeHarnessRestorePhase: "download",
+        nativeHarnessRestoreReceivedBytes: 10 });
+    const other = new Error("native_harness_storage_hash_mismatch");
+    attachNativeHarnessRestoreProgress(other, { phase: "download", receivedBytes: 10, byteSize: 10 });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: other }).execution).toEqual({});
+    const forged = Object.assign(new Error("native_harness_storage_restore_deadline_exceeded"),
+      { nativeHarnessRestore: { phase: "/tmp/private", receivedBytes: 1, byteSize: 1 } });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: forged }).execution).toEqual({});
+  });
+
+  it("exports the harness restore phase the executor reports as its close failure", () => {
+    const deadline = new Error("native_harness_storage_restore_deadline_exceeded");
+    attachNativeHarnessRestoreProgress(deadline, { phase: "unpack", receivedBytes: 2048, byteSize: 2048 });
+    const closeFailure = new Error("runner_harness_state_mismatch: resumed_unavailable", { cause: deadline });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "native_continuation_requires_reconciliation" }),
+      { error: new Error("native run failed"), nativeCloseFailure: closeFailure }).execution).toEqual({
+      nativeHarnessRestoreLimit: "native_harness_storage_restore_deadline_exceeded", nativeHarnessRestorePhase: "unpack",
+      nativeHarnessRestoreReceivedBytes: 2048, nativeHarnessRestoreByteSize: 2048,
+    });
+  });
+
+  it("exports staged attachment refusals the executor reports as its close failure", () => {
+    const closeFailure = nativeStagedAttachmentRefusal({ check: "connect_recheck", refusedBy: ["target_identity_changed"] });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { nativeCloseFailure: closeFailure }).execution)
+      .toMatchObject({ nativeStagedAttachmentCheck: "connect_recheck", nativeStagedAttachmentRefusedBy: "target_identity_changed" });
+    const remote = nativeStagedAttachmentRefusal({ check: "remote_runner_state", refusedBy: ["warm_transition_unproven"] });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { nativeCloseFailure: remote }).execution)
+      .toMatchObject({ nativeStagedAttachmentCheck: "remote_runner_state", nativeStagedAttachmentRefusedBy: "warm_transition_unproven" });
+  });
+
+  it("exports the remote recovery stage and reason from an error thrown before the result was saved", () => {
+    const thrown = Object.assign(new RemoteRunnerRecoveryError({ stage: "process_verification", reason: "process_not_running" }),
+      { path: "private-path", pid: 123 });
+    const result = sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: thrown }));
+    expect(result.execution).toEqual({ remoteRunnerRecoveryStage: "process_verification", remoteRunnerRecoveryReason: "process_not_running" });
+    expect(result.exceptions).toMatchObject([{ code: "runner_remote_process_identity_unavailable" }]);
+    expect(JSON.stringify(result)).not.toContain("private-path");
+    expect(result.exceptions[0]).not.toHaveProperty("path");
+    expect(result.exceptions[0]).not.toHaveProperty("pid");
+
+    const transport = attachRemoteRunnerRecoveryDiagnostic(new Error("socket closed"),
+      { stage: "identity_marker", reason: "probe_transport_failed" });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: new Error("wrapped", { cause: transport }) }).execution)
+      .toEqual({ remoteRunnerRecoveryStage: "identity_marker", remoteRunnerRecoveryReason: "probe_transport_failed" });
+
+    const saved = collectRunFailureDiagnostics(run({ errorCode: "runner_remote_process_identity_unavailable",
+      resultJson: { remoteRunnerRecovery: { stage: "identity_marker", reason: "marker_missing" } } }), { error: thrown });
+    expect(saved.execution).toEqual({ remoteRunnerRecoveryStage: "identity_marker", remoteRunnerRecoveryReason: "marker_missing" });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), {
+      error: Object.assign(new Error("runner_remote_process_identity_unavailable"), { code: "runner_remote_process_identity_unavailable",
+        remoteRunnerRecovery: { stage: "private-stage", reason: "marker_missing" } }),
+    }).execution).toEqual({});
   });
 
   it("exports which native close barrier failed without tool identities or provider text", () => {
@@ -403,6 +623,58 @@ describe("run failure diagnostics", () => {
     });
   });
 
+  it("includes the stalled tool's closed kind label, silent time and permission evidence", () => {
+    const result = sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({ resultJson: {
+      acpStalledToolKind: "other", acpStalledToolSilentMs: 1_800_000, acpStalledToolTitle: "private lookup",
+      acpStalledToolPermissionRequested: false, acpPendingToolPermissionRequestedCount: 3,
+      acpSettledSameKindToolCount: 30, acpSettledSameKindToolPermissionRequestedCount: 29,
+    } }), {}));
+    expect(result.execution).toEqual({
+      acpStalledToolKind: "other", acpStalledToolSilentMs: 1_800_000,
+      acpStalledToolPermissionRequested: false, acpPendingToolPermissionRequestedCount: 3,
+      acpSettledSameKindToolCount: 30, acpSettledSameKindToolPermissionRequestedCount: 29,
+    });
+    expect(JSON.stringify(result)).not.toContain("private");
+  });
+
+  it.each(["other,execute", "private lookup", "", "Other", ["other"], 1])(
+    "omits a stalled tool kind that is not one closed label (%j)", (value) => {
+      const result = collectRunFailureDiagnostics(run({ resultJson: { acpStalledToolKind: value } }), {});
+      expect(result.execution).toEqual({});
+    },
+  );
+
+  it("includes how the sandbox agent process session ended", () => {
+    const result = sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({ resultJson: {
+      acpProcessTerminalSource: "remote_event", acpProcessTerminalOutcome: "exit",
+      acpProcessTerminalExitCode: 137, acpProcessTerminalSignal: "SIGKILL",
+    } }), {}));
+    expect(result.execution).toEqual({
+      acpProcessTerminalSource: "remote_event", acpProcessTerminalOutcome: "exit",
+      acpProcessTerminalExitCode: 137, acpProcessTerminalSignal: "SIGKILL",
+    });
+  });
+
+  it.each(["private source", "", "PROXY_CLOSE", ["proxy_close"], 1, null])(
+    "omits every process terminal field when the source is not a closed label (%j)", (value) => {
+      const result = collectRunFailureDiagnostics(run({ resultJson: {
+        acpProcessTerminalSource: value, acpProcessTerminalOutcome: "exit",
+        acpProcessTerminalExitCode: 1, acpProcessTerminalSignal: "SIGTERM",
+      } }), {});
+      expect(result.execution).toEqual({});
+    },
+  );
+
+  it.each([-1, 256, 1.5, NaN, "1", "private", "SIGPRIVATE", "sigkill", null])(
+    "omits invalid process terminal details (%j)", (value) => {
+      const result = collectRunFailureDiagnostics(run({ resultJson: {
+        acpProcessTerminalSource: "proxy_close", acpProcessTerminalOutcome: value,
+        acpProcessTerminalExitCode: value, acpProcessTerminalSignal: value,
+      } }), {});
+      expect(result.execution).toEqual({ acpProcessTerminalSource: "proxy_close" });
+    },
+  );
+
   it.each(["execute,private command", "", "execute,", "Execute", ["execute"], 1])(
     "omits pending tool kinds that are not closed labels (%j)", (value) => {
       const result = collectRunFailureDiagnostics(run({ resultJson: { acpPendingToolKinds: value } }), {});
@@ -415,6 +687,9 @@ describe("run failure diagnostics", () => {
       const result = collectRunFailureDiagnostics(run({ resultJson: {
         acpLastEventAgeMs: value, acpObservedEventCount: value, acpPendingToolCount: value,
         acpToolInventoryComplete: value, acpLastEventAgeAtStopMs: value, acpOldestPendingToolAgeAtStopMs: value,
+        acpStalledToolSilentMs: value, acpStalledToolPermissionRequested: value,
+        acpPendingToolPermissionRequestedCount: value, acpSettledSameKindToolCount: value,
+        acpSettledSameKindToolPermissionRequestedCount: value,
       } }), {});
       expect(result.execution).toEqual({});
     },
@@ -423,9 +698,27 @@ describe("run failure diagnostics", () => {
   it("selects declared environment secrets under opaque names and common credential keys", () => {
     expect(collectRunFailureSecretValues({
       CUSTOM_BINDING: "bound-opaque-value", ACCESS_TOKEN: "plain-opaque-value", REGION: "us-east-1", EMPTY_KEY: "",
-    }, ["CUSTOM_BINDING"])).toEqual(["bound-opaque-value", "plain-opaque-value", "us-east-1"]);
-    expect(collectRunFailureSecretValues({ PATH: "/usr/bin", CUSTOM_BINDING: "opaque" }, [], true)).toEqual(["opaque"]);
-    expect(collectRunFailureSecretValues({ PATH: "secret-override" }, ["PATH"], true)).toEqual(["secret-override"]);
+    }, ["CUSTOM_BINDING"])).toEqual(["bound-opaque-value", "plain-opaque-value"]);
+    expect(collectRunFailureSecretValues({ PATH: "/usr/bin", CUSTOM_BINDING: "opaque" })).toEqual(["opaque"]);
+    expect(collectRunFailureSecretValues({ PATH: "secret-override" }, ["PATH"])).toEqual(["secret-override"]);
+  });
+
+  it("keeps screenshot diagnostics intact when ordinary flags overlap their text", () => {
+    const diagnostic = collectRunFailureDiagnostics(run({
+      runtimeMode: "native", driverKind: "codex_app_server", driverVersion: "phase6-v2",
+      startedAt: new Date("2026-10-19T19:18:20.617Z"), finishedAt: new Date("2026-10-19T19:21:20.385Z"),
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "codex", model: "gpt-6.1-sol" } } },
+    }), {});
+    const input = { diagnostics: diagnostic, errorMessage: "Reconcile any uncertain external action before safely continuing this task." };
+    const values = collectRunFailureSecretValues({ FEATURE_FLAG: "1", WORKER_COUNT: "2", MODE: "safe", REGION: "us-east-1" });
+    expect(redactRunFailureSecretValues(input, values)).toEqual(input);
+  });
+
+  it("finds credentials by content and keeps short declared secrets private", () => {
+    const key = "sk-fixturecredential12345";
+    const values = collectRunFailureSecretValues({ CUSTOM_SETTING: key, FEATURE_FLAG: "1", CUSTOM_BINDING: "2" }, ["CUSTOM_BINDING"]);
+    expect(values).toEqual([key, "2"]);
+    expect(redactRunFailureSecretValues(`key ${key} code 2`, values)).toBe("key ***REDACTED*** code ***REDACTED***");
   });
 
   it("redacts encoded credentials and URL passwords without expanding replacement markers", () => {
@@ -437,12 +730,26 @@ describe("run failure diagnostics", () => {
     expect(result.text).not.toContain("***[REDACTED]");
   });
 
-  it("preserves known boolean and numeric settings without exempting unknown or declared secrets", () => {
+  it("redacts short host values as whole tokens without corrupting words that contain them", () => {
+    const tokens = collectRunFailureHostTokenSecrets({ CHILD_EDITOR: "vi", OPAQUE_SHORT: "k9Q", SHORT_PIN: "482", LEVEL: "1" });
+    const result = redactRunFailureSecretValues({ category: "service", text: "editor vi used k9Q and 482; k9Qx and 4821 stay, exit 1",
+      nested: ["(vi)", "vim"] }, [], tokens);
+    expect(result).toEqual({ category: "service",
+      text: "editor ***REDACTED*** used ***REDACTED*** and ***REDACTED***; k9Qx and 4821 stay, exit 1",
+      nested: ["(***REDACTED***)", "vim"] });
+  });
+
+  it("lets a longer whole-token host value win over a shorter declared secret at the same position", () => {
+    expect(redactRunFailureSecretValues("upstream rejected 1aB9xQ; code 1", ["1"], ["1aB9xQ"]))
+      .toBe("upstream rejected ***REDACTED***; code ***REDACTED***");
+  });
+
+  it("preserves ordinary settings while retaining declared secrets", () => {
     const env = { PAPERCLIP_DB_BACKUP_ENABLED: "false", PAPERCLIP_DB_BACKUP_RETENTION_DAYS: "1" };
-    expect(collectRunFailureSecretValues(env, [], true)).toEqual([]);
-    expect(collectRunFailureSecretValues(env, ["PAPERCLIP_DB_BACKUP_ENABLED"], true)).toEqual(["false"]);
-    expect(collectRunFailureSecretValues({ CUSTOM_BINDING: "1" }, [], true)).toEqual(["1"]);
-    expect(collectRunFailureSecretValues({ PAPERCLIP_DB_BACKUP_ENABLED: "opaque" }, [], true)).toEqual(["opaque"]);
+    expect(collectRunFailureSecretValues(env)).toEqual([]);
+    expect(collectRunFailureSecretValues(env, ["PAPERCLIP_DB_BACKUP_ENABLED"])).toEqual(["false"]);
+    expect(collectRunFailureSecretValues({ CUSTOM_BINDING: "1" })).toEqual(["1"]);
+    expect(collectRunFailureSecretValues({ PAPERCLIP_DB_BACKUP_ENABLED: "opaque" })).toEqual(["opaque"]);
   });
   it("preserves generic exceptions, numeric codes and nested network causes", () => {
     const root = Object.assign(new Error("network failed"), { code: "ECONNRESET", statusCode: 502, request_id: "req-123" });

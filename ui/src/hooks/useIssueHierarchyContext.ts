@@ -1,50 +1,132 @@
-import { loadIssueHierarchyChildren } from "../lib/issue-hierarchy-context";
-import { useQueries, useQuery } from "@tanstack/react-query";
+import { useRef } from "react";
+import { useQueryView } from "../components/QueryView";
+import { loadIssueHierarchyAncestors, loadIssueHierarchyChildren } from "../lib/issue-hierarchy-context";
+import { useQuery } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
 import { issuesApi } from "../api/issues";
-import { ApiError } from "../api/client";
 import { queryKeys } from "../lib/queryKeys";
 
-export function useIssueHierarchyContext(companyId: string | null, matches: Issue[], collapsedParents: string[], enabled: boolean, rowBudget: number) {
-  const parents = [...new Set(matches.map((issue) => issue.parentId).filter((id): id is string => Boolean(id)))];
-  const ancestorQueries = useQueries({ queries: parents.map((parentId) => ({
-    queryKey: [...queryKeys.issues.list(companyId ?? "__unscoped__"), "hierarchy-ancestors", parentId],
-    enabled: enabled && Boolean(companyId),
-    staleTime: 30_000,
-    queryFn: async ({ signal }: { signal: AbortSignal }) => {
-      const ancestors: Issue[] = [];
-      const visited = new Set<string>();
-      let id: string | null = parentId;
-      while (id && !visited.has(id)) {
-        visited.add(id);
-        try {
-          const parent: Issue = await issuesApi.get(id, { signal });
-          if (parent.companyId !== companyId) break;
-          ancestors.push(parent);
-          id = parent.parentId;
-        } catch (error) {
-          if (error instanceof ApiError && (error.status === 403 || error.status === 404)) break;
-          throw error;
-        }
+interface CanonicalMatchKeysCache {
+  ids: string[];
+  parentIds: Array<string | null>;
+  parents: string[];
+  matchIds: string[];
+}
+
+interface CanonicalStringListCache {
+  raw: string[];
+  canonical: string[];
+}
+
+function resolveCanonicalMatchKeys(
+  cacheRef: { current: CanonicalMatchKeysCache | null },
+  matches: Issue[],
+): { parents: string[]; matchIds: string[] } {
+  const prev = cacheRef.current;
+  if (prev && prev.ids.length === matches.length) {
+    let unchanged = true;
+    for (let index = 0; index < matches.length; index += 1) {
+      const issue = matches[index]!;
+      if (issue.id !== prev.ids[index] || (issue.parentId ?? null) !== prev.parentIds[index]) {
+        unchanged = false;
+        break;
       }
-      return ancestors;
-    },
-  })) });
+    }
+    if (unchanged) return prev;
+  }
+
+  const ids = new Array<string>(matches.length);
+  const parentIds = new Array<string | null>(matches.length);
+  const parentSet = new Set<string>();
+  const idSet = new Set<string>();
+  for (let index = 0; index < matches.length; index += 1) {
+    const issue = matches[index]!;
+    const id = issue.id;
+    const parentId = issue.parentId ?? null;
+    ids[index] = id;
+    parentIds[index] = parentId;
+    idSet.add(id);
+    if (parentId) parentSet.add(parentId);
+  }
+  const next: CanonicalMatchKeysCache = {
+    ids,
+    parentIds,
+    parents: [...parentSet].sort(),
+    matchIds: [...idSet].sort(),
+  };
+  cacheRef.current = next;
+  return next;
+}
+
+function resolveCanonicalStringList(
+  cacheRef: { current: CanonicalStringListCache | null },
+  values: string[],
+): string[] {
+  const prev = cacheRef.current;
+  if (prev && prev.raw.length === values.length) {
+    let unchanged = true;
+    for (let index = 0; index < values.length; index += 1) {
+      if (values[index] !== prev.raw[index]) {
+        unchanged = false;
+        break;
+      }
+    }
+    if (unchanged) return prev.canonical;
+  }
+
+  const raw = [...values];
+  const canonical = [...new Set(raw)].sort();
+  cacheRef.current = { raw, canonical };
+  return canonical;
+}
+
+export function useIssueHierarchyContext(companyId: string | null, matches: Issue[], collapsedParents: string[], enabled: boolean, rowBudget: number) {
+  // Callers may pass freshly sliced arrays each render; reuse canonicalized
+  // sorted arrays when the element sequence is unchanged to avoid re-sorting.
+  const matchKeysCacheRef = useRef<CanonicalMatchKeysCache | null>(null);
+  const collapsedCacheRef = useRef<CanonicalStringListCache | null>(null);
+  const { parents, matchIds } = resolveCanonicalMatchKeys(matchKeysCacheRef, matches);
+  const collapsedParentIds = resolveCanonicalStringList(collapsedCacheRef, collapsedParents);
+  const ancestors = useQuery<Issue[]>({
+    queryKey: [...queryKeys.issues.list(companyId ?? "__unscoped__"), "hierarchy-index-ancestors", parents],
+    enabled: enabled && Boolean(companyId) && parents.length > 0,
+    staleTime: 30_000,
+    placeholderData: (previous) => previous?.filter((issue) => issue.companyId === companyId),
+    queryFn: ({ signal }) => loadIssueHierarchyAncestors(
+      companyId!,
+      parents,
+      async (ids, options) => await issuesApi.listCompact(companyId!, {
+        ids, projection: "index", limit: 100, includeRoutineExecutions: true,
+      }, options) as Issue[],
+      { signal },
+    ),
+  });
   const children = useQuery<Awaited<ReturnType<typeof loadIssueHierarchyChildren>>>({
-    queryKey: [...queryKeys.issues.list(companyId ?? "__unscoped__"), "hierarchy-children", matches.map((issue) => issue.id), collapsedParents, rowBudget],
-    enabled: enabled && Boolean(companyId) && matches.length > 0,
+    queryKey: [...queryKeys.issues.list(companyId ?? "__unscoped__"), "hierarchy-index-children", matchIds, collapsedParentIds, rowBudget],
+    enabled: enabled && Boolean(companyId) && matchIds.length > 0,
     staleTime: 30_000,
     placeholderData: (previous) => previous ? {
       ...previous, issues: previous.issues.filter((issue) => issue.companyId === companyId),
     } : undefined,
-    queryFn: ({ signal }) => loadIssueHierarchyChildren(companyId!, matches, collapsedParents, rowBudget,
-      (parentId, limit, offset) => issuesApi.list(companyId!, { parentId, limit, offset, includeRoutineExecutions: true }, { signal })),
+    queryFn: ({ signal }) => loadIssueHierarchyChildren(
+      companyId!,
+      matches,
+      collapsedParentIds,
+      rowBudget,
+      async (parentIds, limit, offset, oneChildPerParent, options) => await issuesApi.listCompact(companyId!, {
+        parentIds, oneChildPerParent, projection: "index", limit, offset, includeRoutineExecutions: true,
+      }, options) as Issue[],
+      { signal },
+    ),
   });
-  const queries = [...ancestorQueries, children];
+  const ancestorsView = useQueryView(ancestors);
+  const childrenView = useQueryView(children);
   return {
-    issues: [...ancestorQueries.flatMap((query) => query.data ?? []), ...(children.data?.issues ?? [])],
+    issues: [...(ancestorsView.kind === "error" ? [] : ancestors.data ?? []), ...(childrenView.kind === "error" ? [] : children.data?.issues ?? [])],
     hasMore: children.data?.hasMore ?? false,
-    isFetching: children.isFetching,
-    error: queries.find((query) => query.error)?.error,
+    isLoading: ancestors.isLoading || children.isLoading || ancestorsView.kind === "reconnecting" || childrenView.kind === "reconnecting",
+    isFetching: ancestors.isFetching || children.isFetching,
+    error: (ancestorsView.kind === "error" ? ancestors.error : null) ?? (childrenView.kind === "error" ? children.error : null),
+    refetch: () => { ancestorsView.retry(); childrenView.retry(); },
   };
 }

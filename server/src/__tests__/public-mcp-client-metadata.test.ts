@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { createClientMetadataResolver, mcpRedirectMatches } from "../services/public-mcp/client-metadata.js";
-import { mcpInvitation, mcpSetupMarkdown } from "@paperclipai/shared";
+import { createClientMetadataResolver, mcpRedirectMatches, type MetadataFetch } from "../services/public-mcp/client-metadata.js";
+import { mcpInvitation, mcpSetupMarkdown, mcpSetupSteps } from "@paperclipai/shared";
 import { renderMcpSetup } from "../services/public-mcp/setup.js";
 
 const id = "https://assistant.example/client.json";
@@ -20,7 +20,7 @@ describe("public MCP client metadata", () => {
     expect(mcpRedirectMatches(["http://127.0.0.1/callback"], "http://localhost:55023/callback", true)).toBe(false);
   });
   it("validates the client identity and bounds cache reuse", async () => {
-    const fetch = vi.fn(async () => response(document, { "cache-control": "max-age=300" }));
+    const fetch = vi.fn<MetadataFetch>(async () => response(document, { "cache-control": "max-age=300" }));
     const resolve = createClientMetadataResolver(fetch);
     expect((await resolve(id)).client_name).toBe("Example");
     await resolve(id); expect(fetch).toHaveBeenCalledTimes(1);
@@ -79,5 +79,26 @@ describe("assistant invitation content", () => {
     expect(markdown).not.toContain("pcmcp_at_");
     expect(renderMcpSetup(resource, company.id)).toContain("Instructions for assistants");
     expect(renderMcpSetup(resource, company.id)).not.toContain(company.name);
+  });
+
+  it("instructs assistants and users to replace stale warm-pool pool-* MCP entries instead of keeping them", () => {
+    const resource = "https://acme.paperclip.app/mcp/paperclip";
+    const markdown = mcpSetupMarkdown(resource);
+    const html = renderMcpSetup(resource);
+    const claudeSteps = mcpSetupSteps(resource, "claude").map((step) => step.text).join("\n");
+    const codexSteps = mcpSetupSteps(resource, "codex").map((step) => step.text).join("\n");
+    const opencodeSteps = mcpSetupSteps(resource, "opencode").map((step) => step.text).join("\n");
+
+    expect(markdown).toContain("`https://pool-*.paperclip.app/...`");
+    expect(markdown).toContain("`https://pool-*.staging.paperclip.app/...`");
+    expect(markdown).toMatch(/remove and replace/i);
+    expect(claudeSteps).toContain("claude mcp remove paperclip");
+    expect(claudeSteps).toMatch(/pool-\*/i);
+    expect(codexSteps).toContain("codex mcp remove paperclip");
+    expect(codexSteps).toMatch(/pool-\*/i);
+    expect(opencodeSteps).toMatch(/pool-\*/i);
+    expect(html).toContain("<code>https://pool-*.paperclip.app/...</code>");
+    expect(html).toContain("<code>https://pool-*.staging.paperclip.app/...</code>");
+    expect(html).toMatch(/remove and replace/i);
   });
 });

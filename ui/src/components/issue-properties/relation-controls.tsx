@@ -20,7 +20,9 @@ import {
 } from "@/components/ui/dialog";
 import { ArrowUpRight, X } from "lucide-react";
 import { cn } from "../../lib/utils";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { StatusIcon } from "../StatusIcon";
+import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
 export function RemovableIssueReferencePill({
   issue,
@@ -53,8 +55,8 @@ export function RemovableIssueReferencePill({
     <LockedIssueChip identifier={issue.identifier} />
   ) : (
     <>
-      <StatusIcon status={issue.status} className="h-3 w-3 shrink-0" />
-      <span className="truncate">{issueLabel}</span>
+      <StatusIcon {...taskStatusIconProps(issue)} className="h-3 w-3 shrink-0" />
+      <span className={cn("truncate", !locked && !issue.identifier && ANALYTICS_WORK_CONTENT_CLASS)}>{issueLabel}</span>
     </>
   );
   const removeLabel = `Remove ${issueLabel} as blocker`;
@@ -141,7 +143,7 @@ export function RemovableIssueReferencePill({
           <DialogHeader>
             <DialogTitle>Remove blocker?</DialogTitle>
             <DialogDescription>
-              Remove {confirmLabel} as a blocker for this task.
+              Remove <span className={!locked ? ANALYTICS_WORK_CONTENT_CLASS : undefined}>{confirmLabel}</span> as a blocker for this task.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

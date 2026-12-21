@@ -2,6 +2,8 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node
 import os from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
+import { pluginManifestValidator } from "../services/plugin-manifest-validator.js";
+import kubernetes from "../../../packages/plugins/sandbox-providers/kubernetes/src/manifest.js";
 import {
   BUNDLED_PLUGIN_CATALOG,
   DEFAULT_BUNDLED_CATALOG_ROOT,
@@ -9,6 +11,7 @@ import {
   ensureBundledPlugins,
   resolveBundledCatalogRoot,
   resolveBundledPluginInstalls,
+  resolveManagedBundledPluginKeys,
   type BundledPluginProvisionerDeps,
   type ResolvedBundledPlugin,
 } from "../services/bundled-plugins.js";
@@ -30,6 +33,21 @@ afterAll(() => {
 // Catalog-root resolution (fail-to-start allowlist)
 // ---------------------------------------------------------------------------
 
+describe("managed bundled plugin selection", () => {
+  it.each([
+    { env: {}, selected: undefined, expected: null },
+    { env: { PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-fixture" }, selected: undefined, expected: [] },
+    { env: { PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: " " }, selected: undefined, expected: null },
+    { env: { PAPERCLIP_MANAGED_CONFIG: "" }, selected: undefined, expected: [] },
+    { env: { PAPERCLIP_MANAGED_CONFIG: "{}" }, selected: null, expected: [] },
+    { env: { PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-fixture" }, selected: ["daytona"], expected: ["daytona"] },
+    { env: {}, selected: ["modal"], expected: ["modal"] },
+    { env: {}, selected: [], expected: [] },
+  ])("uses the canonical Cloud floor and preserves explicit selection: $env / $selected", ({ env, selected, expected }) => {
+    expect(resolveManagedBundledPluginKeys(selected, env)).toEqual(expected);
+  });
+});
+
 describe("resolveBundledPluginInstalls", () => {
   it("resolves the optional CreateOS sandbox provider without making it a self-hosted default", () => {
     expect(resolveBundledPluginInstalls(["createos"], {
@@ -42,6 +60,18 @@ describe("resolveBundledPluginInstalls", () => {
       localPath: path.join(CATALOG_ROOT, "sandbox-providers/createos"),
     }]);
     expect(SELF_HOSTED_AUTO_INSTALL_KEYS).not.toContain("createos");
+  });
+  it("resolves the optional boxd sandbox provider without making it a self-hosted default", () => {
+    expect(resolveBundledPluginInstalls(["boxd"], {
+      catalogRoot: CATALOG_ROOT,
+      env: {},
+      enforceCatalogRoot: true,
+    })).toEqual([{
+      key: "boxd",
+      pluginKey: "paperclip.boxd-sandbox-provider",
+      localPath: path.join(CATALOG_ROOT, "sandbox-providers/boxd"),
+    }]);
+    expect(SELF_HOSTED_AUTO_INSTALL_KEYS).not.toContain("boxd");
   });
   it("resolves known keys to paths inside the catalog root", () => {
     const resolved = resolveBundledPluginInstalls(["kubernetes", "daytona"], {
@@ -244,7 +274,7 @@ function makeDeps(overrides?: {
   const installedRows = new Map(
     Object.entries(rows).map(([key, row]) => [key, normalize(row)] as const),
   );
-  const installPlugin = vi.fn(async ({ localPath }: { localPath: string }) => {
+  const installPlugin = vi.fn(async ({ localPath }: { localPath: string }): Promise<{ manifest: { id: string } | null }> => {
     if (overrides?.installError) throw overrides.installError;
     const entry = BUNDLED_PLUGIN_CATALOG.find((candidate) =>
       localPath.endsWith(candidate.relativePath),
@@ -387,6 +417,59 @@ describe("ensureBundledPlugins", () => {
     );
   });
 
+  it.each(["plugin", "driver", "setting"] as const)("refreshes only a %s description for an existing Core bundle at the same version", async (field) => {
+    const previous = { ...makeManifest(DAYTONA.pluginKey, "0.1.0"), description: "Old plugin description",
+      environmentDrivers: [{ driverKey: "daytona", kind: "sandbox_provider" as const, displayName: "Daytona", description: "Old driver description",
+        configSchema: { type: "object", properties: { autoStopInterval: { type: "number", description: "Old setting description" } } } }] };
+    const manifest = structuredClone(previous);
+    if (field === "plugin") manifest.description = "New plugin description";
+    if (field === "driver") manifest.environmentDrivers[0]!.description = "New driver description";
+    if (field === "setting") manifest.environmentDrivers[0]!.configSchema.properties.autoStopInterval.description = "New setting description";
+    const { deps, loadManifest, update, installPlugin } = makeDeps({ rows: { [DAYTONA.pluginKey]: {
+      id: "row-daytona", pluginKey: DAYTONA.pluginKey, status: "ready", version: "0.1.0", manifestJson: previous,
+    } } });
+    loadManifest.mockResolvedValue(manifest);
+    await ensureBundledPlugins([DAYTONA], deps, { reinstallUninstalled: false });
+    expect(update).toHaveBeenCalledExactlyOnceWith("row-daytona", { version: "0.1.0", manifest });
+    expect(installPlugin).not.toHaveBeenCalled();
+  });
+
+  it("refreshes a parsed Core bundle against a JSON-persisted registration without repeated writes", async () => {
+    const manifest = pluginManifestValidator().parseOrThrow(kubernetes);
+    const stored = JSON.parse(JSON.stringify(manifest)); stored.description = "Previous help text";
+    const { deps, loadManifest, update } = makeDeps({ rows: { [K8S.pluginKey]: {
+      id: "row-kubernetes", pluginKey: K8S.pluginKey, status: "ready", version: manifest.version, manifestJson: stored,
+    } } });
+    loadManifest.mockResolvedValue(manifest);
+    await ensureBundledPlugins([K8S], deps, { reinstallUninstalled: false });
+    expect(update).toHaveBeenCalledExactlyOnceWith("row-kubernetes", { version: manifest.version, manifest });
+    const unchanged = makeDeps({ rows: { [K8S.pluginKey]: {
+      id: "row-kubernetes", pluginKey: K8S.pluginKey, status: "ready", version: manifest.version, manifestJson: JSON.parse(JSON.stringify(manifest)),
+    } } });
+    unchanged.loadManifest.mockResolvedValue(manifest);
+    await ensureBundledPlugins([K8S], unchanged.deps, { reinstallUninstalled: false });
+    expect(unchanged.update).not.toHaveBeenCalled();
+  });
+
+  it.each(["capability", "entrypoint", "schema", "default", "pending-approval", "uninstalled"] as const)("does not treat a %s change as description-only", async (change) => {
+    const previous = { ...makeManifest(DAYTONA.pluginKey, "0.1.0"), description: "Old description",
+      entrypoints: { worker: "dist/worker.js" },
+      environmentDrivers: [{ driverKey: "daytona", kind: "sandbox_provider" as const, displayName: "Daytona",
+        configSchema: { type: "object", properties: { config: { type: "object", default: { description: "old runtime value" } } } } }] };
+    const manifest = structuredClone(previous); manifest.description = "New description";
+    if (change === "capability") manifest.capabilities = ["issues.read"];
+    if (change === "entrypoint") manifest.entrypoints.worker = "dist/other.js";
+    if (change === "schema") manifest.environmentDrivers[0]!.configSchema.properties.config.type = "string";
+    if (change === "default") manifest.environmentDrivers[0]!.configSchema.properties.config.default.description = "new runtime value";
+    const { deps, loadManifest, update } = makeDeps({ rows: { [DAYTONA.pluginKey]: {
+      id: "row-daytona", pluginKey: DAYTONA.pluginKey, status: change === "pending-approval" ? "upgrade_pending" : change === "uninstalled" ? "uninstalled" : "ready",
+      version: "0.1.0", manifestJson: previous,
+    } } });
+    loadManifest.mockResolvedValue(manifest);
+    await ensureBundledPlugins([DAYTONA], deps, { reinstallUninstalled: false });
+    expect(update).not.toHaveBeenCalled();
+  });
+
   it("does not reconcile when the persisted version already matches the bundle", async () => {
     const { deps, update } = makeDeps({
       rows: {
@@ -507,6 +590,212 @@ describe("ensureBundledPlugins", () => {
     loadManifest.mockResolvedValue(manifest);
     await ensureBundledPlugins([{ ...distribution, distribution }], deps, { reinstallUninstalled: true });
     expect(update).not.toHaveBeenCalled();
+  });
+
+  it("auto-approves distribution capability additions in managed mode without gating ready or re-enabling disabled", async () => {
+    const localPath = path.join(CATALOG_ROOT, "distribution/widget");
+    const distribution = { key: "widget", pluginKey: "acme.widget", version: "0.1.4", directory: "widget", digest: `sha256:${"a".repeat(64)}`, localPath, entrypoints: { worker: "dist/worker.js" } };
+    const oldManifest = { ...makeManifest("acme.widget", "0.1.3"), capabilities: ["ui.sidebar.register" as const] };
+    const upgraded = { ...makeManifest("acme.widget", "0.1.4"), capabilities: ["ui.sidebar.register" as const, "ui.action.register" as const] };
+
+    for (const status of ["ready", "disabled", "error"] as const) {
+      const { deps, loadManifest, update, updateStatus, installPlugin } = makeDeps({
+        rows: { "acme.widget": { id: "row-widget", pluginKey: "acme.widget", status, version: "0.1.3", packagePath: localPath, manifestJson: { ...oldManifest } } },
+      });
+      loadManifest.mockResolvedValue(upgraded);
+      await ensureBundledPlugins([{ ...distribution, distribution }], deps, {
+        reinstallUninstalled: true,
+        preservePackagePath: true,
+        autoApproveDistributionCapabilities: true,
+      });
+      expect(update).toHaveBeenCalledExactlyOnceWith("row-widget", { version: "0.1.4", manifest: upgraded });
+      expect(installPlugin).not.toHaveBeenCalled();
+      expect(deps.lifecycle.load).not.toHaveBeenCalled();
+      if (status === "error") {
+        expect(updateStatus).toHaveBeenCalledExactlyOnceWith("row-widget", { status: "ready", lastError: null });
+      } else {
+        expect(updateStatus).not.toHaveBeenCalled();
+      }
+      expect(deps.logger.error).not.toHaveBeenCalled();
+    }
+  });
+
+  it("recovers an upgrade_pending distribution plugin only when operator-managed recovery is enabled and it was not disabled", async () => {
+    const localPath = path.join(CATALOG_ROOT, "distribution/widget");
+    const distribution = { key: "widget", pluginKey: "acme.widget", version: "0.1.4", directory: "widget", digest: `sha256:${"a".repeat(64)}`, localPath, entrypoints: { worker: "dist/worker.js" } };
+    const olderManifest = { ...makeManifest("acme.widget", "0.1.3"), capabilities: ["ui.sidebar.register" as const] };
+    const manifest = { ...makeManifest("acme.widget", "0.1.4"), capabilities: ["ui.sidebar.register" as const, "ui.action.register" as const] };
+
+    const sameManifest = makeDeps({
+      rows: { "acme.widget": { id: "row-widget", pluginKey: "acme.widget", status: "upgrade_pending", version: "0.1.4", packagePath: localPath, manifestJson: manifest } },
+    });
+    sameManifest.deps.registry.wasOperatorDisabled = vi.fn(async () => false);
+    sameManifest.loadManifest.mockResolvedValue(manifest);
+    await ensureBundledPlugins([{ ...distribution, distribution }], sameManifest.deps, {
+      reinstallUninstalled: true,
+      preservePackagePath: true,
+      autoApproveDistributionCapabilities: true,
+      recoverUpgradePendingDistributionPlugins: true,
+    });
+    expect(sameManifest.update).not.toHaveBeenCalled();
+    expect(sameManifest.updateStatus).toHaveBeenCalledExactlyOnceWith("row-widget", { status: "ready", lastError: null });
+    expect(sameManifest.deps.logger.error).not.toHaveBeenCalled();
+
+    const staleManifest = makeDeps({
+      rows: { "acme.widget": { id: "row-widget", pluginKey: "acme.widget", status: "upgrade_pending", version: "0.1.3", packagePath: localPath, manifestJson: olderManifest } },
+    });
+    staleManifest.deps.registry.wasOperatorDisabled = vi.fn(async () => false);
+    staleManifest.loadManifest.mockResolvedValue(manifest);
+    await ensureBundledPlugins([{ ...distribution, distribution }], staleManifest.deps, {
+      reinstallUninstalled: true,
+      preservePackagePath: true,
+      autoApproveDistributionCapabilities: true,
+      recoverUpgradePendingDistributionPlugins: true,
+    });
+    expect(staleManifest.update).toHaveBeenCalledExactlyOnceWith("row-widget", { version: "0.1.4", manifest });
+    expect(staleManifest.updateStatus).toHaveBeenCalledExactlyOnceWith("row-widget", { status: "ready", lastError: null });
+    expect(staleManifest.deps.logger.error).not.toHaveBeenCalled();
+  });
+
+  it("does not re-enable a disabled distribution plugin that a previous release moved into upgrade_pending", async () => {
+    const localPath = path.join(CATALOG_ROOT, "distribution/widget");
+    const distribution = { key: "widget", pluginKey: "acme.widget", version: "0.1.4", directory: "widget", digest: `sha256:${"a".repeat(64)}`, localPath, entrypoints: { worker: "dist/worker.js" } };
+    const olderManifest = { ...makeManifest("acme.widget", "0.1.3"), capabilities: ["ui.sidebar.register" as const] };
+    const upgraded = { ...makeManifest("acme.widget", "0.1.4"), capabilities: ["ui.sidebar.register" as const, "ui.action.register" as const] };
+
+    const previousRelease = makeDeps({
+      rows: { "acme.widget": { id: "row-widget", pluginKey: "acme.widget", status: "disabled", version: "0.1.3", packagePath: localPath, manifestJson: olderManifest } },
+    });
+    previousRelease.loadManifest.mockResolvedValue(upgraded);
+    await ensureBundledPlugins([{ ...distribution, distribution }], previousRelease.deps, {
+      reinstallUninstalled: true,
+      preservePackagePath: true,
+    });
+    expect(previousRelease.update).toHaveBeenCalledExactlyOnceWith("row-widget", { version: "0.1.4", manifest: upgraded, status: "upgrade_pending" });
+
+    const ambiguous = makeDeps({
+      rows: { "acme.widget": { id: "row-widget", pluginKey: "acme.widget", status: "upgrade_pending", version: "0.1.4", packagePath: localPath, manifestJson: upgraded } },
+    });
+    ambiguous.loadManifest.mockResolvedValue(upgraded);
+    await ensureBundledPlugins([{ ...distribution, distribution }], ambiguous.deps, {
+      reinstallUninstalled: true,
+      preservePackagePath: true,
+      autoApproveDistributionCapabilities: true,
+      recoverUpgradePendingDistributionPlugins: false,
+    });
+    expect(ambiguous.updateStatus).not.toHaveBeenCalled();
+
+    const auditedDisabled = makeDeps({
+      rows: { "acme.widget": { id: "row-widget", pluginKey: "acme.widget", status: "upgrade_pending", version: "0.1.4", packagePath: localPath, manifestJson: upgraded } },
+    });
+    auditedDisabled.deps.registry.wasOperatorDisabled = vi.fn(async () => true);
+    auditedDisabled.loadManifest.mockResolvedValue(upgraded);
+    await ensureBundledPlugins([{ ...distribution, distribution }], auditedDisabled.deps, {
+      reinstallUninstalled: true,
+      preservePackagePath: true,
+      autoApproveDistributionCapabilities: true,
+      recoverUpgradePendingDistributionPlugins: true,
+    });
+    expect(auditedDisabled.updateStatus).not.toHaveBeenCalled();
+    expect(auditedDisabled.deps.logger.error).not.toHaveBeenCalled();
+
+    const missingAuditCheck = makeDeps({
+      rows: { "acme.widget": { id: "row-widget", pluginKey: "acme.widget", status: "upgrade_pending", version: "0.1.4", packagePath: localPath, manifestJson: upgraded } },
+    });
+    missingAuditCheck.loadManifest.mockResolvedValue(upgraded);
+    await ensureBundledPlugins([{ ...distribution, distribution }], missingAuditCheck.deps, {
+      reinstallUninstalled: true,
+      preservePackagePath: true,
+      autoApproveDistributionCapabilities: true,
+      recoverUpgradePendingDistributionPlugins: true,
+    });
+    expect(missingAuditCheck.updateStatus).not.toHaveBeenCalled();
+    expect(missingAuditCheck.deps.logger.warn).toHaveBeenCalled();
+
+    const auditError = makeDeps({
+      rows: { "acme.widget": { id: "row-widget", pluginKey: "acme.widget", status: "upgrade_pending", version: "0.1.4", packagePath: localPath, manifestJson: upgraded } },
+    });
+    auditError.deps.registry.wasOperatorDisabled = vi.fn(async () => { throw new Error("audit query failed"); });
+    auditError.loadManifest.mockResolvedValue(upgraded);
+    await ensureBundledPlugins([{ ...distribution, distribution }], auditError.deps, {
+      reinstallUninstalled: true,
+      preservePackagePath: true,
+      autoApproveDistributionCapabilities: true,
+      recoverUpgradePendingDistributionPlugins: true,
+    });
+    expect(auditError.updateStatus).not.toHaveBeenCalled();
+    expect(auditError.deps.logger.error).toHaveBeenCalled();
+  });
+
+  it("does not promote an upgrade_pending distribution plugin when manifest validation or reconcile fails", async () => {
+    const localPath = path.join(CATALOG_ROOT, "distribution/widget");
+    const distribution = { key: "widget", pluginKey: "acme.widget", version: "0.1.4", directory: "widget", digest: `sha256:${"a".repeat(64)}`, localPath, entrypoints: { worker: "dist/worker.js" } };
+
+    const invalid = makeManifest("acme.widget", "0.1.4");
+    invalid.ui = { slots: [{ type: "appShellOverlay", id: "overlay", displayName: "Overlay", exportName: "Overlay" }] };
+    const badManifest = makeDeps({
+      rows: { "acme.widget": { id: "row-widget", pluginKey: "acme.widget", status: "upgrade_pending", version: "0.1.3", packagePath: localPath } },
+    });
+    badManifest.loadManifest.mockResolvedValue(invalid);
+    await ensureBundledPlugins([{ ...distribution, distribution }], badManifest.deps, {
+      reinstallUninstalled: true,
+      autoApproveDistributionCapabilities: true,
+      recoverUpgradePendingDistributionPlugins: true,
+    });
+    expect(badManifest.update).not.toHaveBeenCalled();
+    expect(badManifest.updateStatus).not.toHaveBeenCalled();
+    expect(badManifest.deps.logger.error).toHaveBeenCalled();
+
+    const valid = { ...makeManifest("acme.widget", "0.1.4"), capabilities: ["ui.sidebar.register" as const] };
+    const dbFailure = makeDeps({
+      rows: { "acme.widget": { id: "row-widget", pluginKey: "acme.widget", status: "upgrade_pending", version: "0.1.3", packagePath: localPath } },
+    });
+    dbFailure.loadManifest.mockResolvedValue(valid);
+    (dbFailure.update as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("db write failed"));
+    await ensureBundledPlugins([{ ...distribution, distribution }], dbFailure.deps, {
+      reinstallUninstalled: true,
+      autoApproveDistributionCapabilities: true,
+      recoverUpgradePendingDistributionPlugins: true,
+    });
+    expect(dbFailure.updateStatus).not.toHaveBeenCalled();
+    expect(dbFailure.deps.logger.error).toHaveBeenCalled();
+  });
+
+  it("leaves non-distribution upgrade_pending plugins untouched even when distribution auto-approval is enabled", async () => {
+    const { deps, updateStatus } = makeDeps({
+      rows: {
+        [DAYTONA.pluginKey]: { id: "row-daytona", pluginKey: DAYTONA.pluginKey, status: "upgrade_pending", version: "0.1.0" },
+      },
+    });
+    await ensureBundledPlugins([DAYTONA], deps, {
+      reinstallUninstalled: true,
+      autoApproveDistributionCapabilities: true,
+      recoverUpgradePendingDistributionPlugins: true,
+    });
+    expect(updateStatus).not.toHaveBeenCalled();
+  });
+
+  it("swallows a status update error when auto-approving an upgrade_pending distribution plugin", async () => {
+    const localPath = path.join(CATALOG_ROOT, "distribution/widget");
+    const distribution = { key: "widget", pluginKey: "acme.widget", version: "0.1.4", directory: "widget", digest: `sha256:${"a".repeat(64)}`, localPath, entrypoints: { worker: "dist/worker.js" } };
+    const manifest = { ...makeManifest("acme.widget", "0.1.4"), capabilities: ["ui.sidebar.register" as const] };
+    const { deps, loadManifest, updateStatus } = makeDeps({
+      rows: { "acme.widget": { id: "row-widget", pluginKey: "acme.widget", status: "upgrade_pending", version: "0.1.4", packagePath: localPath, manifestJson: manifest } },
+    });
+    deps.registry.wasOperatorDisabled = vi.fn(async () => false);
+    loadManifest.mockResolvedValue(manifest);
+    updateStatus.mockRejectedValueOnce(new Error("db down"));
+    await expect(
+      ensureBundledPlugins([{ ...distribution, distribution }], deps, {
+        reinstallUninstalled: true,
+        autoApproveDistributionCapabilities: true,
+        recoverUpgradePendingDistributionPlugins: true,
+      }),
+    ).resolves.toBeUndefined();
+    expect(deps.logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ pluginKey: "acme.widget" }),
+      expect.stringContaining("Failed to auto-approve managed distribution plugin"),
+    );
   });
 
   it("swallows a reconcile error and continues boot", async () => {

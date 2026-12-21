@@ -2,16 +2,18 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { and, eq, sql } from "drizzle-orm";
-import { createDb, companies, agents, heartbeatRuns, costEvents, activityLog, aiSubscriptions, aiSubscriptionPrices, aiSubscriptionConnections, toolApplications, toolConnections, connectionGrants, connectionGrantMembers } from "@paperclipai/db";
+import { createDb, databaseStatementCount, companies, agents, authUsers, companyMemberships, heartbeatRuns, costEvents, financeEvents, activityLog, aiSubscriptions, aiSubscriptionPrices, aiSubscriptionConnections, companySecrets, toolApplications, toolConnections, connectionGrants, connectionGrantMembers } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { monthlySubscriptionCents, subscriptionPlan, subscriptionPriceSchema } from "@paperclipai/shared";
-import { subscriptionService, type SubscriptionConnection } from "../services/subscriptions.js";
+import { subscriptionService, type SubscriptionActor, type SubscriptionConnection } from "../services/subscriptions.js";
 import { subscriptionCostReport } from "../services/subscription-report.js";
 import { refreshSubscriptionConnection } from "../services/subscription-refresh.js";
 import { subscriptionCredentialIdentity, probeSubscriptionIdentity } from "../services/subscription-identity.js";
 import { costService } from "../services/costs.js";
+import { financeService } from "../services/finance.js";
 import { toolAccessService } from "../services/tool-access.js";
 import * as liveEvents from "../services/live-events.js";
+import { captureClientQueries, explainGenericPlanTree } from "./helpers/query-plan.js";
 
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
@@ -40,13 +42,13 @@ async function company() {
 }
 async function connection(companyId: string, credential = token(), provider: SubscriptionConnection["provider"] = "openai", userId: string | null = "alice") {
   const applicationId = randomUUID(), connectionId = randomUUID(), grantId = randomUUID();
-  await db.insert(toolApplications).values({ id: applicationId, companyId, name: applicationId, type: "custom" });
+  await db.insert(toolApplications).values({ id: applicationId, companyId, name: applicationId, type: "mcp_http" });
   await db.insert(toolConnections).values({ id: connectionId, companyId, applicationId, name: "My subscription", uid: connectionId,
     connectionPurpose: "ai", transport: "runtime_auth", status: "active", enabled: true, config: { ai: { provider, method: "subscription" } } });
   await db.insert(connectionGrants).values({ id: grantId, companyId, connectionId, kind: userId ? "user" : "organization", subjectUserId: userId });
   return { companyId, connectionId, grantId, credential, provider, name: "My subscription", ownerUserId: userId };
 }
-async function price(companyId: string, id: string, amountCents: string | null = "10000", extra: Record<string, unknown> = {}, actor = owner) {
+async function price(companyId: string, id: string, amountCents: string | null = "10000", extra: Record<string, unknown> = {}, actor: SubscriptionActor = owner) {
   const [account] = await db.select().from(aiSubscriptions).where(eq(aiSubscriptions.id, id));
   return subscriptionService(db).updatePrice(companyId, id, { expectedRevision: account.revision, plan: "My plan", amountCents, currency: "USD", cadence: "month", status: "active", ...extra }, actor);
 }
@@ -475,6 +477,39 @@ describe("durable subscription reporting", () => {
     await refreshSubscriptionConnection(db, input, id, fixtureRequest(usage("pro")));
     expect((await subscriptionCostReport(db, c, owner)).accounts[0].price.amountCents).toBe("1750.0000000");
   });
+  it("keeps one unverified account through OAuth refreshes and separates a reconnect", async () => {
+    const c = await company(), connected = await connection(c, "grok-first", "xai"), service = subscriptionService(db);
+    const secretId = randomUUID();
+    await db.insert(companySecrets).values({ id: secretId, companyId: c, key: `ai-${connected.grantId}`, name: `ai-${connected.grantId}` });
+    await db.update(connectionGrants).set({ credentialSecretRefs: [{ secretId, configPath: "ai.credential" }] }).where(eq(connectionGrants.id, connected.grantId));
+    const input = { ...connected, session: { secretId, epoch: 0 } };
+    const id = await service.register(input);
+    await price(c, id, "3000");
+    for (const credential of ["grok-refreshed", "grok-refreshed-again"]) expect(await service.register({ ...input, credential })).toBe(id);
+    await refreshSubscriptionConnection(db, { ...input, credential: "grok-refreshed-again" }, id, fixtureRequest(usage()));
+    let report = await subscriptionCostReport(db, c, owner);
+    expect(report.accounts.map(account => account.id)).toEqual([id]);
+    expect(report.accounts[0]).toMatchObject({ identityVerified: false, price: { amountCents: "3000.0000000" } });
+    await db.update(companySecrets).set({ aiSessionEpoch: 1 }).where(eq(companySecrets.id, secretId));
+    const reconnected = await service.register({ ...input, credential: "grok-reconnected", session: { secretId, epoch: 1 } });
+    expect(reconnected).not.toBe(id);
+    expect(await service.register({ ...input, credential: "grok-reconnected-refreshed", session: { secretId, epoch: 1 } })).toBe(reconnected);
+    report = await subscriptionCostReport(db, c, owner);
+    expect(report.accounts.map(account => account.id).sort()).toEqual([id, reconnected].sort());
+  });
+  it("rejects an unverified registration from a session older than the latest reconnect", async () => {
+    const c = await company(), connected = await connection(c, "grok-old", "xai"), service = subscriptionService(db);
+    const secretId = randomUUID();
+    await db.insert(companySecrets).values({ id: secretId, companyId: c, key: `ai-${connected.grantId}`, name: `ai-${connected.grantId}` });
+    await db.update(connectionGrants).set({ credentialSecretRefs: [{ secretId, configPath: "ai.credential" }] }).where(eq(connectionGrants.id, connected.grantId));
+    await db.update(companySecrets).set({ aiSessionEpoch: 1 }).where(eq(companySecrets.id, secretId));
+    const current = await service.register({ ...connected, credential: "grok-new", session: { secretId, epoch: 1 } });
+    await expect(service.register({ ...connected, credential: "grok-old-refreshed", session: { secretId, epoch: 0 } })).rejects.toMatchObject({ status: 409 });
+    await expect(service.register({ ...connected, credential: "grok-old-refreshed" })).rejects.toMatchObject({ status: 409 });
+    const [binding] = await db.select().from(aiSubscriptionConnections).where(eq(aiSubscriptionConnections.grantId, connected.grantId));
+    expect(binding.subscriptionId).toBe(current);
+    expect((await subscriptionCostReport(db, c, owner)).accounts.map(account => account.id)).toEqual([current]);
+  });
   it("ignores a delayed provider observation after reconnecting another account", async () => {
     const c = await company(), input = await connection(c), service = subscriptionService(db), id = await service.register(input);
     let finish!: (response: Response) => void;
@@ -488,5 +523,312 @@ describe("durable subscription reporting", () => {
     const [binding] = await db.select().from(aiSubscriptionConnections).where(and(eq(aiSubscriptionConnections.companyId, c), eq(aiSubscriptionConnections.grantId, input.grantId)));
     expect(binding.subscriptionId).toBe(next);
     expect((await db.select().from(aiSubscriptions).where(eq(aiSubscriptions.id, next)))[0].detectedPlan).toBe("plus");
+  });
+
+  it("computes subscriptionCostReport in a single SQL statement scanning ai_subscriptions once and pre-aggregating cost_events before agents", async () => {
+    const c = await company();
+    const id = await verifiedConnection(await connection(c));
+    const agentId = await event(c, id, "subscription_included");
+    await db.insert(costEvents).values(
+      Array.from({ length: 300 }, (_, idx) => ({
+        companyId: c,
+        agentId,
+        subscriptionId: idx % 2 === 0 ? id : null,
+        provider: "openai",
+        biller: "openai",
+        billingType: idx % 2 === 0 ? "subscription_included" : "metered_api",
+        model: "gpt-5",
+        costCents: idx % 2 === 0 ? 0 : 12,
+        inputTokens: 50,
+        cachedInputTokens: 10,
+        outputTokens: 5,
+        receiptHash: `sub-perf-${idx}`,
+        occurredAt: new Date("2026-10-08T00:00:00Z"),
+      })),
+    );
+    await db.execute(sql`analyze ai_subscriptions, ai_subscription_prices, agents, cost_events`);
+
+    await expect(subscriptionCostReport(db, randomUUID(), owner, { allTime: true })).rejects.toThrow("Company not found");
+
+    const beforeStatements = databaseStatementCount();
+    const report = await subscriptionCostReport(db, c, owner, { allTime: true });
+    const statementsUsed = databaseStatementCount() - beforeStatements;
+    expect(statementsUsed).toBe(1);
+    expect(report.accounts).toHaveLength(1);
+    expect(report.accounts[0].usage.eventCount).toBe(151);
+    expect(report.api.eventCount).toBe(150);
+
+    const flattenRawPlan = (node: Record<string, unknown>, out: Record<string, unknown>[] = []) => {
+      out.push(node);
+      if (Array.isArray(node.Plans)) {
+        for (const child of node.Plans) flattenRawPlan(child as Record<string, unknown>, out);
+      }
+      return out;
+    };
+
+    const planDb = createDb(database.connectionString, { maxConnections: 1 });
+    try {
+      const captured = await captureClientQueries(planDb, () =>
+        subscriptionCostReport(planDb, c, owner, { allTime: true }),
+      );
+      expect(captured.queries).toHaveLength(1);
+      const tree = await explainGenericPlanTree(planDb, captured.queries[0]!);
+      const rawNodes = flattenRawPlan(tree);
+      const subscriptionScans = rawNodes.filter((node) => node["Relation Name"] === "ai_subscriptions");
+      expect(subscriptionScans).toHaveLength(1);
+      const costEventAggs = rawNodes.filter(
+        (node) =>
+          node["Node Type"] === "Aggregate" &&
+          flattenRawPlan(node).some((child) => child["Relation Name"] === "cost_events"),
+      );
+      expect(costEventAggs.length).toBeGreaterThanOrEqual(1);
+      // The inner cost_events group-by aggregate must NOT join `agents` before grouping cost_events
+      const innerCostAgg = costEventAggs.at(-1)!;
+      expect(flattenRawPlan(innerCostAgg).some((child) => child["Relation Name"] === "agents")).toBe(false);
+    } finally {
+      await planDb.$client.end();
+    }
+  });
+
+  it("scopes owner lookups to visible personal accounts, scans connection_grant_members once, and collapses non-subscription event groups", async () => {
+    const c = await company();
+    const service = subscriptionService(db);
+
+    const memberIds = Array.from({ length: 20 }, (_, i) => `member-${c.slice(0, 8)}-${i}`);
+    const aliceId = `alice-${c.slice(0, 8)}`;
+    const bobId = `bob-${c.slice(0, 8)}`;
+    const now = new Date("2026-10-08T00:00:00Z");
+    const allUserRows = [
+      { id: aliceId, name: "Alice Owner", email: `${aliceId}@example.test`, createdAt: now, updatedAt: now },
+      { id: bobId, name: "Bob Viewer", email: `${bobId}@example.test`, createdAt: now, updatedAt: now },
+      ...memberIds.map((id, i) => ({ id, name: `Member ${i}`, email: `${id}@example.test`, createdAt: now, updatedAt: now })),
+    ];
+    await db.insert(authUsers).values(allUserRows);
+    await db.insert(companyMemberships).values(
+      allUserRows.map((u) => ({
+        companyId: c,
+        principalType: "user",
+        principalId: u.id,
+        status: "active",
+        membershipRole: "member",
+      })),
+    );
+
+    const personalId = await verifiedConnection(await connection(c, token("ws-personal", aliceId), "openai", aliceId));
+    const restrictedGrant = await connection(c, token("ws-restricted", "org-1"), "openai", null);
+    const restrictedId = await verifiedConnection(restrictedGrant);
+    await db.insert(connectionGrantMembers).values({
+      companyId: c,
+      grantId: restrictedGrant.grantId,
+      subjectType: "user",
+      subjectId: bobId,
+    });
+    const unrestrictedId = await verifiedConnection(await connection(c, token("ws-open", "org-2"), "openai", null));
+
+    const apiAgentIds = Array.from({ length: 5 }, () => randomUUID());
+    await db.insert(agents).values(
+      apiAgentIds.map((id, i) => ({ id, companyId: c, name: `API Agent ${i}`, role: "engineer", adapterType: "codex_local" })),
+    );
+    await db.insert(costEvents).values([
+      ...apiAgentIds.map((agentId, i) => ({
+        companyId: c,
+        agentId,
+        subscriptionId: null,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api" as const,
+        model: "gpt-5",
+        costCents: 10,
+        inputTokens: 100,
+        cachedInputTokens: 0,
+        outputTokens: 20,
+        receiptHash: `api-collapse-${i}`,
+        occurredAt: new Date("2026-10-08T00:00:00Z"),
+      })),
+      {
+        companyId: c,
+        agentId: apiAgentIds[0]!,
+        subscriptionId: personalId,
+        provider: "openai",
+        biller: "openai",
+        billingType: "subscription_included" as const,
+        model: "gpt-5",
+        costCents: 0,
+        inputTokens: 50,
+        cachedInputTokens: 10,
+        outputTokens: 5,
+        receiptHash: "sub-attributed-0",
+        occurredAt: new Date("2026-10-08T00:00:00Z"),
+      },
+      {
+        companyId: c,
+        agentId: apiAgentIds[1]!,
+        subscriptionId: null,
+        provider: "openai",
+        biller: "openai",
+        billingType: "subscription_included" as const,
+        model: "gpt-5",
+        costCents: 0,
+        inputTokens: 25,
+        cachedInputTokens: 0,
+        outputTokens: 5,
+        receiptHash: "sub-unattributed-1",
+        occurredAt: new Date("2026-10-08T00:00:00Z"),
+      },
+    ]);
+    await db.execute(sql`analyze ai_subscriptions, ai_subscription_prices, ai_subscription_connections, connection_grants, connection_grant_members, company_memberships, "user", agents, cost_events`);
+
+    const aliceReport = await subscriptionCostReport(db, c, { userId: aliceId, canManage: false }, { allTime: true });
+    expect(aliceReport.accounts.map((a) => a.id).sort()).toEqual([personalId, unrestrictedId].sort());
+    expect(aliceReport.accounts.find((a) => a.id === personalId)?.ownerName).toBe("Alice Owner");
+    expect(aliceReport.accounts.find((a) => a.id === personalId)?.agents).toEqual([{ id: apiAgentIds[0], name: "API Agent 0" }]);
+    expect(aliceReport.api.eventCount).toBe(5);
+    expect(aliceReport.api.costCents).toBe("50.0000000");
+    expect(aliceReport.subscription.eventCount).toBe(2);
+    expect(aliceReport.unattributedSubscription.eventCount).toBe(1);
+
+    const bobReport = await subscriptionCostReport(db, c, { userId: bobId, canManage: false }, { allTime: true });
+    expect(bobReport.accounts.map((a) => a.id).sort()).toEqual([restrictedId, unrestrictedId].sort());
+    expect(bobReport.accounts.every((a) => a.ownerName === null)).toBe(true);
+    expect(bobReport.api.eventCount).toBe(5);
+    expect(bobReport.subscription.eventCount).toBe(2);
+    expect(bobReport.unattributedSubscription.eventCount).toBe(1);
+
+    const flattenRawPlan = (node: Record<string, unknown>, out: Record<string, unknown>[] = []) => {
+      out.push(node);
+      if (Array.isArray(node.Plans)) {
+        for (const child of node.Plans) flattenRawPlan(child as Record<string, unknown>, out);
+      }
+      return out;
+    };
+
+    const planDb = createDb(database.connectionString, { maxConnections: 1 });
+    try {
+      const captured = await captureClientQueries(planDb, () =>
+        subscriptionCostReport(planDb, c, { userId: aliceId, canManage: false }, { allTime: true }),
+      );
+      expect(captured.queries).toHaveLength(1);
+      const tree = await explainGenericPlanTree(planDb, captured.queries[0]!);
+      const rawNodes = flattenRawPlan(tree);
+      const grantMemberScans = rawNodes.filter((node) => node["Relation Name"] === "connection_grant_members");
+      expect(grantMemberScans).toHaveLength(1);
+      // Must NOT run a company-wide GROUP BY cgm.grant_id over connection_grant_members
+      expect(captured.queries[0]!.query.toLowerCase()).not.toContain("group by cgm.grant_id");
+
+      const executed = await planDb.$client.unsafe(captured.queries[0]!.query, captured.queries[0]!.params as never[]);
+      const row = executed[0] as unknown as { owners: Array<{ id: string; name: string }>; groups: Array<{ billingType: string; agentId: string | null }> };
+      expect(row.owners).toEqual([{ id: aliceId, name: "Alice Owner" }]);
+      const apiGroups = row.groups.filter((g) => g.billingType === "metered_api");
+      expect(apiGroups).toHaveLength(1);
+      expect(apiGroups[0]!.agentId).toBeNull();
+
+      const bobCaptured = await captureClientQueries(planDb, () =>
+        subscriptionCostReport(planDb, c, { userId: bobId, canManage: false }, { allTime: true }),
+      );
+      const bobExecuted = await planDb.$client.unsafe(bobCaptured.queries[0]!.query, bobCaptured.queries[0]!.params as never[]);
+      const bobRow = bobExecuted[0] as unknown as { owners: Array<{ id: string; name: string }> };
+      expect(bobRow.owners).toEqual([]);
+    } finally {
+      await planDb.$client.end();
+    }
+    void service;
+  });
+
+  it("extracts metadata_json->>'source' once in finance.summary() while preserving multi-currency and provider report parity", async () => {
+    const c = await company();
+    const finance = financeService(db);
+    const occurredAt = new Date("2026-10-08T00:00:00Z");
+
+    await db.insert(financeEvents).values([
+      {
+        companyId: c,
+        biller: "openai",
+        eventKind: "inference_charge",
+        direction: "debit",
+        amountCents: sql`1250::numeric`,
+        currency: "USD",
+        estimated: true,
+        receiptHash: "fin-1",
+        occurredAt,
+        metadataJson: null,
+      },
+      {
+        companyId: c,
+        biller: "openai",
+        eventKind: "credit_grant",
+        direction: "credit",
+        amountCents: sql`250::numeric`,
+        currency: "USD",
+        estimated: false,
+        receiptHash: "fin-2",
+        occurredAt,
+        metadataJson: { source: "manual" },
+      },
+      {
+        companyId: c,
+        biller: "openai",
+        eventKind: "inference_charge",
+        direction: "debit",
+        amountCents: sql`500::numeric`,
+        currency: "USD",
+        estimated: false,
+        receiptHash: "fin-3",
+        occurredAt,
+        metadataJson: { source: "provider_cost_report" },
+      },
+      {
+        companyId: c,
+        biller: "openai",
+        eventKind: "credit_grant",
+        direction: "credit",
+        amountCents: sql`100::numeric`,
+        currency: "USD",
+        estimated: false,
+        receiptHash: "fin-4",
+        occurredAt,
+        metadataJson: { source: "provider_cost_report" },
+      },
+      {
+        companyId: c,
+        biller: "anthropic",
+        eventKind: "inference_charge",
+        direction: "debit",
+        amountCents: sql`300::numeric`,
+        currency: "EUR",
+        estimated: false,
+        receiptHash: "fin-5",
+        occurredAt,
+        metadataJson: null,
+      },
+    ]);
+
+    const planDb = createDb(database.connectionString, { maxConnections: 1 });
+    try {
+      const captured = await captureClientQueries(planDb, () =>
+        financeService(planDb).summary(c, { allTime: true }),
+      );
+      expect(captured.queries).toHaveLength(1);
+      const sourceExtractions = captured.queries[0]!.query.match(/metadata_json["']?\s*->>\s*'source'/gi) ?? [];
+      expect(sourceExtractions).toHaveLength(1);
+    } finally {
+      await planDb.$client.end();
+    }
+
+    const summary = await finance.summary(c, { allTime: true });
+    expect(summary.debitCents).toBe(1250);
+    expect(summary.creditCents).toBe(250);
+    expect(summary.netCents).toBe(1000);
+    expect(summary.estimatedDebitCents).toBe(1250);
+    expect(summary.providerReportedCents).toBe(400);
+    expect(summary.eventCount).toBe(4);
+    expect(summary.currencies).toHaveLength(2);
+    expect(summary.currencies.find((r) => r.currency === "EUR")).toMatchObject({
+      currency: "EUR",
+      debitCents: 300,
+      creditCents: 0,
+      netCents: 300,
+      estimatedDebitCents: 0,
+      eventCount: 1,
+    });
   });
 });

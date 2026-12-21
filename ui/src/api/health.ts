@@ -1,6 +1,7 @@
-import type { ServerInfoSnapshot } from "@paperclipai/shared";
+import type { NativeConnectorYieldOverride, ServerInfoSnapshot } from "@paperclipai/shared";
+import { consumeEarlyHealthBootstrap } from "@/lib/early-shell-bootstrap";
 import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
-import { ApiError } from "./client";
+import { apiErrorFromResponse, apiFetch } from "./client";
 import { ApiUnavailableError, readApiJson } from "./response";
 
 export type DevServerHealthStatus = {
@@ -18,21 +19,30 @@ export type DevServerHealthStatus = {
 };
 
 export type CloudInstanceHealthStatus = {
+  /** Operator-supplied harness IDs. Absent means unrestricted; [] allows none. */
+  availableHarnesses?: string[];
+  /** Operator-supplied per-connector overrides for Cloud aggregator yielding. */
+  nativeConnectorYieldOverrides?: Record<string, NativeConnectorYieldOverride>;
   managed: true;
   managedBy: "paperclip-cloud";
   stackSlug: string | null;
   stackDisplayName?: string;
   cloudBaseUrl: string | null;
+  runtimeIdentity?: { canonicalOrigin: string; stackSlug: string };
 };
 
 export type HealthStatus = {
   status: "ok" | "starting";
+  onboardingModels?: Record<string, string[]>;
   version?: string;
   /** Commit of the running server; null when build metadata is unavailable. */
   commit?: string | null;
   deploymentMode?: "local_trusted" | "authenticated";
   deploymentExposure?: "private" | "public";
   localAiLoginSupported?: boolean;
+  /** This local board opens only through a sign-in link from `paperclipai open`. */
+  localOperatorSignInRequired?: boolean;
+  hostedGoogleAiLoginSupported?: boolean;
   authReady?: boolean;
   bootstrapStatus?: "ready" | "bootstrap_pending";
   bootstrapInviteActive?: boolean;
@@ -53,7 +63,18 @@ export type HealthStatus = {
 
 export const healthApi = {
   get: async (): Promise<HealthStatus> => {
-    const res = await fetch("/api/health", {
+    const earlyHealth = consumeEarlyHealthBootstrap();
+    if (earlyHealth) {
+      const earlyPayload = (await earlyHealth) as (HealthStatus & { error?: string }) | null;
+      if (
+        earlyPayload &&
+        (earlyPayload.status === "ok" || earlyPayload.status === "starting") &&
+        !earlyPayload.localOperatorSignInRequired
+      ) {
+        return earlyPayload;
+      }
+    }
+    const res = await apiFetch("/api/health", {
       credentials: "include",
       headers: { Accept: "application/json" },
       cache: "no-store",
@@ -62,7 +83,7 @@ export const healthApi = {
     if (!res.ok) {
       const recovery = tenantSessionRecovery.recoverIfNeeded(res.status, payload);
       if (recovery) return recovery;
-      throw new ApiError(payload?.error ?? `Failed to load health (${res.status})`, res.status, payload);
+      throw apiErrorFromResponse(res, payload);
     }
     // Startup recovery can still serve sign-in and deployment metadata.
     if (payload?.status !== "ok" && payload?.status !== "starting") throw new ApiUnavailableError(res.status);

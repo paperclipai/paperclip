@@ -1,12 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
-import { refreshCompanySubscriptions, refreshSubscriptionConnection } from "../services/subscription-refresh.js";
+import {
+  clearSubscriptionRefreshCooldown,
+  isCompanySubscriptionRefreshCoolingDown,
+  refreshCompanySubscriptions,
+  refreshSubscriptionConnection,
+  SUBSCRIPTION_REFRESH_COOLDOWN_MS,
+} from "../services/subscription-refresh.js";
 import type { SubscriptionConnection } from "../services/subscriptions.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
 
 const mocks = vi.hoisted(() => ({ accounts: vi.fn(), credential: vi.fn(), register: vi.fn(), probe: vi.fn() }));
 vi.mock("../services/ai-connections.js", () => ({ aiConnectionService: () => ({ subscriptionAccounts: mocks.accounts, credential: mocks.credential }) }));
-vi.mock("../services/subscriptions.js", () => ({ subscriptionService: () => ({ register: mocks.register }) }));
+vi.mock("../services/subscriptions.js", () => ({ subscriptionService: () => ({ register: mocks.register }), subscriptionSession: async () => null }));
 vi.mock("../services/subscription-identity.js", () => ({ probeSubscriptionIdentity: mocks.probe }));
 
 function deferred<T>() {
@@ -112,5 +118,71 @@ describe("subscription discovery capacity", () => {
     }
     await refreshCompanySubscriptions(db, "company", "overflow");
     expect(mocks.accounts).toHaveBeenCalledTimes(21);
+  });
+
+  it("applies a 5-minute post-completion cooldown that can be bypassed with force/manual or cleared", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-10-08T12:00:00Z"));
+      const db = database();
+      mocks.accounts.mockResolvedValue([]);
+
+      expect(isCompanySubscriptionRefreshCoolingDown(db, "cool-co", "alice")).toBe(false);
+      await refreshCompanySubscriptions(db, "cool-co", "alice");
+      expect(mocks.accounts).toHaveBeenCalledTimes(1);
+      expect(isCompanySubscriptionRefreshCoolingDown(db, "cool-co", "alice")).toBe(true);
+      expect(isCompanySubscriptionRefreshCoolingDown(db, "cool-co", "bob")).toBe(false);
+
+      // Automatic refresh within cooldown skips background probing
+      await refreshCompanySubscriptions(db, "cool-co", "alice");
+      expect(mocks.accounts).toHaveBeenCalledTimes(1);
+
+      // Manual / forced refresh bypasses cooldown
+      await refreshCompanySubscriptions(db, "cool-co", "alice", { manual: true });
+      expect(mocks.accounts).toHaveBeenCalledTimes(2);
+      await refreshCompanySubscriptions(db, "cool-co", "alice", { force: true });
+      expect(mocks.accounts).toHaveBeenCalledTimes(3);
+
+      // Clearing cooldown for the company allows automatic refresh immediately
+      clearSubscriptionRefreshCooldown(db, "cool-co");
+      expect(isCompanySubscriptionRefreshCoolingDown(db, "cool-co", "alice")).toBe(false);
+      await refreshCompanySubscriptions(db, "cool-co", "alice");
+      expect(mocks.accounts).toHaveBeenCalledTimes(4);
+      expect(isCompanySubscriptionRefreshCoolingDown(db, "cool-co", "alice")).toBe(true);
+
+      // Advancing past 5 minutes expires the cooldown
+      vi.advanceTimersByTime(SUBSCRIPTION_REFRESH_COOLDOWN_MS + 1);
+      expect(isCompanySubscriptionRefreshCoolingDown(db, "cool-co", "alice")).toBe(false);
+      await refreshCompanySubscriptions(db, "cool-co", "alice");
+      expect(mocks.accounts).toHaveBeenCalledTimes(5);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not start cooldown when a per-connection credential read or provider probe fails", async () => {
+    const db = database();
+    mocks.accounts.mockResolvedValue([{
+      summary: { status: "connected", provider: "openai" },
+      connection: { id: "conn-err", name: "Broken account" },
+      grant: { id: "grant-err", subjectUserId: "alice" },
+    }]);
+
+    // Case 1: per-connection credential() throws (e.g. ai_connection_busy)
+    mocks.credential.mockRejectedValueOnce(new Error("ai_connection_busy"));
+    await refreshCompanySubscriptions(db, "err-co", "alice");
+    expect(isCompanySubscriptionRefreshCoolingDown(db, "err-co", "alice")).toBe(false);
+
+    // Case 2: provider probe fails inside refreshSubscriptionConnection
+    mocks.credential.mockResolvedValueOnce("fixture");
+    mocks.probe.mockRejectedValueOnce(new Error("provider 503"));
+    await refreshCompanySubscriptions(db, "err-co", "alice");
+    expect(isCompanySubscriptionRefreshCoolingDown(db, "err-co", "alice")).toBe(false);
+
+    // Case 3: subsequent retry succeeds and records cooldown
+    mocks.credential.mockResolvedValueOnce("fixture");
+    mocks.probe.mockResolvedValueOnce({ credentialKey: "fixture-key" });
+    await refreshCompanySubscriptions(db, "err-co", "alice");
+    expect(isCompanySubscriptionRefreshCoolingDown(db, "err-co", "alice")).toBe(true);
   });
 });

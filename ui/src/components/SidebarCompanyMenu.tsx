@@ -1,25 +1,14 @@
-import { useCallback, useMemo, useState } from "react";
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
+import { lazy, Suspense, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   Check,
   ChevronsUpDown,
-  GripVertical,
   LogOut,
   Plus,
   RefreshCw,
   UserPlus,
 } from "lucide-react";
-import {
-  DndContext,
-  MouseSensor,
-  TouchSensor,
-  closestCenter,
-  type DragEndEvent,
-  useSensor,
-  useSensors,
-} from "@dnd-kit/core";
-import { SortableContext, arrayMove, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
-import { CSS } from "@dnd-kit/utilities";
 import { hidesCompanyPage, type Company } from "@paperclipai/shared";
 import { Link, useLocation, useNavigate } from "@/lib/router";
 import { authApi } from "@/api/auth";
@@ -38,18 +27,23 @@ import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useCompanyOrder } from "@/hooks/useCompanyOrder";
 import { useSignOut } from "@/hooks/useSignOut";
 import { queryKeys } from "@/lib/queryKeys";
-import { cn, SIDEBAR_RAIL_HIDDEN_LABEL } from "@/lib/utils";
+import { cn } from "@/lib/utils";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { useSidebar } from "../context/SidebarContext";
 import { CompanyPatternIcon } from "./CompanyPatternIcon";
+import { TruncatedText } from "./TruncatedText";
+import { FlyoutHeader, FlyoutOptions } from "./ui/flyout";
 
 import { PluginOrganizationSwitcher } from "./PluginOrganizationSwitcher";
+import { useCompanyHomePath } from "@/hooks/useCompanyHomePath";
 
 interface SidebarCompanyMenuProps {
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
+  showChevron?: boolean;
 }
 
-const TRIGGER_WORKSPACE_ICON_CLASS = "size-5 shrink-0 rounded-md text-(length:--text-micro)";
+const TRIGGER_WORKSPACE_ICON_CLASS = `size-5 shrink-0 ${uiStyle("rounded-md", "rounded-sm")} text-(length:--text-micro)`;
 const POPOVER_WORKSPACE_ICON_CLASS =
   "size-(--organization-popover-avatar-size) shrink-0 rounded-lg text-(length:--text-micro)";
 const ORGANIZATION_ROW_CLASS =
@@ -62,40 +56,30 @@ function WorkspaceIcon({ company, inPopover = false }: { company: Company; inPop
     <CompanyPatternIcon
       companyName={company.name}
       logoUrl={company.logoUrl}
+      logoFit={uiRefresh && !inPopover ? "contain" : "cover"}
       className={inPopover ? POPOVER_WORKSPACE_ICON_CLASS : TRIGGER_WORKSPACE_ICON_CLASS}
     />
   );
 }
 
-function SortableCompanyItem({
+const SortableCompanyMenuList = lazy(() =>
+  import("./SortableCompanyMenuList").then((module) => ({ default: module.SortableCompanyMenuList })),
+);
+
+function StaticCompanyItem({
   company,
-  isEditing,
+  isEditing = false,
   isSelected,
   onSelect,
 }: {
   company: Company;
-  isEditing: boolean;
+  isEditing?: boolean;
   isSelected: boolean;
   onSelect: (company: Company) => void;
 }) {
-  const {
-    attributes,
-    listeners,
-    setActivatorNodeRef,
-    setNodeRef,
-    transform,
-    transition,
-    isDragging,
-  } = useSortable({ id: company.id, disabled: !isEditing });
-
   return (
     <DropdownMenuItem
-      ref={setNodeRef}
-      style={{
-        transform: CSS.Transform.toString(transform),
-        transition,
-        zIndex: isDragging ? 10 : undefined,
-      }}
+      data-selected={isSelected || undefined}
       onSelect={(event) => {
         if (isEditing) {
           event.preventDefault();
@@ -103,39 +87,20 @@ function SortableCompanyItem({
         }
         onSelect(company);
       }}
-      className={cn(
-        ORGANIZATION_ROW_CLASS,
-        isEditing && "cursor-grab",
-        isDragging && "opacity-80",
-      )}
+      className={cn(ORGANIZATION_ROW_CLASS, isEditing && "cursor-grab")}
     >
       <WorkspaceIcon company={company} inPopover />
       <span className="min-w-0 flex-1">
-        <span className="block truncate font-medium leading-(--organization-popover-name-line-height)">
+        <TruncatedText className="block truncate font-medium leading-(--organization-popover-name-line-height)">
           {company.name}
-        </span>
+        </TruncatedText>
         {isEditing ? null : (
-          <span className="block truncate text-(length:--text-nano) leading-(--organization-popover-prefix-line-height) text-muted-foreground">
+          <TruncatedText className="block truncate text-(length:--text-nano) leading-(--organization-popover-prefix-line-height) text-muted-foreground">
             {company.issuePrefix}
-          </span>
+          </TruncatedText>
         )}
       </span>
-      {isEditing ? (
-        <button
-          type="button"
-          ref={setActivatorNodeRef}
-          aria-label={`Reorder ${company.name}`}
-          className="inline-flex size-8 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-(length:--rad-2) focus-visible:ring-ring"
-          onClick={(event) => {
-            event.preventDefault();
-            event.stopPropagation();
-          }}
-          {...attributes}
-          {...listeners}
-        >
-          <GripVertical className="size-4" aria-hidden="true" />
-        </button>
-      ) : (
+      {isEditing ? null : (
         <span className="flex size-5 shrink-0 items-center justify-center">
           {isSelected ? <Check className="size-4 text-foreground" /> : null}
         </span>
@@ -144,34 +109,26 @@ function SortableCompanyItem({
   );
 }
 
-export function SidebarCompanyMenu(props: SidebarCompanyMenuProps = {}) {
+export function SidebarCompanyMenu({ showChevron, ...props }: SidebarCompanyMenuProps = {}) {
   return (
     <PluginOrganizationSwitcher {...props}>
-      <BuiltinCompanyMenu {...props} />
+      <BuiltinCompanyMenu {...props} showChevron={showChevron} />
     </PluginOrganizationSwitcher>
   );
 }
 
-function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompanyMenuProps) {
+function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange, showChevron = true }: SidebarCompanyMenuProps) {
   const [internalOpen, setInternalOpen] = useState(false);
   const [isEditingOrder, setIsEditingOrder] = useState(false);
   const { companies, selectedCompany, setSelectedCompanyId, companyListUnavailable, retryCompanies } =
     useCompany();
   const { openOnboarding } = useDialogActions();
-  const { isMobile, setSidebarOpen, collapsed, peeking } = useSidebar();
-  const rail = collapsed && !peeking;
+  const { isMobile, setSidebarOpen } = useSidebar();
   const location = useLocation();
   const navigate = useNavigate();
+  const { path: homePath } = useCompanyHomePath();
   const open = controlledOpen ?? internalOpen;
   const setOpen = onOpenChange ?? setInternalOpen;
-  const sensors = useSensors(
-    useSensor(MouseSensor, {
-      activationConstraint: { distance: 8 },
-    }),
-    useSensor(TouchSensor, {
-      activationConstraint: { delay: 180, tolerance: 6 },
-    }),
-  );
   const sidebarCompanies = useMemo(
     () => companies.filter((company) => company.status !== "archived"),
     [companies],
@@ -179,7 +136,6 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
   const { data: session } = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
-    retry: false,
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
   const { orderedCompanies, persistOrder } = useCompanyOrder({
@@ -223,7 +179,7 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
     setOpen(false);
     if (isMobile) setSidebarOpen(false);
     if (shouldLeaveCurrentRoute) {
-      navigate(`/${company.issuePrefix}/dashboard`);
+      navigate(`/${company.issuePrefix}${homePath}`);
     }
   }
 
@@ -236,21 +192,6 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
     // "create a new company" (PAP-431).
     openOnboarding({ initialStep: 1 });
   }
-
-  const handleDragEnd = useCallback(
-    (event: DragEndEvent) => {
-      const { active, over } = event;
-      if (!over || active.id === over.id) return;
-
-      const ids = orderedCompanies.map((company) => company.id);
-      const oldIndex = ids.indexOf(active.id as string);
-      const newIndex = ids.indexOf(over.id as string);
-      if (oldIndex === -1 || newIndex === -1) return;
-
-      persistOrder(arrayMove(ids, oldIndex, newIndex));
-    },
-    [orderedCompanies, persistOrder],
-  );
 
   return (
     <DropdownMenu open={open} onOpenChange={handleOpenChange}>
@@ -272,23 +213,18 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
               : `Open ${switcherNoun} switcher`
           }
         >
-          <span className="flex min-w-0 flex-1 items-center gap-2">
+          {/* Customer data: the organization name stays masked in session replay. */}
+          <span className={cn("flex min-w-0 flex-1 items-center gap-2", ANALYTICS_MASK_CLASS)}>
             {selectedCompany ? <WorkspaceIcon company={selectedCompany} /> : null}
-            {/* The header has room for ~110px of name beside the collapse
-                control (~142px on mobile, which hides it) — search moved to
-                the nav to buy that width. A name that still
-                truncates stays hover-recoverable via title. */}
-            <span
-              className={cn(
-                "min-w-0 truncate text-sm font-bold text-foreground",
-                rail && SIDEBAR_RAIL_HIDDEN_LABEL,
-              )}
+            <TruncatedText
+              marqueeResetKey={open}
+              className={`min-w-0 truncate ${uiStyle("text-sm font-bold", "flex-1 text-base font-bold tracking-tight")} text-foreground`}
               title={currentName ?? undefined}
             >
               {currentName ?? `Select ${switcherNoun}`}
-            </span>
+            </TruncatedText>
           </span>
-          {!rail && <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" />}
+          {showChevron && <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" />}
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent
@@ -296,7 +232,7 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
         sideOffset={8}
         className="ml-2 w-(--organization-popover-width) max-w-(--sz-calc-24) overflow-hidden rounded-xl border-border bg-popover p-0 shadow-(--shadow-profile-popover)"
       >
-        <div className="flex h-(--organization-popover-header-height) items-center justify-between gap-2 px-3.5">
+        <FlyoutHeader className="flex h-(--organization-popover-header-height) items-center justify-between gap-2 px-3.5">
           <DropdownMenuLabel className="p-0 text-(length:--text-compact) font-semibold text-foreground">
             Organizations
           </DropdownMenuLabel>
@@ -311,28 +247,38 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
           >
             {isEditingOrder ? "Done" : "Edit"}
           </button>
-        </div>
-        <div className="flex max-h-96 flex-col gap-0.5 overflow-y-auto px-2.5 pb-2 pt-1">
-          <DndContext
-            sensors={sensors}
-            collisionDetection={closestCenter}
-            onDragEnd={handleDragEnd}
-          >
-            <SortableContext
-              items={orderedCompanies.map((company) => company.id)}
-              strategy={verticalListSortingStrategy}
-            >
-              {orderedCompanies.map((company) => (
-                <SortableCompanyItem
+        </FlyoutHeader>
+        <FlyoutOptions className="flex max-h-96 flex-col gap-0.5 overflow-y-auto px-2.5 pb-2 pt-1">
+          {isEditingOrder ? (
+            <Suspense
+              fallback={orderedCompanies.map((company) => (
+                <StaticCompanyItem
                   key={company.id}
                   company={company}
-                  isEditing={isEditingOrder}
+                  isEditing
                   isSelected={company.id === selectedCompany?.id}
                   onSelect={selectCompany}
                 />
               ))}
-            </SortableContext>
-          </DndContext>
+            >
+              <SortableCompanyMenuList
+                orderedCompanies={orderedCompanies}
+                selectedCompanyId={selectedCompany?.id}
+                rowClassName={ORGANIZATION_ROW_CLASS}
+                renderIcon={(company) => <WorkspaceIcon company={company} inPopover />}
+                onPersistOrder={persistOrder}
+              />
+            </Suspense>
+          ) : (
+            orderedCompanies.map((company) => (
+              <StaticCompanyItem
+                key={company.id}
+                company={company}
+                isSelected={company.id === selectedCompany?.id}
+                onSelect={selectCompany}
+              />
+            ))
+          )}
           {orderedCompanies.length === 0 ? (
             // "No companies" is a claim about the account. After a failed
             // list request it is one we cannot make, and this menu is the
@@ -356,8 +302,8 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
               <DropdownMenuItem disabled>No organizations</DropdownMenuItem>
             )
           ) : null}
-        </div>
-        <div className="flex flex-col gap-0.5 border-t border-border px-2.5 pb-2.5 pt-2">
+        </FlyoutOptions>
+        <FlyoutOptions className="flex flex-col gap-0.5 border-t border-border px-2.5 pb-2.5 pt-2">
           {!companyCreationManaged && (
             <DropdownMenuItem
               onClick={addCompany}
@@ -367,7 +313,7 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
               <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground">
                 <Plus className="size-4" />
               </span>
-              <span className="min-w-0 flex-1 truncate">Create organization</span>
+              <TruncatedText className="min-w-0 flex-1 truncate">Create organization</TruncatedText>
             </DropdownMenuItem>
           )}
           {showInvitePeople ? (
@@ -385,9 +331,9 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
                 <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground">
                   <UserPlus className="size-4" />
                 </span>
-                <span className="min-w-0 flex-1 truncate">
+                <TruncatedText className="min-w-0 flex-1 truncate">
                   {currentName ? `Invite people to ${currentName}` : "Invite people"}
-                </span>
+                </TruncatedText>
               </Link>
             </DropdownMenuItem>
           ) : null}
@@ -400,12 +346,12 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
               <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground">
                 <LogOut className="size-4" />
               </span>
-              <span className="min-w-0 flex-1 truncate">
+              <TruncatedText className="min-w-0 flex-1 truncate">
                 {signOutMutation.isPending ? "Signing out..." : "Sign out"}
-              </span>
+              </TruncatedText>
             </DropdownMenuItem>
           ) : null}
-        </div>
+        </FlyoutOptions>
       </DropdownMenuContent>
     </DropdownMenu>
   );

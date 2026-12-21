@@ -204,6 +204,16 @@ describe("built-in agent routes", () => {
     }));
   });
 
+  it.each([0, 5000])("rejects an agent budget override through built-in provision (%s)", async budgetMonthlyCents => {
+    const app = await createApp({ type: "agent", agentId: "agent-1", companyId, source: "agent_key" });
+    const response = await request(app).post(`/api/companies/${companyId}/built-in-agents/briefs/provision`).send({ budgetMonthlyCents });
+    expect(response.status).toBe(403);
+    expect(response.body.code).toBe("board_access_required");
+    expect(response.body.remediation).toContain("[Open budgets](/<prefix>/activity/budgets)");
+    expect(mockBuiltInAgentService.provision).not.toHaveBeenCalled();
+    expect(mockLogActivity).not.toHaveBeenCalled();
+  });
+
   it("denies provision when agents:create is not allowed", async () => {
     mockAccessService.decide.mockResolvedValue(denyDecision());
     const app = await createApp({
@@ -351,7 +361,7 @@ describe("built-in agent routes", () => {
       .send({});
 
     expect(res.status, JSON.stringify(res.body)).toBe(403);
-    expect(res.body.error).toContain("Only board operators can control built-in routines.");
+    expect(res.body.error).toContain("Only users can control built-in routines.");
     expect(mockAccessService.canUser).not.toHaveBeenCalled();
     expect(mockBuiltInAgentService.runRoutine).not.toHaveBeenCalled();
   });
@@ -372,6 +382,7 @@ describe("built-in agent routes", () => {
     const app = await createApp({
       type: "agent",
       agentId: "manager-agent",
+      runId: "native-request-run",
       companyId,
       source: "agent_key",
     });
@@ -395,6 +406,7 @@ describe("built-in agent routes", () => {
       actorType: "agent",
       actorId: "manager-agent",
       action: "approval.created",
+      runId: "native-request-run",
       entityId: "approval-1",
     }));
   });
