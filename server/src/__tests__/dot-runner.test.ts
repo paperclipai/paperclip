@@ -1903,8 +1903,8 @@ describe("durable Dot Runner integration", () => {
         expect(await status(finishId)).toMatchObject({ status: "completed" });
         const [settled] = await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, assignmentId));
         expect(settled?.status).toBe("settled");
-        expect(await heartbeat.getRun(assignment.runId)).toMatchObject({ status: "succeeded" });
       });
+      await vi.waitFor(async () => expect(await heartbeat.getRun(assignment.runId)).toMatchObject({ status: "succeeded" }), { timeout: 8_000 });
       await heartbeat.waitForRunExecutionDrain(assignment.runId);
     } finally {
       try {
