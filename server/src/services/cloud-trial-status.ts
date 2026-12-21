@@ -767,7 +767,7 @@ export async function getCompanyCloudTrialStatus(
   const effectiveExhaustedPluginKeys = new Set(managedAiState.exhaustedPluginKeys);
   if (managedBlockedRun) {
     const blockedPluginKey = managedAiState.agentPluginKeyById.get(managedBlockedRun.agentId);
-    if (blockedPluginKey) {
+    if (blockedPluginKey && !managedAiState.liveHealthyPluginKeys.has(blockedPluginKey)) {
       effectiveExhaustedPluginKeys.add(blockedPluginKey);
     }
   }

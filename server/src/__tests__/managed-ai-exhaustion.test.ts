@@ -9,6 +9,7 @@ import {
   companyMemberships,
   connectionGrants,
   createDb,
+  heartbeatRuns,
   plugins,
   toolApplications,
   toolConnections,
@@ -17,6 +18,7 @@ import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded
 import {
   aiProviderCatalogResultSchema,
   aiProviderPluginManagedHarnessSchema,
+  CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
   type AiProviderCatalogResult,
   type PaperclipPluginManifestV1,
 } from "@paperclipai/shared";
@@ -30,6 +32,7 @@ import {
   createCloudTrialInferenceController,
 } from "../services/cloud-trial-inference.js";
 import {
+  findExhaustedManagedAiAgentIds,
   isManagedAiAgentProviderExhausted,
   isManagedAiBudgetExhaustedMessage,
 } from "../services/managed-ai-exhaustion.js";
@@ -162,6 +165,7 @@ describe("managed AI provider exhaustion & migration", () => {
       models: [{ id: "default", label: "Starter Default" }],
     };
     prepareError = null;
+    await db.delete(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
     await db.delete(agents).where(eq(agents.companyId, companyId));
     await db.delete(connectionGrants).where(eq(connectionGrants.companyId, companyId));
     await db.delete(toolConnections).where(eq(toolConnections.companyId, companyId));
@@ -474,5 +478,75 @@ describe("managed AI provider exhaustion & migration", () => {
     } finally {
       await db.delete(plugins).where(eq(plugins.id, unusedPluginId));
     }
+  });
+
+  it("does not migrate managed agents whose older exhaustion failure was cleared by a newer successful run or healthy live catalog", async () => {
+    const workerManager = createMockWorkerManager();
+    const providers = await aiProviderPluginService(db, workerManager).listProviders({ companyId });
+    const managed = providers.find((p) => p.pluginKey === pluginKey);
+    expect(managed?.managedConnection).toBeDefined();
+
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Restored Agent",
+      role: "engineer",
+      adapterType: "opencode_local",
+      adapterConfig: { model: "paperclip/default" },
+      runtimeConfig: {
+        aiConnection: {
+          mode: "shared",
+          provider: managed!.managedConnection!.provider,
+          method: managed!.managedConnection!.method,
+          connectionId: managed!.managedConnection!.connectionId,
+          grantId: managed!.managedConnection!.grantId,
+        },
+      },
+      createdByUserId: userId,
+    });
+
+    const earlier = new Date("2026-01-01T00:00:00.000Z");
+    const later = new Date("2026-01-01T01:00:00.000Z");
+
+    // 1. Only a failed exhaustion run exists -> DB fallback identifies the agent when no worker manager is given,
+    //    but a healthy live catalog (budgetExhausted: false) authoritatively clears it.
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      status: "failed",
+      errorCode: CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
+      createdAt: earlier,
+      finishedAt: earlier,
+    });
+
+    const exhaustedWithoutLive = await findExhaustedManagedAiAgentIds(db, companyId);
+    expect([...exhaustedWithoutLive]).toEqual([agentId]);
+
+    catalogState = {
+      available: true,
+      budgetExhausted: false,
+      defaultModel: "default",
+      models: [{ id: "default", label: "Starter Default" }],
+    };
+    const clearedByLiveCatalog = await findExhaustedManagedAiAgentIds(db, companyId, {
+      pluginWorkerManager: workerManager,
+    });
+    expect([...clearedByLiveCatalog]).toEqual([]);
+
+    // 2. A newer succeeded run clears the older exhaustion failure even without a live worker catalog check.
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      status: "succeeded",
+      createdAt: later,
+      finishedAt: later,
+    });
+
+    const clearedByNewerSuccess = await findExhaustedManagedAiAgentIds(db, companyId);
+    expect([...clearedByNewerSuccess]).toEqual([]);
   });
 });

@@ -574,13 +574,30 @@ function OnboardingWizardInner({
     string | null
   >((saved?.createdCompanyPrefix as string) ?? null);
   const [createdAgentId, setCreatedAgentId] = useState<string | null>((saved?.createdAgentId as string) ?? null);
-  const [setupAgentId, setSetupAgentId] = useState<string | null>((saved?.setupAgentId as string) ?? null);
+  const [setupAgentId, setSetupAgentIdState] = useState<string | null>((saved?.setupAgentId as string) ?? null);
+  const setupAgentIdRef = useRef<string | null>(setupAgentId);
+  setupAgentIdRef.current = setupAgentId;
+  const setSetupAgentId = (
+    next: string | null | ((current: string | null) => string | null),
+  ) => {
+    if (typeof next === "function") {
+      setSetupAgentIdState((current) => {
+        const resolved = next(current);
+        setupAgentIdRef.current = resolved;
+        return resolved;
+      });
+    } else {
+      setupAgentIdRef.current = next;
+      setSetupAgentIdState(next);
+    }
+  };
   const [setupPrepared, setSetupPrepared] = useState(false);
   const [setupError, setSetupError] = useState(false);
   const [setupAttempt, setSetupAttempt] = useState(0);
   const preparingSetup = useRef(new Set<string>());
   const earlySetupTried = useRef(new Set<string>());
   const [restoredSetup, setRestoredSetup] = useState<Agent | null>(null);
+  const setupCreationRef = useRef<Promise<unknown>>(Promise.resolve());
   const setupSave = useRef<Promise<unknown>>(Promise.resolve());
 
   const routeCompanyIdRef = useRef<string | null>(null);
@@ -1335,13 +1352,13 @@ function OnboardingWizardInner({
   useEffect(() => {
     if (step !== 3 || !createdCompanyId || !adapterRegistryLoaded || setupAgentId || createdAgentId
       || setupPrepared || preparingSetup.current.has(createdCompanyId) || earlySetupTried.current.has(createdCompanyId)
-      || setupError || mobileDesktopHandoffAvailable || isManagedHarnessAutoOnboarding
+      || setupError || mobileDesktopHandoffAvailable || isManagedHarnessAutoOnboarding || isManagedAutoAssignLoading
       || shouldSkipEarlyOnboardingSetupDraft({ isFreeInferenceOnboarding, onboardingVariantPending })) return;
     const companyId = createdCompanyId;
     earlySetupTried.current.add(companyId);
     preparingSetup.current.add(companyId);
     const id = createUuid();
-    void (async () => {
+    const creation = (async () => {
       if ((await agentsApi.list(companyId)).some(agent => agent.status !== "terminated")) return null;
       const provisionalAdapter = disabledTypes.has("process") ? recommendedAdapters[0]?.type : "process";
       if (!provisionalAdapter || !stillTheSameCompany(companyId) || mobileDesktopHandoffAvailableRef.current) return null;
@@ -1366,7 +1383,8 @@ function OnboardingWizardInner({
       preparingSetup.current.delete(companyId);
       setSetupAttempt(attempt => attempt + 1);
     });
-  }, [step, createdCompanyId, adapterRegistryLoaded, setupAgentId, createdAgentId, setupPrepared, setupError, mobileDesktopHandoffAvailable, isFreeInferenceOnboarding, onboardingVariantPending, isManagedHarnessAutoOnboarding]);
+    setupCreationRef.current = creation;
+  }, [step, createdCompanyId, adapterRegistryLoaded, setupAgentId, createdAgentId, setupPrepared, setupError, mobileDesktopHandoffAvailable, isFreeInferenceOnboarding, onboardingVariantPending, isManagedHarnessAutoOnboarding, isManagedAutoAssignLoading]);
 
   useEffect(() => {
     if (step !== 4 || !createdCompanyId || !agentName.trim() || !adapterRegistryLoaded
@@ -1377,7 +1395,7 @@ function OnboardingWizardInner({
     preparingSetup.current.add(companyId);
     const id = setupAgentId ?? createUuid();
     let restoring = Boolean(setupAgentId);
-    void (async () => {
+    setupCreationRef.current = (async () => {
       if (!setupAgentId) {
         // Only a persisted setup ID identifies an unfinished record for reuse.
         const sameName = (await agentsApi.list(companyId)).filter(agent =>
@@ -2299,10 +2317,12 @@ function OnboardingWizardInner({
         return;
       }
 
+      await setupCreationRef.current.catch(() => {});
       await setupSave.current.catch(() => {});
       if (!isCurrent()) return;
+      const resolvedSetupAgentId = setupAgentIdRef.current;
       const hire = await agentsApi.hire(companyId, {
-        ...(setupAgentId ? { setupAgentId } : {}),
+        ...(resolvedSetupAgentId ? { setupAgentId: resolvedSetupAgentId } : {}),
         name: hireName,
         appearance: agentAppearance,
         role: agentRole,

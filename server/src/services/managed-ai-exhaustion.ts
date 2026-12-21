@@ -52,6 +52,8 @@ export interface ManagedAiPluginCompanyState {
   hasNonManagedAiConnection: boolean;
   /** Plugin keys backing active `managedAgents` whose live catalog currently reports `budgetExhausted === true`. */
   exhaustedPluginKeys: Set<string>;
+  /** Plugin keys backing active `managedAgents` whose live catalog explicitly reported healthy (`available && !budgetExhausted`). */
+  liveHealthyPluginKeys: Set<string>;
 }
 
 /**
@@ -75,6 +77,7 @@ export async function inspectManagedAiPluginCompanyState(
     agentPluginKeyById: new Map(),
     hasNonManagedAiConnection: false,
     exhaustedPluginKeys: new Set(),
+    liveHealthyPluginKeys: new Set(),
   };
   if (typeof (db as { select?: unknown }).select !== "function" || companyAgents.length === 0) {
     return empty;
@@ -146,6 +149,7 @@ export async function inspectManagedAiPluginCompanyState(
       agentPluginKeyById: new Map(),
       hasNonManagedAiConnection,
       exhaustedPluginKeys: new Set(),
+      liveHealthyPluginKeys: new Set(),
     };
   }
 
@@ -163,6 +167,7 @@ export async function inspectManagedAiPluginCompanyState(
   }
 
   const exhaustedPluginKeys = new Set<string>();
+  const liveHealthyPluginKeys = new Set<string>();
   if (options.checkLiveExhaustion && options.pluginWorkerManager && usedManagedPluginKeys.size > 0) {
     try {
       const providers: AiProviderPluginSummary[] = await aiProviderPluginService(
@@ -170,8 +175,11 @@ export async function inspectManagedAiPluginCompanyState(
         options.pluginWorkerManager,
       ).listProviders({ companyId });
       for (const provider of providers) {
-        if (provider.budgetExhausted && usedManagedPluginKeys.has(provider.pluginKey)) {
+        if (!usedManagedPluginKeys.has(provider.pluginKey)) continue;
+        if (provider.budgetExhausted) {
           exhaustedPluginKeys.add(provider.pluginKey);
+        } else if (provider.available) {
+          liveHealthyPluginKeys.add(provider.pluginKey);
         }
       }
     } catch {
@@ -191,6 +199,7 @@ export async function inspectManagedAiPluginCompanyState(
     agentPluginKeyById,
     hasNonManagedAiConnection,
     exhaustedPluginKeys,
+    liveHealthyPluginKeys,
   };
 }
 
@@ -331,22 +340,30 @@ export async function findExhaustedManagedAiAgentIds(
   const managedIds = state.managedAgents.map((agent) => agent.id);
   if (managedIds.length > 0 && typeof (db as { select?: unknown }).select === "function") {
     try {
-      const [latestExhausted] = await db
-        .select({ agentId: heartbeatRuns.agentId })
+      const recentRuns = await db
+        .select({
+          agentId: heartbeatRuns.agentId,
+          status: heartbeatRuns.status,
+          errorCode: heartbeatRuns.errorCode,
+        })
         .from(heartbeatRuns)
         .where(
           and(
             eq(heartbeatRuns.companyId, companyId),
             inArray(heartbeatRuns.agentId, managedIds),
-            eq(heartbeatRuns.status, "failed"),
-            eq(heartbeatRuns.errorCode, CLOUD_TRIAL_EXHAUSTED_ERROR_CODE),
           ),
         )
-        .orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.createdAt))
-        .limit(1);
-      if (latestExhausted) {
-        const key = state.agentPluginKeyById.get(latestExhausted.agentId);
-        if (key) exhaustedKeys.add(key);
+        .orderBy(desc(heartbeatRuns.createdAt))
+        .limit(Math.max(managedIds.length * 4, 20));
+      const seenPlugins = new Set<string>();
+      for (const run of recentRuns) {
+        if (run.status === "queued" || run.status === "running") continue;
+        const key = state.agentPluginKeyById.get(run.agentId);
+        if (!key || seenPlugins.has(key) || state.liveHealthyPluginKeys.has(key)) continue;
+        seenPlugins.add(key);
+        if (run.status === "failed" && run.errorCode === CLOUD_TRIAL_EXHAUSTED_ERROR_CODE) {
+          exhaustedKeys.add(key);
+        }
       }
     } catch {
       // Ignore query failures in unit tests with partial DB mocks.

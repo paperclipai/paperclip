@@ -739,6 +739,9 @@ describe("OnboardingWizard managed AI harness", () => {
         adapterType: "opencode_local",
       }),
     );
+    // Must never race with early setup draft creation or pass an uncreated setupAgentId.
+    expect(mockAgentsCreate).not.toHaveBeenCalled();
+    expect(mockAgentsHire.mock.calls[0]?.[1]).not.toHaveProperty("setupAgentId");
     expect(findButton("Get started")).toBeDefined();
   });
 });
