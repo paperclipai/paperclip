@@ -88,6 +88,7 @@ export {
   DUPLEX_CHANNEL_EXIT_NOTIFICATION,
   encodeChannelBytes,
   decodeChannelBytes,
+  oauthBrokerErrorData,
   _resetIdCounter,
 } from "./protocol.js";
 
@@ -240,6 +241,23 @@ export type {
   WorkerToHostResponse,
   WorkerToHostNotifications,
   WorkerToHostNotificationName,
+  OAuthBrokerMcpRelayConfig,
+  OAuthBrokerInstanceIdentity,
+  OAuthBrokerStatusParams,
+  OAuthBrokerStatusResult,
+  OAuthBrokerStartAuthorizationParams,
+  OAuthBrokerAuthorizationHandoff,
+  OAuthBrokerStartAuthorizationResult,
+  OAuthBrokerStartMcpOAuthRelaySessionParams,
+  OAuthBrokerStartMcpOAuthRelaySessionResult,
+  OAuthBrokerClaimCredentialsParams,
+  OAuthBrokerCredentialsPayload,
+  OAuthBrokerMcpRelayCallbackPayload,
+  OAuthBrokerClaimCredentialsResult,
+  OAuthBrokerRefreshCredentialsParams,
+  OAuthBrokerRevokeTokenParams,
+  OAuthBrokerRevokeTokenResult,
+  OAuthBrokerErrorData,
 } from "./protocol.js";
 
 // Plugin context and all client interfaces
