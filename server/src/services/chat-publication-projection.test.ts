@@ -63,6 +63,24 @@ describe("chat publication projection", () => {
     expect(projected).not.toContain("javascript:");
   });
 
+  it("keeps text between adjacent Markdown links and autolinks intact", () => {
+    expect(
+      projectSafeChatPublicationText(
+        "[A](https://example.com/a?token=secret)・[B](https://example.com/b)、<https://example.com/c?sig=1>/[D](https://example.com/d)",
+      ),
+    ).toBe(
+      "[A](https://example.com/a)・[B](https://example.com/b)、<https://example.com/c>/[D](https://example.com/d)",
+    );
+    expect(
+      projectSafeChatPublicationText(
+        "See https://example.com/x?token=secret[next](https://example.com/y#private)",
+      ),
+    ).toBe("See https://example.com/x[next](https://example.com/y)");
+    expect(
+      projectSafeChatPublicationText("A\uE0000\uE001B [C](https://example.com/c)"),
+    ).toBe("A0B [C](https://example.com/c)");
+  });
+
   it("accepts only public HTTPS display links", () => {
     expect(sanitizeExternalChatUrl("https://example.com/path?q=secret#part")).toBe(
       "https://example.com/path",
