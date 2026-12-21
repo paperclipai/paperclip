@@ -135,3 +135,40 @@ it("admits installed OpenCode only for its exact reviewed model, case and source
   expect(() => assertChatCatalogFingerprintLane({ ...lane, profile: { ...lane.profile, provider: "codex" } }, {}, [])).toThrow();
   expect(() => assertChatCatalogFingerprintLane({ ...lane, scenarioId: "tasks.create-backlog" }, { PAPERCLIP_RUNNER_E2E_INSTALLED_CLI: "/candidate" }, [])).toThrow();
 });
+
+it("ignores nearby JSX compiler settings when binding executable imports", () => {
+  const f = fixture();
+  f.write("selected.ts", 'export { value } from "./View.js";');
+  f.write("View.tsx", 'export const value = <div />;');
+  f.write("tsconfig.json", JSON.stringify({ compilerOptions: { jsx: "react-jsx", jsxImportSource: "alternate-ui" } }));
+  const result = fingerprintChatDependencyClosure({ root: f.root, entries: ["selected.ts"], selected: {} });
+  expect(result.sources.map(source => source.file)).toEqual(["selected.ts", "View.tsx"]);
+});
+
+it("keeps JS parsing for typed MTS dependencies and recovers after a failed batch", () => {
+  const f = fixture();
+  f.write("selected.ts", 'export { value } from "./typed.mts";');
+  f.write("typed.mts", "export const value: number = 1;");
+  expect(f.fingerprint).toThrow();
+  f.write("typed.mts", "export const value = 1;");
+  const first = f.fingerprint();
+  f.write("typed.mts", "export const value = 2;");
+  expect(f.fingerprint()).not.toBe(first);
+});
+
+it("preserves depth-first reviewed resolution order across batched discovery", async () => {
+  const { createHash } = await import("node:crypto");
+  const f = fixture();
+  const body = "export const load = (name: string) => import(name);";
+  for (const name of ["first.ts", "second.ts", "nested.ts"]) f.write(name, body);
+  f.write("selected.ts", 'export { load as first } from "./first.js"; export { load as second } from "./second.js";');
+  const sourceSha256 = createHash("sha256").update(body).digest("hex");
+  const result = fingerprintChatDependencyClosure({ root: f.root, entries: ["selected.ts"], selected: {},
+    reviewedDynamicResolutions: {
+      "first.ts": { sourceSha256, resolution: "first", dependencies: ["nested.ts"] },
+      "nested.ts": { sourceSha256, resolution: "nested", dependencies: [] },
+      "second.ts": { sourceSha256, resolution: "second", dependencies: [] },
+    } });
+  expect(result.resolvedDynamicImports.map(row => row.resolution)).toEqual(["first", "nested", "second"]);
+  expect(result.unknownDynamicImports).toEqual([]);
+});
