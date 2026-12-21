@@ -91,7 +91,17 @@ describe("chat publication projection", () => {
       projectSafeChatPublicationText(
         "[A](https://example.com/p_(x)?sig=secret) and [B](https://example.com/p_(y)/z#frag)",
       ),
-    ).toBe("[A](https://example.com/p_(x) and [B](https://example.com/p_(y)/z");
+    ).toBe(
+      "[A](https://example.com/p_(x)) and [B](https://example.com/p_(y)/z)",
+    );
+    expect(
+      projectSafeChatPublicationText(
+        "[A](https://example.com/a)'?sig=secret and [B](https://example.com/p_((x)))?sig=secret",
+      ),
+    ).toBe("[A](https://example.com/a)' and [B](https://example.com/p_((x)))");
+    expect(
+      projectSafeChatPublicationText("Did you read [it](https://example.com/a)?"),
+    ).toBe("Did you read [it](https://example.com/a)?");
   });
 
   it("accepts only public HTTPS display links", () => {

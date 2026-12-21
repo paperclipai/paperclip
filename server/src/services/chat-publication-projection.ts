@@ -61,13 +61,14 @@ const HTML_ATTR_RE =
 const CONNECTION_STRING_RE =
   /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqps?|ftp|sftp):\/\/[^\s<>()]+/gi;
 
-const MARKDOWN_LINK_RE = /\[([^\]\r\n]{1,500})\]\(([^)\r\n]+)\)/g;
+const MARKDOWN_LINK_RE =
+  /\[([^\]\r\n]{1,500})\]\(((?:[^()\r\n]|\([^()\r\n]*\))+)\)/g;
 const AUTOLINK_RE = /<(https?:\/\/[^\s<>]+)>/gi;
 const LINK_SLOT_OPEN = "\uE000";
 const LINK_SLOT_CLOSE = "\uE001";
 const LINK_SLOT_CHARS_RE = /[\uE000\uE001]/g;
 const LINK_SLOT_RE = /\uE000(\d+)\uE001/g;
-const LINK_SLOT_TAIL_RE = /\uE000(\d+)\uE001([^\s<>"'`\uE000\uE001]*)/g;
+const LINK_SLOT_TAIL_RE = /\uE000(\d+)\uE001([^\s\uE000\uE001]*)/g;
 const PLAIN_HTTP_URL_RE = /https?:\/\/[^\s<>"'`\uE000\uE001]+/gi;
 const UNSAFE_SCHEME_RE =
   /\b(?:javascript|data|file|vbscript|ssh):[^\s<>"'`)\]]+/gi;
@@ -243,7 +244,8 @@ function sanitizeUrls(input: string): string {
     (match, index: string, tail: string) => {
       if (!projectedLinks[Number(index)]?.markdown) return match;
       const cut = tail.search(/[?#]/);
-      return cut < 0 ? match : match.slice(0, match.length - tail.length + cut);
+      if (cut < 0 || /^[.,;:!?]+$/.test(tail.slice(cut))) return match;
+      return match.slice(0, match.length - tail.length + cut);
     },
   );
   output = output.replace(PLAIN_HTTP_URL_RE, (href) => {
