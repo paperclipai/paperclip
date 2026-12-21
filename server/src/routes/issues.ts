@@ -17866,6 +17866,81 @@ export function issueRoutes(
         }
       }
 
+      if (shouldCancelActiveRunForCancelledStatus) {
+        // Also cancel unstarted queued runs for this cancelled issue so they do
+        // not stay stuck in `/live-runs` indefinitely.
+        const queuedRuns = await db
+          .select({ id: heartbeatRuns.id })
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.companyId, existing.companyId),
+              eq(heartbeatRuns.status, "queued"),
+              isNull(heartbeatRuns.startedAt),
+              or(
+                eq(heartbeatRuns.issueId, existing.id),
+                sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${existing.id}`,
+              ),
+            ),
+          );
+        for (const queuedRun of queuedRuns) {
+          if (
+            queuedRun.id === interruptedRunId ||
+            queuedRun.id === cancelledStatusRunId
+          ) {
+            continue;
+          }
+          try {
+            const cancelled = await heartbeat.cancelRun(
+              queuedRun.id,
+              "Cancelled because the issue was set to cancelled",
+              {
+                errorCode: "issue_cancelled",
+                eventMessage: "queued run cancelled because the issue was set to cancelled",
+                eventPayload: { issueId: existing.id },
+              },
+            );
+            if (cancelled) {
+              await logActivity(db, {
+                companyId: cancelled.companyId,
+                actorType: actor.actorType,
+                actorId: actor.actorId,
+                agentId: actor.agentId,
+                runId: actor.runId,
+                agentApiKeyId: actor.agentApiKeyId,
+                action: "heartbeat.cancelled",
+                entityType: "heartbeat_run",
+                entityId: cancelled.id,
+                issueId: existing.id,
+                details: {
+                  agentId: cancelled.agentId,
+                  source: "issue_status_cancelled",
+                  issueId: existing.id,
+                },
+              });
+            }
+          } catch (err) {
+            logger.warn(
+              { err, issueId: existing.id, runId: queuedRun.id },
+              "failed to cancel queued run for cancelled issue",
+            );
+            await logActivity(db, {
+              companyId: existing.companyId,
+              actorType: actor.actorType,
+              actorId: actor.actorId,
+              agentId: actor.agentId,
+              runId: actor.runId,
+              agentApiKeyId: actor.agentApiKeyId,
+              action: "heartbeat.cancel_failed",
+              entityType: "heartbeat_run",
+              entityId: queuedRun.id,
+              issueId: existing.id,
+              details: { source: "issue_status_cancelled", issueId: existing.id },
+            });
+          }
+        }
+      }
+
       if (req.body.assigneeAgentId !== undefined) {
         await retainBacklogHumanAssignment(db, issue, actor);
       }

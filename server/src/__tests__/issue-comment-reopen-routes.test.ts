@@ -3216,6 +3216,49 @@ describe("issue comment reopen routes", () => {
     );
   });
 
+  it("cancels unstarted queued runs when an issue is set to cancelled", async () => {
+    const issue = {
+      ...makeIssue("todo"),
+      executionRunId: null,
+    };
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.update.mockImplementation(
+      async (_id: string, patch: Record<string, unknown>) => ({
+        ...issue,
+        ...patch,
+      }),
+    );
+    mockDbSelectWhere.mockReturnValueOnce({
+      orderBy: mockDbSelectOrderBy,
+      for: async () => [{ id: "comment-1" }],
+      then: (
+        onFulfilled: (rows: unknown[]) => unknown,
+        onRejected?: (reason: unknown) => unknown,
+      ) => Promise.resolve([{ id: "queued-run-1" }]).then(onFulfilled, onRejected),
+    });
+    mockHeartbeatService.cancelRun.mockResolvedValue({
+      id: "queued-run-1",
+      companyId: "company-1",
+      agentId: "22222222-2222-4222-8222-222222222222",
+      status: "cancelled",
+    });
+
+    const res = await request(await installActor(createApp()))
+      .patch("/api/issues/11111111-1111-4111-8111-111111111111")
+      .send({ status: "cancelled" });
+
+    expect(res.status).toBe(200);
+    expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
+      "queued-run-1",
+      "Cancelled because the issue was set to cancelled",
+      expect.objectContaining({
+        errorCode: "issue_cancelled",
+        eventMessage: "queued run cancelled because the issue was set to cancelled",
+        eventPayload: { issueId: "11111111-1111-4111-8111-111111111111" },
+      }),
+    );
+  });
+
   it("does not cancel active runs when an issue is marked done", async () => {
     const issue = {
       ...makeIssue("in_progress"),

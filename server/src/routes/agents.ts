@@ -6495,13 +6495,32 @@ function inlineAgentFileMimeType(filename: string): string | null {
       });
       return;
     }
-    const agent = await svcLifecycle.resumeAgent(id);
+    // Ready agents stuck in `error` (for example after a transient provider 429/402/502)
+    // cannot transition via lifecycle `resume`, which is a no-op when already `ready`.
+    const clearingReadyError =
+      existing.lifecycleState === "ready" && existing.status === "error";
+    const agent = clearingReadyError
+      ? await svc.clearError(id)
+      : await svcLifecycle.resumeAgent(id);
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
       return;
     }
 
     const actor = getActorInfo(req);
+    if (clearingReadyError) {
+      await logActivity(db, {
+        companyId: agent.companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "agent.error_cleared",
+        entityType: "agent",
+        entityId: agent.id,
+      });
+    }
     await logActivity(db, {
       companyId: agent.companyId,
       actorType: actor.actorType,
