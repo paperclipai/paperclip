@@ -95,6 +95,42 @@ it("sends interrupted setup to Runtime when its existing binding lost access", a
   }
 });
 
+it("completes saved setup when a later assignment supersedes the verification exchange", async () => {
+  const previous = endedConnection.binding!;
+  const binding = { ...previous, connected: true, wakeVerified: true, routine: {
+    ...previous.routine!, verified: true, lastExchange: {
+      ...previous.routine!.lastExchange!, id: "assignment-exchange", kind: "mailbox_updated" as const,
+      status: "accepted" as const, acknowledgedAt: null, expiresAt: "2099-01-01T00:00:00Z",
+    },
+  } };
+  vi.mocked(grokBotApi.connection).mockResolvedValue({ ...endedConnection, binding });
+  vi.mocked(grokBotApi.resume).mockResolvedValue({ binding, approvalId: null,
+    agent: { id: agentId, name: "Night Shift", botName: "Night Shift", role: "general", status: "active", reportsTo: null } });
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const close = vi.fn();
+  const done = () => Array.from(document.body.querySelectorAll("button")).find(button => button.textContent === "Done");
+  try {
+    await act(async () => { root.render(<QueryClientProvider client={cache}><Dialog open><DialogContent>
+      <GrokBotSetup companyId={companyId} companyName="Paperclip" onBack={vi.fn()} onClose={close} />
+    </DialogContent></Dialog></QueryClientProvider>); });
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(done()?.disabled).toBe(false);
+    });
+    await act(async () => { done()!.click(); });
+    expect(close).toHaveBeenCalledOnce();
+    expect(grokBotApi.verify).not.toHaveBeenCalled();
+  } finally {
+    act(() => root.unmount());
+    cache.clear();
+    container.remove();
+    vi.clearAllMocks();
+  }
+});
+
 it.each(["acknowledged", "accepted"] as const)("verifies again after %s delivery and reuses the ID after a lost response", async firstStatus => {
   const lastRoutine = endedConnection.binding!.routine!;
   const routineResult = (id: string, status: "acknowledged" | "accepted") => {

@@ -28,9 +28,9 @@ export function GrokBotSetupContent(p: GrokBotSetupContentProps) {
   const pairingCodeId = useId();
   const binding = p.connection?.binding;
   const routine = binding?.routine;
-  const exchange = routine?.lastExchange;
-  const delivered = !p.awaitingVerification && (exchange?.status === "accepted" || exchange?.status === "acknowledged");
-  const replied = !p.awaitingVerification && !!routine?.verified && exchange?.status === "acknowledged";
+  const exchange = routine?.lastExchange?.kind === "verify" ? routine.lastExchange : null;
+  const replied = binding?.connected && !p.awaitingVerification && !!routine?.verified;
+  const delivered = replied || !p.awaitingVerification && (exchange?.status === "accepted" || exchange?.status === "acknowledged");
   const ready = binding?.connected && replied && p.connection?.agentLifecycleState === "ready" && !!p.connection.canConfigureConnection && !routine?.recoveryNeeded;
   const pending = p.awaitingVerification || exchange && ["prepared", "sending", "accepted"].includes(exchange.status) && Date.parse(exchange.expiresAt) > Date.now();
   const nextDisabled = p.busy || p.loading || p.accessEnded || !!p.approvalHref
