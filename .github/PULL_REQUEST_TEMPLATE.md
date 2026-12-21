@@ -64,6 +64,17 @@
 
 -
 
+**Shared UI updates**
+
+Required for changes to shared layout, styling, or update behavior. Replace this text with your answer. For other changes, remove this prompt.
+
+<!--
+  What triggers the update and how often? Which regions must change?
+  Why does the work stay about the same as unrelated content grows?
+  Justify any growth. If the scope is uncertain, compare small and large
+  cases locally and report the results per rules/ui-style-cost.mdc.
+-->
+
 ## Risks
 
 <!--
