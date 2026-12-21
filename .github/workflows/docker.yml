@@ -341,6 +341,9 @@ jobs:
         with:
           node-version-file: .nvmrc
 
+      - name: Compute lowercase image namespace
+        id: image-ns
+        run: echo "name=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
       - name: Login to GitHub Container Registry
         uses: docker/login-action@v4
         with:
@@ -393,7 +396,7 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
           DIRECTORY: ${{ runner.temp }}/merge-group-image
-          IMAGE_NAME: ghcr.io/${{ github.repository }}
+          IMAGE_NAME: ghcr.io/${{ steps.image-ns.outputs.name }}
           BEFORE: ${{ github.event.before }}
           RUNNER_INPUTS_DIGEST: ${{ needs.runner_image.outputs.inputs_digest }}
         run: |
@@ -579,8 +582,8 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
-          IMAGE_NAME: ghcr.io/${{ github.repository }}
-          CACHE_REF: ghcr.io/${{ github.repository }}:buildcache-${{ matrix.arch }}
+          IMAGE_NAME: ghcr.io/${{ steps.image-ns.outputs.name }}
+          CACHE_REF: ghcr.io/${{ steps.image-ns.outputs.name }}:buildcache-${{ matrix.arch }}
           PLATFORM: ${{ matrix.platform }}
           RUNNER_IMAGE_MODE: ${{ needs.runner_image.outputs.mode }}
           TOOLS_EPOCH: ${{ steps.tools-epoch.outputs.epoch }}
@@ -595,7 +598,7 @@ jobs:
         timeout-minutes: 1
         continue-on-error: true
         env:
-          IMAGE_NAME: ghcr.io/${{ github.repository }}
+          IMAGE_NAME: ghcr.io/${{ steps.image-ns.outputs.name }}
           PLATFORM: ${{ matrix.platform }}
           PID_FILE: ${{ runner.temp }}/pid1-prewarm.pid
           LOG_FILE: ${{ runner.temp }}/pid1-prewarm.log
@@ -622,7 +625,7 @@ jobs:
           # By digest, not by tag: two runners cannot each push the same tag
           # and end up with a manifest list. Each leg publishes an untagged
           # image and `merge` names them together.
-          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=ghcr.io/${{ steps.image-ns.outputs.name }},push-by-digest=true,name-canonical=true,push=true
           # Registry-backed BuildKit cache instead of type=gha: the Actions
           # cache is capped at 10GB per repo, and two multi-arch mode=max jobs
           # evict each other, so most builds ran effectively cold. The cache
@@ -631,7 +634,7 @@ jobs:
           #
           # Per-arch refs now the legs are separate runners: a shared ref would
           # have each leg overwrite the other's cache on every build.
-          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache-${{ matrix.arch }}
+          cache-from: type=registry,ref=ghcr.io/${{ steps.image-ns.outputs.name }}:buildcache-${{ matrix.arch }}
           cache-to: ${{ steps.cache-policy.outputs.cache_to }}
           labels: |
             ${{ steps.meta.outputs.labels }}
@@ -665,7 +668,7 @@ jobs:
         env:
           # Through the environment, not interpolated into the script body.
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
-          IMAGE_NAME: ghcr.io/${{ github.repository }}
+          IMAGE_NAME: ghcr.io/${{ steps.image-ns.outputs.name }}
           PLATFORM: ${{ matrix.platform }}
           PID_FILE: ${{ runner.temp }}/pid1-prewarm.pid
         run: |
@@ -855,6 +858,9 @@ jobs:
           GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
         run: node scripts/watch-release-source.mjs --check-proof
 
+      - name: Compute lowercase image namespace
+        id: image-ns
+        run: echo "name=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
       - name: Create manifest list and push
         working-directory: /tmp/digests
         env:
@@ -863,7 +869,7 @@ jobs:
           set -euo pipefail
           docker buildx imagetools create \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            $(printf 'ghcr.io/${{ github.repository }}@sha256:%s ' *)
+            $(printf 'ghcr.io/${{ steps.image-ns.outputs.name }}@sha256:%s ' *)
 
       # The orphan-reaping probe ran in each build leg against the digest that
       # leg pushed; /tmp/digests holds only probed digests. Pulling the image
@@ -922,9 +928,12 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Compute lowercase image namespace
+        id: image-ns
+        run: echo "name=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
       - name: Converge the channel tags onto the current npm canary
         env:
-          IMAGE: ghcr.io/${{ github.repository }}
+          IMAGE: ghcr.io/${{ steps.image-ns.outputs.name }}
           GH_TOKEN: ${{ github.token }}
         run: |
           current="$(curl -fsS "https://registry.npmjs.org/-/package/@paperclipai%2Fdb/dist-tags" | jq -er .canary)"
