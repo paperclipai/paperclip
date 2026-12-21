@@ -752,8 +752,28 @@ impl ExternalCommandExecutor {
     }
 
     fn apply_tool_result(&mut self, payload: &Value) -> Result<Value, DurableRunnerError> {
-        let result: ToolResult = serde_json::from_value(payload.clone())
+        let mut result: ToolResult = serde_json::from_value(payload.clone())
             .map_err(|_| invalid("Dot semantic result is invalid"))?;
+        // OpenAPI schemas document fields such as projectGitAuthorization.
+        // Redact those documents before recording a replayable receipt. Otherwise
+        // the outbox correctly rejects a changed schema as a protocol mismatch.
+        // Keep operation IDs, bindings and completion contracts under the usual
+        // durable identity checks.
+        if result.operation_id == "search_api" && !result.is_error {
+            if let Some(entries) = result
+                .result
+                .get_mut("results")
+                .and_then(Value::as_array_mut)
+            {
+                for entry in entries {
+                    for key in ["parameters", "requestBody", "responses"] {
+                        if let Some(document) = entry.get_mut(key) {
+                            *document = crate::durable::sanitize_value(document);
+                        }
+                    }
+                }
+            }
+        }
         let state = self
             .state
             .as_mut()
@@ -1155,7 +1175,7 @@ mod tests {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let now = crate::durable::current_unix_ms().unwrap();
-        let tools = ["save_report", "paperclip_finish"]
+        let tools = ["save_report", "paperclip_finish", "search_api"]
             .into_iter()
             .map(|name| AuthorizedTool {
                 operation_id: name.into(),
@@ -1224,6 +1244,57 @@ mod tests {
             operation("accept-1", "accept", json!({})),
         );
     }
+
+    #[test]
+    fn grok_catalog_search_settles_once_with_redacted_openapi_schema() {
+        let dir = TestDirectory::new();
+        let mut executor = prepared_codec(dir.path(), ExternalProviderCodec::Grok);
+        accept(&mut executor);
+        let search = operation(
+            "search-1",
+            "tool",
+            json!({"name":"search_api","arguments":{"query":"POST create issue","limit":10}}),
+        );
+        call(&mut executor, "external_provider.operation", search.clone());
+        let result = json!({
+            "callId":"search-1","operationId":"search_api","isError":false,
+            "result":{"results":[{
+                "operationId":"POST /api/issues/{id}/interactions",
+                "requestBody":{"content":{"application/json":{"schema":{"properties":{
+                    "projectGitAuthorization":{"type":"object","example":"private-example"},
+                    "label":{"type":"string"}
+                }}}}}
+            }]}
+        });
+        call(&mut executor, "semantic_tool.result", result.clone());
+        call(&mut executor, "semantic_tool.result", result);
+        let events = executor.poll_events().unwrap();
+        let mut receipts = events.iter().filter(|e| {
+            e.event_type == "external_provider.operation_settled"
+                && e.payload["requestId"] == "search-1"
+        });
+        let event = receipts.next().unwrap();
+        assert!(receipts.next().is_none());
+        let config = config(dir.path());
+        let mut durable = crate::durable::DurableState::new(&config);
+        durable
+            .enqueue_event(
+                &config,
+                &event.event_type,
+                EventPriority::P0,
+                event.payload.clone(),
+            )
+            .unwrap();
+        let replay = call(&mut executor, "external_provider.operation", search);
+        let entry = &replay["result"]["results"][0];
+        assert_eq!(entry["operationId"], "POST /api/issues/{id}/interactions");
+        let properties =
+            &entry["requestBody"]["content"]["application/json"]["schema"]["properties"];
+        assert_eq!(properties["label"]["type"], "string");
+        assert_eq!(properties["projectGitAuthorization"], "[REDACTED]");
+        assert!(!event.payload.to_string().contains("private-example"));
+    }
+
     #[test]
     fn grok_identity_survives_recovery_and_revocation_without_claiming_remote_termination() {
         let dir = TestDirectory::new();
