@@ -98,7 +98,7 @@ const mockIssueApprovalService = vi.hoisted(() => ({
 
 const mockIssueService = vi.hoisted(() => ({
   list: vi.fn(),
-  getById: vi.fn(async () => null),
+  getById: vi.fn(async (_id: string): Promise<{ id: string; companyId: string; projectId: string | null } | null> => null),
 }));
 
 const mockSecretService = vi.hoisted(() => ({
