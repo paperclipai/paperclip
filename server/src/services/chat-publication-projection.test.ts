@@ -63,6 +63,43 @@ describe("chat publication projection", () => {
     expect(projected).not.toContain("javascript:");
   });
 
+  it("keeps prose between adjacent Markdown links intact", () => {
+    expect(
+      projectSafeChatPublicationText(
+        "[A](https://example.com/a)・[B](https://example.com/b)",
+      ),
+    ).toBe("[A](https://example.com/a)・[B](https://example.com/b)");
+    expect(
+      projectSafeChatPublicationText(
+        "[A](https://example.com/a)、[B](https://example.com/b) and <https://example.com/c>)[D](https://example.com/d)",
+      ),
+    ).toBe(
+      "[A](https://example.com/a)、[B](https://example.com/b) and <https://example.com/c>)[D](https://example.com/d)",
+    );
+    expect(
+      projectSafeChatPublicationText(
+        "[https://example.com/a](https://example.com/a)",
+      ),
+    ).toBe("[https://example.com/a](https://example.com/a)");
+    expect(
+      projectSafeChatPublicationText(
+        "[https://example.com/a?token=secret#frag](https://example.com/target)・[B](https://example.com/b)",
+      ),
+    ).toBe(
+      "[https://example.com/a](https://example.com/target)・[B](https://example.com/b)",
+    );
+    expect(
+      projectSafeChatPublicationText(
+        "https://example.com/a,<https://example.com/b>",
+      ),
+    ).toBe("https://example.com/a,<https://example.com/b>");
+    expect(
+      projectSafeChatPublicationText(
+        "https://example.com/a,[B](https://example.com/b)",
+      ),
+    ).toBe("https://example.com/a,[B](https://example.com/b)");
+  });
+
   it("accepts only public HTTPS display links", () => {
     expect(sanitizeExternalChatUrl("https://example.com/path?q=secret#part")).toBe(
       "https://example.com/path",

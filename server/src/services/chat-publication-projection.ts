@@ -63,7 +63,7 @@ const CONNECTION_STRING_RE =
 
 const MARKDOWN_LINK_RE = /\[([^\]\r\n]{1,500})\]\(([^)\r\n]+)\)/g;
 const AUTOLINK_RE = /<(https?:\/\/[^\s<>]+)>/gi;
-const PLAIN_HTTP_URL_RE = /https?:\/\/[^\s<>"'`]+/gi;
+const PLAIN_HTTP_URL_RE = /https?:\/\/[^\s<>"'`\u0000]+/gi;
 const UNSAFE_SCHEME_RE =
   /\b(?:javascript|data|file|vbscript|ssh):[^\s<>"'`)\]]+/gi;
 const HTML_UNSAFE_SCHEME_RE =
@@ -216,21 +216,34 @@ export function sanitizeExternalChatUrl(input: string): string | null {
 }
 
 function sanitizeUrls(input: string): string {
+  const protectedLinks: string[] = [];
+  const protectLink = (link: string): string => {
+    const token = `\u0000${protectedLinks.length}\u0000`;
+    protectedLinks.push(link);
+    return token;
+  };
+  const sanitizePlainUrl = (href: string): string => {
+    const trailing = href.match(/[.,;:!?]+$/)?.[0] ?? "";
+    const candidate = trailing ? href.slice(0, -trailing.length) : href;
+    return `${sanitizeExternalChatUrl(candidate) ?? "[link removed]"}${trailing}`;
+  };
+  const sanitizePlainUrls = (text: string): string =>
+    text.replace(PLAIN_HTTP_URL_RE, sanitizePlainUrl);
   let output = input.replace(
     MARKDOWN_LINK_RE,
     (_match, label: string, href: string) => {
+      const safeLabel = sanitizePlainUrls(label);
       const safeUrl = sanitizeExternalChatUrl(href);
-      return safeUrl ? `[${label}](${safeUrl})` : label;
+      return safeUrl ? protectLink(`[${safeLabel}](${safeUrl})`) : safeLabel;
     },
   );
   output = output.replace(AUTOLINK_RE, (_match, href: string) => {
     const safeUrl = sanitizeExternalChatUrl(href);
-    return safeUrl ? `<${safeUrl}>` : "[link removed]";
+    return safeUrl ? protectLink(`<${safeUrl}>`) : "[link removed]";
   });
-  output = output.replace(PLAIN_HTTP_URL_RE, (href) => {
-    const trailing = href.match(/[.,;:!?]+$/)?.[0] ?? "";
-    const candidate = trailing ? href.slice(0, -trailing.length) : href;
-    return `${sanitizeExternalChatUrl(candidate) ?? "[link removed]"}${trailing}`;
+  output = sanitizePlainUrls(output);
+  output = output.replace(/\u0000(\d+)\u0000/g, (_match, index: string) => {
+    return protectedLinks[Number(index)] ?? "";
   });
   return output.replace(UNSAFE_SCHEME_RE, "[link removed]");
 }
