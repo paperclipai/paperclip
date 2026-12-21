@@ -1857,7 +1857,10 @@ test("cancellation reaps a config process and its descendant that ignore SIGTERM
 });
 
 test("release verification workflows mint read-only GitHub App tokens on canonical master with github.token fallback", () => {
-  const pinnedAction = "uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0";
+  const pinnedActions = [
+    "uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0",
+    "uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0",
+  ];
   const cases = [
     { file: "cloud-readiness.yml", job: "admission", next: "verify", splitWrite: false, checksRead: false },
     { file: "cloud-readiness.yml", job: "source_verified", next: null, splitWrite: false, checksRead: false },
@@ -1874,7 +1877,10 @@ test("release verification workflows mint read-only GitHub App tokens on canonic
     const afterJob = workflow.split(`  ${job}:\n`)[1];
     assert.ok(afterJob, `missing job ${job} in ${file}`);
     const block = next ? afterJob.split(`\n  ${next}:\n`)[0] : afterJob;
-    assert.ok(block.includes(pinnedAction), `${file}/${job} must use pinned create-github-app-token`);
+    assert.ok(
+      pinnedActions.some((pinnedAction) => block.includes(pinnedAction)),
+      `${file}/${job} must use pinned create-github-app-token`,
+    );
     assert.match(block, /id: release_reader_config\n\s+if: .*github\.repository == 'paperclipai\/paperclip' && github\.repository_id == '1170821064' && github\.ref == 'refs\/heads\/master'/);
     assert.match(block, /app-id: \$\{\{ secrets\.RELEASE_CI_READER_APP_ID \}\}/);
     assert.match(block, /private-key: \$\{\{ secrets\.RELEASE_CI_READER_APP_PRIVATE_KEY \}\}/);
