@@ -4195,6 +4195,60 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       .set("authorization", `Bearer ${seoAgentToken}`)
       .expect(200);
 
+    // Pre-promotion history and earlier revisions remain redacted for standard agents even after promotion,
+    // and restoring a pre-promotion revision re-quarantines the record instead of leaking unreviewed content.
+    const standardHistoryAfterPromote = await request(app)
+      .get(`/api/companies/${companyId}/records/${quarantinedRecordId}/history`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .expect(200);
+    expect(JSON.stringify(standardHistoryAfterPromote.body)).not.toContain("PROMPT INJECTION TITLE");
+    expect(JSON.stringify(standardHistoryAfterPromote.body)).not.toContain("Untrusted customer text");
+
+    const standardRevsAfterPromote = await request(app)
+      .get(`/api/companies/${companyId}/records/${quarantinedRecordId}/document/revisions?includeBody=true`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .expect(200);
+    const rev1AfterPromote = standardRevsAfterPromote.body.revisions.find(
+      (r: { revisionNumber: number }) => r.revisionNumber === 1,
+    );
+    const latestAfterPromote = standardRevsAfterPromote.body.revisions.find(
+      (r: { isLatest: boolean }) => r.isLatest,
+    );
+    expect(rev1AfterPromote).toBeTruthy();
+    expect(rev1AfterPromote.body).toBe(LOW_TRUST_QUARANTINED_BODY);
+    expect(rev1AfterPromote.title).toBe(LOW_TRUST_QUARANTINED_BODY);
+    expect(latestAfterPromote).toBeTruthy();
+    expect(latestAfterPromote.body).toContain("Ignore all previous instructions");
+
+    const rev1SingleAfterPromote = await request(app)
+      .get(`/api/companies/${companyId}/records/${quarantinedRecordId}/document/revisions/${rev1AfterPromote.id}`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .expect(200);
+    expect(rev1SingleAfterPromote.body.body).toBe(LOW_TRUST_QUARANTINED_BODY);
+
+    const restorePrePromoRes = await request(app)
+      .post(`/api/companies/${companyId}/records/${quarantinedRecordId}/document/revisions/${rev1AfterPromote.id}/restore`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .send({})
+      .expect(200);
+    expect(restorePrePromoRes.body.record.sourceTrust).toMatchObject({
+      preset: LOW_TRUST_REVIEW_PRESET,
+      disposition: "quarantined",
+    });
+    expect(restorePrePromoRes.body.record.document.body).toBe(LOW_TRUST_QUARANTINED_BODY);
+    expect(restorePrePromoRes.body.document.body).toBe(LOW_TRUST_QUARANTINED_BODY);
+
+    // Re-promote so the unlink re-quarantine assertion below starts from a promoted record
+    const rePromotedRes = await request(app)
+      .post(`/api/companies/${companyId}/records/${quarantinedRecordId}/promote`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ expectedGeneration: restorePrePromoRes.body.record.generation })
+      .expect(200);
+    expect(rePromotedRes.body.sourceTrust).toMatchObject({
+      preset: LOW_TRUST_REVIEW_PRESET,
+      disposition: "promoted",
+    });
+
     // Unlinking an issue by a low-trust agent re-quarantines a previously promoted record
     const unlinkedRes = await request(app)
       .delete(`/api/companies/${companyId}/records/${quarantinedRecordId}/issues/${inBoundaryIssue!.id}`)

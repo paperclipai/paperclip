@@ -56,12 +56,15 @@ import {
   loadActiveColumnsForDatabase,
   upsertRecordDocumentInTx,
 } from "./records-hydrate.js";
-import { LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
+import { buildLowTrustSourceTrust, LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 import {
+  isUnreviewedPrePromotionTimestamp,
   redactQuarantinedDocumentSummary,
   redactQuarantinedHistoryChanges,
   resolveRecordWriteSourceTrust,
   shouldRedactQuarantinedRecordForActor,
+  shouldRedactRecordDocumentRevisionForActor,
+  shouldRedactRecordHistoryEntryForActor,
 } from "./trust-policy.js";
 
 // ---------------------------------------------------------------------------
@@ -816,7 +819,11 @@ export async function listRecordHistory(
       return diff;
     });
 
-    const finalChanges = shouldRedactQuarantinedRecordForActor(recordRow.sourceTrust, actor)
+    const finalChanges = shouldRedactRecordHistoryEntryForActor(
+      recordRow.sourceTrust,
+      change.createdAt,
+      actor,
+    )
       ? redactQuarantinedHistoryChanges(sanitizedChanges)
       : sanitizedChanges;
 
@@ -940,33 +947,48 @@ export async function listRecordDocumentRevisions(
   const hasMore = rows.length > limit;
   const pageRows = hasMore ? rows.slice(0, limit) : rows;
 
-  const redactRevisions = shouldRedactQuarantinedRecordForActor(recordRow.sourceTrust, actor);
+  const redactByRowId = new Map<string, boolean>();
+  for (const row of pageRows) {
+    redactByRowId.set(
+      row.id,
+      shouldRedactRecordDocumentRevisionForActor(
+        recordRow.sourceTrust,
+        row.createdAt,
+        docRow.latestRevisionId === row.id,
+        actor,
+      ),
+    );
+  }
+  const unredactedRows = pageRows.filter((row) => !redactByRowId.get(row.id));
   const reconstructedBodies =
-    includeBody && !redactRevisions
-      ? await reconstructDocumentRevisionBodiesInTx(db, docRow.id, pageRows)
+    includeBody && unredactedRows.length > 0
+      ? await reconstructDocumentRevisionBodiesInTx(db, docRow.id, unredactedRows)
       : null;
 
-  const revisions: RecordDocumentRevisionSummary[] = pageRows.map((row) => ({
-    id: row.id,
-    documentId: row.documentId,
-    revisionNumber: row.revisionNumber,
-    title: redactRevisions ? LOW_TRUST_QUARANTINED_BODY : (row.title ?? null),
-    format: row.format,
-    ...(includeBody
-      ? {
-          body: redactRevisions
-            ? LOW_TRUST_QUARANTINED_BODY
-            : (reconstructedBodies?.get(row.id) ?? row.body),
-        }
-      : {}),
-    bodyLength: redactRevisions ? LOW_TRUST_QUARANTINED_BODY.length : row.bodyLength,
-    changeSummary: redactRevisions ? null : (row.changeSummary ?? null),
-    createdByAgentId: row.createdByAgentId ?? null,
-    createdByUserId: row.createdByUserId ?? null,
-    createdByRunId: row.createdByRunId ?? null,
-    createdAt: row.createdAt.toISOString(),
-    isLatest: docRow.latestRevisionId === row.id,
-  }));
+  const revisions: RecordDocumentRevisionSummary[] = pageRows.map((row) => {
+    const redactRow = redactByRowId.get(row.id) ?? false;
+    return {
+      id: row.id,
+      documentId: row.documentId,
+      revisionNumber: row.revisionNumber,
+      title: redactRow ? LOW_TRUST_QUARANTINED_BODY : (row.title ?? null),
+      format: row.format,
+      ...(includeBody
+        ? {
+            body: redactRow
+              ? LOW_TRUST_QUARANTINED_BODY
+              : (reconstructedBodies?.get(row.id) ?? row.body),
+          }
+        : {}),
+      bodyLength: redactRow ? LOW_TRUST_QUARANTINED_BODY.length : row.bodyLength,
+      changeSummary: redactRow ? null : (row.changeSummary ?? null),
+      createdByAgentId: row.createdByAgentId ?? null,
+      createdByUserId: row.createdByUserId ?? null,
+      createdByRunId: row.createdByRunId ?? null,
+      createdAt: row.createdAt.toISOString(),
+      isLatest: docRow.latestRevisionId === row.id,
+    };
+  });
 
   const lastRow = pageRows[pageRows.length - 1];
   const nextCursor =
@@ -1048,7 +1070,13 @@ export async function getRecordDocumentRevision(
     throw notFound("Document revision not found");
   }
 
-  const redactRevision = shouldRedactQuarantinedRecordForActor(recordRow.sourceTrust, actor);
+  const isLatest = row.latestRevisionId === row.id;
+  const redactRevision = shouldRedactRecordDocumentRevisionForActor(
+    recordRow.sourceTrust,
+    row.createdAt,
+    isLatest,
+    actor,
+  );
   const bodies = redactRevision
     ? null
     : await reconstructDocumentRevisionBodiesInTx(db, row.documentId, [row]);
@@ -1069,7 +1097,7 @@ export async function getRecordDocumentRevision(
     createdByUserId: row.createdByUserId ?? null,
     createdByRunId: row.createdByRunId ?? null,
     createdAt: row.createdAt.toISOString(),
-    isLatest: row.latestRevisionId === row.id,
+    isLatest,
   };
 }
 
@@ -1134,6 +1162,7 @@ export async function restoreRecordDocumentRevision(
         body: documentRevisions.body,
         storageMode: documentRevisions.storageMode,
         baseRevisionNumber: documentRevisions.baseRevisionNumber,
+        createdAt: documentRevisions.createdAt,
       })
       .from(documentRevisions)
       .where(
@@ -1174,7 +1203,28 @@ export async function restoreRecordDocumentRevision(
     });
 
     const now = new Date();
-    const writeSourceTrust = resolveRecordWriteSourceTrust(actor);
+    const restoredPrePromotionTrust = isUnreviewedPrePromotionTimestamp(
+      recordRow.sourceTrust,
+      targetRev.createdAt,
+    )
+      ? buildLowTrustSourceTrust({
+          issueId: recordRow.sourceTrust?.sourceIssueId ?? null,
+          runId: recordRow.sourceTrust?.sourceRunId ?? null,
+          agentId: recordRow.sourceTrust?.originAgentId ?? null,
+        })
+      : null;
+    const writeSourceTrust = resolveRecordWriteSourceTrust(actor) ?? restoredPrePromotionTrust;
+    if (restoredPrePromotionTrust) {
+      await tx
+        .update(documents)
+        .set({
+          sourceTrust: restoredPrePromotionTrust,
+          updatedByUserId: actor?.userId ?? null,
+          updatedByAgentId: actor?.agentId ?? null,
+          updatedAt: now,
+        })
+        .where(eq(documents.id, upserted.documentId));
+    }
     const [updatedRow] = await tx
       .update(records)
       .set({

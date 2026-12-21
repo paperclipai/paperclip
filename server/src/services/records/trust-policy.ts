@@ -270,6 +270,43 @@ export function shouldRedactQuarantinedRecordForActor(
   return isHigherTrustAgentForQuarantineRedaction(actor);
 }
 
+/**
+ * Returns true when a historical record artifact (change event or non-latest
+ * document revision) predates or coincides with promotion of a low-trust
+ * record and therefore may still contain unreviewed pre-sanitization content.
+ */
+export function isUnreviewedPrePromotionTimestamp(
+  sourceTrust: SourceTrustMetadata | null | undefined,
+  createdAt: Date,
+): boolean {
+  if (!sourceTrust || sourceTrust.disposition !== "promoted") return false;
+  const promotedAtMs = sourceTrust.promotedAt ? Date.parse(sourceTrust.promotedAt) : Number.NaN;
+  if (Number.isNaN(promotedAtMs)) return true;
+  return createdAt.getTime() <= promotedAtMs;
+}
+
+export function shouldRedactRecordHistoryEntryForActor(
+  sourceTrust: SourceTrustMetadata | null | undefined,
+  entryCreatedAt: Date,
+  actor: RecordServiceActor | undefined,
+): boolean {
+  if (shouldRedactQuarantinedRecordForActor(sourceTrust, actor)) return true;
+  if (!isHigherTrustAgentForQuarantineRedaction(actor)) return false;
+  return isUnreviewedPrePromotionTimestamp(sourceTrust, entryCreatedAt);
+}
+
+export function shouldRedactRecordDocumentRevisionForActor(
+  sourceTrust: SourceTrustMetadata | null | undefined,
+  revisionCreatedAt: Date,
+  isLatest: boolean,
+  actor: RecordServiceActor | undefined,
+): boolean {
+  if (shouldRedactQuarantinedRecordForActor(sourceTrust, actor)) return true;
+  if (!isHigherTrustAgentForQuarantineRedaction(actor)) return false;
+  if (isLatest) return false;
+  return isUnreviewedPrePromotionTimestamp(sourceTrust, revisionCreatedAt);
+}
+
 export function redactQuarantinedRecordValues(
   rawValues: Readonly<Record<string, unknown>>,
   activeColumns: readonly RecordColumnRow[],
