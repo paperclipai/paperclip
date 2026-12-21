@@ -1,12 +1,13 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   detectLocalOpenCodeCliGeneration,
   isOpenCodeModelUnavailableText,
   openCodeCliGeneration,
   openCodeCliGenerationFromProbe,
+  openCodeCliVersionCacheSizeForTests,
   openCodeModelsArgs,
   openCodeRunArgs,
   parseOpenCodeCliVersion,
@@ -83,9 +84,17 @@ describe("detectLocalOpenCodeCliGeneration", () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     resetOpenCodeCliVersionCacheForTests();
     await fs.rm(root, { recursive: true, force: true });
   });
+
+  async function workspaceWithCli(name: string, versionLine: string): Promise<string> {
+    const workspace = path.join(root, name);
+    await fs.mkdir(path.join(workspace, "bin"), { recursive: true });
+    await fs.writeFile(path.join(workspace, "bin", "opencode"), `#!/bin/sh\necho "${versionLine}"\n`, { mode: 0o755 });
+    return workspace;
+  }
 
   async function fakeCli(name: string, script: string): Promise<string> {
     const commandPath = path.join(root, name);
@@ -119,6 +128,25 @@ describe("detectLocalOpenCodeCliGeneration", () => {
     await expect(detectLocalOpenCodeCliGeneration({ command, cwd: root, env: env() })).resolves.toBe(2);
     await expect(detectLocalOpenCodeCliGeneration({ command, cwd: root, env: env() })).resolves.toBe(2);
     expect((await fs.readFile(counter, "utf8")).trim().split("\n")).toHaveLength(1);
+  });
+
+  it("keeps a separate answer for each working folder of a relative command", async () => {
+    const v2Workspace = await workspaceWithCli("workspace-v2", "opencode v2.6.6");
+    const v1Workspace = await workspaceWithCli("workspace-v1", "1.19.6");
+    await expect(detectLocalOpenCodeCliGeneration({ command: "./bin/opencode", cwd: v2Workspace, env: env() })).resolves.toBe(2);
+    await expect(detectLocalOpenCodeCliGeneration({ command: "./bin/opencode", cwd: v1Workspace, env: env() })).resolves.toBe(1);
+  });
+
+  it("removes expired answers when the cache is read", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+    const first = await workspaceWithCli("workspace-first", "opencode v2.6.6");
+    const second = await workspaceWithCli("workspace-second", "opencode v2.6.6");
+    await detectLocalOpenCodeCliGeneration({ command: "./bin/opencode", cwd: first, env: env() });
+    expect(openCodeCliVersionCacheSizeForTests()).toBe(1);
+    vi.setSystemTime(new Date("2026-01-01T00:01:01.000Z"));
+    await detectLocalOpenCodeCliGeneration({ command: "./bin/opencode", cwd: second, env: env() });
+    expect(openCodeCliVersionCacheSizeForTests()).toBe(1);
   });
 
   it("does not cache a failed probe", async () => {
