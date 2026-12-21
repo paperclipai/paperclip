@@ -7,7 +7,7 @@ import type {
   PluginEnvironmentDriverDeclaration,
 } from "@paperclipai/shared";
 import {
-  environmentTaskResultSchema,
+  parseEnvironmentTaskResult,
   type PluginEnvironmentExecuteParams,
   type PluginEnvironmentExecuteResult,
   type PluginEnvironmentInteractiveSetupSession,
@@ -839,7 +839,6 @@ export async function describePluginEnvironmentTaskForPrewarm(input: {
       companyId: input.companyId,
       agentId: input.agentId,
       environmentId: input.environmentId,
-      projectId: input.projectId,
       providerLeaseId: input.providerLeaseId,
       workerProcessToken: worker.processToken ?? null,
     };
@@ -858,7 +857,7 @@ export async function describePluginEnvironmentTaskForPrewarm(input: {
         taskId: input.providerLeaseId,
         runId: null,
         agentId: input.agentId,
-        projectIds: input.projectId ? [input.projectId] : [],
+        projectIds: [],
         lease: {
           providerLeaseId: input.providerLeaseId,
           metadata: input.leaseMetadata,
@@ -870,7 +869,7 @@ export async function describePluginEnvironmentTaskForPrewarm(input: {
       undefined,
       input.onWorkerSettled,
     );
-    const parsed = environmentTaskResultSchema.parse(raw);
+    const parsed = parseEnvironmentTaskResult({ kind: "describe" }, input.providerLeaseId, raw);
     if (parsed.kind === "description") {
       cache.set(cacheKey, parsed);
     }

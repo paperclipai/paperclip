@@ -145,7 +145,7 @@ export class AgentPrewarmCoordinator {
   private readonly idleTtlMs: number;
   private readonly activeByUser = new Map<string, Map<string, ActivePrewarmEntry>>();
   private readonly inFlightByUser = new Map<string, Map<string, InFlightPrewarmEntry>>();
-  private readonly lastTriggeredAt = new Map<string, number>();
+  private readonly lastTriggeredAt = new Map<string, { ts: number; scopeSignature: string }>();
   private readonly lastRestartedAt = new Map<string, number>();
   private readonly recentStartsByUser = new Map<string, number[]>();
   private disposed = false;
@@ -163,13 +163,8 @@ export class AgentPrewarmCoordinator {
     return `${companyId}:${userId}`;
   }
 
-  private debounceKey(
-    companyId: string,
-    userId: string,
-    agentId: string,
-    scopeSignature: string,
-  ): string {
-    return `${companyId}:${userId}:${agentId}:${scopeSignature}`;
+  private debounceKey(companyId: string, userId: string, agentId: string): string {
+    return `${companyId}:${userId}:${agentId}`;
   }
 
   private pruneExpired(userKey: string, nowMs: number): void {
@@ -189,8 +184,8 @@ export class AgentPrewarmCoordinator {
 
   private pruneStaleDebounce(nowMs: number): void {
     if (this.lastTriggeredAt.size >= 256) {
-      for (const [key, ts] of this.lastTriggeredAt.entries()) {
-        if (nowMs - ts >= this.debounceMs) {
+      for (const [key, entry] of this.lastTriggeredAt.entries()) {
+        if (nowMs - entry.ts >= this.debounceMs) {
           this.lastTriggeredAt.delete(key);
         }
       }
@@ -335,8 +330,8 @@ export class AgentPrewarmCoordinator {
     idleTimer.unref?.();
 
     this.lastTriggeredAt.set(
-      this.debounceKey(input.companyId, input.userId, input.agentId, input.scopeSignature),
-      input.nowMs,
+      this.debounceKey(input.companyId, input.userId, input.agentId),
+      { ts: input.nowMs, scopeSignature: input.scopeSignature },
     );
     this.recordStart(userKey, input.nowMs);
 
@@ -448,31 +443,52 @@ export class AgentPrewarmCoordinator {
       };
     }
 
-    const dKey = this.debounceKey(input.companyId, input.userId, input.agentId, scopeSignature);
+    const dKey = this.debounceKey(input.companyId, input.userId, input.agentId);
     const inFlightEntry = this.inFlightByUser.get(userKey)?.get(input.agentId);
     if (inFlightEntry) {
       if (inFlightEntry.scopeSignature !== scopeSignature && !inFlightEntry.controller.signal.aborted) {
         this.cancel(input.companyId, input.userId, input.agentId);
       }
-      const lastRestartTs = this.lastRestartedAt.get(dKey);
-      const restartAllowed = lastRestartTs === undefined || nowMs - lastRestartTs >= this.debounceMs;
-      if (inFlightEntry.controller.signal.aborted && restartAllowed && !this.isRateLimited(userKey, nowMs)) {
-        this.lastRestartedAt.set(dKey, nowMs);
-        inFlightEntry.pendingRestart = {
-          companyId: input.companyId,
-          userId: input.userId,
-          agentId: input.agentId,
-          source,
-          projectId,
-          mentionedSkillKeys,
-          scopeSignature,
-        };
-        return {
-          status: "started",
-          agentId: input.agentId,
-          reason: "restarting_after_cancel",
-          cancelledPreviousAgentId,
-        };
+      if (inFlightEntry.controller.signal.aborted) {
+        // If a restart is already queued while settling, update it in-place to the
+        // latest requested scope without charging another restart slot.
+        if (inFlightEntry.pendingRestart !== null) {
+          inFlightEntry.pendingRestart = {
+            companyId: input.companyId,
+            userId: input.userId,
+            agentId: input.agentId,
+            source,
+            projectId,
+            mentionedSkillKeys,
+            scopeSignature,
+          };
+          return {
+            status: "started",
+            agentId: input.agentId,
+            reason: "restarting_after_cancel",
+            cancelledPreviousAgentId,
+          };
+        }
+        const lastRestartTs = this.lastRestartedAt.get(dKey);
+        const restartAllowed = lastRestartTs === undefined || nowMs - lastRestartTs >= this.debounceMs;
+        if (restartAllowed && !this.isRateLimited(userKey, nowMs)) {
+          this.lastRestartedAt.set(dKey, nowMs);
+          inFlightEntry.pendingRestart = {
+            companyId: input.companyId,
+            userId: input.userId,
+            agentId: input.agentId,
+            source,
+            projectId,
+            mentionedSkillKeys,
+            scopeSignature,
+          };
+          return {
+            status: "started",
+            agentId: input.agentId,
+            reason: "restarting_after_cancel",
+            cancelledPreviousAgentId,
+          };
+        }
       }
       return {
         status: "debounced",
@@ -482,14 +498,22 @@ export class AgentPrewarmCoordinator {
       };
     }
 
-    const previousTs = this.lastTriggeredAt.get(dKey);
-    if (previousTs !== undefined && nowMs - previousTs < this.debounceMs) {
-      return {
-        status: "debounced",
-        agentId: input.agentId,
-        reason: "debounced",
-        cancelledPreviousAgentId,
-      };
+    const previousEntry = this.lastTriggeredAt.get(dKey);
+    if (previousEntry !== undefined && nowMs - previousEntry.ts < this.debounceMs) {
+      const lastRestartTs = this.lastRestartedAt.get(dKey);
+      const scopeRestartAllowed =
+        previousEntry.scopeSignature !== scopeSignature &&
+        (lastRestartTs === undefined || nowMs - lastRestartTs >= this.debounceMs) &&
+        !this.isRateLimited(userKey, nowMs);
+      if (!scopeRestartAllowed) {
+        return {
+          status: "debounced",
+          agentId: input.agentId,
+          reason: "debounced",
+          cancelledPreviousAgentId,
+        };
+      }
+      this.lastRestartedAt.set(dKey, nowMs);
     }
 
     return this.startPrewarmEntry({
@@ -666,7 +690,7 @@ export async function runAgentPrewarmWork(
         (async () => {
           if (input.signal.aborted) return;
           const scopedSkills = companySkillService(db, {
-            actor: { type: "agent", agentId: agent.id },
+            actor: { type: "agent", agentId: agent.id, companyId: agent.companyId },
           });
           const entries = await scopedSkills.listRuntimeSkillEntries(agent.companyId, {
             onlyKeys: new Set(skillKeys),

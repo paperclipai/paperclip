@@ -655,20 +655,18 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       metadata.portableTaskPredecessor === undefined &&
       metadata.portableTaskPreviousLeaseId === undefined &&
       metadata.portableTaskSuccessor === undefined &&
-      projectIds.length <= 1 &&
       describeCacheAgentId &&
       environment?.id
         ? {
             companyId: input.companyId,
             agentId: describeCacheAgentId,
             environmentId: environment.id,
-            projectId: projectIds.length === 1 ? projectIds[0]! : null,
             providerLeaseId: taskId,
             workerProcessToken: workers.getWorker(plugin.id)?.processToken ?? null,
           }
         : null;
     if (describeCacheKey) {
-      const cachedDescribe = defaultPluginTaskDescribeCache.get(describeCacheKey);
+      const cachedDescribe = defaultPluginTaskDescribeCache.take(describeCacheKey);
       if (cachedDescribe) {
         return cachedDescribe;
       }
@@ -724,9 +722,6 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     });
     if (executionContext) context!.assertOpen();
     const parsed = parseEnvironmentTaskResult(operation, taskId, result);
-    if (describeCacheKey && parsed.kind === "description") {
-      defaultPluginTaskDescribeCache.set(describeCacheKey, parsed);
-    }
     if (operation.kind === "submit" && parsed.kind === "admission_rejected") {
       const recorded = await db.update(environmentLeases).set({
         metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'runnerTaskIdentity' - 'runnerTaskResumeFrom') || ${JSON.stringify({

@@ -7,7 +7,6 @@ export interface PluginTaskDescribeCacheKey {
   companyId: string;
   agentId: string;
   environmentId: string;
-  projectId: string | null;
   providerLeaseId: string;
   workerProcessToken?: symbol | string | null;
 }
@@ -23,13 +22,7 @@ interface PluginTaskDescribeCacheEntry {
 }
 
 export function formatPluginTaskDescribeCacheKey(key: PluginTaskDescribeCacheKey): string {
-  return [
-    key.companyId,
-    key.agentId,
-    key.environmentId,
-    key.projectId ?? "",
-    key.providerLeaseId,
-  ].join("\0");
+  return [key.companyId, key.agentId, key.environmentId, key.providerLeaseId].join("\0");
 }
 
 export class PluginTaskDescribeCache {
@@ -57,6 +50,21 @@ export class PluginTaskDescribeCache {
     }
     this.entries.delete(formatted);
     this.entries.set(formatted, entry);
+    return structuredClone(entry.result);
+  }
+
+  /** One-shot consume for a prewarmed describe entry so stale state never leaks across turns. */
+  take(key: PluginTaskDescribeCacheKey): PluginEnvironmentTaskResult | null {
+    const formatted = formatPluginTaskDescribeCacheKey(key);
+    const entry = this.entries.get(formatted);
+    if (!entry) return null;
+    this.entries.delete(formatted);
+    if (
+      this.now() - entry.cachedAtMs > this.ttlMs ||
+      entry.workerProcessToken !== (key.workerProcessToken ?? null)
+    ) {
+      return null;
+    }
     return structuredClone(entry.result);
   }
 

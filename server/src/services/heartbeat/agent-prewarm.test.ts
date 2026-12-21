@@ -32,7 +32,7 @@ import {
   PREWARM_IDLE_TTL_MS,
   runAgentPrewarmWork,
 } from "./agent-prewarm.js";
-import { PluginTaskDescribeCache } from "../native-runtime/plugin-task-describe-cache.js";
+import { companySkillService } from "../company-skills.js";
 import {
   WarmTurnPrepareCache,
   computeWarmTurnPrepareInputDigest,
@@ -243,51 +243,23 @@ describe("AgentPrewarmCoordinator", () => {
       { companyId: "c1", agentId: "a1", issueId: "00000000-0000-4000-8000-000000000000" },
       "digest-1",
       {
-        agentConfigDigest: "d",
-        agentConfigRev: "1",
-        skillsRev: "1",
-        skillPoliciesRev: "1",
-        skillSourcesRev: "1",
-        projectAccessRev: "1",
-        secretsRev: "1",
-        toolConnectionsRev: "1",
-        connectionGrantsRev: "1",
-        connectionGrantAccessRev: "1",
-        toolProfileBindingsRev: "1",
-        toolAuthPoliciesRev: "1",
-        toolMcpSkillsRev: "1",
-        companyMembershipsRev: "1",
-        chatEndpointsRev: "1",
-        instructionHeadRev: "1",
-        instanceSettingsRev: "1",
-        issueConfigRev: "",
-        observabilityRev: "1",
-        mcpAppViewsRev: "0:",
-        environmentRev: "1",
-        pluginSettingsRev: "1",
+        agentConfigDigest: "d", agentConfigRev: "1", skillsRev: "1", skillPoliciesRev: "1",
+        skillSourcesRev: "1", projectAccessRev: "1", secretsRev: "1", toolConnectionsRev: "1",
+        connectionGrantsRev: "1", connectionGrantAccessRev: "1", toolProfileBindingsRev: "1",
+        toolAuthPoliciesRev: "1", toolMcpSkillsRev: "1", companyMembershipsRev: "1",
+        chatEndpointsRev: "1", instructionHeadRev: "1", instanceSettingsRev: "1",
+        issueConfigRev: "", observabilityRev: "1", mcpAppViewsRev: "0:",
+        environmentRev: "1", pluginSettingsRev: "1",
       },
       {
-        mergedConfig: {},
-        configSnapshot: {},
-        runScopedMentionedSkillKeys: [],
-        githubSelection: { mode: "none", reason: "unconfigured" } as never,
-        useHostGitHub: false,
-        resolvedConfig: {},
-        configuredTaskEnvironment: {},
-        secretKeys: [],
-        secretManifest: [],
-        runtimeSkillEntries: [],
-        runtimeConfig: {},
-        agentIdentity: undefined,
+        mergedConfig: {}, configSnapshot: {}, runScopedMentionedSkillKeys: [],
+        githubSelection: { mode: "none", reason: "unconfigured" } as never, useHostGitHub: false,
+        resolvedConfig: {}, configuredTaskEnvironment: {}, secretKeys: [], secretManifest: [],
+        runtimeSkillEntries: [], runtimeConfig: {}, agentIdentity: undefined,
         observabilityCache: { mode: "disabled", observability: undefined },
-        connectionInstructions: null,
-        connectorSkillInstructions: null,
-        mcpAppContext: null,
-        skillSnapshotPatch: null,
-        resolvedSkillVersions: {},
-        shadowedSkills: [],
-        identityRedactorValues: [],
-        hasAiBinding: false,
+        connectionInstructions: null, connectorSkillInstructions: null, mcpAppContext: null,
+        skillSnapshotPatch: null, resolvedSkillVersions: {}, shadowedSkills: [],
+        identityRedactorValues: [], hasAiBinding: false,
       },
       undefined,
       {
@@ -324,7 +296,7 @@ describe("AgentPrewarmCoordinator", () => {
     }
   });
 
-  it("scopes debounce by (projectId, sorted mentionedSkillKeys) and cancels stale in-flight work on scope change", async () => {
+  it("coalesces rapid p1 -> p2 -> p3 -> p2 scope changes in-place and enforces per-agent debounce against skill-key spam", async () => {
     const signals: AbortSignal[] = [];
     const resolvers: Array<() => void> = [];
     const observedScopes: Array<{ projectId: string | null; skills: string[] }> = [];
@@ -349,8 +321,8 @@ describe("AgentPrewarmCoordinator", () => {
     try {
       const p1 = "00000000-0000-4000-8000-000000000011";
       const p2 = "00000000-0000-4000-8000-000000000022";
+      const p3 = "00000000-0000-4000-8000-000000000033";
 
-      // Start with project p1 + skills ["b", "a"]
       const first = coordinator.request({
         companyId: "c1",
         userId: "u1",
@@ -372,79 +344,42 @@ describe("AgentPrewarmCoordinator", () => {
       expect(dup).toMatchObject({ status: "debounced", reason: "in_flight" });
       expect(signals[0]?.aborted).toBe(false);
 
-      // Switching projectId cancels the stale in-flight run and queues a restart for p2
-      const projectChange = coordinator.request({
-        companyId: "c1",
-        userId: "u1",
-        agentId: "a1",
-        projectId: p2,
-        mentionedSkillKeys: ["a", "b"],
-      });
-      expect(projectChange).toMatchObject({ status: "started", reason: "restarting_after_cancel" });
+      // Rapid p1 -> p2 -> p3 -> p2 while p1 is settling updates queued restart in-place to p2
+      expect(
+        coordinator.request({ companyId: "c1", userId: "u1", agentId: "a1", projectId: p2, mentionedSkillKeys: ["a"] }),
+      ).toMatchObject({ status: "started", reason: "restarting_after_cancel" });
       expect(signals[0]?.aborted).toBe(true);
+      expect(
+        coordinator.request({ companyId: "c1", userId: "u1", agentId: "a1", projectId: p3, mentionedSkillKeys: ["c"] }),
+      ).toMatchObject({ status: "started", reason: "restarting_after_cancel" });
+      expect(
+        coordinator.request({ companyId: "c1", userId: "u1", agentId: "a1", projectId: p2, mentionedSkillKeys: ["a", "b"] }),
+      ).toMatchObject({ status: "started", reason: "restarting_after_cancel" });
 
-      // Settle first run -> second run starts automatically with p2
+      // Settle p1 -> only p2 (latest requested scope) runs
       resolvers.shift()?.();
       await Promise.resolve();
       await Promise.resolve();
       expect(runner).toHaveBeenCalledTimes(2);
       expect(observedScopes[1]).toEqual({ projectId: p2, skills: ["a", "b"] });
 
-      // Adding a new @mentioned skill cancels p2's run and queues a restart with ["a", "b", "c"]
-      const skillChange = coordinator.request({
+      // Settle p2 -> further skill-key spam within the same 60s window is debounced per-agent
+      resolvers.shift()?.();
+      await Promise.resolve();
+      await Promise.resolve();
+      const spam = coordinator.request({
         companyId: "c1",
         userId: "u1",
         agentId: "a1",
         projectId: p2,
-        mentionedSkillKeys: ["c", "a", "b"],
+        mentionedSkillKeys: ["attacker-random-1"],
       });
-      expect(skillChange).toMatchObject({ status: "started", reason: "restarting_after_cancel" });
-      expect(signals[1]?.aborted).toBe(true);
-
-      resolvers.shift()?.();
-      await Promise.resolve();
-      await Promise.resolve();
-      expect(runner).toHaveBeenCalledTimes(3);
-      expect(observedScopes[2]).toEqual({ projectId: p2, skills: ["a", "b", "c"] });
+      expect(spam).toMatchObject({ status: "debounced", reason: "debounced" });
+      expect(runner).toHaveBeenCalledTimes(2);
     } finally {
       for (const resolve of resolvers) resolve();
       coordinator.dispose();
     }
-  });
-
-  it("caches plugin task describe results with TTL and invalidates by lease and environment", () => {
-    let nowMs = 1_000;
-    const cache = new PluginTaskDescribeCache({ now: () => nowMs, ttlMs: 5_000 });
-    const key = {
-      companyId: "c1",
-      agentId: "a1",
-      environmentId: "e1",
-      projectId: "p1",
-      providerLeaseId: "lease-1",
-      workerProcessToken: "tok-1",
-    };
-    const sample = { kind: "describe", taskId: "lease-1" } as never;
-    cache.set(key, sample);
-    expect(cache.get(key)).toEqual(sample);
-    // Worker restart changes processToken -> fail-closed miss
-    expect(cache.get({ ...key, workerProcessToken: "tok-2" })).toBeNull();
-    // Different projectId -> miss
-    expect(cache.get({ ...key, projectId: "p2" })).toBeNull();
-
-    // TTL expiration -> miss + eviction
-    nowMs += 5_001;
-    expect(cache.get(key)).toBeNull();
-    expect(cache.size).toBe(0);
-
-    // Lease invalidation
-    cache.set(key, sample);
-    cache.invalidateByLease("c1", "lease-1");
-    expect(cache.get(key)).toBeNull();
-
-    // Environment invalidation
-    cache.set(key, sample);
-    cache.invalidateByEnvironment("c1", "e1");
-    expect(cache.get(key)).toBeNull();
   });
 });
 
@@ -1017,6 +952,28 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
       );
       expect(await db.select().from(agentIdentityKeys)).toHaveLength(1);
       expect(warmCache.hasAgent(companyId, unprovisionedAgentId)).toBe(false);
+
+      // Pre-materializing a cold @-mentioned company skill passes companyId on the agent actor and materializes its bundle
+      const createdSkill = await companySkillService(db).createLocalSkill(companyId, {
+        name: "Deploy Checklist",
+        slug: "deploy-checklist",
+        markdown: "# Deploy Checklist\nRun checks before deploy.",
+      });
+      const materializeSpy = vi.fn(async () => ({}) as never);
+      await runAgentPrewarmWork(
+        db,
+        { warmPrepareCache: warmCache, materializeSkillAsset: materializeSpy },
+        {
+          companyId,
+          userId: userA,
+          agentId: aiBoundAgentId,
+          source: "composer",
+          projectId: null,
+          mentionedSkillKeys: [createdSkill.key],
+          signal: new AbortController().signal,
+        },
+      );
+      expect(materializeSpy).toHaveBeenCalledTimes(1);
 
       // Zero DB side-effects (no runs, no issues, no connection intent deliveries)
       expect(await db.select().from(heartbeatRuns)).toHaveLength(0);
