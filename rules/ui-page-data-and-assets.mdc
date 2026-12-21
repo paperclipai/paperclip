@@ -32,13 +32,16 @@ large collections.
      `ui/src/context/LiveUpdatesProvider.tsx`, and the event-free query-key
      helpers in `ui/src/lib/live-reconcile.ts` (`LIVE_EVENT_FREE_QUERY_KEYS`)
      before tuning per-query flags; do not add redundant no-op overrides.
-   - `LiveUpdatesProvider` already reconciles active non-excluded queries on
-     `hidden -> visible` tab return, socket reconnect, and disconnected poll
-     recovery, so `refetchOnWindowFocus: false` is safe on live-reconciled
-     queries. Never exclude a resource from *both* `refetchOnWindowFocus` and
-     `LiveUpdatesProvider` tab-return/reconnect reconciliation unless it only
-     changes through local mutations (`LIVE_EVENT_FREE_QUERY_KEYS`) or skips
-     visibility invalidation strictly while fresh (`!query.isStale()`).
+   - `LiveUpdatesProvider` already reconciles active non-excluded queries
+     (`isLiveReconciledQuery`) on `hidden -> visible` tab return, socket
+     reconnect, and disconnected poll recovery, so `refetchOnWindowFocus: false`
+     is safe on live-reconciled queries. Never combine
+     `refetchOnWindowFocus: false` with a `LIVE_EVENT_FREE_QUERY_KEYS` exclusion
+     unless the read is strictly immutable after creation or invalidated directly
+     by every local mutation that can change it (`applyLiveEventFreeQueryDefaults`
+     intentionally keeps `refetchOnWindowFocus: true` with
+     `LIVE_EVENT_FREE_STALE_TIME_MS` so event-free reads still refresh
+     periodically).
    - Do not add `staleTime` to destructive confirmation pre-checks (such as
      assigned-work counts before removing a member) unless every mutating path
      invalidates that key.
