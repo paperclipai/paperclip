@@ -22,7 +22,10 @@ import {
   freezeRawAssignedSchemaSync,
 } from "./assigned-mcp-schema-cache.js";
 import { installDrizzleTableSettlementHooks } from "../cache-invalidation-bus.js";
-import { isIgnoringAssignedMcpBackgroundRefreshInvalidation } from "../assigned-mcp-invalidation-guard.js";
+import {
+  isIgnoringAssignedMcpBackgroundRefreshInvalidation,
+  isIgnoringAssignedMcpNewUnboundProfileInsert,
+} from "../assigned-mcp-invalidation-guard.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { deduplicateToolDescriptors, ToolGatewayHttpError, toolResultErrorDetails, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
 import {
@@ -56,9 +59,9 @@ import {
 
 type WorkMode = "standard" | "planning" | "ask" | "skill_test";
 
-const SEARCH_TOOL = "paperclip_search_assigned_tools";
+export const SEARCH_TOOL = "paperclip_search_assigned_tools";
 export const RUNNER_TOOL_DESCRIPTION_MAX_BYTES = 16 * 1024;
-const CALL_TOOL = "paperclip_call_assigned_tool";
+export const CALL_TOOL = "paperclip_call_assigned_tool";
 // A single valid runner schema can be 512 KiB. Leave room for its description
 // while keeping the complete result below the 768 KiB provider-result bound.
 const SEARCH_PAGE_BYTES = 640 * 1024;
@@ -118,6 +121,7 @@ const TOOL_CONNECTION_HEALTH_ONLY_COLUMNS = new Set([
   "healthMessage",
   "healthCheckedAt",
   "lastHealthAt",
+  "lastCatalogRefreshAt",
   "lastError",
   "lastUsedAt",
   "updatedAt",
@@ -153,6 +157,13 @@ export function withIgnoredHeartbeatRunTokenRevocationInvalidation<T>(fn: () => 
 
 function shouldIgnoreAssignedMcpMutation(input: { method: "insert" | "update" | "delete"; table: unknown; payload?: unknown }): boolean {
   if (input.method === "insert" && (input.table === toolMcpGatewayTokens || input.table === toolMcpGateways)) return true;
+  if (
+    input.method === "insert" &&
+    (input.table === toolProfiles || input.table === toolProfileEntries) &&
+    isIgnoringAssignedMcpNewUnboundProfileInsert()
+  ) {
+    return true;
+  }
   if (
     input.method === "insert" &&
     input.table === toolProfileBindings &&
@@ -585,6 +596,13 @@ async function loadAssignedCatalog(input: {
 }
 
 export interface AssignedMcpTools {
+  readonly hasCustomByteBudget?: boolean;
+  readonly directToolNames?: readonly string[];
+  readonly catalogDigest?: string;
+  readonly reservedDefinitions?: readonly ToolDefinition[];
+  deferDirectTools?(): void;
+  prepareDirectTools?(reserved: readonly ToolDefinition[]): Promise<void>;
+  isReadOnlyCall?(call: { tool: string; arguments: unknown }): Promise<boolean>;
   readonly cacheMeta?: {
     readonly cacheHit: boolean;
     readonly missReason?: string;
@@ -681,12 +699,20 @@ export async function createAssignedMcpTools(input: {
       const limit = args.limit ?? 5;
       const schemaOffset = args.schemaOffset ?? 0;
       const hasSchemaTool = typeof args.schemaTool === "string" && args.schemaTool.trim().length > 0;
-      if (typeof args.query !== "string" || args.query.length > 200 ||
-        typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 ||
-        typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 20 ||
-        (args.schemaTool !== undefined && typeof args.schemaTool !== "string") ||
-        typeof schemaOffset !== "number" || !Number.isSafeInteger(schemaOffset) || schemaOffset < 0) {
-        throw new Error("assigned_mcp_tool_invalid_arguments");
+      if (typeof args.query !== "string" || args.query.length > 200) {
+        throw new Error("assigned_mcp_tool_invalid_arguments: query must be a string of at most 200 characters.");
+      }
+      if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
+        throw new Error("assigned_mcp_tool_invalid_arguments: offset must be a nonnegative safe integer.");
+      }
+      if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 20) {
+        throw new Error("assigned_mcp_tool_invalid_arguments: limit must be an integer from 1 to 20.");
+      }
+      if (args.schemaTool !== undefined && typeof args.schemaTool !== "string") {
+        throw new Error("assigned_mcp_tool_invalid_arguments: schemaTool must be a string.");
+      }
+      if (typeof schemaOffset !== "number" || !Number.isSafeInteger(schemaOffset) || schemaOffset < 0) {
+        throw new Error("assigned_mcp_tool_invalid_arguments: schemaOffset must be a nonnegative safe integer.");
       }
       if (schemaOffset > 0 && !hasSchemaTool) {
         throw new Error("assigned_mcp_tool_invalid_arguments: A positive schemaOffset requires an exact inputSchemaRef in schemaTool. Omit schemaTool and schemaOffset to search assigned tools.");
@@ -800,44 +826,13 @@ export async function createAssignedMcpTools(input: {
         if (!permits(descriptor) || !permits(descriptor, currentWorkMode)) throw new Error("paperclip_runner_tool_mode_denied");
         // Reauthorize through the existing gateway on every call. Discovery is
         // not a grant: revocation, policy, approval, and audit remain server-owned.
-        let result: Awaited<ReturnType<ToolGatewayService["executeTool"]>>;
-        try {
-          result = await input.gateway.executeTool({
+        return executeAssignedAction(() => input.gateway.executeTool({
             gatewayPublicId: bound.gatewayPublicId,
             sessionToken: bound.bearerToken,
             tool: descriptor.name,
             parameters,
-          });
-        } catch (error) {
-          if (error instanceof ToolGatewayHttpError && error.reasonCode === "tool_error") {
-            throw toolReportedError({
-              toolCode: typeof error.details.toolCode === "string" ? error.details.toolCode : undefined,
-              retryable: error.details.retryable === true,
-              paperclipRefusal: typeof error.details.paperclipRefusal === "string" ? error.details.paperclipRefusal : undefined,
-            });
-          }
-          throw error;
-        }
-        if (result.status !== "completed" && result.status !== "replayed") {
-          throw new Error("assigned_mcp_tool_execution_incomplete");
-        }
-        // The gateway normally throws provider errors. Keep a malformed or older
-        // provider response from being reported as successful through PRP.
-        if (result.result && typeof result.result === "object" && "isError" in result.result && result.result.isError === true) {
-          throw toolReportedError(toolResultErrorDetails(result.result as Record<string, unknown>));
-        }
-        if (input.delivery === "on_demand" && result.result && typeof result.result === "object" && !Array.isArray(result.result)) {
-          const response = result.result as Record<string, unknown>;
-          const data = response.data as { status?: unknown; receipt?: unknown } | undefined;
-          if (reviewPublicationTools.has(descriptor.name) && data?.status === "processed" && data.receipt) {
-            return { ...response, paperclipRetainToolReceipt: true };
-          }
-          if (Object.hasOwn(response, "paperclipRetainToolReceipt")) {
-            const { paperclipRetainToolReceipt: _reserved, ...unmarked } = response;
-            return unmarked;
-          }
-        }
-        return result.result;
+          }),
+          input.delivery === "on_demand", () => reviewPublicationTools.has(descriptor.name));
       },
       async rebindForRun(next: {
         gatewayPublicId: string;
@@ -880,4 +875,45 @@ export async function createAssignedMcpTools(input: {
   });
   collectedSessions.register(assigned, drop, assigned);
   return assigned;
+}
+
+/** Both discovery contracts use the same refusal handling and trusted receipt marker. */
+export async function executeAssignedAction(
+  execute: () => ReturnType<ToolGatewayService["executeTool"]>,
+  onDemand: boolean,
+  retainReceipt: () => boolean,
+) {
+  let result: Awaited<ReturnType<ToolGatewayService["executeTool"]>>;
+  try {
+    result = await execute();
+  } catch (error) {
+    if (error instanceof ToolGatewayHttpError && error.reasonCode === "tool_error") {
+      throw toolReportedError({
+        toolCode: typeof error.details.toolCode === "string" ? error.details.toolCode : undefined,
+        retryable: error.details.retryable === true,
+        paperclipRefusal: typeof error.details.paperclipRefusal === "string" ? error.details.paperclipRefusal : undefined,
+      });
+    }
+    throw error;
+  }
+  if (result.status !== "completed" && result.status !== "replayed") {
+    throw new Error("assigned_mcp_tool_execution_incomplete");
+  }
+  // The gateway normally throws provider errors. Keep a malformed or older
+  // provider response from being reported as successful through PRP.
+  if (result.result && typeof result.result === "object" && "isError" in result.result && result.result.isError === true) {
+    throw toolReportedError(toolResultErrorDetails(result.result as Record<string, unknown>));
+  }
+  if (onDemand && result.result && typeof result.result === "object" && !Array.isArray(result.result)) {
+    const response = result.result as Record<string, unknown>;
+    const data = response.data as { status?: unknown; receipt?: unknown } | undefined;
+    if (retainReceipt() && data?.status === "processed" && data.receipt) {
+      return { ...response, paperclipRetainToolReceipt: true };
+    }
+    if (Object.hasOwn(response, "paperclipRetainToolReceipt")) {
+      const { paperclipRetainToolReceipt: _reserved, ...unmarked } = response;
+      return unmarked;
+    }
+  }
+  return result.result;
 }

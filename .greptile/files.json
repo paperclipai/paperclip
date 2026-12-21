@@ -22,7 +22,7 @@
     },
     {
       "path": "rules/prefer-plugins-over-core.mdc",
-      "description": "Default to plugins instead of Core for deployment-specific, hosted-only, vendor-specific, or optional integrations, adding only minimal generic host contracts to Core when needed."
+      "description": "Build paperclip-cloud (hosted-only, deployment-specific, or internal QA) capabilities as plugins instead of Core, adding only minimal generic host contracts to Core when needed; general-purpose integrations may live in Core."
     },
     {
       "path": "rules/feature-map-scope.mdc",

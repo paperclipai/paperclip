@@ -4,15 +4,32 @@ import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-
 import { effectiveReconciliationHoldPredicate } from "./pre-dispatch-execution-evidence.js";
 import {
   classifyCandidateAction,
-  executionBlockerRowCandidateSql,
   isOwnNativeResume,
   legacyShutdownBeforeDispatchExclusionSql,
   neverStartedDispatchCancellationExclusionSql,
+  restoreHoldCandidateSql,
   verifyCandidateRecoveryActions,
 } from "./execution-blocker-candidates.js";
-import { and, desc, eq, inArray, not, or, sql, type SQL } from "drizzle-orm";
+export { restoreHoldCandidateSql };
+import {
+  blockerBoundaryCommentsStatement,
+  blockerChatBindingsStatements,
+  blockerExportLeasesStatement,
+  blockerIssuesStatements,
+  blockerNativeRunsStatement,
+  blockerResetCommentsStatement,
+  blockerRunsStatements,
+  blockerSavedCommentsStatement,
+  blockerWakeupsStatements,
+  cancelledNativeFinalizationsStatement,
+  candidateRecoveryActionsStatements,
+  type BlockerAction,
+  type BlockerIssue,
+  type BlockerRun,
+} from "./execution-blocker-queries.js";
+import { and, not, or, sql, type SQL } from "drizzle-orm";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker, listConversationOwnershipBlockers } from "./conversation-continuation.js";
-import { agentWakeupRequests, chatConversations, chatEndpoints, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, toolConnections, workspaceOperations, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
 import { canContinueCancelledRun, readRunCancellation } from "./run-cancellation.js";
 import { cancelledNativeStartupRunIds } from "./cancelled-native-startup.js";
 import { heldRetryOffersRetry, resolveHeldTaskRetryRefusals } from "./task-retry-eligibility.js";
@@ -38,59 +55,6 @@ import { withoutSupersededLostFilesHolds } from "./superseded-lost-files-hold.js
 const sqlStringList = (values: readonly string[]) =>
   sql.join(values.map((value) => sql.raw(`'${value.replaceAll("'", "''")}'`)), sql`, `);
 const sqlStringLiteral = (value: string) => sql.raw(`'${value.replaceAll("'", "''")}'`);
-
-const blockerContextKeys = ["issueId", "taskId", "source", "connectionIntentResolution",
-  "interactionKind", "interactionStatus", "mutation", "interactionId"] as const;
-const blockerProfileKeys = ["adapterDispatch", "nativeExecutionInput", "nativeWorkspaceSync", "remoteWorkspace", "legacyWorkspaceRecoveryMigration", "finalizedWorkspaceRecoveryMigration"] as const;
-const blockerContextKeysSql = sqlStringList(blockerContextKeys);
-const blockerProfileKeysSql = sqlStringList(blockerProfileKeys);
-const blockerContextColumn = sql<Record<string, unknown> | null>`case
-  when ${heartbeatRuns.contextSnapshot} is null then null else (
-    select coalesce(jsonb_object_agg(field.key, field.value), '{}'::jsonb)
-    from jsonb_each(case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
-      then ${heartbeatRuns.contextSnapshot} else '{}'::jsonb end) as field(key, value)
-    where field.key in (${blockerContextKeysSql})
-  ) end`;
-const blockerProfileColumn = sql<Record<string, unknown> | null>`case
-  when ${heartbeatRuns.runnerProfileJson} is null then null else (
-    select coalesce(jsonb_object_agg(field.key, case field.key
-      when 'adapterDispatch' then jsonb_build_object('adapterType', field.value->'adapterType')
-      when 'nativeExecutionInput' then case when jsonb_typeof(field.value) = 'object' then (
-        select coalesce(jsonb_object_agg(input_field.key, input_field.value), '{}'::jsonb)
-        from jsonb_each(field.value) as input_field(key, value)
-        where input_field.key in ('schema', 'binding', 'provider', 'workspace')
-      ) else field.value end
-      else field.value end), '{}'::jsonb)
-    from jsonb_each(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object'
-      then ${heartbeatRuns.runnerProfileJson} else '{}'::jsonb end) as field(key, value)
-    where field.key in (${blockerProfileKeysSql})
-  ) end`;
-const blockerRunFields = {
-  id: heartbeatRuns.id,
-  companyId: heartbeatRuns.companyId,
-  agentId: heartbeatRuns.agentId,
-  status: heartbeatRuns.status,
-  startedAt: heartbeatRuns.startedAt,
-  finishedAt: heartbeatRuns.finishedAt,
-  error: heartbeatRuns.error,
-  errorCode: heartbeatRuns.errorCode,
-  issueId: heartbeatRuns.issueId,
-  nativeIssueId: heartbeatRuns.nativeIssueId,
-  nativeSessionId: heartbeatRuns.nativeSessionId,
-  runtimeMode: heartbeatRuns.runtimeMode,
-  runtimeModeResolvedAt: heartbeatRuns.runtimeModeResolvedAt,
-  driverKind: heartbeatRuns.driverKind,
-  processPid: heartbeatRuns.processPid,
-  processGroupId: heartbeatRuns.processGroupId,
-  processStartedAt: heartbeatRuns.processStartedAt,
-  sessionIdAfter: heartbeatRuns.sessionIdAfter,
-  controllerBootId: heartbeatRuns.controllerBootId,
-  controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt,
-  executionStage: heartbeatRuns.executionStage,
-  resultJson: heartbeatRuns.resultJson,
-  contextSnapshot: blockerContextColumn,
-  runnerProfileJson: blockerProfileColumn,
-};
 
 /** Appended when the person can retry the stopped run on this task. */
 export const EXECUTION_BLOCKER_PERSON_RETRY_ACTION =
@@ -371,19 +335,6 @@ export function isRestoreHoldCandidateRecoveryAction(row: {
   );
 }
 
-/**
- * SQL superset matching `isRestoreHoldCandidateRecoveryAction` so batched
- * recovery-action queries filter out unrelated historical rows without
- * drifting from `restoreHoldPredicate()`.
- */
-export function restoreHoldCandidateSql() {
-  return or(
-    sql`${issueRecoveryActions.cause} in (${restoreHoldCausesSql})`,
-    sql`${issueRecoveryActions.evidence}->>'workspaceRestoreFailure' = 'restore_unsafe_archive'`,
-    sql`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = ${legacyWorkspaceRecoverySchemaSql}`,
-  )!;
-}
-
 export function restoreHoldPredicate() {
   return or(
     unreconciledNativeExportPredicate(),
@@ -392,21 +343,6 @@ export function restoreHoldPredicate() {
   );
 }
 
-const blockerIssueFields = {
-  id: issues.id, companyId: issues.companyId,
-  conversationAgentId: issues.conversationAgentId, conversationBoundaryCommentId: issues.conversationBoundaryCommentId,
-  status: issues.status, assigneeAgentId: issues.assigneeAgentId, statusVersion: issues.statusVersion,
-  executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
-};
-
-type BlockerIssue = Pick<typeof issues.$inferSelect, keyof typeof blockerIssueFields>;
-type BlockerAction = typeof issueRecoveryActions.$inferSelect;
-type BlockerRun = Pick<typeof heartbeatRuns.$inferSelect,
-  "id" | "companyId" | "agentId" | "status" | "startedAt" | "finishedAt" | "error" | "errorCode" |
-  "issueId" | "nativeIssueId" | "nativeSessionId" | "runtimeMode" | "runtimeModeResolvedAt" |
-  "driverKind" | "processPid" | "processGroupId" | "processStartedAt" | "sessionIdAfter" |
-  "controllerBootId" | "controllerLeaseExpiresAt" | "executionStage" | "resultJson" |
-  "contextSnapshot" | "runnerProfileJson">;
 type BlockerChatBinding = {
   state: string;
   endpointStatus: string | null;
@@ -470,10 +406,10 @@ async function canRetryStoppedRunIds(db: Db, companyId: string, runs: readonly B
     }
   }
   if (!cancelledCandidates.length) return retryable;
-  const coordinators = await db.select().from(nativeRunFinalizations).where(and(
-    eq(nativeRunFinalizations.companyId, companyId),
-    inArray(nativeRunFinalizations.runId, [...new Set(cancelledCandidates.map((run) => run.id))]),
-  ));
+  const coordinators = await cancelledNativeFinalizationsStatement(db).execute({
+    companyId,
+    runIds: [...new Set(cancelledCandidates.map((run) => run.id))],
+  });
   const coordinatorByRun = new Map(coordinators.map((row) => [row.runId, row]));
   for (const runId of await cancelledNativeStartupRunIds(db, companyId, cancelledCandidates, coordinatorByRun)) {
     retryable.add(runId);
@@ -573,67 +509,43 @@ export async function listExecutionBlockersForIssues(
   const result = new Map<string, ExecutionBlocker | null>(uniqueIds.map((id) => [id, null]));
   if (!uniqueIds.length) return result;
 
-  const wakeIssue = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
-  const loadCandidateRecoveryActions = (restoreOnly: boolean) => db
-    .select()
-    .from(issueRecoveryActions)
-    .where(and(
-      eq(issueRecoveryActions.companyId, companyId),
-      uniqueIds.length === 1
-        ? eq(issueRecoveryActions.sourceIssueId, uniqueIds[0]!)
-        : inArray(issueRecoveryActions.sourceIssueId, uniqueIds),
-      ...(restoreOnly ? [restoreHoldCandidateSql()] : []),
-      executionBlockerRowCandidateSql(),
-    ))
-    .orderBy(issueRecoveryActions.sourceIssueId, desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id));
+  const loadCandidateRecoveryActions = (restoreOnly: boolean) => {
+    if (uniqueIds.length === 1) {
+      return candidateRecoveryActionsStatements(db, restoreOnly ? "single_restore" : "single_all").execute({
+        companyId,
+        issueId: uniqueIds[0]!,
+      });
+    }
+    return candidateRecoveryActionsStatements(db, restoreOnly ? "multi_restore" : "multi_all").execute({
+      companyId,
+      issueIds: uniqueIds,
+    });
+  };
   const loadIssues = (ids: readonly string[]) => {
     const missing = ids.filter((id) => { const l = options?.lockedIssues?.get(id); return !(l && l.id === id && l.companyId === companyId); });
-    return missing.length
-      ? db.select(blockerIssueFields).from(issues).where(and(
-        eq(issues.companyId, companyId),
-        missing.length === 1 ? eq(issues.id, missing[0]!) : inArray(issues.id, missing),
-      ))
-      : Promise.resolve([] as BlockerIssue[]);
+    if (!missing.length) return Promise.resolve([] as BlockerIssue[]);
+    return missing.length === 1
+      ? blockerIssuesStatements(db, "single").execute({ companyId, issueId: missing[0]! })
+      : blockerIssuesStatements(db, "multi").execute({ companyId, issueIds: missing });
   };
-  const loadWakeups = (ids: readonly string[]) => ids.length ? db.select({
-    id: agentWakeupRequests.id,
-    issueId: wakeIssue,
-    reason: agentWakeupRequests.reason,
-    runId: agentWakeupRequests.runId,
-    requestedAt: agentWakeupRequests.requestedAt,
-    commentId: sql<string | null>`${agentWakeupRequests.payload}->>'commentId'`,
-    wakeCommentId: sql<string | null>`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeCommentId}'`,
-    wakeCommentIds: sql<unknown>`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}'`,
-    taskRetrySourceRunId: sql<string | null>`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}'`,
-    executionWaitReason: sql<string | null>`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
-  }).from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.companyId, companyId),
-    sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
-    ids.length === 1 ? eq(wakeIssue, ids[0]!) : inArray(wakeIssue, [...ids]),
-  )) : Promise.resolve([]);
-  const loadRuns = (runIds: readonly string[]) => runIds.length
-    ? db.select(blockerRunFields).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, companyId),
-      runIds.length === 1 ? eq(heartbeatRuns.id, runIds[0]!) : inArray(heartbeatRuns.id, [...runIds]),
-    ))
-    : Promise.resolve([] as BlockerRun[]);
-  const chatBindingSelect = {
-    issueId: chatConversations.issueId, state: chatConversations.state, endpointStatus: chatEndpoints.status,
-    connectionStatus: toolConnections.status, connectionEnabled: toolConnections.enabled,
+  const loadWakeups = (ids: readonly string[]) => {
+    if (!ids.length) return Promise.resolve([] as Awaited<ReturnType<ReturnType<typeof blockerWakeupsStatements>["execute"]>>);
+    return ids.length === 1
+      ? blockerWakeupsStatements(db, "single").execute({ companyId, issueId: ids[0]! })
+      : blockerWakeupsStatements(db, "multi").execute({ companyId, issueIds: [...ids] });
   };
-  const loadChatBindings = (ids: readonly string[]) => ids.length === 1
-    ? db.select(chatBindingSelect).from(chatConversations)
-      .leftJoin(chatEndpoints, and(eq(chatEndpoints.companyId, companyId), eq(chatEndpoints.id, chatConversations.endpointId)))
-      .leftJoin(toolConnections, and(eq(toolConnections.companyId, companyId), eq(toolConnections.id, chatEndpoints.connectionId)))
-      .where(and(eq(chatConversations.companyId, companyId), eq(chatConversations.issueId, ids[0]!)))
-      .limit(1)
-    : ids.length > 1
-      ? db.selectDistinctOn([chatConversations.issueId], chatBindingSelect).from(chatConversations)
-        .leftJoin(chatEndpoints, and(eq(chatEndpoints.companyId, companyId), eq(chatEndpoints.id, chatConversations.endpointId)))
-        .leftJoin(toolConnections, and(eq(toolConnections.companyId, companyId), eq(toolConnections.id, chatEndpoints.connectionId)))
-        .where(and(eq(chatConversations.companyId, companyId), inArray(chatConversations.issueId, [...ids])))
-        .orderBy(chatConversations.issueId)
-      : Promise.resolve([]);
+  const loadRuns = (runIds: readonly string[]) => {
+    if (!runIds.length) return Promise.resolve([] as BlockerRun[]);
+    return runIds.length === 1
+      ? blockerRunsStatements(db, "single").execute({ companyId, runId: runIds[0]! })
+      : blockerRunsStatements(db, "multi").execute({ companyId, runIds: [...runIds] });
+  };
+  const loadChatBindings = (ids: readonly string[]) => {
+    if (!ids.length) return Promise.resolve([] as Awaited<ReturnType<ReturnType<typeof blockerChatBindingsStatements>["execute"]>>);
+    return ids.length === 1
+      ? blockerChatBindingsStatements(db, "single").execute({ companyId, issueId: ids[0]! })
+      : blockerChatBindingsStatements(db, "multi").execute({ companyId, issueIds: [...ids] });
+  };
 
   const conversationByIssue = new Map<string, BlockerIssue>();
   if (options?.lockedIssues?.size) {
@@ -695,22 +607,29 @@ export async function listExecutionBlockersForIssues(
     wakeupRows = fetchedWakeups;
     chatBindingRows = fetchedChatBindings;
   } else {
-    const [candidateActions, issueRows, ownershipByIssue] = await Promise.all([
+    const [candidateActions, ownershipByIssue] = await Promise.all([
       loadCandidateRecoveryActions(false).then((actions) => withoutSupersededLostFilesHolds(db, companyId, actions)),
-      loadIssues(uniqueIds),
       options?.recoveryHoldOnly ? Promise.resolve(new Map<string, ExecutionBlocker>()) : listExecutionOwnershipBlockers(db, companyId, uniqueIds),
     ]);
-    for (const row of issueRows) conversationByIssue.set(row.id, row);
 
     if (!candidateActions.length) {
       if (!ownershipByIssue.size) return result;
-      const ownedResetPairs = [...ownershipByIssue.keys()].flatMap((id) => {
+      const ownedResetCandidateIds = options?.conversationResetCommentIds?.size
+        ? [...ownershipByIssue.keys()].filter((id) => options.conversationResetCommentIds!.has(id))
+        : [];
+      if (ownedResetCandidateIds.length) {
+        for (const row of await loadIssues(ownedResetCandidateIds)) conversationByIssue.set(row.id, row);
+      }
+      const ownedResetPairs = ownedResetCandidateIds.flatMap((id) => {
         const commentId = options?.conversationResetCommentIds?.get(id);
         return conversationByIssue.get(id)?.conversationAgentId && commentId ? [{ issueId: id, commentId }] : [];
       });
       const resetComments = ownedResetPairs.length
-        ? await db.select({ id: issueComments.id, issueId: issueComments.issueId, authorUserId: issueComments.authorUserId, deletedAt: issueComments.deletedAt, body: issueComments.body })
-          .from(issueComments).where(and(eq(issueComments.companyId, companyId), inArray(issueComments.issueId, [...new Set(ownedResetPairs.map((p) => p.issueId))]), inArray(issueComments.id, [...new Set(ownedResetPairs.map((p) => p.commentId))])))
+        ? await blockerResetCommentsStatement(db).execute({
+            companyId,
+            issueIds: [...new Set(ownedResetPairs.map((p) => p.issueId))],
+            commentIds: [...new Set(ownedResetPairs.map((p) => p.commentId))],
+          })
         : [];
       const resetCommentByKey = new Map(resetComments.map((c) => [`${c.issueId}:${c.id}`, c]));
       const resetIssueIds = new Set(ownedResetPairs.flatMap((p) => {
@@ -735,22 +654,43 @@ export async function listExecutionBlockersForIssues(
       if (entry.meta.needsSqlVerification) toVerify.push(entry);
     }
 
-    const resetPairs = uniqueIds.flatMap((id) => {
+    const neededIssueIdSet = new Set<string>(candidatesByIssue.keys());
+    if (options?.conversationResetCommentIds?.size) {
+      for (const id of ownershipByIssue.keys()) {
+        if (options.conversationResetCommentIds.has(id)) neededIssueIdSet.add(id);
+      }
+    }
+    const [verifiedRows, issueRows] = await Promise.all([
+      verifyCandidateRecoveryActions(db, companyId, toVerify, restoreHoldReleasedForCurrentOwnerPredicate),
+      loadIssues([...neededIssueIdSet]),
+    ]);
+    for (const row of issueRows) conversationByIssue.set(row.id, row);
+
+    const resetPairs = [...neededIssueIdSet].flatMap((id) => {
       const commentId = options?.conversationResetCommentIds?.get(id);
       return conversationByIssue.get(id)?.conversationAgentId && commentId ? [{ issueId: id, commentId }] : [];
     });
-    const boundaryPairs = uniqueIds.flatMap((id) => {
+    const boundaryPairs = [...candidatesByIssue.keys()].flatMap((id) => {
       const conv = conversationByIssue.get(id);
-      return !ownershipByIssue.has(id) && candidatesByIssue.has(id) && conv?.conversationAgentId && conv.conversationBoundaryCommentId
+      return !ownershipByIssue.has(id) && conv?.conversationAgentId && conv.conversationBoundaryCommentId
         ? [{ issueId: id, commentId: conv.conversationBoundaryCommentId }] : [];
     });
 
-    const [verifiedRows, resetComments, boundaryComments] = await Promise.all([
-      verifyCandidateRecoveryActions(db, companyId, toVerify, restoreHoldReleasedForCurrentOwnerPredicate),
-      resetPairs.length ? db.select({ id: issueComments.id, issueId: issueComments.issueId, authorUserId: issueComments.authorUserId, deletedAt: issueComments.deletedAt, body: issueComments.body })
-        .from(issueComments).where(and(eq(issueComments.companyId, companyId), inArray(issueComments.issueId, [...new Set(resetPairs.map((p) => p.issueId))]), inArray(issueComments.id, [...new Set(resetPairs.map((p) => p.commentId))]))) : [],
-      boundaryPairs.length ? db.select({ id: issueComments.id, issueId: issueComments.issueId, createdAt: issueComments.createdAt })
-        .from(issueComments).where(and(eq(issueComments.companyId, companyId), inArray(issueComments.issueId, [...new Set(boundaryPairs.map((p) => p.issueId))]), inArray(issueComments.id, [...new Set(boundaryPairs.map((p) => p.commentId))]))) : [],
+    const [resetComments, boundaryComments] = await Promise.all([
+      resetPairs.length
+        ? blockerResetCommentsStatement(db).execute({
+            companyId,
+            issueIds: [...new Set(resetPairs.map((p) => p.issueId))],
+            commentIds: [...new Set(resetPairs.map((p) => p.commentId))],
+          })
+        : [],
+      boundaryPairs.length
+        ? blockerBoundaryCommentsStatement(db).execute({
+            companyId,
+            issueIds: [...new Set(boundaryPairs.map((p) => p.issueId))],
+            commentIds: [...new Set(boundaryPairs.map((p) => p.commentId))],
+          })
+        : [],
     ]);
 
     const sqlVerifiedIds = new Set(verifiedRows.map((row) => row.id));
@@ -806,11 +746,10 @@ export async function listExecutionBlockersForIssues(
 
     if (boundedChecks.length) {
       const nativeRunRows = preBoundaryRunIds.size
-        ? await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-          eq(heartbeatRuns.companyId, companyId),
-          inArray(heartbeatRuns.id, [...preBoundaryRunIds]),
-          eq(heartbeatRuns.runtimeMode, "native"),
-        ))
+        ? await blockerNativeRunsStatement(db).execute({
+            companyId,
+            runIds: [...preBoundaryRunIds],
+          })
         : [];
       const nativeRunIds = new Set(nativeRunRows.map((row) => row.id));
       for (const check of boundedChecks) {
@@ -915,22 +854,17 @@ export async function listExecutionBlockersForIssues(
 
   const [verifiedRepairRunIds, exportLeaseRows, savedCommentRows, retryableRunIds, heldRefusalByIssue] = await Promise.all([
     verifiedWorkspaceRepairRunIds(db, companyId, [...runsNeedingRepairMap.values()], knownActionsById),
-    exportLeaseIds.length ? db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), inArray(environmentLeases.id, exportLeaseIds))) : [],
-    allSavedCommentIds.length ? db.select({ id: issueComments.id, issueId: issueComments.issueId }).from(issueComments).where(and(
-      eq(issueComments.companyId, companyId), inArray(issueComments.issueId, savedIssueIds), inArray(issueComments.id, allSavedCommentIds),
-      sql`${issueComments.authorType} = 'user'`, sql`${issueComments.deletedAt} is null`,
-      sql`not exists (select 1 from (
-        select consumed.context_snapshot->>'issueId' as issue_id,
-          consumed.context_snapshot->>'wakeCommentId' as comment_id,
-          consumed.context_snapshot->'wakeCommentIds' as comment_ids
-        from ${heartbeatRuns} consumed where consumed.company_id = ${companyId}
-          and ${inArray(sql<string>`consumed.context_snapshot->>'issueId'`, savedIssueIds)}
-          and not (consumed.status = 'cancelled' and consumed.started_at is null)
-        offset 0
-      ) consumed where consumed.issue_id = ${issueComments.issueId}::text
-        and (consumed.comment_id = ${issueComments.id}::text
-          or consumed.comment_ids @> jsonb_build_array(${issueComments.id}::text)))`,
-    )) : [],
+    exportLeaseIds.length
+      ? blockerExportLeasesStatement(db).execute({ companyId, leaseIds: exportLeaseIds })
+      : [],
+    allSavedCommentIds.length
+      ? blockerSavedCommentsStatement(db).execute({
+          companyId,
+          issueIds: savedIssueIds,
+          commentIds: allSavedCommentIds,
+          issueIdTexts: savedIssueIds,
+        })
+      : [],
     canRetryStoppedRunIds(db, companyId, [...retryableRunCandidatesMap.values()]),
     heldRefusalCandidates.size ? resolveHeldTaskRetryRefusals(db, companyId, heldRefusalCandidates) : Promise.resolve(new Map<string, string>()),
   ]);

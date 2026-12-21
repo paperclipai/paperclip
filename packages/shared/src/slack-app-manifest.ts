@@ -80,7 +80,14 @@ export const slackAccountStateSchema = z.object({
 }).strict();
 export type SlackAccountState = z.infer<typeof slackAccountStateSchema>;
 export const slackInstallAuthorizationSchema = z.object({ authorizationUrl: z.string().url(), expiresAt: z.string().datetime() });
-export const slackManagerAuthorizationSchema = slackInstallAuthorizationSchema.extend({ handoff: z.object({ kind: z.literal("paperclip_cloud"), session: z.string().min(16).max(512) }).optional() });
+export const slackManagerAuthorizationSchema = slackInstallAuthorizationSchema.extend({
+  handoff: z.object({
+    kind: z.literal("paperclip_cloud"),
+    session: z.string().min(16).max(512),
+    handoffPath: z.string().min(1).max(256).optional(),
+    reauthPath: z.string().min(1).max(256).optional(),
+  }).optional(),
+});
 export type SlackManagerAuthorization = z.infer<typeof slackManagerAuthorizationSchema>;
 export type SlackInstallAuthorization = z.infer<typeof slackInstallAuthorizationSchema>;
 export const slackSetupActionSchema = z.object({}).strict();

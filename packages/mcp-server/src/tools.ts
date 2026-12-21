@@ -626,7 +626,7 @@ export function createToolDefinitions(
     ),
     makeTool(
       "paperclipRequestDecisionView",
-      "Create an interactive sandboxed request_decision_view interaction on an issue",
+      "Create an interactive sandboxed request_decision_view interaction on an issue. Follow the 5 Hard Rules for HTML: 1) Never duplicate Paperclip's chrome (no outer h1/h2 title, subtitle, summary banner, or Submit/Cancel buttons — Paperclip renders the header and trusted footer). 2) Hierarchy through typography & spacing, not nested boxes (max 1 border depth; use hairline .pv-list/.pv-row, never card-in-card or ALL-CAPS labels). 3) Match the real medium (connected .pv-thread for X threads, Superhuman-style email headers, unified .pv-diff with line numbers, .pv-grid-3 gallery cards, .pv-timeline for schedules, .pv-check checkboxes for batch cleanup, .pv-stacked-bar for budgets, editorial outlines with .pv-icon-btn + .pv-callout for specs). 4) Make tweaks effortless and quiet (keep the initial inline view under ~560px tall by splitting secondary sections into .pv-tabs or progressive disclosure since inline frames cap at 640px; use .pv-ghost-btn instead of lonely empty note inputs, .pv-row--dimmed/.pv-strike for skipped/ignored/archived rows, borderless .pv-prose, filled-track .pv-slider with --pv-pct, .pv-switch, .pv-mono for numbers/IDs; always call window.paperclip.setDraft({ value, summary, valid }) and honor window.paperclip.readOnly). 5) Always use the pre-injected .pv-* micro-kit and var(--pv-*)/var(--color-*) tokens — never hardcode light/dark hex backgrounds or text colors.",
       createRequestDecisionViewToolSchema,
       async ({ issueId, ...body }) =>
         client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/interactions`, {

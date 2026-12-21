@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Check } from "lucide-react";
 import type { Agent, AgentAppearance } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
-import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { buildNewAgentRuntimeConfig } from "@/lib/new-agent-runtime-config";
 import { cn } from "@/lib/utils";
 import { AppLogo } from "@/pages/apps/AppLogo";
@@ -23,13 +23,9 @@ export function useManagedAiHarnessChoices({
   open: boolean;
   availableBaseHarnesses: readonly string[];
 }): ManagedAiHarnessOption[] {
-  const aiConnectionsQuery = useQuery({
-    queryKey: ["ai-connections", companyId],
-    queryFn: () => aiConnectionsApi.list(companyId!),
-    enabled: open && Boolean(companyId),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
+  const aiConnectionsQuery = useQuery(
+    aiConnectionsQueryOptions(companyId, { enabled: open }),
+  );
   return useMemo(() => {
     const allowed = new Set(availableBaseHarnesses);
     return listManagedAiHarnesses(aiConnectionsQuery.data?.pluginProviders, allowed);

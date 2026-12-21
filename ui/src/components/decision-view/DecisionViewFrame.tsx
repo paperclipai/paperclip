@@ -19,20 +19,38 @@ import {
 
 const DEFAULT_INLINE_HEIGHT = 280;
 
-const STYLE_VARIABLES: Array<[string, string]> = [
-  ["--color-background-primary", "--background"],
-  ["--color-background-secondary", "--muted"],
-  ["--color-card", "--card"],
-  ["--color-text-primary", "--foreground"],
-  ["--color-text-secondary", "--muted-foreground"],
-  ["--color-border-primary", "--border"],
-  ["--color-accent", "--primary"],
-  ["--color-accent-foreground", "--primary-foreground"],
-  ["--color-destructive", "--destructive"],
-  ["--font-sans", "--font-sans"],
-  ["--font-size-body", "--text-sm"],
-  ["--line-height-body", "--leading-normal"],
-  ["--border-radius-md", "--radius"],
+const STYLE_VARIABLES: Array<[string, string[]]> = [
+  ["--color-background-primary", ["--background"]],
+  ["--color-background-secondary", ["--muted"]],
+  ["--color-card", ["--card"]],
+  ["--color-elevated", ["--popover", "--card"]],
+  ["--color-surface-hover", ["--muted-highlight", "--muted"]],
+  ["--color-selected", ["--selected", "--muted-highlight", "--muted"]],
+  ["--color-text-primary", ["--foreground"]],
+  ["--color-text-secondary", ["--muted-foreground"]],
+  ["--color-border-primary", ["--border"]],
+  ["--color-border-strong", ["--input", "--border"]],
+  ["--color-accent", ["--primary"]],
+  ["--color-accent-foreground", ["--primary-foreground"]],
+  ["--color-interactive", ["--interactive", "--status-task-icon-in_progress"]],
+  ["--color-success", ["--success", "--status-task-icon-done"]],
+  ["--color-warning", ["--warning", "--status-task-icon-todo"]],
+  ["--color-review", ["--review", "--status-task-icon-in_review"]],
+  ["--color-destructive", ["--destructive"]],
+  ["--color-diff-add-fg", ["--diff-add-fg", "--status-task-icon-done"]],
+  ["--color-diff-add-bg", ["--diff-add-bg"]],
+  ["--color-diff-remove-fg", ["--diff-remove-fg", "--status-task-icon-blocked"]],
+  ["--color-diff-remove-bg", ["--diff-remove-bg"]],
+  ["--shadow-segment", ["--shadow-segment"]],
+  ["--motion-duration-fast", ["--motion-duration-fast"]],
+  ["--motion-ease-standard", ["--motion-ease-standard"]],
+  ["--scrollbar-thumb", ["--scrollbar-thumb"]],
+  ["--font-sans", ["--font-sans"]],
+  ["--font-mono", ["--font-mono", "--font-paper-mono"]],
+  ["--font-size-body", ["--text-sm"]],
+  ["--line-height-body", ["--leading-normal"]],
+  ["--border-radius-md", ["--radius"]],
+  ["--border-radius-sm", ["--radius-sm"]],
 ];
 
 function resolvedTheme(): "light" | "dark" {
@@ -45,9 +63,18 @@ function hostStyleVariables(): Record<string, string> {
   if (typeof document === "undefined") return {};
   const computed = getComputedStyle(document.documentElement);
   const variables: Record<string, string> = {};
-  for (const [specName, tokenName] of STYLE_VARIABLES) {
-    const value = computed.getPropertyValue(tokenName).trim();
-    if (value) variables[specName] = value;
+  for (const [specName, tokenCandidates] of STYLE_VARIABLES) {
+    for (const tokenName of tokenCandidates) {
+      const value = computed.getPropertyValue(tokenName).trim();
+      if (value) {
+        variables[specName] = value;
+        break;
+      }
+    }
+  }
+  const bodyFont = document.body ? getComputedStyle(document.body).fontFamily.trim() : "";
+  if (bodyFont) {
+    variables["--font-sans"] = bodyFont;
   }
   return variables;
 }

@@ -8,7 +8,7 @@ import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgent
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
 import { findManagedAiHarnessForAgent } from "@/components/ai-connections/managed-harness";
 import { AppLogo } from "@/pages/apps/AppLogo";
-import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { ProviderFailureNotice } from "@/components/ProviderFailureNotice";
 import {
   AI_PROVIDER_PLUGIN_HARNESSES,
@@ -23,7 +23,7 @@ import type { AgentInstructionCandidate, AgentInstructionsBundle } from "@paperc
 import { InstructionHistory } from "../components/InstructionHistory";
 import { SleepingZs } from "../components/onboarding/SleepingZs";
 import { AgentCharacter } from "../components/AgentCharacter";
-import { characterStateForAgent, HEARTBEAT_RUN_LIST_DEFAULT_LIMIT } from "@paperclipai/shared";
+import { characterStateForAgent } from "@paperclipai/shared";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useParams, useNavigate, useLocation, Link, Navigate, useBeforeUnload, type NavigateFunction } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
@@ -157,7 +157,6 @@ import {
 import { ResponsibleUserDenialNotice } from "../components/ResponsibleUserDenialNotice";
 import { RunWorkspaceRecoverySurface } from "../components/RunWorkspaceRecoverySurface";
 import { RunnerInspector } from "../components/RunnerInspector";
-import { HoneycombRunLink } from "../components/HoneycombRunLink";
 import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
 import {
   ProviderTraceStatusBadge,
@@ -178,7 +177,7 @@ import { AgentReportingManager } from "./agent-detail/AgentReportingManager";
 import { AgentChip, AgentMetricTile, AgentPanel, AgentSectionHeading } from "../components/agent-detail/AgentPanels";
 import { AgentHistoryDialog } from "./agent-detail/AgentHistoryDialog";
 import {
-  OVERVIEW_RECENT_TASKS_LIMIT,
+  AGENT_DETAIL_HEARTBEATS_LIMIT, OVERVIEW_RECENT_TASKS_LIMIT,
   agentDetailBoardAccessQueryOptions,
   agentDetailBuiltInAgentsQueryOptions,
   agentDetailCompanyAgentsQueryOptions,
@@ -371,7 +370,6 @@ function agentViewDescription(view: AgentDetailView, name: string): string | nul
 }
 
 const AI_PROVIDER_PLUGIN_HARNESS_SET = new Set<string>(AI_PROVIDER_PLUGIN_HARNESSES);
-const AGENT_DETAIL_HEADER_AI_ACCOUNTS_STALE_TIME_MS = 30_000;
 
 export function agentDetailHeaderAiAccountsQueryOptions(input: {
   companyId: string | null | undefined;
@@ -380,9 +378,7 @@ export function agentDetailHeaderAiAccountsQueryOptions(input: {
   adapterConfig?: Record<string, unknown> | null;
   aiBinding: AiRuntimeConnectionBinding | undefined;
   isRedirectingToDefaultTab: boolean;
-  listAiConnections?: typeof aiConnectionsApi.list;
 }) {
-  const listAiConnections = input.listAiConnections ?? aiConnectionsApi.list;
   const harnessType = input.adapterType ? agentHarnessType(input.adapterType, input.adapterConfig ?? undefined) : null;
   const canMatchManagedHarness = Boolean(
     !input.isRedirectingToDefaultTab
@@ -394,13 +390,9 @@ export function agentDetailHeaderAiAccountsQueryOptions(input: {
     && (input.aiBinding.mode === "shared" || input.aiBinding.mode === "delegated")
     && input.aiBinding.method === "api_key",
   );
-  return {
-    queryKey: ["ai-connections", input.companyId ?? "__none__"] as const,
-    queryFn: () => listAiConnections(input.companyId!),
+  return aiConnectionsQueryOptions(input.companyId, {
     enabled: canMatchManagedHarness,
-    staleTime: AGENT_DETAIL_HEADER_AI_ACCOUNTS_STALE_TIME_MS,
-    refetchOnWindowFocus: false as const,
-  };
+  });
 }
 
 export function AgentDetail() {
@@ -1673,8 +1665,8 @@ export function AgentOverview({
     count: activitySummary.data?.count ?? 0,
     atLeast: Boolean(activitySummary.data?.capped),
   };
-  const runsThisWeek = countSince(runs, weekAgo, HEARTBEAT_RUN_LIST_DEFAULT_LIMIT);
-  const recentFailures = countSince(runs, twoDaysAgo, HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, (run) => run.status === "failed");
+  const runsThisWeek = countSince(runs, weekAgo, AGENT_DETAIL_HEARTBEATS_LIMIT);
+  const recentFailures = countSince(runs, twoDaysAgo, AGENT_DETAIL_HEARTBEATS_LIMIT, (run) => run.status === "failed");
   const budget = agent.budgetMonthlyCents ?? 0;
   const spent = agent.spentMonthlyCents ?? 0;
   const budgetPercent = budget > 0 ? Math.round((spent / budget) * 100) : null;
@@ -3590,9 +3582,6 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
   const canUseProviderTrace =
     boardAccess?.source === "local_implicit" ||
     boardAccess?.isInstanceAdmin === true;
-  const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions());
-  const paperclipDeveloperMode =
-    experimentalSettings?.enablePaperclipDeveloperMode === true;
   const runToolbarSlotsResult = usePluginSlots({
     slotTypes: ["toolbarButton"],
     entityType: "run",
@@ -3602,7 +3591,6 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
   const runToolbarSlots = runToolbarSlotsResult?.errorMessage
     ? []
     : (runToolbarSlotsResult?.slots ?? []);
-  const hasPluginHoneycombRunLink = runToolbarSlots.some((slot) => slot.id === "honeycomb-run-link");
   const canRerunWithProviderTrace = canUseProviderTrace && supportsRawProviderTrace(adapterType, adapterConfig);
   const { data: providerTraceRows } = useQuery({
     queryKey: queryKeys.providerTraceMetadata(run.companyId, [run.id]),
@@ -3882,22 +3870,9 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
                     entityType: "run",
                     entityId: run.id,
                   }}
-                  fallback={
-                    slot.id === "honeycomb-run-link" ? (
-                      <HoneycombRunLink
-                        runId={run.id}
-                        enabled={paperclipDeveloperMode && canUseProviderTrace}
-                      />
-                    ) : null
-                  }
+                  fallback={null}
                 />
               ))}
-              {!hasPluginHoneycombRunLink ? (
-                <HoneycombRunLink
-                  runId={run.id}
-                  enabled={paperclipDeveloperMode && canUseProviderTrace}
-                />
-              ) : null}
               {canRerunWithProviderTrace && !["queued", "running"].includes(run.status) ? (
                 <Button
                   variant="ghost"

@@ -8,11 +8,10 @@ import type { AuthorizationActor } from "../authorization.js";
 import { eq, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db, type agents, type projects } from "@paperclipai/db";
 import type { AiConnectionBinding } from "@paperclipai/shared";
-import { readPaperclipSkillSyncPreference, resolvePaperclipDesiredSkillNames, resolveLegacyPaperclipDesiredSkillNames,
-  writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
+import { readPaperclipSkillSyncPreference, writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
-import { AI_CONNECTION_BUSY_RETRY_REASON, deriveCommentId, extractWakeCommentIds, isNonAssigneeWorkspaceBusyRetry } from "../../modules/run-dispatch/index.js";
+import { AI_CONNECTION_BUSY_RETRY_REASON, isNonAssigneeWorkspaceBusyRetry } from "../../modules/run-dispatch/index.js";
 import { createAgentIdentityRedactor, secretEnvironmentValues } from "../agent-identity-redaction.js";
 import { permittedInstructionsConfig } from "../agent-instructions-policy.js";
 import { permittedWorkingFolderConfig } from "../managed-sandbox-host-floor.js";
@@ -24,6 +23,7 @@ import { assertCompanyAiBillingPolicyAllowsConnection } from "../ai-billing-poli
 import { getDefaultCloudTrialInferenceController } from "../cloud-trial-inference.js";
 import { isAgentUsingCloudTrialInference } from "@paperclipai/shared";
 import { managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
+import { preparedSkillBundle } from "../native-runtime/skill-asset-cache.js";
 import type { companySkillService } from "../company-skills.js";
 import { connectionIntentService } from "../connection-intents.js";
 import {
@@ -33,7 +33,9 @@ import {
   requiresPluginRunnerAiConnection,
 } from "../plugin-runner-ai-connection.js";
 import { prepareConnectionInstructionDelivery } from "../connection-instructions.js";
-import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments } from "../connector-runtime.js";
+import { describeSkillVersion } from "../native-runtime/runtime-context.js";
+import { preparedSkillSource } from "../native-runtime/skill-asset-cache.js";
+import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments, withConnectorResources } from "../connector-runtime.js";
 import { withSlackPreparationScope } from "../connectors/slack-authority.js";
 import { withToolDiscoveryScope } from "../tool-gateway.js";
 import { resolveManagedGitHubIdentitySelection } from "../git-credentials.js";
@@ -55,11 +57,15 @@ import {
 import { buildExecutionWorkspaceConfigSnapshot, stripWorkspaceRuntimeFromExecutionRunConfig } from "./workspaces.js";
 import type { HeartbeatWorkspacePreparationInput } from "./workspace-preparation.js";
 import {
-  computeWarmTurnPrepareInputDigest,
+  resolveWarmPrepareInputState,
+  startWarmPrepareSpeculation,
+  type WarmPrepareSpeculation,
+} from "./warm-prepare-speculation.js";
+import {
+  cloneRuntimeConfigWithPreparedSkills,
   defaultWarmTurnPrepareCache,
   diffFingerprints,
   fingerprintsEqual,
-  getWarmTurnPrepareCacheIneligibilityReason,
   readWarmTurnPrepareRevisionFingerprintDetailed,
   recordWarmPrepareCacheLookupTelemetry,
   recordWarmPrepareCacheStoreTelemetry,
@@ -126,6 +132,7 @@ export interface HeartbeatExecutionConfigurationInput {
   onManagedAiRuntimeAcquired: (runtime: ManagedAiRuntime) => void;
   onCloudTrialRuntimeCleanup?: (cleanup: () => Promise<void>) => void;
   onIdentityRedactorPrepared: (redactor: ReturnType<typeof createAgentIdentityRedactor>) => void;
+  prefetchedWarm?: WarmPrepareSpeculation | null;
 }
 
 export function buildHeartbeatWorkspaceConfiguration(
@@ -147,6 +154,21 @@ export function buildHeartbeatWorkspaceConfiguration(
 
 /** Assembles effective run configuration; the executor retains cleanup ownership. */
 export async function prepareHeartbeatExecutionConfiguration(db: Db, input: HeartbeatExecutionConfigurationInput) {
+  let activeSpeculation: WarmPrepareSpeculation | null = input.prefetchedWarm ?? null;
+  try {
+    return await prepareHeartbeatExecutionConfigurationInner(db, input, (spec) => {
+      activeSpeculation = spec;
+    });
+  } finally {
+    await activeSpeculation?.dispose();
+  }
+}
+
+async function prepareHeartbeatExecutionConfigurationInner(
+  db: Db,
+  input: HeartbeatExecutionConfigurationInput,
+  setActiveSpeculation: (spec: WarmPrepareSpeculation | null) => void,
+) {
   const { run, agent, onFailureSecretsResolved, onManagedAiRuntimeAcquired, onIdentityRedactorPrepared } = input;
   const time = createHeartbeatPreparationTiming(run.id);
   const { issueId, context, responsibleUserId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision, taskProjectContext, routineEnvContext, pinnedSkillTest } = input.task;
@@ -216,63 +238,42 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     ? { companyId: agent.companyId, agentId: agent.id, issueId }
     : null;
   const isCloudTrial = !aiBinding && isAgentUsingCloudTrialInference(agent.runtimeConfig);
-  const storedVersions = parseObject(run.contextSnapshot?.skillVersions);
-  const hasStoredVersions = Object.prototype.hasOwnProperty.call(run.contextSnapshot ?? {}, "skillVersions");
-  const storedVersionsInvalid = hasStoredVersions && (!run.contextSnapshot?.skillVersions
-    || typeof run.contextSnapshot.skillVersions !== "object"
-    || Array.isArray(run.contextSnapshot.skillVersions)
-    || Object.values(storedVersions).some(value =>
-      typeof value !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)));
-  const normalizedStoredSkillVersions: Record<string, string | null> | null =
-    hasStoredVersions && !storedVersionsInvalid
-      ? Object.fromEntries(
-          Object.entries(storedVersions).filter((entry): entry is [string, string | null] => entry[1] === null || typeof entry[1] === "string"),
-        )
-      : null;
-  const savedShadowedSkills = Array.isArray(run.contextSnapshot?.shadowedSkills)
-    ? run.contextSnapshot.shadowedSkills.flatMap(value => {
-      const saved = parseObject(value);
-      return typeof saved.key === "string" && typeof saved.shadowedBy === "string" && Object.hasOwn(storedVersions, saved.shadowedBy)
-        ? [{ key: saved.key, shadowedBy: saved.shadowedBy }] : [];
-    }) : [];
-  const warmIneligibilityReason = getWarmTurnPrepareCacheIneligibilityReason({
+  const {
+    storedVersions,
+    hasStoredVersions,
+    storedVersionsInvalid,
+    normalizedStoredSkillVersions,
+    savedShadowedSkills,
+    warmIneligibilityReason,
+    warmEligible,
+    wakeCommentIds,
+    warmInputDigest,
+  } = resolveWarmPrepareInputState({
+    run,
+    agent,
     issueId,
     context,
-    hasStoredSkillVersions: hasStoredVersions,
-    storedSkillVersionsInvalid: storedVersionsInvalid,
-    agentStatus: agent.status,
-    trustPresetKind: trustPreset.kind,
-    pinnedSkillTest,
-    persistedNativeExecutionInput,
-    adoptingLiveRunner: input.task.adoptingLiveRunner,
+    responsibleUserId,
     acceptedPlanContinuationWake,
-    routineId: routineEnvContext.routineId,
-    usesCloudTrialInference: isCloudTrial,
+    taskProjectContext,
+    routineEnvContext,
+    pinnedSkillTest,
+    adoptingLiveRunner: input.task.adoptingLiveRunner,
+    sourceWorkspaceConfig,
+    aiBinding,
+    isCloudTrial,
+    policy: input.policy,
+    environment: input.environment,
   });
-  const warmEligible = warmIneligibilityReason === null;
-  const derivedWakeCommentId = deriveCommentId(context);
-  const wakeCommentIds = [
-    ...new Set([
-      ...extractWakeCommentIds(context),
-      ...(derivedWakeCommentId ? [derivedWakeCommentId] : []),
-    ]),
-  ];
-  const warmInputDigest = warmEligible
-    ? computeWarmTurnPrepareInputDigest({
-        responsibleUserId,
-        selectedEnvironmentId,
-        selectedEnvironmentForConfig,
-        aiBinding,
-        sourceWorkspaceConfig,
-        trustPreset,
-        useIsolatedTaskDirectory: input.policy.useIsolatedTaskDirectory,
-        explicitTaskDirectory: input.policy.explicitTaskDirectory,
-        requestedExecutionWorkspaceMode: input.policy.requestedExecutionWorkspaceMode,
-        projectEnv: taskProjectContext?.env ?? null,
-      })
-    : "";
   if (!warmEligible && warmCacheKey) {
     warmCache.invalidate(warmCacheKey);
+  }
+  const reusablePrefetch =
+    warmEligible && warmCacheKey && input.prefetchedWarm && input.prefetchedWarm.inputDigest === warmInputDigest
+      ? input.prefetchedWarm
+      : null;
+  if (input.prefetchedWarm && !reusablePrefetch) {
+    await input.prefetchedWarm.dispose();
   }
   const reportUnavailableObservability = async (snapshot: ResolvedAgentObservability) => {
     if (snapshot.state !== "unavailable") return;
@@ -295,14 +296,34 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       startedAtMs: nowMs, endedAtMs: nowMs, outcome: "miss", reason: `ineligible:${warmIneligibilityReason}`,
     }));
   } else if (warmCacheKey) {
-    const lookupStartedAtMs = Date.now();
-    const lookup = await warmCache.getValidatedDetailed(db, warmCacheKey, warmInputDigest, {
+    const speculation = reusablePrefetch ?? startWarmPrepareSpeculation({
+      db,
+      warmCache,
+      key: warmCacheKey,
+      inputDigest: warmInputDigest,
       wakeCommentIds,
       selectedEnvironmentId,
       storedSkillVersions: normalizedStoredSkillVersions,
       savedShadowedSkills,
-    });
-    const lookupEndedAtMs = Date.now();
+      runId: run.id,
+      companyId: agent.companyId,
+      agentId: agent.id,
+      issueId: warmCacheKey.issueId,
+      responsibleUserId,
+      adapterType: agent.adapterType,
+      aiBinding,
+      pluginWorkerManager: input.services.pluginWorkerManager,
+      unsupportedObservability,
+      time,
+    })!;
+    setActiveSpeculation(speculation);
+    const {
+      lookup,
+      lookupStartedAtMs,
+      lookupEndedAtMs,
+      aiRuntimePromise: prefetchedAiPromise,
+      observabilityPromise: prefetchedObsPromise,
+    } = await speculation.consume();
     warmCacheSpans.push(recordWarmPrepareCacheLookupTelemetry({
       runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
       startedAtMs: lookupStartedAtMs, endedAtMs: lookupEndedAtMs,
@@ -320,13 +341,13 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       onFailureSecretsResolved(() => collectRunFailureSecretValues(cached.resolvedConfig.env, secretKeys));
       let aiConnectionSnapshotPatch: Record<string, unknown> | null = null;
       const cachedObs = cached.observabilityCache;
-      const observabilityPromise = cachedObs.mode === "enabled"
+      const observabilityPromise = prefetchedObsPromise ?? (cachedObs.mode === "enabled"
         ? agentObservabilityService(db).resolve(agent.companyId, { runId: run.id, agentId: agent.id, responsibleUserId, issueId, unavailableReason: unsupportedObservability })
             .catch(() => unavailableAgentObservability(agent.companyId, "configuration_invalid"))
-        : Promise.resolve(null);
+        : Promise.resolve(null));
       if (aiBinding) {
         try {
-          managedAiRuntime = await time("configuration_ai_runtime", () => prepareManagedAiRuntime(db, {
+          managedAiRuntime = await (prefetchedAiPromise ?? time("configuration_ai_runtime", () => prepareManagedAiRuntime(db, {
             companyId: agent.companyId,
             agentId: agent.id,
             responsibleUserId,
@@ -334,10 +355,11 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
             binding: aiBinding,
             pluginWorkerManager: input.services.pluginWorkerManager,
             config: { ...cached.resolvedConfig },
-          }));
+          })));
           onManagedAiRuntimeAcquired(managedAiRuntime);
+          speculation.transferAiRuntimeOwnership();
         } catch (error) {
-          if (isAiConnectionBusy(error)) {
+          if (isAiConnectionBusy(error) && !persistedNativeExecutionInput) {
             const authorizedNonAssigneeWake =
               parseObject(run.runnerProfileJson).aiConnectionNonAssigneeCommentWake === true ||
               (run.scheduledRetryReason === AI_CONNECTION_BUSY_RETRY_REASON &&
@@ -353,11 +375,23 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
           }
           throw new ConfigurationIncompleteFailure(error instanceof Error ? error.message : "Configure this agent’s AI connection", {
             configurationIncomplete: { reason: "ai_connection_unavailable", companyId: agent.companyId, agentId: agent.id, responsibleUserId,
-              ...(readAiConnectionConfigurationFailure(error) ? { selectionFailure: readAiConnectionConfigurationFailure(error) } : {}),
+              ...(!persistedNativeExecutionInput && readAiConnectionConfigurationFailure(error) ? { selectionFailure: readAiConnectionConfigurationFailure(error) } : {}),
               ...(readAiCredentialAccessFailure(error) ? { credentialAccess: readAiCredentialAccessFailure(error) } : {}),
               provider: aiBinding.provider, method: aiBinding.method, actionUrl: `/agents/${agent.id}/runtime`,
               fingerprint: `ai:${agent.id}:${responsibleUserId}:${JSON.stringify(aiBinding)}` },
           });
+        }
+        const savedAiAccount = parseObject(run.contextSnapshot?.aiConnection);
+        if (persistedNativeExecutionInput && !managedAiSessionIdentityCompatible(
+          savedAiAccount.sessionIdentity ?? savedAiAccount.identity,
+          managedAiRuntime.sessionIdentity,
+          managedAiRuntime.identity,
+        )) {
+          warmCache.invalidate(warmCacheKey);
+          throw new ConfigurationIncompleteFailure(
+            "The AI account changed while this native run was suspended. Start a new execution.",
+            { configurationIncomplete: { reason: "ai_connection_changed", actionUrl: `/agents/${agent.id}/runtime` } },
+          );
         }
         Object.assign(cached.resolvedConfig, managedAiRuntime.config);
         const preservedSkillSync = cached.runtimeConfig.paperclipSkillSync;
@@ -411,7 +445,11 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         identityRedactor.values.push(...observabilitySecretValues(observability));
         identityRedactor.values.sort((a, b) => b.length - a.length);
       }
-      const skillSnapshotPatchToApply = hasStoredVersions ? null : cached.skillSnapshotPatch;
+      // A cached preparation can supply deferred bundles to an already pinned run.
+      // Keep its delivery hint without replacing any of that run's pins.
+      const skillSnapshotPatchToApply = !hasStoredVersions ? cached.skillSnapshotPatch
+        : cached.skillSnapshotPatch?.deferredPluginSkills && !run.contextSnapshot?.deferredPluginSkills
+          ? { deferredPluginSkills: true } : null;
       if (skillSnapshotPatchToApply) {
         Object.assign(context, skillSnapshotPatchToApply);
       }
@@ -544,9 +582,15 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   const reuseAdmittedSkills = input.task.adoptingLiveRunner === true && hasStoredVersions
     && persistedNativeExecutionInput != null && "runtimeContext" in persistedNativeExecutionInput;
   const prepareSkills = async () => {
-    const { config: effectiveResolvedConfig, skillKeys: environmentSkills, shadowedSkills } = hasStoredVersions
-      ? { config: baseSkillConfig, skillKeys: [] as string[], shadowedSkills: savedShadowedSkills }
-      : await environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, baseSkillConfig);
+    const driver = selectedEnvironmentForConfig?.driver;
+    const { config: effectiveResolvedConfig, skillKeys: environmentSkills, shadowedSkills, environmentRows,
+      runtimeSkillPackagesVersion } = hasStoredVersions
+      ? { config: baseSkillConfig, skillKeys: [] as string[], shadowedSkills: savedShadowedSkills,
+          // A retry keeps its original selection. Only the live driver declaration
+          // at dispatch can authorize sending an offer.
+          runtimeSkillPackagesVersion: driver === "plugin" && run.contextSnapshot?.deferredPluginSkills === true ? 1 : undefined }
+      : await environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, baseSkillConfig, false, true);
+    const stageOnRunner = driver === "ssh" || driver === "sandbox" || runtimeSkillPackagesVersion !== undefined;
     resolvedShadowedSkills = shadowedSkills ?? [];
     skillDeliveryConfig = effectiveResolvedConfig;
     const runtimeSkillPreference = readPaperclipSkillSyncPreference(effectiveResolvedConfig);
@@ -559,17 +603,16 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         });
       if (!hasStoredVersions && pinnedSkillTest) versionSelections.set(pinnedSkillTest.key, pinnedSkillTest.versionId);
       return await withSkillActor(skillActor, () => companySkills.withRuntimeSkillEntries(agent.companyId, {
-        versionSelections, ...(reuseAdmittedSkills ? { admittedVersionsOnly: true } : { snapshotLatest: true }),
+        environmentRows,
+        publishVersion: agent.adapterType === "paperclip_runner" && stageOnRunner
+          ? async (database, version) => preparedSkillSource(await describeSkillVersion(database, version), "runner")
+          : undefined,
+        versionSelections, admittedVersionsOnly: reuseAdmittedSkills,
         ...(hasStoredVersions
           ? { onlyKeys: new Set(Object.keys(storedVersions)) }
           : { selectionConfig: effectiveResolvedConfig, includeLegacy: agent.adapterType !== "paperclip_runner" }),
-        onFilesLeftOut: async message => {
-          await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn", message,
-            payload: { code: "SKILL_FILES_LEFT_OUT" } });
-        },
-        selectVersions: async entries => {
-          const available = hasStoredVersions ? entries.filter(entry => Object.prototype.hasOwnProperty.call(storedVersions, entry.key)) : entries;
-          const availableKeys = new Set(available.map(entry => entry.key));
+        selectVersions: async resolved => {
+          const availableKeys = new Set(resolved.map(entry => entry.key));
           if (!hasStoredVersions && pinnedSkillTest && (!availableKeys.has(pinnedSkillTest.key)
             || shadowedSkills?.some(skill => skill.key === pinnedSkillTest.key))) {
             throw new ConfigurationIncompleteFailure("The skill test's pinned skill is unavailable or no longer permitted.", {
@@ -581,22 +624,26 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
               configurationIncomplete: { reason: "skill_unavailable", actionUrl: "/skills" },
             });
           }
-          const desiredKeys = hasStoredVersions
-            ? Object.keys(storedVersions)
-            : agent.adapterType === "paperclip_runner"
-              ? resolvePaperclipDesiredSkillNames(effectiveResolvedConfig, available)
-              : resolveLegacyPaperclipDesiredSkillNames(effectiveResolvedConfig, available);
-          const selectedKeys = new Set(desiredKeys.filter(key => availableKeys.has(key)));
-          const resolved = available.filter(entry => selectedKeys.has(entry.key));
           skillDeliveryConfig = writePaperclipSkillSyncPreference(effectiveResolvedConfig,
             resolved.map(entry => ({ key: entry.key, versionId: entry.versionId ?? null })));
           if (!hasStoredVersions) {
             const skillVersions = Object.fromEntries(resolved.map(entry => [entry.key, entry.versionId ?? entry.currentVersionId ?? null]));
-            pendingSkillSnapshotPatch = { skillVersions, skillSelectionSnapshot: true, ...(shadowedSkills?.length ? { shadowedSkills } : {}) };
+            pendingSkillSnapshotPatch = {
+              skillVersions, skillSelectionSnapshot: true,
+              ...(shadowedSkills?.length ? { shadowedSkills } : {}),
+              ...(runtimeSkillPackagesVersion !== undefined && agent.adapterType === "paperclip_runner" && resolved.length
+                ? { deferredPluginSkills: true } : {}),
+            };
           }
-          return selectedKeys;
+          return availableKeys;
         },
       }, async entries => {
+        // Native execution inputs already pin their bundles. A directory adapter
+        // can keep using its source past the asset lease, including after restart.
+        if (agent.adapterType !== "paperclip_runner" && entries.length) {
+          const digests = entries.flatMap(entry => preparedSkillBundle(entry)?.digest ?? []);
+          if (digests.length) pendingSkillSnapshotPatch = { ...pendingSkillSnapshotPatch, skillAssetDigests: digests };
+        }
         for (const key of [...runScopedMentionedSkillKeys.filter(key => !shadowedSkills?.some(skill => skill.key === key)), ...(hasStoredVersions ? [] : environmentSkills)]) {
           const entry = entries.find(candidate => candidate.key === key);
           if (!entry || entry.sourceStatus === "missing") {
@@ -647,7 +694,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
           return { kind: "cloud_trial" as const, runtime };
         })
       : Promise.resolve(null);
-  const mcpAppContextPreparation = typeof context.issueId === "string"
+  const prepareMcpAppContext = () => typeof context.issueId === "string"
     ? time("configuration_mcp_app_context", () => mcpAppViewsService(db).runContextForIssue(agent.companyId, context.issueId as string))
       .then(renderMcpAppRunContext)
       .catch((error) => {
@@ -662,15 +709,17 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       db,
       { companyId: agent.companyId, agentId: agent.id, runId: run.id },
       () => {
+        // Start the single skill selection before concurrent discovery can
+        // occupy the pool and force it to open a new database connection.
+        const skillsPreparation = (preconfiguredHome || storedVersionsInvalid ? Promise.resolve([])
+          : time(reuseAdmittedSkills ? "configuration_skills_adopted" : "configuration_skills", prepareSkills))
+          .finally(() => { skillsPrepareEndedAtMs = Date.now(); });
         const mcpSkillsPreparation = preconfiguredHome ? Promise.resolve(null)
           : time("configuration_mcp_skills", () => resolveMcpConnectionSkillsForRun(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id }))
             .catch((error) => {
               logger.warn({ err: error, runId: run.id }, "Skills from connected apps could not be prepared; the run continues without them");
               return null;
             });
-        const skillsPreparation = (preconfiguredHome || storedVersionsInvalid ? Promise.resolve([])
-          : time(reuseAdmittedSkills ? "configuration_skills_adopted" : "configuration_skills", prepareSkills))
-          .finally(() => { skillsPrepareEndedAtMs = Date.now(); });
         const assignmentsPreparation = preconfiguredHome ? Promise.resolve([]) : time("configuration_connector_assignments", () => resolveConnectorAssignments(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: typeof context.issueId === "string" ? context.issueId : undefined }));
         const agentIdentityPreparation = supportsManagedAgentIdentity(agent.adapterType, agent.adapterConfig, run.runtimeMode === "native" ? run.driverKind : undefined)
           ? time("configuration_agent_identity", () => agentIdentityService(db).ensureAgentIdentity(agent.companyId, agent.id))
@@ -682,7 +731,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
           assignmentsPreparation.then(() => time("configuration_connection_instructions", () => resolveAssignedConnectionInstructionsForRun(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id }))),
           agentIdentityPreparation,
           mcpSkillsPreparation,
-          mcpAppContextPreparation,
+          prepareMcpAppContext(),
         ]);
       },
     ),
@@ -833,6 +882,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     endedAtMs: skillsPrepareEndedAtMs,
   });
   const connectorAssignments = preparedAssignments.value;
+  const connectionInstructions = withConnectorResources(preparedInstructions.value, connectorAssignments);
   const appliedConnectorSkills = await time("configuration_connector_skills", () => applyConnectorSkills(skillDeliveryConfig, runtimeSkillEntries, connectorAssignments));
   const mcpSkills = preparedMcpSkills.status === "fulfilled" ? preparedMcpSkills.value : null;
   if (mcpSkills?.skipped.length) {
@@ -873,7 +923,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     : Promise.resolve(null);
   afterFpPromise.catch(() => null);
   let runtimeConfig = await prepareConnectionInstructionDelivery({
-    resolve: async () => preparedInstructions.value,
+    resolve: async () => connectionInstructions,
     context, config: connectorDelivery.config, native: agent.adapterType === "paperclip_runner",
   });
   const agentIdentity = preparedAgentIdentity.value;
@@ -918,7 +968,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       const fp = afterFp;
       let cachedRuntimeConfig = runtimeConfig;
       if (managedAiRuntime) {
-        const sanitizedRuntimeConfig = structuredClone(runtimeConfig);
+        const sanitizedRuntimeConfig = cloneRuntimeConfigWithPreparedSkills(runtimeConfig);
         for (const key of Object.keys(managedAiRuntime.config)) {
           if (key === "paperclipSkillSync") continue;
           if (Object.prototype.hasOwnProperty.call(preAiResolvedConfig, key)) {
@@ -958,7 +1008,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         runtimeConfig: cachedRuntimeConfig,
         agentIdentity,
         observabilityCache,
-        connectionInstructions: preparedInstructions.value,
+        connectionInstructions,
         connectorSkillInstructions: connectorDelivery.instructions ?? null,
         mcpAppContext: preparedMcpAppContext.status === "fulfilled" ? preparedMcpAppContext.value : null,
         skillSnapshotPatch: pendingSkillSnapshotPatch,

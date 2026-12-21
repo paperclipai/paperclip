@@ -206,24 +206,9 @@ export function createCloudTrialKeyStore(opts: CloudTrialKeyStoreOptions = {}) {
     };
   }
 
-  async function fetchOnboardingConfig(forceRefresh = false): Promise<CachedOnboardingConfig> {
-    if (
-      !forceRefresh &&
-      cachedOnboardingConfig &&
-      now() - cachedOnboardingConfig.fetchedAtMs < ONBOARDING_CONFIG_TTL_MS
-    ) {
-      return cachedOnboardingConfig;
-    }
-
-    const context = getCloudStackContext(env);
-    const hasSigningKey = Boolean(env.PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY?.trim());
-    if (!context?.cloudOrigin || !context.stackId || !hasSigningKey) {
-      const fallback = fallbackOnboardingConfig();
-      cachedOnboardingConfig = fallback;
-      syncResolvedCohort(fallback.onboardingVariant, fallback.trialInferenceEnabled);
-      return fallback;
-    }
-
+  function startOnboardingConfigRefresh(
+    context: NonNullable<ReturnType<typeof getCloudStackContext>>,
+  ): Promise<CachedOnboardingConfig> {
     if (inflightOnboardingConfigFetch) return inflightOnboardingConfigFetch;
     inflightOnboardingConfigFetch = (async () => {
       try {
@@ -270,6 +255,40 @@ export function createCloudTrialKeyStore(opts: CloudTrialKeyStoreOptions = {}) {
       inflightOnboardingConfigFetch = null;
     });
     return inflightOnboardingConfigFetch;
+  }
+
+  async function fetchOnboardingConfig(forceRefresh = false): Promise<CachedOnboardingConfig> {
+    if (!forceRefresh && cachedOnboardingConfig) {
+      if (now() - cachedOnboardingConfig.fetchedAtMs < ONBOARDING_CONFIG_TTL_MS) {
+        return cachedOnboardingConfig;
+      }
+      // Stale-while-revalidate: serve the last resolved onboarding config on
+      // warm requests (such as GET /api/auth/get-session) without blocking on
+      // an outbound Cloud control-plane round trip, while refreshing in the
+      // background. Claim-time identity changes clear `cachedOnboardingConfig`
+      // to null so the next read still awaits the fresh assignment.
+      const context = getCloudStackContext(env);
+      const hasSigningKey = Boolean(env.PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY?.trim());
+      if (context?.cloudOrigin && context.stackId && hasSigningKey) {
+        void startOnboardingConfigRefresh(context);
+      } else {
+        const fallback = fallbackOnboardingConfig();
+        cachedOnboardingConfig = fallback;
+        syncResolvedCohort(fallback.onboardingVariant, fallback.trialInferenceEnabled);
+      }
+      return cachedOnboardingConfig;
+    }
+
+    const context = getCloudStackContext(env);
+    const hasSigningKey = Boolean(env.PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY?.trim());
+    if (!context?.cloudOrigin || !context.stackId || !hasSigningKey) {
+      const fallback = fallbackOnboardingConfig();
+      cachedOnboardingConfig = fallback;
+      syncResolvedCohort(fallback.onboardingVariant, fallback.trialInferenceEnabled);
+      return fallback;
+    }
+
+    return startOnboardingConfigRefresh(context);
   }
 
   function getHeldIssues(companyId: string): CloudTrialHeldIssueSummary[] {

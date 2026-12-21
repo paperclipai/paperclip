@@ -24,7 +24,8 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
-import { captureClientQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
+import { captureClientQueries, explainGenericPlan, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
+import { seedByProjectCompanyFixture } from "./helpers/costs-by-project-fixture.js";
 
 function makeDb(overrides: Record<string, unknown> = {}) {
   const selectChain = {
@@ -1277,14 +1278,6 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     try {
       const allTime = { allTime: true as const };
 
-      const flattenRawPlan = (node: Record<string, unknown>, out: Record<string, unknown>[] = []) => {
-        out.push(node);
-        if (Array.isArray(node.Plans)) {
-          for (const child of node.Plans) flattenRawPlan(child as Record<string, unknown>, out);
-        }
-        return out;
-      };
-
       const byAgentCapture = await captureClientQueries(planDb, () => costService(planDb).byAgent(companyId, allTime));
       expect(byAgentCapture.result).toHaveLength(20);
       expect(byAgentCapture.queries).toHaveLength(1);
@@ -2061,42 +2054,13 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
   });
 
   it("skips historical activity_log scans in byProject when window receipts are modern and resolves legacy fallback via run_id + issues_pkey", async () => {
-    const companyId = randomUUID();
-    const agentId = randomUUID();
-    const projectA = randomUUID();
-    const projectB = randomUUID();
-    const issueA = randomUUID();
-    const issueB = randomUUID();
+    const { companyId, agentId, projectA, projectB, issueA, issueB } = await seedByProjectCompanyFixture(db, {
+      label: "ByProject Plan",
+    });
     const legacySingleProjectRunId = randomUUID();
     const legacyMultiProjectRunId = randomUUID();
     const modernNullProjectRunId = randomUUID();
     const modernDirectProjectRunId = randomUUID();
-
-    await db.insert(companies).values({
-      id: companyId,
-      name: "ByProject Plan Co",
-      issuePrefix: `B${companyId.replace(/-/g, "").slice(0, 5).toUpperCase()}`,
-      requireBoardApprovalForNewAgents: false,
-    });
-    await db.insert(agents).values({
-      id: agentId,
-      companyId,
-      name: "Project Agent",
-      role: "engineer",
-      status: "active",
-      adapterType: "codex_local",
-      adapterConfig: {},
-      runtimeConfig: {},
-      permissions: {},
-    });
-    await db.insert(projects).values([
-      { id: projectA, companyId, name: "Alpha Project" },
-      { id: projectB, companyId, name: "Beta Project" },
-    ]);
-    await db.insert(issues).values([
-      { id: issueA, companyId, projectId: projectA, title: "Alpha issue", issueNumber: 1, identifier: "BPP-1" },
-      { id: issueB, companyId, projectId: projectB, title: "Beta issue", issueNumber: 2, identifier: "BPP-2" },
-    ]);
     await db.execute(sql`
       insert into issues (company_id, project_id, title, issue_number, identifier)
       select
@@ -2250,14 +2214,6 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
 
     await db.execute(sql`analyze projects, issues, activity_log, cost_events`);
 
-    const flattenRawPlan = (node: Record<string, unknown>, out: Record<string, unknown>[] = []) => {
-      out.push(node);
-      if (Array.isArray(node.Plans)) {
-        for (const child of node.Plans) flattenRawPlan(child as Record<string, unknown>, out);
-      }
-      return out;
-    };
-
     const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
     try {
       const modernCapture = await captureClientQueries(planDb, () =>
@@ -2358,7 +2314,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     }
   });
 
-  it("computes byUser in a single MVCC CTE statement and pre-aggregates cost_events before probing heartbeat_runs_pkey", async () => {
+  it("computes byUser in a single MVCC CTE statement and pre-aggregates cost_events before probing the covering heartbeat_runs index", async () => {
     const companyId = randomUUID();
     const foreignCompanyId = randomUUID();
     const agentId = randomUUID();
@@ -2675,7 +2631,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       });
 
       const planNodes = await explainGenericPlan(planDb, capture.queries[0]!);
-      expect(planNodes.some((n) => n.index === "heartbeat_runs_pkey")).toBe(true);
+      expect(planNodes.some((n) => n.index === "heartbeat_runs_company_id_agent_responsible_user_idx")).toBe(true);
       expect(planNodes.some((n) => n.type === "Seq Scan" && n.relation === "heartbeat_runs")).toBe(false);
     } finally {
       await planDb.$client.end();

@@ -168,7 +168,7 @@ export async function completeOnboarding(page: Page, {
   await expect(choices).toBeVisible({ timeout: 20_000 });
   await expect(choices.getByRole("radio")).toHaveCount(4);
   for (const label of [
-    "Interview me about my goals",
+    "Interview me about my goals Recommended",
     "Tell me what Paperclip can do",
     "Help me accomplish a task",
     "Other",

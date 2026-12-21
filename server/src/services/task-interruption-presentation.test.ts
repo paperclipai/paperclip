@@ -553,8 +553,15 @@ describe("task project-access interruption", () => {
   });
 
   it("does not reinterpret unrelated failures or an old assignee's denial", () => {
-    for (const otherRun of [{ ...run, errorCode: "setup_failed", error: "Disk full", resultJson: null },
-      { ...run, agentId: "previous-agent" }]) {
+    for (const otherRun of [
+      { ...run, errorCode: "setup_failed", error: "Disk full", resultJson: null },
+      { ...run, agentId: "previous-agent" },
+      {
+        ...run,
+        error: "Project is private and the actor is not an access member.",
+        resultJson: { projectAccessDenied: { projectId: issue.projectId, reason: "private_project" } },
+      },
+    ]) {
       expect(projectTaskInterruption(issue, { run: otherRun, agent, paused: false, approval: false }))
         .not.toHaveProperty("projectAccess");
     }
@@ -783,11 +790,15 @@ describe("automatic scheduled retry", () => {
 
 describe("hand-off of a run that failed before any provider work", () => {
   const now = Date.parse("2026-11-13T15:08:12Z");
+  const failedWithErrorCode = { ...run, runtimeMode: "native" as const, errorCode: "native_predecessor_retirement_unproven", finishedAt: new Date(now - 3_000),
+    resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } };
   const failed = { ...run, runtimeMode: "native" as const, errorCode: "adapter_failed", finishedAt: new Date(now - 3_000),
     resultJson: { failureCause: "native_predecessor_retirement_unproven", executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } };
   const inProgress = { ...issue, status: "in_progress" };
 
   it("shows the task as working while its fresh-sandbox continuation is being queued", () => {
+    expect(projectTaskInterruption(inProgress, { run: failedWithErrorCode, agent, paused: false, approval: false }, now))
+      .toMatchObject({ state: "working", canRetry: false });
     for (const failureCause of ["native_predecessor_retirement_unproven", "native_failed_before_provider_turn"]) {
       expect(projectTaskInterruption(inProgress, { run: { ...failed, resultJson: { ...failed.resultJson, failureCause } },
         agent, paused: false, approval: false }, now)).toMatchObject({ state: "working", canRetry: false });
@@ -795,17 +806,17 @@ describe("hand-off of a run that failed before any provider work", () => {
   });
 
   it("keeps the task working after the fallback is recorded while its continuation is still being scheduled", () => {
-    const recorded = { ...failed, resultJson: { ...failed.resultJson, predecessorRetirementFallback: { version: 1, providerWorkStarted: false } } };
+    const recorded = { ...failedWithErrorCode, resultJson: { ...failedWithErrorCode.resultJson, predecessorRetirementFallback: { version: 1, providerWorkStarted: false } } };
     expect(projectTaskInterruption(inProgress, { run: recorded, agent, paused: false, approval: false }, now))
       .toMatchObject({ state: "working", canRetry: false });
   });
 
   it("offers Retry when the continuation was refused or never queued", () => {
-    const refused = { ...failed, resultJson: { ...failed.resultJson, predecessorRetirementFallback: { version: 1, providerWorkStarted: false },
+    const refused = { ...failedWithErrorCode, resultJson: { ...failedWithErrorCode.resultJson, predecessorRetirementFallback: { version: 1, providerWorkStarted: false },
       continuationScheduling: "refused" } };
     expect(projectTaskInterruption(inProgress, { run: refused, agent, paused: false, approval: false }, now))
       .toMatchObject({ state: "failed", canRetry: true });
-    expect(projectTaskInterruption(inProgress, { run: { ...failed, finishedAt: new Date(now - 31_000) }, agent, paused: false, approval: false }, now))
+    expect(projectTaskInterruption(inProgress, { run: { ...failedWithErrorCode, finishedAt: new Date(now - 31_000) }, agent, paused: false, approval: false }, now))
       .toMatchObject({ state: "failed", canRetry: true });
   });
 });

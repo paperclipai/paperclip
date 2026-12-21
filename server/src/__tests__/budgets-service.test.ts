@@ -257,6 +257,25 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
       .rejects.toThrow("Budget scope not found");
   });
 
+  it("decides admission from retained company and agent rows like a fresh read", async () => {
+    const own = await createBudgetFixture();
+    const other = await createBudgetFixture();
+    const service = budgetService(db);
+    const retained = async (companyId: string, agentId: string) => {
+      const [company] = await db.select().from(companies).where(eq(companies.id, companyId));
+      const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+      return { company: { ...company!, companyId: company!.id }, agent: agent! };
+    };
+    await db.update(companies).set({ status: "paused", pauseReason: "manual", pausedAt: new Date() }).where(eq(companies.id, own.companyId));
+    const fresh = await service.getInvocationBlock(own.companyId, own.agentId);
+    expect(fresh).toMatchObject({ scopeType: "company", cause: "company_paused" });
+    expect(await service.getInvocationBlock(own.companyId, own.agentId,
+      { retainedScopeRows: await retained(own.companyId, own.agentId) })).toEqual(fresh);
+    // A retained row for another company's agent is ignored, so the boundary still refuses.
+    await expect(service.getInvocationBlock(own.companyId, other.agentId,
+      { retainedScopeRows: await retained(own.companyId, other.agentId) })).rejects.toThrow("Budget scope not found");
+  });
+
   it("raises one soft incident per window before hard-stopping and preserving safe local audit details", async () => {
     const { companyId, agentId } = await createBudgetFixture();
     const cancelWorkForScope = vi.fn().mockResolvedValue(undefined);
