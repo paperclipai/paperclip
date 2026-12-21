@@ -13,6 +13,7 @@ import {
   environments,
   heartbeatRuns,
   issues,
+  projects,
 } from "@paperclipai/db";
 import { DEFAULT_TRUST_PRESET } from "@paperclipai/shared";
 import { errorHandler } from "../../middleware/error-handler.js";
@@ -31,6 +32,7 @@ import {
   PREWARM_IDLE_TTL_MS,
   runAgentPrewarmWork,
 } from "./agent-prewarm.js";
+import { companySkillService } from "../company-skills.js";
 import {
   WarmTurnPrepareCache,
   computeWarmTurnPrepareInputDigest,
@@ -241,51 +243,23 @@ describe("AgentPrewarmCoordinator", () => {
       { companyId: "c1", agentId: "a1", issueId: "00000000-0000-4000-8000-000000000000" },
       "digest-1",
       {
-        agentConfigDigest: "d",
-        agentConfigRev: "1",
-        skillsRev: "1",
-        skillPoliciesRev: "1",
-        skillSourcesRev: "1",
-        projectAccessRev: "1",
-        secretsRev: "1",
-        toolConnectionsRev: "1",
-        connectionGrantsRev: "1",
-        connectionGrantAccessRev: "1",
-        toolProfileBindingsRev: "1",
-        toolAuthPoliciesRev: "1",
-        toolMcpSkillsRev: "1",
-        companyMembershipsRev: "1",
-        chatEndpointsRev: "1",
-        instructionHeadRev: "1",
-        instanceSettingsRev: "1",
-        issueConfigRev: "",
-        observabilityRev: "1",
-        mcpAppViewsRev: "0:",
-        environmentRev: "1",
-        pluginSettingsRev: "1",
+        agentConfigDigest: "d", agentConfigRev: "1", skillsRev: "1", skillPoliciesRev: "1",
+        skillSourcesRev: "1", projectAccessRev: "1", secretsRev: "1", toolConnectionsRev: "1",
+        connectionGrantsRev: "1", connectionGrantAccessRev: "1", toolProfileBindingsRev: "1",
+        toolAuthPoliciesRev: "1", toolMcpSkillsRev: "1", companyMembershipsRev: "1",
+        chatEndpointsRev: "1", instructionHeadRev: "1", instanceSettingsRev: "1",
+        issueConfigRev: "", observabilityRev: "1", mcpAppViewsRev: "0:",
+        environmentRev: "1", pluginSettingsRev: "1",
       },
       {
-        mergedConfig: {},
-        configSnapshot: {},
-        runScopedMentionedSkillKeys: [],
-        githubSelection: { mode: "none", reason: "unconfigured" } as never,
-        useHostGitHub: false,
-        resolvedConfig: {},
-        configuredTaskEnvironment: {},
-        secretKeys: [],
-        secretManifest: [],
-        runtimeSkillEntries: [],
-        runtimeConfig: {},
-        agentIdentity: undefined,
+        mergedConfig: {}, configSnapshot: {}, runScopedMentionedSkillKeys: [],
+        githubSelection: { mode: "none", reason: "unconfigured" } as never, useHostGitHub: false,
+        resolvedConfig: {}, configuredTaskEnvironment: {}, secretKeys: [], secretManifest: [],
+        runtimeSkillEntries: [], runtimeConfig: {}, agentIdentity: undefined,
         observabilityCache: { mode: "disabled", observability: undefined },
-        connectionInstructions: null,
-        connectorSkillInstructions: null,
-        mcpAppContext: null,
-        skillSnapshotPatch: null,
-        resolvedSkillVersions: {},
-        shadowedSkills: [],
-        identityRedactorValues: [],
-        hasAiBinding: false,
+        connectionInstructions: null, connectorSkillInstructions: null, mcpAppContext: null,
+        skillSnapshotPatch: null, resolvedSkillVersions: {}, shadowedSkills: [],
+        identityRedactorValues: [], hasAiBinding: false,
       },
       undefined,
       {
@@ -318,6 +292,92 @@ describe("AgentPrewarmCoordinator", () => {
       expect(coordinator.activeCountForUser("c1", "u1")).toBe(0);
       expect(capturedSignal?.aborted).toBe(true);
     } finally {
+      coordinator.dispose();
+    }
+  });
+
+  it("coalesces rapid p1 -> p2 -> p3 -> p2 scope changes in-place and enforces per-agent debounce against skill-key spam", async () => {
+    const signals: AbortSignal[] = [];
+    const resolvers: Array<() => void> = [];
+    const observedScopes: Array<{ projectId: string | null; skills: string[] }> = [];
+    const runner = vi.fn(
+      ({
+        projectId,
+        mentionedSkillKeys,
+        signal,
+      }: {
+        projectId: string | null;
+        mentionedSkillKeys: string[];
+        signal: AbortSignal;
+      }) => {
+        signals.push(signal);
+        observedScopes.push({ projectId, skills: mentionedSkillKeys });
+        return new Promise<void>((resolve) => {
+          resolvers.push(resolve);
+        });
+      },
+    );
+    const coordinator = new AgentPrewarmCoordinator({ runner });
+    try {
+      const p1 = "00000000-0000-4000-8000-000000000011";
+      const p2 = "00000000-0000-4000-8000-000000000022";
+      const p3 = "00000000-0000-4000-8000-000000000033";
+
+      const first = coordinator.request({
+        companyId: "c1",
+        userId: "u1",
+        agentId: "a1",
+        projectId: p1,
+        mentionedSkillKeys: ["b", "a"],
+      });
+      expect(first.status).toBe("started");
+      expect(observedScopes[0]).toEqual({ projectId: p1, skills: ["a", "b"] });
+
+      // Same project + duplicate/unsorted identical skill set -> debounced as in_flight
+      const dup = coordinator.request({
+        companyId: "c1",
+        userId: "u1",
+        agentId: "a1",
+        projectId: p1,
+        mentionedSkillKeys: ["a", "b", "a"],
+      });
+      expect(dup).toMatchObject({ status: "debounced", reason: "in_flight" });
+      expect(signals[0]?.aborted).toBe(false);
+
+      // Rapid p1 -> p2 -> p3 -> p2 while p1 is settling updates queued restart in-place to p2
+      expect(
+        coordinator.request({ companyId: "c1", userId: "u1", agentId: "a1", projectId: p2, mentionedSkillKeys: ["a"] }),
+      ).toMatchObject({ status: "started", reason: "restarting_after_cancel" });
+      expect(signals[0]?.aborted).toBe(true);
+      expect(
+        coordinator.request({ companyId: "c1", userId: "u1", agentId: "a1", projectId: p3, mentionedSkillKeys: ["c"] }),
+      ).toMatchObject({ status: "started", reason: "restarting_after_cancel" });
+      expect(
+        coordinator.request({ companyId: "c1", userId: "u1", agentId: "a1", projectId: p2, mentionedSkillKeys: ["a", "b"] }),
+      ).toMatchObject({ status: "started", reason: "restarting_after_cancel" });
+
+      // Settle p1 -> only p2 (latest requested scope) runs
+      resolvers.shift()?.();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(runner).toHaveBeenCalledTimes(2);
+      expect(observedScopes[1]).toEqual({ projectId: p2, skills: ["a", "b"] });
+
+      // Settle p2 -> further skill-key spam within the same 60s window is debounced per-agent
+      resolvers.shift()?.();
+      await Promise.resolve();
+      await Promise.resolve();
+      const spam = coordinator.request({
+        companyId: "c1",
+        userId: "u1",
+        agentId: "a1",
+        projectId: p2,
+        mentionedSkillKeys: ["attacker-random-1"],
+      });
+      expect(spam).toMatchObject({ status: "debounced", reason: "debounced" });
+      expect(runner).toHaveBeenCalledTimes(2);
+    } finally {
+      for (const resolve of resolvers) resolve();
       coordinator.dispose();
     }
   });
@@ -415,6 +475,20 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
       // 400 for malformed payload
       expect((await request(app).post(`/api/agents/${activeAgent1}/prewarm`).send({ source: "bogus" })).status).toBe(400);
       expect((await request(app).post(`/api/agents/${activeAgent1}/prewarm`).send({ previousAgentId: "not-a-uuid" })).status).toBe(400);
+      expect((await request(app).post(`/api/agents/${activeAgent1}/prewarm`).send({ projectId: "not-a-uuid" })).status).toBe(400);
+      expect(
+        (
+          await request(app)
+            .post(`/api/agents/${activeAgent1}/prewarm`)
+            .send({ mentionedSkillKeys: Array.from({ length: 21 }, (_, idx) => `skill-${idx}`) })
+        ).status,
+      ).toBe(400);
+
+      // 404 for unknown or foreign-company projectId (fail-closed)
+      const foreignProjectId = randomUUID();
+      await db.insert(projects).values({ id: foreignProjectId, companyId: companyB, name: "Foreign Proj" });
+      expect((await request(app).post(`/api/agents/${activeAgent1}/prewarm`).send({ projectId: foreignProjectId })).status).toBe(404);
+      expect((await request(app).post(`/api/agents/${activeAgent1}/prewarm`).send({ projectId: randomUUID() })).status).toBe(404);
 
       // Paused & terminated agents return 202 skipped with 0 background work
       const pausedRes = await request(app).post(`/api/agents/${pausedAgent}/prewarm`).send({ source: "composer" });
@@ -491,6 +565,52 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
         },
       );
       expect(firstTurnHit).toMatchObject({ hit: true, scope: "agent" });
+
+      // Prewarming with a company-scoped projectId hits scope: "agent" on a brand-new issue created in that project
+      const companyProjectId = randomUUID();
+      await db.insert(projects).values({ id: companyProjectId, companyId: companyA, name: "Prewarm Project A" });
+      const projectPrewarmRes = await request(app)
+        .post(`/api/agents/${activeAgent1}/prewarm`)
+        .send({ source: "composer", projectId: companyProjectId });
+      expect(projectPrewarmRes.status).toBe(202);
+      expect(projectPrewarmRes.body).toMatchObject({ status: "started", agentId: activeAgent1 });
+      await coordinator.getPendingPromise(companyA, userId, activeAgent1);
+
+      const projectIssueId = randomUUID();
+      await db.insert(issues).values({
+        id: projectIssueId,
+        companyId: companyA,
+        projectId: companyProjectId,
+        title: "First message inside project",
+        status: "todo",
+        assigneeAgentId: activeAgent1,
+        workMode: "standard",
+        originKind: "manual",
+      });
+      const projectTurnHit = await warmCache.getValidatedDetailed(
+        db,
+        { companyId: companyA, agentId: activeAgent1, issueId: projectIssueId },
+        firstTurnInputDigest,
+        {
+          selectedEnvironmentId: selectedEnvId,
+          agentKey: {
+            companyId: companyA,
+            agentId: activeAgent1,
+            actingUserId: userId,
+            adapterType: "process",
+            workspacePolicyScope: computeWarmTurnWorkspacePolicyScope({
+              projectId: companyProjectId,
+              selectedEnvironmentId: selectedEnvId,
+              trustPreset,
+              requestedExecutionWorkspaceMode: "shared_workspace",
+              useIsolatedTaskDirectory: false,
+              explicitTaskDirectory: false,
+              routineId: null,
+            }),
+          },
+        },
+      );
+      expect(projectTurnHit).toMatchObject({ hit: true, scope: "agent" });
 
       // Debounced within 60s
       const debouncedRes = await request(app).post(`/api/agents/${activeAgent1}/prewarm`).send({ source: "composer" });
@@ -626,9 +746,12 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
         },
       ]);
 
-      const resumeMock = vi.fn(async () => ({}) as never);
+      const resumeMock = vi.fn(async () => ({ providerLeaseId: "uk-vm-123", metadata: { agentId: agentWithLeaseId, region: "fra0" } }) as never);
       const probeMock = vi.fn(async () => ({}) as never);
+      const describeMock = vi.fn(async () => ({ kind: "describe" }) as never);
       const workerManager = {} as PluginWorkerManager;
+      const projectId = randomUUID();
+      await db.insert(projects).values({ id: projectId, companyId, name: "Prewarm Env Project" });
 
       await runAgentPrewarmWork(
         db,
@@ -637,12 +760,15 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
           pluginWorkerManager: workerManager,
           resumePluginEnvironmentLease: resumeMock,
           probePluginEnvironmentDriver: probeMock,
+          describePluginEnvironmentTaskForPrewarm: describeMock,
         },
         {
           companyId,
           userId,
           agentId: agentWithLeaseId,
           source: "composer",
+          projectId,
+          mentionedSkillKeys: [],
           signal: new AbortController().signal,
         },
       );
@@ -655,6 +781,16 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
           providerLeaseId: "uk-vm-123",
         }),
       );
+      expect(describeMock).toHaveBeenCalledTimes(1);
+      expect(describeMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          companyId,
+          agentId: agentWithLeaseId,
+          environmentId: envWithLeaseId,
+          projectId,
+          providerLeaseId: "uk-vm-123",
+        }),
+      );
       expect(probeMock).not.toHaveBeenCalled();
 
       await runAgentPrewarmWork(
@@ -664,12 +800,15 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
           pluginWorkerManager: workerManager,
           resumePluginEnvironmentLease: resumeMock,
           probePluginEnvironmentDriver: probeMock,
+          describePluginEnvironmentTaskForPrewarm: describeMock,
         },
         {
           companyId,
           userId,
           agentId: agentWithoutLeaseId,
           source: "onboarding",
+          projectId: null,
+          mentionedSkillKeys: [],
           signal: new AbortController().signal,
         },
       );
@@ -681,6 +820,7 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
           environmentId: envWithoutLeaseId,
         }),
       );
+      expect(describeMock).toHaveBeenCalledTimes(1);
     } finally {
       await database.cleanup();
     }
@@ -771,6 +911,8 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
           userId: userA,
           agentId: aiBoundAgentId,
           source: "composer",
+          projectId: null,
+          mentionedSkillKeys: [],
           signal: new AbortController().signal,
         },
       );
@@ -786,6 +928,8 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
           userId: userB,
           agentId: aiBoundAgentId,
           source: "composer",
+          projectId: null,
+          mentionedSkillKeys: [],
           signal: new AbortController().signal,
         },
       );
@@ -801,11 +945,35 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
           userId: userA,
           agentId: unprovisionedAgentId,
           source: "composer",
+          projectId: null,
+          mentionedSkillKeys: [],
           signal: new AbortController().signal,
         },
       );
       expect(await db.select().from(agentIdentityKeys)).toHaveLength(1);
       expect(warmCache.hasAgent(companyId, unprovisionedAgentId)).toBe(false);
+
+      // Pre-materializing a cold @-mentioned company skill passes companyId on the agent actor and materializes its bundle
+      const createdSkill = await companySkillService(db).createLocalSkill(companyId, {
+        name: "Deploy Checklist",
+        slug: "deploy-checklist",
+        markdown: "# Deploy Checklist\nRun checks before deploy.",
+      });
+      const materializeSpy = vi.fn(async () => ({}) as never);
+      await runAgentPrewarmWork(
+        db,
+        { warmPrepareCache: warmCache, materializeSkillAsset: materializeSpy },
+        {
+          companyId,
+          userId: userA,
+          agentId: aiBoundAgentId,
+          source: "composer",
+          projectId: null,
+          mentionedSkillKeys: [createdSkill.key],
+          signal: new AbortController().signal,
+        },
+      );
+      expect(materializeSpy).toHaveBeenCalledTimes(1);
 
       // Zero DB side-effects (no runs, no issues, no connection intent deliveries)
       expect(await db.select().from(heartbeatRuns)).toHaveLength(0);

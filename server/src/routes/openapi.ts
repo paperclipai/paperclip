@@ -4476,6 +4476,11 @@ registry.registerPath({
         .object({
           source: z.enum(["composer", "onboarding"]).optional(),
           previousAgentId: z.string().uuid().optional(),
+          projectId: z.string().uuid().nullable().optional(),
+          mentionedSkillKeys: z
+            .array(z.string().trim().min(1).max(160).regex(/^[^\x00-\x1f\x7f]+$/))
+            .max(20)
+            .optional(),
         })
         .strict(),
     ),
