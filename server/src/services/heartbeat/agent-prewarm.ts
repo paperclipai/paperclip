@@ -21,6 +21,7 @@ import { secretService } from "../secrets.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { prepareHeartbeatExecutionConfiguration } from "./execution-configuration.js";
 import {
+  computeWarmTurnWorkspacePolicyScope,
   defaultWarmTurnPrepareCache,
   type WarmTurnPrepareCache,
 } from "./warm-turn-prepare-cache.js";
@@ -345,16 +346,47 @@ export async function runAgentPrewarmWork(
   const resolvedInstanceSettings = await instanceSettings.get();
   if (input.signal.aborted) return;
 
-  const selectedEnvironmentId =
+  const rawSelectedEnvironmentId =
     agent.defaultEnvironmentId ?? resolvedInstanceSettings.defaultEnvironmentId ?? null;
-  const selectedEnvironmentForConfig = selectedEnvironmentId
-    ? await environmentsSvc.getById(selectedEnvironmentId)
+  const rawSelectedEnvironment = rawSelectedEnvironmentId
+    ? await environmentsSvc.getById(rawSelectedEnvironmentId)
     : null;
+  const envCompanyId =
+    rawSelectedEnvironment && "companyId" in rawSelectedEnvironment
+      ? (rawSelectedEnvironment as { companyId?: string | null }).companyId ?? null
+      : null;
+  const selectedEnvironmentForConfig =
+    rawSelectedEnvironment && (envCompanyId === null || envCompanyId === agent.companyId)
+      ? rawSelectedEnvironment
+      : null;
+  const selectedEnvironmentId = selectedEnvironmentForConfig ? rawSelectedEnvironmentId : null;
   if (input.signal.aborted) return;
+
+  const trustPreset: TrustPresetResolution = {
+    kind: "standard",
+    preset: DEFAULT_TRUST_PRESET,
+    boundary: null,
+    sourcePresets: {},
+  };
+  const agentSnapshotKey = {
+    companyId: agent.companyId,
+    agentId: agent.id,
+    actingUserId: input.userId,
+    adapterType: agent.adapterType,
+    workspacePolicyScope: computeWarmTurnWorkspacePolicyScope({
+      projectId: null,
+      selectedEnvironmentId,
+      trustPreset,
+      requestedExecutionWorkspaceMode: "shared_workspace",
+      useIsolatedTaskDirectory: false,
+      explicitTaskDirectory: false,
+      routineId: null,
+    }),
+  };
 
   const tasks: Array<Promise<unknown>> = [];
 
-  if (!warmCache.hasAgent(agent.companyId, agent.id)) {
+  if (!warmCache.hasAgentSnapshot(agentSnapshotKey)) {
     tasks.push(
       (async () => {
         if (input.signal.aborted) return;
@@ -367,12 +399,6 @@ export async function runAgentPrewarmWork(
             : null;
         const requestedAiBinding = parsedAiBinding?.success ? parsedAiBinding.data : undefined;
         const aiBinding = requestedAiBinding?.mode === "router" ? undefined : requestedAiBinding;
-        const trustPreset: TrustPresetResolution = {
-          kind: "standard",
-          preset: DEFAULT_TRUST_PRESET,
-          boundary: null,
-          sourcePresets: {},
-        };
         const now = new Date();
         const syntheticRun = {
           id: randomUUID(),

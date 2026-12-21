@@ -6,9 +6,11 @@ import {
   agents,
   companies,
   companyMemberships,
+  connectionIntentDeliveries,
   createDb,
   environmentLeases,
   environments,
+  heartbeatRuns,
   issues,
 } from "@paperclipai/db";
 import { DEFAULT_TRUST_PRESET } from "@paperclipai/shared";
@@ -491,6 +493,109 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
           environmentId: envWithoutLeaseId,
         }),
       );
+    } finally {
+      await database.cleanup();
+    }
+  }, 45_000);
+
+  it("warms independent per-user snapshots and performs zero AI credential/DB writes on AI-bound agents", async () => {
+    const database = await startEmbeddedPostgresTestDatabase("agent-prewarm-multiuser-");
+    const db = createDb(database.connectionString);
+    const warmCache = new WarmTurnPrepareCache();
+
+    try {
+      const companyId = randomUUID();
+      const userA = randomUUID();
+      const userB = randomUUID();
+      const aiBoundAgentId = randomUUID();
+
+      await db.insert(companies).values({
+        id: companyId,
+        name: "Prewarm MultiUser Co",
+        issuePrefix: "PWM",
+      });
+      await db.insert(agents).values({
+        id: aiBoundAgentId,
+        companyId,
+        name: "AI Bound Agent",
+        status: "idle",
+        adapterType: "process",
+        adapterConfig: {},
+        runtimeConfig: {
+          aiConnection: {
+            mode: "responsible_user",
+            provider: "openai",
+            method: "api_key",
+          },
+        },
+      });
+
+      const resolvedSettings = await instanceSettingsService(db).get();
+      const selectedEnvId = resolvedSettings.defaultEnvironmentId ?? null;
+      const trustPreset = {
+        kind: "standard" as const,
+        preset: DEFAULT_TRUST_PRESET,
+        boundary: null,
+        sourcePresets: {},
+      };
+      const workspacePolicyScope = computeWarmTurnWorkspacePolicyScope({
+        projectId: null,
+        selectedEnvironmentId: selectedEnvId,
+        trustPreset,
+        requestedExecutionWorkspaceMode: "shared_workspace",
+        useIsolatedTaskDirectory: false,
+        explicitTaskDirectory: false,
+        routineId: null,
+      });
+      const userAKey = {
+        companyId,
+        agentId: aiBoundAgentId,
+        actingUserId: userA,
+        adapterType: "process",
+        workspacePolicyScope,
+      };
+      const userBKey = {
+        companyId,
+        agentId: aiBoundAgentId,
+        actingUserId: userB,
+        adapterType: "process",
+        workspacePolicyScope,
+      };
+
+      // User A prewarms the AI-bound agent (no AI connection configured in DB -> would throw/write intent if acquired)
+      await runAgentPrewarmWork(
+        db,
+        { warmPrepareCache: warmCache },
+        {
+          companyId,
+          userId: userA,
+          agentId: aiBoundAgentId,
+          source: "composer",
+          signal: new AbortController().signal,
+        },
+      );
+      expect(warmCache.hasAgentSnapshot(userAKey)).toBe(true);
+      expect(warmCache.hasAgentSnapshot(userBKey)).toBe(false);
+
+      // User B prewarms the same agent and must NOT be skipped due to User A's snapshot
+      await runAgentPrewarmWork(
+        db,
+        { warmPrepareCache: warmCache },
+        {
+          companyId,
+          userId: userB,
+          agentId: aiBoundAgentId,
+          source: "composer",
+          signal: new AbortController().signal,
+        },
+      );
+      expect(warmCache.hasAgentSnapshot(userAKey)).toBe(true);
+      expect(warmCache.hasAgentSnapshot(userBKey)).toBe(true);
+
+      // Zero DB side-effects (no runs, no issues, no connection intent deliveries)
+      expect(await db.select().from(heartbeatRuns)).toHaveLength(0);
+      expect(await db.select().from(issues)).toHaveLength(0);
+      expect(await db.select().from(connectionIntentDeliveries)).toHaveLength(0);
     } finally {
       await database.cleanup();
     }

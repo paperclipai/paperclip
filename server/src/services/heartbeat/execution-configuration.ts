@@ -236,6 +236,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
   const { mergedConfig, configSnapshot } = buildHeartbeatWorkspaceConfiguration(sourceWorkspaceConfig, input.policy, selectedEnvironmentId);
   const executionRunConfig =
     stripWorkspaceRuntimeFromExecutionRunConfig(mergedConfig);
+  const isSyntheticPrewarm = Boolean(input.task.prewarmSyntheticIssue);
   const warmCacheKey: WarmTurnPrepareCacheKey | null = issueId
     ? { companyId: agent.companyId, agentId: agent.id, issueId }
     : null;
@@ -306,7 +307,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
       runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
       startedAtMs: nowMs, endedAtMs: nowMs, outcome: "miss", reason: `ineligible:${warmIneligibilityReason}`,
     }));
-  } else if (warmCacheKey) {
+  } else if (warmCacheKey && !isSyntheticPrewarm) {
     const speculation = reusablePrefetch ?? startWarmPrepareSpeculation({
       db,
       warmCache,
@@ -690,30 +691,32 @@ async function prepareHeartbeatExecutionConfigurationInner(
       throw error;
     }
   };
-  const aiRuntimePreparation = aiBinding
-    ? time("configuration_ai_runtime", () => prepareManagedAiRuntime(db, {
-        companyId: agent.companyId,
-        agentId: agent.id,
-        responsibleUserId,
-        adapterType: agent.adapterType,
-        binding: aiBinding,
-        pluginWorkerManager: input.services.pluginWorkerManager,
-        config: { ...resolvedConfig },
-      })).then(runtime => {
-        onManagedAiRuntimeAcquired(runtime);
-        return { kind: "managed" as const, runtime };
-      })
-    : isAgentUsingCloudTrialInference(agent.runtimeConfig)
-      ? time("configuration_ai_runtime", () => getDefaultCloudTrialInferenceController().prepareCloudTrialRuntime(db, {
+  const aiRuntimePreparation = isSyntheticPrewarm
+    ? Promise.resolve(null)
+    : aiBinding
+      ? time("configuration_ai_runtime", () => prepareManagedAiRuntime(db, {
           companyId: agent.companyId,
           agentId: agent.id,
-          runId: run.id,
-          model: typeof resolvedConfig.model === "string" ? resolvedConfig.model : undefined,
+          responsibleUserId,
+          adapterType: agent.adapterType,
+          binding: aiBinding,
+          pluginWorkerManager: input.services.pluginWorkerManager,
+          config: { ...resolvedConfig },
         })).then(runtime => {
-          input.onCloudTrialRuntimeCleanup?.(runtime.cleanup);
-          return { kind: "cloud_trial" as const, runtime };
+          onManagedAiRuntimeAcquired(runtime);
+          return { kind: "managed" as const, runtime };
         })
-      : Promise.resolve(null);
+      : isAgentUsingCloudTrialInference(agent.runtimeConfig)
+        ? time("configuration_ai_runtime", () => getDefaultCloudTrialInferenceController().prepareCloudTrialRuntime(db, {
+            companyId: agent.companyId,
+            agentId: agent.id,
+            runId: run.id,
+            model: typeof resolvedConfig.model === "string" ? resolvedConfig.model : undefined,
+          })).then(runtime => {
+            input.onCloudTrialRuntimeCleanup?.(runtime.cleanup);
+            return { kind: "cloud_trial" as const, runtime };
+          })
+        : Promise.resolve(null);
   const prepareMcpAppContext = () => typeof context.issueId === "string"
     ? time("configuration_mcp_app_context", () => mcpAppViewsService(db).runContextForIssue(agent.companyId, context.issueId as string))
       .then(renderMcpAppRunContext)
@@ -768,7 +771,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
         await finalizeAiConnectionBusyDeferral(run, error, !authorizedNonAssigneeWake);
         return { prepared: false as const };
       }
-      if (responsibleUserId && issueId) {
+      if (!isSyntheticPrewarm && responsibleUserId && issueId) {
         await connectionIntentService(db).request({ sub: agent.id, company_id: agent.companyId, run_id: run.id, responsible_user_id: responsibleUserId }, aiBinding.provider, { purpose: "ai" }).catch(() => {
           logger.warn({ runId: run.id, agentId: agent.id }, "Could not attach AI connection request; runtime configuration action remains available");
         });
@@ -833,7 +836,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
     ...(pendingSkillSnapshotPatch ?? {}),
   };
   const postWaveUpdates: Promise<unknown>[] = [];
-  if (Object.keys(mergedContextSnapshotPatch).length > 0) {
+  if (!isSyntheticPrewarm && Object.keys(mergedContextSnapshotPatch).length > 0) {
     postWaveUpdates.push(
       db.update(heartbeatRuns).set({
         contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify(mergedContextSnapshotPatch)}::jsonb`,
@@ -1048,6 +1051,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
         agentKey: agentSnapshotKey ?? undefined,
         agentSnapshotEligible,
         agentScopedIssueConfigRev: fp.issueSnapshotOverrides.agentScopedIssueConfigRev,
+        agentOnly: isSyntheticPrewarm,
       });
       nativeRunnerPreparationSpans.push(recordWarmPrepareCacheStoreTelemetry({
         runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
