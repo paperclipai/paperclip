@@ -116,6 +116,7 @@ import { getSecretProvider } from "../../secrets/provider-registry.js";
 import { runnerApiSensitiveResponse } from "./runner-api-sensitive-response.js";
 import { workspaceFileResourceService } from "../workspace-file-resources.js";
 import { badRequest, forbidden, notFound, HttpError, unprocessable } from "../../errors.js";
+import { PersistedExecutionWaitRefusal } from "../deferred-execution-wait.js";
 import { runnerApiCatalog, searchRunnerApi, withCompanyPagePaths } from "./runner-api-catalog.js";
 import { assertRunnerApiDispatchable, executeRunnerApi, readOnlyApiMethod, validateRunnerApiCall, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiCaptureWait, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
 import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RUNNER_API_CAPTURE_EVICTION_PASSES, runnerApiCaptureCleanupStalled, runnerApiCaptureUsageBytes } from "./runner-api-capture-retention.js";
@@ -3576,27 +3577,52 @@ export class PaperclipRunnerToolAuthority {
     const assignedAgentId = typeof task.assigneeActorId === "string"
       ? task.assigneeActorId
       : null;
+    let wakeOutcome: { status: "deferred" | "skipped"; reason: string; message: string } | null = null;
     if (this.binding.enqueueWakeup && assignedAgentId && scheduledWakeIds.length > 0) {
-      await this.binding.enqueueWakeup(assignedAgentId, {
-        source: "assignment",
-        triggerDetail: "system",
-        reason: "issue_assigned",
-        payload: {
-          issueId: childId,
-          mutation: "create_child",
-          parentIssueId: task.parentId ?? null,
-        },
-        idempotencyKey: scheduledWakeIds[0]!,
-        requestedByActorType: "agent",
-        requestedByActorId: this.binding.agentId,
-        contextSnapshot: {
-          issueId: childId,
-          source: "paperclip_runner.create_task",
-          parentIssueId: task.parentId ?? null,
-        },
-      });
+      try {
+        await this.binding.enqueueWakeup(assignedAgentId, {
+          source: "assignment",
+          triggerDetail: "system",
+          reason: "issue_assigned",
+          payload: {
+            issueId: childId,
+            mutation: "create_child",
+            parentIssueId: task.parentId ?? null,
+          },
+          idempotencyKey: scheduledWakeIds[0]!,
+          requestedByActorType: "agent",
+          requestedByActorId: this.binding.agentId,
+          contextSnapshot: {
+            issueId: childId,
+            source: "paperclip_runner.create_task",
+            parentIssueId: task.parentId ?? null,
+          },
+        });
+      } catch (err) {
+        if (err instanceof HttpError && err.status === 409) {
+          const details = err.details && typeof err.details === "object" && !Array.isArray(err.details)
+            ? (err.details as Record<string, unknown>)
+            : null;
+          const detailReason = typeof details?.reason === "string" && details.reason.trim().length > 0
+            ? details.reason
+            : "wake_refused";
+          wakeOutcome = {
+            status: err instanceof PersistedExecutionWaitRefusal ? "deferred" : "skipped",
+            reason: detailReason,
+            message: err.message,
+          };
+          logger.warn(
+            { err, issueId: childId, agentId: assignedAgentId },
+            "failed to wake assignee on native create_task",
+          );
+        } else {
+          throw err;
+        }
+      }
     }
-    return result;
+    return wakeOutcome
+      ? { ...result, scheduledWakeIds: [], wake: wakeOutcome }
+      : result;
   }
 
 
