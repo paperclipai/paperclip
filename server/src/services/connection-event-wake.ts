@@ -1,5 +1,10 @@
+import type { WebhookBrokerChannel } from "@paperclipai/shared";
+
 /** Process-local hints and negotiation joins; Cloud retains durable delivery until ACK. */
-export type ConnectionEventWakeJoinOptions = { companyId?: string };
+export type ConnectionEventWakeJoinOptions = {
+  companyId?: string;
+  channel?: WebhookBrokerChannel;
+};
 type Enrollment = { canRun(): boolean; join(signal: AbortSignal, options?: ConnectionEventWakeJoinOptions): Promise<void> };
 type Receiver = { wake(): void; enrollment?: Enrollment; abort: AbortController;
   closed: Promise<never>; rejectClosed(error: Error): void; pending: Map<Promise<void>, Promise<void>>; stop(): void };

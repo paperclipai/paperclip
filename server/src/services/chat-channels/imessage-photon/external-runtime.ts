@@ -292,7 +292,7 @@ export function createPhotonExternalRuntimeOwner(db: Db, options: {
         const owner = createPhotonExternalOwner({ store, broker, resources, notify: value => options.notify(value.endpointId) });
         const input = { identity, lease, config, localResourceId: prior.localResourceId };
         const prepared = await owner.prepare(input);
-        if (prepared.phase === "enrolling") await joinConnectionEventWakeEnrollment(db, { companyId: record.endpoint.companyId });
+        if (prepared.phase === "enrolling") await joinConnectionEventWakeEnrollment(db, { companyId: record.endpoint.companyId, channel: "photon-receiver" });
         await owner.reconcile(input);
         if (!await selected(record)) throw conflict("Photon recovered handoff has no current external authority");
         await store.current(identity, lease, async (_state, current) => {
@@ -479,7 +479,7 @@ export function createPhotonExternalRuntimeOwner(db: Db, options: {
           const owner = createPhotonExternalOwner({ store, broker, resources, notify: value => options.notify(value.endpointId) });
           const input = { identity, lease, config: optionsConfig, localResourceId: originalResourceId, expected };
           const prepared = await owner.prepare(input);
-          if (prepared.phase === "enrolling") await joinConnectionEventWakeEnrollment(db, { companyId: record.endpoint.companyId });
+          if (prepared.phase === "enrolling") await joinConnectionEventWakeEnrollment(db, { companyId: record.endpoint.companyId, channel: "photon-receiver" });
           return owner.reconcile(input);
         });
         return;
@@ -600,7 +600,7 @@ export function createPhotonExternalRuntimeOwner(db: Db, options: {
       const localResource: PhotonResourceDescriptor = { id: resourceId, controller, leaseDigest: photonHash(lease.token), closed: false };
       const input = { identity: currentIdentity, lease, config, localResourceId: resourceId, localResource, expected };
       const prepared = await owner.prepare(input);
-      if (prepared.phase === "enrolling") await joinConnectionEventWakeEnrollment(db, { companyId: record.endpoint.companyId });
+      if (prepared.phase === "enrolling") await joinConnectionEventWakeEnrollment(db, { companyId: record.endpoint.companyId, channel: "photon-receiver" });
       await owner.reconcile(input);
       await options.removeRuntime(id);
       await options.release(lease);

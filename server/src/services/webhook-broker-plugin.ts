@@ -51,6 +51,7 @@ export {
   redactWebhookBrokerRpcPayload,
   resolveAuthorizedWebhookBrokerPlugin,
   resolveAuthorizedWebhookBrokersForCompanies,
+  workerSupportsMethod,
   type AuthorizedWebhookBrokerPlugin,
   type ResolveWebhookBrokerOptions,
   type WebhookBrokerIdentity,

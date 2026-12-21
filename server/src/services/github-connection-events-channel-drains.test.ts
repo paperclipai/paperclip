@@ -4,20 +4,30 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  activityLog,
   chatEndpoints,
   chatSdkState,
+  connectionEventDeliveries,
   connectionGrants,
+  externalObjects,
+  instanceSettings,
   pluginCompanySettings,
   pluginConfig,
   plugins,
   type Db,
 } from "@paperclipai/db";
+import { installDatabaseWorkSignals } from "@paperclipai/db/work-signals";
 import type { PaperclipPluginManifestV1, WebhookBrokerChannel } from "@paperclipai/shared";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "./bundled-plugins.js";
+import { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { distributionBundleDigest } from "./distribution-plugin-catalog.js";
 import { MANAGED_CONFIG_ENV_KEY } from "./managed-config.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { registerSlackCloudEventIngress } from "./chat-channels/slack/cloud-ingress.js";
+import { registerGitHubBotCloudIngress } from "./chat-github-cloud-ingress.js";
+import { joinConnectionEventWakeEnrollment } from "./connection-event-wake.js";
+import { registerGitHubConnectionEventWork } from "./github-connection-work.js";
 import { PHOTON_EXTERNAL_STATE } from "./chat-channels/imessage-photon/external-store.js";
 import { photonHash } from "./chat-channels/imessage-photon/external-contract.js";
 import {
@@ -413,5 +423,494 @@ describe("channel-partitioned managed webhook broker drains", () => {
     } finally {
       unregisterSlack();
     }
+  });
+
+  it("drains ordinary GitHub bindings and leased GitHub events through a managed slack-events plugin that supports setWebhookBinding while keeping github-app bot setup channels scoped by github-app", async () => {
+    const nowDate = new Date("2099-08-11T00:00:00.000Z");
+    const nowSec = Math.floor(nowDate.getTime() / 1000);
+    const signer = makeSigner("inst_slack_gh_bindings", nowSec);
+    const GRANT_C = "77777777-7777-4777-8777-777777777777";
+    const CONNECTION_GH = "88888888-8888-4888-8888-888888888888";
+    const ENDPOINT_GH_BOT = "99999999-9999-4999-8999-999999999991";
+
+    const managedSlack = {
+      id: "plug-managed-slack-gh",
+      pluginKey: MANAGED_PLUGIN_A_KEY,
+      status: "ready",
+      manifestJson: makeManifest(MANAGED_PLUGIN_A_KEY, ["slack-events"]),
+    };
+
+    const grantRows = [{
+      grant: {
+        id: GRANT_C,
+        companyId: COMPANY_C,
+        connectionId: CONNECTION_GH,
+        kind: "user",
+        subjectUserId: "user-gh-c",
+        subjectAgentId: null,
+        status: "active",
+        providerTenant: {
+          github: {
+            installationIds: ["404"],
+            repositoryCount: 1,
+            installationCount: 1,
+            repositorySelection: "selected",
+          },
+        },
+      },
+      connection: {
+        id: CONNECTION_GH,
+        companyId: COMPANY_C,
+        config: { sourceTemplateKey: "github", oauth: { connectorProfile: "github.code" } },
+      },
+    }];
+    const githubBotEndpoint = {
+      id: ENDPOINT_GH_BOT,
+      companyId: COMPANY_C,
+      provider: "github",
+      status: "active",
+      setup: { github: { cloudRegistrationId: "reg_gh_c" } },
+    };
+
+    const deliveries = new Map<string, { id: string; companyId: string; providerDeliveryId: string; status: string }>();
+    const insertedDeliveryCompanies: string[] = [];
+    const updatedGrantConditions: string[][] = [];
+    const activityCompanies: string[] = [];
+
+    const surface = {
+      execute: vi.fn(async () => [{ xid: "1" }]),
+      transaction: async <T>(fn: (tx: Db) => Promise<T>): Promise<T> => fn(surface as unknown as Db),
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === plugins) {
+            return { where: () => ({ orderBy: async () => [managedSlack] }) };
+          }
+          if (table === pluginCompanySettings || table === pluginConfig) {
+            return { where: async () => [] };
+          }
+          if (table === connectionGrants) {
+            return { innerJoin: () => ({ where: () => Object.assign(Promise.resolve(grantRows), { limit: async () => grantRows.slice(0, 1) }) }) };
+          }
+          if (table === connectionEventDeliveries) {
+            return {
+              where: (cond: unknown) => {
+                const vals = extractStrings(cond);
+                const matched = [...deliveries.values()].filter(
+                  (row) => vals.includes(row.companyId) && vals.includes(row.providerDeliveryId),
+                );
+                return {
+                  limit: async () => matched.slice(0, 1),
+                  for: () => ({ limit: async () => matched.slice(0, 1) }),
+                };
+              },
+            };
+          }
+          if (table === chatEndpoints) {
+            return {
+              where: (cond: unknown) => {
+                const vals = extractStrings(cond);
+                const rows = vals.includes("reg_gh_c") || (vals.includes("github") && !vals.includes("slack"))
+                  ? [githubBotEndpoint]
+                  : [];
+                return Object.assign(Promise.resolve(rows), {
+                  limit: async () => rows.slice(0, 1),
+                  orderBy: () => Object.assign(Promise.resolve(rows), { limit: async () => [] }),
+                });
+              },
+            };
+          }
+          if (table === instanceSettings) {
+            const row = { id: "inst-settings-1", singletonKey: "default", general: { censorUsernameInLogs: false }, experimental: {} };
+            return Object.assign(Promise.resolve([row]), {
+              limit: async () => [row],
+              where: () => Object.assign(Promise.resolve([row]), { limit: async () => [row] }),
+            });
+          }
+          return Object.assign(Promise.resolve([]), {
+            limit: async () => [],
+            orderBy: () => Object.assign(Promise.resolve([]), { limit: async () => [] }),
+            where: () => Object.assign(Promise.resolve([]), {
+              limit: async () => [],
+              orderBy: () => Object.assign(Promise.resolve([]), { limit: async () => [] }),
+            }),
+          });
+        },
+      }),
+      insert: (table: unknown) => ({
+        values: (values: Record<string, unknown>) => {
+          if (table === connectionEventDeliveries) {
+            const companyId = String(values.companyId);
+            const providerDeliveryId = String(values.providerDeliveryId);
+            const key = `${companyId}:${providerDeliveryId}`;
+            insertedDeliveryCompanies.push(companyId);
+            return {
+              onConflictDoNothing: () => ({
+                returning: async () => {
+                  if (deliveries.has(key)) return [];
+                  const row = { id: `del_${deliveries.size + 1}`, companyId, providerDeliveryId, status: "received" };
+                  deliveries.set(key, row);
+                  return [row];
+                },
+              }),
+            };
+          }
+          if (table === activityLog) {
+            activityCompanies.push(String(values.companyId));
+            return Object.assign(Promise.resolve([]), { returning: async () => [{ id: "act_1", ...values }] });
+          }
+          return Object.assign(Promise.resolve([]), { returning: async () => [] });
+        },
+      }),
+      update: (table: unknown) => ({
+        set: (values: Record<string, unknown>) => ({
+          where: async (cond: unknown) => {
+            const vals = extractStrings(cond);
+            if (table === connectionGrants) updatedGrantConditions.push(vals);
+            if (table === connectionEventDeliveries && typeof values.status === "string") {
+              for (const row of deliveries.values()) {
+                if (vals.includes(row.companyId) && vals.includes(row.providerDeliveryId)) {
+                  row.status = values.status;
+                }
+              }
+            }
+            if (table === externalObjects) return [];
+            return [];
+          },
+        }),
+      }),
+    };
+    const db = installDatabaseWorkSignals(surface) as unknown as Db;
+
+    const env: NodeJS.ProcessEnv = {
+      [BUNDLED_CATALOG_ROOT_ENV_VAR]: root,
+      [MANAGED_CONFIG_ENV_KEY]: JSON.stringify({
+        v: 1,
+        mode: "cloud",
+        catalogVersion: "1",
+        features: {},
+        plugins: { autoInstall: [MANAGED_CATALOG_A] },
+      }),
+      ...signer.env,
+    };
+
+    // Scope check: slack-events plugin WITH setWebhookBinding gets githubBindingsScope = all,
+    // while its channelScopes still contains ONLY slack-events (NOT github-app).
+    const withBindingScopes = await resolveManagedPluginsScopes(
+      db,
+      [{ pluginId: managedSlack.id, pluginKey: managedSlack.pluginKey, channels: ["slack-events"], supportsSetWebhookBinding: true }],
+      new Set(),
+      env,
+    );
+    expect(withBindingScopes.managedChannelScopes.get(managedSlack.id)).toEqual({ "slack-events": { mode: "all" } });
+    expect(withBindingScopes.managedGitHubBindingsScopes.get(managedSlack.id)).toEqual({ mode: "all" });
+    expect(withBindingScopes.legacyFallbackGitHubBindingsScope).toBeNull();
+
+    // Scope check: if a plugin explicitly lacks setWebhookBinding, githubBindings falls back to legacy instead.
+    const withoutBindingScopes = await resolveManagedPluginsScopes(
+      db,
+      [{ pluginId: managedSlack.id, pluginKey: managedSlack.pluginKey, channels: ["slack-events"], supportsSetWebhookBinding: false }],
+      new Set(),
+      env,
+    );
+    expect(withoutBindingScopes.managedGitHubBindingsScopes.get(managedSlack.id)).toBeUndefined();
+    expect(withoutBindingScopes.legacyFallbackGitHubBindingsScope).toEqual({ mode: "all" });
+
+    const prEvent = {
+      id: "gh_pr_via_slack_broker",
+      provider: "github" as const,
+      event: "pull_request",
+      action: "opened",
+      installationId: "404",
+      repositoryId: "555",
+      createdAt: nowDate.toISOString(),
+      bindingIds: [`${GRANT_C}_404`],
+      payload: {
+        event: "pull_request",
+        action: "opened",
+        installationId: "404",
+        repositoryId: "555",
+        repository: "acme/app",
+        number: 7,
+        state: "open",
+        merged: false,
+        updatedAt: nowDate.toISOString(),
+      },
+    };
+    const rawBotBody = JSON.stringify({ action: "opened", issue: { number: 1 } });
+    const botSig = `sha256=${createHmac("sha256", "sec").update(rawBotBody).digest("hex")}`;
+    const strayGitHubAppBotEvent = {
+      id: "stray_gh_app_on_slack_broker",
+      provider: "github" as const,
+      event: "issues",
+      action: "opened",
+      installationId: "gateway:reg_gh_c",
+      repositoryId: null,
+      createdAt: nowDate.toISOString(),
+      bindingIds: ["github-app:reg_gh_c"],
+      payload: {
+        githubApp: {
+          registrationId: "reg_gh_c",
+          rawBody: Buffer.from(rawBotBody, "utf8").toString("base64"),
+          headers: { "x-github-event": "issues", "x-github-delivery": "stray_gh_app_on_slack_broker", "x-hub-signature-256": botSig },
+        },
+      },
+    };
+
+    const leasedParams: Array<{ subject: string; companyId: string }> = [];
+    const acked: string[][] = [];
+    const token = Symbol("slack-with-gh-bind");
+    const workerManager = {
+      isRunning: (id: string) => id === managedSlack.id,
+      getWorker: (id: string) => id === managedSlack.id
+        ? {
+            pluginId: id,
+            status: "running",
+            processToken: token,
+            supportedMethods: ["setWebhookBinding", "leaseBrokerEvents", "acknowledgeBrokerEvents", "runChannelBrokerOperation"],
+          }
+        : undefined,
+      call: vi.fn(async (_id: string, method: string, params: unknown) => {
+        if (method === "runChannelBrokerOperation") {
+          return { instanceId: "inst_slack_gh_bindings", environment: "production" };
+        }
+        if (method === "leaseBrokerEvents") {
+          const p = params as { subject: string; companyId: string };
+          leasedParams.push({ subject: p.subject, companyId: p.companyId });
+          return {
+            leaseId: "lease-slack-gh",
+            eventWakeVersion: 1,
+            events: [
+              { ...prEvent, brokerEventJws: signer.signEvent(prEvent, "lease-slack-gh") },
+              { ...strayGitHubAppBotEvent, brokerEventJws: signer.signEvent(strayGitHubAppBotEvent, "lease-slack-gh") },
+            ],
+          };
+        }
+        if (method === "acknowledgeBrokerEvents") {
+          const ids = (params as { deliveryIds: string[] }).deliveryIds;
+          acked.push(ids);
+          return { acknowledged: ids.length };
+        }
+        throw new Error(`unexpected ${method}`);
+      }),
+    } as unknown as PluginWorkerManager;
+
+    const botDispatched: string[] = [];
+    const unregisterGhBot = registerGitHubBotCloudIngress(db, async (ep) => {
+      botDispatched.push(ep.id);
+    });
+    try {
+      const service = githubConnectionEventService(db, {
+        pluginWorkerManager: workerManager,
+        env,
+        now: () => nowDate,
+      });
+      const result = await service.pollOnce();
+      // Ordinary GitHub binding discovered as consumer identity even with zero Slack endpoints
+      expect(leasedParams).toEqual([{ subject: "user-gh-c", companyId: COMPANY_C }]);
+      // Ordinary GitHub PR event processed & acked; github-app bot event rejected fail-closed
+      expect(result).toEqual({ leased: 2, processed: 1, duplicate: 0, ignored: 0, failed: 1 });
+      expect(acked).toEqual([["gh_pr_via_slack_broker"]]);
+      expect(insertedDeliveryCompanies).toEqual([COMPANY_C]);
+      expect(activityCompanies).toEqual([COMPANY_C]);
+      expect(updatedGrantConditions).toHaveLength(1);
+      expect(updatedGrantConditions[0]).toContain(GRANT_C);
+      expect(botDispatched).toEqual([]);
+    } finally {
+      unregisterGhBot();
+    }
+  });
+
+  it("matches Photon wake enrollment strictly to the photon-receiver broker so a failing or non-push slack-events broker for the same company never rejects Photon", async () => {
+    const nowDate = new Date("2099-08-12T00:00:00.000Z");
+    const nowSec = Math.floor(nowDate.getTime() / 1000);
+    const signer = makeSigner("inst_photon_wake_split", nowSec);
+
+    const managedSlack = {
+      id: "plug-managed-slack-wake",
+      pluginKey: MANAGED_PLUGIN_A_KEY, // sorts first -> primary drain
+      status: "ready",
+      manifestJson: makeManifest(MANAGED_PLUGIN_A_KEY, ["slack-events"]),
+    };
+    const managedPhoton = {
+      id: "plug-managed-photon-wake",
+      pluginKey: MANAGED_PLUGIN_B_KEY, // sorts second -> secondary drain
+      status: "ready",
+      manifestJson: makeManifest(MANAGED_PLUGIN_B_KEY, ["photon-receiver"]),
+    };
+
+    const photon = makePhotonFixture("inst_photon_wake_split", COMPANY_C, nowDate.toISOString());
+    const slackEndpoint = {
+      id: ENDPOINT_SLACK,
+      companyId: COMPANY_C,
+      provider: "slack",
+      status: "active",
+      setup: { slackCloudEvents: { version: 1, bindingId: `slack-event:${"b".repeat(64)}`, runtimeGeneration: 1 } },
+    };
+
+    const env: NodeJS.ProcessEnv = {
+      [BUNDLED_CATALOG_ROOT_ENV_VAR]: root,
+      [MANAGED_CONFIG_ENV_KEY]: JSON.stringify({
+        v: 1,
+        mode: "cloud",
+        catalogVersion: "1",
+        features: {},
+        plugins: { autoInstall: [MANAGED_CATALOG_A, MANAGED_CATALOG_B] },
+      }),
+      ...signer.env,
+    };
+
+    for (const slackMode of ["no_push", "rpc_error", "no_consumer"] as const) {
+      const surface = {
+        execute: vi.fn(async () => [{ xid: "1" }]),
+        transaction: async <T>(fn: (tx: Db) => Promise<T>): Promise<T> => fn(surface as unknown as Db),
+        select: () => ({
+          from: (table: unknown) => {
+            if (table === plugins) {
+              return { where: () => ({ orderBy: async () => [managedSlack, managedPhoton] }) };
+            }
+            if (table === pluginCompanySettings || table === pluginConfig) {
+              return { where: async () => [] };
+            }
+            if (table === connectionGrants) {
+              return { innerJoin: () => ({ where: () => Object.assign(Promise.resolve([]), { limit: async () => [] }) }) };
+            }
+            if (table === chatEndpoints) {
+              return {
+                where: (cond: unknown) => {
+                  const vals = extractStrings(cond);
+                  const rows = slackMode !== "no_consumer" && vals.includes("slack") && !vals.includes("github")
+                    ? [slackEndpoint]
+                    : [];
+                  return Object.assign(Promise.resolve(rows), {
+                    limit: async () => rows.slice(0, 1),
+                    orderBy: () => Object.assign(Promise.resolve(rows), { limit: async () => [] }),
+                  });
+                },
+              };
+            }
+            if (table === chatSdkState) {
+              return {
+                where: () => ({ orderBy: () => ({ limit: async () => [photon.sdkRow] }) }),
+                innerJoin: () => ({ where: () => ({ orderBy: () => ({ limit: async () => [photon.sdkRow] }) }) }),
+              };
+            }
+            return {
+              where: () => Object.assign(Promise.resolve([]), {
+                limit: async () => [],
+                orderBy: () => Object.assign(Promise.resolve([]), { limit: async () => [] }),
+              }),
+            };
+          },
+        }),
+      };
+      const db = installDatabaseWorkSignals(surface) as unknown as Db;
+
+      const tokens = new Map([[managedSlack.id, Symbol(`slack-${slackMode}`)], [managedPhoton.id, Symbol(`photon-${slackMode}`)]]);
+      let releasePhotonLease!: () => void;
+      const photonGate = new Promise<void>((resolve) => { releasePhotonLease = resolve; });
+      const workerManager = {
+        isRunning: (id: string) => tokens.has(id),
+        getWorker: (id: string) => tokens.has(id) ? { pluginId: id, status: "running", processToken: tokens.get(id) } : undefined,
+        call: vi.fn(async (id: string, method: string) => {
+          if (method === "runChannelBrokerOperation") {
+            return { instanceId: "inst_photon_wake_split", environment: "production" };
+          }
+          if (method === "leaseBrokerEvents") {
+            if (id === managedSlack.id) {
+              if (slackMode === "rpc_error") {
+                throw new JsonRpcCallError({
+                  code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+                  message: "slack broker unavailable",
+                  data: { status: 503 },
+                });
+              }
+              // Slack broker settles FIRST without push support!
+              return { leaseId: "lease-slack-no-push", eventWakeVersion: null, events: [] };
+            }
+            // Photon broker answers AFTER Slack broker settles
+            await photonGate;
+            return { leaseId: "lease-photon-ok", eventWakeVersion: 1, events: [] };
+          }
+          throw new Error(`unexpected ${method}`);
+        }),
+      } as unknown as PluginWorkerManager;
+
+      const service = githubConnectionEventService(db, {
+        pluginWorkerManager: workerManager,
+        env,
+        now: () => nowDate,
+      });
+      const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: () => {} });
+      const worker = registerGitHubConnectionEventWork(db, coordinator, service, () => true);
+      try {
+        const joined = joinConnectionEventWakeEnrollment(db, { companyId: COMPANY_C, channel: "photon-receiver" });
+        let settledEarly = false;
+        void joined.then(() => { settledEarly = true; }, () => { settledEarly = true; });
+        // Give Slack broker time to fail/settle before releasing Photon broker
+        await vi.waitFor(() => {
+          const calls = vi.mocked(workerManager.call).mock.calls;
+          if (slackMode === "no_consumer") {
+            expect(calls.some(([id, m]) => id === managedPhoton.id && m === "leaseBrokerEvents")).toBe(true);
+          } else {
+            expect(calls.some(([id, m]) => id === managedSlack.id && m === "leaseBrokerEvents")).toBe(true);
+          }
+        });
+        expect(settledEarly).toBe(false);
+        releasePhotonLease();
+        await expect(joined).resolves.toBeUndefined();
+      } finally {
+        releasePhotonLease();
+        await worker.stop();
+        await coordinator.stop();
+      }
+    }
+
+    // Negative check: when the photon-receiver broker itself lacks push support,
+    // a healthy slack-events broker with eventWakeVersion = 1 must NOT confirm Photon's join.
+    const negDb = {
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === plugins) return { where: () => ({ orderBy: async () => [managedSlack, managedPhoton] }) };
+          if (table === pluginCompanySettings || table === pluginConfig) return { where: async () => [] };
+          if (table === connectionGrants) return { innerJoin: () => ({ where: () => Object.assign(Promise.resolve([]), { limit: async () => [] }) }) };
+          if (table === chatEndpoints) {
+            return {
+              where: (cond: unknown) => {
+                const vals = extractStrings(cond);
+                const rows = vals.includes("slack") && !vals.includes("github") ? [slackEndpoint] : [];
+                return Object.assign(Promise.resolve(rows), {
+                  limit: async () => rows.slice(0, 1),
+                  orderBy: () => Object.assign(Promise.resolve(rows), { limit: async () => [] }),
+                });
+              },
+            };
+          }
+          if (table === chatSdkState) {
+            return {
+              where: () => ({ orderBy: () => ({ limit: async () => [photon.sdkRow] }) }),
+              innerJoin: () => ({ where: () => ({ orderBy: () => ({ limit: async () => [photon.sdkRow] }) }) }),
+            };
+          }
+          return { where: () => Object.assign(Promise.resolve([]), { limit: async () => [], orderBy: () => Object.assign(Promise.resolve([]), { limit: async () => [] }) }) };
+        },
+      }),
+    } as unknown as Db;
+    const negTokens = new Map([[managedSlack.id, Symbol("slack-ok")], [managedPhoton.id, Symbol("photon-no-push")]]);
+    const negWm = {
+      isRunning: (id: string) => negTokens.has(id),
+      getWorker: (id: string) => negTokens.has(id) ? { pluginId: id, status: "running", processToken: negTokens.get(id) } : undefined,
+      call: vi.fn(async (id: string, method: string) => {
+        if (method === "runChannelBrokerOperation") return { instanceId: "inst_photon_wake_split", environment: "production" };
+        if (method === "leaseBrokerEvents") {
+          return { leaseId: `lease-${id}`, eventWakeVersion: id === managedSlack.id ? 1 : null, events: [] };
+        }
+        throw new Error(`unexpected ${method}`);
+      }),
+    } as unknown as PluginWorkerManager;
+    const negService = githubConnectionEventService(negDb, { pluginWorkerManager: negWm, env, now: () => nowDate });
+    const abort = new AbortController();
+    const rejectedPhoton = negService.joinEventWakeEnrollment(abort.signal, { companyId: COMPANY_C, channel: "photon-receiver" });
+    await negService.pollOnce({ forDelivery: true });
+    await expect(rejectedPhoton).rejects.toThrow("Cloud did not accept event-wake enrollment");
   });
 });

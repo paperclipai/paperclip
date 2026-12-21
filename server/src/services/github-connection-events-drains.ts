@@ -20,10 +20,12 @@ import {
   type SealedConnectorEvents,
 } from "./paperclip-cloud-connector.js";
 import type { WebhookBrokerIdentity, WebhookBrokerIdentityResolution } from "./webhook-broker-identity.js";
+import type { WebhookBrokerChannel } from "@paperclipai/shared";
 import {
   channelScopesKey,
   companyAllowedInScope,
   drainChannelScope,
+  drainGitHubBindingsScope,
   isCompanyScopeEmpty,
   resolveManagedPluginScopes,
   resolveManagedPluginsScopes,
@@ -41,6 +43,7 @@ export {
   channelScopesKey,
   companyAllowedInScope,
   drainChannelScope,
+  drainGitHubBindingsScope,
   isCompanyScopeEmpty,
   resolveManagedPluginScopes,
   resolveManagedPluginsScopes,
@@ -78,6 +81,7 @@ export type DrainTarget = {
   connector: EventBrokerConnector;
   scope: CompanyScopeFilter;
   channelScopes?: ChannelScopeMap;
+  githubBindingsScope?: CompanyScopeFilter;
   isPrimary: boolean;
   pluginId?: string;
   pluginKey?: string;
@@ -290,7 +294,7 @@ export function effectiveDrainDeadline(state: DrainRetryState): number {
 }
 
 export function syncDrainRetryState(drain: DrainTarget, state: DrainRetryState): void {
-  const nextScopeKey = channelScopesKey(drain.scope, drain.channelScopes);
+  const nextScopeKey = channelScopesKey(drain.scope, drain.channelScopes, drain.githubBindingsScope);
   if (state.connector !== drain.connector) {
     state.connector = drain.connector;
     state.scopeKey = nextScopeKey;
@@ -369,7 +373,7 @@ export function extractScopedEventCompanyId(event: LeasedEvent): string | null {
 }
 
 export function bindingAllowedInDrain(
-  drain: Pick<DrainTarget, "scope" | "channelScopes" | "pluginKey">,
+  drain: Pick<DrainTarget, "scope" | "channelScopes" | "githubBindingsScope" | "pluginKey">,
   binding: Pick<GitHubBinding, "companyId" | "providerTenant">,
 ): boolean {
   const rawBrokerId = asRecord(binding.providerTenant?.oauth).brokerId;
@@ -379,12 +383,12 @@ export function bindingAllowedInDrain(
       return drain.pluginKey === parsed.pluginKey && companyAllowedInScope(drain.scope, binding.companyId);
     }
   }
-  return companyAllowedInScope(drainChannelScope(drain, "github-app"), binding.companyId);
+  return companyAllowedInScope(drainGitHubBindingsScope(drain), binding.companyId);
 }
 
 export async function resolveDrainConsumerIdentity(
   db: Db,
-  drain: Pick<DrainTarget, "connector" | "scope" | "channelScopes" | "pluginKey">,
+  drain: Pick<DrainTarget, "connector" | "scope" | "channelScopes" | "githubBindingsScope" | "pluginKey">,
   snapshot: DrainConsumerSnapshot,
   diagnostics: {
     nowMs: number;
@@ -401,6 +405,7 @@ export async function resolveDrainConsumerIdentity(
   identityFailureError?: unknown;
 }> {
   const { connector, scope } = drain;
+  const githubBindingsScope = drainGitHubBindingsScope(drain);
   const githubAppScope = drainChannelScope(drain, "github-app");
   const slackEventsScope = drainChannelScope(drain, "slack-events");
   const slackFormsScope = drainChannelScope(drain, "slack-forms");
@@ -410,7 +415,7 @@ export async function resolveDrainConsumerIdentity(
     return { identity: null, hasConsumer: false, bindings: [], bots: [], identityLookupFailed: false };
   }
 
-  const bindings = !drain.channelScopes && scope.mode === "all"
+  const bindings = !drain.channelScopes && !drain.githubBindingsScope && scope.mode === "all"
     ? snapshot.allBindings
     : snapshot.allBindings.filter((binding) => bindingAllowedInDrain(drain, binding));
   const githubBots = isCompanyScopeEmpty(githubAppScope)
@@ -511,7 +516,7 @@ export async function resolveDrainConsumerIdentity(
     }
   }
 
-  if (!identity && (!isCompanyScopeEmpty(githubAppScope) || drain.pluginKey)) {
+  if (!identity && (!isCompanyScopeEmpty(githubBindingsScope) || drain.pluginKey)) {
     const scopeCondition = scope.mode === "only"
       ? inArray(connectionGrants.companyId, [...scope.companyIds])
       : scope.mode === "exclude" && scope.companyIds.size > 0
@@ -534,7 +539,7 @@ export async function resolveDrainConsumerIdentity(
           sql`${toolConnections.config}->'oauth'->>'connectorProfile' = 'github.code'`,
         ),
       )
-      .limit(scope.mode === "all" && !drain.channelScopes ? 1 : 25);
+      .limit(scope.mode === "all" && !drain.channelScopes && !drain.githubBindingsScope ? 1 : 25);
     for (const history of historyRows) {
       const grant = history.grant;
       if (!grant.providerTenant) continue;
@@ -594,8 +599,8 @@ export async function resolveDrainConsumerIdentity(
 }
 
 export type NegotiationTarget =
-  | { kind: "global"; connector: EventBrokerConnector | null }
-  | { kind: "company"; companyId: string }
+  | { kind: "global"; connector: EventBrokerConnector | null; channel?: WebhookBrokerChannel }
+  | { kind: "company"; companyId: string; channel?: WebhookBrokerChannel }
   | { kind: "connector"; connector: EventBrokerConnector };
 
 export type NegotiationPass = {
@@ -692,7 +697,7 @@ export function createEventWakeNegotiator(deps: {
   explicitConnector: EventBrokerConnector | undefined;
   currentConnector: () => EventBrokerConnector | null;
   currentLegacyConnector: () => EventBrokerConnector | null;
-  getCachedCompanyConnector: (companyId: string) => EventBrokerConnector | null;
+  getCachedCompanyConnector: (companyId: string, channel?: WebhookBrokerChannel) => EventBrokerConnector | null;
 }) {
   let passSequence = 0;
   let activePass: NegotiationPass | null = null;
@@ -703,9 +708,17 @@ export function createEventWakeNegotiator(deps: {
   const confirmedEnrollment = Promise.resolve();
 
   function matchesDrain(target: NegotiationTarget, drain: DrainTarget): boolean {
-    if (target.kind === "global") return drain.isPrimary;
+    if (target.kind === "global") {
+      if (target.channel) {
+        return !isCompanyScopeEmpty(drainChannelScope(drain, target.channel));
+      }
+      return drain.isPrimary;
+    }
     if (target.kind === "connector") return target.connector === drain.connector;
-    return companyAllowedInScope(drain.scope, target.companyId);
+    const effectiveScope = target.channel
+      ? drainChannelScope(drain, target.channel)
+      : drain.scope;
+    return companyAllowedInScope(effectiveScope, target.companyId);
   }
 
   function finish(value: Negotiation, error?: unknown) {
@@ -733,7 +746,7 @@ export function createEventWakeNegotiator(deps: {
     settleForDrain(pass: NegotiationPass, drain: DrainTarget, error?: unknown): void {
       for (const value of [...negotiations.values()]) {
         if (!matchesDrain(value.target, drain)) continue;
-        if (value.target.kind === "global" && value.target.connector && value.target.connector !== drain.connector) {
+        if (value.target.kind === "global" && !value.target.channel && value.target.connector && value.target.connector !== drain.connector) {
           finish(value, new Error("Connection event connector changed"));
           continue;
         }
@@ -755,13 +768,14 @@ export function createEventWakeNegotiator(deps: {
     },
     join(
       signal: AbortSignal,
-      joinOptions?: { companyId?: string; connector?: EventBrokerConnector },
+      joinOptions?: { companyId?: string; channel?: WebhookBrokerChannel; connector?: EventBrokerConnector },
     ): Promise<void> {
       if (signal.aborted) return Promise.reject(signal.reason);
       if (deps.forcePolling) {
         return Promise.reject(new Error("Authenticated push enrollment is unavailable in polling fallback"));
       }
       const pluginCapable = deps.isPluginCapable();
+      const channel = joinOptions?.channel;
       let target: NegotiationTarget;
       let targetKey: string;
       if (joinOptions?.connector) {
@@ -778,7 +792,7 @@ export function createEventWakeNegotiator(deps: {
         if (deps.explicitConnector) {
           if (deps.explicitConnector.eventWakeVersion?.() === 1) return confirmedEnrollment;
         } else {
-          const cachedCompany = deps.getCachedCompanyConnector(companyId);
+          const cachedCompany = deps.getCachedCompanyConnector(companyId, channel);
           if (cachedCompany) {
             if (cachedCompany.eventWakeVersion?.() === 1) return confirmedEnrollment;
           } else if (!pluginCapable) {
@@ -789,23 +803,23 @@ export function createEventWakeNegotiator(deps: {
             if (legacy.eventWakeVersion?.() === 1) return confirmedEnrollment;
           }
         }
-        target = { kind: "company", companyId };
-        targetKey = `company:${companyId}`;
+        target = { kind: "company", companyId, ...(channel ? { channel } : {}) };
+        targetKey = channel ? `company:${companyId}:${channel}` : `company:${companyId}`;
       } else {
         const connector = deps.currentConnector();
         if (!connector && !pluginCapable) {
           return Promise.reject(new Error("Authenticated push enrollment is unavailable in polling fallback"));
         }
-        if (connector?.eventWakeVersion?.() === 1) return confirmedEnrollment;
-        if (connector) {
+        if (!channel && connector?.eventWakeVersion?.() === 1) return confirmedEnrollment;
+        if (!channel && connector) {
           for (const value of [...negotiations.values()]) {
-            if (value.target.kind === "global" && value.target.connector && value.target.connector !== connector) {
+            if (value.target.kind === "global" && !value.target.channel && value.target.connector && value.target.connector !== connector) {
               finish(value, new Error("Connection event connector changed"));
             }
           }
         }
-        target = { kind: "global", connector };
-        targetKey = "global";
+        target = { kind: "global", connector, ...(channel ? { channel } : {}) };
+        targetKey = channel ? `global:${channel}` : "global";
       }
       const isActiveLease = activePass
         ? [...activePass.activeLeaseDrains].some((drain) => matchesDrain(target, drain))

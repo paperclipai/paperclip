@@ -18,9 +18,12 @@ export type ManagedPluginScopeInput = {
   pluginId: string;
   pluginKey: string;
   channels?: readonly WebhookBrokerChannel[];
+  /** Whether the worker supports `setWebhookBinding` (defaults to true when omitted). */
+  supportsSetWebhookBinding?: boolean;
 };
 
 const EMPTY_SCOPE: CompanyScopeFilter = { mode: "only", companyIds: new Set() };
+const EMPTY_ID_SET: ReadonlySet<string> = new Set();
 
 function uuidSetFilter(column: SQLWrapper, ids: readonly string[]) {
   if (ids.length === 1) return eq(column as never, ids[0]!);
@@ -50,13 +53,20 @@ export function scopeFilterKey(scope: CompanyScopeFilter): string {
   return `${scope.mode}:${[...scope.companyIds].sort().join(",")}`;
 }
 
-export function channelScopesKey(scope: CompanyScopeFilter, channelScopes?: ChannelScopeMap): string {
+export function channelScopesKey(
+  scope: CompanyScopeFilter,
+  channelScopes?: ChannelScopeMap,
+  githubBindingsScope?: CompanyScopeFilter,
+): string {
   const base = scopeFilterKey(scope);
-  if (!channelScopes) return base;
+  if (!channelScopes && !githubBindingsScope) return base;
   const parts = WEBHOOK_BROKER_CHANNELS.map((channel) => {
-    const channelScope = channelScopes[channel];
+    const channelScope = channelScopes?.[channel];
     return `${channel}=${channelScope ? scopeFilterKey(channelScope) : "none"}`;
   });
+  if (githubBindingsScope) {
+    parts.push(`githubBindings=${scopeFilterKey(githubBindingsScope)}`);
+  }
   return `${base}|${parts.join(";")}`;
 }
 
@@ -66,6 +76,12 @@ export function drainChannelScope(
 ): CompanyScopeFilter {
   if (!drain.channelScopes) return drain.scope;
   return drain.channelScopes[channel] ?? EMPTY_SCOPE;
+}
+
+export function drainGitHubBindingsScope(
+  drain: { scope: CompanyScopeFilter; githubBindingsScope?: CompanyScopeFilter },
+): CompanyScopeFilter {
+  return drain.githubBindingsScope ?? drain.scope;
 }
 
 export function scopeFilterOptions(scope: CompanyScopeFilter): {
@@ -125,6 +141,7 @@ type PreparedPluginSpec = {
   pluginId: string;
   pluginKey: string;
   channels: readonly WebhookBrokerChannel[] | undefined;
+  supportsSetWebhookBinding: boolean;
   hasEnabledCompaniesScope: boolean;
   allowlistedCompanies: readonly string[];
 };
@@ -220,8 +237,10 @@ export async function resolveManagedPluginsScopes(
 ): Promise<{
   managedScopes: Array<{ pluginId: string; scope: CompanyScopeFilter }>;
   managedChannelScopes: Map<string, ChannelScopeMap>;
+  managedGitHubBindingsScopes: Map<string, CompanyScopeFilter>;
   legacyFallbackScope: CompanyScopeFilter | null;
   legacyFallbackChannelScopes: ChannelScopeMap | null;
+  legacyFallbackGitHubBindingsScope: CompanyScopeFilter | null;
 }> {
   if (managedPlugins.length === 0) {
     const fallback: CompanyScopeFilter = thirdPartyCompanyIds.size > 0
@@ -232,8 +251,10 @@ export async function resolveManagedPluginsScopes(
     return {
       managedScopes: [],
       managedChannelScopes: new Map(),
+      managedGitHubBindingsScopes: new Map(),
       legacyFallbackScope: fallback,
       legacyFallbackChannelScopes: fallbackChannels,
+      legacyFallbackGitHubBindingsScope: { mode: "all" },
     };
   }
 
@@ -255,6 +276,7 @@ export async function resolveManagedPluginsScopes(
       pluginId: plugin.pluginId,
       pluginKey: plugin.pluginKey,
       channels: plugin.channels && plugin.channels.length > 0 ? plugin.channels : undefined,
+      supportsSetWebhookBinding: plugin.supportsSetWebhookBinding !== false,
       hasEnabledCompaniesScope,
       allowlistedCompanies,
     };
@@ -338,20 +360,51 @@ export async function resolveManagedPluginsScopes(
     }
   }
 
+  // Ordinary GitHub grant webhook bindings are routed by `syncGitHubGrantBindings`
+  // using method `setWebhookBinding` + `requireOperatorTrusted: true` (without a
+  // `github-app` channel filter), so partition them in their own lane matching that
+  // exact selection instead of conflating them with `github-app` setup channels.
+  const githubBindingsSpecs = pluginSpecs.filter((spec) => spec.supportsSetWebhookBinding);
+  const {
+    scopesByPluginId: githubBindingsByPlugin,
+    legacyScope: rawLegacyGitHubBindingsScope,
+  } = partitionLaneScopes(
+    githubBindingsSpecs,
+    disabledByPlugin,
+    explicitConfigByPlugin,
+    EMPTY_ID_SET,
+  );
+  const managedGitHubBindingsScopes = new Map<string, CompanyScopeFilter>();
+  for (const [pluginId, scope] of githubBindingsByPlugin) {
+    if (!isCompanyScopeEmpty(scope)) {
+      managedGitHubBindingsScopes.set(pluginId, scope);
+    }
+  }
+  const legacyFallbackGitHubBindingsScope =
+    rawLegacyGitHubBindingsScope && !isCompanyScopeEmpty(rawLegacyGitHubBindingsScope)
+      ? rawLegacyGitHubBindingsScope
+      : null;
+
   const managedScopes = pluginSpecs.map((spec) => {
     const channelMap = managedChannelScopes.get(spec.pluginId)!;
-    const combined = unionCompanyScopes(Object.values(channelMap))
+    const bindingScope = managedGitHubBindingsScopes.get(spec.pluginId);
+    const combined = unionCompanyScopes([...Object.values(channelMap), bindingScope])
       ?? { mode: "only", companyIds: new Set<string>() };
     return { pluginId: spec.pluginId, scope: combined };
   });
 
-  const legacyFallbackScope = unionCompanyScopes(Object.values(legacyChannelScopes));
+  const legacyFallbackScope = unionCompanyScopes([
+    ...Object.values(legacyChannelScopes),
+    legacyFallbackGitHubBindingsScope,
+  ]);
 
   return {
     managedScopes,
     managedChannelScopes,
+    managedGitHubBindingsScopes,
     legacyFallbackScope,
     legacyFallbackChannelScopes: legacyFallbackScope ? legacyChannelScopes : null,
+    legacyFallbackGitHubBindingsScope,
   };
 }
 
@@ -365,6 +418,7 @@ export async function buildManagedAndLegacyDrainTargets<TConnector>(
       connector: TConnector;
       scope: CompanyScopeFilter;
       channelScopes?: ChannelScopeMap;
+      githubBindingsScope?: CompanyScopeFilter;
       isPrimary: boolean;
       pluginId?: string;
       pluginKey?: string;
@@ -378,6 +432,7 @@ export async function buildManagedAndLegacyDrainTargets<TConnector>(
     connector: TConnector;
     scope: CompanyScopeFilter;
     channelScopes?: ChannelScopeMap;
+    githubBindingsScope?: CompanyScopeFilter;
     isPrimary: boolean;
     pluginId?: string;
     pluginKey?: string;
@@ -387,6 +442,7 @@ export async function buildManagedAndLegacyDrainTargets<TConnector>(
     connector: TConnector;
     scope: CompanyScopeFilter;
     channelScopes?: ChannelScopeMap;
+    githubBindingsScope?: CompanyScopeFilter;
     isPrimary: boolean;
     pluginId?: string;
     pluginKey?: string;
@@ -397,8 +453,10 @@ export async function buildManagedAndLegacyDrainTargets<TConnector>(
     const {
       managedScopes,
       managedChannelScopes,
+      managedGitHubBindingsScopes,
       legacyFallbackScope,
       legacyFallbackChannelScopes,
+      legacyFallbackGitHubBindingsScope,
     } = await resolveManagedPluginsScopes(
       db,
       input.managedConnectors,
@@ -421,6 +479,7 @@ export async function buildManagedAndLegacyDrainTargets<TConnector>(
         connector: entry.connector,
         scope,
         channelScopes: managedChannelScopes.get(entry.pluginId),
+        githubBindingsScope: managedGitHubBindingsScopes.get(entry.pluginId) ?? EMPTY_SCOPE,
         isPrimary: false,
         pluginId: entry.pluginId,
         pluginKey: entry.pluginKey,
@@ -433,6 +492,7 @@ export async function buildManagedAndLegacyDrainTargets<TConnector>(
         connector: input.legacyConnector,
         scope: legacyFallbackScope,
         ...(legacyFallbackChannelScopes ? { channelScopes: legacyFallbackChannelScopes } : {}),
+        githubBindingsScope: legacyFallbackGitHubBindingsScope ?? EMPTY_SCOPE,
         isPrimary: false,
       });
     }
@@ -442,6 +502,7 @@ export async function buildManagedAndLegacyDrainTargets<TConnector>(
         connector: primaryManaged!.connector,
         scope: scopeByPluginId.get(primaryManaged!.pluginId) ?? { mode: "all" },
         channelScopes: managedChannelScopes.get(primaryManaged!.pluginId),
+        githubBindingsScope: managedGitHubBindingsScopes.get(primaryManaged!.pluginId) ?? EMPTY_SCOPE,
         isPrimary: true,
         pluginId: primaryManaged!.pluginId,
         pluginKey: primaryManaged!.pluginKey,

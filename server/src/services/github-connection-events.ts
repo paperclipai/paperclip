@@ -40,6 +40,7 @@ import {
   hasRegisteredWebhookBrokerManager,
   listCompanyScopedWebhookBrokerPlugins,
   listManagedWebhookBrokerPlugins,
+  workerSupportsMethod,
   type WebhookBrokerConnector,
 } from "./webhook-broker-plugin.js";
 import { invalidatePluginBrokerIdentityCache } from "./webhook-broker-identity.js";
@@ -109,6 +110,7 @@ export function githubConnectionEventService(
     pluginId: string;
     pluginKey: string;
     channels?: readonly WebhookBrokerChannel[];
+    supportsSetWebhookBinding: boolean;
     processToken: symbol | null;
     workerManager: PluginWorkerManager;
     connector: WebhookBrokerConnector;
@@ -158,15 +160,22 @@ export function githubConnectionEventService(
       pluginId: string;
       pluginKey: string;
       channels?: readonly WebhookBrokerChannel[];
+      supportsSetWebhookBinding: boolean;
       processToken: symbol | null;
       workerManager: PluginWorkerManager;
       connector: WebhookBrokerConnector;
     }> = [];
     for (const plugin of managedPlugins) {
       const channels = plugin.manifest.webhookBroker?.channels;
+      const supportsSetWebhookBinding = workerSupportsMethod(
+        plugin.workerManager,
+        plugin.pluginId,
+        "setWebhookBinding",
+      );
       const cached = activeManagedConnectors.get(plugin.pluginId);
       if (cached && cached.processToken === plugin.processToken) {
         cached.channels = channels;
+        cached.supportsSetWebhookBinding = supportsSetWebhookBinding;
         ordered.push(cached);
         continue;
       }
@@ -174,6 +183,7 @@ export function githubConnectionEventService(
         pluginId: plugin.pluginId,
         pluginKey: plugin.pluginKey,
         channels,
+        supportsSetWebhookBinding,
         processToken: plugin.processToken,
         workerManager: plugin.workerManager,
         connector: createWebhookBrokerConnectorFromPlugin(plugin, {
@@ -276,9 +286,13 @@ export function githubConnectionEventService(
     explicitConnector: options.connector,
     currentConnector,
     currentLegacyConnector,
-    getCachedCompanyConnector: (companyId) => {
+    getCachedCompanyConnector: (companyId, channel) => {
       const cached = activeCompanyConnectors.get(companyId);
-      return cached && cached.workerManager.isRunning(cached.pluginId) ? cached.connector : null;
+      if (!cached || !cached.workerManager.isRunning(cached.pluginId)) return null;
+      if (channel && cached.channels && cached.channels.length > 0 && !cached.channels.includes(channel)) {
+        return null;
+      }
+      return cached.connector;
     },
   });
 
@@ -862,7 +876,7 @@ export function githubConnectionEventService(
         }
         const matched = bindings.filter((binding) => event.bindingIds.includes(binding.id));
         if (matched.length === 0) {
-          const hasOutOfScopeBinding = (scope.mode !== "all" || Boolean(drain.channelScopes))
+          const hasOutOfScopeBinding = (scope.mode !== "all" || Boolean(drain.channelScopes) || Boolean(drain.githubBindingsScope))
             && snapshot.allBindings.some(
               (binding) => !bindingAllowedInDrain(drain, binding) && event.bindingIds.includes(binding.id),
             );
@@ -882,7 +896,7 @@ export function githubConnectionEventService(
           const companies = new Map<string, GitHubBinding[]>();
           for (const binding of matched) companies.set(binding.companyId, [...(companies.get(binding.companyId) ?? []), binding]);
           for (const [companyId, companyBindings] of companies) {
-            const scopedEvent = scope.mode === "all"
+            const scopedEvent = scope.mode === "all" && !drain.githubBindingsScope
               ? event
               : { ...event, bindingIds: companyBindings.map((binding) => binding.id) };
             const status = await processForCompany(companyId, companyBindings, scopedEvent);
