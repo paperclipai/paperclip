@@ -3,7 +3,8 @@ import {
   GENERATED_ACPX_TOOL_RESULT_IMAGES_SCHEMA, GENERATED_ACPX_TOOL_RESULT_MAX_IMAGES, readGeneratedAcpxToolResultImage,
   type GeneratedAcpxToolResultImage,
 } from "../../vendor/paperclip-runner/index.js";
-import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult } from "./runner-tool-results.js";
+import { validatePhotonImage } from "../photon/media.js";
+import { RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, runnerToolResultMaxBytes } from "./runner-tool-results.js";
 
 const ENVELOPE_RESERVED_BYTES = 2_048;
 const SAVED_RESULT_RESERVED_BYTES = 2_048;
@@ -43,30 +44,41 @@ function splitImages(result: unknown): { rest: GatewayToolResult; images: Genera
 const encodedBytes = (images: readonly GeneratedAcpxToolResultImage[]) =>
   images.reduce((total, image) => total + image.data.length + IMAGE_ENTRY_RESERVED_BYTES, 0);
 
-async function areImages(images: readonly GeneratedAcpxToolResultImage[]): Promise<boolean> {
+// Providers reject a larger side outright (Anthropic: 8000 px).
+const MAX_IMAGE_SIDE = 8_000;
+
+async function isDeliverable(image: GeneratedAcpxToolResultImage): Promise<boolean> {
   try {
-    for (const image of images) {
-      const { width, height } = await sharp(Buffer.from(image.data, "base64")).metadata();
-      if (!width || !height) return false;
-    }
+    const bytes = Buffer.from(image.data, "base64");
+    // Signature, declared format and pixel budget, before the full decode.
+    await validatePhotonImage(bytes, image.mimeType);
+    const decoded = sharp(bytes, { failOn: "error" });
+    const { width, height } = await decoded.metadata();
+    if (!width || !height || width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE) return false;
+    // Decode every pixel so a truncated or corrupt body is caught here.
+    await decoded.stats();
     return true;
   } catch {
     return false;
   }
 }
 
+const areImages = async (images: readonly GeneratedAcpxToolResultImage[]) =>
+  (await Promise.all(images.map(isDeliverable))).every(Boolean);
+
 export async function captureAssignedToolResult(
-  result: unknown, io: CaptureIo, presentation: Presentation, nativeImages: boolean,
+  result: unknown, io: CaptureIo, presentation: Presentation, nativeImages?: () => boolean,
 ): Promise<unknown> {
-  if (!nativeImages) return captureRunnerToolResult(result, io, presentation);
-  const split = splitImages(result);
-  if (!split) {
+  // The images check runs only for a result that has images.
+  const split = nativeImages ? splitImages(result) : null;
+  if (!split || !nativeImages!()) {
+    // A result that claims the envelope schema must not be read as one.
     const reserved = isRecord(result) && result.schema === GENERATED_ACPX_TOOL_RESULT_IMAGES_SCHEMA;
     return captureRunnerToolResult(reserved ? { result } : result, io, presentation);
   }
-  const textLimit = presentation === "claude" ? CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES : RUNNER_TOOL_RESULT_MAX_BYTES;
+  const textLimit = runnerToolResultMaxBytes(presentation);
   const restBytes = Buffer.byteLength(JSON.stringify(split.rest));
-  const textBytes = presentation !== "claude" && restBytes > textLimit ? SAVED_RESULT_RESERVED_BYTES : Math.min(restBytes, textLimit);
+  const textBytes = restBytes <= textLimit ? restBytes : presentation === "claude" ? textLimit : SAVED_RESULT_RESERVED_BYTES;
   if (encodedBytes(split.images) > RUNNER_TOOL_RESULT_MAX_BYTES - textBytes - ENVELOPE_RESERVED_BYTES || !(await areImages(split.images))) {
     return captureRunnerToolResult(result, io, presentation);
   }

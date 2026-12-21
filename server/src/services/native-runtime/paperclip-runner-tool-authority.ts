@@ -276,7 +276,8 @@ type Binding = {
   assignedMcpTools?: Awaited<ReturnType<typeof createAssignedMcpTools>>;
   /** Server-derived from the pinned provider, never obtained from tool input. */
   assignedToolResultPresentation?: "claude";
-  assignedToolResultImages?: boolean;
+  /** Checked per call: the provider pack can change after the binding is made. */
+  assignedToolResultImages?: () => boolean;
   runAttachReservedBytes?: number;
   apiToolsEnabled?: boolean;
   workMode?: "standard" | "planning" | "ask" | "skill_test";
@@ -808,7 +809,7 @@ export class PaperclipRunnerToolAuthority {
       } catch (error) {
         throw formatAssignedToolGatewayError(error);
       }
-      return captureAssignedToolResult(result, this.#responseCaptureIo("runner.assigned_tool"), this.binding.assignedToolResultPresentation, this.binding.assignedToolResultImages === true);
+      return captureAssignedToolResult(result, this.#responseCaptureIo("runner.assigned_tool"), this.binding.assignedToolResultPresentation, this.binding.assignedToolResultImages);
     }
     if (isConnectorTool(call.tool)) {
       if (!(this.binding.connectorAssignments ?? []).some((assignment) => assignment.tools.some((tool) => tool.name === call.tool))) throw forbidden("Connector tool is not available to this run");

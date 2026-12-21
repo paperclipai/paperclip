@@ -10,6 +10,8 @@ export const RUNNER_TOOL_RESULT_MAX_BYTES = 500_000;
 // Leave room for MCP framing under Claude Code's default 25,000-token
 // limit, even for dense text, and stay below its separate character limit.
 export const CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES = 24_000;
+export const runnerToolResultMaxBytes = (presentation?: "claude") =>
+  presentation === "claude" ? CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES : RUNNER_TOOL_RESULT_MAX_BYTES;
 export const readToolResultSchema = z.object({
   artifactId: z.string().uuid(),
   offsetBytes: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
@@ -39,7 +41,7 @@ export async function captureRunnerToolResult(
   let settle: Awaited<ReturnType<NonNullable<RunnerApiIo["reserveResponseCapture"]>>> | undefined;
   try {
     const json = JSON.stringify(result);
-    const maxBytes = presentation === "claude" ? CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES : RUNNER_TOOL_RESULT_MAX_BYTES;
+    const maxBytes = runnerToolResultMaxBytes(presentation);
     if (json === undefined) return result;
     const byteSize = Buffer.byteLength(json);
     if (byteSize <= maxBytes) return result;

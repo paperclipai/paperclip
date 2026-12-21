@@ -32,12 +32,12 @@ const text = (value: string) => ({ type: "text", text: value });
 describe("assigned tool result images", () => {
   it("keeps the text path when the provider bridge does not take images", async () => {
     const small = gatewayResult([image(await png(32, 32, 32))]);
-    expect(await captureAssignedToolResult(small, io(), "claude", false)).toBe(small);
+    expect(await captureAssignedToolResult(small, io(), "claude")).toBe(small);
     const data = await png(256, 256, 1);
     expect(data.length).toBeGreaterThan(CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES);
     const storage = io();
     const result = gatewayResult([image(data)]);
-    const response = await captureAssignedToolResult(result, storage, "claude", false);
+    const response = await captureAssignedToolResult(result, storage, "claude");
     expect(response).toMatchObject({ artifact: { artifactId: "saved" }, readWith: { tool: "read_tool_result" } });
     expect(response).not.toHaveProperty("schema");
     expect(Buffer.byteLength(JSON.stringify(response))).toBeLessThanOrEqual(CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES);
@@ -45,15 +45,17 @@ describe("assigned tool result images", () => {
   });
 
   it("uses the text result when the images cannot be delivered", async () => {
-    for (const block of [image("not base64!"), image("AAAA")]) {
+    const jpeg = (await sharp(Buffer.from(await png(32, 32, 8), "base64")).jpeg().toBuffer()).toString("base64");
+    const wide = await png(8_001, 4, 8_001);
+    for (const block of [image("not base64!"), image("AAAA"), image((await png(32, 32, 8)).slice(0, -1)), image(jpeg), image(wide)]) {
       const result = gatewayResult([text("done"), block]);
-      expect(await captureAssignedToolResult(result, io(), "claude", true)).toBe(result);
+      expect(await captureAssignedToolResult(result, io(), "claude", () => true)).toBe(result);
     }
     const claimed = { schema: GENERATED_ACPX_TOOL_RESULT_IMAGES_SCHEMA, result: "text", images: [{ data: "AAAA", mimeType: "image/png" }] };
-    expect(await captureAssignedToolResult(claimed, io(), undefined, true)).toEqual({ result: claimed });
+    expect(await captureAssignedToolResult(claimed, io(), undefined, () => true)).toEqual({ result: claimed });
     const storage = io();
     const tooLarge = gatewayResult([image(await png(1600, 1600, 1))]);
-    expect(await captureAssignedToolResult(tooLarge, storage, undefined, true)).toMatchObject({ artifact: { artifactId: "saved" }, readWith: { tool: "read_tool_result" } });
+    expect(await captureAssignedToolResult(tooLarge, storage, undefined, () => true)).toMatchObject({ artifact: { artifactId: "saved" }, readWith: { tool: "read_tool_result" } });
     expect(storage.saveResponse.mock.calls[0]![0].toString("utf8")).toBe(JSON.stringify(tooLarge));
   });
 
@@ -61,7 +63,7 @@ describe("assigned tool result images", () => {
     const data = await png(1280, 800, 16);
     expect(Buffer.byteLength(data)).toBeGreaterThan(CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES);
     const storage = io();
-    const response = await captureAssignedToolResult(gatewayResult([text("screenshot"), image(data)]), storage, "claude", true);
+    const response = await captureAssignedToolResult(gatewayResult([text("screenshot"), image(data)]), storage, "claude", () => true);
     expect(response).toEqual({
       schema: GENERATED_ACPX_TOOL_RESULT_IMAGES_SCHEMA,
       result: gatewayResult([text("screenshot")]),
@@ -74,7 +76,7 @@ describe("assigned tool result images", () => {
     "delivers an image beside long text that is saved (%s)", async (presentation, length, limit) => {
       const data = await png(64, 64, 8);
       const storage = io();
-      const response = await captureAssignedToolResult(gatewayResult([text("x".repeat(length)), image(data)]), storage, presentation, true) as unknown as Saved;
+      const response = await captureAssignedToolResult(gatewayResult([text("x".repeat(length)), image(data)]), storage, presentation, () => true) as unknown as Saved;
       expect(response.schema).toBe(GENERATED_ACPX_TOOL_RESULT_IMAGES_SCHEMA);
       expect(response.images).toEqual([{ data, mimeType: "image/png" }]);
       expect(response.result.readWith).toMatchObject({ tool: "read_tool_result" });

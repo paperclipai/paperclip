@@ -3432,7 +3432,7 @@ describe("remote provider pack manifest", () => {
       expect(transport).toMatchObject({ providerPackAuthorityDigest: installed.digest,
         providerNodeCommand: firstDurable ? `${launchRoot}/${installed.payload.artifacts.nodeCommand.path}` : "/opt/paperclip-runner/provider-pack/node_modules/node/bin/node",
         providerNodeCommandSha256: installed.payload.artifacts.nodeCommand.sha256 });
-      expect((state.toolAuthorityDefinitions.mock.calls.at(-1)![0] as { assignedToolResultImages: boolean }).assignedToolResultImages).toBe(remoteExecution.provider.kind === "acpx");
+      expect((state.toolAuthorityDefinitions.mock.calls.at(-1)![0] as { assignedToolResultImages?: () => boolean }).assignedToolResultImages?.() ?? false).toBe(remoteExecution.provider.kind === "acpx");
       if (provider === "opencode" || firstDurable || provider.startsWith("opencode-continuation") || provider === "opencode-dirty") {
         const identity = { ...remoteExecution.binding, sessionId: remoteExecution.session.normalizedSessionId! };
         const session = { identity: () => identity } as never;
@@ -11093,7 +11093,7 @@ describe("native terminal-turn accounting", () => {
       await createRunnerdBackend({ db: leaseDb(current), execution: current, runnerInstanceId: "plugin-tool-images", runnerIngressAuthorized: true,
         runnerExecutionTarget: { kind: "remote", transport: "sandbox", providerKey: "plugin",
           leaseId: "plugin-tool-images-lease", remoteCwd: "/unused", runnerTask: task } });
-      expect(state.toolAuthorityDefinitions).toHaveBeenLastCalledWith(expect.objectContaining({ assignedToolResultImages: false }));
+      expect(state.toolAuthorityDefinitions).toHaveBeenLastCalledWith(expect.objectContaining({ assignedToolResultImages: undefined }));
     } finally {
       owner.mockRestore();
       if (previous === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR; else process.env.PAPERCLIP_RUNNER_STATE_DIR = previous;

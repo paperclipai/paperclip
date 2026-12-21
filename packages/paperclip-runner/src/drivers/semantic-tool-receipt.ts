@@ -17,10 +17,9 @@ export type SemanticToolReceipt = SemanticToolReceiptFields & (
   | { schema: typeof SEMANTIC_RECEIPT_SCHEMA; normalizedInputSha256: string | null }
 );
 export interface SemanticToolResult {
-  content: Array<{ type: "text"; text: string }>;
+  content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
   isError?: boolean;
 }
-type ReceiptResult = { content: Array<SemanticToolResult["content"][number] | { type: "image"; data: string; mimeType: string }>; isError?: boolean };
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 /** Same canonical JSON used by the bridge's admitted-call fingerprint. */
@@ -48,18 +47,17 @@ export function parseSemanticToolReceipt(value: unknown): SemanticToolReceipt | 
   return legacy ? { schema: LEGACY_SEMANTIC_RECEIPT_SCHEMA, ...fields }
     : { schema: SEMANTIC_RECEIPT_SCHEMA, ...fields, normalizedInputSha256: value.normalizedInputSha256 as string | null };
 }
-function resultDigest(result: ReceiptResult): string {
+function resultDigest(result: SemanticToolResult): string {
   return semanticInputSha256({ content: result.content, isError: result.isError === true });
 }
 /** Append, never rewrite, the original admitted result encoding and content. */
-export function appendSemanticToolReceipt<R extends ReceiptResult>(call: { tool: string; callId: string; arguments: unknown; normalizedInputSha256?: string | null }, result: R) {
+export function appendSemanticToolReceipt(call: { tool: string; callId: string; arguments: unknown; normalizedInputSha256?: string | null }, result: SemanticToolResult) {
   const receipt = parseSemanticToolReceipt({ schema: SEMANTIC_RECEIPT_SCHEMA, operationId: call.tool,
     callIdentitySha256: hash(call.callId), inputSha256: semanticInputSha256(call.arguments),
     normalizedInputSha256: call.normalizedInputSha256 ?? null,
     resultSha256: resultDigest(result), outcome: result.isError ? "error" : "returned" });
   if (!receipt) throw new Error("Invalid semantic receipt identity");
-  const content: Array<R["content"][number] | { type: "text"; text: string }> = [...result.content, { type: "text", text: JSON.stringify(receipt) }];
-  return { receipt, result: { ...result, content } };
+  return { receipt, result: { ...result, content: [...result.content, { type: "text" as const, text: JSON.stringify(receipt) }] } };
 }
 /**
  * A native echo is only a candidate. Authority comes from the invocation callback.
@@ -72,14 +70,18 @@ export function readNativeSemanticReceipt(raw: unknown): SemanticToolReceipt | n
     if (!object(raw) || Buffer.byteLength(JSON.stringify(raw)) > MAX_NATIVE_BYTES || !Array.isArray(raw.contents)
       || raw.contents.length < 2 || raw.contents.length > 128) return null;
     const blocks = raw.contents;
-    if (!blocks.every(b => object(b) && (Object.keys(b).sort().join(",") === "text,type" && b.type === "text" && typeof b.text === "string"
-      || Object.keys(b).sort().join(",") === "data,mimeType,type" && b.type === "image" && typeof b.data === "string" && typeof b.mimeType === "string"))) return null;
-    if ((blocks.at(-1) as { type: string }).type !== "text") return null;
+    const kind = (b: unknown) => {
+      if (!object(b)) return null;
+      const keys = Object.keys(b).sort().join(",");
+      return keys === "text,type" && b.type === "text" && typeof b.text === "string" ? "text"
+        : keys === "data,mimeType,type" && b.type === "image" && typeof b.data === "string" && typeof b.mimeType === "string" ? "image" : null;
+    };
+    if (!blocks.every(b => kind(b) !== null) || kind(blocks.at(-1)) !== "text") return null;
     const last = blocks.at(-1) as { text: string };
     if (Buffer.byteLength(last.text) > MAX_SEMANTIC_RECEIPT_BYTES) return null;
     const receipt = parseSemanticToolReceipt(JSON.parse(last.text));
     if (!receipt) return null;
-    const original = blocks.slice(0, -1) as ReceiptResult["content"];
+    const original = blocks.slice(0, -1) as SemanticToolResult["content"];
     if (original.some(b => { try { return b.type === "text" && parseSemanticToolReceipt(JSON.parse(b.text)) !== null; } catch { return false; } })) return null;
     return resultDigest({ content: original, isError: receipt.outcome === "error" }) === receipt.resultSha256 ? receipt : null;
   } catch { return null; }

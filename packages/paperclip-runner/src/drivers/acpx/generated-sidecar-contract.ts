@@ -83,7 +83,7 @@ export function readGeneratedAcpxToolResultImage(value: unknown): GeneratedAcpxT
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
   const image = value as Record<string, unknown>;
   if (Object.keys(image).some((key) => key !== "data" && key !== "mimeType")) return null;
-  if (typeof image.data !== "string" || image.data.length < 4 || !GENERATED_ACPX_TOOL_RESULT_IMAGE_DATA_PATTERN.test(image.data)) return null;
+  if (typeof image.data !== "string" || image.data.length < 4 || image.data.length % 4 !== 0 || !GENERATED_ACPX_TOOL_RESULT_IMAGE_DATA_PATTERN.test(image.data)) return null;
   if (!(GENERATED_ACPX_TOOL_RESULT_IMAGE_MIME_TYPES as readonly unknown[]).includes(image.mimeType)) return null;
   return { data: image.data, mimeType: image.mimeType as GeneratedAcpxToolResultImage["mimeType"] };
 }

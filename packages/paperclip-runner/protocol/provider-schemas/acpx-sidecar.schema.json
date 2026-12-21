@@ -31,7 +31,7 @@
       "additionalProperties": false
     },
     "toolResultImages": {
-      "description": "A `tool.resolve` result that carries images. The controller sends it only for a connection tool whose MCP result has image blocks. `result` is the tool result without those blocks, and the tool bridge encodes it as it encodes every other result. The bridge then returns each entry of `images` to the provider as an MCP image content block. A sidecar without this definition returns the whole object as text.",
+      "description": "A `tool.resolve` result that carries images. Image `data` is padded base64, so its length is also a multiple of 4. The controller sends it only for a connection tool whose MCP result has image blocks. `result` is the tool result without those blocks, and the tool bridge encodes it as it encodes every other result. The bridge then returns each entry of `images` to the provider as an MCP image content block. A sidecar without this definition returns the whole object as text.",
       "type": "object",
       "required": ["schema", "result", "images"],
       "properties": {
