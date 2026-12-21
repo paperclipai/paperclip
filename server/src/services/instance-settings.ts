@@ -59,6 +59,8 @@ import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
 import { forbidden } from "../errors.js";
 import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
+import { isDatabaseTransaction } from "./membership-read-cache.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 
 const DEFAULT_SINGLETON_KEY = "default";
 const instanceGeneralSettingsStorageSchema = instanceGeneralSettingsSchema.strip();
@@ -751,10 +753,14 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       return toInstanceSettings(updated ?? current);
     },
 
-    listCompanyIds: async (): Promise<string[]> =>
-      db
+    listCompanyIds: async (): Promise<string[]> => {
+      const read = () => db
         .select({ id: companies.id })
         .from(companies)
-        .then((rows) => rows.map((row) => row.id)),
+        .then((rows) => rows.map((row) => row.id));
+      // A read-only list, so a dropped pooled connection is safe to replay.
+      // A transaction handle cannot recover its lost connection.
+      return isDatabaseTransaction(db) ? read() : retryIdempotentDatabaseOperation(read);
+    },
   };
 }
