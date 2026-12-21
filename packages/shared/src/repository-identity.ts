@@ -21,12 +21,15 @@ const SCP_LIKE = /^(?:[A-Za-z0-9._~-]+@)?([A-Za-z0-9.-]+):(?!\/\/)(.+)$/;
 const CASE_INSENSITIVE_HOSTS = new Set(["github.com"]);
 const SUPPORTED_PROTOCOLS = new Set(["https:", "ssh:", "git:"]);
 
-function cleanPath(raw: string): string | null {
+/** `encoded` is a URL path, whose percent escapes are decoded; an SCP-style path is taken literally. */
+function cleanPath(raw: string, encoded: boolean): string | null {
   let path = raw;
-  try {
-    path = decodeURIComponent(path);
-  } catch {
-    return null;
+  if (encoded) {
+    try {
+      path = decodeURIComponent(path);
+    } catch {
+      return null;
+    }
   }
   path = path.replace(/^\/+/, "").replace(/\/+$/, "").replace(/\.git$/i, "").replace(/\/+$/, "");
   const parts = path.split("/");
@@ -77,7 +80,7 @@ export function normalizeRepositoryIdentity(
   }
   if (!/^[a-z0-9.-]+(?::[0-9]+)?$/.test(host) || host.startsWith(".") || host.endsWith(".")) return null;
   if (host.startsWith("www.") && host.slice(4) === "github.com") host = "github.com";
-  let path = cleanPath(rawPath);
+  let path = cleanPath(rawPath, !scp);
   if (!path) return null;
   // A GitHub repository is exactly `<owner>/<repo>`; other Git hosts allow any depth, including one segment.
   if (host === "github.com" && path.split("/").length !== 2) return null;

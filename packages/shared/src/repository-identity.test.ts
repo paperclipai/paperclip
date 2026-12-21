@@ -30,6 +30,11 @@ describe("normalizeRepositoryIdentity", () => {
     });
   });
 
+  it("decodes percent escapes only in URL paths", () => {
+    expect(normalizeRepositoryIdentity("git@git.example.com:team/repo%2Darchive.git")?.path).toBe("team/repo%2Darchive");
+    expect(normalizeRepositoryIdentity("https://git.example.com/team/repo%2Darchive.git")?.path).toBe("team/repo-archive");
+  });
+
   it("allows single-segment and nested paths on other hosts", () => {
     expect(normalizeRepositoryIdentity("ssh://git@git.example.com/project.git")?.canonicalUrl).toBe("https://git.example.com/project");
     expect(normalizeRepositoryIdentity("git@git.example.com:project.git")?.path).toBe("project");
