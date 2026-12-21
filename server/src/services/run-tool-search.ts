@@ -80,6 +80,7 @@ export async function searchRunPage(
   db: Db, session: ToolGatewaySession, secret: string, input: RunSearchInput,
   exactFilter: (query: string) => SQL | undefined,
   resolve: (ids: string[]) => Promise<ToolGatewayDescriptor[]>,
+  listPlugins: () => Promise<ToolGatewayDescriptor[]>,
 ) {
   input.signal?.throwIfAborted();
   const limit = input.limit ?? 5;
@@ -98,11 +99,12 @@ export async function searchRunPage(
   const refCodec = discoveryCodec(secret, session, "operation");
   const directRef = input.directToolRefs?.get(query);
   const direct = directRef ? readRunToolReference(refCodec, directRef) : null;
-  const exact = direct ? eq(toolCatalogEntries.id, direct.catalogEntryId) : exactFilter(query);
+  const exact = direct?.catalogEntryId ? eq(toolCatalogEntries.id, direct.catalogEntryId) : exactFilter(query);
   const queryHash = hashToolValue(exact ? query : terms);
-  let after: Position | undefined;
+  type SearchPosition = Position | { pluginName: string };
+  let after: SearchPosition | undefined;
   if (input.cursor !== undefined) {
-    const value = cursorCodec.open(input.cursor) as { query: string; expires: number; position: Position } | null;
+    const value = cursorCodec.open(input.cursor) as { query: string; expires: number; position: SearchPosition } | null;
     if (!value || value.query !== queryHash || value.expires <= Date.now() || !value.position) {
       return { error: "run_search_cursor_invalid" } as const;
     }
@@ -110,9 +112,20 @@ export async function searchRunPage(
   }
 
   if (!after && !direct) await githubBotToolsForSession(db, session, undefined, "prepare_companions");
-  const rows = await orderedRunCandidates(db, input, exact ? [] : terms, after, exact);
+  const pluginAfter = after && "pluginName" in after ? after.pluginName : undefined;
+  const connections = after && "pluginName" in after ? [] : await orderedRunCandidates(db, input, exact ? [] : terms, after, exact);
+  const rows: SearchPosition[] = [...connections];
+  const plugins = new Map<string, ToolGatewayDescriptor>();
+  if (!direct && connections.length <= scanLimit) {
+    for (const tool of await listPlugins()) {
+      if (pluginAfter !== undefined && tool.name <= pluginAfter) continue;
+      const text = [tool.name, tool.displayName, tool.description].join(" ").toLowerCase();
+      if (exact ? tool.name === query : terms.every(term => text.includes(term))) plugins.set(tool.name, tool);
+    }
+    for (const pluginName of [...plugins.keys()].sort().slice(0, scanLimit + 1 - rows.length)) rows.push({ pluginName });
+  }
   const batch = rows.slice(0, scanLimit);
-  const resolved = await resolve(batch.map(row => row.id));
+  const resolved = await resolve(connections.slice(0, scanLimit).map(row => row.id));
   const byId = new Map(resolved.map(tool => [tool.catalogEntryId, tool]));
   const tools: Result[] = [];
   const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
@@ -128,7 +141,7 @@ export async function searchRunPage(
       if (!nextCursor) return { error: "run_search_page_too_small" } as const;
       break;
     }
-    const tool = byId.get(position.id);
+    const tool = "pluginName" in position ? plugins.get(position.pluginName) : byId.get(position.id);
     if (tool && (!exact || direct || tool.name === query)) {
       const ref = runToolReference(refCodec, tool);
       const result: Result = { name: direct ? query : tool.name, description: tool.description, ref, inputSchema: tool.parametersSchema };

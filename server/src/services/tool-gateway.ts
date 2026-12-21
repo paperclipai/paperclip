@@ -5030,13 +5030,27 @@ export function createToolGatewayService(
     return discoveryCodec(options.toolActionSigningSecret?.trim() || resolveToolActionSigningSecret(), session, "operation");
   }
 
+  async function runPluginTools(
+    session: ToolGatewaySession, verified: VerifiedRunToolBinding, signal?: AbortSignal, invocationName?: string,
+  ): Promise<ToolGatewayDescriptor[]> {
+    if (verified.mode !== "standard" || !pluginToolDispatcher) return [];
+    const candidates = pluginTools().filter(tool => invocationName === undefined || tool.name === invocationName);
+    if (!candidates.length || await githubGuestBotConnectionForSession(db, session)) return [];
+    const allowed = await legacyPluginToolKeys(session.companyId, session.agentId);
+    const granted = candidates.filter(tool => allowed.has(legacyToolPluginKey(tool) ?? ""));
+    if (invocationName !== undefined || !granted.length) return granted;
+    return buildToolsForContext(session, signal, new Set(granted.map(tool => tool.name)), granted, true, true, verified.verifiedRows);
+  }
+
   async function verifyRunTool(
     session: ToolGatewaySession, target: RunToolBinding & { ref: string }, signal?: AbortSignal, call?: { parameters?: unknown },
   ) {
     const verified = await verifyRunToolBinding(session, target);
     const reference = readRunToolReference(referenceCodec(session), target.ref);
     if (!reference) throw new ToolGatewayHttpError(400, "Search again for this action", "run_tool_reference_invalid");
-    const [tool] = await resolveRunCandidates(session, target, [reference.catalogEntryId], call ? "invocation" : "discovery", signal, verified);
+    const tool = reference.pluginName !== undefined
+      ? (await runPluginTools(session, verified, signal, call ? reference.pluginName : undefined)).find(t => t.name === reference.pluginName)
+      : (await resolveRunCandidates(session, target, [reference.catalogEntryId], call ? "invocation" : "discovery", signal, verified))[0];
     if (!tool) throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
     if (operationDigest(tool) !== reference.digest) {
       if (call) {
@@ -13820,8 +13834,17 @@ export function createToolGatewayService(
       const verified = await verifyRunToolBinding(session, input);
       const secret = options.toolActionSigningSecret?.trim() || resolveToolActionSigningSecret();
       if (verified.mode === "skill_test") return { tools: [], nextCursor: null };
-      const result = await searchRunPage(db, session, secret, input, exactRunToolFilter, ids =>
-        resolveRunCandidates(session, input, ids, "discovery", input.signal, verified));
+      const result = await searchRunPage(db, session, secret, input, exactRunToolFilter,
+        ids => resolveRunCandidates(session, input, ids, "discovery", input.signal, verified),
+        async () => {
+          try {
+            return await runPluginTools(session, verified, input.signal);
+          } catch (err) {
+            input.signal?.throwIfAborted();
+            logger.warn({ err, runId: input.runId }, "Could not discover plugin tools for live app search");
+            return [];
+          }
+        });
       if (result.error) {
         throw new ToolGatewayHttpError(400, "Restart the search with a valid query and no cursor.", result.error);
       }

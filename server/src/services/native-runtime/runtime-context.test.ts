@@ -361,7 +361,7 @@ describe("buildNativeRuntimeContext", () => {
     expect(await readFile(corrupted, "utf8")).toContain("Use the checklist");
   });
 
-  it("pins granted legacy plugin tools on fresh runs without changing ordinary live delivery", async () => {
+  it("keeps the live catalog on fresh runs with granted plugin tools", async () => {
     serviceMocks.exportFiles.mockResolvedValue({ entryFile: "AGENTS.md", files: { "AGENTS.md": "Test\n" } });
     const input = {
       db: {} as Db, runId: "run-1", runtimeSkillEntries: [], runtimeConfig: {},
@@ -373,12 +373,9 @@ describe("buildNativeRuntimeContext", () => {
     expect(disabled.mcp).toMatchObject({ assignmentSetId: "paperclip.no-apps.v1", bindingId: null });
     expect(listPluginToolsForAgent).not.toHaveBeenCalled();
     const assigned = await buildNativeRuntimeContext({ ...input, appTools: "live" });
-    expect(assigned.mcp.bindingId).toBe("native-mcp:run-1");
-    expect(listPluginToolsForAgent).toHaveBeenCalledTimes(1);
-    expect(assigned.mcp).toEqual(await resolveNativeRuntimeMcpSnapshot(input));
-    listPluginToolsForAgent.mockResolvedValue([]);
-    const ordinary = await buildNativeRuntimeContext({ ...input, appTools: "live" });
-    expect(ordinary.mcp).toMatchObject({ assignmentSetId: "paperclip.live-apps.v1", bindingId: null });
+    expect(assigned.mcp).toMatchObject({ assignmentSetId: "paperclip.live-apps.v1", bindingId: null });
+    expect(listPluginToolsForAgent).not.toHaveBeenCalled();
+    expect((await resolveNativeRuntimeMcpSnapshot(input)).bindingId).toBe("native-mcp:run-1");
   });
 
   it("pins live delivery and preserves guidance without listing effective tools", async () => {

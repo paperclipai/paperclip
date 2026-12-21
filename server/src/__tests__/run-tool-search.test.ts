@@ -6,8 +6,10 @@ import { randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  connectionGrants, createDb, issueThreadInteractions, toolActionRequests, toolInvocations, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolPolicies, toolProfiles,
+  connectionGrants, createDb, issues, issueThreadInteractions, toolActionRequests, toolInvocations, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolPolicies, toolProfiles,
 } from "@paperclipai/db";
+import { grantLegacyPluginTools } from "./helpers/legacy-plugin-tools.js";
+import type { PluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { assignedToolName } from "../services/native-runtime/assigned-mcp-tools.js";
 import { orderedRunCandidates, type RunSearchInput } from "../services/run-tool-search.js";
@@ -29,7 +31,7 @@ const secret = "run-search-test";
   }, 60_000);
   afterAll(async () => { await temp?.cleanup(); });
 
-  async function fixture(size = 12, connectionCount = 1) {
+  async function fixture(size = 12, connectionCount = 1, pluginToolDispatcher?: PluginToolDispatcher) {
     const f = await createListingFixture(db, size, { connectionCount });
     const companyId = f.company.id;
     const agentId = f.agent.id;
@@ -46,6 +48,7 @@ const secret = "run-search-test";
     const recorder = recordingDb(db);
     const calls: unknown[] = [];
     const gateway = createToolGatewayService(recorder.db, {
+      pluginToolDispatcher,
       toolActionSigningSecret: secret,
       remoteHttpRequest: async (_url, init) => {
         const { id, method, params } = JSON.parse(String(init.body));
@@ -58,6 +61,42 @@ const secret = "run-search-test";
     const search = (args: Partial<RunSearchInput> = {}) => gateway.searchRunTools({ ...auth, query: "", ...args });
     return { ...f, auth, search, recorder, gateway, session, connections, calls };
   }
+
+  it("keeps live connections searchable alongside granted plugins and checks access again on calls", async () => {
+    const plugin = {
+      name: "fixture:read_status", displayName: "Status", description: "Read a status.", pluginId: "fixture",
+      risk: "read" as const, parametersSchema: { type: "object" },
+    };
+    const listToolsForAgent = vi.fn(() => [plugin]);
+    const executeTool = vi.fn(async () => ({ pluginId: "fixture", toolName: "read_status", result: { content: "ready" } }));
+    const f = await fixture(3, 1, { listToolsForAgent, executeTool } as unknown as PluginToolDispatcher);
+    const connection = await grantLegacyPluginTools(db, f.company.id, "fixture");
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id, name: "Allow plugin", policyType: "allow", selectors: { toolNames: [plugin.name] },
+    });
+    const first = await f.search({ limit: 3 });
+    expect(first.tools.map(t => t.description)).toEqual(f.entries.map(entry => entry.description));
+    expect(first.nextCursor).toBeTruthy();
+    const second = await f.search({ cursor: first.nextCursor!, limit: 1 });
+    expect(second.tools.map(t => t.name)).toEqual([plugin.name]);
+    expect(second.nextCursor).toBeNull();
+    const ref = second.tools[0]!.ref;
+    const call = { sessionToken: f.auth.sessionToken, runTarget: { ...f.auth, ref }, parameters: {} };
+    expect(await f.gateway.isRunToolReadOnly({ ...f.auth, ref })).toBe(true);
+    await expect(f.gateway.executeTool(call)).resolves.toMatchObject({ status: "completed" });
+    expect(executeTool).toHaveBeenCalledTimes(1);
+    listToolsForAgent.mockImplementationOnce(() => { throw new Error("Discovery unavailable"); });
+    expect((await f.search()).tools.map(t => t.name)).toEqual(first.tools.map(t => t.name));
+    expect((await f.search({ query: "read status" })).tools.map(t => t.name)).toEqual([plugin.name]);
+    await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, f.issue.id));
+    expect((await f.search({ query: plugin.name })).tools).toEqual([]);
+    await expect(f.gateway.executeTool(call)).rejects.toMatchObject({ reasonCode: "run_tool_unavailable" });
+    await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, f.issue.id));
+    await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, connection.id));
+    await expect(f.gateway.executeTool(call)).rejects.toMatchObject({ reasonCode: "run_tool_unavailable" });
+    expect(executeTool).toHaveBeenCalledTimes(1);
+    expect((await f.search()).tools.map(t => t.name)).toEqual(first.tools.map(t => t.name));
+  });
 
   it("survives deletion of both a previous result and the cursor row, with live insertions on both sides", async () => {
     const f = await fixture();

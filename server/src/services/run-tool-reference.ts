@@ -55,12 +55,15 @@ export function operationDigest(tool: ToolGatewayDescriptor) {
 }
 
 export function runToolReference(codec: DiscoveryCodec, tool: ToolGatewayDescriptor) {
+  if (tool.providerType === "paperclip_plugin") return codec.seal(["plugin", tool.name, operationDigest(tool)]);
   if (!tool.connectionId || !tool.catalogEntryId) throw new Error("Missing tool identity");
   return codec.seal([tool.catalogEntryId, operationDigest(tool)]);
 }
 
 export function readRunToolReference(codec: DiscoveryCodec, ref: string) {
   const value = codec.open(ref);
-  if (!Array.isArray(value) || value.length !== 2 || value.some(item => typeof item !== "string")) return null;
+  if (!Array.isArray(value) || value.some(item => typeof item !== "string")) return null;
+  if (value.length === 3 && value[0] === "plugin") return { pluginName: value[1] as string, digest: value[2] as string };
+  if (value.length !== 2) return null;
   return { catalogEntryId: value[0] as string, digest: value[1] as string };
 }

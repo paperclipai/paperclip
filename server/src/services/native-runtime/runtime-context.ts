@@ -822,23 +822,9 @@ export async function materializeSelectedSkills(runtimeConfig: Record<string, un
   }));
 }
 
-export async function resolveNativeRuntimeMcpSnapshot(input: {
-  db: Db;
-  agent: Pick<RuntimeAgent, "id" | "companyId">;
-  runId: string;
-  appTools?: "live" | "disabled";
-}) {
-  if (input.appTools === "disabled") {
-    return { assignmentSetId: NO_APP_CONTRACT, digest: sha256(NO_APP_CONTRACT), bindingId: null };
-  }
-  const pluginDiscovery = listRegisteredPluginToolNames(input.db, {
-    companyId: input.agent.companyId, agentId: input.agent.id, runId: input.runId,
-  });
-  if (input.appTools === "live" && (await pluginDiscovery).length === 0) {
-    return { assignmentSetId: LIVE_APP_CONTRACT, digest: sha256(LIVE_APP_CONTRACT), bindingId: null };
-  }
+export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pick<RuntimeAgent, "id" | "companyId">; runId: string }) {
   const [pluginToolNames, effective, githubBotConnectionIds] = await Promise.all([
-    pluginDiscovery,
+    listRegisteredPluginToolNames(input.db, { companyId: input.agent.companyId, agentId: input.agent.id, runId: input.runId }),
     toolAccessService(input.db).getEffectiveToolAssignmentsForAgent(input.agent.companyId, input.agent.id),
     // App access is optional runtime context. Keep usable assignments pinned, but
     // do not stop unrelated work because an assigned app needs attention.
@@ -915,7 +901,9 @@ export async function buildNativeRuntimeContext(input: { appTools?: "live" | "di
     measureRunPhase("runtime_context.skills", () => preconfigured ? [] : materializeSelectedSkills(input.runtimeConfig, input.runtimeSkillEntries, input.agent.adapterType === "paperclip_runner")),
     measureRunPhase("runtime_context.mcp", () => {
       if (preconfigured) return { assignmentSetId: `sha256:${emptyMcpDigest}`, digest: emptyMcpDigest, bindingId: null };
-      return resolveNativeRuntimeMcpSnapshot(input);
+      if (!input.appTools) return resolveNativeRuntimeMcpSnapshot({ db: input.db, agent: input.agent, runId: input.runId });
+      const assignmentSetId = input.appTools === "live" ? LIVE_APP_CONTRACT : NO_APP_CONTRACT;
+      return { assignmentSetId, digest: sha256(assignmentSetId), bindingId: null };
     }),
   ]);
   const snapshot = {
