@@ -164,6 +164,8 @@ export type {
   ExecuteToolParams,
   ListConnectorToolsParams,
   ListConnectorToolsResult,
+  PluginAvailabilityNotice,
+  PluginAvailabilityNotifyResult,
   PluginExternalObjectUrlCandidate,
   PluginExternalObjectSourceContext,
   DetectExternalObjectsParams,
