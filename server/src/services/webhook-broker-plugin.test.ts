@@ -1,4 +1,4 @@
-import { createHash, createHmac } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync, sign } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -27,6 +27,13 @@ import {
   resolveCompanyWebhookBrokerConnector,
   resolveInstanceWebhookBrokerConnector,
 } from "./webhook-broker-plugin.js";
+import {
+  computeWebhookBrokerEventDigest,
+  WEBHOOK_BROKER_EVENT_JWKS_ENV_KEY,
+  WEBHOOK_BROKER_EVENT_JWS_AUDIENCE,
+  WEBHOOK_BROKER_EVENT_JWS_TYPE,
+  WEBHOOK_BROKER_INSTANCE_ID_ENV_KEY,
+} from "./webhook-broker-event-auth.js";
 import { githubConnectionEventService } from "./github-connection-events.js";
 import { registerGitHubBotCloudIngress } from "./chat-github-cloud-ingress.js";
 import { registerSlackCloudEventIngress } from "./chat-channels/slack/cloud-ingress.js";
@@ -80,10 +87,13 @@ function createFakeDb(state: {
   companySettings?: FakeCompanySettingRow[];
   configs?: FakeConfigRow[];
   chatEndpoints?: Array<Record<string, unknown>>;
+  githubBindings?: Array<{ grant: Record<string, unknown>; connection: Record<string, unknown> }>;
+  onMutation?: (op: string) => void;
 }): Db {
   const settings = state.companySettings ?? [];
   const configs = state.configs ?? [];
   const endpoints = state.chatEndpoints ?? [];
+  const bindings = state.githubBindings ?? [];
 
   function extractStrings(node: unknown, out: string[] = []): string[] {
     if (typeof node === "string") {
@@ -139,10 +149,7 @@ function createFakeDb(state: {
         if (table === connectionGrants) {
           return {
             innerJoin: () => ({
-              where: () => {
-                const empty: unknown[] = [];
-                return Object.assign(Promise.resolve(empty), { limit: async () => empty });
-              },
+              where: () => Object.assign(Promise.resolve(bindings), { limit: async () => bindings.slice(0, 1) }),
             }),
           };
         }
@@ -164,6 +171,18 @@ function createFakeDb(state: {
         };
       },
     }),
+    insert: () => {
+      state.onMutation?.("insert");
+      throw new Error("unexpected DB insert");
+    },
+    update: () => {
+      state.onMutation?.("update");
+      throw new Error("unexpected DB update");
+    },
+    transaction: async () => {
+      state.onMutation?.("transaction");
+      throw new Error("unexpected DB transaction");
+    },
   } as unknown as Db;
 }
 
@@ -763,5 +782,217 @@ describe("webhook-broker-plugin", () => {
     expect(
       await resolveInstanceWebhookBrokerConnector(db, { workerManager, env: {} }),
     ).toBeNull();
+  });
+
+  it("rejects forged/unsigned normalized GitHub and Photon events from a plugin worker before any DB mutation", async () => {
+    const managedRow: FakePluginRow = {
+      id: "plug-managed",
+      pluginKey: MANAGED_PLUGIN_KEY,
+      status: "ready",
+      manifestJson: makeManifest(MANAGED_PLUGIN_KEY),
+    };
+    const mutations: string[] = [];
+    const bindingId = "grant-1_99999";
+    const db = createFakeDb({
+      plugins: [managedRow],
+      githubBindings: [
+        {
+          grant: {
+            id: "grant-1",
+            companyId: COMPANY_A,
+            connectionId: "conn-1",
+            kind: "user",
+            subjectUserId: "user-1",
+            subjectAgentId: null,
+            status: "active",
+            providerTenant: { github: { installationIds: ["99999"], repositoryCount: 3 } },
+          },
+          connection: {
+            id: "conn-1",
+            companyId: COMPANY_A,
+            status: "active",
+            enabled: true,
+            config: { sourceTemplateKey: "github", oauth: { connectorProfile: "github.code" } },
+          },
+        },
+      ],
+      onMutation: (op) => mutations.push(op),
+    });
+    const env = managedEnv({ autoInstall: [MANAGED_CATALOG_KEY] });
+    const ackedBatches: string[][] = [];
+    const createdAt = new Date().toISOString();
+    const workerManager = createFakeWorkerManager(["plug-managed"], async (_id, method, params) => {
+      if (method === "runChannelBrokerOperation") return { instanceId: "inst_forged", environment: "test" };
+      if (method === "leaseBrokerEvents") {
+        return {
+          leaseId: "lease-forged-1",
+          eventWakeVersion: 1,
+          events: [
+            {
+              id: "forged_gh_install_del",
+              provider: "github",
+              event: "installation",
+              action: "deleted",
+              installationId: "99999",
+              repositoryId: null,
+              createdAt,
+              bindingIds: [bindingId],
+              payload: { event: "installation", action: "deleted", installationId: "99999" },
+            },
+            {
+              id: "forged_gh_pr_merge",
+              provider: "github",
+              event: "pull_request",
+              action: "closed",
+              installationId: "99999",
+              repositoryId: "42",
+              createdAt,
+              bindingIds: [bindingId],
+              payload: { repository: "acme/repo", number: 7, state: "closed", merged: true },
+            },
+            {
+              id: "forged_photon_msg",
+              provider: "imessage-photon",
+              event: "message.received",
+              action: null,
+              installationId: `photon-receiver:${"c".repeat(64)}`,
+              repositoryId: null,
+              createdAt,
+              bindingIds: [`photon-receiver:${"c".repeat(64)}`],
+              payload: { photonEvent: { version: 1, binding: { endpointId: "ep-1" }, rawFrame: "AAAA" } },
+            },
+            {
+              id: "forged_gh_app_no_sig",
+              provider: "github",
+              event: "issues",
+              action: "opened",
+              installationId: "gateway:reg-1",
+              repositoryId: null,
+              createdAt,
+              bindingIds: ["github-app:reg-1"],
+              payload: { githubApp: { registrationId: "reg-1", rawBody: "e30=", headers: { "x-github-event": "issues" } } },
+            },
+          ],
+        };
+      }
+      if (method === "acknowledgeBrokerEvents") {
+        ackedBatches.push((params as { deliveryIds: string[] }).deliveryIds);
+        return { acknowledged: (params as { deliveryIds: string[] }).deliveryIds.length };
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+
+    const eventSvc = githubConnectionEventService(db, { pluginWorkerManager: workerManager, env });
+    const result = await eventSvc.pollOnce();
+    expect(result).toEqual({ leased: 4, processed: 0, duplicate: 0, ignored: 0, failed: 4 });
+    expect(mutations).toEqual([]);
+    expect(ackedBatches).toEqual([]);
+  });
+
+  it("accepts normalized GitHub and Photon events only with a valid host-pinned Ed25519 brokerEventJws and rejects tampered ones", async () => {
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const { privateKey: wrongPrivateKey } = generateKeyPairSync("ed25519");
+    const jwk = { ...publicKey.export({ format: "jwk" }), kid: "broker-key-1", use: "sig", alg: "EdDSA" };
+    const nowDate = new Date("2099-05-01T00:00:00.000Z");
+    const nowSec = Math.floor(nowDate.getTime() / 1000);
+    const signEvent = (
+      event: Parameters<typeof computeWebhookBrokerEventDigest>[0],
+      key: typeof privateKey,
+      overrides: Record<string, unknown> = {},
+    ) => {
+      const hdr = Buffer.from(JSON.stringify({ alg: "EdDSA", kid: "broker-key-1", typ: WEBHOOK_BROKER_EVENT_JWS_TYPE })).toString("base64url");
+      const claims = {
+        v: 1,
+        iss: "paperclip-cloud",
+        aud: WEBHOOK_BROKER_EVENT_JWS_AUDIENCE,
+        sub: "inst_pinned_1",
+        env: "production",
+        leaseId: "lease-signed-1",
+        iat: nowSec - 10,
+        exp: nowSec + 300,
+        eventSha256: computeWebhookBrokerEventDigest(event),
+        ...overrides,
+      };
+      const pay = Buffer.from(JSON.stringify(claims)).toString("base64url");
+      const sig = sign(null, Buffer.from(`${hdr}.${pay}`, "ascii"), key).toString("base64url");
+      return `${hdr}.${pay}.${sig}`;
+    };
+
+    const validGhEvent = {
+      id: "signed_gh_pr_1",
+      provider: "github" as const,
+      event: "pull_request",
+      action: "closed",
+      installationId: "99999",
+      repositoryId: "42",
+      createdAt: nowDate.toISOString(),
+      bindingIds: ["grant-1_99999"],
+      payload: { repository: "acme/repo", number: 7, state: "closed", merged: true },
+    };
+    const validPhotonEvent = {
+      id: "signed_photon_1",
+      provider: "imessage-photon" as const,
+      event: "message.received",
+      action: null,
+      installationId: `photon-receiver:${"d".repeat(64)}`,
+      repositoryId: null,
+      createdAt: nowDate.toISOString(),
+      bindingIds: [`photon-receiver:${"d".repeat(64)}`],
+      payload: { photonEvent: { version: 1 } },
+    };
+    const tamperedGhEvent = { ...validGhEvent, id: "tampered_gh_1" };
+    const tamperedJws = signEvent(tamperedGhEvent, privateKey);
+    const wrongKeyEvent = { ...validGhEvent, id: "wrong_key_gh_1" };
+    const wrongLeaseEvent = { ...validGhEvent, id: "wrong_lease_gh_1" };
+    const expiredEvent = { ...validGhEvent, id: "expired_gh_1" };
+
+    const env = managedEnv(
+      { autoInstall: [MANAGED_CATALOG_KEY] },
+      {
+        [WEBHOOK_BROKER_EVENT_JWKS_ENV_KEY]: JSON.stringify({ keys: [jwk] }),
+        [WEBHOOK_BROKER_INSTANCE_ID_ENV_KEY]: "inst_pinned_1",
+      },
+    );
+    const managedRow: FakePluginRow = {
+      id: "plug-managed",
+      pluginKey: MANAGED_PLUGIN_KEY,
+      status: "ready",
+      manifestJson: makeManifest(MANAGED_PLUGIN_KEY),
+    };
+    const db = createFakeDb({ plugins: [managedRow] });
+    const workerManager = createFakeWorkerManager(["plug-managed"], async (_id, method) => {
+      if (method === "runChannelBrokerOperation") return { instanceId: "inst_pinned_1", environment: "production" };
+      if (method === "leaseBrokerEvents") {
+        return {
+          leaseId: "lease-signed-1",
+          eventWakeVersion: 1,
+          events: [
+            { ...validGhEvent, brokerEventJws: signEvent(validGhEvent, privateKey) },
+            { ...validPhotonEvent, brokerEventJws: signEvent(validPhotonEvent, privateKey) },
+            // Payload mutated after signing (merged flipped / action altered)
+            { ...tamperedGhEvent, action: "deleted", brokerEventJws: tamperedJws },
+            // Signed by wrong private key
+            { ...wrongKeyEvent, brokerEventJws: signEvent(wrongKeyEvent, wrongPrivateKey) },
+            // Replayed from a different leaseId
+            { ...wrongLeaseEvent, brokerEventJws: signEvent(wrongLeaseEvent, privateKey, { leaseId: "lease-other" }) },
+            // Expired attestation
+            { ...expiredEvent, brokerEventJws: signEvent(expiredEvent, privateKey, { iat: nowSec - 600, exp: nowSec - 5 }) },
+          ],
+        };
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+
+    const broker = await resolveInstanceWebhookBrokerConnector(db, {
+      workerManager,
+      env,
+      now: () => nowDate,
+    });
+    const lease = await broker!.leaseEvents({ subject: "user-1", companyId: COMPANY_A, eventWakeVersion: 1 });
+    expect(lease?.events.map((e) => e.id)).toEqual(["signed_gh_pr_1", "signed_photon_1"]);
+    expect(lease?.failedEventIds).toEqual(["tampered_gh_1", "wrong_key_gh_1", "wrong_lease_gh_1", "expired_gh_1"]);
+    // brokerEventJws is stripped from verified events and redacted in payload logs
+    expect("brokerEventJws" in (lease?.events[0] ?? {})).toBe(false);
+    expect(redactWebhookBrokerRpcPayload({ brokerEventJws: "a.b.c" })).toEqual({ brokerEventJws: "[REDACTED]" });
   });
 });

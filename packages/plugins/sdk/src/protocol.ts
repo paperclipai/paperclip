@@ -1442,10 +1442,25 @@ export const DUPLEX_CHANNEL_EXIT_NOTIFICATION = "duplexChannel.exit";
 // SECURITY MODEL: A `webhooks.broker.provide` plugin is strictly an UNTRUSTED
 // transport and cryptography broker. It relays signed requests, unseals
 // broker envelopes, and returns raw/normalized event batches over JSON-RPC.
-// Core ALWAYS performs canonical provider byte/signature verification (HMAC,
-// raw-body digests, and binding checks), DB delivery idempotency, and DB-only
-// idle-wake checks. A broker plugin NEVER becomes an authority for webhook
-// authenticity or idle-sleep readiness.
+// Core ALWAYS enforces cryptographic authenticity before applying side effects:
+//   1. Events carrying canonical provider signatures over raw bytes (`slack`
+//      events/callbacks/form-opens with Slack `v0=` HMAC over `rawBody` +
+//      `timestamp`, and `github` bot events carrying `githubApp` raw bytes +
+//      `x-hub-signature-256`) are forwarded to Core's canonical provider
+//      signature verifiers.
+//   2. Provider event types without a tenant-verifiable provider signature
+//      (ordinary normalized `github` connection events such as `installation`
+//      or `pull_request`, and `imessage-photon` events) MUST carry a valid
+//      host-verified Ed25519 `brokerEventJws` signed by a host-pinned broker
+//      key (configured via `PAPERCLIP_WEBHOOK_BROKER_JWKS` or
+//      `PAPERCLIP_CLOUD_RUNTIME_IDENTITY_JWKS`) and bound to the host's pinned
+//      instance ID, `leaseId`, and canonical event digest. Any event lacking
+//      both a Core-verifiable provider signature and a valid host-verified
+//      `brokerEventJws` fails closed (rejected into `failedEventIds`, never
+//      applied or acknowledged).
+// Core also retains all DB delivery idempotency and DB-only idle-wake checks.
+// A broker plugin NEVER becomes an authority for webhook authenticity or
+// idle-sleep readiness.
 
 /**
  * Parameters for `setWebhookBinding`: register or deactivate one provider
@@ -1471,9 +1486,18 @@ export interface PluginWebhookBrokerSetBindingParams {
 }
 
 /**
- * One leased provider event returned by `leaseBrokerEvents`. Core treats every
- * field as untrusted input and re-verifies provider signatures, bindings, and
- * DB idempotency before applying side effects.
+ * One leased provider event returned by `leaseBrokerEvents`.
+ *
+ * Core treats every field as untrusted input:
+ * - `slack` events (`slackEvent`, `slackCallback`, `slackFormOpen`) and
+ *   `github` bot events (`payload.githubApp`) must carry canonical raw bytes
+ *   and provider HMAC headers verified independently by Core.
+ * - Normalized `github` connection events and `imessage-photon` events lack a
+ *   tenant-verifiable provider HMAC and MUST carry a host-verifiable Ed25519
+ *   compact JWS in `brokerEventJws` (typ `paperclip-webhook-broker-event+jwt`,
+ *   aud `paperclip-webhook-broker-event/v1`) binding the host-pinned instance
+ *   ID, `leaseId`, and canonical SHA-256 digest of the event; otherwise Core
+ *   fails closed and rejects the event into `failedEventIds`.
  */
 export interface PluginWebhookBrokerEvent {
   id: string;
@@ -1485,6 +1509,13 @@ export interface PluginWebhookBrokerEvent {
   payload: Record<string, unknown>;
   createdAt: string;
   bindingIds: string[];
+  /**
+   * Optional Ed25519 compact JWS signed by a host-pinned broker key attesting
+   * to the authenticity of this event for the current lease and instance.
+   * Required for event types without a tenant-verifiable provider signature
+   * (ordinary normalized `github` connection events and `imessage-photon`).
+   */
+  brokerEventJws?: string;
 }
 
 /**

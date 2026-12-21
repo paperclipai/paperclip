@@ -312,6 +312,7 @@ export function githubConnectionEventService(
           method: "leaseBrokerEvents",
           workerManager: plugin.workerManager,
           env: options.env,
+          now,
         });
         if (connector) {
           activePluginConnector = {

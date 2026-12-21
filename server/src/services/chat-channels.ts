@@ -958,22 +958,25 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     handleWebhook: (publicId, request, generation, acceptedAt) => withSlackCloudAcceptedAt(request, acceptedAt,
       () => handleWebhook(publicId, "slack", request, { slackCloudGeneration: generation })),
   });
-  const unregisterSlackFormWork = registerSlackFormWorkOwner(db, now => reconcilePendingSlackFormWork(db, {
-    identity: slackForms.identity(), protocol: slackForms.protocol, connector: slackForms.connector,
-    resolveBotToken: async endpointId => {
-      const record = await endpointRecord(endpointId);
-      if (!record || record.endpoint.provider !== "slack") throw new SlackCloudReceiptError("form_endpoint_custody_missing", "attention");
-      return withCredentialMutationLease(record.endpoint, async lease => {
-        const credentials = await resolveCredentials(record.endpoint, db, ["botToken"]);
-        await lease.assertOwned();
-        if (!credentials.botToken) throw new SlackCloudReceiptError("form_bot_credential_unavailable", "attention");
-        return credentials.botToken;
-      });
-    },
-    report: (reason, actionId) => logger.warn({ reason, actionId }, "Slack form custody requires attention"),
-  }, now));
+  const unregisterSlackFormWork = registerSlackFormWorkOwner(db, async now => {
+    const identity = await slackForms.identity();
+    return reconcilePendingSlackFormWork(db, {
+      identity, protocol: slackForms.protocol, connector: slackForms.connector,
+      resolveBotToken: async endpointId => {
+        const record = await endpointRecord(endpointId);
+        if (!record || record.endpoint.provider !== "slack") throw new SlackCloudReceiptError("form_endpoint_custody_missing", "attention");
+        return withCredentialMutationLease(record.endpoint, async lease => {
+          const credentials = await resolveCredentials(record.endpoint, db, ["botToken"]);
+          await lease.assertOwned();
+          if (!credentials.botToken) throw new SlackCloudReceiptError("form_bot_credential_unavailable", "attention");
+          return credentials.botToken;
+        });
+      },
+      report: (reason, actionId) => logger.warn({ reason, actionId }, "Slack form custody requires attention"),
+    }, now);
+  });
   const unregisterSlackCloudIngress = createSlackCloudEventIngress(db, {
-    connectorIdentity: () => slackForms.identity() ?? undefined,
+    connectorIdentity: async (companyId?: string) => (await slackForms.identity(companyId)) ?? undefined,
     handleFormReceipt: handleSlackFormReceipt,
     withCredentialMutationLease, resolveCredentials, runtimeGeneration: endpoint => runtimeGeneration(endpoint.setup),
     handleWebhook: (publicId, provider, request, generation) => handleWebhook(publicId, provider, request, { slackCloudGeneration: generation }),
@@ -1393,7 +1396,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       const record = await endpointRecord(id);
       if (!record) return "owned";
       try {
-        if (record.endpoint.provider === "imessage-photon" && photonConnector()) {
+        if (record.endpoint.provider === "imessage-photon" && await photonConnector(record.endpoint.companyId)) {
           await photonExternalRuntimeOwner.reconcile(id);
           // A retained inactive owner may have just finished retirement. It is
           // settled work, not authority to construct another receiver runtime.
@@ -3773,7 +3776,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     stageConfigurationEffects: async (tx, endpointId, actorUserId) => {
       await stageSlackCloudEnrollmentIntent(tx, endpointId, actorUserId);
       await stagePhotonExternalConfiguration(tx, endpointId, actorUserId);
-      const identity = slackForms.identity();
+      const identity = await slackForms.identity();
       if (identity) await stageSlackFormOwnerConfiguration(tx, endpointId, false, actorUserId ?? "", identity);
     },
     endpointRecord, get, withCredentialMutationLease, getWebhookPublicBaseUrl, invalidateRuntime,

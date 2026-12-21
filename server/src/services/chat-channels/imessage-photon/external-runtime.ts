@@ -5,6 +5,7 @@ import {
   resolveInstanceWebhookBrokerConnector,
   type WebhookBrokerIdentity,
 } from "../../webhook-broker-plugin.js";
+import type { PluginWorkerManager } from "../../plugin-worker-manager.js";
 import { joinConnectionEventWakeEnrollment } from "../../connection-event-wake.js";
 import { isDeepStrictEqual } from "node:util";
 import type { ConnectionManagementContext } from "../../connection-management.js";
@@ -27,55 +28,72 @@ import { currentControllerProcess, UNKNOWN_PROCESS_SPACE } from "../../controlle
 import { randomUUID, createHash } from "node:crypto";
 
 /** Resolve normal online enrollment only when this owner has admitted work.
- * Keep the same connector while its full normal configuration is unchanged. */
-export function createPhotonConnectorAccess(db?: Db) {
+ * Keep the same legacy connector while its full normal configuration is unchanged.
+ * Always resolve an authorized broker plugin BEFORE the legacy-connector guard so
+ * plugin-only deployments start cleanly, and never retain a stale plugin identity
+ * across plugin disablement or legacy connector re-enrollment. */
+export function createPhotonConnectorAccess(
+  db?: Db,
+  options: { workerManager?: PluginWorkerManager | null; env?: NodeJS.ProcessEnv } = {},
+) {
   let configured: {
     config: NonNullable<ReturnType<typeof paperclipCloudConnectorConfigFromEnv>>;
     connector: ReturnType<typeof createPaperclipCloudConnector>;
   } | undefined;
-  let cachedPluginIdentity: WebhookBrokerIdentity | null = null;
   function legacyConnector() {
     let config: ReturnType<typeof paperclipCloudConnectorConfigFromEnv>;
-    try { config = paperclipCloudConnectorConfigFromEnv(); }
+    try { config = paperclipCloudConnectorConfigFromEnv(options.env); }
     catch (error) { configured = undefined; throw error; }
     if (!config) { configured = undefined; return undefined; }
     if (!configured || !isDeepStrictEqual(configured.config, config))
       configured = { config, connector: createPaperclipCloudConnector({ config }) };
     return configured.connector;
   }
-  return (): PhotonExternalBroker | undefined => {
-    const legacy = legacyConnector();
-    if (!db || !hasRegisteredWebhookBrokerManager(db)) return legacy;
-    if (!legacy && !cachedPluginIdentity) return undefined;
-    return {
-      instanceIdentity() {
-        return cachedPluginIdentity ?? legacy!.instanceIdentity();
-      },
-      async photonReceiverAvailable(): Promise<boolean> {
-        const pluginBroker = await resolveInstanceWebhookBrokerConnector(db, {
-          channel: "photon-receiver",
-          method: "runChannelBrokerOperation",
-        });
-        if (pluginBroker) {
-          try { cachedPluginIdentity = pluginBroker.instanceIdentity(); } catch { /* identity optional here */ }
-          return pluginBroker.photonReceiverAvailable();
+  return async (companyId?: string): Promise<PhotonExternalBroker | undefined> => {
+    if (db && hasRegisteredWebhookBrokerManager(db, options.workerManager)) {
+      const pluginBroker = companyId
+        ? await resolveCompanyWebhookBrokerConnector(db, companyId, {
+            channel: "photon-receiver",
+            method: "runChannelBrokerOperation",
+            workerManager: options.workerManager,
+            env: options.env,
+          })
+        : await resolveInstanceWebhookBrokerConnector(db, {
+            channel: "photon-receiver",
+            method: "runChannelBrokerOperation",
+            workerManager: options.workerManager,
+            env: options.env,
+          });
+      if (pluginBroker) {
+        let pluginIdentity: WebhookBrokerIdentity | null = null;
+        try { pluginIdentity = pluginBroker.instanceIdentity(); } catch { pluginIdentity = null; }
+        if (pluginIdentity) {
+          const boundIdentity = pluginIdentity;
+          return {
+            instanceIdentity: () => boundIdentity,
+            photonReceiverAvailable: () => pluginBroker.photonReceiverAvailable(),
+            async photonReceiverOperation(input: { subject: string; companyId: string; operation: Record<string, unknown> }): Promise<unknown> {
+              const activeCompanyBroker = await resolveCompanyWebhookBrokerConnector(db, input.companyId, {
+                channel: "photon-receiver",
+                method: "runChannelBrokerOperation",
+                workerManager: options.workerManager,
+                env: options.env,
+              });
+              if (!activeCompanyBroker) {
+                throw new Error("Photon Cloud receiver connector is unavailable");
+              }
+              let currentIdentity: WebhookBrokerIdentity | null = null;
+              try { currentIdentity = activeCompanyBroker.instanceIdentity(); } catch { currentIdentity = null; }
+              if (!currentIdentity || !isDeepStrictEqual(currentIdentity, boundIdentity)) {
+                throw new Error("Photon Cloud receiver connector identity changed");
+              }
+              return activeCompanyBroker.photonReceiverOperation(input);
+            },
+          };
         }
-        if (!legacy) return false;
-        return legacy.photonReceiverAvailable();
-      },
-      async photonReceiverOperation(input: { subject: string; companyId: string; operation: Record<string, unknown> }): Promise<unknown> {
-        const pluginBroker = await resolveCompanyWebhookBrokerConnector(db, input.companyId, {
-          channel: "photon-receiver",
-          method: "runChannelBrokerOperation",
-        });
-        if (pluginBroker) {
-          try { cachedPluginIdentity = pluginBroker.instanceIdentity(); } catch { /* identity optional here */ }
-          return pluginBroker.photonReceiverOperation(input);
-        }
-        if (!legacy) throw new Error("Photon Cloud receiver connector is unavailable");
-        return legacy.photonReceiverOperation(input);
-      },
-    };
+      }
+    }
+    return legacyConnector();
   };
 }
 
@@ -129,7 +147,7 @@ export async function readPhotonRetainedConsumer(db: Db, identity: { instanceId:
   return { owner, attention };
 }
 export function createPhotonExternalRuntimeOwner(db: Db, options: {
-  broker(): PhotonExternalBroker | undefined;
+  broker(companyId?: string): PhotonExternalBroker | undefined | Promise<PhotonExternalBroker | undefined>;
   withReceiverLease<T>(record: EndpointRecord, work: (lease: { token: string }) => Promise<T>): Promise<T>;
   endpointRecord(id: string): Promise<EndpointRecord | null>;
   runtimeFor(endpoint: EndpointRecord["endpoint"], input: { requireDiscordOwnership?: boolean; waitForDiscordOwnership?: boolean }): Promise<ChatEndpointRuntime>;
@@ -153,7 +171,7 @@ export function createPhotonExternalRuntimeOwner(db: Db, options: {
     const identity: PhotonExternalIdentity = { companyId: record.endpoint.companyId, endpointId: record.endpoint.id,
       connectionId: record.endpoint.connectionId, runtimeGeneration: Number((record.endpoint.setup as InternalSetupState).runtimeGeneration ?? 0),
       credentialReferences: credentialFingerprint(record.credentialSecretRefs), subject };
-    const retained = await store.inspect(identity), connector = options.broker()?.instanceIdentity();
+    const retained = await store.inspect(identity), connector = (await options.broker(record.endpoint.companyId))?.instanceIdentity();
     if (!retained || retained.phase !== "external" || !isDeepStrictEqual(retained.identity, identity)
       || !connector || retained.binding.instanceId !== connector.instanceId || retained.binding.environment !== connector.environment) return null;
     return retained;
@@ -200,7 +218,7 @@ export function createPhotonExternalRuntimeOwner(db: Db, options: {
     const record = await options.endpointRecord(endpoint.id);
     if (!record) return options.runtimeFor(endpoint, input);
     const prior = await store.read({ companyId: record.endpoint.companyId, endpointId: endpoint.id });
-    const connector = options.broker()?.instanceIdentity();
+    const connector = (await options.broker(record.endpoint.companyId))?.instanceIdentity();
     let recoveredOriginalHandoff = false;
     if (prior && (prior.phase === "enrolling" || prior.phase === "joining")
       && prior.identity.subject === (record.endpoint.setup as InternalSetupState).photonExternalSubject
@@ -226,7 +244,7 @@ export function createPhotonExternalRuntimeOwner(db: Db, options: {
     // Connector re-enrollment can temporarily hide its configuration. That is
     // not evidence that this endpoint's original Cloud custody has retired.
     const prior = await store.read({ companyId: record.endpoint.companyId, endpointId: record.endpoint.id });
-    const subject = (record.endpoint.setup as InternalSetupState).photonExternalSubject, broker = options.broker();
+    const subject = (record.endpoint.setup as InternalSetupState).photonExternalSubject, broker = await options.broker(record.endpoint.companyId);
     if (!subject || !broker) {
       if (prior && prior.phase !== "retired")
         throw conflict("Photon original handoff requires current connector authority before a local receiver");
@@ -287,7 +305,7 @@ export function createPhotonExternalRuntimeOwner(db: Db, options: {
   }
   async function reserveSenderRuntime(record: EndpointRecord, context: RuntimeContext, lease?: { token: string }): Promise<PhotonSenderAllocation> {
     await options.joinConstructionCleanup?.(record.endpoint.id);
-    const retained = await selected(record), broker = options.broker();
+    const retained = await selected(record), broker = await options.broker(record.endpoint.companyId);
     if (!retained || !broker) throw new Error("Photon sender has no current external placement");
     if (context.generation !== retained.identity.runtimeGeneration || context.credentialFingerprint !== retained.identity.credentialReferences)
       throw new Error("Photon sender runtime context changed before allocation");
@@ -377,7 +395,7 @@ export function createPhotonExternalRuntimeOwner(db: Db, options: {
     // Absence/newer ownership permits no mutation, not a forged close receipt.
     if (!retained || !sameAllocation(retained)) return;
     try {
-      await createPhotonExternalOwner({ store, broker: options.broker(), resources, notify: value => options.notify(value.endpointId) })
+      await createPhotonExternalOwner({ store, broker: await options.broker(identity.companyId), resources, notify: value => options.notify(value.endpointId) })
         .confirmSenderClosed(retained, resourceId, context.endpointRuntime);
     } catch (primary) {
       // Endpoint/company deletion can cascade the row between read and CAS.
@@ -402,7 +420,7 @@ export function createPhotonExternalRuntimeOwner(db: Db, options: {
       const previous = await store.read({ companyId: record.endpoint.companyId, endpointId: id });
       if (expected && !isDeepStrictEqual(previous, expected))
         throw conflict("Photon original handoff changed before reconnect recovery");
-      const broker = options.broker(), subject = (record.endpoint.setup as InternalSetupState).photonExternalSubject;
+      const broker = await options.broker(record.endpoint.companyId), subject = (record.endpoint.setup as InternalSetupState).photonExternalSubject;
       const identity: PhotonExternalIdentity | null = subject ? { companyId: record.endpoint.companyId, endpointId: id, connectionId: record.endpoint.connectionId,
         runtimeGeneration: Number((record.endpoint.setup as InternalSetupState).runtimeGeneration ?? 0), credentialReferences: credentialFingerprint(record.credentialSecretRefs), subject } : null;
       if (previous && previous.phase !== "retired" && (previous.phase === "retiring" || !identity
@@ -573,7 +591,7 @@ export function createPhotonExternalRuntimeOwner(db: Db, options: {
     if (!raw || typeof raw !== "object" || typeof Reflect.get(raw, "endpointId") !== "string") throw new Error("Photon sealed binding is invalid");
     const record = await options.endpointRecord(Reflect.get(raw, "endpointId"));
     if (!record) throw new Error("Photon retained endpoint requires retirement attention");
-    const retained = await placement(record), broker = options.broker();
+    const retained = await placement(record), broker = await options.broker(record.endpoint.companyId);
     if (!retained) {
       const subject = (record.endpoint.setup as InternalSetupState).photonExternalSubject;
       if (!subject) throw new Error("Photon original subject is unavailable");
@@ -616,8 +634,9 @@ export function createPhotonExternalRuntimeOwner(db: Db, options: {
     } finally { options.notify(id); }
   }
   async function retire(id: string, cleanup?: { responsibleUserId?: string | null; preserveQueuedDeliveries?: true; reauthorize(): Promise<void> }) {
-    const record = await options.endpointRecord(id), broker = options.broker();
+    const record = await options.endpointRecord(id);
     if (!record || record.endpoint.provider !== "imessage-photon") return;
+    const broker = await options.broker(record.endpoint.companyId);
     await cleanup?.reauthorize();
     await options.joinConstructionCleanup?.(id);
     let retained = await store.read({ companyId: record.endpoint.companyId, endpointId: id });
@@ -705,7 +724,7 @@ export function createPhotonExternalRuntimeOwner(db: Db, options: {
       const current = record && record.endpoint.provider === "imessage-photon"
         && (record.endpoint.setup as InternalSetupState).photonExternalSubject === state.identity.subject
         ? await store.inspect(state.identity) : null;
-      const connector = options.broker()?.instanceIdentity();
+      const connector = (await options.broker(row.companyId))?.instanceIdentity();
       const changedExternal = state.phase === "external" && (!current || current.phase !== "external" || current.handoffId !== state.handoffId
         || connector && (state.binding.instanceId !== connector.instanceId || state.binding.environment !== connector.environment));
       const restoredRetirementPort = state.phase === "retiring" && state.failure?.code === "authority"
@@ -745,8 +764,9 @@ export function createPhotonExternalRuntimeOwner(db: Db, options: {
   }
   async function retry(endpointId: string, actionId: string, management: ConnectionManagementContext) {
     await management.reauthorize();
-    const record = await options.endpointRecord(endpointId), broker = options.broker();
+    const record = await options.endpointRecord(endpointId);
     if (!record || record.endpoint.provider !== "imessage-photon") throw notFound("Photon endpoint not found");
+    const broker = await options.broker(record.endpoint.companyId);
     const subject = (record.endpoint.setup as InternalSetupState).photonExternalSubject;
     if (!subject || !broker || !management.responsibleUserId || !management.decision.allowed || management.decision.action !== "connections:configure"
       || management.resource.companyId !== record.endpoint.companyId || management.resource.connectionId && management.resource.connectionId !== record.endpoint.connectionId)
