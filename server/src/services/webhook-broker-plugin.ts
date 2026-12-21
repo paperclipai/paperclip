@@ -34,8 +34,9 @@ import { verifyPluginLeasedEventAuthenticity } from "./webhook-broker-event-auth
 import {
   getCachedPluginBrokerIdentity,
   readFallbackIdentity,
-  resolvePluginBrokerIdentity,
+  resolvePluginBrokerIdentityDetailed,
   type WebhookBrokerIdentity,
+  type WebhookBrokerIdentityResolution,
 } from "./webhook-broker-identity.js";
 
 export { normalizeWebhookBrokerError, redactWebhookBrokerRpcPayload, type WebhookBrokerIdentity };
@@ -85,6 +86,7 @@ export interface WebhookBrokerConnector {
   readonly managed: boolean;
   instanceIdentity: () => WebhookBrokerIdentity;
   ensureIdentity: () => Promise<WebhookBrokerIdentity | null>;
+  ensureIdentityStatus?: () => Promise<WebhookBrokerIdentityResolution>;
   eventWakeVersion: () => 1 | null;
   setWebhookBinding(values: {
     subject: string;
@@ -360,23 +362,19 @@ export function hasRegisteredWebhookBrokerManager(
  *   `plugins.enabledCompanies` when that allowlist is present). Unconfigured
  *   third-party plugins fail closed.
  */
-export async function resolveAuthorizedWebhookBrokerPlugin(
+async function loadReadyWebhookBrokerCandidates(
   db: Db,
-  options: ResolveWebhookBrokerOptions = {},
-): Promise<AuthorizedWebhookBrokerPlugin | null> {
-  const workerManager = options.workerManager !== undefined
-    ? options.workerManager
-    : getRegisteredPluginWorkerManager(db);
-  if (!workerManager) return null;
-
-  const env = options.env ?? process.env;
+  workerManager: PluginWorkerManager,
+  env: NodeJS.ProcessEnv,
+  options: Pick<ResolveWebhookBrokerOptions, "channel" | "method" | "requireOperatorTrusted">,
+): Promise<AuthorizedWebhookBrokerPlugin[]> {
   const readyPlugins = await db
     .select()
     .from(plugins)
     .where(eq(plugins.status, "ready"))
     .orderBy(asc(plugins.pluginKey), asc(plugins.id));
 
-  const candidates = readyPlugins.flatMap((plugin) => {
+  return readyPlugins.flatMap((plugin) => {
     const manifest = plugin.manifestJson;
     if (!manifest?.capabilities?.includes("webhooks.broker.provide")) return [];
     if (!workerManager.isRunning(plugin.id)) return [];
@@ -399,6 +397,19 @@ export async function resolveAuthorizedWebhookBrokerPlugin(
       managed,
     }];
   });
+}
+
+export async function resolveAuthorizedWebhookBrokerPlugin(
+  db: Db,
+  options: ResolveWebhookBrokerOptions = {},
+): Promise<AuthorizedWebhookBrokerPlugin | null> {
+  const workerManager = options.workerManager !== undefined
+    ? options.workerManager
+    : getRegisteredPluginWorkerManager(db);
+  if (!workerManager) return null;
+
+  const env = options.env ?? process.env;
+  const candidates = await loadReadyWebhookBrokerCandidates(db, workerManager, env, options);
 
   if (candidates.length === 0) return null;
 
@@ -574,11 +585,24 @@ export function createWebhookBrokerConnectorFromPlugin(
       }
       return cachedIdentity;
     },
+    async ensureIdentityStatus(): Promise<WebhookBrokerIdentityResolution> {
+      if (options.initialIdentity) {
+        return { identity: options.initialIdentity, transientFailure: false };
+      }
+      const probed = await probePluginBrokerIdentityDetailed(plugin, env, timeoutMs, options.channel, now);
+      if (probed.identity) {
+        cachedIdentity = probed.identity;
+        return { identity: cachedIdentity, transientFailure: false };
+      }
+      const effective = cachedIdentity ?? readFallbackIdentity(env);
+      if (effective) {
+        return { identity: effective, transientFailure: false };
+      }
+      return probed;
+    },
     async ensureIdentity(): Promise<WebhookBrokerIdentity | null> {
-      if (options.initialIdentity) return options.initialIdentity;
-      const probed = await probePluginBrokerIdentity(plugin, env, timeoutMs, options.channel, now);
-      if (probed) cachedIdentity = probed;
-      return cachedIdentity ?? readFallbackIdentity(env);
+      const resolution = await this.ensureIdentityStatus!();
+      return resolution.identity;
     },
     eventWakeVersion(): 1 | null {
       return trackedEventWakeVersion;
@@ -767,14 +791,14 @@ export function createWebhookBrokerConnectorFromPlugin(
   };
 }
 
-async function probePluginBrokerIdentity(
+async function probePluginBrokerIdentityDetailed(
   plugin: AuthorizedWebhookBrokerPlugin,
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
   channel?: WebhookBrokerChannel,
   now?: () => Date,
-): Promise<WebhookBrokerIdentity | null> {
-  return resolvePluginBrokerIdentity(plugin, {
+): Promise<WebhookBrokerIdentityResolution> {
+  return resolvePluginBrokerIdentityDetailed(plugin, {
     env,
     timeoutMs,
     channel,
@@ -798,6 +822,17 @@ async function probePluginBrokerIdentity(
         "identity",
       ),
   });
+}
+
+async function probePluginBrokerIdentity(
+  plugin: AuthorizedWebhookBrokerPlugin,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  channel?: WebhookBrokerChannel,
+  now?: () => Date,
+): Promise<WebhookBrokerIdentity | null> {
+  const resolution = await probePluginBrokerIdentityDetailed(plugin, env, timeoutMs, channel, now);
+  return resolution.identity;
 }
 
 export async function resolveInstanceWebhookBrokerConnector(
@@ -844,8 +879,31 @@ export async function resolveCompanyWebhookBrokerConnector(
 }
 
 /**
+ * Discover all running, authorized operator-managed webhook broker plugins
+ * in deterministic priority order (`pluginKey`, `id`) without performing any
+ * worker RPC identity probes.
+ */
+export async function listManagedWebhookBrokerPlugins(
+  db: Db,
+  options: Omit<ResolveWebhookBrokerOptions, "companyId" | "requireOperatorTrusted" | "timeoutMs" | "now"> = {},
+): Promise<AuthorizedWebhookBrokerPlugin[]> {
+  const workerManager = options.workerManager !== undefined
+    ? options.workerManager
+    : getRegisteredPluginWorkerManager(db);
+  if (!workerManager) return [];
+
+  return loadReadyWebhookBrokerCandidates(db, workerManager, options.env ?? process.env, {
+    channel: options.channel,
+    method: options.method,
+    requireOperatorTrusted: true,
+  });
+}
+
+/**
  * Discover company-scoped (non-managed) authorized webhook broker plugins
- * without performing any worker RPC identity probes.
+ * without performing any worker RPC identity probes. Operator-managed brokers
+ * (including multiple brokers with disjoint `enabledCompanies`) are discovered
+ * via `listManagedWebhookBrokerPlugins`.
  */
 export async function listCompanyScopedWebhookBrokerPlugins(
   db: Db,

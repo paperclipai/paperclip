@@ -14,7 +14,9 @@ import {
 } from "@paperclipai/db";
 import { installDatabaseWorkSignals } from "@paperclipai/db/work-signals";
 import type { PaperclipPluginManifestV1, WebhookBrokerChannel } from "@paperclipai/shared";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { registerGitHubBotCloudIngress } from "./chat-github-cloud-ingress.js";
+import { wakeConnectionEvents } from "./connection-event-wake.js";
 import { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { githubConnectionEventService } from "./github-connection-events.js";
 import { registerGitHubConnectionEventWork } from "./github-connection-work.js";
@@ -30,11 +32,13 @@ import {
 const COMPANY_A = "11111111-1111-4111-8111-111111111111";
 const COMPANY_B = "22222222-2222-4222-8222-222222222222";
 const ENDPOINT_A = "33333333-3333-4333-8333-333333333333";
+const ENDPOINT_B = "44444444-4444-4444-8444-444444444444";
 const CONNECTION_A = "55555555-5555-4555-8555-555555555555";
 const CONNECTION_B = "66666666-6666-4666-8666-666666666666";
 const GRANT_A = "77777777-7777-4777-8777-777777777777";
 const GRANT_B = "88888888-8888-4888-8888-888888888888";
 const COMPANY_PLUGIN_A_KEY = "acme.company-broker-a";
+const COMPANY_PLUGIN_B_KEY = "acme.company-broker-b";
 
 function makeManifest(id: string, channels: WebhookBrokerChannel[]): PaperclipPluginManifestV1 {
   return {
@@ -666,6 +670,121 @@ describe("githubConnectionEventService shared GitHub event scoping and broker re
       await coordinator.stop();
       expect(wm.readyListeners.size).toBe(0);
       expect(wm.configAppliedListeners.size).toBe(0);
+    } finally {
+      unregisterIngress();
+      await coordinator.stop();
+    }
+  });
+
+  it("does not poll a settled push broker when a sibling broker's retry or polling deadline fires through registerGitHubConnectionEventWork", async () => {
+    vi.useFakeTimers({ now: new Date("2099-07-07T00:00:00.000Z") });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const retryAt = Date.now() + 20_000;
+    const signer = makeSigner("inst_push_a", nowSec);
+
+    const fake = createFakeDb({
+      pluginRows: [
+        {
+          id: "plug-push-a",
+          pluginKey: COMPANY_PLUGIN_A_KEY,
+          status: "ready",
+          manifestJson: makeManifest(COMPANY_PLUGIN_A_KEY, ["github-app"]),
+        },
+        {
+          id: "plug-retry-b",
+          pluginKey: COMPANY_PLUGIN_B_KEY,
+          status: "ready",
+          manifestJson: makeManifest(COMPANY_PLUGIN_B_KEY, ["github-app"]),
+        },
+      ],
+      pluginConfigs: [
+        { pluginId: "plug-push-a", companyId: COMPANY_A },
+        { pluginId: "plug-retry-b", companyId: COMPANY_B },
+      ],
+      endpoints: [
+        { id: ENDPOINT_A, companyId: COMPANY_A, provider: "github", status: "active", setup: { github: { cloudRegistrationId: "reg_a" } } },
+        { id: ENDPOINT_B, companyId: COMPANY_B, provider: "github", status: "active", setup: { github: { cloudRegistrationId: "reg_b" } } },
+      ],
+    });
+
+    const leaseCalls = { a: 0, b: 0 };
+    const queuedA: Array<ReturnType<typeof makeBotEvent>> = [];
+    const wm = createMutableWorkerManager(async (id, method, params) => {
+      if (method === "runChannelBrokerOperation") {
+        return { instanceId: id === "plug-push-a" ? "inst_push_a" : "inst_retry_b", environment: "production" };
+      }
+      if (method === "leaseBrokerEvents") {
+        if (id === "plug-push-a") {
+          leaseCalls.a += 1;
+          const leaseId = `lease-a-${leaseCalls.a}`;
+          const batch = queuedA.splice(0);
+          return {
+            leaseId,
+            eventWakeVersion: 1,
+            events: batch.map((ev) => ({ ...ev, brokerEventJws: signer.signEvent(ev, leaseId) })),
+          };
+        }
+        leaseCalls.b += 1;
+        if (leaseCalls.b === 1) {
+          throw new JsonRpcCallError({
+            code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+            message: "sibling broker temporarily rate limited",
+            data: { status: 429, brokerReason: "RATE_LIMITED", retryAt },
+          });
+        }
+        // Polling-only sibling broker so a second timed deadline also fires
+        return { leaseId: `lease-b-${leaseCalls.b}`, eventWakeVersion: null, events: [] };
+      }
+      if (method === "acknowledgeBrokerEvents") {
+        return { acknowledged: (params as { deliveryIds: string[] }).deliveryIds.length };
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+    wm.setRunning("plug-push-a", ["leaseBrokerEvents", "acknowledgeBrokerEvents", "runChannelBrokerOperation"]);
+    wm.setRunning("plug-retry-b", ["leaseBrokerEvents", "acknowledgeBrokerEvents", "runChannelBrokerOperation"]);
+
+    const delivered: string[] = [];
+    const unregisterIngress = registerGitHubBotCloudIngress(fake.db, async (ep) => {
+      delivered.push(`${ep.companyId}:${ep.id}`);
+    });
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: fake.db,
+      canRun: () => true,
+      onError: () => {},
+    });
+
+    try {
+      const service = githubConnectionEventService(fake.db, {
+        pluginWorkerManager: wm.manager,
+        env: signer.env,
+        now: () => new Date(),
+        random: () => 0.5,
+      });
+      const worker = registerGitHubConnectionEventWork(fake.db, coordinator, service, () => true);
+
+      // Startup pass: Broker A settles at nextPollAt = Infinity (push wake), Broker B fails with retryAt (+20s)
+      await worker.ready;
+      expect(leaseCalls).toEqual({ a: 1, b: 1 });
+      expect(service.nextPollAt()).toBe(retryAt);
+
+      // Sibling retry deadline fires at +20s: Broker B retries, settled push Broker A MUST NOT be polled!
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(leaseCalls).toEqual({ a: 1, b: 2 });
+      expect(service.nextPollAt()).toBe(Date.now() + 10_000);
+
+      // Sibling polling deadline fires at +10s: Broker B polls again, Broker A STILL MUST NOT be polled!
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(leaseCalls).toEqual({ a: 1, b: 3 });
+
+      // Explicit push delivery wake wakes Broker A and delivers its queued event
+      queuedA.push(makeBotEvent("evt_explicit_wake_a", "reg_a", new Date().toISOString()));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(wakeConnectionEvents(fake.db)).toBe(true);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await vi.waitFor(() => {
+        expect(delivered).toEqual([`${COMPANY_A}:${ENDPOINT_A}`]);
+      });
+      expect(leaseCalls.a).toBe(2);
     } finally {
       unregisterIngress();
       await coordinator.stop();

@@ -29,6 +29,7 @@ import {
 } from "./activity-log.js";
 import {
   createPaperclipCloudConnector,
+  PaperclipCloudConnectorError,
   paperclipCloudConnectorConfigFromEnv,
   type PaperclipCloudConnector,
 } from "./paperclip-cloud-connector.js";
@@ -38,7 +39,7 @@ import {
   createWebhookBrokerConnectorFromPlugin,
   hasRegisteredWebhookBrokerManager,
   listCompanyScopedWebhookBrokerPlugins,
-  resolveAuthorizedWebhookBrokerPlugin,
+  listManagedWebhookBrokerPlugins,
   type WebhookBrokerConnector,
 } from "./webhook-broker-plugin.js";
 import {
@@ -53,7 +54,8 @@ import {
   recordDrainLeaseFailure,
   recordDrainLeaseSuccess,
   resolveDrainConsumerIdentity,
-  resolveManagedPluginScopes,
+  resolveManagedPluginsScopes,
+  scopeFilterKey,
   singleScopedCompanyId,
   type DrainConsumerSnapshot,
   type DrainRetryState,
@@ -96,13 +98,13 @@ export function githubConnectionEventService(
   let nextEnrollmentAt: number | null = null;
   let nextEnrollmentDiagnosticAt = 0;
   const slackDiagnostics = new Map<string, number>();
-  let activePluginConnector: {
+  const activeManagedConnectors = new Map<string, {
     pluginId: string;
     pluginKey: string;
     processToken: symbol | null;
     workerManager: PluginWorkerManager;
     connector: WebhookBrokerConnector;
-  } | undefined;
+  }>();
   const activeCompanyConnectors = new Map<string, {
     pluginId: string;
     processToken: symbol | null;
@@ -125,41 +127,52 @@ export function githubConnectionEventService(
   }
   function currentConnector(): EventBrokerConnector | null {
     if (options.connector) return options.connector;
-    if (activePluginConnector && activePluginConnector.workerManager.isRunning(activePluginConnector.pluginId)) {
-      return activePluginConnector.connector;
+    for (const entry of activeManagedConnectors.values()) {
+      if (entry.workerManager.isRunning(entry.pluginId)) {
+        return entry.connector;
+      }
     }
     return currentLegacyConnector();
   }
-  async function resolveManagedPluginConnector(): Promise<void> {
-    const plugin = await resolveAuthorizedWebhookBrokerPlugin(db, {
-      companyId: null,
+  async function resolveManagedPluginConnectors() {
+    const managedPlugins = await listManagedWebhookBrokerPlugins(db, {
       method: "leaseBrokerEvents",
       workerManager: options.pluginWorkerManager,
       env: options.env,
     });
-    if (!plugin) {
-      activePluginConnector = undefined;
-      return;
+    const activeIds = new Set(managedPlugins.map((plugin) => plugin.pluginId));
+    for (const pluginId of activeManagedConnectors.keys()) {
+      if (!activeIds.has(pluginId)) activeManagedConnectors.delete(pluginId);
     }
-    if (
-      !activePluginConnector
-      || activePluginConnector.pluginId !== plugin.pluginId
-      || activePluginConnector.processToken !== plugin.processToken
-    ) {
-      const connector = createWebhookBrokerConnectorFromPlugin(plugin, {
-        env: options.env,
-        now,
-      });
-      activePluginConnector = {
+    const ordered: Array<{
+      pluginId: string;
+      pluginKey: string;
+      processToken: symbol | null;
+      workerManager: PluginWorkerManager;
+      connector: WebhookBrokerConnector;
+    }> = [];
+    for (const plugin of managedPlugins) {
+      const cached = activeManagedConnectors.get(plugin.pluginId);
+      if (cached && cached.processToken === plugin.processToken) {
+        ordered.push(cached);
+        continue;
+      }
+      const entry = {
         pluginId: plugin.pluginId,
         pluginKey: plugin.pluginKey,
         processToken: plugin.processToken,
         workerManager: plugin.workerManager,
-        connector,
+        connector: createWebhookBrokerConnectorFromPlugin(plugin, {
+          env: options.env,
+          now,
+        }),
       };
+      activeManagedConnectors.set(plugin.pluginId, entry);
+      ordered.push(entry);
     }
+    return ordered;
   }
-  async function resolveCompanyConnectors(excludePluginId?: string) {
+  async function resolveCompanyConnectors() {
     if (options.connector || !hasRegisteredWebhookBrokerManager(db, options.pluginWorkerManager)) {
       activeCompanyConnectors.clear();
       return [];
@@ -168,7 +181,6 @@ export function githubConnectionEventService(
       method: "leaseBrokerEvents",
       workerManager: options.pluginWorkerManager,
       env: options.env,
-      excludePluginId,
     });
     const activeIds = new Set(discovered.map((entry) => entry.companyId));
     for (const companyId of activeCompanyConnectors.keys()) if (!activeIds.has(companyId)) activeCompanyConnectors.delete(companyId);
@@ -200,8 +212,8 @@ export function githubConnectionEventService(
         secondary: [],
       };
     }
-    await resolveManagedPluginConnector();
-    const companyConnectors = await resolveCompanyConnectors(activePluginConnector?.pluginId);
+    const managedConnectors = await resolveManagedPluginConnectors();
+    const companyConnectors = await resolveCompanyConnectors();
     const thirdPartyCompanyIds = new Set(companyConnectors.map((entry) => entry.companyId));
     const secondary: DrainTarget[] = companyConnectors.map(({ companyId, connector }) => ({
       key: `company:${companyId}:${connector.pluginId}`,
@@ -211,13 +223,30 @@ export function githubConnectionEventService(
       pluginId: connector.pluginId,
     }));
     const legacy = currentLegacyConnector();
-    if (activePluginConnector) {
-      const { managedScope, legacyFallbackScope } = await resolveManagedPluginScopes(
+    if (managedConnectors.length > 0) {
+      const { managedScopes, legacyFallbackScope } = await resolveManagedPluginsScopes(
         db,
-        activePluginConnector,
+        managedConnectors,
         thirdPartyCompanyIds,
         options.env ?? process.env,
       );
+      const scopeByPluginId = new Map(managedScopes.map((entry) => [entry.pluginId, entry.scope]));
+      const [primaryManaged, ...otherManaged] = managedConnectors;
+      const otherManagedDrains: DrainTarget[] = [];
+      for (const entry of otherManaged) {
+        const scope = scopeByPluginId.get(entry.pluginId);
+        if (!scope || (scope.mode === "only" && scope.companyIds.size === 0)) continue;
+        otherManagedDrains.push({
+          key: `managed:${entry.pluginId}`,
+          connector: entry.connector,
+          scope,
+          isPrimary: false,
+          pluginId: entry.pluginId,
+        });
+      }
+      if (otherManagedDrains.length > 0) {
+        secondary.unshift(...otherManagedDrains);
+      }
       if (legacy && legacyFallbackScope) {
         secondary.unshift({
           key: "legacy-fallback",
@@ -229,10 +258,10 @@ export function githubConnectionEventService(
       return {
         primary: {
           key: "global",
-          connector: activePluginConnector.connector,
-          scope: managedScope,
+          connector: primaryManaged!.connector,
+          scope: scopeByPluginId.get(primaryManaged!.pluginId) ?? { mode: "all" },
           isPrimary: true,
-          pluginId: activePluginConnector.pluginId,
+          pluginId: primaryManaged!.pluginId,
         },
         secondary,
       };
@@ -562,7 +591,24 @@ export function githubConnectionEventService(
     total.ignored += part.ignored; total.failed += part.failed;
   };
 
-  async function runPoll(pollInput: { forSetup?: boolean; forDelivery?: boolean }): Promise<GitHubConnectionEventPollResult> {
+  function syncDrainRetryState(drain: DrainTarget, state: DrainRetryState): void {
+    const nextScopeKey = scopeFilterKey(drain.scope);
+    if (state.connector !== drain.connector) {
+      state.connector = drain.connector;
+      state.scopeKey = nextScopeKey;
+      state.nextPollAt = 0;
+      state.backoffUntil = 0;
+      state.failures = 0;
+      state.emptyPolls = 0;
+      return;
+    }
+    if (state.scopeKey !== nextScopeKey) {
+      state.scopeKey = nextScopeKey;
+      state.nextPollAt = 0;
+    }
+  }
+
+  async function runPoll(pollInput: { forSetup?: boolean; forDelivery?: boolean; forPlanRefresh?: boolean }): Promise<GitHubConnectionEventPollResult> {
     const pass = negotiator.beginPass();
     let plan: { primary: DrainTarget | null; secondary: DrainTarget[] };
     try {
@@ -578,9 +624,16 @@ export function githubConnectionEventService(
       if (!activeSecondaryKeys.has(key)) secondaryRetryStates.delete(key);
     }
     if (!plan.primary) {
+      primaryRetryState.connector = undefined;
+      primaryRetryState.scopeKey = undefined;
       primaryRetryState.nextPollAt = Number.POSITIVE_INFINITY;
       primaryRetryState.backoffUntil = 0;
       primaryRetryState.failures = 0;
+    } else {
+      syncDrainRetryState(plan.primary, primaryRetryState);
+    }
+    for (const drain of plan.secondary) {
+      syncDrainRetryState(drain, retryStateFor(drain));
     }
     if (!plan.primary && plan.secondary.length === 0) {
       // No broker connector is currently running (e.g. unconfigured or restarting).
@@ -706,7 +759,15 @@ export function githubConnectionEventService(
     const { connector, scope } = drain;
     try {
       const snapshot = await loadSnapshot();
-      const { identity, hasConsumer, bindings, bots } = await resolveDrainConsumerIdentity(
+      const {
+        identity,
+        hasConsumer,
+        bindings,
+        bots,
+        identityLookupFailed,
+        identityRetryAtMs,
+        identityFailureError,
+      } = await resolveDrainConsumerIdentity(
         db,
         connector,
         scope,
@@ -719,7 +780,23 @@ export function githubConnectionEventService(
       );
       if (!identity) {
         negotiator.settleForDrain(pass, drain, new Error("Connection event consumer is unavailable"));
-        state.nextPollAt = Number.POSITIVE_INFINITY;
+        if (identityLookupFailed) {
+          recordDrainLeaseFailure(
+            state,
+            now().getTime(),
+            identityFailureError ?? new PaperclipCloudConnectorError("Webhook broker identity lookup failed", "CONNECTOR_UNAVAILABLE"),
+            random,
+            connectionEventLeaseBackoffMs,
+          );
+          if (identityRetryAtMs !== undefined && Number.isFinite(identityRetryAtMs)) {
+            state.backoffUntil = Math.max(state.backoffUntil, identityRetryAtMs);
+            state.nextPollAt = Math.max(state.nextPollAt, identityRetryAtMs);
+          }
+        } else {
+          state.failures = 0;
+          state.backoffUntil = 0;
+          state.nextPollAt = Number.POSITIVE_INFINITY;
+        }
         return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
       }
       const first = identity;
@@ -892,7 +969,7 @@ export function githubConnectionEventService(
       );
       return Number.isFinite(next) ? next : null;
     },
-    pollOnce(input: { forSetup?: boolean; forDelivery?: boolean } = {}): Promise<GitHubConnectionEventPollResult> {
+    pollOnce(input: { forSetup?: boolean; forDelivery?: boolean; forPlanRefresh?: boolean } = {}): Promise<GitHubConnectionEventPollResult> {
       // A manager actively awaiting a dedicated App's signed ping must not
       // inherit a personal connection's old empty-queue backoff. This is a
       // bounded readiness probe, not an additional background polling loop.
@@ -905,7 +982,7 @@ export function githubConnectionEventService(
             earliestDrainPollAt(),
             nextEnrollmentAt ?? Number.POSITIVE_INFINITY,
           );
-      if (!input.forDelivery && time < dueAt) {
+      if (!input.forDelivery && !input.forPlanRefresh && time < dueAt) {
         return Promise.resolve({ leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 });
       }
       nextSetupPollAt = time + 5_000;

@@ -18,7 +18,7 @@ import {
   type PaperclipCloudConnector,
   type SealedConnectorEvents,
 } from "./paperclip-cloud-connector.js";
-import type { WebhookBrokerIdentity } from "./webhook-broker-identity.js";
+import type { WebhookBrokerIdentity, WebhookBrokerIdentityResolution } from "./webhook-broker-identity.js";
 import { logger } from "../middleware/logger.js";
 
 export type LeasedEvent = SealedConnectorEvents["events"][number];
@@ -28,6 +28,7 @@ export type EventBrokerConnector = Pick<
   "leaseEvents" | "acknowledgeEvents" | "acknowledgeEventsWithReceipts" | "eventWakeVersion" | "instanceIdentity"
 > & {
   ensureIdentity?: () => Promise<WebhookBrokerIdentity | null>;
+  ensureIdentityStatus?: () => Promise<WebhookBrokerIdentityResolution>;
 };
 
 export type GitHubBinding = {
@@ -58,6 +59,8 @@ export type DrainRetryState = {
   backoffUntil: number;
   nextPollAt: number;
   emptyPolls: number;
+  connector?: EventBrokerConnector;
+  scopeKey?: string;
 };
 
 export type DrainConsumerSnapshot = {
@@ -262,6 +265,11 @@ export function singleScopedCompanyId(scope: CompanyScopeFilter): string | undef
   return undefined;
 }
 
+export function scopeFilterKey(scope: CompanyScopeFilter): string {
+  if (scope.mode === "all") return "all";
+  return `${scope.mode}:${[...scope.companyIds].sort().join(",")}`;
+}
+
 export function scopeFilterOptions(scope: CompanyScopeFilter): {
   companyId?: string;
   isCompanyAllowed?: (companyId: string) => boolean;
@@ -341,9 +349,170 @@ export function extractScopedEventCompanyId(event: LeasedEvent): string | null {
 }
 
 /**
- * Compute mutually disjoint company scopes for an active managed webhook-broker
- * plugin and any legacy-connector fallback needed for companies that disabled
- * the managed plugin or sit outside its `enabledCompanies` allowlist.
+ * Compute mutually disjoint company scopes across ALL running operator-managed
+ * webhook-broker plugins (in `resolveAuthorizedWebhookBrokerPlugin` priority
+ * order) and any legacy-connector fallback needed for companies outside every
+ * managed plugin's scope.
+ */
+export async function resolveManagedPluginsScopes(
+  db: Db,
+  managedPlugins: ReadonlyArray<{ pluginId: string; pluginKey: string }>,
+  thirdPartyCompanyIds: ReadonlySet<string>,
+  env: NodeJS.ProcessEnv,
+): Promise<{
+  managedScopes: Array<{ pluginId: string; scope: CompanyScopeFilter }>;
+  legacyFallbackScope: CompanyScopeFilter | null;
+}> {
+  if (managedPlugins.length === 0) {
+    return {
+      managedScopes: [],
+      legacyFallbackScope: thirdPartyCompanyIds.size > 0
+        ? { mode: "exclude", companyIds: new Set(thirdPartyCompanyIds) }
+        : { mode: "all" },
+    };
+  }
+
+  const managedIds = managedPlugins.map((plugin) => plugin.pluginId);
+  const settingsPluginCondition = managedIds.length === 1
+    ? eq(pluginCompanySettings.pluginId, managedIds[0]!)
+    : inArray(pluginCompanySettings.pluginId, managedIds);
+  const settingsRows = await db
+    .select({
+      pluginId: pluginCompanySettings.pluginId,
+      companyId: pluginCompanySettings.companyId,
+      enabled: pluginCompanySettings.enabled,
+    })
+    .from(pluginCompanySettings)
+    .where(and(settingsPluginCondition, eq(pluginCompanySettings.enabled, false)));
+
+  const disabledByPlugin = new Map<string, Set<string>>();
+  for (const row of settingsRows) {
+    if (row.enabled !== false || typeof row.companyId !== "string" || row.companyId.length === 0) continue;
+    const pluginId = typeof row.pluginId === "string" && row.pluginId.length > 0
+      ? row.pluginId
+      : managedIds.length === 1
+        ? managedIds[0]!
+        : "";
+    if (!pluginId) continue;
+    let set = disabledByPlugin.get(pluginId);
+    if (!set) {
+      set = new Set<string>();
+      disabledByPlugin.set(pluginId, set);
+    }
+    set.add(row.companyId);
+  }
+
+  const pluginSpecs = managedPlugins.map((plugin) => {
+    let hasEnabledCompaniesScope = false;
+    let allowlistedCompanies: readonly string[] = [];
+    try {
+      hasEnabledCompaniesScope = hasManagedPluginEnabledCompaniesScope(plugin.pluginKey, env);
+      if (hasEnabledCompaniesScope) {
+        allowlistedCompanies = managedPluginEnabledCompanies(plugin.pluginKey, env);
+      }
+    } catch {
+      // Fail closed to explicit pluginConfig rows only, matching resolveAuthorizedWebhookBrokerPlugin.
+      hasEnabledCompaniesScope = true;
+      allowlistedCompanies = [];
+    }
+    return { ...plugin, hasEnabledCompaniesScope, allowlistedCompanies };
+  });
+
+  const scopedPluginIds = pluginSpecs
+    .filter((spec) => spec.hasEnabledCompaniesScope)
+    .map((spec) => spec.pluginId);
+  const explicitConfigByPlugin = new Map<string, Set<string>>();
+  if (scopedPluginIds.length > 0) {
+    const configCondition = scopedPluginIds.length === 1
+      ? eq(pluginConfig.pluginId, scopedPluginIds[0]!)
+      : inArray(pluginConfig.pluginId, scopedPluginIds);
+    const configRows = await db
+      .select({ pluginId: pluginConfig.pluginId, companyId: pluginConfig.companyId })
+      .from(pluginConfig)
+      .where(configCondition);
+    for (const row of configRows) {
+      if (typeof row.companyId !== "string" || row.companyId.length === 0) continue;
+      const pluginId = typeof row.pluginId === "string" && row.pluginId.length > 0
+        ? row.pluginId
+        : scopedPluginIds.length === 1
+          ? scopedPluginIds[0]!
+          : "";
+      if (!pluginId) continue;
+      let set = explicitConfigByPlugin.get(pluginId);
+      if (!set) {
+        set = new Set<string>();
+        explicitConfigByPlugin.set(pluginId, set);
+      }
+      set.add(row.companyId);
+    }
+  }
+
+  const emptySet: ReadonlySet<string> = new Set();
+  const managedScopes: Array<{ pluginId: string; scope: CompanyScopeFilter }> = [];
+  let claimedMode: "finite" | "cofinite" = "finite";
+  const claimedIds = new Set<string>();
+  let unclaimedIds = new Set<string>();
+
+  for (const spec of pluginSpecs) {
+    const disabledIds = disabledByPlugin.get(spec.pluginId) ?? emptySet;
+    const explicitIds = explicitConfigByPlugin.get(spec.pluginId) ?? emptySet;
+
+    if (claimedMode === "finite") {
+      if (spec.hasEnabledCompaniesScope) {
+        const allowed = new Set<string>(
+          [...spec.allowlistedCompanies, ...explicitIds].filter(
+            (id) => !disabledIds.has(id) && !claimedIds.has(id) && !thirdPartyCompanyIds.has(id),
+          ),
+        );
+        for (const id of allowed) claimedIds.add(id);
+        managedScopes.push({ pluginId: spec.pluginId, scope: { mode: "only", companyIds: allowed } });
+      } else {
+        const excluded = new Set<string>([...claimedIds, ...disabledIds, ...thirdPartyCompanyIds]);
+        managedScopes.push({
+          pluginId: spec.pluginId,
+          scope: excluded.size > 0 ? { mode: "exclude", companyIds: excluded } : { mode: "all" },
+        });
+        claimedMode = "cofinite";
+        unclaimedIds = new Set<string>(
+          [...disabledIds].filter((id) => !claimedIds.has(id) && !thirdPartyCompanyIds.has(id)),
+        );
+      }
+      continue;
+    }
+
+    // Earlier unscoped managed plugin claimed all companies except `unclaimedIds`.
+    if (spec.hasEnabledCompaniesScope) {
+      const eligible = new Set<string>([...spec.allowlistedCompanies, ...explicitIds]);
+      const allowed = new Set<string>(
+        [...unclaimedIds].filter((id) => eligible.has(id) && !disabledIds.has(id)),
+      );
+      for (const id of allowed) unclaimedIds.delete(id);
+      managedScopes.push({ pluginId: spec.pluginId, scope: { mode: "only", companyIds: allowed } });
+    } else {
+      const allowed = new Set<string>([...unclaimedIds].filter((id) => !disabledIds.has(id)));
+      for (const id of allowed) unclaimedIds.delete(id);
+      managedScopes.push({ pluginId: spec.pluginId, scope: { mode: "only", companyIds: allowed } });
+    }
+  }
+
+  let legacyFallbackScope: CompanyScopeFilter | null;
+  if (claimedMode === "finite") {
+    const excludedFromLegacy = new Set<string>([...claimedIds, ...thirdPartyCompanyIds]);
+    legacyFallbackScope = excludedFromLegacy.size > 0
+      ? { mode: "exclude", companyIds: excludedFromLegacy }
+      : { mode: "all" };
+  } else {
+    legacyFallbackScope = unclaimedIds.size > 0
+      ? { mode: "only", companyIds: new Set(unclaimedIds) }
+      : null;
+  }
+
+  return { managedScopes, legacyFallbackScope };
+}
+
+/**
+ * Compute mutually disjoint company scopes for a single active managed
+ * webhook-broker plugin and any legacy-connector fallback.
  */
 export async function resolveManagedPluginScopes(
   db: Db,
@@ -354,66 +523,15 @@ export async function resolveManagedPluginScopes(
   managedScope: CompanyScopeFilter;
   legacyFallbackScope: CompanyScopeFilter | null;
 }> {
-  const settingsRows = await db
-    .select({
-      companyId: pluginCompanySettings.companyId,
-      enabled: pluginCompanySettings.enabled,
-    })
-    .from(pluginCompanySettings)
-    .where(
-      and(
-        eq(pluginCompanySettings.pluginId, managedPlugin.pluginId),
-        eq(pluginCompanySettings.enabled, false),
-      ),
-    );
-  const disabledIds = new Set(
-    settingsRows
-      .filter((row) => row.enabled === false && typeof row.companyId === "string" && row.companyId.length > 0)
-      .map((row) => row.companyId),
+  const { managedScopes, legacyFallbackScope } = await resolveManagedPluginsScopes(
+    db,
+    [managedPlugin],
+    thirdPartyCompanyIds,
+    env,
   );
-
-  let hasEnabledCompaniesScope = false;
-  let allowlistedCompanies: readonly string[] = [];
-  try {
-    hasEnabledCompaniesScope = hasManagedPluginEnabledCompaniesScope(managedPlugin.pluginKey, env);
-    if (hasEnabledCompaniesScope) {
-      allowlistedCompanies = managedPluginEnabledCompanies(managedPlugin.pluginKey, env);
-    }
-  } catch {
-    hasEnabledCompaniesScope = false;
-  }
-
-  if (!hasEnabledCompaniesScope) {
-    const legacyCompanyIds = [...disabledIds].filter((id) => !thirdPartyCompanyIds.has(id));
-    const excludedFromManaged = new Set<string>([...disabledIds, ...thirdPartyCompanyIds]);
-    return {
-      managedScope: excludedFromManaged.size > 0
-        ? { mode: "exclude", companyIds: excludedFromManaged }
-        : { mode: "all" },
-      legacyFallbackScope: legacyCompanyIds.length > 0
-        ? { mode: "only", companyIds: new Set(legacyCompanyIds) }
-        : null,
-    };
-  }
-
-  const configRows = await db
-    .select({ companyId: pluginConfig.companyId })
-    .from(pluginConfig)
-    .where(eq(pluginConfig.pluginId, managedPlugin.pluginId));
-  const explicitConfigIds = configRows
-    .map((row) => row.companyId)
-    .filter((id): id is string => typeof id === "string" && id.length > 0);
-  const managedAllowedIds = new Set<string>(
-    [...allowlistedCompanies, ...explicitConfigIds].filter(
-      (id) => !disabledIds.has(id) && !thirdPartyCompanyIds.has(id),
-    ),
-  );
-  const excludedFromLegacy = new Set<string>([...managedAllowedIds, ...thirdPartyCompanyIds]);
   return {
-    managedScope: { mode: "only", companyIds: managedAllowedIds },
-    legacyFallbackScope: excludedFromLegacy.size > 0
-      ? { mode: "exclude", companyIds: excludedFromLegacy }
-      : { mode: "all" },
+    managedScope: managedScopes[0]!.scope,
+    legacyFallbackScope,
   };
 }
 
@@ -432,6 +550,9 @@ export async function resolveDrainConsumerIdentity(
   hasConsumer: boolean;
   bindings: GitHubBinding[];
   bots: Array<typeof chatEndpoints.$inferSelect>;
+  identityLookupFailed: boolean;
+  identityRetryAtMs?: number;
+  identityFailureError?: unknown;
 }> {
   const bindings = scope.mode === "all"
     ? snapshot.allBindings
@@ -447,17 +568,32 @@ export async function resolveDrainConsumerIdentity(
   let identity: { subject: string; companyId: string } | null = bindings[0]
     ?? (bots[0] ? { subject: "github-bot-events", companyId: bots[0].companyId } : null);
   let hasConsumer = bindings.length > 0 || bots.length > 0;
+  let identityLookupFailed = false;
+  let identityRetryAtMs: number | undefined;
+  let identityFailureError: unknown;
   const filterOpts = scopeFilterOptions(scope);
 
   if (scope.mode === "only" && scope.companyIds.size === 0) {
-    return { identity: null, hasConsumer: false, bindings: [], bots: [] };
+    return { identity: null, hasConsumer: false, bindings: [], bots: [], identityLookupFailed: false };
   }
 
   if (!identity) {
     // Only probe plugin identity lazily when a drain actually needs retained
     // Slack-form or Photon consumer discovery (never during plan discovery or backoff).
-    if (connector.ensureIdentity) {
-      await connector.ensureIdentity();
+    if (connector.ensureIdentityStatus) {
+      const resolution = await connector.ensureIdentityStatus();
+      if (!resolution.identity && resolution.transientFailure) {
+        identityLookupFailed = true;
+        identityRetryAtMs = resolution.retryAtMs;
+        identityFailureError = resolution.error;
+      }
+    } else if (connector.ensureIdentity) {
+      try {
+        await connector.ensureIdentity();
+      } catch (error) {
+        identityLookupFailed = true;
+        identityFailureError = error;
+      }
     }
     try {
       const retained = await readSlackFormRetainedConsumer(db, connector, filterOpts);
@@ -555,7 +691,15 @@ export async function resolveDrainConsumerIdentity(
     }
   }
 
-  return { identity, hasConsumer, bindings, bots };
+  return {
+    identity,
+    hasConsumer,
+    bindings,
+    bots,
+    identityLookupFailed,
+    ...(identityRetryAtMs !== undefined ? { identityRetryAtMs } : {}),
+    ...(identityFailureError !== undefined ? { identityFailureError } : {}),
+  };
 }
 
 export type NegotiationTarget =
