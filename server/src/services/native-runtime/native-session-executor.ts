@@ -13914,6 +13914,15 @@ async function executePaperclipNativeSessionAttempt(
         otherSandboxTarget: input.runnerExecutionTarget,
         timeController,
       });
+      if (
+        retirementOutcome === "retired" &&
+        !entry.controllerDetachedForRestart &&
+        entry.pluginTaskId &&
+        pluginTaskDescription?.taskId === entry.pluginTaskId &&
+        (pluginTaskSessionOwners.has(entry.session) || Boolean(entry.warmAttachState?.pluginTaskOwner))
+      ) {
+        pluginTaskDescription = undefined;
+      }
       forgetWarmNativeSession(scope, entry);
     } finally { entry.busy = false; }
     if (preparedCopy) throw new Error("native_instruction_preparation_configuration_changed");
@@ -20251,6 +20260,20 @@ async function createRunnerdBackendWithinSessionClaim(
     input.execution.schema !== "paperclip.native-execution-input.v6" &&
     input.execution.schema !== "paperclip.native-execution-input.v8",
   );
+  function pluginTaskTransitionAllowSame() {
+    return remoteTarget?.transport === "sandbox" && remoteTarget.sandboxLeaseAcquisition?.outcome === "resumed";
+  }
+  function lookupPluginTaskTransition(
+    priorIdentity: { runnerInstanceId: string; environmentLeaseId: string; runId: string; normalizedSessionId: string },
+    allowSameProviderTask: boolean,
+  ) {
+    return resolvePluginTaskResume(input.db, {
+      companyId: input.execution.binding.companyId,
+      leaseId: remoteTarget!.leaseId!,
+      priorIdentity,
+      ...(allowSameProviderTask ? { allowSameProviderTask: true } : {}),
+    });
+  }
   const localRuntimeApiUrl = resolveLocalRuntimeApiUrl();
   const earlyPluginTaskOwner = isPluginTaskWorkspace && input.beginRetainedRunAttachment
     && input.retainedPluginTaskOwner && !input.remoteWarmRecovery && !input.restartRecovery && !input.prepareRunnerEnvironment
@@ -20281,6 +20304,7 @@ async function createRunnerdBackendWithinSessionClaim(
   const prefetchedPluginPrior = prefetchedDurableForPlugin?.durableBinding
     ? prefetchedDurableForPlugin.durableIdentity as RunnerdDurableIdentity
     : undefined;
+  const allowSameAtPrefetch = pluginTaskTransitionAllowSame();
   const canPrefetchPluginResume = Boolean(
     canPrefetchPluginTaskReads &&
     hasMatchingPriorDescription &&
@@ -20337,21 +20361,20 @@ async function createRunnerdBackendWithinSessionClaim(
       }))
     : undefined;
   const pluginTaskResumeFromPromise = canPrefetchPluginResume && prefetchedPluginPrior && remoteTarget?.leaseId
-    ? toSettled(timeController("plugin_task_resume_lookup", () =>
-        resolvePluginTaskResume(input.db, {
-          companyId: input.execution.binding.companyId,
-          leaseId: remoteTarget.leaseId!,
-          priorIdentity: {
+    ? {
+        allowSameProviderTask: allowSameAtPrefetch,
+        promise: toSettled(timeController("plugin_task_resume_lookup", () =>
+          lookupPluginTaskTransition({
             runnerInstanceId: prefetchedPluginPrior.runnerInstanceId,
             environmentLeaseId: prefetchedPluginPrior.environmentLeaseId,
             runId: prefetchedPluginPrior.runId,
             normalizedSessionId: prefetchedPluginPrior.normalizedSessionId,
-          },
-        })))
+          }, allowSameAtPrefetch))),
+      }
     : undefined;
   const drainPluginTaskPrefetch = async () => {
     pluginTaskPrefetchCancelled = true;
-    await Promise.allSettled([pluginTaskDescriptionPromise, pluginTaskResumeFromPromise]);
+    await Promise.allSettled([pluginTaskDescriptionPromise, pluginTaskResumeFromPromise?.promise]);
   };
   const adoptingPersistedRemoteRunner = remoteTarget !== null
     && input.restartRecovery?.kind === "reattach_remote_runner"
@@ -20741,7 +20764,10 @@ async function createRunnerdBackendWithinSessionClaim(
   }
   async function preparePluginTaskOwner(prefetched?: {
     description?: Promise<PromiseSettledResult<Awaited<ReturnType<typeof environmentTaskResultSchema.parse>> | undefined>>;
-    resumeFrom?: Promise<PromiseSettledResult<Awaited<ReturnType<typeof resolvePluginTaskResume>> | undefined>>;
+    resumeFrom?: {
+      allowSameProviderTask: boolean;
+      promise: Promise<PromiseSettledResult<string | undefined>>;
+    };
     resumedStopApplied?: boolean;
     afterRejectedBootstrap?: boolean;
   }) {
@@ -20795,20 +20821,27 @@ async function createRunnerdBackendWithinSessionClaim(
       turnId: input.remoteWarmRecovery.identity.turnId, itemId: input.remoteWarmRecovery.identity.itemId,
     } : undefined;
 
-    const settledResumeFrom = !retainedOwner && !adopting && !input.relaunchReleased && prior && prior.environmentLeaseId !== remoteTarget.leaseId && prefetched?.resumeFrom
-      ? await prefetched.resumeFrom
+    const needsPluginTaskResume = Boolean(
+      !retainedOwner &&
+      !adopting &&
+      !input.relaunchReleased &&
+      prior &&
+      prior.environmentLeaseId !== remoteTarget.leaseId,
+    );
+    const allowSameAtPrepare = pluginTaskTransitionAllowSame();
+    const settledResumeFrom = needsPluginTaskResume &&
+      prefetched?.resumeFrom &&
+      prefetched.resumeFrom.allowSameProviderTask === allowSameAtPrepare
+      ? await prefetched.resumeFrom.promise
       : undefined;
-    const resumeFrom = !retainedOwner && !adopting && !input.relaunchReleased && prior && prior.environmentLeaseId !== remoteTarget.leaseId
+    const resolvedResumeFrom = needsPluginTaskResume
       ? (settledResumeFrom
         ? (settledResumeFrom.status === "fulfilled"
           ? settledResumeFrom.value
           : (() => { throw settledResumeFrom.reason; })())
-        : await timeController("plugin_task_resume_lookup", () => resolvePluginTaskResume(input.db, {
-            companyId: input.execution.binding.companyId,
-            leaseId: remoteTarget.leaseId!,
-            priorIdentity: prior,
-          })))
+        : await timeController("plugin_task_resume_lookup", () => lookupPluginTaskTransition(prior!, allowSameAtPrepare)))
       : undefined;
+    const resumeFrom = resolvedResumeFrom || undefined;
     if (provider.kind === "acpx" && provider.agent === "antigravity") {
       const refusal = antigravityConnectionRefusal({
         apiKey: Boolean(input.runnerEnvironment?.GEMINI_API_KEY?.trim()),
