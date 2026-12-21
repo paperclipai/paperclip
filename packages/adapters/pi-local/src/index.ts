@@ -30,6 +30,7 @@ Core fields:
 - promptTemplate (string, optional): user prompt template passed via -p flag
 - model (string, required): Pi model id in provider/model format (for example xai/grok-4)
 - thinking (string, optional): thinking level (off, minimal, low, medium, high, xhigh)
+- tools (string[] or comma-separated string, optional): Pi tool allowlist, including names registered by extensions; defaults to read,bash,edit,write,grep,find,ls when omitted or blank
 - command (string, optional): defaults to "pi"
 - env (object, optional): KEY=VALUE environment variables
 
@@ -41,6 +42,5 @@ Notes:
 - Pi supports multiple providers and models. Use \`pi --list-models\` to list available options.
 - Paperclip requires an explicit \`model\` value for \`pi_local\` agents.
 - Sessions are stored in ~/.pi/paperclips/ and resumed with --session.
-- All tools (read, bash, edit, write, grep, find, ls) are enabled by default.
 - Agent instructions are appended to Pi's system prompt via --append-system-prompt, while the user task is sent via -p.
 `;

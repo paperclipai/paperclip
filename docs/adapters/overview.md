@@ -30,6 +30,8 @@ When a heartbeat fires, Paperclip:
 | [Process](/adapters/process) | `process` | Executes arbitrary shell commands |
 | [HTTP](/adapters/http) | `http` | Sends webhooks to external agents |
 
+For `pi_local`, set `adapterConfig.tools` to an array or comma-separated list (e.g. `["read", "todo"]`) to replace the default `read,bash,edit,write,grep,find,ls` allowlist. Names are trimmed, blanks are ignored, and names containing characters outside `A–Z`, `a–z`, `0–9`, `_`, `.`, `:`, `*`, and `-` are rejected. An omitted or empty list keeps the default.
+
 ## Credential ownership for sandbox targets
 
 Local CLI adapters can run on the Paperclip host, SSH targets, or managed

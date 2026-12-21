@@ -104,6 +104,93 @@ describe("pi remote execution", () => {
     }
   });
 
+  describe("tool allowlist", () => {
+    const defaultTools = "read,bash,edit,write,grep,find,ls";
+
+    async function runWithConfig(config: Record<string, unknown>, onLog = vi.fn(async () => {})) {
+      const cwd = await mkdtemp(path.join(os.tmpdir(), "paperclip-pi-tools-"));
+      cleanupDirs.push(cwd);
+      return execute({
+        runId: "run-tools",
+        agent: {
+          id: "agent-1",
+          companyId: "company-1",
+          name: "Pi Builder",
+          adapterType: "pi_local",
+          adapterConfig: config,
+        },
+        runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+        config: { command: "pi", model: "openai/gpt-5.4-mini", thinking: "low", promptTemplate: "Hello", ...config },
+        context: { paperclipWorkspace: { cwd, source: "project_primary" } },
+        executionTransport: {
+          remoteExecution: {
+            host: "127.0.0.1",
+            port: 2222,
+            username: "fixture",
+            remoteWorkspacePath: "/remote/workspace",
+            remoteCwd: "/remote/workspace",
+            privateKey: "PRIVATE KEY",
+            knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA",
+            strictHostKeyChecking: true,
+          },
+        },
+        onLog,
+      });
+    }
+
+    function expectArgs(tools: string, extraArgs: string[] = []) {
+      expect(runChildProcess).toHaveBeenCalledTimes(1);
+      const call = runChildProcess.mock.calls[0] as unknown as [string, string, string[]];
+      expect(call[2]).toEqual([
+        "--mode", "json", "-p", "--append-system-prompt", "Hello",
+        "--provider", "openai", "--model", "gpt-5.4-mini", "--thinking", "low",
+        "--tools", tools, "--session", expect.stringContaining("/.paperclip-runtime/pi/sessions/"),
+        "--skill", expect.stringContaining("/.paperclip-runtime/pi/skills"),
+        ...extraArgs, "Hello",
+      ]);
+    }
+
+    it.each([
+      { form: "absent", config: {} },
+      { form: "an empty array", config: { tools: ["", " "] } },
+      { form: "an empty comma-separated string", config: { tools: " , , " } },
+    ])("keeps the original args when tools is $form", async ({ config }) => {
+      expect(await runWithConfig(config)).toMatchObject({ exitCode: 0, errorMessage: null });
+      expectArgs(defaultTools);
+    });
+
+    it("replaces the default with one --tools flag for an array", async () => {
+      expect(await runWithConfig({ tools: [" read ", " ", "todo", "tools:subagent.run-v2"] }))
+        .toMatchObject({ exitCode: 0, errorMessage: null });
+      expectArgs("read,todo,tools:subagent.run-v2");
+    });
+
+    it("accepts a comma-separated tool list", async () => {
+      expect(await runWithConfig({ tools: " read, , subagent_run, " }))
+        .toMatchObject({ exitCode: 0, errorMessage: null });
+      expectArgs("read,subagent_run");
+    });
+
+    it("rejects an invalid tool name before starting Pi", async () => {
+      const onLog = vi.fn(async () => {});
+      await expect(runWithConfig({ tools: ["read", "bad name"] }, onLog)).rejects.toThrow(
+        'Invalid tool name "bad name" in `adapterConfig.tools`. Use only letters, digits, _, ., :, *, and -.',
+      );
+      expect(runChildProcess).not.toHaveBeenCalled();
+      expect(prepareWorkspaceForSshExecution).not.toHaveBeenCalled();
+      expect(onLog).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { form: "default", config: {}, expected: defaultTools },
+      { form: "configured", config: { tools: ["*"] }, expected: "*" },
+    ])("still appends extraArgs after the $form allowlist", async ({ config, expected }) => {
+      const extraArgs = ["--tools", "read,todo"];
+      expect(await runWithConfig({ ...config, extraArgs })).toMatchObject({ exitCode: 0, errorMessage: null });
+      expectArgs(expected, extraArgs);
+    });
+  });
+
   it("prepares the workspace, syncs Pi skills, and restores workspace changes for remote SSH execution", async () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-pi-remote-"));
     cleanupDirs.push(rootDir);

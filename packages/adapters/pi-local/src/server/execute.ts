@@ -228,6 +228,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const command = asString(config.command, "pi");
   const model = asString(config.model, "").trim();
   const thinking = asString(config.thinking, "").trim();
+  const tools = (typeof config.tools === "string" ? config.tools.split(",") : asStringArray(config.tools))
+    .map((name) => name.trim())
+    .filter(Boolean);
+  const invalidTool = tools.find((name) => !/^[A-Za-z0-9_.:*-]+$/.test(name));
+  if (invalidTool) {
+    throw new Error(`Invalid tool name ${JSON.stringify(invalidTool)} in \`adapterConfig.tools\`. Use only letters, digits, _, ., :, *, and -.`);
+  }
+  const toolAllowlist = tools.join(",") || "read,bash,edit,write,grep,find,ls";
 
   // Parse model into provider and model id
   const provider = parseModelProvider(model);
@@ -654,7 +662,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       if (modelId) args.push("--model", modelId);
       if (thinking) args.push("--thinking", thinking);
 
-      args.push("--tools", "read,bash,edit,write,grep,find,ls");
+      args.push("--tools", toolAllowlist);
       args.push("--session", sessionFile);
       args.push("--skill", remoteSkillsDir ?? PI_AGENT_SKILLS_DIR);
 
