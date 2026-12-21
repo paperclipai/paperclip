@@ -43,18 +43,25 @@ export function registerGitHubConnectionEventWork(
     onBlocked: () => service.declineEventWakeEnrollment(),
     onSettled: () => { pendingDeliveryWake = true; },
     onStop: cleanup,
-    run: () => {
+    run: async () => {
       const forDelivery = pendingDeliveryWake;
       const forPlanRefresh = pendingPlanRefresh;
       const forConfigRefresh = pendingConfigRefresh;
       pendingDeliveryWake = false;
       pendingPlanRefresh = false;
       pendingConfigRefresh = false;
-      return service.pollOnce({
-        ...(forDelivery ? { forDelivery: true } : {}),
-        ...(forPlanRefresh ? { forPlanRefresh: true } : {}),
-        ...(forConfigRefresh ? { forConfigRefresh: true } : {}),
-      });
+      try {
+        return await service.pollOnce({
+          ...(forDelivery ? { forDelivery: true } : {}),
+          ...(forPlanRefresh ? { forPlanRefresh: true } : {}),
+          ...(forConfigRefresh ? { forConfigRefresh: true } : {}),
+        });
+      } catch (err) {
+        if (forDelivery) pendingDeliveryWake = true;
+        if (forPlanRefresh) pendingPlanRefresh = true;
+        if (forConfigRefresh) pendingConfigRefresh = true;
+        throw err;
+      }
     },
     next: async () => service.nextPollAt(),
   });

@@ -51,14 +51,20 @@ export async function hasSlackFormRetainedConsumerCandidate(
     for (const row of rows) {
       if (options?.companyId && row.companyId !== options.companyId) continue;
       if (options?.isCompanyAllowed && !options.isCompanyAllowed(row.companyId)) continue;
-      if (
-        row.kind === "slack_form_session"
-        && row.result?.formAck
-        && typeof row.result.formAck === "object"
-        && Reflect.get(row.result.formAck, "phase") === "transferred"
-        && completedSlackFormSessionReceipt(row)
-      ) {
-        continue;
+      try {
+        if (
+          row.kind === "slack_form_session"
+          && row.result?.formAck
+          && typeof row.result.formAck === "object"
+          && Reflect.get(row.result.formAck, "phase") === "transferred"
+          && completedSlackFormSessionReceipt(row)
+        ) {
+          continue;
+        }
+      } catch {
+        // Malformed saved rows stay candidates so readSlackFormRetainedConsumer
+        // can surface attention without hiding healthy sessions that follow.
+        return true;
       }
       return true;
     }

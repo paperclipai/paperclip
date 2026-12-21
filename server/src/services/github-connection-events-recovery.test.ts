@@ -790,4 +790,52 @@ describe("githubConnectionEventService shared GitHub event scoping and broker re
       await coordinator.stop();
     }
   });
+
+  it("preserves pendingConfigRefresh across a failed pollOnce so the retry pass still re-arms settled brokers", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-01T00:00:00.000Z"));
+    const fake = createFakeDb({
+      pluginRows: [],
+      pluginConfigs: [],
+      endpoints: [],
+    });
+    const wm = createMutableWorkerManager(async () => ({}));
+    const pollOptionsSeen: Array<Record<string, unknown>> = [];
+    let failNextConfigRefresh = true;
+    const service = {
+      pluginWorkerManager: wm.manager,
+      pollOnce: vi.fn(async (opts?: Record<string, unknown>) => {
+        pollOptionsSeen.push({ ...(opts ?? {}) });
+        if (opts?.forConfigRefresh && failNextConfigRefresh) {
+          failNextConfigRefresh = false;
+          throw new Error("transient resolveDrainPlan failure");
+        }
+        return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
+      }),
+      nextPollAt: vi.fn(() => Number.POSITIVE_INFINITY),
+      joinEventWakeEnrollment: vi.fn(async () => ({ ok: false as const, retryAfterMs: 60_000 })),
+      declineEventWakeEnrollment: vi.fn(),
+    };
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: fake.db,
+      canRun: () => true,
+      onError: () => {},
+    });
+    try {
+      const worker = registerGitHubConnectionEventWork(fake.db, coordinator, service as never, () => true);
+      await worker.ready;
+      pollOptionsSeen.length = 0;
+
+      // Config update fires -> first pollOnce runs after minimumSpacingMs (5s) and throws -> retry at +5s MUST still pass forConfigRefresh: true
+      wm.emitConfigApplied();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(pollOptionsSeen).toHaveLength(1);
+      expect(pollOptionsSeen[0]).toMatchObject({ forConfigRefresh: true });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(pollOptionsSeen.length).toBeGreaterThanOrEqual(2);
+      expect(pollOptionsSeen[1]).toMatchObject({ forConfigRefresh: true });
+    } finally {
+      await coordinator.stop();
+    }
+  });
 });

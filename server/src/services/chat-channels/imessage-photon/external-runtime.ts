@@ -143,8 +143,14 @@ export async function hasPhotonRetainedConsumerCandidate(
   for await (const row of photonExternalRows(db, scope)) {
     if (options?.companyId && row.companyId !== options.companyId) continue;
     if (options?.isCompanyAllowed && !options.isCompanyAllowed(row.companyId)) continue;
-    const retained = readPhotonExternalState(row.value);
-    if (!retained || retained.phase !== "retired") return true;
+    try {
+      const retained = readPhotonExternalState(row.value);
+      if (!retained || retained.phase !== "retired") return true;
+    } catch {
+      // Malformed rows stay candidates so readPhotonRetainedConsumer can
+      // surface attention without hiding healthy receivers that follow.
+      return true;
+    }
   }
   return false;
 }
