@@ -1,3 +1,4 @@
+import { initializeCompanySkills } from "./company-skills.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
@@ -246,11 +247,11 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     while (suffix <= MAX_ISSUE_PREFIX_ATTEMPTS) {
       const candidate = `${base}${issuePrefixSuffixForAttempt(suffix)}`;
       try {
-        const rows = await db
-          .insert(companies)
-          .values({ ...data, issuePrefix: candidate })
-          .returning();
-        return rows[0];
+        return await db.transaction(async tx => {
+          const [created] = await tx.insert(companies).values({ ...data, issuePrefix: candidate }).returning();
+          await initializeCompanySkills(tx, created!.id);
+          return created!;
+        });
       } catch (error) {
         if (!isIssuePrefixConflict(error)) throw error;
       }
@@ -262,6 +263,13 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
   return {
     list: async () => {
       const rows = await getCompanyQuery(db);
+      return rows.map((row) => enrichCompany(row));
+    },
+
+    listByIds: async (ids: readonly string[]) => {
+      const uniqueIds = [...new Set(ids.filter((id) => UUID_RE.test(id)))];
+      if (uniqueIds.length === 0) return [];
+      const rows = await getCompanyQuery(db).where(inArray(companies.id, uniqueIds));
       return rows.map((row) => enrichCompany(row));
     },
 

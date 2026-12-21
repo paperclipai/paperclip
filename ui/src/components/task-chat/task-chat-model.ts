@@ -127,6 +127,8 @@ export interface TaskChatTokenUsage {
 export interface TaskChatMessageItem {
   questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   origin?: "comment" | "fast_response";
+  hasContinuation?: boolean;
+  fastReplyText?: string;
   /** Stable UI identity through optimistic acknowledgement; id remains canonical. */
   renderKey?: string;
   id: string;

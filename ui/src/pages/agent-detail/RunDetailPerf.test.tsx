@@ -500,7 +500,7 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
     expect(mockActivityApi.issuesForRun.mock.calls.filter(([id]) => id === "run-b")).toHaveLength(1);
     expect(mockHeartbeatsApi.providerTraceMetadata).toHaveBeenCalledTimes(2);
     expect(mockAccessApi.getCurrentBoardAccess).toHaveBeenCalledTimes(1);
-    expect(mockInstanceSettingsApi.getExperimental).toHaveBeenCalledTimes(1);
+    expect(mockInstanceSettingsApi.getExperimental).not.toHaveBeenCalled();
     expect(mockAccessApi.listUserDirectory).toHaveBeenCalledTimes(1);
 
     // 4. Switching away from an in-flight Run C aborts superseded run reads

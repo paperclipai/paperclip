@@ -2,7 +2,7 @@ import { useState, useRef, useEffect, useCallback, useId } from "react";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "../lib/utils";
 import { MarkdownBody, type MarkdownExternalReferenceMap } from "./MarkdownBody";
-import { MarkdownEditor, type MarkdownEditorRef, type MentionOption } from "./MarkdownEditor";
+import { LazyMarkdownEditor, type MarkdownEditorRef, type MentionOption } from "./LazyMarkdownEditor";
 import { ApiError } from "../api/client";
 import { useDurableAutosave } from "../hooks/useDurableAutosave";
 import { useDraftOwner } from "../hooks/useDraftOwner";
@@ -489,7 +489,7 @@ function OwnedInlineEditor({
         }}
         onKeyDown={handleKeyDown}
       >
-        <MarkdownEditor
+        <LazyMarkdownEditor
           ref={markdownRef}
           value={draft}
           onChange={changeDraft}

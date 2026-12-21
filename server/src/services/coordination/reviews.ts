@@ -31,6 +31,7 @@ import {
   type RecordServiceActor,
 } from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
+import { isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 import {
   computeWatchedColumnHashes,
   loadCanonicalRecordViewInTx,
@@ -99,6 +100,13 @@ export async function requestRecordReview(
 
     const now = new Date();
     const updatedPairs: typeof matchedPairs = [];
+    const recordIsQuarantined = isLowTrustQuarantined(loadedRecord.row.sourceTrust);
+    const safeApprovalRecordTitle = recordIsQuarantined
+      ? LOW_TRUST_QUARANTINED_BODY
+      : loadedRecord.view.title;
+    const safeApprovalRecordKey = recordIsQuarantined
+      ? null
+      : loadedRecord.view.recordKey;
 
     for (const { rr, req } of matchedPairs) {
       if (req.kind !== "quality") {
@@ -109,14 +117,14 @@ export async function requestRecordReview(
       if (req.reviewConfig?.reviewerKind === "human") {
         const approvalPayload: Record<string, unknown> = {
           kind: "record_requirement_review",
-          title: `${req.title} — ${loadedRecord.view.title}`,
+          title: `${req.title} — ${safeApprovalRecordTitle}`,
           summary:
             input.note ??
             req.description ??
-            `Human sign-off requested on ${database.name} record "${loadedRecord.view.title}".`,
+            `Human sign-off requested on ${database.name} record "${safeApprovalRecordTitle}".`,
           recordId,
-          recordKey: loadedRecord.view.recordKey,
-          recordTitle: loadedRecord.view.title,
+          recordKey: safeApprovalRecordKey,
+          recordTitle: safeApprovalRecordTitle,
           databaseId: database.id,
           databaseName: database.name,
           databasePath: database.path,
@@ -192,6 +200,7 @@ export async function requestRecordReview(
         recordRequirementId: rr.id,
         reviewEventType: "pending_review",
         afterView: loadedRecord.view,
+        recordSourceTrust: loadedRecord.row.sourceTrust,
         note: input.note ?? null,
         now,
       });
@@ -303,10 +312,14 @@ export async function requestRecordReview(
             const descLine = req.description ? `\n\nGuidance:\n${req.description}` : "";
             const taskTitle = isRestrictedScope
               ? `Peer review requested (${rr.id.slice(0, 8)})`
-              : `Review: ${req.title} — ${loadedRecord.view.title}`;
+              : recordIsQuarantined
+                ? `Review: ${req.title} — ${LOW_TRUST_QUARANTINED_BODY}`
+                : `Review: ${req.title} — ${loadedRecord.view.title}`;
             const taskDescription = isRestrictedScope
               ? `Peer review requested for restricted record \`${recordId}\` (recordRequirementId: \`${rr.id}\`). Read the record and requirement details via the authenticated record endpoints before submitting your decision.`
-              : `Peer review requested for requirement **${req.title}** (\`${req.key}\`) on record **${loadedRecord.view.title}** (\`${database.path}\`, recordId: \`${recordId}\`, recordRequirementId: \`${rr.id}\`).${descLine}${noteLine}`;
+              : recordIsQuarantined
+                ? `Peer review requested for requirement **${req.title}** (\`${req.key}\`) on quarantined record \`${recordId}\` (\`${database.path}\`, recordRequirementId: \`${rr.id}\`). Read the record and requirement details via the authenticated record endpoints before submitting your decision.${descLine}${noteLine}`
+                : `Peer review requested for requirement **${req.title}** (\`${req.key}\`) on record **${loadedRecord.view.title}** (\`${database.path}\`, recordId: \`${recordId}\`, recordRequirementId: \`${rr.id}\`).${descLine}${noteLine}`;
             const createdReviewIssue = await issueService(tx as unknown as Db).create(
               companyId,
               {

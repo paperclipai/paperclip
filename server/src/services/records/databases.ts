@@ -25,8 +25,9 @@ import {
   type UpdateRecordColumnInput,
   type UpdateRecordDatabaseInput,
 } from "@paperclipai/shared";
-import { badRequest, conflict, notFound } from "../../errors.js";
+import { badRequest, conflict, forbidden, notFound } from "../../errors.js";
 import { isUniqueViolation } from "../../db-errors.js";
+import { isLowTrustRecordActor } from "./trust-policy.js";
 import {
   assertCanCreateRecordDatabase,
   assertDatabasePermission,
@@ -173,7 +174,13 @@ export function assembleRecordDatabaseDetail(params: {
 export async function buildDatabaseDetailInTx(
   tx: DbOrTx,
   databaseRow: RecordDatabaseRow,
-  opts?: { includeArchivedColumns?: boolean },
+  opts?: {
+    includeArchivedColumns?: boolean;
+    preloadedPermissions?: {
+      permRows: readonly (typeof recordDatabasePermissions.$inferSelect)[];
+      effectivePermissions: Record<import("@paperclipai/shared").RecordPermissionAction, boolean>;
+    };
+  },
   actor?: RecordServiceActor,
 ): Promise<RecordDatabaseDetail> {
   const companyId = databaseRow.companyId;
@@ -209,15 +216,19 @@ export async function buildDatabaseDetailInTx(
           isNull(records.archivedAt),
         ),
       ),
-    loadDatabasePermissionRows(tx, companyId, databaseRow.id),
+    opts?.preloadedPermissions
+      ? Promise.resolve(opts.preloadedPermissions.permRows)
+      : loadDatabasePermissionRows(tx, companyId, databaseRow.id),
   ]);
 
   const activeColRows = allColumnRows.filter((c) => c.archivedAt === null);
-  const archivedColRows = allColumnRows.filter((c) => c.archivedAt !== null);
-
-  const enrichedActive = await enrichColumnRows(tx, companyId, activeColRows);
+  const rowsToEnrich = opts?.includeArchivedColumns ? allColumnRows : activeColRows;
+  const enrichedRows = await enrichColumnRows(tx, companyId, rowsToEnrich);
+  const enrichedActive = opts?.includeArchivedColumns
+    ? enrichedRows.filter((c) => c.archivedAt === null)
+    : enrichedRows;
   const enrichedArchived = opts?.includeArchivedColumns
-    ? await enrichColumnRows(tx, companyId, archivedColRows)
+    ? enrichedRows.filter((c) => c.archivedAt !== null)
     : undefined;
 
   return assembleRecordDatabaseDetail({
@@ -228,7 +239,9 @@ export async function buildDatabaseDetailInTx(
     viewRows,
     recordCount: countRows[0]?.cnt ?? 0,
     permRows,
-    effectivePermissions: evaluateEffectivePermissions(actor, databaseRow, permRows),
+    effectivePermissions:
+      opts?.preloadedPermissions?.effectivePermissions ??
+      evaluateEffectivePermissions(actor, databaseRow, permRows),
   });
 }
 
@@ -240,11 +253,21 @@ export async function getDatabase(
   actor?: RecordServiceActor,
 ): Promise<RecordDatabaseDetail> {
   const databaseRow = await resolveDatabaseOrThrow(db, companyId, dbRef);
-  await assertDatabasePermission(db, databaseRow, actor, "read");
+  const permRows = await loadDatabasePermissionRows(db, companyId, databaseRow.id);
+  const effectivePermissions = await assertDatabasePermission(
+    db,
+    databaseRow,
+    actor,
+    "read",
+    permRows,
+  );
   return buildDatabaseDetailInTx(
     db,
     databaseRow,
-    { includeArchivedColumns: query?.includeArchivedColumns ?? false },
+    {
+      includeArchivedColumns: query?.includeArchivedColumns ?? false,
+      preloadedPermissions: { permRows, effectivePermissions },
+    },
     actor,
   );
 }
@@ -600,6 +623,12 @@ export async function renameFolder(
   input: RenameRecordDatabaseFolderInput,
   actor?: RecordServiceActor,
 ): Promise<RenameRecordDatabaseFolderResponse> {
+  if (isLowTrustRecordActor(actor)) {
+    throw forbidden("Permission denied: low-trust agents cannot rename record database folders", {
+      code: "record_database_permission_denied",
+      action: "manage_schema",
+    });
+  }
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
     await acquireCompanyDatabasePathLockInTx(tx, companyId);

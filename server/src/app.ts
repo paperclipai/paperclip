@@ -1,4 +1,5 @@
 import { authorizationReadScope } from "./services/authorization-read-scope.js";
+import { registerDbPluginWorkerManager } from "./services/plugin-worker-registry.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
 import { startMcpClientMirrorSync } from "./services/public-mcp/client-mirror-sync.js";
 import { registerIdleMcpOwners } from "./services/public-mcp/idle-sleep-proof.js";
@@ -110,7 +111,6 @@ import { cloudRuntimeIdentityMiddleware } from "./middleware/cloud-runtime-ident
 import { runtimeCanonicalOrigin } from "./services/cloud-runtime-identity.js";
 import { cloudControlMiddleware } from "./middleware/cloud-control.js";
 import { runnerCallOutcomeMiddleware } from "./middleware/runner-call-outcome.js";
-import { cloudRoutes } from "./routes/cloud.js";
 import { cloudInferenceInternalProxyRoutes, cloudInferenceRoutes } from "./routes/cloud-inference.js";
 import { onboardingTelemetryRoutes } from "./routes/onboarding-telemetry.js";
 import {
@@ -190,7 +190,6 @@ import {
   chatChannelRoutes,
   chatWebhookRoutes,
 } from "./routes/chat-channels.js";
-import { smokeLabRoutes } from "./routes/smoke-lab.js";
 import { costRoutes } from "./routes/costs.js";
 import { agentCommentaryRoutes } from "./routes/agent-commentary.js";
 import { agentChatMessageRoutes } from "./routes/agent-chat-messages.js";
@@ -222,7 +221,6 @@ import {
 import { llmRoutes } from "./routes/llms.js";
 import { authRoutes } from "./routes/auth.js";
 import { isPasswordAuthDisabled, passwordAuthGuard } from "./auth/password-auth-policy.js";
-import { resolvePostHogProxyMount } from "./routes/posthog-proxy.js";
 import { assetRoutes } from "./routes/assets.js";
 import { accessRoutes } from "./routes/access.js";
 import { pluginRoutes } from "./routes/plugins.js";
@@ -294,6 +292,7 @@ import {
 import { createPluginEventBus } from "./services/plugin-event-bus.js";
 import { setPluginEventBus } from "./services/activity-log.js";
 import { createPluginDevWatcher } from "./services/plugin-dev-watcher.js";
+import { createAgentPrewarmCoordinator } from "./services/heartbeat/agent-prewarm.js";
 import { createPluginHostServiceCleanup } from "./services/plugin-host-service-cleanup.js";
 import { pluginRegistryService } from "./services/plugin-registry.js";
 import { createHostClientHandlers } from "@paperclipai/plugin-sdk";
@@ -316,6 +315,7 @@ import {
 } from "./services/server-metrics.js";
 import { chatWebhookBodyParser } from "./middleware/chat-webhook-body.js";
 import { postHogRequestContextMiddlewareForEnv } from "./services/posthog-direct/request-context.js";
+import * as serverTelemetry from "./telemetry.js";
 import { createChatWebhookDiagnostics } from "./services/chat-webhook-diagnostics.js";
 
 type UiMode = "none" | "static" | "vite-dev";
@@ -594,11 +594,6 @@ export async function createApp(
     (req as unknown as { rawBody: Buffer }).rawBody = buf;
   };
 
-  // Browser analytics on Paperclip Cloud only. Mounted before every body
-  // parser so PostHog payloads stream through unread; see routes/posthog-proxy.ts.
-  const posthogProxy = resolvePostHogProxyMount(process.env);
-  if (posthogProxy) app.use(posthogProxy.path, posthogProxy.router);
-
   app.use(
     COMPANY_IMPORT_API_PATH,
     express.json({
@@ -630,10 +625,15 @@ export async function createApp(
   );
   app.use("/api", apiCompression());
   app.use(httpLogger);
-  // Paperclip Cloud only: link server analytics events to the browser session
-  // that caused them. Self-hosted servers never mount this, so posthog-js
+  // Link server analytics events to the acting user, company, and browser
+  // session when direct PostHog delivery is on OR a server telemetry plugin
+  // subscriber is active (including `PAPERCLIP_POSTHOG_DIRECT=0`). Self-hosted
+  // servers without telemetry plugins skip context capture so posthog-js
   // tracing headers are ignored there.
-  const postHogRequestContext = postHogRequestContextMiddlewareForEnv();
+  const postHogRequestContext =
+    typeof serverTelemetry.resolveTelemetryRequestContextMiddleware === "function"
+      ? serverTelemetry.resolveTelemetryRequestContextMiddleware()
+      : postHogRequestContextMiddlewareForEnv();
   if (postHogRequestContext) app.use(postHogRequestContext);
   const privateHostnameGateEnabled = shouldEnablePrivateHostnameGuard({
     deploymentMode: opts.deploymentMode,
@@ -677,6 +677,7 @@ export async function createApp(
   const agentAvatars = agentAvatarRoutes();
   app.use("/api", agentAvatars.router);
   const workerManager = opts.pluginWorkerManager ?? createPluginWorkerManager();
+  registerDbPluginWorkerManager(db, workerManager);
   app.use("/api/customer-success/v1", customerSuccessRoutes(db, opts.storageService, {
     pluginWorkerManager: workerManager,
   }));
@@ -786,6 +787,7 @@ export async function createApp(
       return true;
     },
     budgetHooks: { cancelWorkForScope: connectionIntentHeartbeat.cancelBudgetScopeWork },
+    pluginWorkerManager: workerManager,
   });
   app.use(chatWebhookRoutes(chatChannels));
   // The instance validates single-use registration state and its trusted
@@ -842,7 +844,6 @@ export async function createApp(
   api.use(boardMutationGuard());
   api.use("/health", health);
   api.use(openApiRoutes({ deploymentMode: opts.deploymentMode }));
-  api.use("/cloud", cloudRoutes());
   api.use(cloudInferenceRoutes(db, cloudTrialInferenceController));
   api.use(onboardingTelemetryRoutes());
   const headlessHeartbeat = heartbeatService(db, { pluginWorkerManager: workerManager });
@@ -865,9 +866,9 @@ export async function createApp(
   api.use(agentChatMessageRoutes(db));
   api.use(builtInAgentRoutes(db));
   api.use(summarySlotRoutes(db));
-  api.use(statusCardRoutes(db));
+  api.use(statusCardRoutes(db, { heartbeat: headlessHeartbeat }));
   api.use(recordRoutes(db, opts.storageService));
-  api.use(coordinationRoutes(db));
+  api.use(coordinationRoutes(db, { heartbeat: headlessHeartbeat }));
   api.use(teamsCatalogRoutes(db));
   // The setup-token login session service. The router builds it and hands it
   // back through the callback below, so the shutdown hook can cancel every live
@@ -937,10 +938,14 @@ export async function createApp(
     // production, so a failed login leaves no log trail.
     log: (line) => logger.info(line),
   });
+  const agentPrewarmCoordinator = createAgentPrewarmCoordinator(db, {
+    pluginWorkerManager: workerManager,
+  });
   api.use(
     agentRoutes(db, {
       chatRunRetries: chatChannels,
       pluginWorkerManager: workerManager,
+      agentPrewarmCoordinator,
       deploymentMode: opts.deploymentMode,
       confidentialProxyAllowlist: setupTokenLoginProxyAllowlist,
       confidentialEdgeTlsTerminated: setupTokenLoginEdgeTlsTerminated,
@@ -1106,7 +1111,7 @@ export async function createApp(
   api.use(decisionModelRoutes(db));
   api.use(agentObservabilityRoutes(db, { deploymentMode: opts.deploymentMode, deploymentExposure: opts.deploymentExposure }));
   api.use(toolTimingRoutes(db));
-  api.use(fastResponseRoutes(db));
+  api.use(fastResponseRoutes(db, { pluginWorkerManager: workerManager }));
   api.use(linkPreviewRoutes(db));
   api.use(promptInjectionPreventionRoutes(db));
   api.use(aiConnectionRoutes(db, { deploymentMode: opts.deploymentMode, deploymentExposure: opts.deploymentExposure, trustedLocalStdioRuntimeHost, pluginWorkerManager: workerManager }));
@@ -1122,12 +1127,6 @@ export async function createApp(
     }),
   );
   api.use(connectionIntentBoardRoutes(db, connectionIntentHeartbeat));
-  api.use(
-    smokeLabRoutes(db, {
-      deploymentMode: opts.deploymentMode,
-      deploymentExposure: opts.deploymentExposure,
-    }),
-  );
   const jobCoordinator = createPluginJobCoordinator({
     db,
     lifecycle,
@@ -1537,7 +1536,7 @@ export async function createApp(
   deliveryWork.register(DELIVERY_QUEUES.scheduledBoardPosts, createScheduledBoardPostsWorker(db).deliveryTask);
   deliveryWork.register(
     DELIVERY_QUEUES.managedChannelPools,
-    createManagedChannelPoolWorker(db, heartbeatService(db)).deliveryTask,
+    createManagedChannelPoolWorker(db, heartbeatService(db, { pluginWorkerManager: workerManager })).deliveryTask,
   );
 
 
@@ -1672,12 +1671,16 @@ export async function createApp(
         // End the avatar worker pool, if a request ever started one, so no
         // render outlives the HTTP teardown.
         await agentAvatars.close();
+        // Signal pre-warming to abort immediately without blocking login-session
+        // lease cleanup if a plugin worker is slow to settle.
+        const prewarmShutdown = agentPrewarmCoordinator.shutdown();
         // Cancel every live setup-token login session and AWAIT the cancellation,
         // so each direct child stops and the server releases each lease before the
         // caller stops the database and the provider. A lease release that
         // fails stays a durable record for the startup reaper.
         await setupTokenLoginService?.shutdown();
         if (serverMetrics) stopServerMetrics(serverMetrics);
+        await prewarmShutdown;
       });
     });
     return appServicesShutdown;

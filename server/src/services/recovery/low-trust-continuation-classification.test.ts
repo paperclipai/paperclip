@@ -56,4 +56,19 @@ describe("low-trust preflight denial continuation", () => {
     // A "system" notice is hidden from the task thread; this one needs the owner.
     expect(notice.metadata.recoveryResponsibility).toBe("user");
   });
+
+  it.each([
+    "paperclip_runner_attachment_staging_not_authorized",
+    "paperclip_runner_attachment_staging_count_denied",
+  ] as const)(
+    "treats %s as non-retryable for continuation recovery",
+    (code) => {
+      expect(continuesAutomatically(failedSetupRun(code) as never)).toBe(false);
+      expect(classifyContinuationFailure(failedSetupRun(code) as never)).toMatchObject({
+        kind: "non_retryable",
+        maxAttempts: 0,
+        errorCode: code,
+      });
+    },
+  );
 });

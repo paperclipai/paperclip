@@ -394,4 +394,30 @@ describe("issuesApi.updateKvLabels", () => {
       if: { step: "fix" },
     });
   });
+
+  it("forwards view=index when listAll is called with projection index", async () => {
+    mockApi.get.mockResolvedValueOnce([]);
+    const controller = new AbortController();
+
+    await issuesApi.listAll(
+      "company-1",
+      {
+        projectId: "project-1",
+        includeRoutineExecutions: true,
+        includeAgentCreatedTasks: true,
+        projection: "index",
+      },
+      { signal: controller.signal },
+    );
+
+    expect(mockApi.get).toHaveBeenCalledTimes(1);
+    const [url, options] = mockApi.get.mock.calls[0]!;
+    expect(url).toContain("/companies/company-1/issues?");
+    const params = new URLSearchParams(String(url).split("?")[1]);
+    expect(params.get("view")).toBe("index");
+    expect(params.get("projectId")).toBe("project-1");
+    expect(params.get("includeRoutineExecutions")).toBe("true");
+    expect(params.get("includeAgentCreatedTasks")).toBe("true");
+    expect(options).toEqual({ signal: controller.signal });
+  });
 });

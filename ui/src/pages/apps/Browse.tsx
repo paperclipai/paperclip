@@ -70,8 +70,8 @@ import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useToast } from "@/context/ToastContext";
 import { queryKeys } from "@/lib/queryKeys";
-import { retryTransientOnly } from "@/lib/query-client";
 import { useConnectivity } from "@/lib/connectivity";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { describeError } from "@/api/errors";
 import { aiConnectionPoolsApi } from "@/api/ai-connection-pools";
 import { toolsApi } from "@/api/tools";
@@ -136,10 +136,11 @@ import {
   type ConnectionOwnerProfile,
 } from "./connection-owner";
 import {
-  AGGREGATOR_WARM_SYNC_INTERVAL_MS,
   aggregatorAppsQueryOptions,
+  aggregatorAppsSyncQueryOptions,
   aggregatorLastCompletedAtMs,
-  isAggregatorSyncFresh,
+  seedAggregatorAppsCache,
+  shouldAutoSyncAggregatorApps,
 } from "./aggregator-apps-query";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
@@ -178,7 +179,6 @@ function createChatPluginRow(slug: string, definition?: AppGalleryDisplayEntry):
 
 export const CATALOG_PAGE_SIZE = 50;
 const BROWSE_QUERY_STALE_TIME_MS = 30_000;
-const aggregatorSyncRetry = retryTransientOnly(0);
 
 const AGGREGATOR_PROVIDERS_BY_IDENTITY: Map<string, Set<AppCatalogAggregator>> = (() => {
   const map = new Map<string, Set<AppCatalogAggregator>>();
@@ -653,43 +653,16 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         && isAggregatorGatewayRelevantToPlugin(connection, pluginKey, openRowSlug, openEntryName)
         && identitySettled
         && accountQuery?.isSuccess === true
-        && data?.discovery.availability === "available"
-        && data.sync.status !== "syncing";
+        && shouldAutoSyncAggregatorApps(data, { passiveBrowse: !pluginKey });
       return enabled ? (aggregatorLastCompletedAtMs(data) ?? 0) : -1;
     }),
   );
-  const aggregatorSyncQueryConfigs = useMemo(() => aggregatorGateways.map((connection, index) => {
-    const completedAtMs = aggregatorSyncReadyMeta[index] ?? -1;
-    const enabled = completedAtMs >= 0;
-    const nowMs = Date.now();
-    const freshCompletedAtMs = completedAtMs > 0 && isAggregatorSyncFresh(completedAtMs, nowMs)
-      ? Math.min(completedAtMs, nowMs)
-      : undefined;
-    const accountsKey = queryKeys.tools.aggregatorApps(connection.id, viewingUserId);
-    return {
-      queryKey: [...accountsKey, "sync"],
-      queryFn: async () => {
-        const cachedAccounts = queryClient.getQueryData<AggregatorAppsResponse>(accountsKey);
-        const latestCompletedAtMs = aggregatorLastCompletedAtMs(cachedAccounts);
-        if (cachedAccounts && isAggregatorSyncFresh(latestCompletedAtMs)) {
-          return cachedAccounts;
-        }
-        const result = await toolsApi.syncAggregatorApps(connection.id);
-        queryClient.setQueryData(accountsKey, result);
-        return result;
-      },
-      enabled,
-      initialData: freshCompletedAtMs !== undefined
-        ? () => queryClient.getQueryData<AggregatorAppsResponse>(accountsKey)
-        : undefined,
-      initialDataUpdatedAt: freshCompletedAtMs,
-      staleTime: AGGREGATOR_WARM_SYNC_INTERVAL_MS,
-      refetchInterval: AGGREGATOR_WARM_SYNC_INTERVAL_MS,
-      refetchOnWindowFocus: false as const,
-      // Every attempt starts an upstream account sync; the 5-minute poll already repeats it, so a backoff retry would only pile syncs on a struggling gateway.
-      retry: aggregatorSyncRetry,
-    };
-  }), [aggregatorGateways, viewingUserId, queryClient, aggregatorSyncReadyMeta]);
+  const aggregatorSyncQueryConfigs = useMemo(() => aggregatorGateways.map((connection, index) =>
+    aggregatorAppsSyncQueryOptions(connection.id, viewingUserId, {
+      completedAtMs: aggregatorSyncReadyMeta[index] ?? -1,
+      queryClient,
+    }),
+  ), [aggregatorGateways, viewingUserId, queryClient, aggregatorSyncReadyMeta]);
   const aggregatorSyncQueries = useQueries({ queries: aggregatorSyncQueryConfigs });
   // `useQueryView` cannot run inside a loop, so the per-gateway state comes from the pure
   // classifier. Only a real failure counts as a load error: a transient blip keeps the
@@ -1119,8 +1092,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const refreshAggregator = useMutation({ mutationFn: async (connectionId: string) => {
     await toolsApi.refreshCatalog(connectionId);
     const result = await toolsApi.syncAggregatorApps(connectionId, true);
-    queryClient.setQueryData(queryKeys.tools.aggregatorApps(connectionId, viewingUserId), result);
-    queryClient.setQueryData([...queryKeys.tools.aggregatorApps(connectionId, viewingUserId), "sync"], result);
+    seedAggregatorAppsCache(queryClient, connectionId, viewingUserId, result);
   } });
   const aggregatorRefreshState = new Map(aggregatorGateways.map((connection, index) => [connection.id,
     aggregatorAccountsQueries[index]?.data?.sync?.status === "syncing" || (refreshAggregator.isPending && refreshAggregator.variables === connection.id),
@@ -1236,24 +1208,11 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     );
   };
 
-  if (!selectedCompanyId) {
-    return (
-      <div className="p-6 text-sm text-muted-foreground">
-        Select an organization to manage connectors.
-      </div>
-    );
-  }
-
   const catalogViews = [galleryView, applicationsView, connectionsView, chatEndpointsView];
   const galleryLoading = galleryQuery.isLoading || galleryView.kind === "reconnecting";
   const accountQueriesLoading =
-    applicationsQuery.isLoading ||
-    connectionsQuery.isLoading ||
-    chatEndpointsQuery.isLoading ||
-    applicationsView.kind === "reconnecting" ||
-    connectionsView.kind === "reconnecting" ||
-    chatEndpointsView.kind === "reconnecting";
-  // Only a real failure shows the notice; loaded connectors stay through a transient refetch failure.
+    applicationsQuery.isLoading || connectionsQuery.isLoading || chatEndpointsQuery.isLoading ||
+    applicationsView.kind === "reconnecting" || connectionsView.kind === "reconnecting" || chatEndpointsView.kind === "reconnecting";
   const loadFailure = catalogViews.find((view) => view.kind === "error");
   const loadFailed = loadFailure !== undefined;
   const nothingMatches = visibleRows.length === 0 && !showAssistantConnection;
@@ -1264,6 +1223,11 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       (Boolean(pluginKey) && !openRow) ||
       (!pluginKey && nothingMatches)
     ));
+  usePageContentReady(!selectedCompanyId || (!galleryLoading && (!loading || galleryView.kind === "error")), null, { enabled: Boolean(selectedCompanyId) });
+
+  if (!selectedCompanyId) {
+    return <div className="p-6 text-sm text-muted-foreground">Select an organization to manage connectors.</div>;
+  }
 
   return (
     <div ref={catalogTop} className="mx-auto w-full max-w-6xl space-y-8 pb-12">

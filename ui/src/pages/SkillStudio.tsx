@@ -4,32 +4,11 @@ import { interactionReadinessRefetchInterval } from "@/lib/issue-thread-interact
 import { SkillBinaryFile } from "../components/SkillBinaryFile";
 import { SkillSourceProvenance } from "../components/SkillSourceProvenance";
 import { AgentIdentity } from "@/components/AgentIdentity";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  AlertTriangle,
-  ArrowLeft,
-  ChevronDown,
-  ChevronRight,
-  Clock,
-  Copy,
-  FileCode,
-  FilePlus,
-  FileText,
-  FolderMinus,
-  FolderPlus,
-  FlaskConical,
-  GitFork,
-  History,
-  MoreHorizontal,
-  Pencil,
-  Play,
-  Plus,
-  RotateCcw,
-  Share2,
-  Trash2,
-} from "lucide-react";
+import { AlertTriangle, ArrowLeft, ChevronDown, ChevronRight, Clock, Copy, FileCode, FilePlus, FileText, FolderMinus, FolderPlus, FlaskConical, GitFork, History, MoreHorizontal, Pencil, Play, Plus, RotateCcw, Share2, Trash2 } from "lucide-react";
 import type {
   Agent,
   CompanySkillDetail,
@@ -134,7 +113,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { FileTree, buildFileTree, type FileTreeNode } from "@/components/FileTree";
-import { MarkdownEditor } from "@/components/MarkdownEditor";
+import { LazyMarkdownEditor as MarkdownEditor } from "@/components/LazyMarkdownEditor";
 import { FrontmatterPanel } from "@/components/FrontmatterPanel";
 import { joinFrontmatterBlock, splitFrontmatterBlock } from "@paperclipai/shared";
 import { MarkdownBody } from "@/components/MarkdownBody";
@@ -283,7 +262,7 @@ export function SkillStudio() {
   const { skillId = "" } = useParams<{ skillId: string }>();
   const location = useLocation();
   const [searchParams] = useSearchParams();
-  const { selectedCompanyId } = useCompany();
+  const { selectedCompanyId, loading: companiesLoading } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const navigate = useNavigate();
   const companyId = selectedCompanyId ?? "";
@@ -314,7 +293,14 @@ export function SkillStudio() {
     queryFn: () => companySkillsApi.detail(companyId, forkFromSkillId!),
     enabled: Boolean(companyId && forkFromSkillId),
   });
+  const forkDetailView = useQueryView(forkDetailQuery);
   const skill = detailQuery.data ?? null;
+  const studioReady = !companyId
+    ? !companiesLoading
+    : isCreateMode
+      ? !forkFromSkillId || isQueryViewSettled(forkDetailView.kind)
+      : isQueryViewSettled(detailView.kind);
+  usePageContentReady(studioReady, null, { enabled: !companyId || isCreateMode || Boolean(skillId) });
 
   useEffect(() => {
     setBreadcrumbs(
@@ -355,8 +341,8 @@ export function SkillStudio() {
         forkFromSkillId={forkFromSkillId}
         folderId={newSkillFolderId}
         forkSkill={forkDetailQuery.data ?? null}
-        forkLoading={forkDetailQuery.isLoading}
-        forkError={forkDetailQuery.isError}
+        forkLoading={Boolean(forkFromSkillId) && !isQueryViewSettled(forkDetailView.kind)}
+        forkError={forkDetailView.kind === "error"}
         onSelectSkill={(nextSkillId) => navigate(skillStudioRoute(nextSkillId))}
       />
     );
@@ -380,7 +366,7 @@ export function SkillStudio() {
     return (
       <QueryErrorState
         size="page"
-        error={detailQuery.error}
+        error={detailView.error}
         action="load this skill"
         onRetry={detailView.retry}
         retrying={detailView.isFetching}
@@ -792,6 +778,8 @@ function StudioLanding({
     queryFn: () => companySkillsApi.list(companyId, { sort: "recent", include: ["lastEditor"] }),
     enabled: Boolean(companyId),
   });
+  const recentView = useQueryView(recentQuery);
+  usePageContentReady(isQueryViewSettled(recentView.kind));
   const recentSkills = recentQuery.data ?? [];
 
   const visited = useMemo(
@@ -804,11 +792,14 @@ function StudioLanding({
   );
 
   // No skills at all (or still loading) -> today's empty/loading fallback.
+  if (recentView.kind === "error" && recentSkills.length === 0) {
+    return <QueryErrorState size="page" error={recentView.error} action="load recent skills" onRetry={recentView.retry} retrying={recentView.isFetching} />;
+  }
   if (recentSkills.length === 0) {
     return (
       <StudioEmptyState
         skills={skills}
-        skillsLoading={skillsLoading || recentQuery.isLoading}
+        skillsLoading={!isQueryViewSettled(recentView.kind)}
         onSelectSkill={onSelectSkill}
         onCreateNew={onCreateNew}
       />
@@ -1336,6 +1327,8 @@ function SkillPane({
     queryFn: () => companySkillsApi.file(companyId, skillId, selectedFile),
     enabled: Boolean(companyId && skillId && selectedFile),
   });
+  const fileView = useQueryView(fileQuery);
+  usePageContentReady(paths.length === 0 || isQueryViewSettled(fileView.kind));
 
   useEffect(() => {
     if (fileQuery.data) {
@@ -1619,7 +1612,9 @@ function SkillPane({
           onPasteCapture={markBodyInteracted}
           onPointerDownCapture={markBodyInteracted}
         >
-          {fileQuery.data?.encoding === "base64" ? <SkillBinaryFile file={fileQuery.data} /> : isMarkdown && markdownBlock ? (
+          {fileView.kind === "error" ? (
+            <QueryErrorState size="panel" error={fileView.error} action="load this file" onRetry={fileView.retry} retrying={fileView.isFetching} />
+          ) : fileQuery.data?.encoding === "base64" ? <SkillBinaryFile file={fileQuery.data} /> : isMarkdown && markdownBlock ? (
             <MarkdownEditor
               key={`body:${selectedFile}`}
               value={markdownBlock.body}

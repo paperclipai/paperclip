@@ -38,7 +38,6 @@ vi.mock("./components/ProductionLayout", async () => {
   return { ProductionLayout: () => <Outlet /> };
 });
 
-vi.mock("./components/PageLoadTracker", () => ({ PageLoadTracker: () => null }));
 vi.mock("./components/OnboardingWizardVariant", () => ({
   OnboardingWizardVariant: () => null,
 }));

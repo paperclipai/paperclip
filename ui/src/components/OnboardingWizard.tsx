@@ -9,6 +9,7 @@ import { agentComputerAwaitsHire, agentComputerHostsLogin, useAgentComputerLogin
 import { agentHarnessType, agentRunner, ANTIGRAVITY_GENERATED_MODEL_CATALOG, parseManagedAiHarnessChoiceId } from "@paperclipai/shared";
 import { PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
 import { adaptersApi, type AdapterInfo } from "../api/adapters";
+import { useAgentPrewarm } from "../hooks/useAgentPrewarm";
 import { healthApi } from "@/api/health";
 import { authApi } from "@/api/auth";
 import { cloudInferenceApi } from "@/api/cloud-inference";
@@ -76,6 +77,7 @@ import { agentsApi } from "../api/agents";
 import { approvalsApi } from "../api/approvals";
 import { agentChatsApi } from "../api/agentChats";
 import { environmentsApi } from "../api/environments";
+import { companyEnvironmentsQuery } from "../lib/company-environments-query";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import {
   resolveAdapterTestEnvironmentId,
@@ -567,6 +569,12 @@ function OnboardingWizardInner({
     string | null
   >((saved?.createdCompanyPrefix as string) ?? null);
   const [createdAgentId, setCreatedAgentId] = useState<string | null>((saved?.createdAgentId as string) ?? null);
+  useAgentPrewarm({
+    agentId: createdAgentId,
+    companyId: createdCompanyId,
+    source: "onboarding",
+    enabled: effectiveOnboardingOpen && Boolean(createdAgentId),
+  });
   const [setupAgentId, setSetupAgentId] = useState<string | null>((saved?.setupAgentId as string) ?? null);
   const [setupPrepared, setSetupPrepared] = useState(false);
   const [setupError, setSetupError] = useState(false);
@@ -799,13 +807,12 @@ function OnboardingWizardInner({
   // managed-sandbox-only redirect (see AgentConfigForm.tsx:618-640). A render
   // must not throw, so a resolver error yields no login environment rather
   // than an error boundary.
-  const { data: loginEnvironmentList = [], isSuccess: loginEnvironmentsReady, isFetching: loginEnvironmentsFetching, isError: loginEnvironmentsFailed, refetch: refetchLoginEnvironments } = useQuery({
-    queryKey: createdCompanyId
-      ? queryKeys.environments.list(createdCompanyId)
-      : ["environments", "none"],
-    queryFn: () => environmentsApi.list(createdCompanyId!),
-    enabled: Boolean(createdCompanyId) && effectiveOnboardingOpen && step === 4,
-  });
+  const { data: loginEnvironmentList = [], isSuccess: loginEnvironmentsReady, isFetching: loginEnvironmentsFetching, isError: loginEnvironmentsFailed, refetch: refetchLoginEnvironments } = useQuery(
+    companyEnvironmentsQuery(createdCompanyId, {
+      enabled: effectiveOnboardingOpen && step === 4,
+      refetchOnWindowFocus: true,
+    }),
+  );
   const { data: instanceSettingsForLogin, isSuccess: loginSettingsReady, isFetching: loginSettingsFetching, isError: loginSettingsFailed, refetch: refetchLoginSettings } = useQuery({
     queryKey: queryKeys.instance.settings,
     queryFn: () => instanceSettingsApi.get(),
@@ -1824,10 +1831,7 @@ function OnboardingWizardInner({
         let managedSandboxOnly: boolean;
         try {
           const [list, generalSettings, experimentalSettings] = await Promise.all([
-            queryClient.ensureQueryData({
-              queryKey: queryKeys.environments.list(createdCompanyId),
-              queryFn: () => environmentsApi.list(createdCompanyId),
-            }),
+            queryClient.ensureQueryData(companyEnvironmentsQuery(createdCompanyId)),
             queryClient.ensureQueryData({
               queryKey: queryKeys.instance.settings,
               queryFn: () => instanceSettingsApi.get(),

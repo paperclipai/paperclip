@@ -4,7 +4,8 @@ import { Link, useLocation, useNavigate, useParams } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { isUuidLike, type ProjectWorkspace } from "@paperclipai/shared";
 import { ArrowLeft, Check, ExternalLink, Loader2, Sparkles } from "lucide-react";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
@@ -244,7 +245,7 @@ export function ProjectWorkspaceDetail() {
     projectId: string;
     workspaceId: string;
   }>();
-  const { companies, selectedCompanyId, setSelectedCompanyId } = useCompany();
+  const { companies, selectedCompanyId, setSelectedCompanyId, loading: companiesLoading } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const location = useLocation();
   const navigate = useNavigate();
@@ -282,7 +283,8 @@ export function ProjectWorkspaceDetail() {
   const isDirty = Boolean(form && initialState && JSON.stringify(form) !== JSON.stringify(initialState));
   const {
     slots: pluginDetailSlots,
-    isLoading: pluginDetailSlotsLoading,
+    isDiscoveryLoading: pluginDetailSlotsDiscoveryLoading,
+    isSlotLoading: isPluginDetailSlotLoading,
     errorMessage: pluginDetailSlotsError,
   } = usePluginSlots({
     slotTypes: ["detailTab"],
@@ -303,6 +305,18 @@ export function ProjectWorkspaceDetail() {
     () => orderProjectWorkspaceTabItems([...PROJECT_WORKSPACE_BASE_TAB_ITEMS, ...pluginTabItems]),
     [pluginTabItems],
   );
+
+  const activePluginTab = pluginTabItems.find((item) => item.value === activeTab) ?? null;
+  const projectReady = canFetchProject
+    ? isQueryViewSettled(projectView.kind)
+    : !companiesLoading;
+  const pluginTabReady =
+    !isProjectWorkspacePluginTab(activeTab)
+    || !project
+    || !workspace
+    || Boolean(pluginDetailSlotsError)
+    || (!pluginDetailSlotsDiscoveryLoading && (!activePluginTab || !isPluginDetailSlotLoading(activePluginTab.slot.pluginId)));
+  usePageContentReady(projectReady && pluginTabReady);
 
   useEffect(() => {
     if (!project?.companyId || project.companyId === selectedCompanyId) return;
@@ -392,7 +406,7 @@ export function ProjectWorkspaceDetail() {
     return (
       <QueryErrorState
         size="page"
-        error={projectQuery.error}
+        error={projectView.error}
         action="load this workspace"
         onRetry={projectView.retry}
         retrying={projectView.isFetching}
@@ -433,7 +447,6 @@ export function ProjectWorkspaceDetail() {
     }
     navigate(workspacePath);
   };
-  const activePluginTab = pluginTabItems.find((item) => item.value === activeTab) ?? null;
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
@@ -747,7 +760,7 @@ export function ProjectWorkspaceDetail() {
             }}
             missingBehavior="placeholder"
           />
-        ) : pluginDetailSlotsLoading || pluginDetailSlotsError ? (
+        ) : pluginDetailSlotsDiscoveryLoading || pluginDetailSlotsError ? (
           <div className="rounded-lg border border-dashed border-border bg-background px-4 py-8 text-sm text-muted-foreground">
             {pluginDetailSlotsError ? pluginDetailSlotsError : "Loading workspace plugin..."}
           </div>

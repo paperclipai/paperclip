@@ -42,9 +42,10 @@ export function useCoordinatorChatTaskHandoffs(issueId: string | null, conversat
   const queryClient = useQueryClient();
   const canonicalIssueId = resolveCanonicalIssueId(queryClient, issueId);
   const { enabled, userId } = useCoordinatorWorkspaceEnabled();
+  const active = enabled && !!canonicalIssueId && !!userId && conversationMode;
   const query = useInfiniteQuery({
     queryKey: ["issues", "chat-handoffs", canonicalIssueId, userId],
-    enabled: enabled && !!canonicalIssueId && !!userId && conversationMode,
+    enabled: active,
     staleTime: COORDINATOR_CHAT_PROJECTION_STALE_TIME_MS,
     refetchOnWindowFocus: false,
     initialPageParam: null as string | null,
@@ -61,7 +62,7 @@ export function useCoordinatorChatTaskHandoffs(issueId: string | null, conversat
     if (!enabled || !conversationMode || accessUnavailable) return [];
     return [...new Map((query.data?.pages ?? []).flatMap(page => page.items).map(item => [item.id, item])).values()];
   }, [enabled, conversationMode, query.data, accessUnavailable]);
-  return { ...query, handoffs, enabled: enabled && conversationMode };
+  return { ...query, handoffs, enabled: active };
 }
 
 export function standaloneChatHandoffs(handoffs: ConversationTaskHandoff[], interactions: IssueThreadInteraction[]) {

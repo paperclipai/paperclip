@@ -22,7 +22,7 @@
     },
     {
       "path": "rules/prefer-plugins-over-core.mdc",
-      "description": "Default to plugins instead of Core for deployment-specific, hosted-only, vendor-specific, or optional integrations, adding only minimal generic host contracts to Core when needed."
+      "description": "Build paperclip-cloud (hosted-only, deployment-specific, or internal QA) capabilities as plugins instead of Core, adding only minimal generic host contracts to Core when needed; general-purpose integrations may live in Core."
     },
     {
       "path": "rules/feature-map-scope.mdc",
@@ -62,10 +62,11 @@
     },
     {
       "path": "rules/database-migration-snapshots.mdc",
-      "description": "Snapshot retention requirements for migration generation, rebases, and review; preserve SQL migrations and journal history.",
+      "description": "Snapshot retention, online non-blocking and retry-safe migration DDL, and shared-table index prefix/predicate safety.",
       "scope": [
         "packages/db/src/schema/**",
         "packages/db/src/migrations/**",
+        "packages/db/src/client.ts",
         "packages/db/package.json",
         "packages/db/drizzle.config.ts"
       ]
@@ -168,13 +169,37 @@
     },
     {
       "path": "rules/test-budget.mdc",
-      "description": "CI test budget: prevent unbudgeted real-clock sleeps >1s, historical SQL migration test sprawl, brittle static prose-grep tests, and tiny standalone embedded-Postgres files while keeping core invariants on PRs.",
+      "description": "CI test budget and signal quality: prevent unbudgeted sleeps >1s, historical SQL migration test sprawl, brittle prose-grep tests, tiny standalone embedded-Postgres files, vacuous absence assertions, unverified planner overrides outside EXPLAIN helpers, and leaked session state while keeping core invariants on PRs.",
       "scope": [
         "packages/db/src/**/*.test.ts",
         "server/src/**/*.test.ts",
         "ui/src/**/*.test.ts",
         "ui/src/**/*.test.tsx",
         "tests/e2e/**/*.spec.ts"
+      ]
+    },
+    {
+      "path": "rules/ui-page-data-and-assets.mdc",
+      "description": "UI page data-fetching, cache coherence, live-reconcile alignment, lean list projections, sized media thumbnails, and bounded DOM rendering.",
+      "scope": [
+        "ui/src/**/*.tsx",
+        "ui/src/**/*.ts"
+      ]
+    },
+    {
+      "path": "rules/server-query-performance.mdc",
+      "description": "API and SQL query performance: set-based batched lookups, overlapped read waves preserving auth and mutation ordering, sargable generic-plan-safe predicates, deferred TOAST access, and statement-metered tests.",
+      "scope": [
+        "server/src/**",
+        "packages/db/src/**"
+      ]
+    },
+    {
+      "path": "rules/caching-and-concurrency.mdc",
+      "description": "Live entrypoint reachability, cross-module writer invalidation when caching, concealed-404 vs request-scoped 401/403 access preservation, safe promise settlement, and deterministic side effects under concurrency.",
+      "scope": [
+        "ui/src/**",
+        "server/src/**"
       ]
     }
   ]

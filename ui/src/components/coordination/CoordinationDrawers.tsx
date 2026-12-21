@@ -724,6 +724,7 @@ export function RecordCoordinationDrawerContent({
       onLinkTask={mutations.linkTask}
       onUnlinkTask={mutations.unlinkTask}
       onSaveDocumentBody={mutations.saveDocumentBody}
+      onPromoteRecord={mutations.promoteRecord}
       onToggleArchive={mutations.toggleArchive}
     />
   );

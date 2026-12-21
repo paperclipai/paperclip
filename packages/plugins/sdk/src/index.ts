@@ -164,6 +164,8 @@ export type {
   ExecuteToolParams,
   ListConnectorToolsParams,
   ListConnectorToolsResult,
+  PluginAvailabilityNotice,
+  PluginAvailabilityNotifyResult,
   PluginExternalObjectUrlCandidate,
   PluginExternalObjectSourceContext,
   DetectExternalObjectsParams,
@@ -316,6 +318,7 @@ export type {
   ConnectorToolRunContext,
   PluginMetricsClient,
   PluginTelemetryClient,
+  TelemetryPluginEvent,
   PluginLogger,
   PluginTracer,
   PluginSpan,
@@ -507,6 +510,8 @@ export type {
   AiConnectionRouterSelection,
   AiProviderCatalogModel,
   AiProviderCatalogResult,
+  AiProviderFastResponseRequest,
+  AiProviderFastResponseResult,
   AiProviderPluginDescriptor,
   AiProviderPluginHarness,
   AiProviderPluginProtocol,
@@ -520,6 +525,7 @@ export { MAX_ENVIRONMENT_TASK_FILE_BYTES, ENVIRONMENT_TASK_AUTH_FILE_PROVIDERS, 
 export type { PluginEnvironmentTaskOperation, PluginEnvironmentTaskParams, PluginEnvironmentTaskResult, PluginEnvironmentTaskCredential, PluginEnvironmentTaskAuthFileProvider, PluginEnvironmentTaskCredentialProvider, PluginEnvironmentTaskConfiguredEnvironment, PluginEnvironmentTaskExecutionContext } from "./environment-tasks.js";
 export type { AgentLifecycleRequest, AgentLifecycleResult } from "@paperclipai/shared";
 
-export type { PluginEnvironmentRunnerLaunchRequirements, PluginEnvironmentPreparedLaunch } from "./environment-tasks.js";
+export { environmentTaskAssetsSchema } from "./environment-tasks.js";
+export type { PluginEnvironmentTaskAssets, PluginEnvironmentRunnerLaunchRequirements, PluginEnvironmentPreparedLaunch } from "./environment-tasks.js";
 
 export * from "./workspace-provider.js";

@@ -5,7 +5,12 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "../services/bundled-plugins.js";
 import { distributionBundleDigest } from "../services/distribution-plugin-catalog.js";
 import { MANAGED_CONFIG_ENV_KEY } from "../services/managed-config.js";
-import { managedPluginEnabledCompanies, managedPluginWorkerEnvGrant } from "../services/managed-plugin-worker-env.js";
+import {
+  isManagedAutoInstalledPlugin,
+  isManagedPluginEnabledForCompany,
+  managedPluginEnabledCompanies,
+  managedPluginWorkerEnvGrant,
+} from "../services/managed-plugin-worker-env.js";
 
 describe("managed plugin grants", () => {
   const pluginKey = "paperclip.daytona-sandbox-provider";
@@ -62,5 +67,63 @@ describe("managed plugin grants", () => {
     const enabled = env({ autoInstall: ["constructor"], workerEnv: {}, enabledCompanies: { constructor: [companyId] } });
     expect(managedPluginEnabledCompanies("example.extension", enabled)).toEqual([companyId]);
     expect(managedPluginWorkerEnvGrant("example.extension", enabled)).toEqual([]);
+  });
+
+  it("identifies auto-installed managed plugins and scopes company authorization to enabledCompanies when narrowed", async () => {
+    const otherCompanyId = "11111111-2222-4333-8444-555555555555";
+    await distributionPlugin("paperclip-ai", "paperclip-cloud.plugin-paperclip-ai");
+
+    const instanceWide = env({ autoInstall: ["paperclip-ai"] });
+    expect(isManagedAutoInstalledPlugin("paperclip-cloud.plugin-paperclip-ai", instanceWide)).toBe(true);
+    expect(isManagedAutoInstalledPlugin("thirdparty.untrusted", instanceWide)).toBe(false);
+    expect(isManagedPluginEnabledForCompany("paperclip-cloud.plugin-paperclip-ai", companyId, instanceWide)).toBe(true);
+    expect(isManagedPluginEnabledForCompany("paperclip-cloud.plugin-paperclip-ai", otherCompanyId, instanceWide)).toBe(true);
+    expect(isManagedPluginEnabledForCompany("thirdparty.untrusted", companyId, instanceWide)).toBe(false);
+
+    const narrowed = env({
+      autoInstall: ["paperclip-ai"],
+      enabledCompanies: { "paperclip-ai": [companyId] },
+    });
+    expect(isManagedAutoInstalledPlugin("paperclip-cloud.plugin-paperclip-ai", narrowed)).toBe(true);
+    expect(isManagedPluginEnabledForCompany("paperclip-cloud.plugin-paperclip-ai", companyId, narrowed)).toBe(true);
+    expect(isManagedPluginEnabledForCompany("paperclip-cloud.plugin-paperclip-ai", otherCompanyId, narrowed)).toBe(false);
+
+    expect(isManagedAutoInstalledPlugin("paperclip-cloud.plugin-paperclip-ai", { [BUNDLED_CATALOG_ROOT_ENV_VAR]: root })).toBe(false);
+    expect(isManagedPluginEnabledForCompany("paperclip-cloud.plugin-paperclip-ai", companyId, { [BUNDLED_CATALOG_ROOT_ENV_VAR]: root })).toBe(false);
+  });
+
+  it("allows autoInstall plugins without enabledCompanies and restricts when enabledCompanies is set", async () => {
+    const otherCompanyId = "11111111-1111-4111-8111-111111111111";
+    await distributionPlugin("account", "paperclip-cloud.plugin-account");
+
+    // Self-hosted: always false.
+    expect(
+      isManagedPluginEnabledForCompany("paperclip-cloud.plugin-account", companyId, {
+        [BUNDLED_CATALOG_ROOT_ENV_VAR]: root,
+      }),
+    ).toBe(false);
+
+    // autoInstall without enabledCompanies: enabled for any company, third-party excluded.
+    const autoInstallOnly = env({ autoInstall: ["account"] });
+    expect(isManagedPluginEnabledForCompany("paperclip-cloud.plugin-account", companyId, autoInstallOnly)).toBe(true);
+    expect(isManagedPluginEnabledForCompany("paperclip-cloud.plugin-account", otherCompanyId, autoInstallOnly)).toBe(true);
+    expect(isManagedPluginEnabledForCompany("example.third-party", companyId, autoInstallOnly)).toBe(false);
+
+    // Narrower enabledCompanies on another plugin does not restrict account; restricts daytona.
+    const restrictedOther = env({
+      autoInstall: ["account", "daytona"],
+      enabledCompanies: { daytona: [companyId] },
+    });
+    expect(isManagedPluginEnabledForCompany("paperclip-cloud.plugin-account", otherCompanyId, restrictedOther)).toBe(true);
+    expect(isManagedPluginEnabledForCompany(pluginKey, companyId, restrictedOther)).toBe(true);
+    expect(isManagedPluginEnabledForCompany(pluginKey, otherCompanyId, restrictedOther)).toBe(false);
+
+    // Narrower enabledCompanies on account itself restricts it to listed companies.
+    const restrictedAccount = env({
+      autoInstall: ["account"],
+      enabledCompanies: { account: [companyId] },
+    });
+    expect(isManagedPluginEnabledForCompany("paperclip-cloud.plugin-account", companyId, restrictedAccount)).toBe(true);
+    expect(isManagedPluginEnabledForCompany("paperclip-cloud.plugin-account", otherCompanyId, restrictedAccount)).toBe(false);
   });
 });
