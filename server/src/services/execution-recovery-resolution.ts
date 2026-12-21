@@ -184,11 +184,19 @@ async function validateExecutionReconciliationInScope(
   const repairOnly = input.workspaceRepairOnly === true && retainedWorkspace;
   const terminalRepairSource = ["failed", "interrupted", "timed_out", "cancelled"].includes(run?.status ?? "") ||
     (repairOnly && run?.runtimeMode === "legacy" && run.status === "succeeded");
+  // Allow explicit board reconciliation of a previous assignee's stopped legacy
+  // run after reassignment, while keeping every stop, lease, and process check below.
+  const stoppedLegacyFromPreviousOwner =
+    !input.controllerContainment &&
+    run?.runtimeMode === "legacy" &&
+    ["failed", "interrupted", "timed_out", "cancelled"].includes(run.status) &&
+    task?.assigneeAgentId === agentId &&
+    run.agentId !== agentId;
   if (
     (input.workspaceRepairOnly && !retainedWorkspace) ||
     !run ||
     !task ||
-    (!repairOnly && (task.assigneeAgentId !== agentId || (run.agentId !== agentId && !isCurrentReviewer))) ||
+    (!repairOnly && (task.assigneeAgentId !== agentId || (run.agentId !== agentId && !isCurrentReviewer && !stoppedLegacyFromPreviousOwner))) ||
     (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== issueId ||
     !terminalRepairSource
   ) {
