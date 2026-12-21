@@ -789,6 +789,15 @@ export interface PaperclipPluginManifestV1 {
   aiConnectionRouter?: { name: string; description: string };
   /** Opt into the native AI Connections catalog and dynamic runtime auth for a plugin-managed AI provider. */
   aiProvider?: import("../ai-provider-plugin.js").AiProviderPluginDescriptor;
+  /**
+   * Optional webhook broker channel declaration. Requires `webhooks.broker.provide`.
+   * The plugin acts only as an untrusted transport/crypto broker; Core always
+   * performs canonical provider byte/signature verification, DB delivery
+   * idempotency, and DB-only idle-wake checks.
+   */
+  webhookBroker?: {
+    channels?: import("../constants.js").WebhookBrokerChannel[];
+  };
   /** Entrypoint paths relative to the package root. */
   entrypoints: {
     /** Path to the worker entrypoint (required). */

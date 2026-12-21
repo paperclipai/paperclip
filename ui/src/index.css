@@ -6124,9 +6124,14 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 :where([data-ui-refresh]) .paperclip-task-chat-composer {
   background-color: var(--composer-surface);
 }
-:where([data-ui-refresh]) .paperclip-task-chat-composer:has([contenteditable]:focus-visible) {
+:where([data-ui-refresh]) .paperclip-task-chat-composer:not([data-new-issue-body] *):has([contenteditable]:focus-visible),
+:where([data-ui-refresh]) [data-new-issue-body][data-editor-tab-focus] .paperclip-task-chat-composer {
   outline: var(--focus-ring-stroke-width) solid var(--ring);
   outline-offset: calc(-1 * var(--focus-ring-stroke-width));
+}
+:where([data-ui-refresh]) [data-new-issue-body][data-editor-tab-focus] .paperclip-task-chat-composer {
+  position: relative;
+  z-index: 1;
 }
 .coordinator-workspace [cmdk-root] { height: auto; flex: none; }
 .coordinator-workspace [cmdk-list] { flex: none; }

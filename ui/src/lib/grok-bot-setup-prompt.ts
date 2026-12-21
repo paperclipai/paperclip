@@ -5,7 +5,7 @@ export function buildGrokAccessPrompt(resourceUrl: string, botName: string) {
   return `Connect this Grok Bot (${botName}) to Paperclip using a custom remote MCP plugin:
 ${resourceUrl}
 
-Use OAuth. Complete authorization in the Paperclip browser page. I will enter the one-use pairing code there and check the company and agent before approving. Do not ask me to put that code or any Paperclip credentials in chat. Reuse a plugin for this exact URL if it already exists. After authorization, call paperclip_grok_inbox with {"after":0} to verify the tools are available. This is a persistent agent connection; Grok plugins are account-wide.
+Use OAuth with the paperclip:agent and offline_access scopes so the connection can renew. Complete authorization in the Paperclip browser page. I will enter the one-use pairing code there and check the company and agent before approving. Do not ask me to put that code or any Paperclip credentials in chat. Reuse a plugin for this exact URL if it already exists. After authorization, call paperclip_grok_inbox with {"after":0} to verify the tools are available. This is a persistent agent connection. Grok plugins are account-wide.
 
 ${GROK_BOT_AGENT_TOOL_GUIDANCE}`;
 }

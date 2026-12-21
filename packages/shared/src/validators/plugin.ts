@@ -4,6 +4,7 @@ import {
   PLUGIN_STATUSES,
   PLUGIN_CATEGORIES,
   PLUGIN_CAPABILITIES,
+  WEBHOOK_BROKER_CHANNELS,
   PLUGIN_UI_SLOT_TYPES,
   PLUGIN_UI_SLOT_ENTITY_TYPES,
   PLUGIN_RESERVED_COMPANY_ROUTE_SEGMENTS,
@@ -878,6 +879,9 @@ export const pluginManifestV1Schema = z.object({
   resourceLifecycle: z.array(z.enum(["agent", "project", "agent_runtime"])).min(1).max(3).optional(),
   aiConnectionRouter: z.object({ name: z.string().trim().min(1).max(100), description: z.string().trim().min(1).max(500) }).strict().optional(),
   aiProvider: aiProviderPluginDescriptorSchema.optional(),
+  webhookBroker: z.object({
+    channels: z.array(z.enum(WEBHOOK_BROKER_CHANNELS)).min(1).max(WEBHOOK_BROKER_CHANNELS.length).optional(),
+  }).strict().optional(),
   entrypoints: z.object({
     worker: z.string().min(1),
     ui: z.string().min(1).optional(),
@@ -956,6 +960,24 @@ export const pluginManifestV1Schema = z.object({
   }
   if (manifest.aiProvider && !manifest.capabilities.includes("ai.providers.provide")) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "ai.providers.provide is required for aiProvider", path: ["capabilities"] });
+  }
+  if (manifest.webhookBroker) {
+    if (!manifest.capabilities.includes("webhooks.broker.provide")) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Capability 'webhooks.broker.provide' is required when webhookBroker is declared",
+        path: ["capabilities"],
+      });
+    }
+    const channels = manifest.webhookBroker.channels ?? [];
+    const duplicateChannels = channels.filter((channel, index) => channels.indexOf(channel) !== index);
+    if (duplicateChannels.length > 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Duplicate webhookBroker channels: ${[...new Set(duplicateChannels)].join(", ")}`,
+        path: ["webhookBroker", "channels"],
+      });
+    }
   }
 
   // Connector types require connectors.provide. A plugin app only adds a

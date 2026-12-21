@@ -214,6 +214,7 @@ const FEATURE_CAPABILITIES: Record<string, PluginCapability> = {
   apps: "connectors.provide",
   jobs: "jobs.schedule",
   webhooks: "webhooks.receive",
+  webhookBroker: "webhooks.broker.provide",
   database: "database.namespace.migrate",
   environmentDrivers: "environment.drivers.register",
   workspaceProvider: "workspaces.manage",
