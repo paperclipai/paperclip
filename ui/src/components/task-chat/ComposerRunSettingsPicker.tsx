@@ -174,8 +174,9 @@ export function ComposerRunSettingsPicker({
     : catalogIds;
   const choices = composerEfforts(agent, model, knownEffortModels);
   const effort = selected.effort && choices.includes(selected.effort) ? selected.effort : null;
-  const agentEffort = readComposerRunSettings({ adapterConfig: agent?.adapterConfig }, agent?.adapterType).effort;
-  const defaultEffort = agentEffort && choices.includes(agentEffort) ? agentEffort : null;
+  const agentSettings = readComposerRunSettings({ adapterConfig: agent?.adapterConfig }, agent?.adapterType);
+  const keepsAgentEffort = agent?.adapterType !== "paperclip_runner" || !selected.model || selected.model === agentSettings.model;
+  const defaultEffort = keepsAgentEffort && agentSettings.effort && choices.includes(agentSettings.effort) ? agentSettings.effort : null;
   const shownEffort = effort ?? defaultEffort;
   const effortIndex = shownEffort ? choices.indexOf(shownEffort) + 1 : 0;
   const effortMin = defaultEffort ? 1 : 0;
