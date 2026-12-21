@@ -1,4 +1,4 @@
-import { spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -102,23 +102,36 @@ function claudeSandboxEnvironmentRoots(environment: NodeJS.ProcessEnv, readOnly:
   };
 }
 
-let sandboxProbed = false;
-
-/** Why bubblewrap cannot start this sandbox here, or null once it has. */
-function sandboxUnavailableReason(): string | null {
-  if (sandboxProbed) return null;
+async function probeSandbox(): Promise<string | null> {
   if (!existsSync(BWRAP_PATH)) return "Claude on the Paperclip Runner requires bubblewrap (/usr/bin/bwrap) on Linux";
-  const probe = spawnSync(BWRAP_PATH, [...SANDBOX_FLAGS, ...bindArgs("--ro-bind", SYSTEM_READ_PATHS), "--", "/usr/bin/true"],
-    { encoding: "utf8", timeout: 10_000 });
-  if (probe.status === 0) {
-    sandboxProbed = true;
-    return null;
-  }
+  const probe = await new Promise<{ status: number | null; stderr: string; error?: Error }>((resolve) => {
+    const child = spawn(BWRAP_PATH, [...SANDBOX_FLAGS, ...bindArgs("--ro-bind", SYSTEM_READ_PATHS), "--", "/usr/bin/true"],
+      { stdio: ["ignore", "ignore", "pipe"], timeout: 10_000 });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.once("error", (error) => resolve({ status: null, stderr, error }));
+    child.once("close", (status) => resolve({ status, stderr }));
+  });
+  if (probe.status === 0) return null;
   return `bubblewrap cannot start the Claude sandbox here: ${(probe.stderr || probe.error?.message || `exit ${probe.status}`).trim()}`;
 }
 
-export function claudeSandboxAvailable(): boolean {
-  return sandboxUnavailableReason() === null;
+let sandboxProbe: Promise<string | null> | null = null;
+
+/**
+ * Why bubblewrap cannot start this sandbox here, or null if it can. Concurrent
+ * callers share one probe; a failure is probed again next time.
+ */
+function sandboxUnavailableReason(): Promise<string | null> {
+  sandboxProbe ??= probeSandbox().then((reason) => {
+    if (reason !== null) sandboxProbe = null;
+    return reason;
+  });
+  return sandboxProbe;
+}
+
+export async function claudeSandboxAvailable(): Promise<boolean> {
+  return (await sandboxUnavailableReason()) === null;
 }
 
 /** One launch inside the sandbox; `release` removes its runtime copy once its process has exited. */
@@ -138,7 +151,7 @@ export async function openClaudeSandbox(input: {
   /** Whether the task may only read its workspace and Git metadata. */
   readOnly?: boolean;
 }): Promise<ClaudeSandbox> {
-  const unavailable = sandboxUnavailableReason();
+  const unavailable = await sandboxUnavailableReason();
   if (unavailable !== null) throw new Error(`claude_sandbox_unavailable: ${unavailable}`);
   const readOnly = input.readOnly ?? false;
   const roots = claudeSandboxEnvironmentRoots(input.environment, readOnly);

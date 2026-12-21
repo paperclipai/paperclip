@@ -69,6 +69,8 @@ afterEach(async () => {
   );
 });
 
+const claudeSandboxReady = process.platform === "linux" && await claudeSandboxAvailable();
+
 describe("ACPX installation integrity", () => {
   it.each([["linux", "x64"], ["linux", "arm64"], ["darwin", "arm64"], ["darwin", "x64"]] as const)(
     "retains Claude executable admission for a published bundle on %s %s", async (os, cpu) => {
@@ -944,7 +946,7 @@ describe("ACPX installation integrity", () => {
     await expectPinnedOutput(lease.spawn(), "verified");
   });
 
-  it.runIf(process.platform === "linux" && claudeSandboxAvailable())(
+  it.runIf(claudeSandboxReady)(
     "launches verified and guarded bytes inside the Claude sandbox, which hides host files but opens assigned MCP and CA paths",
     async () => {
       const fixture = await installationFixture();

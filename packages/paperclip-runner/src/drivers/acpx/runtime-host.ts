@@ -286,6 +286,8 @@ export interface AcpxRuntimeHostDependencies {
   openRuntime(options: AcpxRuntimePortOpenOptions): Promise<AcpxRuntimePort>;
   /** Internal test seam for deterministic sandbox-admission scheduling. */
   prepareSandbox?: typeof prepareAcpxRuntimeSandbox;
+  /** Internal test seam for Claude's bubblewrap sandbox. */
+  openClaudeSandbox?: typeof openClaudeSandbox;
   /** Internal test seam for the post-handshake admission deadline. */
   admissionVerificationTimeoutMs?: number;
   /** Internal test seam for failed-admission cleanup. */
@@ -882,7 +884,7 @@ export class AcpxRuntimeHost {
         const hostHome = usesPreconfiguredHome(environment) ? environment.HOME : undefined;
         const preparedHome = preparedHarnessHome(environment, options.agent);
         const runtimeContext = options.runtimeContext ?? null;
-        command = withClaudeSandbox(command, await openClaudeSandbox({
+        command = withClaudeSandbox(command, await (dependencies.openClaudeSandbox ?? openClaudeSandbox)({
           environment,
           readOnly: options.providerPolicy?.readOnly === true,
           workspacePath: binding.workspacePath,
