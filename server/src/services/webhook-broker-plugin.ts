@@ -1,8 +1,6 @@
-import { and, asc, eq, inArray } from "drizzle-orm";
-import { pluginCompanySettings, pluginConfig, plugins, type Db } from "@paperclipai/db";
+import type { Db } from "@paperclipai/db";
 import type {
   GitHubAppCloudState,
-  PaperclipPluginManifestV1,
   WebhookBrokerChannel,
 } from "@paperclipai/shared";
 import {
@@ -15,16 +13,9 @@ import {
 } from "@paperclipai/plugin-sdk";
 import { logger } from "../middleware/logger.js";
 import {
-  hasManagedPluginEnabledCompaniesScope,
-  isManagedAutoInstalledPlugin,
-  managedPluginEnabledCompanies,
-} from "./managed-plugin-worker-env.js";
-import {
   PaperclipCloudConnectorError,
   type SealedConnectorEvents,
 } from "./paperclip-cloud-connector.js";
-import type { PluginWorkerManager } from "./plugin-worker-manager.js";
-import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import {
   normalizeWebhookBrokerError,
   payloadContainsOperatorSecret,
@@ -38,46 +29,38 @@ import {
   type WebhookBrokerIdentity,
   type WebhookBrokerIdentityResolution,
 } from "./webhook-broker-identity.js";
+import {
+  hasRegisteredWebhookBrokerManager,
+  isOperatorTrustedWebhookBrokerPlugin,
+  listCompanyScopedWebhookBrokerPlugins,
+  listManagedWebhookBrokerPlugins,
+  resolveAuthorizedWebhookBrokerPlugin,
+  resolveAuthorizedWebhookBrokersForCompanies,
+  workerSupportsMethod,
+  type AuthorizedWebhookBrokerPlugin,
+  type ResolveWebhookBrokerOptions,
+  type WebhookBrokerMethodName,
+} from "./webhook-broker-plugin-selection.js";
 
-export { normalizeWebhookBrokerError, redactWebhookBrokerRpcPayload, type WebhookBrokerIdentity };
+export {
+  hasRegisteredWebhookBrokerManager,
+  isOperatorTrustedWebhookBrokerPlugin,
+  listCompanyScopedWebhookBrokerPlugins,
+  listManagedWebhookBrokerPlugins,
+  normalizeWebhookBrokerError,
+  redactWebhookBrokerRpcPayload,
+  resolveAuthorizedWebhookBrokerPlugin,
+  resolveAuthorizedWebhookBrokersForCompanies,
+  type AuthorizedWebhookBrokerPlugin,
+  type ResolveWebhookBrokerOptions,
+  type WebhookBrokerIdentity,
+  type WebhookBrokerIdentityResolution,
+  type WebhookBrokerMethodName,
+};
 
 export const WEBHOOK_BROKER_DEFAULT_TIMEOUT_MS = 15_000;
 export const WEBHOOK_BROKER_MIN_TIMEOUT_MS = 100;
 export const WEBHOOK_BROKER_MAX_TIMEOUT_MS = 30_000;
-
-export type WebhookBrokerMethodName =
-  | "setWebhookBinding"
-  | "leaseBrokerEvents"
-  | "acknowledgeBrokerEvents"
-  | "runChannelBrokerOperation";
-
-export interface AuthorizedWebhookBrokerPlugin {
-  pluginId: string;
-  pluginKey: string;
-  manifest: PaperclipPluginManifestV1;
-  workerManager: PluginWorkerManager;
-  processToken: symbol | null;
-  managed: boolean;
-}
-
-export interface ResolveWebhookBrokerOptions {
-  /** Company UUID for company-scoped operations; omit or pass `null` for instance-wide leasing. */
-  companyId?: string | null;
-  /** Optional channel filter for `runChannelBrokerOperation`. */
-  channel?: WebhookBrokerChannel;
-  /** Optional required worker RPC method checked against `supportedMethods` when advertised. */
-  method?: WebhookBrokerMethodName;
-  /** Explicit worker manager override; defaults to the process manager registered on `db`. */
-  workerManager?: PluginWorkerManager | null;
-  /** Optional environment override (used for `PAPERCLIP_MANAGED_CONFIG` and fallback identity). */
-  env?: NodeJS.ProcessEnv;
-  /** Optional RPC timeout override (clamped to `[WEBHOOK_BROKER_MIN_TIMEOUT_MS, WEBHOOK_BROKER_MAX_TIMEOUT_MS]`). */
-  timeoutMs?: number;
-  /** Optional clock override (used for verifying broker event attestation windows). */
-  now?: () => Date;
-  /** Require an operator-managed plugin (`PAPERCLIP_MANAGED_CONFIG.plugins.autoInstall`). */
-  requireOperatorTrusted?: boolean;
-}
 
 export interface WebhookBrokerConnector {
   readonly pluginId: string;
@@ -154,17 +137,6 @@ export interface WebhookBrokerConnector {
 }
 
 const VALID_EVENT_PROVIDERS = new Set(["github", "slack", "imessage-photon"]);
-
-export function isOperatorTrustedWebhookBrokerPlugin(
-  pluginKey: string,
-  env: NodeJS.ProcessEnv = process.env,
-): boolean {
-  try {
-    return isManagedAutoInstalledPlugin(pluginKey, env);
-  } catch {
-    return false;
-  }
-}
 
 function assertOperatorTrustedForSecretOperation(
   plugin: AuthorizedWebhookBrokerPlugin,
@@ -319,162 +291,6 @@ function parseAvailabilityResult(raw: unknown): boolean {
   if (typeof raw === "boolean") return raw;
   if (isRecord(raw) && typeof raw.available === "boolean") return raw.available;
   throw badBrokerResponse();
-}
-
-function workerSupportsMethod(
-  workerManager: PluginWorkerManager,
-  pluginId: string,
-  method?: WebhookBrokerMethodName,
-): boolean {
-  if (!method) return true;
-  const worker = workerManager.getWorker?.(pluginId) as { supportedMethods?: readonly string[] } | undefined;
-  if (!worker || !Array.isArray(worker.supportedMethods)) return true;
-  return worker.supportedMethods.includes(method);
-}
-
-/**
- * Fast synchronous check for whether a PluginWorkerManager is registered for
- * `db` (used by synchronous broker factories before deciding whether async
- * plugin lookup can apply).
- */
-export function hasRegisteredWebhookBrokerManager(
-  db: Db | undefined,
-  workerManager?: PluginWorkerManager | null,
-): boolean {
-  if (workerManager) return true;
-  return Boolean(db && getRegisteredPluginWorkerManager(db));
-}
-
-/**
- * Resolve an authorized `webhooks.broker.provide` plugin for the requested scope.
- *
- * Authorization invariants (fail-closed):
- * - Plugin must be `plugins.status = 'ready'`, declare `"webhooks.broker.provide"`,
- *   and have a running worker process.
- * - For **instance-wide** calls (`companyId` omitted/null, e.g. event leasing),
- *   selection is restricted STRICTLY to operator-managed auto-installed plugins
- *   declared in `PAPERCLIP_MANAGED_CONFIG.plugins.autoInstall`. Third-party
- *   plugins can never lease cross-company event batches.
- * - For **company-scoped** calls, `pluginCompanySettings.enabled === false`
- *   disables the plugin for that company. The plugin must either have an
- *   explicit `pluginConfig` row for that company OR be operator-managed via
- *   `PAPERCLIP_MANAGED_CONFIG.plugins.autoInstall` (respecting
- *   `plugins.enabledCompanies` when that allowlist is present). Unconfigured
- *   third-party plugins fail closed.
- */
-async function loadReadyWebhookBrokerCandidates(
-  db: Db,
-  workerManager: PluginWorkerManager,
-  env: NodeJS.ProcessEnv,
-  options: Pick<ResolveWebhookBrokerOptions, "channel" | "method" | "requireOperatorTrusted">,
-): Promise<AuthorizedWebhookBrokerPlugin[]> {
-  const readyPlugins = await db
-    .select()
-    .from(plugins)
-    .where(eq(plugins.status, "ready"))
-    .orderBy(asc(plugins.pluginKey), asc(plugins.id));
-
-  return readyPlugins.flatMap((plugin) => {
-    const manifest = plugin.manifestJson;
-    if (!manifest?.capabilities?.includes("webhooks.broker.provide")) return [];
-    if (!workerManager.isRunning(plugin.id)) return [];
-    if (
-      options.channel
-      && Array.isArray(manifest.webhookBroker?.channels)
-      && !manifest.webhookBroker.channels.includes(options.channel)
-    ) {
-      return [];
-    }
-    if (!workerSupportsMethod(workerManager, plugin.id, options.method)) return [];
-    const managed = isOperatorTrustedWebhookBrokerPlugin(plugin.pluginKey, env);
-    if (options.requireOperatorTrusted && !managed) return [];
-    return [{
-      pluginId: plugin.id,
-      pluginKey: plugin.pluginKey,
-      manifest,
-      workerManager,
-      processToken: workerManager.getWorker?.(plugin.id)?.processToken ?? null,
-      managed,
-    }];
-  });
-}
-
-export async function resolveAuthorizedWebhookBrokerPlugin(
-  db: Db,
-  options: ResolveWebhookBrokerOptions = {},
-): Promise<AuthorizedWebhookBrokerPlugin | null> {
-  const workerManager = options.workerManager !== undefined
-    ? options.workerManager
-    : getRegisteredPluginWorkerManager(db);
-  if (!workerManager) return null;
-
-  const env = options.env ?? process.env;
-  const candidates = await loadReadyWebhookBrokerCandidates(db, workerManager, env, options);
-
-  if (candidates.length === 0) return null;
-
-  const companyId = options.companyId?.trim() || null;
-  if (!companyId) {
-    // Instance-wide operations (event leasing, global availability) are strictly
-    // restricted to operator-managed auto-installed plugins.
-    return candidates.find((candidate) => candidate.managed) ?? null;
-  }
-
-  // Prefer operator-managed auto-installed plugins first, then deterministic key order.
-  const ordered = [
-    ...candidates.filter((candidate) => candidate.managed),
-    ...candidates.filter((candidate) => !candidate.managed),
-  ];
-  const candidateIds = ordered.map((candidate) => candidate.pluginId);
-
-  const [companySettingsRows, companyConfigRows] = await Promise.all([
-    db
-      .select({
-        pluginId: pluginCompanySettings.pluginId,
-        enabled: pluginCompanySettings.enabled,
-      })
-      .from(pluginCompanySettings)
-      .where(
-        and(
-          inArray(pluginCompanySettings.pluginId, candidateIds),
-          eq(pluginCompanySettings.companyId, companyId),
-        ),
-      ),
-    db
-      .select({
-        pluginId: pluginConfig.pluginId,
-      })
-      .from(pluginConfig)
-      .where(
-        and(
-          inArray(pluginConfig.pluginId, candidateIds),
-          eq(pluginConfig.companyId, companyId),
-        ),
-      ),
-  ]);
-
-  const disabledIds = new Set(
-    companySettingsRows.filter((row) => row.enabled === false).map((row) => row.pluginId),
-  );
-  const configuredIds = new Set(companyConfigRows.map((row) => row.pluginId));
-
-  for (const candidate of ordered) {
-    if (disabledIds.has(candidate.pluginId)) continue;
-    if (configuredIds.has(candidate.pluginId)) return candidate;
-    if (candidate.managed) {
-      let scoped = false;
-      let enabledForCompany = false;
-      try {
-        scoped = hasManagedPluginEnabledCompaniesScope(candidate.pluginKey, env);
-        enabledForCompany = !scoped || managedPluginEnabledCompanies(candidate.pluginKey, env).includes(companyId);
-      } catch {
-        enabledForCompany = false;
-      }
-      if (enabledForCompany) return candidate;
-    }
-  }
-
-  return null;
 }
 
 async function callBrokerWithTimeout<M extends HostToWorkerMethodName & WebhookBrokerMethodName>(
@@ -836,6 +652,24 @@ async function probePluginBrokerIdentity(
   return resolution.identity;
 }
 
+export async function probeWebhookBrokerPluginIdentityStatus(
+  plugin: AuthorizedWebhookBrokerPlugin,
+  options: {
+    env?: NodeJS.ProcessEnv;
+    timeoutMs?: number;
+    channel?: WebhookBrokerChannel;
+    now?: () => Date;
+  } = {},
+): Promise<WebhookBrokerIdentityResolution> {
+  return probePluginBrokerIdentityDetailed(
+    plugin,
+    options.env ?? process.env,
+    clampTimeoutMs(options.timeoutMs),
+    options.channel,
+    options.now,
+  );
+}
+
 export async function resolveInstanceWebhookBrokerConnector(
   db: Db,
   options: Omit<ResolveWebhookBrokerOptions, "companyId"> = {},
@@ -877,87 +711,6 @@ export async function resolveCompanyWebhookBrokerConnector(
     initialIdentity,
     now: options.now,
   });
-}
-
-/**
- * Discover all running, authorized operator-managed webhook broker plugins
- * in deterministic priority order (`pluginKey`, `id`) without performing any
- * worker RPC identity probes.
- */
-export async function listManagedWebhookBrokerPlugins(
-  db: Db,
-  options: Omit<ResolveWebhookBrokerOptions, "companyId" | "requireOperatorTrusted" | "timeoutMs" | "now"> = {},
-): Promise<AuthorizedWebhookBrokerPlugin[]> {
-  const workerManager = options.workerManager !== undefined
-    ? options.workerManager
-    : getRegisteredPluginWorkerManager(db);
-  if (!workerManager) return [];
-
-  return loadReadyWebhookBrokerCandidates(db, workerManager, options.env ?? process.env, {
-    channel: options.channel,
-    method: options.method,
-    requireOperatorTrusted: true,
-  });
-}
-
-/**
- * Discover company-scoped (non-managed) authorized webhook broker plugins
- * without performing any worker RPC identity probes. Operator-managed brokers
- * (including multiple brokers with disjoint `enabledCompanies`) are discovered
- * via `listManagedWebhookBrokerPlugins`.
- */
-export async function listCompanyScopedWebhookBrokerPlugins(
-  db: Db,
-  options: Omit<ResolveWebhookBrokerOptions, "companyId" | "requireOperatorTrusted" | "timeoutMs" | "now"> & {
-    excludePluginId?: string;
-  } = {},
-): Promise<Array<{ companyId: string; plugin: AuthorizedWebhookBrokerPlugin }>> {
-  const workerManager = options.workerManager !== undefined
-    ? options.workerManager
-    : getRegisteredPluginWorkerManager(db);
-  if (!workerManager) return [];
-
-  const env = options.env ?? process.env;
-  const readyPlugins = await db
-    .select()
-    .from(plugins)
-    .where(eq(plugins.status, "ready"))
-    .orderBy(asc(plugins.pluginKey), asc(plugins.id));
-
-  const nonManagedIds = readyPlugins.flatMap((plugin) => {
-    const manifest = plugin.manifestJson;
-    if (!manifest?.capabilities?.includes("webhooks.broker.provide")) return [];
-    if (!workerManager.isRunning(plugin.id)) return [];
-    if (!workerSupportsMethod(workerManager, plugin.id, options.method)) return [];
-    if (isOperatorTrustedWebhookBrokerPlugin(plugin.pluginKey, env)) return [];
-    return [plugin.id];
-  });
-  if (nonManagedIds.length === 0) return [];
-
-  const configRows = await db
-    .select({ companyId: pluginConfig.companyId })
-    .from(pluginConfig)
-    .where(inArray(pluginConfig.pluginId, nonManagedIds));
-  const companyIds = [...new Set(
-    configRows.map((row) => row.companyId).filter((id): id is string => typeof id === "string" && id.length > 0),
-  )].sort();
-
-  const resolved = await Promise.all(
-    companyIds.map(async (companyId) => {
-      const plugin = await resolveAuthorizedWebhookBrokerPlugin(db, {
-        companyId,
-        channel: options.channel,
-        method: options.method,
-        workerManager,
-        env,
-      });
-      if (plugin && !plugin.managed && plugin.pluginId !== options.excludePluginId) {
-        return { companyId, plugin };
-      }
-      return null;
-    }),
-  );
-  return resolved.filter((entry): entry is { companyId: string; plugin: AuthorizedWebhookBrokerPlugin } => entry !== null);
 }
 
 export async function listCompanyScopedWebhookBrokerConnectors(

@@ -209,7 +209,7 @@ function createFakeDb(state: {
                       : endpoints;
                 return Object.assign(Promise.resolve(byProvider), {
                   limit: async () => byProvider.slice(0, 1),
-                  orderBy: async () => byProvider,
+                  orderBy: () => Object.assign(Promise.resolve(byProvider), { limit: async (n: number) => byProvider.slice(0, n) }),
                 });
               },
             };
@@ -835,6 +835,124 @@ describe("githubConnectionEventService shared GitHub event scoping and broker re
       expect(pollOptionsSeen.length).toBeGreaterThanOrEqual(2);
       expect(pollOptionsSeen[1]).toMatchObject({ forConfigRefresh: true });
     } finally {
+      await coordinator.stop();
+    }
+  });
+
+  it("does not lose an onConfigApplied wake when joining an in-flight live setup pollOnce pass that settles at Infinity", async () => {
+    vi.useFakeTimers({ now: new Date("2099-07-08T00:00:00.000Z") });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const signer = makeSigner("inst_mid_cfg", nowSec);
+
+    const pluginConfigs: Array<{ pluginId: string; companyId: string }> = [];
+    const fake = createFakeDb({
+      pluginRows: [{
+        id: "plug-company-a",
+        pluginKey: COMPANY_PLUGIN_A_KEY,
+        status: "ready",
+        manifestJson: makeManifest(COMPANY_PLUGIN_A_KEY, ["github-app"]),
+      }],
+      pluginConfigs,
+      endpoints: [
+        { id: ENDPOINT_A, companyId: COMPANY_A, provider: "github", status: "active", setup: { github: { cloudRegistrationId: "reg_a" } } },
+      ],
+    });
+
+    const queuedEvents = [makeBotEvent("evt_mid_cfg_wake", "reg_a", new Date().toISOString())];
+    let releaseSetupPass!: () => void;
+    let setupPassBlocked = false;
+    let gateFirstPlanCheck = false;
+    const origSelect = fake.db.select.bind(fake.db);
+    (fake.db as unknown as { select: typeof fake.db.select }).select = ((...args: unknown[]) => {
+      const q = (origSelect as (...a: unknown[]) => { from: (t: unknown) => unknown })(...args);
+      const origFrom = q.from.bind(q);
+      q.from = (table: unknown) => {
+        const res = origFrom(table) as { where: (...w: unknown[]) => unknown };
+        if (table === plugins && gateFirstPlanCheck) {
+          gateFirstPlanCheck = false;
+          return {
+            where: () => ({
+              orderBy: async () => {
+                setupPassBlocked = true;
+                await new Promise<void>((resolve) => { releaseSetupPass = resolve; });
+                return [{
+                  id: "plug-company-a",
+                  pluginKey: COMPANY_PLUGIN_A_KEY,
+                  status: "ready",
+                  manifestJson: makeManifest(COMPANY_PLUGIN_A_KEY, ["github-app"]),
+                }];
+              },
+            }),
+          };
+        }
+        return res;
+      };
+      return q;
+    }) as typeof fake.db.select;
+
+    const wm = createMutableWorkerManager(async (_id, method, params) => {
+      if (method === "runChannelBrokerOperation") {
+        return { instanceId: "inst_mid_cfg", environment: "production" };
+      }
+      if (method === "leaseBrokerEvents") {
+        const batch = queuedEvents.splice(0);
+        return {
+          leaseId: "lease-mid-cfg",
+          eventWakeVersion: 1,
+          events: batch.map((ev) => ({ ...ev, brokerEventJws: signer.signEvent(ev, "lease-mid-cfg") })),
+        };
+      }
+      if (method === "acknowledgeBrokerEvents") {
+        return { acknowledged: (params as { deliveryIds: string[] }).deliveryIds.length };
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+    wm.setRunning("plug-company-a", ["leaseBrokerEvents", "acknowledgeBrokerEvents"]);
+
+    const delivered: string[] = [];
+    const unregisterIngress = registerGitHubBotCloudIngress(fake.db, async (ep) => {
+      delivered.push(`${ep.companyId}:${ep.id}`);
+    });
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: fake.db,
+      canRun: () => true,
+      onError: () => {},
+    });
+
+    try {
+      const service = githubConnectionEventService(fake.db, {
+        pluginWorkerManager: wm.manager,
+        env: signer.env,
+        now: () => new Date(),
+      });
+      const worker = registerGitHubConnectionEventWork(fake.db, coordinator, service, () => true);
+      await worker.ready;
+      expect(delivered).toEqual([]);
+      expect(service.nextPollAt()).toBeNull();
+
+      // Advance past minimumSpacingMs so onConfigApplied dispatches immediately into service.pollOnce
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      // Start an external live setup poller pass that blocks mid-flight while broker is still unconfigured
+      gateFirstPlanCheck = true;
+      const setupPollPromise = service.pollOnce({ forSetup: true });
+      await vi.waitFor(() => { expect(setupPassBlocked).toBe(true); });
+
+      // While the setup pass is STILL in-flight, credentials/config are saved and onConfigApplied fires!
+      pluginConfigs.push({ pluginId: "plug-company-a", companyId: COMPANY_A });
+      wm.emitConfigApplied();
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Release the older setup pass (which saw no configured broker and settles at Infinity);
+      // the queued forConfigRefresh follow-up pass MUST run and deliver the event!
+      releaseSetupPass();
+      await setupPollPromise;
+      await vi.waitFor(() => {
+        expect(delivered).toEqual([`${COMPANY_A}:${ENDPOINT_A}`]);
+      });
+      expect(service.nextPollAt()).toBeNull();
+    } finally {
+      unregisterIngress();
       await coordinator.stop();
     }
   });

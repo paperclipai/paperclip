@@ -962,6 +962,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const unregisterSlackFormWork = registerSlackFormWorkOwner(db, async now => {
     return reconcilePendingSlackFormWork(db, {
       identity: companyId => slackForms.identity(companyId),
+      identitiesForCompanies: companyIds => slackForms.identitiesForCompanies(companyIds),
       protocol: slackForms.protocol, connector: slackForms.connector,
       resolveBotToken: async endpointId => {
         const record = await endpointRecord(endpointId);

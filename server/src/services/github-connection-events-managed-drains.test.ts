@@ -300,7 +300,7 @@ function makeFakeDb(state: {
                     : endpoints;
               return Object.assign(Promise.resolve(byProvider), {
                 limit: async () => byProvider.slice(0, 1),
-                orderBy: async () => byProvider,
+                orderBy: () => Object.assign(Promise.resolve(byProvider), { limit: async (n: number) => byProvider.slice(0, n) }),
               });
             },
           };

@@ -63,7 +63,12 @@ export function registerGitHubConnectionEventWork(
         throw err;
       }
     },
-    next: async () => service.nextPollAt(),
+    next: async () => {
+      if (pendingDeliveryWake || pendingPlanRefresh || pendingConfigRefresh) {
+        return Date.now();
+      }
+      return service.nextPollAt();
+    },
   });
   const wakeForDelivery = () => {
     pendingDeliveryWake = true;

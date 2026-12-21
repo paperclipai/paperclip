@@ -6,12 +6,15 @@ import { HttpError } from "../../../errors.js";
 import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv, PaperclipCloudConnectorError } from "../../paperclip-cloud-connector.js";
 import {
   hasRegisteredWebhookBrokerManager,
+  probeWebhookBrokerPluginIdentityStatus,
+  resolveAuthorizedWebhookBrokersForCompanies,
   resolveCompanyWebhookBrokerConnector,
   resolveInstanceWebhookBrokerConnector,
+  type AuthorizedWebhookBrokerPlugin,
 } from "../../webhook-broker-plugin.js";
 import type { PluginWorkerManager } from "../../plugin-worker-manager.js";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { chatActions, chatEndpoints, chatPublications, issueThreadInteractions, toolConnections, type Db } from "@paperclipai/db";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "../../delivery-work-notifications.js";
 import { resolveChatQuestionFormOpen, type ResolvedChatQuestionFormOpen } from "../../chat-question-forms.js";
@@ -223,25 +226,44 @@ export async function stageSlackFormOwnerConfiguration(tx: Tx, endpointId: strin
     await clearWaitingSlackFormPublicationDeadlines(tx, { companyId: endpoint.companyId, id: endpoint.id });
   }
 }
-function slackFormActionMatchesIdentity(
-  row: { payload: Record<string, unknown> },
+const SLACK_FORM_SCAN_BATCH_SIZE = 64;
+
+function readSlackFormScanFields(row: {
+  nextAttemptAt?: unknown;
+  environment?: unknown;
+  instanceId?: unknown;
+  payload?: Record<string, unknown>;
+  result?: Record<string, unknown> | null;
+}) {
+  const nextAttemptAt = "nextAttemptAt" in row ? row.nextAttemptAt : row.result?.nextAttemptAt;
+  const environment = "environment" in row ? row.environment : row.payload?.environment;
+  let instanceId: unknown;
+  if ("instanceId" in row) {
+    instanceId = row.instanceId;
+  } else {
+    const binding = row.payload?.binding && typeof row.payload.binding === "object" && !Array.isArray(row.payload.binding)
+      ? (row.payload.binding as Record<string, unknown>) : undefined;
+    const enrollment = row.payload?.enrollment && typeof row.payload.enrollment === "object" && !Array.isArray(row.payload.enrollment)
+      ? (row.payload.enrollment as Record<string, unknown>) : undefined;
+    instanceId = typeof binding?.instanceId === "string"
+      ? binding.instanceId
+      : typeof enrollment?.instanceId === "string"
+        ? enrollment.instanceId
+        : null;
+  }
+  return { nextAttemptAt, environment, instanceId };
+}
+
+function slackFormScanRowMatchesIdentity(
+  fields: { environment: unknown; instanceId: unknown },
   identity: SlackFormConnectorIdentity | null,
 ): boolean {
-  if (!identity || row.payload?.environment !== identity.environment) return false;
-  const binding = row.payload?.binding && typeof row.payload.binding === "object" && !Array.isArray(row.payload.binding)
-    ? (row.payload.binding as Record<string, unknown>) : undefined;
-  const enrollment = row.payload?.enrollment && typeof row.payload.enrollment === "object" && !Array.isArray(row.payload.enrollment)
-    ? (row.payload.enrollment as Record<string, unknown>) : undefined;
-  const rowInstanceId = typeof binding?.instanceId === "string"
-    ? binding.instanceId
-    : typeof enrollment?.instanceId === "string"
-      ? enrollment.instanceId
-      : null;
-  return rowInstanceId === identity.instanceId;
+  return Boolean(identity && fields.environment === identity.environment && fields.instanceId === identity.instanceId);
 }
 
 export async function reconcilePendingSlackFormWork(db: Db, input: {
   identity: SlackFormConnectorIdentity | null | ((companyId: string) => SlackFormConnectorIdentity | null | Promise<SlackFormConnectorIdentity | null>);
+  identitiesForCompanies?: (companyIds: readonly string[]) => Promise<ReadonlyMap<string, SlackFormConnectorIdentity | null>>;
   protocol: SlackFormProtocol;
   resolveBotToken(endpointId: string): Promise<string>;
   connector?(companyId?: string): unknown | Promise<unknown>;
@@ -249,33 +271,92 @@ export async function reconcilePendingSlackFormWork(db: Db, input: {
 }, now = new Date()): Promise<number | null> {
   if (typeof input.identity !== "function" && !input.identity) return null;
   const identityCache = new Map<string, SlackFormConnectorIdentity | null>();
-  const resolveCompanyIdentity = async (companyId: string): Promise<SlackFormConnectorIdentity | null> => {
-    if (typeof input.identity !== "function") return input.identity;
-    if (identityCache.has(companyId)) return identityCache.get(companyId)!;
-    const resolved = await input.identity(companyId);
-    identityCache.set(companyId, resolved);
-    return resolved;
+  const preloadIdentities = async (companyIds: readonly string[]) => {
+    if (typeof input.identity !== "function") return;
+    const missing = [...new Set(companyIds.filter((id) => !identityCache.has(id)))];
+    if (missing.length === 0) return;
+    if (input.identitiesForCompanies) {
+      const batch = await input.identitiesForCompanies(missing);
+      for (const companyId of missing) {
+        identityCache.set(companyId, batch.get(companyId) ?? null);
+      }
+      return;
+    }
+    const identityFn = input.identity;
+    const resolved = await Promise.all(
+      missing.map(async (companyId) => [companyId, await identityFn(companyId)] as const),
+    );
+    for (const [companyId, value] of resolved) identityCache.set(companyId, value);
   };
+  const identityForCompany = (companyId: string): SlackFormConnectorIdentity | null => {
+    if (typeof input.identity !== "function") return input.identity;
+    return identityCache.get(companyId) ?? null;
+  };
+  const nextAttemptOrder = sql`${chatActions.result}->>'nextAttemptAt'`;
   const pendingFilter = and(
     sql`${chatActions.kind} in ('slack_form_owner','slack_form_grant','slack_form_session')`,
     sql`${chatActions.result}->>'nextAttemptAt' is not null`,
   );
   const findEarliestEligible = async () => {
-    const candidates = await db.select().from(chatActions).where(pendingFilter)
-      .orderBy(sql`${chatActions.result}->>'nextAttemptAt'`, chatActions.id);
-    for (const candidate of candidates) {
-      const candidateIdentity = await resolveCompanyIdentity(candidate.companyId);
-      if (slackFormActionMatchesIdentity(candidate, candidateIdentity)) {
-        return { row: candidate, identity: candidateIdentity! };
+    let cursor: { nextAttemptAt: string; id: string } | undefined;
+    for (;;) {
+      const cursorCondition = cursor
+        ? or(
+            sql`${nextAttemptOrder} > ${cursor.nextAttemptAt}`,
+            and(sql`${nextAttemptOrder} = ${cursor.nextAttemptAt}`, gt(chatActions.id, cursor.id)),
+          )
+        : undefined;
+      const batch = await db
+        .select({
+          id: chatActions.id,
+          companyId: chatActions.companyId,
+          kind: chatActions.kind,
+          nextAttemptAt: sql<string | null>`${chatActions.result}->>'nextAttemptAt'`,
+          environment: sql<string | null>`${chatActions.payload}->>'environment'`,
+          instanceId: sql<string | null>`coalesce(${chatActions.payload}->'binding'->>'instanceId', ${chatActions.payload}->'enrollment'->>'instanceId')`,
+        })
+        .from(chatActions)
+        .where(and(pendingFilter, cursorCondition))
+        .orderBy(nextAttemptOrder, chatActions.id)
+        .limit(SLACK_FORM_SCAN_BATCH_SIZE);
+      if (batch.length === 0) return null;
+      await preloadIdentities(batch.map((candidate) => candidate.companyId));
+      for (const candidate of batch) {
+        const fields = readSlackFormScanFields(candidate);
+        const candidateIdentity = identityForCompany(candidate.companyId);
+        if (slackFormScanRowMatchesIdentity(fields, candidateIdentity)) {
+          return {
+            id: candidate.id,
+            companyId: candidate.companyId,
+            kind: candidate.kind,
+            nextAttemptAt: fields.nextAttemptAt,
+            identity: candidateIdentity!,
+          };
+        }
       }
+      if (batch.length < SLACK_FORM_SCAN_BATCH_SIZE) return null;
+      const last = batch[batch.length - 1]!;
+      const lastNext = String(readSlackFormScanFields(last).nextAttemptAt ?? "");
+      if (cursor && cursor.nextAttemptAt === lastNext && cursor.id === last.id) return null;
+      cursor = { nextAttemptAt: lastNext, id: last.id };
     }
-    return null;
   };
   const matched = await findEarliestEligible();
   if (!matched) return null;
-  const { row, identity: rowIdentity } = matched;
-  const due = typeof row.result?.nextAttemptAt === "string" ? Date.parse(row.result.nextAttemptAt) : Number.NaN;
+  const { identity: rowIdentity } = matched;
+  const due = typeof matched.nextAttemptAt === "string" ? Date.parse(matched.nextAttemptAt) : Number.NaN;
   if (Number.isFinite(due) && due > now.getTime()) return due;
+  const [fullRow] = await db
+    .select()
+    .from(chatActions)
+    .where(and(eq(chatActions.id, matched.id), eq(chatActions.companyId, matched.companyId)))
+    .limit(1);
+  if (!fullRow) {
+    const nextMatched = await findEarliestEligible();
+    const nextDue = typeof nextMatched?.nextAttemptAt === "string" ? Date.parse(nextMatched.nextAttemptAt) : Number.NaN;
+    return Number.isFinite(nextDue) ? nextDue : null;
+  }
+  const row = fullRow;
   let failureSnapshot = row;
   const onSnapshot = (snapshot: typeof chatActions.$inferSelect) => { failureSnapshot = snapshot; };
   try {
@@ -306,7 +387,7 @@ export async function reconcilePendingSlackFormWork(db: Db, input: {
     input.report(code, row.id);
   }
   const nextMatched = await findEarliestEligible();
-  const nextDue = typeof nextMatched?.row.result?.nextAttemptAt === "string" ? Date.parse(nextMatched.row.result.nextAttemptAt) : Number.NaN;
+  const nextDue = typeof nextMatched?.nextAttemptAt === "string" ? Date.parse(nextMatched.nextAttemptAt) : Number.NaN;
   return Number.isFinite(nextDue) ? nextDue : null;
 }
 
@@ -408,7 +489,46 @@ export function createSlackFormConnectorAccess(
   };
   const identity = async (companyId?: string): Promise<SlackFormConnectorIdentity | null> =>
     slackFormConnectorIdentity(await connector(companyId));
-  return { connector, protocol, identity };
+  const identitiesForCompanies = async (
+    companyIds: readonly string[],
+  ): Promise<Map<string, SlackFormConnectorIdentity | null>> => {
+    const uniqueIds = [...new Set(companyIds.filter((id) => typeof id === "string" && id.length > 0))];
+    const map = new Map<string, SlackFormConnectorIdentity | null>();
+    if (uniqueIds.length === 0) return map;
+    const legacyIdentity = slackFormConnectorIdentity(legacyConnector());
+    if (!db || !hasRegisteredWebhookBrokerManager(db, options.workerManager)) {
+      for (const companyId of uniqueIds) map.set(companyId, legacyIdentity);
+      return map;
+    }
+    const pluginsByCompany = await resolveAuthorizedWebhookBrokersForCompanies(db, uniqueIds, {
+      channel: "slack-forms",
+      method: "runChannelBrokerOperation",
+      requireOperatorTrusted: true,
+      workerManager: options.workerManager,
+      env: options.env,
+    });
+    const uniquePlugins = new Map<string, AuthorizedWebhookBrokerPlugin>();
+    for (const plugin of pluginsByCompany.values()) {
+      if (plugin) uniquePlugins.set(plugin.pluginId, plugin);
+    }
+    const identityByPlugin = new Map<string, SlackFormConnectorIdentity | null>();
+    await Promise.all(
+      [...uniquePlugins.values()].map(async (plugin) => {
+        const res = await probeWebhookBrokerPluginIdentityStatus(plugin, {
+          channel: "slack-forms",
+          env: options.env,
+        });
+        identityByPlugin.set(plugin.pluginId, res.identity ?? null);
+      }),
+    );
+    for (const companyId of uniqueIds) {
+      const plugin = pluginsByCompany.get(companyId);
+      const pluginId = plugin ? identityByPlugin.get(plugin.pluginId) ?? null : null;
+      map.set(companyId, pluginId ?? legacyIdentity);
+    }
+    return map;
+  };
+  return { connector, protocol, identity, identitiesForCompanies };
 }
 
 const formWorkOwners = new WeakMap<Db, (now: Date) => Promise<number | null>>();

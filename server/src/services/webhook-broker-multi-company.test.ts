@@ -233,7 +233,7 @@ describe("webhook broker multi-company leasing, Slack work reconciliation, and s
               },
             };
           }
-          return { where: () => Object.assign(Promise.resolve([]), { limit: async () => [], orderBy: async () => [] }) };
+          return { where: () => Object.assign(Promise.resolve([]), { limit: async () => [], orderBy: () => Object.assign(Promise.resolve([]), { limit: async () => [] }) }) };
         },
       }),
     } as unknown as Db;
@@ -465,7 +465,7 @@ describe("webhook broker multi-company leasing, Slack work reconciliation, and s
                 const specific = enrollmentEndpoints.filter((e) => vals.includes(e.id));
                 const list = specific.length > 0 ? specific : enrollmentEndpoints.filter((e) => Boolean(e.setup.slackCloudIntent));
                 return Object.assign(Promise.resolve(list), {
-                  orderBy: async () => list,
+                  orderBy: () => Object.assign(Promise.resolve(list), { limit: async (n: number) => list.slice(0, n) }),
                   limit: async () => list.slice(0, 1),
                 });
               },
@@ -479,14 +479,14 @@ describe("webhook broker multi-company leasing, Slack work reconciliation, and s
                 const pending = formActions.filter((row) => (row.result as { nextAttemptAt?: string | null })?.nextAttemptAt !== null);
                 const rows = byId.length > 0 ? byId : pending;
                 return Object.assign(Promise.resolve(rows), {
-                  orderBy: async () => rows,
+                  orderBy: () => Object.assign(Promise.resolve(rows), { limit: async (n: number) => rows.slice(0, n) }),
                   limit: async () => rows.slice(0, 1),
                   for: async () => rows,
                 });
               },
             };
           }
-          return { where: () => Object.assign(Promise.resolve([]), { limit: async () => [], orderBy: async () => [] }) };
+          return { where: () => Object.assign(Promise.resolve([]), { limit: async () => [], orderBy: () => Object.assign(Promise.resolve([]), { limit: async () => [] }) }) };
         },
       }),
       update: (table: unknown) => ({
@@ -729,7 +729,7 @@ describe("webhook broker multi-company leasing, Slack work reconciliation, and s
               },
             };
           }
-          return { where: () => Object.assign(Promise.resolve([]), { limit: async () => [], orderBy: async () => [] }) };
+          return { where: () => Object.assign(Promise.resolve([]), { limit: async () => [], orderBy: () => Object.assign(Promise.resolve([]), { limit: async () => [] }) }) };
         },
       }),
     } as unknown as Db;
@@ -869,7 +869,7 @@ describe("webhook broker multi-company leasing, Slack work reconciliation, and s
             return {
               where: () => Object.assign(Promise.resolve([endpointB]), {
                 limit: async () => [endpointB],
-                orderBy: async () => [endpointB],
+                orderBy: () => Object.assign(Promise.resolve([endpointB]), { limit: async () => [endpointB] }),
               }),
             };
           }

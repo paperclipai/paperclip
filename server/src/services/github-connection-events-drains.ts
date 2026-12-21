@@ -2,8 +2,6 @@ import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
 import {
   chatEndpoints,
   connectionGrants,
-  pluginCompanySettings,
-  pluginConfig,
   toolConnections,
   type Db,
 } from "@paperclipai/db";
@@ -15,17 +13,45 @@ import {
   hasSlackFormRetainedConsumerCandidate,
   readSlackFormRetainedConsumer,
 } from "./chat-channels/slack/cloud-consumer.js";
-import {
-  hasManagedPluginEnabledCompaniesScope,
-  managedPluginEnabledCompanies,
-} from "./managed-plugin-worker-env.js";
+import { parsePinnedOAuthBrokerId } from "./oauth-broker-plugin.js";
 import {
   PaperclipCloudConnectorError,
   type PaperclipCloudConnector,
   type SealedConnectorEvents,
 } from "./paperclip-cloud-connector.js";
 import type { WebhookBrokerIdentity, WebhookBrokerIdentityResolution } from "./webhook-broker-identity.js";
+import {
+  channelScopesKey,
+  companyAllowedInScope,
+  drainChannelScope,
+  isCompanyScopeEmpty,
+  resolveManagedPluginScopes,
+  resolveManagedPluginsScopes,
+  scopeFilterKey,
+  scopeFilterOptions,
+  singleScopedCompanyId,
+  unionCompanyScopes,
+  type ChannelScopeMap,
+  type CompanyScopeFilter,
+  type ManagedPluginScopeInput,
+} from "./github-connection-events-scopes.js";
 import { logger } from "../middleware/logger.js";
+
+export {
+  channelScopesKey,
+  companyAllowedInScope,
+  drainChannelScope,
+  isCompanyScopeEmpty,
+  resolveManagedPluginScopes,
+  resolveManagedPluginsScopes,
+  scopeFilterKey,
+  scopeFilterOptions,
+  singleScopedCompanyId,
+  unionCompanyScopes,
+  type ChannelScopeMap,
+  type CompanyScopeFilter,
+  type ManagedPluginScopeInput,
+};
 
 export type LeasedEvent = SealedConnectorEvents["events"][number];
 
@@ -47,17 +73,14 @@ export type GitHubBinding = {
   providerTenant: NonNullable<typeof connectionGrants.$inferSelect.providerTenant>;
 };
 
-export type CompanyScopeFilter =
-  | { mode: "all" }
-  | { mode: "only"; companyIds: ReadonlySet<string> }
-  | { mode: "exclude"; companyIds: ReadonlySet<string> };
-
 export type DrainTarget = {
   key: string;
   connector: EventBrokerConnector;
   scope: CompanyScopeFilter;
+  channelScopes?: ChannelScopeMap;
   isPrimary: boolean;
   pluginId?: string;
+  pluginKey?: string;
 };
 
 export type DrainRetryState = {
@@ -258,36 +281,6 @@ export function connectionEventLeaseBackoffMs(failures: number, retryAfterMs: nu
   return Math.max(jittered, Math.min(retryAfterMs ?? 0, LEASE_FAILURE_BACKOFF_MAX_MS * 5));
 }
 
-export function companyAllowedInScope(scope: CompanyScopeFilter, companyId: string): boolean {
-  if (scope.mode === "all") return true;
-  if (scope.mode === "only") return scope.companyIds.has(companyId);
-  return !scope.companyIds.has(companyId);
-}
-
-export function singleScopedCompanyId(scope: CompanyScopeFilter): string | undefined {
-  if (scope.mode === "only" && scope.companyIds.size === 1) {
-    return scope.companyIds.values().next().value;
-  }
-  return undefined;
-}
-
-export function scopeFilterKey(scope: CompanyScopeFilter): string {
-  if (scope.mode === "all") return "all";
-  return `${scope.mode}:${[...scope.companyIds].sort().join(",")}`;
-}
-
-export function scopeFilterOptions(scope: CompanyScopeFilter): {
-  companyId?: string;
-  isCompanyAllowed?: (companyId: string) => boolean;
-} | undefined {
-  if (scope.mode === "all") return undefined;
-  const companyId = singleScopedCompanyId(scope);
-  return {
-    ...(companyId ? { companyId } : {}),
-    isCompanyAllowed: (candidate: string) => companyAllowedInScope(scope, candidate),
-  };
-}
-
 export function createDrainRetryState(): DrainRetryState {
   return { failures: 0, backoffUntil: 0, nextPollAt: 0, emptyPolls: 0 };
 }
@@ -297,7 +290,7 @@ export function effectiveDrainDeadline(state: DrainRetryState): number {
 }
 
 export function syncDrainRetryState(drain: DrainTarget, state: DrainRetryState): void {
-  const nextScopeKey = scopeFilterKey(drain.scope);
+  const nextScopeKey = channelScopesKey(drain.scope, drain.channelScopes);
   if (state.connector !== drain.connector) {
     state.connector = drain.connector;
     state.scopeKey = nextScopeKey;
@@ -375,197 +368,23 @@ export function extractScopedEventCompanyId(event: LeasedEvent): string | null {
   return nonEmptyString(asRecord(event.payload.slackEvent).companyId);
 }
 
-/**
- * Compute mutually disjoint company scopes across ALL running operator-managed
- * webhook-broker plugins (in `resolveAuthorizedWebhookBrokerPlugin` priority
- * order) and any legacy-connector fallback needed for companies outside every
- * managed plugin's scope.
- */
-export async function resolveManagedPluginsScopes(
-  db: Db,
-  managedPlugins: ReadonlyArray<{ pluginId: string; pluginKey: string }>,
-  thirdPartyCompanyIds: ReadonlySet<string>,
-  env: NodeJS.ProcessEnv,
-): Promise<{
-  managedScopes: Array<{ pluginId: string; scope: CompanyScopeFilter }>;
-  legacyFallbackScope: CompanyScopeFilter | null;
-}> {
-  if (managedPlugins.length === 0) {
-    return {
-      managedScopes: [],
-      legacyFallbackScope: thirdPartyCompanyIds.size > 0
-        ? { mode: "exclude", companyIds: new Set(thirdPartyCompanyIds) }
-        : { mode: "all" },
-    };
-  }
-
-  const managedIds = managedPlugins.map((plugin) => plugin.pluginId);
-  const settingsPluginCondition = managedIds.length === 1
-    ? eq(pluginCompanySettings.pluginId, managedIds[0]!)
-    : inArray(pluginCompanySettings.pluginId, managedIds);
-  const settingsRows = await db
-    .select({
-      pluginId: pluginCompanySettings.pluginId,
-      companyId: pluginCompanySettings.companyId,
-      enabled: pluginCompanySettings.enabled,
-    })
-    .from(pluginCompanySettings)
-    .where(and(settingsPluginCondition, eq(pluginCompanySettings.enabled, false)));
-
-  const disabledByPlugin = new Map<string, Set<string>>();
-  for (const row of settingsRows) {
-    if (row.enabled !== false || typeof row.companyId !== "string" || row.companyId.length === 0) continue;
-    const pluginId = typeof row.pluginId === "string" && row.pluginId.length > 0
-      ? row.pluginId
-      : managedIds.length === 1
-        ? managedIds[0]!
-        : "";
-    if (!pluginId) continue;
-    let set = disabledByPlugin.get(pluginId);
-    if (!set) {
-      set = new Set<string>();
-      disabledByPlugin.set(pluginId, set);
-    }
-    set.add(row.companyId);
-  }
-
-  const pluginSpecs = managedPlugins.map((plugin) => {
-    let hasEnabledCompaniesScope = false;
-    let allowlistedCompanies: readonly string[] = [];
-    try {
-      hasEnabledCompaniesScope = hasManagedPluginEnabledCompaniesScope(plugin.pluginKey, env);
-      if (hasEnabledCompaniesScope) {
-        allowlistedCompanies = managedPluginEnabledCompanies(plugin.pluginKey, env);
-      }
-    } catch {
-      // Fail closed to explicit pluginConfig rows only, matching resolveAuthorizedWebhookBrokerPlugin.
-      hasEnabledCompaniesScope = true;
-      allowlistedCompanies = [];
-    }
-    return { ...plugin, hasEnabledCompaniesScope, allowlistedCompanies };
-  });
-
-  const scopedPluginIds = pluginSpecs
-    .filter((spec) => spec.hasEnabledCompaniesScope)
-    .map((spec) => spec.pluginId);
-  const explicitConfigByPlugin = new Map<string, Set<string>>();
-  if (scopedPluginIds.length > 0) {
-    const configCondition = scopedPluginIds.length === 1
-      ? eq(pluginConfig.pluginId, scopedPluginIds[0]!)
-      : inArray(pluginConfig.pluginId, scopedPluginIds);
-    const configRows = await db
-      .select({ pluginId: pluginConfig.pluginId, companyId: pluginConfig.companyId })
-      .from(pluginConfig)
-      .where(configCondition);
-    for (const row of configRows) {
-      if (typeof row.companyId !== "string" || row.companyId.length === 0) continue;
-      const pluginId = typeof row.pluginId === "string" && row.pluginId.length > 0
-        ? row.pluginId
-        : scopedPluginIds.length === 1
-          ? scopedPluginIds[0]!
-          : "";
-      if (!pluginId) continue;
-      let set = explicitConfigByPlugin.get(pluginId);
-      if (!set) {
-        set = new Set<string>();
-        explicitConfigByPlugin.set(pluginId, set);
-      }
-      set.add(row.companyId);
+export function bindingAllowedInDrain(
+  drain: Pick<DrainTarget, "scope" | "channelScopes" | "pluginKey">,
+  binding: Pick<GitHubBinding, "companyId" | "providerTenant">,
+): boolean {
+  const rawBrokerId = asRecord(binding.providerTenant?.oauth).brokerId;
+  if (typeof rawBrokerId === "string" && rawBrokerId.length > 0) {
+    const parsed = parsePinnedOAuthBrokerId(rawBrokerId);
+    if (parsed?.kind === "plugin") {
+      return drain.pluginKey === parsed.pluginKey && companyAllowedInScope(drain.scope, binding.companyId);
     }
   }
-
-  const emptySet: ReadonlySet<string> = new Set();
-  const managedScopes: Array<{ pluginId: string; scope: CompanyScopeFilter }> = [];
-  let claimedMode: "finite" | "cofinite" = "finite";
-  const claimedIds = new Set<string>();
-  let unclaimedIds = new Set<string>();
-
-  for (const spec of pluginSpecs) {
-    const disabledIds = disabledByPlugin.get(spec.pluginId) ?? emptySet;
-    const explicitIds = explicitConfigByPlugin.get(spec.pluginId) ?? emptySet;
-
-    if (claimedMode === "finite") {
-      if (spec.hasEnabledCompaniesScope) {
-        const allowed = new Set<string>(
-          [...spec.allowlistedCompanies, ...explicitIds].filter(
-            (id) => !disabledIds.has(id) && !claimedIds.has(id) && !thirdPartyCompanyIds.has(id),
-          ),
-        );
-        for (const id of allowed) claimedIds.add(id);
-        managedScopes.push({ pluginId: spec.pluginId, scope: { mode: "only", companyIds: allowed } });
-      } else {
-        const excluded = new Set<string>([...claimedIds, ...disabledIds, ...thirdPartyCompanyIds]);
-        managedScopes.push({
-          pluginId: spec.pluginId,
-          scope: excluded.size > 0 ? { mode: "exclude", companyIds: excluded } : { mode: "all" },
-        });
-        claimedMode = "cofinite";
-        unclaimedIds = new Set<string>(
-          [...disabledIds].filter((id) => !claimedIds.has(id) && !thirdPartyCompanyIds.has(id)),
-        );
-      }
-      continue;
-    }
-
-    // Earlier unscoped managed plugin claimed all companies except `unclaimedIds`.
-    if (spec.hasEnabledCompaniesScope) {
-      const eligible = new Set<string>([...spec.allowlistedCompanies, ...explicitIds]);
-      const allowed = new Set<string>(
-        [...unclaimedIds].filter((id) => eligible.has(id) && !disabledIds.has(id)),
-      );
-      for (const id of allowed) unclaimedIds.delete(id);
-      managedScopes.push({ pluginId: spec.pluginId, scope: { mode: "only", companyIds: allowed } });
-    } else {
-      const allowed = new Set<string>([...unclaimedIds].filter((id) => !disabledIds.has(id)));
-      for (const id of allowed) unclaimedIds.delete(id);
-      managedScopes.push({ pluginId: spec.pluginId, scope: { mode: "only", companyIds: allowed } });
-    }
-  }
-
-  let legacyFallbackScope: CompanyScopeFilter | null;
-  if (claimedMode === "finite") {
-    const excludedFromLegacy = new Set<string>([...claimedIds, ...thirdPartyCompanyIds]);
-    legacyFallbackScope = excludedFromLegacy.size > 0
-      ? { mode: "exclude", companyIds: excludedFromLegacy }
-      : { mode: "all" };
-  } else {
-    legacyFallbackScope = unclaimedIds.size > 0
-      ? { mode: "only", companyIds: new Set(unclaimedIds) }
-      : null;
-  }
-
-  return { managedScopes, legacyFallbackScope };
-}
-
-/**
- * Compute mutually disjoint company scopes for a single active managed
- * webhook-broker plugin and any legacy-connector fallback.
- */
-export async function resolveManagedPluginScopes(
-  db: Db,
-  managedPlugin: { pluginId: string; pluginKey: string },
-  thirdPartyCompanyIds: ReadonlySet<string>,
-  env: NodeJS.ProcessEnv,
-): Promise<{
-  managedScope: CompanyScopeFilter;
-  legacyFallbackScope: CompanyScopeFilter | null;
-}> {
-  const { managedScopes, legacyFallbackScope } = await resolveManagedPluginsScopes(
-    db,
-    [managedPlugin],
-    thirdPartyCompanyIds,
-    env,
-  );
-  return {
-    managedScope: managedScopes[0]!.scope,
-    legacyFallbackScope,
-  };
+  return companyAllowedInScope(drainChannelScope(drain, "github-app"), binding.companyId);
 }
 
 export async function resolveDrainConsumerIdentity(
   db: Db,
-  connector: EventBrokerConnector,
-  scope: CompanyScopeFilter,
+  drain: Pick<DrainTarget, "connector" | "scope" | "channelScopes" | "pluginKey">,
   snapshot: DrainConsumerSnapshot,
   diagnostics: {
     nowMs: number;
@@ -581,15 +400,29 @@ export async function resolveDrainConsumerIdentity(
   identityRetryAtMs?: number;
   identityFailureError?: unknown;
 }> {
-  const bindings = scope.mode === "all"
+  const { connector, scope } = drain;
+  const githubAppScope = drainChannelScope(drain, "github-app");
+  const slackEventsScope = drainChannelScope(drain, "slack-events");
+  const slackFormsScope = drainChannelScope(drain, "slack-forms");
+  const photonScope = drainChannelScope(drain, "photon-receiver");
+
+  if (isCompanyScopeEmpty(scope)) {
+    return { identity: null, hasConsumer: false, bindings: [], bots: [], identityLookupFailed: false };
+  }
+
+  const bindings = !drain.channelScopes && scope.mode === "all"
     ? snapshot.allBindings
-    : snapshot.allBindings.filter((binding) => companyAllowedInScope(scope, binding.companyId));
-  const githubBots = scope.mode === "all"
-    ? snapshot.allGithubBots
-    : snapshot.allGithubBots.filter((bot) => companyAllowedInScope(scope, bot.companyId));
-  const slackBots = scope.mode === "all"
-    ? snapshot.allSlackBots
-    : snapshot.allSlackBots.filter((bot) => companyAllowedInScope(scope, bot.companyId));
+    : snapshot.allBindings.filter((binding) => bindingAllowedInDrain(drain, binding));
+  const githubBots = isCompanyScopeEmpty(githubAppScope)
+    ? []
+    : githubAppScope.mode === "all"
+      ? snapshot.allGithubBots
+      : snapshot.allGithubBots.filter((bot) => companyAllowedInScope(githubAppScope, bot.companyId));
+  const slackBots = isCompanyScopeEmpty(slackEventsScope)
+    ? []
+    : slackEventsScope.mode === "all"
+      ? snapshot.allSlackBots
+      : snapshot.allSlackBots.filter((bot) => companyAllowedInScope(slackEventsScope, bot.companyId));
   const bots = [...githubBots, ...slackBots];
 
   let identity: { subject: string; companyId: string } | null = bindings[0]
@@ -598,29 +431,28 @@ export async function resolveDrainConsumerIdentity(
   let identityLookupFailed = false;
   let identityRetryAtMs: number | undefined;
   let identityFailureError: unknown;
-  const filterOpts = scopeFilterOptions(scope);
-
-  if (scope.mode === "only" && scope.companyIds.size === 0) {
-    return { identity: null, hasConsumer: false, bindings: [], bots: [], identityLookupFailed: false };
-  }
+  const slackFormsFilterOpts = scopeFilterOptions(slackFormsScope);
+  const photonFilterOpts = scopeFilterOptions(photonScope);
 
   if (!identity) {
     // Establish from saved DB state BEFORE probing the broker whether any
-    // retained Slack-form or Photon work exists in this drain's scope so an
-    // empty instance never loops on transient identity probe failures.
+    // retained Slack-form or Photon work exists in this drain's channel scopes
+    // so an empty instance never loops on transient identity probe failures.
     let hasSlackCandidate = false;
-    try {
-      hasSlackCandidate = await hasSlackFormRetainedConsumerCandidate(db, filterOpts);
-    } catch {
-      if (diagnostics.nowMs >= diagnostics.getNextDiagnosticAt()) {
-        diagnostics.setNextDiagnosticAt(diagnostics.nowMs + 300_000);
-        logger.warn({ reason: "form_retained_owner_unavailable" }, "Slack form custody requires attention");
+    if (!isCompanyScopeEmpty(slackFormsScope)) {
+      try {
+        hasSlackCandidate = await hasSlackFormRetainedConsumerCandidate(db, slackFormsFilterOpts);
+      } catch {
+        if (diagnostics.nowMs >= diagnostics.getNextDiagnosticAt()) {
+          diagnostics.setNextDiagnosticAt(diagnostics.nowMs + 300_000);
+          logger.warn({ reason: "form_retained_owner_unavailable" }, "Slack form custody requires attention");
+        }
       }
     }
     let hasPhotonCandidate = false;
-    if (connector.instanceIdentity) {
+    if (!isCompanyScopeEmpty(photonScope) && connector.instanceIdentity) {
       try {
-        hasPhotonCandidate = await hasPhotonRetainedConsumerCandidate(db, filterOpts);
+        hasPhotonCandidate = await hasPhotonRetainedConsumerCandidate(db, photonFilterOpts);
       } catch {
         logger.warn({ reason: "photon_retained_owner_unavailable" }, "Photon custody requires attention");
       }
@@ -644,7 +476,7 @@ export async function resolveDrainConsumerIdentity(
       }
       if (hasSlackCandidate) {
         try {
-          const retained = await readSlackFormRetainedConsumer(db, connector, filterOpts);
+          const retained = await readSlackFormRetainedConsumer(db, connector, slackFormsFilterOpts);
           identity = retained.owner;
           hasConsumer ||= retained.owner !== null;
           if (retained.attention.length && diagnostics.nowMs >= diagnostics.getNextDiagnosticAt()) {
@@ -663,7 +495,7 @@ export async function resolveDrainConsumerIdentity(
       }
       if (!identity && hasPhotonCandidate && connector.instanceIdentity) {
         try {
-          const retained = await readPhotonRetainedConsumer(db, connector.instanceIdentity(), filterOpts);
+          const retained = await readPhotonRetainedConsumer(db, connector.instanceIdentity(), photonFilterOpts);
           identity = retained.owner;
           hasConsumer ||= retained.owner !== null;
           if (retained.attention.length) {
@@ -679,7 +511,7 @@ export async function resolveDrainConsumerIdentity(
     }
   }
 
-  if (!identity) {
+  if (!identity && (!isCompanyScopeEmpty(githubAppScope) || drain.pluginKey)) {
     const scopeCondition = scope.mode === "only"
       ? inArray(connectionGrants.companyId, [...scope.companyIds])
       : scope.mode === "exclude" && scope.companyIds.size > 0
@@ -702,10 +534,11 @@ export async function resolveDrainConsumerIdentity(
           sql`${toolConnections.config}->'oauth'->>'connectorProfile' = 'github.code'`,
         ),
       )
-      .limit(scope.mode === "all" ? 1 : 25);
+      .limit(scope.mode === "all" && !drain.channelScopes ? 1 : 25);
     for (const history of historyRows) {
       const grant = history.grant;
-      if (!companyAllowedInScope(scope, grant.companyId)) continue;
+      if (!grant.providerTenant) continue;
+      if (!bindingAllowedInDrain(drain, { companyId: grant.companyId, providerTenant: grant.providerTenant })) continue;
       const subject = grant.kind === "agent" && grant.subjectAgentId
         ? `agent:${grant.subjectAgentId}`
         : grant.kind === "user"
@@ -718,25 +551,34 @@ export async function resolveDrainConsumerIdentity(
     }
   }
 
-  if (!identity) {
-    const scopeCondition = scope.mode === "only"
-      ? inArray(chatEndpoints.companyId, [...scope.companyIds])
-      : scope.mode === "exclude" && scope.companyIds.size > 0
-        ? notInArray(chatEndpoints.companyId, [...scope.companyIds])
-        : undefined;
-    const historyRows = await db
-      .select()
-      .from(chatEndpoints)
-      .where(
-        and(
-          scopeCondition,
-          sql`(${chatEndpoints.provider} = 'github' AND ${chatEndpoints.setup}->'github'->>'cloudRegistrationId' is not null) OR (${chatEndpoints.provider} = 'slack' AND ${chatEndpoints.setup}->'slackCloudEvents' is not null)`,
-        ),
-      )
-      .limit(scope.mode === "all" ? 1 : 25);
-    const matched = historyRows.find((row) => companyAllowedInScope(scope, row.companyId));
-    if (matched) {
-      identity = { subject: "github-bot-events", companyId: matched.companyId };
+  if (!identity && (!isCompanyScopeEmpty(githubAppScope) || !isCompanyScopeEmpty(slackEventsScope))) {
+    const botHistoryScope = unionCompanyScopes([githubAppScope, slackEventsScope]);
+    if (botHistoryScope && !isCompanyScopeEmpty(botHistoryScope)) {
+      const scopeCondition = botHistoryScope.mode === "only"
+        ? inArray(chatEndpoints.companyId, [...botHistoryScope.companyIds])
+        : botHistoryScope.mode === "exclude" && botHistoryScope.companyIds.size > 0
+          ? notInArray(chatEndpoints.companyId, [...botHistoryScope.companyIds])
+          : undefined;
+      const historyRows = await db
+        .select()
+        .from(chatEndpoints)
+        .where(
+          and(
+            scopeCondition,
+            sql`(${chatEndpoints.provider} = 'github' AND ${chatEndpoints.setup}->'github'->>'cloudRegistrationId' is not null) OR (${chatEndpoints.provider} = 'slack' AND ${chatEndpoints.setup}->'slackCloudEvents' is not null)`,
+          ),
+        )
+        .limit(botHistoryScope.mode === "all" && !drain.channelScopes ? 1 : 25);
+      const matched = historyRows.find((row) =>
+        row.provider === "github"
+          ? companyAllowedInScope(githubAppScope, row.companyId)
+          : row.provider === "slack"
+            ? companyAllowedInScope(slackEventsScope, row.companyId)
+            : false,
+      );
+      if (matched) {
+        identity = { subject: "github-bot-events", companyId: matched.companyId };
+      }
     }
   }
 
@@ -770,6 +612,79 @@ type Negotiation = {
   reject(error: unknown): void;
   detach(): void;
 };
+
+export type PollWakeInput = {
+  forSetup?: boolean;
+  forDelivery?: boolean;
+  forPlanRefresh?: boolean;
+  forConfigRefresh?: boolean;
+};
+
+/**
+ * Coalesce concurrent `pollOnce` calls without losing newly arrived wake
+ * obligations (`forConfigRefresh`, `forPlanRefresh`, `forDelivery`, or
+ * `forSetup` when the active pass is not already a setup probe).
+ */
+export function createPollOnceCoalescer<TResult>(deps: {
+  now: () => Date;
+  emptyResult: () => TResult;
+  nextDueAt: (input: PollWakeInput, time: number) => number;
+  run: (input: PollWakeInput) => Promise<TResult>;
+}) {
+  let nextSetupPollAt = 0;
+  let inFlight: Promise<TResult> | null = null;
+  let inFlightInput: PollWakeInput | null = null;
+  let queuedInput: PollWakeInput | null = null;
+  let queuedFollowUp: Promise<TResult> | null = null;
+
+  function pollOnce(input: PollWakeInput = {}): Promise<TResult> {
+    if (inFlight) {
+      const needsFollowUp = Boolean(
+        input.forConfigRefresh
+        || input.forPlanRefresh
+        || input.forDelivery
+        || (input.forSetup && !inFlightInput?.forSetup),
+      );
+      if (!needsFollowUp) return inFlight;
+      queuedInput = {
+        ...(queuedInput?.forSetup || input.forSetup ? { forSetup: true } : {}),
+        ...(queuedInput?.forDelivery || input.forDelivery ? { forDelivery: true } : {}),
+        ...(queuedInput?.forPlanRefresh || input.forPlanRefresh ? { forPlanRefresh: true } : {}),
+        ...(queuedInput?.forConfigRefresh || input.forConfigRefresh ? { forConfigRefresh: true } : {}),
+      };
+      if (!queuedFollowUp) {
+        const currentInFlight = inFlight;
+        queuedFollowUp = currentInFlight.catch(() => undefined).then(() => {
+          const nextInput = queuedInput;
+          queuedInput = null;
+          queuedFollowUp = null;
+          return nextInput ? pollOnce(nextInput) : deps.emptyResult();
+        });
+      }
+      return queuedFollowUp;
+    }
+    const time = deps.now().getTime();
+    const dueAt = input.forSetup ? nextSetupPollAt : deps.nextDueAt(input, time);
+    if (!input.forDelivery && !input.forPlanRefresh && !input.forConfigRefresh && time < dueAt) {
+      return Promise.resolve(deps.emptyResult());
+    }
+    nextSetupPollAt = time + 5_000;
+    const work = deps.run(input).finally(() => {
+      if (inFlight === work) {
+        inFlight = null;
+        inFlightInput = null;
+      }
+    });
+    inFlight = work;
+    inFlightInput = input;
+    return work;
+  }
+
+  return {
+    pollOnce,
+    hasQueuedWake: () => queuedInput !== null,
+  };
+}
 
 export function createEventWakeNegotiator(deps: {
   forcePolling: boolean;

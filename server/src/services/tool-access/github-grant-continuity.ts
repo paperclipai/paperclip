@@ -12,7 +12,7 @@ import type { Db } from "@paperclipai/db";
 import { companies, connectionGrants, toolConnections } from "@paperclipai/db";
 import { conflict, HttpError, notFound, unprocessable } from "../../errors.js";
 import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../paperclip-cloud-connector.js";
-import { LEGACY_OAUTH_BROKER_ID, pluginOAuthBrokerId } from "../oauth-broker-plugin.js";
+import { LEGACY_OAUTH_BROKER_ID, parsePinnedOAuthBrokerId, pluginOAuthBrokerId } from "../oauth-broker-plugin.js";
 import { resolveCompanyWebhookBrokerConnector, type WebhookBrokerConnector } from "../webhook-broker-plugin.js";
 
 import type { createOAuthGrantRefresh } from "./oauth/grant-refresh.js";
@@ -49,6 +49,13 @@ function githubGrantPinnedBrokerId(
 ): string {
   const raw = asRecord(grant.providerTenant?.oauth).brokerId;
   return typeof raw === "string" && raw.length > 0 ? raw : LEGACY_OAUTH_BROKER_ID;
+}
+
+function githubGrantPinnedPluginKey(
+  grant: Pick<typeof connectionGrants.$inferSelect, "providerTenant">,
+): string | null {
+  const parsed = parsePinnedOAuthBrokerId(githubGrantPinnedBrokerId(grant));
+  return parsed?.kind === "plugin" ? parsed.pluginKey : null;
 }
 
 function webhookBrokerSupportsGrant(
@@ -192,8 +199,10 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
         throw retryError;
       }
     }
-    const pluginWebhookBroker = githubGrantPinnedBrokerId(grant) !== LEGACY_OAUTH_BROKER_ID
+    const pinnedPluginKey = githubGrantPinnedPluginKey(grant);
+    const pluginWebhookBroker = pinnedPluginKey
       ? await resolveCompanyWebhookBrokerConnector(db, connection.companyId, {
+        pluginKey: pinnedPluginKey,
         method: "setWebhookBinding",
         requireOperatorTrusted: true,
       })
@@ -296,10 +305,14 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
     await actor?.managementContext?.reauthorize();
     if (!initialGrant.providerTenant?.github?.bindingSync) return initialGrant;
     const initialPinnedBrokerId = githubGrantPinnedBrokerId(initialGrant);
-    const webhookBroker = await resolveCompanyWebhookBrokerConnector(db, connection.companyId, {
-      method: "setWebhookBinding",
-      requireOperatorTrusted: true,
-    });
+    const initialPinnedPluginKey = githubGrantPinnedPluginKey(initialGrant);
+    const webhookBroker = initialPinnedBrokerId === LEGACY_OAUTH_BROKER_ID || initialPinnedPluginKey
+      ? await resolveCompanyWebhookBrokerConnector(db, connection.companyId, {
+        ...(initialPinnedPluginKey ? { pluginKey: initialPinnedPluginKey } : {}),
+        method: "setWebhookBinding",
+        requireOperatorTrusted: true,
+      })
+      : null;
     const useWebhookBroker = Boolean(
       webhookBroker && webhookBrokerSupportsGrant(initialGrant, webhookBroker),
     );

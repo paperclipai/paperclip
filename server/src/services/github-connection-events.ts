@@ -43,11 +43,15 @@ import {
   type WebhookBrokerConnector,
 } from "./webhook-broker-plugin.js";
 import { invalidatePluginBrokerIdentityCache } from "./webhook-broker-identity.js";
+import type { WebhookBrokerChannel } from "@paperclipai/shared";
 import {
+  bindingAllowedInDrain,
   companyAllowedInScope,
   connectionEventLeaseBackoffMs,
   createDrainRetryState,
   createEventWakeNegotiator,
+  createPollOnceCoalescer,
+  drainChannelScope,
   effectiveDrainDeadline,
   extractScopedEventCompanyId,
   githubConnectionEventBindings,
@@ -56,7 +60,6 @@ import {
   recordDrainLeaseFailure,
   recordDrainLeaseSuccess,
   resolveDrainConsumerIdentity,
-  resolveManagedPluginsScopes,
   singleScopedCompanyId,
   syncDrainRetryState,
   type DrainConsumerSnapshot,
@@ -66,7 +69,9 @@ import {
   type GitHubBinding,
   type LeasedEvent,
   type NegotiationPass,
+  type PollWakeInput,
 } from "./github-connection-events-drains.js";
+import { buildManagedAndLegacyDrainTargets } from "./github-connection-events-scopes.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { logger } from "../middleware/logger.js";
 
@@ -103,12 +108,15 @@ export function githubConnectionEventService(
   const activeManagedConnectors = new Map<string, {
     pluginId: string;
     pluginKey: string;
+    channels?: readonly WebhookBrokerChannel[];
     processToken: symbol | null;
     workerManager: PluginWorkerManager;
     connector: WebhookBrokerConnector;
   }>();
   const activeCompanyConnectors = new Map<string, {
     pluginId: string;
+    pluginKey: string;
+    channels?: readonly WebhookBrokerChannel[];
     processToken: symbol | null;
     workerManager: PluginWorkerManager;
     connector: WebhookBrokerConnector;
@@ -149,19 +157,23 @@ export function githubConnectionEventService(
     const ordered: Array<{
       pluginId: string;
       pluginKey: string;
+      channels?: readonly WebhookBrokerChannel[];
       processToken: symbol | null;
       workerManager: PluginWorkerManager;
       connector: WebhookBrokerConnector;
     }> = [];
     for (const plugin of managedPlugins) {
+      const channels = plugin.manifest.webhookBroker?.channels;
       const cached = activeManagedConnectors.get(plugin.pluginId);
       if (cached && cached.processToken === plugin.processToken) {
+        cached.channels = channels;
         ordered.push(cached);
         continue;
       }
       const entry = {
         pluginId: plugin.pluginId,
         pluginKey: plugin.pluginKey,
+        channels,
         processToken: plugin.processToken,
         workerManager: plugin.workerManager,
         connector: createWebhookBrokerConnectorFromPlugin(plugin, {
@@ -188,9 +200,11 @@ export function githubConnectionEventService(
     for (const companyId of activeCompanyConnectors.keys()) if (!activeIds.has(companyId)) activeCompanyConnectors.delete(companyId);
     const workerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
     return discovered.map(({ companyId, plugin }) => {
+      const channels = plugin.manifest.webhookBroker?.channels;
       const cached = activeCompanyConnectors.get(companyId);
       if (cached && cached.pluginId === plugin.pluginId && cached.processToken === plugin.processToken) {
-        return { companyId, connector: cached.connector };
+        cached.channels = channels;
+        return { companyId, connector: cached.connector, pluginKey: cached.pluginKey, channels };
       }
       const connector = createWebhookBrokerConnectorFromPlugin(plugin, {
         env: options.env,
@@ -199,12 +213,14 @@ export function githubConnectionEventService(
       if (workerManager) {
         activeCompanyConnectors.set(companyId, {
           pluginId: plugin.pluginId,
+          pluginKey: plugin.pluginKey,
+          channels,
           processToken: plugin.processToken,
           workerManager,
           connector,
         });
       }
-      return { companyId, connector };
+      return { companyId, connector, pluginKey: plugin.pluginKey, channels };
     });
   }
   async function resolveDrainPlan(): Promise<{ primary: DrainTarget | null; secondary: DrainTarget[] }> {
@@ -217,78 +233,26 @@ export function githubConnectionEventService(
     const managedConnectors = await resolveManagedPluginConnectors();
     const companyConnectors = await resolveCompanyConnectors();
     const thirdPartyCompanyIds = new Set(companyConnectors.map((entry) => entry.companyId));
-    const secondary: DrainTarget[] = companyConnectors.map(({ companyId, connector }) => ({
+    const secondary: DrainTarget[] = companyConnectors.map(({ companyId, connector, pluginKey }) => ({
       key: `company:${companyId}:${connector.pluginId}`,
       connector,
       scope: { mode: "only", companyIds: new Set([companyId]) },
       isPrimary: false,
       pluginId: connector.pluginId,
+      pluginKey,
     }));
-    const legacy = currentLegacyConnector();
-    if (managedConnectors.length > 0) {
-      const { managedScopes, legacyFallbackScope } = await resolveManagedPluginsScopes(
-        db,
-        managedConnectors,
-        thirdPartyCompanyIds,
-        options.env ?? process.env,
-      );
-      const scopeByPluginId = new Map(managedScopes.map((entry) => [entry.pluginId, entry.scope]));
-      const [primaryManaged, ...otherManaged] = managedConnectors;
-      const otherManagedDrains: DrainTarget[] = [];
-      for (const entry of otherManaged) {
-        const scope = scopeByPluginId.get(entry.pluginId);
-        if (!scope || (scope.mode === "only" && scope.companyIds.size === 0)) continue;
-        otherManagedDrains.push({
-          key: `managed:${entry.pluginId}`,
-          connector: entry.connector,
-          scope,
-          isPrimary: false,
-          pluginId: entry.pluginId,
-        });
-      }
-      if (otherManagedDrains.length > 0) {
-        secondary.unshift(...otherManagedDrains);
-      }
-      if (legacy && legacyFallbackScope) {
-        secondary.unshift({
-          key: "legacy",
-          connector: legacy,
-          scope: legacyFallbackScope,
-          isPrimary: false,
-        });
-      }
-      return {
-        primary: {
-          key: `managed:${primaryManaged!.pluginId}`,
-          connector: primaryManaged!.connector,
-          scope: scopeByPluginId.get(primaryManaged!.pluginId) ?? { mode: "all" },
-          isPrimary: true,
-          pluginId: primaryManaged!.pluginId,
-        },
-        secondary,
-      };
-    }
-    if (legacy) {
-      return {
-        primary: {
-          key: "legacy",
-          connector: legacy,
-          scope: thirdPartyCompanyIds.size > 0
-            ? { mode: "exclude", companyIds: thirdPartyCompanyIds }
-            : { mode: "all" },
-          isPrimary: true,
-        },
-        secondary,
-      };
-    }
-    return { primary: null, secondary };
+    return buildManagedAndLegacyDrainTargets(db, {
+      managedConnectors,
+      legacyConnector: currentLegacyConnector(),
+      companyDrains: secondary,
+      thirdPartyCompanyIds,
+      env: options.env ?? process.env,
+    });
   }
 
   const forcePolling = (options.env ?? process.env).PAPERCLIP_GITHUB_EVENT_POLLING === "1";
   const drainRetryStates = new Map<string, DrainRetryState>();
   let planRetryAt = 0;
-  let nextSetupPollAt = 0;
-  let inFlight: Promise<GitHubConnectionEventPollResult> | null = null;
 
   function retryStateFor(drain: DrainTarget): DrainRetryState {
     let state = drainRetryStates.get(drain.key);
@@ -592,12 +556,7 @@ export function githubConnectionEventService(
     total.ignored += part.ignored; total.failed += part.failed;
   };
 
-  async function runPoll(pollInput: {
-    forSetup?: boolean;
-    forDelivery?: boolean;
-    forPlanRefresh?: boolean;
-    forConfigRefresh?: boolean;
-  }): Promise<GitHubConnectionEventPollResult> {
+  async function runPoll(pollInput: PollWakeInput): Promise<GitHubConnectionEventPollResult> {
     const pass = negotiator.beginPass();
     if (pollInput.forConfigRefresh) {
       const workerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
@@ -763,8 +722,7 @@ export function githubConnectionEventService(
         identityFailureError,
       } = await resolveDrainConsumerIdentity(
         db,
-        connector,
-        scope,
+        drain,
         snapshot,
         {
           nowMs: now().getTime(),
@@ -827,21 +785,25 @@ export function githubConnectionEventService(
       };
       const acknowledge: string[] = [];
       const formCompanies = new Map<string, string>();
-      const singleCompanyId = singleScopedCompanyId(scope);
-      const botDispatchOptions = scope.mode === "all"
+      const githubAppScope = drainChannelScope(drain, "github-app");
+      const photonScope = drainChannelScope(drain, "photon-receiver");
+      const slackEventsScope = drainChannelScope(drain, "slack-events");
+      const slackFormsScope = drainChannelScope(drain, "slack-forms");
+      const singleBotCompanyId = singleScopedCompanyId(githubAppScope);
+      const botDispatchOptions = githubAppScope.mode === "all"
         ? undefined
         : {
-            ...(singleCompanyId ? { expectedCompanyId: singleCompanyId } : {}),
-            isCompanyAllowed: (companyId: string) => companyAllowedInScope(scope, companyId),
+            ...(singleBotCompanyId ? { expectedCompanyId: singleBotCompanyId } : {}),
+            isCompanyAllowed: (companyId: string) => companyAllowedInScope(githubAppScope, companyId),
           };
       for (const event of lease.events) {
         if (event.provider === "imessage-photon") {
-          if (scope.mode !== "all") {
+          if (photonScope.mode !== "all") {
             const eventCompanyId = extractScopedEventCompanyId(event);
-            if (!eventCompanyId || !companyAllowedInScope(scope, eventCompanyId)) {
+            if (!eventCompanyId || !companyAllowedInScope(photonScope, eventCompanyId)) {
               logger.warn(
                 { drainKey: drain.key, deliveryId: event.id.slice(0, 200), provider: event.provider },
-                "Rejected cross-company webhook event from scoped broker drain",
+                "Rejected cross-company or out-of-channel webhook event from scoped broker drain",
               );
               result.failed += 1;
               continue;
@@ -852,12 +814,13 @@ export function githubConnectionEventService(
           continue;
         }
         if (event.provider === "slack") {
-          if (scope.mode !== "all") {
+          const slackScope = event.payload.slackFormOpen !== undefined ? slackFormsScope : slackEventsScope;
+          if (slackScope.mode !== "all") {
             const eventCompanyId = extractScopedEventCompanyId(event);
-            if (!eventCompanyId || !companyAllowedInScope(scope, eventCompanyId)) {
+            if (!eventCompanyId || !companyAllowedInScope(slackScope, eventCompanyId)) {
               logger.warn(
                 { drainKey: drain.key, deliveryId: event.id.slice(0, 200), provider: event.provider },
-                "Rejected cross-company webhook event from scoped broker drain",
+                "Rejected cross-company or out-of-channel webhook event from scoped broker drain",
               );
               result.failed += 1;
               continue;
@@ -899,9 +862,9 @@ export function githubConnectionEventService(
         }
         const matched = bindings.filter((binding) => event.bindingIds.includes(binding.id));
         if (matched.length === 0) {
-          const hasOutOfScopeBinding = scope.mode !== "all"
+          const hasOutOfScopeBinding = (scope.mode !== "all" || Boolean(drain.channelScopes))
             && snapshot.allBindings.some(
-              (binding) => !companyAllowedInScope(scope, binding.companyId) && event.bindingIds.includes(binding.id),
+              (binding) => !bindingAllowedInDrain(drain, binding) && event.bindingIds.includes(binding.id),
             );
           if (hasOutOfScopeBinding) {
             logger.warn(
@@ -951,43 +914,29 @@ export function githubConnectionEventService(
     }
   }
 
+  const coalescer = createPollOnceCoalescer<GitHubConnectionEventPollResult>({
+    now,
+    emptyResult: () => ({ leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 }),
+    nextDueAt: (_input, time) => Math.min(
+      negotiator.hasPending() ? time : Number.POSITIVE_INFINITY,
+      earliestDrainPollAt(),
+      nextEnrollmentAt ?? Number.POSITIVE_INFINITY,
+    ),
+    run: runPoll,
+  });
+
   return {
     pluginWorkerManager: options.pluginWorkerManager,
     joinEventWakeEnrollment: negotiator.join,
     declineEventWakeEnrollment: negotiator.declineAll,
     nextPollAt: () => {
       const next = Math.min(
-        negotiator.hasPending() ? now().getTime() : Number.POSITIVE_INFINITY,
+        negotiator.hasPending() || coalescer.hasQueuedWake() ? now().getTime() : Number.POSITIVE_INFINITY,
         earliestDrainPollAt(),
         nextEnrollmentAt ?? Number.POSITIVE_INFINITY,
       );
       return Number.isFinite(next) ? next : null;
     },
-    pollOnce(input: {
-      forSetup?: boolean;
-      forDelivery?: boolean;
-      forPlanRefresh?: boolean;
-      forConfigRefresh?: boolean;
-    } = {}): Promise<GitHubConnectionEventPollResult> {
-      // A manager actively awaiting a dedicated App's signed ping must not
-      // inherit a personal connection's old empty-queue backoff. This is a
-      // bounded readiness probe, not an additional background polling loop.
-      if (inFlight) return inFlight;
-      const time = now().getTime();
-      const dueAt = input.forSetup
-        ? nextSetupPollAt
-        : Math.min(
-            negotiator.hasPending() ? time : Number.POSITIVE_INFINITY,
-            earliestDrainPollAt(),
-            nextEnrollmentAt ?? Number.POSITIVE_INFINITY,
-          );
-      if (!input.forDelivery && !input.forPlanRefresh && !input.forConfigRefresh && time < dueAt) {
-        return Promise.resolve({ leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 });
-      }
-      nextSetupPollAt = time + 5_000;
-      const work = runPoll(input).finally(() => { if (inFlight === work) inFlight = null; });
-      inFlight = work;
-      return work;
-    },
+    pollOnce: coalescer.pollOnce,
   };
 }

@@ -724,4 +724,214 @@ describe("webhook broker operator-trust gate, tx staging, and strict JWKS auth",
       else process.env[BUNDLED_CATALOG_ROOT_ENV_VAR] = prevCatalogRoot;
     }
   });
+
+  it("resolves a grant's saved managed broker B directly even when another eligible managed broker A sorts first", async () => {
+    const prevManaged = process.env[MANAGED_CONFIG_ENV_KEY];
+    const prevCatalogRoot = process.env[BUNDLED_CATALOG_ROOT_ENV_VAR];
+    const catalogA = "cloud-webhook-broker-a";
+    const catalogB = "cloud-webhook-broker-b";
+    const pluginKeyA = "paperclip.cloud-webhook-broker-a";
+    const pluginKeyB = "paperclip.cloud-webhook-broker-b";
+    const entries = [
+      { key: catalogA, pluginKey: pluginKeyA },
+      { key: catalogB, pluginKey: pluginKeyB },
+    ];
+    const pluginsCatalog = [];
+    for (const entry of entries) {
+      const dir = path.join(root, "distribution", entry.key);
+      await mkdir(path.join(dir, "dist"), { recursive: true });
+      await writeFile(
+        path.join(dir, "package.json"),
+        JSON.stringify({ version: "1.0.0", paperclipPlugin: { manifest: "./dist/manifest.js", worker: "./dist/worker.js" } }),
+      );
+      await writeFile(path.join(dir, "dist/manifest.js"), "export default {};");
+      await writeFile(path.join(dir, "dist/worker.js"), "export {};");
+      pluginsCatalog.push({
+        key: entry.key,
+        pluginKey: entry.pluginKey,
+        version: "1.0.0",
+        directory: entry.key,
+        digest: distributionBundleDigest(dir),
+      });
+    }
+    await writeFile(
+      path.join(root, "distribution/catalog.json"),
+      JSON.stringify({ schemaVersion: 1, plugins: pluginsCatalog }),
+    );
+    process.env[BUNDLED_CATALOG_ROOT_ENV_VAR] = root;
+    process.env[MANAGED_CONFIG_ENV_KEY] = JSON.stringify({
+      v: 1,
+      mode: "cloud",
+      catalogVersion: "1",
+      features: {},
+      plugins: { autoInstall: [catalogA, catalogB] },
+    });
+
+    try {
+      const rpcCalls: Array<{ pluginId: string; method: string; params: unknown }> = [];
+      const workerManager = createWorkerManager(["plug-managed-a", "plug-managed-b"], async (pluginId, method, params) => {
+        rpcCalls.push({ pluginId, method, params });
+        if (method === "runChannelBrokerOperation") {
+          return { instanceId: `inst-${pluginId}`, environment: "production" };
+        }
+        return undefined;
+      });
+      const managedRowA = {
+        id: "plug-managed-a",
+        pluginKey: pluginKeyA,
+        status: "ready",
+        manifestJson: makeManifest(pluginKeyA),
+      };
+      const managedRowB = {
+        id: "plug-managed-b",
+        pluginKey: pluginKeyB,
+        status: "ready",
+        manifestJson: makeManifest(pluginKeyB),
+      };
+      const fakeConnection = {
+        id: CONNECTION_A,
+        companyId: COMPANY_A,
+        status: "active",
+        enabled: true,
+        config: { sourceTemplateKey: "github", oauth: { connectorProfile: "github.code" } },
+      } as unknown as typeof toolConnections.$inferSelect;
+
+      let currentGrant = {
+        id: "grant-pinned-b",
+        companyId: COMPANY_A,
+        connectionId: CONNECTION_A,
+        kind: "user",
+        subjectUserId: "user-1",
+        subjectAgentId: null,
+        status: "active",
+        credentialSecretRefs: [{ configPath: "oauth.access_token", secretId: "sec-1" }],
+        providerTenant: {
+          oauth: { strategy: "paperclip_cloud_connector", brokerId: pluginOAuthBrokerId(pluginKeyB) },
+          github: {
+            installationIds: ["202"],
+            bindingSync: { id: "sync-b-1", removeInstallationIds: [] },
+          },
+        },
+      } as unknown as typeof connectionGrants.$inferSelect;
+
+      const db = {
+        execute: async () => [],
+        select: () => ({
+          from: (table: unknown) => {
+            if (table === plugins) return { where: () => ({ orderBy: async () => [managedRowA, managedRowB] }) };
+            if (table === pluginCompanySettings) return { where: async () => [] };
+            if (table === pluginConfig) return { where: async () => [] };
+            if (table === companies) return { where: () => ({ for: () => ({ limit: async () => [{ status: "active" }] }) }) };
+            if (table === connectionGrants) return { where: () => ({ for: () => ({ limit: async () => [currentGrant] }) }) };
+            if (table === toolConnections) return { where: () => ({ for: () => ({ limit: async () => [fakeConnection] }) }) };
+            return { where: async () => [] };
+          },
+        }),
+        update: () => ({
+          set: (values: { providerTenant?: unknown }) => ({
+            where: () => ({
+              returning: async () => {
+                if (values.providerTenant && typeof values.providerTenant === "object" && "github" in values.providerTenant) {
+                  currentGrant = { ...currentGrant, providerTenant: values.providerTenant as typeof currentGrant.providerTenant };
+                  return [currentGrant];
+                }
+                const github = currentGrant.providerTenant?.github ? { ...currentGrant.providerTenant.github } : undefined;
+                if (github) {
+                  delete (github as Record<string, unknown>).bindingSync;
+                  delete (github as Record<string, unknown>).continuityRetry;
+                }
+                currentGrant = {
+                  ...currentGrant,
+                  providerTenant: { ...(currentGrant.providerTenant ?? {}), ...(github ? { github } : {}) },
+                };
+                return [currentGrant];
+              },
+            }),
+          }),
+        }),
+        transaction: async <T>(work: (tx: unknown) => Promise<T>) => work(db),
+      } as unknown as Db;
+      registerDbPluginWorkerManager(db, workerManager);
+
+      const legacyConnectorSpy = vi.fn(() => null);
+      const continuity = createGitHubGrantContinuity(db, {
+        now: () => new Date("2099-06-01T00:00:00.000Z"),
+        currentCloudConnector: legacyConnectorSpy,
+        refreshOAuthGrantCredentials: vi.fn(async () => currentGrant) as never,
+        resolveOAuthGrantSecret: vi.fn(async () => ({ value: "gho_pinned_b_token" })) as never,
+      });
+
+      // syncGitHubGrantBindings MUST pick broker B (not A which sorts first) and bind installation 202 on B
+      const settled = await continuity.syncGitHubGrantBindings(
+        fakeConnection,
+        currentGrant,
+        undefined,
+        "gho_pinned_b_token",
+      );
+      expect(settled.providerTenant?.github?.bindingSync).toBeUndefined();
+      expect(legacyConnectorSpy).not.toHaveBeenCalled();
+      expect(rpcCalls.filter((call) => call.method === "setWebhookBinding")).toEqual([
+        expect.objectContaining({
+          pluginId: "plug-managed-b",
+          method: "setWebhookBinding",
+          params: expect.objectContaining({
+            companyId: COMPANY_A,
+            installationId: "202",
+            active: true,
+            accessToken: "gho_pinned_b_token",
+          }),
+        }),
+      ]);
+      expect(rpcCalls.filter((call) => call.pluginId === "plug-managed-a")).toEqual([]);
+
+      // refreshManagedGitHubGrantAccess MUST also resolve broker B directly and register bindings on B
+      rpcCalls.length = 0;
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith("/user")) {
+          return new Response(JSON.stringify({ id: 1, login: "octocat" }), { status: 200 });
+        }
+        if (url.includes("/user/installations/303/repositories")) {
+          return new Response(JSON.stringify({ repositories: [{ id: 10, full_name: "acme/repo" }] }), { status: 200 });
+        }
+        if (url.includes("/user/installations")) {
+          return new Response(
+            JSON.stringify({
+              installations: [{
+                id: 303,
+                repository_selection: "selected",
+                account: { login: "acme" },
+                html_url: "https://github.com/organizations/acme/settings/installations/303",
+              }],
+            }),
+            { status: 200 },
+          );
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      });
+      try {
+        await continuity.refreshManagedGitHubGrantAccess(fakeConnection, currentGrant, undefined, undefined, "always");
+      } finally {
+        fetchSpy.mockRestore();
+      }
+      expect(rpcCalls.filter((call) => call.method === "setWebhookBinding")).toEqual([
+        expect.objectContaining({
+          pluginId: "plug-managed-b",
+          method: "setWebhookBinding",
+          params: expect.objectContaining({ companyId: COMPANY_A, installationId: "303", active: true }),
+        }),
+        expect.objectContaining({
+          pluginId: "plug-managed-b",
+          method: "setWebhookBinding",
+          params: expect.objectContaining({ companyId: COMPANY_A, installationId: "202", active: false }),
+        }),
+      ]);
+      expect(rpcCalls.filter((call) => call.pluginId === "plug-managed-a")).toEqual([]);
+    } finally {
+      if (prevManaged === undefined) delete process.env[MANAGED_CONFIG_ENV_KEY];
+      else process.env[MANAGED_CONFIG_ENV_KEY] = prevManaged;
+      if (prevCatalogRoot === undefined) delete process.env[BUNDLED_CATALOG_ROOT_ENV_VAR];
+      else process.env[BUNDLED_CATALOG_ROOT_ENV_VAR] = prevCatalogRoot;
+    }
+  });
 });
