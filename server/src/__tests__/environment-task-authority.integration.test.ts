@@ -368,6 +368,8 @@ databaseSuite("environment task lease authority", () => {
       kind: "read_state", identity: retryIdentity, resumeFrom: "third-task",
     } })).resolves.toMatchObject({ kind: "state", state: { ...retryIdentity, lifecycle: "suspended" } });
     await expect(runtime.task({ companyId, leaseId: retryLeaseId, operation: { ...submit, projectIds: [], resumeFrom: "third-task" } })).resolves.toMatchObject({ kind: "accepted" });
+    await expect(assertAttachedPortableTask(db, { companyId, leaseId: retryLeaseId, taskId: "retry-task", runId: thirdRunId,
+      identity: { ...retryIdentity, runId: thirdRunId } })).resolves.toBeUndefined();
     const [retry] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, retryLeaseId));
     await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date(),
       metadata: { ...retry.metadata, runnerTaskSessionRetained: true,

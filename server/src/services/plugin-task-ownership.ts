@@ -4,7 +4,7 @@ import { environmentLeases, heartbeatRuns, issues, type Db } from "@paperclipai/
 import { environmentTaskOperationSchema, environmentTaskResultSchema, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskResult } from "@paperclipai/plugin-sdk";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { lockSourceRecoveryCoordinators } from "./native-runtime/native-source-recovery-ownership.js";
-import { retiredReusableLeasePredecessors } from "./environment-lease-handoff.js";
+import { resolveReusableLeaseChainLatest, retiredReusableLeasePredecessors } from "./environment-lease-handoff.js";
 import { resolvePluginTaskResume } from "./plugin-task-resume.js";
 import type { PluginTaskDescription } from "./environment-task-runtime.js";
 
@@ -411,7 +411,7 @@ async function assertAttachedResumedTask(db: Db, target: Lease, resumeFrom: stri
   if (!matchesAttachedPortableTaskIdentity(target, input.identity, input.runId)) return unavailable("attached_identity_mismatch");
   if (resumeFrom === target.providerLeaseId) return unavailable("resumed_lineage_unverified");
   const { runnerInstanceId, environmentLeaseId, normalizedSessionId } = input.identity;
-  const sources = await db.select({ runId: environmentLeases.heartbeatRunId, metadata: environmentLeases.metadata })
+  const sources = await db.select({ id: environmentLeases.id, runId: environmentLeases.heartbeatRunId, metadata: environmentLeases.metadata })
     .from(environmentLeases).where(and(
       eq(environmentLeases.companyId, input.companyId),
       eq(environmentLeases.provider, target.provider),
@@ -426,17 +426,22 @@ async function assertAttachedResumedTask(db: Db, target: Lease, resumeFrom: stri
     sql`${environmentLeases.metadata}->>'runnerTaskResumeFrom' = ${resumeFrom}`,
   )).limit(1);
   if (rival) return unavailable("resumed_lineage_unverified");
-  const priorRunIds = new Set(sources.filter(row => {
-    const saved = object(row.metadata?.runnerTaskIdentity);
-    return typeof row.runId === "string" && row.runId !== input.runId && saved.runId === row.runId &&
-      saved.runnerId === runnerInstanceId && saved.leaseId === environmentLeaseId && saved.sessionId === normalizedSessionId;
-  }).map(row => row.runId as string));
-  if (priorRunIds.size !== 1 || typeof runnerInstanceId !== "string" || typeof environmentLeaseId !== "string" ||
+  if (typeof runnerInstanceId !== "string" || typeof environmentLeaseId !== "string" ||
       typeof normalizedSessionId !== "string") return unavailable("resumed_lineage_unverified");
-  const [priorRunId] = priorRunIds;
+  const owned = sources.filter(row => {
+    const saved = object(row.metadata?.runnerTaskIdentity);
+    return row.id !== target.id && row.metadata?.portableTaskSuccessor === undefined && typeof row.runId === "string" &&
+      saved.runId === row.runId && saved.runnerId === runnerInstanceId && saved.leaseId === environmentLeaseId &&
+      saved.sessionId === normalizedSessionId;
+  });
+  const selected = owned.length > 1
+    ? await resolveReusableLeaseChainLatest(db, { companyId: input.companyId, provider: target.provider!, resumeFrom }, owned)
+    : owned;
+  if (selected?.length !== 1) return unavailable("resumed_lineage_unverified");
+  const priorRunId = selected[0]!.runId as string;
   const resumed = await resolvePluginTaskResume(db, {
     companyId: input.companyId, leaseId: target.id, inspectCheckpoint: true,
-    priorIdentity: { runnerInstanceId, environmentLeaseId, runId: priorRunId!, normalizedSessionId },
+    priorIdentity: { runnerInstanceId, environmentLeaseId, runId: priorRunId, normalizedSessionId },
   }).catch(() => undefined);
   if (resumed !== resumeFrom) return unavailable("resumed_lineage_unverified");
 }
