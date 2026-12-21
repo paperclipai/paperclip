@@ -1359,8 +1359,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       sameRunRecovery: Boolean(runOptions.nativeLeaseOwner),
       resourceDisposition: providerResourceDispositionForRun,
       workspaceGitIndexRefresh: nativeExecution?.provider.kind === "opencode",
-      dotControllerOnly: nativeExecution?.provider.kind === "openai_dot" && context.conversationMode === true
-        && !persistedExecutionWorkspace && resolvedConfig.dotWorkspaceAccess !== true && resolvedConfig.dotAttachmentAccess !== true,
+      // Grok's task attachment grants use Paperclip storage independently of the Runner sandbox.
+      controllerOnly: !persistedExecutionWorkspace && (
+        nativeExecution?.provider.kind === "grok_bot"
+        || (nativeExecution?.provider.kind === "openai_dot" && context.conversationMode === true
+          && resolvedConfig.dotWorkspaceAccess !== true && resolvedConfig.dotAttachmentAccess !== true)
+      ),
       onCheckpoint: input.workspace.onCheckpoint,
       onPhase: input.workspace.onPhase,
       onEvent: onAdapterEvent,

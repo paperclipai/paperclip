@@ -232,6 +232,7 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
     };
     allowSyntheticPrewarmIssue?: boolean;
     prewarmOriginKind?: "manual" | "onboarding_first_task";
+    prewarmProjectId?: string | null;
   },
 ): Promise<WarmTurnFingerprintReadResult> {
   try {
@@ -257,6 +258,12 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
     const priorToolCatalogEntriesWm = params.prior?.watermarks.toolCatalogEntries ?? null;
     const priorToolCatalogEntriesDigest = params.prior ? splitToolAuthPoliciesPart(params.prior.fingerprint.toolAuthPoliciesRev, 5) : null;
 
+    const syntheticProjectId =
+      params.allowSyntheticPrewarmIssue === true &&
+      typeof params.prewarmProjectId === "string" &&
+      /^[0-9a-f-]{36}$/i.test(params.prewarmProjectId)
+        ? params.prewarmProjectId
+        : null;
     const rows = await db.execute<Record<string, unknown>>(sql`
       WITH
         issue_row AS MATERIALIZED (
@@ -297,7 +304,7 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
           WHERE target_type = 'company'
             OR (target_type = 'agent' AND target_id = ${params.agentId}::text)
             OR (target_type = 'issue' AND target_id = ${params.issueId}::text)
-            OR (target_type = 'project' AND target_id = (SELECT project_id::text FROM issue_row))
+            OR (target_type = 'project' AND target_id = coalesce((SELECT project_id::text FROM issue_row), ${syntheticProjectId}::text))
             OR target_type = 'routine'
             OR (target_type = 'gateway' AND target_id IN (SELECT id::text FROM relevant_mcp_gateways))
         ),
@@ -504,7 +511,7 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
     const hasIssueMcpGateways = asBooleanFailClosed(row.has_issue_mcp_gateways);
     const hasIssueChatConversation = asBooleanFailClosed(row.has_issue_chat_conversation);
     const hasIssueScopedToolPolicies = asBooleanFailClosed(row.has_issue_scoped_tool_policies);
-    const syntheticAgentScopedIssueConfigRev = `:standard:${params.agentId}:${params.prewarmOriginKind ?? "manual"}:d41d8cd98f00b204e9800998ecf8427e`;
+    const syntheticAgentScopedIssueConfigRev = `${syntheticProjectId ?? ""}:standard:${params.agentId}:${params.prewarmOriginKind ?? "manual"}:d41d8cd98f00b204e9800998ecf8427e`;
     const issueSnapshotOverrides: WarmTurnIssueSnapshotOverrides = {
       agentScopedIssueConfigRev: syntheticIssueMissing
         ? syntheticAgentScopedIssueConfigRev

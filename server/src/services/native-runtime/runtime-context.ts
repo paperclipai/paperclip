@@ -435,7 +435,7 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
   return { entryPath, bundle };
 }
 
-async function materializeSkillAsset(source: string) {
+export async function materializeSkillAsset(source: string) {
   const cached = await measureRunPhase("runtime_context.asset_verify", () => cachedSkillAsset(source));
   if (cached) return cached;
   const inflightKey = `${resolvePaperclipInstanceRoot()}:${source}`;

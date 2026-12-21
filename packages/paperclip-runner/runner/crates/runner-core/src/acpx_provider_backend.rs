@@ -2182,8 +2182,19 @@ impl AcpxCommandExecutor {
         state.turn_controls = turn_controls;
         let payload =
             session_event_payload(&state.descriptor, &identity, process_id, turn_controls);
-        let goal = self.goal_control("session.goal.get", &json!({}))?;
-        self.save_state()?;
+        // Reuse the goal projection returned inline by session.open when
+        // available to avoid an extra sidecar IPC round-trip. Both paths call
+        // accept_goal_projection, which persists the updated durable state once.
+        let initial_goal = self
+            .session
+            .as_mut()
+            .and_then(AcpxProviderSession::take_initial_goal);
+        let goal = match initial_goal {
+            Some(projection) => {
+                self.accept_goal_projection("session.goal.get", &json!({}), projection)?
+            }
+            None => self.goal_control("session.goal.get", &json!({}))?,
+        };
         let mut result = json!({
             "status": if resumed { "resumed" } else { "started" },
             "provider": "acpx",
