@@ -131,6 +131,8 @@ import type {
   PluginDuplexChannelStopParams,
   PluginDuplexChannelCloseParams,
   PluginDuplexChannelCloseResult,
+  PluginAvailabilityNotice,
+  PluginAvailabilityNotifyResult,
 } from "./protocol.js";
 
 // ---------------------------------------------------------------------------
@@ -472,6 +474,21 @@ export interface PluginDefinition {
   onRevokeBrokerToken?(
     params: OAuthBrokerRevokeTokenParams,
   ): Promise<OAuthBrokerRevokeTokenResult>;
+
+  /**
+   * Deliver a plugin availability notification to a subscribed recipient.
+   * Requires `plugin.availability.notify`. Return `{ accepted: true }` once
+   * delivery is accepted; return `{ accepted: false }` or throw to retry later.
+   *
+   * Delivery is at-least-once: the host may retry the same notice after an RPC
+   * timeout or worker crash even if the plugin already sent the email.
+   * `notice.issueId` is a stable delivery key for the subscription, so plugin
+   * authors MUST use `notice.issueId` as the downstream provider's idempotency
+   * key to prevent duplicate emails.
+   */
+  onPluginAvailabilityNotice?(
+    notice: PluginAvailabilityNotice,
+  ): Promise<PluginAvailabilityNotifyResult>;
 
   /**
    * Called when Paperclip needs the current normalized status for one external

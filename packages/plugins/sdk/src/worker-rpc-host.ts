@@ -144,6 +144,7 @@ import type {
   PluginDuplexChannelWriteParams,
   PluginDuplexChannelStopParams,
   PluginDuplexChannelCloseParams,
+  PluginAvailabilityNotice,
   PluginInvocationContext,
   WorkerToHostMethodName,
   WorkerToHostMethods,
@@ -1861,6 +1862,9 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       case "revokeBrokerToken":
         if (!plugin.definition.onRevokeBrokerToken) throw methodNotImplemented("revokeBrokerToken");
         return plugin.definition.onRevokeBrokerToken(params as OAuthBrokerRevokeTokenParams);
+      case "notifyPluginAvailability":
+        if (!plugin.definition.onPluginAvailabilityNotice) throw methodNotImplemented("notifyPluginAvailability");
+        return plugin.definition.onPluginAvailabilityNotice(params as PluginAvailabilityNotice);
       case "emitTelemetryEvent":
         if (!plugin.definition.onTelemetryEvent) throw methodNotImplemented("emitTelemetryEvent");
         await plugin.definition.onTelemetryEvent(params as TelemetryPluginEvent);
@@ -2032,6 +2036,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     if (plugin.definition.onClaimBrokerCredentials) supportedMethods.push("claimBrokerCredentials");
     if (plugin.definition.onRefreshBrokerCredentials) supportedMethods.push("refreshBrokerCredentials");
     if (plugin.definition.onRevokeBrokerToken) supportedMethods.push("revokeBrokerToken");
+    if (plugin.definition.onPluginAvailabilityNotice) supportedMethods.push("notifyPluginAvailability");
     if (plugin.definition.onTelemetryEvent) supportedMethods.push("emitTelemetryEvent");
     if (plugin.definition.onResolveExternalObject) supportedMethods.push("resolveExternalObject");
     if (plugin.definition.onRefreshExternalObjects) supportedMethods.push("refreshExternalObjects");
