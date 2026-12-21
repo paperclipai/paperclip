@@ -182,7 +182,7 @@ describe("ACPX recovery identity", () => {
   ])("recovers a checkpoint written by the old runner with cache %s", async (cache, hash) => {
     const { input, binding } = await recoveryFixture();
     const profile = { ...input.profile, agentProfileVersion: 1, agentServerVersion: "0.73.0",
-      agentRuntimeVersion: "0.3.354", commandDigest: "sha256:9d73d1f0f121fb96cc8badb28c22d5bff02d8582eb2e40360a81c189e1b9422a" };
+      agentRuntimeVersion: "0.3.328", commandDigest: "sha256:9d73d1f0f121fb96cc8badb28c22d5bff02d8582eb2e40360a81c189e1b9422a" };
     const home = { HOME: "/home/worker", CLAUDE_CONFIG_DIR: "/task/home/.claude" };
     const profileDigest = `sha256:${hash}`;
     const expectedRecordId = digest(JSON.stringify({

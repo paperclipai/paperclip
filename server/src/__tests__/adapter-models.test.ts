@@ -79,7 +79,11 @@ describe("adapter model listing", () => {
     expect(models).toContainEqual({ id: "claude-haiku-5-5", label: "Claude Haiku 5.5" });
     const haikuIndex = models.findIndex((model) => model.id === "claude-haiku-5-5");
     const olderHaikuIndex = models.findIndex((model) => model.id === "claude-haiku-4-5");
-    expect(haikuIndex).toBeGreaterThan(models.findIndex((model) => model.id === "claude-sonnet-5-5"));
+    expect(models).toContainEqual({ id: "claude-opus-5-6", label: "Claude Opus 5.6" });
+    expect(models).toContainEqual({ id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6" });
+    // The newest release of each family comes first, so Haiku 5.5 follows Sonnet 5.6 and precedes the older 5.5 releases.
+    expect(haikuIndex).toBeGreaterThan(models.findIndex((model) => model.id === "claude-sonnet-5-6"));
+    expect(haikuIndex).toBeLessThan(models.findIndex((model) => model.id === "claude-sonnet-5-5"));
     expect(olderHaikuIndex).toBeGreaterThan(haikuIndex);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
