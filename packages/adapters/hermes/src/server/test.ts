@@ -93,7 +93,7 @@ async function checkCliVersion(
   }
 }
 
-export function hermesReportedPythonVersion(versionOutput: string | null): string | null {
+function hermesReportedPythonVersion(versionOutput: string | null): string | null {
   const match = versionOutput?.match(/^\s*Python:\s*(\d+\.\d+(?:\.\d+)?)/m);
   return match ? match[1] : null;
 }
