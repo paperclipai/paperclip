@@ -332,3 +332,213 @@ it("does not let recovered observedResults entries block abandoned resolveFastRe
   }
   expect(idleWorkSnapshot().active).toBe(baseline);
 }, 15_000);
+
+it("reloads stored configs saved during restart backoff and keeps newer overlapping configChanged payloads", async () => {
+  const baseline = idleWorkSnapshot().active;
+  const manager = createPluginWorkerManager();
+  const pluginId = "fixture.fast-response-restart-config-freshness";
+  const manifest: PaperclipPluginManifestV1 = {
+    id: pluginId,
+    apiVersion: 1,
+    version: "1.0.0",
+    displayName: "Fast Response Restart Config Freshness Fixture",
+    description: "Verifies restart config replay uses fresh stored configs and ignores stale out-of-order replies",
+    author: "Test",
+    categories: ["connector"],
+    capabilities: ["ai.providers.provide"],
+    entrypoints: { worker: "worker.cjs" },
+  };
+  const entrypointPath = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "fixtures/plugin-worker-fast-response-hang.cjs",
+  );
+
+  let persistedConfigs = [{ companyId: "c1", config: { version: "v1" } }];
+
+  try {
+    const handle = await manager.startWorker(pluginId, {
+      entrypointPath,
+      manifest,
+      config: { mode: "hang" },
+      instanceInfo: { instanceId: "test", hostVersion: "1.0.0" },
+      apiVersion: 1,
+      hostHandlers: {},
+      autoRestart: true,
+      crashRecovery: { minBackoffMs: 120 },
+      loadStoredConfigs: async () => persistedConfigs.map((row) => ({ companyId: row.companyId, config: { ...row.config } })),
+    });
+    const initialToken = handle.processToken;
+
+    // Overlapping out-of-order saves: v-old replies after v-new; v-new must win in cache
+    const slowOld = manager.call(pluginId, "configChanged", {
+      companyId: "c1",
+      config: { version: "v-old", replyDelayMs: 60 },
+    });
+    const fastNew = manager.call(pluginId, "configChanged", {
+      companyId: "c1",
+      config: { version: "v-new" },
+    });
+    await Promise.all([slowOld, fastNew]);
+
+    // Trigger abandoned fast-response retirement -> worker enters restart backoff
+    await expect(
+      manager.call(pluginId, "resolveFastResponseRuntime", { companyId: "c1", purpose: "fast_response" }, 40),
+    ).rejects.toThrow("timed out");
+
+    await vi.waitFor(() => {
+      expect(handle.status).toBe("backoff");
+    }, { timeout: 2_000 });
+
+    // Save newer persisted config while worker is in backoff (isRunning() === false)
+    persistedConfigs = [{ companyId: "c1", config: { version: "v-saved-during-backoff" } }];
+    manager.markConfigPersisted?.(pluginId);
+
+    await vi.waitFor(() => {
+      expect(handle.status).toBe("running");
+      expect(handle.processToken).not.toBe(initialToken);
+    }, { timeout: 4_000 });
+
+    expect(await manager.call(pluginId, "health", {})).toMatchObject({
+      details: {
+        companyConfigs: {
+          c1: { version: "v-saved-during-backoff" },
+        },
+      },
+    });
+  } finally {
+    await manager.stopAll();
+  }
+  expect(idleWorkSnapshot().active).toBe(baseline);
+}, 15_000);
+
+it("keeps a restarted single-tenant worker running when per-company config replay returns CROSS_TENANT_CONFIG", async () => {
+  const baseline = idleWorkSnapshot().active;
+  const manager = createPluginWorkerManager();
+  const pluginId = "fixture.fast-response-cross-tenant-replay";
+  const manifest: PaperclipPluginManifestV1 = {
+    id: pluginId,
+    apiVersion: 1,
+    version: "1.0.0",
+    displayName: "Fast Response Single-Tenant Replay Fixture",
+    description: "Verifies CROSS_TENANT_CONFIG during restart replay does not kill the replacement worker",
+    author: "Test",
+    categories: ["connector"],
+    capabilities: ["ai.providers.provide"],
+    entrypoints: { worker: "worker.cjs" },
+  };
+  const entrypointPath = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "fixtures/plugin-worker-fast-response-hang.cjs",
+  );
+
+  try {
+    const handle = await manager.startWorker(pluginId, {
+      entrypointPath,
+      manifest,
+      config: { mode: "hang", singleTenant: true },
+      instanceInfo: { instanceId: "test", hostVersion: "1.0.0" },
+      apiVersion: 1,
+      hostHandlers: {},
+      autoRestart: true,
+      crashRecovery: { minBackoffMs: 25 },
+    });
+    const initialToken = handle.processToken;
+
+    // Two companies initially share identical config, then company B updates — matching Greptile's scenario.
+    await manager.call(pluginId, "configChanged", { companyId: "company-a", config: { key: "shared" } });
+    await manager.call(pluginId, "configChanged", { companyId: "company-b", config: { key: "shared" } });
+    await manager.call(pluginId, "configChanged", { companyId: "company-b", config: { key: "updated-b" } });
+
+    // Force abandoned fast-response retirement; replay delivers company-a ("shared") then company-b ("updated-b" -> CROSS_TENANT_CONFIG)
+    await expect(
+      manager.call(pluginId, "resolveFastResponseRuntime", { companyId: "company-a", purpose: "fast_response" }, 40),
+    ).rejects.toThrow("timed out");
+
+    await vi.waitFor(() => {
+      expect(handle.status).toBe("running");
+      expect(handle.processToken).not.toBe(initialToken);
+    }, { timeout: 4_000 });
+
+    // Worker stays alive and continues serving normal requests despite company-b's CROSS_TENANT_CONFIG replay rejection
+    expect(await manager.call(pluginId, "prepareAiProviderRuntime", {
+      companyId: "company-a",
+      connectionId: "conn-1",
+      grantId: "grant-1",
+      agentId: "agent-1",
+      model: "gpt-5",
+      protocol: "chat",
+      isProbe: false,
+    })).toMatchObject({
+      baseUrl: "https://runtime.example.test/v1",
+      model: "gpt-5",
+    });
+  } finally {
+    await manager.stopAll();
+  }
+  expect(idleWorkSnapshot().active).toBe(baseline);
+}, 15_000);
+
+it("keeps newer dispatched configChanged payload when an older overlapping reply finishes last without loadStoredConfigs", async () => {
+  const baseline = idleWorkSnapshot().active;
+  const manager = createPluginWorkerManager();
+  const pluginId = "fixture.fast-response-config-seq";
+  const manifest: PaperclipPluginManifestV1 = {
+    id: pluginId,
+    apiVersion: 1,
+    version: "1.0.0",
+    displayName: "Fast Response Config Sequence Fixture",
+    description: "Verifies fallback config replay keeps the newer dispatched configChanged payload",
+    author: "Test",
+    categories: ["connector"],
+    capabilities: ["ai.providers.provide"],
+    entrypoints: { worker: "worker.cjs" },
+  };
+  const entrypointPath = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "fixtures/plugin-worker-fast-response-hang.cjs",
+  );
+
+  try {
+    const handle = await manager.startWorker(pluginId, {
+      entrypointPath,
+      manifest,
+      config: { mode: "hang" },
+      instanceInfo: { instanceId: "test", hostVersion: "1.0.0" },
+      apiVersion: 1,
+      hostHandlers: {},
+      autoRestart: true,
+      crashRecovery: { minBackoffMs: 25 },
+    });
+    const initialToken = handle.processToken;
+
+    const slowOld = manager.call(pluginId, "configChanged", {
+      companyId: "c1",
+      config: { version: "older", replyDelayMs: 60 },
+    });
+    const fastNew = manager.call(pluginId, "configChanged", {
+      companyId: "c1",
+      config: { version: "newer" },
+    });
+    await Promise.all([slowOld, fastNew]);
+
+    await expect(
+      manager.call(pluginId, "resolveFastResponseRuntime", { companyId: "c1", purpose: "fast_response" }, 40),
+    ).rejects.toThrow("timed out");
+
+    await vi.waitFor(() => {
+      expect(handle.status).toBe("running");
+      expect(handle.processToken).not.toBe(initialToken);
+    }, { timeout: 4_000 });
+
+    expect(await manager.call(pluginId, "health", {})).toMatchObject({
+      details: {
+        companyConfigs: {
+          c1: { version: "newer" },
+        },
+      },
+    });
+  } finally {
+    await manager.stopAll();
+  }
+  expect(idleWorkSnapshot().active).toBe(baseline);
+}, 15_000);

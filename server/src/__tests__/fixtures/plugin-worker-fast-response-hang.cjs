@@ -131,18 +131,43 @@ rl.on("line", (line) => {
 
   if (method === "configChanged") {
     const scopeKey = typeof message.params?.companyId === "string" ? message.params.companyId : "";
-    companyConfigs[scopeKey] = { ...(message.params?.config ?? {}) };
-    workerConfig = { ...workerConfig, ...(message.params?.config ?? {}) };
-    if (message.params?.config?.releasePrepare) {
-      while (heldPrepares.length > 0) {
-        heldPrepares.shift()();
+    const nextConfig = { ...(message.params?.config ?? {}) };
+    const reply = () => {
+      if (workerConfig.singleTenant) {
+        const existingScopes = Object.keys(companyConfigs);
+        if (existingScopes.length > 0 && !Object.prototype.hasOwnProperty.call(companyConfigs, scopeKey)) {
+          const firstJson = JSON.stringify(companyConfigs[existingScopes[0]]);
+          if (JSON.stringify(nextConfig) !== firstJson) {
+            send({
+              jsonrpc: "2.0",
+              id: message.id,
+              error: {
+                code: -32006,
+                message: "CROSS_TENANT_CONFIG",
+              },
+            });
+            return;
+          }
+        }
       }
+      companyConfigs[scopeKey] = nextConfig;
+      workerConfig = { ...workerConfig, ...nextConfig };
+      if (nextConfig.releasePrepare) {
+        while (heldPrepares.length > 0) {
+          heldPrepares.shift()();
+        }
+      }
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        result: {},
+      });
+    };
+    if (typeof nextConfig.replyDelayMs === "number" && nextConfig.replyDelayMs > 0) {
+      setTimeout(reply, nextConfig.replyDelayMs);
+      return;
     }
-    send({
-      jsonrpc: "2.0",
-      id: message.id,
-      result: {},
-    });
+    reply();
     return;
   }
 

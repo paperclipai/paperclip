@@ -2467,6 +2467,7 @@ export function pluginRoutes(
         companyId,
         configJson: body.configJson,
       });
+      bridgeDeps?.workerManager.markConfigPersisted?.(plugin.id);
       await logPluginMutationActivity(req, "plugin.config.updated", plugin.id, {
         pluginId: plugin.id,
         pluginKey: plugin.pluginKey,

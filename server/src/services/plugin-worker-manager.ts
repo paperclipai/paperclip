@@ -476,6 +476,14 @@ export interface WorkerStartOptions {
    */
   proactiveCompanyScopes?: readonly string[];
   /**
+   * Optional authoritative loader for persisted company-scoped plugin
+   * configurations. When supplied, automatic restart recovery reloads current
+   * saved rows (and refreshes `proactiveCompanyScopes`) so saves persisted
+   * during restart backoff or overlapping live updates are never reverted by
+   * stale in-memory state.
+   */
+  loadStoredConfigs?: () => Promise<HostToWorkerMethods["configChanged"][0][]>;
+  /**
    * Callback for stream notifications from the worker (streams.open/emit/close).
    * The host wires this to the PluginStreamBus to fan out events to SSE clients.
    */
@@ -791,6 +799,8 @@ export interface PluginWorkerHandle {
    * proactive-company-scope note in `createPluginWorkerHandle` for rationale.
    */
   setProactiveCompanyScopes(companyIds: readonly string[]): void;
+  /** Record that persisted plugin configuration changed so an in-flight restart re-reads before going live. */
+  markConfigPersisted?(): void;
 
   /** Subscribe to worker events. */
   on<K extends WorkerHandleEventName>(
@@ -894,6 +904,8 @@ export interface PluginWorkerManager {
    * (non-invocation) context. No-op if the worker is not registered.
    */
   setProactiveCompanyScopes(pluginId: string, companyIds: readonly string[]): void;
+  /** Record that persisted plugin configuration changed for a plugin, even while its worker is not running. */
+  markConfigPersisted?(pluginId: string): void;
 
   /**
    * Stop all managed workers. Called during server shutdown.
@@ -999,7 +1011,9 @@ export function createPluginWorkerHandle(
   const unsettledFastResponseLookups = new Set<() => void>();
   const timedOutFastResponseLookups = new Set<string | number>();
   const readyToRetireFastResponseLookups = new Set<string | number>();
-  const appliedConfigs = new Map<string, HostToWorkerMethods["configChanged"][0]>();
+  const appliedConfigs = new Map<string, { seq: number; params: HostToWorkerMethods["configChanged"][0] }>();
+  let nextConfigSequence = 0;
+  let persistedConfigVersion = 0;
   let activeHostHandlers = 0;
   let idleHold: { ownerId: string; expiresAt: number; ready: boolean } | null = null;
 
@@ -3430,7 +3444,7 @@ export function createPluginWorkerHandle(
         return;
       }
       try {
-        await startInternal();
+        await startInternal(true);
       } catch (err) {
         log.error(
           { err: err instanceof Error ? err.message : String(err) },
@@ -3452,7 +3466,15 @@ export function createPluginWorkerHandle(
   // Start / Stop
   // -----------------------------------------------------------------------
 
-  async function startInternal(): Promise<void> {
+  function applyProactiveCompanyScopes(companyIds: readonly string[]): void {
+    proactiveCompanyScopes.clear();
+    for (const id of companyIds) {
+      const trimmed = readNonEmptyString(id);
+      if (trimmed) proactiveCompanyScopes.add(trimmed);
+    }
+  }
+
+  async function startInternal(isRestart = false): Promise<void> {
     if (status === "running" || status === "starting") {
       throw new Error(`Worker for plugin "${pluginId}" is already ${status}`);
     }
@@ -3465,6 +3487,28 @@ export function createPluginWorkerHandle(
     readyToRetireFastResponseLookups.clear();
     setStatus("starting");
     stderrExcerpt = "";
+
+    let preSpawnStoredConfigs: HostToWorkerMethods["configChanged"][0][] | null = null;
+    if (isRestart && options.loadStoredConfigs) {
+      try {
+        const fresh = await options.loadStoredConfigs();
+        preSpawnStoredConfigs = fresh.map((entry) => structuredClone(entry));
+        applyProactiveCompanyScopes(
+          fresh
+            .map((entry) => entry.companyId)
+            .filter((id): id is string => typeof id === "string" && id.trim().length > 0),
+        );
+      } catch (loadErr) {
+        log.warn(
+          { pluginId, err: loadErr instanceof Error ? loadErr.message : String(loadErr) },
+          "worker restart could not refresh stored configs before spawn",
+        );
+      }
+      if (intentionalStop) {
+        setStatus("stopped");
+        return;
+      }
+    }
 
     const child = spawnProcess();
     childProcess = child;
@@ -3491,11 +3535,6 @@ export function createPluginWorkerHandle(
         throw new Error("Worker initialize returned ok=false");
       }
       supportedMethods = result.supportedMethods ?? [];
-      if (supportedMethods.includes("configChanged") && appliedConfigs.size > 0) {
-        for (const savedConfig of [...appliedConfigs.values()]) {
-          await callInternal("configChanged", savedConfig, INITIALIZE_TIMEOUT_MS);
-        }
-      }
     } catch (err) {
       // Initialize failed — kill the process and propagate
       const msg = err instanceof Error ? err.message : String(err);
@@ -3503,6 +3542,105 @@ export function createPluginWorkerHandle(
       await killProcess();
       setStatus("crashed");
       throw new Error(`Worker initialize failed for "${pluginId}": ${msg}`, { cause: err });
+    }
+
+    // Replay persisted company configurations after automatic restart outside
+    // the fatal initialize catch so a per-company rejection (such as
+    // CROSS_TENANT_CONFIG on a single-tenant plugin) never kills the
+    // replacement worker.
+    if (isRestart && supportedMethods.includes("configChanged")) {
+      const MAX_REPLAY_PASSES = 3;
+      for (let pass = 0; pass < MAX_REPLAY_PASSES; pass += 1) {
+        const versionBeforeLoad = persistedConfigVersion;
+        let replayList: HostToWorkerMethods["configChanged"][0][] | null = null;
+        if (options.loadStoredConfigs) {
+          try {
+            const fresh = await options.loadStoredConfigs();
+            replayList = fresh.map((entry) => structuredClone(entry));
+            applyProactiveCompanyScopes(
+              fresh
+                .map((entry) => entry.companyId)
+                .filter((id): id is string => typeof id === "string" && id.trim().length > 0),
+            );
+            appliedConfigs.clear();
+          } catch (loadErr) {
+            log.warn(
+              { pluginId, err: loadErr instanceof Error ? loadErr.message : String(loadErr) },
+              "worker restart could not reload stored configs; falling back to cached snapshot",
+            );
+            if (preSpawnStoredConfigs) {
+              replayList = preSpawnStoredConfigs.map((entry) => structuredClone(entry));
+              appliedConfigs.clear();
+            }
+          }
+        }
+        if (!replayList) {
+          replayList = [...appliedConfigs.values()]
+            .sort((a, b) => a.seq - b.seq)
+            .map((entry) => structuredClone(entry.params));
+        }
+
+        for (const savedConfig of replayList) {
+          if (intentionalStop) {
+            await killProcess();
+            setStatus("stopped");
+            return;
+          }
+          if (childProcess !== child) {
+            const msg = "Worker exited during restart config replay";
+            log.error({ pluginId }, msg);
+            setStatus("crashed");
+            throw new Error(`Worker initialize failed for "${pluginId}": ${msg}`);
+          }
+          try {
+            await callInternal("configChanged", savedConfig, INITIALIZE_TIMEOUT_MS);
+          } catch (configErr) {
+            if (intentionalStop) {
+              await killProcess();
+              setStatus("stopped");
+              return;
+            }
+            if (childProcess !== child) {
+              const msg = configErr instanceof Error ? configErr.message : String(configErr);
+              log.error({ pluginId, err: msg }, "worker exited during restart config replay");
+              setStatus("crashed");
+              throw new Error(`Worker initialize failed for "${pluginId}": ${msg}`, { cause: configErr });
+            }
+            const code = (configErr as { code?: number } | null)?.code;
+            const details = {
+              pluginId,
+              companyId: savedConfig.companyId,
+              code,
+              err: configErr instanceof Error ? configErr.message : String(configErr),
+            };
+            if (code === PLUGIN_RPC_ERROR_CODES.CROSS_TENANT_CONFIG) {
+              log.warn(
+                details,
+                "worker restart config replay rejected — single-tenant plugin configured for multiple companies",
+              );
+            } else {
+              log.debug(details, "worker restart config replay skipped for company");
+            }
+          }
+        }
+
+        if (!options.loadStoredConfigs || persistedConfigVersion === versionBeforeLoad) {
+          break;
+        }
+      }
+    }
+
+    if (intentionalStop) {
+      await killProcess();
+      setStatus("stopped");
+      return;
+    }
+
+    if (childProcess !== child) {
+      const msg = "Worker exited before restart completed";
+      log.error({ pluginId }, msg);
+      setStatus("crashed");
+      throw new Error(`Worker initialize failed for "${pluginId}": ${msg}`);
     }
 
     // Reset crash counter on successful start
@@ -3872,6 +4010,7 @@ export function createPluginWorkerHandle(
         }
       }, timeout);
 
+      const configSequence = method === "configChanged" ? ++nextConfigSequence : 0;
       const pending: PendingRequest = {
         id,
         method,
@@ -3880,7 +4019,10 @@ export function createPluginWorkerHandle(
             if (method === "configChanged" && isRecord(params)) {
               const configParams = params as HostToWorkerMethods["configChanged"][0];
               const scopeKey = typeof configParams.companyId === "string" ? configParams.companyId : "";
-              appliedConfigs.set(scopeKey, structuredClone(configParams));
+              const existing = appliedConfigs.get(scopeKey);
+              if (!existing || configSequence >= existing.seq) {
+                appliedConfigs.set(scopeKey, { seq: configSequence, params: structuredClone(configParams) });
+              }
             }
             settle(resolve, response.result as HostToWorkerMethods[M][1]);
           } else if ("error" in response && response.error) {
@@ -4108,11 +4250,11 @@ export function createPluginWorkerHandle(
     },
 
     setProactiveCompanyScopes(companyIds: readonly string[]): void {
-      proactiveCompanyScopes.clear();
-      for (const id of companyIds) {
-        const trimmed = readNonEmptyString(id);
-        if (trimmed) proactiveCompanyScopes.add(trimmed);
-      }
+      applyProactiveCompanyScopes(companyIds);
+    },
+
+    markConfigPersisted(): void {
+      persistedConfigVersion += 1;
     },
 
     diagnostics(): WorkerDiagnostics {
@@ -4412,6 +4554,10 @@ export function createPluginWorkerManager(
 
     setProactiveCompanyScopes(pluginId: string, companyIds: readonly string[]): void {
       workers.get(pluginId)?.setProactiveCompanyScopes(companyIds);
+    },
+
+    markConfigPersisted(pluginId: string): void {
+      workers.get(pluginId)?.markConfigPersisted?.();
     },
 
     async stopAll(): Promise<void> {
