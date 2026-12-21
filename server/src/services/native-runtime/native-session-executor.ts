@@ -170,7 +170,7 @@ import { createNativeProviderFailureObservation, nativeAttemptProviderFailure, n
 import { explainNativeTurnFailure } from "./native-run-failure-explanation.js";
 import { nativeStartupRetryExhaustedAction, nativeStartupRetryWait, planNativeStartupRetry } from "./native-startup-retry.js";
 import { nativeToolCatalogFallbackMode, openWithNativeToolCatalog, type NativeToolCatalogStartup } from "./native-tool-catalog-fallback.js";
-import { admitUnclaimedNativeBootstrapRetry } from "./native-bootstrap-retry.js";
+import { admitUnclaimedNativeBootstrapRetry, admitUnconnectedContinuationRetry } from "./native-bootstrap-retry.js";
 import { attemptLaunchesFreshBootstrap, RUNNERD_CONTROL_PLANE_STATE_SCHEMAS, runnerdStateIsIncompleteBootstrap,
   runnerdStateHasNoProviderTurn, runnerdStateHasNoTurnCommand, runnerdStateIsOpenedSessionBeforeTurn,
   runnerdStateIsUnconnectedAuthority, runnerdStateIsUnconnectedBootstrap, unconnectedAuthorityRefusals,
@@ -7410,24 +7410,149 @@ async function retireFinishedPerTurnRunnerdOwner(input: Parameters<typeof inspec
   return { retired: true };
 }
 
-function latestSuspendedArchivedEpoch(root: string, matches: (prior: Record<string, unknown>) => boolean): string | null {
+function latestArchivedEpoch(
+  root: string,
+  matches: (prior: Record<string, unknown>) => boolean,
+  options: { requireRunnerState: boolean },
+): string | null {
   const archives = resolve(root, "authority-epochs");
   if (!isSafeNativeStateDirectory(archives)) return null;
   const candidates = readdirSync(archives).map(name => resolve(archives, name)).filter(epoch => {
     const state = resolve(epoch, "control-plane", "control-plane-state.json");
-    return isSafeNativeStateDirectory(epoch) && existsSync(state) && existsSync(resolve(epoch, "runner-state.json"));
+    return isSafeNativeStateDirectory(epoch)
+      && isSafeNativeStateDirectory(resolve(epoch, "control-plane"))
+      && existsSync(state)
+      && (!options.requireRunnerState || existsSync(resolve(epoch, "runner-state.json")));
   }).sort((left, right) => lstatSync(resolve(right, "control-plane", "control-plane-state.json")).mtimeMs
     - lstatSync(resolve(left, "control-plane", "control-plane-state.json")).mtimeMs);
   const latest = candidates[0];
   if (!latest) return null;
-  const prior = record(readRunnerdControlPlaneState(latest).identity);
-  const runner = record(JSON.parse(readBoundedNativeFile(resolve(latest, "runner-state.json"),
-    NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8")));
+  const control = readRunnerdControlPlaneState(latest);
+  if (!RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(control.schema))) return null;
+  const prior = record(control.identity);
   const digest = createHash("sha256").update(JSON.stringify(prior)).digest("hex").slice(0, 24);
-  if (basename(latest) !== `epoch-${digest}` || !matches(prior) ||
-      runner.schema !== RUNNERD_STATE_SCHEMA || runner.lifecycle !== "suspended" ||
-      ["runnerInstanceId", "environmentLeaseId", "runId", "normalizedSessionId"].some(key => runner[key] !== prior[key])) return null;
+  if (basename(latest) !== `epoch-${digest}` || !matches(prior)) return null;
+  if (options.requireRunnerState) {
+    const runner = record(JSON.parse(readBoundedNativeFile(resolve(latest, "runner-state.json"),
+      NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8")));
+    if (runner.schema !== RUNNERD_STATE_SCHEMA || runner.lifecycle !== "suspended" ||
+        ["runnerInstanceId", "environmentLeaseId", "runId", "normalizedSessionId"].some(key => runner[key] !== prior[key])) {
+      return null;
+    }
+  }
   return latest;
+}
+
+function latestSuspendedArchivedEpoch(root: string, matches: (prior: Record<string, unknown>) => boolean): string | null {
+  return latestArchivedEpoch(root, matches, { requireRunnerState: true });
+}
+
+function copySafeDirectoryFiles(sourceDir: string, targetDir: string): void {
+  if (!isSafeNativeStateDirectory(sourceDir)) {
+    throw new Error("runner_state_directory_unsafe");
+  }
+  mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+  for (const name of readdirSync(sourceDir)) {
+    const sourcePath = resolve(sourceDir, name);
+    const targetPath = resolve(targetDir, name);
+    const stats = lstatSync(sourcePath);
+    if (stats.isSymbolicLink() || !stats.isFile()) {
+      throw new Error("runner_state_directory_unsafe");
+    }
+    writeFileSync(targetPath, readFileSync(sourcePath), { mode: 0o600 });
+  }
+}
+
+async function rollBackUnconnectedContinuationRotation(input: {
+  db: Db;
+  root: string;
+  execution: NativeExecutionInput;
+  preparedExecutionAdmission?: NativePreparedExecutionAdmission;
+  leaseOwner: string;
+  runnerExecutionTarget?: AdapterExecutionTarget | null;
+  onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+}): Promise<boolean> {
+  const { root, execution } = input;
+  try {
+    if (!existsSync(root) || !isSafeNativeStateDirectory(root)) return false;
+    if (existsSync(resolve(root, "runner", "runner-state.json"))) return false;
+    if (readPluginRunnerReceiptRunId(root) === execution.binding.runId) return false;
+    if (!existsSync(resolve(root, "control-plane", "control-plane-state.json"))) return false;
+    const control = readRunnerdControlPlaneState(root);
+    const identity = record(control.identity);
+    if (!durableIdentityMatchesExecution(identity, execution)) return false;
+    const requiredFields = ["runId", "normalizedSessionId", "runnerInstanceId", "environmentLeaseId", "turnId", "itemId"] as const;
+    if (requiredFields.some(key => typeof identity[key] !== "string" || !identity[key])) return false;
+    const expectedIdentity = {
+      runId: String(identity.runId),
+      normalizedSessionId: String(identity.normalizedSessionId),
+      runnerInstanceId: String(identity.runnerInstanceId),
+      environmentLeaseId: String(identity.environmentLeaseId),
+      turnId: String(identity.turnId),
+      itemId: String(identity.itemId),
+    };
+    if (!runnerdStateIsUnconnectedAuthority(control, expectedIdentity)) return false;
+    if (Object.keys(record(control.commandDeliveryCounts)).length !== 0
+      || control.replayDeliveries !== 0
+      || control.duplicateCommandResults !== 0) return false;
+    const commands = Array.isArray(control.commands) ? control.commands.map(record) : [];
+    const allowedCommands = commands.length === 0
+      || (commands.length === 1 && commands[0]?.type === "run.attach");
+    if (!allowedCommands || commands.some(command => command.status !== "pending" || (command.result !== null && command.result !== undefined))) {
+      return false;
+    }
+
+    const localTarget = !input.runnerExecutionTarget || input.runnerExecutionTarget.kind === "local";
+    const diskEpoch = latestArchivedEpoch(root, prior => prior.runId !== identity.runId
+      && ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId"].every(key => prior[key] === identity[key]),
+    { requireRunnerState: localTarget });
+    const recovered = diskEpoch
+      ? null
+      : await resolveNativeControllerRecovery(input.db, {
+          ...execution.binding,
+          currentRunId: execution.binding.runId,
+          normalizedSessionId: nativeSessionKey(execution),
+        });
+    if (!diskEpoch && recovered?.kind !== "recoverable") return false;
+
+    const admitted = await admitUnconnectedContinuationRetry({
+      db: input.db,
+      execution,
+      preparedExecutionAdmission: input.preparedExecutionAdmission,
+      leaseOwner: input.leaseOwner,
+      runnerInstanceId: expectedIdentity.runnerInstanceId,
+    });
+    if (!admitted) return false;
+
+    const archivedAt = Date.now();
+    noteNativeRunnerEvidence(archivedAt);
+    const breakRoot = resolve(root, "continuity-breaks", `${archivedAt}-${randomUUID()}`);
+    mkdirSync(breakRoot, { recursive: true, mode: 0o700 });
+    renameSync(resolve(root, "control-plane"), resolve(breakRoot, "control-plane"));
+    if (diskEpoch) {
+      if (localTarget) {
+        mkdirSync(resolve(root, "runner"), { recursive: true, mode: 0o700 });
+        renameSync(resolve(diskEpoch, "runner-state.json"), resolve(root, "runner", "runner-state.json"));
+        renameSync(resolve(diskEpoch, "control-plane"), resolve(root, "control-plane"));
+        rmdirSync(diskEpoch);
+        if (readdirSync(resolve(root, "authority-epochs")).length === 0) {
+          rmdirSync(resolve(root, "authority-epochs"));
+        }
+      } else {
+        // Keep epoch-<P>/control-plane intact on remote so the next rotation
+        // takes the idempotent archived-control-plane path instead of expecting
+        // live runner-state.json to still be outside authority-epochs on sandbox.
+        copySafeDirectoryFiles(resolve(diskEpoch, "control-plane"), resolve(root, "control-plane"));
+      }
+    } else if (recovered?.kind === "recoverable") {
+      recovered.checkpoint.restoreSessionDirectory(root);
+    }
+    await input.onLog?.("stdout",
+      `[paperclip-runner] Run ${execution.binding.runId} stopped before any runner connected; resuming from the previous turn.\n`);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function interruptedRotationSource(root: string, execution: NativeExecutionInput): string | null {
@@ -7632,6 +7757,19 @@ async function migrateRunnerdStateRoot(input: {
     if (input.restartRecovery?.kind === "resume_dead_runner" && input.restartRecovery.runId === input.execution.binding.runId
       && (!input.runnerExecutionTarget || input.runnerExecutionTarget.kind === "local")) {
       await rollBackUndeliveredAttachRotation(scoped, input.execution, input.onLog);
+    }
+    if (!input.retainedWarmOwnerRunId
+      && (!input.restartRecovery || input.restartRecovery.kind === "bootstrap_incomplete")
+      && input.bootstrapRetryLeaseOwner) {
+      await rollBackUnconnectedContinuationRotation({
+        db: input.db,
+        root: scoped,
+        execution: input.execution,
+        preparedExecutionAdmission: input.preparedExecutionAdmission,
+        leaseOwner: input.bootstrapRetryLeaseOwner,
+        runnerExecutionTarget: input.runnerExecutionTarget,
+        onLog: input.onLog,
+      });
     }
     const identity = readRunnerdDurableIdentity(scoped);
     if (!identity && !input.retainedWarmOwnerRunId &&
@@ -9213,6 +9351,18 @@ async function refreshFinishedPerTurnRunnerdProjection(
   });
 }
 
+function archivedRunnerStatePathForIdentity(
+  sessionRoot: string,
+  identity: Record<string, unknown> | null | undefined,
+): string | null {
+  if (!identity || ["runnerInstanceId", "environmentLeaseId", "runId", "normalizedSessionId", "turnId", "itemId"]
+    .some(key => typeof identity[key] !== "string" || !identity[key])) {
+    return null;
+  }
+  const archiveKey = createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 24);
+  return posix.join(sessionRoot, "authority-epochs", `epoch-${archiveKey}`, "runner-state.json");
+}
+
 /** The controller checkpoint and Runner lifecycle have separate authorities.
  * Rehydrate a missing suspension receipt before choosing live warm adoption.
  * Exported for the provider-boundary regression only. */
@@ -9249,8 +9399,17 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     // from this target when the workspace moved within the same sandbox.
     const retained = await assertNativeRetainedSandboxBinding(input.db, { ...input.execution.binding, runId: prior.runId, target });
     movedAllocation = retained.remoteCwd !== target.remoteCwd;
-    state = await readRemoteRunnerState({ runner: target.runner,
-      stateDirectory: remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)) });
+    const stateDirectory = remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution));
+    try {
+      state = await readRemoteRunnerState({ runner: target.runner, stateDirectory });
+    } catch (error) {
+      const archivedStatePath = archivedRunnerStatePathForIdentity(posix.dirname(stateDirectory), prior);
+      if (!archivedStatePath) throw error;
+      state = await readRemoteRunnerState({
+        runner: target.runner,
+        stateDirectory: posix.dirname(archivedStatePath),
+      }).catch(() => { throw error; });
+    }
   }
   await reconcileControllerJournalWithRunner({ ...controllerProjectionInput(input, { runId: prior.runId, issueId: input.execution.binding.issueId }), runnerState: state });
   // A running warm source keeps the existing live-adoption identity, idle,
@@ -21753,32 +21912,58 @@ async function createRunnerdBackendWithinSessionClaim(
         incompleteReason: "unavailable",
       };
     }
+    const runRemoteHarnessProbe = async (candidateRunnerStatePath: string) => {
+      const escapedRunnerState = candidateRunnerStatePath.replaceAll("'", "'\\''");
+      const useArchivedSnapshot = candidateRunnerStatePath !== posix.join(remoteStateDirectory, "runner-state.json");
+      const requirements = persistenceProfile.directories.flatMap((directory) => {
+        const path = remotePersistencePath(directory);
+        if (!path) return [];
+        const escaped = path.replaceAll("'", "'\\''");
+        if (directory.name !== "runner") return [`test -d '${escaped}'`];
+        return [useArchivedSnapshot
+          ? `test -d '${escaped}' && test -f '${escapedRunnerState}'`
+          : `test -f '${escaped}/runner-state.json'`];
+      });
+      const escapedProviderState = posix
+        .join(remoteStateDirectory, runnerProviderStateFilename(input.execution))
+        .replaceAll("'", "'\\''");
+      return activeRemoteCommandRunner.execute({
+        command: "sh",
+        args: [
+          "-c",
+          `${requirements.join(" && ")} && test -f '${escapedProviderState}' && base64 < '${escapedRunnerState}'`,
+        ],
+        bypassSession: true,
+        timeoutMs: 10_000,
+      });
+    };
+    const archivedEpochCandidatePath = (): { path: string; identity: Record<string, unknown> } | null => {
+      if (source !== "host_preparation" || archivedRotationRunnerStatePath || !remoteSessionRoot) return null;
+      const prior = readRunnerdDurableIdentity(root);
+      if (!prior || prior.runId === input.execution.binding.runId
+        || !durableIdentityMatchesSession(prior, input.execution)
+        || prior.runnerInstanceId !== effectiveRunnerInstanceId) {
+        return null;
+      }
+      const path = archivedRunnerStatePathForIdentity(remoteSessionRoot, prior);
+      return path ? { path, identity: prior } : null;
+    };
     const archivedRunnerStatePath = source === "host_preparation"
       ? archivedRotationRunnerStatePath : null;
     const runnerStatePath = archivedRunnerStatePath ??
       posix.join(remoteStateDirectory, "runner-state.json");
-    const escapedRunnerState = runnerStatePath.replaceAll("'", "'\\''");
-    const requirements = persistenceProfile.directories.flatMap((directory) => {
-      const path = remotePersistencePath(directory);
-      if (!path) return [];
-      const escaped = path.replaceAll("'", "'\\''");
-      if (directory.name !== "runner") return [`test -d '${escaped}'`];
-      return [archivedRunnerStatePath
-        ? `test -d '${escaped}' && test -f '${escapedRunnerState}'`
-        : `test -f '${escaped}/runner-state.json'`];
-    });
-    const escapedProviderState = posix
-      .join(remoteStateDirectory, runnerProviderStateFilename(input.execution))
-      .replaceAll("'", "'\\''");
-    const inspected = await activeRemoteCommandRunner.execute({
-      command: "sh",
-      args: [
-        "-c",
-        `${requirements.join(" && ")} && test -f '${escapedProviderState}' && base64 < '${escapedRunnerState}'`,
-      ],
-      bypassSession: true,
-      timeoutMs: 10_000,
-    });
+    let inspected = await runRemoteHarnessProbe(runnerStatePath);
+    let recoveredArchivedEpoch: { path: string; identity: Record<string, unknown> } | null = null;
+    if (inspected.exitCode !== 0 || inspected.timedOut) {
+      const archivedCandidate = archivedEpochCandidatePath();
+      if (archivedCandidate) {
+        const archivedInspected = await runRemoteHarnessProbe(archivedCandidate.path);
+        if (archivedInspected.exitCode === 0 && !archivedInspected.timedOut) {
+          recoveredArchivedEpoch = archivedCandidate;
+          inspected = archivedInspected;
+        }
+      }
+    }
     if (inspected.exitCode !== 0 || inspected.timedOut) {
       const unpreparedBootstrapRunId = source === "host_preparation" ? await inspectOwnUnpreparedBootstrap() : null;
       if (unpreparedBootstrapRunId) {
@@ -21841,6 +22026,13 @@ async function createRunnerdBackendWithinSessionClaim(
         incompleteReason: "not_suspended",
         notSuspendedRunId,
       };
+    }
+    if (recoveredArchivedEpoch) {
+      if (["runnerInstanceId", "environmentLeaseId", "runId", "normalizedSessionId"]
+        .some(key => runnerState[key] !== recoveredArchivedEpoch.identity[key])) {
+        throw new Error("runner_harness_state_mismatch: runner_identity");
+      }
+      archivedRotationRunnerStatePath = recoveredArchivedEpoch.path;
     }
     let providerState: Record<string, unknown>;
     try {
@@ -23416,7 +23608,9 @@ async function createRunnerdBackendWithinSessionClaim(
                 ? () =>
                     readRemoteRunnerState({
                       runner: remoteCommandRunner,
-                      stateDirectory: remoteStateDirectory,
+                      stateDirectory: archivedRotationRunnerStatePath
+                        ? posix.dirname(archivedRotationRunnerStatePath)
+                        : remoteStateDirectory,
                     })
                 : undefined,
             prepareExternalRunnerState,
