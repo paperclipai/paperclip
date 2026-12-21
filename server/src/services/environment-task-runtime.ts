@@ -17,7 +17,7 @@ import {
 } from "./plugin-task-credential-writeback.js";
 import { logger } from "../middleware/logger.js";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
-import { retiredReusableLeasePredecessors } from "./environment-lease-handoff.js";
+import { resolveReusableLeaseChainLatest } from "./environment-lease-handoff.js";
 import { environmentLeases, executionWorkspaces, environments, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
 import { freshWorkspaceSchema, environmentTaskOperationSchema, parseEnvironmentTaskResult,
   environmentTaskErrorData, readEnvironmentTaskErrorDiagnostic, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES,
@@ -126,68 +126,6 @@ export function isSettledReadyRunnerState(state: Record<string, unknown>): boole
       const status = command !== null && typeof command === "object" ? (command as { status?: unknown }).status : undefined;
       return typeof status === "string" && status !== "" && status !== "pending" && status !== "indeterminate";
     });
-}
-
-/** Resolve the latest retained owner along one verified reusable-lease chain on a physical task.
- * When `describe` replaces the newest successor lease in place, that successor leaves
- * `resumeFrom` and drops its handoff markers while earlier leases on `resumeFrom` keep theirs.
- */
-async function resolveReusableLeaseChainLatest<T extends { id: string }>(
-  db: Db,
-  input: { companyId: string; provider: string; resumeFrom: string },
-  owned: T[],
-): Promise<T[] | null> {
-  const history = await db.select().from(environmentLeases).where(and(
-    eq(environmentLeases.companyId, input.companyId),
-    eq(environmentLeases.provider, input.provider),
-    eq(environmentLeases.providerLeaseId, input.resumeFrom),
-  ));
-  const historyIds = new Set(history.map(row => row.id));
-  const terminalTips = history.filter(row => !Object.hasOwn(row.metadata ?? {}, "reusableLeaseSuccessor"));
-  let tip: typeof environmentLeases.$inferSelect | undefined;
-  let predecessors: typeof environmentLeases.$inferSelect[] | null = null;
-  if (terminalTips.length === 1) {
-    tip = terminalTips[0]!;
-    predecessors = retiredReusableLeasePredecessors(tip, history.filter(row => row.id !== tip!.id));
-  } else if (terminalTips.length === 0) {
-    const departed = history.filter(row => {
-      const outgoing = row.metadata?.reusableLeaseSuccessor as Record<string, unknown> | undefined;
-      return outgoing && typeof outgoing === "object" && !Array.isArray(outgoing)
-        && typeof outgoing.successorLeaseId === "string" && !historyIds.has(outgoing.successorLeaseId);
-    });
-    if (departed.length === 1) {
-      const candidate = departed[0]!;
-      const outgoing = candidate.metadata!.reusableLeaseSuccessor as Record<string, unknown>;
-      const [successor] = typeof outgoing.successorRunId === "string"
-        ? await db.select().from(environmentLeases).where(and(
-          eq(environmentLeases.companyId, input.companyId),
-          eq(environmentLeases.id, String(outgoing.successorLeaseId)),
-        )).limit(1)
-        : [];
-      const matchesDepartedSuccessor = successor && successor.provider === input.provider
-        && successor.providerLeaseId !== input.resumeFrom
-        && successor.heartbeatRunId === outgoing.successorRunId
-        && candidate.status === "expired" && candidate.cleanupStatus === "success"
-        && candidate.leasePolicy === "reuse_by_environment"
-        && outgoing.schema === "paperclip.reusable-lease-handoff.v1"
-        && outgoing.previousLeaseId === candidate.id
-        && outgoing.previousRunId === candidate.heartbeatRunId
-        && outgoing.companyId === input.companyId
-        && outgoing.provider === input.provider
-        && outgoing.providerLeaseId === input.resumeFrom
-        && candidate.releasedAt?.getTime() === successor.acquiredAt.getTime()
-        && candidate.acquiredAt.getTime() <= successor.acquiredAt.getTime();
-      if (matchesDepartedSuccessor) {
-        const { reusableLeaseSuccessor: _outgoing, ...rest } = candidate.metadata ?? {};
-        tip = { ...candidate, metadata: rest };
-        predecessors = retiredReusableLeasePredecessors(tip, history.filter(row => row.id !== tip!.id));
-      }
-    }
-  }
-  if (!tip || !predecessors) return null;
-  const byId = new Map(owned.map(row => [row.id, row]));
-  const latest = [tip, ...predecessors].map(row => byId.get(row.id)).find(Boolean);
-  return latest ? [latest] : null;
 }
 
 export async function pluginEnvironmentSupportsTasks(db: Db, workers: PluginWorkerManager, lease: { companyId: string; metadata: Record<string, unknown> | null }) {

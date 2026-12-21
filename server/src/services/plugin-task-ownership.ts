@@ -4,7 +4,8 @@ import { environmentLeases, heartbeatRuns, issues, type Db } from "@paperclipai/
 import { environmentTaskOperationSchema, environmentTaskResultSchema, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskResult } from "@paperclipai/plugin-sdk";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { lockSourceRecoveryCoordinators } from "./native-runtime/native-source-recovery-ownership.js";
-import { retiredReusableLeasePredecessors } from "./environment-lease-handoff.js";
+import { resolveReusableLeaseChainLatest, retiredReusableLeasePredecessors } from "./environment-lease-handoff.js";
+import { resolvePluginTaskResume } from "./plugin-task-resume.js";
 import type { PluginTaskDescription } from "./environment-task-runtime.js";
 
 type OwnershipOperation = Extract<PluginEnvironmentTaskOperation, { kind: "ensure_ownership" }>;
@@ -78,7 +79,9 @@ export type PortableTaskOwnershipRefusal =
   | "portable_claim_unready"
   | "portable_checkpoint_unavailable"
   | "reused_lease_receipt_missing"
-  | "portable_lineage_mismatch";
+  | "portable_lineage_mismatch"
+  | "target_not_dispatched"
+  | "resumed_lineage_unverified";
 
 export const PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX = "native_portable_task_ownership_unverified";
 
@@ -388,6 +391,61 @@ async function assertAttachedReusableLeaseChain(db: Db, target: Lease, input: {
   return unavailable("portable_root_unverified");
 }
 
+async function assertAttachedResumedTask(db: Db, target: Lease, resumeFrom: string, input: {
+  companyId: string; taskId: string; runId: string; identity: Record<string, unknown>;
+}) {
+  const metadata = target.metadata ?? {};
+  if (target.status !== "active" || target.releasedAt) return unavailable("target_lease_inactive");
+  if (target.expiresAt && target.expiresAt.getTime() <= Date.now()) return unavailable("target_lease_expired");
+  if (!target.provider?.startsWith("plugin:") || metadata.driver !== "plugin" || metadata.runnerTaskLease !== true) {
+    return unavailable("target_lease_policy");
+  }
+  if (target.providerLeaseId !== input.taskId) return unavailable("target_task_mismatch");
+  if (target.heartbeatRunId !== input.runId) return unavailable("target_run_mismatch");
+  if (metadata.runnerTaskDispatched !== true) return unavailable("target_not_dispatched");
+  if (metadata.runnerTaskExecutionStopped === true) return unavailable("target_execution_stopped");
+  if (metadata.runnerTaskRetiring === true) return unavailable("target_retiring");
+  if (metadata.portableTaskSuccessor !== undefined || metadata.reusableLeaseSuccessor !== undefined) {
+    return unavailable("target_has_successor");
+  }
+  if (!matchesAttachedPortableTaskIdentity(target, input.identity, input.runId)) return unavailable("attached_identity_mismatch");
+  if (resumeFrom === target.providerLeaseId) return unavailable("resumed_lineage_unverified");
+  const { runnerInstanceId, environmentLeaseId, normalizedSessionId } = input.identity;
+  const sources = await db.select({ id: environmentLeases.id, runId: environmentLeases.heartbeatRunId, metadata: environmentLeases.metadata })
+    .from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, input.companyId),
+      eq(environmentLeases.provider, target.provider),
+      eq(environmentLeases.providerLeaseId, resumeFrom),
+    ));
+  const [rival] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, input.companyId),
+    eq(environmentLeases.provider, target.provider),
+    eq(environmentLeases.status, "active"),
+    sql`${environmentLeases.id} <> ${target.id}`,
+    sql`${environmentLeases.heartbeatRunId} is distinct from ${input.runId}`,
+    sql`${environmentLeases.metadata}->>'runnerTaskResumeFrom' = ${resumeFrom}`,
+  )).limit(1);
+  if (rival) return unavailable("resumed_lineage_unverified");
+  if (typeof runnerInstanceId !== "string" || typeof environmentLeaseId !== "string" ||
+      typeof normalizedSessionId !== "string") return unavailable("resumed_lineage_unverified");
+  const owned = sources.filter(row => {
+    const saved = object(row.metadata?.runnerTaskIdentity);
+    return row.id !== target.id && row.metadata?.portableTaskSuccessor === undefined && typeof row.runId === "string" &&
+      saved.runId === row.runId && saved.runnerId === runnerInstanceId && saved.leaseId === environmentLeaseId &&
+      saved.sessionId === normalizedSessionId;
+  });
+  const selected = owned.length > 1
+    ? await resolveReusableLeaseChainLatest(db, { companyId: input.companyId, provider: target.provider!, resumeFrom }, owned)
+    : owned;
+  if (selected?.length !== 1) return unavailable("resumed_lineage_unverified");
+  const priorRunId = selected[0]!.runId as string;
+  const resumed = await resolvePluginTaskResume(db, {
+    companyId: input.companyId, leaseId: target.id, inspectCheckpoint: true,
+    priorIdentity: { runnerInstanceId, environmentLeaseId, runId: priorRunId, normalizedSessionId },
+  }).catch(() => undefined);
+  if (resumed !== resumeFrom) return unavailable("resumed_lineage_unverified");
+}
+
 async function missingPortableClaimReason(
   db: Db, companyId: string, target: Lease, identity: Record<string, unknown>,
 ): Promise<PortableTaskOwnershipRefusal> {
@@ -416,6 +474,10 @@ export async function assertAttachedPortableTask(db: Db, input: {
   if (!target) return unavailable("target_lease_missing");
   if (target.metadata?.reusableLeasePredecessor !== undefined) {
     return assertAttachedReusableLeaseChain(db, target, input);
+  }
+  const resumeFrom = target.metadata?.runnerTaskResumeFrom;
+  if (target.metadata?.portableTaskPredecessor === undefined && typeof resumeFrom === "string") {
+    return assertAttachedResumedTask(db, target, resumeFrom, input);
   }
   const claim = await readPortableTaskClaimForLease(db, input.companyId, target);
   if (!claim) return unavailable(await missingPortableClaimReason(db, input.companyId, target, input.identity));
