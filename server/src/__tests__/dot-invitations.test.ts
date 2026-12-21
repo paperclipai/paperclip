@@ -19,7 +19,7 @@ import { dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { dotRunnerRoutes } from "../routes/dot-runner.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { initializeAdapterSettings } from "../services/adapter-settings.js";
-import { resolveNewAgentRunnerForCompany, resolveExternalInvitationEnvironmentId } from "../services/agent-runner-selection.js";
+import { resolveNewAgentRunnerForCompany, resolveExternalRunnerEnvironmentId } from "../services/agent-runner-selection.js";
 import { HttpError } from "../errors.js";
 import { assertNoExternalOverlap, withExternalAdmissionGuard } from "../modules/external-agents/admission.js";
 let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -103,7 +103,10 @@ it("prefers the configured managed plugin over an inherited fleet sandbox for su
     await initializeAdapterSettings(db);
     await settings.update({ defaultEnvironmentId: legacy!.id });
     for (const provider of ["openai_dot", "grok_bot", "muse"] as const) {
-      expect(await resolveExternalInvitationEnvironmentId(db, companyId, provider)).toBe(preferred!.id);
+      expect(await resolveExternalRunnerEnvironmentId(db, companyId, provider)).toBe(preferred!.id);
+      expect(await resolveNewAgentRunnerForCompany(db, companyId, {
+        adapterType: "paperclip_runner", adapterConfig: { provider },
+      })).toMatchObject({ defaultEnvironmentId: preferred!.id });
     }
     const config = { adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } };
     expect(await resolveNewAgentRunnerForCompany(db, companyId, config)).toMatchObject({ defaultEnvironmentId: preferred!.id });
@@ -111,7 +114,7 @@ it("prefers the configured managed plugin over an inherited fleet sandbox for su
     expect(explicit.defaultEnvironmentId).toBeUndefined();
     expect((await settings.get()).defaultEnvironmentId).toBe(legacy!.id);
     await db.update(environments).set({ status: "archived" }).where(eq(environments.id, preferred!.id));
-    expect(await resolveExternalInvitationEnvironmentId(db, companyId, "openai_dot")).toBeUndefined();
+    expect(await resolveExternalRunnerEnvironmentId(db, companyId, "openai_dot")).toBeUndefined();
   } finally {
     vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", previousManagedConfig);
     await settings.update({ defaultEnvironmentId: previousDefault });

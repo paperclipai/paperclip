@@ -3667,12 +3667,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
         const binding = savedAgentId ? await dotRunnerBroker(db).bindingForAgent(companyId, savedAgentId) : null;
         let resource: ReturnType<typeof publicMcpConfig> = null;
         try { resource = publicMcpConfig(process.env); } catch { /* diagnostic below */ }
-        let environment = requestedEnvironmentId ? await environmentsSvc.getById(requestedEnvironmentId) : null;
+        let environment = requestedEnvironment;
         const managedOnly = await managedSandboxFloorActive(instanceSettings);
         if (managedOnly && (!environment || environment.driver === "local")) {
           environment = await environmentsSvc.findManagedSandboxEnvironment(companyId);
         }
-        const controllerAvailable = !managedOnly || environment?.driver === "sandbox";
+        const managedController = environment?.driver === "sandbox" || (environment?.driver === "plugin"
+          && (await pluginEnvironmentRunnerTaskDriver(db, environment, options.pluginWorkerManager))?.supportedAdapters?.includes("openai_dot"));
+        const controllerAvailable = managedController || (!managedOnly && environment?.driver !== "plugin");
         const workspaceUnsupported = inputAdapterConfig.dotWorkspaceAccess === true
           ? await isDotWorkspaceAccessUnsupportedForTarget({
               instanceSettings,
@@ -3686,7 +3688,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           { code: "dot_unmetered", level: inputAdapterConfig.allowUnmeteredProvider === true ? "info" : "error", message: "Dot usage and provider cost are unavailable. Explicit externally billed provider acknowledgement is required." },
           { code: "dot_binding", level: binding?.status === "ready" && binding.subscriptionVerified && binding.id === inputAdapterConfig.dotBindingId ? "info" : "warn", message: binding?.status === "ready" && binding.subscriptionVerified ? "Binding has a verified event subscription and completed readiness challenge." : binding?.subscriptionExpired ? "Dot's event subscription expired. Ask the Dot to subscribe to paperclip.dot.mailbox_updated again; it does not need a new pairing." : "Save this agent, pair it, subscribe to mailbox events and complete the event test." },
           { code: "dot_controller", level: controllerAvailable ? "info" : "error", message: controllerAvailable
-            ? environment?.driver === "sandbox" ? "Dot assignments use the selected managed sandbox Runner." : "Dot assignments use the selected Runner environment."
+            ? managedController ? "Dot assignments use the selected managed sandbox Runner." : "Dot assignments use the selected Runner environment."
             : "Restore the managed sandbox before assigning Dot work. Dot cannot run on the Cloud control-plane host." },
           ...(workspaceUnsupported && inputAdapterConfig.dotWorkspaceAccess === true
             ? [{ code: "dot_workspace", level: "error" as const, message: DOT_WORKSPACE_UNSUPPORTED_MESSAGE }] : []),
@@ -5048,6 +5050,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (inheritRuntimeFrom === "caller" && hireRunner !== undefined) throw unprocessable("inheritRuntimeFrom=caller cannot be combined with runner");
     let configurationWarnings: AgentConfigurationWarning[] = [];
     Object.assign(hireInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...hireInput, runner: hireRunner, pluginWorkers: options.pluginWorkerManager,
+      defaultEnvironmentId: inheritRuntimeFrom === "caller" ? hireInput.defaultEnvironmentId : hireInput.defaultEnvironmentId ?? undefined,
       onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
     hireInput.adapterType = await assertSelectableAdapterType(hireInput.adapterType, hireInput.adapterConfig, companyId);
     const rawHireAdapterConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
@@ -5403,6 +5406,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     await assertProposedInstructionsAllowed(req, { id: agentId, companyId, name: createInput.name, adapterConfig: requestedCreateConfig }, undefined, createInput.adapterType ?? "process");
     let configurationWarnings: AgentConfigurationWarning[] = [];
     Object.assign(createInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...createInput, runner: createRunner, setupOnly: Boolean(setupId),
+      defaultEnvironmentId: createInput.defaultEnvironmentId ?? undefined,
       pluginWorkers: options.pluginWorkerManager, onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
     createInput.adapterType = await assertSelectableAdapterType(createInput.adapterType, createInput.adapterConfig, companyId);
     const rawCreateAdapterConfig = (createInput.adapterConfig ?? {}) as Record<string, unknown>;

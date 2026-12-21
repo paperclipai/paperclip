@@ -441,10 +441,14 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
     }
   }
   const runnerProfile = paperclipRunnerProfileForHarness(harnessType);
-  const managedDefaultId = input.defaultEnvironmentId === undefined && input.runner !== "legacy"
-    && runnerProfile && !cursor
-    ? await resolveManagedRunnerDefaultForNewAgent(db, companyId, agentHarnessName(input.adapterType ?? "process", input.adapterConfig), input.pluginWorkers)
-    : undefined;
+  let managedDefaultId: string | undefined;
+  if (input.defaultEnvironmentId === undefined && input.runner !== "legacy") {
+    if (input.adapterType === "paperclip_runner" && (harnessType === "openai_dot" || harnessType === "grok_bot" || harnessType === "muse")) {
+      managedDefaultId = await resolveExternalRunnerEnvironmentId(db, companyId, harnessType, input.pluginWorkers);
+    } else if (runnerProfile && !cursor) {
+      managedDefaultId = await resolveManagedRunnerDefaultForNewAgent(db, companyId, agentHarnessName(input.adapterType ?? "process", input.adapterConfig), input.pluginWorkers);
+    }
+  }
   if (managedDefaultId) input = { ...input, defaultEnvironmentId: managedDefaultId };
   const placement = managedDefaultId ? { defaultEnvironmentId: managedDefaultId } : {};
   if (!runnerProfile
@@ -571,7 +575,8 @@ async function findQualifiedManagedPluginEnvironment(db: Db, companyId: string, 
   }
 }
 
-export async function resolveExternalInvitationEnvironmentId(db: Db, companyId: string, provider: "openai_dot" | "grok_bot" | "muse") {
+export async function resolveExternalRunnerEnvironmentId(db: Db, companyId: string,
+  provider: "openai_dot" | "grok_bot" | "muse", workers?: PluginRunnerTaskWorkers) {
   const { instanceSettingsService } = await import("./instance-settings.js");
   const settings = await instanceSettingsService(db).get();
   if (settings.general.executionMode !== "kubernetes") {
@@ -579,7 +584,7 @@ export async function resolveExternalInvitationEnvironmentId(db: Db, companyId: 
     const preferred = await findQualifiedManagedPluginEnvironment(db, companyId, provider, [
       ...specs.filter(spec => spec.instanceDefault),
       ...specs.filter(spec => !spec.instanceDefault),
-    ]);
+    ], workers);
     if (preferred) return preferred === settings.defaultEnvironmentId ? undefined : preferred;
   }
   const defaultDriver = await resolveAgentRunnerTaskDriverForCompany(db, companyId);
