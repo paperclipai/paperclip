@@ -7720,7 +7720,7 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    // The previous release bundled Agent SDK 0.3.286 and Codex 0.160.0 behind
+    // The previous release bundled Agent SDK 0.3.328 and Codex 0.160.0 behind
     // the same bridge command digests. A runner that bundles a newer runtime
     // cannot restore a session that runtime saved, whether the session was
     // settled or a deploy landed mid-turn. Restore refuses it by name, opens no
@@ -7730,14 +7730,14 @@ mod tests {
     #[test]
     fn a_session_saved_by_the_previous_agent_runtime_is_refused_by_name() {
         let mut cases = Vec::new();
-        for (agent, runtime) in [("claude", "0.3.286"), ("codex", "0.160.0")] {
+        for (agent, runtime) in [("claude", "0.3.328"), ("codex", "0.160.0")] {
             let (directory, config, _, _) =
                 settled_session_after_runner_upgrade(&format!("previous-runtime-{agent}"), agent);
             cases.push((agent, runtime, directory, config));
         }
         let (directory, config, _) =
             interrupted_turn_after_runner_upgrade("previous-runtime-mid-turn");
-        cases.push(("claude mid-turn", "0.3.286", directory, config));
+        cases.push(("claude mid-turn", "0.3.328", directory, config));
         for (label, runtime, directory, config) in cases {
             let state_path = directory.join(ACPX_PROVIDER_STATE_FILE);
             let mut prior: AcpxDurableState =
