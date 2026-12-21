@@ -1,3 +1,4 @@
+import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
 import type { createGitHubGrantContinuity } from "../github-grant-continuity.js";
 import { randomUUID } from "node:crypto";
@@ -171,7 +172,9 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
         `A signed-in connection manager must authorize ${providerName}`,
       );
 
-    connection = await retryTransientLockContention(() => db.transaction(async (tx) => {
+    connection = await retryTransientLockContention(() =>
+      withAccountHomeSecretMutationLock(undefined, connection.companyId, () =>
+        db.transaction(async (tx) => {
       // Keep connector credential persistence serialized with membership
       // suspension, downgrade, and removal. A successful claim is only durable
       // while the initiating user still holds connection-management authority.
@@ -468,7 +471,9 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
           .where(eq(issueThreadInteractions.id, stateRow.interactionId));
       }
       return updatedConnection;
-    }));
+        }),
+      ),
+    );
     // The transaction above committed the connection's lifecycle write; a
     // Paperclip Cloud connector callback is the managed variant of an OAuth
     // callback completion.
