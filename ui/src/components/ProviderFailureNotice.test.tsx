@@ -144,6 +144,7 @@ it("renders a calm info notice instead of a danger banner while a transient prov
   expect(exhaustedHtml).toContain("Failed during work");
   expect(exhaustedHtml).toContain("req_transient_123");
   expect(exhaustedHtml).toContain("destructive");
+  expect(exhaustedHtml).toContain('<div class="pt-4"><div role="note"');
 });
 
 it("renders plain-language skill/configuration limit guidance with a Manage agent skills link", () => {
