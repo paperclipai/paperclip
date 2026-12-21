@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { hostCommandsRestricted, hostWorkspaceCommandUnavailable, managedSandboxFloorActive, permittedWorkingFolderConfig } from "../services/managed-sandbox-host-floor.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
@@ -23,6 +24,10 @@ import { agentHarnessType, isEnvironmentDriverSupportedForAdapter, normalizeClau
 import { assertRunnerTaskEnvironmentSupportsHarness, resolveNewAgentRunnerForCompany } from "../services/agent-runner-selection.js";
 import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, pluginEnvironmentRunnerTaskDriver, pluginRunnerAiConnectionRequiredMessage, pluginRunnerAiConnectionRequiredTestResult } from "../services/plugin-runner-ai-connection.js";
 import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
+import {
+  isAgentPrewarmEligibleStatus,
+  type AgentPrewarmCoordinator,
+} from "../services/heartbeat/agent-prewarm.js";
 import { qualifyAgentRunner } from "../services/agent-runner-qualification.js";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { isAgentSetupDraft } from "../modules/agent-lifecycle/index.js";
@@ -552,6 +557,7 @@ export function agentRoutes(
   options: {
     chatRunRetries?: Pick<ChatChannelService, "prepareFailedChatRunRetry" | "processFailedChatRunRetry">;
     pluginWorkerManager?: PluginWorkerManager;
+    agentPrewarmCoordinator?: AgentPrewarmCoordinator;
     /** The active deployment mode. The confidential transport guard reads it. */
     deploymentMode?: DeploymentMode;
     /**
@@ -830,6 +836,7 @@ export function agentRoutes(
   const runRedactions = createRunSecretRedactionRegistry(db);
   const heartbeat = heartbeatService(db, {
     pluginWorkerManager: options.pluginWorkerManager,
+    agentPrewarmCoordinator: options.agentPrewarmCoordinator,
   });
   const issueRunPresence = issueRunPresenceService(db, {
     heartbeat,
@@ -7038,6 +7045,50 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
     res.status(202).json(run);
   };
+
+  const prewarmAgentSchema = z.object({
+    source: z.enum(["composer", "onboarding"]).optional(),
+    previousAgentId: z.string().uuid().optional(),
+  }).strict();
+
+  router.post("/agents/:id/prewarm", async (req, res) => {
+    assertAuthenticated(req);
+    assertBoard(req);
+    const id = req.params.id as string;
+    const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    if (!agent) return;
+    await assertBoardCanWakeAgent(req, agent);
+
+    const parsedBody = prewarmAgentSchema.safeParse(req.body ?? {});
+    if (!parsedBody.success) {
+      res.status(400).json({ error: "Invalid prewarm request body" });
+      return;
+    }
+
+    if (!isAgentPrewarmEligibleStatus(agent.status)) {
+      res.status(202).json({
+        status: "skipped",
+        agentId: agent.id,
+        reason: "agent_not_invokable",
+      });
+      return;
+    }
+
+    const userId = req.actor.userId ?? (req.actor.source === "local_implicit" ? "local-board" : null);
+    if (!userId) {
+      res.status(401).json({ error: "Authentication required" });
+      return;
+    }
+
+    const result = heartbeat.prewarmAgent({
+      companyId: agent.companyId,
+      userId,
+      agentId: agent.id,
+      source: parsedBody.data.source,
+      previousAgentId: parsedBody.data.previousAgentId,
+    });
+    res.status(202).json(result);
+  });
 
   router.post("/agents/:id/wakeup", validate(wakeAgentSchema), async (req, res) => {
     await handleWakeupRoute(req, res, {

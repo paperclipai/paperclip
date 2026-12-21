@@ -108,6 +108,8 @@ export interface HeartbeatExecutionConfigurationInput {
     pinnedSkillTest?: { key: string; versionId: string } | null;
     /** Restart recovery is reconnecting to this run's live remote Runner. */
     adoptingLiveRunner?: boolean;
+    /** Pre-warming an agent-scoped runtime snapshot before any issue exists. */
+    prewarmSyntheticIssue?: { originKind: "manual" | "onboarding_first_task" } | null;
   };
   config: {
     sourceWorkspaceConfig: Record<string, unknown>;
@@ -512,7 +514,13 @@ async function prepareHeartbeatExecutionConfigurationInner(
       agentId: agent.id, responsibleUserId, allowStandingDelegation: false,
     })),
     warmEligible && warmCacheKey
-      ? readWarmTurnPrepareRevisionFingerprintDetailed(db, { ...warmCacheKey, selectedEnvironmentId, wakeCommentIds })
+      ? readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+          ...warmCacheKey,
+          selectedEnvironmentId,
+          wakeCommentIds,
+          allowSyntheticPrewarmIssue: Boolean(input.task.prewarmSyntheticIssue),
+          prewarmOriginKind: input.task.prewarmSyntheticIssue?.originKind,
+        })
       : Promise.resolve(null),
   ]);
   const observabilitySnapshot: ResolvedAgentObservability = observabilityResult.status === "fulfilled"
@@ -931,6 +939,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
         selectedEnvironmentId,
         wakeCommentIds,
         prior: beforeFp?.ok ? { fingerprint: beforeFp.fingerprint, watermarks: beforeFp.watermarks } : undefined,
+        allowSyntheticPrewarmIssue: Boolean(input.task.prewarmSyntheticIssue),
+        prewarmOriginKind: input.task.prewarmSyntheticIssue?.originKind,
       })
     : Promise.resolve(null);
   afterFpPromise.catch(() => null);
