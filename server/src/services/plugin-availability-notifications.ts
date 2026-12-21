@@ -1,6 +1,10 @@
 import { lockSubscription } from "./plugin-availability-subscriptions.js";
 import { and, eq, isNull } from "drizzle-orm";
-import { pluginAvailabilityNotifications as notices, type Db } from "@paperclipai/db";
+import {
+  pluginAvailabilityNotifications as notices,
+  withDedicatedDbConnection,
+  type Db,
+} from "@paperclipai/db";
 import { appSupportsCatalogSetup, APP_STORE_DEFINITIONS, CONNECTABLE_APP_DEFINITIONS, isConnectorFeatureEnabled, isMemoryConnectorId } from "@paperclipai/shared";
 import { AGGREGATOR_APP_CATALOG, aggregatorAppIdentity } from "@paperclipai/shared/aggregator-app-catalog";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -61,14 +65,17 @@ export async function deliverAvailablePluginNotifications(
     const pluginName = names.get(row.pluginName.trim().toLowerCase());
     if (!pluginName) continue;
     try {
-      await db.transaction(async tx => {
+      // Run each locking transaction on a dedicated connection so host RPCs
+      // (such as ctx.config.get()) invoked by a notifier plugin can query the
+      // main pool even when maxConnections is 1.
+      await withDedicatedDbConnection(db, connection => connection.transaction(async tx => {
         const group = await lockSubscription(tx, companyId, row.email, row.pluginName);
         const condition = and(pending, eq(notices.issueId, row.issueId));
         const [notice] = await tx.select().from(notices).where(condition).for("update", { skipLocked: true });
         if (!notice) return;
         await send({ issueId: notice.deliveryKey, email: notice.email, pluginName }, tx);
         await tx.update(notices).set({ sentAt: new Date() }).where(and(group, isNull(notices.sentAt)));
-      });
+      }));
     } catch (error) { errors.push(error); }
   }
   if (errors.length) throw new AggregateError(errors, "Plugin availability delivery failed");

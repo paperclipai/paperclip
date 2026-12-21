@@ -1,6 +1,8 @@
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { registerCloudPluginNotifications } from "../services/cloud-plugin-notifications.js";
 import { registerPluginAvailabilityDelivery } from "../services/plugin-availability-delivery.js";
+import { createPluginEventBus } from "../services/plugin-event-bus.js";
+import { buildHostServices } from "../services/plugin-host-services.js";
 import type { PluginWorkerHandle, PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import express from "express";
 import request from "supertest";
@@ -166,11 +168,12 @@ it("discovers pending opt-ins in two companies on Cloud scheduler startup", asyn
   }
 }, 120_000);
 
-it("delivers two-notice batches via plugin and fallback on a single-connection pool without deadlocking", async () => {
+it("delivers two-notice batches via plugin (including host ctx.config.get) and fallback on a single-connection pool without deadlocking", async () => {
   const database = await startEmbeddedPostgresTestDatabase("plugin-notice-pool1-", { localOnly: true });
   const db = createDb(database.connectionString, { maxConnections: 1 });
   const errors: unknown[] = [];
   const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+  let hostServices: ReturnType<typeof buildHostServices> | undefined;
   try {
     const [pluginCompany, fallbackCompany] = await db.insert(companies).values([
       { name: "Plugin Batch QA", issuePrefix: "PBQ" },
@@ -200,8 +203,10 @@ it("delivers two-notice batches via plugin and fallback on a single-connection p
     await db.insert(pluginConfig).values({
       pluginId: notifierPlugin.id,
       companyId: pluginCompany.id,
-      configJson: {},
+      configJson: { deliveryOrigin: "https://notify.example.test" },
     });
+
+    hostServices = buildHostServices(db, notifierPlugin.id, pluginKey, createPluginEventBus());
 
     const [pIssue1, pIssue2, fIssue1, fIssue2] = await db.insert(issues).values([
       { companyId: pluginCompany.id, title: "Request plugin/tool: Slack (1)" },
@@ -242,6 +247,7 @@ it("delivers two-notice batches via plugin and fallback on a single-connection p
     ]);
 
     const pluginDelivered: Array<PluginNotice & { companyId: string }> = [];
+    const readConfigs: Array<Record<string, unknown>> = [];
     const fallbackDelivered: PluginNotice[] = [];
     const workerManager: PluginWorkerManager = {
       startWorker: vi.fn(),
@@ -256,7 +262,12 @@ it("delivers two-notice batches via plugin and fallback on a single-connection p
       diagnostics: vi.fn(() => []),
       call: vi.fn(async (_pluginId: string, method: string, params: unknown) => {
         expect(method).toBe("notifyPluginAvailability");
-        pluginDelivered.push(params as PluginNotice & { companyId: string });
+        const notice = params as PluginNotice & { companyId: string };
+        // Exercise a real host ctx.config.get() query against the max=1 main pool
+        // while the notice delivery locking transaction is open.
+        const config = await hostServices!.config.get({ companyId: notice.companyId });
+        readConfigs.push(config);
+        pluginDelivered.push(notice);
         return { accepted: true };
       }) as unknown as PluginWorkerManager["call"],
       openLoginPtySession: vi.fn(),
@@ -272,7 +283,8 @@ it("delivers two-notice batches via plugin and fallback on a single-connection p
     });
     expect(worker).toBeDefined();
 
-    // Fail fast if a mid-batch recheck ever tries to borrow a second connection from the max=1 pool.
+    // Fail fast if a mid-batch recheck or nested host RPC (e.g. ctx.config.get())
+    // ever tries to borrow a second connection from the max=1 main pool.
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
@@ -291,6 +303,10 @@ it("delivers two-notice batches via plugin and fallback on a single-connection p
     expect(errors).toEqual([]);
     expect(pluginDelivered.map(n => n.issueId).sort()).toEqual([pIssue1.id, pIssue2.id].sort());
     expect(pluginDelivered.every(n => n.companyId === pluginCompany.id)).toBe(true);
+    expect(readConfigs).toEqual([
+      { deliveryOrigin: "https://notify.example.test" },
+      { deliveryOrigin: "https://notify.example.test" },
+    ]);
     expect(fallbackDelivered.map(n => n.issueId).sort()).toEqual([fIssue1.id, fIssue2.id].sort());
     expect(coordinator.nextWakeAt()).toBeNull();
     await worker!.stop();
@@ -299,6 +315,7 @@ it("delivers two-notice batches via plugin and fallback on a single-connection p
     expect(rows).toHaveLength(4);
     expect(rows.every(row => row.sentAt instanceof Date)).toBe(true);
   } finally {
+    hostServices?.dispose();
     await coordinator.stop();
     await db.$client.end();
     await database.cleanup();
