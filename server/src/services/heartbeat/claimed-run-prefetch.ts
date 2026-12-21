@@ -126,7 +126,8 @@ export async function loadInitialRunAttempt(params: {
   nativeLeaseOwner?: boolean;
   nativeRestartRecovery?: boolean;
   prefetchCache: ClaimedRunPrefetchCache;
-  getSchedulingSuppression: () => Promise<{ suppressed: boolean }>;
+  /** Pass the run's agent, so a task drain that exempts that agent does not hold the run. */
+  getSchedulingSuppression: (agentId?: string | null) => Promise<{ suppressed: boolean }>;
   releaseSuppressedRun: (runId: string) => Promise<void>;
   getRun: (runId: string) => Promise<ClaimedRunRow | null>;
   timeInitialWave: <T>(work: () => Promise<T>) => Promise<T>;
@@ -143,7 +144,7 @@ export async function loadInitialRunAttempt(params: {
     const hintedHasChatFailedRunRetryKey = Object.hasOwn(hintedContext, "chatFailedRunRetry");
     const [suppressionRes, runRes, conversationIdentityRes, failedRetryRes] = await params.timeInitialWave(() =>
       Promise.allSettled([
-        params.getSchedulingSuppression(),
+        params.getSchedulingSuppression(prefetched.run.agentId),
         params.getRun(params.runId),
         hintedIssueId
           ? readIssueConversationIdentity(params.db, prefetched.run.companyId, hintedIssueId)
@@ -184,7 +185,12 @@ export async function loadInitialRunAttempt(params: {
     Promise.allSettled([params.getSchedulingSuppression(), params.getRun(params.runId)]),
   );
   if (suppressionRes.status === "rejected") throw suppressionRes.reason;
-  if (suppressionRes.value.suppressed) {
+  // The run's agent is known only once the run is read. Ask again for that
+  // agent only when scheduling is held, so the common path stays one wave.
+  const held = suppressionRes.value.suppressed
+    && !(runRes.status === "fulfilled" && runRes.value
+      && !(await params.getSchedulingSuppression(runRes.value.agentId)).suppressed);
+  if (held) {
     await params.releaseSuppressedRun(params.runId);
     return { status: "suppressed" };
   }

@@ -232,6 +232,7 @@ import { hasRetainedExternalChatRetry, type IssueAttributionSnapshot, type PostC
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
 import { columnPlaceholder, preparedStatement, preparedStatements, supportsPreparedStatements } from "../prepared-statements.js";
+import { readTaskDrainExemptAgentIds, tagAgentRunWork } from "../task-admission.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 
@@ -670,7 +671,7 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   isSameTaskScope: (left: string | null, right: string | null) => boolean;
   runTaskKey: (run: HeartbeatRun) => string | null;
   filterZombieCoalesceTarget: <T extends { id: string; status: string }>(run: T | null, live: { has(id: string): boolean }) => T | null;
-  getSchedulingSuppression: () => Promise<{ suppressed: boolean; reason: "worktree_instance" | "database_restore_in_progress" | "task_drain" | null }>;
+  getSchedulingSuppression: (fresh?: boolean, agentId?: string | null) => Promise<{ suppressed: boolean; reason: "worktree_instance" | "database_restore_in_progress" | "task_drain" | null }>;
   isRunAdmissionClosed?: () => boolean;
   isReattachPhaseActive?: () => boolean;
   /** Before a dispatch pass, refresh admission inputs that have gone stale; null when current. */
@@ -3374,12 +3375,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     await resumeQueuedRunsAfterDrain();
   }
 
+  // A scan over every agent's queued runs stops only when no agent can start.
+  // A drain that exempts agents lets the scan go on; the per-agent claim gate
+  // then holds every agent the drain does not exempt.
+  async function scanSuppressed() {
+    const suppression = await getSchedulingSuppression();
+    if (!suppression.suppressed) return false;
+    return suppression.reason !== "task_drain" || readTaskDrainExemptAgentIds(new Date()).length === 0;
+  }
+
   // Release admission promptly without first scanning unrelated recovery work.
   // Every run still passes the ordinary per-agent claim and dispatch gates.
   async function resumeQueuedRunsAfterDrain(scope?: { companyId: string }) {
     const refreshing = refreshRunAdmission();
     if (refreshing) await refreshing;
-    if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return;
+    if (isRunAdmissionClosed() || (await scanSuppressed())) return;
     const cutoff = await getWorktreeExecutionCutoff();
     const queuedRuns = await db
       .select({ agentId: heartbeatRuns.agentId })
@@ -3406,7 +3416,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   // the full queued-run pass. Every run still passes the ordinary per-agent
   // claim and dispatch gates, exactly as a new wakeup during startup would.
   async function resumeFreshQueuedRunsAtStartup() {
-    if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return { agents: 0 };
+    if (isRunAdmissionClosed() || (await scanSuppressed())) return { agents: 0 };
     const cutoff = await getWorktreeExecutionCutoff();
     const rows = await db
       .selectDistinct({ agentId: heartbeatRuns.agentId })
@@ -3571,6 +3581,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         "queued heartbeat execution failed",
       );
     });
+    tagAgentRunWork(execution, claimedRun.agentId);
     activeRunExecutionPromises.add(execution);
     void execution.finally(() => {
       activeRunExecutionPromises.delete(execution);
@@ -3607,6 +3618,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       run: (request, signal) => runQueuedDispatchPass(agentId, request, signal),
       track: (pass) => {
         const tracked = pass.then(() => undefined);
+        tagAgentRunWork(tracked, agentId);
         activeRunExecutionPromises.add(tracked);
         void tracked.finally(() => activeRunExecutionPromises.delete(tracked));
       },
@@ -3657,7 +3669,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       let queuedRunsResult: PromiseSettledResult<QueuedRunCandidate[]>;
       if (hintedAgent) {
         const [suppressionRes, cutoffRes, agentRes, runningRes, companyAgentsRes, queuedRunsRes] = await Promise.allSettled([
-          getSchedulingSuppression(),
+          getSchedulingSuppression(false, agentId),
           getWorktreeExecutionCutoff(),
           getAgent(agentId),
           countRunningRunsForAgent(agentId),
@@ -3679,7 +3691,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ? { status: "fulfilled", value: queuedRunsRes.value.filter((run) => run.createdAt >= cutoff!) }
           : queuedRunsRes;
       } else {
-        if ((await getSchedulingSuppression()).suppressed) return [];
+        if ((await getSchedulingSuppression(false, agentId)).suppressed) return [];
         // Wave 1: independent agent-scoped pre-checks (cutoff, agent row, running count).
         const [cutoffResult, agentResult, runningRes] = await Promise.allSettled([
           getWorktreeExecutionCutoff(),
