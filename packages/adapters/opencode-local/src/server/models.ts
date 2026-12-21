@@ -7,6 +7,7 @@ import {
   runChildProcess,
 } from "@paperclipai/adapter-utils/server-utils";
 import { isValidOpenCodeModelId } from "../index.js";
+import { detectLocalOpenCodeCliGeneration, openCodeModelsArgs } from "./cli-version.js";
 import { applyOpenCodeProviderEnvAliases } from "./runtime-config.js";
 
 const MODELS_CACHE_TTL_MS = 60_000;
@@ -176,6 +177,7 @@ export async function discoverOpenCodeModels(
     }),
   );
 
+  const generation = await detectLocalOpenCodeCliGeneration({ command, cwd, env: runtimeEnv });
   const maxAttempts = MODELS_DISCOVERY_RETRY_DELAYS_MS.length + 1;
   let lastError: Error | undefined;
 
@@ -183,7 +185,7 @@ export async function discoverOpenCodeModels(
     const result = await runChildProcess(
       `opencode-models-${Date.now()}-${Math.random().toString(16).slice(2)}`,
       command,
-      ["models", ...(input.refresh ? ["--refresh"] : [])],
+      openCodeModelsArgs(generation, { refresh: input.refresh }),
       {
         cwd,
         env: runtimeEnv,

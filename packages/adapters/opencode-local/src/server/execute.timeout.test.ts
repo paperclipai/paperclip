@@ -20,6 +20,13 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async (importOriginal) =>
   startAdapterExecutionTargetPaperclipBridge: vi.fn(async () => ({ env: {}, stop: mocks.stop })),
   runAdapterExecutionTargetProcess: mocks.process,
 }));
+// The installed OpenCode on a developer machine must not decide which CLI
+// generation these tests exercise.
+const cliGeneration = vi.hoisted(() => vi.fn<() => Promise<1 | 2>>());
+vi.mock("./cli-version.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./cli-version.js")>()),
+  detectOpenCodeCliGenerationOnTarget: cliGeneration,
+}));
 import { execute } from "./execute.js";
 import { prepareAdapterExecutionTargetRuntime } from "@paperclipai/adapter-utils/execution-target";
 
@@ -36,6 +43,7 @@ describe("OpenCode timeout reporting", () => {
     dir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-opencode-timeout-"));
     vi.stubEnv("XDG_CONFIG_HOME", dir);
     mocks.process.mockReset().mockResolvedValue(failed);
+    cliGeneration.mockReset().mockResolvedValue(1);
     mocks.restore.mockReset().mockResolvedValue(undefined);
     mocks.stop.mockReset().mockResolvedValue(undefined);
   });

@@ -102,7 +102,7 @@ Core fields:
 - cwd (string, optional): default absolute working directory fallback for the agent process (created if missing when possible)
 - instructionsFilePath (string, optional): absolute path to a markdown instructions file prepended to the run prompt
 - model (string, required): OpenCode model id in provider/model format (for example anthropic/claude-sonnet-4-5)
-- variant (string, optional): provider-specific reasoning/profile variant passed as --variant (for example minimal|low|medium|high|xhigh|max)
+- variant (string, optional): provider-specific reasoning/profile variant (for example minimal|low|medium|high|xhigh|max); passed as --variant on OpenCode 1.x and as --model provider/model#variant on 2.x
 - dangerouslySkipPermissions (boolean, optional): inject a runtime OpenCode config with \`permission=allow\` for all tools and connections; defaults to true for unattended Paperclip runs
 - promptTemplate (string, optional): run prompt template
 - command (string, optional): defaults to "opencode"
@@ -118,6 +118,11 @@ Notes:
   \`opencode models\` to list available options in provider/model format.
 - Paperclip requires an explicit \`model\` value for \`opencode_local\` agents.
 - Runs are executed with: opencode run --format json ...
+- OpenCode 1.x and 2.x are both supported; Paperclip reads \`opencode --version\` to choose \
+  the arguments. On 2.x every \`models\` and \`run\` call adds --standalone so it uses a \
+  private server with this run's provider config rather than the shared background \
+  service, and the workspace is the working directory because 2.x has no --dir. \
+  2.x also rejects --dir and --variant in extraArgs.
 - Sessions are resumed with --session when stored session cwd matches current cwd.
 - The adapter sets OPENCODE_DISABLE_PROJECT_CONFIG=true to prevent OpenCode from \
   writing an opencode.json config file into the project working directory. Model \
