@@ -90,7 +90,7 @@ export async function destinationsAfterDiscovery(
   nextConfig: Record<string, unknown>,
 ): Promise<ConnectionCredentialDestinations | null> {
   const { tokenEndpoint } = credentialDestinations(nextConfig);
-  if (tokenEndpoint) await assertSignInServer(db, connection, tokenEndpoint);
+  if (tokenEndpoint) await assertSignInServer(db, connection, connection.transport === "plugin" ? pluginTokenUrl(nextConfig) ?? tokenEndpoint : tokenEndpoint);
   if (!connection.credentialDestinations) return null;
   return { ...connection.credentialDestinations, ...(tokenEndpoint ? { tokenEndpoint } : {}) };
 }
@@ -397,8 +397,9 @@ export async function destinationsAfterReconnect(
  * tokens keep refreshing there and no other server receives them.
  */
 export async function assertSignInServer(db: DestinationDb, connection: Connection, tokenUrl: string): Promise<void> {
-  const saved = connection.credentialDestinations?.tokenEndpoint ?? credentialDestinations(connection.config).tokenEndpoint;
-  const found = originOf(tokenUrl);
+  const saved = connection.transport === "plugin" ? pluginTokenUrl(connection.config)
+    : connection.credentialDestinations?.tokenEndpoint ?? credentialDestinations(connection.config).tokenEndpoint;
+  const found = connection.transport === "plugin" ? tokenUrl : originOf(tokenUrl);
   if (!saved || saved === found || !await holdsSecret(db, connection)) return;
   // The app's own definition may name its provider's new sign-in server, as Asana's does.
   const app = await catalogApp(db, connection);
@@ -406,11 +407,22 @@ export async function assertSignInServer(db: DestinationDb, connection: Connecti
   throw addressInUse(connection, "sign-in server");
 }
 
+/**
+ * A plugin connection's token address is free text the person entered, and one host may serve many
+ * tenants by path, so its whole address is the sign-in server, not only its origin.
+ */
+function pluginTokenUrl(config: Record<string, unknown>): string | undefined {
+  const value = asRecord(config.oauth).tokenUrl;
+  return typeof value === "string" && value ? value : undefined;
+}
+
 /** A sign-in that started before the sign-in server changed must not store its token. */
 export async function assertSignInServerUnchanged(db: DestinationDb, connection: Pick<Connection, "id">, tokenUrl: string): Promise<void> {
-  const [saved] = await db.select({ config: toolConnections.config }).from(toolConnections).where(eq(toolConnections.id, connection.id));
-  const { tokenEndpoint } = credentialDestinations(saved?.config ?? {});
-  if (tokenEndpoint && tokenEndpoint !== originOf(tokenUrl)) {
+  const [saved] = await db.select({ config: toolConnections.config, transport: toolConnections.transport })
+    .from(toolConnections).where(eq(toolConnections.id, connection.id));
+  const plugin = saved?.transport === "plugin";
+  const recorded = plugin ? pluginTokenUrl(saved?.config ?? {}) : credentialDestinations(saved?.config ?? {}).tokenEndpoint;
+  if (recorded && recorded !== (plugin ? tokenUrl : originOf(tokenUrl))) {
     throw conflict("This app's sign-in page changed while you were signing in. Start the sign-in again.", { code: CREDENTIAL_DESTINATION_CHANGED, connectionId: connection.id });
   }
 }

@@ -2361,7 +2361,13 @@ function StandardConnectionSetupFlow({
       });
       // A plugin connector's saved settings come back for resume and reconnect.
       if (resumedMethod.settingsSchema && storedConfig.settings && typeof storedConfig.settings === "object" && !Array.isArray(storedConfig.settings)) {
-        setPluginSettings(storedConfig.settings as Record<string, unknown>);
+        const storedSettings = { ...(storedConfig.settings as Record<string, unknown>) };
+        // Sign-in addresses saved before the method used OAuth may be the plugin's choice: the person enters them.
+        if (resumedMethod.auth === "oauth" && savedConnection.authKind !== "oauth") {
+          delete storedSettings.authorizationUrl;
+          delete storedSettings.tokenUrl;
+        }
+        setPluginSettings(storedSettings);
       }
     }
     const storedOAuth = storedConfig.oauth && typeof storedConfig.oauth === "object"
