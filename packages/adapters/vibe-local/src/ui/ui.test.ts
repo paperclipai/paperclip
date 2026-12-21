@@ -40,6 +40,19 @@ describe("buildVibeLocalConfig", () => {
     expect(JSON.stringify(config)).not.toContain("mistral");
   });
 
+  it("serializes instructions, Vibe home and comma-separated extra args", () => {
+    const config = buildVibeLocalConfig(makeValues({
+      instructionsFilePath: "/tmp/AGENTS.md",
+      extraArgs: "--max-turns, 4, --max-price=2",
+      adapterSchemaValues: { vibeHome: "/tmp/vibe-home" },
+    }));
+    expect(config).toMatchObject({
+      instructionsFilePath: "/tmp/AGENTS.md",
+      vibeHome: "/tmp/vibe-home",
+      extraArgs: ["--max-turns", "4", "--max-price=2"],
+    });
+  });
+
   it("maps the approval policy from adapter schema values", () => {
     const config = buildVibeLocalConfig(
       makeValues({ adapterSchemaValues: { approvalPolicy: "ask" } }),

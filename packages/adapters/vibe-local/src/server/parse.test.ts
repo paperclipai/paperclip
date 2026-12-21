@@ -5,22 +5,29 @@ describe("parseVibeExport", () => {
   it("parses a well-formed export.json", () => {
     const summary = parseVibeExport(
       JSON.stringify({
+        schema_version: 1,
+        exit_code: 0,
         session_id: "session-1",
         usage: { input_tokens: 120, output_tokens: 30, cached_input_tokens: 10 },
         cost_usd: 0.01,
-        outcome: "completed",
+        outcome: "finished",
         stop_reason: "end_turn",
       }),
     );
     expect(summary).not.toBeNull();
+    expect(summary?.schemaVersion).toBe(1);
+    expect(summary?.exitCode).toBe(0);
     expect(summary?.sessionId).toBe("session-1");
-    expect(summary?.usage).toEqual({ inputTokens: 120, outputTokens: 30, cachedInputTokens: 10 });
+    expect(summary?.usage).toEqual({ inputTokens: 110, outputTokens: 30, cachedInputTokens: 10 });
     expect(summary?.costUsd).toBe(0.01);
-    expect(summary?.outcome).toBe("completed");
+    expect(summary?.outcome).toBe("finished");
     expect(summary?.stopReason).toBe("end_turn");
+    expect(summary?.costValid).toBe(true);
+    expect(summary?.errorValid).toBe(true);
+    expect(summary?.hasSubagents).toBe(false);
   });
 
-  it("sanitizes missing and mistyped fields instead of throwing", () => {
+  it("keeps missing and mistyped accounting fields invalid instead of converting them to zero", () => {
     expect(parseVibeExport("not json")).toBeNull();
     expect(parseVibeExport("[]")).toBeNull();
     expect(parseVibeExport("null")).toBeNull();
@@ -28,9 +35,29 @@ describe("parseVibeExport", () => {
       JSON.stringify({ session_id: 42, usage: { input_tokens: "many" }, cost_usd: "free" }),
     );
     expect(summary?.sessionId).toBeNull();
-    expect(summary?.usage).toEqual({ inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 });
+    expect(summary?.usage).toBeNull();
     expect(summary?.costUsd).toBeNull();
+    expect(summary?.costValid).toBe(false);
     expect(summary?.outcome).toBeNull();
+    expect(parseVibeExport(JSON.stringify({ outcome: "finished" }))?.usage).toBeNull();
+    expect(parseVibeExport(JSON.stringify({ usage: { input_tokens: 1, output_tokens: 1, cached_input_tokens: 2 } }))?.usage).toBeNull();
+  });
+
+  it("parses structured errors and detects subagent accounting scope", () => {
+    const summary = parseVibeExport(JSON.stringify({
+      schema_version: 1,
+      exit_code: 3,
+      session_id: "session-1",
+      outcome: "turn_limit",
+      error: { message: "Turn limit reached", code: "turn_limit" },
+      usage: { input_tokens: 5, output_tokens: 2, cached_input_tokens: 1 },
+      cost_usd: 0.01,
+      subagents: [{ session_id: "child-1" }],
+    }));
+    expect(summary?.error).toEqual({ message: "Turn limit reached", code: "turn_limit" });
+    expect(summary?.hasSubagents).toBe(true);
+    expect(summary?.subagentsValid).toBe(true);
+    expect(parseVibeExport(JSON.stringify({ subagents: {} }))?.subagentsValid).toBe(false);
   });
 });
 
@@ -190,15 +217,33 @@ describe("createVibeStreamParser", () => {
 });
 
 describe("isVibeUnknownSessionError", () => {
-  it("detects unknown-session failures", () => {
-    expect(isVibeUnknownSessionError("", "Error: unknown session abc")).toBe(true);
-    expect(isVibeUnknownSessionError("", "session abc not found")).toBe(true);
-    expect(isVibeUnknownSessionError("", "Cannot resume session abc")).toBe(true);
+  it("detects the structured Vibe unknown-session export and Error stderr lines", () => {
+    const summary = parseVibeExport(JSON.stringify({
+      schema_version: 1,
+      exit_code: 1,
+      session_id: null,
+      outcome: "usage_error",
+      error: { message: "Session not found: 22222222-2222-4222-8222-222222222222", code: null },
+      usage: null,
+      cost_usd: null,
+    }));
+    expect(isVibeUnknownSessionError(summary, "")).toBe(true);
+    expect(isVibeUnknownSessionError(null, "Error: unknown session abc\n")).toBe(true);
+    expect(isVibeUnknownSessionError(null, "Error: Session not found: abc\n")).toBe(true);
   });
 
-  it("does not match unrelated failures", () => {
-    expect(isVibeUnknownSessionError("", "Error: invalid API key")).toBe(false);
-    expect(isVibeUnknownSessionError("", "timed out")).toBe(false);
-    expect(isVibeUnknownSessionError("", "")).toBe(false);
+  it("does not match unstructured output, successful exports, or unrelated failures", () => {
+    expect(isVibeUnknownSessionError(null, "session abc not found")).toBe(false);
+    expect(isVibeUnknownSessionError(null, "Cannot resume session abc")).toBe(false);
+    expect(isVibeUnknownSessionError(null, "Error: invalid API key")).toBe(false);
+    expect(isVibeUnknownSessionError(null, "timed out")).toBe(false);
+    expect(isVibeUnknownSessionError(null, "")).toBe(false);
+    const finished = parseVibeExport(JSON.stringify({
+      schema_version: 1,
+      exit_code: 0,
+      outcome: "finished",
+      error: { message: "Session not found: abc", code: null },
+    }));
+    expect(isVibeUnknownSessionError(finished, "")).toBe(false);
   });
 });

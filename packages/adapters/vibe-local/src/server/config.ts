@@ -1,8 +1,9 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { asString, resolvePaperclipInstanceRootForAdapter } from "@paperclipai/adapter-utils/server-utils";
+import { asString, asStringArray, resolvePaperclipInstanceRootForAdapter } from "@paperclipai/adapter-utils/server-utils";
 
 export const VIBE_CLI_PATH_ENV_VAR = "PAPERCLIP_VIBE_CLI_PATH";
+export const MINIMUM_VIBE_VERSION = "3.2.7";
 
 export const VIBE_THINKING_LEVELS = ["off", "low", "medium", "high", "xhigh", "max"] as const;
 export type VibeThinkingLevel = (typeof VIBE_THINKING_LEVELS)[number];
@@ -54,12 +55,65 @@ export function resolveVibeHome(
   return path.resolve(configured || resolveDefaultVibeHome(companyId, agentId));
 }
 
+export function resolveVibeAgentsHome(vibeHome: string): string {
+  return path.join(vibeHome, "agents-home");
+}
+
+export function applyVibeIsolationEnv(env: NodeJS.ProcessEnv, vibeHome: string): void {
+  env.VIBE_HOME = vibeHome;
+  env.AGENTS_HOME = resolveVibeAgentsHome(vibeHome);
+  env.VIBE_TEST_DISABLE_KEYRING = "1";
+  env.VIBE_ENABLE_SUBAGENTS = "false";
+  env.VIBE_EXPERIMENTAL_SHARED_APP_SERVER = "0";
+  env.VIBE_APP_SERVER_CMD = "";
+  env.VIBE_APP_SERVER_BIN = "";
+  env.VIBE_APP_SERVER_CWD = "";
+  env.VIBE_APP_SERVER_BUILD = "";
+  env.VIBE_SHARED_APP_SERVER_FROM_SOURCE = "";
+  env.VIBE_REPLAY_BIN = "";
+  env.VIBE_REPLAY_FIXTURE = "";
+}
+
 export async function ensureVibeHomeDir(vibeHome: string): Promise<void> {
-  await fs.mkdir(vibeHome, { recursive: true, mode: 0o700 });
-  try {
-    await fs.chmod(vibeHome, 0o700);
-  } catch {
+  for (const directory of [vibeHome, resolveVibeAgentsHome(vibeHome)]) {
+    await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+    try {
+      await fs.chmod(directory, 0o700);
+    } catch {
+    }
   }
+}
+
+const ADAPTER_OWNED_ARGS = new Set([
+  "-p",
+  "--prompt",
+  "--prompt-file",
+  "--output",
+  "--output-dir",
+  "--workdir",
+  "--approval-policy",
+  "--auto-approve",
+  "--yolo",
+  "--smart-approve",
+  "--trust",
+  "--model",
+  "--thinking",
+  "--resume",
+  "--session-id",
+  "--",
+]);
+
+export function resolveVibeExtraArgs(config: Record<string, unknown>): string[] {
+  const fromExtraArgs = asStringArray(config.extraArgs);
+  const args = fromExtraArgs.length > 0 ? fromExtraArgs : asStringArray(config.args);
+  const protectedArg = args.find((arg) => {
+    const flag = arg.split("=", 1)[0];
+    return ADAPTER_OWNED_ARGS.has(flag);
+  });
+  if (protectedArg) {
+    throw new Error(`Vibe extraArgs cannot override adapter-owned argument ${protectedArg}`);
+  }
+  return args;
 }
 
 export interface VibeCliArgsInput {
@@ -71,6 +125,7 @@ export interface VibeCliArgsInput {
   approvalPolicy: VibeApprovalPolicy;
   resumeSessionId: string | null;
   sessionId: string | null;
+  extraArgs: string[];
 }
 
 export function buildVibeCliArgs(input: VibeCliArgsInput): string[] {
@@ -99,5 +154,6 @@ export function buildVibeCliArgs(input: VibeCliArgsInput): string[] {
   } else if (input.sessionId) {
     args.push("--session-id", input.sessionId);
   }
+  if (input.extraArgs.length > 0) args.push(...input.extraArgs);
   return args;
 }

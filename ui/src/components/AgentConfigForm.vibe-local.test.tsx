@@ -76,15 +76,19 @@ vi.mock("../context/CompanyContext", () => ({
     createCompany: vi.fn(),
   }),
 }));
-vi.mock("../adapters", () => ({
-  getUIAdapter: (type: string) => ({
-    type,
-    label: type,
-    ConfigFields: (props: AdapterConfigFieldsProps) => <div data-testid="adapter-config-fields" />,
-    buildAdapterConfig: (values: { model?: string }) => ({ model: values.model || undefined }),
-    parseStdoutLine: () => [],
-  }),
-}));
+vi.mock("../adapters", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../adapters")>();
+  return {
+    ...actual,
+    getUIAdapter: (type: string) => type === "vibe_local" ? actual.getUIAdapter(type) : {
+      type,
+      label: type,
+      ConfigFields: (_props: AdapterConfigFieldsProps) => <div data-testid="adapter-config-fields" />,
+      buildAdapterConfig: (values: { model?: string }) => ({ model: values.model || undefined }),
+      parseStdoutLine: () => [],
+    },
+  };
+});
 vi.mock("../adapters/use-disabled-adapters", () => ({ useDisabledAdaptersSync: () => [] }));
 vi.mock("./MarkdownEditor", () => ({
   MarkdownEditor: ({ value, onChange, placeholder }: { value: string; onChange: (value: string) => void; placeholder?: string }) => (
@@ -279,5 +283,10 @@ describe("AgentConfigForm vibe_local harness", () => {
     });
     await flushReact();
     expect(container.querySelector<HTMLElement>('[aria-label="Thinking effort"]')?.textContent).toContain("max");
+    expect(container.textContent).toContain("Agent instructions file");
+    expect(container.textContent).toContain("Vibe home");
+    expect(container.textContent).toContain("Approval policy");
+    expect(container.querySelector<HTMLInputElement>('input[placeholder="/absolute/path/to/AGENTS.md"]')).not.toBeNull();
+    expect(container.querySelector<HTMLInputElement>('input[placeholder="/absolute/path/to/vibe-home"]')).not.toBeNull();
   });
 });

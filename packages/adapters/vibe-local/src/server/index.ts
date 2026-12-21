@@ -14,10 +14,14 @@ function normalizeParams(raw: unknown): Record<string, unknown> | null {
   if (!sessionId) return null;
   const cwd = readNonEmptyString(record.cwd) ?? readNonEmptyString(record.workdir);
   const vibeHome = readNonEmptyString(record.vibeHome) ?? readNonEmptyString(record.vibe_home);
+  const model = readNonEmptyString(record.model);
+  const thinking = readNonEmptyString(record.thinking);
   return {
     sessionId,
     ...(cwd ? { cwd } : {}),
     ...(vibeHome ? { vibeHome } : {}),
+    ...(model ? { model } : {}),
+    ...(thinking ? { thinking } : {}),
   };
 }
 
@@ -47,7 +51,9 @@ export {
   buildVibeCliArgs,
   resolveVibeHome,
   resolveDefaultVibeHome,
+  resolveVibeAgentsHome,
   ensureVibeHomeDir,
+  resolveVibeExtraArgs,
   resolveVibeThinking,
   resolveVibeApprovalPolicy,
   resolveVibeModel,
@@ -55,4 +61,5 @@ export {
   VIBE_THINKING_LEVELS,
   VIBE_APPROVAL_POLICIES,
   DEFAULT_VIBE_APPROVAL_POLICY,
+  MINIMUM_VIBE_VERSION,
 } from "./config.js";

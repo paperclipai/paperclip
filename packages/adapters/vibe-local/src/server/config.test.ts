@@ -6,7 +6,9 @@ import {
   buildVibeCliArgs,
   ensureVibeHomeDir,
   resolveDefaultVibeHome,
+  resolveVibeAgentsHome,
   resolveVibeApprovalPolicy,
+  resolveVibeExtraArgs,
   resolveVibeHome,
   resolveVibeModel,
   resolveVibeThinking,
@@ -65,6 +67,7 @@ describe("buildVibeCliArgs", () => {
     approvalPolicy: "accept-edits" as const,
     resumeSessionId: null,
     sessionId: null,
+    extraArgs: [],
   };
 
   it("maps thinking max to --thinking max", () => {
@@ -126,6 +129,13 @@ describe("buildVibeCliArgs", () => {
     expect(args).not.toContain("--model");
     expect(args).not.toContain("--thinking");
   });
+  it("appends safe extra args and rejects adapter-owned overrides", () => {
+    expect(resolveVibeExtraArgs({ extraArgs: ["--max-turns", "4", "--max-price=2"] })).toEqual(["--max-turns", "4", "--max-price=2"]);
+    expect(buildVibeCliArgs({ ...base, extraArgs: ["--max-turns", "4"] })).toContain("--max-turns");
+    expect(() => resolveVibeExtraArgs({ extraArgs: ["--approval-policy=auto-approve"] })).toThrow(/adapter-owned/);
+    expect(() => resolveVibeExtraArgs({ extraArgs: ["--output-dir", "/tmp/other"] })).toThrow(/adapter-owned/);
+    expect(() => resolveVibeExtraArgs({ extraArgs: ["--model", "other"] })).toThrow(/adapter-owned/);
+  });
 });
 
 describe("per-agent VIBE_HOME isolation", () => {
@@ -152,6 +162,9 @@ describe("per-agent VIBE_HOME isolation", () => {
       const stats = await fs.stat(home);
       expect(stats.isDirectory()).toBe(true);
       expect(stats.mode & 0o777).toBe(0o700);
+      const agentsStats = await fs.stat(resolveVibeAgentsHome(home));
+      expect(agentsStats.isDirectory()).toBe(true);
+      expect(agentsStats.mode & 0o777).toBe(0o700);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

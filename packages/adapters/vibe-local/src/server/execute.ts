@@ -2,7 +2,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { readInstructionsFile } from "@paperclipai/adapter-utils/folder-files";
-import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
+import type { AdapterExecutionContext, AdapterExecutionResult, AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
+import { readAdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import {
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
@@ -24,10 +25,12 @@ import {
   selectPaperclipPromptSections,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
+  applyVibeIsolationEnv,
   buildVibeCliArgs,
   ensureVibeHomeDir,
   resolveVibeApprovalPolicy,
   resolveVibeCommand,
+  resolveVibeExtraArgs,
   resolveVibeHome,
   resolveVibeModel,
   resolveVibeThinking,
@@ -41,6 +44,55 @@ function selectErrorLine(text: string): string {
   return errorLine ?? lines[lines.length - 1] ?? "";
 }
 
+const VIBE_OUTCOMES = new Set([
+  "finished",
+  "usage_error",
+  "config_error",
+  "infrastructure_failure",
+  "turn_limit",
+  "token_limit",
+  "price_limit",
+  "deadline",
+  "terminated",
+  "length",
+  "refusal",
+  "aborted",
+]);
+
+const OUTCOME_ERROR_FAMILIES: Record<string, NonNullable<AdapterExecutionResult["errorFamily"]>> = {
+  usage_error: "configuration",
+  config_error: "configuration",
+  infrastructure_failure: "transient_upstream",
+  token_limit: "provider_quota",
+  price_limit: "provider_quota",
+  refusal: "model_refusal",
+};
+
+function hasUnsupportedExecutionTarget(ctx: AdapterExecutionContext): boolean {
+  const target = readAdapterExecutionTarget({
+    executionTarget: ctx.executionTarget,
+    legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
+  });
+  if (target?.kind === "remote") return true;
+  return Boolean(
+    (ctx.executionTarget !== undefined && ctx.executionTarget !== null || ctx.executionTransport?.remoteExecution) && !target,
+  );
+}
+
+function accountingIncompleteReason(summary: VibeExportSummary | null): string | null {
+  if (!summary) return "missing_or_invalid_export";
+  if (summary.schemaVersion !== 1) return "unsupported_export_schema";
+  if (summary.exitCode === null) return "missing_or_invalid_export_exit_code";
+  if (!summary.outcome || !VIBE_OUTCOMES.has(summary.outcome)) return "missing_or_invalid_outcome";
+  if (!summary.errorValid) return "invalid_error";
+  if (summary.error && summary.outcome === "finished") return "error_outcome_mismatch";
+  if (!summary.usage) return "missing_or_invalid_usage";
+  if (!summary.costValid) return "invalid_cost";
+  if (!summary.subagentsValid) return "invalid_subagents";
+  if (summary.hasSubagents) return "subagent_usage_not_included";
+  return null;
+}
+
 interface VibeAttempt {
   exitCode: number | null;
   signal: string | null;
@@ -50,10 +102,23 @@ interface VibeAttempt {
   summary: VibeExportSummary | null;
   stream: ReturnType<typeof createVibeStreamParser>;
   attemptedSessionId: string | null;
+  attemptId: string;
 }
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const { runId, agent, runtime, config, context, onLog, onMeta, onSpawn, authToken } = ctx;
+  if (hasUnsupportedExecutionTarget(ctx)) {
+    return {
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      errorCode: "remote_target_unsupported",
+      errorMessage: "The Vibe local adapter does not support remote execution targets",
+      usageComplete: false,
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+      model: resolveVibeModel(config),
+    };
+  }
   const command = resolveVibeCommand(config);
   const vibeHome = resolveVibeHome(config, agent.companyId, agent.id);
   const workspaceContext = parseObject(context.paperclipWorkspace);
@@ -68,14 +133,19 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         (value): value is Record<string, unknown> => typeof value === "object" && value !== null,
       )
     : [];
-  const cwd = workspaceCwd || asString(config.cwd, "").trim() || process.cwd();
+  const configuredCwd = asString(config.cwd, "").trim();
+  const useConfiguredInsteadOfAgentHome = workspaceSource === "agent_home" && configuredCwd.length > 0;
+  const effectiveWorkspaceCwd = useConfiguredInsteadOfAgentHome ? "" : workspaceCwd;
+  const cwd = effectiveWorkspaceCwd || configuredCwd || process.cwd();
   const model = resolveVibeModel(config);
   const thinking = resolveVibeThinking(config);
   const approvalPolicy = resolveVibeApprovalPolicy(config);
   const timeoutSec = asNumber(config.timeoutSec, 0);
   const graceSec = asNumber(config.graceSec, 20);
 
+  let extraArgs: string[];
   try {
+    extraArgs = resolveVibeExtraArgs(config);
     await ensureAbsoluteDirectory(cwd);
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
@@ -84,6 +154,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       signal: null,
       timedOut: false,
       errorMessage: `Vibe cannot start: ${reason}`,
+      usageComplete: false,
+      costStatus: "unpriced",
       model,
     };
   }
@@ -131,7 +203,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   refreshPaperclipWorkspaceEnvForExecution({
     env,
     envConfig,
-    workspaceCwd,
+    workspaceCwd: effectiveWorkspaceCwd,
     workspaceSource,
     workspaceId,
     workspaceRepoUrl,
@@ -142,7 +214,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     executionCwd: cwd,
   });
   if (authToken) env.PAPERCLIP_API_KEY = authToken;
-  env.VIBE_HOME = vibeHome;
+  applyVibeIsolationEnv(env, vibeHome);
 
   const promptTemplate = asString(
     config.promptTemplate,
@@ -186,15 +258,21 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const storedSessionId = asString(runtimeSessionParams.sessionId, runtime.sessionId ?? "").trim();
   const storedCwd = asString(runtimeSessionParams.cwd, "").trim();
   const storedVibeHome = asString(runtimeSessionParams.vibeHome, "").trim();
+  const storedModel = asString(runtimeSessionParams.model, "").trim() || null;
+  const storedThinking = asString(runtimeSessionParams.thinking, "").trim() || null;
   const canResumeSession =
     storedSessionId.length > 0 &&
-    (storedCwd.length === 0 || path.resolve(storedCwd) === path.resolve(cwd)) &&
-    (storedVibeHome.length === 0 || path.resolve(storedVibeHome) === path.resolve(vibeHome));
+    storedCwd.length > 0 &&
+    path.resolve(storedCwd) === path.resolve(cwd) &&
+    storedVibeHome.length > 0 &&
+    path.resolve(storedVibeHome) === path.resolve(vibeHome) &&
+    storedModel === model &&
+    storedThinking === thinking;
 
   if (storedSessionId && !canResumeSession) {
     await onLog(
       "stdout",
-      `[paperclip] Vibe session "${storedSessionId}" belongs to a different cwd or VIBE_HOME and will not be resumed. Starting a fresh session.\n`,
+      `[paperclip] Vibe session "${storedSessionId}" will not be resumed because its cwd and VIBE_HOME pins are missing or mismatched, or its model or thinking level changed. Starting a fresh session.\n`,
     );
   }
 
@@ -220,6 +298,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   const runAttempt = async (resumeSessionId: string | null): Promise<VibeAttempt> => {
     const attemptedSessionId = resumeSessionId ?? crypto.randomUUID();
+    const attemptId = crypto.randomUUID();
     const resumedSession = resumeSessionId !== null;
     const runDir = await fs.mkdtemp(path.join(os.tmpdir(), `vibe-local-${runId}-`));
     try {
@@ -236,6 +315,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         approvalPolicy,
         resumeSessionId,
         sessionId: resumeSessionId ? null : attemptedSessionId,
+        extraArgs,
       });
       if (onMeta) {
         await onMeta({
@@ -274,41 +354,67 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         summary,
         stream,
         attemptedSessionId,
+        attemptId,
       };
     } finally {
       await fs.rm(runDir, { recursive: true, force: true }).catch(() => {});
     }
   };
 
-  const toResult = (attempt: VibeAttempt, clearSessionOnMissingSession: boolean): AdapterExecutionResult => {
-    const observedSessionId = attempt.summary?.sessionId ?? attempt.stream.state.sessionId ?? null;
-    const completedSessionId = attempt.exitCode === 0 ? attempt.attemptedSessionId : null;
+  const toResult = async (attempt: VibeAttempt, clearSessionOnMissingSession: boolean): Promise<AdapterExecutionResult> => {
+    const summary = attempt.summary;
+    const outcome = summary?.outcome ?? null;
+    const outcomeExitMismatch = Boolean(
+      summary && outcome && VIBE_OUTCOMES.has(outcome) && attempt.exitCode !== null &&
+      (attempt.exitCode === 0 ? outcome !== "finished" : outcome === "finished"),
+    );
+    const accountingReason = accountingIncompleteReason(summary) ??
+      (summary?.exitCode !== attempt.exitCode ? "export_exit_code_mismatch" :
+        attempt.exitCode === null ? "missing_exit_code" : outcomeExitMismatch ? "outcome_exit_mismatch" : null);
+    const usageComplete = accountingReason === null;
+    const synthesizedExitCode = attempt.exitCode === 0 && ((outcome && outcome !== "finished") || summary?.error)
+      ? 1
+      : attempt.exitCode;
+    const observedSessionId = summary?.sessionId ?? attempt.stream.state.sessionId ?? null;
+    const completedSessionId = synthesizedExitCode === 0 ? attempt.attemptedSessionId : null;
     const resolvedSessionId = clearSessionOnMissingSession
       ? observedSessionId ?? completedSessionId
       : observedSessionId ?? completedSessionId ?? (canResumeSession ? storedSessionId : null);
     const stderrLine = selectErrorLine(attempt.stderr);
+    const outcomeMessage = outcome && outcome !== "finished"
+      ? `Vibe ended with outcome ${outcome}${summary?.stopReason ? ` (stop reason: ${summary.stopReason})` : ""}`
+      : null;
     const errorMessage = attempt.timedOut
       ? `Timed out after ${timeoutSec}s`
-      : attempt.exitCode !== 0 && attempt.exitCode !== null
-        ? stderrLine || `Vibe exited with code ${attempt.exitCode}`
-        : null;
+      : summary?.error?.message ||
+        (synthesizedExitCode !== 0 && synthesizedExitCode !== null
+          ? stderrLine || outcomeMessage || `Vibe exited with code ${synthesizedExitCode}`
+          : synthesizedExitCode === null && !attempt.signal
+            ? stderrLine || "Vibe exited without an exit code"
+            : outcomeMessage);
+    const errorCode = summary?.error?.code ?? (outcome && outcome !== "finished" ? outcome : null);
     const result: AdapterExecutionResult = {
-      exitCode: attempt.exitCode,
+      exitCode: synthesizedExitCode,
       signal: attempt.signal,
       timedOut: attempt.timedOut,
       errorMessage,
-      usage: attempt.summary
-        ? {
-            inputTokens: attempt.summary.usage.inputTokens,
-            outputTokens: attempt.summary.usage.outputTokens,
-            cachedInputTokens: attempt.summary.usage.cachedInputTokens,
-          }
-        : undefined,
-      usageBasis: attempt.summary ? "per_run" : null,
-      costUsd: attempt.summary?.costUsd ?? null,
+      errorCode,
+      errorFamily: OUTCOME_ERROR_FAMILIES[errorCode ?? ""] ?? OUTCOME_ERROR_FAMILIES[outcome ?? ""] ?? null,
+      usage: summary?.usage ?? undefined,
+      usageBasis: summary?.usage ? "per_run" : null,
+      usageComplete,
+      costUsd: summary?.costUsd ?? null,
+      costStatus: usageComplete && summary?.costUsd != null ? "reported" : "unpriced",
+      billingType: "unknown",
       sessionId: resolvedSessionId,
       sessionParams: resolvedSessionId
-        ? { sessionId: resolvedSessionId, cwd, vibeHome }
+        ? {
+            sessionId: resolvedSessionId,
+            cwd,
+            vibeHome,
+            ...(model ? { model } : {}),
+            ...(thinking ? { thinking } : {}),
+          }
         : null,
       sessionDisplayId: resolvedSessionId,
       model,
@@ -316,12 +422,27 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       clearSession: Boolean(clearSessionOnMissingSession && !resolvedSessionId),
     };
     const resultJson: Record<string, unknown> = {};
-    if (attempt.summary?.outcome) resultJson.outcome = attempt.summary.outcome;
-    if (attempt.summary?.stopReason) resultJson.stopReason = attempt.summary.stopReason;
+    if (outcome) resultJson.outcome = outcome;
+    if (summary?.stopReason) resultJson.stopReason = summary.stopReason;
+    if (summary?.error) resultJson.error = summary.error;
+    if (accountingReason) resultJson.accountingIncomplete = accountingReason;
     if (attempt.stream.state.approvalsDenied > 0) {
       resultJson.approvalsDenied = attempt.stream.state.approvalsDenied;
     }
     if (Object.keys(resultJson).length > 0) result.resultJson = resultJson;
+    if (ctx.onUsage) {
+      const receipt: AdapterUsageCheckpoint = {
+        attemptId: attempt.attemptId,
+        usage: result.usage,
+        usageBasis: result.usageBasis,
+        model,
+        billingType: "unknown",
+        costUsd: result.costUsd,
+        costStatus: result.costStatus,
+        complete: usageComplete,
+      };
+      await ctx.onUsage(receipt);
+    }
     return result;
   };
 
@@ -336,19 +457,29 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       signal: null,
       timedOut: false,
       errorMessage: `Vibe cannot start: ${reason}`,
+      usageComplete: false,
+      costStatus: "unpriced",
       model,
     };
   }
+  const initialUsage = initial.summary?.usage;
+  const hasReportedProviderWork = Boolean(
+    initial.stream.state.sessionId ||
+    (initialUsage && (initialUsage.inputTokens > 0 || initialUsage.outputTokens > 0 || initialUsage.cachedInputTokens > 0)) ||
+    (initial.summary?.costUsd ?? 0) > 0
+  );
   const resumeFailed =
     canResumeSession &&
     !initial.timedOut &&
     initial.exitCode !== 0 &&
-    isVibeUnknownSessionError(initial.stdout, initial.stderr);
+    !hasReportedProviderWork &&
+    isVibeUnknownSessionError(initial.summary, initial.stderr);
   if (resumeFailed) {
     await onLog(
       "stdout",
       `[paperclip] Vibe session "${storedSessionId}" is unknown; retrying with a fresh session.\n`,
     );
+    await toResult(initial, false);
     const retry = await runAttempt(null);
     return toResult(retry, true);
   }

@@ -128,6 +128,7 @@ describe("live connection coverage", () => {
     expect(AGENT_ADAPTER_TYPES.filter(type => !inventory.has(type))).toEqual([]);
     expect(connectionHarnesses.some(h => h.adapter === "hermes_local")).toBe(true);
     expect(connectionScopeGaps.find(h => h.adapter === "hermes_gateway")?.status).toBe("excluded");
+    expect(connectionScopeGaps.find(h => h.adapter === "vibe_local")?.status).toBe("unsupported");
   });
   it("includes both UI entry points and actual runner variants without invented auth capabilities", () => {
     expect(cells.length).toBe(116);

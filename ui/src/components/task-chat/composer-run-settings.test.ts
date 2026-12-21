@@ -72,6 +72,16 @@ describe("composer run settings", () => {
     expect(composerCatalogProvider({ ...agent("opencode_local"), adapterConfig: { model: "openrouter/qwen/qwen3-coder-next" } })).toBe("openrouter");
   });
 
+  it("supports free Vibe aliases and the full thinking range without a model catalog", () => {
+    const vibe = agent("vibe_local");
+    expect(supportsComposerModel(vibe)).toBe(true);
+    expect(composerEfforts(vibe, "", [])).toEqual(["off", "low", "medium", "high", "xhigh", "max"]);
+    expect(composerEfforts(vibe, "any-local-alias", [])).toEqual(["off", "low", "medium", "high", "xhigh", "max"]);
+    const merged = mergeComposerRunSettings(null, "vibe_local", { model: "any-local-alias", effort: "max", fast: false });
+    expect(merged).toEqual({ adapterConfig: { model: "any-local-alias", thinking: "max" } });
+    expect(readComposerRunSettings(merged, "vibe_local")).toEqual({ model: "any-local-alias", effort: "max", fast: false });
+  });
+
   it("preserves unrelated task overrides while changing or resetting run settings", () => {
     const previous = { adapterConfig: { chrome: true, model: "old", effort: "low" }, useProjectWorkspace: true };
     expect(mergeComposerRunSettings(previous, "claude_local", { model: "claude-opus", effort: "high", fast: false }))

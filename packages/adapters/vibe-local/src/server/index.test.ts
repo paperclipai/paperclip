@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import { sessionCodec } from "./index.js";
 
 describe("vibe_local sessionCodec", () => {
-  it("round-trips sessionId, cwd and vibeHome", () => {
-    const params = { sessionId: "session-1", cwd: "/tmp/work", vibeHome: "/tmp/vibe-home" };
+  it("round-trips sessionId, cwd, vibeHome, model and thinking", () => {
+    const params = { sessionId: "session-1", cwd: "/tmp/work", vibeHome: "/tmp/vibe-home", model: "alias", thinking: "max" };
     const stored = sessionCodec.serialize(params);
     expect(stored).toEqual(params);
     expect(sessionCodec.deserialize(stored)).toEqual(params);

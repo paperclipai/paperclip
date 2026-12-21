@@ -1,17 +1,40 @@
-export interface VibeExportSummary {
-  sessionId: string | null;
-  usage: { inputTokens: number; outputTokens: number; cachedInputTokens: number };
-  costUsd: number | null;
-  outcome: string | null;
-  stopReason: string | null;
+export interface VibeUsageSummary {
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
 }
 
-function asFiniteNumber(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+export interface VibeExportSummary {
+  schemaVersion: number | null;
+  exitCode: number | null;
+  sessionId: string | null;
+  usage: VibeUsageSummary | null;
+  costUsd: number | null;
+  costValid: boolean;
+  outcome: string | null;
+  stopReason: string | null;
+  error: { message: string; code: string | null } | null;
+  errorValid: boolean;
+  hasSubagents: boolean;
+  subagentsValid: boolean;
+}
+
+function asNonNegativeInteger(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
 }
 
 function asNonEmptyString(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0 ? value : null;
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function parseUsage(value: unknown): VibeUsageSummary | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const inputTokens = asNonNegativeInteger(record.input_tokens);
+  const outputTokens = asNonNegativeInteger(record.output_tokens);
+  const cachedInputTokens = asNonNegativeInteger(record.cached_input_tokens);
+  if (inputTokens === null || outputTokens === null || cachedInputTokens === null || cachedInputTokens > inputTokens) return null;
+  return { inputTokens: inputTokens - cachedInputTokens, outputTokens, cachedInputTokens };
 }
 
 export function parseVibeExport(raw: string): VibeExportSummary | null {
@@ -23,23 +46,32 @@ export function parseVibeExport(raw: string): VibeExportSummary | null {
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
   const record = parsed as Record<string, unknown>;
-  const usage =
-    typeof record.usage === "object" && record.usage !== null && !Array.isArray(record.usage)
-      ? (record.usage as Record<string, unknown>)
-      : {};
+  const rawCost = record.cost_usd;
+  const costValid = rawCost === undefined || rawCost === null ||
+    (typeof rawCost === "number" && Number.isFinite(rawCost) && rawCost >= 0);
+  const errorRecord = typeof record.error === "object" && record.error !== null && !Array.isArray(record.error)
+    ? record.error as Record<string, unknown>
+    : null;
+  const errorMessage = asNonEmptyString(errorRecord?.message);
+  const errorCode = asNonEmptyString(errorRecord?.code);
+  const errorCodeValid = errorRecord?.code === undefined || errorRecord?.code === null || typeof errorRecord.code === "string";
+  const errorValid = record.error === undefined || record.error === null || Boolean(errorRecord && errorMessage && errorCodeValid);
+  const subagentsValid = record.subagents === undefined || record.subagents === null || Array.isArray(record.subagents);
   return {
+    schemaVersion: asNonNegativeInteger(record.schema_version),
+    exitCode: asNonNegativeInteger(record.exit_code),
     sessionId: asNonEmptyString(record.session_id),
-    usage: {
-      inputTokens: asFiniteNumber(usage.input_tokens),
-      outputTokens: asFiniteNumber(usage.output_tokens),
-      cachedInputTokens: asFiniteNumber(usage.cached_input_tokens),
-    },
-    costUsd:
-      typeof record.cost_usd === "number" && Number.isFinite(record.cost_usd)
-        ? record.cost_usd
-        : null,
+    usage: parseUsage(record.usage),
+    costUsd: typeof rawCost === "number" && Number.isFinite(rawCost) && rawCost >= 0 ? rawCost : null,
+    costValid,
     outcome: asNonEmptyString(record.outcome),
     stopReason: asNonEmptyString(record.stop_reason),
+    error: errorMessage ? { message: errorMessage, code: errorCode } : null,
+    errorValid,
+    hasSubagents: Array.isArray(record.subagents)
+      ? record.subagents.length > 0
+      : record.subagents !== undefined && record.subagents !== null,
+    subagentsValid,
   };
 }
 
@@ -209,7 +241,18 @@ const UNKNOWN_SESSION_PATTERNS = [
   /resume(ing)? (the )?session (failed|error)/i,
 ];
 
-export function isVibeUnknownSessionError(stdout: string, stderr: string): boolean {
-  const haystack = `${stdout}\n${stderr}`;
-  return UNKNOWN_SESSION_PATTERNS.some((pattern) => pattern.test(haystack));
+export function isVibeUnknownSessionError(summary: VibeExportSummary | null, stderr: string): boolean {
+  const structuredMessage = summary?.error?.message ?? "";
+  const structuredEvidence = Boolean(
+    summary?.schemaVersion === 1 &&
+    summary.exitCode !== null &&
+    summary.exitCode !== 0 &&
+    (summary.outcome === "usage_error" || summary.outcome === "config_error") &&
+    summary.errorValid &&
+    UNKNOWN_SESSION_PATTERNS.some((pattern) => pattern.test(structuredMessage)),
+  );
+  const stderrEvidence = stderr.split(/\r?\n/).some((line) =>
+    /^\s*Error:\s*/.test(line) && UNKNOWN_SESSION_PATTERNS.some((pattern) => pattern.test(line)),
+  );
+  return structuredEvidence || stderrEvidence;
 }
