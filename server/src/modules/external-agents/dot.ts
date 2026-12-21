@@ -447,7 +447,6 @@ function createBroker(db: Db) {
         leaseInstructions: `Renew before expiry using ${toolPrefix}_renew and a stable requestId. Renewal is bounded to 24 hours from admission and cannot revive an expired or fenced run.`,
         ...(grok ? {
           toolUsageInstructions: `${GROK_BOT_AGENT_TOOL_GUIDANCE}\n\n${GROK_TASK_CREATION_INSTRUCTIONS}`,
-          // The OAuth resource is validated against the configured public MCP endpoint.
           taskLinkBaseUrl: new URL(`/${encodeURIComponent(principal.company.issuePrefix)}/issues/`, principal.grant.resource).href,
         } : {}),
         accounting: { usage: null, cost: null } };

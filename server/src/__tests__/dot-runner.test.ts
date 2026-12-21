@@ -1579,17 +1579,37 @@ describe("durable Dot Runner integration", () => {
     return { work, acknowledge };
   }
 
-  it("publishes exactly one Grok personal-chat reply after a lost finish response and finalizer replay", async () => {
+  async function startGrokPersonalChat(prompt: string) {
     const f = await fixture({ provider: "grok_bot" });
     const heartbeat = heartbeatService(db);
     dotRunnerBroker(db, { heartbeat });
-    const server = createServer();
+    const app = express();
+    app.use(express.json());
+    app.use(actorMiddleware(db, { deploymentMode: "authenticated" }));
+    app.use("/api", coordinationRoutes(db, { heartbeat }));
+    app.use(errorHandler);
+    const server = createServer(app);
     setupRunnerPrpWebSocketServer(server);
-    await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
-    const prompt = "What is seventeen plus twenty-five?";
-    const answer = "Seventeen plus twenty-five is forty-two.";
+    const previousSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
+    process.env.PAPERCLIP_AGENT_JWT_SECRET = randomBytes(32).toString("hex");
     let runId: string | undefined;
+    const close = async () => {
+      try {
+        if (runId) {
+          const run = await heartbeat.getRun(runId);
+          if (run && ["queued", "running"].includes(run.status)) await heartbeat.cancelRun(runId, "Test complete");
+          await heartbeat.waitForRunExecutionDrain(runId);
+        }
+      } finally {
+        if (previousSecret === undefined) delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+        else process.env.PAPERCLIP_AGENT_JWT_SECRET = previousSecret;
+        await f.events.stop();
+        server.closeAllConnections();
+        await new Promise<void>(done => server.close(() => done()));
+      }
+    };
     try {
+      await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
       const service = issueService(db);
       const chat = await service.create(f.company.id, {
         title: "Chat with Grok Bot", assigneeAgentId: f.agent.id, conversationAgentId: f.agent.id,
@@ -1621,6 +1641,18 @@ describe("durable Dot Runner integration", () => {
       await call("paperclip_grok_accept", { assignmentId, requestId: acceptId });
       await vi.waitFor(async () => expect(await status(acceptId)).toMatchObject({ status: "accepted" }));
 
+      return { f, heartbeat, chat, assignment, assignmentId, call, status, work, close };
+    } catch (error) {
+      await close();
+      throw error;
+    }
+  }
+
+  it("publishes exactly one Grok personal-chat reply after a lost finish response and finalizer replay", async () => {
+    const prompt = "What is seventeen plus twenty-five?";
+    const answer = "Seventeen plus twenty-five is forty-two.";
+    const { f, heartbeat, chat, assignment, assignmentId, call, status, work, close } = await startGrokPersonalChat(prompt);
+    try {
       const report = {
         reportedWorkDisposition: "completed", summary: answer,
         completionClaim: {
@@ -1668,68 +1700,23 @@ describe("durable Dot Runner integration", () => {
         .where(and(eq(heartbeatRunEvents.runId, assignment.runId), eq(heartbeatRunEvents.eventType, "item.completed"),
           sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}' = 'final'`));
       expect(finalEvents).toMatchObject([{ payload: { prpEvent: { payload: { kind: "agentMessage", text: answer } } } }]);
-      expect(await service.getById(chat.id)).toMatchObject({ conversationState: "waiting", executionRunId: null });
+      expect(await issueService(db).getById(chat.id)).toMatchObject({ conversationState: "waiting", executionRunId: null });
     } finally {
-      try {
-        if (runId) {
-          const run = await heartbeat.getRun(runId);
-          if (run && ["queued", "running"].includes(run.status)) await heartbeat.cancelRun(runId, "Test complete");
-          await heartbeat.waitForRunExecutionDrain(runId);
-        }
-      } finally {
-        await f.events.stop();
-        server.closeAllConnections();
-        await new Promise<void>(done => server.close(() => done()));
-      }
+      await close();
     }
   }, 30_000);
 
   it("creates one unassigned Todo through an accepted Grok chat assignment", async () => {
-    const f = await fixture({ provider: "grok_bot" });
-    const heartbeat = heartbeatService(db);
-    dotRunnerBroker(db, { heartbeat });
-    const app = express();
-    app.use(express.json());
-    app.use(actorMiddleware(db, { deploymentMode: "authenticated" }));
-    app.use("/api", coordinationRoutes(db, { heartbeat }));
-    app.use(errorHandler);
-    const server = createServer(app);
-    setupRunnerPrpWebSocketServer(server);
-    const previousSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
-    process.env.PAPERCLIP_AGENT_JWT_SECRET = randomBytes(32).toString("hex");
-    await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
-    let runId: string | undefined;
+    const title = "Review synthetic backlog";
+    const { f, assignmentId, call, status, work, close } = await startGrokPersonalChat(
+      `Create exactly one unassigned Todo named ${title}.`,
+    );
     try {
-      const service = issueService(db);
-      const chat = await service.create(f.company.id, {
-        title: "Chat with Grok Bot", assigneeAgentId: f.agent.id, conversationAgentId: f.agent.id,
-        conversationUserId: f.userId, createdByUserId: f.userId, conversationState: "waiting", status: "in_review",
-      });
-      const title = "Review synthetic backlog";
-      await service.addComment(chat.id, `Create exactly one unassigned Todo named ${title}.`, { userId: f.userId }, { clientRequestId: randomUUID() });
-      await deliverConversationComments(db, chat, heartbeat.wakeup);
-      const assignment = await vi.waitFor(async () => {
-        const [run] = await db.select().from(heartbeatRuns)
-          .where(and(eq(heartbeatRuns.companyId, f.company.id), eq(heartbeatRuns.agentId, f.agent.id)));
-        runId = run?.id;
-        if (run && ["failed", "cancelled", "timed_out"].includes(run.status)) {
-          throw new Error(`Personal chat startup failed with ${run.errorCode ?? run.status}`);
-        }
-        const [offered] = await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.bindingId, f.snapshot.bindingId));
-        expect(offered?.status).toBe("offered");
-        return offered!;
-      }, { timeout: 12_000, interval: 25 });
-      const call = grokTestClient(f);
-      const { work } = await receiveGrokOffer(f, assignment.id, call);
+      expect((await f.broker.capabilities(f.principal)).toolUsageInstructions).not.toContain("create_coordinated_tasks");
       expect(work.toolUsageInstructions).toContain("name create_coordinated_tasks");
       expect(work.toolUsageInstructions).toContain('"status":"todo","assigneeAgentId":null');
       expect(work.taskLinkBaseUrl).toBe(`${f.oauth.config.origin}/${f.company.issuePrefix}/issues/`);
       expect(work.tools).toEqual(expect.arrayContaining([expect.objectContaining({ operationId: "create_coordinated_tasks" })]));
-      const assignmentId = assignment.id;
-      const status = (requestId: string) => call("paperclip_grok_operation_status", { assignmentId, requestId });
-      const acceptId = randomUUID();
-      await call("paperclip_grok_accept", { assignmentId, requestId: acceptId });
-      await vi.waitFor(async () => expect(await status(acceptId)).toMatchObject({ status: "accepted" }));
 
       const requestId = randomUUID();
       const payload = { assignmentId, requestId, name: "create_coordinated_tasks", arguments: {
@@ -1752,19 +1739,7 @@ describe("durable Dot Runner integration", () => {
       expect(await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.company.id),
         sql`${agentWakeupRequests.payload} ->> 'issueId' = ${tasks[0]!.id}`))).toHaveLength(0);
     } finally {
-      try {
-        if (runId) {
-          const run = await heartbeat.getRun(runId);
-          if (run && ["queued", "running"].includes(run.status)) await heartbeat.cancelRun(runId, "Test complete");
-          await heartbeat.waitForRunExecutionDrain(runId);
-        }
-      } finally {
-        if (previousSecret === undefined) delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
-        else process.env.PAPERCLIP_AGENT_JWT_SECRET = previousSecret;
-        await f.events.stop();
-        server.closeAllConnections();
-        await new Promise<void>(done => server.close(() => done()));
-      }
+      await close();
     }
   }, 30_000);
 
