@@ -13,6 +13,10 @@ import { aiConnectionService } from "../services/ai-connections.js";
 import { secretService } from "../services/secrets.js";
 import { readAiConnectionConfigurationFailure } from "../services/ai-connection-configuration-failure.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
+import {
+  createCloudTrialInferenceController,
+  setDefaultCloudTrialInferenceController,
+} from "../services/cloud-trial-inference.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -268,5 +272,44 @@ describePostgres("saved harness account preflight", () => {
     expect(failed!.harnessVerifiedDigest).toBeNull();
     await expect(verify()).resolves.toBe("complete");
     expect(allocate).toHaveBeenCalledTimes(2);
+  });
+
+  it("verifies a Cloud starter-trial paperclip_runner agent on a plugin Runner environment without requiring a user aiConnection", async () => {
+    await useRunnerTaskEnvironment({ cloudTrialInference: true });
+    [agent] = await db.update(agents)
+      .set({ adapterConfig: { provider: "opencode", model: "openrouter/openai/gpt-6-luna" } })
+      .where(eq(agents.id, agent.id))
+      .returning();
+
+    const trialController = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-test-trial-key",
+      },
+      fetchImpl: vi.fn(async () => new Response(JSON.stringify({ data: { limit: 1, usage: 0, limit_remaining: 1 } }), { status: 200 })),
+    });
+    setDefaultCloudTrialInferenceController(trialController);
+
+    try {
+      await expect(verify()).resolves.toBe("complete");
+      expect(allocate).not.toHaveBeenCalled();
+      expect(probe).not.toHaveBeenCalled();
+
+      // Permanent model mismatch must map to harness_model_unavailable (not generic retry).
+      [agent] = await db.update(agents)
+        .set({ adapterConfig: { provider: "opencode", model: "openrouter/anthropic/claude-opus-4" } })
+        .where(eq(agents.id, agent.id))
+        .returning();
+      await expect(verify()).rejects.toMatchObject({ code: "harness_model_unavailable" });
+
+      // Preconfigured home on a plugin Runner environment must STILL be rejected.
+      [agent] = await db.update(agents)
+        .set({ adapterConfig: { provider: "opencode", model: "openrouter/openai/gpt-6-luna", homeMode: "preconfigured" } })
+        .where(eq(agents.id, agent.id))
+        .returning();
+      await expect(verify()).rejects.toMatchObject({ code: "ai_connection_required" });
+    } finally {
+      setDefaultCloudTrialInferenceController(createCloudTrialInferenceController());
+    }
   });
 });

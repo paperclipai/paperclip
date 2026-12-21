@@ -74,4 +74,69 @@ describe("evidence-based replacement", () => {
       nextAction: expect.stringContaining("email-1"),
     });
   });
+
+  it("allows one automatic fresh-session continuation when a resumed session exhausts context before tool work", () => {
+    expect(
+      decideNativeReplacement({
+        ...safe,
+        attempts: 1,
+        contextWindowExhausted: {
+          resumedPriorSession: true,
+          providerToolWorkStarted: false,
+        },
+      }),
+    ).toEqual({
+      allowed: true,
+      remainingAttempts: 1,
+    });
+  });
+
+  it("stops without replaying when context exhausts after tool work started", () => {
+    expect(
+      decideNativeReplacement({
+        ...safe,
+        attempts: 1,
+        contextWindowExhausted: {
+          resumedPriorSession: true,
+          providerToolWorkStarted: true,
+        },
+      }),
+    ).toMatchObject({
+      allowed: false,
+      cause: "context_window_exhausted",
+      nextAction: expect.stringMatching(/session has been reset/i),
+    });
+  });
+
+  it("stops without looping when a fresh session exhausts context or the single fresh retry already ran", () => {
+    expect(
+      decideNativeReplacement({
+        ...safe,
+        attempts: 1,
+        contextWindowExhausted: {
+          resumedPriorSession: false,
+          providerToolWorkStarted: false,
+        },
+      }),
+    ).toMatchObject({
+      allowed: false,
+      cause: "context_window_exhausted",
+      nextAction: expect.stringMatching(/fresh session/i),
+    });
+
+    expect(
+      decideNativeReplacement({
+        ...safe,
+        attempts: 2,
+        contextWindowExhausted: {
+          resumedPriorSession: true,
+          providerToolWorkStarted: false,
+        },
+      }),
+    ).toMatchObject({
+      allowed: false,
+      cause: "context_window_exhausted",
+      nextAction: expect.stringMatching(/fresh session/i),
+    });
+  });
 });

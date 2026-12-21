@@ -125,6 +125,9 @@ describe("Paperclip version settings", () => {
         expect(dialog.querySelector("code")?.textContent ?? null).toBe(command);
         expect(dialog.querySelector("a")?.getAttribute("href") ?? null).toBe(guide);
       });
+      if (method === "managed" || method === "managed-git") {
+        expect(dialog.textContent).toContain("stop it after updating and start it again with paperclipai run");
+      }
       if (method === "managed-git") {
         expect(dialog.textContent).toContain("keeps the same ref");
       }

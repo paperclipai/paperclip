@@ -13,12 +13,14 @@ describe("routine list views", () => {
     expect(readRoutineView(params, { ...defaultRoutineView, projects: ["saved"] }).projects).toEqual([]);
   });
   it("validates malformed saved state and URL values", () => {
-    const view = readRoutineView(new URLSearchParams("sortField=oops&groupBy=oops&statuses=active,invalid"), { columns: ["project", "oops"], collapsedGroups: null });
+    const view = readRoutineView(new URLSearchParams("sortField=oops&groupBy=oops&statuses=active,invalid"), { columns: ["project", "oops"], collapsedGroups: null, folderRailCollapsed: "yes" });
     expect(view.sortField).toBe("title");
     expect(view.groupBy).toBe("folder");
     expect(view.columns).toEqual(["project"]);
     expect(view.collapsedGroups).toEqual([]);
+    expect(view.folderRailCollapsed).toBe(false);
     expect(view.statuses).toEqual(["active"]);
+    expect(readRoutineView(new URLSearchParams(), { folderRailCollapsed: true }).folderRailCollapsed).toBe(true);
   });
   it("applies AND across filter categories and OR within each category", () => {
     const rows = [

@@ -1,3 +1,5 @@
+import { uiStyle } from "@/lib/ui-refresh";
+import { brandChipBadge } from "../lib/status-colors";
 import { AgentAvatar } from "./AgentAvatar";
 import { deriveInitials } from "./Identity";
 import { Avatar, AvatarFallback, AvatarImage } from "./ui/avatar";
@@ -14,17 +16,17 @@ import { cn } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 const toneClasses: Record<ToastTone, string> = {
-  info: "border-sky-300 bg-sky-50 text-sky-900 dark:border-sky-500/25 dark:bg-sky-950/60 dark:text-sky-100",
-  success: "border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-500/25 dark:bg-emerald-950/60 dark:text-emerald-100",
-  warn: "border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-500/25 dark:bg-amber-950/60 dark:text-amber-100",
-  error: "border-red-300 bg-red-50 text-red-900 dark:border-red-500/30 dark:bg-red-950/60 dark:text-red-100",
+  info: uiStyle("border-sky-300 bg-sky-50 text-sky-900 dark:border-sky-500/25 dark:bg-sky-950/60 dark:text-sky-100", brandChipBadge.blue),
+  success: uiStyle("border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-500/25 dark:bg-emerald-950/60 dark:text-emerald-100", brandChipBadge.green),
+  warn: uiStyle("border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-500/25 dark:bg-amber-950/60 dark:text-amber-100", brandChipBadge.amber),
+  error: uiStyle("border-red-300 bg-red-50 text-red-900 dark:border-red-500/30 dark:bg-red-950/60 dark:text-red-100", brandChipBadge.red),
 };
 
 const toneDotClasses: Record<ToastTone, string> = {
-  info: "bg-sky-500 dark:bg-sky-400",
-  success: "bg-emerald-500 dark:bg-emerald-400",
-  warn: "bg-amber-500 dark:bg-amber-400",
-  error: "bg-red-500 dark:bg-red-400",
+  info: uiStyle("bg-sky-500 dark:bg-sky-400", "bg-info"),
+  success: uiStyle("bg-emerald-500 dark:bg-emerald-400", "bg-success"),
+  warn: uiStyle("bg-amber-500 dark:bg-amber-400", "bg-warning"),
+  error: uiStyle("bg-red-500 dark:bg-red-400", "bg-destructive"),
 };
 
 function AnimatedToast({
@@ -41,10 +43,23 @@ function AnimatedToast({
     return () => cancelAnimationFrame(frame);
   }, []);
 
+  const actorAvatar = toast.actor?.type === "agent" ? (
+    <AgentAvatar
+      agent={{ id: toast.actor.id, name: toast.actor.name, appearance: toast.actor.appearance }}
+      size={24}
+    />
+  ) : toast.actor?.type === "user" ? (
+    <Avatar size="sm" aria-hidden="true">
+      {toast.actor.image && <AvatarImage src={toast.actor.image} alt="" />}
+      <AvatarFallback>{deriveInitials(toast.actor.name)}</AvatarFallback>
+    </Avatar>
+  ) : null;
+  const avatarInTopRight = Boolean(actorAvatar && toast.actorPosition === "top-right");
+
   return (
     <li
       className={cn(
-        "pointer-events-auto rounded-sm border shadow-lg backdrop-blur-xl transition-(--tp-transform-opacity) duration-200 ease-out",
+        `pointer-events-auto ${uiStyle("rounded-sm border shadow-lg backdrop-blur-xl transition-(--tp-transform-opacity) duration-200 ease-out", "rounded-lg border shadow-(--shadow-menu) motion-safe:transition-(--tp-transform-opacity) duration-(--motion-duration-fast) ease-(--motion-ease-standard)")}`,
         visible
           ? "translate-y-0 opacity-100"
           : "translate-y-3 opacity-0",
@@ -52,20 +67,15 @@ function AnimatedToast({
       )}
     >
       <div className="flex items-start gap-3 px-3 py-2.5">
-        {toast.actor?.type === "agent" ? (
-          <AgentAvatar agent={{ id: toast.actor.id, name: toast.actor.name, appearance: toast.actor.appearance }} size={24} />
-        ) : toast.actor?.type === "user" ? (
-          <Avatar size="sm" aria-hidden="true">
-            {toast.actor.image && <AvatarImage src={toast.actor.image} alt="" />}
-            <AvatarFallback>{deriveInitials(toast.actor.name)}</AvatarFallback>
-          </Avatar>
-        ) : (
-          <span className={cn("mt-1 h-2 w-2 shrink-0 rounded-full", toneDotClasses[toast.tone])} />
+        {!avatarInTopRight && (
+          actorAvatar ?? (
+            <span className={cn("mt-1 h-2 w-2 shrink-0 rounded-full", toneDotClasses[toast.tone])} />
+          )
         )}
-        <div className={cn("min-w-0 flex-1", ANALYTICS_MASK_CLASS)}>
+        <div className={cn("min-w-0 flex-1 wrap-anywhere", ANALYTICS_MASK_CLASS)}>
           <p className="text-sm font-semibold leading-5">{toast.title}</p>
           {toast.body && (
-            <p className="mt-1 text-xs leading-4 opacity-70">
+            <p className={uiStyle("mt-1 text-xs leading-4 opacity-70", "mt-1 text-xs leading-4")}>
               {toast.body}
             </p>
           )}
@@ -91,14 +101,28 @@ function AnimatedToast({
               </Link>
             ) : null)}
         </div>
-        <button
-          type="button"
-          aria-label="Dismiss notification"
-          onClick={() => onDismiss(toast.id)}
-          className="mt-0.5 shrink-0 rounded p-1 opacity-50 hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/10"
-        >
-          <X className="h-3.5 w-3.5" />
-        </button>
+        {avatarInTopRight ? (
+          <div className="flex shrink-0 items-center gap-1.5">
+            {actorAvatar}
+            <button
+              type="button"
+              aria-label="Dismiss notification"
+              onClick={() => onDismiss(toast.id)}
+              className={`shrink-0 rounded p-1 ${uiStyle("opacity-50 hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/10", "hover:bg-current/10")}`}
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            aria-label="Dismiss notification"
+            onClick={() => onDismiss(toast.id)}
+            className={`mt-0.5 shrink-0 rounded p-1 ${uiStyle("opacity-50 hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/10", "hover:bg-current/10")}`}
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        )}
       </div>
     </li>
   );
@@ -114,7 +138,7 @@ export function ToastViewport() {
     <aside
       aria-live="polite"
       aria-atomic="false"
-      className="pointer-events-none fixed bottom-3 left-3 z-(--z-120) w-full max-w-sm px-1"
+      className="pointer-events-none fixed inset-x-3 bottom-(--mobile-nav-overlay-bottom) z-(--z-120) max-w-sm px-1 sm:inset-x-auto sm:left-3 sm:w-full md:bottom-3"
     >
       <ol className="flex w-full flex-col-reverse gap-2">
         {toasts.map((toast) => (

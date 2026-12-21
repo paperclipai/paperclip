@@ -23,9 +23,40 @@ GET /api/agents/{agentId}
 
 Returns agent details including chain of command.
 
+## Get Agent Activity Summary
+
+```
+GET /api/agents/{id}/activity-summary?since={isoTimestamp}&cap={1..500}
+```
+
+Returns a bounded count of visible activity entries for the agent created at or after `since`, using the same company, issue, project, skill, and personal-conversation visibility rules as `GET /api/companies/{companyId}/activity`.
+
+**Query parameters:**
+
+- `since` (required): ISO 8601 timestamp with timezone offset (for example `2026-04-03T12:00:00.000Z`).
+- `cap` (optional): Integer between `1` and `500` (default `200`). Invalid values return `400`.
+- `companyId` (optional): UUID used when `{id}` is an agent URL key/shortname instead of a UUID.
+
+**Access requirements:**
+
+- Requires authentication (`401` when unauthenticated).
+- Returns `404` when the agent does not exist or is outside the caller's company access.
+- Requires both `agent:read` on the agent and `company_scope:read` on the agent's company (`403` when denied).
+
+**Response:**
+
+```json
+{
+  "count": 200,
+  "capped": true
+}
+```
+
+`capped` is `true` when more than `cap` visible events matched (`count` is clamped to `cap`).
+
 ## Read execution environment identity
 
-Board users with organization access can list environments with
+Users with organization access can list environments with
 `GET /api/companies/{companyId}/environments` or read one with
 `GET /api/environments/{environmentId}`. These routes read instance environments.
 A plugin environment includes `pluginDriver`, with `pluginKey` and `driverKey`,
@@ -103,6 +134,36 @@ check `adapterConfig.env` against them:
   `protected_environment_variable`, a `field` such as `adapterConfig.env.KEY`,
   and a `message` that names those environments.
 
+### Harnesses a Runner environment supports
+
+A plugin environment driver that runs Paperclip Runner tasks can declare
+`supportedAdapters`: the harnesses its tasks can run. Create, hire, update and
+configuration rollback check a `paperclip_runner` agent's harness against that
+list, using the agent's environment (its `defaultEnvironmentId`, or the
+instance default when it has none):
+
+- A harness outside the list fails with `422` and code
+  `agent_runner_unavailable`. The response details name the `harness`, such as
+  `codex_local` or `copilot_runtime`.
+- A driver that declares no list accepts every harness.
+- Cursor Cloud agents, and instances in Kubernetes execution mode, are not
+  checked: their runs do not use the agent's environment.
+
+`GET /api/adapters?companyId={companyId}&environmentId={environmentId}`
+reports the list on the `paperclip_runner` entry as `supportedAdapters`, and
+adapters outside it as having no supported runners.
+
+The same entry reports `warmAdapters`: the harnesses this environment can keep
+warm between runs, with the names that `supportedAdapters` uses. A new run of any
+other harness uses one turn at a time, whatever lifecycle the agent has saved.
+
+- `claude_local` and `codex_local` are in the list when the driver supports warm
+  tasks. The driver adds others with `warmAdapters` in its own declaration.
+- An empty list means that the driver supports no warm tasks, so every harness
+  uses one turn at a time.
+- The field is absent when the environment does not run Paperclip Runner tasks
+  through a plugin. The agent's saved lifecycle then applies as usual.
+
 ## Pause Agent
 
 ```
@@ -144,13 +205,26 @@ POST /api/agents/{agentId}/keys
 
 Returns a long-lived API key for the agent. Store it securely — the full value is only shown once.
 
-## Invoke Heartbeat
+## Invoke Heartbeat / Wake Agent
 
 ```
+POST /api/agents/{agentId}/wakeup
 POST /api/agents/{agentId}/heartbeat/invoke
 ```
 
-Manually triggers a heartbeat for the agent.
+Manually triggers a wakeup or heartbeat for the agent.
+
+- Both endpoints return `202` with the created run when a run is admitted, or `202` with a skipped response when the wake is skipped.
+- `paperclip_runner` agents require task scope (`issueId`, `taskId`, or `taskKey`). A taskless wake (including a payload containing only `commentId` or an empty body) does not create a run; it records a skipped wakeup receipt with reason `heartbeat.task_required`.
+- When a taskless wake is skipped for that reason, `POST /api/agents/{agentId}/wakeup` returns `202` with `{ status: "skipped", reason: "task_required", message, issueId: null, executionRunId: null, executionAgentId: null, executionAgentName: null }`. The legacy `POST /api/agents/{agentId}/heartbeat/invoke` endpoint returns `202` with `{ status: "skipped" }`.
+
+## List Runs
+
+```
+GET /api/companies/{companyId}/heartbeat-runs?agentId={agentId}&summary=true
+```
+
+Returns recent runs, newest first. Omit `agentId` for company-wide results. When you send `agentId`, it must be exactly one agent UUID, with no surrounding whitespace. A shortname, a truncated or empty ID, or a repeated `agentId` parameter returns `400` with `Agent ID filter must be an agent UUID`. A readable run dispatched by a routine includes `triggeredByRoutine: true`, even when its `invocationSource` is `assignment`. The list omits this flag for other runs and for redacted rows.
 
 ## Stop a Run
 
@@ -219,6 +293,33 @@ POST /api/agents/{agentId}/config-revisions/{revisionId}/rollback
 
 View and roll back agent configuration changes.
 
+### Read, preview, or download an instruction file
+
+```
+GET /api/agents/{id}/instructions-bundle/file?path={relativePath}
+GET /api/agents/{id}/instructions-bundle/file?path={relativePath}&raw=true
+GET /api/agents/{id}/instructions-bundle/file?path={relativePath}&download=true
+```
+
+Returns JSON file metadata and UTF-8 content by default (or empty `content` with
+`binary: true` for binary files and files larger than 1 MiB).
+
+For **managed** bundles (`instructionsBundleMode: "managed"`):
+
+- `raw=true` streams raw file bytes inline (`Content-Disposition: inline`,
+  RFC 5987 encoded for non-ASCII filenames) with `X-Content-Type-Options: nosniff`
+  and `Cache-Control: private, no-store` by default (or `private, max-age=60`
+  when versioned with `v={contentHash}`) for supported media types:
+  `.png`, `.jpg`/`.jpeg`, `.gif`, `.webp`, `.avif`, `.bmp`, `.ico`, `.svg`
+  (additionally served with `Content-Security-Policy: default-src 'none'; sandbox`),
+  `.mp4`, `.webm`, `.mp3`, `.wav`, `.ogg`, and `.pdf`.
+- Any other file extension requested with `raw=true` falls back to
+  `application/octet-stream` with `Content-Disposition: attachment`.
+- `download=true` takes precedence over `raw=true` and always serves
+  `application/octet-stream` with `Content-Disposition: attachment`.
+- For **external** bundles, `raw=true` and `download=true` are not streamed and
+  the endpoint returns the standard JSON file detail.
+
 ### Rename an instruction file
 
 Use `PUT /api/agents/{id}/instructions-bundle/file` with `path`, `renameTo`,
@@ -252,3 +353,92 @@ Any other value returns `422`. Only the current content is kept for a save
 record. When a save's content is no longer current, a read of that save returns
 `404` with code `INSTRUCTION_REVISION_CONTENT_NOT_RETAINED`. The save stays in
 the history list.
+
+## Computer File Uploads
+
+Upload large files directly into an agent's Paperclip Computer without buffering
+payloads through Node.js or hitting the 10 MB attachment limit. All endpoints
+require **board authentication** and company access. Cross-company requests
+return `404` to avoid revealing agent or session existence.
+
+```
+POST /api/agents/{agentId}/computer/files/upload-sessions
+PUT  /api/computer-transfers/{transferId}/content
+POST /api/agents/{agentId}/computer/files/upload-sessions/{transferId}/commit
+```
+
+### 1. Create an Upload Session
+
+```
+POST /api/agents/{agentId}/computer/files/upload-sessions
+```
+
+Body fields:
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `remotePath` | string | yes | Destination path relative to `$HOME` (`data/archive.sqlite` or `~/data/archive.sqlite`). Rejects absolute paths, `..` traversal, control characters, and URIs. |
+| `sizeBytes` | integer | yes | Uncompressed file size in bytes. Capped at `PAPERCLIP_COMPUTER_UPLOAD_MAX_BYTES` (default 10 GiB). |
+| `transferSizeBytes` | integer | no | Compressed transfer size in bytes when `contentEncoding` is `"gzip"`. Defaults to `sizeBytes`. |
+| `sha256` | string | yes | 64-character hex SHA-256 digest of the uncompressed file. |
+| `contentEncoding` | `"identity" \| "gzip"` | no | Transfer encoding (default `"identity"`). |
+| `overwrite` | boolean | no | Replace an existing file at `remotePath` (default `false`). |
+
+Returns `201 Created` with `{ transferId, uploadUrl, uploadMethod, uploadHeaders, uploadTarget, remotePath, sizeBytes, sha256, contentEncoding, overwrite, expiresAt }`.
+
+- When S3 storage is configured (`uploadTarget: "s3_presigned"`), `uploadUrl` is a short-lived SigV4 presigned `PUT` URL bound to the exact `Content-Length`. Send only `uploadHeaders` (never Paperclip's `Authorization` header) to S3.
+- When local disk storage is configured (`uploadTarget: "local_stream"`), `uploadUrl` is `/api/computer-transfers/{transferId}/content`. Stream raw bytes via `PUT` with board credentials.
+- Sessions expire after 15 minutes; abandoned staged objects are deleted automatically. Per-company quotas bound concurrent active sessions and staged bytes (`429`).
+
+### 2. Commit the Upload
+
+```
+POST /api/agents/{agentId}/computer/files/upload-sessions/{transferId}/commit
+```
+
+Delivers the staged object into the agent's Paperclip Computer, decompresses if
+`contentEncoding` is `"gzip"`, verifies uncompressed `sizeBytes` and `sha256`,
+atomically installs the file at `$HOME/{remotePath}`, logs an
+`agent.computer_file_uploaded` activity event, and deletes all versions of the
+temporary staging object. Re-calling `commit` on an already-committed session
+returns the cached `200 OK` response idempotently.
+
+Common error responses:
+- `400`: Invalid `remotePath`, symlink escape, or missing staged object.
+- `401` / `403`: Unauthenticated or non-board actor.
+- `404`: Agent or transfer session not found (or belongs to another company).
+- `409`: Target file already exists with `overwrite: false`, or commit already in progress.
+- `410`: Upload session expired.
+- `413`: File exceeds maximum upload size.
+- `422`: Agent does not have an active Paperclip Computer environment, checksum/size mismatch, or invalid gzip stream.
+- `429`: Per-company active upload session or byte quota exceeded.
+
+## Agent Skills Sync
+
+```
+POST /api/agents/{id}/skills/sync
+```
+
+Updates the desired skills pinned to an agent (`mode`: `"replace"` or `"add"`).
+
+For `paperclip_runner` agents, Paperclip validates the requested selection against verified provider hard limits **before** persisting any changes:
+
+| Provider | Hard limit |
+| --- | --- |
+| `aws_agentcore` | Max 49 pinned skills (50 total skill sources including instructions) |
+| `claude_managed` | Max 499 pinned skills and 32 MiB combined instructions + skills |
+| `cursor_cloud` | Max 1,024 files, 1 MiB combined instructions + skills, UTF-8 text files only |
+
+If a request exceeds the configured provider's hard limit, the endpoint rejects the save with HTTP `422` and leaves the agent's saved skill selection unchanged (skills are never silently dropped):
+
+```json
+{
+  "error": "Too many pinned skills for AWS AgentCore (50 selected; maximum is 49). Unpin skills you don't need always-on — agents can still discover library skills on demand.",
+  "code": "agent_skill_limit_exceeded",
+  "provider": "aws_agentcore",
+  "limit": 49,
+  "current": 50
+}
+```
+
+

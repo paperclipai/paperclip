@@ -3,11 +3,23 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAnnouncement } from "./useAnnouncement";
+import { AnnouncementVisitProvider } from "@/context/AnnouncementVisitContext";
 import { announcementPreview } from "@/lib/announcement-preview";
 import { announcementStoragePrefix } from "@/lib/announcement-dismissals";
 import { isIntentionalAbortReason } from "@/lib/intentional-abort";
 
 const api = vi.hoisted(() => ({ current: vi.fn(), dismiss: vi.fn() }));
+const connectors = {
+  ...announcementPreview,
+  id: "2026-09-14-connectors",
+  primaryAction: { kind: "route", path: "/apps", label: "Explore connectors" },
+};
+const slack = {
+  ...connectors,
+  id: "2026-12-17-slack",
+  title: "Chat with any agent in Slack",
+  primaryAction: { ...connectors.primaryAction, label: "Connect Slack" },
+};
 vi.mock("@/api/announcements", () => ({ announcementsApi: api }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -24,7 +36,7 @@ describe("announcement lifecycle", () => {
     observed = useAnnouncement({ userId, companyId, enabled, onSaveFailure: failure });
     return <div>{observed.announcement?.id}</div>;
   }
-  const render = async () => { await act(async () => root.render(<Harness />)); };
+  const render = async () => { await act(async () => root.render(<AnnouncementVisitProvider userId={userId}><Harness /></AnnouncementVisitProvider>)); };
   const settle = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(3000); }); };
   const event = async (name: string) => { await act(async () => window.dispatchEvent(new Event(name))); };
   const visibility = async (value: "hidden" | "visible") => {
@@ -59,6 +71,71 @@ describe("announcement lifecycle", () => {
     root = createRoot(container);
   });
   afterEach(async () => { await act(async () => root.unmount()); container.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+  it.each([connectors, slack])("keeps $id out of chat until the user returns after 30 idle minutes", async (promo) => {
+    api.current.mockResolvedValue(promo);
+    await render();
+    await settle();
+    expect(container.textContent).toBe("");
+
+    const idle = 30 * 60_000;
+    await act(async () => { await vi.advanceTimersByTimeAsync(idle - 4000); });
+    await event("keydown");
+    await visibility("hidden");
+    await visibility("visible");
+    companyId = "company-two";
+    await render();
+    await settle();
+    expect(container.textContent).toBe("");
+
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await render();
+    await settle();
+    expect(container.textContent).toBe("");
+    await act(async () => { await vi.advanceTimersByTimeAsync(idle); });
+    expect(container.textContent).toBe("");
+    await event("pointerdown");
+    await settle();
+    expect(container.textContent).toBe(promo.id);
+    expect(api.current).toHaveBeenLastCalledWith(expect.any(AbortSignal), companyId);
+
+    userId = "another-first-time-user";
+    await render();
+    await settle();
+    expect(container.textContent).toBe("");
+  });
+  it("uses the most recent activity across tabs, including visits while onboarding hides the feed", async () => {
+    api.current.mockResolvedValue(connectors);
+    enabled = false;
+    await render();
+    await visibility("hidden");
+    const idle = 30 * 60_000;
+    await act(async () => { await vi.advanceTimersByTimeAsync(idle); });
+    localStorage.setItem(`paperclip.board-visit.v1:${userId}`, String(Date.now() - idle + 1));
+    enabled = true;
+    await render();
+    await visibility("visible");
+    await settle();
+    expect(container.textContent).toBe("");
+    await visibility("hidden");
+    await act(async () => { await vi.advanceTimersByTimeAsync(idle - 3000); });
+    await visibility("visible");
+    await settle();
+    expect(container.textContent).toBe(connectors.id);
+  });
+  it("checks for a dismissal from another browser before revealing Connectors on an idle return", async () => {
+    api.current.mockResolvedValueOnce(connectors);
+    let respond!: (value: null) => void;
+    api.current.mockReturnValueOnce(new Promise((resolve) => { respond = resolve; }));
+    await render();
+    await act(async () => { await vi.advanceTimersByTimeAsync(30 * 60_000); });
+    await event("pointerdown");
+    await settle();
+    expect(container.textContent).toBe("");
+    expect(api.current).toHaveBeenCalledTimes(2);
+    await act(async () => respond(null));
+    expect(container.textContent).toBe("");
+  });
   it("settles before showing and never polls during uninterrupted work", async () => {
     await render();
     expect(container.textContent).toBe("");
@@ -66,9 +143,22 @@ describe("announcement lifecycle", () => {
     expect(container.textContent).toBe(announcementPreview.id);
     await act(async () => { await vi.advanceTimersByTimeAsync(3_600_000); });
     expect(api.current).toHaveBeenCalledTimes(1);
+  });
+  it("requests eligibility for the active company and ignores a late response from the prior company", async () => {
+    localStorage.setItem(`paperclip.board-visit.v1:${userId}:returned`, "1");
+    let finishPrior!: (value: unknown) => void;
+    api.current.mockImplementation((_signal, companyId) =>
+      companyId === "company-one" ? new Promise(resolve => { finishPrior = resolve; }) : Promise.resolve(null));
+    await render();
+    await settle();
+    expect(api.current).toHaveBeenLastCalledWith(expect.any(AbortSignal), "company-one");
+
     companyId = "company-two";
     await render();
-    expect(api.current).toHaveBeenCalledTimes(1);
+    await settle();
+    expect(api.current).toHaveBeenLastCalledWith(expect.any(AbortSignal), "company-two");
+    await act(async () => finishPrior(slack));
+    expect(container.textContent).toBe("");
   });
   it("keeps a visible card stable when page focus moves to browser chrome or another pane", async () => {
     await render(); await settle();

@@ -47,6 +47,8 @@ export {
   inspectStagedRunAttachment,
   inspectRetainedRunInstructions,
   inspectStagedRunAttachmentHeader,
+  inspectReconcilableSuspendReceiptState,
+  type ReconcilableSuspendReceipt,
   type StagedRunAttachment,
   type DurablePrpControlPlaneOptions,
   type DurablePrpCheckpoint,
@@ -72,6 +74,7 @@ export {
   interruptedToolCallbackOutcome,
   recoverToolCallback,
   toolCallbackOwnedByThisProcess,
+  toolCallbackRunningInThisProcess,
 } from "./control-plane/orphaned-tool-callback.js";
 export type { DurableRecoveryIdentity } from "./control-plane/prp-transport-types.js";
 export * from "./drivers/codex/app-server-transport.js";
@@ -86,7 +89,12 @@ export * from "./drivers/opencode/opencode-server-driver.js";
 export * from "./drivers/opencode/mcp-bridge.js";
 export * from "./drivers/acpx/qualified-profiles.js";
 export { isAntigravityNativeTarget, parseAcpxCandidateAdmission, type AcpxCandidateAdmission } from "./drivers/acpx/candidate-admission.js";
-export { startAntigravityBrowserLogin, verifyAntigravityCredential, sanitizeAntigravityCredential } from "./drivers/acpx/antigravity-auth.js";
+export { startAntigravityBrowserLogin, verifyAntigravityCredential, sanitizeAntigravityCredential, type AntigravityBrowserLoginFailureReason, type AntigravityBrowserLoginState } from "./drivers/acpx/antigravity-auth.js";
+export { AntigravityRuntimeUnavailableError } from "./drivers/acpx/antigravity-runtime-unavailable.js";
+export {
+  GENERATED_ANTIGRAVITY_SWARM_CHANNELS, GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD, GENERATED_ANTIGRAVITY_SWARM_DEFAULT_CHANNEL,
+  readGeneratedAntigravitySwarmCredentialFacts, type GeneratedAntigravitySwarmChannel, type GeneratedAntigravitySwarmCredentialFacts,
+} from "./drivers/acpx/generated-sidecar-contract.js";
 export { AntigravityModelDiscoveryCleanupError, discoverAntigravityModels, type AntigravityModelCatalog } from "./drivers/acpx/antigravity-models.js";
 export { AntigravityCliRuntimeError, resolveAntigravityCliLaunch, type AntigravityCliLaunch, type AntigravityCliLaunchOptions, type AntigravityCliRuntimeErrorCode } from "./drivers/acpx/antigravity-cli-installation.js";
 export { acpxRuntimeSessionDirectoryName, resolveAcpxRuntimeRoot } from "./drivers/acpx/recovery-identity.js";
@@ -101,11 +109,12 @@ export { resolveGrokEffort } from "./drivers/acpx/grok-effort.js";
 export * from "./drivers/runner-tool-bridge.js";
 export {
   createRunnerdCodexTransport,
-  isSettledReleasedRunnerCut,
   revertUnattachedRelaunchRotation,
   probeNativeRunnerEnvironment,
   NativeEnvironmentProbeCleanupError,
+  NativeEnvironmentProbeInterruptedError,
   runnerCodexDynamicToolsFit,
+  rejectedInitialCatalogCommand,
   defaultCapabilityRunnerdBinary,
   defaultCapabilityRunnerdBinaryAsync,
   readRunnerdArtifactBinding,
@@ -121,6 +130,7 @@ export {
   type RunnerdCodexTransportOptions,
   type RunnerdStartupStep,
 } from "./live/runnerd-codex-transport.js";
+export { selectRunnerDirectTools } from "./live/direct-tool-selection.js";
 export * from "./live/workspace-file-reference.js";
 export { readLinuxProcessStartedAt, type LinuxProcessStartOptions } from "./live/linux-process-start.js";
 export * from "./protocol/replay-contract.js";
@@ -158,3 +168,9 @@ export { archiveCursorCloudSessionCheckpoint } from "./drivers/cursor-cloud/chec
 export { readProviderFailure, type ProviderFailure } from "./contracts/provider-failure.generated.js";
 export { providerFailureFromError } from "./drivers/provider-failure.js";
 export { SAFE_ERROR_CAUSE_PATTERN, safeErrorCauseCode } from "./control-plane/safe-error-cause.js";
+export {
+  isNativeRunnerCheckpointOwnershipLossCode,
+  nativeRunnerCheckpointError,
+  type NativeRunnerCheckpointErrorCode,
+} from "./control-plane/checkpoint-errors.js";
+export { materializeNativeRuntimeSkills, remoteSkillNameFormatter } from "./drivers/runtime-context-materializer.js";

@@ -163,7 +163,7 @@ describe("Application image Runner", () => {
   it("compiles the Runner only in the runner-artifacts stages", () => {
     const names = [...dockerfile.matchAll(/^FROM \S+ AS (\S+)$/gm)].map((match) => match[1]);
     const application = names.filter((name) => !name.startsWith("runner-artifacts"));
-    expect(application).toEqual(["base", "tailscale-client", "runner-lockfile", "deps", "build", "runner-provider-pack", "production", "cloud-plugins", "cloud-server-deps", "cloud"]);
+    expect(application).toEqual(["base", "tailscale-client", "gh-client", "runner-lockfile", "deps", "prod-deps", "build", "runner-provider-pack", "production-app-verify", "macos-runner-runtime-install", "production", "cloud-plugins", "cloud-server-deps", "cloud"]);
     for (const name of application) {
       expect(stageBody(dockerfile, name), name).not.toMatch(/\b(?:cargo|rustup|rustc|gcc)\b/);
     }
@@ -175,9 +175,10 @@ describe("Application image Runner", () => {
     for (const [name, source] of [["standard", workflow], ["preview", previewWorkflow], ["merge group", mergeGroupWorkflow], ["pull request", appCheckWorkflow]]) {
       expect(source, name).toContain("PAPERCLIP_BUILD_COMMIT=");
       expect(source, name).not.toMatch(/PAPERCLIP_RUNNER_(?:SOURCE_REVISION|IMAGE_PUBLICATION)/);
-      if (name !== "standard") expect(source, name).not.toMatch(/runner-artifacts|build-contexts?\b/);
+      if (name !== "standard" && name !== "merge group") expect(source, name).not.toMatch(/runner-artifacts|build-contexts?\b/);
     }
     expect(workflow.match(/runner-artifacts|build-contexts?\b/g)).toEqual(["runner-artifacts", "build-contexts"]);
+    expect(mergeGroupWorkflow.match(/runner-artifacts|build-contexts?\b/g)).toEqual(["runner-artifacts", "build-contexts"]);
   });
 });
 
@@ -196,8 +197,9 @@ describe("Standard image remote provider pack", () => {
     expect(pack).toContain("Skipping remote provider pack");
     expect(production.match(/^COPY .*--from=runner-provider-pack .*$/gm)).toEqual([
       "COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-large/ /opt/paperclip-runner/provider-pack/",
+      "COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-archives-stable/ /opt/paperclip-runner/",
       "COPY --chown=0:0 --from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack",
-      "COPY --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/",
+      "COPY --chown=0:0 --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/",
     ]);
     expect(production).toContain("--from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack");
     expect(production).not.toContain("--chown=node:node --from=runner-provider-pack");

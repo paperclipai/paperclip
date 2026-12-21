@@ -15,6 +15,7 @@ import {
   issueWorkProducts,
   plugins,
   pluginCompanySettings,
+  workspaceOperations,
 } from "@paperclipai/db";
 import {
   callWorkspaceProvider,
@@ -26,6 +27,10 @@ import {
 } from "../services/plugin-workspaces.js";
 import { verifyRetryWorkspace } from "../services/fresh-workspace-continuation.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
+import { environmentService } from "../services/environments.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { selectHeartbeatEnvironment } from "../services/heartbeat/environment-selection.js";
+import { agents, projects } from "@paperclipai/db";
 import { WorkspaceProviderFailureError } from "../services/workspace-provider-failure.js";
 import { findPluginWorkerUnavailableError, PluginWorkerUnavailableError } from "../services/plugin-worker-unavailable-error.js";
 import { pluginRegistryService } from "../services/plugin-registry.js";
@@ -53,6 +58,19 @@ const support = await getEmbeddedPostgresTestSupport();
     });
     const fixture = (companyId?: string) =>
       createPluginWorkspaceFixture(db, companyId);
+    const collidingReservation = async () => {
+      const f = await fixture();
+      const original = (await preparePluginWorkspace(db, f.workers, f.input))!;
+      const { workspaceProvider: _binding, workspaceProviderBaseSha: _base, ...metadata } = original.metadata!;
+      const [stuck] = await db.insert(executionWorkspaces).values({
+        companyId: f.companyId, projectId: f.input.projectId, projectWorkspaceId: f.input.projectWorkspaceId,
+        sourceIssueId: f.issueId, mode: original.mode, strategyType: original.strategyType,
+        name: original.name, branchName: original.branchName, repoUrl: original.repoUrl, baseRef: original.baseRef,
+        providerType: "plugin", metadata,
+      }).returning();
+      await db.update(issues).set({ executionWorkspaceId: stuck.id }).where(eq(issues.id, f.issueId));
+      return { f, original, stuck };
+    };
     it.each(["ready", "lost_reply", "unconfirmed", "transport", "worker_lookup", "live_writer", "older_retained", "unsupported"] as const)(
       "verifies the same checkout before choosing a fresh retry (%s)", async (state) => {
         const f = await fixture();
@@ -645,6 +663,7 @@ const support = await getEmbeddedPostgresTestSupport();
         .from(executionWorkspaces)
         .where(eq(executionWorkspaces.id, workspace!.id));
       expect(failed.status).toBe("cleanup_failed");
+      expect(failed.cleanupReason).toMatch(/^issue_terminal \| /);
       expect(failed.metadata?.workspaceProviderRemoval).toBeUndefined();
       expect(failed.metadata?.terminalCleanupRetry).toMatchObject({ failures: 1, failure: { kind: "transport" },
         retryAt: new Date(clock + 300_000).toISOString() });
@@ -657,7 +676,26 @@ const support = await getEmbeddedPostgresTestSupport();
         .where(eq(executionWorkspaces.id, workspace!.id));
       expect(removed.metadata?.workspaceProviderRemoved).toBe(true);
       expect(removed.status).toBe("archived");
+      // The settled row still says the terminal reaper closed it. Reopening
+      // the task relies on this to restore the workspace before preparation.
+      expect(removed.cleanupReason).toBe("issue_terminal");
       expect(removed.metadata).not.toHaveProperty("terminalCleanupRetry");
+    });
+    it("settles a manually closed workspace's retried removal without marking it terminal-reaped", async () => {
+      const f = await fixture();
+      const workspace = await preparePluginWorkspace(db, f.workers, f.input);
+      f.loseRemoval();
+      await db
+        .update(executionWorkspaces)
+        .set({ status: "cleanup_failed", closedAt: new Date(), cleanupReason: "storage provider timed out" })
+        .where(eq(executionWorkspaces.id, workspace!.id));
+      await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, f.runId));
+      const [closed] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace!.id));
+      await expect(removePluginWorkspace(db, f.workers, closed!, "a".repeat(40))).rejects.toThrow("incomplete");
+      const [pending] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace!.id));
+      await removePluginWorkspace(db, f.workers, pending!, "a".repeat(40));
+      const [row] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace!.id));
+      expect(row).toMatchObject({ status: "archived", cleanupReason: null, metadata: { workspaceProviderRemoved: true } });
     });
     it("prepares a durable reference without a local checkout or agent allocation", async () => {
       const f = await fixture();
@@ -693,6 +731,152 @@ const support = await getEmbeddedPostgresTestSupport();
       });
       expect(result!.id).toBe(task.executionWorkspaceId);
       expect(f.calls[1].operationId).toBe(f.calls[0].operationId);
+    });
+    it("replaces an unfinished reservation that reuses an older checkout's branch", async () => {
+      const { f, original, stuck } = await collidingReservation();
+      const [before] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      const replacement = (await preparePluginWorkspace(db, f.workers, { ...f.input, existingWorkspaceId: stuck.id }))!;
+      expect(replacement.id).not.toBe(stuck.id);
+      expect(replacement.branchName).toBe(`work-${replacement.id.slice(0, 8)}`);
+      expect(f.calls.at(-1)).toMatchObject({ executionWorkspaceId: replacement.id,
+        operation: { branchName: replacement.branchName, existing: null } });
+      const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(task.executionWorkspaceId).toBe(replacement.id);
+      expect(task.workspaceBindingRevision).toBe(before.workspaceBindingRevision + 1);
+      const [retired] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, stuck.id));
+      expect(retired).toMatchObject({ status: "archived", providerRef: null,
+        metadata: { lifecycleGeneration: 1, workspaceProviderRemoval: {
+          generation: 1, operation: { kind: "remove", binding: null, expectedHeadSha: null },
+        } } });
+      expect(f.calls.some(call => call.executionWorkspaceId === stuck.id)).toBe(false);
+      const [kept] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, original.id));
+      expect(kept).toEqual(original);
+      await db.update(issues).set({ executionRunId: f.runId }).where(eq(issues.id, f.issueId));
+      const cleanup = executionWorkspaceService(db, { pluginWorkerManager: f.workers });
+      await cleanup.sweepTerminalWorkspaces(100, undefined, { compact: false,
+        targets: { workspaceIds: [stuck.id], issueIds: [] } });
+      expect(f.calls.at(-1)).toMatchObject({ executionWorkspaceId: stuck.id,
+        operation: { kind: "remove", binding: null, expectedHeadSha: null } });
+      const [removed] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, stuck.id));
+      expect(removed.metadata).toMatchObject({ workspaceProviderRemoved: true, workspaceProviderRemoval: null });
+      const [running] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(running).toMatchObject({ status: "in_progress", executionRunId: f.runId, executionWorkspaceId: replacement.id });
+      const calls = f.calls.length;
+      await cleanup.sweepTerminalWorkspaces(100, undefined, { compact: false,
+        targets: { workspaceIds: [stuck.id], issueIds: [] } });
+      expect(f.calls).toHaveLength(calls);
+    });
+    it.each(["task_binding", "live_lease", "running_operation"] as const)(
+      "keeps a committed reservation removal while storage is in use (%s)", async state => {
+        const { f, stuck } = await collidingReservation();
+        const replacement = (await preparePluginWorkspace(db, f.workers, { ...f.input, existingWorkspaceId: stuck.id }))!;
+        let release: () => Promise<unknown>;
+        if (state === "task_binding") {
+          await db.update(issues).set({ executionWorkspaceId: stuck.id }).where(eq(issues.id, f.issueId));
+          release = () => db.update(issues).set({ executionWorkspaceId: replacement.id }).where(eq(issues.id, f.issueId));
+        } else if (state === "live_lease") {
+          const [lease] = await db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId,
+            heartbeatRunId: f.runId, provider: "plugin:test:tasks", executionWorkspaceId: stuck.id,
+            leasePolicy: "ephemeral", status: "active",
+          }).returning();
+          release = () => db.update(environmentLeases).set({ status: "released", releasedAt: new Date() })
+            .where(eq(environmentLeases.id, lease.id));
+        } else {
+          const [operation] = await db.insert(workspaceOperations).values({ companyId: f.companyId,
+            executionWorkspaceId: stuck.id, heartbeatRunId: f.runId, phase: "prepare", status: "running",
+          }).returning();
+          release = () => db.update(workspaceOperations).set({ status: "succeeded", finishedAt: new Date() })
+            .where(eq(workspaceOperations.id, operation.id));
+        }
+        const calls = f.calls.length;
+        const cleanup = executionWorkspaceService(db, { pluginWorkerManager: f.workers });
+        const sweep = () => cleanup.sweepTerminalWorkspaces(100, undefined, { compact: false,
+          targets: { workspaceIds: [stuck.id], issueIds: [] } });
+        await sweep();
+        expect(f.calls).toHaveLength(calls);
+        const [pending] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, stuck.id));
+        expect(pending.metadata!.workspaceProviderRemoval).toBeTruthy();
+        await release();
+        await sweep();
+        expect(f.calls.at(-1)).toMatchObject({ executionWorkspaceId: stuck.id, operation: { kind: "remove", binding: null } });
+      });
+    it("replays a failed reservation removal with the same identity after backoff", async () => {
+      const { f, stuck } = await collidingReservation();
+      await preparePluginWorkspace(db, f.workers, { ...f.input, existingWorkspaceId: stuck.id });
+      let nowMs = Date.now();
+      const cleanup = executionWorkspaceService(db, { pluginWorkerManager: f.workers, now: () => new Date(nowMs) });
+      const sweep = () => cleanup.sweepTerminalWorkspaces(100, undefined, { compact: false,
+        targets: { workspaceIds: [stuck.id], issueIds: [] } });
+      f.loseRemoval();
+      expect((await sweep()).cleanupFailed).toBe(1);
+      const lost = f.calls.at(-1), calls = f.calls.length;
+      const [pending] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, stuck.id));
+      const retry = pending.metadata!.terminalCleanupRetry as { retryAt: string };
+      expect(pending.metadata!.workspaceProviderRemoval).toBeTruthy();
+      expect((await sweep()).skippedBackoff).toBe(1);
+      expect(f.calls).toHaveLength(calls);
+      nowMs = Date.parse(retry.retryAt) + 1;
+      expect((await sweep()).archived).toBe(1);
+      expect(f.calls.at(-1)).toMatchObject({ operationId: lost.operationId, operation: lost.operation });
+      const [removed] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, stuck.id));
+      expect(removed.metadata).toMatchObject({ workspaceProviderRemoved: true, workspaceProviderRemoval: null });
+      expect(removed.metadata).not.toHaveProperty("terminalCleanupRetry");
+    });
+    it.each(["prepared", "existing_branch", "live_lease", "cleanup_failed", "running_operation", "other_task", "detached_review", "verification", "other_project"] as const)(
+      "retains a colliding reservation when replacement is unsafe or inapplicable (%s)", async state => {
+        const { f, original, stuck } = await collidingReservation();
+        if (state === "prepared") await db.update(executionWorkspaces).set({ providerRef: `checkout:${stuck.id}`,
+          metadata: { ...stuck.metadata, workspaceProvider: { ...original.metadata!.workspaceProvider as object,
+            executionWorkspaceId: stuck.id, workspaceRef: `checkout:${stuck.id}` } },
+        }).where(eq(executionWorkspaces.id, stuck.id));
+        if (state === "existing_branch") await db.update(executionWorkspaces).set({
+          metadata: { ...stuck.metadata, workspaceProviderBranchMode: "existing" },
+        }).where(eq(executionWorkspaces.id, stuck.id));
+        if (state === "live_lease" || state === "cleanup_failed") await db.insert(environmentLeases).values({
+          companyId: f.companyId, issueId: f.issueId, heartbeatRunId: f.runId, provider: "plugin:test:tasks",
+          executionWorkspaceId: stuck.id, leasePolicy: "ephemeral", status: state === "live_lease" ? "active" : "released",
+          releasedAt: state === "live_lease" ? null : new Date(), cleanupStatus: state === "cleanup_failed" ? "failed" : null,
+        });
+        if (state === "running_operation") await db.insert(workspaceOperations).values({
+          companyId: f.companyId, executionWorkspaceId: stuck.id, heartbeatRunId: f.runId, phase: "prepare", status: "running",
+        });
+        if (state === "other_task") await db.insert(issues).values({ companyId: f.companyId, projectId: f.input.projectId,
+          title: "Another task retains the workspace", executionWorkspaceId: stuck.id,
+        });
+        if (state === "other_project") {
+          const other = await fixture(f.companyId);
+          await db.update(executionWorkspaces).set({ projectId: other.input.projectId }).where(eq(executionWorkspaces.id, original.id));
+        }
+        if (state === "verification") {
+          const [plugin] = await db.select().from(plugins).where(eq(plugins.id, f.pluginId));
+          await db.update(plugins).set({ manifestJson: { ...plugin.manifestJson,
+            workspaceProvider: { ...plugin.manifestJson.workspaceProvider!, workspaceVerificationVersion: 1 },
+          } }).where(eq(plugins.id, f.pluginId));
+        }
+        await preparePluginWorkspace(db, f.workers, { ...f.input, existingWorkspaceId: stuck.id,
+          ...(state === "detached_review" ? { bindIssueWorkspace: false } : {}),
+          ...(state === "verification" ? { verifyExisting: true as const } : {}),
+        });
+        const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+        expect(task.executionWorkspaceId).toBe(stuck.id);
+        const [retained] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, stuck.id));
+        expect(retained.metadata).not.toHaveProperty("workspaceProviderRemoval");
+        expect(f.calls.at(-1).executionWorkspaceId).toBe(stuck.id);
+      });
+    it("retries the replacement reservation after its preparation reply is lost", async () => {
+      const { f, stuck } = await collidingReservation();
+      f.lose();
+      await expect(preparePluginWorkspace(db, f.workers, { ...f.input, existingWorkspaceId: stuck.id }))
+        .rejects.toThrow("incomplete");
+      const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(task.executionWorkspaceId).not.toBe(stuck.id);
+      const lost = f.calls.at(-1);
+      const retried = await preparePluginWorkspace(db, f.workers, { ...f.input, existingWorkspaceId: task.executionWorkspaceId });
+      expect(retried!.id).toBe(task.executionWorkspaceId);
+      expect(f.calls.at(-1).operationId).toBe(lost.operationId);
+      expect(f.calls.at(-1).operation).toEqual(lost.operation);
+      const [after] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(after.workspaceBindingRevision).toBe(task.workspaceBindingRevision);
     });
     it("reconciles a lost preparation result after the task run stops", async () => {
       const f = await fixture();
@@ -794,6 +978,26 @@ const support = await getEmbeddedPostgresTestSupport();
       const [prepared] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, reservation.id));
       expect(prepared.providerRef).not.toBeNull();
       expect(prepared.metadata?.workspaceProviderPreparationPlacement).toBeUndefined();
+    });
+    it("refuses to prepare a workspace whose lifecycle changed after placement with a stable conflict code", async () => {
+      const f = await fixture();
+      const [plugin] = await db.select().from(plugins).where(eq(plugins.id, f.pluginId));
+      await db.update(plugins).set({ manifestJson: { ...plugin.manifestJson,
+        capabilities: [...plugin.manifestJson.capabilities, "environment.drivers.register"],
+        environmentDrivers: [{ driverKey: "tasks", displayName: "Tasks", configSchema: { type: "object" },
+          supportsTasks: true, sessionHandoffVersion: 1 }],
+      } }).where(eq(plugins.id, f.pluginId));
+      const [environment] = await db.insert(environments).values({ name: `Workspace Launcher ${f.pluginId}`, driver: "plugin",
+        status: "active", config: { pluginKey: plugin.pluginKey, driverKey: "tasks" } }).returning();
+      const taskLease = { environmentId: environment.id, driverKey: "tasks", providerLeaseId: randomUUID() };
+      await expect(preparePluginWorkspace(db, f.workers, { ...f.input, environment: { ...environment, driver: "plugin" as const },
+        acquireTaskLease: async (workspace) => {
+          await db.update(executionWorkspaces).set({ metadata: sql`coalesce(${executionWorkspaces.metadata}, '{}'::jsonb) || '{"lifecycleGeneration":1}'::jsonb` })
+            .where(eq(executionWorkspaces.id, workspace.id));
+          return { leaseId: randomUUID(), taskLease };
+        } })).rejects.toMatchObject({ status: 409, message: "Workspace lifecycle changed; reopen before preparing",
+        details: { code: "plugin_workspace_lifecycle_changed" } });
+      expect(f.calls).toHaveLength(0);
     });
     it("reconciles an unfinished reservation before applying PR-only cleanup eligibility", async () => {
       const f = await fixture();
@@ -1487,6 +1691,514 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(f.calls.some((call) => call.operation.kind === "remove")).toBe(
         false,
       );
+    });
+    it("detaches a removed plugin workspace on reopen when the provider rejects agentless prepare with unsupported_operation", async () => {
+      const f = await fixture();
+      const workspace = await preparePluginWorkspace(db, f.workers, f.input);
+      await db
+        .update(heartbeatRuns)
+        .set({ status: "succeeded" })
+        .where(eq(heartbeatRuns.id, f.runId));
+      await db
+        .update(executionWorkspaces)
+        .set({ status: "archived", closedAt: new Date() })
+        .where(eq(executionWorkspaces.id, workspace!.id));
+      await removePluginWorkspace(db, f.workers, workspace!, "a".repeat(40));
+      const agentRequiredWorkers: WorkspaceWorkers = {
+        getWorker: f.workers.getWorker,
+        call: async (pluginId, method, params, timeoutMs) => {
+          const req = params as { agentId?: string | null; operation?: { kind?: string } };
+          if (req.operation?.kind === "prepare" && !req.agentId) {
+            throw new JsonRpcCallError({
+              code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+              message: "Workspace preparation requires a selected agent",
+              data: workspaceOperationErrorData(
+                new PluginWorkspaceOperationError("unsupported_operation"),
+              ),
+            });
+          }
+          return f.workers.call(pluginId, method, params, timeoutMs);
+        },
+      };
+      const [beforeIssue] = await db
+        .select()
+        .from(issues)
+        .where(eq(issues.id, f.issueId));
+      const result = await executionWorkspaceService(db, {
+        pluginWorkerManager: agentRequiredWorkers,
+      }).reopenClosedIsolatedExecutionWorkspaceForIssue({
+        workspaceId: workspace!.id,
+        issue: {
+          id: f.issueId,
+          companyId: f.companyId,
+          projectId: f.input.projectId,
+        },
+        actor: { actorType: "user", agentId: null },
+        authorizationActor: {
+          type: "board",
+          source: "local_implicit",
+          isInstanceAdmin: true,
+        },
+      });
+      expect(result).toMatchObject({
+        ok: true,
+        reopened: false,
+        detached: true,
+      });
+      const [afterWorkspace] = await db
+        .select()
+        .from(executionWorkspaces)
+        .where(eq(executionWorkspaces.id, workspace!.id));
+      expect(afterWorkspace.status).toBe("archived");
+      expect(afterWorkspace.metadata).toMatchObject({
+        workspaceProviderRemoved: true,
+        workspaceProviderRestoration: null,
+      });
+      const [afterIssue] = await db
+        .select()
+        .from(issues)
+        .where(eq(issues.id, f.issueId));
+      expect(afterIssue.executionWorkspaceId).toBeNull();
+      expect(afterIssue.workspaceBindingRevision).toBe(
+        beforeIssue.workspaceBindingRevision + 1,
+      );
+      const [nextRun] = await db
+        .insert(heartbeatRuns)
+        .values({
+          companyId: f.companyId,
+          agentId: f.input.agentId,
+          issueId: f.issueId,
+          status: "running",
+        })
+        .returning();
+      const replacement = await preparePluginWorkspace(db, agentRequiredWorkers, {
+        ...f.input,
+        runId: nextRun.id,
+        existingWorkspaceId: null,
+      });
+      expect(replacement).toBeTruthy();
+      expect(replacement!.id).not.toBe(workspace!.id);
+    });
+    it("defers restoration to the next run when a live archived plugin workspace rejects agentless prepare with unsupported_operation", async () => {
+      const f = await fixture();
+      const workspace = await preparePluginWorkspace(db, f.workers, f.input);
+      await db
+        .update(heartbeatRuns)
+        .set({ status: "succeeded" })
+        .where(eq(heartbeatRuns.id, f.runId));
+      await db
+        .update(executionWorkspaces)
+        .set({ status: "archived", closedAt: new Date() })
+        .where(eq(executionWorkspaces.id, workspace!.id));
+      const agentRequiredWorkers: WorkspaceWorkers = {
+        getWorker: f.workers.getWorker,
+        call: async (pluginId, method, params, timeoutMs) => {
+          const req = params as { agentId?: string | null; operation?: { kind?: string } };
+          if (req.operation?.kind === "prepare" && !req.agentId) {
+            throw new JsonRpcCallError({
+              code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+              message: "Workspace preparation requires a selected agent",
+              data: workspaceOperationErrorData(
+                new PluginWorkspaceOperationError("unsupported_operation"),
+              ),
+            });
+          }
+          return f.workers.call(pluginId, method, params, timeoutMs);
+        },
+      };
+      const result = await executionWorkspaceService(db, {
+        pluginWorkerManager: agentRequiredWorkers,
+      }).reopenClosedIsolatedExecutionWorkspaceForIssue({
+        workspaceId: workspace!.id,
+        issue: {
+          id: f.issueId,
+          companyId: f.companyId,
+          projectId: f.input.projectId,
+        },
+        actor: { actorType: "user", agentId: null },
+        authorizationActor: {
+          type: "board",
+          source: "local_implicit",
+          isInstanceAdmin: true,
+        },
+      });
+      expect(result).toMatchObject({
+        ok: true,
+        reopened: true,
+        generation: 1,
+      });
+      const [afterWorkspace] = await db
+        .select()
+        .from(executionWorkspaces)
+        .where(eq(executionWorkspaces.id, workspace!.id));
+      expect(afterWorkspace.status).toBe("active");
+      expect(afterWorkspace.metadata).toMatchObject({
+        workspaceProviderRemoved: false,
+        workspaceProviderRestoration: null,
+        lifecycleGeneration: 1,
+        reopenPendingConsumption: true,
+      });
+      const [afterIssue] = await db
+        .select()
+        .from(issues)
+        .where(eq(issues.id, f.issueId));
+      expect(afterIssue.executionWorkspaceId).toBe(workspace!.id);
+    });
+    it("self-heals a pre-poisoned pending restoration on reopen and terminal sweep when the provider rejects agentless prepare", async () => {
+      const f = await fixture();
+      const workspace = await preparePluginWorkspace(db, f.workers, f.input);
+      await db
+        .update(heartbeatRuns)
+        .set({ status: "succeeded" })
+        .where(eq(heartbeatRuns.id, f.runId));
+      await db
+        .update(issues)
+        .set({ status: "done", completedAt: new Date() })
+        .where(eq(issues.id, f.issueId));
+      await db
+        .update(executionWorkspaces)
+        .set({ status: "archived", closedAt: new Date() })
+        .where(eq(executionWorkspaces.id, workspace!.id));
+      await removePluginWorkspace(db, f.workers, workspace!, "a".repeat(40));
+      const [removedRow] = await db
+        .select()
+        .from(executionWorkspaces)
+        .where(eq(executionWorkspaces.id, workspace!.id));
+      // Simulate the pre-fix poisoned state left by an earlier failed reopen attempt.
+      const poisonedMetadata = {
+        ...removedRow.metadata,
+        workspaceProviderRemoved: false,
+        workspaceProviderRestoration: {
+          generation: ((removedRow.metadata?.lifecycleGeneration as number) ?? 0) + 1,
+          operation: {
+            kind: "prepare",
+            source: removedRow.metadata?.workspaceProviderSource,
+            mode: removedRow.mode,
+            strategy: removedRow.strategyType,
+            branchName: removedRow.branchName,
+            branchMode: "existing",
+            baseRef: removedRow.baseRef,
+            existing: removedRow.metadata?.workspaceProvider,
+          },
+        },
+      };
+      await db
+        .update(executionWorkspaces)
+        .set({ metadata: poisonedMetadata })
+        .where(eq(executionWorkspaces.id, workspace!.id));
+      const tombstonedWorkers: WorkspaceWorkers = {
+        getWorker: f.workers.getWorker,
+        call: async (pluginId, method, params, timeoutMs) => {
+          const req = params as { agentId?: string | null; operation?: { kind?: string } };
+          if (req.operation?.kind === "prepare" && !req.agentId) {
+            throw new JsonRpcCallError({
+              code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+              message: "Workspace preparation requires a selected agent",
+              data: workspaceOperationErrorData(
+                new PluginWorkspaceOperationError("unsupported_operation"),
+              ),
+            });
+          }
+          if (req.operation?.kind === "inspect") {
+            return {
+              kind: "inspection",
+              headSha: null,
+              branchName: null,
+              hasDirtyTrackedFiles: false,
+              hasUntrackedFiles: false,
+              hasLocalOnlyData: false,
+              isMergedIntoBase: null,
+              remotelyRecoverable: true,
+            };
+          }
+          if (req.operation?.kind === "remove") {
+            return { kind: "removed" };
+          }
+          return f.workers.call(pluginId, method, params, timeoutMs);
+        },
+      };
+      const svc = executionWorkspaceService(db, {
+        pluginWorkerManager: tombstonedWorkers,
+        workspaceReaperCooldownDays: 0,
+      });
+      // First verify sweepTerminalWorkspaces self-heals the poisoned row.
+      await svc.sweepTerminalWorkspaces(100);
+      const [healedBySweep] = await db
+        .select()
+        .from(executionWorkspaces)
+        .where(eq(executionWorkspaces.id, workspace!.id));
+      expect(healedBySweep.metadata).toMatchObject({
+        workspaceProviderRemoved: true,
+        workspaceProviderRestoration: null,
+      });
+      // Now re-poison and verify reopenClosedIsolatedExecutionWorkspaceForIssue also self-heals & detaches.
+      await db
+        .update(executionWorkspaces)
+        .set({ metadata: poisonedMetadata })
+        .where(eq(executionWorkspaces.id, workspace!.id));
+      const reopened = await svc.reopenClosedIsolatedExecutionWorkspaceForIssue({
+        workspaceId: workspace!.id,
+        issue: {
+          id: f.issueId,
+          companyId: f.companyId,
+          projectId: f.input.projectId,
+        },
+        actor: { actorType: "user", agentId: null },
+        authorizationActor: {
+          type: "board",
+          source: "local_implicit",
+          isInstanceAdmin: true,
+        },
+      });
+      expect(reopened).toMatchObject({
+        ok: true,
+        reopened: false,
+        detached: true,
+      });
+      const [healedByReopen] = await db
+        .select()
+        .from(executionWorkspaces)
+        .where(eq(executionWorkspaces.id, workspace!.id));
+      expect(healedByReopen.metadata).toMatchObject({
+        workspaceProviderRemoved: true,
+        workspaceProviderRestoration: null,
+      });
+      const [detachedIssue] = await db
+        .select()
+        .from(issues)
+        .where(eq(issues.id, f.issueId));
+      expect(detachedIssue.executionWorkspaceId).toBeNull();
+    });
+
+    it("disambiguates create branchName when an archived, active, or unmaterialized workspace in the same project already uses it", async () => {
+      const f = await fixture();
+      const baseBranch = "TASK-101-long-issue-title-branch-name-padded-to-exact-maximum-sanitized-length-for-collision-disambiguation-regression-0";
+      expect(baseBranch).toHaveLength(120);
+
+      // 1. First reservation gets the requested branchName verbatim.
+      const first = await preparePluginWorkspace(db, f.workers, {
+        ...f.input,
+        branchName: baseBranch,
+        branchMode: "create",
+      });
+      expect(first!.branchName).toBe(baseBranch);
+      expect(first!.name).toBe(baseBranch);
+      expect(f.calls.at(-1).operation.branchName).toBe(baseBranch);
+
+      // 2. Archive & remove the first workspace and detach it from the issue (reopen flow).
+      await db
+        .update(executionWorkspaces)
+        .set({
+          status: "archived",
+          closedAt: new Date(),
+          cleanupReason: "issue_terminal",
+          metadata: { ...first!.metadata, workspaceProviderRemoved: true },
+        })
+        .where(eq(executionWorkspaces.id, first!.id));
+      await db
+        .update(issues)
+        .set({ executionWorkspaceId: null })
+        .where(eq(issues.id, f.issueId));
+
+      const second = await preparePluginWorkspace(db, f.workers, {
+        ...f.input,
+        branchName: baseBranch,
+        branchMode: "create",
+      });
+      expect(second!.id).not.toBe(first!.id);
+      expect(second!.branchName).not.toBe(baseBranch);
+      expect(second!.branchName).toMatch(new RegExp(`-${second!.id.slice(0, 8)}$`));
+      expect(second!.branchName!.length).toBeLessThanOrEqual(120);
+      expect(second!.name).toBe(second!.branchName);
+      expect(f.calls.at(-1).operation.branchName).toBe(second!.branchName);
+
+      // 3. Re-preparing an existing workspace keeps its persisted branchName unchanged.
+      const reused = await preparePluginWorkspace(db, f.workers, {
+        ...f.input,
+        existingWorkspaceId: second!.id,
+        branchName: baseBranch,
+        branchMode: "create",
+      });
+      expect(reused!.branchName).toBe(second!.branchName);
+
+      // 4. An unmaterialized prior reservation (providerRef: null) also forces disambiguation
+      //    so fresh-continuation recovery after a remote branch_already_exists refusal picks a new name.
+      await db
+        .update(issues)
+        .set({ executionWorkspaceId: null })
+        .where(eq(issues.id, f.issueId));
+      const collidingBranch = "TASK-102-reopened-collision";
+      const [unmaterialized] = await db
+        .insert(executionWorkspaces)
+        .values({
+          companyId: f.companyId,
+          projectId: f.input.projectId,
+          projectWorkspaceId: f.input.projectWorkspaceId,
+          sourceIssueId: f.issueId,
+          mode: "isolated_workspace",
+          strategyType: "git_worktree",
+          name: collidingBranch,
+          providerType: "plugin",
+          providerRef: null,
+          branchName: collidingBranch,
+          status: "idle",
+          metadata: { workspaceProviderOwner: f.pluginId, workspaceProviderBranchMode: "create" },
+        })
+        .returning();
+      const third = await preparePluginWorkspace(db, f.workers, {
+        ...f.input,
+        branchName: collidingBranch,
+        branchMode: "create",
+      });
+      expect(third!.id).not.toBe(unmaterialized!.id);
+      expect(third!.branchName).toBe(`${collidingBranch}-${third!.id.slice(0, 8)}`);
+      expect(f.calls.at(-1).operation.branchName).toBe(third!.branchName);
+    });
+
+    it("keeps requested branchName unchanged for existing branchMode or collisions in another project", async () => {
+      const f1 = await fixture();
+      const sharedBranch = "TASK-103-shared-name";
+      const first = await preparePluginWorkspace(db, f1.workers, {
+        ...f1.input,
+        branchName: sharedBranch,
+        branchMode: "create",
+      });
+      expect(first!.branchName).toBe(sharedBranch);
+
+      // Different project in the same company has its own repository volume, so no disambiguation.
+      const f2 = await fixture(f1.companyId);
+      const otherProject = await preparePluginWorkspace(db, f2.workers, {
+        ...f2.input,
+        branchName: sharedBranch,
+        branchMode: "create",
+      });
+      expect(otherProject!.branchName).toBe(sharedBranch);
+
+      // Same project with branchMode: "existing" intentionally targets the existing branch.
+      await db
+        .update(issues)
+        .set({ executionWorkspaceId: null })
+        .where(eq(issues.id, f1.issueId));
+      const existingBranchWs = await preparePluginWorkspace(db, f1.workers, {
+        ...f1.input,
+        branchName: sharedBranch,
+        branchMode: "existing",
+      });
+      expect(existingBranchWs!.branchName).toBe(sharedBranch);
+      expect(f1.calls.at(-1).operation.branchName).toBe(sharedBranch);
+      expect(f1.calls.at(-1).operation.branchMode).toBe("existing");
+    });
+
+    it("reopens an archived plugin workspace with cleanupReason=null during heartbeat selection so prepare does not 409, while retired workspaces stay closed", async () => {
+      const f = await fixture();
+      const first = (await preparePluginWorkspace(db, f.workers, f.input))!;
+      expect(first.status).toBe("active");
+
+      // Archive with cleanupReason: null while keeping the issue bound (reuse_existing).
+      await db
+        .update(executionWorkspaces)
+        .set({ status: "archived", closedAt: new Date(), cleanupReason: null })
+        .where(eq(executionWorkspaces.id, first.id));
+
+      const [agentRow] = await db.select().from(agents).where(eq(agents.id, f.input.agentId));
+      const [runRow] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      const [issueRow] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      const [projectRow] = await db.select().from(projects).where(eq(projects.id, f.input.projectId));
+
+      const runSelection = () =>
+        selectHeartbeatEnvironment(db, {
+          run: {
+            id: runRow!.id,
+            runtimeMode: "legacy",
+            runnerProfileJson: null,
+            scheduledRetryReason: null,
+            scheduledRetryAttempt: 0,
+            contextSnapshot: {},
+          },
+          agent: {
+            id: agentRow!.id,
+            companyId: agentRow!.companyId,
+            adapterType: agentRow!.adapterType,
+            adapterConfig: {},
+            defaultEnvironmentId: agentRow!.defaultEnvironmentId,
+          },
+          task: {
+            freshWorkspace: null,
+            issueRef: {
+              id: issueRow!.id,
+              projectWorkspaceId: issueRow!.projectWorkspaceId,
+              executionWorkspaceId: issueRow!.executionWorkspaceId,
+              executionWorkspacePreference: issueRow!.executionWorkspacePreference,
+            },
+            issueContext: {
+              assigneeAgentId: issueRow!.assigneeAgentId,
+              executionWorkspaceSettings: issueRow!.executionWorkspaceSettings,
+            },
+            issueId: issueRow!.id,
+            context: { issueId: issueRow!.id },
+            executionProjectId: projectRow!.id,
+            workspaceProjectContext: { hasWorkspace: true },
+            boundSourceWorkspace: null,
+            hasSelectedWorkspaceSource: true,
+            taskWorkspaceIntent: issueRow!.workspaceSelection,
+            responsibleUserId: null,
+          },
+          policy: {
+            trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
+            requestedExecutionWorkspaceMode: "isolated_workspace",
+            isolatedWorkspacesEnabled: true,
+            projectExecutionWorkspacePolicy: projectRow!.executionWorkspacePolicy as never,
+            issueExecutionWorkspaceSettings: null,
+          },
+          config: {
+            config: {},
+            sourceWorkspaceConfig: {},
+            issueAssigneeOverrides: null,
+          },
+          services: {
+            executionWorkspacesSvc: executionWorkspaceService(db, { pluginWorkerManager: f.workers }),
+            environmentsSvc: environmentService(db),
+            instanceSettings: instanceSettingsService(db),
+            findSharedWorkspaceHolder: async () => null,
+            findExecutionWorkspaceHolder: async () => null,
+          },
+        });
+
+      const selection = await runSelection();
+      expect(selection.reusableExistingExecutionWorkspace).toMatchObject({
+        id: first.id,
+        status: "active",
+      });
+      const prepared = await preparePluginWorkspace(db, f.workers, {
+        ...f.input,
+        existingWorkspaceId:
+          selection.reusableExistingExecutionWorkspace?.id ?? issueRow!.executionWorkspaceId,
+      });
+      expect(prepared).toMatchObject({ id: first.id, status: "active" });
+
+      // Negative safety case: a retired archived workspace must NOT be reopened and must fail closed.
+      await db
+        .update(executionWorkspaces)
+        .set({
+          status: "archived",
+          closedAt: new Date(),
+          cleanupReason: null,
+          metadata: { ...prepared!.metadata, workspaceProviderRetired: true },
+        })
+        .where(eq(executionWorkspaces.id, first.id));
+
+      const retiredSelection = await runSelection();
+      expect(retiredSelection.reusableExistingExecutionWorkspace).toBeNull();
+      await expect(
+        preparePluginWorkspace(db, f.workers, {
+          ...f.input,
+          existingWorkspaceId:
+            retiredSelection.reusableExistingExecutionWorkspace?.id ?? issueRow!.executionWorkspaceId,
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        message: "Workspace storage is retired or awaiting cleanup",
+      });
     });
   },
 );

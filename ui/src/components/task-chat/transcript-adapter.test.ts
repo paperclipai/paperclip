@@ -650,7 +650,8 @@ describe("transcriptToTaskChatItems protocol surfaces", () => {
     expect(providerActivityPresentation(item)).toMatchObject({
       runningLabel: "Searching tasks",
       completedLabel: "Searched tasks",
-      detail: "Searching the task index · Paperclip · search_tasks",
+      // Paperclip's own tools need no source, and raw tool names are never shown.
+      detail: "Searching the task index",
     });
   });
 
@@ -2557,6 +2558,7 @@ describe("coalesceSettledTurns (PAP-362)", () => {
       {
         agentKey: "agent-1",
         agentName: "CEO",
+        anchorCommentId: null,
         parts: [{ entries: runA, durationMs: 30_000 }],
       },
     ],
@@ -2565,6 +2567,7 @@ describe("coalesceSettledTurns (PAP-362)", () => {
       {
         agentKey: "agent-1",
         agentName: "CEO",
+        anchorCommentId: null,
         parts: [{ entries: runB, durationMs: 15_000 }],
       },
     ],
@@ -2627,6 +2630,7 @@ describe("coalesceSettledTurns (PAP-362)", () => {
     otherAgent.set("run-b:turn", {
       agentKey: "agent-2",
       agentName: "QA",
+      anchorCommentId: null,
       parts: [{ entries: runB }],
     });
     const sameShape: TaskChatItem[] = [
@@ -2638,6 +2642,31 @@ describe("coalesceSettledTurns (PAP-362)", () => {
         (i) => i.kind === "turn",
       ),
     ).toHaveLength(2);
+  });
+
+  it("lets another agent's chat message end the merge when runs carry no display name", () => {
+    const unnamed = new Map<string, SettledTurnMergeMeta>([
+      ["run-a:turn", { agentKey: "agent-1", anchorCommentId: null, parts: [{ entries: runA, durationMs: 30_000 }] }],
+      ["run-b:turn", { agentKey: "agent-1", anchorCommentId: null, parts: [{ entries: runB, durationMs: 15_000 }] }],
+    ]);
+    const fromAgent = (id: string, agentId: string, authorName: string): TaskChatItem => ({
+      id, kind: "message", author: "agent", authorName, agent: { id: agentId }, text: "Note.",
+    });
+    const items: TaskChatItem[] = [
+      turn("run-a:turn", runA, 30_000),
+      fromAgent("msg-cos", "agent-2", "Chief of Staff"),
+      turn("run-b:turn", runB, 15_000),
+    ];
+    expect(coalesceSettledTurns(items, unnamed).map((i) => i.id)).toEqual([
+      "run-a:turn",
+      "msg-cos",
+      "run-b:turn",
+    ]);
+    const ownReply = [items[0]!, fromAgent("msg-a", "agent-1", "CEO"), items[2]!];
+    expect(coalesceSettledTurns(ownReply, unnamed).map((i) => i.id)).toEqual([
+      "msg-a",
+      "run-a:turn",
+    ]);
   });
 
   it("never merges the live (unsettled) turn and preserves animateFold", () => {
@@ -2666,6 +2695,89 @@ describe("coalesceSettledTurns (PAP-362)", () => {
     expect(
       (merged[0] as Extract<TaskChatItem, { kind: "turn" }>).animateFold,
     ).toBe(true);
+  });
+
+  it("never coalesces standaloneHeader (native runner) turns across consecutive replies", () => {
+    const nativeTurn = (id: string, commentary: string): TaskChatItem => ({
+      id,
+      kind: "turn",
+      settled: true,
+      historical: true,
+      standaloneHeader: true,
+      items: [
+        {
+          id: `${id}:phase:0`,
+          kind: "activity_phase",
+          active: false,
+          summary: "",
+          interstitial: {
+            id: `${id}:interstitial:0`,
+            kind: "message",
+            author: "agent",
+            channel: "progress",
+            interstitial: true,
+            text: commentary,
+          },
+          items: [],
+        },
+      ],
+      summary: buildTurnSummary([], { durationMs: 10_000 }),
+    });
+    const nativeMeta = new Map<string, SettledTurnMergeMeta>([
+      ["run-1:turn", { agentKey: "codie", agentName: "Codie", anchorCommentId: "msg-1", parts: [{ entries: [], durationMs: 10_000 }] }],
+      ["run-2:turn", { agentKey: "codie", agentName: "Codie", anchorCommentId: "msg-2", parts: [{ entries: [], durationMs: 12_000 }] }],
+    ]);
+    const items: TaskChatItem[] = [
+      { id: "msg-1", kind: "message", author: "agent", authorName: "Codie", agent: { id: "codie" }, text: "First update.", sourceRunId: "run-1" },
+      nativeTurn("run-1:turn", "I'll check the setup task's final notes."),
+      { id: "msg-2", kind: "message", author: "agent", authorName: "Codie", agent: { id: "codie" }, text: "Second update.", sourceRunId: "run-2" },
+      nativeTurn("run-2:turn", "I'll check the latest saved result for PAP-7268."),
+    ];
+    const out = coalesceSettledTurns(items, nativeMeta);
+    expect(out.map((i) => i.id)).toEqual(["msg-1", "run-1:turn", "msg-2", "run-2:turn"]);
+    const firstTurn = out[1] as Extract<TaskChatItem, { kind: "turn" }>;
+    const secondTurn = out[3] as Extract<TaskChatItem, { kind: "turn" }>;
+    expect(firstTurn.items).toHaveLength(1);
+    expect(secondTurn.items).toHaveLength(1);
+  });
+
+  it("does not coalesce legacy turns across fast_response or cross-task chatMessage bubbles", () => {
+    const withFastResponse: TaskChatItem[] = [
+      agentBubble("msg-a"),
+      turn("run-a:turn", runA, 30_000),
+      { id: "msg-fr", kind: "message", author: "agent", authorName: "CEO", origin: "fast_response", text: "On it." },
+      agentBubble("msg-b"),
+      turn("run-b:turn", runB, 15_000),
+    ];
+    expect(coalesceSettledTurns(withFastResponse, metaById).map((i) => i.id)).toEqual([
+      "msg-a",
+      "run-a:turn",
+      "msg-fr",
+      "msg-b",
+      "run-b:turn",
+    ]);
+
+    const withChatMessage: TaskChatItem[] = [
+      agentBubble("msg-a"),
+      turn("run-a:turn", runA, 30_000),
+      {
+        id: "msg-cross",
+        kind: "message",
+        author: "agent",
+        authorName: "CEO",
+        text: "Merged PR #123.",
+        chatMessage: { sourceTaskId: "task-1", sourceTaskIdentifier: "PAP-7354", sourceRunId: "other-run", contentHash: "abc" },
+      },
+      agentBubble("msg-b"),
+      turn("run-b:turn", runB, 15_000),
+    ];
+    expect(coalesceSettledTurns(withChatMessage, metaById).map((i) => i.id)).toEqual([
+      "msg-a",
+      "run-a:turn",
+      "msg-cross",
+      "msg-b",
+      "run-b:turn",
+    ]);
   });
 });
 
@@ -2699,6 +2811,7 @@ describe("attachSettledTurns (round 9)", () => {
       {
         agentKey: "agent-1",
         agentName: "CEO",
+        anchorCommentId: null,
         parts: [{ entries: runA, durationMs: 30_000 }],
       },
     ],
@@ -2743,6 +2856,19 @@ describe("attachSettledTurns (round 9)", () => {
     expect(first.map((i) => i.kind)).toEqual(["turn"]);
   });
 
+  it("matches the bubble's agent ID when the run carries no display name", () => {
+    const unnamed = new Map<string, SettledTurnMergeMeta>([
+      ["run-a:turn", { agentKey: "agent-1", anchorCommentId: null, parts: [{ entries: runA, durationMs: 30_000 }] }],
+    ]);
+    const fromAgent = (agentId: string, authorName: string): TaskChatItem => ({
+      id: `msg-${agentId}`, kind: "message", author: "agent", authorName, agent: { id: agentId }, text: "Done.",
+    });
+    const other = attachSettledTurns([fromAgent("agent-2", "Chief of Staff"), settledTurn("run-a:turn")], unnamed);
+    expect(other.map((i) => i.kind)).toEqual(["message", "turn"]);
+    const own = attachSettledTurns([fromAgent("agent-1", "CEO"), settledTurn("run-a:turn")], unnamed);
+    expect((own[0] as Extract<TaskChatItem, { kind: "message" }>).attachedTurn?.id).toBe("run-a:turn");
+  });
+
   it("never attaches the live (unsettled) turn and attaches at most one turn per bubble", () => {
     const live: TaskChatItem = {
       id: "run-live:turn",
@@ -2768,6 +2894,59 @@ describe("attachSettledTurns (round 9)", () => {
     expect(
       (twice[0] as Extract<TaskChatItem, { kind: "message" }>).attachedTurn?.id,
     ).toBe("run-a:turn");
+  });
+
+  it("never attaches an unanchored or mismatched standaloneHeader turn, finalResponse turn, or cross-task chatMessage bubble", () => {
+    const standaloneTurn = (id: string, extra?: Partial<TaskChatTurnItem>): TaskChatTurnItem => ({
+      id,
+      kind: "turn",
+      settled: true,
+      standaloneHeader: true,
+      items: [],
+      summary: buildTurnSummary([], { durationMs: 10_000 }),
+      ...extra,
+    });
+    const meta = new Map<string, SettledTurnMergeMeta>([
+      ["run-unanchored:turn", { agentKey: "codie", agentName: "Codie", anchorCommentId: null, parts: [] }],
+      ["run-anchored:turn", { agentKey: "codie", agentName: "Codie", anchorCommentId: "msg-1", parts: [] }],
+      ["run-other:turn", { agentKey: "codie", agentName: "Codie", anchorCommentId: "msg-2", parts: [] }],
+    ]);
+    const bubble1: TaskChatItem = {
+      id: "msg-1", kind: "message", author: "agent", authorName: "Codie", agent: { id: "codie" }, text: "First reply.", sourceRunId: "run-1",
+    };
+
+    // Unanchored native turn after an earlier reply stays standalone (must not invert above msg-1).
+    const unanchoredOut = attachSettledTurns([bubble1, standaloneTurn("run-unanchored:turn")], meta);
+    expect(unanchoredOut.map((i) => i.id)).toEqual(["msg-1", "run-unanchored:turn"]);
+
+    // Mismatched anchorCommentId native turn stays standalone.
+    const mismatchedOut = attachSettledTurns([bubble1, standaloneTurn("run-other:turn")], meta);
+    expect(mismatchedOut.map((i) => i.id)).toEqual(["msg-1", "run-other:turn"]);
+
+    // Turn carrying its own finalResponse never attaches to a preceding bubble.
+    const withFinal = standaloneTurn("run-anchored:turn", {
+      finalResponse: { id: "final-1", kind: "message", author: "agent", text: "Own final." },
+    });
+    const finalOut = attachSettledTurns([bubble1, withFinal], meta);
+    expect(finalOut.map((i) => i.id)).toEqual(["msg-1", "run-anchored:turn"]);
+
+    // Cross-task send_chat_message bubble never accepts an attached turn.
+    const crossTaskBubble: TaskChatItem = {
+      id: "msg-1",
+      kind: "message",
+      author: "agent",
+      authorName: "Codie",
+      agent: { id: "codie" },
+      text: "Merged PR #123.",
+      chatMessage: { sourceTaskId: "task-1", sourceTaskIdentifier: "PAP-7354", sourceRunId: "other-run", contentHash: "abc" },
+    };
+    const crossOut = attachSettledTurns([crossTaskBubble, standaloneTurn("run-anchored:turn")], meta);
+    expect(crossOut.map((i) => i.id)).toEqual(["msg-1", "run-anchored:turn"]);
+
+    // Matching anchored native turn attaches cleanly to its own reply bubble.
+    const matchedOut = attachSettledTurns([bubble1, standaloneTurn("run-anchored:turn")], meta);
+    expect(matchedOut).toHaveLength(1);
+    expect((matchedOut[0] as Extract<TaskChatItem, { kind: "message" }>).attachedTurn?.id).toBe("run-anchored:turn");
   });
 });
 
@@ -2860,6 +3039,7 @@ describe("assembleThreadItems (PAP-367)", () => {
         {
           agentKey: "agent-1",
           agentName: "CEO",
+          anchorCommentId: null,
           parts: [{ entries: [toolCall("Read")], durationMs: 34_000 }],
         },
       ],

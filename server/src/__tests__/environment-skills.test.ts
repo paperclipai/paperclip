@@ -2,16 +2,22 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { agents, companies, companySkills, createDb, environments, pluginCompanySettings, plugins, resourceLifecycleEvents, type Db } from "@paperclipai/db";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import express from "express";
+import request from "supertest";
 import { environmentSkillConfig } from "../services/environment-skills.js";
+import { agentRoutes } from "../routes/agents.js";
+import { errorHandler } from "../middleware/error-handler.js";
 import { pluginAgentRuntimeState } from "../services/plugin-agent-runtime-state.js";
 import { companySkillService } from "../services/company-skills.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { withSkillActor } from "../services/skill-access.js";
+import { getStorageService } from "../storage/index.js";
+import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
 import { buildNativeRuntimeContext } from "../services/native-runtime/runtime-context.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -64,7 +70,7 @@ describeDatabase("environment managed skills", () => {
     const state = await pluginAgentRuntimeState(db, pluginId, companyId, agent.id);
     expect(state!.skills).toEqual([expect.objectContaining({ key: skill.key, runtimeName: expect.stringMatching(/^plugin-.*-computer-use--/), versionId: expect.any(String) })]);
     await withSkillActor({ type: "agent", agentId: agent.id, companyId, source: "agent_key" }, async () => {
-      await companySkillService(db).withRuntimeSkillEntries(companyId, { selectionConfig: selected, snapshotLatest: true }, async entries => {
+      await companySkillService(db).withRuntimeSkillEntries(companyId, { selectionConfig: selected }, async entries => {
         const context = await buildNativeRuntimeContext({ db, agent, runId: randomUUID(), runtimeConfig: selected, runtimeSkillEntries: entries });
         expect(context.skills).toEqual([expect.objectContaining({ key: skill.key, runtimeName: state!.skills[0].runtimeName, versionId: state!.skills[0].versionId })]);
         expect(await fs.readFile(path.join(context.skills[0].bundle.rootPath, "references/linux.md"), "utf8")).toContain("cua-driver");
@@ -88,6 +94,63 @@ describeDatabase("environment managed skills", () => {
     await db.update(companySkills).set({ markdown: "Agent customization" }).where(eq(companySkills.id, skill.id));
     await environmentSkillConfig(db, companyId, environment, config);
     expect((await db.select().from(companySkills).where(eq(companySkills.id, skill.id)))[0].markdown).toBe("Agent customization");
+  });
+  it("binds installed environment versions in one query and publishes from empty storage directories", async () => {
+    vi.stubEnv("PAPERCLIP_STORAGE_LOCAL_DIR", path.join(home, "durable"));
+    const extra = { skillKey: "handbook", displayName: "Handbook", markdown: "# A handbook" };
+    const other = { skillKey: "welcome", displayName: "Welcome", markdown: "# Welcome" };
+    const updated = { ...manifest, skills: [...manifest.skills!, extra, other], environmentDrivers:
+      manifest.environmentDrivers!.map(driver => ({ ...driver, skillKeys: ["computer-use", extra.skillKey, other.skillKey] })) };
+    await db.update(plugins).set({ manifestJson: updated }).where(eq(plugins.id, pluginId));
+    await expect(environmentSkillConfig(db, companyId, environment, {}, false, true)).rejects.toMatchObject({
+      code: "configuration_incomplete", resultJson: { configurationIncomplete: { reason: "skill_unavailable" } },
+    });
+    await environmentSkillConfig(db, companyId, environment, {});
+    const empty = path.join(home, randomUUID());
+    vi.stubEnv("PAPERCLIP_HOME", empty);
+    const reads = vi.spyOn(getStorageService(), "getObject");
+    const selects = vi.spyOn(db, "select");
+    const prepare = async () => {
+      const selection = await environmentSkillConfig(db, companyId, environment, {}, false, true);
+      return companySkillService(db).listRuntimeSkillEntries(companyId, {
+        selectionConfig: selection.config, environmentRows: selection.environmentRows,
+      });
+    };
+    try {
+      const entries = await prepare();
+      // One selection plus a single cold query for small SKILL.md candidates.
+      expect(selects).toHaveBeenCalledTimes(2);
+      expect(entries).toHaveLength(3);
+      expect(entries.every(entry => entry.sourceStatus === "available" && entry.versionId)).toBe(true);
+      expect(reads).toHaveBeenCalledTimes(2);
+      const desktop = entries.find(entry => entry.key.endsWith("/computer-use"))!;
+      expect(await fs.readFile(path.join(desktop.source, "references/linux.md"), "utf8")).toBe("Use the installed cua-driver.");
+      const handbook = entries.find(entry => entry.key.endsWith("/handbook"))!;
+      const original = await fs.readFile(path.join(handbook.source, "SKILL.md"), "utf8");
+      expect(original).toContain("# A handbook");
+      expect(await prepare()).toEqual(entries);
+      expect(selects).toHaveBeenCalledTimes(3);
+      expect(reads).toHaveBeenCalledTimes(2);
+      // A mutable copy with the right length must never override pinned bytes.
+      await db.update(companySkills).set({ markdown: original.replace("handbook", "handboox") })
+        .where(and(eq(companySkills.companyId, companyId), eq(companySkills.key, handbook.key)));
+      await removeRuntimeAssetTree(handbook.source);
+      const repaired = (await prepare()).find(entry => entry.key === handbook.key)!;
+      expect(await fs.readFile(path.join(repaired.source, "SKILL.md"), "utf8")).toEqual(original);
+      expect(reads).toHaveBeenCalledTimes(3);
+      // A fresh instance cannot reuse the in-memory manifest. Reject the
+      // same-size catalog edit and use that package's manifest and archive.
+      vi.stubEnv("PAPERCLIP_HOME", path.join(empty, "fresh"));
+      const fresh = (await prepare()).find(entry => entry.key === handbook.key)!;
+      expect(await fs.readFile(path.join(fresh.source, "SKILL.md"), "utf8")).toEqual(original);
+      expect(reads).toHaveBeenCalledTimes(7);
+      await db.update(plugins).set({ status: "disabled" }).where(eq(plugins.id, pluginId));
+      await expect(prepare()).rejects.toMatchObject({ status: 422 });
+    } finally {
+      selects.mockRestore();
+      reads.mockRestore();
+      await removeRuntimeAssetTree(empty);
+    }
   });
   it("installs and refreshes environment skills through lifecycle reconciliation before any run", async () => {
     const [env] = await db.insert(environments).values({ name: randomUUID(), ...environment }).returning();
@@ -176,6 +239,48 @@ describeDatabase("environment managed skills", () => {
     const restored = await pluginAgentRuntimeState(db, pluginId, companyId, agent.id, undefined, true);
     expect(restored!.skills.map(skill => skill.key)).toEqual([original.key]);
     expect(restored!.shadowedSkills).toBeUndefined();
+  });
+  it("installs plugin skills without discovering bundled skills", async () => {
+    const skills = ["second", "third"].map(skillKey => ({ skillKey, displayName: skillKey }));
+    await db.update(plugins).set({ manifestJson: { ...manifest, skills: [...manifest.skills!, ...skills],
+      environmentDrivers: manifest.environmentDrivers!.map(driver => ({ ...driver, skillKeys: ["computer-use", "second", "third"] })) } }).where(eq(plugins.id, pluginId));
+    const readFile = vi.spyOn(fs, "readFile");
+    const bundledChecks = () => readFile.mock.calls.filter(([file]) => String(file).endsWith(path.join("skills", "first-task", "SKILL.md"))).length;
+    try {
+      expect((await environmentSkillConfig(db, companyId, environment, {})).skillKeys).toHaveLength(3);
+      expect(bundledChecks()).toBe(0);
+      await environmentSkillConfig(db, companyId, environment, {});
+      expect(bundledChecks()).toBe(0);
+    } finally { readFile.mockRestore(); }
+  });
+  it("imports the skills in the background when a setup draft is created", async () => {
+    const [env] = await db.insert(environments).values({ name: randomUUID(), ...environment, status: "active" }).returning();
+    await instanceSettingsService(db).update({ defaultEnvironmentId: env.id });
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: "owner", isInstanceAdmin: true, companyIds: [companyId] }; next(); });
+    app.use("/api", agentRoutes(db)); app.use(errorHandler);
+    const create = (name: string) => request(app).post(`/api/companies/${companyId}/agents`).send({ name, adapterType: "process", setupId: randomUUID() });
+    const installed = () => db.select().from(companySkills).where(and(eq(companySkills.companyId, companyId), eq(companySkills.key, `plugin/fixture-${pluginId}/computer-use`)));
+    try {
+      await db.update(plugins).set({ status: "disabled" }).where(eq(plugins.id, pluginId));
+      expect((await create("Unavailable")).status).toBe(201);
+      expect(await installed()).toHaveLength(0);
+      await db.update(plugins).set({ status: "ready" }).where(eq(plugins.id, pluginId));
+      const held = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+      const lock = db.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`environment-skill:${companyId}:${pluginId}:computer-use`}, 0))`);
+        held.resolve();
+        await release.promise;
+      });
+      try {
+        await held.promise;
+        let status: number | undefined;
+        void create("Draft").then(response => { status = response.status; });
+        await vi.waitFor(() => expect(status).toBe(201), { timeout: 15_000, interval: 50 });
+        expect(await installed()).toHaveLength(0);
+      } finally { release.resolve(); await lock; }
+      await vi.waitFor(async () => expect(await installed()).toHaveLength(1), { timeout: 20_000, interval: 50 });
+    } finally { await instanceSettingsService(db).update({ defaultEnvironmentId: null }); }
   });
   it("keeps installations company-scoped and rejects disabled providers", async () => {
     const peerId = randomUUID();

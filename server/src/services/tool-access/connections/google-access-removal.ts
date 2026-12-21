@@ -1,17 +1,22 @@
 import type { Db } from "@paperclipai/db";
 import { companySecrets, connectionGrants, googlePendingRevocations, toolAccessAuditEvents, toolConnections } from "@paperclipai/db";
-import { and, eq, inArray, isNull, ne } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { ManagedGoogleAccessRemoval, ManagedGoogleRevocationOutcome } from "@paperclipai/shared";
 import { logger } from "../../../middleware/logger.js";
 import { resolveConnectionGrantSecret } from "../../connection-credentials.js";
-import { isPaperclipCloudConnectorStrategy, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
-import { managedConnectorConsentSubject, managedConnectorProfile } from "../oauth/client-settings.js";
+import { findSecretConsumers } from "../../connection-secret-consumers.js";
+import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
 import { oauthConfig } from "../oauth/metadata.js";
 import {
   dropQueuedGoogleRevocation,
+  type GoogleConnectionRevocationTarget,
   googleRevocationOutcomeForError,
   isRetryableGoogleRevocationOutcome,
   queueGoogleRevocationFromSecret,
+  resolveGoogleConnectionRevocationTarget,
+  resolveGoogleGrantRevocationSubject,
+  revokeDirectGoogleToken,
+  selectGoogleGrantRevocationSecretRef,
   settleQueuedGoogleRevocation,
   tokenInLiveUse,
 } from "./google-pending-revocation.js";
@@ -38,8 +43,8 @@ export type GoogleAccessRemovalScope = {
   removeSecret(secretId: string, expectedVersion: number): Promise<unknown>;
 };
 
-function refreshSecretId(grant: RemovedGrant): string | null {
-  return (grant.credentialSecretRefs ?? []).find((ref) => ref.configPath === "oauth.refresh_token")?.secretId ?? null;
+function targetSecretId(grant: RemovedGrant, mode: "managed" | "direct"): string | null {
+  return selectGoogleGrantRevocationSecretRef(grant, mode)?.secretId ?? null;
 }
 
 export function summarizeManagedGoogleAccess(outcomes: ManagedGoogleRevocationOutcome[], retrying = 0): ManagedGoogleAccessRemoval {
@@ -67,7 +72,7 @@ export function createManagedGoogleAccessRemoval(db: Db, deps: {
 
   async function send(
     connection: typeof toolConnections.$inferSelect,
-    profile: string,
+    target: GoogleConnectionRevocationTarget,
     revocations: PreparedRevocation[],
     reason: "connection_removed" | "grant_revoked",
   ): Promise<{ outcomes: ManagedGoogleRevocationOutcome[]; retrying: Array<{ id: string; secretId: string }> }> {
@@ -75,10 +80,12 @@ export function createManagedGoogleAccessRemoval(db: Db, deps: {
     const retrying: Array<{ id: string; secretId: string }> = [];
     let connector: PaperclipCloudConnector | null = null;
     let connectorUnavailable = false;
-    try {
-      connector = deps.currentCloudConnector();
-    } catch {
-      connectorUnavailable = true;
+    if (target.mode === "managed") {
+      try {
+        connector = deps.currentCloudConnector();
+      } catch {
+        connectorUnavailable = true;
+      }
     }
     const deadline = now() + timeoutMs;
     for (const revocation of revocations) {
@@ -90,7 +97,7 @@ export function createManagedGoogleAccessRemoval(db: Db, deps: {
       try {
         pendingId = await queueGoogleRevocationFromSecret(db, {
           companyId: connection.companyId, connectionId: connection.id, grantId: revocation.grantId,
-          subject: revocation.subject, profile, secretId: revocation.secretId, version: revocation.version, reason,
+          subject: revocation.subject, profile: target.profile, secretId: revocation.secretId, version: revocation.version, reason,
         });
       } catch (error) {
         logger.warn(
@@ -100,14 +107,16 @@ export function createManagedGoogleAccessRemoval(db: Db, deps: {
       }
       const remaining = deadline - now();
       let outcome: ManagedGoogleRevocationOutcome;
-      if (connectorUnavailable || !connector || remaining <= 0) {
+      if (target.mode === "direct") {
+        outcome = await revokeDirectGoogleToken(revocation.token, remaining);
+      } else if (connectorUnavailable || !connector || remaining <= 0) {
         outcome = "broker_unavailable";
       } else {
         try {
           outcome = (await connector.revoke({
             subject: revocation.subject,
             companyId: connection.companyId,
-            profile: profile as Parameters<PaperclipCloudConnector["revoke"]>[0]["profile"],
+            profile: target.profile as Parameters<PaperclipCloudConnector["revoke"]>[0]["profile"],
             token: revocation.token,
             timeoutMs: remaining,
           })).outcome ?? "broker_error";
@@ -189,25 +198,10 @@ export function createManagedGoogleAccessRemoval(db: Db, deps: {
     secretIds: string[],
     removingConnection: boolean,
   ): Promise<Set<string>> {
-    if (secretIds.length === 0) return new Set();
-    const wanted = new Set(secretIds);
-    const removedGrantIds = new Set(grants.map((grant) => grant.id));
-    const held = new Set<string>();
-    const liveGrants = await db.select({ id: connectionGrants.id, connectionId: connectionGrants.connectionId, refs: connectionGrants.credentialSecretRefs })
-      .from(connectionGrants)
-      .where(and(eq(connectionGrants.companyId, connection.companyId), ne(connectionGrants.status, "revoked")));
-    for (const row of liveGrants) {
-      if (removedGrantIds.has(row.id) || (removingConnection && row.connectionId === connection.id)) continue;
-      for (const ref of row.refs ?? []) if (wanted.has(ref.secretId)) held.add(ref.secretId);
-    }
-    const liveConnections = await db.select({ id: toolConnections.id, refs: toolConnections.credentialRefs, secretRefs: toolConnections.credentialSecretRefs })
-      .from(toolConnections)
-      .where(and(eq(toolConnections.companyId, connection.companyId), ne(toolConnections.status, "archived")));
-    for (const row of liveConnections) {
-      if (removingConnection && row.id === connection.id) continue;
-      for (const ref of [...(row.refs ?? []), ...(row.secretRefs ?? [])]) if (wanted.has(ref.secretId)) held.add(ref.secretId);
-    }
-    return held;
+    return findSecretConsumers(db, {
+      companyId: connection.companyId, connectionId: connection.id, secretIds,
+      excludeGrantIds: grants.map((grant) => grant.id), removingConnection, liveOnly: true,
+    });
   }
 
   async function deleteSentSecrets(
@@ -234,20 +228,19 @@ export function createManagedGoogleAccessRemoval(db: Db, deps: {
     actor: ActorInfo | undefined,
     scope: GoogleAccessRemovalScope,
   ): Promise<PreparedGoogleAccessRemoval | null> {
+    const target = await resolveGoogleConnectionRevocationTarget(db, connection);
+    if (!target) return null;
     const oauth = oauthConfig(connection);
-    if (connection.authKind !== "oauth" || !isPaperclipCloudConnectorStrategy(oauth.strategy)) return null;
-    const profile = managedConnectorProfile(typeof oauth.connectorProfile === "string" ? oauth.connectorProfile : undefined);
-    if (profile?.provider !== "google") return null;
     try {
       const revokedSecretIds = grants.flatMap((grant) => {
-        const secretId = grant.status === "revoked" ? refreshSecretId(grant) : null;
+        const secretId = grant.status === "revoked" ? targetSecretId(grant, target.mode) : null;
         return secretId ? [secretId] : [];
       });
       const stillStored = new Set(revokedSecretIds.length === 0 ? [] : (await db.select({ id: companySecrets.id }).from(companySecrets)
         .where(and(eq(companySecrets.companyId, connection.companyId), inArray(companySecrets.id, revokedSecretIds), isNull(companySecrets.deletedAt))))
         .map((row) => row.id));
       const candidateSecretIds = grants.flatMap((grant) => {
-        const secretId = refreshSecretId(grant);
+        const secretId = targetSecretId(grant, target.mode);
         return secretId ? [secretId] : [];
       });
       const held = await secretsHeldElsewhere(connection, grants, candidateSecretIds, scope.removingConnection);
@@ -255,25 +248,25 @@ export function createManagedGoogleAccessRemoval(db: Db, deps: {
       const revocations: PreparedRevocation[] = [];
       const sentSecrets: Array<{ secretId: string; version: number }> = [];
       for (const grant of grants) {
-        const secretId = refreshSecretId(grant);
-        const refreshRef = (grant.credentialSecretRefs ?? []).find((ref) => ref.configPath === "oauth.refresh_token");
-        if (!secretId || !refreshRef || seen.has(secretId)) continue;
+        const tokenRef = selectGoogleGrantRevocationSecretRef(grant, target.mode);
+        const secretId = tokenRef?.secretId ?? null;
+        if (!secretId || !tokenRef || seen.has(secretId)) continue;
         if (grant.status === "revoked" && !stillStored.has(secretId)) continue;
         if (held.has(secretId)) continue;
         seen.add(secretId);
-        const subject = managedConnectorConsentSubject(grant, oauth);
+        const subject = resolveGoogleGrantRevocationSubject(grant, oauth, connection.companyId, target.mode);
         if (!subject) {
           revocations.push({ kind: "skip", outcome: "credential_unavailable" });
           continue;
         }
         try {
-          const { value, latestVersion } = await resolveConnectionGrantSecret(db, connection, grant, refreshRef, {
+          const { value, latestVersion } = await resolveConnectionGrantSecret(db, connection, grant, tokenRef, {
             consumerType: "tool_connection",
             consumerId: connection.id,
             actorType: actor?.actorType ?? "system",
             actorId: actor?.actorId ?? null,
-          });
-          const sentVersion = typeof refreshRef.versionSelector === "number" ? refreshRef.versionSelector : latestVersion;
+          }, "provider");
+          const sentVersion = typeof tokenRef.versionSelector === "number" ? tokenRef.versionSelector : latestVersion;
           revocations.push({ kind: "call", subject, token: value, grantId: grant.id, secretId, version: sentVersion });
           sentSecrets.push({ secretId, version: latestVersion });
         } catch {
@@ -285,7 +278,7 @@ export function createManagedGoogleAccessRemoval(db: Db, deps: {
         send: async () => {
           let sent: Awaited<ReturnType<typeof send>> | null = null;
           try {
-            sent = await send(connection, profile.id, revocations, scope.grantId ? "grant_revoked" : "connection_removed");
+            sent = await send(connection, target, revocations, scope.grantId ? "grant_revoked" : "connection_removed");
           } catch (error) {
             await unexpectedFailure(connection, error).send();
           }

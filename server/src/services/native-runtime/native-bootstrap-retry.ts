@@ -8,12 +8,25 @@ import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
 import { isUnusedNativeSessionBootstrap, nativeSessionProviderEvidence } from "./native-session-resume.js";
 import { readNativeSessionResumptionAgent } from "./native-session-resumption-admission.js";
 
-export async function admitUnclaimedNativeBootstrapRetry(input: {
-  db: Db;
+export type NativeBootstrapAdmission = {
   execution: NativeExecutionInput;
+  preparedExecutionAdmission?: { admissionSha256: string; preparedSha256: string };
+};
+
+export function nativeBootstrapExecutionMatches(stored: unknown, input: NativeBootstrapAdmission): boolean {
+  let admitted: NativeExecutionInput;
+  try { admitted = parseNativeExecutionInput(stored); }
+  catch { return false; }
+  const executionSha256 = nativeSha256(input.execution);
+  const prepared = input.preparedExecutionAdmission;
+  return nativeSha256(admitted) === (prepared?.admissionSha256 ?? executionSha256)
+    && (!prepared || executionSha256 === prepared.preparedSha256);
+}
+
+export async function admitUnclaimedNativeBootstrapRetry(input: NativeBootstrapAdmission & {
+  db: Db;
   leaseOwner: string;
   localStateContents: string;
-  preparedExecutionAdmission?: { admissionSha256: string; preparedSha256: string };
 }): Promise<boolean> {
   const { binding } = input.execution;
   return input.db.transaction(async tx => {
@@ -35,12 +48,7 @@ export async function admitUnclaimedNativeBootstrapRetry(input: {
       || run.resultJson?.startupCancellation != null
       || !isUnusedNativeSessionBootstrap(run, (await nativeSessionProviderEvidence(tx, [run.id])).has(run.id))) return false;
     if (!await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run, coordinator })) return false;
-    let admitted: NativeExecutionInput;
-    try { admitted = parseNativeExecutionInput(run.runnerProfileJson?.nativeExecutionInput); }
-    catch { return false; }
-    const executionSha256 = nativeSha256(input.execution);
-    if (nativeSha256(admitted) !== (input.preparedExecutionAdmission?.admissionSha256 ?? executionSha256)
-      || input.preparedExecutionAdmission && executionSha256 !== input.preparedExecutionAdmission.preparedSha256) return false;
+    if (!nativeBootstrapExecutionMatches(run.runnerProfileJson?.nativeExecutionInput, input)) return false;
     const identity = { runnerInstanceId: run.runnerInstanceId, environmentLeaseId: binding.executionWorkspaceId,
       runId: binding.runId, normalizedSessionId: run.nativeSessionId, turnId: `turn-${binding.runId}`, itemId: `item-${binding.runId}` };
     const canonical = await loadNativeUnclaimedBootstrapCheckpoint(tx, binding, identity);

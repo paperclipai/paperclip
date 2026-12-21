@@ -17,18 +17,18 @@ import {
   Users,
 } from "lucide-react";
 import type { PluginRecord } from "@paperclipai/shared";
-import { sidebarBadgesApi } from "@/api/sidebarBadges";
-import { pluginsApi } from "@/api/plugins";
-import { ApiError } from "@/api/client";
 import { Link, NavLink } from "@/lib/router";
 import { INSTANCE_SETTINGS_PATH_PREFIX } from "@/lib/instance-settings";
 import { SIDEBAR_SCROLL_RESET_STATE } from "@/lib/navigation-scroll";
-import { queryKeys } from "@/lib/queryKeys";
 import { useCompany } from "@/context/CompanyContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { usePluginSlots } from "@/plugins/slots";
+import {
+  companySettingsJoinsBadgeQueryOptions,
+  companySettingsPluginsQueryOptions,
+} from "./company-settings-sidebar-queries";
 import { SidebarNavItem } from "./SidebarNavItem.production";
 
 /**
@@ -57,37 +57,15 @@ export function CompanySettingsSidebar() {
     companyId: selectedCompanyId,
     enabled: !!selectedCompanyId,
   });
-  const { data: badges } = useQuery({
-    queryKey: selectedCompanyId
-      ? queryKeys.sidebarBadges(selectedCompanyId)
-      : ["sidebar-badges", "__disabled__"] as const,
-    queryFn: async () => {
-      try {
-        return await sidebarBadgesApi.get(selectedCompanyId!);
-      } catch (error) {
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
-          return null;
-        }
-        throw error;
-      }
-    },
-    enabled: !!selectedCompanyId,
-    refetchInterval: 15_000,
-  });
-  const { data: plugins } = useQuery({
-    queryKey: queryKeys.plugins.all,
-    queryFn: () => pluginsApi.list(),
-    // The listing only feeds the per-plugin subtree below; skip it when the
-    // operator hides the Plugins surface.
-    enabled: showPlugins,
-  });
+  const { data: badges } = useQuery(companySettingsJoinsBadgeQueryOptions(selectedCompanyId));
+  const { data: plugins } = useQuery(companySettingsPluginsQueryOptions(showPlugins));
   const sidebarPlugins = (plugins ?? []).filter((plugin) => !isSandboxProviderOnly(plugin));
 
   return (
     <aside className="w-full h-full min-h-0 border-r border-border bg-background flex flex-col">
       <div className="flex flex-col gap-1 px-3 py-3 shrink-0">
         <Link
-          to="/dashboard"
+          to="/chats"
           onClick={() => {
             if (isMobile) setSidebarOpen(false);
           }}
@@ -176,7 +154,7 @@ export function CompanySettingsSidebar() {
           {showPlugins && (
             <SidebarNavItem
               to={`${INSTANCE_SETTINGS_PATH_PREFIX}/plugins`}
-              label="Plugins"
+              label="System plugins"
               icon={Puzzle}
             />
           )}

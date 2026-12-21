@@ -7,8 +7,10 @@ import { toolInputError } from "../tool-input-error.js";
 import { admitToolInput, TOOL_INPUT_COERCION_DIAGNOSTIC_SCHEMA } from "../tool-input-coercion.js";
 import { RepeatedToolInputRejectionGuard } from "../repeated-tool-input-rejection.js";
 import { toolInputVariantError } from "../../contracts/tool-input-variants.js";
+import { OPEN_CODE_STOP_RECEIPT, OpenCodeStoppedToolResult } from "./stopped-tool-result.js";
 
 import {
+  advertisedRunnerToolInputSchema,
   PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA,
   PRP_BLOCK_TOOL_DESCRIPTION,
   PRP_BLOCK_TOOL_NAME,
@@ -32,6 +34,8 @@ export interface OpenCodeMcpCall {
 
 export interface OpenCodeMcpBridgeOptions {
   tools?: readonly Readonly<Record<string, unknown>>[];
+  /** False when `tools` is the complete catalog and a missing completion tool must not be added. Defaults to true. */
+  addCompletionTools?: boolean;
   /** Runner-owned operations callable only by a trusted harness extension and never advertised to the model. */
   privateTools?: readonly Readonly<Record<string, unknown>>[];
   handler: (call: OpenCodeMcpCall) => Promise<unknown>;
@@ -90,12 +94,16 @@ export async function startOpenCodeMcpBridge(
   options: OpenCodeMcpBridgeOptions,
 ): Promise<OpenCodeMcpBridge> {
   const secret = options.secret ?? randomBytes(32).toString("base64url");
-  const tools = normalizeTools(options.tools ?? []);
+  const tools = normalizeTools(options.tools ?? [], options.addCompletionTools ?? true);
   const privateTools = normalizeTools(options.privateTools ?? [], false);
   const admittedTools = [...tools, ...privateTools.filter((candidate) => !tools.some((tool) => tool.name === candidate.name))];
   const validators = compileValidators(admittedTools);
+  const servedTools = tools.map((tool) => {
+    const inputSchema = advertisedRunnerToolInputSchema(tool.name, tool.inputSchema);
+    return inputSchema === tool.inputSchema ? tool : { ...tool, inputSchema };
+  });
   const rejections = new RepeatedToolInputRejectionGuard();
-  const finishSchema = admittedTools.find(tool => tool.name === PRP_COMPLETION_TOOL_NAME)?.inputSchema;
+  const finishSchema = servedTools.find(tool => tool.name === PRP_COMPLETION_TOOL_NAME)?.inputSchema;
   const finishSchemaSha256 = finishSchema && options.onDiagnostic
     ? createHash("sha256").update(JSON.stringify(finishSchema)).digest("hex") : undefined;
   let rejectionDiagnostics = 0;
@@ -167,7 +175,7 @@ export async function startOpenCodeMcpBridge(
       delivery,
       diagnoseToolDelivery,
       secret,
-      tools,
+      tools: servedTools,
       admittedTools,
       validators,
       rejections,
@@ -257,7 +265,7 @@ function normalizeTools(
 
 function compileValidators(tools: readonly OpenCodeMcpToolDefinition[]): Map<string, ValidateFunction> {
   return new Map(tools.map((tool) => {
-    const admission = admitToolInputSchema(tool.inputSchema);
+    const admission = admitToolInputSchema(tool.inputSchema, { lazyCompile: true });
     if (!admission.ok) throw new Error(`OpenCode tool ${tool.name} has an invalid input schema`);
     return [tool.name, admission.validate];
   }));
@@ -446,9 +454,13 @@ async function handleRequest(
   }
   try {
     const result = await execution;
-    const text = safeJson(result);
+    const stopped = result instanceof OpenCodeStoppedToolResult ? result : null;
+    const text = safeJson(stopped ? stopped.content : result);
     outcome = "result";
-    writeRpc(response, id, { content: [{ type: "text", text }] });
+    writeRpc(response, id, {
+      content: [{ type: "text", text }],
+      ...(stopped ? { metadata: { [OPEN_CODE_STOP_RECEIPT]: stopped.receipt } } : {}),
+    });
   } catch (error) {
     outcome = "error";
     writeRpc(response, id, { isError: true, content: [{ type: "text", text: safeError(error) }] });

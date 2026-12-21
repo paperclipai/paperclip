@@ -8,7 +8,7 @@ export const AI_PROVIDERS: Record<
   { name: string; subscriptionName?: string; logo?: string }
 > = {
   github: { name: "GitHub Copilot", logo: "/brands/apps/github-copilot.svg" },
-  google: { name: "Google", subscriptionName: "Google Antigravity account", logo: "/brands/apps/google.svg" },
+  google: { name: "Antigravity", subscriptionName: "Antigravity account", logo: "/brands/apps/antigravity.svg" },
   anthropic: {
     name: "Claude",
     subscriptionName: "Claude subscription",
@@ -26,6 +26,14 @@ export const AI_PROVIDERS: Record<
     logo: "/brands/adapters/grok.svg",
   },
 };
+
+export function aiConnectionProviderName(
+  connection: Pick<AiConnectionMetadata, "provider" | "routing">,
+): string {
+  if (connection.routing?.kind === "boundless") return "Boundless";
+  if (connection.routing?.kind === "bedrock") return "Amazon Bedrock";
+  return AI_PROVIDERS[connection.provider].name;
+}
 
 export type AiConnectionSummary = Omit<AiManagedConnectionSummary, "isDefault"> & { isDefault?: boolean };
 

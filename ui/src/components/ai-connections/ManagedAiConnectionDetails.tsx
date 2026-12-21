@@ -1,4 +1,6 @@
 import { heartbeatsApi } from "@/api/heartbeats";
+import { useToastActions } from "@/context/ToastContext";
+import { aiSignInRemovalNotice } from "@/features/connections/googleAccessRemoval";
 import { Button } from "@/components/ui/button";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { aiConnectionsApi } from "@/api/ai-connections";
@@ -27,7 +29,7 @@ export function ManagedAiConnectionRow({
   if (!metadata) return null;
   return (
     <p className="text-xs text-muted-foreground">
-      {metadata.routing ? metadata.routing.kind === "bedrock" ? `Bedrock · ${metadata.routing.region}` : metadata.routing.kind === "openrouter" ? "OpenRouter" : metadata.routing.baseUrl : aiMethodLabel(metadata.provider, metadata.method)} ·{" "}
+      {metadata.routing ? metadata.routing.kind === "bedrock" ? `Bedrock · ${metadata.routing.region}` : metadata.routing.kind === "openrouter" ? "OpenRouter" : metadata.routing.kind === "boundless" ? (metadata.routing.region === "eu" ? "Boundless · EU" : "Boundless") : metadata.routing.kind === "plugin" ? "Managed provider" : metadata.routing.baseUrl : aiMethodLabel(metadata.provider, metadata.method)} ·{" "}
       {connection.credentialPolicy === "per_user"
         ? "Personal"
         : "Company shared"}
@@ -62,13 +64,23 @@ export function ManagedAiConnectionDetails({
   const accountsView = useQueryView(accounts);
   const grantsView = useQueryView(grants);
   const refresh = () => client.invalidateQueries();
+  const { pushToast } = useToastActions();
   const revoke = useMutation({
     mutationFn: (id: string) =>
       toolsApi.revokeConnectionGrant(connection.id, id),
-    onSuccess: refresh,
+    onSuccess: (revoked) => {
+      const notice = aiSignInRemovalNotice(revoked.signInRemoval);
+      if (notice) pushToast({ title: "Account disconnected", body: notice.body, tone: notice.tone, ...(notice.action ? { action: notice.action } : {}) });
+      return refresh();
+    },
   });
   const stop = useMutation({
     mutationFn: (id: string) => heartbeatsApi.cancel(id),
+    onSuccess: refresh,
+  });
+  const updatePaidCredits = useMutation({
+    mutationFn: (usePaidCredits: boolean) =>
+      aiConnectionsApi.updateSettings(connection.companyId, connection.id, { usePaidCredits }),
     onSuccess: refresh,
   });
   const visibleGrants = new Set(grants.data?.grants.map(grant => grant.id));
@@ -79,7 +91,7 @@ export function ManagedAiConnectionDetails({
     ?? candidates.find(ownPersonal) ?? candidates[0];
   const grant = grants.data?.grants.find((g) => g.id === account?.grantId);
   const loadError = [sessionView, accountsView, grantsView].find((view) => view.kind === "error")?.error;
-  const error = stop.error;
+  const error = stop.error ?? updatePaidCredits.error;
   const loadFailure = loadError ? (
     <div role="alert" className="space-y-2">
       <p className="text-sm text-destructive">{describeError(loadError).body}</p>
@@ -116,12 +128,19 @@ export function ManagedAiConnectionDetails({
       {defaults.error && defaults.failedProvider && <AiDefaultError provider={AI_PROVIDERS[defaults.failedProvider].name}
         pending={defaults.pending(defaults.failedProvider)} onRetry={defaults.retry} />}
       <AiConnectionAccountDetails account={account} grant={grant} />
-      {account.routing && <details className="rounded-lg border border-border p-4"><summary className="cursor-pointer text-sm font-medium">Provider settings</summary><dl className="mt-4 grid grid-cols-2 gap-3 text-sm"><dt className="text-muted-foreground">Destination</dt><dd className="break-all">{account.routing.baseUrl ?? (account.routing.kind === "bedrock" ? account.routing.region : "OpenRouter")}</dd><dt className="text-muted-foreground">API format</dt><dd>{account.routing.kind === "openrouter" ? "Selected by harness" : account.routing.protocol}</dd><dt className="text-muted-foreground">Authentication</dt><dd>{account.routing.auth}</dd><dt className="text-muted-foreground">Models</dt><dd>{account.routing.models.map(m => m.label ?? m.id).join(", ") || "Enter a model ID on the agent"}</dd></dl></details>}
+      {account.routing && <details className="rounded-lg border border-border p-4"><summary className="cursor-pointer text-sm font-medium">Provider settings</summary><dl className="mt-4 grid grid-cols-2 gap-3 text-sm"><dt className="text-muted-foreground">Destination</dt><dd className="break-all">{account.routing.baseUrl ?? (account.routing.kind === "bedrock" ? account.routing.region : account.routing.kind === "boundless" ? (account.routing.region === "eu" ? "Boundless (EU)" : "Boundless (US)") : "OpenRouter")}</dd><dt className="text-muted-foreground">API format</dt><dd>{account.routing.kind === "openrouter" || account.routing.kind === "boundless" ? "Selected by harness" : account.routing.protocol}</dd><dt className="text-muted-foreground">Authentication</dt><dd>{account.routing.auth}</dd><dt className="text-muted-foreground">Models</dt><dd>{account.routing.models.map(m => m.label ?? m.id).join(", ") || "Enter a model ID on the agent"}</dd></dl></details>}
       <AiConnectionAccountControls
         account={account}
         grant={grant}
         currentUserId={accounts.data!.currentUserId}
         defaultPending={defaults.pending(account.provider)}
+        canEditPaidCredits={
+          account.ownership === "personal"
+            ? account.ownerUserId === accounts.data!.currentUserId
+            : Boolean(accounts.data?.canManageConnections)
+        }
+        paidCreditsPending={updatePaidCredits.isPending}
+        onTogglePaidCredits={(usePaidCredits) => updatePaidCredits.mutate(usePaidCredits)}
         onMakeDefault={() => defaults.choose(account)}
         onRevoke={() => revoke.mutateAsync(grant.id).then(() => undefined)}
         revocationDetails={
@@ -157,7 +176,7 @@ export function ManagedAiConnectionDetails({
         }
         onReconnect={() =>
           navigate(
-            `/apps/connect?source=${aiConnectionCatalogSlug(account.provider)}&reconnect=${connection.id}&method=ai-${account.method}`,
+            `/apps/connect?source=${aiConnectionCatalogSlug(account.provider, account.routing)}&reconnect=${connection.id}&method=ai-${account.method}`,
           )
         }
       />

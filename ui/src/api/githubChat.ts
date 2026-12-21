@@ -3,6 +3,7 @@ import type {
   GitHubChatConfiguration,
   GitHubTaskReview,
   GitHubAppRegistrationInput, GitHubAppWizardState,
+  GitHubVerificationCheck,
   GitHubRepositoryPage,
 } from "@paperclipai/shared";
 import { api } from "./client";
@@ -19,7 +20,9 @@ export type GitHubIdentity = {
 };
 export type GitHubVerification = {
   ready: boolean;
-  checks: Array<{ key: string; label: string; ok: boolean; detail: string }>;
+  connectionReady?: boolean;
+  managementUrl?: string;
+  checks: GitHubVerificationCheck[];
 };
 const path = (endpointId: string) => `/chat-endpoints/${endpointId}/github`;
 export const githubChatApi = {

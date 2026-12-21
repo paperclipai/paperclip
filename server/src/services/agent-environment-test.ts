@@ -1,3 +1,6 @@
+import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
+import { managedSandboxFloorActiveForAdapter } from "./managed-sandbox-host-floor.js";
+import { adapterNeedsNoManagedSandbox, adapterStartsNoHostProcess } from "../adapters/registry.js";
 import { join } from "node:path";
 import { probePluginRunnerEnvironment } from "./native-runtime/plugin-runner-probe.js";
 import { pluginRunnerAiConnectionRequiredTestResult } from "./plugin-runner-ai-connection.js";
@@ -16,7 +19,7 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { environmentService } from "./environments.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
 import { resolveEnvironmentExecutionTarget } from "./environment-execution-target.js";
-import { prepareManagedAiRuntime, assertManagedAiProjectAuth } from "./ai-connection-runtime.js";
+import { prepareManagedAiRuntime, assertManagedAiProjectAuth, ManagedProjectAuthCheckUnavailableError } from "./ai-connection-runtime.js";
 import { isRunnerRevisionMismatch, runnerRevisionMismatchTestResult } from "./runner-revision-mismatch.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { isAiKeyVerificationFailureCode } from "./ai-api-key-failures.js";
@@ -24,7 +27,7 @@ import { validateAiApiKey } from "./ai-api-key-test.js";
 import { probeCopilotExecutionTarget } from "./copilot-connection-probe.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
-import { pluginEnvironmentRequiresAgent } from "./plugin-environment-driver.js";
+import { agentSetupTarget, pluginEnvironmentRequiresAgent, sameAgentSetupTarget } from "./plugin-environment-driver.js";
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 function finishManagedConnectionTest(adapterType: string, context: AdapterEnvironmentTestContext, result: AdapterEnvironmentTestResult): AdapterEnvironmentTestResult {
   const target = context.executionTarget;
@@ -46,7 +49,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
   // A null agent override inherits the instance default, just like dispatch.
   // Resolve this before secrets or probes so a default remote environment can
   // never accidentally validate the account on the control-plane host.
-  async function resolveAdapterTestEnvironmentId(companyId: string, environmentId: string | null | undefined, copilot = false) {
+  async function resolveAdapterTestEnvironmentId(companyId: string, environmentId: string | null | undefined, adapterType: string, copilot = false) {
     if (copilot && (await instanceSettings.getGeneral()).executionMode === "kubernetes") {
       const kubernetes = await environmentsSvc.findKubernetesEnvironment(companyId);
       if (!kubernetes) throw unprocessable("The Kubernetes execution environment is unavailable.", { code: "copilot_environment_unavailable" });
@@ -55,7 +58,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     if (environmentId) return environmentId;
     const settings = await instanceSettings.get();
     if (settings.defaultEnvironmentId) return settings.defaultEnvironmentId;
-    if ((await instanceSettings.getExperimental()).enableManagedSandboxOnly === true) {
+    if (await managedSandboxFloorActiveForAdapter(instanceSettings, { needsNoManagedSandbox: adapterNeedsNoManagedSandbox(adapterType), startsNoHostProcess: adapterStartsNoHostProcess(adapterType) })) {
       const managed = await environmentsSvc.findManagedSandboxEnvironment(companyId);
       if (!managed) {
         throw unprocessable("The managed sandbox is unavailable. Restore Paperclip Sandbox and retry.", {
@@ -131,7 +134,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     let environment = requestedEnvironment;
     if (requestedEnvironment.driver === "local") {
       const managedSandboxOnly =
-        (await instanceSettings.getExperimental()).enableManagedSandboxOnly === true;
+        await managedSandboxFloorActiveForAdapter(instanceSettings, { needsNoManagedSandbox: adapterNeedsNoManagedSandbox(input.adapterType), startsNoHostProcess: adapterStartsNoHostProcess(input.adapterType) });
       if (managedSandboxOnly) {
         const managedSandboxEnvironment = await environmentsSvc.findManagedSandboxEnvironment(
           input.companyId,
@@ -231,9 +234,10 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     // agent lease) and archive it on release instead of deleting it, so the
     // operator can inspect the exact sandbox from the provider dashboard while
     // provider-side expiry reaps it later.
-    if (environment.driver === "plugin" && await pluginEnvironmentRequiresAgent(db, environment)) {
+    const requiresAgentSetup = environment.driver === "plugin" && await pluginEnvironmentRequiresAgent(db, environment);
+    if (requiresAgentSetup) {
       const [agent] = input.agentId ? await db.select({ state: agents.lifecycleState, pauseReason: agents.pauseReason,
-        requiresApproval: companies.requireBoardApprovalForNewAgents }).from(agents)
+        environmentId: agents.defaultEnvironmentId, requiresApproval: companies.requireBoardApprovalForNewAgents }).from(agents)
         .innerJoin(companies, eq(companies.id, agents.companyId))
         .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId))) : [];
       if (agent?.state === "paused" && agent.pauseReason === "setup" && agent.requiresApproval) return {
@@ -242,11 +246,19 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
           message: "The selected account will be verified on the agent computer after hire approval.",
         }], release: noopRelease,
       };
-      if (!agent || ["paused", "preparing"].includes(agent.state)) return {
+      if (!agent || ["paused", "preparing", "pausing", "resuming"].includes(agent.state)) return {
         executionTarget: null, environmentName: environment.name, fallbackChecks: [{
           code: !input.agentId ? "environment_agent_required" : "environment_agent_preparing", level: "warn",
           message: !input.agentId ? "This environment needs a saved agent before its connection can be tested."
             : "The agent computer is being prepared. Test the connection when preparation finishes.",
+        }], release: noopRelease,
+      };
+      const savedEnvironmentId = agent.environmentId ?? (await instanceSettings.get()).defaultEnvironmentId;
+      const savedEnvironment = savedEnvironmentId ? await environmentsSvc.getById(savedEnvironmentId) : null;
+      if (!sameAgentSetupTarget(await agentSetupTarget(db, savedEnvironment), await agentSetupTarget(db, environment))) return {
+        executionTarget: null, environmentName: environment.name, fallbackChecks: [{
+          code: "environment_agent_unsaved", level: "warn",
+          message: `Save the agent with "${environment.name}" first. The agent is set up for an environment when it is saved, then its connection can be tested.`,
         }], release: noopRelease,
       };
     }
@@ -294,7 +306,9 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
             level: "error",
             message: `Could not acquire a lease for environment "${environment.name}".`,
             detail: err instanceof Error ? err.message : String(err),
-            hint: "Check the environment's provider credentials and quota.",
+            hint: requiresAgentSetup
+              ? "Check the detail above. Pausing and resuming the agent runs its environment setup again."
+              : "Check the environment's provider credentials and quota.",
           },
         ],
         release: noopRelease,
@@ -546,7 +560,8 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     }
     const target = context.executionTarget;
     if (managed.credentialWriteback && target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask && target.leaseId) {
-      await registerPluginTaskCredentialHandoff(db, { companyId: context.companyId, leaseId: target.leaseId }, managed.sessionIdentity, managed.credentialWriteback);
+      await registerPluginTaskCredentialHandoff(db, { companyId: context.companyId, leaseId: target.leaseId }, managed.sessionIdentity, managed.credentialWriteback,
+        managed.credentialWriteback.google ? "antigravity" : binding.provider === "xai" ? "grok" : undefined);
     }
     const result = await probeManagedEnvironment(adapterType, context, binding, managed);
     // A provider rejection invalidates the tested credential generation. A
@@ -585,6 +600,11 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     try { await assertManagedAiProjectAuth(context.config, binding.provider, target); }
     catch (error) {
       if (isRunnerRevisionMismatch(error)) return runnerRevisionMismatchTestResult(adapterType);
+      // An unreachable or slow environment is a retryable test result, not a server fault.
+      if (error instanceof ManagedProjectAuthCheckUnavailableError) {
+        return { adapterType, status: "fail", testedAt: new Date().toISOString(), checks: [{ code: "environment_project_auth_check_unavailable", level: "error", retryable: true,
+          message: `Paperclip could not check the selected environment's project authentication settings (${error.outcome}). Check that the environment is reachable, then retry.` }] };
+      }
       if (error instanceof HttpError || target?.kind !== "remote" || target.transport !== "sandbox" || !target.runnerTask) throw error;
       return { adapterType, status: "fail", testedAt: new Date().toISOString(), checks: [{ code: "runner_environment_unavailable", level: "error", retryable: true,
         message: "The selected plugin environment could not describe its Runner. Check the environment's computer and plugin status, then retry." }] };
@@ -592,12 +612,14 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     const result = adapterType === "paperclip_runner" && target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask
       ? await probePluginRunnerEnvironment(context, { identity: managed.identity, accountIdentity: managed.sessionIdentity,
           home: managed.home ? join(managed.home, "provider") : undefined })
-      : await requireServerAdapter(adapterType).testEnvironment(context);
+      : await withRemoteCommandAdapter(adapterType, () => requireServerAdapter(adapterType).testEnvironment(context));
     if (result.status === "fail") return result;
     // Antigravity's native admission checks the selected managed account and
     // exact model without a billable turn. Do not invoke another Google CLI.
     if (adapterType === "paperclip_runner" && context.config.provider === "acpx" && context.config.acpxAgent === "antigravity") {
       if (result.status === "pass" && result.checks.some(check => check.code === "antigravity_metadata_verified" && check.level === "info")) return result;
+      if (target?.kind === "remote" && !(target.transport === "sandbox" && target.runnerTask) && result.status === "warn"
+        && result.checks.some(check => check.code === "antigravity_remote_runtime_ready")) return result;
       return { ...result, status: "fail", checks: [...result.checks, { code: "ai_connection_validation_incomplete", level: "error",
         message: "The selected Google account has not completed native account and model verification. Retry before adopting it." }] };
     }
@@ -639,7 +661,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     let providerTestPassed = false;
     if (!result.checks.some(check => check.code.includes("hello_probe"))) {
       const providerAdapter = context.config.managedAiRouting ? aiRoutingHarness(adapterType, context.config.provider, context.config.acpxAgent) : { anthropic: "claude_local", openai: "codex_local", openrouter: "opencode_local", xai: "grok_local", google: "gemini_local" }[binding.provider];
-      const probe = await requireServerAdapter(providerAdapter).testEnvironment({ ...context, adapterType: providerAdapter, config: { ...context.config, engine: "cli" } });
+      const probe = await withRemoteCommandAdapter(providerAdapter, () => requireServerAdapter(providerAdapter).testEnvironment({ ...context, adapterType: providerAdapter, config: { ...context.config, engine: "cli" } }));
       providerTestPassed = probe.status === "pass";
       result.checks.push(...probe.checks);
       result.status = probe.status === "fail" ? "fail" : result.status === "warn" || probe.status === "warn" ? "warn" : "pass";

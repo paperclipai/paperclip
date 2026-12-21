@@ -1,8 +1,15 @@
+import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
+import { connectionContinuationPendingResponse, satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
+import { responseDrivenIssueWait } from "../services/idle-work-proof.js";
+import { materializeNativeInteractionResponses } from "../services/native-runtime/native-interaction-bridge.js";
+import { updateAgentConfigurationInTransaction } from "../services/agent-configuration-transaction.js";
+import { approvals, issueApprovals, issueComments } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
+import { clearMembershipReadCacheForDb } from "../services/membership-read-cache.js";
 // Background plan observations have their own provider-fixture coverage. Runtime
 // auth tests must not send the selected fixture credentials to a real provider.
 vi.mock("../services/subscription-refresh.js", () => ({ refreshSubscriptionConnection: vi.fn().mockResolvedValue(undefined) }));
@@ -17,13 +24,19 @@ import { mkdtemp, realpath, rm, access, readFile, writeFile, stat } from "node:f
 import os from "node:os";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
-import { createDb, type Db, companies, agents, agentTaskSessions, heartbeatRuns, companyMemberships, connectionGrants, toolApplications, connectionGrantDelegations, connectionGrantMembers, toolConnections, toolConnectionInstalls, aiConnectionDefaults, aiProviderDefaults, adapterAuthSessions, environments, plugins, issues, issueThreadInteractions, issueRecoveryActions, connectionIntentDeliveries, agentWakeupRequests, companySecrets, companySecretVersions, secretAccessEvents, userSecretDefinitions, principalPermissionGrants } from "@paperclipai/db";
+import { createDb, type Db, activityLog, companies, agents, agentTaskSessions, heartbeatRuns, nativeRunFinalizations, companyMemberships, connectionGrants, toolApplications, connectionGrantDelegations, connectionGrantMembers, toolConnections, toolConnectionInstalls, toolInvocations, aiConnectionDefaults, aiProviderDefaults, adapterAuthSessions, environments, plugins, issues, issueThreadInteractions, issueRecoveryActions, connectionIntentDeliveries, agentWakeupRequests, companySecrets, companySecretVersions, secretAccessEvents, userSecretDefinitions, principalPermissionGrants } from "@paperclipai/db";
+import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
+import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
+import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
+import { PROCESS_IDENTITY_RECORDED } from "../services/native-local-process-stop.js";
+import { issueService } from "../services/issues.js";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
 import { quotaCredentialRecoveryPath, quotaCredentialRecovery, quotaCredentialHash } from "../services/quota-credential-recovery.js";
 import { reconcileRetainedAiCleanup, retainAiCredentialCleanup } from "../services/retained-ai-credential-cleanup.js";
 import { readAiConnectionConfigurationFailure } from "../services/ai-connection-configuration-failure.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { defaultAiConnectionForHire } from "../services/agent-ai-connection-default.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { syncConnectionCredentialBindings } from "../services/connection-credential-bindings.js";
 import * as codexAdapter from "@paperclipai/adapter-codex-local/server";
@@ -50,8 +63,11 @@ import * as settingsModule from "../services/instance-settings.js";
 import { agentRoutes } from "../routes/agents.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { invalidateInstanceSettingsCache } from "../services/instance-settings-cache.js";
+const browserLoginMock = vi.hoisted(() => ({
+  startLocalBrowserLogin: vi.fn(() => ({ authorizationUrl: "https://auth.openai.com/codex/device", code: "ABCD-EFGHJ", abort: () => {} })),
+}));
 vi.mock("../services/local-ai-browser-login.js", () => ({
-  startLocalBrowserLogin: () => ({ authorizationUrl: "https://auth.openai.com/codex/device", code: "ABCD-EFGHJ", abort: () => {} }),
+  startLocalBrowserLogin: browserLoginMock.startLocalBrowserLogin,
 }));
 
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -104,6 +120,94 @@ describe("managed AI connections", () => {
       expect(runtime.attribution).toMatchObject({ connectionId: account.connectionId, grantId: account.grantId, provider });
     } finally { await runtime.cleanup(); }
     await expect(prepareManagedAiRuntime(db, { ...piInput, config: { ...piInput.config, env: { PAPERCLIP_PI_PROVIDERS: "{}" } } })).rejects.toThrow("routing is incompatible");
+  });
+
+  it.each([
+    { adapterType: "opencode_local", config: { model: "google/gemini-2.5-flash" } },
+    { adapterType: "paperclip_runner", config: { provider: "opencode", model: "google/gemini-2.5-flash" } },
+  ] as const)("prepares OpenCode ($adapterType) with an Antigravity Google API key in both GEMINI_API_KEY and GOOGLE_GENERATIVE_AI_API_KEY", async ({ adapterType, config }) => {
+    const owner = `opencode-google-${adapterType}`;
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+    const token = "fixture-antigravity-gemini-key";
+    const account = await service.save(companyId, owner, {
+      provider: "google",
+      method: "api_key",
+      ownership: "personal",
+      name: owner,
+      apiKey: token,
+      allAgents: true,
+      agentIds: [],
+    }, token);
+    const runtime = await prepareManagedAiRuntime(db, {
+      companyId,
+      agentId,
+      responsibleUserId: owner,
+      adapterType,
+      binding: { provider: "google", method: "api_key", mode: "delegated", ...account },
+      config: { ...config, env: { OPENAI_API_KEY: "stale-openai", OPENROUTER_API_KEY: "stale-openrouter" } },
+    });
+    try {
+      expect(runtime.config.env).toMatchObject({
+        GEMINI_API_KEY: token,
+        GOOGLE_GENERATIVE_AI_API_KEY: token,
+        OPENCODE_DISABLE_PROJECT_CONFIG: "true",
+        OPENAI_API_KEY: "",
+        OPENROUTER_API_KEY: "",
+      });
+      expect(runtime.attribution).toMatchObject({ connectionId: account.connectionId, grantId: account.grantId, provider: "google", method: "api_key" });
+    } finally {
+      await runtime.cleanup();
+    }
+  });
+
+  it("defaults OpenCode hires to the model-matching API-key connection while honoring direct and custom auth overrides", () => {
+    const manager = { provider: "openai", method: "api_key", mode: "responsible_user" } as const;
+    const router = { mode: "router", connectionId: randomUUID() } as const;
+
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash" }, manager)).toEqual({
+      provider: "google",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("paperclip_runner", { provider: "opencode", model: "anthropic/claude-sonnet-4-5" }, manager)).toEqual({
+      provider: "anthropic",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GEMINI_API_KEY: "explicit" } }, manager)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GOOGLE_GENERATIVE_AI_API_KEY: "explicit" } }, manager)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "anthropic/claude-sonnet-4-5", env: { PAPERCLIP_OPENCODE_PROVIDERS: "{}" } }, router)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "anthropic/claude-sonnet-4-5", env: { OPENCODE_AUTH_JSON: "{}" } }, router)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "groq/llama-3.3-70b-versatile", env: { GROQ_API_KEY: "explicit" } }, router)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GEMINI_API_KEY: { type: "user_secret_ref", key: "GEMINI_API_KEY", version: "latest" } } }, manager)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GEMINI_API_KEY: { type: "secret_ref", secretId: randomUUID(), version: "latest" } } }, manager)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "anthropic/claude-sonnet-4-5", env: { OPENCODE_AUTH_JSON: { type: "user_secret_ref", key: "OPENCODE_AUTH_JSON", version: "latest" } } }, router)).toBeUndefined();
+    expect(defaultAiConnectionForHire("codex_local", { model: "gpt-5", env: { OPENAI_API_KEY: { type: "user_secret_ref", key: "OPENAI_API_KEY", version: "latest" } } }, manager)).toBeUndefined();
+
+    // Non-OpenCode provider config keys and blank values must not drop inherited OpenCode connections.
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GOOGLE_GEMINI_BASE_URL: "https://generativelanguage.example.test" } }, manager)).toEqual({
+      provider: "google",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GOOGLE_API_KEY: "bare-google-key" } }, manager)).toEqual({
+      provider: "google",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GEMINI_API_KEY: "", GOOGLE_GENERATIVE_AI_API_KEY: { type: "plain", value: "   " } } }, manager)).toEqual({
+      provider: "google",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GEMINI_API_KEY: { type: "user_secret_ref", key: "   " } } }, manager)).toEqual({
+      provider: "google",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("opencode_local", { model: "anthropic/claude-sonnet-4-5", env: { ANTHROPIC_BASE_URL: "https://proxy.example.test", CLAUDE_CONFIG_DIR: "/tmp/claude" } }, router)).toEqual(router);
+    expect(defaultAiConnectionForHire("opencode_local", { model: "openai/gpt-5", env: { OPENAI_BASE_URL: "https://proxy.example.test", CODEX_HOME: "/tmp/codex" } }, router)).toEqual(router);
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GOOGLE_API_KEY: "bare-google-key", GOOGLE_GEMINI_BASE_URL: "https://proxy.example.test" } }, router)).toEqual(router);
   });
 
   it.each([200, 401])("reverifies native Pi OpenRouter keys without requiring the Legacy Pi CLI (HTTP %s)", async status => {
@@ -888,7 +992,7 @@ describe("managed AI connections", () => {
   });
 
   it("requires sign-in after the receiver process dies with an exchanged but unsaved token", async () => {
-    const owner = "quota-receiver-process-loss";
+    const owner = `quota-receiver-process-loss-${randomUUID()}`;
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
     const original = JSON.stringify({ tokens: { access_token: "expired-process", refresh_token: "single-use-process" } });
     await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: owner, loginSessionId: "fixture", agentIds: [], allAgents: true }, original);
@@ -915,10 +1019,15 @@ describe("managed AI connections", () => {
     const child = spawn(process.execPath, ["--import", createRequire(import.meta.url).resolve("tsx"), new URL("./helpers/quota-credential-process.ts", import.meta.url).pathname], {
       env: { ...process.env, CREDENTIAL_TEST_DATABASE_URL: database.connectionString,
         CREDENTIAL_TEST_PROVIDER_URL: `http://127.0.0.1:${address.port}`, CREDENTIAL_TEST_COMPANY_ID: companyId, CREDENTIAL_TEST_OWNER: owner },
-      stdio: "ignore",
+      stdio: ["ignore", "pipe", "ignore"],
     });
     const exited = once(child, "exit");
+    let ready = false, output = "";
+    child.stdout!.setEncoding("utf8").on("data", (chunk: string) => { output += chunk; ready ||= output.includes("ready\n"); });
     try {
+      const startup = Date.now() + 150_000;
+      while (!ready && Date.now() < startup && child.exitCode === null) await new Promise(resolve => setTimeout(resolve, 25));
+      expect(ready).toBe(true);
       let blocked = false;
       const deadline = Date.now() + 25_000;
       while (!blocked && Date.now() < deadline && child.exitCode === null) {
@@ -949,7 +1058,7 @@ describe("managed AI connections", () => {
     await receiver.save(companyId, owner, { connectionId: row.connection.id, provider: "openai", method: "subscription", ownership: "personal", name: owner, loginSessionId: "fixture", agentIds: [], allAgents: true }, signedIn);
     const [current] = await receiver.quotaAccounts(companyId, owner);
     expect(await receiver.runtimeCredential(current)).toBe(signedIn);
-  }, 40_000);
+  }, 200_000);
 
   it("does not exchange a token when a required database transaction fails", async () => {
     const owner = "quota-db-prerequisite";
@@ -1647,7 +1756,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, saved.grantId));
     await expect(service.select({ ...input, binding: selected, userId: "alice", adapterType: "codex_local", model: "openai/gpt-5.4" })).rejects.toThrow("Reconnect");
   });
-  it.each(["openrouter", "gateway"] as const)("preserves Claude custom headers for managed %s connections", async (kind) => {
+  it.each([["openrouter", false], ["gateway", false], ["openrouter", true], ["gateway", true]] as const)("preserves Claude custom headers for managed %s connections (restricted instance %s)", async (kind, restricted) => {
     const provider = kind === "openrouter" ? "openrouter" : "anthropic";
     const routing = { kind, protocol: "messages", auth: "bearer", ...(kind === "gateway" ? { baseUrl: "https://gateway.example/v1" } : {}), models: [] } as const;
     const saved = await service.save(companyId, "alice", { provider, method: "api_key", name: `Headers ${kind}`, ownership: "personal", allAgents: true, agentIds: [], routing: { ...routing, models: [] } }, "fixture-credential");
@@ -1656,13 +1765,14 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     const reference = { type: "secret_ref", secretId: randomUUID(), version: "latest" };
     const inherited = process.env.ANTHROPIC_CUSTOM_HEADERS;
     process.env.ANTHROPIC_CUSTOM_HEADERS = "X-Gateway-Route: inherited-route";
+    const restoreRestriction = setHostProcessRestriction(() => restricted);
     try {
       for (const adapterType of ["claude_local", "paperclip_runner"]) {
         for (const configured of [customHeaders, reference, undefined]) {
           const runtime = await prepareManagedAiRuntime(db, { companyId, agentId, responsibleUserId: "alice", binding: selected, adapterType,
             config: { provider: "acpx", acpxAgent: "claude", env: configured === undefined ? {} : { ANTHROPIC_CUSTOM_HEADERS: configured } } });
           try {
-            const effective = configured ?? process.env.ANTHROPIC_CUSTOM_HEADERS;
+            const effective = configured ?? (restricted ? "" : process.env.ANTHROPIC_CUSTOM_HEADERS);
             const expected = kind === "openrouter" && typeof effective === "string"
               ? openRouterClaudeHeaders(effective)
               : configured;
@@ -1671,6 +1781,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
         }
       }
     } finally {
+      restoreRestriction();
       if (inherited === undefined) delete process.env.ANTHROPIC_CUSTOM_HEADERS;
       else process.env.ANTHROPIC_CUSTOM_HEADERS = inherited;
     }
@@ -2220,7 +2331,13 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
   it("preserves connection identity and defaults through reconnect; revocation wins over older attempts", async () => {
     const current = await service.select({ ...input, userId: "bob" });
     const reconnect = { ...binding, ownership: "personal" as const, name: current.connection.name, apiKey: "fixture", agentIds: [], allAgents: true, connectionId: current.connection.id };
-    const result = await service.save(companyId, "bob", reconnect, "fixture-reconnected");
+    const notified = vi.fn();
+    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.connection, notified);
+    let result;
+    try {
+      result = await service.save(companyId, "bob", reconnect, "fixture-reconnected");
+      expect(notified).toHaveBeenCalledOnce();
+    } finally { unsubscribe(); }
     expect(result.grantId).toBe(current.grant.id);
     expect(await service.credential(await service.select({ ...input, userId: "bob" }))).toBe("fixture-reconnected");
     const beforeRevocation = new Date(Date.now() - 1000);
@@ -2552,6 +2669,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       await db.insert(connectionGrants).values(ids.map(connectionId => ({ ...grant, id: randomUUID(), connectionId })));
       selects.mockClear();
       invalidateInstanceSettingsCache();
+      clearMembershipReadCacheForDb(db);
       const large = await request(app).get(url);
       largeQueries = selects.mock.calls.length;
       expect(large.status).toBe(200);
@@ -2633,7 +2751,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       expect((await request(app).post(url).set("x-local", "yes").send({ ...codex, localSessionId: prepared.body.sessionId })).status).toBe(422);
     } finally { reader.mockRestore(); }
   });
-  it.each(["anthropic", "openai"] as const)("blocks server-host %s login on a public deployment without a trusted host", async provider => {
+  it.each(["anthropic", "openai", "xai"] as const)("blocks server-host %s login on a public deployment without a trusted host", async provider => {
     const reader = vi.spyOn(localCredentials, "readVerifiedLocalAiCredentialDetails");
     const app = express();
     app.use(express.json());
@@ -2654,7 +2772,168 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       expect(reader).not.toHaveBeenCalled();
     } finally { reader.mockRestore(); }
   });
-  it.each(["anthropic", "openai"] as const)("lets authenticated users connect only their own isolated %s login", async provider => {
+
+  it("allows hosted Google Antigravity sign-in on an authenticated public deployment with full ownership, redaction, and single-use checks", async () => {
+    const { errorHandler } = await import("../middleware/error-handler.js");
+    const { createHttpLogger } = await import("../middleware/logger.js");
+    const { default: pino } = await import("pino");
+    const owner = `hosted-google-${randomUUID().slice(0, 8)}`;
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+    const reader = vi.spyOn(localCredentials, "readVerifiedLocalAiCredentialDetails").mockResolvedValue({
+      credential: JSON.stringify({
+        client_id: "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
+        client_secret: "fixture-hosted-secret",
+        refresh_token: "fixture-hosted-refresh-token",
+        token_uri: "https://oauth2.googleapis.com/token",
+        scopes: [
+          "https://www.googleapis.com/auth/cloud-platform",
+          "https://www.googleapis.com/auth/userinfo.email",
+          "https://www.googleapis.com/auth/aicode",
+        ],
+        project_id: "fixture-hosted-project",
+      }),
+      accountLabel: "hosted.user@example.test",
+    });
+
+    const usedCodes = new Set<string>();
+    const expectedState = "hosted_google_state_0123456789";
+    let googleState: { authorizationUrl?: string; outcome?: "success" | "failure"; error?: string; submitRedirect?: (raw: string) => Promise<void>; abort: () => void };
+    browserLoginMock.startLocalBrowserLogin.mockImplementationOnce(() => {
+      googleState = {
+        authorizationUrl: `https://accounts.google.com/o/oauth2/v2/auth?state=${expectedState}&redirect_uri=${encodeURIComponent("http://127.0.0.1:41999/")}`,
+        submitRedirect: async (raw: string) => {
+          const parsed = new URL(raw);
+          if (parsed.searchParams.get("state") !== expectedState) {
+            throw new Error("The pasted URL does not match this Google sign-in attempt. Copy the address from the tab opened by this sign-in and try again.");
+          }
+          const code = parsed.searchParams.get("code") ?? "";
+          if (usedCodes.has(code)) {
+            throw new Error("This Google authorization code has already been used. Start sign-in again.");
+          }
+          usedCodes.add(code);
+          googleState.submitRedirect = undefined;
+          googleState.outcome = "success";
+        },
+        abort: () => {},
+      };
+      return googleState as never;
+    });
+
+    const logLines: string[] = [];
+    const testLogger = pino({ level: "debug" }, { write(chunk: string) { logLines.push(chunk); } });
+    const app = express();
+    app.use(express.json());
+    app.use(createHttpLogger(testLogger));
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId: String(req.headers["x-test-user"] ?? owner), companyIds: [companyId], memberships: [{ companyId, status: "active", membershipRole: req.headers["x-test-viewer"] ? "viewer" : "member" }] };
+      next();
+    });
+    app.use("/api", aiConnectionRoutes(db, { deploymentMode: "authenticated", deploymentExposure: "public", trustedLocalStdioRuntimeHost: "" }));
+    app.use(errorHandler);
+
+    const base = `/api/companies/${companyId}/ai-connections/local`;
+    const intent = { provider: "google" as const, method: "subscription" as const, ownership: "personal" as const, name: "Hosted Google Antigravity", allAgents: false, agentIds: [] };
+    const secretCode = `4/0hosted-google-code-canary-${"z".repeat(550)}`;
+    const validRedirect = `http://127.0.0.1:41999/?state=${expectedState}&code=${secretCode}`;
+    const wrongStateRedirect = `http://127.0.0.1:41999/?state=wrong-state-canary&code=wrong-code-canary`;
+
+    try {
+      // 1. Start hosted Google attempt.
+      const started = await request(app).post(`${base}/attempts`).send(intent);
+      expect(started.status).toBe(201);
+      expect(started.headers["cache-control"]).toBe("no-store");
+      const sessionId = started.body.sessionId as string;
+      const codeUrl = `${base}/attempts/${sessionId}/code`;
+
+      // 2. Ownership, company scope, and bad-state checks on /code.
+      const wrongUser = await request(app).post(codeUrl).set("x-test-user", "bob").send({ browserCode: validRedirect });
+      expect(wrongUser.status).toBe(404);
+      expect(wrongUser.headers["cache-control"]).toBe("no-store");
+
+      const wrongCompany = await request(app).post(codeUrl.replace(companyId, otherCompanyId)).send({ browserCode: validRedirect });
+      expect(wrongCompany.status).toBe(403);
+
+      const wrongState = await request(app).post(codeUrl).send({ browserCode: wrongStateRedirect });
+      expect(wrongState.status).toBe(422);
+      expect(wrongState.headers["cache-control"]).toBe("no-store");
+      expect(JSON.stringify(wrongState.body)).not.toContain("wrong-state-canary");
+      expect(JSON.stringify(wrongState.body)).not.toContain("wrong-code-canary");
+
+      // 3. Valid redirect (> 512 bytes!) succeeds and consumes single-use slot.
+      const submitted = await request(app).post(codeUrl).send({ browserCode: validRedirect });
+      expect(submitted.status).toBe(200);
+      expect(submitted.headers["cache-control"]).toBe("no-store");
+
+      // 4. Second submission on the same attempt is rejected.
+      const replayed = await request(app).post(codeUrl).send({ browserCode: validRedirect });
+      expect(replayed.status).toBe(422);
+
+      // 5. Check returns ready with verified account label, and POST /local saves the connection.
+      const checked = await request(app).post(`${base}/check`).send({ ...intent, localSessionId: sessionId });
+      expect(checked.status).toBe(200);
+      expect(checked.body).toEqual({ status: "ready", accountLabel: "hosted.user@example.test" });
+
+      const saved = await request(app).post(base).send({ ...intent, localSessionId: sessionId });
+      expect(saved.status).toBe(201);
+      expect(saved.body).toEqual({ connectionId: expect.any(String), grantId: expect.any(String) });
+
+      // 6. Saved connection is listed and compatible with antigravity_runtime.
+      const listed = await service.list(companyId, owner);
+      const savedConnection = listed.find(c => c.id === saved.body.connectionId);
+      expect(savedConnection).toMatchObject({
+        provider: "google",
+        method: "subscription",
+        name: "Hosted Google Antigravity",
+        accountLabel: "hosted.user@example.test",
+        usePaidCredits: true,
+      });
+      expect(isAiConnectionCompatible({ provider: "google", method: "subscription" }, "antigravity_runtime")).toBe(true);
+
+      // 6b. Paid AI credits setting defaults on, can be toggled by owner, and rejects other users/viewers.
+      const otherUser = `other-${randomUUID().slice(0, 8)}`;
+      await db.insert(companyMemberships).values({ companyId, principalId: otherUser, principalType: "user", status: "active", membershipRole: "member" });
+      const settingsUrl = `/api/companies/${companyId}/ai-connections/${saved.body.connectionId}/settings`;
+      expect((await request(app).patch(settingsUrl).set("x-test-user", otherUser).send({ usePaidCredits: false })).status).toBe(403);
+      expect((await request(app).patch(settingsUrl).set("x-test-viewer", "1").send({ usePaidCredits: false })).status).toBe(403);
+      const disabled = await request(app).patch(settingsUrl).send({ usePaidCredits: false });
+      expect(disabled.status).toBe(200);
+      expect(disabled.body).toEqual({ ok: true, usePaidCredits: false });
+      expect((await service.list(companyId, owner)).find(c => c.id === saved.body.connectionId)?.usePaidCredits).toBe(false);
+      const reenabled = await request(app).patch(settingsUrl).send({ usePaidCredits: true });
+      expect(reenabled.status).toBe(200);
+      expect(reenabled.body).toEqual({ ok: true, usePaidCredits: true });
+      expect((await service.list(companyId, owner)).find(c => c.id === saved.body.connectionId)?.usePaidCredits).toBe(true);
+
+      // 7. Expired attempt cannot accept a redirect URL.
+      const expiredId = randomUUID();
+      const [envRow] = await db.select().from(environments).where(eq(environments.status, "active")).limit(1);
+      await db.insert(adapterAuthSessions).values({
+        id: expiredId, publicSessionId: expiredId, companyId, environmentId: envRow.id,
+        startedByUserId: owner, adapterType: "paperclip_runner", aiConnection: intent,
+        connectionMethod: "local_subscription", status: "waiting_for_user",
+        expiresAt: new Date(Date.now() - 60_000),
+      });
+      expect((await request(app).post(`${base}/attempts/${expiredId}/code`).send({ browserCode: validRedirect })).status).toBe(422);
+
+      // 8. Activity log and HTTP logs contain NO pasted redirect URL or authorization code.
+      const activities = await db.select().from(activityLog).where(eq(activityLog.entityId, sessionId));
+      expect(activities.some(a => a.action === "ai_connection.local_login_code_submitted" && (a.details as { provider?: string })?.provider === "google")).toBe(true);
+      const serializedActivities = JSON.stringify(activities);
+      expect(serializedActivities).not.toContain("hosted-google-code-canary");
+      expect(serializedActivities).not.toContain(expectedState);
+      expect(serializedActivities).not.toContain("127.0.0.1");
+
+      const serializedHttpLogs = logLines.join("\n");
+      expect(serializedHttpLogs).not.toContain("hosted-google-code-canary");
+      expect(serializedHttpLogs).not.toContain("wrong-state-canary");
+      expect(serializedHttpLogs).not.toContain("wrong-code-canary");
+      expect(serializedHttpLogs).not.toContain("127.0.0.1:41999");
+    } finally {
+      reader.mockRestore();
+      browserLoginMock.startLocalBrowserLogin.mockImplementation(() => ({ authorizationUrl: "https://auth.openai.com/codex/device", code: "ABCD-EFGHJ", abort: () => {} }));
+    }
+  });
+  it.each(["anthropic", "openai", "xai"] as const)("lets authenticated users connect only their own isolated %s login", async provider => {
     const owner = `self-hosted-${provider}`;
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
     const reader = vi.spyOn(localCredentials, "readVerifiedLocalAiCredentialDetails").mockResolvedValue({ credential: "isolated-fixture-token", accountLabel: undefined });
@@ -2674,6 +2953,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       expect(started.status).toBe(201);
       expect(started.headers["cache-control"]).toBe("no-store");
       expect(started.body.command).toBeUndefined();
+      expect(browserLoginMock.startLocalBrowserLogin).toHaveBeenLastCalledWith(provider, path.join(home, "instances/ai-connection-fixture/ai-local-logins", started.body.sessionId));
       expect((await request(app).post(`${base}/attempts`).send(intent)).body).toEqual(started.body);
       await db.update(adapterAuthSessions).set({ publicSessionId: randomUUID() }).where(eq(adapterAuthSessions.id, started.body.sessionId));
       const input = { ...intent, localSessionId: started.body.sessionId };
@@ -2961,6 +3241,352 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
 
 
 describe("AI connection recovery delivery", () => {
+  async function staleRepairFixture(status: "in_review" | "blocked" = "in_review") {
+    const userId = `stale-repair-${randomUUID()}`;
+    const id = randomUUID();
+    const issueId = randomUUID();
+    const sourceRunId = randomUUID();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "member" });
+    const previous = await create(userId, "Previous shared account", "shared");
+    const selected = { ...binding, mode: "shared", ...previous } as const;
+    await db.insert(agents).values({ id, companyId, name: "Stale repair agent", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5" }, runtimeConfig: { aiConnection: selected } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Continue after account recovery", status: "in_progress", assigneeAgentId: id, responsibleUserId: userId });
+    await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId: id, status: "running", responsibleUserId: userId, contextSnapshot: { issueId, aiConnection: selected } });
+    await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, previous.grantId));
+    const card = await connectionIntentService(db).request({ sub: id, company_id: companyId, run_id: sourceRunId, responsible_user_id: userId }, "anthropic", { purpose: "ai" });
+    expect(card.interactionId).toBeTruthy();
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "configuration_incomplete",
+      resultJson: { configurationIncomplete: { reason: "ai_connection_unavailable" } } }).where(eq(heartbeatRuns.id, sourceRunId));
+    await db.update(issues).set({ status }).where(eq(issues.id, issueId));
+    if (status === "blocked") await issueRecoveryActionService(db).upsertSourceScoped({ companyId, sourceIssueId: issueId,
+      kind: "configuration_validation", cause: "configuration_incomplete", fingerprint: `ai:${issueId}`,
+      nextAction: "Reconnect", ownerType: "board", evidence: { latestRunId: sourceRunId } });
+    const current = await create(userId, "Current personal account");
+    await db.update(agents).set({ runtimeConfig: { aiConnection: binding } }).where(eq(agents.id, id));
+    return { userId, id, issueId, sourceRunId, interactionId: card.interactionId!, previous, current };
+  }
+
+  it.each(["in_review", "blocked"] as const)("automatically retires stale AI repair requests after an account change (%s)", async status => {
+    const f = await staleRepairFixture(status);
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBeNull();
+    await satisfiedConnectionIntentService(db).sweepPending();
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId));
+    expect(card).toMatchObject({ status: "expired", resolvedByUserId: null, resolvedByAgentId: null,
+      result: { outcome: "expired", connectionId: f.current.connectionId } });
+    const wakeup = vi.fn(async (_agentId, opts) => {
+      await db.insert(agentWakeupRequests).values({ companyId, agentId: f.id, source: "automation", status: "queued", idempotencyKey: opts.idempotencyKey });
+      return null;
+    });
+    const delivery = connectionIntentDeliveryService(db, { wakeup } as never);
+    await delivery.deliver(f.interactionId);
+    await delivery.deliver(f.interactionId);
+    expect(wakeup).toHaveBeenCalledTimes(1);
+    expect(wakeup).toHaveBeenCalledWith(f.id, expect.objectContaining({ requestedByActorType: "system",
+      contextSnapshot: expect.objectContaining({ forceFreshSession: true, interactionId: f.interactionId }) }));
+    const [continued] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(continued.status).toBe(status === "blocked" ? "in_progress" : "in_review");
+    expect(await issueRecoveryActionService(db).getActiveForIssue(companyId, f.issueId)).toBeNull();
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: f.id, status: "running", responsibleUserId: f.userId, contextSnapshot: { issueId: f.issueId } });
+    expect(await materializeNativeInteractionResponses({ db, companyId, issueId: f.issueId, runId, agentId: f.id, interactionIds: [f.interactionId] }))
+      .toEqual([expect.objectContaining({ interactionId: f.interactionId, response: expect.objectContaining({ status: "expired" }) })]);
+    await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, f.current.grantId));
+    await expect(materializeNativeInteractionResponses({ db, companyId, issueId: f.issueId, runId, agentId: f.id, interactionIds: [f.interactionId] }))
+      .rejects.toMatchObject({ code: "native_interaction_unresolved" });
+  });
+
+  it("reconciles a repaired selected account and signals committed account changes", async () => {
+    const f = await staleRepairFixture();
+    await db.update(agents).set({ runtimeConfig: { aiConnection: { ...binding, mode: "shared", ...f.previous } } }).where(eq(agents.id, f.id));
+    await db.update(heartbeatRuns).set({ errorCode: "native_session_interrupted", resultJson: { providerFailure: {
+      schema: "paperclip.provider-failure.v1", provider: "claude", phase: "turn", category: "authentication", message: "Sign-in required", retryability: "requires_action",
+    } } }).where(eq(heartbeatRuns.id, f.sourceRunId));
+    const wake = vi.fn();
+    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.connection, wake);
+    try {
+      await service.save(companyId, f.userId, { provider: "anthropic", method: "api_key", ownership: "shared", name: "Repaired shared account",
+        connectionId: f.previous.connectionId, apiKey: "fixture", agentIds: [], allAgents: true }, "fixture-repaired-key");
+      expect(wake).toHaveBeenCalledTimes(1);
+      await service.setDefault(companyId, f.userId, f.current.grantId);
+      expect(wake).toHaveBeenCalledTimes(2);
+    } finally { unsubscribe(); }
+    await satisfiedConnectionIntentService(db).sweepPending();
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId));
+    expect(card).toMatchObject({ status: "expired", resolvedByUserId: null, result: { connectionId: f.previous.connectionId } });
+  });
+
+  it("resumes a second AI repair without treating an older retired card as the recovery owner", async () => {
+    const f = await staleRepairFixture("blocked");
+    const wakeup = vi.fn(async (_agentId, opts) => {
+      await db.insert(agentWakeupRequests).values({ companyId, agentId: f.id, source: "automation", status: "queued", idempotencyKey: opts.idempotencyKey });
+      return null;
+    });
+    const delivery = connectionIntentDeliveryService(db, { wakeup } as never);
+    await satisfiedConnectionIntentService(db).sweepPending();
+    await delivery.deliver(f.interactionId);
+    expect(wakeup).toHaveBeenCalledOnce();
+
+    await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, f.current.grantId));
+    const secondRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: secondRunId, companyId, agentId: f.id, status: "running",
+      responsibleUserId: f.userId, contextSnapshot: { issueId: f.issueId } });
+    const second = await connectionIntentService(db).request({ sub: f.id, company_id: companyId, run_id: secondRunId,
+      responsible_user_id: f.userId }, "anthropic", { purpose: "ai" });
+    expect(second.interactionId).toBeTruthy();
+    expect(second.interactionId).not.toBe(f.interactionId);
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "configuration_incomplete",
+      resultJson: { configurationIncomplete: { reason: "ai_connection_unavailable" } } }).where(eq(heartbeatRuns.id, secondRunId));
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, f.issueId));
+    await issueRecoveryActionService(db).upsertSourceScoped({ companyId, sourceIssueId: f.issueId,
+      kind: "configuration_validation", cause: "configuration_incomplete", fingerprint: `ai:${f.issueId}:second`,
+      nextAction: "Reconnect", ownerType: "board", evidence: { latestRunId: secondRunId } });
+    await service.save(companyId, f.userId, { provider: "anthropic", method: "api_key", ownership: "personal",
+      name: "Current personal account", connectionId: f.current.connectionId, apiKey: "fixture", allAgents: true, agentIds: [] }, "fixture-repaired-again");
+    await satisfiedConnectionIntentService(db).sweepPending();
+    await delivery.deliver(second.interactionId!);
+    expect(wakeup).toHaveBeenCalledTimes(2);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0].status).toBe("in_progress");
+    expect((await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, second.interactionId!)))[0].deliveredAt).not.toBeNull();
+    await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, f.current.grantId));
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBe("interaction");
+  });
+
+  it.each(["revoked", "not installed", "other responsible user", "setup request", "live source", "different failure", "inactive member", "other provider", "other company", "disabled"] as const)(
+    "keeps AI repair requests pending when recovery is not established: %s", async scenario => {
+      const f = await staleRepairFixture();
+      if (scenario === "revoked") await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, f.current.grantId));
+      if (scenario === "not installed") await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, f.current.connectionId));
+      if (scenario === "other responsible user") await db.update(issues).set({ responsibleUserId: "bob" }).where(eq(issues.id, f.issueId));
+      if (scenario === "setup request") await db.update(issueThreadInteractions).set({ payload: { version: 1, purpose: "ai", serviceSlug: "anthropic", serviceName: "Claude", requestingAgentId: f.id, requestingAgentName: "Stale repair agent", phase: "requested", agentSetup: true } }).where(eq(issueThreadInteractions.id, f.interactionId));
+      if (scenario === "live source") await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, f.sourceRunId));
+      if (scenario === "different failure") await db.update(heartbeatRuns).set({ errorCode: "workspace_unavailable", resultJson: {} }).where(eq(heartbeatRuns.id, f.sourceRunId));
+      if (scenario === "inactive member") await db.update(companyMemberships).set({ status: "inactive" }).where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, f.userId)));
+      if (scenario === "other provider") await db.update(issueThreadInteractions).set({ payload: { version: 1, purpose: "ai", serviceSlug: "openai", serviceName: "OpenAI", requestingAgentId: f.id, requestingAgentName: "Stale repair agent", phase: "requested" } }).where(eq(issueThreadInteractions.id, f.interactionId));
+      if (scenario === "other company") await db.update(heartbeatRuns).set({ companyId: otherCompanyId }).where(eq(heartbeatRuns.id, f.sourceRunId));
+      if (scenario === "disabled") await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, f.current.connectionId));
+      await satisfiedConnectionIntentService(db).sweepPending();
+      const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId));
+      expect(card.status).toBe("pending");
+      expect(await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, f.interactionId))).toEqual([]);
+    },
+  );
+
+  it.each(["newer failure", "different blocker", "closed task"] as const)("does not resume an obsolete AI recovery over a %s", async scenario => {
+    const f = await staleRepairFixture("blocked");
+    if (scenario === "newer failure") await db.insert(heartbeatRuns).values({ companyId, agentId: f.id, status: "failed",
+      contextSnapshot: { issueId: f.issueId }, createdAt: new Date(Date.now() + 1000) });
+    if (scenario === "different blocker") await db.update(issueRecoveryActions).set({ cause: "workspace_validation_failed" }).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    if (scenario === "closed task") await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.issueId));
+    const wakeup = vi.fn();
+    const delivery = connectionIntentDeliveryService(db, { wakeup } as never);
+    await delivery.sweepPending();
+    expect(wakeup).not.toHaveBeenCalledWith(f.id, expect.anything());
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(task.status).toBe(scenario === "closed task" ? "done" : "blocked");
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("pending");
+    expect(await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, f.interactionId))).toEqual([]);
+  });
+
+  it.each(["newer failure", "different blocker"] as const)("settles retired AI delivery when a %s arrives after retirement", async scenario => {
+    const f = await staleRepairFixture("blocked");
+    await satisfiedConnectionIntentService(db).sweepPending();
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("expired");
+    if (scenario === "newer failure") await db.insert(heartbeatRuns).values({ companyId, agentId: f.id, status: "failed",
+      contextSnapshot: { issueId: f.issueId }, createdAt: new Date(Date.now() + 1000) });
+    else await db.update(issueRecoveryActions).set({ cause: "workspace_validation_failed" }).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    const wakeup = vi.fn();
+    const delivery = connectionIntentDeliveryService(db, { wakeup } as never);
+    await delivery.deliver(f.interactionId);
+    expect((await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, f.interactionId)))[0].deliveredAt).not.toBeNull();
+    await delivery.deliver(f.interactionId);
+    expect(wakeup).not.toHaveBeenCalled();
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0].status).toBe("blocked");
+  });
+
+  it.each(["default", "agent binding", "install", "enable", "audience"] as const)("rechecks stale AI repair after %s transaction settlement", async repair => {
+    const f = await staleRepairFixture();
+    if (repair === "default") await db.delete(aiProviderDefaults).where(eq(aiProviderDefaults.userId, f.userId));
+    if (repair === "agent binding") await db.update(agents).set({ runtimeConfig: {} }).where(eq(agents.id, f.id));
+    if (repair === "install") await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, f.current.connectionId));
+    if (repair === "enable") await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, f.current.connectionId));
+    if (repair === "audience") {
+      await db.update(connectionGrants).set({ kind: "organization", subjectUserId: null }).where(eq(connectionGrants.id, f.current.grantId));
+      await db.update(agents).set({ runtimeConfig: { aiConnection: { ...binding, mode: "shared", ...f.current } } }).where(eq(agents.id, f.id));
+      await db.insert(connectionGrantMembers).values({ companyId, grantId: f.current.grantId, subjectType: "user", subjectId: "bob" });
+    }
+    const wake = vi.fn();
+    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.connection, wake);
+    const mutate = async (tx: Db) => {
+      if (repair === "default") await aiConnectionService(tx).setDefault(companyId, f.userId, f.current.grantId);
+      if (repair === "agent binding") await updateAgentConfigurationInTransaction(tx, f.id, { runtimeConfig: { aiConnection: binding } });
+      if (repair === "install") await toolAccessService(tx).putConnectionInstalls(f.current.connectionId, { installs: [{ targetType: "agent", targetId: f.id }] });
+      if (repair === "enable") await toolAccessService(tx).updateConnection(f.current.connectionId, { enabled: true });
+      if (repair === "audience") await toolAccessService(tx).replaceConnectionGrantMembers(f.current.connectionId, f.current.grantId, [f.userId]);
+    };
+    try {
+      await expect(db.transaction(async tx => {
+        await mutate(tx as unknown as Db);
+        expect(wake).not.toHaveBeenCalled();
+        throw new Error("Rollback repair");
+      })).rejects.toThrow("Rollback repair");
+      expect(wake).toHaveBeenCalledOnce();
+      await satisfiedConnectionIntentService(db).sweepPending();
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("pending");
+      wake.mockClear();
+      await db.transaction(async tx => {
+        await mutate(tx as unknown as Db);
+        expect(wake).not.toHaveBeenCalled();
+      });
+      expect(wake).toHaveBeenCalledOnce();
+      await satisfiedConnectionIntentService(db).sweepPending();
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("expired");
+    } finally { unsubscribe(); }
+  });
+
+  it("ignores a retired AI provider after an explicit provider change but preserves pending requests", async () => {
+    const f = await staleRepairFixture();
+    await satisfiedConnectionIntentService(db).sweepPending();
+    await db.update(agents).set({ adapterType: "gemini_local", runtimeConfig: { aiConnection: { provider: "google", method: "api_key", mode: "responsible_user" } } }).where(eq(agents.id, f.id));
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBeNull();
+    const intents = connectionIntentService(db);
+    expect(await intents.aiRequestHasSupersededProvider(companyId, f.id, "antigravity")).toBe(false);
+    await db.update(issueThreadInteractions).set({ status: "pending" }).where(eq(issueThreadInteractions.id, f.interactionId));
+    expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBe("interaction");
+  });
+
+  it.each(["question", "approval"] as const)("keeps a separate %s pending after automatic AI repair", async kind => {
+    const f = await staleRepairFixture();
+    if (kind === "question") await db.insert(issueThreadInteractions).values({ companyId, issueId: f.issueId,
+      kind: "ask_user_questions", status: "pending", addresseeUserId: f.userId, payload: { version: 1, questions: [] } });
+    else {
+      const [approval] = await db.insert(approvals).values({ companyId, type: "tool_action", status: "pending", payload: {} }).returning();
+      await db.insert(issueApprovals).values({ companyId, issueId: f.issueId, approvalId: approval.id });
+    }
+    const wakeup = vi.fn();
+    await connectionIntentDeliveryService(db, { wakeup } as never).sweepPending();
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("expired");
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBe(kind === "question" ? "interaction" : "approval");
+    expect(wakeup).not.toHaveBeenCalledWith(f.id, expect.anything());
+  });
+
+  it.each(["dismissed_question", "historical_question", "suggest_routine"] as const)(
+    "ignores %s when resuming after automatic AI repair",
+    async kind => {
+      const f = await staleRepairFixture();
+      const createdAt = new Date("2026-01-01T00:00:00.000Z");
+      if (kind === "dismissed_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          dismissedAt: new Date("2026-01-01T00:05:00.000Z"),
+          dismissedByUserId: f.userId,
+          payload: { version: 1, questions: [] },
+          createdAt,
+        });
+      } else if (kind === "historical_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, questions: [] },
+          createdAt,
+        });
+        await db.insert(issueComments).values({
+          companyId,
+          issueId: f.issueId,
+          authorUserId: f.userId,
+          authorType: "user",
+          body: "Go ahead.",
+          createdAt: new Date("2026-01-01T00:05:00.000Z"),
+        });
+      } else {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "suggest_routine",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, prompt: "Repeat this task weekly?" },
+          createdAt,
+        });
+      }
+      const wakeup = vi.fn();
+      await connectionIntentDeliveryService(db, { wakeup } as never).sweepPending();
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("expired");
+      const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBeNull();
+      expect(wakeup).toHaveBeenCalledWith(f.id, expect.anything());
+    },
+  );
+
+  it.each(["dismissed_question", "suggest_routine"] as const)(
+    "keeps an active question waiting when a %s is also present after automatic AI repair",
+    async inactiveKind => {
+      const f = await staleRepairFixture();
+      const createdAt = new Date("2026-01-01T00:00:00.000Z");
+      await db.insert(issueThreadInteractions).values({
+        companyId,
+        issueId: f.issueId,
+        kind: "ask_user_questions",
+        status: "pending",
+        addresseeUserId: f.userId,
+        effectiveResolverPolicySource: "requested",
+        payload: { version: 1, questions: [] },
+        createdAt,
+      });
+      if (inactiveKind === "dismissed_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          dismissedAt: new Date("2026-01-01T00:05:00.000Z"),
+          dismissedByUserId: f.userId,
+          payload: { version: 1, questions: [] },
+          createdAt,
+        });
+      } else {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "suggest_routine",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, prompt: "Repeat this task weekly?" },
+          createdAt,
+        });
+      }
+      const wakeup = vi.fn();
+      await connectionIntentDeliveryService(db, { wakeup } as never).sweepPending();
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("expired");
+      const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBe("interaction");
+      expect(wakeup).not.toHaveBeenCalledWith(f.id, expect.anything());
+      const [passive] = await db.execute<{ waiting: boolean }>(sql`
+        SELECT (${sql.raw(responseDrivenIssueWait("i"))}) IS TRUE AS waiting
+        FROM issues i
+        WHERE i.id = ${f.issueId} AND i.company_id = ${companyId}
+      `);
+      expect(passive?.waiting).toBe(true);
+    },
+  );
+
   it.each(["ai_connection_unavailable", "secret_binding_missing"].flatMap(reason =>
     ["restored", "newer failure", "different blocker", "revoked again", "closed task"].map(scenario => [reason, scenario]),
   ))(
@@ -3012,6 +3638,566 @@ describe("AI connection recovery delivery", () => {
         expect(issue.status).toBe(scenario === "closed task" ? "done" : "blocked");
       }
     }, 30000,
+  );
+
+  it.each([
+    "adopt",
+    "automatic",
+    "escalated_hold",
+    "encrypted_receipt",
+    "saved_stopped_pid",
+    "liveness_only",
+    "live_process_pid",
+    "manual_block",
+    "assignee_block",
+    "different_blocker",
+    "uncertain_action",
+    "replay_blocked_fence",
+    "unconfirmed_tool",
+    "unknown_api_receipt",
+    "retained_workspace_files",
+    "newer_failure",
+  ] as const)(
+    "recovers runtime native provider authentication blocks and dismisses the auth interruption banner (%s)",
+    async (mode) => {
+      const userId = `runtime-auth-${randomUUID()}`;
+      const runtimeAgentId = randomUUID();
+      const issueId = randomUUID();
+      const failedRunId = randomUUID();
+      const runStartedAt = new Date(Date.now() - 2_000);
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: userId,
+        status: "active",
+        membershipRole: "member",
+      });
+      await db.insert(agents).values({
+        id: runtimeAgentId,
+        companyId,
+        name: "Native Claude Agent",
+        status: "active",
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" },
+        runtimeConfig: mode === "adopt" ? {} : { aiConnection: { provider: "anthropic", method: "subscription", mode: "responsible_user" } },
+      });
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Recover blocked runtime authentication failure",
+        status: "blocked",
+        statusVersion: 2,
+        assigneeAgentId: runtimeAgentId,
+        responsibleUserId: userId,
+      });
+      const encryptedReceiptMaterial =
+        mode === "encrypted_receipt"
+          ? (await localEncryptedProvider.createSecret({
+              value: JSON.stringify({ ok: true, status: 201, outcome: "applied" }),
+            })).material
+          : undefined;
+      const deadPid = 2_000_000_001;
+      const recordedPid =
+        mode === "saved_stopped_pid"
+          ? deadPid
+          : mode === "live_process_pid"
+            ? process.pid
+            : null;
+      await db.insert(heartbeatRuns).values({
+        id: failedRunId,
+        companyId,
+        agentId: runtimeAgentId,
+        runtimeMode: "native",
+        nativeIssueId: issueId,
+        nativePhase: "terminal_failure",
+        status: "failed",
+        createdAt: runStartedAt,
+        startedAt: runStartedAt,
+        finishedAt: new Date(runStartedAt.getTime() + 500),
+        processPid: recordedPid,
+        processGroupId: recordedPid,
+        processStartedAt: recordedPid ? runStartedAt : null,
+        processHostHash: recordedPid ? currentProcessSpaceHash() : null,
+        livenessState: "blocked",
+        errorCode: "native_provider_terminal_failed",
+        error: "Not logged in · Please run /login",
+        responsibleUserId: userId,
+        contextSnapshot: {},
+        resultJson: {
+          providerFailure: {
+            schema: "paperclip.provider-failure.v1",
+            provider: "anthropic",
+            phase: "turn",
+            category: "authentication",
+            retryability: "requires_action",
+            message: "Not logged in",
+          },
+          ...(mode === "encrypted_receipt"
+            ? {
+                apiToolReceipts: {
+                  "call-1": {
+                    state: "completed",
+                    operationId: "op-encrypted-1",
+                    digest: "digest-1",
+                    encryptedResult: encryptedReceiptMaterial,
+                  },
+                },
+              }
+            : {}),
+          ...(mode === "unknown_api_receipt"
+            ? {
+                apiToolReceipts: {
+                  "call-1": {
+                    state: "completed",
+                    operationId: "op-unknown-1",
+                    digest: "digest-1",
+                    result: { ok: false, status: null, error: "api_outcome_unknown", outcome: "unknown" },
+                  },
+                },
+              }
+            : {}),
+          ...(mode === "retained_workspace_files"
+            ? {
+                workspaceRestoreFailure: "restore_failed",
+                workspaceRestoreRecovery: {
+                  schema: "paperclip.workspace-restore-recovery.v1",
+                },
+              }
+            : {}),
+        },
+      });
+      await db.insert(activityLog).values({
+        companyId,
+        actorType: "system",
+        actorId: mode === "assignee_block" ? "native-status-committer" : "heartbeat",
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: issueId,
+        runId: failedRunId,
+        details:
+          mode === "assignee_block"
+            ? {
+                toStatus: "blocked",
+                source: "native_status_decision",
+                reasonCode: "missing_requirements",
+              }
+            : {
+                status: "blocked",
+                _previous: { status: "in_progress" },
+              },
+      });
+      if (recordedPid) {
+        await appendHeartbeatRunEvent(db, {
+          companyId,
+          runId: failedRunId,
+          agentId: runtimeAgentId,
+          eventType: PROCESS_IDENTITY_RECORDED,
+          payload: {
+            targetKind: "local",
+            hostname: os.hostname(),
+            processPid: recordedPid,
+            processGroupId: recordedPid,
+            processStartedAt: runStartedAt.toISOString(),
+          },
+        });
+      }
+      if (mode === "unconfirmed_tool") {
+        await db.insert(toolInvocations).values({
+          companyId,
+          runId: failedRunId,
+          issueId,
+          agentId: runtimeAgentId,
+          toolName: "github.create_issue",
+          riskLevel: "write",
+          status: "pending",
+        });
+      }
+      await db.insert(nativeRunFinalizations).values({
+        runId: failedRunId,
+        companyId,
+        issueId,
+        phase: "terminal_failure",
+        recoveryState: "blocked",
+        failureCode: "native_provider_terminal_failed",
+        failureDetail: { message: "Not logged in" },
+        attempt: 1,
+        controllerGeneration: 1,
+      });
+      if (mode !== "liveness_only") {
+        const recoveryCause =
+          mode === "different_blocker"
+            ? "workspace_validation_failed"
+            : mode === "uncertain_action"
+              ? "uncertain_external_action"
+              : "native_provider_terminal_failed";
+        if (mode === "replay_blocked_fence") {
+          await db.insert(issueRecoveryActions).values({
+            companyId,
+            sourceIssueId: issueId,
+            kind: "active_run_watchdog",
+            status: "resolved",
+            outcome: "handed_back",
+            resolvedAt: new Date(runStartedAt.getTime() + 600),
+            ownerType: "board",
+            returnOwnerAgentId: runtimeAgentId,
+            cause: "native_provider_terminal_failed",
+            fingerprint: `native-auth-retained-fence:${failedRunId}`,
+            nextAction: "Reconcile action outcomes before replaying.",
+            evidence: {
+              runId: failedRunId,
+              automaticRecovery: { policy: "preserve_without_replay_v1", replay: "blocked", runId: failedRunId },
+            },
+          });
+        }
+        const createdAction = await issueRecoveryActionService(db).upsertSourceScoped({
+          companyId,
+          sourceIssueId: issueId,
+          kind: "active_run_watchdog",
+          ownerType: "board",
+          returnOwnerAgentId: runtimeAgentId,
+          cause: recoveryCause,
+          fingerprint: `native-auth:${failedRunId}`,
+          nextAction: "Sign in to Claude",
+          evidence: {
+            runId: failedRunId,
+            nativeFailureBlock: { runId: failedRunId, statusVersion: 2 },
+          },
+        });
+        if (mode === "escalated_hold") {
+          await db
+            .update(issueRecoveryActions)
+            .set({ status: "escalated" })
+            .where(eq(issueRecoveryActions.id, createdAction.id));
+        }
+      }
+
+      const intents = connectionIntentService(db);
+      const card = await intents.requestForRunAuthFailure(failedRunId);
+      expect(card?.interactionId).toBeTruthy();
+
+      const [blockedBefore] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(await taskInterruptionPresentation(db, blockedBefore!)).toMatchObject({
+        responsibility: "user",
+        state: "waiting_for_user",
+        userAction: "reconnect",
+        providerFailure: expect.objectContaining({
+          provider: "anthropic",
+          category: "authentication",
+          message: "Not logged in",
+        }),
+      });
+
+      const account = await service.save(
+        companyId,
+        userId,
+        {
+          provider: "anthropic",
+          method: "subscription",
+          ownership: "personal",
+          name: `Claude subscription ${mode}`,
+          apiKey: "fixture-oauth-token",
+          agentIds: mode === "adopt" ? [] : [runtimeAgentId],
+          allAgents: false,
+        },
+        `fixture-token-${mode}`,
+      );
+      await service.setDefault(companyId, userId, account.grantId);
+
+      if (mode === "manual_block") {
+        await issueService(db).update(issueId, { status: "in_progress", actorUserId: userId });
+        await issueService(db).update(issueId, { status: "blocked", actorUserId: userId });
+        await db.insert(activityLog).values({
+          companyId,
+          actorType: "user",
+          actorId: userId,
+          action: "issue.updated",
+          entityType: "issue",
+          entityId: issueId,
+          details: { status: "blocked", _previous: { status: "in_progress" } },
+        });
+      }
+      if (mode === "newer_failure") {
+        await db.insert(heartbeatRuns).values({
+          companyId,
+          agentId: runtimeAgentId,
+          runtimeMode: "native",
+          nativeIssueId: issueId,
+          status: "failed",
+          finishedAt: new Date(Date.now() + 1_000),
+          createdAt: new Date(Date.now() + 1_000),
+          errorCode: "workspace_unavailable",
+          contextSnapshot: {},
+        });
+      }
+
+      if (mode === "automatic") {
+        await satisfiedConnectionIntentService(db).sweepPending();
+      } else {
+        const [agentRow] = await db.select().from(agents).where(eq(agents.id, runtimeAgentId));
+        await intents.complete(card!.interactionId!, account.connectionId, userId, {
+          ...(mode === "adopt"
+            ? {
+                validatedAdoption: {
+                  agentUpdatedAt: agentRow!.updatedAt,
+                  binding: { provider: "anthropic", method: "subscription", mode: "responsible_user" },
+                },
+              }
+            : {}),
+        });
+      }
+
+      if (mode !== "newer_failure") {
+        const [beforeDeliverIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+        const beforeDeliverInterruption = await taskInterruptionPresentation(db, beforeDeliverIssue!);
+        if (
+          mode === "retained_workspace_files"
+          || mode === "uncertain_action"
+          || mode === "different_blocker"
+          || mode === "replay_blocked_fence"
+        ) {
+          expect(beforeDeliverInterruption).toMatchObject({
+            responsibility: "system",
+            state: "failed",
+            userAction: null,
+          });
+          expect(beforeDeliverInterruption?.providerFailure).toBeUndefined();
+        } else {
+          expect(beforeDeliverInterruption).toMatchObject({
+            responsibility: "system",
+            state: "resolved",
+            canRetry: false,
+            userAction: null,
+          });
+          expect(beforeDeliverInterruption?.providerFailure).toBeUndefined();
+        }
+      }
+
+      const wakeup = vi.fn(async (_agentId, opts) => {
+        await db.insert(agentWakeupRequests).values({
+          companyId,
+          agentId: runtimeAgentId,
+          source: "automation",
+          status: "queued",
+          idempotencyKey: opts.idempotencyKey,
+        });
+        return null;
+      });
+      const delivery = connectionIntentDeliveryService(db, { wakeup } as never);
+      await delivery.deliver(card!.interactionId!);
+
+      const [afterIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      if (
+        mode === "adopt"
+        || mode === "automatic"
+        || mode === "escalated_hold"
+        || mode === "encrypted_receipt"
+        || mode === "saved_stopped_pid"
+        || mode === "liveness_only"
+      ) {
+        expect(afterIssue!.status).toBe("in_progress");
+        const remainingOpen = await db
+          .select({ id: issueRecoveryActions.id })
+          .from(issueRecoveryActions)
+          .where(and(
+            eq(issueRecoveryActions.companyId, companyId),
+            eq(issueRecoveryActions.sourceIssueId, issueId),
+            sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+          ));
+        expect(remainingOpen).toHaveLength(0);
+        const [finalization] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, failedRunId));
+        expect(finalization?.failureDetail).toMatchObject({ replacementDenied: "ai_connection_restored" });
+        expect(wakeup).toHaveBeenCalledTimes(1);
+        expect(wakeup).toHaveBeenCalledWith(
+          runtimeAgentId,
+          expect.objectContaining({
+            contextSnapshot: expect.objectContaining({
+              issueId,
+              interactionId: card!.interactionId,
+              forceFreshSession: true,
+            }),
+          }),
+        );
+      } else {
+        expect(afterIssue!.status).toBe("blocked");
+        expect(wakeup).not.toHaveBeenCalled();
+        if (mode !== "newer_failure") {
+          const afterInterruption = await taskInterruptionPresentation(db, afterIssue!);
+          expect(afterInterruption).toMatchObject({
+            responsibility: "system",
+            state: "failed",
+            userAction: null,
+          });
+          expect(afterInterruption?.providerFailure).toBeUndefined();
+        }
+        if (mode === "replay_blocked_fence") {
+          const [fencedAction] = await db
+            .select()
+            .from(issueRecoveryActions)
+            .where(and(
+              eq(issueRecoveryActions.companyId, companyId),
+              eq(issueRecoveryActions.sourceIssueId, issueId),
+              eq(issueRecoveryActions.fingerprint, `native-auth-retained-fence:${failedRunId}`),
+            ));
+          expect(fencedAction?.evidence).toMatchObject({
+            automaticRecovery: { replay: "blocked" },
+          });
+        }
+      }
+    },
+    30000,
+  );
+
+  it(
+    "keeps an unanswered question waiting for the user when an accepted AI connection card clears an old resolved restore hold",
+    async () => {
+      const userId = `runtime-auth-question-${randomUUID()}`;
+      const runtimeAgentId = randomUUID();
+      const issueId = randomUUID();
+      const priorRunId = randomUUID();
+      const failedRunId = randomUUID();
+      const runStartedAt = new Date(Date.now() - 2_000);
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: userId,
+        status: "active",
+        membershipRole: "member",
+      });
+      await db.insert(agents).values({
+        id: runtimeAgentId,
+        companyId,
+        name: "Native Claude Question Agent",
+        status: "active",
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" },
+        runtimeConfig: { aiConnection: { provider: "anthropic", method: "subscription", mode: "responsible_user" } },
+      });
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Preserve unanswered question after AI sign-in",
+        status: "in_progress",
+        statusVersion: 2,
+        assigneeAgentId: runtimeAgentId,
+        responsibleUserId: userId,
+      });
+      await db.insert(issueRecoveryActions).values({
+        companyId,
+        sourceIssueId: issueId,
+        kind: "active_run_watchdog",
+        status: "resolved",
+        outcome: "handed_back",
+        resolvedAt: new Date(runStartedAt.getTime() - 1_000),
+        ownerType: "board",
+        returnOwnerAgentId: runtimeAgentId,
+        cause: "workspace_restore_failed",
+        fingerprint: `resolved-restore-hold:${priorRunId}`,
+        nextAction: "Workspace files were already recovered.",
+        evidence: {
+          runId: priorRunId,
+          workspaceRestoreRecovery: {
+            schema: "paperclip.workspace-restore-recovery.v1",
+            status: "recovered",
+            recoveredAt: new Date(runStartedAt.getTime() - 1_000).toISOString(),
+          },
+        },
+      });
+      await db.insert(heartbeatRuns).values({
+        id: failedRunId,
+        companyId,
+        agentId: runtimeAgentId,
+        runtimeMode: "native",
+        nativeIssueId: issueId,
+        nativePhase: "terminal_failure",
+        status: "failed",
+        createdAt: runStartedAt,
+        startedAt: runStartedAt,
+        finishedAt: new Date(runStartedAt.getTime() + 500),
+        livenessState: "blocked",
+        errorCode: "native_provider_terminal_failed",
+        error: "Not logged in · Please run /login",
+        responsibleUserId: userId,
+        contextSnapshot: {},
+        resultJson: {
+          providerFailure: {
+            schema: "paperclip.provider-failure.v1",
+            provider: "anthropic",
+            phase: "turn",
+            category: "authentication",
+            retryability: "requires_action",
+            message: "Not logged in",
+          },
+        },
+      });
+      const [questionRow] = await db
+        .insert(issueThreadInteractions)
+        .values({
+          companyId,
+          issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          continuationPolicy: "wake_assignee",
+          payload: {
+            version: 1,
+            supersedeOnUserComment: false,
+            questions: [
+              {
+                id: "scope",
+                prompt: "Choose the scope",
+                selectionMode: "single",
+                required: true,
+                options: [
+                  { id: "small", label: "Small" },
+                  { id: "full", label: "Full" },
+                ],
+              },
+            ],
+          },
+        })
+        .returning();
+
+      const intents = connectionIntentService(db);
+      const card = await intents.requestForRunAuthFailure(failedRunId);
+      expect(card?.interactionId).toBeTruthy();
+      const account = await service.save(
+        companyId,
+        userId,
+        {
+          provider: "anthropic",
+          method: "subscription",
+          ownership: "personal",
+          name: "Claude subscription question gate",
+          apiKey: "fixture-oauth-token",
+          agentIds: [runtimeAgentId],
+          allAgents: false,
+        },
+        "fixture-token-question",
+      );
+      await intents.complete(card!.interactionId!, account.connectionId, userId);
+
+      const [currentIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const withPendingQuestion = await taskInterruptionPresentation(db, currentIssue!);
+      expect(withPendingQuestion).toMatchObject({
+        responsibility: "user",
+        state: "waiting_for_user",
+        userAction: "question",
+      });
+      expect(withPendingQuestion?.providerFailure).toBeUndefined();
+
+      await db
+        .update(issueThreadInteractions)
+        .set({ status: "accepted" })
+        .where(eq(issueThreadInteractions.id, questionRow!.id));
+      const afterQuestionAnswered = await taskInterruptionPresentation(db, currentIssue!);
+      expect(afterQuestionAnswered).toMatchObject({
+        responsibility: "system",
+        state: "resolved",
+        canRetry: false,
+        userAction: null,
+      });
+      expect(afterQuestionAnswered?.providerFailure).toBeUndefined();
+    },
+    30000,
   );
 });
 

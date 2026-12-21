@@ -1,3 +1,4 @@
+import { assertSupportSessionMayMintCredentials } from "../../cloud-support-session.js";
 import { notifyChatCompanyAuthorityChange } from "../../chat-run-milestone-notifications.js";
 import { chatIdentityLinks, chatExternalPrincipals, companyMemberships, toolConnections, type Db } from "@paperclipai/db";
 import { and, eq, ne, sql } from "drizzle-orm";
@@ -33,6 +34,7 @@ export function createSlackSetupServices(db: Db, options: SetupServicesOptions) 
     configureWithCredentialLease, createLinkIntent, getPublicBaseUrl, getWebhookPublicBaseUrl, fetchImpl,
     scheduleMessageProcessing, renderSlackAvatar, slackManaged } = options;
   const linkSlackAccount: SlackSetupOptions["linkInstaller"] = async (endpointId, user, actor, lease) => {
+    assertSupportSessionMayMintCredentials(actor.requester);
     const record = await endpointRecord(endpointId);
     if (!record || record.endpoint.provider !== "slack" || record.endpoint.providerAccountId !== user.team_id) throw conflict("Slack setup changed");
     const { principal } = await ensurePrincipal(record.endpoint, {
@@ -42,9 +44,9 @@ export function createSlackSetupServices(db: Db, options: SetupServicesOptions) 
     await db.transaction(async tx => {
       await lease.assertOwned(tx);
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`chat-identity:${record.endpoint.companyId}:${principal.id}`}, 0))`);
-      const membership = (await tx.select().from(companyMemberships).where(and(eq(companyMemberships.companyId, record.endpoint.companyId), eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, actor.userId))).for("update"))[0];
-      if (membership?.status !== "active" || membership.membershipRole === "viewer") throw forbidden("The signed-in Paperclip account cannot use this connection");
       const links = await tx.select().from(chatIdentityLinks).where(and(eq(chatIdentityLinks.companyId, record.endpoint.companyId), eq(chatIdentityLinks.principalId, principal.id))).for("update");
+      const membership = (await tx.select().from(companyMemberships).where(and(eq(companyMemberships.companyId, record.endpoint.companyId), eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, actor.userId))).for("share"))[0];
+      if (membership?.status !== "active" || membership.membershipRole === "viewer") throw forbidden("The signed-in Paperclip account cannot use this connection");
       if (links.some(link => link.status === "linked" && link.paperclipUserId !== actor.userId) || links.some(link => link.endpointId === endpointId && link.status === "revoked")) throw conflict("This Slack account has an existing link", { code: "chat_identity_link_conflict" });
       if (links.some(link => link.endpointId === endpointId && link.status === "linked")) return;
       await notifyChatCompanyAuthorityChange(tx, { companyId: record.endpoint.companyId });
@@ -92,7 +94,7 @@ export function createSlackSetupServices(db: Db, options: SetupServicesOptions) 
       if (!record) throw notFound("Chat endpoint not found");
       return configureWithCredentialLease(endpointId, {
         action: record.endpoint.botExternalId ? "reconnect" : "configure", credentials,
-      }, lease, actor.userId);
+      }, lease, actor.userId, undefined, actor.requester);
     },
   });
   const { verifySlackRequestUrl } = createSlackCallbackVerification(db, { resolveCredentialRefs, getWebhookPublicBaseUrl, scheduleMessageProcessing, slackRegistration });
@@ -118,5 +120,5 @@ export function createSlackSetupServices(db: Db, options: SetupServicesOptions) 
     },
     createLinkIntent,
   });
-  return { slackRegistration, verifySlackRequestUrl, sendSlackTestMessage };
+  return { slackRegistration, verifySlackRequestUrl, sendSlackTestMessage, linkSlackAccount };
 }

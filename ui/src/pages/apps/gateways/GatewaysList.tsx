@@ -1,3 +1,5 @@
+import { ToolbarSearch } from "@/components/ToolbarSearch";
+import { uiRefresh } from "@/lib/ui-refresh";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Search } from "lucide-react";
@@ -8,7 +10,6 @@ import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useToast } from "@/context/ToastContext";
 import { queryKeys } from "@/lib/queryKeys";
 import { toolsApi } from "@/api/tools";
-import { agentsApi } from "@/api/agents";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -28,6 +29,7 @@ import {
   latestTokenActivity,
 } from "./gateway-helpers";
 import { describeError } from "@/api/errors";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 
 export function GatewaysList() {
@@ -41,7 +43,7 @@ export function GatewaysList() {
 
   useEffect(() => {
     setBreadcrumbs([
-      { label: "Connectors", href: "/apps" },
+      { label: "Plugins", href: "/apps" },
       { label: "Gateways" },
     ]);
     return () => setBreadcrumbs([]);
@@ -51,30 +53,38 @@ export function GatewaysList() {
     queryKey: gatewaysQueryKey(selectedCompanyId ?? "__none__"),
     queryFn: () => toolsApi.listGateways(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const profilesQuery = useQuery({
     queryKey: queryKeys.tools.profiles(selectedCompanyId ?? "__none__"),
     queryFn: () => toolsApi.listProfiles(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const connectionsQuery = useQuery({
     queryKey: queryKeys.tools.connections(selectedCompanyId ?? "__none__"),
     queryFn: () => toolsApi.listConnections(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const applicationsQuery = useQuery({
     queryKey: queryKeys.tools.applications(selectedCompanyId ?? "__none__"),
     queryFn: () => toolsApi.listApplications(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId ?? "__none__"),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId,
   });
   const projectsQuery = useQuery({
-    ...companyProjectsQuery(selectedCompanyId ?? "__none__"),
+    ...companyProjectsQuery(selectedCompanyId ?? "__none__", { includeArchived: true }),
     enabled: !!selectedCompanyId,
+    refetchOnWindowFocus: false,
   });
   const gatewaysView = useQueryView(gatewaysQuery);
 
@@ -159,16 +169,20 @@ export function GatewaysList() {
       ) : (
         <div className="space-y-4 pt-1">
           <div data-canonical-toolbar="gateways" role="toolbar" aria-label="Gateway controls" className="flex flex-wrap items-center justify-between gap-3">
-            <div className="relative w-full max-w-sm">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                placeholder="Search by name, app, or owner"
-                className="pl-9"
-                aria-label="Search gateways"
-              />
-            </div>
+            {uiRefresh ? (
+              <ToolbarSearch query={search} onQueryChange={setSearch} label="Search gateways" placeholder="Search by name, app, or owner" />
+            ) : (
+              <div className="relative w-full max-w-sm">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                  placeholder="Search by name, app, or owner"
+                  className="pl-9"
+                  aria-label="Search gateways"
+                />
+              </div>
+            )}
             <Button data-toolbar-primary className="ml-auto" onClick={() => setCreating(true)}>
               <Plus className="mr-1.5 h-4 w-4" />
               New gateway

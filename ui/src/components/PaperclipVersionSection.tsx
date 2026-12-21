@@ -19,17 +19,18 @@ import { copyTextToClipboard } from "@/lib/clipboard";
 import { queryKeys } from "@/lib/queryKeys";
 
 const updateGuide = "https://docs.paperclip.ing/how-to/update-paperclip/";
+const foregroundRestart = "If you run Paperclip in the foreground, stop it after updating and start it again with paperclipai run using the same options.";
 const updateMethods = [
   {
     id: "managed",
     label: "Managed CLI (npm)",
-    instruction: "Run on the Paperclip host. On Windows with WSL 2, run it inside the same Linux distribution as Paperclip.",
+    instruction: "Run on the Paperclip host. On Windows with WSL 2, run it inside the same Linux distribution as Paperclip. " + foregroundRestart,
     command: "paperclipai update --latest",
   },
   {
     id: "managed-git",
     label: "Managed CLI (Git)",
-    instruction: "Update the configured Git ref on the Paperclip host. The command keeps the same ref instead of switching to the npm release. A pinned commit or unchanged tag stays on its current build.",
+    instruction: "Update the configured Git ref on the Paperclip host. The command keeps the same ref instead of switching to the npm release. A pinned commit or unchanged tag stays on its current build. " + foregroundRestart,
     command: "paperclipai update",
   },
   {

@@ -24,10 +24,11 @@ async function fixture() {
     mountIdentity: { dev: m.dev, ino: m.ino }, instanceIdentity: { dev: i.dev, ino: i.ino },
     createdFrom: { deploymentId: randomUUID(), commit: "c".repeat(40), providerWitnessSha256: "d".repeat(64) }, createdAt: new Date().toISOString() };
   const bytes = Buffer.from(JSON.stringify(anchor)); await writeFile(anchorPath, bytes, { mode: 0o600 });
+  const observedAt = Date.now();
   const witness: ReviewedOriginalHarnessVolumeWitness = { projectId, serviceId, environmentId, volumeId, volumeInstanceId: anchor.volumeInstanceId,
     mountPath: root, currentDeploymentId: deploymentId, currentCommit: "a".repeat(40), currentMountIdentity: { dev: m.dev, ino: m.ino },
-    currentInstanceIdentity: { dev: i.dev, ino: i.ino }, observedAt: new Date().toISOString(),
-    expiresAt: new Date(Date.now() + 120_000).toISOString(), anchorSha256: createHash("sha256").update(bytes).digest("hex"), providerWitnessSha256: "e".repeat(64) };
+    currentInstanceIdentity: { dev: i.dev, ino: i.ino }, observedAt: new Date(observedAt).toISOString(),
+    expiresAt: new Date(observedAt + 120_000).toISOString(), anchorSha256: createHash("sha256").update(bytes).digest("hex"), providerWitnessSha256: "e".repeat(64) };
   return { root, anchorPath, anchor, witness };
 }
 
@@ -37,6 +38,17 @@ it("requires the positive original-volume anchor and permits a later normal depl
   await expect(assertOriginalHarnessVolumeSource(capability)).resolves.toBeUndefined();
   expect(capability.fingerprint).toMatch(/^[a-f0-9]{64}$/);
   await expect(assertOriginalHarnessVolumeSource({ fingerprint: capability.fingerprint } as never)).rejects.toThrow("native_harness_original_volume_required");
+});
+it("accepts a fixture witness when timestamp reads cross a millisecond", async () => {
+  const now = Date.UTC(2099, 0, 1);
+  vi.useFakeTimers({ toFake: ["Date"], now });
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now + 1);
+  try {
+    const { witness } = await fixture();
+    await expect(verifyOriginalHarnessVolumeSource(witness)).resolves.toBeDefined();
+  } finally {
+    clock.mockRestore();
+  }
 });
 it.each(["expired", "future", "wrong-deployment", "missing-volume", "wrong-mount", "external-state", "changed-anchor", "public-anchor", "symlink-anchor"])("refuses %s", async control => {
   const { root, witness, anchorPath } = await fixture();

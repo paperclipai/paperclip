@@ -33,6 +33,7 @@ export const ISSUE_WRITE_DENIAL_CODES = [
   "issue_status_change_live_run",
   "cross_issue_influence_cap_exceeded",
   "cross_issue_influence_run_context_required",
+  "issue_write_run_context_unavailable",
   "issue_write_attribution_spoof_rejected",
 ] as const;
 
@@ -140,9 +141,9 @@ export function describeIssueWriteDenial(
           `read. ${issue} is not visible to ${actor}, so its comment, update, child, and ` +
           `assignment channels are all closed — the wall is visibility, not the write itself.`,
         whoCanAct:
-          `${assignee}, and any agent or board member the task is visible to.`,
+          `${assignee}, and any agent or user the task is visible to.`,
         sanctionedPath:
-          `Ask the board to widen visibility for ${actor}.`,
+          `Ask a user to widen visibility for ${actor}.`,
       };
 
     case "issue_write_actor_class_excluded":
@@ -157,7 +158,7 @@ export function describeIssueWriteDenial(
           `skill-test, and task-bridge scopes keep their existing tight walls, so ` +
           `${actor} cannot write to ${issue} no matter who it acts for.`,
         whoCanAct:
-          `A standard-trust agent in this company, or a board member.`,
+          `A standard-trust agent in this company, or a user.`,
         sanctionedPath:
           `Report the request upward and let a standard-trust agent make the write — ` +
           `actor-class scope cannot be widened per task.`,
@@ -193,7 +194,7 @@ export function describeIssueWriteDenial(
         boundary: "Responsible-user availability",
         title: unavailable.title,
         description: `${unavailable.description} The write to ${issue} was refused for that reason.`,
-        whoCanAct: `A board member, or ${actor} once it has an active responsible user.`,
+        whoCanAct: `A user, or ${actor} once it has an active responsible user.`,
         sanctionedPath: unavailable.recommendedAction,
       };
     }
@@ -232,7 +233,7 @@ export function describeIssueWriteDenial(
           `going with no task bound to it. Agents cannot stop or interrupt another ` +
           `agent's run, so this status change is refused.`,
         whoCanAct:
-          `A board user, or the run of ${assignee} that holds the lock.`,
+          `A user, or the run of ${assignee} that holds the lock.`,
         sanctionedPath:
           `This refusal is final: do not retry with another status, assignee or route. ` +
           `Reply now and send the person to ${taskLink}. To stop the live run they use its ` +
@@ -271,7 +272,7 @@ export function describeIssueWriteDenial(
         status: 403,
         tone: "boundary",
         boundary: "Heartbeat run context",
-        title: "Cross-issue writes need a run to attribute them to",
+        title: "Issue writes need a run to attribute them to",
         description:
           `Every agent comment and task update is attributed to a heartbeat run so the ` +
           `cross-issue cap can be counted and the audit trail can name who acted for whom. ` +
@@ -279,8 +280,27 @@ export function describeIssueWriteDenial(
         whoCanAct: `${actor}, once the request carries its own run id.`,
         sanctionedPath:
           `Send the \`X-Paperclip-Run-Id\` header with your current run (\`$PAPERCLIP_RUN_ID\`) ` +
-          `and retry.`,
+          `and retry once. If the header was already present, check \`GET /api/heartbeat-runs/$PAPERCLIP_RUN_ID\` and report the denial.`,
 
+      };
+
+    case "issue_write_run_context_unavailable":
+      return {
+        code,
+        status: 403,
+        tone: "boundary",
+        boundary: "Heartbeat run attribution",
+        title: "The issue write could not be attributed to this run",
+        description:
+          `The supplied run id did not identify a registered heartbeat run owned by ${actor} ` +
+          `in this company. This issue write cannot proceed without that attribution.`,
+        whoCanAct: `${actor}, after its heartbeat run is available to the control plane.`,
+        sanctionedPath:
+          `Check \`GET /api/heartbeat-runs/$PAPERCLIP_RUN_ID\` with the current run credential. ` +
+          `Stop affected issue writes and report this denial and the lookup result. The supplied run ` +
+          `must be registered in this company and owned by ${actor}; a 403 or 404 from the lookup ` +
+          `alone does not prove missing registration. Do not create a different run id or retry ` +
+          `this write under another identity.`,
       };
 
     case "issue_write_attribution_spoof_rejected":

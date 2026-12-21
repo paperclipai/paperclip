@@ -25,6 +25,62 @@ export function pluginTaskResumeRefused(reason: PluginTaskResumeRefusal) {
   return new Error(`Plugin Runner retained session is not authorized (reason: ${reason})`);
 }
 
+const PLUGIN_RESUME_REFUSAL_PERMANENT: Record<PluginTaskResumeRefusal, boolean> = {
+  predecessor_candidate_missing: true,
+  predecessor_candidate_ambiguous: true,
+  predecessor_task_missing: true,
+  identity_mismatch: true,
+  provider_mismatch: true,
+  scope_mismatch: true,
+  resume_task_mismatch: true,
+  next_task_missing: true,
+  same_provider_task: true,
+  predecessor_run_active: false,
+  predecessor_not_stopped: false,
+  checkpoint_status_unconfirmed: false,
+  next_lease_inactive: false,
+  next_run_not_running: false,
+  next_lease_missing: false,
+};
+
+const PLUGIN_RESUME_REFUSAL_PATTERN = /\bPlugin Runner retained session is not authorized \(reason:\s*([a-z0-9_]+)\)/gi;
+
+/**
+ * Classifies a `pluginTaskResumeRefused(reason)` error (including wrapped messages and
+ * `cause`/`AggregateError` chains) as `"permanent"` when the refusal reflects deterministic
+ * persisted lease/identity state, or `"transient"` for state-transition refusals such as
+ * `checkpoint_status_unconfirmed`. Unreasoned messages return `null`.
+ */
+export function classifyPluginTaskResumeRefusal(
+  error: unknown,
+  depth = 0,
+): "permanent" | "transient" | null {
+  if (!error || depth > 5) return null;
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  let foundTransient = false;
+  for (const match of message.matchAll(PLUGIN_RESUME_REFUSAL_PATTERN)) {
+    const reason = match[1]?.toLowerCase() as PluginTaskResumeRefusal | undefined;
+    if (reason && Object.hasOwn(PLUGIN_RESUME_REFUSAL_PERMANENT, reason)) {
+      if (PLUGIN_RESUME_REFUSAL_PERMANENT[reason]) return "permanent";
+      foundTransient = true;
+    }
+  }
+  if (typeof error === "object") {
+    const value = error as Record<string, unknown>;
+    const nested = classifyPluginTaskResumeRefusal(value.cause, depth + 1);
+    if (nested === "permanent") return "permanent";
+    if (nested === "transient") foundTransient = true;
+    if (Array.isArray(value.errors)) {
+      for (const item of value.errors.slice(0, 3)) {
+        const branch = classifyPluginTaskResumeRefusal(item, depth + 1);
+        if (branch === "permanent") return "permanent";
+        if (branch === "transient") foundTransient = true;
+      }
+    }
+  }
+  return foundTransient ? "transient" : null;
+}
+
 type ResumeRow = { lease: typeof environmentLeases.$inferSelect; run: typeof heartbeatRuns.$inferSelect };
 type PriorIdentity = { runnerInstanceId: string; environmentLeaseId: string; runId: string; normalizedSessionId: string };
 
@@ -71,11 +127,8 @@ export async function resolvePluginTaskResume(db: Db, input: {
   // A retained PRP lease is logical; later provider tasks have different physical lease IDs.
   const candidates = rows.filter(row => {
     const identity = row.lease.metadata?.runnerTaskIdentity as Record<string, unknown> | undefined;
-    const consumer = row.lease.metadata?.runnerTaskSourceConsumer as { leaseId?: unknown; runId?: unknown; resumeFrom?: unknown } | null | undefined;
     return row.lease.id !== input.leaseId && row.run.id === input.priorIdentity.runId &&
       row.lease.metadata?.portableTaskSuccessor === undefined &&
-      (!Object.hasOwn(row.lease.metadata ?? {}, "runnerTaskSourceConsumer") ||
-        consumer?.leaseId === input.leaseId && consumer.runId === next?.run.id && consumer.resumeFrom === row.lease.providerLeaseId) &&
       (input.inspectCheckpoint || row.lease.metadata?.runnerTaskSessionRetained === true) &&
       identity?.runnerId === input.priorIdentity.runnerInstanceId && identity.leaseId === input.priorIdentity.environmentLeaseId &&
       identity.sessionId === input.priorIdentity.normalizedSessionId && identity.runId === input.priorIdentity.runId &&

@@ -2,7 +2,6 @@ import { statusCardEvaluationService, registerStatusCardEvaluationWork } from ".
 import { attentionRetentionService } from "../services/attention-retention.js";
 import { routineExecutionStatusService } from "../services/routine-run-status.js";
 import { nativeHarnessBackupExpirationService } from "../services/native-runtime/native-harness-backup-expiration.js";
-import { skillVersionRetentionService } from "../services/skill-version-retention.js";
 import { approvalQueueSeedingService } from "../services/approval-queue-seeding-work.js";
 import { joinRequestRetentionService } from "../services/join-request-retention.js";
 import { approvalRetentionService } from "../services/approval-retention.js";
@@ -89,8 +88,6 @@ const ORIGINAL_PAPERCLIP_LISTEN_HOST = process.env.PAPERCLIP_LISTEN_HOST;
 const ORIGINAL_PAPERCLIP_LISTEN_PORT = process.env.PAPERCLIP_LISTEN_PORT;
 
 const {
-  caseHandoffDeliveryServiceFactoryMock,
-  caseHandoffDeliveryServiceMock,
   completionSweepMock,
   createAppMock,
   createBetterAuthInstanceMock,
@@ -117,11 +114,6 @@ const {
   routineServiceFactoryMock,
   routineServiceMock,
 } = vi.hoisted(() => {
-  const caseHandoffDeliveryServiceMock = {
-    hasPending: vi.fn(async () => false),
-    sweepPending: vi.fn(async (_signal?: AbortSignal) => undefined),
-  };
-  const caseHandoffDeliveryServiceFactoryMock = vi.fn(() => caseHandoffDeliveryServiceMock);
   const completionSweepMock = vi.fn(async () => undefined);
   const deliveryWorkErrors: Array<{ queue: string; error: unknown }> = [];
   const deliveryWorkRegisterMock = vi.fn((queue: string, task: {
@@ -314,8 +306,6 @@ const {
   const loadConfigMock = vi.fn();
 
   return {
-    caseHandoffDeliveryServiceFactoryMock,
-    caseHandoffDeliveryServiceMock,
     completionSweepMock,
     createAppMock,
     createBetterAuthInstanceMock,
@@ -387,7 +377,8 @@ function buildTestConfig(overrides: Record<string, unknown> = {}) {
   };
 }
 
-vi.mock("node:http", () => ({
+vi.mock("node:http", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:http")>()),
   createServer: vi.fn(() => fakeServer),
 }));
 
@@ -431,7 +422,8 @@ vi.mock("../services/skill-source-sync.js", () => ({
     reconciliationSnapshot: () => ({ revision: "startup-skills:1", reconciled: true }) }),
 }));
 
-vi.mock("../services/native-runtime/native-session-executor.js", () => ({
+vi.mock("../services/native-runtime/native-session-executor.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../services/native-runtime/native-session-executor.js")>(),
   verifyStoppedNativeSessionForReplacement: vi.fn(async () => null),
 }));
 
@@ -487,6 +479,11 @@ vi.mock("../services/routine-run-status.js", async importOriginal => ({
 }));
 
 vi.mock("../services/index.js", () => ({
+  companySkillService: () => ({ listLocalSkillSources: async () => [], refreshLocalSkills: vi.fn() }),
+  tagConnectionOAuthTokenSecrets: vi.fn(async () => 0),
+  recordExistingCredentialDestinations: vi.fn(async () => ({
+    recorded: 0, alreadyRecorded: 0, skipped: 0, needAttention: 0, skippedByReason: {},
+  })),
   backfillLegacyToolOAuthTokens: vi.fn(async () => ({
     scannedConnections: 0,
     migratedConnections: 0,
@@ -596,12 +593,6 @@ vi.mock("../services/chat-completion-delivery.js", () => ({
   chatCompletionDeliveryService: () => ({ hasPending: vi.fn(async () => false), sweepPending: completionSweepMock }),
 }));
 
-// Only startup registration belongs here; real handoff persistence, authority,
-// and provider settlement are covered by the database-backed workflow suites.
-vi.mock("../services/case-handoff-delivery.js", () => ({
-  caseHandoffDeliveryService: caseHandoffDeliveryServiceFactoryMock,
-}));
-
 vi.mock("../services/connection-intent-delivery.js", () => ({
   connectionIntentDeliveryService: vi.fn(() => ({
     hasPending: vi.fn(async () => false),
@@ -679,13 +670,6 @@ vi.mock("../services/native-runtime/native-harness-backup-expiration.js", () => 
     tickCheckpoints: vi.fn(), registerCheckpointExpiration: vi.fn(),
     backupScopes: vi.fn(async () => ({ names: [], complete: true })),
     reconcileBackup: vi.fn(async () => null), expireBackup: vi.fn(),
-  })),
-}));
-
-vi.mock("../services/skill-version-retention.js", () => ({
-  skillVersionRetentionService: vi.fn(() => ({
-    listCompanies: vi.fn(async () => []), pruneCompany: vi.fn(async () => ({ checked: 0, truncated: false, nextRunAt: null })),
-    dispose: vi.fn(async () => {}), graceMs: 60 * 60_000,
   })),
 }));
 
@@ -893,26 +877,10 @@ describe("startServer feedback export wiring", () => {
     expect(deliveryWorkRegisterMock.mock.calls.filter(([queue]) => queue === DELIVERY_QUEUES.providerTraceRetention)).toHaveLength(1);
   });
 
-  it.each([false, true])("registers skill cache retention only when enabled (%s)", async enabled => {
-    loadConfigMock.mockReturnValue(buildTestConfig({ skillVersionRetentionEnabled: enabled }));
+  it("registers local skill synchronization", async () => {
     await startServer(); await settleStartupHousekeeping();
-    expect(skillVersionRetentionService).toHaveBeenCalledTimes(enabled ? 1 : 0);
-    expect(deliveryWorkRegisterMock.mock.calls.filter(([queue]) => queue === DELIVERY_QUEUES.skillVersionRetention)).toHaveLength(enabled ? 1 : 0);
-  });
-
-  it("keeps held skill-cache reconstruction tracked without delaying readiness", async () => {
-    loadConfigMock.mockReturnValue(buildTestConfig({ skillVersionRetentionEnabled: true }));
-    const pending = Promise.withResolvers<Array<{ id: string }>>();
-    const list = vi.fn(() => pending.promise);
-    vi.mocked(skillVersionRetentionService).mockReturnValueOnce({ listCompanies: list,
-      pruneCompany: vi.fn(), dispose: vi.fn(async () => {}), graceMs: 60 * 60_000 } as never);
-    try {
-      await startServer(); await settleStartupHousekeeping();
-      expect(list).toHaveBeenCalledOnce(); expect(getStartupRecoveryState().phase).toBe("ready");
-      expect(idleWorkSnapshot().active).toBe(1);
-    } finally { pending.resolve([]); await settleStartupHousekeeping(); }
-    expect(idleWorkSnapshot().active).toBe(0);
-    expect(deliveryWorkErrors.filter(error => error.queue === DELIVERY_QUEUES.skillVersionRetention)).toEqual([]);
+    expect(deliveryWorkRegisterMock.mock.calls.filter(([queue]) => queue === DELIVERY_QUEUES.localSkills)).toHaveLength(1);
+    expect(deliveryWorkErrors.filter(error => error.queue === DELIVERY_QUEUES.localSkills)).toEqual([]);
   });
 
   it.each([false, true])("registers status-card evaluation only with maintenance and creates no aggregate interval (%s)", async enabled => {
@@ -1183,19 +1151,6 @@ describe("startServer feedback export wiring", () => {
       await registration![1].run(new AbortController().signal);
       expect(retention.deliverNotifications).toHaveBeenCalledTimes(2);
     } finally { timer.mockRestore(); }
-  });
-
-  it("registers durable case handoffs independently of the heartbeat scheduler", async () => {
-    await startServer();
-    expect(caseHandoffDeliveryServiceFactoryMock).toHaveBeenCalledWith(createDbMock.mock.results[0]!.value, { heartbeat: heartbeatServiceMock });
-    const registration = deliveryWorkRegisterMock.mock.calls.find(([queue]) => queue === DELIVERY_QUEUES.caseHandoffs);
-    expect(registration).toBeDefined();
-    expect(registration![1]).toMatchObject({ retryMs: 5_000 });
-    const controller = new AbortController();
-    await registration![1].run(controller.signal);
-    expect(caseHandoffDeliveryServiceMock.sweepPending).toHaveBeenLastCalledWith(controller.signal);
-    await registration![1].hasPending!();
-    expect(caseHandoffDeliveryServiceMock.hasPending).toHaveBeenCalledOnce();
   });
 
   it.each([false, true])("registers automatic backups independently of heartbeat scheduling when enabled=%s", async enabled => {

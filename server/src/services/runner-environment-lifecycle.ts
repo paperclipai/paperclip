@@ -1,7 +1,9 @@
-import { resolvePaperclipRunnerIdleTimeoutMs } from "@paperclipai/adapter-utils";
+import { resolveDefaultPaperclipRunnerIdleTimeoutMs, resolvePaperclipRunnerIdleTimeoutMs } from "@paperclipai/adapter-utils";
 import type { Environment } from "@paperclipai/shared";
 import { REMOTE_RUNNER_RECONNECT_GRACE_MS } from "./native-runtime/native-runner-recovery-contract.js";
-import { defaultsRemoteSandboxRunToWarm, resolveWarmProviderSelection } from "./native-runtime/native-warm-capability.js";
+import {
+  defaultsRemoteSandboxRunToWarm, requiresPerTurnNativeSessionForConfig, requiresPerTurnOutsideTaskHostForConfig, resolveWarmProviderSelection,
+} from "./native-runtime/native-warm-capability.js";
 
 /** Facts the remote-sandbox warm default needs beyond the configuration. */
 export interface RunnerLifecycleDefaultContext {
@@ -11,11 +13,22 @@ export interface RunnerLifecycleDefaultContext {
   managedAiCredentialIdentity?: string;
 }
 
+function requiresPerTurn(driver: string, adapterConfig: Record<string, unknown>, admittedLifecycleMode?: "warm" | "per_turn"): boolean {
+  return requiresPerTurnNativeSessionForConfig(adapterConfig)
+    || (driver !== "plugin" && !admittedLifecycleMode && requiresPerTurnOutsideTaskHostForConfig(adapterConfig));
+}
+
 function explicitLifecycleMode(
-  config: Record<string, unknown>,
+  environment: Pick<Environment, "driver" | "config">,
   adapterConfig: Record<string, unknown>,
   admittedLifecycleMode?: "warm" | "per_turn",
 ): "warm" | "per_turn" | undefined {
+  // Matches resolveHeartbeatNativeLifecyclePolicy: harnesses qualified only per-turn
+  // never keep a warm task or reusable sandbox lease, even over a saved warm admission.
+  if (requiresPerTurn(environment.driver, adapterConfig, admittedLifecycleMode)) return "per_turn";
+  const config = environment.config ?? {};
+  // A managed account whose session runs one turn at a time still keeps its sandbox
+  // here: the next turn on the task resumes it instead of creating a new one.
   if (admittedLifecycleMode) return admittedLifecycleMode;
   if (config.runnerLifecycleMode === "warm" || config.runnerLifecycleMode === "per_turn") return config.runnerLifecycleMode;
   if (adapterConfig.lifecycleMode === "warm" || adapterConfig.lifecycleMode === "per_turn") return adapterConfig.lifecycleMode;
@@ -50,7 +63,7 @@ function resolveRunnerLifecycleModeForRun(
   context: RunnerLifecycleDefaultContext,
 ): unknown {
   const config = environment.config ?? {};
-  const explicit = explicitLifecycleMode(config, adapterConfig, admittedLifecycleMode);
+  const explicit = explicitLifecycleMode(environment, adapterConfig, admittedLifecycleMode);
   if (explicit) return explicit;
   if (environment.driver === "sandbox" && sandboxRunDefaultsToWarm(adapterConfig, context)) return "warm";
   return adapterConfig.lifecycleMode;
@@ -68,7 +81,7 @@ export function runnerLifecycleDefaultNeedsLeaseProbe(
   managedAiCredentialIdentity?: string,
 ): boolean {
   if (adapterType !== "paperclip_runner" || environment.driver !== "sandbox") return false;
-  if (explicitLifecycleMode(environment.config ?? {}, adapterConfig, admittedLifecycleMode)) return false;
+  if (explicitLifecycleMode(environment, adapterConfig, admittedLifecycleMode)) return false;
   return sandboxRunDefaultsToWarm(adapterConfig, { reusableLeaseSupported: true, managedAiCredentialIdentity });
 }
 
@@ -86,14 +99,32 @@ export function resolveRunnerEnvironmentForRun<T extends Pick<Environment, "driv
 ): T {
   if (adapterType !== "paperclip_runner" || !["sandbox", "plugin"].includes(environment.driver)) return environment;
   const config = environment.config ?? {};
+  const perTurnOnly = requiresPerTurn(environment.driver, adapterConfig, admittedLifecycleMode);
   const lifecycleMode = resolveRunnerLifecycleModeForRun(environment, adapterConfig, admittedLifecycleMode,
     { ...defaultContext, managedAiCredentialIdentity });
-  // Warm tasks need a managed credential identity; recovery keeps its admitted policy.
+  // Warm tasks need a managed credential identity; recovery keeps its admitted policy,
+  // except per-turn-only harnesses which never retain a warm task or reusable sandbox.
   if (environment.driver === "plugin") return { ...environment, config: { ...config,
-    runnerLifecycleMode: admittedLifecycleMode ?? (managedAiCredentialIdentity && lifecycleMode !== "per_turn" ? "warm" : "per_turn"),
-    runnerIdleTimeoutMs: resolvePaperclipRunnerIdleTimeoutMs(config.runnerIdleTimeoutMs ?? adapterConfig.idleTimeoutMs),
+    runnerLifecycleMode: perTurnOnly
+      ? "per_turn"
+      : (admittedLifecycleMode ?? (managedAiCredentialIdentity && lifecycleMode !== "per_turn" ? "warm" : "per_turn")),
+    runnerIdleTimeoutMs: resolvePaperclipRunnerIdleTimeoutMs(
+      config.runnerIdleTimeoutMs ?? adapterConfig.idleTimeoutMs,
+      resolveDefaultPaperclipRunnerIdleTimeoutMs(),
+    ),
   } };
-  if (lifecycleMode !== "warm") return environment;
+  if (lifecycleMode !== "warm") {
+    if (perTurnOnly && config.reuseLease === true) {
+      return {
+        ...environment,
+        config: {
+          ...config,
+          reuseLease: false,
+        },
+      };
+    }
+    return environment;
+  }
   return {
     ...environment,
     config: {
@@ -120,7 +151,10 @@ export function resolveWarmRunnerIdleTimeoutMsForRun(
   if (adapterType !== "paperclip_runner" || environment.driver !== "sandbox") return undefined;
   const config = environment.config ?? {};
   if (resolveRunnerLifecycleModeForRun(environment, adapterConfig, admittedLifecycleMode, defaultContext) !== "warm") return undefined;
-  return resolvePaperclipRunnerIdleTimeoutMs(config.runnerIdleTimeoutMs ?? adapterConfig.idleTimeoutMs);
+  return resolvePaperclipRunnerIdleTimeoutMs(
+    config.runnerIdleTimeoutMs ?? adapterConfig.idleTimeoutMs,
+    resolveDefaultPaperclipRunnerIdleTimeoutMs(),
+  );
 }
 
 /**

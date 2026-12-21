@@ -2,12 +2,13 @@ import { readRequiredQualityReview } from "../required-quality-review.js";
 import { pendingTaskRepository } from "../task-workspace-tools.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
 import { eligibleIssueMonitorWait } from "../issue-monitors.js";
-import { assertNativeCaseHandoffResult } from "./native-case-handoff.js";
 import { activeIssueInteractionCondition, ordinaryQuestionCondition } from "../issue-question-context.js";
 import { publishedTaskDocuments, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
 import { findAutomaticCompletionReviews } from "./automatic-completion-reviews.js";
 import { findSupersededExternalReviewRequests } from "./superseded-external-review-requests.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
+import { resolveNativeBlockerOwner } from "./blocker-owner.js";
+import { assertNativeHumanBlockerRequest } from "./native-human-blocker-feedback.js";
 import { issueService } from "../issues.js";
 import { isConversation } from "../agent-conversations.js";
 import { completionReviewStageEntry } from "../issue-execution-policy.js";
@@ -130,8 +131,6 @@ export async function nativeCompletionFeedback(
     if (!current || current.idempotencyKey !== result.continuation!.idempotencyKey)
       throw new Error("The published GitHub review wait is no longer authorized for this run. Reassess current task state without repeating the published review.");
   }
-  const acceptedHandoff = await assertNativeCaseHandoffResult(db, runId, issue.id, result);
-  if (acceptedHandoff) return "The persisted case handoff controls this turn. End the turn; the task remains open for its next agent.";
   const reviewContext = readNativeReviewAssignmentContext(run.contextSnapshot);
   if (reviewContext) {
     if (result.continuation?.kind === "monitor") throw new Error("Review-only runs cannot yield to a task monitor; resolve the assigned review or report its blocker.");
@@ -171,6 +170,31 @@ export async function nativeCompletionFeedback(
     if (issue.workMode !== "standard" || issue.executionRunId !== run.id ||
         !eligibleIssueMonitorWait(issue, run.agentId)) {
       throw new Error("A monitor wait requires a persisted, eligible monitor on this task. Call set_task_monitor for the current task, confirm its schedule, then report yielded with continuation.kind monitor.");
+    }
+  }
+  let dependencyReadinessPromise:
+    | ReturnType<ReturnType<typeof issueService>["getDependencyReadiness"]>
+    | undefined;
+  const getDependencyReadiness = () =>
+    (dependencyReadinessPromise ??= issueService(db).getDependencyReadiness(issue.id, db));
+  if (result.reportedWorkDisposition === "blocked" && result.blocker?.owner.kind === "agent") {
+    // Dependency-gated blocks follow the execution prompt by naming the
+    // dependency's agent descriptively; the dependency edge owns the wake and
+    // keeps this task on its current assignee. Without a dependency edge,
+    // paperclip_block cannot reassign the task or wake another agent.
+    const readiness = await getDependencyReadiness();
+    if (readiness.unresolvedBlockerCount === 0) {
+      const owner = await resolveNativeBlockerOwner(db, { companyId: run.companyId, owner: result.blocker.owner });
+      if (owner.kind !== "agent") {
+        throw new Error(
+          `blocker.owner names agent ${JSON.stringify(result.blocker.owner.name)}, which ${owner.kind === "unresolved" && owner.ambiguous ? "matches more than one agent" : "matches no agent"} in this company. paperclip_block does not reassign this task or wake another agent: use create_task and set_dependencies to wait on another agent's work, reassign_task to hand off this task, or blocker.owner.kind "user" if a person must act.`,
+        );
+      }
+      if (owner.agentId !== run.agentId) {
+        throw new Error(
+          'paperclip_block does not reassign this task or wake another agent. To wait on another agent\'s prerequisite work and resume this task afterward, create or link a dependency task with create_task and set_dependencies, then call paperclip_block. To hand this task over to another agent, use reassign_task. If a person must decide or intervene, call paperclip_block with blocker.owner.kind "user".',
+        );
+      }
     }
   }
   const signals = normalizePrpResultSignals(result);
@@ -331,6 +355,9 @@ export async function nativeCompletionFeedback(
       }
     }
   }
+  await assertNativeHumanBlockerRequest(db, {
+    companyId: run.companyId, issueId: issue.id, runId, agentId: run.agentId, conversationMode: isConversation(issue),
+  }, result);
   if (interaction) {
     if (interaction.dismissedAt) {
       return `Completion report accepted; a deferred authorization request remains in conversation history (${interaction.id}). Do not repeat a reminder, reopen the request, or ask the user to dismiss it again. Dismissal does not authorize the protected action. Continue independent work; retain the existing gate until an authorized decision is recorded. Do not claim the gated work is complete.`;
@@ -350,7 +377,7 @@ export async function nativeCompletionFeedback(
   if (issue.executionState?.status === "pending") {
     return `Completion report accepted; the task's configured review stage is still pending. Explain the required review on [this task](${await boardPath(db, run.companyId, `/issues/${issue.identifier ?? issue.id}`)}); do not say the task is done.`;
   }
-  const readiness = await issueService(db).getDependencyReadiness(issue.id, db);
+  const readiness = await getDependencyReadiness();
   if (readiness.unresolvedBlockerCount > 0) {
     return `Completion report accepted; this task still has unresolved dependencies. Explain the blockers on [this task](${await boardPath(db, run.companyId, `/issues/${issue.identifier ?? issue.id}`)}); do not say the task is done.`;
   }

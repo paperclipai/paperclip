@@ -1,119 +1,83 @@
-import { describe, expect, it } from "vitest";
-import { describeFailedAttachment, describeOwnFailedAttachment, isSettledRemoteWarmControlState, summarizePostTerminalEvents } from "./remote-warm-session-recovery.js";
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { agents, companies, completionContracts, createDb, environmentLeases, environments, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
+import { ISSUE_STATUSES } from "@paperclipai/shared";
+import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
+import { describeEmbeddedPostgres } from "../../__tests__/helpers/native-restart.js";
+import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
+import { inspectRemoteWarmSessionRecovery } from "./remote-warm-session-recovery.js";
 
-const identity = { runId: "run", normalizedSessionId: "session", runnerInstanceId: "runner", environmentLeaseId: "lease", turnId: "turn", itemId: "item" };
-const terminal = { eventType: "run.terminal", envelope: { ...identity } };
-const goal = { schema: "paperclip.session_goal.snapshot.v1", goal: null, workingNow: false };
-const notification = { schema: "paperclip.prp.event.v1", eventType: "session.goal.snapshot", runId: identity.runId,
-  normalizedSessionId: identity.normalizedSessionId, sourceInstanceId: "runner", sourceKind: "runner", payload: goal };
-const snapshot = { eventType: "session.goal.snapshot", envelope: { ...identity, payload: notification } };
-const notice = { schema: "paperclip.provider.notice.v1", noticeId: "codex-warning", severity: "warning", category: "warning", scope: "turn",
-  recoverable: true, userActionable: true, summary: "ignored a notification for a settled Codex turn" };
-const noticeNotification = { ...notification, eventType: "provider.notice.recorded", payload: notice };
-const lateNotice = { eventType: "provider.notice.recorded", envelope: { ...identity, payload: noticeNotification } };
-const state = (events: unknown[]) => ({ identity, commands: [{ status: "completed" }], committedEvents: events });
+const saved = vi.hoisted(() => ({ runId: "" }));
+vi.mock("../../vendor/paperclip-runner/index.js", async original => ({ ...(await original<object>()),
+  parseNativeExecutionInput: () => ({ binding: { runId: saved.runId },
+    session: { driverKind: "acpx_runtime", lifecyclePolicy: { mode: "warm", idleTimeoutMs: 1 } } }) }));
 
-describe("settled remote warm control evidence", () => {
-  it.each(["paperclip.prp.event.v1", "paperclip.prp.event.v2"])("accepts the terminal and an authenticated %s idle goal-read suffix without changing its order", schema => {
-    const suffix = { ...snapshot, envelope: { ...snapshot.envelope, payload: { ...notification, schema } } };
-    const control = state([terminal, suffix]);
-    expect(isSettledRemoteWarmControlState(control, identity)).toBe(true);
-    expect(control.committedEvents).toEqual([terminal, suffix]);
-    expect(isSettledRemoteWarmControlState(state([terminal]), identity)).toBe(true);
+describeEmbeddedPostgres("warm session recovery revalidation", () => {
+  let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
+  let db: ReturnType<typeof createDb>;
+  const companyId = randomUUID(), agentId = randomUUID(), otherAgentId = randomUUID(), environmentId = randomUUID();
+
+  beforeAll(async () => {
+    temporary = await startRecoveryPostgres("remote-warm-session-recovery-");
+    db = createDb(temporary.connectionString);
+    await db.insert(companies).values({ id: companyId, name: "Warm recovery", issuePrefix: "WSR" });
+    await db.insert(agents).values([agentId, otherAgentId].map(id => ({ id, companyId, name: id, adapterType: "paperclip_runner" })));
+    await db.insert(environments).values({ id: environmentId, name: "Remote", driver: "sandbox" });
+  }, 60_000);
+  afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
+
+  async function fixture() {
+    const issueId = randomUUID(), priorRunId = randomUUID(), runId = randomUUID(), leaseId = randomUUID(), providerLeaseId = randomUUID();
+    const identity = { runId: priorRunId, normalizedSessionId: randomUUID(), runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(),
+      turnId: "turn", itemId: "item" };
+    const controller = await currentNativeControllerIdentity();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Follow up", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values([
+      { id: priorRunId, companyId, agentId, status: "succeeded", runtimeMode: "native", nativeIssueId: issueId, finishedAt: new Date(0) },
+      { id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId }]);
+    const [contract] = await db.insert(completionContracts).values({ companyId, issueId, revision: 1, schemaVersion: "paperclip.completion-contract/v1",
+      policyVersion: "v1", risk: "low", completionAuthority: "agent", incompleteCriteriaPolicy: "block", contractJson: {},
+      canonicalSha256: "a".repeat(64), createdByActorType: "system", createdByActorId: "test" }).returning();
+    await db.update(heartbeatRuns).set({ completionContractId: contract!.id }).where(eq(heartbeatRuns.id, priorRunId));
+    const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId: priorRunId, completionContractId: contract!.id,
+      serverFingerprint: priorRunId, schemaStatus: "accepted", resultJson: { terminalState: "succeeded" }, canonicalSha256: "b".repeat(64) }).returning();
+    await db.insert(nativeRunFinalizations).values([
+      { runId: priorRunId, companyId, issueId, phase: "committed", resultId: result!.id, controllerBootId: randomUUID(), controllerPid: 2 ** 22 + 1,
+        controllerHostHash: controller.hostHash, controllerProcessStartedAt: new Date(0) },
+      { runId, companyId, issueId, phase: "observed", leaseOwner: "owner", leaseExpiresAt: new Date(Date.now() + 60_000),
+        controllerBootId: controller.bootId, controllerPid: controller.pid }]);
+    await db.insert(environmentLeases).values([
+      { id: identity.environmentLeaseId, heartbeatRunId: priorRunId, status: "expired" },
+      { id: leaseId, heartbeatRunId: runId, status: "active" }].map(lease => ({ ...lease, companyId, environmentId, issueId, provider: "remote",
+      providerLeaseId, leasePolicy: "reuse_by_environment", metadata: { remoteCwd: "." } })));
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+    saved.runId = priorRunId;
+    const recovery = await inspectRemoteWarmSessionRecovery({ db, identity, matchesExecution: () => true, canReuseProcess: () => true,
+      execution: { binding: { runId, companyId, agentId, issueId } } as never,
+      target: { kind: "remote", transport: "sandbox", leaseId, environmentId, providerKey: "remote", remoteCwd: ".",
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId } } as never,
+      readControlState: () => ({ identity, commands: [], committedEvents: [{ eventType: "run.terminal", envelope: identity }] }),
+      loadCheckpoint: () => ({ identity: { runId: priorRunId, companyId, issueId, agentId, sessionId: identity.normalizedSessionId },
+        driverKind: "acpx_runtime", providerSessionId: "provider", activeTurnId: null, pendingRuntimeRequests: [] }) as never });
+    return { issueId, runId, revalidate: () => recovery!.revalidate("owner") };
+  }
+
+  it.each(ISSUE_STATUSES)("resumes the saved session of a task that is %s", async status => {
+    const f = await fixture();
+    await db.update(issues).set({ status }).where(eq(issues.id, f.issueId));
+    await expect(f.revalidate()).resolves.toBeUndefined();
   });
 
   it.each([
-    ["active goal", { ...snapshot, envelope: { ...snapshot.envelope, payload: { ...notification, payload: { ...goal, goal: { status: "active" } } } } }],
-    ["provider work", { ...snapshot, envelope: { ...snapshot.envelope, payload: { ...notification, payload: { ...goal, workingNow: true } } } }],
-    ["unauthenticated event type", { ...snapshot, eventType: "unknown" }],
-    ["unknown protocol version", { ...snapshot, envelope: { ...snapshot.envelope, payload: { ...notification, schema: "paperclip.prp.event.v3" } } }],
-    ["new turn", { ...snapshot, eventType: "turn.started" }],
-    ["foreign run", { ...snapshot, envelope: { ...snapshot.envelope, runId: "other" } }],
-    ["foreign session", { ...snapshot, envelope: { ...snapshot.envelope, normalizedSessionId: "other" } }],
-    ["foreign source", { ...snapshot, envelope: { ...snapshot.envelope, payload: { ...notification, sourceInstanceId: "other" } } }],
-    ["foreign lease", { ...snapshot, envelope: { ...snapshot.envelope, environmentLeaseId: "other" } }],
-    ["foreign notification", { ...snapshot, envelope: { ...snapshot.envelope, payload: { ...notification, runId: "other" } } }],
-    ["missing payload", { ...snapshot, envelope: { ...identity } }],
-  ])("holds a %s suffix", (_name, suffix) => {
-    expect(isSettledRemoteWarmControlState(state([terminal, suffix]), identity)).toBe(false);
-  });
-
-  it("accepts anything that already happened after the terminal, whatever its severity or type", () => {
-    const variant = (eventType: string, payload: Record<string, unknown>) =>
-      ({ eventType, envelope: { ...lateNotice.envelope, payload: { ...noticeNotification, eventType, payload } } });
-    const info = { ...lateNotice, envelope: { ...lateNotice.envelope, payload: { ...noticeNotification, payload: { ...notice, severity: "info" } } } };
-    expect(isSettledRemoteWarmControlState(state([terminal, lateNotice]), identity)).toBe(true);
-    expect(isSettledRemoteWarmControlState(state([terminal, lateNotice, snapshot, info]), identity)).toBe(true);
-    for (const late of [
-      variant("provider.notice.recorded", { ...notice, severity: "error", recoverable: false }),
-      variant("harness.diagnostic", { code: "codex_resume_usage_snapshot" }),
-      variant("usage.reported", { runDelta: { inputTokens: 1 } }),
-      variant("a.future.event", {}),
-    ]) expect(isSettledRemoteWarmControlState(state([terminal, late]), identity)).toBe(true);
-  });
-
-  it.each(["turn.started", "turn.accepted", "run.attached", "tool.execution.started", "semantic_tool.input", "runtime_request.created"])(
-    "holds %s after the terminal because work may still be live", eventType => {
-      const live = { eventType, envelope: { ...lateNotice.envelope, payload: { ...noticeNotification, eventType } } };
-      expect(isSettledRemoteWarmControlState(state([terminal, lateNotice, live]), identity)).toBe(false);
-    });
-
-  it("reads goal state from both goal events", () => {
-    const goalEvent = (eventType: string, payload: Record<string, unknown>) =>
-      ({ eventType, envelope: { ...identity, payload: { ...notification, eventType, payload: { ...goal, ...payload } } } });
-    for (const eventType of ["session.goal.snapshot", "session.goal.updated"]) {
-      const settled = (payload: Record<string, unknown>) => isSettledRemoteWarmControlState(state([terminal, goalEvent(eventType, payload)]), identity);
-      expect(settled({ goal: { status: "active" } })).toBe(false);
-      expect(settled({ goal: { status: "paused" }, workingNow: true })).toBe(false);
-      expect(settled({ goal: null, workingNow: undefined })).toBe(false);
-      expect(settled({ goal: { status: "paused" } })).toBe(true);
-      expect(settled({ goal: { status: "complete" } })).toBe(true);
-      expect(settled({})).toBe(true);
-    }
-  });
-
-  it("summarizes post-terminal events for the next run's log", () => {
-    expect(summarizePostTerminalEvents(state([terminal]))).toBeNull();
-    expect(summarizePostTerminalEvents(state([terminal, lateNotice, lateNotice, snapshot])))
-      .toBe("provider.notice.recorded x2, session.goal.snapshot x1");
-  });
-
-  it("explains a failed attachment with its real cause", () => {
-    const stored = 'native_session_recovery_failed: Error: PRP command run.attach failed: {"commandType":"run.attach","result":{"code":"command_execution_failed","message":"run.attach requires a settled Codex provider session: active_turn"},"status":"failed"}';
-    const pointer = describeFailedAttachment(stored);
-    expect(pointer).toContain("run.attach requires a settled Codex provider session: active_turn");
-    expect(pointer).toContain("A later run may start a new provider thread.");
-    expect(describeFailedAttachment("run.attach requires the restored Codex provider process")).toContain("restored Codex provider process");
-    const quoted = `PRP command run.attach failed: ${JSON.stringify({ result: { message: 'run.attach provider is invalid: unknown "value" here' } })}`;
-    expect(describeFailedAttachment(quoted)).toContain('run.attach provider is invalid: unknown "value" here. A later run');
-    expect(describeFailedAttachment("Plugin Runner operation failed; reconcile the saved task")).toBeNull();
-    expect(describeFailedAttachment(null)).toBeNull();
-  });
-
-  it("names the original failure when a same-run retry finds its own failed attachment", () => {
-    expect(describeOwnFailedAttachment([{ stderrTail: "run.attach requires a settled session: active_turn" }]))
-      .toBe("runner_state_identity_mismatch: prior_attach_failed: run.attach requires a settled session: active_turn");
-    expect(describeOwnFailedAttachment([])).toBe("runner_state_identity_mismatch: prior_attach_failed: unknown");
-    expect(describeOwnFailedAttachment(undefined)).toBe("runner_state_identity_mismatch: prior_attach_failed: unknown");
-  });
-
-  it.each([
-    ["notification type mismatch", { ...lateNotice, envelope: { ...lateNotice.envelope, payload: { ...noticeNotification, eventType: "session.goal.snapshot" } } }],
-    ["foreign notice source", { ...lateNotice, envelope: { ...lateNotice.envelope, payload: { ...noticeNotification, sourceInstanceId: "other" } } }],
-    ["foreign notice lease", { ...lateNotice, envelope: { ...lateNotice.envelope, environmentLeaseId: "other" } }],
-    ["control plane notice source", { ...lateNotice, envelope: { ...lateNotice.envelope, payload: { ...noticeNotification, sourceKind: "control_plane" } } }],
-  ])("holds a %s suffix", (_name, suffix) => {
-    expect(isSettledRemoteWarmControlState(state([terminal, suffix]), identity)).toBe(false);
-  });
-
-  it("holds new work recorded after a late provider notice", () => {
-    expect(isSettledRemoteWarmControlState(state([terminal, lateNotice, { ...snapshot, eventType: "turn.started" }]), identity)).toBe(false);
-  });
-
-  it("holds missing terminals, pending commands and mixed core identities", () => {
-    expect(isSettledRemoteWarmControlState(state([snapshot]), identity)).toBe(false);
-    expect(isSettledRemoteWarmControlState({ ...state([terminal, snapshot]), commands: [{ status: "dispatched" }] }, identity)).toBe(false);
-    expect(isSettledRemoteWarmControlState({ ...state([terminal, snapshot]), identity: { ...identity, runnerInstanceId: "other" } }, identity)).toBe(false);
-    expect(isSettledRemoteWarmControlState(state([{ ...terminal, envelope: { ...identity, runId: "other" } }, snapshot]), identity)).toBe(false);
+    ["the task is reassigned", (f: { issueId: string }) => db.update(issues).set({ assigneeAgentId: otherAgentId }).where(eq(issues.id, f.issueId))],
+    ["the run no longer owns the task", (f: { issueId: string }) => db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId))],
+    ["the run ended", (f: { runId: string }) => db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, f.runId))],
+    ["the run is being cancelled", (f: { runId: string }) => db.update(heartbeatRuns).set({ resultJson: { nativeCancellation: { requested: true } } })
+      .where(eq(heartbeatRuns.id, f.runId))],
+  ] as const)("refuses when %s", async (_label, change) => {
+    const f = await fixture();
+    await change(f);
+    await expect(f.revalidate()).rejects.toThrow("warm_recovery_refused=current_run_not_admitted");
   });
 });

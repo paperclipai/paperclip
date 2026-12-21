@@ -1,5 +1,6 @@
 import { normalizeRunFailureCause } from "@paperclipai/shared";
 import type { AdapterExecutionResult } from "@paperclipai/adapter-utils";
+import { REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE } from "../repository-busy-error.js";
 import { safeErrorCauseCode } from "../../vendor/paperclip-runner/index.js";
 
 /**
@@ -76,6 +77,7 @@ export function hasNativePreDispatchFailureRecord(resultJson: unknown): boolean 
 const TRANSIENT_PRE_DISPATCH_FAILURE_CAUSES: ReadonlySet<string> = new Set([
   "40001", "40P01", "55P03", "57P01", "57P02", "57P03", "53300", "08000", "08001", "08003", "08006",
   "CONNECTION_CLOSED", "CONNECTION_ENDED", "CONNECTION_DESTROYED", "CONNECT_TIMEOUT",
+  REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE,
 ]);
 
 /**

@@ -159,11 +159,11 @@ export async function withPromptFreeAntigravitySession(steps) {
     for (const key of ["HOME", "GEMINI_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "TMPDIR"]) await mkdir(env[key], { mode: 0o700 });
     const workspace = join(root, "workspace");
     await mkdir(workspace, { mode: 0o700 });
-    child = spawn(join(runtimeDirectory, distribution.executable), distribution.args, { cwd: root, env, stdio: "pipe", detached: true });
+    child = spawn(join(runtimeDirectory, distribution.executable), [...distribution.args, "--gemini-dir", env.GEMINI_HOME, "--disable-telemetry"], { cwd: root, env, stdio: "pipe", detached: true });
     child.stderr.resume();
     const request = rpcClient(child);
     const initialized = await request("initialize", { protocolVersion: 1, clientInfo: { name: "paperclip-runner", version: "1" }, clientCapabilities: {} });
-    if (initialized?.agentInfo?.name !== "antigravity-acp" || initialized.agentInfo.version !== distribution.version) fail("runtime identity differs from the pin");
+    if (initialized?.agentInfo?.name !== "Antigravity ACP Server" || initialized.agentInfo.version !== distribution.version) fail("runtime identity differs from the pin");
     await request("authenticate", { methodId: "gemini-api-key" });
     return { distribution, result: await steps(request, workspace) };
   } finally {
@@ -172,28 +172,50 @@ export async function withPromptFreeAntigravitySession(steps) {
   }
 }
 
+/** Derive families from the live `session/new` model list and model config options. */
+export function deriveAntigravityFamilies(session) {
+  const models = session?.models?.availableModels;
+  if (!Array.isArray(models) || models.length === 0) fail("session did not list models");
+  const configOptions = Array.isArray(session?.configOptions) ? session.configOptions : [];
+  const familyLabels = new Map();
+  const modelOption = configOptions.find(option => option?.id === "model");
+  for (const choice of Array.isArray(modelOption?.options) ? modelOption.options : []) {
+    if (typeof choice?.value === "string" && typeof choice?.name === "string") familyLabels.set(choice.value, choice.name.trim());
+  }
+  const byFamily = new Map();
+  for (const entry of models) {
+    const id = typeof entry?.modelId === "string" ? entry.modelId : "";
+    const label = typeof entry?.name === "string" ? entry.name.trim() : "";
+    const cut = id.lastIndexOf("-");
+    if (cut < 1) fail(`unexpected model id ${id}`);
+    const familyId = id.slice(0, cut);
+    const level = id.slice(cut + 1);
+    const familyLabel = familyLabels.get(familyId) ?? label.replace(/\s*\([^)]+\)$/, "").trim();
+    if (!/^[a-z0-9][a-z0-9.-]*$/.test(familyId) || !familyLabel) fail(`invalid family identity for ${id}`);
+    let family = byFamily.get(familyId);
+    if (!family) {
+      family = { id: familyId, label: familyLabel, baseModelId: familyId, levels: [], agentPlatformOnly: false };
+      byFamily.set(familyId, family);
+    }
+    if (!family.levels.includes(level)) family.levels.push(level);
+  }
+  return [...byFamily.values()];
+}
+
 /** The API-key catalog exactly as one fresh native session lists it. */
 export async function readLiveApiKeyCatalog() {
   return withPromptFreeAntigravitySession(async (request, workspace) => {
     const session = await request("session/new", { cwd: workspace, mcpServers: [] });
     const models = session?.models;
     if (!Array.isArray(models?.availableModels) || typeof models.currentModelId !== "string") fail("session did not list models");
+    const families = deriveAntigravityFamilies(session);
     await request("session/close", { sessionId: session.sessionId }).catch(() => undefined);
     return {
       defaultModelId: models.currentModelId,
       models: models.availableModels.map(model => ({ id: model.modelId, label: model.name })),
+      families,
     };
   });
-}
-
-async function staticCatalog(distribution) {
-  const { antigravityRuntimeCachePath } = await import("./antigravity-provisioner-layout.mjs");
-  const { antigravityEmbeddedArchive, ANTIGRAVITY_PATCH_TARGETS } = await import("./patch-antigravity-runtime.mjs");
-  const directory = antigravityRuntimeCachePath(distribution.closureSha256, distribution.platform, distribution.architecture);
-  // The patch replaces server.py and SDK files only; the catalog table is vendor source.
-  const server = await readFile(join(directory, distribution.executable));
-  const { start, length } = antigravityEmbeddedArchive(server, ANTIGRAVITY_PATCH_TARGETS[SOURCE_PLATFORM]);
-  return parseAntigravityCatalogSource(readZipMember(server.subarray(start, start + length), MODEL_SELECTION_SOURCE).toString("utf8"));
 }
 
 /** Joins the two reads; any disagreement stops generation. */
@@ -215,7 +237,7 @@ export function buildAntigravityModelCatalog({ families, live, binding }) {
 export function bindingFromDeclaration(declaration) {
   const item = declaration.platforms?.[SOURCE_PLATFORM];
   if (!item) fail(`${SOURCE_PLATFORM} is not declared`);
-  return { runtimeVersion: declaration.version, platform: SOURCE_PLATFORM, archiveSha256: item.archiveSha256, vendorClosureSha256: item.vendorClosureSha256 };
+  return { runtimeVersion: declaration.version, platform: SOURCE_PLATFORM, archiveSha256: item.archiveSha256, closureSha256: item.closureSha256 };
 }
 
 export function renderAntigravityModelCatalog(catalog) {
@@ -258,7 +280,7 @@ async function main() {
   const { distribution, result: live } = await readLiveApiKeyCatalog();
   const binding = bindingFromDeclaration(JSON.parse(await readFile(DISTRIBUTIONS_PATH, "utf8")));
   if (binding.runtimeVersion !== distribution.version) fail("runtime version differs from the declaration");
-  const catalog = buildAntigravityModelCatalog({ families: await staticCatalog(distribution), live, binding });
+  const catalog = buildAntigravityModelCatalog({ families: live.families, live: { defaultModelId: live.defaultModelId, models: live.models }, binding });
   await writeFile(ANTIGRAVITY_MODELS_OUTPUT, renderAntigravityModelCatalog(catalog));
   process.stdout.write(`Wrote ${catalog.apiKey.models.length} API-key models and ${catalog.families.length} families.\n`);
 }

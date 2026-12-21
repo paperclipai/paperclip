@@ -19,6 +19,7 @@ import {
 } from "./workspaces.js";
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
+import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
 
 type RunState = ReturnType<typeof createHeartbeatRunState>;
 type WorkspaceInput = HeartbeatWorkspacePreparationInput;
@@ -81,15 +82,31 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const { runtimeConfig, agentIdentity, issueAssigneeOverrides, originalAiIssueOverrides, managedAiRuntime, aiBinding, requestedAiBinding, secretManifest, runtimeSkillEntries, routineEnvContext } = input.config;
   const { requestedExecutionWorkspaceMode, effectiveExecutionWorkspaceMode, projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings, executionPolicy, requestedReusableExecutionWorkspaceConfig, reusableExistingExecutionWorkspace } = input.workspace;
   const { environmentResolution, selectedEnvironmentId, selectedEnvironmentForConfig } = input.environment;
-  const latestAgentConfigRevision = await getLatestAgentConfigRevision(
-    agent.companyId,
-    agent.id,
-  );
+  const willForceFreshForToolRefresh = (() => {
+    if (context.refreshTools !== true || agent.adapterType === "paperclip_runner") return false;
+    const capability = getServerAdapter(agent.adapterType).supportsToolRefreshOnResume;
+    const canRefresh = typeof capability === "function" ? capability(runtimeConfig) : capability === true;
+    return !canRefresh;
+  })();
+  const earlyResetTaskSession =
+    context.workspaceSelectionChanged === true ||
+    willForceFreshForToolRefresh ||
+    shouldResetTaskSessionForWake(context);
+  const runContentDeletedPromise =
+    !earlyResetTaskSession && taskSession?.lastRunId
+      ? runContentDeleted(db, agent.companyId, taskSession.lastRunId)
+      : Promise.resolve(false);
+  runContentDeletedPromise.catch(() => {});
+
+  const [latestAgentConfigRevision, managedInstructions] = await Promise.all([
+    getLatestAgentConfigRevision(agent.companyId, agent.id),
+    agentInstructionsService(db).getManagedEntryFingerprint({ ...agent, adapterConfig: runtimeConfig }),
+  ]);
   const sessionConfigMetadataInput = {
       agentIdentityKeyId: agentIdentity?.keyId,
       adapterType: agent.adapterType,
       effectiveAdapterConfig: runtimeConfig,
-      managedInstructions: await agentInstructionsService(db).getManagedEntryFingerprint({ ...agent, adapterConfig: runtimeConfig }),
+      managedInstructions,
       managedAiHome: managedAiRuntime?.home,
       agentRuntimeConfig: agent.runtimeConfig,
       issueOverrides: issueAssigneeOverrides,
@@ -185,10 +202,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   );
   const configuredModel =
     readConfiguredModelFromAdapterConfig(runtimeConfig);
-  if (context.refreshTools === true && agent.adapterType !== "paperclip_runner") {
-    const capability = getServerAdapter(agent.adapterType).supportsToolRefreshOnResume;
-    const canRefresh = typeof capability === "function" ? capability(runtimeConfig) : capability === true;
-    if (!canRefresh) context.forceFreshSession = true;
+  if (willForceFreshForToolRefresh) {
+    context.forceFreshSession = true;
   }
   const wakeSessionResetReason = describeSessionResetReason(context);
   const sessionConfigFreshness = resolveTaskSessionConfigFreshness({
@@ -203,7 +218,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       acceptedPlanContinuationWake && !acceptedPlanWakeRoutingDecision && !agentIdentity,
   });
   const resetTaskSession =
-    context.workspaceSelectionChanged === true || shouldResetTaskSessionForWake(context) || sessionConfigFreshness.reset;
+    earlyResetTaskSession ||
+    sessionConfigFreshness.reset ||
+    (await runContentDeletedPromise);
   const sessionResetReason =
     sessionConfigFreshness.reasons.join("; ") || null;
   const taskSessionForRun = resetTaskSession ? null : taskSession;

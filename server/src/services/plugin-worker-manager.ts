@@ -48,6 +48,7 @@ import {
   DUPLEX_CHANNEL_EXIT_NOTIFICATION,
   encodeChannelBytes,
   decodeChannelBytes,
+  hostCallRefusalErrorData,
 } from "@paperclipai/plugin-sdk";
 import type {
   JsonRpcId,
@@ -713,6 +714,9 @@ export interface PluginWorkerHandle {
   /** The plugin ID this worker serves. */
   readonly pluginId: string;
 
+  /** Unique to this child process, including restarts on the same handle. */
+  readonly processToken: symbol | null;
+
   /** Current worker status. */
   readonly status: WorkerStatus;
 
@@ -942,6 +946,7 @@ export function createPluginWorkerHandle(
 
   // Worker process state
   let childProcess: ChildProcess | null = null;
+  let processToken: symbol | null = null;
   let readline: ReadlineInterface | null = null;
   let stderrReadline: ReadlineInterface | null = null;
   let status: WorkerStatus = "stopped";
@@ -1190,7 +1195,7 @@ export function createPluginWorkerHandle(
       message = parseMessage(line);
     } catch (err) {
       if (err instanceof JsonRpcParseError) {
-        log.warn({ rawLine: line.slice(0, 200) }, "unparseable message from worker");
+        log.warn({ rawLine: line.slice(0, 200) }, "unparsable message from worker");
       } else {
         log.warn({ err }, "error parsing worker message");
       }
@@ -2960,6 +2965,9 @@ export function createPluginWorkerHandle(
             request.id,
             errorCodeForWorkerHostError(err),
             errorMessage,
+            // Only a closed refusal reason crosses the bridge, so a plugin can
+            // classify the refusal without reading Core's message text.
+            hostCallRefusalErrorData(err),
           ),
         );
       } catch {
@@ -3184,6 +3192,7 @@ export function createPluginWorkerHandle(
       stderrReadline = null;
     }
     childProcess = null;
+    processToken = null;
     startedAt = null;
 
     // Reject all pending requests
@@ -3396,6 +3405,7 @@ export function createPluginWorkerHandle(
 
     const child = spawnProcess();
     childProcess = child;
+    processToken = Symbol();
     attachStdioHandlers(child);
     startedAt = Date.now();
 
@@ -3816,6 +3826,10 @@ export function createPluginWorkerHandle(
 
     get status() {
       return status;
+    },
+
+    get processToken() {
+      return processToken;
     },
 
     get supportedMethods() {

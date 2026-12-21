@@ -1,4 +1,4 @@
-import { and, asc, eq, isNull, lte, ne, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lte, ne, sql, type SQL } from "drizzle-orm";
 import {
   companies,
   companySecrets,
@@ -10,20 +10,160 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { ManagedGoogleRevocationOutcome } from "@paperclipai/shared";
+import { isGoogleWorkspaceConnectionConfig, isGoogleWorkspaceSourceTemplateKey } from "@paperclipai/shared";
+import { badRequest } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
 import { createLocalEncryptedCipher } from "../../../secrets/local-encrypted-provider.js";
 import { logActivity } from "../../activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import * as remoteHttpFetch from "../../remote-http-fetch.js";
 import { managedConnectorConsentSubject, managedConnectorProfile } from "../oauth/client-settings.js";
-import { oauthConfig } from "../oauth/metadata.js";
+import { isSmokeLabOAuthFixture, oauthConfig } from "../oauth/metadata.js";
+import { deleteGoogleContentWhenAccessEnds, isGoogleWorkspaceConnection } from "./google-content-retention.js";
 
 export const GOOGLE_REVOCATION_FIRST_RETRY_MS = 60_000;
 export const GOOGLE_REVOCATION_MAX_RETRY_MS = 6 * 60 * 60_000;
 export const GOOGLE_REVOCATION_LIFETIME_MS = 30 * 24 * 60 * 60_000;
 export const GOOGLE_REVOCATION_LEASE_MS = 2 * 60_000;
+export const DIRECT_GOOGLE_REVOCATION_PROFILE = "direct_oauth";
+export const GOOGLE_OAUTH_REVOKE_URL = "https://oauth2.googleapis.com/revoke";
 const GOOGLE_REVOCATION_TIMEOUT_MS = 15_000;
 const GOOGLE_REVOCATION_BATCH = 20;
+const GOOGLE_OAUTH_HOSTS = new Set(["oauth2.googleapis.com", "accounts.google.com"]);
+
+export type GoogleConnectionRevocationTarget =
+  | { mode: "managed"; profile: string }
+  | { mode: "direct"; profile: typeof DIRECT_GOOGLE_REVOCATION_PROFILE };
+
+export function isDirectGoogleRevocationProfile(profile: string): boolean {
+  return profile === DIRECT_GOOGLE_REVOCATION_PROFILE;
+}
+
+function hasGoogleOAuthEndpoint(oauth: Record<string, unknown>): boolean {
+  for (const field of ["tokenUrl", "authorizationUrl", "issuer", "revocationUrl", "metadataUrl"] as const) {
+    const raw = oauth[field];
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    try {
+      if (GOOGLE_OAUTH_HOSTS.has(new URL(raw).hostname.toLowerCase())) return true;
+    } catch {}
+  }
+  return false;
+}
+
+export async function resolveGoogleConnectionRevocationTarget(
+  db: Pick<Db, "select">,
+  connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId" | "authKind" | "config"> & {
+    connectionPurpose?: string;
+    transportConfig?: Record<string, unknown>;
+    applicationId?: string;
+  },
+): Promise<GoogleConnectionRevocationTarget | null> {
+  if (connection.authKind !== "oauth" || connection.connectionPurpose === "ai" || isSmokeLabOAuthFixture(connection)) {
+    return null;
+  }
+  const oauth = oauthConfig(connection);
+  if (isPaperclipCloudConnectorStrategy(oauth.strategy)) {
+    const profile = managedConnectorProfile(typeof oauth.connectorProfile === "string" ? oauth.connectorProfile : undefined);
+    return profile?.provider === "google" ? { mode: "managed", profile: profile.id } : null;
+  }
+  const provider = typeof oauth.provider === "string" ? oauth.provider.trim() : "";
+  if (
+    isGoogleWorkspaceConnectionConfig(connection.config, connection.transportConfig)
+    || provider.toLowerCase() === "google"
+    || isGoogleWorkspaceSourceTemplateKey(provider)
+    || hasGoogleOAuthEndpoint(oauth)
+  ) {
+    return { mode: "direct", profile: DIRECT_GOOGLE_REVOCATION_PROFILE };
+  }
+  if (typeof connection.applicationId === "string" && connection.applicationId.length > 0) {
+    try {
+      if (await isGoogleWorkspaceConnection(db, connection)) {
+        return { mode: "direct", profile: DIRECT_GOOGLE_REVOCATION_PROFILE };
+      }
+    } catch {}
+  }
+  return null;
+}
+
+export function selectGoogleGrantRevocationSecretRef<
+  Ref extends { secretId: string; configPath: string; versionSelector?: unknown },
+>(
+  grant: { credentialSecretRefs?: readonly Ref[] | null },
+  mode: "managed" | "direct",
+): Ref | null {
+  const refs = grant.credentialSecretRefs ?? [];
+  const refreshRef = refs.find((ref) => ref.configPath === "oauth.refresh_token");
+  if (refreshRef) return refreshRef;
+  return mode === "direct" ? (refs.find((ref) => ref.configPath === "oauth.access_token") ?? null) : null;
+}
+
+export function resolveGoogleGrantRevocationSubject(
+  grant: {
+    kind: string;
+    subjectUserId: string | null;
+    subjectAgentId: string | null;
+    providerTenant?: { externalId?: unknown } | null;
+  },
+  oauth: Record<string, unknown>,
+  companyId: string,
+  mode: "managed" | "direct",
+): string | null {
+  const subject = managedConnectorConsentSubject(grant, oauth);
+  if (subject) return subject;
+  if (mode === "managed") return null;
+  return grant.subjectUserId || (grant.subjectAgentId ? `agent:${grant.subjectAgentId}` : null) || companyId;
+}
+
+function isGoogleInvalidTokenBody(bodyText: string): boolean {
+  const trimmed = bodyText.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = JSON.parse(trimmed) as { error?: unknown };
+    if (typeof parsed?.error === "string") {
+      return parsed.error.toLowerCase() === "invalid_token";
+    }
+  } catch {}
+  return /\binvalid_token\b/i.test(trimmed);
+}
+
+export async function revokeDirectGoogleToken(
+  token: string,
+  timeoutMs: number,
+): Promise<ManagedGoogleRevocationOutcome> {
+  if (timeoutMs <= 0) return "provider_revocation_failed";
+  const boundedTimeoutMs = Math.max(1, timeoutMs);
+  try {
+    const response = await remoteHttpFetch.guardedRemoteHttpFetch(
+      GOOGLE_OAUTH_REVOKE_URL,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({ token }).toString(),
+        signal: AbortSignal.timeout(boundedTimeoutMs),
+      },
+      {
+        allowPrivateNetwork: false,
+        connectTimeoutMs: Math.min(boundedTimeoutMs, 10_000),
+        responseTimeoutMs: boundedTimeoutMs,
+        error: (message, code) => badRequest(message, { code }),
+      },
+    );
+    if (response.status === 200) return "revoked";
+    if (response.status === 400) {
+      const bodyText = await response.text().catch(() => "");
+      return isGoogleInvalidTokenBody(bodyText) ? "revoked" : "revocation_not_available";
+    }
+    if (response.status === 408 || response.status === 429 || response.status >= 500) {
+      return "provider_revocation_failed";
+    }
+    return "revocation_not_available";
+  } catch {
+    return "provider_revocation_failed";
+  }
+}
 
 export type GoogleRevocationReason = typeof googlePendingRevocations.$inferSelect["reason"];
 type PendingRow = typeof googlePendingRevocations.$inferSelect;
@@ -150,32 +290,129 @@ export async function queueCompanyGoogleRevocations(tx: Db, companyId: string, r
   const queued: Array<{ secretId: string; version: number }> = [];
   const seen = new Set<string>();
   for (const connection of connections) {
+    const target = await resolveGoogleConnectionRevocationTarget(tx, connection);
+    if (!target) continue;
+    if (reason === "instance_removed" && target.mode !== "managed") continue;
     const oauth = oauthConfig(connection);
-    if (!isPaperclipCloudConnectorStrategy(oauth.strategy)) continue;
-    const profile = managedConnectorProfile(typeof oauth.connectorProfile === "string" ? oauth.connectorProfile : undefined);
-    if (profile?.provider !== "google") continue;
     const grants = await tx.select().from(connectionGrants)
       .where(and(eq(connectionGrants.companyId, companyId), eq(connectionGrants.connectionId, connection.id)));
     for (const grant of grants) {
-      const refreshRef = (grant.credentialSecretRefs ?? []).find((ref) => ref.configPath === "oauth.refresh_token");
-      if (!refreshRef) continue;
-      const secretId = refreshRef.secretId;
-      const subject = managedConnectorConsentSubject(grant, oauth);
+      const tokenRef = selectGoogleGrantRevocationSecretRef(grant, target.mode);
+      if (!tokenRef) continue;
+      const secretId = tokenRef.secretId;
+      const subject = resolveGoogleGrantRevocationSubject(grant, oauth, companyId, target.mode);
       if (!subject) continue;
       const [secret] = await tx.select({ latestVersion: companySecrets.latestVersion }).from(companySecrets)
         .where(and(eq(companySecrets.id, secretId), eq(companySecrets.companyId, companyId), isNull(companySecrets.deletedAt), ne(companySecrets.status, "deleted")));
       if (!secret) continue;
-      const version = typeof refreshRef.versionSelector === "number" ? refreshRef.versionSelector : secret.latestVersion;
+      const version = typeof tokenRef.versionSelector === "number" ? tokenRef.versionSelector : secret.latestVersion;
       if (seen.has(`${secretId}:${version}`)) continue;
       seen.add(`${secretId}:${version}`);
       const id = await insertFromSecret(tx, {
-        companyId, connectionId: connection.id, grantId: grant.id, subject, profile: profile.id,
+        companyId, connectionId: connection.id, grantId: grant.id, subject, profile: target.profile,
         secretId, version, reason, nextAttemptAt: now, now,
       });
       if (id && !queued.some((entry) => entry.secretId === secretId)) queued.push({ secretId, version: secret.latestVersion });
     }
   }
   return queued;
+}
+
+export async function queueMemberGoogleRevocations(tx: Db, input: {
+  companyId: string;
+  grants: Array<{
+    id: string;
+    connectionId: string;
+    kind: string;
+    status: string;
+    subjectUserId: string | null;
+    subjectAgentId: string | null;
+    providerTenant?: { externalId?: unknown } | null;
+    credentialSecretRefs: Array<{ secretId: string; configPath: string; versionSelector?: unknown }>;
+  }>;
+  deletableSecretIds: ReadonlySet<string>;
+  now?: Date;
+}): Promise<number> {
+  if (input.grants.length === 0 || input.deletableSecretIds.size === 0) return 0;
+  const now = input.now ?? new Date();
+  const connectionIds = [...new Set(input.grants.map((grant) => grant.connectionId))];
+  const connections = await tx.select().from(toolConnections)
+    .where(and(
+      eq(toolConnections.companyId, input.companyId),
+      eq(toolConnections.authKind, "oauth"),
+      inArray(toolConnections.id, connectionIds),
+    ));
+  if (connections.length === 0) return 0;
+
+  const targetByConnectionId = new Map<string, {
+    connection: typeof toolConnections.$inferSelect;
+    target: GoogleConnectionRevocationTarget;
+    oauth: Record<string, unknown>;
+  }>();
+  for (const connection of connections) {
+    const target = await resolveGoogleConnectionRevocationTarget(tx, connection);
+    if (!target) continue;
+    targetByConnectionId.set(connection.id, { connection, target, oauth: oauthConfig(connection) });
+  }
+  if (targetByConnectionId.size === 0) return 0;
+
+  const candidates: Array<{
+    connectionId: string;
+    grantId: string;
+    subject: string;
+    profile: string;
+    secretId: string;
+    version: number;
+  }> = [];
+  const seen = new Set<string>();
+  for (const grant of input.grants) {
+    const entry = targetByConnectionId.get(grant.connectionId);
+    if (!entry) continue;
+    const tokenRef = selectGoogleGrantRevocationSecretRef(grant, entry.target.mode);
+    if (!tokenRef || !input.deletableSecretIds.has(tokenRef.secretId)) continue;
+    const subject = resolveGoogleGrantRevocationSubject(grant, entry.oauth, input.companyId, entry.target.mode);
+    if (!subject) continue;
+    const [secret] = await tx.select({ latestVersion: companySecrets.latestVersion }).from(companySecrets)
+      .where(and(
+        eq(companySecrets.id, tokenRef.secretId),
+        eq(companySecrets.companyId, input.companyId),
+        isNull(companySecrets.deletedAt),
+        ne(companySecrets.status, "deleted"),
+      ));
+    if (!secret) continue;
+    const version = typeof tokenRef.versionSelector === "number" ? tokenRef.versionSelector : secret.latestVersion;
+    const dedupeKey = `${tokenRef.secretId}:${version}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    candidates.push({
+      connectionId: entry.connection.id,
+      grantId: grant.id,
+      subject,
+      profile: entry.target.profile,
+      secretId: tokenRef.secretId,
+      version,
+    });
+  }
+  if (candidates.length === 0) return 0;
+
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.googlePendingRevocation);
+  let queuedCount = 0;
+  for (const candidate of candidates) {
+    const id = await insertFromSecret(tx, {
+      companyId: input.companyId,
+      connectionId: candidate.connectionId,
+      grantId: candidate.grantId,
+      subject: candidate.subject,
+      profile: candidate.profile,
+      secretId: candidate.secretId,
+      version: candidate.version,
+      reason: "grant_revoked",
+      nextAttemptAt: now,
+      now,
+    });
+    if (id) queuedCount += 1;
+  }
+  return queuedCount;
 }
 
 export function createGooglePendingRevocation(db: Db, deps: {
@@ -262,24 +499,28 @@ export function createGooglePendingRevocation(db: Db, deps: {
     } catch {
       return reschedule(row, "credential_unavailable");
     }
-    let connector: PaperclipCloudConnector | null = null;
-    try {
-      connector = deps.currentCloudConnector();
-    } catch {
-      connector = null;
-    }
-    if (!connector) return reschedule(row, "broker_unavailable");
     let outcome: ManagedGoogleRevocationOutcome;
-    try {
-      outcome = (await connector.revoke({
-        subject: row.subject,
-        companyId: row.companyId,
-        profile: row.profile as Parameters<PaperclipCloudConnector["revoke"]>[0]["profile"],
-        token,
-        timeoutMs,
-      })).outcome ?? "broker_error";
-    } catch (error) {
-      outcome = googleRevocationOutcomeForError(error);
+    if (isDirectGoogleRevocationProfile(row.profile)) {
+      outcome = await revokeDirectGoogleToken(token, timeoutMs);
+    } else {
+      let connector: PaperclipCloudConnector | null = null;
+      try {
+        connector = deps.currentCloudConnector();
+      } catch {
+        connector = null;
+      }
+      if (!connector) return reschedule(row, "broker_unavailable");
+      try {
+        outcome = (await connector.revoke({
+          subject: row.subject,
+          companyId: row.companyId,
+          profile: row.profile as Parameters<PaperclipCloudConnector["revoke"]>[0]["profile"],
+          token,
+          timeoutMs,
+        })).outcome ?? "broker_error";
+      } catch (error) {
+        outcome = googleRevocationOutcomeForError(error);
+      }
     }
     if (isRetryableGoogleRevocationOutcome(outcome)) return reschedule(row, outcome);
     if (outcome === "revoked") return finish(row, "ended", outcome);
@@ -322,6 +563,13 @@ export async function revokeGoogleAccessForRemovedInstance(db: Db, removeSecret:
     const all: Array<{ companyId: string; secretId: string; version: number }> = [];
     for (const { companyId } of owners) {
       for (const entry of await queueCompanyGoogleRevocations(tx as unknown as Db, companyId, "instance_removed")) all.push({ companyId, ...entry });
+    }
+    const connections = await tx.select({ id: toolConnections.id, companyId: toolConnections.companyId, config: toolConnections.config })
+      .from(toolConnections)
+      .where(eq(toolConnections.authKind, "oauth"));
+    for (const connection of connections) {
+      if (!isPaperclipCloudConnectorStrategy(oauthConfig(connection).strategy)) continue;
+      await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, connection, "instance_removed");
     }
     return all;
   });

@@ -33,7 +33,7 @@ export function responsibilityRunRoutes(db: Db) {
   async function loadForRead(req: Request, res: Response) {
     const row = await getAccessibleResource(req, res, responsibilitiesSvc.getById(req.params.id as string), NOT_FOUND);
     if (!row) return null;
-    if (req.actor.type !== "board" && req.actor.type !== "agent") throw forbidden("Board or agent access required");
+    if (req.actor.type !== "board" && req.actor.type !== "agent") throw forbidden("User or agent access required");
     if (req.actor.type === "agent") {
       const decision = await access.decide({ actor: req.actor, action: "company_scope:read", resource: { type: "company", companyId: row.companyId } });
       if (!decision.allowed) {

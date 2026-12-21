@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AGENT_SETUP_PROGRESS_LIMITS } from "@paperclipai/shared";
 import type {
+  AgentSetupOAuthClientResult,
   AgentSetupProgress,
   AgentSetupProgressHandoff,
   AgentSetupProgressItemStatus,
@@ -30,6 +31,7 @@ import { agentSetupHandoffStorageKey, storeAgentSetupHandoff, storedAgentSetupHa
 export interface AgentSetupProgressClient {
   create(companyId: string, input: CreateAgentSetupProgress): Promise<AgentSetupProgressHandoff>;
   get(id: string): Promise<AgentSetupProgress>;
+  getOAuthClient?(id: string): Promise<AgentSetupOAuthClientResult>;
 }
 
 export const agentSetupProgressApiClient: AgentSetupProgressClient = agentSetupProgressApi;
@@ -73,12 +75,21 @@ export function useAgentSetupProgress({
   const accountFailed = !accountOverride && account.failed;
   const handoffKey = ["agent-setup-progress-handoff", accountId, companyId ?? null, purpose, subjectId ?? null] as const;
   const storageKey = agentSetupHandoffStorageKey(accountId, companyId, purpose, subjectId);
+  // Set by renew and kept until a new checklist is created, so a retry of a failed create still
+  // creates rather than returning the checklist being replaced.
+  const replacing = useRef(false);
   const handoffQuery = useQuery({
     queryKey: handoffKey,
     queryFn: async () => {
+      // Any other refetch (the app refreshes every query on screen when its live connection
+      // reconnects or the tab returns) keeps the checklist on screen. A finished one is no longer
+      // in storage, so falling through here would replace it with a blank checklist.
+      const current = queryClient.getQueryData<{ handoff: AgentSetupProgressHandoff; fromEarlierVisit: boolean }>(handoffKey);
+      if (current && !replacing.current) return current;
       // A handoff found in this tab's storage came from an earlier visit; a created one is new.
       const stored = storedAgentSetupHandoff(storageKey);
       const handoff = stored ?? await client.create(companyId!, { purpose, ...(subjectId ? { subjectId } : {}) });
+      replacing.current = false;
       storeAgentSetupHandoff(storageKey, handoff);
       return { handoff, fromEarlierVisit: Boolean(stored) };
     },
@@ -115,6 +126,7 @@ export function useAgentSetupProgress({
       return;
     }
     storeAgentSetupHandoff(storageKey, null);
+    replacing.current = true;
     void handoffQuery.refetch();
   };
 

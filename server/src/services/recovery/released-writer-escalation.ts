@@ -4,9 +4,9 @@ import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
 import { issueService } from "../issues.js";
-import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "../remote-workspace-writer-hold.js";
+import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "../remote-workspace-writer-hold.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
-import { deliverPendingRecoveryWakes, type PendingRecoveryWake, type RehomeWakeup } from "./legacy-workspace-rehome.js";
+import { deliverPendingRecoveryWakes, invalidatePendingRecoveryWakeCache, type PendingRecoveryWake, type RehomeWakeup } from "./legacy-workspace-rehome.js";
 
 export const RELEASED_WORKSPACE_WRITER_SCHEMA = "paperclip.released-workspace-writer.v1";
 export const RELEASED_WORKSPACE_WRITER_OUTCOME = "workspace_writer_released_continued";
@@ -15,7 +15,8 @@ const BOARD_ESCALATION_POLICY = "board_escalation_no_takeover_v1";
 const PAGE_SIZE = 25;
 // A block set by the stranded escalation lands right after its failed run.
 const BLOCK_OWNERSHIP_SLACK_MS = 60_000;
-const WAKE: PendingRecoveryWake = { key: "releasedWorkspaceWriter", actorId: "released-workspace-writer", forceFreshSession: false };
+export const RELEASED_WRITER_RECOVERY_WAKE: PendingRecoveryWake = { key: "releasedWorkspaceWriter", actorId: "released-workspace-writer", forceFreshSession: false };
+const WAKE = RELEASED_WRITER_RECOVERY_WAKE;
 
 export const RELEASED_WORKSPACE_WRITER_NOTE = "This task could not start while an earlier run still held its workspace. "
   + "That workspace is free again, so Paperclip continues the task.";
@@ -28,13 +29,17 @@ export const RELEASED_WORKSPACE_WRITER_NOTE = "This task could not start while a
  * continues from its last save), nothing a person could do remains. This pass
  * settles the escalation in one transaction: it resolves with a named outcome,
  * the task returns to `todo`, and a pending wake is recorded and delivered
- * after commit (a wake lost to a crash stays pending for the next pass). The
- * workspace itself is never changed here: the next run's admission takes it
- * through the normal writer rule. Bounded and idempotent: a resolved
- * escalation is never revisited, and a failed guard leaves the task as it is.
+ * after commit (a wake lost to a crash stays pending for the next pass). When
+ * the workspace is held only by a superseded ended writer whose successor has
+ * also ended (with no open recovery hold or uncommitted accepted result), that
+ * stale dirty epoch is abandoned first so the next run restores the last
+ * committed save into a new root; otherwise the workspace is never changed here
+ * and the next run's admission takes it through the normal writer rule. Bounded
+ * and idempotent: a resolved escalation is never revisited, and a failed guard
+ * leaves the task as it is.
  */
 export async function continueTasksAfterWorkspaceWriterReleased(db: Db, wake: RehomeWakeup | null,
-  scope: { companyId?: string; issueId?: string } = {}) {
+  scope: { companyId?: string; issueId?: string; skipPendingWakes?: boolean } = {}) {
   const continued: string[] = [];
   let cursor: string | null = null;
   for (;;) {
@@ -46,7 +51,7 @@ export async function continueTasksAfterWorkspaceWriterReleased(db: Db, wake: Re
         scope.companyId ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
         scope.issueId ? eq(issueRecoveryActions.sourceIssueId, scope.issueId) : undefined,
         cursor ? gt(issueRecoveryActions.id, cursor) : undefined,
-        eq(issueRecoveryActions.kind, STRANDED_KIND), inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        eq(issueRecoveryActions.kind, STRANDED_KIND), sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
         sql`${issueRecoveryActions.evidence}->>'routingPolicy' = ${BOARD_ESCALATION_POLICY}`,
         sql`${issueRecoveryActions.evidence}->>'latestRunErrorCode' = 'setup_failed'`,
         eq(issues.status, "blocked"), isNull(issues.hiddenAt), isNull(issues.assigneeUserId),
@@ -67,7 +72,7 @@ export async function continueTasksAfterWorkspaceWriterReleased(db: Db, wake: Re
     if (candidates.length < PAGE_SIZE) break;
     cursor = candidates.at(-1)!.actionId;
   }
-  const nextWakeRetryAt = wake ? await deliverPendingRecoveryWakes(db, wake, scope, WAKE) : null;
+  const nextWakeRetryAt = wake && !scope.skipPendingWakes ? await deliverPendingRecoveryWakes(db, wake, scope, WAKE) : null;
   return { continued, nextWakeRetryAt };
 }
 
@@ -114,11 +119,16 @@ async function continueOne(tx: Db, input: { actionId: string; companyId: string;
   if (readiness.get(issue.id)?.isDependencyReady !== true) return null;
   // The hold that refused the run has settled: workspace reservation would now
   // admit a new writer. A writer still saving or running keeps the task as it is.
-  const [workspace] = await tx.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
-    .where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, issue.executionWorkspaceId)));
-  const authority = workspace ? readRemoteWorkspaceAuthority(workspace.metadata) : null;
+  const [workspace] = await tx.select().from(executionWorkspaces)
+    .where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, issue.executionWorkspaceId))).for("update");
+  let authority = workspace ? readRemoteWorkspaceAuthority(workspace.metadata) : null;
+  if (workspace && authority?.dirty && authority.writerRunId) {
+    const released = await releaseSupersededRemoteWorkspaceWriter(tx, { workspace, authority });
+    if (released) authority = released.authority;
+  }
   if (!authority || (await readRemoteWorkspaceWriterHold(tx, { companyId: input.companyId, authority })).kind !== "free") return null;
   const now = new Date();
+  invalidatePendingRecoveryWakeCache(input.companyId);
   await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: now, updatedAt: now,
     ownerType: "system", ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: issue.assigneeAgentId,
     resolutionNote: RELEASED_WORKSPACE_WRITER_OUTCOME, nextAction: RELEASED_WORKSPACE_WRITER_NOTE, wakePolicy: null, monitorPolicy: null,
