@@ -263,5 +263,20 @@ describe("continuation-cause dedicated wait-retry classification", () => {
     };
     expect(isSystemOwnedFailureCode(portableOwnershipRun.errorCode)).toBe(false);
     expect(continuesAutomatically(portableOwnershipRun)).toBe(false);
+
+    for (const stagingCode of [
+      "paperclip_runner_attachment_staging_not_authorized",
+      "paperclip_runner_attachment_staging_count_denied",
+    ] as const) {
+      const stagingRefusalRun = {
+        ...portableOwnershipRun,
+        errorCode: stagingCode,
+        error: stagingCode,
+        retryOfRunId: null,
+        contextSnapshot: { wakeReason: "issue_assigned" },
+      };
+      expect(isSystemOwnedFailureCode(stagingCode)).toBe(false);
+      expect(continuesAutomatically(stagingRefusalRun)).toBe(false);
+    }
   });
 });

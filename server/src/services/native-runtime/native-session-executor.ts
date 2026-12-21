@@ -405,9 +405,14 @@ import {
   type SettledRemoteRunnerExitPolicy,
 } from "./remote-runner-recovery-diagnostics.js";
 import {
+  classifyNativeAttachmentStagingRefusal,
   hasDeterministicStagedAttachmentRefusal,
+  nativeAttachmentStagingRefusalAction,
   nativeStagedAttachmentRefusal,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
   STAGED_ATTACHMENT_REFUSAL_ACTION,
+  type NativeAttachmentStagingRefusalCode,
   type NativeStagedAttachmentCheck,
   type NativeStagedAttachmentRefusal,
 } from "./native-staged-attachment-diagnostics.js";
@@ -10761,7 +10766,9 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE ||
     sourceFailureCode === ANTIGRAVITY_SWARM_UNAVAILABLE ||
     sourceFailureCode === PLUGIN_TASK_OPERATION_FAILED_CODE ||
-    sourceFailureCode === PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX;
+    sourceFailureCode === PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX ||
+    sourceFailureCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED ||
+    sourceFailureCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED;
   const permissionDeclined = sourceFailureCode === "native_permission_declined";
   const exhausted = permanentFailure || permissionDeclined || attempt >= 3;
   return {
@@ -11079,6 +11086,7 @@ function classifyNativeSessionFailure(
   | typeof PLUGIN_TASK_OPERATION_FAILED_CODE
   | typeof PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE
   | typeof PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX
+  | NativeAttachmentStagingRefusalCode
   | "native_session_interrupted" {
   if (findNativePredecessorRetirementUnproven(error)) return NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
   if (findNativeFailedBeforeProviderTurn(error)) return NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE;
@@ -11171,6 +11179,10 @@ function classifyNativeSessionFailure(
   }
   if (hasPortableTaskOwnershipUnverifiedError(error)) {
     return PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX;
+  }
+  const attachmentStagingRefusal = classifyNativeAttachmentStagingRefusal(error);
+  if (attachmentStagingRefusal) {
+    return attachmentStagingRefusal;
   }
   if (/classification=runtime_package_missing\)/.test(message))
     return "native_provider_runtime_missing";
@@ -16581,6 +16593,9 @@ async function executePaperclipNativeSessionAttempt(
                   ? startupRejectedAction
                   : sourceFailureCode === NATIVE_HARNESS_STATE_MISMATCH
                   ? harnessStateMismatchAction(error)
+                  : sourceFailureCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED
+                    || sourceFailureCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED
+                  ? nativeAttachmentStagingRefusalAction(sourceFailureCode)
                   : sourceFailureCode === NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER
                   ? NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER_ACTION
                   : sourceFailureCode === "native_session_cleanup_quarantined"
@@ -16901,6 +16916,9 @@ async function executePaperclipNativeSessionAttempt(
               ? startupRejectedAction
               : sourceFailureCode === NATIVE_HARNESS_STATE_MISMATCH
               ? harnessStateMismatchAction(error)
+              : sourceFailureCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED
+                || sourceFailureCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED
+              ? nativeAttachmentStagingRefusalAction(sourceFailureCode)
               : sourceFailureCode === NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER
               ? NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER_ACTION
               : sourceFailureCode === "native_session_cleanup_quarantined"

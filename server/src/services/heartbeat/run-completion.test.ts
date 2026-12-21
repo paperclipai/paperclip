@@ -4086,4 +4086,97 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, issue.id));
     expect(updatedIssue.workspacePendingSelection).not.toBeNull();
   });
+
+  it.each([
+    ["paperclip_runner_attachment_staging_not_authorized", "task_changed", "no longer active or authorized"],
+    ["paperclip_runner_attachment_staging_count_denied", "platform_error", "staging limit"],
+  ] as const)(
+    "classifies pre-claim %s in failRun permanently and settles open restart recovery coordinators",
+    async (refusalCode, expectedCause, expectedActionFragment) => {
+      const f = await fixture({ runtimeMode: "native" }, `AS${randomUUID().slice(0, 4)}`);
+      const [issue] = await db.insert(issues).values({
+        companyId: f.run.companyId,
+        title: `Attachment staging refusal ${refusalCode}`,
+        assigneeAgentId: f.agent.id,
+        status: "in_progress",
+      }).returning();
+      await db.update(heartbeatRuns).set({ nativeIssueId: issue!.id, nativePhase: "observed" }).where(eq(heartbeatRuns.id, f.run.id));
+      const claim = {
+        kind: "reattach_remote_runner" as const,
+        runId: f.run.id,
+        leaseOwner: `restart-recovery:${randomUUID()}`,
+        controllerGeneration: 2,
+        providerAttempt: 1,
+        restartKind: "hard" as const,
+        recoveryRequestId: null,
+        remote: { providerLeaseId: "sandbox-lease", remoteCwd: "/workspace" },
+      };
+      await db.insert(nativeRunFinalizations).values({
+        runId: f.run.id,
+        companyId: f.run.companyId,
+        issueId: issue!.id,
+        phase: "observed",
+        attempt: claim.providerAttempt,
+        leaseOwner: claim.leaseOwner,
+        leaseExpiresAt: new Date(Date.now() + 20 * 60_000),
+        controllerGeneration: claim.controllerGeneration,
+        recoveryState: "awaiting_runner_reattach",
+        nextAttemptAt: new Date(Date.now() + 30_000),
+        controlDeadlineAt: new Date(Date.now() + 60_000),
+      });
+      await f.completion.failRun({
+        ...f.failure(new Error(refusalCode)),
+        issueId: issue!.id,
+        legacyAdapterEntered: false,
+        nativeRestartRecovery: claim,
+      });
+      const failed = await read(f.run.id);
+      expect(failed).toMatchObject({
+        status: "failed",
+        errorCode: refusalCode,
+        nativePhase: "terminal_failure",
+        executionControlDeadlineAt: null,
+      });
+      expect(continuesAutomatically(failed!)).toBe(false);
+      expect(agentRunFailureCause({ errorCode: failed!.errorCode, providerFailureCategory: null })).toBe(expectedCause);
+      expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+      expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+        expect.objectContaining({ id: f.run.id }),
+        expect.objectContaining({ suppressImmediateRecovery: true }),
+      );
+      const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.run.id));
+      expect(coordinator).toMatchObject({
+        phase: "terminal_failure",
+        failureCode: refusalCode,
+        recoveryState: "blocked",
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        nextAttemptAt: null,
+        controlDeadlineAt: null,
+        failureDetail: {
+          originalFailureCode: refusalCode,
+          recoverable: false,
+          nextAction: expect.stringContaining(expectedActionFragment),
+        },
+      });
+      const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issue!.id));
+      expect(actions).toHaveLength(1);
+      expect(actions[0]).toMatchObject({
+        status: "active",
+        kind: "active_run_watchdog",
+        ownerType: "board",
+        cause: refusalCode,
+        wakePolicy: null,
+        nextAction: expect.stringContaining(expectedActionFragment),
+      });
+
+      const fSetup = await fixture({ runtimeMode: "legacy" }, `SU${randomUUID().slice(0, 4)}`);
+      await fSetup.completion.failRunSetup(fSetup.setup(new Error(refusalCode)));
+      const failedSetup = await read(fSetup.run.id);
+      expect(failedSetup).toMatchObject({ status: "failed", errorCode: refusalCode });
+      expect(continuesAutomatically(failedSetup!)).toBe(false);
+      expect(agentRunFailureCause({ errorCode: failedSetup!.errorCode, providerFailureCategory: null })).toBe(expectedCause);
+      expect(fSetup.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+    },
+  );
 });

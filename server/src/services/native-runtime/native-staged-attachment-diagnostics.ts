@@ -74,3 +74,52 @@ export function hasDeterministicStagedAttachmentRefusal(error: unknown, depth = 
     || (Array.isArray(value.errors)
       && value.errors.slice(0, 3).some((item) => hasDeterministicStagedAttachmentRefusal(item, depth + 1)));
 }
+
+export const PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED =
+  "paperclip_runner_attachment_staging_not_authorized" as const;
+export const PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED =
+  "paperclip_runner_attachment_staging_count_denied" as const;
+
+export type NativeAttachmentStagingRefusalCode =
+  | typeof PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED
+  | typeof PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED;
+
+export const ATTACHMENT_STAGING_NOT_AUTHORIZED_ACTION =
+  "Attachment staging was refused because this run, agent, or task assignment is no longer active or authorized, so automatic retries stopped. Check the task status and assignee before starting a new run.";
+export const ATTACHMENT_STAGING_COUNT_DENIED_ACTION =
+  "This wake includes more attachments than the per-run staging limit allows, so automatic retries stopped. Reduce the number of attachments on the message or split it into smaller batches before retrying.";
+
+export function nativeAttachmentStagingRefusalAction(code: NativeAttachmentStagingRefusalCode): string {
+  return code === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED
+    ? ATTACHMENT_STAGING_NOT_AUTHORIZED_ACTION
+    : ATTACHMENT_STAGING_COUNT_DENIED_ACTION;
+}
+
+/**
+ * Classifies deterministic wake attachment staging refusals from `resolveNativeRunnerWakeAttachmentSelections`
+ * across direct errors, wrapped messages, `cause` chains, and `AggregateError.errors`.
+ */
+export function classifyNativeAttachmentStagingRefusal(
+  error: unknown,
+  depth = 0,
+): NativeAttachmentStagingRefusalCode | null {
+  if (!error || depth > 5) return null;
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  if (/\bpaperclip_runner_attachment_staging_not_authorized\b/.test(message)) {
+    return PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED;
+  }
+  if (/\bpaperclip_runner_attachment_staging_count_denied\b/.test(message)) {
+    return PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED;
+  }
+  if (typeof error !== "object") return null;
+  const value = error as Record<string, unknown>;
+  const fromCause = classifyNativeAttachmentStagingRefusal(value.cause, depth + 1);
+  if (fromCause) return fromCause;
+  if (Array.isArray(value.errors)) {
+    for (const item of value.errors.slice(0, 3)) {
+      const fromItem = classifyNativeAttachmentStagingRefusal(item, depth + 1);
+      if (fromItem) return fromItem;
+    }
+  }
+  return null;
+}
