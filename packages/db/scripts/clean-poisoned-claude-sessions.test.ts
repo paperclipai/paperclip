@@ -120,7 +120,6 @@ describe("agentClaudeConfigDir", () => {
     [{ env: {} }, undefined],
     [null, undefined],
     [{ filesystemScope: "workspace", env: { CLAUDE_CONFIG_DIR: "/srv/agent-a" } }, undefined],
-    [{ filesystemScope: "workspace", managedAiConnection: { id: "c" }, env: { CLAUDE_CONFIG_DIR: "/srv/agent-a" } }, "/srv/agent-a"],
   ])("reads %j as %s", (adapterConfig, expected) => {
     expect(agentClaudeConfigDir(adapterConfig)).toBe(expected);
   });
