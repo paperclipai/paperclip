@@ -1990,14 +1990,19 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
         aiRouterSelection: { poolId: "pool-1", memberId: "member-1" },
       };
       const runId = await seedRun({ companyId, agentId, status: "running", contextSnapshot: { taskKey: "issue-1", ...history } });
-      await db.transaction(async (tx) => createWakeAdmissionWriter(tx, companyId).coalesceIntoActiveExecutionRun({
+      const coalesce = () => db.transaction(async (tx) => createWakeAdmissionWriter(tx, companyId).coalesceIntoActiveExecutionRun({
           companyId, agentId, activeExecutionRunId: runId, activeExecutionRunStatus: "running",
           mergedContextSnapshot: { taskKey: "issue-1", commentId: "fresh-input" },
           source: "on_demand", triggerDetail: null, payload: null,
           requestedByActorType: "user", requestedByActorId: null, idempotencyKey: null,
         }));
-      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0].contextSnapshot)
-        .toEqual({ taskKey: "issue-1", commentId: "fresh-input", ...history });
+      const stored = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0].contextSnapshot;
+      await coalesce();
+      expect(await stored()).toEqual({ taskKey: "issue-1", commentId: "fresh-input", ...history });
+      // A legacy JSON null context has nothing to keep.
+      await db.execute(sql`update heartbeat_runs set context_snapshot = 'null'::jsonb where id = ${runId}`);
+      await coalesce();
+      expect(await stored()).toEqual({ taskKey: "issue-1", commentId: "fresh-input" });
     });
 
     // Review test (b), the coalesce write: a foreign company affects no row
