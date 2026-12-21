@@ -1,0 +1,87 @@
+---
+description: Verify live entrypoint reachability before changing code, account for every writer before caching a read, and preserve error precedence, clean settlement, and deterministic side effects when batching or parallelizing.
+globs: "ui/src/**,server/src/**"
+alwaysApply: false
+---
+
+# Caching, concurrency, and live reachability
+
+Applies to UI and server code under `ui/src/**` and `server/src/**` when
+modifying existing behavior, introducing or tuning caches, or batching and
+parallelizing work.
+
+## Requirements
+
+1. **Trace from a live entrypoint before changing behavior.**
+   - Confirm that the target component, hook, route, service method, or worker
+     is reachable from an active UI route, API router mount, or server
+     startup/worker entrypoint before refactoring or optimizing it.
+   - Do not modify retired or unmounted code paths as if they were live; target
+     the active entrypoint instead (and delete dead paths when cleanup is in
+     scope).
+
+2. **Account for every writer before caching or suppressing refreshes.**
+   - Before adding a cache, lengthening a freshness window (`staleTime`, TTL),
+     or disabling automatic revalidation, identify every path that can mutate
+     the underlying state: local mutations in the same module, mutations in
+     sibling modules (such as plugin, permission, or settings lifecycle
+     actions), background workers, and concurrent edits from other tabs, users,
+     or server instances.
+   - Ensure every writer either invalidates the cached key directly or is
+     covered by a bounded refresh mechanism (live-event invalidation,
+     focus/visibility revalidation, or content-versioned keys). Never suppress
+     refresh across every recovery channel on state that can change outside the
+     current browser tab or server process.
+
+3. **Preserve failure precedence, clean settlement, and deterministic side effects under concurrency.**
+   - Batching or parallelizing work must not change observable authorization,
+     error-precedence, or failure semantics: authentication, company-scope, and
+     permission failures (`401`/`403`) must take precedence over not-found or
+     validation responses (`404`/`422`) so unauthorized callers cannot observe
+     resource existence or trigger side effects, and broad collection or
+     enrichment reads should wait until access gates pass (except narrow
+     entity/context lookups required to resolve company scope). Keep dependent
+     mutations sequential whenever an earlier failure must prevent a later write
+     from committing.
+   - When overlapping independent promises that can reject early, attach
+     settlement handlers (or use `Promise.allSettled`) so an early error never
+     leaves an unhandled promise rejection, and forward cancellation
+     (`AbortSignal`) when callers can supersede an in-flight read.
+   - When replacing sequential loops with `Map`/`Set` diffs or concurrent waves,
+     sort persisted mutations, emitted activity or event logs, and returned
+     collections by a stable key rather than relying on hash iteration or
+     promise completion order.
+
+## Examples
+
+- **Cross-module cache invalidation:** Raising a shared UI query's `staleTime`
+  requires checking sibling modules whose mutations affect that resource (for
+  example, plugin install/enable/disable mutations invalidating connection
+  queries) while keeping focus revalidation enabled for shared settings another
+  admin can update from another browser.
+- **Auth-first concurrency & deterministic batching:** Checking scope and
+  permission before launching table/count reads preserves `403`-before-`404`
+  behavior without wasted queries on denied requests, and sorting a `Map` diff
+  by stable IDs before logging `activity_log` events keeps audit history
+  deterministic.
+
+## Exceptions
+
+- Immutable data addressed by content digest or write-once identifier after
+  creation does not require periodic refresh paths.
+- Internal intermediate sets consumed solely by order-independent aggregates
+  (`COUNT`, `SUM`) or followed immediately by an explicit sort do not need
+  extra sorting.
+
+## Review criteria
+
+- Flag edits applied only to unmounted UI components or unreachable server
+  helpers rather than the active route or entrypoint.
+- Flag new caches, extended `staleTime` or TTL windows, or suppressed
+  revalidation that leave cross-module mutations, background updates, or
+  multi-user edits stale without an invalidation or bounded refresh path.
+- Flag `Promise.all` or batched rewrites that invert `401`/`403`-before-`404`/`422`
+  error precedence, run broad unauthorized collection/enrichment reads or
+  mutations before access checks, leak unhandled rejections on early exit,
+  reorder dependent writes across failure boundaries, or emit side effects and
+  outputs in non-deterministic order.
