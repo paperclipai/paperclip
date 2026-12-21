@@ -9,6 +9,10 @@ it("keeps direct Anthropic models independent of host Bedrock and adapter overri
   const models = fastResponseCatalogModels({ provider: "anthropic" });
   expect(models.length).toBeGreaterThan(0);
   expect(models.every(model => model.id.startsWith("claude-"))).toBe(true);
+  expect(models.map(model => model.id)).toEqual(expect.arrayContaining([
+    "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-opus-4-6", "claude-sonnet-4-6",
+  ]));
+  expect(models.some(model => model.id.endsWith("[1m]"))).toBe(false);
 });
 
 it("uses only a routed connection's configured model IDs", () => {

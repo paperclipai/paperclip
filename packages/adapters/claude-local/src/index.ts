@@ -43,20 +43,30 @@ export const SANDBOX_INSTALL_COMMAND = "npm install -g @anthropic-ai/claude-code
 // same order to discovered models (server/model-order.ts); the picker keeps it.
 export const models = [
   { id: "claude-fable-5-2", label: "Claude Fable 5.2" },
+  { id: "claude-fable-5-2[1m]", label: "Claude Fable 5.2 (1M context)" },
   { id: "claude-mythos-5", label: "Claude Mythos 5" },
   { id: "claude-opus-5-5", label: "Claude Opus 5.5" },
+  { id: "claude-opus-5-5[1m]", label: "Claude Opus 5.5 (1M context)" },
   { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
   { id: "claude-sonnet-5-5[1m]", label: "Claude Sonnet 5.5 (1M context)" },
   { id: "claude-haiku-5-5", label: "Claude Haiku 5.5" },
   { id: "claude-fable-5-1", label: "Claude Fable 5.1" },
+  { id: "claude-fable-5-1[1m]", label: "Claude Fable 5.1 (1M context)" },
   { id: "claude-fable-5", label: "Claude Fable 5" },
+  { id: "claude-fable-5[1m]", label: "Claude Fable 5 (1M context)" },
   { id: "claude-opus-5", label: "Claude Opus 5" },
+  { id: "claude-opus-5[1m]", label: "Claude Opus 5 (1M context)" },
   { id: "claude-opus-4-8", label: "Claude Opus 4.8" },
+  { id: "claude-opus-4-8[1m]", label: "Claude Opus 4.8 (1M context)" },
   { id: "claude-opus-4-7", label: "Claude Opus 4.7" },
+  { id: "claude-opus-4-7[1m]", label: "Claude Opus 4.7 (1M context)" },
   { id: "claude-opus-4-6", label: "Claude Opus 4.6" },
+  { id: "claude-opus-4-6[1m]", label: "Claude Opus 4.6 (1M context)" },
   { id: "claude-opus-4-5", label: "Claude Opus 4.5" },
   { id: "claude-sonnet-5", label: "Claude Sonnet 5" },
+  { id: "claude-sonnet-5[1m]", label: "Claude Sonnet 5 (1M context)" },
   { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+  { id: "claude-sonnet-4-6[1m]", label: "Claude Sonnet 4.6 (1M context)" },
   { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5" },
   { id: "claude-haiku-4-5", label: "Claude Haiku 4.5" },
 ];
@@ -70,6 +80,7 @@ Core fields:
 - cwd (string, optional): default absolute working directory fallback for the agent process (created if missing when possible)
 - instructionsFilePath (string, optional): absolute path to a markdown instructions file injected at runtime
 - model (string, optional): Claude model id. Missing or blank defaults to ${DEFAULT_CLAUDE_LOCAL_MODEL} in both CLI and ACP, including existing agents. Explicit model IDs and ANTHROPIC_MODEL overrides are preserved. Bedrock/Vertex without an explicit model retain their provider default.
+  Use \`[1m]\` for Opus or Sonnet 4.6 with extended context, or when a gateway requires the explicit selector. Newer Opus, Sonnet and Fable models already default to 1M.
 - effort (string, optional): model-specific reasoning effort passed via --effort (low|medium|high; current Opus, Sonnet 5/5.5, and Fable models also support xhigh|max)
 - chrome (boolean, optional): pass --chrome when running Claude
 - promptTemplate (string, optional): run prompt template
