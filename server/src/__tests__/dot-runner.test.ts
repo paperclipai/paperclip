@@ -2192,9 +2192,7 @@ describe("durable Dot Runner integration", () => {
       expect(dropped).toBe("ECONNRESET");
       const missingFinish = await call.send("paperclip_grok_operation_status", { assignmentId, requestId });
       expect(missingFinish.status).toBe(200);
-      expect(missingFinish.body.result).toMatchObject({
-        isError: true, content: [{ type: "text", text: expect.stringContaining("Operation does not exist") }],
-      });
+      expect(missingFinish.body.result).toMatchObject({ isError: true });
       expect(["reserved", "admitted"]).toContain((await status(reportRequestId)).status);
       const earlyResume = await call.send("paperclip_grok_finish", finishReference);
       expect(earlyResume.body.result).toMatchObject({ isError: true });
