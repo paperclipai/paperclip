@@ -73,6 +73,13 @@ export interface RunFailureReportOptions {
    * failure, with the same `pending` handshake.
    */
   runnerRevisionRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The fresh-sandbox retry decision for a native run that failed only because
+   * its predecessor on a reused sandbox could not be retired
+   * (`native_predecessor_retirement_unproven`), with the same `pending`
+   * handshake. No provider work ran; a scheduled retry owns recovery.
+   */
+  predecessorRetirementRetry?: "pending" | "scheduled" | "not_scheduled";
 }
 
 export interface RunFailureException {

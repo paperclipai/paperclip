@@ -6,6 +6,7 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CompanyRecordDetail, RecordColumn, RecordDatabase } from "@paperclipai/shared";
 import { RecordDetailDrawer } from "@/components/records/RecordDetailContent";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -32,6 +33,7 @@ if (typeof globalThis.ResizeObserver === "undefined") {
 }
 
 const mockGetRecord = vi.hoisted(() => vi.fn());
+const mockPromoteRecord = vi.hoisted(() => vi.fn());
 
 vi.mock("@/api/records", () => ({
   recordsApi: {
@@ -55,6 +57,7 @@ vi.mock("@/api/records", () => ({
     linkTask: vi.fn(),
     unlinkTask: vi.fn(),
     saveDocumentBody: vi.fn(),
+    promoteRecord: mockPromoteRecord,
     toggleArchive: vi.fn(),
   }),
 }));
@@ -421,5 +424,28 @@ describe("RecordDetailDrawer resizing and persistence", () => {
 
     expect(document.body.style.userSelect).toBe("text");
     expect(document.body.style.cursor).toBe("auto");
+  });
+
+  it("renders a Promote action for an editable quarantined record and invokes promoteRecord", async () => {
+    mockPromoteRecord.mockReset();
+    mockGetRecord.mockResolvedValue({
+      ...SAMPLE_RECORD,
+      sourceTrust: {
+        preset: "low_trust_review",
+        disposition: "quarantined",
+      },
+    });
+    await renderDrawer("rec-1", (node) => <TooltipProvider>{node}</TooltipProvider>);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const promoteButton = Array.from(document.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Promote",
+    );
+    expect(promoteButton).toBeDefined();
+    await act(async () => {
+      promoteButton!.click();
+    });
+    expect(mockPromoteRecord).toHaveBeenCalledTimes(1);
   });
 });

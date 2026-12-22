@@ -1,3 +1,4 @@
+import { bindTaskViewport } from "@/hooks/task-viewport";
 import { useState, type CSSProperties } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, userEvent, within } from "storybook/test";
@@ -161,7 +162,7 @@ const meta = {
       "status": "current",
       "implementation": "production",
       "boundary": "fixtures",
-      "notes": "Corrected local dismissal/send harness: questions leave no pending badge; confirmations retain reopen. Production cards/composer; persisted dismissal is covered separately by unanswered-question fixtures."
+      "notes": "The mobile thread uses the production task viewport binding. Corrected local dismissal/send harness: questions leave no pending badge; confirmations retain reopen. Production cards/composer; persisted dismissal is covered separately by unanswered-question fixtures."
     },
   },
   args: { interaction: pendingAskUserQuestionsInteraction, mobile: false },
@@ -388,7 +389,7 @@ function ScrollScrubThreadStory({ interaction, mobile = false }: { interaction: 
           style={{ "--tc-composer-bottom": navVisible ? "var(--tc-composer-visible-nav-offset)" : "var(--tc-composer-hidden-nav-offset)" } as CSSProperties}
           className="flex min-h-0 flex-1 flex-col pb-(--tc-composer-visible-nav-offset)"
         >
-          <div data-task-chat-shell="" className="flex min-h-0 flex-1 flex-col">
+          <div ref={bindTaskViewport} data-task-chat-shell="" className="flex min-h-0 flex-1 flex-col">
             <div data-testid="task-chat-thread" className="relative flex min-h-0 flex-1 flex-col">
               <TaskChatThreadView items={longThreadItems} />
               <TaskChatComposerDock mobile streamlined={false}>{composer}</TaskChatComposerDock>

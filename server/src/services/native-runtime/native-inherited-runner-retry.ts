@@ -137,7 +137,8 @@ async function launchedRunnerNeverAuthenticated(
   )).limit(1);
   if (runnerEvidence) return false;
   return nativeRunnerNeverAuthenticated(tx, binding,
-    { runId: run.id, normalizedSessionId: run.nativeSessionId, runnerInstanceId: run.runnerInstanceId });
+    { runId: run.id, normalizedSessionId: run.nativeSessionId, runnerInstanceId: run.runnerInstanceId },
+    { allowContinuationRotation: true });
 }
 
 export async function retireInheritedRemoteRunnerIdentity(db: Db, runId: string): Promise<InheritedRunnerRetirement> {

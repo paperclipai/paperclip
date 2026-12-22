@@ -1,4 +1,4 @@
-import { boundlessApiOrigin, type AiProvider } from "@paperclipai/shared";
+import { YOUCOM_API_ORIGIN, boundlessApiOrigin, type AiProvider } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { AI_KEY_VERIFICATION_FAILURES, type AiKeyVerificationFailure } from "./ai-api-key-failures.js";
@@ -14,13 +14,13 @@ const KNOWN_PROVIDER_ERROR_TYPES: ReadonlySet<string> = new Set([
 const MAX_ERROR_BODY_BYTES = 8 * 1024;
 const BILLING_ERROR_TYPES = new Set(["billing_error", "insufficient_quota", "insufficient_credits", "budget_exceeded", "credits_exhausted"]);
 
-async function readBoundedBody(response: Response): Promise<string> {
+async function readBoundedBody(response: Response, limit = MAX_ERROR_BODY_BYTES): Promise<string> {
   const reader = response.body?.getReader();
   if (!reader) return "";
   const chunks: Uint8Array[] = [];
   let bytes = 0;
   try {
-    while (bytes < MAX_ERROR_BODY_BYTES) {
+    while (bytes < limit) {
       const { done, value } = await reader.read();
       if (done) break;
       chunks.push(value);
@@ -29,7 +29,7 @@ async function readBoundedBody(response: Response): Promise<string> {
   } finally {
     await reader.cancel().catch(() => {});
   }
-  return Buffer.concat(chunks).subarray(0, MAX_ERROR_BODY_BYTES).toString("utf8");
+  return Buffer.concat(chunks).subarray(0, limit).toString("utf8");
 }
 
 async function providerErrorTypes(response: Response): Promise<string[]> {
@@ -66,8 +66,38 @@ export async function validateAiApiKey(
   request: typeof fetch = fetch,
   options: { region?: string | null } = {},
 ) {
+  const response = await verifyKey(provider, key, request, options);
+  await response.body?.cancel();
+}
+
+/** You.com returns a different catalog for each key. Never share it across connections. */
+export async function loadYouComModels(key: string, request: typeof fetch = fetch) {
+  const response = await verifyKey("youcom-inference", key, request);
+  const body = await readBoundedBody(response, 1024 * 1024)
+    .then(text => JSON.parse(text) as { data?: Array<{ id?: unknown; display_name?: unknown }> })
+    .catch(() => null);
+  if (!Array.isArray(body?.data)) throw unprocessable("You.com returned an invalid model list.");
+  const models = new Map<string, string>();
+  for (const model of body.data) {
+    const id = typeof model?.id === "string" ? model.id.trim() : "";
+    if (!id || id.length > 256 || id.includes(key)) continue;
+    const name = typeof model.display_name === "string" ? model.display_name.trim() : "";
+    models.set(id, name && name.length <= 160 && !name.includes(key) ? name : id.slice(0, 160));
+    if (models.size === 200) break;
+  }
+  if (!models.size) throw unprocessable("No models are available for this You.com API key.");
+  return Array.from(models, ([id, label]) => ({ id, label }));
+}
+
+async function verifyKey(
+  provider: AiProvider | "boundless" | "youcom-inference",
+  key: string,
+  request: typeof fetch,
+  options: { region?: string | null } = {},
+) {
   if (provider === "github") throw unprocessable("Copilot requires verification in the selected execution environment.", { code: "copilot_environment_required" });
   const endpoints = {
+    "youcom-inference": `${YOUCOM_API_ORIGIN}/v1/models`,
     anthropic: "https://api.anthropic.com/v1/models?limit=1",
     openai: "https://api.openai.com/v1/models",
     openrouter: "https://openrouter.ai/api/v1/key",
@@ -92,10 +122,7 @@ export async function validateAiApiKey(
       "AI provider API key verification request failed");
     fail(timedOut ? "timeout" : "unreachable");
   }
-  if (response.ok) {
-    await response.body?.cancel();
-    return;
-  }
+  if (response.ok) return response;
   const errorTypes = response.status === 401 || response.status === 403 ? [] : await providerErrorTypes(response);
   if (response.status === 401 || response.status === 403) await response.body?.cancel();
   const failure = classify(response.status, errorTypes);
