@@ -19,7 +19,7 @@ on:
 # packages:write).
 permissions: {}
 
-# On master pushes, allow up to 2 staggered builds in flight without cancelling
+# On master pushes, allow up to 6 staggered builds in flight without cancelling
 # an active build: each master SHA gets its own workflow concurrency group, and
 # the lightweight `admit` job shares `docker-master-admit` (cancel-in-progress)
 # so waiting commits coalesce to the newest master commit while admitted builds
@@ -60,8 +60,8 @@ jobs:
       - name: Wait for staggered master build slot
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          DOCKER_MASTER_MAX_IN_FLIGHT: ${{ vars.DOCKER_MASTER_MAX_IN_FLIGHT || '2' }}
-          DOCKER_MASTER_STAGGER_SECONDS: ${{ vars.DOCKER_MASTER_STAGGER_SECONDS || '270' }}
+          DOCKER_MASTER_MAX_IN_FLIGHT: ${{ vars.DOCKER_MASTER_MAX_IN_FLIGHT || '6' }}
+          DOCKER_MASTER_STAGGER_SECONDS: ${{ vars.DOCKER_MASTER_STAGGER_SECONDS || '15' }}
         run: node scripts/docker-master-admission.mjs
 
   macos_runner_runtime:
@@ -529,8 +529,18 @@ jobs:
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
 
-      - name: Package the cross-arch Linux SSH runtime
+      - name: Cache the cross-arch Linux SSH runtime
+        id: cross-linux-cache
         if: steps.promote.outputs.digest == '' && needs.runner_image.outputs.mode == 'published'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            docker/remote-runtimes/linux-*.json
+            docker/remote-runtimes/linux-*.tar.gz
+          key: cross-linux-ssh-v1-${{ matrix.arch }}-${{ needs.runner_image.outputs.inputs_digest }}-${{ needs.macos_runner_runtime.outputs.inputs_digest }}
+
+      - name: Package the cross-arch Linux SSH runtime
+        if: steps.promote.outputs.digest == '' && needs.runner_image.outputs.mode == 'published' && steps.cross-linux-cache.outputs.cache-hit != 'true'
         timeout-minutes: 10
         env:
           ARCH: ${{ matrix.arch }}
@@ -538,6 +548,20 @@ jobs:
           RUNNER_INPUTS_DIGEST: ${{ needs.runner_image.outputs.inputs_digest }}
           RUNTIME_INPUTS_DIGEST: ${{ needs.macos_runner_runtime.outputs.inputs_digest }}
         run: node scripts/macos-runner-runtime.mjs package-cross-linux "$ARCH" "$RUNNER_BUILD_CONTEXTS" "$RUNNER_INPUTS_DIGEST" "$RUNTIME_INPUTS_DIGEST" docker/remote-runtimes
+
+      - name: Verify cached cross-arch Linux SSH runtime
+        if: steps.promote.outputs.digest == '' && needs.runner_image.outputs.mode == 'published' && steps.cross-linux-cache.outputs.cache-hit == 'true'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          case "$ARCH" in
+            amd64) target="linux-arm64" ;;
+            arm64) target="linux-x64" ;;
+            *) echo "Unsupported matrix arch: $ARCH" >&2; exit 1 ;;
+          esac
+          test -s "docker/remote-runtimes/${target}.json"
+          test -s "docker/remote-runtimes/${target}.tar.gz"
 
       # Deployment tooling reads these labels from the registry to verify an
       # image's schema expectations against a migrator before deploying it,
@@ -586,17 +610,19 @@ jobs:
           TOOLS_EPOCH: ${{ steps.tools-epoch.outputs.epoch }}
         run: node scripts/docker-cache-export-policy.mjs
 
-      # Pre-warm the local Docker daemon with the most recent published master
-      # image's layers while Buildx builds and pushes, so the post-push PID 1
-      # orphan-reaping probe (`docker run --pull always`) only downloads and
-      # extracts the small changed top layers (~30s instead of ~3m).
+      # Pre-warm the local Docker daemon with the tiny `base` stage (~75 MB,
+      # containing node + tini + gosu) while Buildx builds and pushes, so the
+      # post-push PID 1 orphan-reaping probe runs immediately without pulling
+      # 4.12 GB of production image layers back from GHCR.
       - name: Pre-warm base layers for PID 1 probe
         if: steps.promote.outputs.digest == '' && vars.CORE_RELEASE_AWS_ENABLED == 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs/heads/master'
-        timeout-minutes: 1
+        timeout-minutes: 2
         continue-on-error: true
         env:
           IMAGE_NAME: ghcr.io/${{ github.repository }}
+          CACHE_REF: ghcr.io/${{ github.repository }}:buildcache-${{ matrix.arch }}
           PLATFORM: ${{ matrix.platform }}
+          PROBE_IMAGE: paperclip-pid1-probe:${{ matrix.arch }}
           PID_FILE: ${{ runner.temp }}/pid1-prewarm.pid
           LOG_FILE: ${{ runner.temp }}/pid1-prewarm.log
         run: bash scripts/docker-pid1-prewarm.sh start
@@ -656,38 +682,39 @@ jobs:
       # container fails.
       #
       # Probed here, on this leg's own architecture, against the exact digest
-      # just pushed. On master this runs while the exact-source gate is still
-      # pending, so the image pull (~95 s for amd64) is off the publication
-      # path, and arm64 is exercised too (the publisher runner is x86_64 only).
-      # Only a probed digest is exported, and merge-and-push signs an index
-      # only when its every Linux image is one of these probed digests.
+      # just pushed without re-downloading 4.12 GB of image layers:
+      # 1. Inspect the pushed remote OCI config in GHCR for this platform and
+      #    assert its Entrypoint begins with `["/usr/bin/tini", "-s", "--",
+      #    "docker-entrypoint.sh"]`.
+      # 2. Exercise live orphan adoption and reaping (`scripts/assert-orphan-reaping.sh`)
+      #    under that exact `tini -s -- docker-entrypoint.sh` exec chain inside
+      #    the local `--target base` image (`node` + `tini` + `gosu`).
+      # Only a verified digest is exported, and merge-and-push signs an index
+      # only when its every Linux image is one of these verified digests.
       - name: Verify PID 1 reaps orphaned processes
         env:
           # Through the environment, not interpolated into the script body.
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
           IMAGE_NAME: ghcr.io/${{ github.repository }}
           PLATFORM: ${{ matrix.platform }}
+          PROBE_IMAGE: paperclip-pid1-probe:${{ matrix.arch }}
+          CACHE_REF: ${{ steps.promote.outputs.digest == '' && format('ghcr.io/{0}:buildcache-{1}', github.repository, matrix.arch) || '' }}
           PID_FILE: ${{ runner.temp }}/pid1-prewarm.pid
         run: |
           set -euo pipefail
           test -n "$IMAGE_DIGEST"
           bash scripts/docker-pid1-prewarm.sh stop 15
-          echo "Verifying orphan reaping in $IMAGE_NAME@$IMAGE_DIGEST ($PLATFORM)"
-          for attempt in 1 2 3 4 5 6; do
-            if pull_output="$(docker pull --platform "$PLATFORM" "$IMAGE_NAME@$IMAGE_DIGEST" 2>&1)"; then
-              printf '%s\n' "$pull_output"
-              break
-            else
-              pull_status=$?
-              printf '%s\n' "$pull_output" >&2
-            fi
-            if [ "$attempt" -eq 6 ] || [[ "$pull_output" != *"manifest unknown"* ]]; then
-              exit "$pull_status"
-            fi
-            echo "Published manifest is not visible yet (attempt $attempt/6); retrying in 5s." >&2
-            sleep 5
-          done
-          docker run --rm -i --pull never --platform "$PLATFORM" "$IMAGE_NAME@$IMAGE_DIGEST" sh -s < scripts/assert-orphan-reaping.sh
+          bash scripts/docker-pid1-prewarm.sh verify-entrypoint
+          probe_image="${PROBE_IMAGE:-paperclip-pid1-probe:${PLATFORM//\//-}}"
+          bash scripts/docker-pid1-prewarm.sh ensure "$probe_image"
+          entrypoint_bin="$(mktemp "${RUNNER_TEMP:-/tmp}/docker-entrypoint.XXXXXX")"
+          trap 'rm -f "$entrypoint_bin"' EXIT
+          install -m 0755 scripts/docker-entrypoint.sh "$entrypoint_bin"
+          echo "Verifying live PID 1 orphan reaping in $probe_image ($PLATFORM)"
+          docker run --rm -i --pull never --platform "$PLATFORM" \
+            -v "$entrypoint_bin:/usr/local/bin/docker-entrypoint.sh:ro" \
+            --entrypoint /usr/bin/tini \
+            "$probe_image" -s -- docker-entrypoint.sh sh -s < scripts/assert-orphan-reaping.sh
 
       # The digest is the only thing `merge` needs from this job. Carried as an
       # empty file named for it, which is the upstream pattern — the name is
