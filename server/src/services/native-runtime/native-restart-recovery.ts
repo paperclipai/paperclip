@@ -284,35 +284,64 @@ async function nativeExecutionStartedSince(tx: Pick<Db, "select">, runId: string
 }
 
 /**
- * Whether the run cleanly reconciled its session (`session.reconciled`) after
- * the previous recovery claim without a subsequent turn or session failure. A
- * clean reattach ends that interruption even when the continued turn runs past
- * `NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS` before emitting a completed item
- * or tool event.
+ * Whether the run cleanly reconciled an active session (`session.reconciled`)
+ * in the current attempt window since the previous recovery claim, with no
+ * terminal failure/interruption event in that window and no settled terminal
+ * turn on the reconciliation payload. A clean reattach ends that interruption
+ * even when the continued turn runs past `NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS`
+ * before emitting a completed item or tool event.
  */
 async function cleanReattachSincePreviousClaim(
   tx: Pick<Db, "select">,
-  runId: string,
-  recoveryHistory: ReadonlyArray<RecoveryClaimProgressEntry>,
+  input: {
+    runId: string;
+    coordinator: {
+      attempt: number;
+      recoveryHistory: ReadonlyArray<RecoveryClaimProgressEntry>;
+    };
+  },
 ): Promise<boolean> {
-  const previous = previousRecoveryClaim(recoveryHistory);
+  const previous = previousRecoveryClaim(input.coordinator.recoveryHistory);
   if (previous === "none" || previous === "unrecorded") return false;
-  const [latest] = await tx
-    .select({ eventType: heartbeatRunEvents.eventType })
+  const adoptedProviderWork = !previous.launchesRunner && input.coordinator.attempt === previous.attempt;
+  const window = adoptedProviderWork ? { seq: previous.watermark }
+    : await providerAttemptWindowStart(tx, {
+      runId: input.runId,
+      sinceSeq: previous.watermark,
+      providerAttempt: input.coordinator.attempt,
+    });
+  if (window === "unstarted") return false;
+  const rows = await tx
+    .select({
+      eventType: heartbeatRunEvents.eventType,
+      payload: heartbeatRunEvents.payload,
+    })
     .from(heartbeatRunEvents)
     .where(and(
-      eq(heartbeatRunEvents.runId, runId),
-      gt(heartbeatRunEvents.seq, previous.watermark),
+      eq(heartbeatRunEvents.runId, input.runId),
+      gt(heartbeatRunEvents.seq, window.seq),
       inArray(heartbeatRunEvents.eventType, [
         "session.reconciled",
         "turn.failed",
         "turn.cancelled",
+        "turn.interrupted",
         "session.failed",
       ]),
     ))
-    .orderBy(desc(heartbeatRunEvents.seq))
-    .limit(1);
-  return latest?.eventType === "session.reconciled";
+    .orderBy(desc(heartbeatRunEvents.seq));
+  if (rows.length === 0) return false;
+  if (rows.some((row) => row.eventType !== "session.reconciled")) return false;
+  const reconciled = rows[0]!;
+  const event = (reconciled.payload as Record<string, unknown> | null)?.prpEvent;
+  const eventPayload = typeof event === "object" && event !== null && !Array.isArray(event)
+    ? (event as Record<string, unknown>).payload
+    : null;
+  if (typeof eventPayload === "object" && eventPayload !== null && !Array.isArray(eventPayload)) {
+    const details = eventPayload as Record<string, unknown>;
+    if (details.terminalTurnId != null) return false;
+    if (details.activeTurnId === null || details.activeProviderTurnId === null) return false;
+  }
+  return true;
 }
 
 async function nativeRunEventWatermark(tx: Pick<Db, "select">, runId: string): Promise<number> {
@@ -2093,7 +2122,7 @@ export async function claimNativeRestartRecoveries(input: {
         : progressCredit;
       const resumeKeepsAttempt = restartCredit.keepsAttempt;
       const interruptionProgressed = progressCredit.noProgressRestarts === 0
-        || await cleanReattachSincePreviousClaim(tx, row.run.id, row.coordinator.recoveryHistory);
+        || await cleanReattachSincePreviousClaim(tx, { runId: row.run.id, coordinator: row.coordinator });
       const priorInterruptionStart = previousInterruptionStartedAt(row.coordinator.recoveryHistory);
       const interruptionStartedAt = !interruptionProgressed && priorInterruptionStart !== null
         ? priorInterruptionStart : now.getTime();
