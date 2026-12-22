@@ -26,13 +26,26 @@ const options = [
   { value: "system", label: "System", icon: Monitor },
 ] as const;
 
+function menuOffsets(compact: boolean, refreshed: boolean, mobile: boolean) {
+  const tokens = getComputedStyle(document.documentElement);
+  const unit = Number.parseFloat(tokens.getPropertyValue("--sz-4px"));
+  const border = Number.parseFloat(tokens.getPropertyValue("--sz-1px"));
+  const optionInset = border + unit * (refreshed ? 3 : 2.5);
+  const parentInset = compact ? optionInset : border + unit * 4;
+  return {
+    sideOffset: mobile ? unit : parentInset + unit,
+    alignOffset: mobile ? 0 : -optionInset,
+    collisionPadding: Number.parseFloat(tokens.getPropertyValue("--sz-8px")),
+  };
+}
+
 function AppearanceMenu({ className, variant, onAfterToggle }: ThemeToggleProps) {
   const { preference, setTheme } = useTheme();
   const { isMobile } = useSidebar();
   const refreshed = useFlyoutAppearance() === "refreshed";
   const compact = variant === "compact-menu-action";
-  const inset = refreshed ? 13 : compact ? 11 : 17;
-  const [open, setOpen] = useState(false);
+  const [openedBy, setOpenedBy] = useState<"hover" | "activation" | null>(null);
+  const open = openedBy !== null;
   const trigger = useRef<HTMLButtonElement>(null);
   const closeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -42,10 +55,16 @@ function AppearanceMenu({ className, variant, onAfterToggle }: ThemeToggleProps)
 
   useEffect(() => cancelClose, []);
 
-  function scheduleClose(event: PointerEvent) {
-    if (event.pointerType !== "mouse") return;
+  function setOpen(next: boolean) {
     cancelClose();
-    closeTimer.current = setTimeout(() => setOpen(false), 250);
+    setOpenedBy(next ? "activation" : null);
+  }
+
+  function scheduleClose(event: PointerEvent) {
+    if (event.pointerType !== "mouse" || openedBy !== "hover") return;
+    cancelClose();
+    const delay = getComputedStyle(event.currentTarget).getPropertyValue("--profile-popover-close-delay");
+    closeTimer.current = setTimeout(() => setOpenedBy(null), Number.parseFloat(delay));
   }
 
   return (
@@ -62,11 +81,14 @@ function AppearanceMenu({ className, variant, onAfterToggle }: ThemeToggleProps)
         )}
         onPointerEnter={(event) => {
           cancelClose();
-          if (event.pointerType === "mouse") setOpen(true);
+          if (!open && event.pointerType === "mouse") setOpenedBy("hover");
         }}
         onPointerLeave={scheduleClose}
         onPointerDown={(event) => {
-          if (open && event.pointerType === "mouse") event.preventDefault();
+          if (open && event.pointerType === "mouse") {
+            event.preventDefault();
+            setOpen(true);
+          }
         }}
         onKeyDown={(event) => {
           if (event.key === "ArrowRight") {
@@ -95,9 +117,7 @@ function AppearanceMenu({ className, variant, onAfterToggle }: ThemeToggleProps)
         aria-label="Appearance"
         side={isMobile ? "top" : "right"}
         align="start"
-        sideOffset={isMobile ? 4 : inset + 4}
-        alignOffset={isMobile ? 0 : refreshed ? -13 : -11}
-        collisionPadding={8}
+        {...(open && menuOffsets(compact, refreshed, isMobile))}
         className="w-(--flyout-width) rounded-xl border-border p-0 shadow-(--shadow-profile-popover)"
         onPointerEnter={cancelClose}
         onPointerLeave={scheduleClose}
@@ -105,10 +125,11 @@ function AppearanceMenu({ className, variant, onAfterToggle }: ThemeToggleProps)
           if (trigger.current?.contains(event.target as Node)) event.preventDefault();
         }}
         onKeyDown={(event) => {
-          cancelClose();
           if (event.key === "ArrowLeft") {
             event.preventDefault();
             setOpen(false);
+          } else if (openedBy === "hover") {
+            setOpen(true);
           }
         }}
       >

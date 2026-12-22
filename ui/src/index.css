@@ -593,6 +593,7 @@
   --profile-popover-header-height: 76px;
   --profile-popover-row-height: 38px;
   --profile-popover-row-gap: 9px;
+  --profile-popover-close-delay: 250ms;
   --profile-popover-label-line-height: 18px;
   --profile-popover-meta-line-height: 15px;
   --shadow-profile-popover: 0 18px 45px oklch(0 0 0 / 18%);

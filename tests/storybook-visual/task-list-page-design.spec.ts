@@ -342,6 +342,7 @@ test("production account menu fits profile, settings, Invite and theme actions",
 });
 
 test("account appearance supports pointer and keyboard selection and restores System", async ({ page }) => {
+  await page.clock.install();
   await page.emulateMedia({ colorScheme: "light" });
   await openPage(page);
   const trigger = page.getByRole("button", { name: "Open account menu" });
@@ -366,6 +367,10 @@ test("account appearance supports pointer and keyboard selection and restores Sy
   await expect(appearance).toBeFocused();
   await appearance.press("Enter");
   await expect(light).toBeFocused();
+  await appearance.hover();
+  await page.mouse.move(0, 0);
+  await page.clock.fastForward(500);
+  await expect(appearance).toHaveAttribute("aria-expanded", "true");
   await page.keyboard.press("ArrowDown");
   await expect(dark).toBeFocused();
   await page.keyboard.press("Enter");
