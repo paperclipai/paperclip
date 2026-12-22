@@ -474,12 +474,11 @@ function createBroker(db: Db) {
       const fromBotConversation = grok
         ? isGrokProactiveRequest(run?.contextSnapshot, binding)
         : issue?.originId?.startsWith(dotIntakeOriginPrefix(binding)) === true;
-      const tools = assignment.projection.tools;
-      const canLookUpPostedComments = grok && fromBotConversation && Array.isArray(tools) &&
-        ["search_api", "call_api"].every(operationId => tools.some(tool => tool?.operationId === operationId));
       const directChatReply = !fromBotConversation && await isDirectOperatorChatMessage(db, binding, issue, run);
       const wake = run?.contextSnapshot?.paperclipWake as { externalChatProvider?: string; fallbackFetchNeeded?: boolean } | undefined;
       const tools = assignment.projection.tools;
+      const canLookUpPostedComments = grok && fromBotConversation && Array.isArray(tools) &&
+        ["search_api", "call_api"].every(operationId => tools.some(tool => tool?.operationId === operationId));
       const mayNeedWakeReader = Boolean(wake?.externalChatProvider) && wake?.fallbackFetchNeeded === true;
       const grokTools = grok && Array.isArray(tools) && !mayNeedWakeReader
         ? { tools: tools.filter(tool => tool.operationId !== READ_CURRENT_WAKE_COMMENTS_TOOL_NAME) }
