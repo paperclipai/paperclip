@@ -1,6 +1,6 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { withExternalAdmissionGuard } from "../modules/external-agents/index.js";
-import { and, eq, gt, gte, inArray, isNull, lte, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, gt, gte, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import { dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, agentWakeupRequests, heartbeatRuns, issueAttachments, issueComments, issues, type Db } from "@paperclipai/db";
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
@@ -38,11 +38,13 @@ export async function publishDeferredGrokChatFeedback(db: Db, binding: GrokChatB
   const liveAssignment = and(eq(dotRunnerAssignments.companyId, binding.companyId), eq(dotRunnerAssignments.agentId, binding.agentId),
     eq(dotRunnerAssignments.bindingId, binding.id), eq(dotRunnerAssignments.bindingGeneration, binding.generation),
     inArray(dotRunnerAssignments.status, ["offered", "accepted"]), gt(dotRunnerAssignments.expiresAt, new Date()));
+  const savedRunId = sql`${agentWakeupRequests.payload}->>${GROK_CHAT_FOLLOW_UP_RUN_KEY}::text`;
   const candidates = await db.select({ wakeId: agentWakeupRequests.id, assignmentId: dotRunnerAssignments.id,
     runId: heartbeatRuns.id, issueId: issues.id }).from(agentWakeupRequests)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
       eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.runtimeMode, "native"),
-      sql`${agentWakeupRequests.payload}->>${GROK_CHAT_FOLLOW_UP_RUN_KEY}::text = ${heartbeatRuns.id}::text`))
+      sql`${heartbeatRuns.id} = case when (${savedRunId}) ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
+        then (${savedRunId})::uuid end`))
     .innerJoin(dotRunnerAssignments, and(eq(dotRunnerAssignments.runId, heartbeatRuns.id), liveAssignment))
     .innerJoin(issues, and(eq(issues.companyId, binding.companyId), eq(issues.id, heartbeatRuns.nativeIssueId),
       eq(issues.executionRunId, heartbeatRuns.id), eq(issues.conversationAgentId, binding.agentId),
@@ -60,7 +62,7 @@ export async function publishDeferredGrokChatFeedback(db: Db, binding: GrokChatB
     const wakes = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload,
       idempotencyKey: agentWakeupRequests.idempotencyKey }).from(agentWakeupRequests)
       .where(and(pending, inArray(agentWakeupRequests.id, wakeIds),
-        sql`${agentWakeupRequests.payload}->>${GROK_CHAT_FOLLOW_UP_RUN_KEY}::text = ${target.runId}`))
+        sql`(${savedRunId}) = ${target.runId}`))
       .orderBy(agentWakeupRequests.createdAt, agentWakeupRequests.id).for("update");
     if (!wakes.length) return;
     const [run] = await tx.select({ snapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
@@ -156,7 +158,7 @@ export async function publishActiveDotComment(db: Db, input: {
  */
 export async function consumeDotHistoryReceipt(db: Db, operation: typeof dotRunnerOperations.$inferSelect): Promise<void> {
   const input = operation.command.input as Record<string, unknown> | undefined;
-  const result = operation.outcome?.result as { comments?: Array<{ id?: unknown; body?: unknown }> } | undefined;
+  const result = operation.outcome?.result as { comments?: Array<{ id?: unknown; body?: unknown; updatedAt?: unknown }> } | undefined;
   if (operation.status !== "completed" || operation.command.action !== "tool" || input?.name !== "get_task_history"
       || operation.outcome?.status !== "completed" || operation.outcome?.isError === true || !Array.isArray(result?.comments)) return;
   const receiptComments = result.comments;
@@ -200,18 +202,24 @@ export async function consumeDotHistoryReceipt(db: Db, operation: typeof dotRunn
     const linkedFeedback = linkedIds.length && binding.providerKind === "grok_bot" &&
       issue?.conversationAgentId === binding.agentId && issue.conversationUserId === binding.operatorId &&
       issue.executionRunId === source.runId && activeRun?.snapshot?.conversationSessionGeneration === issue.generation
-      ? and(inArray(issueComments.id, linkedIds), lte(issueComments.updatedAt, operation.createdAt),
+      ? and(inArray(issueComments.id, linkedIds),
         directGrokChatFeedback(binding, current.issueId, issue.generation))
       : undefined;
     const candidates = await tx.select({ id: issueComments.id,
       body: linkedIds.length ? issueComments.body : sql<null>`null`,
+      updatedAt: linkedIds.length ? issueComments.updatedAt : sql<null>`null`,
     }).from(issueComments).where(and(
       eq(issueComments.companyId, source.companyId), eq(issueComments.issueId, current.issueId),
       inArray(issueComments.id, ids), isNull(issueComments.deletedAt), or(legacyFeedback, linkedFeedback),
       sql`(${issueComments.authorAgentId} is null or ${issueComments.authorAgentId} <> ${source.agentId})`));
-    const deliveredBodies = new Map(receiptComments.map(comment => [comment?.id, comment?.body]));
-    const comments = candidates.filter(comment => !linkedIds.includes(comment.id) ||
-      (comment.body !== null && deliveredBodies.get(comment.id) === comment.body && !isConversationReset(comment.body)));
+    const delivered = new Map(receiptComments.map(comment => [comment?.id, comment]));
+    const comments = candidates.filter(comment => {
+      if (!linkedIds.includes(comment.id)) return true;
+      const read = delivered.get(comment.id);
+      if (comment.body === null || read?.body !== comment.body || !comment.updatedAt || isConversationReset(comment.body)) return false;
+      const readRevision = typeof read.updatedAt === "string" ? Date.parse(read.updatedAt) : NaN;
+      return Number.isFinite(readRevision) ? readRevision === comment.updatedAt.getTime() : comment.updatedAt <= operation.createdAt;
+    });
     if (!comments.length) return;
     // Materialize consumption even if the comment wake has not yet been admitted.
     // Admission, event scanning and receipt reads all serialize on this binding.

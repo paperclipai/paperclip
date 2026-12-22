@@ -1974,9 +1974,10 @@ describe("durable Dot Runner integration", () => {
     }
   }, 30_000);
 
-  it.each(["read", "unread", "attachment"] as const)("preserves a pre-offer Grok correction until its own delivery (%s)", async mode => {
+  it.each(["read", "unread", "attachment", "edited-after-read"] as const)("preserves a pre-offer Grok correction until its own delivery (%s)", async mode => {
     const firstMessage = "What is 23 multiplied by 7? Reply with just the product.";
     const correction = "Correction: use 29 multiplied by 9 instead. Reply with just the product.";
+    const editedCorrection = "Edited correction: use 29 multiplied by 9 instead. Reply with just the product.";
     let correctionId: string | undefined;
     const realBroker = dotBrokerModule.dotRunnerBroker;
     const stub = vi.spyOn(dotBrokerModule, "dotRunnerBroker").mockImplementation((...args) => {
@@ -2042,17 +2043,46 @@ describe("durable Dot Runner integration", () => {
       if (mode !== "attachment") expect(refs[0].references).toMatchObject({ commentId: correctionId });
       expect(await wake()).toMatchObject({ status: "deferred_issue_execution", runId: null });
 
-      if (mode === "read") {
+      if (mode === "read" || mode === "edited-after-read") {
         const historyId = randomUUID();
-        await call("paperclip_grok_tool", { assignmentId, requestId: historyId, name: "get_task_history", arguments: {} });
-        await vi.waitFor(async () => expect(await status(historyId)).toMatchObject({ status: "completed", isError: false, result: {
-          comments: expect.arrayContaining([expect.objectContaining({ id: correctionId, body: correction })]),
-        } }));
+        let editedAt: Date | undefined;
+        const edit = async () => {
+          const [reserved] = await db.select({ createdAt: dotRunnerOperations.createdAt }).from(dotRunnerOperations)
+            .where(and(eq(dotRunnerOperations.assignmentId, assignmentId), eq(dotRunnerOperations.requestId, historyId)));
+          const [edited] = await db.update(issueComments).set({ body: editedCorrection,
+            updatedAt: sql`greatest(clock_timestamp(), ${reserved!.createdAt.toISOString()}::timestamptz + interval '1 millisecond')`,
+          }).where(eq(issueComments.id, correctionId!)).returning({ updatedAt: issueComments.updatedAt });
+          editedAt = edited!.updatedAt;
+        };
+        const execute = PaperclipRunnerToolAuthority.prototype.execute;
+        const history = vi.spyOn(PaperclipRunnerToolAuthority.prototype, "execute").mockImplementation(async function (this: PaperclipRunnerToolAuthority, input) {
+          if (input.tool !== "get_task_history") return execute.call(this, input);
+          if (mode === "read") await edit();
+          const result = await execute.call(this, input);
+          if (mode === "edited-after-read") await edit();
+          return result;
+        });
+        try {
+          await call("paperclip_grok_tool", { assignmentId, requestId: historyId, name: "get_task_history", arguments: {} });
+          await vi.waitFor(async () => {
+            expect(editedAt).toBeInstanceOf(Date);
+            expect(await status(historyId)).toMatchObject({ status: "completed", isError: false, result: {
+              comments: expect.arrayContaining([expect.objectContaining({ id: correctionId,
+                body: mode === "read" ? editedCorrection : correction,
+                updatedAt: (mode === "read" ? editedAt! : comment!.updatedAt).toISOString() })]),
+            } });
+          });
+        } finally {
+          history.mockRestore();
+        }
+      }
+      if (mode === "read") {
         expect(await wake()).toMatchObject({ status: "coalesced", runId: assignment.runId });
         await finishReply(assignmentId, work, "261");
         await heartbeat.waitForRunExecutionDrain(assignment.runId);
         expect(await runs()).toMatchObject([{ id: assignment.runId, status: "succeeded" }]);
       } else {
+        expect(await wake()).toMatchObject({ status: "deferred_issue_execution", runId: null });
         await finishReply(assignmentId, work, "161");
         await heartbeat.waitForRunExecutionDrain(assignment.runId);
         const successor = await vi.waitFor(async () => {
@@ -2064,7 +2094,7 @@ describe("durable Dot Runner integration", () => {
           return offer!;
         }, { timeout: 18_000 });
         const second = await call("paperclip_grok_read", { assignmentId: successor.id });
-        expect(second.text).toContain(correction);
+        expect(second.text).toContain(mode === "edited-after-read" ? editedCorrection : correction);
         const acceptId = randomUUID();
         await call("paperclip_grok_accept", { assignmentId: successor.id, requestId: acceptId });
         await vi.waitFor(async () => expect(await call("paperclip_grok_operation_status", { assignmentId: successor.id, requestId: acceptId }))
