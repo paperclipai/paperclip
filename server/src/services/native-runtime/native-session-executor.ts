@@ -7922,6 +7922,7 @@ async function migrateRunnerdStateRoot(input: {
   retainedWarmOwnerRunId?: string;
   allowLocalRecovery: boolean;
   codeModeEnabled?: boolean;
+  interactiveDecisionViewsEnabled?: boolean;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   restartRecovery?: NativeRestartRecoveryClaim;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
@@ -8266,6 +8267,7 @@ async function recoverQuiescentRunnerdState(input: {
   execution: NativeExecutionInput;
   scoped: string;
   codeModeEnabled?: boolean;
+  interactiveDecisionViewsEnabled?: boolean;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
 }): Promise<void> {
   if (input.execution.provider.kind !== "codex") return;
@@ -8420,6 +8422,11 @@ async function recoverQuiescentRunnerdState(input: {
       const currentCodeModeEnabled =
         input.codeModeEnabled ??
         (record(current?.contextSnapshot).paperclipCodeModeEnabled === true);
+      const previousDecisionViewsEnabled =
+        record(prior.contextSnapshot).paperclipInteractiveDecisionViewsEnabled === true;
+      const currentDecisionViewsEnabled =
+        input.interactiveDecisionViewsEnabled ??
+        (record(current?.contextSnapshot).paperclipInteractiveDecisionViewsEnabled === true);
       if (
         previous.binding.runId !== identity.runId ||
         previous.binding.issueId !== input.execution.binding.issueId ||
@@ -8428,11 +8435,13 @@ async function recoverQuiescentRunnerdState(input: {
         nativeSessionConfigDigest(previous, {
           executionTargetKind: "local",
           codeModeEnabled: previousCodeModeEnabled,
+          interactiveDecisionViewsEnabled: previousDecisionViewsEnabled,
           recordedToolContractFingerprint: recordedToolContractFingerprintFromProfile(profile),
         }) !==
           nativeSessionConfigDigest(input.execution, {
             executionTargetKind: "local",
             codeModeEnabled: currentCodeModeEnabled,
+            interactiveDecisionViewsEnabled: currentDecisionViewsEnabled,
           }) ||
         record(record(prior.contextSnapshot).paperclipEnvironment).driver !==
           "local" ||
@@ -9069,6 +9078,7 @@ async function verifyStagedAttachmentRestart(input: {
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   toolRefreshOnResume?: boolean;
   codeModeEnabled?: boolean;
+  interactiveDecisionViewsEnabled?: boolean;
 }, expected?: NativeStagedAttachmentRecovery,
 check: NativeStagedAttachmentCheck = "restart_proof"): Promise<NativeStagedAttachmentRecovery | null> {
   const root = scopedRunnerdStateRoot(input.execution);
@@ -9109,6 +9119,9 @@ check: NativeStagedAttachmentCheck = "restart_proof"): Promise<NativeStagedAttac
   const codeModeEnabled =
     input.codeModeEnabled ??
     (record(current.contextSnapshot).paperclipCodeModeEnabled === true);
+  const interactiveDecisionViewsEnabled =
+    input.interactiveDecisionViewsEnabled ??
+    (record(current.contextSnapshot).paperclipInteractiveDecisionViewsEnabled === true);
   const verified = await resolveNativeStagedAttachmentRecovery({ db: input.db, currentRun: current, header,
     expectedTarget: staged.targetIdentity,
     toolRefreshOnResume,
@@ -9116,6 +9129,7 @@ check: NativeStagedAttachmentCheck = "restart_proof"): Promise<NativeStagedAttac
     matchesExecution: (previous, execution, previousProfile, currentProfile) => matchesStagedAttachmentExecution(previous, execution, {
       toolRefreshOnResume,
       codeModeEnabled,
+      interactiveDecisionViewsEnabled,
       recordedPreviousToolContractFingerprint: recordedToolContractFingerprintFromProfile(previousProfile),
       recordedCurrentToolContractFingerprint: lockedValidRemoteToolContractFingerprint(currentProfile, execution.provider.kind),
     }),
@@ -11034,6 +11048,7 @@ function loadWarmNativeCheckpoint(
   options: {
     executionTargetKind: NativeToolExecutionTargetKind;
     codeModeEnabled: boolean;
+    interactiveDecisionViewsEnabled?: boolean;
     requireSettledPredecessor?: boolean;
   },
 ): PersistedNativeSession | null {
@@ -11078,6 +11093,7 @@ function loadWarmNativeCheckpoint(
       ? nativeSessionConfigDigest(execution, {
           executionTargetKind: options.executionTargetKind,
           codeModeEnabled: options.codeModeEnabled,
+          interactiveDecisionViewsEnabled: options.interactiveDecisionViewsEnabled,
           legacyProjectlessRunId: persistedIdentity.runId,
         })
       : null;
@@ -11120,6 +11136,7 @@ async function resolveReplacementWarmCheckpoint(input: {
   execution: NativeExecutionInput;
   toolRefreshOnResume?: boolean;
   codeModeEnabled: boolean;
+  interactiveDecisionViewsEnabled?: boolean;
 }): Promise<{ checkpoint: PersistedNativeSession | null; refusal: string | null }> {
   const replacementRoot = scopedRunnerdStateRoot(input.execution);
   const priorIdentity = readRunnerdDurableIdentity(replacementRoot);
@@ -11191,6 +11208,7 @@ async function resolveReplacementWarmCheckpoint(input: {
     !matchesRemoteWarmExecution(previous, input.execution, {
       toolRefreshOnResume: input.toolRefreshOnResume,
       codeModeEnabled: input.codeModeEnabled,
+      interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled,
       recordedPreviousToolContractFingerprint: recordedFingerprint,
     })
   ) {
@@ -11201,11 +11219,13 @@ async function resolveReplacementWarmCheckpoint(input: {
     nativeSessionConfigDigest(previous, {
       executionTargetKind: "remote",
       codeModeEnabled: input.codeModeEnabled,
+      interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled,
       recordedToolContractFingerprint: recordedFingerprint,
     }),
     {
       executionTargetKind: "remote",
       codeModeEnabled: input.codeModeEnabled,
+      interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled,
     },
   );
   if (!previousCheckpoint) return { checkpoint: null, refusal: null };
@@ -14218,6 +14238,7 @@ async function executePaperclipNativeSessionAttempt(
           {
             toolRefreshOnResume: input.toolRefreshOnResume,
             codeModeEnabled: input.codeModeEnabled === true,
+            interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
             recordedPreviousToolContractFingerprint: recordedToolContractFingerprintFromProfile(previousProfile),
           },
         ),
@@ -14226,11 +14247,13 @@ async function executePaperclipNativeSessionAttempt(
           nativeSessionConfigDigest(previous, {
             executionTargetKind: "remote",
             codeModeEnabled: input.codeModeEnabled === true,
+            interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
             recordedToolContractFingerprint: recordedToolContractFingerprintFromProfile(previousProfile),
           }),
           {
             executionTargetKind: "remote",
             codeModeEnabled: input.codeModeEnabled === true,
+            interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
           },
         ),
         // After a controller restart we no longer have the prior reservations to
@@ -14239,10 +14262,12 @@ async function executePaperclipNativeSessionAttempt(
           nativeSessionConfigDigest(previous, {
             executionTargetKind: "remote",
             codeModeEnabled: input.codeModeEnabled === true,
+            interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
             recordedToolContractFingerprint: recordedToolContractFingerprintFromProfile(previousProfile),
           }) === nativeSessionConfigDigest(input.execution, {
             executionTargetKind: "remote",
             codeModeEnabled: input.codeModeEnabled === true,
+            interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
           }) && canReuseNativeProcess(input,
           record(JSON.parse(readBoundedNativeFile(nativeSessionCheckpointPath(previous),
             NATIVE_WARM_CHECKPOINT_MAX_BYTES, "native_session_supervisor_checkpoint_too_large").toString("utf8"))).processConfigDigest),
@@ -14278,6 +14303,7 @@ async function executePaperclipNativeSessionAttempt(
         retainedWarmOwnerRunId: idleWarmNativeSessionOwnerRunId({ ...input, ignoreWarmOwner: otherSandboxPredecessorEnded }) ?? remoteWarmRecovery?.identity.runId,
         allowLocalRecovery: input.runnerExecutionTarget?.kind !== "remote",
         codeModeEnabled: input.codeModeEnabled === true,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
         onLog: input.onLog,
         restartRecovery: input.restartRecovery,
         runnerExecutionTarget: input.runnerExecutionTarget,
@@ -14728,6 +14754,7 @@ async function executePaperclipNativeSessionAttempt(
         retainedWarmOwnerRunId: undefined,
         allowLocalRecovery: false,
         codeModeEnabled: input.codeModeEnabled === true,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
         onLog: input.onLog,
         restartRecovery: input.restartRecovery,
         runnerExecutionTarget: input.runnerExecutionTarget,
@@ -14816,6 +14843,7 @@ async function executePaperclipNativeSessionAttempt(
       {
         executionTargetKind: input.runnerExecutionTarget?.kind ?? "local",
         codeModeEnabled: input.codeModeEnabled === true,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
       },
     );
   };
@@ -14839,6 +14867,7 @@ async function executePaperclipNativeSessionAttempt(
       {
         executionTargetKind: input.runnerExecutionTarget?.kind ?? "local",
         codeModeEnabled: input.codeModeEnabled === true,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
       },
     );
   };
@@ -15618,6 +15647,7 @@ async function executePaperclipNativeSessionAttempt(
             const checkpoint = loadWarmNativeCheckpoint(input.execution, warmConfigDigest, {
               executionTargetKind: input.runnerExecutionTarget?.kind ?? "local",
               codeModeEnabled: input.codeModeEnabled === true,
+              interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
             });
             const retired = checkpoint && entry.session.retireReleasedController
               ? await timeController("retire_released_controller", () => entry.session.retireReleasedController!())
@@ -15670,6 +15700,7 @@ async function executePaperclipNativeSessionAttempt(
         {
           executionTargetKind: input.runnerExecutionTarget?.kind ?? "local",
           codeModeEnabled: input.codeModeEnabled === true,
+          interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
           requireSettledPredecessor: Boolean(replacedPluginTaskPriorId),
         },
       );
@@ -15689,6 +15720,7 @@ async function executePaperclipNativeSessionAttempt(
           execution: input.execution,
           toolRefreshOnResume: input.toolRefreshOnResume,
           codeModeEnabled: input.codeModeEnabled === true,
+          interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
         });
         persistedWarmSession = replacement.checkpoint;
         replacementCheckpointRefusal = replacement.refusal;
@@ -15921,6 +15953,7 @@ async function executePaperclipNativeSessionAttempt(
       const checkpoint = loadWarmNativeCheckpoint(input.execution, warmConfigDigest, {
         executionTargetKind: "remote",
         codeModeEnabled: input.codeModeEnabled === true,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
       });
       if (checkpoint) {
         if (executionContext) await executionContext.wait(() => releasedRecovery.revalidate(leaseOwner));
@@ -16481,6 +16514,7 @@ async function executePaperclipNativeSessionAttempt(
         persistedWarmSession = loadWarmNativeCheckpoint(input.execution, verifiedConfigDigest, {
           executionTargetKind: "remote",
           codeModeEnabled: input.codeModeEnabled === true,
+          interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
         });
         runnerdBackend = await createRunnerdBackend({
           ...input,
@@ -16573,6 +16607,7 @@ async function executePaperclipNativeSessionAttempt(
       persistedWarmSession = loadWarmNativeCheckpoint(input.execution, warmConfigDigest, {
         executionTargetKind: target.kind,
         codeModeEnabled: input.codeModeEnabled === true,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
       });
       runnerdBackend = await createExecutionBackend();
       remoteCleanupLease = await readRemoteCleanupLease();
@@ -21072,6 +21107,7 @@ export async function createRunnerdBackend(input: {
         retainedWarmOwnerRunId: undefined,
         allowLocalRecovery: input.runnerExecutionTarget?.kind !== "remote",
         codeModeEnabled: input.codeModeEnabled === true,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
         onLog: input.onLog,
         restartRecovery: input.restartRecovery,
         runnerExecutionTarget: input.runnerExecutionTarget,
