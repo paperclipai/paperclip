@@ -2,6 +2,10 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+// Load the dependency graph during collection so a cold transform cannot time
+// out the first test and leave it running against the next test’s SDK mock.
+// importFreshSentry still resets module state before each assertion group.
+import "./sentry";
 /**
  * Tests for the browser Sentry gate. Unlike the server gate,
  * `@sentry/browser` is a real development dependency of this package (see
@@ -816,6 +820,55 @@ describe("captured event shape against the real @sentry/browser SDK", () => {
       expect(captured).toHaveLength(1);
       expect(captured[0]).toMatchObject({ exception: { values: [{ type: "AbortError" }] } });
     } finally {
+      await Sentry.close();
+    }
+  });
+
+  it("drops a network failure the API client handled when an outside fetch wrapper leaks it", async () => {
+    const captured: Record<string, unknown>[] = [];
+    const Sentry = await initRealSentryForTest((event) => { captured.push(event); });
+    const { apiFetch } = await import("../api/client");
+    const previousFetch = window.fetch;
+    const failure = new TypeError("Failed to fetch");
+    window.fetch = (() => Promise.reject(failure)) as typeof fetch;
+    try {
+      await expect(apiFetch("/api/tool-connections/connection-1/installs")).rejects.toBe(failure);
+      window.onunhandledrejection?.call(window, { reason: failure } as PromiseRejectionEvent);
+      await Sentry.flush(2000);
+      expect(captured).toEqual([]);
+
+      window.onunhandledrejection?.call(window, {
+        reason: new TypeError("Failed to fetch"),
+      } as PromiseRejectionEvent);
+      await Sentry.flush(2000);
+      expect(captured).toHaveLength(1);
+
+      const captureFailure = new TypeError("Failed to fetch");
+      window.fetch = (() => Promise.reject(captureFailure)) as typeof fetch;
+      await expect(apiFetch("/api/tool-connections/connection-1/catalog")).rejects.toBe(captureFailure);
+      Sentry.captureException(captureFailure);
+      await Sentry.flush(2000);
+      expect(captured).toHaveLength(2);
+    } finally {
+      window.fetch = previousFetch;
+      await Sentry.close();
+    }
+  });
+
+  it("still reports a non-network rejection that passed through the API client", async () => {
+    const captured: Record<string, unknown>[] = [];
+    const Sentry = await initRealSentryForTest((event) => { captured.push(event); });
+    const { apiFetch } = await import("../api/client");
+    const previousFetch = window.fetch;
+    const failure = new TypeError("Cannot read properties of undefined (reading 'headers')");
+    window.fetch = (() => Promise.reject(failure)) as typeof fetch;
+    try {
+      await expect(apiFetch("/api/health")).rejects.toBe(failure);
+      window.onunhandledrejection?.call(window, { reason: failure } as PromiseRejectionEvent);
+      await Sentry.flush(2000);
+      expect(captured).toHaveLength(1);
+    } finally {
+      window.fetch = previousFetch;
       await Sentry.close();
     }
   });

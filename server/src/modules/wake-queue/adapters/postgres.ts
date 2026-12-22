@@ -1149,7 +1149,23 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
           (!primary || !["queued", "claimed"].includes(primary.status) || primary.runId !== current.id
             || (input.durableReceipt && (primary.requestedByActorType !== input.requestedByActorType || primary.requestedByActorId !== input.requestedByActorId))
             || primary.payload?.issueId !== input.mergedContextSnapshot.issueId)) return null;
-      await notifyChatRunMilestones(tx, { companyId: input.companyId, runId: input.activeExecutionRunId });
+      const rawCoalescedIssueId =
+        current.nativeIssueId ??
+        current.issueId ??
+        (typeof input.mergedContextSnapshot.issueId === "string" && input.mergedContextSnapshot.issueId.trim().length > 0
+          ? input.mergedContextSnapshot.issueId.trim()
+          : undefined) ??
+        (typeof input.mergedContextSnapshot.taskId === "string" && input.mergedContextSnapshot.taskId.trim().length > 0
+          ? input.mergedContextSnapshot.taskId.trim()
+          : undefined);
+      const coalescedIssueId = rawCoalescedIssueId && isUuidLike(rawCoalescedIssueId)
+        ? rawCoalescedIssueId
+        : undefined;
+      await notifyChatRunMilestones(tx, {
+        companyId: input.companyId,
+        issueId: coalescedIssueId,
+        runId: input.activeExecutionRunId,
+      });
       if (synchronizeBatch && primary) await tx.update(agentWakeupRequests).set({
         payload: withQueuedCommentIdsInWakePayload(primary.payload, commentIds, { preserveSource: true }), updatedAt: now,
       }).where(and(eq(agentWakeupRequests.id, primary.id), eq(agentWakeupRequests.companyId, input.companyId),
@@ -1323,6 +1339,7 @@ const issueAdmissionFields = {
   executionWorkspaceId: issues.executionWorkspaceId,
   executionWorkspacePreference: issues.executionWorkspacePreference,
   executionWorkspaceSettings: issues.executionWorkspaceSettings,
+  workspacePendingSelection: issues.workspacePendingSelection,
   assigneeAgentId: issues.assigneeAgentId,
   assigneeUserId: issues.assigneeUserId,
   monitorNextCheckAt: issues.monitorNextCheckAt,

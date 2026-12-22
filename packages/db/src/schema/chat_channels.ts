@@ -486,6 +486,31 @@ export const chatDeliveries = pgTable(
       sql`${table.state} in ('received', 'filtered', 'processing', 'processed', 'retry', 'failed')`,
     ),
     index("chat_deliveries_work_idx").on(table.state, table.nextAttemptAt),
+    // Per-endpoint open delivery work (conversation queue, email worker, global open sweep).
+    index("chat_deliveries_open_endpoint_idx")
+      .on(
+        table.endpointId,
+        sql`(${table.normalizedEvent}->'conversation'->>'externalThreadId')`,
+        table.state,
+        table.nextAttemptAt,
+      )
+      .where(sql`${table.state} in ('received', 'retry', 'processing')`)
+      .concurrently(),
+    // Lifecycle edit/delete/restore lookups by endpoint and target provider event id.
+    index("chat_deliveries_lifecycle_target_idx")
+      .on(
+        table.endpointId,
+        sql`(${table.normalizedEvent}->'message'->>'targetProviderEventId')`,
+      )
+      .where(
+        sql`${table.eventKind} in ('message_updated', 'message_deleted', 'message_restored')`,
+      )
+      .concurrently(),
+    // Conversation-scoped delivery chronology lookups (run preparation, stop cutoffs, reviews).
+    index("chat_deliveries_company_conversation_created_idx")
+      .on(table.companyId, table.conversationId, table.createdAt, table.id)
+      .where(sql`${table.conversationId} is not null`)
+      .concurrently(),
     unique("chat_deliveries_company_id_uq").on(table.companyId, table.id),
     uniqueIndex("chat_deliveries_event_uq").on(
       table.endpointId,

@@ -13,12 +13,29 @@ import {
 import { DOWNLOAD_ARTIFACT, DOWNLOAD_ARTIFACT_DEFINITION, downloadArtifactSchema, createArtifactInstaller, type ArtifactInstaller } from "./artifact-transfer.js";
 import { GENERATE_IMAGE, GENERATE_IMAGE_DEFINITION, GENERATE_IMAGE_MODEL, generateImageSchema, generatedImageDestination, imageChargeCostEvent, imageIdentity, ImageGenerationProviderError, priceGeneratedImage, requestOpenAiImage, uncertainImageCharge, writeGeneratedImageLocally } from "./generate-image-tool.js";
 import {
+  PROPOSE_PULL_REQUEST,
+  PROPOSE_PULL_REQUEST_DEFINITION,
+  ensureLowTrustPullRequestLabel,
+  executeProposePullRequest,
+  finalizePublishedLowTrustPullRequest,
+  findExistingLowTrustDraftPullRequest,
+  proposePullRequestSchema,
+  type DraftPullRequestLabelApplier,
+  type DraftPullRequestPublisher,
+  type DraftPullRequestReconciler,
+  type PublishedProposalReceiptPayload,
+  type RemoteGitPatchExtractor,
+  type UncertainProposalReceiptPayload,
+} from "./propose-pull-request-tool.js";
+import { resolveGitHubPullRequestProposalCredentials } from "../github-operation-credentials.js";
+import {
   RUN_PAPERCLIP_SCRIPT,
   RUN_PAPERCLIP_SCRIPT_DEFINITION,
   executePaperclipScript,
   isScriptDeniedTool,
   resolveScriptReceiptEntry,
   runPaperclipScriptSchema,
+  scriptDefinitionWithTools,
   scriptInputDigest,
   type ScriptExecutionEnvelope,
 } from "./run-paperclip-script.js";
@@ -77,7 +94,7 @@ import {
 } from "../routine-tools.js";
 import { callRecordTool, RECORD_TOOL_NAMES } from "../record-tools.js";
 import { isConnectorTool, isReadOnlyConnectorTool, executeConnectorTool, type ConnectorAssignment } from "../connector-runtime.js";
-import { resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
+import { rehydratePinnedSkillAssets, resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { RUNTIME_CONNECTION_TOOL_DEFINITIONS } from "../connection-tool-definitions.js";
 import { connectionsSearchInputSchema, connectionRequestInputSchema, CONNECTION_INTENT_AGENT_GUIDANCE } from "@paperclipai/shared";
@@ -159,6 +176,7 @@ import {
   LIST_CHAT_ATTACHMENTS_TOOL_DEFINITION,
   LIST_CHAT_ATTACHMENTS_TOOL_NAME,
   listAuthorizedChatAttachments,
+  isChatAttachmentPreDispatchDenial,
   prepareReusedChatAttachment,
   REUSE_CHAT_ATTACHMENT_TOOL_DEFINITION,
   REUSE_CHAT_ATTACHMENT_TOOL_NAME,
@@ -256,7 +274,7 @@ const TOOL_TELEMETRY_OPERATIONS: ReadonlySet<string> = new Set<string>([
   ...IMPLEMENTED_OPERATIONS, ...MUSE_NATIVE_OPERATIONS,
   ...RUNNER_BRIDGE_SCHEMAS.keys(), ...SKILL_LIBRARY_SCHEMAS.keys(), ...Object.keys(TASK_ATTACHMENT_SCHEMAS),
   ...RUNTIME_CONNECTION_TOOL_DEFINITIONS.map(tool => tool.name),
-  RUN_PAPERCLIP_SCRIPT, READ_TOOL_RESULT, DOWNLOAD_ARTIFACT, GENERATE_IMAGE,
+  RUN_PAPERCLIP_SCRIPT, READ_TOOL_RESULT, DOWNLOAD_ARTIFACT, GENERATE_IMAGE, PROPOSE_PULL_REQUEST,
   READ_CURRENT_WAKE_COMMENTS_TOOL_NAME, LIST_CHAT_ATTACHMENTS_TOOL_NAME, REUSE_CHAT_ATTACHMENT_TOOL_NAME, READ_CHAT_ATTACHMENT_TOOL_NAME,
   "resolve_review", "paperclip_finish", "paperclip_block",
   "call_assigned_tool", "search_assigned_tools", "paperclip_call_assigned_tool", "paperclip_search_assigned_tools",
@@ -355,6 +373,10 @@ type Binding = {
   readRemoteWorkspaceFile?: RemoteWorkspaceFileReader;
   readRemoteTaskFile?: RemoteWorkspaceFileReader;
   installRemoteArtifact?: ArtifactInstaller;
+  extractRemoteGitPatch?: RemoteGitPatchExtractor;
+  publishDraftPullRequest?: DraftPullRequestPublisher;
+  reconcileDraftPullRequest?: DraftPullRequestReconciler;
+  applyDraftPullRequestLabel?: DraftPullRequestLabelApplier;
   /** Server-derived from the run's admitted OpenAI API-key connection; never tool input. */
   imageGeneration?: { connectionId: string; grantId: string };
   readRemoteApiFile?: (path: string, maxBytes: number) => Promise<Buffer>;
@@ -423,6 +445,21 @@ function canonicalJson(value: unknown): string {
 function apiToolResult(value: unknown) {
   const { operationId, ...response } = record(value);
   return { ...response, apiOperationId: operationId };
+}
+
+function requiresGrokFileGrant(path: string, input: { files?: RunnerApiFile[] }) {
+  return Boolean(input.files?.length) || /\/(?:attachments|assets)\/[^/]+\/content$/.test(path) || /\/file-resources\/content$/.test(path);
+}
+
+// These known attachment denials happen before a content read or file reuse
+// side effect. Return a failed tool result so the external operation gets a
+// terminal receipt and the Grok assignment can still finish.
+function grokAttachmentDenied() {
+  return {
+    outcome: "failed",
+    code: "grok_attachment_scope_unavailable",
+    message: "This file source is unavailable. Use paperclip_grok_get_download_url or paperclip_grok_get_upload_url for the current task only.",
+  };
 }
 
 const TASK_API_PATHS: Readonly<Record<string, readonly [string, string]>> = {
@@ -531,13 +568,19 @@ export class PaperclipRunnerToolAuthority {
     }); } catch (error) { if (!(await delivered()).length) throw error; }
   }
 
-  /** Reserve the exact first-party and discovery definitions before any catalog reads. */
+  /** Reserve the final first-party and discovery definitions before selecting app tools. */
   async prepareDirectTools() {
     if (this.binding.firstPartyOnly || this.binding.museRuntime || this.binding.nativeReview || this.binding.workMode === "skill_test") return;
-    await this.binding.assignedMcpTools?.prepareDirectTools?.(this.definitions());
+    const existingDirect = new Set(this.binding.assignedMcpTools?.directToolNames ?? []);
+    // Reserve only the base description so the preview cannot displace an app tool.
+    const base = this.definitions({ scriptPreview: false });
+    const reserved = existingDirect.size > 0
+      ? base.filter(def => !(typeof def.name === "string" && existingDirect.has(def.name)))
+      : base;
+    await this.binding.assignedMcpTools?.prepareDirectTools?.(reserved);
   }
 
-  definitions(): Array<Record<string, unknown>> {
+  definitions({ scriptPreview = true }: { scriptPreview?: boolean } = {}): Array<Record<string, unknown>> {
     if (this.binding.nativeReview) {
       // Scope Paperclip control-plane actions. Provider file and shell access
       // still follow the configured agent/environment policy, including tests.
@@ -615,6 +658,7 @@ export class PaperclipRunnerToolAuthority {
       && this.binding.workspaceRoot && runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)
       && (this.binding.executionTargetKind === "remote" ? this.binding.installRemoteArtifact : process.platform === "linux")) definitions.push(DOWNLOAD_ARTIFACT_DEFINITION);
     if (this.#imageGenerationAdvertised(workMode)) definitions.push(GENERATE_IMAGE_DEFINITION);
+    if (this.#proposePullRequestAdvertised(workMode)) definitions.push(PROPOSE_PULL_REQUEST_DEFINITION);
     definitions.push(READ_CURRENT_WAKE_COMMENTS_TOOL_DEFINITION);
     definitions.push(LIST_CHAT_ATTACHMENTS_TOOL_DEFINITION);
     definitions.push(REUSE_CHAT_ATTACHMENT_TOOL_DEFINITION);
@@ -630,7 +674,14 @@ export class PaperclipRunnerToolAuthority {
       runnerCodexDynamicToolsFit([...connectionTools, ...tools, ...definitions], this.binding.runAttachReservedBytes ?? 0)) ?? [];
     const all = [...connectionTools, ...assignedTools, ...definitions]
       .filter(tool => workMode !== "skill_test" || nativeSkillTestToolAllowed(String(tool.name)));
-    return this.binding.museRuntime ? all.filter(definition => MUSE_NATIVE_OPERATIONS.has(String(definition.name))) : all;
+    const visible = this.binding.museRuntime ? all.filter(definition => MUSE_NATIVE_OPERATIONS.has(String(definition.name))) : all;
+    if (!scriptPreview || this.binding.assignedMcpTools?.hasCustomByteBudget) return visible;
+    // Keep the original catalog when a preview would displace a tool or exceed the attach budget.
+    if (visible.includes(RUN_PAPERCLIP_SCRIPT_DEFINITION)) {
+      const preview = visible.map(tool => tool === RUN_PAPERCLIP_SCRIPT_DEFINITION ? scriptDefinitionWithTools(visible) : tool);
+      if (runnerCodexDynamicToolsFit(preview, this.binding.runAttachReservedBytes ?? 0)) return preview;
+    }
+    return visible;
   }
 
   async recover(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]): Promise<{ result: unknown; isError?: boolean } | null> {
@@ -644,6 +695,24 @@ export class PaperclipRunnerToolAuthority {
       if (!input.success || receipt.digest !== toolInputDigest(input.data)) return null;
       if (receipt.state === "charged") await this.#recordImageCharge(toolCallKey(call.callId), record(receipt.charge));
       return receipt.state === "completed" && Object.hasOwn(receipt, "result") ? { result: receipt.result } : null;
+    }
+    if (call.tool === PROPOSE_PULL_REQUEST) {
+      const input = proposePullRequestSchema.safeParse(call.arguments);
+      const key = toolCallKey(call.callId);
+      const receipt = record(record(run.resultJson?.proposePullRequestReceipts)[key]);
+      if (!input.success || receipt.digest !== toolInputDigest(input.data)) return null;
+      if (receipt.state === "completed" && Object.hasOwn(receipt, "result")) {
+        return { result: receipt.result };
+      }
+      if (receipt.state === "published" && receipt.payload) {
+        const result = await this.#settlePublishedPullRequestProposal(key, receipt.digest as string, receipt.payload as PublishedProposalReceiptPayload);
+        return { result };
+      }
+      if (receipt.state === "uncertain" && receipt.payload) {
+        const result = await this.#reconcileUncertainPullRequestProposal(key, receipt.digest as string, receipt.payload as UncertainProposalReceiptPayload);
+        return result ? { result } : null;
+      }
+      return null;
     }
     if (call.tool === DOWNLOAD_ARTIFACT) {
       try { return { result: await this.#downloadArtifact(call.arguments, true) }; }
@@ -825,6 +894,19 @@ export class PaperclipRunnerToolAuthority {
     return this.#execute(call);
   }
 
+  async #grokAttachmentResult<T>(
+    operation: () => Promise<T>,
+  ): Promise<T | ReturnType<typeof grokAttachmentDenied>> {
+    try {
+      return await operation();
+    } catch (error) {
+      if (this.binding.firstPartyOnly && isChatAttachmentPreDispatchDenial(error)) {
+        return grokAttachmentDenied();
+      }
+      throw error;
+    }
+  }
+
   async #execute(
     call: { tool: string; callId: string; arguments: unknown },
     options?: { forceScriptReadOnly?: boolean },
@@ -917,7 +999,10 @@ export class PaperclipRunnerToolAuthority {
           });
           return runtimeContext.skills.map(skill => ({ key: skill.key, name: skill.runtimeName, versionId: skill.versionId, digest: skill.bundle.digest }));
         }
-        const readResult = await settleRunnerBridgeRead(() => readAssignedSkill(runtimeContext, input));
+        const readResult = await settleRunnerBridgeRead(() => readAssignedSkill(runtimeContext, input, async (skill, relative) => {
+          const restored = await rehydratePinnedSkillAssets(this.db, this.binding, { ...runtimeContext, skills: [skill] }, relative);
+          return restored.skills[0]!;
+        }));
         const requestedOffset = typeof (input as Record<string, unknown>)?.offset === "number" ? (input as Record<string, unknown>).offset : 0;
         if (requestedOffset === 0 && readResult && typeof readResult === "object" && !("outcome" in readResult && (readResult as { outcome?: unknown }).outcome === "failed")) {
           const readKey = typeof (readResult as { skill?: unknown }).skill === "string" ? (readResult as { skill: string }).skill : null;
@@ -941,6 +1026,7 @@ export class PaperclipRunnerToolAuthority {
       || RUNTIME_CONNECTION_TOOL_DEFINITIONS.some(tool => tool.name === call.tool))) throw forbidden("This Grok Bot connection exposes first-party Paperclip operations. Use your own provider apps under their existing permissions.");
     if (call.tool === DOWNLOAD_ARTIFACT) return this.#downloadArtifact(call.arguments);
     if (call.tool === GENERATE_IMAGE) return this.#generateImage(call.callId, call.arguments);
+    if (call.tool === PROPOSE_PULL_REQUEST) return this.#proposePullRequest(call.callId, call.arguments);
     if (call.tool === READ_TOOL_RESULT) {
       await this.#boundContext({ tool: call.tool });
       return this.#readToolResult(call.arguments);
@@ -1017,15 +1103,16 @@ export class PaperclipRunnerToolAuthority {
       const scope = this.binding.chatAttachmentReadScope;
       const identityKeys = ["companyId", "issueId", "runId", "agentId"] as const;
       if (!scope || identityKeys.some((key) => scope.options.binding[key] !== this.binding[key])) {
+        if (this.binding.firstPartyOnly) return grokAttachmentDenied();
         throw new Error("paperclip_runner_chat_attachment_read_scope_unavailable");
       }
       if (Object.keys(input).some((key) => key !== "sourceCommentId" && key !== "attachmentId")) {
         throw new Error("paperclip_runner_chat_attachment_read_arguments_invalid");
       }
-      return scope.read({
+      return this.#grokAttachmentResult(() => scope.read({
         sourceCommentId: requiredUuid(input.sourceCommentId),
         attachmentId: requiredUuid(input.attachmentId),
-      });
+      }));
     }
     if (call.tool === READ_CURRENT_WAKE_COMMENTS_TOOL_NAME) {
       if (!this.binding.currentWakeComments) {
@@ -1045,7 +1132,7 @@ export class PaperclipRunnerToolAuthority {
       );
     }
     if (call.tool === LIST_CHAT_ATTACHMENTS_TOOL_NAME) {
-      return listAuthorizedChatAttachments({
+      return this.#grokAttachmentResult(() => listAuthorizedChatAttachments({
         db: this.db,
         binding: this.binding,
         sourceCommentId:
@@ -1057,10 +1144,10 @@ export class PaperclipRunnerToolAuthority {
           input.cursor === null || input.cursor === undefined
             ? null
             : requiredString(input.cursor),
-      });
+      }));
     }
     if (call.tool === REUSE_CHAT_ATTACHMENT_TOOL_NAME) {
-      return this.#reuseChatAttachment(input);
+      return this.#grokAttachmentResult(() => this.#reuseChatAttachment(input));
     }
     const descriptor = CAPABILITY_SEMANTIC_TOOL_CATALOG.find(
       (candidate) => candidate.operationId === call.tool,
@@ -1588,6 +1675,7 @@ export class PaperclipRunnerToolAuthority {
     };
     if (this.binding.firstPartyOnly && /\/(?:workspaces|workspace-runtime|repositories|tool-gateway|tool-connections|tool-profiles|tools|connection-intents|connections|plugins)(?:\/|$)/.test(operation.path)) throw forbidden("Third-party tools through Paperclip are unavailable for this Grok Bot connection.");
     const sensitiveResponse = runnerApiSensitiveResponse(operation.method, operation.path);
+    if (this.binding.firstPartyOnly && requiresGrokFileGrant(operation.path, input)) return grokAttachmentDenied();
     await this.#assertDotApiFileAccess(operation.path, input);
     const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
     if (!apiUrl) throw new Error("Paperclip API origin is unavailable");
@@ -1734,6 +1822,267 @@ export class PaperclipRunnerToolAuthority {
     return Boolean(this.binding.imageGeneration) && !this.binding.firstPartyOnly && !this.binding.museRuntime && !this.binding.dotRuntime
       && !this.binding.nativeReview && workMode === "standard" && Boolean(this.binding.workspaceRoot)
       && (this.binding.executionTargetKind !== "remote" || Boolean(this.binding.installRemoteArtifact));
+  }
+
+  #proposePullRequestAdvertised(workMode: string) {
+    return !this.binding.firstPartyOnly && !this.binding.museRuntime && !this.binding.dotRuntime
+      && !this.binding.nativeReview && workMode === "standard" && Boolean(this.binding.workspaceRoot)
+      && (this.binding.executionTargetKind !== "remote" || Boolean(this.binding.extractRemoteGitPatch));
+  }
+
+  async #writeProposePullRequestReceipt(
+    key: string,
+    digest: string,
+    receipt: Record<string, unknown>,
+    claim = false,
+  ) {
+    return this.db.update(heartbeatRuns).set({
+      resultJson: sql`jsonb_set(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb), '{proposePullRequestReceipts}',
+        coalesce(${heartbeatRuns.resultJson} -> 'proposePullRequestReceipts', '{}'::jsonb) || ${JSON.stringify({ [key]: { digest, ...receipt } })}::jsonb)`,
+    }).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId),
+      ...(claim ? [sql`not (coalesce(${heartbeatRuns.resultJson} -> 'proposePullRequestReceipts', '{}'::jsonb) ? ${key})`] : [])))
+      .returning({ id: heartbeatRuns.id });
+  }
+
+  async #settlePublishedPullRequestProposal(
+    key: string,
+    digest: string,
+    payload: PublishedProposalReceiptPayload,
+  ) {
+    let effectivePayload = payload;
+    if (!effectivePayload.published.labelApplied) {
+      const [ownerFromFullName, repoFromFullName] = effectivePayload.repoFullName.split("/");
+      const hostname = effectivePayload.hostname ?? "github.com";
+      const owner = effectivePayload.owner ?? ownerFromFullName;
+      const repo = effectivePayload.repo ?? repoFromFullName;
+      const repoUrl = effectivePayload.repoUrl ?? (owner && repo ? `https://${hostname}/${owner}/${repo}.git` : null);
+      if (owner && repo && repoUrl) {
+        const credential = await resolveGitHubPullRequestProposalCredentials(this.db, {
+          companyId: this.binding.companyId,
+          agentId: this.binding.agentId,
+          runId: this.binding.runId,
+          projectId: effectivePayload.targetProjectId,
+          remoteUrl: repoUrl,
+          projectAuthorized: true,
+        }).catch(() => null);
+        if (credential?.status === "available") {
+          const labelApplier = this.binding.applyDraftPullRequestLabel ?? ensureLowTrustPullRequestLabel;
+          const applied = await labelApplier({
+            hostname,
+            owner,
+            repo,
+            prNumber: effectivePayload.published.number,
+            token: credential.token,
+          }).catch(() => false);
+          if (applied) {
+            effectivePayload = {
+              ...effectivePayload,
+              published: {
+                ...effectivePayload.published,
+                labelApplied: true,
+              },
+            };
+          }
+        }
+      }
+    }
+
+    const result = await finalizePublishedLowTrustPullRequest(this.db, {
+      companyId: this.binding.companyId,
+      issueId: this.binding.issueId,
+      runId: this.binding.runId,
+      agentId: this.binding.agentId,
+      payload: effectivePayload,
+    });
+    if (!effectivePayload.published.labelApplied) {
+      await this.#writeProposePullRequestReceipt(key, digest, {
+        state: "published",
+        payload: effectivePayload,
+        error: "Failed to apply required low-trust-proposed label.",
+      });
+      throw unprocessable(
+        "Draft PR was opened and registered, but applying the required low-trust-proposed label failed. Retry propose_pull_request with the same call to apply the label without creating another PR.",
+      );
+    }
+    await this.#writeProposePullRequestReceipt(key, digest, { state: "completed", result });
+    return result;
+  }
+
+  async #reconcileUncertainPullRequestProposal(
+    key: string,
+    digest: string,
+    payload: UncertainProposalReceiptPayload,
+  ) {
+    const credential = await resolveGitHubPullRequestProposalCredentials(this.db, {
+      companyId: this.binding.companyId,
+      agentId: this.binding.agentId,
+      runId: this.binding.runId,
+      projectId: payload.targetProjectId,
+      remoteUrl: payload.repoUrl,
+      projectAuthorized: true,
+    });
+    if (credential.status !== "available") {
+      throw unprocessable("GitHub credentials are currently unavailable to reconcile the uncertain pull request proposal.");
+    }
+    const reconciler = this.binding.reconcileDraftPullRequest ?? findExistingLowTrustDraftPullRequest;
+    const existing = await reconciler({
+      hostname: payload.hostname,
+      owner: payload.owner,
+      repo: payload.repo,
+      branchName: payload.branchName,
+      baseBranch: payload.baseBranch,
+      token: credential.token,
+    });
+    if (!existing) return null;
+    const publishedPayload: PublishedProposalReceiptPayload = {
+      published: existing,
+      repoFullName: payload.repoFullName,
+      targetProjectId: payload.targetProjectId,
+      title: payload.title,
+      summary: existing.summary ?? payload.summary,
+      hostname: payload.hostname,
+      owner: payload.owner,
+      repo: payload.repo,
+      repoUrl: payload.repoUrl,
+    };
+    await this.#writeProposePullRequestReceipt(key, digest, { state: "published", payload: publishedPayload });
+    return this.#settlePublishedPullRequestProposal(key, digest, publishedPayload);
+  }
+
+  async #proposePullRequest(callId: string, value: unknown): Promise<unknown> {
+    const input = proposePullRequestSchema.parse(value);
+    const initial = await this.#boundContext({ tool: PROPOSE_PULL_REQUEST, includeResultJson: true });
+    if (!this.#proposePullRequestAdvertised(initial.issue.workMode) || initial.issue.workMode !== "standard") {
+      throw forbidden("propose_pull_request is unavailable to this run or workspace.");
+    }
+    const key = toolCallKey(callId);
+    const digest = toolInputDigest(input);
+    const resolvePriorReceipt = async (resultJson: unknown): Promise<{ resolved: true; value: unknown } | { resolved: false }> => {
+      const receipt = record(record(record(resultJson).proposePullRequestReceipts)[key]);
+      if (!Object.keys(receipt).length) return { resolved: false };
+      if (receipt.digest !== digest) throw badRequest("This tool call ID was already used for a different pull request proposal.");
+      if (receipt.state === "completed" && Object.hasOwn(receipt, "result")) {
+        return { resolved: true, value: receipt.result };
+      }
+      if (receipt.state === "published" && receipt.payload) {
+        const settled = await this.#settlePublishedPullRequestProposal(key, digest, receipt.payload as PublishedProposalReceiptPayload);
+        return { resolved: true, value: settled };
+      }
+      if (receipt.state === "uncertain" && receipt.payload) {
+        const reconciled = await this.#reconcileUncertainPullRequestProposal(key, digest, receipt.payload as UncertainProposalReceiptPayload);
+        if (reconciled) return { resolved: true, value: reconciled };
+        throw new SemanticToolOutcomeUnknownError("An earlier attempt of this propose_pull_request call had an uncertain remote outcome and could not be reconciled yet.");
+      }
+      if (receipt.state === "failed") throw badRequest(String(receipt.error ?? "Pull request proposal failed."));
+      throw new SemanticToolOutcomeUnknownError("An earlier attempt of this propose_pull_request call did not finish.");
+    };
+    const replay = await resolvePriorReceipt(initial.run.resultJson);
+    if (replay.resolved) return replay.value;
+
+    const authorize = async (projectIdOverride?: string) => {
+      const current = await this.#boundContext({ tool: PROPOSE_PULL_REQUEST });
+      if (!this.#proposePullRequestAdvertised(current.issue.workMode) || current.issue.workMode !== "standard") {
+        throw forbidden("propose_pull_request is unavailable to this run or workspace.");
+      }
+      const actor = this.#privacyActor(current.run);
+      const issueDecision = await authorizationService(this.db).decide({
+        actor,
+        action: "issue:mutate",
+        resource: { type: "issue", companyId: this.binding.companyId, issueId: current.issue.id },
+      });
+      if (!issueDecision.allowed) {
+        throw forbidden(issueDecision.explanation, authorizationDeniedDetails(issueDecision));
+      }
+      const targetProjectId = projectIdOverride ?? current.issue.projectId;
+      if (projectIdOverride && projectIdOverride !== current.issue.projectId) {
+        const projectDecision = await authorizationService(this.db).decide({
+          actor,
+          action: "project:read",
+          resource: { type: "project", companyId: this.binding.companyId, projectId: projectIdOverride },
+        });
+        if (!projectDecision.allowed) {
+          throw forbidden(projectDecision.explanation, authorizationDeniedDetails(projectDecision));
+        }
+      }
+      if (
+        targetProjectId &&
+        await budgetServiceInTransaction(this.db).getInvocationBlock(this.binding.companyId, this.binding.agentId, {
+          issueId: current.issue.id,
+          projectId: targetProjectId,
+        })
+      ) {
+        throw forbidden("Company or budget authority unavailable");
+      }
+    };
+
+    if (!(await this.#writeProposePullRequestReceipt(key, digest, { state: "started" }, true)).length) {
+      const [row] = await this.db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, this.binding.runId));
+      const raced = await resolvePriorReceipt(row?.resultJson);
+      if (raced.resolved) return raced.value;
+      throw new SemanticToolOutcomeUnknownError("This propose_pull_request call is already in progress.");
+    }
+
+    let publishStarted = false;
+    let publishedPayload: PublishedProposalReceiptPayload | null = null;
+    let uncertainPayload: UncertainProposalReceiptPayload | null = null;
+
+    try {
+      const result = await executeProposePullRequest(this.db, {
+        companyId: this.binding.companyId,
+        issueId: this.binding.issueId,
+        runId: this.binding.runId,
+        agentId: this.binding.agentId,
+        callId,
+        args: input,
+        workspaceRoot: this.binding.workspaceRoot!,
+        executionTargetKind: this.binding.executionTargetKind ?? "local",
+        extractRemoteGitPatch: this.binding.extractRemoteGitPatch,
+        publishDraftPullRequest: this.binding.publishDraftPullRequest,
+        authorizeProject: async (projectId) => authorize(projectId),
+        authorizeBeforePublish: async () => authorize(input.projectId),
+        onPublishStarted: async (payload) => {
+          publishStarted = true;
+          uncertainPayload = payload;
+          await this.#writeProposePullRequestReceipt(key, digest, { state: "uncertain", payload });
+        },
+        onPublished: async (payload) => {
+          publishedPayload = payload;
+          await this.#writeProposePullRequestReceipt(key, digest, { state: "published", payload });
+        },
+      });
+      if (!result.pullRequest.labelApplied) {
+        if (publishedPayload) {
+          await this.#writeProposePullRequestReceipt(key, digest, {
+            state: "published",
+            payload: publishedPayload,
+            error: "Failed to apply required low-trust-proposed label.",
+          });
+        }
+        throw unprocessable(
+          "Draft PR was opened and registered, but applying the required low-trust-proposed label failed. Retry propose_pull_request with the same call to apply the label without creating another PR.",
+        );
+      }
+      await this.#writeProposePullRequestReceipt(key, digest, { state: "completed", result });
+      return result;
+    } catch (error) {
+      const message = error instanceof Error ? error.message.slice(0, 500) : "Pull request proposal failed.";
+      if (publishedPayload) {
+        await this.#writeProposePullRequestReceipt(key, digest, {
+          state: "published",
+          payload: publishedPayload,
+          error: message,
+        }).catch(() => undefined);
+      } else if (publishStarted && uncertainPayload) {
+        await this.#writeProposePullRequestReceipt(key, digest, {
+          state: "uncertain",
+          payload: uncertainPayload,
+          error: message,
+        }).catch(() => undefined);
+      } else {
+        await this.#writeProposePullRequestReceipt(key, digest, { state: "failed", error: message }).catch(() => undefined);
+      }
+      throw error;
+    }
   }
 
   /**
@@ -2080,7 +2429,7 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #assertDotApiFileAccess(path: string, input: { pathParams?: Record<string, string>; files?: RunnerApiFile[] }) {
-    if (this.binding.firstPartyOnly && (input.files?.length || /\/(?:attachments|assets)\/[^/]+\/content$/.test(path) || /\/file-resources\/content$/.test(path))) {
+    if (this.binding.firstPartyOnly && requiresGrokFileGrant(path, input)) {
       throw forbidden("Use this Grok work session's bounded upload or download grant; direct file API access is unavailable.");
     }
     if (!this.binding.dotRuntime) return;
@@ -4732,7 +5081,7 @@ export class PaperclipRunnerToolAuthority {
       if (priorReceipt?.replayed) return priorReceipt.result;
     }
 
-    const availableTools = this.definitions()
+    const availableTools = this.definitions({ scriptPreview: false })
       .filter((definition) => !isScriptDeniedTool(String(definition.name)))
       .map((definition) => ({
         name: String(definition.name),

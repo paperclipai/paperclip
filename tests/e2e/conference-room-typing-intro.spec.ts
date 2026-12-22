@@ -472,6 +472,13 @@ test.describe("Chat launch after onboarding wizard", () => {
       await expect(page.getByText(welcomeFixtureText, { exact: true })).toHaveCount(0);
       await expect(page.getByTestId("task-chat-composer-takeover")).toHaveCount(0);
       await page.screenshot({ path: test.info().outputPath("first-chat-01-review.png"), fullPage: true });
+      // The trace counts rAF samples inside each entrance's mid-flight window
+      // (~200 ms at real speed). A CPU-starved CI renderer can paint only one
+      // frame there, so slow CSS animations for the reveal. Typing runs on a
+      // timer and is unaffected; the ordering and motion assertions are unchanged.
+      const cdp = await page.context().newCDPSession(page);
+      await cdp.send("Animation.enable");
+      await cdp.send("Animation.setPlaybackRate", { playbackRate: 0.25 });
     });
     await expect(page).toHaveURL(/\/chats\/[^/]+$/);
     const choices = page.getByTestId("task-chat-composer-takeover");

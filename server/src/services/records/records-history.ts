@@ -56,6 +56,16 @@ import {
   loadActiveColumnsForDatabase,
   upsertRecordDocumentInTx,
 } from "./records-hydrate.js";
+import { buildLowTrustSourceTrust, LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
+import {
+  isUnreviewedPrePromotionTimestamp,
+  redactQuarantinedDocumentSummary,
+  redactQuarantinedHistoryChanges,
+  resolveRecordWriteSourceTrust,
+  shouldRedactQuarantinedRecordForActor,
+  shouldRedactRecordDocumentRevisionForActor,
+  shouldRedactRecordHistoryEntryForActor,
+} from "./trust-policy.js";
 
 // ---------------------------------------------------------------------------
 // Value Equality & Sparse Diff Computation
@@ -675,6 +685,7 @@ export async function listRecordHistory(
           .select({
             id: records.id,
             title: records.title,
+            sourceTrust: records.sourceTrust,
             databaseId: records.databaseId,
             databaseAccessMode: recordDatabases.accessMode,
             databaseCreatedByUserId: recordDatabases.createdByUserId,
@@ -750,6 +761,8 @@ export async function listRecordHistory(
     for (const tr of targetRecordRows) {
       if (unreadableDbIds.has(tr.databaseId)) {
         relatedTitleMap.set(tr.id, { title: "Private record", redacted: true });
+      } else if (shouldRedactQuarantinedRecordForActor(tr.sourceTrust, actor)) {
+        relatedTitleMap.set(tr.id, { title: LOW_TRUST_QUARANTINED_BODY, redacted: true });
       } else {
         relatedTitleMap.set(tr.id, { title: tr.title, redacted: false });
       }
@@ -806,6 +819,14 @@ export async function listRecordHistory(
       return diff;
     });
 
+    const finalChanges = shouldRedactRecordHistoryEntryForActor(
+      recordRow.sourceTrust,
+      change.createdAt,
+      actor,
+    )
+      ? redactQuarantinedHistoryChanges(sanitizedChanges)
+      : sanitizedChanges;
+
     return {
       id: change.id,
       companyId: change.companyId,
@@ -818,7 +839,7 @@ export async function listRecordHistory(
       actorAgentId: change.actorAgentId ?? null,
       actorRunId: change.actorRunId ?? null,
       actorLabel,
-      changes: sanitizedChanges,
+      changes: finalChanges,
       documentRevisionId: change.documentRevisionId ?? null,
       documentRevisionNumber: documentRevisionNumber ?? null,
       createdAt: change.createdAt.toISOString(),
@@ -926,25 +947,48 @@ export async function listRecordDocumentRevisions(
   const hasMore = rows.length > limit;
   const pageRows = hasMore ? rows.slice(0, limit) : rows;
 
-  const reconstructedBodies = includeBody
-    ? await reconstructDocumentRevisionBodiesInTx(db, docRow.id, pageRows)
-    : null;
+  const redactByRowId = new Map<string, boolean>();
+  for (const row of pageRows) {
+    redactByRowId.set(
+      row.id,
+      shouldRedactRecordDocumentRevisionForActor(
+        recordRow.sourceTrust,
+        row.createdAt,
+        docRow.latestRevisionId === row.id,
+        actor,
+      ),
+    );
+  }
+  const unredactedRows = pageRows.filter((row) => !redactByRowId.get(row.id));
+  const reconstructedBodies =
+    includeBody && unredactedRows.length > 0
+      ? await reconstructDocumentRevisionBodiesInTx(db, docRow.id, unredactedRows)
+      : null;
 
-  const revisions: RecordDocumentRevisionSummary[] = pageRows.map((row) => ({
-    id: row.id,
-    documentId: row.documentId,
-    revisionNumber: row.revisionNumber,
-    title: row.title ?? null,
-    format: row.format,
-    ...(includeBody ? { body: reconstructedBodies?.get(row.id) ?? row.body } : {}),
-    bodyLength: row.bodyLength,
-    changeSummary: row.changeSummary ?? null,
-    createdByAgentId: row.createdByAgentId ?? null,
-    createdByUserId: row.createdByUserId ?? null,
-    createdByRunId: row.createdByRunId ?? null,
-    createdAt: row.createdAt.toISOString(),
-    isLatest: docRow.latestRevisionId === row.id,
-  }));
+  const revisions: RecordDocumentRevisionSummary[] = pageRows.map((row) => {
+    const redactRow = redactByRowId.get(row.id) ?? false;
+    return {
+      id: row.id,
+      documentId: row.documentId,
+      revisionNumber: row.revisionNumber,
+      title: redactRow ? LOW_TRUST_QUARANTINED_BODY : (row.title ?? null),
+      format: row.format,
+      ...(includeBody
+        ? {
+            body: redactRow
+              ? LOW_TRUST_QUARANTINED_BODY
+              : (reconstructedBodies?.get(row.id) ?? row.body),
+          }
+        : {}),
+      bodyLength: redactRow ? LOW_TRUST_QUARANTINED_BODY.length : row.bodyLength,
+      changeSummary: redactRow ? null : (row.changeSummary ?? null),
+      createdByAgentId: row.createdByAgentId ?? null,
+      createdByUserId: row.createdByUserId ?? null,
+      createdByRunId: row.createdByRunId ?? null,
+      createdAt: row.createdAt.toISOString(),
+      isLatest: docRow.latestRevisionId === row.id,
+    };
+  });
 
   const lastRow = pageRows[pageRows.length - 1];
   const nextCursor =
@@ -1026,23 +1070,34 @@ export async function getRecordDocumentRevision(
     throw notFound("Document revision not found");
   }
 
-  const bodies = await reconstructDocumentRevisionBodiesInTx(db, row.documentId, [row]);
-  const body = bodies.get(row.id) ?? row.body;
+  const isLatest = row.latestRevisionId === row.id;
+  const redactRevision = shouldRedactRecordDocumentRevisionForActor(
+    recordRow.sourceTrust,
+    row.createdAt,
+    isLatest,
+    actor,
+  );
+  const bodies = redactRevision
+    ? null
+    : await reconstructDocumentRevisionBodiesInTx(db, row.documentId, [row]);
+  const body = redactRevision
+    ? LOW_TRUST_QUARANTINED_BODY
+    : (bodies?.get(row.id) ?? row.body);
 
   return {
     id: row.id,
     documentId: row.documentId,
     revisionNumber: row.revisionNumber,
-    title: row.title ?? null,
+    title: redactRevision ? LOW_TRUST_QUARANTINED_BODY : (row.title ?? null),
     format: row.format,
     body,
     bodyLength: body.length,
-    changeSummary: row.changeSummary ?? null,
+    changeSummary: redactRevision ? null : (row.changeSummary ?? null),
     createdByAgentId: row.createdByAgentId ?? null,
     createdByUserId: row.createdByUserId ?? null,
     createdByRunId: row.createdByRunId ?? null,
     createdAt: row.createdAt.toISOString(),
-    isLatest: row.latestRevisionId === row.id,
+    isLatest,
   };
 }
 
@@ -1107,6 +1162,7 @@ export async function restoreRecordDocumentRevision(
         body: documentRevisions.body,
         storageMode: documentRevisions.storageMode,
         baseRevisionNumber: documentRevisions.baseRevisionNumber,
+        createdAt: documentRevisions.createdAt,
       })
       .from(documentRevisions)
       .where(
@@ -1147,11 +1203,34 @@ export async function restoreRecordDocumentRevision(
     });
 
     const now = new Date();
+    const restoredPrePromotionTrust = isUnreviewedPrePromotionTimestamp(
+      recordRow.sourceTrust,
+      targetRev.createdAt,
+    )
+      ? buildLowTrustSourceTrust({
+          issueId: recordRow.sourceTrust?.sourceIssueId ?? null,
+          runId: recordRow.sourceTrust?.sourceRunId ?? null,
+          agentId: recordRow.sourceTrust?.sourceAgentId ?? null,
+        })
+      : null;
+    const writeSourceTrust = resolveRecordWriteSourceTrust(actor) ?? restoredPrePromotionTrust;
+    if (restoredPrePromotionTrust) {
+      await tx
+        .update(documents)
+        .set({
+          sourceTrust: restoredPrePromotionTrust,
+          updatedByUserId: actor?.userId ?? null,
+          updatedByAgentId: actor?.agentId ?? null,
+          updatedAt: now,
+        })
+        .where(eq(documents.id, upserted.documentId));
+    }
     const [updatedRow] = await tx
       .update(records)
       .set({
         documentId: upserted.documentId,
         generation: recordRow.generation + 1,
+        ...(writeSourceTrust ? { sourceTrust: writeSourceTrust } : {}),
         updatedByUserId: actor?.userId ?? null,
         updatedByAgentId: actor?.agentId ?? null,
         updatedAt: now,
@@ -1228,7 +1307,9 @@ export async function restoreRecordDocumentRevision(
       restoredFromRevisionId: targetRev.id,
       restoredFromRevisionNumber: targetRev.revisionNumber,
       record: recordDetail,
-      document: upserted.document,
+      document: shouldRedactQuarantinedRecordForActor(updatedRow.sourceTrust, actor)
+        ? redactQuarantinedDocumentSummary(upserted.document)!
+        : upserted.document,
     };
   });
 

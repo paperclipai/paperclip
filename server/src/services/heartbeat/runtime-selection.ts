@@ -163,6 +163,9 @@ export interface HeartbeatRuntimeSelectionInput {
   issuesSvc: Pick<ReturnType<typeof issueService>, "addComment">;
   runtimeEnv: Record<string, string | undefined>;
   beforeNativeRuntimeSelection?: (runId: string) => Promise<void>;
+  /** Optional barrier (e.g. overlapped run_output + workspace validation) awaited
+   * before runtime_selection emits adapter events or writes to heartbeat_runs. */
+  beforeRuntimeSelectionCommit?: () => Promise<void>;
   onAdapterEvent: (event: AdapterRuntimeEvent) => Promise<void>;
   // Teardown must observe these updates even when a later preparation step throws.
   onNativeLifecycleSelected: (telemetry: NativeLifecycleTelemetry) => void;
@@ -175,6 +178,7 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   selected: true;
   nativeExecution: NativeExecutionInput | null;
   nativeRunnerInstanceId: string | null;
+  brandNewNativeSession?: boolean;
   pluginTaskDescription?: PluginTaskDescription;
   toolRefreshOnResume?: boolean;
   getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
@@ -357,8 +361,13 @@ export async function prepareAndSelectHeartbeatRuntime(
 }
 
 export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSelectionInput): Promise<HeartbeatRuntimeSelectionResult> {
-  const { run, agent, nativeRuntimeResolution, issuesSvc, runtimeEnv, beforeNativeRuntimeSelection, onAdapterEvent,
+  const { run, agent, nativeRuntimeResolution, issuesSvc, runtimeEnv, beforeNativeRuntimeSelection, beforeRuntimeSelectionCommit, onAdapterEvent,
     onNativeLifecycleSelected, onProviderResourceDisposition, onNativeOwnershipHeld, stopControllerLease } = input;
+  let runtimeSelectionCommitBarrier: Promise<void> | null = null;
+  const awaitRuntimeSelectionCommitBarrier = () =>
+    (runtimeSelectionCommitBarrier ??= beforeRuntimeSelectionCommit
+      ? beforeRuntimeSelectionCommit()
+      : Promise.resolve());
   const { issueRef, issueContext, context, executionContinuation, safeWakeComments, safeWakeCommentContext,
     paperclipWakePayload, acceptedPlanContinuationWake } = input.task;
   const { persistedNativeExecutionInput, persistedRunnerProfile, taskResumeSessionId, isFailedChatRunRetry, getFreshSessionHandoff } = input.session;
@@ -384,6 +393,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
   let toolRefreshOnResume: boolean | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
+  let brandNewNativeSession = false;
   let pluginTaskDescription = activeEnvironmentLease?.pluginTaskDescription;
   let nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>> = null;
   let providerResourceDispositionForRun: ProviderResourceDisposition | undefined;
@@ -721,6 +731,10 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       preparedInstructions = input.config.preparedInstructionsPromise
         ? await input.config.preparedInstructionsPromise
         : { runtimeConfig, instructionCopy };
+      // Await the run-start barrier (run_output, run started event, workspace
+      // validation) before any runtime-selection DB write (completion contract,
+      // Antigravity swarm state, skill staging, or heartbeat_runs update).
+      await awaitRuntimeSelectionCommitBarrier();
     } catch (error) {
       await Promise.allSettled([resumeStatePromise, readOnlyInputsPromise]);
       throw error;
@@ -983,6 +997,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             adapterConfig: nativeProviderConfig, codexCliVersion, managedProfile, agentCoreProfile, dotBinding, museBinding,
           }) : requestedNativeProvider;
       if (nativeProvider.model !== requestedNativeProvider.model) {
+        await awaitRuntimeSelectionCommitBarrier();
         await postNativeModelFallbackWarning({
           issuesSvc, onEvent: onAdapterEvent, issueId: issueRef.id, runId: run.id,
           requestedModel: requestedNativeProvider.model, effectiveModel: nativeProvider.model,
@@ -1104,6 +1119,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       });
       nativeExecution = nativeExecutionWithCheckpoint.execution;
       nativeResumeCheckpoint = nativeExecutionWithCheckpoint.checkpoint;
+      brandNewNativeSession =
+        !persistedNativeExecutionInput &&
+        !runOptions.nativeRestartRecovery &&
+        !nativeReviewRequest &&
+        run.nativeSessionId == null &&
+        resumableTaskSessionId == null &&
+        previousNativeRun == null;
       if (
         nativeSessionId !==
         nativeExecutionWithCheckpoint.normalizedSessionId
@@ -1154,6 +1176,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             ? "destroy"
             : undefined;
     onProviderResourceDisposition(providerResourceDispositionForRun);
+    await awaitRuntimeSelectionCommitBarrier();
     const stagedRuntimeSkills = await measureRunPhase("runtime_selection.skill_assets", () => stageNativeRuntimeSkillAssets(db, {
       companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: issueRef.id, execution: nativeExecution!,
     }));
@@ -1163,18 +1186,24 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       measureRunTransaction(db, "runtime_selection", async (tx) => {
         ownershipHeld = false;
         const lockedRun = await measureRunPhase("runtime_selection.row_lock", async () => {
-          await tx
-            .select({ id: issues.id })
-            .from(issues)
-            .where(and(eq(issues.id, issueRef.id), eq(issues.companyId, agent.companyId)))
-            .for("key share");
-          return tx
-            .select()
-            .from(heartbeatRuns)
-            .where(eq(heartbeatRuns.id, run.id))
-            .for("update")
-            .limit(1)
-            .then((rows) => rows[0] ?? null);
+          // Pipeline both row locks on the same transaction connection while
+          // preserving strict lock acquisition order (issues -> heartbeat_runs).
+          // Keep both Drizzle queries lazy (no chained .then()) so Promise.all
+          // dispatches the issue lock strictly before the run lock.
+          const [, rows] = await Promise.all([
+            tx
+              .select({ id: issues.id })
+              .from(issues)
+              .where(and(eq(issues.id, issueRef.id), eq(issues.companyId, agent.companyId)))
+              .for("key share"),
+            tx
+              .select()
+              .from(heartbeatRuns)
+              .where(eq(heartbeatRuns.id, run.id))
+              .for("update")
+              .limit(1),
+          ]);
+          return rows[0] ?? null;
         });
         if (!lockedRun) throw new Error("native_runtime_run_missing");
         // Cancellation and runtime selection serialize on this row. A
@@ -1353,8 +1382,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       sameRunRecovery: Boolean(runOptions.nativeLeaseOwner),
       resourceDisposition: providerResourceDispositionForRun,
       workspaceGitIndexRefresh: nativeExecution?.provider.kind === "opencode",
-      dotControllerOnly: nativeExecution?.provider.kind === "openai_dot" && context.conversationMode === true
-        && !persistedExecutionWorkspace && resolvedConfig.dotWorkspaceAccess !== true && resolvedConfig.dotAttachmentAccess !== true,
+      // Grok's task attachment grants use Paperclip storage independently of the Runner sandbox.
+      controllerOnly: !persistedExecutionWorkspace && (
+        nativeExecution?.provider.kind === "grok_bot"
+        || (nativeExecution?.provider.kind === "openai_dot" && context.conversationMode === true
+          && resolvedConfig.dotWorkspaceAccess !== true && resolvedConfig.dotAttachmentAccess !== true)
+      ),
       onCheckpoint: input.workspace.onCheckpoint,
       onPhase: input.workspace.onPhase,
       onEvent: onAdapterEvent,
@@ -1373,6 +1406,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       providerResourceDispositionForRun = "keep_running";
       onProviderResourceDisposition(providerResourceDispositionForRun);
     }
+    await awaitRuntimeSelectionCommitBarrier();
     await measureRunPhase("runtime_selection.run_write", () => db
       .update(heartbeatRuns)
       .set({
@@ -1396,5 +1430,5 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       })
       .where(eq(heartbeatRuns.id, run.id)));
   }
-  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, getNativeFreshSessionHandoff, nativeWorkspaceSync };
+  return { selected: true, nativeExecution, nativeRunnerInstanceId, brandNewNativeSession, pluginTaskDescription, toolRefreshOnResume, getNativeFreshSessionHandoff, nativeWorkspaceSync };
 }

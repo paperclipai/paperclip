@@ -726,16 +726,24 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         freshContinuationSettlement: settlement, freshContinuation, continuationDelivery } }).returning({ id: issueRecoveryActions.id });
     primaryId = created!.id;
   }
+  const settleCoordinator = Boolean(
+    coordinator && !coordinator.resultId && !["committed", "terminal_failure"].includes(coordinator.phase),
+  );
   // The replaced run loses its write authority: its agent may still be alive
   // in an unreachable sandbox, and only the continuation may act on the task.
-  await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
-    || ${JSON.stringify({ [FRESH_CONTINUATION_SUPERSEDED_KEY]: now.toISOString() })}::jsonb` }).where(and(
-    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)));
+  await tx.update(heartbeatRuns).set({
+    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ [FRESH_CONTINUATION_SUPERSEDED_KEY]: now.toISOString() })}::jsonb`,
+    ...(settleCoordinator ? { nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, executionControlDeadlineAt: null } : {}),
+  }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)));
   // The source is never replayed or replaced exactly after this decision.
+  // Close any non-terminal resultless coordinator so monitors/sweeps never block on it.
   if (coordinator) {
-    await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
-      || ${JSON.stringify({ replacementDenied: "fresh_continuation" })}::jsonb` }).where(and(
-      eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, run.id)));
+    await tx.update(nativeRunFinalizations).set({
+      ...(settleCoordinator ? { phase: "terminal_failure", recoveryState: "blocked", leaseOwner: null, leaseExpiresAt: null,
+        nextAttemptAt: null, controlDeadlineAt: null, failureCode: coordinator.failureCode ?? run.errorCode ?? FRESH_CONTINUATION_CAUSE } : {}),
+      failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ replacementDenied: "fresh_continuation" })}::jsonb`,
+      updatedAt: now,
+    }).where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, run.id)));
   }
   // The isolation is a property of the task's next run, whatever path starts
   // it (a system continuation, saved input, a person's Retry, a sweep wake):

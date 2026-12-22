@@ -194,6 +194,8 @@ export const connectionGrants = pgTable(
       externalId?: string;
       oauth?: {
         strategy?: string;
+        /** Pinned OAuth broker identifier (`"legacy"` or `"plugin:<pluginKey>"`) that minted this grant. */
+        brokerId?: string;
         accessTokenExpiresAt?: string | null;
         scopes?: string[];
         /**

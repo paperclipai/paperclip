@@ -28,6 +28,33 @@ describe("ACPX provider failure limit and permission classification", () => {
     }
   });
 
+  it("classifies multi-word org, account, and spend limits as quota_exhausted", () => {
+    for (const title of [
+      "You've hit your org's monthly spend limit · ask your admin to raise it at https://claude.ai/admin-settings/usage · your weekly limit resets 4pm (UTC)",
+      "You\u2019ve hit your org\u2019s monthly spend limit",
+      "You've hit your organization's monthly spend limit",
+      "You've hit your monthly spend limit",
+      "You've hit your account's spending limit",
+      "You've hit your team's weekly limit",
+      "You've hit your team's weekly usage limit",
+      "You've hit your workspace's 5-hour limit",
+      "You've hit your org's limit",
+    ]) {
+      expect(acpxTerminalResult(failedLimit, "claude", {}, { category: "limit", title })).toMatchObject({
+        status: "failed",
+        error: {
+          providerFailure: {
+            provider: "anthropic",
+            phase: "turn",
+            category: "quota_exhausted",
+            retryability: "requires_action",
+            message: title,
+          },
+        },
+      });
+    }
+  });
+
   it("classifies credit balance exhaustion during turns and on HTTP 400 startup as quota_exhausted", () => {
     // Turn-time typed AIR limit failure.
     expect(acpxTerminalResult(failedLimit, "claude", {}, { category: "limit", title: "Credit balance is too low" })).toMatchObject({
@@ -110,8 +137,13 @@ describe("ACPX provider failure limit and permission classification", () => {
     // Multi-word configured limits must stay unknown.
     for (const title of [
       "You've hit your configured turn limit.",
+      "You've hit your configured budget limit.",
+      "You've hit your max turn limit.",
+      "You've hit your context window limit.",
+      "You've hit your org's configured turn limit.",
       "This Claude turn reached its configured limit.",
       "Context window limit exceeded",
+      "Documentation notes the spend limit setting for budgets.",
     ]) {
       expect(acpxTerminalResult(failedLimit, "claude", {}, { category: "limit", title })).toMatchObject({
         error: { providerFailure: { category: "unknown", retryability: "unknown", message: title } },
@@ -120,6 +152,11 @@ describe("ACPX provider failure limit and permission classification", () => {
 
     // Wrong AIR category must not be classified as quota_exhausted or permission.
     expect(acpxTerminalResult(failedLimit, "claude", {}, { category: "request", title: "You've hit your 5-hour limit" })).toMatchObject({
+      error: { providerFailure: { category: "unknown", retryability: "unknown" } },
+    });
+    expect(
+      acpxTerminalResult(failedLimit, "claude", {}, { category: "request", title: "You've hit your org's monthly spend limit" }),
+    ).toMatchObject({
       error: { providerFailure: { category: "unknown", retryability: "unknown" } },
     });
     expect(acpxTerminalResult(failedLimit, "claude", {}, { category: "request", title: "Credit balance is too low" })).toMatchObject({
