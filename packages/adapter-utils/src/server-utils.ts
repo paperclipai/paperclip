@@ -866,6 +866,7 @@ type PaperclipWakePayload = {
   childIssueSummaries: PaperclipWakeChildIssueSummary[];
   childIssueSummaryTruncated: boolean;
   blockerStall: PaperclipWakeBlockerStall | null;
+  queuedRunNotice?: string;
   commentIds: string[];
   latestCommentId: string | null;
   comments: PaperclipWakeComment[];
@@ -1887,6 +1888,8 @@ export function normalizePaperclipWakePayload(
     payload.executionWorkspace,
   );
   const agentMessage = normalizePaperclipWakeAgentMessage(payload.agentMessage);
+  const queuedRunNotice = payload.reason === "issue_queued_run_overdue"
+    ? asString(payload.queuedRunNotice, "").trim().slice(0, 500) : "";
   const issue = normalizePaperclipWakeIssue(payload.issue);
   const skillTest =
     issue?.workMode === "skill_test" ||
@@ -1912,6 +1915,7 @@ export function normalizePaperclipWakePayload(
     !questionResponse &&
     !executionWorkspace &&
     !agentMessage &&
+    !queuedRunNotice &&
     !recovery &&
     !issue
   ) {
@@ -1979,6 +1983,7 @@ export function normalizePaperclipWakePayload(
       false,
     ),
     blockerStall: normalizePaperclipWakeBlockerStall(payload.blockerStall),
+    ...(queuedRunNotice ? { queuedRunNotice } : {}),
     commentIds,
     latestCommentId: asString(payload.latestCommentId, "").trim() || null,
     comments,
@@ -3269,6 +3274,10 @@ function renderPaperclipWakePromptBody(
     if (continuation.instruction) {
       lines.push(`- instruction: ${continuation.instruction}`);
     }
+  }
+
+  if (normalized.queuedRunNotice) {
+    lines.push("", "## Queued run overdue", "", normalized.queuedRunNotice);
   }
 
   if (normalized.blockerStall) {

@@ -3,9 +3,14 @@ import { and, eq, sql as sqlTag } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { enableReattachPhase, joinReattachPhase, resetReattachPhaseForTests, settleReattachRun } from "../services/heartbeat/run-admission.js";
 import {
-  activityLog, agents, agentTaskSessions, agentWakeupRequests, approvals, companies, createDb, heartbeatRuns, issueApprovals,
+  activityLog, agents, agentTaskSessions, agentWakeupRequests, approvals, authUsers, companies, companyMemberships, createDb,
+  heartbeatRuns, issueAccessGrants, issueApprovals,
   issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations,
 } from "@paperclipai/db";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
+import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
+import { buildPaperclipWakePayload } from "../services/heartbeat/run-preparation.js";
+import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION, ASSIGNED_WORK_REPAIRS_PER_MINUTE } from "../services/recovery/assigned-work-sweep.js";
@@ -76,6 +81,91 @@ describePostgres("assigned-work invariant sweep", () => {
     }
     return { companyId, agentId, issue, run };
   }
+
+  it.each(["codex_local", "paperclip_runner"] as const)(
+    "delivers one overdue manager notice through the real wake queue for %s",
+    async (adapterType) => {
+      const f = await seedCompany();
+      const conversationRequired = adapterType === "paperclip_runner";
+      const userId = randomUUID();
+      await db.insert(authUsers).values({ id: userId, name: "Manager chat owner", email: `${userId}@example.test`,
+        createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user",
+        principalId: userId, membershipRole: "owner", status: "active" });
+      const issueId = await f.issue(conversationRequired ? { visibility: "private" } : {});
+      const [manager] = await db.insert(agents).values({ companyId: f.companyId, name: "Manager", role: "ceo",
+        adapterType, status: "idle", adapterConfig: conversationRequired ? { provider: "codex" } : {} }).returning();
+      await db.update(agents).set({ reportsTo: manager.id }).where(eq(agents.id, f.agentId));
+      const conversationId = conversationRequired ? await f.issue({
+        assigneeAgentId: manager.id, conversationAgentId: manager.id, conversationUserId: userId,
+        responsibleUserId: userId, conversationState: "active",
+      }) : null;
+      if (conversationId) {
+        await db.insert(issueAccessGrants).values({
+          issueId, subjectType: "agent", subjectId: manager.id, source: "explicit",
+        });
+      }
+      const createdAt = new Date(Date.now() - HOUR / 2);
+      const sourceRun = (await f.run(issueId, { status: "queued", startedAt: null, finishedAt: null,
+        errorCode: null, livenessState: null, createdAt }))!;
+      let now = new Date();
+      const deps = createHeartbeatQueueTestDependencies(db);
+      deps.getAgent.mockResolvedValue(manager);
+      deps.instanceSettings.getExperimental.mockResolvedValue({
+        enableAgentChat: true,
+      } as Awaited<ReturnType<typeof deps.instanceSettings.getExperimental>>);
+      const queue = createHeartbeatQueue(db, deps);
+      const scope = { companyId: f.companyId, issueId };
+      const sweep = () => assignedWorkSweep(db, { enqueueWakeup: queue.enqueueWakeup, now: () => now });
+      const notices = () => db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, f.companyId),
+        eq(agentWakeupRequests.idempotencyKey, `issue_blocker_stalled:queue-age:${sourceRun.id}`),
+      ));
+      expect(await sweep().listSuspects(scope, null, 10)).toEqual([expect.objectContaining({ id: issueId })]);
+      expect((await sweep().checkIssue(scope))?.retryAt).toEqual(new Date(createdAt.getTime() + HOUR));
+      expect(await notices()).toEqual([]);
+
+      now = new Date(createdAt.getTime() + HOUR + 1);
+      if (conversationId) {
+        await sweep().checkIssue(scope);
+        expect(await notices()).toEqual([]);
+        await db.insert(issueAccessGrants).values({
+          issueId, subjectType: "user", subjectId: userId, source: "explicit",
+        });
+      }
+      await Promise.all([sweep().checkIssue(scope), sweep().checkIssue(scope)]);
+      await sweep().checkIssue(scope);
+      const deliveries = await notices();
+      expect(deliveries).toEqual([expect.objectContaining({
+        agentId: manager.id, reason: "issue_queued_run_overdue", runId: expect.any(String),
+        payload: expect.objectContaining({
+          ...(conversationId ? { issueId: conversationId } : {}),
+          queuedRunNotice: { issueId, runId: sourceRun.id },
+        }),
+      })]);
+      const [savedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, deliveries[0]!.runId!));
+      expect(savedRun).toMatchObject({
+        companyId: f.companyId, agentId: manager.id, responsibleUserId: userId,
+        contextSnapshot: {
+          ...(conversationId ? { issueId: conversationId } : {}),
+          wakeReason: "issue_queued_run_overdue", queuedRunNotice: { issueId, runId: sourceRun.id },
+        },
+      });
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, sourceRun.id)))[0]?.status).toBe("queued");
+      const prompt = async () => renderPaperclipWakePrompt(await buildPaperclipWakePayload({
+        db, companyId: f.companyId, agentId: manager.id, runId: savedRun!.id, contextSnapshot: savedRun!.contextSnapshot!,
+      }));
+      expect(await prompt()).toContain(sourceRun.id);
+      if (conversationId) {
+        await db.update(issueAccessGrants).set({ revokedAt: new Date() }).where(and(
+          eq(issueAccessGrants.issueId, issueId), eq(issueAccessGrants.subjectId, userId),
+        ));
+        expect(await prompt()).not.toContain(sourceRun.id);
+      }
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, sourceRun.id));
+      expect(await prompt()).not.toContain(sourceRun.id);
+    },
+  );
 
   it("a deploy-interrupted in_progress task with nothing pending gets exactly one continuation; the stranded sweep leaves it", async () => {
     const f = await seedCompany();

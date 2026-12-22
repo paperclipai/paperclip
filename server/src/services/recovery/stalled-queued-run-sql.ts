@@ -9,6 +9,13 @@ import { personOriginRunSql } from "../heartbeat/queued-run-line.js";
  */
 export type StalledRunColumns = { id: SQLWrapper; companyId: SQLWrapper; agentId: SQLWrapper; status: SQLWrapper; createdAt: SQLWrapper };
 
+export function oldestQueuedRunSql(run: StalledRunColumns) {
+  return sql<boolean>`(${run.status} = 'queued' and not exists (
+    select 1 from heartbeat_runs earlier where earlier.company_id = ${run.companyId}
+      and earlier.agent_id = ${run.agentId} and earlier.status = 'queued'
+      and (earlier.created_at, earlier.id) < (${run.createdAt}, ${run.id})))`;
+}
+
 const UUID_TEXT = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
 
 /**

@@ -4,7 +4,7 @@ import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package
 import { skillAccessService } from "../skill-access.js";
 import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-recovery.js";
 import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
-import type { AuthorizationActor } from "../authorization.js";
+import { authorizationService, type AuthorizationActor } from "../authorization.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
 import { githubConfiguredInstructionSources } from "../chat-github-review-policy.js";
 import { resolveGitHubReviewInstructions } from "../chat-channels/github/review-instructions.js";
@@ -15,7 +15,8 @@ import { githubBotConnectionIdsForRun } from "../chat-github-tools.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { isBrowserUseConnection } from "../browser-use-client.js";
 import { restConnectorFor } from "../connectors/rest-registry.js";
-import { explicitOperatorRunIdentity } from "../run-identity.js";
+import { explicitOperatorRunIdentity, resolveCompanyDefaultResponsibleUserId } from "../run-identity.js";
+import { canReadQueuedRunNotice } from "../queued-run-notice-access.js";
 import {
   type DurableChatWakeupRequest,
 } from "../durable-chat-wakeup.js";
@@ -46,11 +47,9 @@ import {
   chatDeliveries,
   chatEndpoints,
   chatMessageLinks,
-  companyMemberships,
   companySkillTestRuns,
   companySkillVersions,
   companySkills as companySkillsTable,
-  companies,
   documentAnnotationComments,
   documentAnnotationThreads,
   heartbeatRuns,
@@ -2448,6 +2447,35 @@ export async function readAddressedInteractionWake(input: {
   };
 }
 
+async function readQueuedRunNotice(input: { db: Db; companyId: string; agentId?: string | null; runId?: string | null;
+  contextSnapshot: Record<string, unknown> }) {
+  if (input.contextSnapshot.wakeReason !== "issue_queued_run_overdue" || !input.agentId || !input.runId) return null;
+  const { issueId, runId } = parseObject(input.contextSnapshot.queuedRunNotice);
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (typeof issueId !== "string" || !uuid.test(issueId) || typeof runId !== "string" || !uuid.test(runId)) return null;
+  const [source] = await input.db.select({ issue: issues, since: heartbeatRuns.createdAt }).from(issues)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issues.companyId), eq(heartbeatRuns.id, runId),
+      eq(heartbeatRuns.status, "queued"), eq(heartbeatRuns.agentId, issues.assigneeAgentId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issues.id}::text`))
+    .where(and(eq(issues.companyId, input.companyId), eq(issues.id, issueId), isNull(issues.hiddenAt),
+      inArray(issues.status, ["todo", "in_progress", "blocked"])));
+  if (!source) return null;
+  const [recipient] = await input.db.select({
+    userId: heartbeatRuns.responsibleUserId,
+    conversationAgentId: issues.conversationAgentId,
+    conversationUserId: issues.conversationUserId,
+  }).from(heartbeatRuns).leftJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
+    sql`${issues.id}::text = ${boundRunIssueIdSql()}`))
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
+      eq(heartbeatRuns.agentId, input.agentId)));
+  if (!recipient?.userId || (recipient.conversationAgentId && recipient.conversationUserId !== recipient.userId)) return null;
+  const { issue } = source;
+  if (!await canReadQueuedRunNotice(input.db, issue, input.agentId, recipient.userId)) return null;
+  const label = issue.identifier ?? issue.id;
+  const minutes = Math.floor((Date.now() - source.since.getTime()) / 60_000);
+  return `Task ${label} has waited ${minutes} minutes for queued run ${runId}. Open /issues/${label} to inspect the current queue. The queued run was kept in place.`;
+}
+
 export async function buildPaperclipWakePayload(input: {
   db: Db;
   companyId: string;
@@ -2522,11 +2550,13 @@ export async function buildPaperclipWakePayload(input: {
           )
           .then((rows) => rows[0] ?? null)
       : null);
+  const queuedRunNotice = await readQueuedRunNotice(input);
   if (
     commentIds.length === 0 &&
     Object.keys(executionStage).length === 0 &&
     !issueSummary &&
-    !agentMessageText
+    !agentMessageText &&
+    !queuedRunNotice
   )
     return null;
 
@@ -2989,6 +3019,7 @@ export async function buildPaperclipWakePayload(input: {
     childIssueSummaryTruncated:
       input.contextSnapshot.childIssueSummaryTruncated === true,
     blockerStall: input.contextSnapshot.blockerStall ?? null,
+    ...(queuedRunNotice ? { queuedRunNotice } : {}),
     dispositionRepair:
       buildReviewPathRecoveryDisposition(input.contextSnapshot) ??
       (input.contextSnapshot.legacyDispositionEpisode ? {
@@ -3313,49 +3344,6 @@ export function createHeartbeatRunPreparation(db: Db) {
     issueContext: Parameters<typeof readRoutineExecutionEnvironment>[2],
   ) => readRoutineExecutionEnvironment(db, companyId, issueContext);
 
-  async function resolveCompanyDefaultResponsibleUserId(companyId: string) {
-    const company = await db
-      .select({ defaultResponsibleUserId: companies.defaultResponsibleUserId })
-      .from(companies)
-      .where(eq(companies.id, companyId))
-      .then((rows) => rows[0] ?? null);
-    const explicitDefault = readNonEmptyString(
-      company?.defaultResponsibleUserId,
-    );
-    if (explicitDefault) return explicitDefault;
-
-    const owner = await db
-      .select({ userId: companyMemberships.principalId })
-      .from(companyMemberships)
-      .where(
-        and(
-          eq(companyMemberships.companyId, companyId),
-          eq(companyMemberships.principalType, "user"),
-          eq(companyMemberships.status, "active"),
-          eq(companyMemberships.membershipRole, "owner"),
-        ),
-      )
-      .orderBy(asc(companyMemberships.createdAt), asc(companyMemberships.id))
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
-    if (owner?.userId) return owner.userId;
-
-    const firstUser = await db
-      .select({ userId: companyMemberships.principalId })
-      .from(companyMemberships)
-      .where(
-        and(
-          eq(companyMemberships.companyId, companyId),
-          eq(companyMemberships.principalType, "user"),
-          eq(companyMemberships.status, "active"),
-        ),
-      )
-      .orderBy(asc(companyMemberships.createdAt), asc(companyMemberships.id))
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
-    return firstUser?.userId ?? null;
-  }
-
   async function resolveParentIssueResponsibleUserId(
     companyId: string,
     parentId: string | null | undefined,
@@ -3481,7 +3469,7 @@ export function createHeartbeatRunPreparation(db: Db) {
     if (parentResponsibleUserId) return parentResponsibleUserId;
     if (!input.issueContext && requestedUserId) return requestedUserId;
     input.contextSnapshot.executionIdentityCause = "company_default";
-    return resolveCompanyDefaultResponsibleUserId(input.companyId);
+    return resolveCompanyDefaultResponsibleUserId(db, input.companyId);
   }
 
   async function resolveResponsibleUserIdForRun(input: {

@@ -145,6 +145,7 @@ export type AssignedWorkFacts = {
   };
   /** Non-terminal runs (queued, running, scheduled_retry) for this task. */
   activeRuns: Array<{ id: string; status: string; scheduledRetryAt: Date | null; owner: RunOwnerVerdict;
+    oldestQueuedSince?: Date;
     queuedStall?: { personWork: boolean; replacement: boolean; queuedSince: Date } | null }>;
   latestRun: {
     id: string;
@@ -324,7 +325,7 @@ function settlingUntil(facts: AssignedWorkFacts, now: Date): Date | null {
   return until > now.getTime() ? new Date(until) : null;
 }
 
-function waitingReason(facts: AssignedWorkFacts, now: Date): WaitingReason | null {
+export function waitingReason(facts: AssignedWorkFacts, now: Date): WaitingReason | null {
   const { issue, interruption } = facts;
   if (interruption?.responsibility === "user" && interruption.state === "waiting_for_user" && interruption.userAction) {
     const mapped = PERSON_ACTIONS[interruption.userAction];

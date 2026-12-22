@@ -16,6 +16,7 @@ import {
   issueThreadInteractions,
   issues,
   nativeRunFinalizations,
+  projects,
   type Db,
 } from "@paperclipai/db";
 import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, readRemoteWorkspaceAuthority } from "@paperclipai/shared";
@@ -39,7 +40,12 @@ import { personInputAwaitsContinuation } from "./person-input-awaiting-continuat
 import { PENDING_CONTINUATION_BOUND_MS } from "../recovery-continuation-pacing.js";
 import { HELD_RECOVERY_WAKE_KEYS, queuedRecoveryRunsOf } from "../recovery-queue-admission.js";
 import { listPersonOriginSourceRunIds } from "../heartbeat/queued-run-line.js";
-import { aliasedRun, queuedRunStalledSql } from "./stalled-queued-run-sql.js";
+import { aliasedRun, oldestQueuedRunSql, queuedRunStalledSql } from "./stalled-queued-run-sql.js";
+import { QUEUED_RUN_AGING_MS } from "../heartbeat/queued-run-dispatch-order.js";
+import { canReadQueuedRunNotice } from "../queued-run-notice-access.js";
+import { resolveCompanyDefaultResponsibleUserId } from "../run-identity.js";
+import { isUniqueViolation } from "../../db-errors.js";
+import { supportsUnscopedHeartbeat } from "../heartbeat-policy.js";
 import { attributeBlock, BLOCK_ATTRIBUTION_WINDOW_MS, blockedStatusDetailsSql } from "../interruption-block-release.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION, PAUSED_FOR_AUTOMATIC_WORK, taskAutomaticAttempts } from "./task-automatic-attempts.js";
 import { automaticRunCreationHeldUntil, readAutomaticWorkStatus, reserveAutomaticRunCreation } from "./automatic-run-brake.js";
@@ -64,6 +70,7 @@ import {
   CONTINUATION_REVIEW_MESSAGE,
   CONTINUATION_CAP_WINDOW_MS,
   evaluateAssignedWork,
+  waitingReason,
   STALE_BLOCK_MS,
   NATIVE_STALL_MS,
   type AssignedWorkFacts,
@@ -76,6 +83,9 @@ import {
 /** Activity action recorded for every automatic continuation. It is also the
  * durable claim two servers serialize on, and the per-task rate-limit ledger. */
 export { ASSIGNED_WORK_CONTINUED_ACTION };
+const QUEUED_RUN_NOTICE_REASON = "issue_queued_run_overdue";
+const QUEUED_RUN_NOTICE_KEY_PREFIX = "issue_blocker_stalled:queue-age:";
+const QUEUED_RUN_NOTICE_RECHECK_MS = 5 * 60_000;
 export const ASSIGNED_WORK_CONTINUATION_SOURCE = "issue.assigned_work_invariant";
 export const STRANDED_TRANSIENT_CONTINUED_OUTCOME = "stranded_transient_continued";
 /** Repairs per process per minute, so a deploy with many violations does not
@@ -126,6 +136,8 @@ export type AssignedWorkDeps = {
     source: "automation" | "assignment"; triggerDetail: "system"; reason: string;
     payload: Record<string, unknown>; requestedByActorType: "system"; requestedByActorId: null;
     contextSnapshot: Record<string, unknown>;
+    idempotencyKey?: string;
+    allowRunCoalescing?: boolean;
   }) => Promise<{ id: string } | null>;
   /** Runs this process executes now. */
   liveRunExecutions?: Readonly<{ has(id: string): boolean }>;
@@ -317,6 +329,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       blockerSummaryRows, childRows, actionMap, agentRows, companyRows, blockActivity, interruptions,
       savedWorkRows, resolvedRecoveryWakes] = await Promise.all([
       database.select({ ...runColumns, createdAt: heartbeatRuns.createdAt, stalledQueued: queuedRunStalledSql(aliasedRun("heartbeat_runs"), at),
+        oldestQueued: oldestQueuedRunSql(aliasedRun("heartbeat_runs")),
         replacesStalledRunId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'replacesStalledRunId'`,
         explicitUserContinuation: sql<boolean>`jsonb_typeof(${heartbeatRuns.contextSnapshot}->'explicitUserContinuation') = 'object'` })
         .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
@@ -552,6 +565,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       for (const run of activeRuns.filter(row => row.issueId === issue.id)) {
         ownedRuns.push({ id: run.id, status: run.status, scheduledRetryAt: run.scheduledRetryAt,
           owner: stalledRunIds.has(run.id) && run.status === "running" ? "stalled" : await runOwner(run as RunRow, at, proveOwners),
+          ...(run.oldestQueued && run.agentId === issue.assigneeAgentId ? { oldestQueuedSince: new Date(run.createdAt) } : {}),
           queuedStall: run.stalledQueued ? { personWork: personQueuedIds.has(run.id) || Boolean(run.explicitUserContinuation),
             replacement: Boolean(run.replacesStalledRunId), queuedSince: new Date(run.createdAt) } : null });
       }
@@ -716,9 +730,14 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         or (${issues.status} in ('in_progress', 'blocked') and ${latestRunRefusedAtDispatch(at)}))`,
       sql`(${issues.status} <> 'blocked' or coalesce(${issues.blockedTransitionAt}, ${issues.updatedAt}) > ${new Date(at.getTime() - STALE_BLOCK_MS).toISOString()}::timestamptz)`,
       sql`(${issues.monitorNextCheckAt} is null or ${issues.monitorNextCheckAt} <= ${at.toISOString()}::timestamptz)`,
-      // A legacy run whose controller lease lapsed may have lost its owner;
-      // the predicate judges it with the owner proof. Other active runs are live.
-      sql`(${issues.status} = 'blocked' or not ${liveUnstalledRun})`,
+      or(sql`exists (select 1 from heartbeat_runs head
+        where head.company_id = ${issues.companyId} and head.agent_id = ${issues.assigneeAgentId}
+          and head.context_snapshot->>'issueId' = ${issues.id}::text
+          and ${oldestQueuedRunSql(aliasedRun("head"))}
+          and not exists (select 1 from agent_wakeup_requests notice where notice.company_id = head.company_id
+            and notice.idempotency_key = ${QUEUED_RUN_NOTICE_KEY_PREFIX} || head.id::text
+            and notice.status in ('queued', 'claimed', 'coalesced', 'completed', 'deferred_issue_execution')))`,
+        and(sql`(${issues.status} = 'blocked' or not ${liveUnstalledRun})`,
       sql`((${issues.status} = 'blocked' and ${liveRun}) or not exists (select 1 from agent_wakeup_requests w where w.company_id = ${issues.companyId}
         and w.status in ('queued', 'deferred_issue_execution', 'claimed')
         and (w.payload->>'issueId') = ${issues.id}::text
@@ -727,7 +746,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           or (w.status = 'claimed' and (w.run_id is not null
             or coalesce(w.claimed_at, w.created_at) > ${new Date(at.getTime() - DEFERRED_WAKE_PENDING_BOUND_MS).toISOString()}::timestamptz)))
         and not exists (select 1 from heartbeat_runs wake_run where wake_run.id = w.run_id
-          and ${queuedRunStalledSql(aliasedRun("wake_run"), at)})))`,
+          and ${queuedRunStalledSql(aliasedRun("wake_run"), at)})))`)),
       sql`not exists (select 1 from ${issueThreadInteractions} where ${issueThreadInteractions.companyId} = ${issues.companyId}
         and ${issueThreadInteractions.issueId} = ${issues.id} and ${issueThreadInteractions.status} = 'pending'
         and ${activeIssueInteractionCondition()})`,
@@ -803,11 +822,71 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const at = now();
     const verdict = evaluateAssignedWork(facts, at);
     const check = await act(issue, facts, verdict, at);
+    const oldest = facts.activeRuns.find(run => run.oldestQueuedSince);
+    if (oldest?.oldestQueuedSince && !waitingReason(facts, at) && !isReattachPhaseActive()
+        && check.outcome !== "replaced_stalled_run") {
+      const dueAt = oldest.oldestQueuedSince.getTime() + QUEUED_RUN_AGING_MS;
+      const next = dueAt > at.getTime() ? dueAt
+        : await notifyManagerOfAgedQueue(issue, oldest.id)
+          ? null : at.getTime() + QUEUED_RUN_NOTICE_RECHECK_MS;
+      if (next !== null && (!check.retryAt || next < check.retryAt.getTime())) check.retryAt = new Date(next);
+    }
     if (check.retryAt) scope.onDeferredDeadline?.(check.retryAt.getTime(), {
       unchanged: check.outcome === "waiting_unchanged" || check.outcome === "enqueue_refused",
     });
     passLog.record(check);
     return check;
+  }
+
+  async function notifyManagerOfAgedQueue(issue: IssueRow, runId: string) {
+    const key = QUEUED_RUN_NOTICE_KEY_PREFIX + runId;
+    const [existing] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.idempotencyKey, key),
+      inArray(agentWakeupRequests.status, ["queued", "claimed", "coalesced", "completed", "deferred_issue_execution"]),
+    )).limit(1);
+    if (existing) return true;
+    const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, runId),
+      eq(heartbeatRuns.agentId, issue.assigneeAgentId!), oldestQueuedRunSql(aliasedRun("heartbeat_runs")),
+    )).limit(1);
+    if (!run) return true;
+    const [assignee] = await db.select({ managerId: agents.reportsTo }).from(agents)
+      .where(and(eq(agents.companyId, issue.companyId), eq(agents.id, issue.assigneeAgentId!)));
+    const [project] = issue.projectId ? await db.select({ leadId: projects.leadAgentId }).from(projects)
+      .where(and(eq(projects.companyId, issue.companyId), eq(projects.id, issue.projectId))) : [];
+    const targetId = project?.leadId ?? assignee?.managerId;
+    const targets = await db.select().from(agents).where(and(eq(agents.companyId, issue.companyId),
+      targetId ? eq(agents.id, targetId) : and(eq(agents.role, "ceo"), isNull(agents.reportsTo)),
+    )).limit(2);
+    if (targets.length !== 1) return false;
+    const [manager] = targets;
+    let conversation: { id: string; userId: string | null } | null = null;
+    if (!supportsUnscopedHeartbeat(manager)) {
+      const conversations = await db.select({ id: issues.id, userId: issues.conversationUserId }).from(issues).where(and(
+        eq(issues.companyId, issue.companyId), eq(issues.conversationAgentId, manager.id),
+        eq(issues.assigneeAgentId, manager.id), inArray(issues.status, ["todo", "in_progress"]), isNull(issues.hiddenAt),
+      )).limit(2);
+      if (conversations.length !== 1 || !conversations[0]!.userId) return false;
+      conversation = conversations[0]!;
+    }
+    const responsibleUserId = conversation?.userId ?? await resolveCompanyDefaultResponsibleUserId(db, issue.companyId);
+    if (!responsibleUserId || !await canReadQueuedRunNotice(db, issue, manager.id, responsibleUserId)) return false;
+    const taskScope = conversation ? { issueId: conversation.id } : {};
+    const queuedRunNotice = { issueId: issue.id, runId };
+    try {
+      const wake = await deps.enqueueWakeup(manager.id, {
+        source: "automation", triggerDetail: "system", reason: QUEUED_RUN_NOTICE_REASON,
+        idempotencyKey: key, allowRunCoalescing: false,
+        payload: { ...taskScope, queuedRunNotice },
+        contextSnapshot: { ...taskScope, responsibleUserId, wakeReason: QUEUED_RUN_NOTICE_REASON, queuedRunNotice },
+        requestedByActorType: "system", requestedByActorId: null,
+      });
+      return Boolean(wake);
+    } catch (err) {
+      if (isUniqueViolation(err, "agent_wakeup_requests_issue_blocker_stalled_uq")) return true;
+      logger.warn({ err, companyId: issue.companyId, issueId: issue.id, runId }, "could not deliver overdue queue notice");
+      return false;
+    }
   }
 
   const personInputWaits = async (issue: IssueRow) => Boolean(issue.assigneeAgentId)
