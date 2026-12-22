@@ -446,6 +446,20 @@ describe("paperclip MCP tools", () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("network down")));
     expect(await resolveEnableInteractiveDecisionViews(makeClient())).toBe(false);
 
+    // Aborts and fails closed if /health stalls past the deadline.
+    let aborted = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: unknown, init?: RequestInit) => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          aborted = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      })),
+    );
+    expect(await resolveEnableInteractiveDecisionViews(makeClient(), { timeoutMs: 25 })).toBe(false);
+    expect(aborted).toBe(true);
+
     // Enables the tool when /health reports interactiveDecisionViewsEnabled: true.
     vi.stubGlobal(
       "fetch",

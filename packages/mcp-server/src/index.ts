@@ -4,14 +4,25 @@ import { PaperclipApiClient } from "./client.js";
 import { readConfigFromEnv, type PaperclipMcpConfig } from "./config.js";
 import { createToolDefinitions, type CreateToolDefinitionsOptions } from "./tools.js";
 
-export async function resolveEnableInteractiveDecisionViews(client: PaperclipApiClient): Promise<boolean> {
+export const DEFAULT_HEALTH_CHECK_TIMEOUT_MS = 2_000;
+
+export async function resolveEnableInteractiveDecisionViews(
+  client: PaperclipApiClient,
+  options: { timeoutMs?: number } = {},
+): Promise<boolean> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_HEALTH_CHECK_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
   try {
     const health = await client.requestJson<{
       features?: { interactiveDecisionViewsEnabled?: unknown };
-    }>("GET", "/health");
+    }>("GET", "/health", { signal: controller.signal });
     return health?.features?.interactiveDecisionViewsEnabled === true;
   } catch {
     return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
