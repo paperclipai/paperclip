@@ -12,6 +12,7 @@ import {
   invites,
   issueAccessGrants,
   issueComments,
+  issueReadStates,
   issues,
   joinRequests,
   principalPermissionGrants,
@@ -589,6 +590,60 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
       } finally {
         releasePreRevocation();
         restorePreRevocation();
+      }
+
+      let releasePreMarkRead: () => void = () => {};
+      const origPrepare = (freshDb as unknown as { session: { prepareQuery: (...args: unknown[]) => { execute: (...args: unknown[]) => Promise<unknown> } } }).session.prepareQuery;
+      let heldAfterUnread = false;
+      const customRestore = (() => {
+        const session = (freshDb as unknown as { session: { prepareQuery: (...args: unknown[]) => { execute: (...args: unknown[]) => Promise<unknown> } } }).session;
+        const basePrepare = origPrepare.bind(session);
+        let markReadBarrierResolve!: () => void;
+        const barrierReady = new Promise<void>((r) => {
+          markReadBarrierResolve = r;
+        });
+        session.prepareQuery = (query: unknown, ...rest: unknown[]) => {
+          const prepared = basePrepare(query, ...rest);
+          const origExec = prepared.execute.bind(prepared);
+          prepared.execute = async (...args: unknown[]) => {
+            const sqlText = (query as { sql?: string })?.sql ?? "";
+            const resVal = await origExec(...args);
+            if (!heldAfterUnread && sqlText.includes('"top_mine"')) {
+              heldAfterUnread = true;
+              markReadBarrierResolve();
+              await new Promise<void>((unblock) => {
+                releasePreMarkRead = unblock;
+              });
+            }
+            return resVal;
+          };
+          return prepared;
+        };
+        return {
+          barrierReady,
+          restore: () => {
+            session.prepareQuery = origPrepare;
+          },
+        };
+      })();
+      try {
+        const staleInFlightPromise = request(app).get(url).then((res) => res);
+        await customRestore.barrierReady;
+        await freshDb.insert(issueReadStates).values({
+          companyId,
+          issueId: unreadIssueId,
+          userId,
+          lastReadAt: new Date("2026-10-01T00:05:00.000Z"),
+        });
+        const freshAfterMarkReadRes = await request(app).get(url).expect(200);
+        releasePreMarkRead();
+        const staleFirstRes = await staleInFlightPromise;
+        expect(staleFirstRes.body.unreadIssueIds).toEqual([unreadIssueId]);
+        expect(freshAfterMarkReadRes.headers["x-paperclip-request-cache"]).toBe("miss");
+        expect(freshAfterMarkReadRes.body.unreadIssueIds).toEqual([]);
+      } finally {
+        releasePreMarkRead();
+        customRestore.restore();
       }
 
       const viewerActor = {

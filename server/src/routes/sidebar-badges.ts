@@ -4,8 +4,30 @@ import { Router, type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
+  agents,
+  approvals,
+  authUsers,
+  channelAccessMembers,
+  channels,
+  companies,
+  companyMemberships,
+  heartbeatRunEvents,
+  heartbeatRuns,
   inboxDismissals,
+  instanceUserRoles,
+  issueAccessGrants,
+  issueApprovals,
+  issueComments,
+  issueReadStates,
+  issueRecoveryActions,
+  issueRelations,
+  issueThreadInteractions,
+  issues,
   joinRequests,
+  principalPermissionGrants,
+  projectAccessMembers,
+  projects,
+  userInboxAgentPolicies,
 } from "@paperclipai/db";
 import {
   countUndismissedSidebarJoinRequests,
@@ -17,7 +39,15 @@ import { assertCompanyAccess } from "./authz.js";
 import { issueService } from "../services/issues.js";
 import { approvalReadSqlCondition, issueReadSqlCondition } from "../services/authorization.js";
 import { buildAttentionSummaryCacheKey } from "../services/attention-summary-cache.js";
-import { cacheInvalidationBus } from "../services/cache-invalidation-bus.js";
+import {
+  cacheInvalidationBus,
+  installDrizzleTableSettlementHooks,
+} from "../services/cache-invalidation-bus.js";
+import {
+  subscribeAllCompanyLiveEvents,
+  subscribeCompanyResyncSignals,
+  subscribeGlobalLiveEvents,
+} from "../services/live-events.js";
 
 function buildDismissedAtByKey(
   dismissals: Array<{ itemKey: string; kind: string; dismissedAt: Date | string; snoozedUntil: Date | string | null }>,
@@ -57,12 +87,107 @@ type SidebarBadgeComputedResponse = {
 };
 
 type SidebarBadgeInflightEntry = {
-  epoch: number;
+  globalEpoch: number;
+  companyEpoch: number;
   promise: Promise<SidebarBadgeComputedResponse>;
 };
 
+const MAX_TRACKED_COMPANY_EPOCHS = 1024;
+const SIDEBAR_BADGE_WATCHED_TABLES = new Set<unknown>([
+  agents,
+  approvals,
+  authUsers,
+  channelAccessMembers,
+  channels,
+  companies,
+  companyMemberships,
+  heartbeatRunEvents,
+  heartbeatRuns,
+  inboxDismissals,
+  instanceUserRoles,
+  issueAccessGrants,
+  issueApprovals,
+  issueComments,
+  issueReadStates,
+  issueRecoveryActions,
+  issueRelations,
+  issueThreadInteractions,
+  issues,
+  joinRequests,
+  principalPermissionGrants,
+  projectAccessMembers,
+  projects,
+  userInboxAgentPolicies,
+]);
+
 const sidebarBadgeInflightByDb = new WeakMap<object, Map<string, SidebarBadgeInflightEntry>>();
-let sidebarBadgeInvalidationEpoch = 0;
+const hookedSidebarBadgeDbs = new WeakSet<object>();
+const hookedSidebarBadgeExecuteDbs = new WeakSet<object>();
+const sidebarBadgeCompanyEpochs = new Map<string, number>();
+let sidebarBadgeGlobalEpoch = 0;
+
+function advanceSidebarBadgeEpoch(companyId?: string | null): void {
+  if (companyId && companyId !== "*") {
+    if (!sidebarBadgeCompanyEpochs.has(companyId) && sidebarBadgeCompanyEpochs.size >= MAX_TRACKED_COMPANY_EPOCHS) {
+      sidebarBadgeCompanyEpochs.clear();
+      sidebarBadgeGlobalEpoch += 1;
+      return;
+    }
+    sidebarBadgeCompanyEpochs.set(companyId, (sidebarBadgeCompanyEpochs.get(companyId) ?? 0) + 1);
+    return;
+  }
+  sidebarBadgeGlobalEpoch += 1;
+}
+
+function currentSidebarBadgeCompanyEpoch(companyId: string): number {
+  return sidebarBadgeCompanyEpochs.get(companyId) ?? 0;
+}
+
+function sqlArgumentLooksMutating(arg: unknown): boolean {
+  if (!arg) return false;
+  if (typeof arg === "string") return /\b(insert|update|delete|truncate)\b/i.test(arg);
+  if (typeof arg === "object" && Array.isArray((arg as { queryChunks?: unknown[] }).queryChunks)) {
+    for (const chunk of (arg as { queryChunks: unknown[] }).queryChunks) {
+      if (typeof chunk === "string" && /\b(insert|update|delete|truncate)\b/i.test(chunk)) return true;
+      if (chunk && typeof chunk === "object" && Array.isArray((chunk as { value?: unknown[] }).value)) {
+        const joined = (chunk as { value: unknown[] }).value.join("");
+        if (/\b(insert|update|delete|truncate)\b/i.test(joined)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function ensureSidebarBadgeMutationHooks(db: unknown): void {
+  if (!db || typeof db !== "object") return;
+  installDrizzleTableSettlementHooks(db, {
+    watchedTables: SIDEBAR_BADGE_WATCHED_TABLES,
+    hookedDbs: hookedSidebarBadgeDbs,
+    onSettled: (hint) => {
+      advanceSidebarBadgeEpoch(hint.companyId);
+    },
+  });
+  if (!hookedSidebarBadgeExecuteDbs.has(db)) {
+    hookedSidebarBadgeExecuteDbs.add(db);
+    const target = db as { execute?: (...args: unknown[]) => unknown };
+    if (typeof target.execute === "function") {
+      const origExecute = target.execute.bind(target);
+      target.execute = (...args: unknown[]) => {
+        const mutating = sqlArgumentLooksMutating(args[0]);
+        const result = origExecute(...args);
+        if (!mutating) return result;
+        if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+          return (result as Promise<unknown>).then((resolved) => {
+            advanceSidebarBadgeEpoch();
+            return resolved;
+          });
+        }
+        advanceSidebarBadgeEpoch();
+        return result;
+      };
+    }
+  }
+}
 
 for (const scope of [
   "company_memberships",
@@ -72,16 +197,27 @@ for (const scope of [
 ] as const) {
   cacheInvalidationBus.subscribe(
     scope,
-    () => {
-      sidebarBadgeInvalidationEpoch += 1;
+    (event) => {
+      advanceSidebarBadgeEpoch(event.companyId);
     },
     { includeLocal: true },
   );
 }
 
+subscribeAllCompanyLiveEvents((event) => {
+  advanceSidebarBadgeEpoch(event.companyId);
+});
+subscribeGlobalLiveEvents(() => {
+  advanceSidebarBadgeEpoch();
+});
+subscribeCompanyResyncSignals("*", (signal) => {
+  advanceSidebarBadgeEpoch(signal.companyId);
+});
+
 function getSidebarBadgeInflightMap(db: unknown): Map<string, SidebarBadgeInflightEntry> | null {
   if (!db || typeof db !== "object" || utilTypes.isProxy(db)) return null;
   if (typeof (db as { rollback?: unknown }).rollback === "function") return null;
+  ensureSidebarBadgeMutationHooks(db);
   let map = sidebarBadgeInflightByDb.get(db);
   if (!map) {
     map = new Map();
@@ -123,7 +259,7 @@ export function sidebarBadgeRoutes(db: Db) {
   const router = Router();
   const svc = sidebarBadgeService(db);
   const access = accessService(db);
-  const issues = issueService(db);
+  const issueSvc = issueService(db);
 
   function canActorApproveJoins(req: Request, companyId: string): Promise<boolean> {
     if (req.actor.type === "board") {
@@ -292,7 +428,7 @@ export function sidebarBadgeRoutes(db: Db) {
 
       const currentUserId = req.actor.type === "board" ? req.actor.userId ?? null : null;
       const unreadIssueIdsPromise = currentUserId
-        ? issues.unreadInboxIssueIds(companyId, currentUserId, readConditions.issueReadCondition)
+        ? issueSvc.unreadInboxIssueIds(companyId, currentUserId, readConditions.issueReadCondition)
         : Promise.resolve<string[]>([]);
 
       const [badges, unreadIssueIds] = await Promise.all([
@@ -332,21 +468,30 @@ export function sidebarBadgeRoutes(db: Db) {
       return;
     }
 
+    const currentGlobalEpoch = sidebarBadgeGlobalEpoch;
+    const currentCompanyEpoch = currentSidebarBadgeCompanyEpoch(companyId);
     const existingInflight = inflightMap.get(inflightKey);
-    if (existingInflight && existingInflight.epoch === sidebarBadgeInvalidationEpoch) {
+    if (
+      existingInflight &&
+      existingInflight.globalEpoch === currentGlobalEpoch &&
+      existingInflight.companyEpoch === currentCompanyEpoch
+    ) {
       const response = await existingInflight.promise;
       sendSidebarBadgeResponse(req, res, response, "coalesced");
       return;
     }
 
-    const startEpoch = sidebarBadgeInvalidationEpoch;
     let inflightEntry!: SidebarBadgeInflightEntry;
     const promise = computePayload().finally(() => {
       if (inflightMap.get(inflightKey) === inflightEntry) {
         inflightMap.delete(inflightKey);
       }
     });
-    inflightEntry = { epoch: startEpoch, promise };
+    inflightEntry = {
+      globalEpoch: currentGlobalEpoch,
+      companyEpoch: currentCompanyEpoch,
+      promise,
+    };
     inflightMap.set(inflightKey, inflightEntry);
 
     const response = await promise;
