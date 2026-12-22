@@ -90,7 +90,7 @@ export interface MentionOption {
 
 /* ---- Editor props ---- */
 
-interface MarkdownEditorProps {
+export interface MarkdownEditorProps {
   value: string;
   onChange: (value: string) => void;
   ariaLabel?: string;
@@ -786,7 +786,11 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   submitKey = "mod-enter",
   readOnly = false,
 }: MarkdownEditorProps, forwardedRef) {
-  const editorValue = useMemo(() => prepareMarkdownForEditor(value), [value]);
+  const lastExport = useRef<{ stored: string; prepared: string } | null>(null);
+  const editorValue = useMemo(() => {
+    const previous = lastExport.current;
+    return previous?.stored === value ? previous.prepared : prepareMarkdownForEditor(value);
+  }, [value]);
   const submitKeyRef = useRef(submitKey);
   submitKeyRef.current = submitKey;
   function isSubmitShortcut(event: KeyboardEvent<HTMLElement>): boolean {
@@ -1156,6 +1160,18 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     setMentionState(result);
   }, [mentions, slashCommands.length]);
 
+  const hasMentionOptions = Boolean(mentions?.length);
+  const hadMentionOptions = useRef(hasMentionOptions);
+  useEffect(() => {
+    const becameAvailable = hasMentionOptions && !hadMentionOptions.current;
+    hadMentionOptions.current = hasMentionOptions;
+    // Input may have arrived before the directory loaded. The caret can
+    // stay still after that, so there may be no further selection event.
+    if (becameAvailable && containerRef.current?.contains(document.activeElement)) {
+      checkMention();
+    }
+  }, [checkMention, hasMentionOptions]);
+
   useEffect(() => {
     if ((!mentions || mentions.length === 0) && slashCommands.length === 0) return;
 
@@ -1387,6 +1403,87 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       ? computeSlashMenuPosition(autocompleteAnchor.getBoundingClientRect(), getMentionMenuViewport(), getMentionMenuSize(filteredMentions))
       : computeMentionMenuPosition(mentionState, getMentionMenuViewport(), getMentionMenuSize(filteredMentions))
     : null;
+
+  // MDXEditor reads markdown on mount. Later external replacements already
+  // go through setMarkdown above. Keep the plugin tree stable for local echoes
+  // and unrelated parent renders while forwarding the latest callbacks.
+  const callbacks = useRef({ onChange, onBlur });
+  callbacks.current = { onChange, onBlur };
+  const richEditor = useMemo(() => richEditorError ? null : (
+    <MDXEditor
+      ref={setEditorRef}
+      translation={(key, fallback, interpolations = {}) =>
+        key === "contentArea.editableMarkdown" && ariaLabel
+          ? ariaLabel
+          : Object.entries(interpolations).reduce(
+              (text, [name, value]) => text.replaceAll(`{{${name}}}`, String(value)),
+              fallback,
+            )
+      }
+      markdown={valueRef.current}
+      iconComponentFor={editorIconFor}
+      suppressHtmlProcessing
+      placeholder={placeholder}
+      readOnly={readOnly}
+      onChange={(rawNext, initialMarkdownNormalize) => {
+        if (readOnly) return;
+        // Reverse the editor-only rewrites: blockquotes the exporter escaped
+        // as `\>` (so a `>`-prefixed line the user typed survives even when
+        // the WYSIWYG shortcut didn't fire), and the `\<` transport escaping
+        // that keeps bare angle brackets off the HTML parser.
+        const next = toStoredMarkdown(rawNext);
+        const echo = echoIgnoreMarkdownRef.current;
+        if (echo !== null) {
+          echoIgnoreMarkdownRef.current = null;
+          // `echo` is what we handed to `setMarkdown`, so it is in editor
+          // space while `next` is in stored space. Accept either form —
+          // otherwise every prop sync of a value containing an escaped
+          // bracket reads as a real edit and notifies the parent.
+          if (next === echo || next === toStoredMarkdown(echo)) {
+            latestValueRef.current = echo;
+            return;
+          }
+        }
+
+        if (initialChildOnChangeRef.current) {
+          initialChildOnChangeRef.current = false;
+          if (next === "" && valueRef.current !== "") {
+            echoIgnoreMarkdownRef.current = valueRef.current;
+            ref.current?.setMarkdown(valueRef.current);
+            return;
+          }
+        }
+        // MDXEditor re-serialises the initial markdown on load (bullet
+        // markers, escapes, blank lines) and flags that emission. It is not
+        // a user edit: forwarding it marks every controlled parent with
+        // dirty tracking as unsaved before any keystroke. `latestValueRef`
+        // stays on the parent's value, so the prop-sync effect does not
+        // push the original back over the editor.
+        if (initialMarkdownNormalize) return;
+        // `latestValueRef` is compared against `valueRef.current`, so it has to
+        // hold editor space; storing `next` would make every edit containing
+        // an escaped bracket look like a pending prop sync and trigger a
+        // redundant `setMarkdown` that resets the caret.
+        latestValueRef.current = prepareMarkdownForEditor(next);
+        lastExport.current = { stored: next, prepared: latestValueRef.current };
+        callbacks.current.onChange(next);
+      }}
+      onBlur={() => {
+        callbacks.current.onBlur?.();
+      }}
+      onError={(payload) => {
+        handleRichEditorParseError(payload.error);
+      }}
+      className={cn("paperclip-mdxeditor", !bordered && "paperclip-mdxeditor--borderless")}
+      contentEditableClassName={cn(
+        "paperclip-mdxeditor-content focus:outline-none [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_li]:list-item",
+        contentClassName,
+      )}
+      additionalLexicalNodes={[MentionAwareLinkNode, mentionAwareLinkNodeReplacement]}
+      plugins={plugins}
+    />
+  ), [ariaLabel, bordered, contentClassName, handleRichEditorParseError, placeholder,
+    plugins, readOnly, richEditorError, setEditorRef]);
 
   if (richEditorError) {
     return (
@@ -1630,75 +1727,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       onPasteCapture={handlePasteCapture}
     >
       <MarkdownEditorRichErrorBoundary onError={handleRichEditorRenderError}>
-        <MDXEditor
-          ref={setEditorRef}
-          translation={(key, fallback, interpolations = {}) =>
-            key === "contentArea.editableMarkdown" && ariaLabel
-              ? ariaLabel
-              : Object.entries(interpolations).reduce(
-                  (text, [name, value]) => text.replaceAll(`{{${name}}}`, String(value)),
-                  fallback,
-                )
-          }
-          markdown={editorValue}
-          iconComponentFor={editorIconFor}
-          suppressHtmlProcessing
-          placeholder={placeholder}
-          readOnly={readOnly}
-          onChange={(rawNext, initialMarkdownNormalize) => {
-            if (readOnly) return;
-            // Reverse the editor-only rewrites: blockquotes the exporter escaped
-            // as `\>` (so a `>`-prefixed line the user typed survives even when
-            // the WYSIWYG shortcut didn't fire), and the `\<` transport escaping
-            // that keeps bare angle brackets off the HTML parser.
-            const next = toStoredMarkdown(rawNext);
-            const echo = echoIgnoreMarkdownRef.current;
-            if (echo !== null) {
-              echoIgnoreMarkdownRef.current = null;
-              // `echo` is what we handed to `setMarkdown`, so it is in editor
-              // space while `next` is in stored space. Accept either form —
-              // otherwise every prop sync of a value containing an escaped
-              // bracket reads as a real edit and notifies the parent.
-              if (next === echo || next === toStoredMarkdown(echo)) {
-                latestValueRef.current = echo;
-                return;
-              }
-            }
-
-            if (initialChildOnChangeRef.current) {
-              initialChildOnChangeRef.current = false;
-              if (next === "" && editorValue !== "") {
-                echoIgnoreMarkdownRef.current = editorValue;
-                ref.current?.setMarkdown(editorValue);
-                return;
-              }
-            }
-            // MDXEditor re-serialises the initial markdown on load (bullet
-            // markers, escapes, blank lines) and flags that emission. It is not
-            // a user edit: forwarding it marks every controlled parent with
-            // dirty tracking as unsaved before any keystroke. `latestValueRef`
-            // stays on the parent's value, so the prop-sync effect does not
-            // push the original back over the editor.
-            if (initialMarkdownNormalize) return;
-            // `latestValueRef` is compared against `editorValue`, so it has to
-            // hold editor space; storing `next` would make every edit containing
-            // an escaped bracket look like a pending prop sync and trigger a
-            // redundant `setMarkdown` that resets the caret.
-            latestValueRef.current = prepareMarkdownForEditor(next);
-            onChange(next);
-          }}
-          onBlur={() => onBlur?.()}
-          onError={(payload) => {
-            handleRichEditorParseError(payload.error);
-          }}
-          className={cn("paperclip-mdxeditor", !bordered && "paperclip-mdxeditor--borderless")}
-          contentEditableClassName={cn(
-            "paperclip-mdxeditor-content focus:outline-none [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_li]:list-item",
-            contentClassName,
-          )}
-          additionalLexicalNodes={[MentionAwareLinkNode, mentionAwareLinkNodeReplacement]}
-          plugins={plugins}
-        />
+        {richEditor}
       </MarkdownEditorRichErrorBoundary>
 
       {/* Mention dropdown — rendered via portal so it isn't clipped by overflow containers */}

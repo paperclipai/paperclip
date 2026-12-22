@@ -95,7 +95,7 @@ export async function applyMcpConnectionSkills<T extends Record<string, unknown>
   for (const item of loaded) {
     const runtimeName = mcpSkillRuntimeName(item.appName, item.skill, taken);
     taken.add(runtimeName);
-    const bundle = await materializeAsset([{ path: "SKILL.md", content: Buffer.from(renderMcpSkillMarkdown(item, runtimeName)), mode: 0o444 }]);
+    const bundle = await materializeAsset([{ path: "SKILL.md", content: Buffer.from(renderMcpSkillMarkdown(item, runtimeName)), mode: 0o444 }], "skill");
     const key = `${MCP_SKILL_KEY_PREFIX}${item.skill.id}`;
     skills.push({ key, runtimeName, ...preparedSkillSource(bundle), sourceStatus: "available" });
     desired.push({ key, versionId: null });

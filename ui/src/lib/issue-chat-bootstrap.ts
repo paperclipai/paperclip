@@ -3,8 +3,16 @@ import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS } from "@paperclipai/shared";
 import { api } from "@/api/client";
 import { issuesApi } from "@/api/issues";
 import {
+  CHAT_BACKGROUND_WARMUP_DEFER_MS,
+  createBackgroundWarmupScheduler,
+  type BackgroundBootstrapPriority,
+  type BackgroundWarmupSource,
+} from "@/lib/background-issue-chat-bootstrap";
+import {
   awaitEarlyAgentChatBootstrap,
   consumeGlobalEarlyAgentChatBootstrap,
+  getAdoptedEarlyAgentChatIssueAliases,
+  getInFlightEarlyAgentChatBootstrap,
   readAdoptedEarlyAgentChatBootstrap,
   resetEarlyAgentChatBootstrapForTest,
   type AdoptedAgentChatBootstrapHandle,
@@ -18,7 +26,6 @@ import {
 import { EARLY_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
-import { whenPageSettles } from "@/lib/when-page-settles";
 import {
   hasFreshIssueChatFirstFrame,
   ISSUE_CHAT_BOOTSTRAP_FRESH_MS,
@@ -199,6 +206,7 @@ function startChunk(
  * does not need to preload the same task again every 30 seconds.
  */
 export const CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS = 5 * 60_000;
+export { CHAT_BACKGROUND_WARMUP_DEFER_MS, type BackgroundBootstrapPriority };
 /**
  * When each task was last preloaded in the background, per cache and per
  * account: another account (after a sign-out) starts with an empty cache and
@@ -207,23 +215,6 @@ export const CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS = 5 * 60_000;
 let backgroundPreloadedAt = new WeakMap<QueryClient, Map<string, number>>();
 /** Serializes background bootstrap requests per cache so two warmups never overlap. */
 let backgroundChains = new WeakMap<QueryClient, Promise<void>>();
-
-export type BackgroundBootstrapPriority = "page" | "sidebar";
-
-type BackgroundWarmupSource = {
-  companyId: string;
-  priority: BackgroundBootstrapPriority;
-  getTargets: () => readonly ChatBootstrapTarget[];
-};
-
-type BackgroundWarmupState = {
-  sources: Set<BackgroundWarmupSource>;
-  cancelSettle: (() => void) | null;
-  controllers: Set<AbortController>;
-};
-
-let backgroundWarmups = new WeakMap<QueryClient, Map<string, BackgroundWarmupState>>();
-const activeBackgroundWarmupStates = new Set<BackgroundWarmupState>();
 
 function backgroundKey(queryClient: QueryClient, ref: string) {
   return `${sessionAccount(queryClient) ?? ""}:${refKey(ref)}`;
@@ -243,10 +234,20 @@ function preloadedInBackgroundRecently(queryClient: QueryClient, refs: readonly 
   });
 }
 
-function rememberBackgroundPreload(queryClient: QueryClient, refs: readonly string[], now: number) {
+function rememberBackgroundPreload(
+  queryClient: QueryClient,
+  refs: readonly string[],
+  now: number,
+  accountOverride?: string,
+) {
   const preloads = backgroundPreloads(queryClient);
   for (const [key, at] of preloads) if (now - at >= CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS) preloads.delete(key);
-  for (const ref of refs) preloads.set(backgroundKey(queryClient, ref), now);
+  for (const ref of refs) {
+    preloads.set(backgroundKey(queryClient, ref), now);
+    if (accountOverride) {
+      preloads.set(`${accountOverride}:${refKey(ref)}`, now);
+    }
+  }
 }
 
 export function rememberIssueChatBackgroundWarm(
@@ -316,7 +317,11 @@ function filterWantedTargets(
     deduped.push(entry);
     for (const ref of refs) seen.set(refKey(ref), entry);
   }
+  const earlyActiveAliases = options.background
+    ? new Set(getAdoptedEarlyAgentChatIssueAliases().map(refKey))
+    : null;
   return deduped.filter(({ refs }) => {
+    if (earlyActiveAliases && earlyActiveAliases.size > 0 && refs.some((ref) => earlyActiveAliases.has(refKey(ref)))) return false;
     if (refs.some((ref) => currentEntry(queryClient, ref, now))) return false;
     if (hasFreshIssueChatFirstFrame(queryClient, refs, now)) return false;
     if (options.background && preloadedInBackgroundRecently(queryClient, refs, now)) return false;
@@ -367,7 +372,7 @@ async function executeWantedChunks(
 
 function collectCoordinatedBackgroundTargets(
   queryClient: QueryClient,
-  sources: Iterable<BackgroundWarmupSource>,
+  sources: Iterable<BackgroundWarmupSource<ChatBootstrapTarget>>,
 ): Wanted[] {
   const pageRaw: ChatBootstrapTarget[] = [];
   const sidebarRaw: ChatBootstrapTarget[] = [];
@@ -424,6 +429,17 @@ function runSerializedBackgroundBootstrap(
   });
 }
 
+const backgroundWarmupScheduler = createBackgroundWarmupScheduler<ChatBootstrapTarget>({
+  earlyWaitDeadlineMs: CHAT_BOOTSTRAP_SHARE_DEADLINE_MS,
+  runForSources: (queryClient, companyId, sources, signal) =>
+    runSerializedBackgroundBootstrap(
+      queryClient,
+      companyId,
+      () => (sources.size === 0 ? [] : collectCoordinatedBackgroundTargets(queryClient, sources)),
+      signal,
+    ),
+});
+
 /**
  * Coordinate background chat-bootstrap warmups across mounted sources (such as
  * a page task list and the sidebar's Recents) for the same company. Sources
@@ -433,45 +449,9 @@ function runSerializedBackgroundBootstrap(
  */
 export function scheduleBackgroundIssueChatBootstrap(
   queryClient: QueryClient,
-  source: BackgroundWarmupSource,
+  source: BackgroundWarmupSource<ChatBootstrapTarget>,
 ): () => void {
-  let byCompany = backgroundWarmups.get(queryClient);
-  if (!byCompany) backgroundWarmups.set(queryClient, byCompany = new Map());
-  let state = byCompany.get(source.companyId);
-  if (!state) {
-    state = { sources: new Set(), cancelSettle: null, controllers: new Set() };
-    byCompany.set(source.companyId, state);
-    activeBackgroundWarmupStates.add(state);
-  }
-  state.sources.add(source);
-  if (!state.cancelSettle) {
-    const companyId = source.companyId;
-    const currentState = state;
-    currentState.cancelSettle = whenPageSettles(queryClient, () => {
-      currentState.cancelSettle = null;
-      if (currentState.sources.size === 0) return;
-      const controller = new AbortController();
-      currentState.controllers.add(controller);
-      void runSerializedBackgroundBootstrap(
-        queryClient,
-        companyId,
-        () => (currentState.sources.size === 0 ? [] : collectCoordinatedBackgroundTargets(queryClient, currentState.sources)),
-        controller.signal,
-      ).finally(() => {
-        currentState.controllers.delete(controller);
-      });
-    });
-  }
-  return () => {
-    state!.sources.delete(source);
-    if (state!.sources.size > 0) return;
-    state!.cancelSettle?.();
-    state!.cancelSettle = null;
-    for (const controller of state!.controllers) controller.abort();
-    state!.controllers.clear();
-    activeBackgroundWarmupStates.delete(state!);
-    byCompany?.delete(source.companyId);
-  };
+  return backgroundWarmupScheduler.schedule(queryClient, source);
 }
 
 /**
@@ -519,12 +499,15 @@ function seedAndTrackEarlyIssueBootstrap(
   companyId: string,
   item: ChatBootstrapItem,
   startedAt: number,
+  userId?: string,
 ): boolean {
+  const currentAccount = sessionAccount(queryClient);
+  if (userId && currentAccount !== undefined && currentAccount !== userId) return false;
   const owner = newOwner(queryClient);
-  if (!ownerMatches(owner, sessionAccount(queryClient))) return false;
+  if (!ownerMatches(owner, currentAccount)) return false;
   if (!seedIssueChatBootstrap(queryClient, item, { companyId, requestedAt: startedAt })) return false;
-  const aliases = [item.issue.id, item.issue.identifier].filter((r): r is string => !!r);
-  rememberBackgroundPreload(queryClient, aliases, Date.now());
+  const aliases = [item.ref, item.issue.id, item.issue.identifier].filter((r): r is string => !!r);
+  rememberBackgroundPreload(queryClient, aliases, Date.now(), userId);
   track(queryClient, aliases, owner, startedAt, Promise.resolve(item));
   return true;
 }
@@ -540,6 +523,57 @@ export function getAdoptedEarlyAgentChatBootstrap(
     agentRef,
     seedAndTrackEarlyIssueBootstrap,
   );
+}
+
+/**
+ * Register known conversation aliases against an in-flight early agent-chat
+ * bootstrap so `TaskDetailSurface` readers (`readFromIssueChatBootstrap`)
+ * share that pending request instead of firing overlapping per-endpoint
+ * reads while it is in flight. Returns `true` when an in-flight early
+ * bootstrap is active.
+ */
+export function registerEarlyAgentChatBootstrapAliases(
+  queryClient: QueryClient,
+  aliases: readonly (string | null | undefined)[],
+  target: {
+    companyPrefix?: string | null;
+    agentRefs: readonly (string | null | undefined)[];
+  },
+): boolean {
+  const early = getInFlightEarlyAgentChatBootstrap();
+  if (!early) return false;
+  if (target.companyPrefix && early.prefix !== target.companyPrefix.toUpperCase()) return false;
+  const candidateAgentRefs = target.agentRefs.filter((ref): ref is string => Boolean(ref));
+  if (
+    candidateAgentRefs.length === 0 ||
+    !candidateAgentRefs.some((ref) => refKey(ref) === refKey(early.agentRef))
+  ) {
+    return false;
+  }
+  const validAliases = [...new Set(aliases.filter((alias): alias is string => Boolean(alias)))];
+  if (validAliases.length === 0) return true;
+  const missing = validAliases.filter((alias) => !currentEntry(queryClient, alias));
+  if (missing.length === 0) return true;
+  const existing = validAliases.map((alias) => currentEntry(queryClient, alias)).find(Boolean);
+  if (existing) {
+    for (const alias of missing) entries.set(refKey(alias), existing);
+    return true;
+  }
+  const aliasKeys = new Set(validAliases.map(refKey));
+  const owner = newOwner(queryClient);
+  track(
+    queryClient,
+    validAliases,
+    owner,
+    early.startedAt,
+    early.promise.then((payload) => {
+      const item = payload?.bootstrap;
+      if (!item?.issue) return undefined;
+      const itemRefs = [item.ref, item.issue.id, item.issue.identifier].filter((r): r is string => Boolean(r));
+      return itemRefs.some((r) => aliasKeys.has(refKey(r))) ? item : undefined;
+    }, () => undefined),
+  );
+  return true;
 }
 
 /**
@@ -934,15 +968,7 @@ export function resetIssueChatBootstrapsForTest() {
   inFlightFallbacks = new WeakMap();
   backgroundPreloadedAt = new WeakMap();
   backgroundChains = new WeakMap();
-  for (const state of activeBackgroundWarmupStates) {
-    state.cancelSettle?.();
-    state.cancelSettle = null;
-    for (const controller of state.controllers) controller.abort();
-    state.controllers.clear();
-    state.sources.clear();
-  }
-  activeBackgroundWarmupStates.clear();
-  backgroundWarmups = new WeakMap();
+  backgroundWarmupScheduler.reset();
   pendingOwners.clear();
   stopWatchingSession?.();
   stopWatchingSession = null;

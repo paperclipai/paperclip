@@ -915,7 +915,7 @@ async function prepareHeartbeatWorkspaceLocked(
     issueId, runId: run.id, agentId: agent.id, responsibleUserId,
     existingWorkspaceId: providerFresh
       ? providerFresh.previousWorkspaceId
-      : detachedWorkspaceId
+      : detachedWorkspaceId || retiredRemoteWorkspace
         ? null
         : reusableExistingExecutionWorkspace?.id ?? issueRef?.executionWorkspaceId ?? null,
     ...(providerFresh ? { fresh: providerFresh, expectedBindingRevision: previousProviderBindingRevision } : {}),
@@ -2048,6 +2048,7 @@ async function prepareHeartbeatWorkspaceLocked(
       environment: selectedEnvironment,
       lease: activeEnvironmentLease.lease,
       sandboxLeaseAcquisition: acquiredEnvironment.sandboxLeaseAcquisition,
+      ...(acquiredEnvironment.preResolvedSandboxConfig ? { preResolvedSandboxConfig: acquiredEnvironment.preResolvedSandboxConfig } : {}),
       adapterType: agent.adapterType,
       companyId: agent.companyId,
       issueId: issueId ?? null,

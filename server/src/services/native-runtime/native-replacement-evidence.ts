@@ -47,7 +47,7 @@ export function decideNativeReplacement(
     if (!evidence.contextWindowExhausted.resumedPriorSession || evidence.attempts >= 2)
       return stop(
         "context_window_exhausted",
-        "This agent's context window filled up even in a fresh session. Switch to a larger-context model (such as Claude Sonnet 5.5 1M), disable unused connectors or skills on this agent, or break the task into smaller steps, then press Retry.",
+        "This agent's context window filled up even in a fresh session. Switch to a larger-context model (such as Claude Sonnet 5.5 1M), unpin unused skills, or break the task into smaller steps, then press Retry.",
       );
     if (evidence.contextWindowExhausted.providerToolWorkStarted)
       return stop(

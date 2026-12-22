@@ -184,7 +184,10 @@ it("hides managed-harness plugins with hideFromPlugins from manual provider setu
   expect(container.textContent).not.toContain("Hidden Managed AI");
 });
 
-it("connects Boundless with bearer API key routing and preserves region on reconnect", async () => {
+it.each([
+  { kind: "boundless", label: "Boundless", region: "us" },
+  { kind: "youcom-inference", label: "You.com Inference Router", region: undefined },
+] as const)("connects $label with fixed bearer API key routing", async ({ kind, label, region }) => {
   listAiConnectionsMock.mockResolvedValue({
     currentUserId: "user-1",
     canManageConnections: true,
@@ -204,7 +207,7 @@ it("connects Boundless with bearer API key routing and preserves region on recon
       <QueryClientProvider client={client}>
         <AiProviderSetup
           companyId="company-1"
-          initialProvider="boundless"
+          initialProvider={kind}
           onCancel={vi.fn()}
           onComplete={onComplete}
         />
@@ -213,16 +216,20 @@ it("connects Boundless with bearer API key routing and preserves region on recon
   });
 
   await vi.waitFor(() => {
-    expect(container.textContent).toContain("Connect Boundless");
+    expect(container.textContent).toContain(`Connect ${label}`);
   });
-  expect(container.querySelector('[aria-label="Region"]')).not.toBeNull();
+  expect(Boolean(container.querySelector('[aria-label="Region"]'))).toBe(Boolean(region));
+  if (kind === "youcom-inference") {
+    expect(container.querySelector('[aria-label="Model IDs"]')).toBeNull();
+    expect(container.textContent).toContain("you.com/platform");
+  }
   expect(container.querySelector('[aria-label="Authentication"]')).toBeNull();
 
   const apiKeyInput = container.querySelector<HTMLInputElement>('input[aria-label="API key"]');
   expect(apiKeyInput).not.toBeNull();
   const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
   flushSync(() => {
-    valueSetter.call(apiKeyInput, "sk-boundless-test-key");
+    valueSetter.call(apiKeyInput, "fixture-provider-key");
     apiKeyInput!.dispatchEvent(new Event("input", { bubbles: true }));
   });
 
@@ -237,14 +244,14 @@ it("connects Boundless with bearer API key routing and preserves region on recon
   expect(createAiConnectionMock).toHaveBeenCalledWith("company-1", expect.objectContaining({
     provider: "openai",
     method: "api_key",
-    name: "Company Boundless",
+    name: `Company ${label}`,
     ownership: "shared",
-    apiKey: "sk-boundless-test-key",
+    apiKey: "fixture-provider-key",
     routing: {
-      kind: "boundless",
+      kind,
       protocol: "chat",
       auth: "bearer",
-      region: "us",
+      ...(region ? { region } : {}),
       models: [],
     },
   }));

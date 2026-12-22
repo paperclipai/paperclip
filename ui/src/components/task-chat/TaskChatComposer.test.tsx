@@ -3,7 +3,8 @@
 import { act, StrictMode, useState, type ComponentProps, type ReactElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadMarkdownEditor } from "@/components/LazyMarkdownEditor";
 import {
   buildAgentMentionHref,
   buildSkillMentionHref,
@@ -193,6 +194,10 @@ let container: HTMLDivElement;
 let root: Root | null = null;
 let originalRangeRect: typeof Range.prototype.getBoundingClientRect;
 
+beforeAll(async () => {
+  await loadMarkdownEditor();
+});
+
 beforeEach(() => {
   localStorage.clear();
   container = document.createElement("div");
@@ -320,7 +325,11 @@ function renderComposer(props: ComponentProps<typeof TaskChatComposer>) {
 
 describe("TaskChatComposer", () => {
   describe("plain HTTP without randomUUID", () => {
-    beforeEach(() => {
+    beforeAll(async () => {
+  await loadMarkdownEditor();
+});
+
+beforeEach(() => {
       vi.stubGlobal("crypto", { getRandomValues: crypto.getRandomValues.bind(crypto) });
     });
     afterEach(() => vi.unstubAllGlobals());
@@ -360,6 +369,21 @@ describe("TaskChatComposer", () => {
       expect(onAdd).toHaveBeenNthCalledWith(2, "Keep this request", undefined, undefined, undefined, attemptId);
       expect(editable().textContent).toBe("Next draft");
       expect(loadDraftSubmission("http-retry")).toBeNull();
+    });
+
+    it("warns that Cancel only stops retries when an unconfirmed send can be replayed", async () => {
+      const onAdd = vi.fn().mockRejectedValue(new CommentSubmissionUnknownError());
+      renderComposer({ onAdd, workMode: "standard", draftKey: "http-retry-warning" });
+      typeText("Ask Grok to review the plan");
+      await act(async () => sendButton().click());
+      await flushAsync();
+
+      const notice = container.querySelector('[data-testid="pending-send-notice"]');
+      expect(notice?.textContent).toContain("may already have received this message");
+      expect(notice?.textContent).toContain("Cancel only stops retries");
+      expect(notice?.textContent).toContain("Check before sending again.");
+      expect(notice?.textContent).toContain("Your message is saved on this device.");
+      expect(notice?.textContent).toContain("Resend now");
     });
 
     it("uploads an image and submits its receipt on plain HTTP", async () => {
@@ -692,6 +716,7 @@ describe("TaskChatComposer", () => {
       await flushAsync();
       expect(sendButton().disabled).toBe(true);
       expect(container.textContent).toContain("Sending when reconnected…");
+      expect(container.textContent).toContain("Browser storage is unavailable. Keep this tab open or copy your text before leaving.");
       expect(container.textContent).not.toContain("Discard draft");
       pressKey("Enter", { metaKey: true });
       await flushAsync();

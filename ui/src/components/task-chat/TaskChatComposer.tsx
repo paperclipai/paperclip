@@ -7,8 +7,10 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ChangeEvent,
   type ClipboardEvent as ReactClipboardEvent,
   type ReactNode,
@@ -19,7 +21,8 @@ import { cn } from "@/lib/utils";
 import { taskChatComposerSurfaceClasses } from "./composer-surface";
 import { useComposerStop } from "@/hooks/useComposerStop";
 import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
-import { isSelectionInsideList } from "@/lib/list-editing";
+import { useAgentPrewarm, useMentionedSkillKeys } from "@/hooks/useAgentPrewarm";
+import { isSelectionInsideList } from "@/lib/list-selection";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import {
   DRAFT_DEBOUNCE_MS,
@@ -65,9 +68,10 @@ import {
 } from "@/components/ui/attachment";
 import { fileKindForName, formatFileSize, isImageAttachment } from "./task-chat-attachments";
 import {
-  MarkdownEditor,
+  LazyMarkdownEditor,
   type MarkdownEditorRef,
-} from "@/components/MarkdownEditor";
+  type LazyMarkdownEditorProps,
+} from "@/components/LazyMarkdownEditor";
 import { nextWorkMode } from "@/lib/work-mode-meta";
 import { trackRecentAssigneeSelection } from "@/lib/recent-assignees";
 import {
@@ -343,6 +347,57 @@ function escapeMarkdownLabel(name: string): string {
   return name.replace(/[[\]]/g, "\\$&");
 }
 
+// The editor needs every character. The surrounding controls only need the
+// transitions that affect Send, Stop, the paused conversation and swarm hint.
+function draftKind(value: string) {
+  const trimmed = value.trim();
+  if (!trimmed) return "empty";
+  if (trimmed === "/new") return "reset";
+  return parseSwarmCommand(value)?.request ? "swarm" : "text";
+}
+
+function createReplyDraft(initial: string) {
+  const listeners = new Set<() => void>();
+  let text = initial;
+  let kind = draftKind(initial);
+  return {
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    read: () => text,
+    controls: () => kind,
+    write(value: string) {
+      if (text === value) return;
+      text = value;
+      kind = draftKind(value);
+      for (const notify of listeners) notify();
+    },
+  };
+}
+
+function ComposerEditor({ draft, value, companyId, assigneeAgentId, prewarmEnabled, ...props }: Omit<LazyMarkdownEditorProps, "value"> & {
+  draft: ReturnType<typeof createReplyDraft>;
+  companyId?: string | null;
+  assigneeAgentId: string | null;
+  prewarmEnabled: boolean;
+  value?: string;
+  ref: React.Ref<MarkdownEditorRef>;
+}) {
+  const reply = useSyncExternalStore(draft.subscribe, draft.read, draft.read);
+  const body = value ?? reply;
+  const mentionedSkillKeys = useMentionedSkillKeys([body], companyId);
+  useAgentPrewarm({
+    agentId: assigneeAgentId,
+    companyId,
+    mentionedSkillKeys,
+    source: "composer",
+    enabled: prewarmEnabled,
+    onlyOnMentionedSkills: true,
+  });
+  return <LazyMarkdownEditor {...props} value={body} />;
+}
+
 export function TaskChatComposer({
   onAdd,
   creation,
@@ -386,8 +441,10 @@ export function TaskChatComposer({
   const streamlined = useStreamlinedTaskChatPresentation();
   const submitKey = useComposerSubmitKey();
   const stopControl = useComposerStop(onStop, stopPending, confirmedStoppedRunIds);
-  const [localBody, setBody] = useState(() => (draftKey ? loadDraft(draftKey) : ""));
-  const body = creation ? creation.value : localBody;
+  const [draft] = useState(() => createReplyDraft(draftKey ? loadDraft(draftKey) : ""));
+  const replyKind = useSyncExternalStore(draft.subscribe, draft.controls, draft.controls);
+  const kind = creation ? draftKind(creation.value) : replyKind;
+  const hasText = kind !== "empty";
   const [submitting, setSubmitting] = useState(false);
   const [uncertainSubmission, setUncertainSubmission] =
     useState<ComposerDraftSubmission | null>(() =>
@@ -458,8 +515,12 @@ export function TaskChatComposer({
   pendingAssigneeRef.current = pendingAssignee;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const editorRef = useRef<MarkdownEditorRef>(null);
-  const bodyRef = useRef(body);
-  bodyRef.current = body;
+  const bodyRef = useRef(creation?.value ?? draft.read());
+  if (creation) bodyRef.current = creation.value;
+  function setBody(value: string) {
+    bodyRef.current = value;
+    draft.write(value);
+  }
   // Only the account that made a request may replay it.
   const draftOwner = useDraftOwner();
   const isCurrentAccount = useCurrentAccountGuard();
@@ -600,11 +661,15 @@ export function TaskChatComposer({
       }
       return;
     }
-    if (draftTimer.current) clearTimeout(draftTimer.current);
-    draftTimer.current = setTimeout(() => {
-      saveDraft(draftKey, body);
-    }, DRAFT_DEBOUNCE_MS);
-  }, [body, draftKey, queuedEdit, submitting]);
+    const scheduleSave = () => {
+      if (draftTimer.current) clearTimeout(draftTimer.current);
+      draftTimer.current = setTimeout(() => {
+        saveDraft(draftKey, bodyRef.current);
+      }, DRAFT_DEBOUNCE_MS);
+    };
+    scheduleSave();
+    return draft.subscribe(scheduleSave);
+  }, [draft, creation?.value, draftKey, queuedEdit, submitting]);
 
   useEffect(() => {
     return () => {
@@ -621,7 +686,11 @@ export function TaskChatComposer({
         saveDraft(draftKey, bodyRef.current);
     };
     window.addEventListener("beforeunload", flushDraft);
-    return () => window.removeEventListener("beforeunload", flushDraft);
+    window.addEventListener("pagehide", flushDraft);
+    return () => {
+      window.removeEventListener("beforeunload", flushDraft);
+      window.removeEventListener("pagehide", flushDraft);
+    };
   }, [draftKey]);
 
   const canAcceptFiles =
@@ -639,38 +708,82 @@ export function TaskChatComposer({
   // A bare /swarm is refused on send, so it gets no hint.
   const showSwarmHint = !creation && !queuedEdit && !conversationMode && assigneeValue.startsWith("agent:") &&
     antigravitySwarmAvailable(modelAgents?.get(assigneeValue.slice(6)), swarmSetting, pendingMode) &&
-    Boolean(parseSwarmCommand(body)?.request);
+    kind === "swarm";
+  const assigneeAgentId = assigneeValue.startsWith("agent:")
+    ? assigneeValue.slice("agent:".length)
+    : null;
+  const assigneeAgentName = assigneeAgentId
+    ? (agentMap?.get(assigneeAgentId)?.name ?? modelAgents?.get(assigneeAgentId)?.name)
+    : undefined;
   const assigneeLabel =
-    reassignOptions?.find((o) => o.id === assigneeValue)?.label ?? "Unassigned";
+    reassignOptions?.find((o) => o.id === assigneeValue)?.label
+    ?? assigneeAgentName
+    ?? "Unassigned";
   const assigneeName =
     assigneeLabel === "Unassigned" ? "the agent" : assigneeLabel;
   const effectivePlaceholder = queuedEdit
     ? "Edit queued message…"
     : (placeholder ?? modePlaceholder(pendingMode, assigneeName, mobile));
-  const planCommandOption: ActionCommandOption = {
-    id: "action:plan",
-    kind: "action",
-    command: "plan",
-    name: "Plan",
-    description: "Plan before acting. Nothing changes until you accept the plan.",
-    aliases: ["plan", "planning"],
-  };
   const goalUnavailable = runnerGoalCapability?.availability !== "available";
-  const goalCommandOption: ActionCommandOption = {
-    id: "action:goal",
-    kind: "action",
-    command: "goal",
-    name: "Goal",
-    description:
-      !runnerGoalCapability || runnerGoalCapability.verified === false
-        ? "Support will be verified when the session starts."
-        : "Pursue work across turns.",
-    aliases: ["goal", "pursue", "continue"],
-    disabled: goalUnavailable && runnerGoalCapability !== null,
-    disabledReason:
-      runnerGoalCapability?.reason ??
-      "Session goals are unsupported by this agent.",
-  };
+  const hasRunnerGoalCapability = runnerGoalCapability !== null;
+  const runnerGoalVerified = runnerGoalCapability?.verified;
+  const runnerGoalReason = runnerGoalCapability?.reason;
+  const hasCreation = Boolean(creation);
+  const hasWorkModeChange = Boolean(onWorkModeChange);
+  const hasQueuedEdit = Boolean(queuedEdit);
+  const editorActionCommands = useMemo<ActionCommandOption[]>(() => {
+    if (conversationMode) {
+      return [{
+        id: "action:new",
+        kind: "action",
+        command: "new",
+        name: "New session",
+        description: "Start fresh context here, preserving conversation history.",
+        aliases: ["new"],
+        disabled,
+      }];
+    }
+    const planCommandOption: ActionCommandOption = {
+      id: "action:plan",
+      kind: "action",
+      command: "plan",
+      name: "Plan",
+      description: "Plan before acting. Nothing changes until you accept the plan.",
+      aliases: ["plan", "planning"],
+    };
+    if (hasCreation) {
+      return hasWorkModeChange ? [planCommandOption] : [];
+    }
+    const goalCommandOption: ActionCommandOption = {
+      id: "action:goal",
+      kind: "action",
+      command: "goal",
+      name: "Goal",
+      description:
+        !hasRunnerGoalCapability || runnerGoalVerified === false
+          ? "Support will be verified when the session starts."
+          : "Pursue work across turns.",
+      aliases: ["goal", "pursue", "continue"],
+      disabled: goalUnavailable && hasRunnerGoalCapability,
+      disabledReason:
+        runnerGoalReason ??
+        "Session goals are unsupported by this agent.",
+    };
+    // A queued edit keeps its exact text, so /plan cannot select Plan mode there.
+    return hasWorkModeChange && !hasQueuedEdit
+      ? [planCommandOption, goalCommandOption]
+      : [goalCommandOption];
+  }, [
+    conversationMode,
+    disabled,
+    goalUnavailable,
+    hasCreation,
+    hasQueuedEdit,
+    hasRunnerGoalCapability,
+    hasWorkModeChange,
+    runnerGoalReason,
+    runnerGoalVerified,
+  ]);
 
   function updatePendingAssignee(value: string | null) {
     setPendingAssignee(value);
@@ -866,7 +979,7 @@ export function TaskChatComposer({
     !queuedEdit &&
     Boolean(onStop || stopControl.stopping);
   const hasDraftContent =
-    body.trim().length > 0 || attachments.length > 0;
+    hasText || attachments.length > 0;
   const showStop =
     canShowStop &&
     !submitting &&
@@ -903,7 +1016,7 @@ export function TaskChatComposer({
     previousTakeoverVisibleRef.current = takeoverVisible;
   }, [queuedEdit, takeoverVisible]);
 
-  const canResetPausedConversation = conversationMode && !queuedEdit && body.trim() === "/new" && attachments.length === 0;
+  const canResetPausedConversation = conversationMode && !queuedEdit && kind === "reset" && attachments.length === 0;
 
   async function submit() {
     if (disabled || (pause && !canResetPausedConversation)) return;
@@ -1338,7 +1451,7 @@ export function TaskChatComposer({
   };
 
   if (pause && (!conversationMode || queuedEdit)) {
-    return <TaskChatPausedTakeover {...pause} hasDraft={Boolean(body.trim() || attachments.length)} />;
+    return <TaskChatPausedTakeover {...pause} hasDraft={hasText || attachments.length > 0} />;
   }
 
   return (
@@ -1524,7 +1637,7 @@ export function TaskChatComposer({
       ) : null}
           {pause && conversationMode ? (
             <div className="space-y-2">
-              <TaskChatPausedTakeover {...pause} hasDraft={Boolean(body.trim() || attachments.length)} />
+              <TaskChatPausedTakeover {...pause} hasDraft={hasText || attachments.length > 0} />
               <p className="text-xs text-muted-foreground">Send /new to start a fresh session and resume this conversation.</p>
             </div>
           ) : null}
@@ -1540,10 +1653,15 @@ export function TaskChatComposer({
               if (image) retryUpload(image);
             }}
           />
-          <div data-testid="task-chat-composer-input">
-            <MarkdownEditor
+          <div data-testid="task-chat-composer-input" className="min-h-(--sz-48px)">
+            <ComposerEditor
+              draft={draft}
+              companyId={companyId}
+              prewarmEnabled={!creation && !disabled}
+              assigneeAgentId={assigneeAgentId}
               ref={editorRef}
-              value={body}
+              deferLoad="idle-or-focus"
+              value={creation?.value}
               onChange={changeBody}
               placeholder={
                 disabled
@@ -1552,13 +1670,7 @@ export function TaskChatComposer({
               }
               readOnly={disabled || !!uncertainSubmission || Boolean(creation && (submitting || creation.readOnly))}
               mentions={mentions}
-              actionCommands={conversationMode ? [{
-                id: "action:new", kind: "action", command: "new", name: "New session",
-                description: "Start fresh context here, preserving conversation history.", aliases: ["new"],
-                disabled,
-              }] : creation ? (onWorkModeChange ? [planCommandOption] : [])
-                // A queued edit keeps its exact text, so /plan cannot select Plan mode there.
-                : onWorkModeChange && !queuedEdit ? [planCommandOption, goalCommandOption] : [goalCommandOption]}
+              actionCommands={editorActionCommands}
               onSubmit={() => void submit()}
               submitKey={submitKey}
               fileDropTarget="parent"
@@ -1823,7 +1935,7 @@ export function TaskChatComposer({
                     uploadPending ||
                     uploadFailed ||
                     Boolean(creation?.submitDisabled) ||
-                    (body.trim().length === 0 && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody)
+                    (!hasText && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody)
               }
               title={
                 showStop

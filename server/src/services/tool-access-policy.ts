@@ -2,7 +2,7 @@ import type { ConnectionManagementContext } from "./connection-management.js";
 import { createHash } from "node:crypto";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import type { ToolApprovalClaim } from "./tool-approval-execution.js";
-import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -382,9 +382,43 @@ export function seedToolAccessDecisionCache(cache: ToolAccessDecisionCache, rows
   run?: { id: string; companyId: string; agentId: string; issueId: string | null; projectId: string | null; routineId: string | null };
   issue?: { id: string; companyId: string; projectId: string | null };
   project?: { id: string; companyId: string };
+  connections?: ReadonlyArray<{
+    id: string;
+    companyId: string;
+    applicationId: string | null;
+    enabled: boolean;
+    status: string;
+    transport: string;
+    agentAccessConfigured: boolean;
+  }>;
+  applications?: ReadonlyArray<{
+    id: string;
+    companyId: string;
+    applicationKey: string | null;
+    status: string;
+    type: string;
+  }>;
+  catalogEntries?: {
+    companyId: string;
+    entries: ReadonlyArray<{
+      id: string;
+      companyId: string;
+      connectionId: string | null;
+      applicationId: string | null;
+      riskLevel: ToolRiskLevel | null;
+      toolName: string | null;
+      status: string;
+      versionHash: string | null;
+      schemaHash: string | null;
+    }>;
+  };
 }) {
+  const cacheState = getDecisionCacheState(cache);
   const seed = (key: string, value: unknown) => {
-    if (!cache.has(key)) cache.set(key, Promise.resolve(value));
+    if (!cache.has(key)) {
+      cache.set(key, Promise.resolve(value));
+      cacheState?.resolved.set(key, value);
+    }
   };
   if (rows.agent) seed(`agent:${rows.agent.companyId}:${rows.agent.agentId}`, [{ id: rows.agent.agentId }]);
   if (rows.run) {
@@ -393,6 +427,35 @@ export function seedToolAccessDecisionCache(cache: ToolAccessDecisionCache, rows
   }
   if (rows.issue) seed(`issue:${rows.issue.id}`, [{ companyId: rows.issue.companyId, projectId: rows.issue.projectId }]);
   if (rows.project) seed(`project:${rows.project.id}`, [{ companyId: rows.project.companyId }]);
+  if (rows.connections) {
+    for (const connection of rows.connections) {
+      seed(`connection:${connection.id}`, [{
+        companyId: connection.companyId,
+        applicationId: connection.applicationId,
+        enabled: connection.enabled,
+        status: connection.status,
+        transport: connection.transport,
+        agentAccessConfigured: connection.agentAccessConfigured,
+      }]);
+    }
+  }
+  if (rows.applications) {
+    for (const application of rows.applications) {
+      seed(`application:${application.id}`, [{
+        companyId: application.companyId,
+        applicationKey: application.applicationKey,
+        status: application.status,
+        type: application.type,
+      }]);
+    }
+  }
+  if (rows.catalogEntries) {
+    const byId = new Map<string, (typeof rows.catalogEntries.entries)[number]>();
+    for (const entry of rows.catalogEntries.entries) {
+      byId.set(entry.id, entry);
+    }
+    seed(`active-catalog-tools:${rows.catalogEntries.companyId}`, byId);
+  }
 }
 
 function cachedRead<T>(
@@ -2136,21 +2199,110 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     return ids.slice().sort().join(",");
   }
 
+  type BindingWithProfile = {
+    binding: typeof toolProfileBindings.$inferSelect;
+    profile: typeof toolProfiles.$inferSelect;
+  };
+
+  function profileBindingsScopeKey(ctx: {
+    companyId: string;
+    agentId: string | null;
+    projectId: string | null;
+    routineId: string | null;
+    issueId: string | null;
+    gatewayId: string | null;
+  }): string {
+    return `profile-bindings-with-profiles:${ctx.companyId}\0${ctx.agentId ?? "\x01"}\0${ctx.projectId ?? "\x01"}\0${ctx.routineId ?? "\x01"}\0${ctx.issueId ?? "\x01"}\0${ctx.gatewayId ?? "\x01"}`;
+  }
+
+  function loadProfileBindingsWithProfiles(
+    ctx: {
+      companyId: string;
+      agentId: string | null;
+      projectId: string | null;
+      routineId: string | null;
+      issueId: string | null;
+      gatewayId: string | null;
+    },
+    cache?: ToolAccessDecisionCache,
+    cacheState?: DecisionCacheState,
+  ): Promise<BindingWithProfile[]> {
+    const bindingsKey = profileBindingsScopeKey(ctx);
+    const cachedBindings = cacheState?.resolved.get(bindingsKey) as BindingWithProfile[] | undefined;
+    if (cachedBindings !== undefined) return Promise.resolve(cachedBindings);
+    const targetConditions = [
+      and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, ctx.companyId)),
+      ...(ctx.agentId ? [and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, ctx.agentId))] : []),
+      ...(ctx.projectId ? [and(eq(toolProfileBindings.targetType, "project"), eq(toolProfileBindings.targetId, ctx.projectId))] : []),
+      ...(ctx.routineId ? [and(eq(toolProfileBindings.targetType, "routine"), eq(toolProfileBindings.targetId, ctx.routineId))] : []),
+      ...(ctx.issueId ? [and(eq(toolProfileBindings.targetType, "issue"), eq(toolProfileBindings.targetId, ctx.issueId))] : []),
+      ...(ctx.gatewayId ? [and(eq(toolProfileBindings.targetType, "gateway"), eq(toolProfileBindings.targetId, ctx.gatewayId))] : []),
+    ];
+    return cachedRead(cache, cacheState, bindingsKey, async () =>
+      db
+        .select({ binding: toolProfileBindings, profile: toolProfiles })
+        .from(toolProfileBindings)
+        .innerJoin(
+          toolProfiles,
+          and(
+            eq(toolProfiles.id, toolProfileBindings.profileId),
+            eq(toolProfiles.companyId, toolProfileBindings.companyId),
+          ),
+        )
+        .where(and(
+          eq(toolProfileBindings.companyId, ctx.companyId),
+          or(...targetConditions),
+        )));
+  }
+
+  function loadEnabledPoliciesForCompany(
+    companyId: string,
+    cache?: ToolAccessDecisionCache,
+    cacheState?: DecisionCacheState,
+  ): Promise<PolicySelectorIndex<EnabledToolPolicy>> {
+    const enabledPoliciesKey = `enabled-policies:${companyId}`;
+    const cachedPolicies = cacheState?.resolved.get(enabledPoliciesKey) as PolicySelectorIndex<EnabledToolPolicy> | undefined;
+    if (cachedPolicies !== undefined) return Promise.resolve(cachedPolicies);
+    return cachedRead(cache, cacheState, enabledPoliciesKey, async () => indexEnabledToolPolicies(
+      await db.select().from(toolPolicies).where(and(eq(toolPolicies.companyId, companyId), eq(toolPolicies.enabled, true))).orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt))));
+  }
+
   async function computeEffectiveProfiles(
     ctx: ToolAccessContext,
     cache?: ToolAccessDecisionCache,
     cacheState?: DecisionCacheState,
   ): Promise<EffectiveProfileState> {
-    const bindingsKey = `profile-bindings:${ctx.companyId}`;
-    const cachedBindings = cacheState?.resolved.get(bindingsKey) as Array<typeof toolProfileBindings.$inferSelect> | undefined;
-    const bindings = cachedBindings !== undefined
-      ? cachedBindings
-      : await cachedRead(cache, cacheState, bindingsKey, async () =>
-          db.select().from(toolProfileBindings).where(eq(toolProfileBindings.companyId, ctx.companyId)));
+    const gatewayId = ctx.gatewayId;
+    const gatewayKey = gatewayId ? `gateway-profile-mode:${ctx.companyId}:${gatewayId}` : null;
+    const cachedGateway = gatewayKey
+      ? cacheState?.resolved.get(gatewayKey) as Array<{ defaultProfileMode: string | null }> | undefined
+      : undefined;
+    const [bindingRows, gatewayRows] = await Promise.all([
+      loadProfileBindingsWithProfiles(ctx, cache, cacheState),
+      !gatewayId
+        ? Promise.resolve<Array<{ defaultProfileMode: string | null }>>([])
+        : cachedGateway !== undefined
+          ? Promise.resolve(cachedGateway)
+          : cachedRead(cache, cacheState, gatewayKey!, async () =>
+              db
+                .select({ defaultProfileMode: toolMcpGateways.defaultProfileMode })
+                .from(toolMcpGateways)
+                .where(and(
+                  eq(toolMcpGateways.companyId, ctx.companyId),
+                  eq(toolMcpGateways.id, gatewayId),
+                ))
+                .limit(1)),
+    ]);
     const matchingBindings: Array<typeof toolProfileBindings.$inferSelect> = [];
-    for (let i = 0; i < bindings.length; i += 1) {
-      const binding = bindings[i]!;
-      if (targetMatches(binding, ctx)) matchingBindings.push(binding);
+    const profilesById = new Map<string, typeof toolProfiles.$inferSelect>();
+    for (let i = 0; i < bindingRows.length; i += 1) {
+      const row = bindingRows[i]!;
+      if (targetMatches(row.binding, ctx)) {
+        matchingBindings.push(row.binding);
+        if (!profilesById.has(row.profile.id)) {
+          profilesById.set(row.profile.id, row.profile);
+        }
+      }
     }
     if (matchingBindings.length === 0) {
       return {
@@ -2163,34 +2315,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         hasTimeWindowConditions: false,
       };
     }
-    const candidateProfileIds = profileIdsInBindingOrder(matchingBindings);
-    const candidateProfilesKey = `profiles:${ctx.companyId}:${sortedIdKey(candidateProfileIds)}`;
-    const cachedCandidateProfiles = cacheState?.resolved.get(candidateProfilesKey) as Array<typeof toolProfiles.$inferSelect> | undefined;
-    const candidateProfiles = cachedCandidateProfiles !== undefined
-      ? cachedCandidateProfiles
-      : await cachedRead(cache, cacheState, candidateProfilesKey, async () =>
-          db.select().from(toolProfiles).where(and(
-            eq(toolProfiles.companyId, ctx.companyId),
-            inArray(toolProfiles.id, candidateProfileIds),
-          )));
-    const gatewayId = ctx.gatewayId;
-    let gateway: { defaultProfileMode: string | null } | undefined;
-    if (gatewayId) {
-      const gatewayKey = `gateway-profile-mode:${ctx.companyId}:${gatewayId}`;
-      const cachedGateway = cacheState?.resolved.get(gatewayKey) as Array<{ defaultProfileMode: string | null }> | undefined;
-      const gatewayRows = cachedGateway !== undefined
-        ? cachedGateway
-        : await cachedRead(cache, cacheState, gatewayKey, async () =>
-            db
-              .select({ defaultProfileMode: toolMcpGateways.defaultProfileMode })
-              .from(toolMcpGateways)
-              .where(and(
-                eq(toolMcpGateways.companyId, ctx.companyId),
-                eq(toolMcpGateways.id, gatewayId),
-              ))
-              .limit(1));
-      gateway = gatewayRows[0];
-    }
+    const candidateProfiles = Array.from(profilesById.values());
+    const gateway = gatewayRows[0];
     const activeBindings = effectiveToolProfileBindings(
       matchingBindings,
       candidateProfiles,
@@ -2198,11 +2324,6 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       { includeAdditiveAppProfiles: gateway?.defaultProfileMode !== "gateway_only" },
     );
     const profileIds = profileIdsInBindingOrder(activeBindings);
-    const profilesById = new Map<string, typeof toolProfiles.$inferSelect>();
-    for (let i = 0; i < candidateProfiles.length; i += 1) {
-      const profile = candidateProfiles[i]!;
-      profilesById.set(profile.id, profile);
-    }
     const activeProfiles: Array<typeof toolProfiles.$inferSelect> = [];
     const activeProfileIds: string[] = [];
     let hasConnectionAccessProfile = false;
@@ -2225,15 +2346,50 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     if (activeProfileIds.length > 0) {
       const entriesKey = `profile-entries:${ctx.companyId}:${sortedIdKey(activeProfileIds)}`;
       const cachedEntryState = cacheState?.resolved.get(entriesKey) as typeof entryState | undefined;
-      entryState = cachedEntryState !== undefined
-        ? cachedEntryState
-        : await cachedRead(cache, cacheState, entriesKey, async () => {
-            const entries = await db.select().from(toolProfileEntries).where(and(eq(toolProfileEntries.companyId, ctx.companyId), inArray(toolProfileEntries.profileId, activeProfileIds)));
-            const entriesByProfile = indexProfileEntriesByProfile(entries);
-            let entryConnectionIds: Set<string> | null = null;
-            let hasTimeWindowConditions = false;
-            for (let i = 0; i < entries.length; i += 1) {
-              const entry = entries[i]!;
+      if (cachedEntryState !== undefined) {
+        entryState = cachedEntryState;
+      } else if (cache && cacheState) {
+        const includeAdditiveAppProfiles = gateway?.defaultProfileMode !== "gateway_only";
+        const batchBindings = includeAdditiveAppProfiles
+          ? effectiveToolProfileBindings(
+              matchingBindings,
+              candidateProfiles,
+              null,
+              { includeAdditiveAppProfiles: true },
+            )
+          : activeBindings;
+        const batchActiveProfileIds: string[] = [];
+        for (const id of profileIdsInBindingOrder(batchBindings)) {
+          const profile = profilesById.get(id);
+          if (profile && profile.status === "active") batchActiveProfileIds.push(profile.id);
+        }
+        const allEntriesKey = `all-profile-entries:${ctx.companyId}:${sortedIdKey(batchActiveProfileIds)}`;
+        const cachedAllByProfile = cacheState.resolved.get(allEntriesKey) as ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>> | undefined;
+        const allByProfile = cachedAllByProfile !== undefined
+          ? cachedAllByProfile
+          : await cachedRead(cache, cacheState, allEntriesKey, async () => {
+              const rows = await db
+                .select()
+                .from(toolProfileEntries)
+                .where(and(
+                  eq(toolProfileEntries.companyId, ctx.companyId),
+                  inArray(toolProfileEntries.profileId, batchActiveProfileIds),
+                ));
+              return indexProfileEntriesByProfile(rows);
+            });
+        entryState = await cachedRead(cache, cacheState, entriesKey, async () => {
+          const entries: Array<typeof toolProfileEntries.$inferSelect> = [];
+          const slicedEntriesByProfile = new Map<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>>();
+          let entryConnectionIds: Set<string> | null = null;
+          let hasTimeWindowConditions = false;
+          for (let i = 0; i < activeProfileIds.length; i += 1) {
+            const profileId = activeProfileIds[i]!;
+            const profileEntries = allByProfile.get(profileId);
+            if (!profileEntries || profileEntries.length === 0) continue;
+            slicedEntriesByProfile.set(profileId, profileEntries);
+            for (let j = 0; j < profileEntries.length; j += 1) {
+              const entry = profileEntries[j]!;
+              entries.push(entry);
               if (entry.connectionId) {
                 if (!entryConnectionIds) entryConnectionIds = new Set();
                 entryConnectionIds.add(entry.connectionId);
@@ -2242,13 +2398,49 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
                 hasTimeWindowConditions = true;
               }
             }
-            return {
-              entries,
-              entriesByProfile,
-              entryConnectionIds: entryConnectionIds ?? EMPTY_STRING_SET,
-              hasTimeWindowConditions,
-            };
-          });
+          }
+          const entriesByProfile: ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>> =
+            slicedEntriesByProfile.size === 0 ? EMPTY_PROFILE_ENTRIES_BY_PROFILE : slicedEntriesByProfile;
+          if (slicedEntriesByProfile.size > 0) {
+            compiledProfileEntryIndices.set(
+              slicedEntriesByProfile,
+              compiledProfileEntryIndices.get(allByProfile) ?? new Map(),
+            );
+          }
+          return {
+            entries,
+            entriesByProfile,
+            entryConnectionIds: entryConnectionIds ?? EMPTY_STRING_SET,
+            hasTimeWindowConditions,
+          };
+        });
+      } else {
+        const entries = await db
+          .select()
+          .from(toolProfileEntries)
+          .where(and(
+            eq(toolProfileEntries.companyId, ctx.companyId),
+            inArray(toolProfileEntries.profileId, activeProfileIds),
+          ));
+        let entryConnectionIds: Set<string> | null = null;
+        let hasTimeWindowConditions = false;
+        for (let i = 0; i < entries.length; i += 1) {
+          const entry = entries[i]!;
+          if (entry.connectionId) {
+            if (!entryConnectionIds) entryConnectionIds = new Set();
+            entryConnectionIds.add(entry.connectionId);
+          }
+          if (!hasTimeWindowConditions && entryHasTimeWindowCondition(entry)) {
+            hasTimeWindowConditions = true;
+          }
+        }
+        entryState = {
+          entries,
+          entriesByProfile: indexProfileEntriesByProfile(entries),
+          entryConnectionIds: entryConnectionIds ?? EMPTY_STRING_SET,
+          hasTimeWindowConditions,
+        };
+      }
     } else {
       entryState = {
         entries: [],
@@ -2650,7 +2842,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const blockedByConnectionInstall = Boolean(
       connectionBoundary && connectionBoundary.requiresInstall && !connectionBoundary.installedForAgent,
     );
-    let profileState: EffectiveProfileState;
+    let profileState: EffectiveProfileState | undefined;
+    let effectiveProfileKey: string | undefined;
     if (
       cacheState
       && cacheState.lastEffCompanyId === ctx.companyId
@@ -2664,45 +2857,51 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     ) {
       profileState = cacheState.lastEffState;
     } else if (cacheState) {
-      const effectiveProfileKey = `${ctx.companyId}\0${ctx.agentId ?? "\x01"}\0${ctx.projectId ?? "\x01"}\0${ctx.routineId ?? "\x01"}\0${ctx.issueId ?? "\x01"}\0${ctx.gatewayId ?? "\x01"}\0${ctx.connectionId ?? "\x01"}`;
-      const cachedProfileState = cacheState.effectiveProfilesResolved.get(effectiveProfileKey);
-      profileState = cachedProfileState !== undefined
-        ? cachedProfileState
-        : await effectiveProfiles(ctx, cache, cacheState, effectiveProfileKey);
-      cacheState.lastEffCompanyId = ctx.companyId;
-      cacheState.lastEffAgentId = ctx.agentId;
-      cacheState.lastEffProjectId = ctx.projectId;
-      cacheState.lastEffRoutineId = ctx.routineId;
-      cacheState.lastEffIssueId = ctx.issueId;
-      cacheState.lastEffGatewayId = ctx.gatewayId;
-      cacheState.lastEffConnectionId = ctx.connectionId;
-      cacheState.lastEffState = profileState;
-    } else {
-      profileState = await effectiveProfiles(ctx, cache, cacheState);
+      effectiveProfileKey = `${ctx.companyId}\0${ctx.agentId ?? "\x01"}\0${ctx.projectId ?? "\x01"}\0${ctx.routineId ?? "\x01"}\0${ctx.issueId ?? "\x01"}\0${ctx.gatewayId ?? "\x01"}\0${ctx.connectionId ?? "\x01"}`;
+      profileState = cacheState.effectiveProfilesResolved.get(effectiveProfileKey);
+    }
+    const enabledPoliciesKey = `enabled-policies:${ctx.companyId}`;
+    let enabledPolicies: PolicySelectorIndex<EnabledToolPolicy> | undefined;
+    if (cacheState && cacheState.lastCompanyId === ctx.companyId && cacheState.lastEnabledPolicies !== undefined) {
+      enabledPolicies = cacheState.lastEnabledPolicies;
+    } else if (cacheState) {
+      enabledPolicies = cacheState.resolved.get(enabledPoliciesKey) as PolicySelectorIndex<EnabledToolPolicy> | undefined;
+    }
+    if (profileState === undefined || enabledPolicies === undefined) {
+      const [resolvedProfileState, resolvedEnabledPolicies] = await Promise.all([
+        profileState !== undefined
+          ? Promise.resolve(profileState)
+          : effectiveProfiles(ctx, cache, cacheState, effectiveProfileKey),
+        enabledPolicies !== undefined
+          ? Promise.resolve(enabledPolicies)
+          : cachedRead(cache, cacheState, enabledPoliciesKey, async () => indexEnabledToolPolicies(
+              await db.select().from(toolPolicies).where(and(eq(toolPolicies.companyId, ctx.companyId), eq(toolPolicies.enabled, true))).orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt)))),
+      ]);
+      profileState = resolvedProfileState;
+      enabledPolicies = resolvedEnabledPolicies;
+    }
+    if (cacheState) {
+      if (effectiveProfileKey !== undefined) {
+        cacheState.lastEffCompanyId = ctx.companyId;
+        cacheState.lastEffAgentId = ctx.agentId;
+        cacheState.lastEffProjectId = ctx.projectId;
+        cacheState.lastEffRoutineId = ctx.routineId;
+        cacheState.lastEffIssueId = ctx.issueId;
+        cacheState.lastEffGatewayId = ctx.gatewayId;
+        cacheState.lastEffConnectionId = ctx.connectionId;
+        cacheState.lastEffState = profileState;
+      }
+      if (cacheState.lastCompanyId !== ctx.companyId) {
+        cacheState.lastCompanyId = ctx.companyId;
+        cacheState.lastActiveCatalogTools = undefined;
+      }
+      cacheState.lastEnabledPolicies = enabledPolicies;
     }
     const effectiveProfileIds = profileState.effectiveProfileIds.slice();
     const permittingProfiles = blockedByConnectionInstall
       ? []
       : selectPermittingProfiles(profileState.profiles, profileState.entriesByProfile, ctx);
     const permittedByProfile = permittingProfiles.length > 0;
-    let enabledPolicies: PolicySelectorIndex<EnabledToolPolicy>;
-    if (cacheState && cacheState.lastCompanyId === ctx.companyId && cacheState.lastEnabledPolicies !== undefined) {
-      enabledPolicies = cacheState.lastEnabledPolicies;
-    } else {
-      const enabledPoliciesKey = `enabled-policies:${ctx.companyId}`;
-      const cachedPolicies = cacheState?.resolved.get(enabledPoliciesKey) as PolicySelectorIndex<EnabledToolPolicy> | undefined;
-      enabledPolicies = cachedPolicies !== undefined
-        ? cachedPolicies
-        : await cachedRead(cache, cacheState, enabledPoliciesKey, async () => indexEnabledToolPolicies(
-            await db.select().from(toolPolicies).where(and(eq(toolPolicies.companyId, ctx.companyId), eq(toolPolicies.enabled, true))).orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt))));
-      if (cacheState) {
-        if (cacheState.lastCompanyId !== ctx.companyId) {
-          cacheState.lastCompanyId = ctx.companyId;
-          cacheState.lastActiveCatalogTools = undefined;
-        }
-        cacheState.lastEnabledPolicies = enabledPolicies;
-      }
-    }
     const policyMatch = matchEnabledToolPolicies(enabledPolicies, ctx);
     if ("unsupportedConditions" in policyMatch) {
       const { policy, issues } = policyMatch.unsupportedConditions;
@@ -3523,9 +3722,31 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   ): Promise<void> {
     const cacheState = getDecisionCacheState(cache);
     const uniqueConnectionIds = [...new Set(input.connectionIds.filter(Boolean))];
-    const missingConnectionIds = uniqueConnectionIds.filter((id) => !cache.has(`connection:${id}`));
+    const missingConnectionIds: string[] = [];
     const knownConnections = new Map<string, { transport: string | null; agentAccessConfigured: boolean }>();
     const discoveredApplicationIds = new Set((input.applicationIds ?? []).filter(Boolean));
+
+    for (const id of uniqueConnectionIds) {
+      const key = `connection:${id}`;
+      if (!cache.has(key)) {
+        missingConnectionIds.push(id);
+        continue;
+      }
+      const cachedRows = cacheState?.resolved.get(key) as Array<{
+        companyId: string;
+        applicationId: string | null;
+        transport: string;
+        agentAccessConfigured: boolean;
+      }> | undefined;
+      const row = cachedRows?.[0];
+      if (row && row.companyId === input.companyId) {
+        knownConnections.set(id, {
+          transport: row.transport,
+          agentAccessConfigured: Boolean(row.agentAccessConfigured),
+        });
+        if (row.applicationId) discoveredApplicationIds.add(row.applicationId);
+      }
+    }
 
     if (missingConnectionIds.length > 0) {
       const connectionsPromise = readCachedToolConnectionPoliciesByIds(db, missingConnectionIds);
@@ -3631,9 +3852,158 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     }
   }
 
+  async function prefetchEvaluationContext(
+    input: {
+      companyId: string;
+      agentId: string | null;
+      projectId: string | null;
+      routineId: string | null;
+      issueId: string | null;
+      gatewayId: string | null;
+      boundaryConnectionIds?: readonly string[];
+      channelConnectionIds?: readonly string[];
+    },
+    cache: ToolAccessDecisionCache,
+  ): Promise<void> {
+    const cacheState = getDecisionCacheState(cache);
+    const boundaryAgentId = input.agentId ?? null;
+    const missingBoundaryIds = [...new Set((input.boundaryConnectionIds ?? []).filter(Boolean))]
+      .filter((id) => !cache.has(`connection-access-boundary:${input.companyId}:${boundaryAgentId ?? "none"}:${id}`));
+    const missingChannelConnectionIds = [...new Set((input.channelConnectionIds ?? []).filter(Boolean))]
+      .filter((id) => !cache.has(`connection:${id}`));
+    const loadChannelConnectionsAndApps = async () => {
+      if (missingChannelConnectionIds.length === 0) return;
+      const connectionsPromise = readCachedToolConnectionPoliciesByIds(db, missingChannelConnectionIds);
+      for (const id of missingChannelConnectionIds) {
+        const key = `connection:${id}`;
+        const entryPromise = connectionsPromise.then((byId) => {
+          const row = byId.get(id);
+          const value = row
+            ? [{
+                companyId: row.companyId,
+                applicationId: row.applicationId,
+                enabled: row.enabled,
+                status: row.status,
+                transport: row.transport,
+                agentAccessConfigured: row.agentAccessConfigured,
+              }]
+            : [];
+          if (cacheState && cache.get(key) === entryPromise) {
+            cacheState.resolved.set(key, value);
+          }
+          return value;
+        });
+        cache.set(key, entryPromise);
+        entryPromise.catch(() => {
+          if (cache.get(key) === entryPromise) cache.delete(key);
+        });
+      }
+      const byId = await connectionsPromise;
+      const appIds = new Set<string>();
+      for (const row of byId.values()) {
+        if (row.companyId === input.companyId && row.applicationId) {
+          appIds.add(row.applicationId);
+        }
+      }
+      const missingAppIds = [...appIds].filter((id) => !cache.has(`application:${id}`));
+      if (missingAppIds.length === 0) return;
+      const appsPromise = readCachedToolApplicationsByIds(db, missingAppIds);
+      for (const id of missingAppIds) {
+        const key = `application:${id}`;
+        const entryPromise = appsPromise.then((appsById) => {
+          const row = appsById.get(id);
+          const value = row
+            ? [{
+                companyId: row.companyId,
+                applicationKey: row.applicationKey,
+                status: row.status,
+                type: row.type,
+              }]
+            : [];
+          if (cacheState && cache.get(key) === entryPromise) {
+            cacheState.resolved.set(key, value);
+          }
+          return value;
+        });
+        cache.set(key, entryPromise);
+        entryPromise.catch(() => {
+          if (cache.get(key) === entryPromise) cache.delete(key);
+        });
+      }
+      await appsPromise;
+    };
+    const loadBoundaries = () => {
+      if (missingBoundaryIds.length === 0) return Promise.resolve();
+      const boundariesPromise = readConnectionAccessBoundaries(db, {
+        companyId: input.companyId,
+        agentId: boundaryAgentId,
+        connectionIds: missingBoundaryIds,
+      });
+      for (const id of missingBoundaryIds) {
+        const key = `connection-access-boundary:${input.companyId}:${boundaryAgentId ?? "none"}:${id}`;
+        const entryPromise = boundariesPromise.then((boundaries) => {
+          const value = boundaries.get(id) ?? null;
+          if (cacheState && cache.get(key) === entryPromise) {
+            cacheState.resolved.set(key, value);
+          }
+          return value;
+        });
+        cache.set(key, entryPromise);
+        entryPromise.catch(() => {
+          if (cache.get(key) === entryPromise) cache.delete(key);
+        });
+      }
+      return boundariesPromise;
+    };
+    const loadProfilesAndEntries = async () => {
+      const bindingRows = await loadProfileBindingsWithProfiles(input, cache, cacheState);
+      if (bindingRows.length === 0 || input.gatewayId) return;
+      const matchingBindings: Array<typeof toolProfileBindings.$inferSelect> = [];
+      const profilesById = new Map<string, typeof toolProfiles.$inferSelect>();
+      for (let i = 0; i < bindingRows.length; i += 1) {
+        const row = bindingRows[i]!;
+        matchingBindings.push(row.binding);
+        if (!profilesById.has(row.profile.id)) {
+          profilesById.set(row.profile.id, row.profile);
+        }
+      }
+      const batchBindings = effectiveToolProfileBindings(
+        matchingBindings,
+        Array.from(profilesById.values()),
+        null,
+        { includeAdditiveAppProfiles: true },
+      );
+      const batchActiveProfileIds: string[] = [];
+      for (const id of profileIdsInBindingOrder(batchBindings)) {
+        const profile = profilesById.get(id);
+        if (profile && profile.status === "active") batchActiveProfileIds.push(profile.id);
+      }
+      if (batchActiveProfileIds.length === 0) return;
+      const allEntriesKey = `all-profile-entries:${input.companyId}:${sortedIdKey(batchActiveProfileIds)}`;
+      if (cacheState?.resolved.has(allEntriesKey) || cache.has(allEntriesKey)) return;
+      await cachedRead(cache, cacheState, allEntriesKey, async () => {
+        const rows = await db
+          .select()
+          .from(toolProfileEntries)
+          .where(and(
+            eq(toolProfileEntries.companyId, input.companyId),
+            inArray(toolProfileEntries.profileId, batchActiveProfileIds),
+          ));
+        return indexProfileEntriesByProfile(rows);
+      });
+    };
+    await Promise.all([
+      loadBoundaries(),
+      loadChannelConnectionsAndApps(),
+      loadProfilesAndEntries(),
+      loadEnabledPoliciesForCompany(input.companyId, cache, cacheState),
+    ]);
+  }
+
   return {
     decide,
     prefetchForListing,
+    prefetchEvaluationContext,
     admitInvocation,
     writeAudit,
     recordInvocation,

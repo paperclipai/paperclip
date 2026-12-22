@@ -259,6 +259,7 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
     const failed = await f.settle().catch((error: Error) => error);
     expect(failed).toBeInstanceOf(Error);
     expect(failed).not.toBeInstanceOf(PluginRunnerTaskCleanupPendingError);
+    expect((failed as Error & { code?: unknown }).code).toBe("plugin_runner_task_cleanup_failed");
     expect(leaked(String(failed))).toEqual([]);
     expect(await f.credential()).toBe(signIn("fixture-original", { project_id: "fixture-project" }));
     const saved = await f.lease();

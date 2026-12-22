@@ -1,8 +1,11 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { Agent, Issue } from "@paperclipai/shared";
+import { classifyError } from "@/api/errors";
+import { hasUnverifiedSession } from "@/lib/cached-session";
 import { refKey } from "@/lib/issue-alias-cache";
 import { EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS, type IssueChatBootstrapEntry } from "@/lib/issueChatBootstrapCache";
+import { failClosedPersistedSession, isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 
 /** Payload returned by `GET /api/companies/by-prefix/:prefix/chats/:agentRef/bootstrap`. */
@@ -15,12 +18,17 @@ export type EarlyAgentChatBootstrapPayload = {
   bootstrap: IssueChatBootstrapEntry | null;
 };
 
+/** Non-ok 401/403 marker preserved by the inline `<head>` bootstrap script. */
+export type EarlyAgentChatBootstrapAuthRefusal = {
+  __earlyBootstrapHttpStatus: 401 | 403;
+};
+
 /** Set by the inline script on a hard load of `/:companyPrefix/chats/:agentRef`. */
 type EarlyAgentChatBootstrap = {
   prefix: string;
   agentRef: string;
   startedAt?: number;
-  promise: Promise<EarlyAgentChatBootstrapPayload | null>;
+  promise: Promise<EarlyAgentChatBootstrapPayload | EarlyAgentChatBootstrapAuthRefusal | null>;
 };
 
 type Owner = { account: string | null | undefined; revoked: boolean };
@@ -46,6 +54,7 @@ export type SeedEarlyIssueBootstrapFn = (
   companyId: string,
   item: IssueChatBootstrapEntry,
   startedAt: number,
+  userId?: string,
 ) => boolean;
 
 let adoptedAgentChatBootstrap: AdoptedAgentChatBootstrap | null = null;
@@ -102,6 +111,12 @@ function agentChatBootstrapOwnerMatches(
   return true;
 }
 
+function isEarlyAgentChatAuthRefusal(value: unknown): value is EarlyAgentChatBootstrapAuthRefusal {
+  if (!value || typeof value !== "object") return false;
+  const status = (value as { __earlyBootstrapHttpStatus?: unknown }).__earlyBootstrapHttpStatus;
+  return status === 401 || status === 403;
+}
+
 function isValidEarlyAgentChatPayload(value: unknown): value is EarlyAgentChatBootstrapPayload {
   if (!value || typeof value !== "object") return false;
   const candidate = value as Partial<EarlyAgentChatBootstrapPayload>;
@@ -154,22 +169,45 @@ export function consumeGlobalEarlyAgentChatBootstrap(
   };
   adopted.promise = Promise.resolve(early.promise).then((raw) => {
     adopted.settledAt = Date.now();
+    if (isEarlyAgentChatAuthRefusal(raw)) {
+      adopted.owner.revoked = true;
+      if (hasUnverifiedSession(queryClient)) {
+        failClosedPersistedSession(queryClient);
+      }
+      return null;
+    }
     if (Date.now() - startedAt >= ISSUE_CHAT_BOOTSTRAP_FRESH_MS) return null;
     if (!isValidEarlyAgentChatPayload(raw)) return null;
-    if (!agentChatBootstrapOwnerMatches(adopted, sessionAccount(queryClient), raw.userId)) return null;
+    const currentAccount = sessionAccount(queryClient);
+    if (!agentChatBootstrapOwnerMatches(adopted, currentAccount, raw.userId)) {
+      if (currentAccount && currentAccount !== raw.userId && hasUnverifiedSession(queryClient)) {
+        failClosedPersistedSession(queryClient);
+      }
+      return null;
+    }
     adopted.payload = raw;
     const chat = raw.chat ?? null;
     if (chat && raw.bootstrap?.issue?.id === chat.id && raw.bootstrap.issue.companyId === raw.companyId) {
-      seedIssueBootstrap(queryClient, raw.companyId, raw.bootstrap, startedAt);
+      seedIssueBootstrap(queryClient, raw.companyId, raw.bootstrap, startedAt, raw.userId);
     }
     const detailKey = queryKeys.agentChats.detail(raw.companyId, raw.userId, raw.agent.id);
     const existingDetail = queryClient.getQueryState(detailKey);
-    if (!existingDetail || (existingDetail.data === undefined && !existingDetail.isInvalidated)) {
+    if (
+      !existingDetail ||
+      (isRestoredSavedRead(queryClient, detailKey) && existingDetail.fetchStatus !== "fetching") ||
+      (existingDetail.data === undefined && !existingDetail.isInvalidated)
+    ) {
       queryClient.setQueryData<Issue | null>(detailKey, chat);
     }
     return raw;
-  }, () => {
+  }, (error) => {
     adopted.settledAt = Date.now();
+    if (["auth", "forbidden"].includes(classifyError(error))) {
+      adopted.owner.revoked = true;
+      if (hasUnverifiedSession(queryClient)) {
+        failClosedPersistedSession(queryClient);
+      }
+    }
     return null;
   });
   adoptedAgentChatBootstrap = adopted;
@@ -266,6 +304,41 @@ export function awaitEarlyAgentChatBootstrap(
       },
     );
   });
+}
+
+export function getInFlightEarlyAgentChatBootstrap(): {
+  prefix: string;
+  agentRef: string;
+  startedAt: number;
+  promise: Promise<EarlyAgentChatBootstrapPayload | null>;
+} | null {
+  const adopted = adoptedAgentChatBootstrap;
+  if (!adopted || adopted.settledAt !== undefined || adopted.owner.revoked) return null;
+  if (Date.now() - adopted.startedAt >= ISSUE_CHAT_BOOTSTRAP_FRESH_MS) return null;
+  return {
+    prefix: adopted.prefix,
+    agentRef: adopted.agentRef,
+    startedAt: adopted.startedAt,
+    promise: adopted.promise,
+  };
+}
+
+export function getInFlightEarlyAgentChatBootstrapPromise(): Promise<EarlyAgentChatBootstrapPayload | null> | null {
+  return getInFlightEarlyAgentChatBootstrap()?.promise ?? null;
+}
+
+export function hasActiveEarlyAgentChatBootstrap(): boolean {
+  const adopted = adoptedAgentChatBootstrap;
+  if (!adopted || adopted.owner.revoked) return false;
+  return Date.now() - adopted.startedAt < ISSUE_CHAT_BOOTSTRAP_FRESH_MS;
+}
+
+export function getAdoptedEarlyAgentChatIssueAliases(): string[] {
+  const adopted = adoptedAgentChatBootstrap;
+  if (!adopted || adopted.owner.revoked || !adopted.payload?.chat) return [];
+  if (Date.now() - adopted.startedAt >= ISSUE_CHAT_BOOTSTRAP_FRESH_MS) return [];
+  const { chat, bootstrap } = adopted.payload;
+  return [bootstrap?.ref, chat.id, chat.identifier].filter((ref): ref is string => Boolean(ref));
 }
 
 export function resetEarlyAgentChatBootstrapForTest() {

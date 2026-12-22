@@ -8,3 +8,9 @@ export const EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL = "__PAPERCLIP_EARLY_AGENT_CHAT_B
 
 /** Window property holding a hard load's early Mine snapshot fetch: `{ prefix, startedAt, promise }`. */
 export const EARLY_MINE_BOOTSTRAP_GLOBAL = "__PAPERCLIP_EARLY_MINE_BOOTSTRAP__";
+
+/** Window property holding a hard load's early `/api/health` fetch: `{ startedAt, promise }`. */
+export const EARLY_HEALTH_BOOTSTRAP_GLOBAL = "__PAPERCLIP_EARLY_HEALTH_BOOTSTRAP__";
+
+/** Window property holding a hard load's early `/api/auth/get-session` fetch: `{ startedAt, promise }`. */
+export const EARLY_SESSION_BOOTSTRAP_GLOBAL = "__PAPERCLIP_EARLY_SESSION_BOOTSTRAP__";

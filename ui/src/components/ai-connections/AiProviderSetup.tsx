@@ -31,7 +31,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { AiConnectionCredentialStep } from "./AiConnectionCredentialStep";
-import { isHiddenManagedPluginProvider } from "./managed-harness";
+import { isHiddenFromProviderPicker } from "./managed-harness";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 
@@ -52,6 +52,12 @@ const providers = [
     id: "openrouter",
     name: "OpenRouter",
     description: "Models through one API key",
+    advanced: true,
+  },
+  {
+    id: "youcom-inference",
+    name: "You.com Inference Router",
+    description: "Use models available to your You.com API key",
     advanced: true,
   },
   {
@@ -84,11 +90,13 @@ type ProviderChoice = (typeof providers)[number]["id"] | "github";
 export function AiProviderSetup({
   companyId,
   agentId,
+  initialAgentIds,
   environmentId,
   initialProvider,
   initialProtocol,
   initialPluginKey,
   providerLabel,
+  allowYouCom = true,
   advancedOnly = false,
   providerGrid = false,
   hideCancel = false,
@@ -100,11 +108,13 @@ export function AiProviderSetup({
 }: {
   companyId: string;
   agentId?: string;
+  initialAgentIds?: string[];
   environmentId?: string;
   initialProvider?: ProviderChoice;
   initialProtocol?: AiProviderRouting["protocol"];
   initialPluginKey?: string;
   providerLabel?: string;
+  allowYouCom?: boolean;
   advancedOnly?: boolean;
   providerGrid?: boolean;
   hideCancel?: boolean;
@@ -124,6 +134,7 @@ export function AiProviderSetup({
       ? reconnect.routing?.kind === "gateway" ||
         reconnect.routing?.kind === "local" ||
         reconnect.routing?.kind === "bedrock" ||
+        reconnect.routing?.kind === "youcom-inference" ||
         reconnect.routing?.kind === "boundless"
         ? reconnect.routing.kind
         : reconnect.routing?.kind === "plugin"
@@ -136,7 +147,9 @@ export function AiProviderSetup({
   );
   const [ownershipChoice, setOwnership] = useState<"personal" | "shared">();
   const [allAgentsChoice, setAllAgents] = useState<boolean>();
-  const [agentIds, setAgentIds] = useState(new Set(agentId ? [agentId] : []));
+  const [agentIds, setAgentIds] = useState(
+    new Set(initialAgentIds?.length ? initialAgentIds : agentId ? [agentId] : []),
+  );
   const [protocol, setProtocol] = useState<AiProviderRouting["protocol"]>(
     reconnect?.routing?.protocol ?? initialProtocol ?? "responses",
   );
@@ -155,8 +168,9 @@ export function AiProviderSetup({
   const accounts = useQuery(aiConnectionsQueryOptions(companyId, { agentId }));
   const accountsView = useQueryView(accounts);
   const canManageConnections = accounts.data?.canManageConnections ?? false;
+  const hasPreselectedAgents = Boolean(agentId || initialAgentIds?.length);
   const ownership = reconnect?.ownership ?? ownershipChoice ?? (!agentId && canManageConnections ? "shared" : "personal");
-  const allAgents = allAgentsChoice ?? (!agentId && canManageConnections);
+  const allAgents = allAgentsChoice ?? (!hasPreselectedAgents && canManageConnections);
   const agents = useQuery({
     queryKey: ["agents", companyId, "provider-access"],
     queryFn: () => agentsApi.list(companyId),
@@ -166,7 +180,8 @@ export function AiProviderSetup({
   const selectedPlugin = pluginKey ? pluginProviders.find((p) => p.pluginKey === pluginKey) : undefined;
   const isPluginProvider = Boolean(pluginKey);
   const label = providerLabel ?? selectedPlugin?.name ?? providers.find((p) => p.id === provider)?.name ?? (provider === "github" ? "GitHub Copilot" : "provider");
-  const advanced = reconnect ? Boolean(reconnect.routing) : isPluginProvider || ["openrouter", "boundless", "bedrock", "gateway", "local"].includes(provider ?? "");
+  const youCom = provider === "youcom-inference";
+  const advanced = reconnect ? Boolean(reconnect.routing) : isPluginProvider || youCom || ["openrouter", "boundless", "bedrock", "gateway", "local"].includes(provider ?? "");
   const effectiveProtocol = selectedPlugin?.protocol ?? (reconnect?.routing?.kind === "plugin" ? reconnect.routing.protocol : protocol);
   const nativeProvider: AiProvider =
     isPluginProvider
@@ -175,7 +190,7 @@ export function AiProviderSetup({
         : "openai"
       : provider === "bedrock"
         ? "anthropic"
-        : provider === "boundless"
+        : youCom || provider === "boundless"
           ? "openai"
           : provider === "gateway" || provider === "local"
             ? protocol === "messages"
@@ -226,8 +241,8 @@ export function AiProviderSetup({
         : reconnect?.routing ??
           aiProviderRoutingSchema.parse({
             kind: provider,
-            protocol: provider === "bedrock" ? "bedrock" : provider === "boundless" ? "chat" : protocol,
-            auth: provider === "openrouter" || provider === "boundless" ? "bearer" : auth,
+            protocol: provider === "bedrock" ? "bedrock" : youCom || provider === "boundless" ? "chat" : protocol,
+            auth: provider === "openrouter" || youCom || provider === "boundless" ? "bearer" : auth,
             ...(provider === "bedrock"
               ? { region }
               : provider === "boundless"
@@ -283,7 +298,7 @@ export function AiProviderSetup({
     const pluginOptions = advancedFilter === true
       ? []
       : pluginProviders
-          .filter((p) => p.available && !isHiddenManagedPluginProvider(p))
+          .filter((p) => p.available && !isHiddenFromProviderPicker(p))
           .map((p) => ({
             id: `plugin:${p.pluginKey}`,
             name: p.name,
@@ -304,6 +319,7 @@ export function AiProviderSetup({
     const options = [
       ...pluginOptions,
       ...providers
+        .filter(p => allowYouCom || p.id !== "youcom-inference")
         .filter(p => advancedFilter === undefined || ("advanced" in p) === advancedFilter)
         .map(p => ({
           ...p,
@@ -342,7 +358,7 @@ export function AiProviderSetup({
     <ConnectionAccessDefaults
       flat={providerGrid}
       companyId={companyId}
-      extra={advanced && !isPluginProvider ? modelSettings : undefined}
+      extra={advanced && !isPluginProvider && !youCom ? modelSettings : undefined}
       agents={agents.data ?? []}
       sentence={connectionDefaultSummarySentence({ grantKind: ownership === "shared" ? "organization" : "user", authKind: isPluginProvider || auth === "none" ? "none" : "api_key", installChoice: allAgents ? "all" : "specific", installCount: agentIds.size })}
       capabilities={{ canCreateOrganizationGrant: canManageConnections, canSetCompanyInstall: canManageConnections }}
@@ -526,6 +542,12 @@ export function AiProviderSetup({
               />
             </label>
           )}
+          {youCom && (
+            <p className="text-xs text-muted-foreground">
+              Get an API key at <a className="underline" href="https://you.com/platform" target="_blank" rel="noreferrer">you.com/platform</a>.
+              {" "}Reconnect to refresh the available models.
+            </p>
+          )}
           {provider === "boundless" && (
             <label className="block space-y-2 text-xs text-muted-foreground">
               Region
@@ -548,7 +570,7 @@ export function AiProviderSetup({
               </Select>
             </label>
           )}
-          {!isPluginProvider && provider !== "openrouter" && provider !== "boundless" && (
+          {!isPluginProvider && provider !== "openrouter" && provider !== "boundless" && !youCom && (
             <label className="block space-y-2 text-xs text-muted-foreground">
               Authentication
               <Select
@@ -593,7 +615,7 @@ export function AiProviderSetup({
               </label>
             )
           }
-          {reconnect && !isPluginProvider && <details><summary className="cursor-pointer text-sm text-muted-foreground">Model settings</summary>{modelSettings}</details>}
+          {reconnect && !isPluginProvider && !youCom && <details><summary className="cursor-pointer text-sm text-muted-foreground">Model settings</summary>{modelSettings}</details>}
           <p className="text-xs text-muted-foreground">
             Test the connection with your chosen model in the agent’s execution
             environment after connecting.

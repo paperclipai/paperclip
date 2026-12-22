@@ -1504,7 +1504,7 @@ describe("plugin task configured environment", () => {
 
   it("exposes releaseResume only for harnesses whose native Runner supports host parking", async () => {
     const task = vi.fn(async (_operation: any): Promise<unknown> => ({ kind: "released", taskId: "task" }));
-    for (const harness of ["codex", "claude", "opencode"]) {
+    for (const harness of ["codex", "claude", "antigravity", "opencode", "grok"]) {
       const owner = createPluginRunnerTaskOwner({
         taskId: "task",
         projectIds: [],
@@ -1517,6 +1517,40 @@ describe("plugin task configured environment", () => {
       });
       expect(owner.driver.releaseResume, harness).toBeDefined();
     }
+    const antigravityOwner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectIds: [],
+      harness: "antigravity",
+      acpxProfile: QUALIFIED_ACPX_PROFILES.antigravity,
+      task,
+      warmTaskVersion: 1,
+      releaseResumeVersion: 1,
+      accountIdentity: "selected-account",
+      adoptIdentity: requirements.identity,
+    });
+    expect(antigravityOwner.driver.releaseResume).toBeDefined();
+    await antigravityOwner.driver.releaseResume!.release(requirements.identity);
+    expect(task).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "release", identity: requirements.identity }),
+      expect.objectContaining({ expectedTaskId: "task" }),
+    );
+    task.mockClear();
+    const driftedAntigravityOwner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectIds: [],
+      harness: "antigravity",
+      acpxProfile: {
+        ...QUALIFIED_ACPX_PROFILES.antigravity,
+        commandDigest: `sha256:${"0".repeat(64)}`,
+      },
+      task,
+      warmTaskVersion: 1,
+      releaseResumeVersion: 1,
+      accountIdentity: "selected-account",
+      adoptIdentity: requirements.identity,
+    });
+    expect(driftedAntigravityOwner.driver.releaseResume).toBeUndefined();
+    await expect(driftedAntigravityOwner.release(requirements.identity)).rejects.toThrow("Plugin Runner release/resume unavailable");
     const driftedClaudeProfile = {
       ...QUALIFIED_ACPX_PROFILES.claude,
       commandDigest: `sha256:${"0".repeat(64)}`,
@@ -1534,7 +1568,7 @@ describe("plugin task configured environment", () => {
     });
     expect(driftedOwner.driver.releaseResume).toBeUndefined();
     await expect(driftedOwner.release(requirements.identity)).rejects.toThrow("Plugin Runner release/resume unavailable");
-    for (const harness of ["antigravity", "copilot", "grok", "cursor", "kimi", "pi"]) {
+    for (const harness of ["copilot", "cursor", "kimi", "pi"]) {
       const owner = createPluginRunnerTaskOwner({
         taskId: "task",
         projectIds: [],

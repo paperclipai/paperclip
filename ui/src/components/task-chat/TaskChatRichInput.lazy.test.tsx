@@ -84,6 +84,8 @@ vi.mock("@/api/issues", () => ({
   },
 }));
 
+// Load the card resolver before timing editor activation on a cold module cache.
+import "@/components/AttentionInteractionResolver";
 import { CoordinatorChatPendingQuestion } from "@/components/coordinator/CoordinatorChatPendingQuestions";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { TaskChatRichInput } from "./TaskChatRichInput";

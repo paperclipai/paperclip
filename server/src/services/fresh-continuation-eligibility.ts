@@ -188,26 +188,25 @@ export async function rearmLimitReachedFreshContinuationChecks(
   now = new Date(),
 ) {
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
-  await tx.update(issueRecoveryActions).set({
-    evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{freshContinuationCheck,nextCheckAt}', to_jsonb(${now.getTime()}::bigint))`,
-  }).where(and(
-    eq(issueRecoveryActions.companyId, input.companyId),
-    eq(issueRecoveryActions.sourceIssueId, input.issueId),
-    sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' = ${FRESH_CONTINUATION_LIMIT_REACHED_REASON}`,
-    sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}' is null`,
-  ));
-  await tx.update(issueRecoveryActions).set({
-    status: "resolved",
-    outcome: "restored",
-    resolvedAt: now,
-    updatedAt: now,
-    resolutionNote: "resumed_after_human_input",
-  }).where(and(
-    eq(issueRecoveryActions.companyId, input.companyId),
-    eq(issueRecoveryActions.sourceIssueId, input.issueId),
-    eq(issueRecoveryActions.cause, FRESH_CONTINUATION_LIMIT_REACHED_REASON),
-    inArray(issueRecoveryActions.status, ["active", "escalated"]),
-  ));
+  const rearmMatch = sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' = ${FRESH_CONTINUATION_LIMIT_REACHED_REASON} AND ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}' IS NULL)`;
+  const resolveMatch = sql`(${issueRecoveryActions.cause} = ${FRESH_CONTINUATION_LIMIT_REACHED_REASON} AND ${issueRecoveryActions.status} IN ('active', 'escalated'))`;
+  const nowIso = now.toISOString();
+  await tx.execute(sql`
+    UPDATE ${issueRecoveryActions}
+    SET
+      evidence = CASE WHEN ${rearmMatch}
+        THEN jsonb_set(${issueRecoveryActions.evidence}, '{freshContinuationCheck,nextCheckAt}', to_jsonb(${now.getTime()}::bigint))
+        ELSE ${issueRecoveryActions.evidence}
+      END,
+      status = CASE WHEN ${resolveMatch} THEN 'resolved' ELSE ${issueRecoveryActions.status} END,
+      outcome = CASE WHEN ${resolveMatch} THEN 'restored' ELSE ${issueRecoveryActions.outcome} END,
+      resolved_at = CASE WHEN ${resolveMatch} THEN ${nowIso}::timestamptz ELSE ${issueRecoveryActions.resolvedAt} END,
+      updated_at = CASE WHEN ${resolveMatch} THEN ${nowIso}::timestamptz ELSE ${issueRecoveryActions.updatedAt} END,
+      resolution_note = CASE WHEN ${resolveMatch} THEN 'resumed_after_human_input' ELSE ${issueRecoveryActions.resolutionNote} END
+    WHERE ${issueRecoveryActions.companyId} = ${input.companyId}
+      AND ${issueRecoveryActions.sourceIssueId} = ${input.issueId}
+      AND (${rearmMatch} OR ${resolveMatch})
+  `);
 }
 
 /** Not yet checked, or due for another check (including capped holds re-armed by newer human input). */

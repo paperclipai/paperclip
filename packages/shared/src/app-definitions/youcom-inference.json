@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "slug": "youcom-inference",
+  "name": "You.com Inference Router",
+  "description": "Run models available to your You.com account through the Inference Router.",
+  "categories": [
+    "ai"
+  ],
+  "branding": {
+    "logoUrl": "/brands/apps/youcom.svg",
+    "darkLogoUrl": "/brands/apps/youcom-dark.svg"
+  },
+  "urlPatterns": [
+    "https://api.you.com/v1/*"
+  ],
+  "methods": [
+    {
+      "key": "ai-api_key",
+      "label": "You.com Inference Router API key",
+      "purpose": "ai",
+      "transport": "runtime_auth",
+      "auth": "api_key",
+      "ai": {
+        "provider": "openai",
+        "method": "api_key"
+      },
+      "grantKinds": [
+        "user",
+        "organization"
+      ],
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Run models available to your You.com account through the Inference Router.",
+      "guidanceMd": "Use your personal account or an explicitly shared company account.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Enter API key",
+          "secret": true
+        }
+      ],
+      "keyPlacement": {
+        "location": "env",
+        "name": "YDC_API_KEY"
+      }
+    }
+  ],
+  "tags": [
+    "model-provider"
+  ]
+}

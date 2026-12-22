@@ -124,10 +124,8 @@ function isWin32ReservedPathSegment(segment: string): boolean {
   );
 }
 
-function yamlNameValue(name: string): string {
-  return /^[A-Za-z0-9._-]+$/u.test(name) ? name : JSON.stringify(name);
-}
-
+// Keep self-contained: remote Codex homes use this exact formatter in the
+// managed Node command, without loading provider packages on the server.
 function alignSkillRuntimeNameContent(
   markdown: string,
   runtimeName: string,
@@ -153,7 +151,8 @@ function alignSkillRuntimeNameContent(
     nameEnd = index + 1;
   }
   const eol = lines[nameIndex]!.endsWith("\r\n") ? "\r\n" : "\n";
-  lines.splice(nameIndex, nameEnd - nameIndex, `${indent}name: ${yamlNameValue(runtimeName)}${eol}`);
+  const name = /^[A-Za-z0-9._-]+$/u.test(runtimeName) ? runtimeName : JSON.stringify(runtimeName);
+  lines.splice(nameIndex, nameEnd - nameIndex, `${indent}name: ${name}${eol}`);
   return opening[0] + lines.join("") + rest.slice(closing.index);
 }
 
@@ -382,6 +381,30 @@ export async function releaseMaterializedNativeRuntimeSkills(
   );
 }
 
+export function remoteSkillNameFormatter(context: NativeRuntimeContextSnapshot, skillsHome: string): string {
+  validateSkillNames(context, skillsHome);
+  return alignSkillRuntimeNameContent.toString();
+}
+
+function validateSkillNames(context: NativeRuntimeContextSnapshot | null, skillsHome: string) {
+  if (!context) return;
+  const names = new Set<string>();
+  for (const skill of context.skills) {
+    safeMaterializationTarget(skillsHome, skill.runtimeName);
+    const name = portableRuntimeNameKey(skill.runtimeName);
+    if (names.has(name)) throw new Error("runtime context skill names must not overlap");
+    names.add(name);
+  }
+  for (const name of names) {
+    const segments = name.split("/");
+    for (let length = 1; length < segments.length; length += 1) {
+      if (names.has(segments.slice(0, length).join("/"))) {
+        throw new Error("runtime context skill names must not overlap");
+      }
+    }
+  }
+}
+
 export async function materializeNativeRuntimeSkills(
   context: NativeRuntimeContextSnapshot | null,
   skillsHome: string,
@@ -396,25 +419,7 @@ export async function materializeNativeRuntimeSkills(
     dependencies.removeTree ??
     ((path: string) => rm(path, { recursive: true, force: true }));
   const renameTree = dependencies.renameTree ?? rename;
-  if (context) {
-    const runtimeNames = new Set<string>();
-    for (const skill of context.skills) {
-      safeMaterializationTarget(skillsHome, skill.runtimeName);
-      const runtimeName = portableRuntimeNameKey(skill.runtimeName);
-      if (runtimeNames.has(runtimeName)) {
-        throw new Error("runtime context skill names must not overlap");
-      }
-      runtimeNames.add(runtimeName);
-    }
-    for (const runtimeName of runtimeNames) {
-      const segments = runtimeName.split("/");
-      for (let length = 1; length < segments.length; length += 1) {
-        if (runtimeNames.has(segments.slice(0, length).join("/"))) {
-          throw new Error("runtime context skill names must not overlap");
-        }
-      }
-    }
-  }
+  validateSkillNames(context, skillsHome);
 
   const skillsHomeExists = await lstat(skillsHome).then(
     () => true,
@@ -511,18 +516,13 @@ async function managedCodexProviderConfig(sourceHome?: string | null): Promise<s
 export async function prepareIsolatedCodexHome(input: {
   observability?: import("./agent-observability.js").ProviderObservabilityLaunch;
   context: NativeRuntimeContextSnapshot | null;
+  deferSkills?: boolean;
   codexHome: string;
   sourceCodexHome?: string | null;
   apiKey?: string | null;
 }): Promise<void> {
-  await materializeNativeRuntimeSkills(
-    input.context,
-    join(input.codexHome, "skills"),
-  );
-
-  const providerConfig = await managedCodexProviderConfig(input.sourceCodexHome);
-  await writeIsolatedCodexConfig(input, providerConfig);
-  await writeIsolatedCodexAuth(input, providerConfig);
+  if (!input.deferSkills) await materializeNativeRuntimeSkills(input.context, join(input.codexHome, "skills"));
+  await prepareIsolatedCodexRecoveryHome(input);
 }
 
 async function writeIsolatedCodexConfig(input: CodexAuthInput, providerConfig: string): Promise<void> {
