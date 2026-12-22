@@ -1,76 +1,32 @@
 ---
-description: Flag frequent updates that make style or layout work grow with unrelated content and request a local comparison when the impact is unclear.
+description: Keep the style and layout cost of frequent UI updates independent of unrelated content size.
 globs: "ui/src/**/*.css,ui/src/**/*.tsx,ui/src/**/*.ts"
 alwaysApply: false
 ---
 
 # Keep local changes local
 
-Apply this rule to CSS, generated utilities and code that changes classes,
-attributes or inherited values across a shared layout. Review the dependency
-from both ends.
+Flag a change only when you can trace a frequent update through a dependency
+to work that may grow with unrelated content. Cite the changed code and
+explain why the affected elements need no update. A theme change, for example,
+can legitimately affect the whole page. Selector syntax alone cannot establish cost.
 
-- What changes, how often, and which elements need a different appearance?
-- Can typing, focus, live rows or a sidebar animation trigger work in another
-  region even when the layout state stays the same?
-- Can the nearest owner express the state on transitions? If multiple owners
-  overlap, test cleanup and navigation. Avoid observing an entire subtree.
+Distinguish a plausible risk from measured growth. If the impact is unclear,
+request a local comparison that repeats the same update while varying only
+the amount of unrelated content. If unnecessary work grows, ask for a narrower
+dependency that preserves the intended behavior.
 
-A theme switch can legitimately restyle the page. A button may depend on its
-children. A sidebar icon swap should cost about the same beside ten comments
-as beside a thousand. Selector syntax, specificity and match counts alone
-cannot establish the cost. Generated rules can interact with authored rules.
+## Local style diagnostic
 
-## Review the changed lines
-
-Trace a frequent mutation to the elements it can affect, even when only one
-end of the dependency changed. For example, when a new timer replaces sidebar
-icons, check existing shell styles. When a new shell rule depends on descendants,
-check existing timers and streaming rows. Include generated utilities, inherited
-custom properties and JavaScript that reads layout after a write.
-
-Raise a finding on the changed line when you can identify all three parts:
-
-1. A recurring trigger, such as an icon rotation or a keystroke.
-2. A dependency that can carry the update across a component boundary.
-3. An unrelated region whose size can increase the work, such as a long thread.
-
-Name the trigger, dependency and region in the comment. If unnecessary growth
-is established, request a narrower update that preserves the behavior. For
-example, set a shell flag when the active view changes instead of deriving it
-from every descendant mutation. If growth is plausible but unverified, explain
-the uncertainty and request the smallest local comparison that can resolve it.
-Do not claim a measured slowdown from the diff alone.
-
-Skip changes with no such path, including bounded controls and intentional
-page-wide transitions. Do not ask for a routine performance statement.
-
-## Evidence for review
-
-When frequent changes could affect a large unrelated region, ask for a local
-comparison with only that region's size varied. Record the state, mutation,
-browser, sizes and affected element counts in the PR. If work grows, isolate
-the dependency and narrow it or explain which visible behavior needs that
-growth. Verify the intended layout transitions separately. Do not request
-a benchmark for a bounded component based solely on a selector spelling.
-
-For the shared shell, run this diagnostic locally with Playwright Chromium
-installed or set CHROMIUM to a compatible executable.
+For shared layout, compare builds in the same Playwright Chromium browser
+(or set CHROMIUM to a compatible executable).
 
 ```sh
 pnpm --filter @paperclipai/ui build
 node scripts/profile-style-work.mjs ui/dist/assets/index-*.css
 ```
 
-Each row gives the state, operation and peak elements in Chromium
-UpdateLayoutTree events beside 10 and 1,250 paragraphs. The probe forces
-layout after each mutation, skips two warmups and samples ten updates.
-It checks that changing every row is detectable. Growth of at least 10%
-of the added elements triggers investigation. Smaller increases can still
-matter. Zero means no style event was recorded for that operation.
-
-Adapt the fixture or use DevTools on the affected page for other surfaces.
-Exercise active and inactive states, including responsive breakpoints.
-Compare built styles before and after in the same browser. This local tool
-measures style work only. It cannot establish input latency or cover every
-interaction. Keep it out of CI.
+The probe compares peak UpdateLayoutTree element counts at two content sizes.
+It flags growth of at least 10% of the added elements. Smaller increases can matter.
+Use a DevTools trace when the fixture misses the interaction. These counts
+measure style work only. Keep browser profiling local.
