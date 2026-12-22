@@ -69,10 +69,10 @@ function hostSettings(config: Record<string, unknown>): Record<string, string> {
 /** The origins that receive a credential under these settings; a plugin connection's whole token address. */
 export function credentialDestinations(config: Record<string, unknown>): ConnectionCredentialDestinations {
   const endpoint = originOf(config.url ?? config.endpoint ?? config.remoteUrl);
-  // A plugin connection signs in only at the token address the person entered.
-  const tokenEndpoint = isPluginAppSlug(config.sourceTemplateKey)
-    ? wholeAddress(asRecord(config.settings).tokenUrl) ?? wholeAddress(asRecord(config.oauth).tokenUrl)
-    : originOf(asRecord(config.oauth).tokenUrl);
+  // A plugin-served method signs in only at the token address the person entered, held in its
+  // connection settings; other methods of a plugin's app (remote MCP) keep the origin.
+  const enteredTokenUrl = isPluginAppSlug(config.sourceTemplateKey) ? wholeAddress(asRecord(config.settings).tokenUrl) : undefined;
+  const tokenEndpoint = enteredTokenUrl ?? originOf(asRecord(config.oauth).tokenUrl);
   const broker = [...new Set(configuredTokenBrokerExchangeUrls(config).map((url) => originOf(url)!))].sort();
   const settings = hostSettings(config);
   return {
