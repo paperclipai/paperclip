@@ -660,9 +660,6 @@ dbSuite("peer-ipc multi-process mesh and cross-process run control (embedded Pos
       const unregisterPeerB = registerPeerRunControlHandler(db, {
         peerIpc: peerB.peer,
         onLocalRunControl: async (message) => {
-          // Abort immediately upon receiving the verified nudge (matching production
-          // adapterExecutionControls delivery), then independently confirm the DB
-          // state already visible to Peer B before the HTTP nudge returns.
           let handled = false;
           if (message.action === "cancel" || message.action === "interrupt") {
             liveControl.controller.abort(new Error(message.reason));

@@ -2057,19 +2057,6 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           logger.warn({ err, runId: run.id, targetBootId: remoteOwnerBootId }, "best-effort peer run-control nudge failed");
         });
       }
-      // Fetch agent metadata after fencing and nudging any remote peer so the
-      // extra DB read never delays cross-process cancellation delivery.
-      const agent = await getAgent(run.agentId);
-      const resultJson = { ...(agent
-        ? {
-            ...mergeRunStopMetadataForAgent(agent, "cancelled", {
-              resultJson: parseObject(run.resultJson),
-              errorCode,
-              errorMessage: reason,
-            }),
-            ...(options.resultJson ?? {}),
-          }
-        : options.resultJson), cancellation };
       let releaseProcessCancellation: (() => void) | undefined;
       const processCancellationSettlement =
         run.runtimeMode !== "native" &&
@@ -2093,6 +2080,17 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const stopRequestedAt = Date.now();
       const cancellationOutcome = await (async () => {
         try {
+          const agent = await getAgent(run.agentId);
+          const resultJson = { ...(agent
+            ? {
+                ...mergeRunStopMetadataForAgent(agent, "cancelled", {
+                  resultJson: parseObject(run.resultJson),
+                  errorCode,
+                  errorMessage: reason,
+                }),
+                ...(options.resultJson ?? {}),
+              }
+            : options.resultJson), cancellation };
           if (control) {
             await db
               .update(heartbeatRuns)
