@@ -168,6 +168,10 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, second));
     expect((await f.resolve(ids)).map(t => t.connectionId)).toEqual([first]);
     await expect(call()).rejects.toMatchObject({ reasonCode: "run_tool_unavailable" });
+    const audit = await db.select().from(toolAccessAuditEvents).where(eq(toolAccessAuditEvents.companyId, f.binding.companyId));
+    expect(audit.find(row => row.reasonCode === "run_tool_unavailable")?.details).toMatchObject({
+      referencedCatalogEntryId: other.catalogEntryId, denialCause: "candidate_unavailable",
+    });
     expect(executeCalls()).toBe(before + 1);
   });
 
@@ -320,7 +324,10 @@ const support = await getEmbeddedPostgresTestSupport();
     await call(ref, name);
     await expect(call(name, name)).rejects.toMatchObject({ reasonCode: "run_tool_reference_invalid" });
     await expect(call(ref + "!", name)).rejects.toMatchObject({ reasonCode: "run_tool_reference_invalid" });
-    await expect(call(ref, "other")).rejects.toMatchObject({ reasonCode: "run_tool_unavailable" });
+    await expect(call(ref, "other")).rejects.toMatchObject({
+      status: 403, reasonCode: "run_tool_unavailable", details: {},
+      message: expect.stringContaining("paperclip_search_assigned_tools"),
+    });
     await db.update(toolCatalogEntries).set({ schemaHash: "changed" }).where(eq(toolCatalogEntries.id, id));
     await expect(chunk(3)).rejects.toMatchObject({ reasonCode: "tool_definition_changed" });
     await expect(call(ref, name)).rejects.toMatchObject({ reasonCode: "tool_definition_changed" });
@@ -330,6 +337,9 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(executeCalls()).toBe(before + 2);
     const audit = await db.select().from(toolAccessAuditEvents).where(eq(toolAccessAuditEvents.companyId, f.binding.companyId));
     expect(audit.filter(row => row.action === "call_denied" && row.details.runId === f.binding.runId)).toHaveLength(5);
+    expect(audit.find(row => row.reasonCode === "run_tool_unavailable")?.details).toMatchObject({
+      referencedCatalogEntryId: id, denialCause: "name_mismatch",
+    });
     expect(JSON.stringify(audit)).not.toContain(ref);
   });
 

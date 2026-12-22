@@ -270,6 +270,12 @@ changes. A new grant with mandatory instructions can require a continuation.
 The live contract uses a distinct checkpoint fingerprint. Legacy runs keep
 their original names and offsets. See the [Runner guide](../packages/paperclip-runner/README.md).
 
+For a live call that returns `run_tool_unavailable`, search again. Use the
+exact `name` and `ref` from one fresh result only if the action is still
+permitted. For a verified reference, the tool access audit records
+`referencedCatalogEntryId` and `denialCause` on the denied call. The public
+error omits both fields.
+
 While a plugin describes its workspace, Core can fetch and authorize one
 batch of assigned app actions. This work runs during `tool_authority`.
 After the plugin reports its capabilities, `tool_selection` fits direct
