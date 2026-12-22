@@ -148,10 +148,11 @@ Omit `report` on that call. For a pending finish, check the finish request ID.
 If the response is lost, check the finish request ID first. If no finish exists,
 check the report request ID before resuming.
 
-Older clients can call `paperclip_finish` or `paperclip_block` first, then call
-`paperclip_grok_finish` with the accepted report's `reportRequestId` and a
-distinct finish `requestId`. The finish tool also accepts the exact saved
-`completionReport` as `result` for clients that pass the report directly.
+Older clients can call `paperclip_finish` or `paperclip_block` through
+`paperclip_grok_tool` first. Once the report is accepted, call
+`paperclip_grok_finish`. Set `reportRequestId` to the `requestId` used for the
+report call and use a distinct finish `requestId`. The finish tool also accepts
+the exact saved `completionReport` as `result`.
 
 ## Recovery and stop
 
