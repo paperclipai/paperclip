@@ -18,10 +18,9 @@ import {
   type Db,
 } from "@paperclipai/db";
 import {
-  __clearSidebarBadgesCacheForTests,
   sidebarBadgeRoutes,
 } from "../routes/sidebar-badges.js";
-import { publishLiveEvent } from "../services/live-events.js";
+import { cacheInvalidationBus } from "../services/cache-invalidation-bus.js";
 import { issueService } from "../services/issues.js";
 import { sidebarBadgeService } from "../services/sidebar-badges.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
@@ -156,7 +155,6 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
       joinRequests: 1,
       unreadIssueIds: [unreadIssueId],
     });
-    __clearSidebarBadgesCacheForTests(ctx.db);
 
     const queries: string[] = [];
     const concurrency = { active: 0, max: 0 };
@@ -473,7 +471,7 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
     expect(viewerQueries.filter((q) => q.includes('"issues"') || q.includes('"approvals"') || q.includes('"heartbeat_runs"'))).toHaveLength(0);
   });
 
-  it("coalesces concurrent identical badge bursts, serves short-TTL and strong ETag 304, isolates actors, and invalidates on live events", async () => {
+  it("coalesces concurrent identical badge bursts, serves strong ETag 304, recomputes sequentially, isolates actors, and retires pre-revocation in-flight entries", async () => {
     const { companyId, userId, actor } = await seedCompanyWithBoardAccess(ctx.db, "Sidebar coalesce");
     const viewerId = `viewer-${randomUUID()}`;
     await ctx.db.insert(companyMemberships).values({
@@ -512,7 +510,6 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
 
       const warmupRes = await request(app).get(url).expect(200);
       expect(warmupRes.body.unreadIssueIds).toEqual([unreadIssueId]);
-      __clearSidebarBadgesCacheForTests(freshDb);
 
       const burstQueries: string[] = [];
       let releaseFirstQuery: () => void = () => {};
@@ -544,20 +541,55 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
         expect(res.body).toEqual(warmupRes.body);
         expect(typeof res.headers.etag).toBe("string");
       }
+      expect(burstResponses.filter((res) => res.headers["x-paperclip-request-cache"] === "miss")).toHaveLength(1);
+      expect(burstResponses.filter((res) => res.headers["x-paperclip-request-cache"] === "coalesced")).toHaveLength(9);
       expect(burstQueries.filter((q) => q.includes('"top_mine"'))).toHaveLength(1);
       expect(afterBurst.statements - beforeBurst.statements).toBeLessThanOrEqual(8);
       expect(afterBurst.waits - beforeBurst.waits).toBeLessThanOrEqual(6);
 
       const etag = burstResponses[0]!.headers.etag!;
-      const beforeHit = meter.read();
-      const hitRes = await request(app).get(url).expect(200);
+      const beforeSequential = meter.read();
+      const sequentialRes = await request(app).get(url).expect(200);
       const notModifiedRes = await request(app).get(url).set("If-None-Match", etag).expect(304);
-      const afterHit = meter.read();
-      expect(hitRes.headers["x-paperclip-request-cache"]).toBe("hit");
-      expect(hitRes.body).toEqual(warmupRes.body);
+      const afterSequential = meter.read();
+      expect(sequentialRes.headers["x-paperclip-request-cache"]).toBe("miss");
+      expect(sequentialRes.body).toEqual(warmupRes.body);
       expect(notModifiedRes.text).toBe("");
-      expect(afterHit.statements - beforeHit.statements).toBe(0);
-      expect(afterHit.waits - beforeHit.waits).toBe(0);
+      expect(afterSequential.statements - beforeSequential.statements).toBeGreaterThan(0);
+      expect(afterSequential.waits - beforeSequential.waits).toBeGreaterThan(0);
+
+      let releasePreRevocation: () => void = () => {};
+      const preRevocationQueries: string[] = [];
+      let restorePreRevocation: () => void = () => {};
+      const preRevocationEntered = new Promise<void>((resolve) => {
+        restorePreRevocation = countExecutedQueries(freshDb, preRevocationQueries, undefined, async () => {
+          if (preRevocationQueries.length === 1) {
+            resolve();
+            await new Promise<void>((unblock) => {
+              releasePreRevocation = unblock;
+            });
+          }
+        });
+      });
+      try {
+        const preRevocationPromise = request(app).get(url).then((res) => res);
+        await preRevocationEntered;
+        cacheInvalidationBus.publish({
+          scope: "principal_permission_grants",
+          companyId,
+        });
+        const postRevocationPromise = request(app).get(url).then((res) => res);
+        const postRevocationRes = await postRevocationPromise;
+        releasePreRevocation();
+        const preRevocationRes = await preRevocationPromise;
+        expect(preRevocationRes.status).toBe(200);
+        expect(postRevocationRes.status).toBe(200);
+        expect(postRevocationRes.headers["x-paperclip-request-cache"]).toBe("miss");
+        expect(preRevocationQueries.filter((q) => q.includes('"top_mine"'))).toHaveLength(2);
+      } finally {
+        releasePreRevocation();
+        restorePreRevocation();
+      }
 
       const viewerActor = {
         type: "board" as const,
@@ -602,14 +634,6 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
         routeApp(freshDb, unrecognizedActor as unknown as Parameters<typeof routeApp>[1], sidebarBadgeRoutes),
       ).get(url).expect(200);
       expect(unrecognizedRes.headers["x-paperclip-request-cache"]).toBe("bypass");
-
-      publishLiveEvent({
-        companyId,
-        type: "activity.logged",
-        payload: { entityType: "issue", entityId: unreadIssueId },
-      });
-      const afterLiveEvent = await request(app).get(url).expect(200);
-      expect(afterLiveEvent.headers["x-paperclip-request-cache"]).toBe("miss");
     } finally {
       meter.uninstall();
       await freshDb.$client.end({ timeout: 1 });

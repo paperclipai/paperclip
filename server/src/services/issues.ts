@@ -9726,6 +9726,8 @@ export function issueService(db: Db) {
     return dbOrTx === db ? db.transaction(runArchive) : runArchive(dbOrTx);
   }
 
+  const baseIssueUpdateOptions = new WeakSet<object>();
+
   const service = {
     clearExecutionRunIfTerminal,
     clearCheckoutRunIfTerminal,
@@ -13367,23 +13369,13 @@ export function issueService(db: Db) {
          * tree changed since that check) is rejected instead of written.
          */
         expectedParentId?: string | null;
-        includeLabelsAndWatchdog?: boolean;
       },
-      dbOrTxArg: any = db,
+      dbOrTx: any = db,
       postCommitActivityPublications?: ActivityPublication[],
       postCommitActions?: IssuePostCommitAction[],
-      options: { bindRuntimeSharedWorkspace?: boolean; includeLabelsAndWatchdog?: boolean } = {},
+      options: { bindRuntimeSharedWorkspace?: boolean } = {},
     ) => {
-      const isOptionsAsThirdArg =
-        dbOrTxArg != null &&
-        typeof dbOrTxArg === "object" &&
-        typeof (dbOrTxArg as { select?: unknown }).select !== "function" &&
-        typeof (dbOrTxArg as { transaction?: unknown }).transaction !== "function" &&
-        ("includeLabelsAndWatchdog" in dbOrTxArg || "bindRuntimeSharedWorkspace" in dbOrTxArg);
-      const dbOrTx = isOptionsAsThirdArg ? db : dbOrTxArg;
-      const resolvedOptions = isOptionsAsThirdArg
-        ? (dbOrTxArg as { bindRuntimeSharedWorkspace?: boolean; includeLabelsAndWatchdog?: boolean })
-        : options;
+      const omitLabelsAndWatchdog = baseIssueUpdateOptions.has(options);
       const ownedActivityPublications: ActivityPublication[] = [];
       const activityPublications =
         postCommitActivityPublications ?? ownedActivityPublications;
@@ -13478,11 +13470,8 @@ export function issueService(db: Db) {
         expectedParentId: _expectedParentId,
         // Creation provenance never changes after create.
         originIssueId: _originIssueId,
-        includeLabelsAndWatchdog: dataIncludeLabelsAndWatchdog,
         ...issueData
       } = data;
-      const includeLabelsAndWatchdog =
-        resolvedOptions.includeLabelsAndWatchdog ?? dataIncludeLabelsAndWatchdog ?? true;
       if (expectedExecutionStageAttemptId !== undefined && expectedExecutionStageId === undefined) {
         throw unprocessable("expectedExecutionStageAttemptId requires expectedExecutionStageId");
       }
@@ -13528,7 +13517,7 @@ export function issueService(db: Db) {
       const isolatedWorkspacesEnabled = (
         await instanceSettings.getExperimental({ db: dbOrTx })
       ).enableIsolatedWorkspaces;
-      if (resolvedOptions.bindRuntimeSharedWorkspace) {
+      if (options.bindRuntimeSharedWorkspace) {
         const workspaceId = issueData.executionWorkspaceId ?? existing.executionWorkspaceId;
         if (!workspaceId) {
           throw unprocessable("Runtime workspace binding requires an existing shared workspace");
@@ -13551,7 +13540,7 @@ export function issueService(db: Db) {
       // Warm sandbox continuity is runtime bookkeeping, independent of the
       // opt-in UI for creating isolated worktrees. Public updates still obey
       // the feature gate; only the internal shared-workspace binding bypasses it.
-      if (!isolatedWorkspacesEnabled && !resolvedOptions.bindRuntimeSharedWorkspace) {
+      if (!isolatedWorkspacesEnabled && !options.bindRuntimeSharedWorkspace) {
         delete issueData.executionWorkspaceId;
         delete issueData.executionWorkspacePreference;
         delete issueData.executionWorkspaceSettings;
@@ -14452,18 +14441,15 @@ export function issueService(db: Db) {
           }
         }
         const [enriched] =
-          includeLabelsAndWatchdog === false && nextLabelIds === undefined
+          omitLabelsAndWatchdog && nextLabelIds === undefined
             ? [
                 (({ claimTokenHash: _omittedClaimTokenHash, ...rest }) => ({
                   ...rest,
                   kvLabels: updated.kvLabels ?? {},
-                  labels: [],
-                  labelIds: [],
-                  watchdog: null,
                 }))(updated) as unknown as IssueWithLabels,
               ]
             : await withIssueLabels(tx, [updated], {
-                omitWatchdog: includeLabelsAndWatchdog === false,
+                omitWatchdog: omitLabelsAndWatchdog,
               });
         if (
           !updated.conversationAgentId &&
@@ -14575,8 +14561,11 @@ export function issueService(db: Db) {
           });
           activityPublications.push(publication);
         }
+        const responseBase = omitLabelsAndWatchdog
+          ? (({ labels: _labels, labelIds: _labelIds, watchdog: _watchdog, ...rest }) => rest)(enriched)
+          : enriched;
         return {
-          ...enriched,
+          ...responseBase,
           ...(nextBlockedByIssueIds !== undefined
             ? { blockedByIssueIds: nextBlockedByIssueIds }
             : {}),
@@ -17931,7 +17920,20 @@ export function issueService(db: Db) {
     ) => assertTaskReassignmentStorageCompatible(db, input),
   };
 
+  type IssueUpdateResult = NonNullable<Awaited<ReturnType<typeof service.update>>>;
+  type IssueBaseUpdateResult = Omit<IssueUpdateResult, "labels" | "labelIds" | "watchdog">;
+
   type IssueServiceApi = typeof service & {
+    updateBase: (
+      id: string,
+      data: Parameters<typeof service.update>[1],
+      options?: {
+        dbOrTx?: any;
+        postCommitActivityPublications?: ActivityPublication[];
+        postCommitActions?: IssuePostCommitAction[];
+        bindRuntimeSharedWorkspace?: boolean;
+      },
+    ) => Promise<IssueBaseUpdateResult | null>;
     updateForCompany: (
       id: string,
       companyId: string,
@@ -17942,6 +17944,21 @@ export function issueService(db: Db) {
     ) => ReturnType<typeof service.update>;
   };
   const serviceApi = service as IssueServiceApi;
+
+  serviceApi.updateBase = async (id, data, updateOptions = {}) => {
+    const internalOptions = {
+      bindRuntimeSharedWorkspace: updateOptions.bindRuntimeSharedWorkspace,
+    };
+    baseIssueUpdateOptions.add(internalOptions);
+    return (await service.update(
+      id,
+      data,
+      updateOptions.dbOrTx ?? db,
+      updateOptions.postCommitActivityPublications,
+      updateOptions.postCommitActions,
+      internalOptions,
+    )) as unknown as IssueBaseUpdateResult | null;
+  };
 
   // A company-scoped wrapper around `update`. It passes the company as a
   // guard on every read, lock, and write predicate, so a caller with only

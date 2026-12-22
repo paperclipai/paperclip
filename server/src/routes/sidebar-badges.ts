@@ -4,23 +4,8 @@ import { Router, type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
-  activityLog,
-  agents,
-  approvals,
-  companyMemberships,
-  heartbeatRuns,
   inboxDismissals,
-  instanceUserRoles,
-  issueAccessGrants,
-  issueComments,
-  issueInboxArchives,
-  issueReadStates,
-  issueThreadInteractions,
-  issues,
   joinRequests,
-  principalPermissionGrants,
-  projectAccessMembers,
-  projects,
 } from "@paperclipai/db";
 import {
   countUndismissedSidebarJoinRequests,
@@ -31,11 +16,8 @@ import { collapseDuplicatePendingHumanJoinRequests } from "../lib/join-request-d
 import { assertCompanyAccess } from "./authz.js";
 import { issueService } from "../services/issues.js";
 import { approvalReadSqlCondition, issueReadSqlCondition } from "../services/authorization.js";
-import { subscribeCompanyLiveEvents } from "../services/live-events.js";
-import {
-  cacheInvalidationBus,
-  installDrizzleTableSettlementHooks,
-} from "../services/cache-invalidation-bus.js";
+import { buildAttentionSummaryCacheKey } from "../services/attention-summary-cache.js";
+import { cacheInvalidationBus } from "../services/cache-invalidation-bus.js";
 
 function buildDismissedAtByKey(
   dismissals: Array<{ itemKey: string; kind: string; dismissedAt: Date | string; snoozedUntil: Date | string | null }>,
@@ -61,8 +43,6 @@ const EMPTY_SIDEBAR_BADGES_RESPONSE = {
   unreadIssueIds: [] as string[],
 };
 
-type SidebarBadgeScope = "all" | "joins";
-
 type SidebarBadgePayload = {
   inbox: number;
   approvals: number;
@@ -76,342 +56,38 @@ type SidebarBadgeComputedResponse = {
   etag: string;
 };
 
-type SidebarBadgeCacheEntry = SidebarBadgeComputedResponse & {
-  companyId: string;
-  version: number;
-  peerEpoch: number;
-  expiresAtMs: number;
-};
-
 type SidebarBadgeInflightEntry = {
-  companyId: string;
+  epoch: number;
   promise: Promise<SidebarBadgeComputedResponse>;
-  invalidated: boolean;
 };
 
-type SidebarBadgeCacheState = {
-  entries: Map<string, SidebarBadgeCacheEntry>;
-  inflight: Map<string, SidebarBadgeInflightEntry>;
-  companyVersions: Map<string, number>;
-  companyLiveUnsubs: Map<string, () => void>;
-};
-
-const SIDEBAR_BADGES_CACHE_TTL_MS = 1_500;
-const SIDEBAR_BADGES_CACHE_MAX_ENTRIES = 256;
-
-const BADGE_RELEVANT_LIVE_EVENTS = new Set<string>([
-  "activity.logged",
-  "heartbeat.run.queued",
-  "heartbeat.run.status",
-  "agent.status",
-]);
-
-const SIDEBAR_BADGES_WATCHED_TABLES = new Set<unknown>([
-  activityLog,
-  agents,
-  approvals,
-  companyMemberships,
-  heartbeatRuns,
-  inboxDismissals,
-  instanceUserRoles,
-  issueAccessGrants,
-  issueComments,
-  issueInboxArchives,
-  issueReadStates,
-  issueThreadInteractions,
-  issues,
-  joinRequests,
-  principalPermissionGrants,
-  projectAccessMembers,
-  projects,
-]);
-
-const BOARD_ACTOR_SOURCES = new Set<string>([
-  "local_implicit",
-  "session",
-  "board_key",
-  "mcp_oauth",
-  "cloud_tenant",
-  "cloud_control",
-]);
-
-const AGENT_ACTOR_SOURCES = new Set<string>([
-  "agent_key",
-  "agent_jwt",
-]);
-
-const BOARD_ACTOR_KEYS = new Set<string>([
-  "type",
-  "userId",
-  "userName",
-  "userEmail",
-  "companyIds",
-  "sessionId",
-  "memberships",
-  "isInstanceAdmin",
-  "ignoreInstanceAdmin",
-  "canManageExperimentalSettings",
-  "supportSession",
-  "keyId",
-  "keyCompanyId",
-  "keyLockedProfile",
-  "keyScopes",
-  "runId",
-  "source",
-]);
-
-const AGENT_ACTOR_KEYS = new Set<string>([
-  "type",
-  "agentId",
-  "companyId",
-  "keyId",
-  "keyScope",
-  "runId",
-  "onBehalfOfUserId",
-  "authorizingUserId",
-  "identityContextId",
-  "onBehalfOfMemberships",
-  "supportSession",
-  "source",
-]);
-
-const sidebarBadgeCaches = new WeakMap<object, SidebarBadgeCacheState>();
-const hookedSidebarBadgeDbs = new WeakSet<object>();
-let globalSidebarBadgePeerEpoch = 0;
+const sidebarBadgeInflightByDb = new WeakMap<object, Map<string, SidebarBadgeInflightEntry>>();
+let sidebarBadgeInvalidationEpoch = 0;
 
 for (const scope of [
   "company_memberships",
   "instance_user_roles",
   "principal_permission_grants",
+  "auth_users",
 ] as const) {
   cacheInvalidationBus.subscribe(
     scope,
-    (_event, meta) => {
-      if (meta.source === "remote") {
-        globalSidebarBadgePeerEpoch += 1;
-      }
+    () => {
+      sidebarBadgeInvalidationEpoch += 1;
     },
-    { includeLocal: false },
+    { includeLocal: true },
   );
 }
 
-function isCacheableDrizzleDbHandle(db: unknown): db is Db {
-  if (!db || typeof db !== "object" || utilTypes.isProxy(db)) return false;
-  try {
-    if (!Object.isExtensible(db)) return false;
-    if (typeof (db as { rollback?: unknown }).rollback === "function") return false;
-    if (!Object.prototype.hasOwnProperty.call(db, "$client")) return false;
-    const candidate = db as Record<string, unknown>;
-    for (const method of ["insert", "update", "delete", "transaction"] as const) {
-      const fn = candidate[method];
-      if (typeof fn !== "function" || "mock" in fn) return false;
-    }
-    return true;
-  } catch {
-    return false;
+function getSidebarBadgeInflightMap(db: unknown): Map<string, SidebarBadgeInflightEntry> | null {
+  if (!db || typeof db !== "object" || utilTypes.isProxy(db)) return null;
+  if (typeof (db as { rollback?: unknown }).rollback === "function") return null;
+  let map = sidebarBadgeInflightByDb.get(db);
+  if (!map) {
+    map = new Map();
+    sidebarBadgeInflightByDb.set(db, map);
   }
-}
-
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  const record = value as Record<string, unknown>;
-  return `{${Object.keys(record)
-    .sort()
-    .filter((key) => record[key] !== undefined)
-    .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
-    .join(",")}}`;
-}
-
-function canonicalMemberships(
-  memberships:
-    | ReadonlyArray<{ companyId: string; membershipRole?: string | null; status?: string }>
-    | undefined,
-): Array<{ companyId: string; membershipRole: string | null; status: string | null }> {
-  if (!memberships || memberships.length === 0) return [];
-  return memberships
-    .map((membership) => ({
-      companyId: membership.companyId,
-      membershipRole: membership.membershipRole ?? null,
-      status: membership.status ?? null,
-    }))
-    .sort((a, b) =>
-      `${a.companyId}:${a.status ?? ""}:${a.membershipRole ?? ""}`.localeCompare(
-        `${b.companyId}:${b.status ?? ""}:${b.membershipRole ?? ""}`,
-      ),
-    );
-}
-
-function hasOnlyRecognizedDefinedKeys(
-  actor: Record<string, unknown>,
-  allowedKeys: ReadonlySet<string>,
-): boolean {
-  for (const [key, value] of Object.entries(actor)) {
-    if (value !== undefined && !allowedKeys.has(key)) return false;
-  }
-  return true;
-}
-
-function buildSidebarBadgeCacheKey(
-  req: Request,
-  companyId: string,
-  scope: SidebarBadgeScope,
-): string | null {
-  const actor = req.actor as Record<string, unknown> | undefined;
-  if (!actor || typeof actor !== "object") return null;
-
-  if (actor.type === "board") {
-    if (!hasOnlyRecognizedDefinedKeys(actor, BOARD_ACTOR_KEYS)) return null;
-    if (typeof actor.source !== "string" || !BOARD_ACTOR_SOURCES.has(actor.source)) return null;
-    if (typeof actor.userId !== "string" || actor.userId.length === 0) return null;
-    const companyIds = Array.isArray(req.actor.companyIds)
-      ? [...new Set(req.actor.companyIds)].sort()
-      : [];
-    return canonicalJson({
-      companyId,
-      scope,
-      actor: {
-        type: "board",
-        source: actor.source,
-        userId: actor.userId,
-        sessionId: typeof actor.sessionId === "string" ? actor.sessionId : null,
-        isInstanceAdmin: Boolean(actor.isInstanceAdmin),
-        ignoreInstanceAdmin: Boolean(actor.ignoreInstanceAdmin),
-        supportSession: Boolean(actor.supportSession),
-        keyId: typeof actor.keyId === "string" ? actor.keyId : null,
-        keyCompanyId: typeof actor.keyCompanyId === "string" ? actor.keyCompanyId : null,
-        keyLockedProfile: typeof actor.keyLockedProfile === "string" ? actor.keyLockedProfile : null,
-        keyScopes: actor.keyScopes ?? null,
-        companyIds,
-        memberships: canonicalMemberships(req.actor.memberships),
-        runId: typeof actor.runId === "string" ? actor.runId : null,
-      },
-    });
-  }
-
-  if (actor.type === "agent") {
-    if (!hasOnlyRecognizedDefinedKeys(actor, AGENT_ACTOR_KEYS)) return null;
-    if (typeof actor.source !== "string" || !AGENT_ACTOR_SOURCES.has(actor.source)) return null;
-    if (typeof actor.agentId !== "string" || actor.agentId.length === 0) return null;
-    if (actor.companyId !== companyId) return null;
-    return canonicalJson({
-      companyId,
-      scope,
-      actor: {
-        type: "agent",
-        source: actor.source,
-        agentId: actor.agentId,
-        companyId: actor.companyId,
-        runId: typeof actor.runId === "string" ? actor.runId : null,
-        onBehalfOfUserId: typeof actor.onBehalfOfUserId === "string" ? actor.onBehalfOfUserId : null,
-        authorizingUserId: typeof actor.authorizingUserId === "string" ? actor.authorizingUserId : null,
-        identityContextId: typeof actor.identityContextId === "string" ? actor.identityContextId : null,
-        keyId: typeof actor.keyId === "string" ? actor.keyId : null,
-        keyScope: actor.keyScope ?? null,
-        onBehalfOfMemberships: canonicalMemberships(req.actor.onBehalfOfMemberships),
-        supportSession: Boolean(actor.supportSession),
-      },
-    });
-  }
-
-  return null;
-}
-
-function getCompanyVersion(state: SidebarBadgeCacheState, companyId: string): number {
-  return state.companyVersions.get(companyId) ?? 0;
-}
-
-function retireCompanyCacheState(state: SidebarBadgeCacheState, companyId: string): void {
-  state.companyVersions.set(companyId, getCompanyVersion(state, companyId) + 1);
-  for (const [key, entry] of state.entries) {
-    if (entry.companyId === companyId) state.entries.delete(key);
-  }
-  for (const [key, entry] of state.inflight) {
-    if (entry.companyId !== companyId) continue;
-    entry.invalidated = true;
-    state.inflight.delete(key);
-  }
-}
-
-function retireAllCacheState(state: SidebarBadgeCacheState): void {
-  for (const companyId of new Set([
-    ...state.companyVersions.keys(),
-    ...[...state.entries.values()].map((entry) => entry.companyId),
-    ...[...state.inflight.values()].map((entry) => entry.companyId),
-  ])) {
-    state.companyVersions.set(companyId, getCompanyVersion(state, companyId) + 1);
-  }
-  state.entries.clear();
-  for (const entry of state.inflight.values()) {
-    entry.invalidated = true;
-  }
-  state.inflight.clear();
-}
-
-function getSidebarBadgeCacheState(db: unknown): SidebarBadgeCacheState | null {
-  if (!isCacheableDrizzleDbHandle(db)) return null;
-  let state = sidebarBadgeCaches.get(db);
-  if (!state) {
-    state = {
-      entries: new Map(),
-      inflight: new Map(),
-      companyVersions: new Map(),
-      companyLiveUnsubs: new Map(),
-    };
-    sidebarBadgeCaches.set(db, state);
-    const stateRef = state;
-    installDrizzleTableSettlementHooks(db, {
-      watchedTables: SIDEBAR_BADGES_WATCHED_TABLES,
-      hookedDbs: hookedSidebarBadgeDbs,
-      onSettled: (hint) => {
-        if (hint.companyId) {
-          retireCompanyCacheState(stateRef, hint.companyId);
-        } else {
-          retireAllCacheState(stateRef);
-        }
-      },
-    });
-  }
-  return state;
-}
-
-function ensureCompanyLiveSubscription(state: SidebarBadgeCacheState, companyId: string): void {
-  if (state.companyLiveUnsubs.has(companyId)) return;
-  while (state.companyLiveUnsubs.size >= SIDEBAR_BADGES_CACHE_MAX_ENTRIES) {
-    const oldestCompanyId = state.companyLiveUnsubs.keys().next().value as string | undefined;
-    if (oldestCompanyId === undefined) break;
-    const unsub = state.companyLiveUnsubs.get(oldestCompanyId);
-    state.companyLiveUnsubs.delete(oldestCompanyId);
-    unsub?.();
-  }
-  const unsubscribe = subscribeCompanyLiveEvents(companyId, (event) => {
-    if (!BADGE_RELEVANT_LIVE_EVENTS.has(event.type)) return;
-    retireCompanyCacheState(state, companyId);
-  });
-  state.companyLiveUnsubs.set(companyId, unsubscribe);
-}
-
-function setBoundedSidebarBadgeCacheEntry(
-  state: SidebarBadgeCacheState,
-  key: string,
-  entry: SidebarBadgeCacheEntry,
-): void {
-  if (state.entries.has(key)) {
-    state.entries.delete(key);
-  } else {
-    const now = Date.now();
-    for (const [candidateKey, candidate] of state.entries) {
-      if (candidate.expiresAtMs <= now || candidate.peerEpoch !== globalSidebarBadgePeerEpoch) {
-        state.entries.delete(candidateKey);
-      }
-    }
-    while (state.entries.size >= SIDEBAR_BADGES_CACHE_MAX_ENTRIES) {
-      const oldestKey = state.entries.keys().next().value as string | undefined;
-      if (oldestKey === undefined) break;
-      state.entries.delete(oldestKey);
-    }
-  }
-  state.entries.set(key, entry);
+  return map;
 }
 
 function computeStrongJsonEtag(body: SidebarBadgePayload): string {
@@ -431,7 +107,7 @@ function sendSidebarBadgeResponse(
   req: Request,
   res: Response,
   response: SidebarBadgeComputedResponse,
-  cacheStatus: "hit" | "miss" | "coalesced" | "bypass",
+  cacheStatus: "miss" | "coalesced" | "bypass",
 ): void {
   res.setHeader("Cache-Control", "private, must-revalidate");
   res.setHeader("ETag", response.etag);
@@ -441,15 +117,6 @@ function sendSidebarBadgeResponse(
     return;
   }
   res.json(response.body);
-}
-
-export function __clearSidebarBadgesCacheForTests(db?: unknown): void {
-  if (db && typeof db === "object") {
-    const state = sidebarBadgeCaches.get(db);
-    if (state) retireAllCacheState(state);
-    return;
-  }
-  globalSidebarBadgePeerEpoch += 1;
 }
 
 export function sidebarBadgeRoutes(db: Db) {
@@ -649,69 +316,38 @@ export function sidebarBadgeRoutes(db: Db) {
       return { body, etag: computeStrongJsonEtag(body) };
     };
 
-    const cacheState = getSidebarBadgeCacheState(db);
-    const cacheKey = cacheState ? buildSidebarBadgeCacheKey(req, companyId, scope) : null;
-    if (!cacheState || !cacheKey) {
+    const inflightMap = getSidebarBadgeInflightMap(db);
+    const actorKey = inflightMap
+      ? buildAttentionSummaryCacheKey(companyId, {
+          userId: req.actor.type === "board"
+            ? req.actor.userId ?? null
+            : req.actor.onBehalfOfUserId ?? null,
+          actor: req.actor as Parameters<typeof buildAttentionSummaryCacheKey>[1]["actor"],
+        })
+      : null;
+    const inflightKey = actorKey ? `${companyId}:${scope}:${actorKey}` : null;
+    if (!inflightMap || !inflightKey) {
       const response = await computePayload();
       sendSidebarBadgeResponse(req, res, response, "bypass");
       return;
     }
 
-    ensureCompanyLiveSubscription(cacheState, companyId);
-
-    const now = Date.now();
-    const companyVersion = getCompanyVersion(cacheState, companyId);
-    const cached = cacheState.entries.get(cacheKey);
-    if (
-      cached &&
-      cached.expiresAtMs > now &&
-      cached.version === companyVersion &&
-      cached.peerEpoch === globalSidebarBadgePeerEpoch
-    ) {
-      cacheState.entries.delete(cacheKey);
-      cacheState.entries.set(cacheKey, cached);
-      sendSidebarBadgeResponse(req, res, cached, "hit");
-      return;
-    }
-    if (cached) {
-      cacheState.entries.delete(cacheKey);
-    }
-
-    const existingInflight = cacheState.inflight.get(cacheKey);
-    if (existingInflight) {
+    const existingInflight = inflightMap.get(inflightKey);
+    if (existingInflight && existingInflight.epoch === sidebarBadgeInvalidationEpoch) {
       const response = await existingInflight.promise;
       sendSidebarBadgeResponse(req, res, response, "coalesced");
       return;
     }
 
-    const startPeerEpoch = globalSidebarBadgePeerEpoch;
-    const inflightEntry: SidebarBadgeInflightEntry = {
-      companyId,
-      promise: Promise.resolve({ body: EMPTY_SIDEBAR_BADGES_RESPONSE, etag: "" }),
-      invalidated: false,
-    };
-    const promise = computePayload().then((computed) => {
-      if (
-        !inflightEntry.invalidated &&
-        getCompanyVersion(cacheState, companyId) === companyVersion &&
-        globalSidebarBadgePeerEpoch === startPeerEpoch
-      ) {
-        setBoundedSidebarBadgeCacheEntry(cacheState, cacheKey, {
-          ...computed,
-          companyId,
-          version: companyVersion,
-          peerEpoch: startPeerEpoch,
-          expiresAtMs: Date.now() + SIDEBAR_BADGES_CACHE_TTL_MS,
-        });
-      }
-      return computed;
-    }).finally(() => {
-      if (cacheState.inflight.get(cacheKey) === inflightEntry) {
-        cacheState.inflight.delete(cacheKey);
+    const startEpoch = sidebarBadgeInvalidationEpoch;
+    let inflightEntry!: SidebarBadgeInflightEntry;
+    const promise = computePayload().finally(() => {
+      if (inflightMap.get(inflightKey) === inflightEntry) {
+        inflightMap.delete(inflightKey);
       }
     });
-    inflightEntry.promise = promise;
-    cacheState.inflight.set(cacheKey, inflightEntry);
+    inflightEntry = { epoch: startEpoch, promise };
+    inflightMap.set(inflightKey, inflightEntry);
 
     const response = await promise;
     sendSidebarBadgeResponse(req, res, response, "miss");

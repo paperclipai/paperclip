@@ -1,11 +1,14 @@
-import { eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
+  activityLog,
   agents,
   authUsers,
+  chatConversations,
+  chatEndpoints,
   companyMemberships,
   createDb,
   heartbeatRuns,
@@ -14,8 +17,11 @@ import {
   issueLabels,
   issues,
   labels,
+  toolApplications,
+  toolConnections,
 } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
+import { issueReferenceService } from "../services/issue-references.js";
 import { issueService } from "../services/issues.js";
 import { errorHandler } from "../middleware/index.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
@@ -231,13 +237,22 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       expect(patchFullLog.some((s) => s.sql.includes("issue_labels"))).toBe(true);
       expect(patchFullLog.some((s) => isWatchdogEnrichmentQuery(s.sql))).toBe(true);
 
-      const minimalServiceUpdate = await svc.update(
+      meter.startLog();
+      const minimalServiceBefore = meter.read();
+      const minimalServiceUpdate = await svc.updateBase(
         issueId,
         { description: "Minimal service patch" },
-        { includeLabelsAndWatchdog: false },
       );
+      const minimalServiceAfter = meter.read();
+      const minimalServiceLog = meter.stopLog();
       expect(minimalServiceUpdate?.description).toBe("Minimal service patch");
-      expect(minimalServiceUpdate?.labelIds).toEqual([]);
+      expect((minimalServiceUpdate as Record<string, unknown>)?.labels).toBeUndefined();
+      expect((minimalServiceUpdate as Record<string, unknown>)?.labelIds).toBeUndefined();
+      expect((minimalServiceUpdate as Record<string, unknown>)?.watchdog).toBeUndefined();
+      expect(minimalServiceAfter.statements - minimalServiceBefore.statements).toBeGreaterThan(0);
+      expect(minimalServiceAfter.waits - minimalServiceBefore.waits).toBeGreaterThan(0);
+      expect(minimalServiceLog.some((s) => s.sql.includes("issue_labels"))).toBe(false);
+      expect(minimalServiceLog.some((s) => isWatchdogEnrichmentQuery(s.sql))).toBe(false);
 
       const commentRows = await freshDb
         .select({ body: issueComments.body })
@@ -252,6 +267,232 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
         .expect(200);
       expect(boardMinimalRes.headers["preference-applied"]).toBe("return=minimal");
       expect(boardMinimalRes.body.changes.priority).toEqual({ from: "critical", to: "low" });
+    } finally {
+      meter.uninstall();
+      await freshDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("preserves existing inbound and outbound relatedWork on full PATCH responses with a plain comment", async () => {
+    const { companyId, userId, actor: boardActor } = await seedCompanyWithBoardAccess(
+      ctx.db,
+      "Patch Plain Comment Refs",
+    );
+    await ctx.db.insert(authUsers).values({
+      id: userId,
+      name: "Refs User",
+      email: `${userId}@example.com`,
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const targetId = randomUUID();
+    const subjectId = randomUUID();
+    const sourceId = randomUUID();
+    await ctx.db.insert(issues).values([
+      {
+        id: targetId,
+        companyId,
+        identifier: "REF-1",
+        title: "Outbound Target",
+        status: "todo",
+        priority: "medium",
+        createdByUserId: userId,
+      },
+      {
+        id: subjectId,
+        companyId,
+        identifier: "REF-2",
+        title: "Subject Issue",
+        description: "Depends on REF-1 for setup",
+        status: "todo",
+        priority: "medium",
+        assigneeUserId: userId,
+        createdByUserId: userId,
+      },
+      {
+        id: sourceId,
+        companyId,
+        identifier: "REF-3",
+        title: "Inbound Source",
+        description: "Tracks REF-2 progress",
+        status: "todo",
+        priority: "medium",
+        createdByUserId: userId,
+      },
+    ]);
+    const refsSvc = issueReferenceService(ctx.db);
+    await refsSvc.syncIssue(subjectId);
+    await refsSvc.syncIssue(sourceId);
+
+    const boardApp = routeAppWithActor(ctx.db, boardActor as Express.Request["actor"]);
+    const patchRes = await request(boardApp)
+      .patch(`/api/issues/${subjectId}`)
+      .send({ status: "in_progress", comment: "Plain progress update without tokens" })
+      .expect(200);
+
+    expect(patchRes.body.status).toBe("in_progress");
+    expect(patchRes.body.relatedWork.outbound).toHaveLength(1);
+    expect(patchRes.body.relatedWork.outbound[0].issue.id).toBe(targetId);
+    expect(patchRes.body.relatedWork.inbound).toHaveLength(1);
+    expect(patchRes.body.relatedWork.inbound[0].issue.id).toBe(sourceId);
+    expect(patchRes.body.referencedIssueIdentifiers).toEqual(["REF-1"]);
+
+    const [commentActivity] = await ctx.db
+      .select({ details: activityLog.details })
+      .from(activityLog)
+      .where(
+        and(
+          eq(activityLog.companyId, companyId),
+          eq(activityLog.entityId, subjectId),
+          eq(activityLog.action, "issue.comment_added"),
+        ),
+      )
+      .orderBy(desc(activityLog.createdAt))
+      .limit(1);
+    expect(commentActivity?.details).toMatchObject({
+      currentReferencedIssues: [expect.objectContaining({ id: targetId, identifier: "REF-1" })],
+    });
+  });
+
+  it("loads externalConversationState before steering on POST comments and skips goal steering on active external conversations", async () => {
+    const { companyId, userId, actor: boardActor } = await seedCompanyWithBoardAccess(
+      ctx.db,
+      "External State Steering",
+    );
+    await ctx.db.insert(authUsers).values({
+      id: userId,
+      name: "Board User",
+      email: `${userId}@example.com`,
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const agentId = randomUUID();
+    const applicationId = randomUUID();
+    const connectionId = randomUUID();
+    const endpointId = randomUUID();
+    const externalIssueId = randomUUID();
+    const internalIssueId = randomUUID();
+    await ctx.db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Ext Agent",
+      role: "engineer",
+      status: "idle",
+      adapterType: "process",
+    });
+    await ctx.db.insert(issues).values([
+      {
+        id: externalIssueId,
+        companyId,
+        identifier: "EXT-1",
+        title: "Slack Conversation Issue",
+        status: "todo",
+        priority: "medium",
+        assigneeAgentId: agentId,
+        createdByUserId: userId,
+      },
+      {
+        id: internalIssueId,
+        companyId,
+        identifier: "INT-1",
+        title: "Internal Issue",
+        status: "todo",
+        priority: "medium",
+        assigneeAgentId: agentId,
+        createdByUserId: userId,
+      },
+    ]);
+    await ctx.db.insert(toolApplications).values({
+      id: applicationId,
+      companyId,
+      name: "Slack Test App",
+      type: "chat",
+    });
+    await ctx.db.insert(toolConnections).values({
+      id: connectionId,
+      companyId,
+      applicationId,
+      name: "Slack Test Connection",
+      uid: `slack-conn-${connectionId}`,
+      connectionPurpose: "channel",
+      transport: "chat_sdk",
+      status: "active",
+      enabled: true,
+    });
+    await ctx.db.insert(chatEndpoints).values({
+      id: endpointId,
+      companyId,
+      connectionId,
+      provider: "slack",
+      publicId: `slack-${endpointId}`,
+      assignedAgentId: agentId,
+      status: "active",
+    });
+    await ctx.db.insert(chatConversations).values({
+      companyId,
+      endpointId,
+      issueId: externalIssueId,
+      externalConversationId: "C123456",
+      externalLabel: "#general",
+      state: "active",
+    });
+
+    const freshDb = createDb(ctx.connectionString);
+    const meter = meterDatabaseStatements(freshDb, ctx.connectionString);
+    try {
+      const boardApp = routeAppWithActor(freshDb, boardActor as Express.Request["actor"]);
+      const svc = issueService(freshDb);
+      const baseExt = await svc.getBaseById(externalIssueId);
+      expect((baseExt as Record<string, unknown>)?.externalConversationState).toBeUndefined();
+
+      await request(boardApp)
+        .post(`/api/issues/${internalIssueId}/comments`)
+        .send({ body: "Warmup board comment" })
+        .expect(201);
+
+      meter.startLog();
+      const extBefore = meter.read();
+      const extRes = await request(boardApp)
+        .post(`/api/issues/${externalIssueId}/comments`)
+        .send({ body: "Please adjust the external thread response" })
+        .expect(201);
+      const extAfter = meter.read();
+      const extLog = meter.stopLog();
+
+      expect(extRes.status).toBe(201);
+      expect(extAfter.statements - extBefore.statements).toBeGreaterThan(0);
+      expect(extAfter.waits - extBefore.waits).toBeGreaterThan(0);
+      const extSql = extLog.map((entry) => entry.sql);
+      expect(extSql.some((s) => s.includes("chat_conversations"))).toBe(true);
+      expect(extSql.some((s) => s.includes('left join "agents"'))).toBe(false);
+
+      await vi.waitFor(async () => {
+        const [wakeRun] = await freshDb
+          .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.companyId, companyId),
+              eq(heartbeatRuns.agentId, agentId),
+            ),
+          )
+          .orderBy(desc(heartbeatRuns.createdAt))
+          .limit(1);
+        expect(wakeRun?.contextSnapshot).toMatchObject({
+          issueId: externalIssueId,
+          taskKey: "EXT-1",
+        });
+      });
+
+      meter.startLog();
+      await request(boardApp)
+        .post(`/api/issues/${internalIssueId}/comments`)
+        .send({ body: "Please check internal goal" })
+        .expect(201);
+      const intLog = meter.stopLog();
+      expect(intLog.some((s) => s.sql.includes('left join "agents"'))).toBe(true);
     } finally {
       meter.uninstall();
       await freshDb.$client.end({ timeout: 1 });
