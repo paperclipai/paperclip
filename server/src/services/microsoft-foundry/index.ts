@@ -31,8 +31,11 @@ export {
 } from "./connection-resolver.js";
 
 export {
+  FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY,
   hydrateAzureFoundryEnvironmentConfigForPersistence,
   hydrateAzureFoundryLinkedConnectionConfig,
+  stampPersistedFoundryBindingAuthority,
+  stripClientFoundryBindingAuthority,
   type FoundryEnvironmentProbeAccessContext,
   type FoundryEnvironmentRuntimeContext,
 } from "./environment-hydration.js";

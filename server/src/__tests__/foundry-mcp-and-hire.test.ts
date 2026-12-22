@@ -2,7 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import express from "express";
 import request from "supertest";
 import { randomUUID } from "node:crypto";
-import { toolConnectionInstalls, type Db } from "@paperclipai/db";
+import {
+  environmentLeases,
+  environments,
+  sandboxCreationOperations,
+  toolConnectionInstalls,
+  type Db,
+} from "@paperclipai/db";
 import {
   isValidMicrosoftFoundryPortalUrl,
   sanitizeMicrosoftFoundryPortalUrl,
@@ -37,9 +43,11 @@ import {
 } from "../vendor/paperclip-runner/index.js";
 import {
   authorizeCompanyMicrosoftFoundryConnection,
+  FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY,
   hydrateAzureFoundryEnvironmentConfigForPersistence,
   hydrateAzureFoundryLinkedConnectionConfig,
   resolveCompanyMicrosoftFoundryConnection,
+  stampPersistedFoundryBindingAuthority,
 } from "../services/microsoft-foundry/index.js";
 import * as aiConnectionsModule from "../services/ai-connections.js";
 import * as authorizationModule from "../services/authorization.js";
@@ -252,16 +260,33 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
     ))!;
     expect(grant).not.toBeNull();
 
-    const decideMock = vi.fn(async (req: { resource: { issueId?: string } }) => {
-      if (req.resource.issueId === privateIssueA) {
-        return {
-          allowed: false,
-          reason: "deny_private_task",
-          explanation: "Private task is hidden from this agent",
-        };
-      }
-      return { allowed: true, reason: "allow" };
-    });
+    const blockedAssigneeId = randomUUID();
+    const decideMock = vi.fn(
+      async (req: {
+        action: string;
+        resource: { issueId?: string | null; assigneeAgentId?: string | null };
+      }) => {
+        if (req.resource.issueId === privateIssueA) {
+          return {
+            allowed: false,
+            reason: "deny_private_task",
+            explanation: "Private task is hidden from this agent",
+          };
+        }
+        if (
+          req.action === "tasks:assign" &&
+          req.resource.assigneeAgentId === blockedAssigneeId
+        ) {
+          return {
+            allowed: false,
+            reason: "deny_low_trust_assign",
+            explanation:
+              "Low-trust agent cannot assign subtasks outside its trust group",
+          };
+        }
+        return { allowed: true, reason: "allow" };
+      },
+    );
     vi.spyOn(authorizationModule, "authorizationService").mockReturnValue({
       decide: decideMock,
     } as never);
@@ -499,6 +524,213 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
         isPositivelyLowTrust: true,
       }),
     );
+
+    // 6. paperclip_create_subtask enforces tasks:assign and blocks unauthorized assigneeAgentId
+    createIssue.mockClear();
+    const blockedAssignSubtask = await executeFoundryMcpJsonRpc(mcpDb, grant, {
+      jsonrpc: "2.0",
+      id: 16,
+      method: "tools/call",
+      params: {
+        name: "paperclip_create_subtask",
+        arguments: {
+          title: "Escalate outside trust group",
+          assigneeAgentId: blockedAssigneeId,
+        },
+      },
+    });
+    expect(
+      (
+        blockedAssignSubtask.body as {
+          result: { isError: boolean; content: Array<{ text: string }> };
+        }
+      ).result.isError,
+    ).toBe(true);
+    expect(
+      (
+        blockedAssignSubtask.body as {
+          result: { content: Array<{ text: string }> };
+        }
+      ).result.content[0]?.text,
+    ).toContain("outside its trust group");
+    expect(createIssue).not.toHaveBeenCalled();
+
+    // 7. Read-only workMode ("ask" and "planning") filters out write tools in tools/list and blocks mutating tools/call
+    for (const roMode of ["ask", "planning"] as const) {
+      const roGrant = { ...grant, workMode: roMode };
+      const roToolsResp = await executeFoundryMcpJsonRpc(mcpDb, roGrant, {
+        jsonrpc: "2.0",
+        id: 17,
+        method: "tools/list",
+      });
+      const roToolNames = (
+        roToolsResp.body as { result: { tools: Array<{ name: string }> } }
+      ).result.tools.map((t) => t.name);
+      expect(roToolNames).toEqual([
+        "paperclip_get_task",
+        "paperclip_list_record_databases",
+        "paperclip_query_records",
+      ]);
+
+      for (const mutatingTool of [
+        { name: "paperclip_comment_on_task", arguments: { body: "mutate" } },
+        { name: "paperclip_update_task_status", arguments: { status: "done" } },
+        { name: "paperclip_create_subtask", arguments: { title: "child" } },
+        {
+          name: "paperclip_upsert_record",
+          arguments: { database: "ops/items", recordKey: "k1", title: "Row 1" },
+        },
+      ]) {
+        const deniedMutate = await executeFoundryMcpJsonRpc(mcpDb, roGrant, {
+          jsonrpc: "2.0",
+          id: 18,
+          method: "tools/call",
+          params: mutatingTool,
+        });
+        expect(
+          (
+            deniedMutate.body as {
+              result: { isError: boolean; content: Array<{ text: string }> };
+            }
+          ).result.isError,
+        ).toBe(true);
+        expect(
+          (
+            deniedMutate.body as {
+              result: { content: Array<{ text: string }> };
+            }
+          ).result.content[0]?.text,
+        ).toContain(`read-only "${roMode}" work mode`);
+      }
+    }
+
+    // 8. skill_test runs propagate keyScope={kind:"skill_test",issueId}, expose ONLY paperclip_get_task on own task, and block other tasks + writes
+    const skillTestDb = createMockMcpDb({
+      liveRuns: [
+        {
+          id: runId,
+          companyId: companyA,
+          agentId: agentA,
+          status: "running",
+          responsibleUserId: "user-1",
+          contextSnapshot: { paperclipSkillTest: true },
+        } as never,
+      ],
+    });
+    // Ensure mock DB includes contextSnapshot when authenticating
+    const skillTestSelectDb = {
+      select: () => ({
+        from: () => ({
+          innerJoin: () => ({
+            where: () => ({
+              limit: async () => [
+                {
+                  id: runId,
+                  companyId: companyA,
+                  agentId: agentA,
+                  status: "running",
+                  responsibleUserId: "user-1",
+                  contextSnapshot: { paperclipSkillTest: true },
+                  agentStatus: "active",
+                },
+              ],
+            }),
+          }),
+        }),
+      }),
+    } as unknown as Db;
+    void skillTestDb;
+
+    const skillTestGrant = (await authenticateFoundryRunMcpToken(
+      skillTestSelectDb,
+      runId,
+      `Bearer ${minted.token}`,
+    ))!;
+    expect(skillTestGrant.keyScope).toEqual({
+      kind: "skill_test",
+      issueId: issueA,
+    });
+
+    const skillTestToolsResp = await executeFoundryMcpJsonRpc(
+      mcpDb,
+      skillTestGrant,
+      {
+        jsonrpc: "2.0",
+        id: 19,
+        method: "tools/list",
+      },
+    );
+    expect(
+      (
+        skillTestToolsResp.body as {
+          result: { tools: Array<{ name: string }> };
+        }
+      ).result.tools.map((t) => t.name),
+    ).toEqual(["paperclip_get_task"]);
+
+    // Reading own harness task succeeds and forwards keyScope on AuthorizationActor
+    decideMock.mockClear();
+    const ownSkillTestRead = await executeFoundryMcpJsonRpc(
+      mcpDb,
+      skillTestGrant,
+      {
+        jsonrpc: "2.0",
+        id: 20,
+        method: "tools/call",
+        params: { name: "paperclip_get_task", arguments: {} },
+      },
+    );
+    expect(
+      (ownSkillTestRead.body as { result: { isError?: boolean } }).result
+        .isError,
+    ).toBeUndefined();
+    expect(decideMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        actor: expect.objectContaining({
+          keyScope: { kind: "skill_test", issueId: issueA },
+        }),
+      }),
+    );
+
+    // Reading another task in the same company or calling any write/record tool is blocked in skill_test
+    const foreignSkillTestRead = await executeFoundryMcpJsonRpc(
+      mcpDb,
+      skillTestGrant,
+      {
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: {
+          name: "paperclip_get_task",
+          arguments: { issueId: lockedIssueA },
+        },
+      },
+    );
+    expect(
+      (foreignSkillTestRead.body as { result: { isError: boolean } }).result
+        .isError,
+    ).toBe(true);
+
+    for (const forbiddenSkillTestTool of [
+      { name: "paperclip_comment_on_task", arguments: { body: "nope" } },
+      { name: "paperclip_update_task_status", arguments: { status: "done" } },
+      { name: "paperclip_create_subtask", arguments: { title: "nope" } },
+      { name: "paperclip_list_record_databases", arguments: {} },
+      {
+        name: "paperclip_upsert_record",
+        arguments: { database: "ops/items", recordKey: "k1", title: "Row" },
+      },
+    ]) {
+      const res = await executeFoundryMcpJsonRpc(mcpDb, skillTestGrant, {
+        jsonrpc: "2.0",
+        id: 22,
+        method: "tools/call",
+        params: forbiddenSkillTestTool,
+      });
+      expect(
+        (res.body as { result: { isError: boolean } }).result.isError,
+      ).toBe(true);
+    }
   });
 
   it("enforces strict grant ownership, active status, agent install permissions, and authoritative environment hydration", async () => {
@@ -722,11 +954,37 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
     grantSubjectUserId = "owner-user";
     installs = [];
     const validRunId = randomUUID();
-    const makePersonalRuntimeDb = (withLiveRun: boolean) => {
-      let nonJoinCall = 0;
-      return {
+    const savedEnvId = randomUUID();
+    const probeLeaseId = randomUUID();
+    const probeCreationOpId = randomUUID();
+    const syntheticProbeRunId = randomUUID();
+
+    // Verify client-supplied foundryConnectionBoundByUserId is always stripped and replaced with authenticated actorUserId
+    const stampedPersisted = stampPersistedFoundryBindingAuthority(
+      {
+        provider: "azure-foundry",
+        connectionId: connId,
+        [FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY]: "forged-other-user",
+      },
+      {
+        provider: "azure-foundry",
+        actorUserId: "owner-user",
+      },
+    );
+    expect(stampedPersisted[FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY]).toBe(
+      "owner-user",
+    );
+
+    const makePersistedRuntimeDb = (opts: {
+      withLiveRun?: boolean;
+      persistedEnv?: boolean;
+      persistedLease?: boolean;
+      persistedCreationOp?: boolean;
+      grantMode?: "personal" | "audience_org";
+    }) =>
+      ({
         select: () => ({
-          from: () => ({
+          from: (table: unknown) => ({
             innerJoin: () => ({
               where: async () => [
                 {
@@ -755,93 +1013,197 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
                       },
                     },
                   },
-                  grant: {
-                    id: grantId,
-                    companyId,
-                    connectionId: connId,
-                    kind: "user",
-                    subjectUserId: "owner-user",
-                    status: "active",
-                    credentialSecretRefs: [
-                      {
-                        secretId,
-                        configPath: "ai.credential",
-                        versionSelector: "latest",
-                      },
-                    ],
-                  },
+                  grant:
+                    opts.grantMode === "audience_org"
+                      ? {
+                          id: grantId,
+                          companyId,
+                          connectionId: connId,
+                          kind: "organization",
+                          subjectUserId: null,
+                          status: "active",
+                          credentialSecretRefs: [
+                            {
+                              secretId,
+                              configPath: "ai.credential",
+                              versionSelector: "latest",
+                            },
+                          ],
+                        }
+                      : {
+                          id: grantId,
+                          companyId,
+                          connectionId: connId,
+                          kind: "user",
+                          subjectUserId: "owner-user",
+                          status: "active",
+                          credentialSecretRefs: [
+                            {
+                              secretId,
+                              configPath: "ai.credential",
+                              versionSelector: "latest",
+                            },
+                          ],
+                        },
                 },
               ],
             }),
             where: () => {
-              nonJoinCall += 1;
-              const idx = nonJoinCall;
-              return Object.assign(Promise.resolve([] as unknown[]), {
+              const audienceRows =
+                opts.grantMode === "audience_org"
+                  ? [
+                      {
+                        grantId,
+                        subjectType: "user",
+                        subjectId: "owner-user",
+                      },
+                    ]
+                  : [];
+              return Object.assign(Promise.resolve(audienceRows as unknown[]), {
                 limit: async () => {
-                  // First .limit(1) in runtime/cleanup is heartbeatRuns lookup; second is companySecrets
-                  if (idx === 1) {
-                    return withLiveRun
+                  if (table === environments) {
+                    return opts.persistedEnv
                       ? [
                           {
-                            id: validRunId,
-                            responsibleUserId: "owner-user",
-                            agentId: null,
+                            id: savedEnvId,
+                            driver: "sandbox",
+                            config: stampedPersisted,
                           },
                         ]
                       : [];
                   }
-                  return [{ latestVersion: 1, aiSessionEpoch: 1 }];
+                  if (table === environmentLeases) {
+                    return opts.persistedLease
+                      ? [
+                          {
+                            id: probeLeaseId,
+                            companyId,
+                            environmentId: savedEnvId,
+                            metadata: stampedPersisted,
+                          },
+                        ]
+                      : [];
+                  }
+                  if (table === sandboxCreationOperations) {
+                    return opts.persistedCreationOp
+                      ? [
+                          {
+                            id: probeCreationOpId,
+                            companyId,
+                            config: stampedPersisted,
+                          },
+                        ]
+                      : [];
+                  }
+                  // heartbeatRuns or companySecrets
+                  if (opts.withLiveRun) {
+                    return [
+                      {
+                        id: validRunId,
+                        responsibleUserId: "owner-user",
+                        agentId: null,
+                        latestVersion: 1,
+                        aiSessionEpoch: 1,
+                      },
+                    ];
+                  }
+                  return [];
                 },
               });
             },
           }),
         }),
-      } as unknown as Db;
-    };
+      }) as unknown as Db;
 
-    // Anonymous runtime call without probeMode or valid heartbeatRunId fails closed
+    // 1. Unpersisted anonymous runtime call (neither saved DB row nor valid heartbeatRunId) fails closed (403)
     await expect(
       hydrateAzureFoundryLinkedConnectionConfig({
-        db: makePersonalRuntimeDb(false),
+        db: makePersistedRuntimeDb({}),
         companyId,
         provider: "azure-foundry",
         mode: "runtime",
-        runtimeContext: { consumerId: "env-1" },
+        runtimeContext: { consumerId: savedEnvId },
         config: { connectionId: connId },
       }),
     ).rejects.toThrow("not shared with the acting user");
 
-    // Authenticated saved-environment Test button (probeMode: true + actorUserId: "owner-user") succeeds
-    const savedProbeHydrated = await hydrateAzureFoundryLinkedConnectionConfig({
-      db: makePersonalRuntimeDb(false),
-      companyId,
-      provider: "azure-foundry",
-      mode: "runtime",
-      runtimeContext: {
-        consumerId: "env-1",
-        actorUserId: "owner-user",
-        probeMode: true,
-      },
-      config: { connectionId: connId },
-    });
-    expect(savedProbeHydrated.projectEndpoint).toBe(canonicalEndpoint);
-    expect(savedProbeHydrated.apiKey).toBe("resolved-entra-client-secret");
+    // 2. Saved persisted environment (POST /environments/:id/probe, qualifyAgentRunner, sandboxBinding) succeeds
+    // for BOTH personal connections bound by owner-user AND audience-scoped org connections without actorUserId/runId!
+    for (const grantMode of ["personal", "audience_org"] as const) {
+      const savedEnvHydrated = await hydrateAzureFoundryLinkedConnectionConfig({
+        db: makePersistedRuntimeDb({ persistedEnv: true, grantMode }),
+        companyId,
+        provider: "azure-foundry",
+        mode: "runtime",
+        runtimeContext: { consumerId: savedEnvId },
+        config: { connectionId: connId },
+      });
+      expect(savedEnvHydrated.projectEndpoint).toBe(canonicalEndpoint);
+      expect(savedEnvHydrated.apiKey).toBe("resolved-entra-client-secret");
+      expect(savedEnvHydrated).not.toHaveProperty(
+        FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY,
+      );
+    }
 
-    // Creation-recovery cleanup with operation.runId (heartbeatRunId) resolves owner-user and succeeds
-    const recoveryCleanupHydrated =
+    // 3. Probe-lease release & pending_cleanup reaper succeed via persisted environment_leases row even if environment changed
+    const probeLeaseCleanupHydrated =
       await hydrateAzureFoundryLinkedConnectionConfig({
-        db: makePersonalRuntimeDb(true),
+        db: makePersistedRuntimeDb({
+          persistedEnv: false,
+          persistedLease: true,
+        }),
         companyId,
         provider: "azure-foundry",
         mode: "cleanup",
         runtimeContext: {
           consumerId: "sandbox-cleanup",
-          heartbeatRunId: validRunId,
+          leaseId: probeLeaseId,
         },
         config: { connectionId: connId },
       });
-    expect(recoveryCleanupHydrated.projectEndpoint).toBe(canonicalEndpoint);
-    expect(recoveryCleanupHydrated.apiKey).toBe("resolved-entra-client-secret");
+    expect(probeLeaseCleanupHydrated.projectEndpoint).toBe(canonicalEndpoint);
+    expect(probeLeaseCleanupHydrated.apiKey).toBe(
+      "resolved-entra-client-secret",
+    );
+
+    // 4. Ad-hoc probe sandbox creation-recovery cleanup (synthetic operation.runId + persisted creationOperationId) succeeds
+    const probeCreationRecoveryHydrated =
+      await hydrateAzureFoundryLinkedConnectionConfig({
+        db: makePersistedRuntimeDb({
+          withLiveRun: false,
+          persistedCreationOp: true,
+        }),
+        companyId,
+        provider: "azure-foundry",
+        mode: "cleanup",
+        runtimeContext: {
+          consumerId: "sandbox-cleanup",
+          heartbeatRunId: syntheticProbeRunId,
+          creationOperationId: probeCreationOpId,
+        },
+        config: { connectionId: connId },
+      });
+    expect(probeCreationRecoveryHydrated.projectEndpoint).toBe(
+      canonicalEndpoint,
+    );
+    expect(probeCreationRecoveryHydrated.apiKey).toBe(
+      "resolved-entra-client-secret",
+    );
+
+    // 5. Live task-run execution / cleanup with verified heartbeatRunId resolves responsibleUserId and succeeds
+    const liveRunHydrated = await hydrateAzureFoundryLinkedConnectionConfig({
+      db: makePersistedRuntimeDb({ withLiveRun: true }),
+      companyId,
+      provider: "azure-foundry",
+      mode: "cleanup",
+      runtimeContext: {
+        consumerId: "sandbox-cleanup",
+        heartbeatRunId: validRunId,
+      },
+      config: { connectionId: connId },
+    });
+    expect(liveRunHydrated.projectEndpoint).toBe(canonicalEndpoint);
+    expect(liveRunHydrated.apiKey).toBe("resolved-entra-client-secret");
   });
 
   it("persists toolConnectionInstalls when hiring Foundry agents on agent-restricted shared or personal connections so runtime authorization succeeds", async () => {

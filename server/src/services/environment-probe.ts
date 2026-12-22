@@ -35,22 +35,10 @@ export function parseSandboxPlatformFacts(output: string): PlatformFacts {
     ...(libc === "glibc" ? { glibcVersion: version?.trim() ?? "unknown" } : {}) };
 }
 /** The immutable runner image or snapshot identity of a sandbox environment, or null. */
-export async function sandboxBinding(
-  db: Db,
-  environment: Environment,
-  companyId: string,
-  probeContext?: {
-    actorUserId?: string | null;
-    heartbeatRunId?: string | null;
-    probeMode?: boolean;
-  },
-) {
+export async function sandboxBinding(db: Db, environment: Environment, companyId: string) {
   const selectedTemplate: { value: SandboxTemplateIdentity } = { value: null };
   const parsed = await resolveEnvironmentDriverConfigForRuntime(db, companyId, environment, {
     applyCustomImageTemplate: true, readOnlyCustomImageTemplate: true,
-    actorUserId: probeContext?.actorUserId ?? null,
-    heartbeatRunId: probeContext?.heartbeatRunId ?? null,
-    probeMode: probeContext?.probeMode === true,
     onResolvedCustomImageTemplate: identity => { selectedTemplate.value = identity; },
   });
   if (parsed.driver !== "sandbox") return null;
@@ -90,9 +78,6 @@ export async function probeEnvironment(
     applyCustomImageTemplate?: boolean;
     acquireSandboxRuntimeLease?: boolean;
     assertCompanyBinding?: boolean;
-    actorUserId?: string | null;
-    heartbeatRunId?: string | null;
-    probeMode?: boolean;
   } = {},
 ): Promise<EnvironmentProbeResult> {
   const resolvedCompanyId = options.companyId ?? null;
@@ -106,9 +91,6 @@ export async function probeEnvironment(
       : resolvedCompanyId || options.applyCustomImageTemplate === true
       ? await resolveEnvironmentDriverConfigForRuntime(db, resolvedCompanyId, environment, {
           applyCustomImageTemplate: options.applyCustomImageTemplate === true,
-          actorUserId: options.actorUserId ?? null,
-          heartbeatRunId: options.heartbeatRunId ?? null,
-          probeMode: options.probeMode === true,
         })
       : parseEnvironmentDriverConfig(environment)
   );
@@ -140,8 +122,6 @@ export async function probeEnvironment(
 
       const runtime = environmentRuntimeService(db, {
         pluginWorkerManager: options.pluginWorkerManager,
-        probeActorUserId: options.actorUserId ?? null,
-        probeMode: options.probeMode === true,
       });
       const probeEnvironmentConfig = {
         ...environment,
@@ -183,11 +163,7 @@ export async function probeEnvironment(
           platformQualificationDiagnostic: "Platform qualification requires an immutable OCI image or a Daytona snapshot with a verified provider ID. Update the provider plugin and probe again, or select Legacy runner." };
         if ((isImmutableImage(metadata.image) && !metadata.snapshot) || metadata.snapshotIdentity) {
           try {
-            const binding = await sandboxBinding(db, environment, resolvedCompanyId, {
-              actorUserId: options.actorUserId ?? null,
-              heartbeatRunId: options.heartbeatRunId ?? null,
-              probeMode: options.probeMode === true,
-            });
+            const binding = await sandboxBinding(db, environment, resolvedCompanyId);
             const snapshotIdentity = binding && "snapshot" in binding ? readSnapshotIdentity(metadata.snapshotIdentity, binding.snapshot) : null;
             if (binding && (("image" in binding && metadata.image === binding.image && !metadata.snapshot)
               || (snapshotIdentity && metadata.snapshot === binding.snapshot && provider === "daytona"))) {

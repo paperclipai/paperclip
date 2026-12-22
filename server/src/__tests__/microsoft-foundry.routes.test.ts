@@ -1,7 +1,13 @@
 import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Db } from "@paperclipai/db";
+import {
+  agents,
+  companyMemberships,
+  toolConnectionInstalls,
+  toolConnections,
+  type Db,
+} from "@paperclipai/db";
 import { errorHandler } from "../middleware/error-handler.js";
 import { microsoftFoundryRoutes } from "../routes/microsoft-foundry.js";
 import { EntraTokenCache, MicrosoftFoundryClient } from "../services/microsoft-foundry/index.js";
@@ -31,10 +37,99 @@ const COMPANY_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const COMPANY_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const CONN_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 const GRANT_ID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+const AGENT_ID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+const ISSUE_ID = "ffffffff-ffff-4fff-8fff-ffffffffffff";
 const TENANT_ID = "11111111-1111-4111-8111-111111111111";
 const CLIENT_ID = "22222222-2222-4222-8222-222222222222";
 const PROJECT_ENDPOINT =
   "https://contoso-ai.services.ai.azure.com/api/projects/prod-project";
+
+function createRouteGuardDb(actor: Express.Request["actor"]): Db {
+  const boardMemberships =
+    actor.type === "board"
+      ? (actor.memberships ?? [])
+      : actor.type === "agent"
+        ? (actor.onBehalfOfMemberships ?? [])
+        : [];
+  const userId =
+    actor.type === "board"
+      ? (actor.userId ?? "user-1")
+      : actor.type === "agent"
+        ? (actor.onBehalfOfUserId ?? "user-1")
+        : "user-1";
+
+  const withQueryChain = (rows: unknown[]) =>
+    Object.assign(Promise.resolve(rows), {
+      limit: async () => rows,
+      orderBy: () =>
+        Object.assign(Promise.resolve(rows), { limit: async () => rows }),
+    });
+
+  return {
+    select: () => ({
+      from: (table: unknown) => ({
+        where: () => {
+          if (table === companyMemberships) {
+            const userMemberRows = boardMemberships.map((m) => ({
+              companyId: m.companyId,
+              principalType: "user",
+              principalId: userId,
+              membershipRole: m.membershipRole ?? "admin",
+              status: m.status ?? "active",
+            }));
+            const agentMemberRows =
+              actor.type === "agent" && actor.agentId && actor.companyId
+                ? [
+                    {
+                      companyId: actor.companyId,
+                      principalType: "agent",
+                      principalId: actor.agentId,
+                      membershipRole: "member",
+                      status: "active",
+                    },
+                  ]
+                : [];
+            return withQueryChain([...userMemberRows, ...agentMemberRows]);
+          }
+          if (table === agents) {
+            return withQueryChain(
+              actor.type === "agent" && actor.agentId && actor.companyId
+                ? [
+                    {
+                      id: actor.agentId,
+                      companyId: actor.companyId,
+                      status: "active",
+                      role: "general",
+                      permissions: {},
+                      metadata: null,
+                    },
+                  ]
+                : [],
+            );
+          }
+          if (table === toolConnections) {
+            return withQueryChain([
+              {
+                id: CONN_ID,
+                uid: CONN_ID,
+                companyId: COMPANY_A,
+                connectionPurpose: "ai",
+                credentialPolicy: "company_shared",
+                createdByUserId: "user-1",
+                config: { ai: { provider: "openai" } },
+                transportConfig: {},
+              },
+            ]);
+          }
+          if (table === toolConnectionInstalls) {
+            return withQueryChain([]);
+          }
+          return withQueryChain([]);
+        },
+      }),
+    }),
+  } as unknown as Db;
+}
 
 function buildApp(
   actor: Express.Request["actor"],
@@ -48,7 +143,7 @@ function buildApp(
   });
   app.use(
     "/api",
-    microsoftFoundryRoutes({} as Db, {
+    microsoftFoundryRoutes(createRouteGuardDb(actor), {
       ...(fetchImpl ? { fetch: fetchImpl } : {}),
       tokenCache: new EntraTokenCache({ fetch: fetchImpl }),
     }),
@@ -299,5 +394,96 @@ describe("microsoftFoundryRoutes", () => {
       `/api/companies/${COMPANY_B}/microsoft-foundry/connections/${CONN_ID}/models`,
     );
     expect(wrongCompanyRes.status).toBe(403);
+  });
+
+  it("rejects viewer members and skill_test / task_bridge scoped agent keys (403) across connections, models, agents, and preflight", async () => {
+    const fakeFetch = createFakeFoundryFetch();
+
+    const restrictedActors: Array<{
+      label: string;
+      actor: Express.Request["actor"];
+    }> = [
+      {
+        label: "viewer board member",
+        actor: boardActor([COMPANY_A], "viewer"),
+      },
+      {
+        label: "skill_test agent key",
+        actor: {
+          type: "agent",
+          agentId: AGENT_ID,
+          companyId: COMPANY_A,
+          source: "agent_key",
+          keyId: "key-skill-test",
+          keyScope: { kind: "skill_test", issueId: ISSUE_ID },
+          onBehalfOfUserId: "user-1",
+          onBehalfOfMemberships: [
+            {
+              companyId: COMPANY_A,
+              membershipRole: "admin",
+              status: "active",
+            },
+          ],
+        },
+      },
+      {
+        label: "task_bridge agent key",
+        actor: {
+          type: "agent",
+          agentId: AGENT_ID,
+          companyId: COMPANY_A,
+          source: "agent_key",
+          keyId: "key-task-bridge",
+          keyScope: {
+            kind: "task_bridge",
+            issueId: ISSUE_ID,
+            allowedAgentIds: [AGENT_ID],
+          } as never,
+          onBehalfOfUserId: "user-1",
+          onBehalfOfMemberships: [
+            {
+              companyId: COMPANY_A,
+              membershipRole: "admin",
+              status: "active",
+            },
+          ],
+        },
+      },
+    ];
+
+    for (const { actor } of restrictedActors) {
+      const app = buildApp(actor, fakeFetch);
+
+      const listRes = await request(app).get(
+        `/api/companies/${COMPANY_A}/microsoft-foundry/connections`,
+      );
+      expect(listRes.status).toBe(403);
+
+      const modelsRes = await request(app).get(
+        `/api/companies/${COMPANY_A}/microsoft-foundry/connections/${CONN_ID}/models`,
+      );
+      expect(modelsRes.status).toBe(403);
+
+      const agentsRes = await request(app).get(
+        `/api/companies/${COMPANY_A}/microsoft-foundry/connections/${CONN_ID}/agents`,
+      );
+      expect(agentsRes.status).toBe(403);
+
+      const preflightRes = await request(app)
+        .post(
+          `/api/companies/${COMPANY_A}/microsoft-foundry/connections/preflight`,
+        )
+        .send({
+          config: {
+            projectEndpoint: PROJECT_ENDPOINT,
+            authMode: "api_key",
+          },
+          credential: "key",
+        });
+      expect(preflightRes.status).toBe(403);
+    }
+
+    expect(listConnectionsMock).not.toHaveBeenCalled();
+    expect(resolveConnectionMock).not.toHaveBeenCalled();
   });
 });

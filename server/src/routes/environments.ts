@@ -442,6 +442,17 @@ export function environmentRoutes(
         environment = { ...environment, pluginDriver: { pluginKey, driverKey } };
       }
     }
+    if (
+      environment.config &&
+      Object.prototype.hasOwnProperty.call(
+        environment.config,
+        "foundryConnectionBoundByUserId",
+      )
+    ) {
+      const { foundryConnectionBoundByUserId: _boundBy, ...cleanConfig } =
+        environment.config;
+      environment = { ...environment, config: cleanConfig };
+    }
     if (environment.metadata) {
       const { [SANDBOX_PLATFORM_PROBE_METADATA_KEY]: _probe, ...metadata } = environment.metadata;
       environment = { ...environment, metadata };
@@ -1101,7 +1112,12 @@ export function environmentRoutes(
         config: req.body.config,
         actor: {
           agentId: actor.agentId,
-          userId: actor.actorType === "user" ? actor.actorId : null,
+          userId:
+            actor.actorType === "user"
+              ? actor.actorId
+              : req.actor.type === "agent"
+                ? (req.actor.onBehalfOfUserId ?? null)
+                : null,
         },
         pluginWorkerManager: options.pluginWorkerManager,
       }),
@@ -1229,13 +1245,16 @@ export function environmentRoutes(
       req.body.config !== undefined || req.body.driver !== undefined || req.body.envVars !== undefined
         ? await resolveEnvironmentSecretContextCompanyId(req, existing.id, { required: true })
         : null;
+    const existingConfigObj = parseObject(existing.config);
+    const patchBodyConfig = parseObject(req.body.config);
+    delete patchBodyConfig.foundryConnectionBoundByUserId;
     const configSource =
       req.body.config !== undefined
         ? req.body.driver !== undefined && req.body.driver !== existing.driver
-          ? req.body.config
+          ? patchBodyConfig
           : {
-              ...parseObject(existing.config),
-              ...parseObject(req.body.config),
+              ...existingConfigObj,
+              ...patchBodyConfig,
             }
         : req.body.driver !== undefined && req.body.driver !== existing.driver
           ? {}
@@ -1260,9 +1279,15 @@ export function environmentRoutes(
               driver: nextDriver,
               secretProvider: getConfiguredSecretProvider(),
               config: configSource,
+              previousPersistedConfig: existingConfigObj,
               actor: {
                 agentId: actor.agentId,
-                userId: actor.actorType === "user" ? actor.actorId : null,
+                userId:
+                  actor.actorType === "user"
+                    ? actor.actorId
+                    : req.actor.type === "agent"
+                      ? (req.actor.onBehalfOfUserId ?? null)
+                      : null,
               },
               pluginWorkerManager: options.pluginWorkerManager,
             }),
@@ -1505,20 +1530,11 @@ export function environmentRoutes(
         );
       }
     }
-    const probeActorUserId =
-      actor.actorType === "user"
-        ? actor.actorId
-        : req.actor.type === "agent"
-          ? (req.actor.onBehalfOfUserId ?? null)
-          : null;
     const probe = await probeEnvironment(db, environment, {
       companyId: companyIdForProbe,
       pluginWorkerManager: options.pluginWorkerManager,
       applyCustomImageTemplate: environment.driver === "sandbox",
       acquireSandboxRuntimeLease: environment.driver === "sandbox",
-      actorUserId: probeActorUserId,
-      heartbeatRunId: actor.runId ?? null,
-      probeMode: true,
     });
     await logInstanceEnvironmentActivity({
       actor,
@@ -1569,12 +1585,6 @@ export function environmentRoutes(
         createdAt: new Date(),
         updatedAt: new Date(),
       };
-      const draftProbeActorUserId =
-        actor.actorType === "user"
-          ? actor.actorId
-          : req.actor.type === "agent"
-            ? (req.actor.onBehalfOfUserId ?? null)
-            : null;
       const probe = await probeEnvironment(db, environment, {
         companyId,
         pluginWorkerManager: options.pluginWorkerManager,
@@ -1582,9 +1592,6 @@ export function environmentRoutes(
           driver: req.body.driver,
           config: normalizedConfig,
         } as ParsedEnvironmentConfig,
-        actorUserId: draftProbeActorUserId,
-        heartbeatRunId: actor.runId ?? null,
-        probeMode: true,
       });
       await logInstanceEnvironmentActivity({
         actor,

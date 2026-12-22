@@ -1,245 +1,39 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Request } from "express";
 import { and, eq } from "drizzle-orm";
-import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { conflict, forbidden } from "../../errors.js";
-import { resolvePaperclipInstanceId } from "../../home-paths.js";
 import { logActivity } from "../activity-log.js";
-import {
-  authorizationService,
-  type AuthorizationActor,
-} from "../authorization.js";
+import { authorizationService } from "../authorization.js";
 import { issueService } from "../issues.js";
 import { recordsService } from "../records.js";
 import {
   resolveRecordServiceActor,
   type RecordServiceActor,
 } from "../records/common.js";
+import {
+  assertFoundryMcpToolAllowedForGrant,
+  authenticateFoundryRunMcpToken,
+  buildFoundryAgentAuthActor,
+  clearAllFoundryRunMcpTokensForTest,
+  effectiveFoundryGrantKeyScope,
+  filterFoundryMcpToolsForGrant,
+  mintFoundryRunMcpToken,
+  revokeFoundryRunMcpTokensForRun,
+  type FoundryRunMcpGrant,
+  type MintedFoundryRunMcpToken,
+} from "./foundry-mcp-auth.js";
 
-export interface FoundryRunMcpGrant {
-  runId: string;
-  companyId: string;
-  agentId: string;
-  issueId: string;
-  responsibleUserId: string | null;
-}
-
-export interface MintedFoundryRunMcpToken {
-  token: string;
-  urlPath: string;
-}
-
-interface FoundryRunMcpTokenClaims {
-  v: 1;
-  runId: string;
-  companyId: string;
-  agentId: string;
-  issueId: string;
-  iat: number;
-}
-
-const UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const FOUNDRY_MCP_SIGNING_DOMAIN = "paperclip.foundry-run-mcp.v1";
-const MAX_LOCAL_REVOKED_RUNS = 4096;
-const EPHEMERAL_TEST_SECRET = randomBytes(32).toString("hex");
-const REVOKED_RUN_IDS = new Set<string>();
-
-function resolveFoundryMcpMasterSecret(): string | null {
-  const configured =
-    process.env.PAPERCLIP_AGENT_JWT_SECRET?.trim() ||
-    process.env.BETTER_AUTH_SECRET?.trim();
-  if (configured) return configured;
-  if (process.env.NODE_ENV === "test" || process.env.VITEST) {
-    return EPHEMERAL_TEST_SECRET;
-  }
-  return null;
-}
-
-function deriveFoundryRunSigningKey(
-  masterSecret: string,
-  companyId: string,
-  instanceId: string,
-): Buffer {
-  return createHmac("sha256", masterSecret)
-    .update(`${FOUNDRY_MCP_SIGNING_DOMAIN}:${instanceId}:${companyId}`)
-    .digest();
-}
-
-function signClaimsPayload(
-  signingKey: Buffer,
-  payloadBase64Url: string,
-): string {
-  return createHmac("sha256", signingKey)
-    .update(payloadBase64Url, "utf8")
-    .digest("base64url");
-}
-
-function safeCompareStrings(left: string, right: string): boolean {
-  const leftBuf = Buffer.from(left, "utf8");
-  const rightBuf = Buffer.from(right, "utf8");
-  if (leftBuf.length === 0 || leftBuf.length !== rightBuf.length) {
-    return false;
-  }
-  return timingSafeEqual(leftBuf, rightBuf);
-}
-
-export function mintFoundryRunMcpToken(input: {
-  runId: string;
-  companyId: string;
-  agentId: string;
-  issueId: string;
-  nowMs?: number;
-}): MintedFoundryRunMcpToken {
-  const masterSecret = resolveFoundryMcpMasterSecret();
-  if (!masterSecret) {
-    throw new Error(
-      "Foundry run MCP requires PAPERCLIP_AGENT_JWT_SECRET or BETTER_AUTH_SECRET",
-    );
-  }
-  REVOKED_RUN_IDS.delete(input.runId);
-  const claims: FoundryRunMcpTokenClaims = {
-    v: 1,
-    runId: input.runId,
-    companyId: input.companyId,
-    agentId: input.agentId,
-    issueId: input.issueId,
-    iat: input.nowMs ?? Date.now(),
-  };
-  const payloadB64 = Buffer.from(JSON.stringify(claims), "utf8").toString(
-    "base64url",
-  );
-  const signingKey = deriveFoundryRunSigningKey(
-    masterSecret,
-    input.companyId,
-    resolvePaperclipInstanceId(),
-  );
-  const sigB64 = signClaimsPayload(signingKey, payloadB64);
-  return {
-    token: `${payloadB64}.${sigB64}`,
-    urlPath: `/api/mcp/foundry-runs/${input.runId}`,
-  };
-}
-
-export function revokeFoundryRunMcpTokensForRun(runId: string): number {
-  if (REVOKED_RUN_IDS.has(runId)) return 0;
-  if (REVOKED_RUN_IDS.size >= MAX_LOCAL_REVOKED_RUNS) {
-    const oldest = REVOKED_RUN_IDS.values().next().value;
-    if (oldest !== undefined) REVOKED_RUN_IDS.delete(oldest);
-  }
-  REVOKED_RUN_IDS.add(runId);
-  return 1;
-}
-
-export function clearAllFoundryRunMcpTokensForTest(): void {
-  REVOKED_RUN_IDS.clear();
-}
-
-export async function authenticateFoundryRunMcpToken(
-  db: Db,
-  pathRunId: string | undefined,
-  authorizationHeader: string | undefined,
-): Promise<FoundryRunMcpGrant | null> {
-  if (!pathRunId || !UUID_RE.test(pathRunId) || !authorizationHeader) {
-    return null;
-  }
-  const masterSecret = resolveFoundryMcpMasterSecret();
-  if (!masterSecret) return null;
-
-  const match = /^Bearer\s+(.+)$/i.exec(authorizationHeader.trim());
-  if (!match) return null;
-  const bearerToken = match[1]!.trim();
-  const parts = bearerToken.split(".");
-  if (parts.length !== 2) return null;
-  const [payloadB64, sigB64] = parts as [string, string];
-  if (!payloadB64 || !sigB64) return null;
-
-  let parsed: Partial<FoundryRunMcpTokenClaims>;
-  try {
-    parsed = JSON.parse(
-      Buffer.from(payloadB64, "base64url").toString("utf8"),
-    ) as Partial<FoundryRunMcpTokenClaims>;
-  } catch {
-    return null;
-  }
-
-  if (
-    parsed.v !== 1 ||
-    typeof parsed.runId !== "string" ||
-    parsed.runId !== pathRunId ||
-    typeof parsed.companyId !== "string" ||
-    !UUID_RE.test(parsed.companyId) ||
-    typeof parsed.agentId !== "string" ||
-    !UUID_RE.test(parsed.agentId) ||
-    typeof parsed.issueId !== "string" ||
-    !UUID_RE.test(parsed.issueId)
-  ) {
-    return null;
-  }
-
-  if (REVOKED_RUN_IDS.has(parsed.runId)) {
-    return null;
-  }
-
-  const signingKey = deriveFoundryRunSigningKey(
-    masterSecret,
-    parsed.companyId,
-    resolvePaperclipInstanceId(),
-  );
-  const expectedSig = signClaimsPayload(signingKey, payloadB64);
-  if (!safeCompareStrings(sigB64, expectedSig)) {
-    return null;
-  }
-
-  const [liveRun] = await db
-    .select({
-      id: heartbeatRuns.id,
-      companyId: heartbeatRuns.companyId,
-      agentId: heartbeatRuns.agentId,
-      status: heartbeatRuns.status,
-      responsibleUserId: heartbeatRuns.responsibleUserId,
-      agentStatus: agents.status,
-    })
-    .from(heartbeatRuns)
-    .innerJoin(
-      agents,
-      and(
-        eq(agents.id, heartbeatRuns.agentId),
-        eq(agents.companyId, heartbeatRuns.companyId),
-      ),
-    )
-    .where(
-      and(
-        eq(heartbeatRuns.id, parsed.runId),
-        eq(heartbeatRuns.companyId, parsed.companyId),
-        eq(heartbeatRuns.agentId, parsed.agentId),
-      ),
-    )
-    .limit(1);
-
-  if (
-    !liveRun ||
-    liveRun.id !== parsed.runId ||
-    liveRun.companyId !== parsed.companyId ||
-    liveRun.agentId !== parsed.agentId ||
-    liveRun.status !== "running" ||
-    liveRun.agentStatus === "terminated" ||
-    liveRun.agentStatus === "archived"
-  ) {
-    return null;
-  }
-
-  return {
-    runId: parsed.runId,
-    companyId: parsed.companyId,
-    agentId: parsed.agentId,
-    issueId: parsed.issueId,
-    responsibleUserId:
-      liveRun.responsibleUserId === "local-board"
-        ? null
-        : (liveRun.responsibleUserId ?? null),
-  };
-}
+export {
+  assertFoundryMcpToolAllowedForGrant,
+  authenticateFoundryRunMcpToken,
+  buildFoundryAgentAuthActor,
+  clearAllFoundryRunMcpTokensForTest,
+  filterFoundryMcpToolsForGrant,
+  mintFoundryRunMcpToken,
+  revokeFoundryRunMcpTokensForRun,
+  type FoundryRunMcpGrant,
+  type MintedFoundryRunMcpToken,
+};
 
 export const FOUNDRY_MCP_TOOL_DEFINITIONS = [
   {
@@ -405,19 +199,6 @@ function asRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
-function buildFoundryAgentAuthActor(
-  grant: FoundryRunMcpGrant,
-): AuthorizationActor {
-  return {
-    type: "agent",
-    agentId: grant.agentId,
-    companyId: grant.companyId,
-    source: "agent_jwt",
-    runId: grant.runId,
-    onBehalfOfUserId: grant.responsibleUserId,
-  };
-}
-
 async function buildFoundryRecordActor(
   db: Db,
   grant: FoundryRunMcpGrant,
@@ -483,6 +264,41 @@ async function assertFoundryIssueAccess(
   }
 }
 
+async function assertFoundrySubtaskAssignAllowed(
+  db: Db,
+  grant: FoundryRunMcpGrant,
+  parent: { id: string; projectId?: string | null },
+  assigneeAgentId: string | null,
+): Promise<void> {
+  const scope = {
+    issueId: null,
+    projectId: parent.projectId ?? null,
+    parentIssueId: parent.id,
+    assigneeAgentId,
+    assigneeUserId: null,
+  };
+  const decision = await authorizationService(db).decide({
+    actor: buildFoundryAgentAuthActor(grant),
+    action: "tasks:assign",
+    resource: {
+      type: "issue",
+      companyId: grant.companyId,
+      issueId: null,
+      projectId: parent.projectId ?? null,
+      parentIssueId: parent.id,
+      assigneeAgentId,
+      assigneeUserId: null,
+    },
+    scope,
+  });
+  if (!decision.allowed) {
+    throw forbidden(
+      decision.explanation ||
+        "Agent is not authorized to assign subtasks to the requested target.",
+    );
+  }
+}
+
 async function assertStatusChangeKeepsLiveRunBound(
   db: Db,
   grant: FoundryRunMcpGrant,
@@ -543,9 +359,20 @@ async function resolveCompanyIssueOrThrow(
     typeof requestedIssueRef === "string" && requestedIssueRef.trim().length > 0
       ? requestedIssueRef.trim()
       : grant.issueId;
+  const keyScope = effectiveFoundryGrantKeyScope(grant);
+  if (keyScope.kind === "skill_test" && targetRef !== keyScope.issueId) {
+    throw forbidden(
+      "Skill-test runs may only access their own harness task.",
+    );
+  }
   const issue = await issuesSvc.getById(targetRef);
   if (!issue || issue.companyId !== grant.companyId) {
     throw new Error("Task not found within this company scope");
+  }
+  if (keyScope.kind === "skill_test" && issue.id !== keyScope.issueId) {
+    throw forbidden(
+      "Skill-test runs may only access their own harness task.",
+    );
   }
   await assertFoundryIssueAccess(db, grant, issue, action);
   return issue;
@@ -557,6 +384,7 @@ export async function callFoundryMcpTool(
   name: string,
   rawArgs: unknown,
 ): Promise<unknown> {
+  assertFoundryMcpToolAllowedForGrant(grant, name);
   const args = asRecord(rawArgs);
   const issuesSvc = issueService(db);
   const recordsSvc = recordsService(db);
@@ -632,6 +460,16 @@ export async function callFoundryMcpTool(
         grant.issueId,
         "issue:mutate",
       );
+      const assigneeAgentId =
+        typeof args.assigneeAgentId === "string" && args.assigneeAgentId.trim()
+          ? args.assigneeAgentId.trim()
+          : null;
+      await assertFoundrySubtaskAssignAllowed(
+        db,
+        grant,
+        parent,
+        assigneeAgentId,
+      );
       const priority =
         args.priority === "low" ||
         args.priority === "medium" ||
@@ -649,10 +487,7 @@ export async function callFoundryMcpTool(
         projectId: parent.projectId ?? null,
         createdByAgentId: grant.agentId,
         actorRunId: grant.runId,
-        ...(typeof args.assigneeAgentId === "string" &&
-        args.assigneeAgentId.trim()
-          ? { assigneeAgentId: args.assigneeAgentId.trim() }
-          : {}),
+        ...(assigneeAgentId ? { assigneeAgentId } : {}),
       });
       await logActivity(db, {
         companyId: grant.companyId,
@@ -859,7 +694,12 @@ export async function executeFoundryMcpJsonRpc(
       body: {
         jsonrpc: "2.0",
         id,
-        result: { tools: FOUNDRY_MCP_TOOL_DEFINITIONS },
+        result: {
+          tools: filterFoundryMcpToolsForGrant(
+            grant,
+            FOUNDRY_MCP_TOOL_DEFINITIONS,
+          ),
+        },
       },
     };
   }
@@ -896,6 +736,7 @@ export async function executeFoundryMcpJsonRpc(
   }
 
   try {
+    assertFoundryMcpToolAllowedForGrant(grant, toolName);
     const output = await callFoundryMcpTool(
       db,
       grant,

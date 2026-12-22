@@ -23,6 +23,10 @@ import {
   getActorInfo,
 } from "./authz.js";
 import { responsibleUserForAiRequest } from "./ai-connections.js";
+import {
+  connectionManagementGuard,
+  filterConnectionManagementRows,
+} from "./connection-management-authz.js";
 
 export interface MicrosoftFoundryRoutesOptions {
   fetch?: typeof fetch;
@@ -48,6 +52,18 @@ function isViewerForCompany(req: Request, companyId: string): boolean {
   );
 }
 
+function assertValidConnectionIdParam(
+  req: Request,
+  _res: unknown,
+  next: (err?: unknown) => void,
+): void {
+  if (!z.string().uuid().safeParse(req.params.connectionId).success) {
+    next(unprocessable("Invalid connection ID"));
+    return;
+  }
+  next();
+}
+
 function handleFoundryError(error: unknown): never {
   if (error instanceof MicrosoftFoundryClientError) {
     throw unprocessable(error.message, { code: error.code });
@@ -60,6 +76,7 @@ export function microsoftFoundryRoutes(
   options: MicrosoftFoundryRoutesOptions = {},
 ) {
   const router = Router();
+  const managementGuard = connectionManagementGuard(db, "ai");
   const clientOptions: MicrosoftFoundryClientOptions = {
     ...(options.fetch ? { fetch: options.fetch } : {}),
     ...(options.tokenCache ? { tokenCache: options.tokenCache } : {}),
@@ -73,6 +90,11 @@ export function microsoftFoundryRoutes(
 
   router.get(
     "/companies/:companyId/microsoft-foundry/connections",
+    managementGuard(
+      "connections:read",
+      "GET /companies/:companyId/microsoft-foundry/connections",
+      { personal: true },
+    ),
     async (req, res) => {
       const companyId = req.params.companyId as string;
       assertAuthenticated(req);
@@ -82,8 +104,13 @@ export function microsoftFoundryRoutes(
       if (!userId) {
         throw forbidden("A responsible user is required");
       }
+      if (isViewerForCompany(req, companyId)) {
+        throw forbidden(
+          "Viewers cannot list or manage Microsoft Foundry connections",
+        );
+      }
       res.setHeader("Cache-Control", "no-store");
-      const connections = (
+      const rawConnections = (
         await listCompanyMicrosoftFoundryConnections(db, {
           companyId,
           userId,
@@ -93,6 +120,13 @@ export function microsoftFoundryRoutes(
         ...conn,
         enabled: conn.status === "connected",
       }));
+      const connections = await filterConnectionManagementRows(
+        db,
+        req,
+        "connections:read",
+        rawConnections,
+        (conn) => ({ connectionId: conn.id }),
+      );
       res.json({ connections });
     },
   );
@@ -100,6 +134,11 @@ export function microsoftFoundryRoutes(
   router.post(
     "/companies/:companyId/microsoft-foundry/connections/preflight",
     validate(microsoftFoundryPreflightRequestSchema),
+    managementGuard(
+      "connections:configure",
+      "POST /companies/:companyId/microsoft-foundry/connections/preflight",
+      { personal: true },
+    ),
     async (req, res) => {
       const companyId = req.params.companyId as string;
       assertAuthenticated(req);
@@ -173,6 +212,12 @@ export function microsoftFoundryRoutes(
 
   router.get(
     "/companies/:companyId/microsoft-foundry/connections/:connectionId/models",
+    assertValidConnectionIdParam,
+    managementGuard(
+      "connections:read",
+      "GET /companies/:companyId/microsoft-foundry/connections/:connectionId/models",
+      { personal: true },
+    ),
     async (req, res) => {
       const companyId = req.params.companyId as string;
       assertAuthenticated(req);
@@ -182,14 +227,16 @@ export function microsoftFoundryRoutes(
       if (!userId) {
         throw forbidden("A responsible user is required");
       }
-      const connectionId = z.string().uuid().safeParse(req.params.connectionId);
-      if (!connectionId.success) {
-        throw unprocessable("Invalid connection ID");
+      if (isViewerForCompany(req, companyId)) {
+        throw forbidden(
+          "Viewers cannot discover models on Microsoft Foundry connections",
+        );
       }
+      const connectionId = z.string().uuid().parse(req.params.connectionId);
 
       const resolved = await resolveCompanyMicrosoftFoundryConnection(db, {
         companyId,
-        connectionId: connectionId.data,
+        connectionId,
         userId,
         clientOptions,
       });
@@ -211,6 +258,12 @@ export function microsoftFoundryRoutes(
 
   router.get(
     "/companies/:companyId/microsoft-foundry/connections/:connectionId/agents",
+    assertValidConnectionIdParam,
+    managementGuard(
+      "connections:read",
+      "GET /companies/:companyId/microsoft-foundry/connections/:connectionId/agents",
+      { personal: true },
+    ),
     async (req, res) => {
       const companyId = req.params.companyId as string;
       assertAuthenticated(req);
@@ -220,14 +273,16 @@ export function microsoftFoundryRoutes(
       if (!userId) {
         throw forbidden("A responsible user is required");
       }
-      const connectionId = z.string().uuid().safeParse(req.params.connectionId);
-      if (!connectionId.success) {
-        throw unprocessable("Invalid connection ID");
+      if (isViewerForCompany(req, companyId)) {
+        throw forbidden(
+          "Viewers cannot discover agents on Microsoft Foundry connections",
+        );
       }
+      const connectionId = z.string().uuid().parse(req.params.connectionId);
 
       const resolved = await resolveCompanyMicrosoftFoundryConnection(db, {
         companyId,
-        connectionId: connectionId.data,
+        connectionId,
         userId,
         clientOptions,
       });

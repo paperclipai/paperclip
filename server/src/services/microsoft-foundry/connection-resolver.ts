@@ -64,6 +64,17 @@ export interface AuthorizeMicrosoftFoundryConnectionInput {
    * fail closed when `userId` is null.
    */
   allowSystemSharedWithoutUser?: boolean;
+  /**
+   * Verified database binding recorded on a persisted `environments`,
+   * `environment_leases`, or `sandbox_creation_operations` row. Allows an
+   * active organization grant bound to that saved environment (even without a
+   * live request `userId`) or the active personal grant owned by the user who
+   * originally bound the connection (`boundByUserId`).
+   */
+  persistedEnvironmentBinding?: {
+    allowBoundOrganizationGrant: boolean;
+    boundByUserId?: string | null;
+  };
   allowLoopbackHttpForTest?: boolean;
 }
 
@@ -92,8 +103,25 @@ function canActorUseGrant(
   userId: string | null | undefined,
   audience: Array<{ subjectType: string; subjectId: string }>,
   allowSystemSharedWithoutUser = false,
+  persistedEnvironmentBinding?: {
+    allowBoundOrganizationGrant: boolean;
+    boundByUserId?: string | null;
+  },
 ): boolean {
   if (!userId) {
+    if (persistedEnvironmentBinding?.allowBoundOrganizationGrant) {
+      if (grant.kind === "organization") {
+        return true;
+      }
+      if (
+        grant.kind === "user" &&
+        typeof persistedEnvironmentBinding.boundByUserId === "string" &&
+        persistedEnvironmentBinding.boundByUserId.trim().length > 0 &&
+        grant.subjectUserId === persistedEnvironmentBinding.boundByUserId.trim()
+      ) {
+        return true;
+      }
+    }
     return (
       allowSystemSharedWithoutUser &&
       grant.kind === "organization" &&
@@ -330,6 +358,7 @@ export async function authorizeCompanyMicrosoftFoundryConnection(
       input.userId,
       audienceRows.filter((member) => member.grantId === grant.id),
       Boolean(input.allowSystemSharedWithoutUser),
+      input.persistedEnvironmentBinding,
     ),
   );
 
