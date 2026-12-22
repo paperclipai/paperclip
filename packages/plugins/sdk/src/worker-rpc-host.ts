@@ -145,6 +145,10 @@ import type {
   PluginDuplexChannelWriteParams,
   PluginDuplexChannelStopParams,
   PluginDuplexChannelCloseParams,
+  PluginWebhookBrokerSetBindingParams,
+  PluginWebhookBrokerLeaseEventsParams,
+  PluginWebhookBrokerAckEventsParams,
+  PluginChannelBrokerOperationParams,
   PluginAvailabilityNotice,
   PluginInvocationContext,
   WorkerToHostMethodName,
@@ -239,6 +243,45 @@ interface EventRegistration {
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
+
+const WEBHOOK_BROKER_RPC_METHODS = new Set([
+  "setWebhookBinding",
+  "leaseBrokerEvents",
+  "acknowledgeBrokerEvents",
+  "runChannelBrokerOperation",
+]);
+
+function webhookBrokerErrorData(err: unknown): Record<string, unknown> | undefined {
+  if (!err || typeof err !== "object") return undefined;
+  const rawData = (err as { data?: unknown }).data;
+  if (!rawData || typeof rawData !== "object" || Array.isArray(rawData)) return undefined;
+  const record = rawData as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  if (
+    typeof record.status === "number"
+    && Number.isSafeInteger(record.status)
+    && record.status >= 100
+    && record.status <= 599
+  ) {
+    out.status = record.status;
+  }
+  if (typeof record.brokerReason === "string" && record.brokerReason.length > 0 && record.brokerReason.length <= 120) {
+    out.brokerReason = record.brokerReason;
+  }
+  if (typeof record.brokerErrorCode === "string" && record.brokerErrorCode.length > 0 && record.brokerErrorCode.length <= 120) {
+    out.brokerErrorCode = record.brokerErrorCode;
+  }
+  if (typeof record.code === "string" && record.code.length > 0 && record.code.length <= 120) {
+    out.code = record.code;
+  }
+  if (
+    (typeof record.retryAt === "number" && Number.isFinite(record.retryAt) && record.retryAt > 0)
+    || (typeof record.retryAt === "string" && record.retryAt.length > 0 && record.retryAt.length <= 100)
+  ) {
+    out.retryAt = record.retryAt;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 /** Default timeout for worker→host RPC calls. */
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
@@ -1753,7 +1796,9 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
           : method === "environmentStopLease" ? environmentStopErrorData(err)
           : method === "environmentResumeLease" ? environmentResumeErrorData(err)
           : method === "environmentTask" ? taskError ?? environmentTaskErrorCodeData(err) ?? workspaceOperationErrorData(err)
-          : method === "workspaceOperation" || method === "workspacePrepare" ? workspaceOperationErrorData(err) : undefined));
+          : method === "workspaceOperation" || method === "workspacePrepare" ? workspaceOperationErrorData(err)
+          : WEBHOOK_BROKER_RPC_METHODS.has(method) ? webhookBrokerErrorData(err)
+          : undefined));
     } finally {
       done?.();
     }
@@ -1971,6 +2016,22 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       case "duplexChannelClose":
         return handleDuplexChannelClose(params as PluginDuplexChannelCloseParams);
 
+      case "setWebhookBinding":
+        if (!plugin.definition.onSetWebhookBinding) throw methodNotImplemented("setWebhookBinding");
+        return plugin.definition.onSetWebhookBinding(params as PluginWebhookBrokerSetBindingParams);
+
+      case "leaseBrokerEvents":
+        if (!plugin.definition.onLeaseBrokerEvents) throw methodNotImplemented("leaseBrokerEvents");
+        return plugin.definition.onLeaseBrokerEvents(params as PluginWebhookBrokerLeaseEventsParams);
+
+      case "acknowledgeBrokerEvents":
+        if (!plugin.definition.onAcknowledgeBrokerEvents) throw methodNotImplemented("acknowledgeBrokerEvents");
+        return plugin.definition.onAcknowledgeBrokerEvents(params as PluginWebhookBrokerAckEventsParams);
+
+      case "runChannelBrokerOperation":
+        if (!plugin.definition.onRunChannelBrokerOperation) throw methodNotImplemented("runChannelBrokerOperation");
+        return plugin.definition.onRunChannelBrokerOperation(params as PluginChannelBrokerOperationParams);
+
       default:
         throw Object.assign(
           new Error(`Unknown method: ${method}`),
@@ -2075,6 +2136,10 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     if (plugin.definition.onDuplexChannelWrite) supportedMethods.push("duplexChannelWrite");
     if (plugin.definition.onDuplexChannelStop) supportedMethods.push("duplexChannelStop");
     if (plugin.definition.onDuplexChannelClose) supportedMethods.push("duplexChannelClose");
+    if (plugin.definition.onSetWebhookBinding) supportedMethods.push("setWebhookBinding");
+    if (plugin.definition.onLeaseBrokerEvents) supportedMethods.push("leaseBrokerEvents");
+    if (plugin.definition.onAcknowledgeBrokerEvents) supportedMethods.push("acknowledgeBrokerEvents");
+    if (plugin.definition.onRunChannelBrokerOperation) supportedMethods.push("runChannelBrokerOperation");
 
     return { ok: true, supportedMethods };
   }

@@ -11,7 +11,11 @@ On Cloud, open **Settings → Experimental** and enable **Assistant connections
 Use **Agents → New agent → Invite external agent → Grok Bot** to set up the Bot.
 The first-company dashboard model wizard does not offer external agents. Name the agent
 and select its role and manager. Follow the connection instructions in Grok Bot.
-Approve the fixed Paperclip company and agent in the browser. Copy the one-use
+Approve the fixed Paperclip company and agent in the browser. Grok Bot needs
+ongoing access for future assignments. If the preview says the connection
+lasts only 15 minutes, restart OAuth in Grok Bot with both `paperclip:agent`
+and `offline_access`. Paperclip cannot extend an existing short-lived grant.
+Copy the one-use
 pairing code with **Copy code**; enter it only on the authorization page.
 Grok plugins are account-wide, so connecting a Bot does not isolate credentials
 between Bots on that Grok account.
@@ -83,7 +87,11 @@ that requires a file output.
 
 An assignment wake requests a Grok routine. The authenticated
 `paperclip_grok_ack_wake` receipt supplies `assignmentId` for a current offer.
-Read it with `paperclip_grok_read` and accept only an offered assignment.
+For a mailbox wake, set `includeAssignment` to true when the tool supports it.
+The authenticated response then includes the same authorized `assignment` as
+`paperclip_grok_read`, saving one tool call. The webhook carries only references.
+If only the ID is returned, use `paperclip_grok_read`. Accept offered work
+separately with `paperclip_grok_accept`.
 When `offerAvailable` is false, stop handling that wake. Older clients can still
 read the mailbox. Once the Bot accepts that work,
 Paperclip keeps new comments and asynchronous operation receipts durable without
@@ -100,7 +108,23 @@ ID or perform dependent work first. An unknown outcome requires reconciliation. 
 the Bot reads its inbox and current task history for queued feedback. Current
 assignment reads include these instructions, including for existing connections.
 
+For a request only to create or assign a task, pass the creation goal, title, and
+intended assignee as the intake prompt. Put the work instructions and deliverable
+file names in the new task's description. Keep work the user expects during the
+current turn in the intake prompt. The current intake tool gives this guidance to
+Grok even when its routine uses earlier setup wording.
+
+Once `paperclip_finish` or `paperclip_block` returns an accepted report, end the
+assignment with `paperclip_grok_finish`. Pass the report tool’s request ID as
+`reportRequestId` and a different, stable `requestId` for the finish. Paperclip
+looks up the exact saved report on that assignment and Runner validates it.
+Older clients can still pass the exact `completionReport` as `result` instead.
+If delivery is uncertain, check the finish request ID before retrying.
+
 ## Recovery and stop
+
+If work stalls, check the Grok Bot desktop app for pending approvals, especially
+during file uploads. Paperclip shows activity that the Bot has reported so far.
 
 Inspect a rejected delivery before using **Retry rejected delivery**. An uncertain
 outcome needs inspection and explicit recovery; it is never sent again automatically.

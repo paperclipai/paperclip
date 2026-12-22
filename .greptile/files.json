@@ -101,6 +101,15 @@
       ]
     },
     {
+      "path": "rules/ui-style-cost.mdc",
+      "description": "Review the scope and measured cost of styling across UI regions.",
+      "scope": [
+        "ui/src/**/*.css",
+        "ui/src/**/*.tsx",
+        "ui/src/**/*.ts"
+      ]
+    },
+    {
       "path": "rules/ui-render-cost.mdc",
       "description": "Render cost of UI components and hooks over large collections: no nested scans, stable memo dependencies, and realistic-size tests for changed large-collection paths.",
       "scope": [

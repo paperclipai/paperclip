@@ -1,9 +1,23 @@
 import { HttpError } from "../../../errors.js";
 import { generateKeyPairSync } from "node:crypto";
-import { chatEndpoints, chatPublications, chatSlackRegistrations, type Db } from "@paperclipai/db";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { chatEndpoints, chatPublications, chatSlackRegistrations, pluginCompanySettings, pluginConfig, plugins, type Db } from "@paperclipai/db";
+import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { afterEach, expect, it, vi } from "vitest";
+import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "../../bundled-plugins.js";
+import { distributionBundleDigest } from "../../distribution-plugin-catalog.js";
+import { MANAGED_CONFIG_ENV_KEY } from "../../managed-config.js";
 import { PaperclipCloudConnectorError } from "../../paperclip-cloud-connector.js";
-import { createSlackCloudEnrollment, stageSlackCloudEnrollmentIntent } from "./cloud-enrollment.js";
+import type { PluginWorkerManager } from "../../plugin-worker-manager.js";
+import {
+  createSlackCloudEnrollment,
+  reconcilePendingSlackCloudEnrollments,
+  registerSlackCloudEnrollmentOwner,
+  stageSlackCloudEnrollmentIntent,
+} from "./cloud-enrollment.js";
 import type { InternalSetupState } from "../runtime-types.js";
 import type { CredentialMutationLeaseGuard } from "../../chat-credential-mutation-lease.js";
 
@@ -226,4 +240,162 @@ it("wakes waiting form publications on attention and retirement transitions with
   f.connector.slackEventEnrollment.mockRejectedValueOnce(new PaperclipCloudConnectorError("denied", "CONNECTOR_REQUEST_FAILED", 403));
   await f.run(f.endpoint.id, undefined, f.lease);
   expect(f.update.mock.calls.some(([table]) => table === chatPublications)).toBe(true);
+});
+
+it("preserves a bounded retry deadline for a pending plugin-only slackCloudIntent when the broker identity probe transiently fails, then completes on recovery", async () => {
+  for (const key of ["BASE_URL", "INSTANCE_ID", "SIGN_PRIVATE_KEY", "SEAL_PRIVATE_KEY", "ENVIRONMENT"]) {
+    vi.stubEnv(`PAPERCLIP_CLOUD_CONNECTOR_${key}`, "");
+  }
+  const root = await mkdtemp(path.join(tmpdir(), "slack-enrollment-retry-"));
+  const catalogKey = "cloud-slack-broker";
+  const pluginKey = "paperclip.cloud-slack-broker";
+  try {
+    const dir = path.join(root, "distribution", catalogKey);
+    await mkdir(path.join(dir, "dist"), { recursive: true });
+    await writeFile(
+      path.join(dir, "package.json"),
+      JSON.stringify({ version: "1.0.0", paperclipPlugin: { manifest: "./dist/manifest.js", worker: "./dist/worker.js" } }),
+    );
+    await writeFile(path.join(dir, "dist/manifest.js"), "export default {};");
+    await writeFile(path.join(dir, "dist/worker.js"), "export {};");
+    await writeFile(
+      path.join(root, "distribution/catalog.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        plugins: [{ key: catalogKey, pluginKey, version: "1.0.0", directory: catalogKey, digest: distributionBundleDigest(dir) }],
+      }),
+    );
+
+    const companyId = "11111111-1111-4111-8111-111111111111";
+    const endpointId = "22222222-2222-4222-8222-222222222222";
+    const connectionId = "33333333-3333-4333-8333-333333333333";
+    let t = Date.parse("2099-08-15T00:00:00.000Z");
+
+    const pluginRow = {
+      id: "plug-slack-managed",
+      pluginKey,
+      status: "ready",
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: pluginKey,
+        description: "Slack broker",
+        author: "Tests",
+        categories: ["connector"],
+        capabilities: ["webhooks.broker.provide"],
+        webhookBroker: { channels: ["slack-events"] },
+        entrypoints: { worker: "dist/worker.js" },
+      } satisfies PaperclipPluginManifestV1,
+    };
+
+    const endpoint = {
+      id: endpointId,
+      companyId,
+      connectionId,
+      publicId: "p".repeat(43),
+      provider: "slack",
+      status: "active",
+      setup: {
+        runtimeGeneration: 1,
+        slackCloudIntent: {
+          version: 1,
+          id: "intent-retry-1",
+          subject: "user-1",
+          instanceId: "inst-slack-plugin",
+          companyId,
+          endpointId,
+          publicId: "p".repeat(43),
+          connectionId,
+          runtimeGeneration: 1,
+          active: true,
+          appId: "ATEST",
+          teamId: "TTEST",
+          attempts: 0,
+          nextAttemptAt: new Date(t).toISOString(),
+        },
+      } as InternalSetupState,
+    };
+
+    const db = {
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === plugins) return { where: () => ({ orderBy: async () => [pluginRow] }) };
+          if (table === pluginCompanySettings || table === pluginConfig) return { where: async () => [] };
+          if (table === chatEndpoints) {
+            const list = () => (endpoint.setup.slackCloudIntent ? [structuredClone(endpoint)] : []);
+            return {
+              where: () => Object.assign(Promise.resolve(list()), {
+                limit: async () => [structuredClone(endpoint)],
+                orderBy: () => Object.assign(Promise.resolve(list()), { limit: async (n: number) => list().slice(0, n) }),
+              }),
+            };
+          }
+          return { where: async () => [] };
+        },
+      }),
+    } as unknown as Db;
+
+    let probeCalls = 0;
+    const token = Symbol("slack-worker");
+    const workerManager = {
+      isRunning: (id: string) => id === pluginRow.id,
+      getWorker: (id: string) => id === pluginRow.id ? { pluginId: id, status: "running", processToken: token } : undefined,
+      call: vi.fn(async (_id: string, method: string) => {
+        if (method === "runChannelBrokerOperation") {
+          probeCalls += 1;
+          if (probeCalls === 1) {
+            throw new JsonRpcCallError({
+              code: PLUGIN_RPC_ERROR_CODES.TIMEOUT,
+              message: "transient identity probe timeout",
+            });
+          }
+          return { instanceId: "inst-slack-plugin", environment: "production" };
+        }
+        throw new Error(`unexpected ${method}`);
+      }),
+    } as unknown as PluginWorkerManager;
+
+    const env: NodeJS.ProcessEnv = {
+      [BUNDLED_CATALOG_ROOT_ENV_VAR]: root,
+      [MANAGED_CONFIG_ENV_KEY]: JSON.stringify({
+        v: 1,
+        mode: "cloud",
+        catalogVersion: "1",
+        features: {},
+        plugins: { autoInstall: [catalogKey] },
+      }),
+    };
+
+    const enrolledEndpoints: string[] = [];
+    const unregisterOwner = registerSlackCloudEnrollmentOwner(db, async (id) => {
+      enrolledEndpoints.push(id);
+      delete endpoint.setup.slackCloudIntent;
+    });
+    try {
+      // Pass 1: transient identity probe timeout MUST preserve a bounded retry deadline instead of returning null
+      const retryDeadline = await reconcilePendingSlackCloudEnrollments(db, new Date(t), { workerManager, env });
+      expect(probeCalls).toBe(1);
+      expect(enrolledEndpoints).toEqual([]);
+      expect(retryDeadline).not.toBeNull();
+      expect(retryDeadline!).toBeGreaterThan(t);
+      expect(retryDeadline!).toBeLessThanOrEqual(t + 60_000);
+
+      // Pass 2 at the retry deadline: probe recovers, owner runs and completes enrollment, then settles to null
+      t = retryDeadline!;
+      const settledDeadline = await reconcilePendingSlackCloudEnrollments(db, new Date(t), { workerManager, env });
+      expect(probeCalls).toBe(2);
+      expect(enrolledEndpoints).toEqual([endpointId]);
+      expect(settledDeadline).toBeNull();
+
+      // Pass 3 with no pending intent: idle (no extra probe, returns null)
+      const idleDeadline = await reconcilePendingSlackCloudEnrollments(db, new Date(t + 60_000), { workerManager, env });
+      expect(probeCalls).toBe(2);
+      expect(idleDeadline).toBeNull();
+    } finally {
+      unregisterOwner();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

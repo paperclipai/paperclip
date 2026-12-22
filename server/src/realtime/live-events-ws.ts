@@ -655,6 +655,17 @@ export function setupLiveEventsWebSocketServer(
       if (event.type === "external_object.updated") return { ...event, payload: { externalObjectId: payload.externalObjectId } };
       // Only the id: reading the checklist itself goes through the board-only API.
       if (event.type === "agent_setup_progress.updated") return { ...event, payload: { progressId: payload.progressId } };
+      // Safe, content-free provider budget notification; clients refetch their
+      // authorized AI connections/catalog state instead of trusting WS payloads.
+      if (event.type === "ai_provider.budget_exhausted") {
+        return {
+          ...event,
+          payload: {
+            ...(typeof payload.pluginKey === "string" ? { pluginKey: payload.pluginKey } : {}),
+            ...(typeof payload.agentId === "string" ? { agentId: payload.agentId } : {}),
+          },
+        };
+      }
       // Safe, content-free gate status notification (no private issue titles/ids);
       // the browser refetches `/api/companies/:companyId/cloud-inference/status`.
       if (event.type === "cloud_trial.status.updated") {

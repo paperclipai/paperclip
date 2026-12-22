@@ -4,7 +4,7 @@ import { and, asc, desc, eq, gt, inArray, isNull, isNotNull, lte, or, sql } from
 import { z } from "zod";
 import { companies, dotAgentBindings as bindings, dotRunnerAssignments as assignments,
   grokBotRoutines as routines, grokBotDispatches as dispatches, mcpOauthGrants, type Db } from "@paperclipai/db";
-import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotEnabled } from "../external-bot-authority.js";
+import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotEnabled, grokGrantAccessIsCurrent } from "../external-bot-authority.js";
 import { McpOAuthError, type McpPrincipal } from "../public-mcp/oauth.js";
 import { secretService } from "../secrets.js";
 import { scheduleAgentLifecycle } from "../agent-lifecycle.js";
@@ -95,7 +95,8 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
         eq(dispatches.routineRevision, routine.revision))).orderBy(desc(dispatches.createdAt)).limit(1);
     const [binding] = await db.select().from(bindings).where(and(eq(bindings.id, bindingId), eq(bindings.companyId, companyId),
       eq(bindings.agentId, agentId), eq(bindings.generation, routine.bindingGeneration), isNull(bindings.revokedAt)));
-    const [grant] = binding?.grantId ? await db.select().from(mcpOauthGrants).where(and(eq(mcpOauthGrants.id, binding.grantId), isNull(mcpOauthGrants.revokedAt))) : [];
+    const [grant] = binding?.grantId ? await db.select().from(mcpOauthGrants)
+      .where(and(eq(mcpOauthGrants.id, binding.grantId), isNull(mcpOauthGrants.revokedAt), grokGrantAccessIsCurrent)) : [];
     return { bindingId, botName: routine.botName, revision: routine.revision, configured: true,
       verified: !!routine.verifiedAt && !!binding && !!grant && binding.grantId === routine.verifiedGrantId,
       verifiedAt: routine.verifiedAt, lastContactAt: routine.lastContactAt,
