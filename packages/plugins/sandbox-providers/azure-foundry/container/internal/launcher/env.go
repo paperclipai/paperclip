@@ -1,0 +1,131 @@
+package launcher
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// PersistentHomeEnv returns environment variables that redirect user-space
+// package managers (npm, uv, pip, cargo, go, mise) into $HOME so every tool
+// installed by an agent survives Foundry Hosted Agents' rootfs resets across
+// idle scale-to-zero shutdowns.
+func PersistentHomeEnv(homeDir string) map[string]string {
+	home := strings.TrimSpace(homeDir)
+	if home == "" {
+		home = "/home/paperclip"
+	}
+	home = filepath.Clean(home)
+
+	localBin := filepath.Join(home, ".local", "bin")
+	npmGlobal := filepath.Join(home, ".npm-global")
+	npmGlobalBin := filepath.Join(npmGlobal, "bin")
+	cargoHome := filepath.Join(home, ".cargo")
+	cargoBin := filepath.Join(cargoHome, "bin")
+	goPath := filepath.Join(home, ".go")
+	goBin := filepath.Join(goPath, "bin")
+	uvTools := filepath.Join(home, ".local", "share", "uv", "tools")
+	uvCache := filepath.Join(home, ".cache", "uv")
+	miseData := filepath.Join(home, ".local", "share", "mise")
+	localRoot := filepath.Join(home, ".local")
+
+	basePath := os.Getenv("PATH")
+	if basePath == "" {
+		basePath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	}
+
+	prefixEntries := []string{localBin, npmGlobalBin, cargoBin, goBin}
+	pathParts := make([]string, 0, len(prefixEntries)+8)
+	seen := make(map[string]struct{}, 16)
+	for _, entry := range prefixEntries {
+		if _, ok := seen[entry]; !ok {
+			seen[entry] = struct{}{}
+			pathParts = append(pathParts, entry)
+		}
+	}
+	for _, entry := range strings.Split(basePath, string(os.PathListSeparator)) {
+		if entry == "" {
+			continue
+		}
+		if _, ok := seen[entry]; !ok {
+			seen[entry] = struct{}{}
+			pathParts = append(pathParts, entry)
+		}
+	}
+
+	return map[string]string{
+		"HOME":              home,
+		"PATH":              strings.Join(pathParts, string(os.PathListSeparator)),
+		"NPM_CONFIG_PREFIX": npmGlobal,
+		"UV_TOOL_DIR":       uvTools,
+		"UV_TOOL_BIN_DIR":   localBin,
+		"UV_CACHE_DIR":      uvCache,
+		"PIP_USER":          "1",
+		"PYTHONUSERBASE":    localRoot,
+		"CARGO_HOME":        cargoHome,
+		"GOPATH":            goPath,
+		"MISE_DATA_DIR":     miseData,
+		"XDG_CONFIG_HOME":   filepath.Join(home, ".config"),
+		"XDG_DATA_HOME":     filepath.Join(home, ".local", "share"),
+		"XDG_CACHE_HOME":    filepath.Join(home, ".cache"),
+	}
+}
+
+// EnsurePersistentHomeDirs creates the standard user-space directories under
+// $HOME so package managers and workspaces can write immediately without
+// failing on missing parent directories.
+func EnsurePersistentHomeDirs(homeDir string) error {
+	dirs := []string{
+		filepath.Join(homeDir, ".local", "bin"),
+		filepath.Join(homeDir, ".local", "share", "uv", "tools"),
+		filepath.Join(homeDir, ".local", "share", "mise"),
+		filepath.Join(homeDir, ".cache", "uv"),
+		filepath.Join(homeDir, ".config"),
+		filepath.Join(homeDir, ".npm-global", "bin"),
+		filepath.Join(homeDir, ".cargo", "bin"),
+		filepath.Join(homeDir, ".go", "bin"),
+		filepath.Join(homeDir, "workspaces"),
+		filepath.Join(homeDir, ".paperclip"),
+	}
+	for _, dir := range dirs {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	npmrcPath := filepath.Join(homeDir, ".npmrc")
+	if _, err := os.Stat(npmrcPath); os.IsNotExist(err) {
+		_ = os.WriteFile(npmrcPath, []byte("prefix="+filepath.Join(homeDir, ".npm-global")+"\n"), 0o644)
+	}
+	return nil
+}
+
+// MergeChildEnv constructs the complete env slice for child processes, layering
+// process env -> persistent $HOME defaults -> caller overrides while keeping
+// PATH anchored with $HOME user-space bins first.
+func MergeChildEnv(homeDir string, overrides map[string]string) []string {
+	merged := make(map[string]string, 64)
+	for _, pair := range os.Environ() {
+		if idx := strings.IndexByte(pair, '='); idx > 0 {
+			merged[pair[:idx]] = pair[idx+1:]
+		}
+	}
+	persistent := PersistentHomeEnv(homeDir)
+	for k, v := range persistent {
+		merged[k] = v
+	}
+	for k, v := range overrides {
+		if k == "" || strings.ContainsRune(k, 0) || strings.ContainsRune(v, 0) {
+			continue
+		}
+		if k == "PATH" && v != "" {
+			merged[k] = persistent["PATH"] + string(os.PathListSeparator) + v
+			continue
+		}
+		merged[k] = v
+	}
+	out := make([]string, 0, len(merged))
+	for k, v := range merged {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
