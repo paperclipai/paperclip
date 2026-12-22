@@ -2154,18 +2154,15 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     expect(statementsWithNine).toBeLessThanOrEqual(statementsWithThree + 2);
 
     // Unrelated tool search does not query ai_provider_defaults even with 9 saved AI connections.
-    const executedSql: string[] = [];
-    const origUnsafe = db.$client.unsafe;
-    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
-      if (typeof args[0] === "string") executedSql.push(args[0]);
-      return Reflect.apply(origUnsafe, this, args);
-    };
-    try {
-      await service.search(aiClaims, "linear");
-    } finally {
-      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
-    }
-    expect(executedSql.some((q) => q.includes('"ai_provider_defaults"'))).toBe(false);
+    // First prove recordingDb observes ai_provider_defaults on a matching AI search.
+    const recorder = recordingDb(db);
+    const recordedService = connectionIntentService(recorder.db);
+    await recordedService.search(aiClaims, "boundless");
+    expect(recorder.statements.some((q) => q.includes('"ai_provider_defaults"'))).toBe(true);
+    recorder.statements.length = 0;
+    await recordedService.search(aiClaims, "linear");
+    expect(recorder.statements.length).toBeGreaterThan(0);
+    expect(recorder.statements.some((q) => q.includes('"ai_provider_defaults"'))).toBe(false);
   });
 
   it("omits savedConnections when the calling agent lacks connections:read permission or active membership", async () => {

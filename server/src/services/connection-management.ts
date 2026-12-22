@@ -1,6 +1,7 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { authorizationCheckScopeActive, withFreshAuthorizationReads } from "./authorization-read-scope.js";
+import { inUuidArray } from "../database-id-filter.js";
 import { and, eq, inArray, or } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
 import { agents, agentApiKeys, companyMemberships, heartbeatRuns, runIdentityContexts, issues, projects, toolApplications, toolCatalogEntries, toolConnections, toolConnectionInstalls, toolProfiles, toolProfileEntries, toolProfileBindings, toolMcpGateways, aiConnectionPools, connectionGrants, routines, type Db } from "@paperclipai/db";
@@ -604,18 +605,18 @@ export function connectionManagementService(db: Db) {
         db
           .select()
           .from(toolConnections)
-          .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, uniqueIds))),
+          .where(and(eq(toolConnections.companyId, companyId), inUuidArray(toolConnections.id, uniqueIds))),
         db
           .select()
           .from(aiConnectionPools)
-          .where(inArray(aiConnectionPools.id, uniqueIds)),
+          .where(inUuidArray(aiConnectionPools.id, uniqueIds)),
         responsibleUserId
           ? db
             .select({ connectionId: connectionGrants.connectionId })
             .from(connectionGrants)
             .where(and(
               eq(connectionGrants.companyId, companyId),
-              inArray(connectionGrants.connectionId, uniqueIds),
+              inUuidArray(connectionGrants.connectionId, uniqueIds),
               eq(connectionGrants.status, "active"),
               eq(connectionGrants.kind, "user"),
               eq(connectionGrants.subjectUserId, responsibleUserId),
@@ -635,14 +636,14 @@ export function connectionManagementService(db: Db) {
           db
             .select()
             .from(toolConnections)
-            .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, missingMemberIds))),
+            .where(and(eq(toolConnections.companyId, companyId), inUuidArray(toolConnections.id, missingMemberIds))),
           responsibleUserId
             ? db
               .select({ connectionId: connectionGrants.connectionId })
               .from(connectionGrants)
               .where(and(
                 eq(connectionGrants.companyId, companyId),
-                inArray(connectionGrants.connectionId, missingMemberIds),
+                inUuidArray(connectionGrants.connectionId, missingMemberIds),
                 eq(connectionGrants.status, "active"),
                 eq(connectionGrants.kind, "user"),
                 eq(connectionGrants.subjectUserId, responsibleUserId),
