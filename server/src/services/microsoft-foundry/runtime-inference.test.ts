@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   companySecrets,
   connectionGrants,
+  environmentLeases,
   heartbeatRuns,
   toolConnections,
   type Db,
@@ -29,7 +30,7 @@ vi.mock("../retained-ai-credential-cleanup.js", () => ({
   retainAiCredentialCleanup: () => {},
 }));
 
-import { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
+import { prepareManagedAiRuntime, withManagedAiProbe } from "../ai-connection-runtime.js";
 
 const COMPANY_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const AGENT_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -502,6 +503,266 @@ describe("Microsoft Foundry AI inference runtime integration", () => {
       if (prevPublicUrl === undefined) delete process.env.PAPERCLIP_PUBLIC_URL;
       else process.env.PAPERCLIP_PUBLIC_URL = prevPublicUrl;
       await run3.cleanup();
+    }
+  });
+
+  it("gives remote withManagedAiProbe connection tests a reachable public proxy whose access ends across replicas when the probe ends", async () => {
+    const routing = aiProviderRoutingSchema.parse({
+      kind: "microsoft-foundry",
+      protocol: "responses",
+      auth: "bearer",
+      foundry: {
+        projectEndpoint: PROJECT_ENDPOINT,
+        authMode: "entra_service_principal",
+        tenantId: TENANT_ID,
+        clientId: CLIENT_ID,
+      },
+      models: [{ id: "gpt-5.4" }],
+    });
+
+    selectMock.mockResolvedValue({
+      connection: {
+        id: CONN_ID,
+        name: "Company Microsoft Foundry",
+        companyId: COMPANY_ID,
+        config: {
+          ai: {
+            provider: "openai",
+            method: "api_key",
+            routing,
+          },
+        },
+      },
+      grant: {
+        id: GRANT_ID,
+        companyId: COMPANY_ID,
+        connectionId: CONN_ID,
+        status: "active",
+        subjectUserId: null,
+        credentialSecretRefs: [
+          {
+            secretId: SECRET_ID,
+            configPath: "ai.credential",
+            versionSelector: "latest",
+          },
+        ],
+      },
+      attribution: {
+        connectionId: CONN_ID,
+        grantId: GRANT_ID,
+        provider: "openai",
+        method: "api_key",
+      },
+    });
+    runtimeCredentialMock.mockResolvedValue("super-secret-entra-sp-secret");
+
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      new Response(
+        JSON.stringify({
+          access_token: "entra-probe-bearer-token",
+          expires_in: 3600,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const upstreamFetchMock = vi.fn<typeof fetch>(async (_input, init) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get("authorization")).toBe("Bearer entra-probe-bearer-token");
+      return new Response(
+        JSON.stringify({ id: "resp_probe_ok", status: "completed" }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const liveLeases = new Map<
+      string,
+      { id: string; companyId: string; status: string; expiresAt: Date | null }
+    >();
+    const targetSandboxLeaseId = "12121212-1212-4212-8212-121212121212";
+    liveLeases.set(targetSandboxLeaseId, {
+      id: targetSandboxLeaseId,
+      companyId: COMPANY_ID,
+      status: "active",
+      expiresAt: new Date(Date.now() + 180_000),
+    });
+
+    const secretRow = {
+      refs: [{ secretId: SECRET_ID, configPath: "ai.credential", versionSelector: "latest" }],
+      status: "active",
+      epoch: 1,
+      version: 3,
+    };
+
+    const makeSharedDb = (): Db =>
+      ({
+        insert: (table: unknown) => ({
+          values: async (row: {
+            id: string;
+            companyId: string;
+            status: string;
+            expiresAt?: Date | null;
+          }) => {
+            if (table === environmentLeases) {
+              liveLeases.set(row.id, {
+                id: row.id,
+                companyId: row.companyId,
+                status: row.status,
+                expiresAt: row.expiresAt ?? null,
+              });
+            }
+          },
+        }),
+        delete: (table: unknown) => ({
+          where: async () => {
+            if (table === environmentLeases) {
+              for (const [key, val] of liveLeases.entries()) {
+                if (key !== targetSandboxLeaseId && val.companyId === COMPANY_ID) {
+                  liveLeases.delete(key);
+                }
+              }
+            }
+          },
+        }),
+        select: () => ({
+          from: (table: unknown) => ({
+            innerJoin: () => ({
+              where: () => {
+                const rows = [
+                  {
+                    connection: {
+                      id: CONN_ID,
+                      companyId: COMPANY_ID,
+                      name: "Company Microsoft Foundry",
+                      connectionPurpose: "ai",
+                      enabled: true,
+                      status: "active",
+                      healthStatus: "ok",
+                      config: {
+                        ai: { provider: "openai", method: "api_key", routing },
+                      },
+                    },
+                    grant: {
+                      id: GRANT_ID,
+                      companyId: COMPANY_ID,
+                      connectionId: CONN_ID,
+                      status: "active",
+                      subjectUserId: null,
+                      credentialSecretRefs: [
+                        {
+                          secretId: SECRET_ID,
+                          configPath: "ai.credential",
+                          versionSelector: "latest",
+                        },
+                      ],
+                    },
+                  },
+                ];
+                return Object.assign(Promise.resolve(rows), {
+                  for: async () => [secretRow],
+                });
+              },
+            }),
+            where: () => {
+              if (table === environmentLeases) {
+                const activeProbe = [...liveLeases.values()].find(
+                  (row) => row.id !== targetSandboxLeaseId,
+                );
+                return {
+                  limit: async () =>
+                    activeProbe
+                      ? [activeProbe]
+                      : liveLeases.has(targetSandboxLeaseId)
+                        ? []
+                        : [],
+                };
+              }
+              if (table === companySecrets) {
+                return Object.assign(
+                  Promise.resolve([{ epoch: 1, version: 3 }]),
+                  { for: async () => [secretRow] },
+                );
+              }
+              return Object.assign(Promise.resolve([secretRow]), {
+                for: async () => [secretRow],
+                limit: async () => [],
+              });
+            },
+          }),
+        }),
+      }) as unknown as Db;
+
+    const prevPublicUrl = process.env.PAPERCLIP_PUBLIC_URL;
+    process.env.PAPERCLIP_PUBLIC_URL = "https://paperclip.example.test";
+    try {
+      const replica2App = express();
+      replica2App.use(express.json());
+      replica2App.use(
+        foundryMcpRoutes(makeSharedDb(), {
+          foundryProxyTokenCache: new EntraTokenCache({ fetch: fetchMock }),
+          foundryProxyUpstreamFetch: upstreamFetchMock,
+        }),
+      );
+
+      // Test lease-less SSH remote executionTarget (no runId, no target leaseId, no explicit isRemoteTarget)
+      let capturedRemotePath = "";
+      let capturedApiKey = "";
+      await withManagedAiProbe(
+        makeSharedDb(),
+        {
+          companyId: COMPANY_ID,
+          agentId: AGENT_ID,
+          responsibleUserId: "user-1",
+          adapterType: "paperclip_runner",
+          binding: {
+            provider: "openai",
+            method: "api_key",
+            mode: "shared",
+            connectionId: CONN_ID,
+            grantId: GRANT_ID,
+          },
+          executionTarget: {
+            kind: "remote",
+            transport: "ssh",
+            remoteCwd: "/home/dev/work",
+            spec: { host: "ssh.example.test", port: 22, username: "dev" } as never,
+          },
+          foundryTokenCache: new EntraTokenCache({ fetch: fetchMock }),
+          foundryProxyUpstreamFetch: upstreamFetchMock,
+          config: {
+            provider: "opencode",
+            model: "gpt-5.4",
+          },
+        },
+        async (managed) => {
+          expect(managed.preparedForRemoteTarget).toBe(true);
+          const env = managed.config.env as Record<string, string>;
+          expect(env.PAPERCLIP_AI_PROVIDER_URL).toMatch(
+            /^https:\/\/paperclip\.example\.test\/api\/mcp\/foundry-inference\/[0-9a-f-]+\/openai\/v1$/,
+          );
+          capturedRemotePath = new URL(env.PAPERCLIP_AI_PROVIDER_URL!).pathname;
+          capturedApiKey = env.PAPERCLIP_AI_PROVIDER_KEY!;
+
+          // During the probe, another replica accepts and proxies the request!
+          const duringRes = await request(replica2App)
+            .post(`${capturedRemotePath}/responses`)
+            .set("Authorization", `Bearer ${capturedApiKey}`)
+            .send({ model: "gpt-5.4", input: "hello probe" });
+          expect(duringRes.status).toBe(200);
+        },
+      );
+
+      // Immediately after withManagedAiProbe ends, the probe lease row is deleted in DB,
+      // so another replica (with zero shared in-memory state) rejects the token with 401!
+      expect(upstreamFetchMock).toHaveBeenCalledTimes(1);
+      const afterRes = await request(replica2App)
+        .post(`${capturedRemotePath}/responses`)
+        .set("Authorization", `Bearer ${capturedApiKey}`)
+        .send({ model: "gpt-5.4", input: "replay after probe ended" });
+      expect(afterRes.status).toBe(401);
+      expect(upstreamFetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      if (prevPublicUrl === undefined) delete process.env.PAPERCLIP_PUBLIC_URL;
+      else process.env.PAPERCLIP_PUBLIC_URL = prevPublicUrl;
     }
   });
 });

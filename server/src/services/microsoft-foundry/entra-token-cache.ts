@@ -1,15 +1,5 @@
-import {
-  createHash,
-  createHmac,
-  randomBytes,
-  randomUUID,
-  timingSafeEqual,
-} from "node:crypto";
-import {
-  createServer,
-  type IncomingMessage,
-  type ServerResponse,
-} from "node:http";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import { Readable } from "node:stream";
 import { resolvePaperclipInstanceId } from "../../home-paths.js";
@@ -51,11 +41,7 @@ export interface CachedEntraToken {
 }
 
 export interface GetEntraTokenOptions {
-  /**
-   * Minimum remaining lifetime (in ms) required to return a cached token
-   * without awaiting a synchronous refresh. Capped at half the token's
-   * original lifetime so short-lived tokens never refresh on every call.
-   */
+  /** Minimum remaining lifetime (ms) before synchronous refresh (capped at half TTL). */
   minRemainingMs?: number;
 }
 
@@ -429,6 +415,8 @@ export interface RemoteFoundryProxyBinding {
   secretId: string | null;
   secretEpoch: number | null;
   runId?: string | null;
+  probeLeaseId?: string | null;
+  targetLeaseId?: string | null;
   ttlSeconds?: number;
 }
 
@@ -442,6 +430,8 @@ export interface FoundryInferenceProxyTokenClaims {
   secretEpoch: number | null;
   pathPrefix: "/openai/v1" | "/anthropic";
   runId?: string;
+  probeLeaseId?: string;
+  targetLeaseId?: string;
   exp: number;
 }
 
@@ -467,29 +457,19 @@ const PROXY_UUID_RE =
 const FOUNDRY_PROXY_SIGNING_DOMAIN = "paperclip.foundry-inference-proxy.v1";
 const FOUNDRY_PROXY_TOKEN_PREFIX = "pcfoundry_v1";
 const DEFAULT_REMOTE_PROXY_TTL_SECONDS = 24 * 60 * 60;
+const DEFAULT_REMOTE_PROBE_PROXY_TTL_SECONDS = 5 * 60;
 const MAX_LOCAL_REVOKED_PROXIES = 4096;
 const EPHEMERAL_PROXY_TEST_SECRET = randomBytes(32).toString("hex");
 const REVOKED_FOUNDRY_PROXY_IDS = new Set<string>();
 
 function resolveFoundryProxyMasterSecret(): string | null {
-  const configured =
-    process.env.PAPERCLIP_AGENT_JWT_SECRET?.trim() ||
-    process.env.BETTER_AUTH_SECRET?.trim();
+  const configured = process.env.PAPERCLIP_AGENT_JWT_SECRET?.trim() || process.env.BETTER_AUTH_SECRET?.trim();
   if (configured) return configured;
-  if (process.env.NODE_ENV === "test" || process.env.VITEST) {
-    return EPHEMERAL_PROXY_TEST_SECRET;
-  }
-  return null;
+  return process.env.NODE_ENV === "test" || process.env.VITEST ? EPHEMERAL_PROXY_TEST_SECRET : null;
 }
 
-function deriveFoundryProxySigningKey(
-  masterSecret: string,
-  companyId: string,
-  instanceId: string,
-): Buffer {
-  return createHmac("sha256", masterSecret)
-    .update(`${FOUNDRY_PROXY_SIGNING_DOMAIN}:${instanceId}:${companyId}`)
-    .digest();
+function deriveFoundryProxySigningKey(masterSecret: string, companyId: string, instanceId: string): Buffer {
+  return createHmac("sha256", masterSecret).update(`${FOUNDRY_PROXY_SIGNING_DOMAIN}:${instanceId}:${companyId}`).digest();
 }
 
 function signFoundryProxyClaims(
@@ -564,6 +544,13 @@ export function verifyFoundryProxyClaims(
     (parsed.pathPrefix !== "/openai/v1" && parsed.pathPrefix !== "/anthropic") ||
     (parsed.runId !== undefined &&
       (typeof parsed.runId !== "string" || !PROXY_UUID_RE.test(parsed.runId))) ||
+    (parsed.probeLeaseId !== undefined &&
+      (typeof parsed.probeLeaseId !== "string" ||
+        !PROXY_UUID_RE.test(parsed.probeLeaseId))) ||
+    (parsed.targetLeaseId !== undefined &&
+      (typeof parsed.targetLeaseId !== "string" ||
+        !PROXY_UUID_RE.test(parsed.targetLeaseId))) ||
+    (!parsed.runId && !parsed.probeLeaseId) ||
     typeof parsed.exp !== "number" ||
     !Number.isFinite(parsed.exp) ||
     parsed.exp <= Math.floor(nowMs / 1000)
@@ -878,7 +865,10 @@ export async function startFoundryEntraInferenceProxy(
       );
     }
     const nowSec = Math.floor(Date.now() / 1000);
-    const ttlSec = input.remoteBinding.ttlSeconds ?? DEFAULT_REMOTE_PROXY_TTL_SECONDS;
+    const defaultTtl = input.remoteBinding.runId
+      ? DEFAULT_REMOTE_PROXY_TTL_SECONDS
+      : DEFAULT_REMOTE_PROBE_PROXY_TTL_SECONDS;
+    const ttlSec = input.remoteBinding.ttlSeconds ?? defaultTtl;
     const signedToken = signFoundryProxyClaims({
       v: 1,
       proxyId,
@@ -889,6 +879,12 @@ export async function startFoundryEntraInferenceProxy(
       secretEpoch: input.remoteBinding.secretEpoch,
       pathPrefix: input.pathPrefix,
       ...(input.remoteBinding.runId ? { runId: input.remoteBinding.runId } : {}),
+      ...(input.remoteBinding.probeLeaseId
+        ? { probeLeaseId: input.remoteBinding.probeLeaseId }
+        : {}),
+      ...(input.remoteBinding.targetLeaseId
+        ? { targetLeaseId: input.remoteBinding.targetLeaseId }
+        : {}),
       exp: nowSec + ttlSec,
     });
     return {

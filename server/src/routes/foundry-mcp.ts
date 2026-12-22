@@ -5,6 +5,7 @@ import {
   agents,
   companySecrets,
   connectionGrants,
+  environmentLeases,
   heartbeatRuns,
   toolConnections,
   type Db,
@@ -87,6 +88,16 @@ async function handleStatelessRemoteFoundryInferenceProxy(
   }
   const relSubpath = normalizedPath.slice(claims.pathPrefix.length);
 
+  if (!claims.runId && !claims.probeLeaseId) {
+    writeJsonProxyError(
+      res,
+      401,
+      "Foundry inference proxy session has no active run or probe binding.",
+      "authentication_error",
+    );
+    return;
+  }
+
   if (claims.runId) {
     const [liveRun] = await db
       .select({
@@ -114,6 +125,47 @@ async function handleStatelessRemoteFoundryInferenceProxy(
         "authentication_error",
       );
       return;
+    }
+  }
+
+  if (claims.probeLeaseId) {
+    const leaseIdsToCheck = claims.targetLeaseId
+      ? [claims.probeLeaseId, claims.targetLeaseId]
+      : [claims.probeLeaseId];
+    for (const expectedLeaseId of leaseIdsToCheck) {
+      const [liveLease] = await db
+        .select({
+          id: environmentLeases.id,
+          companyId: environmentLeases.companyId,
+          status: environmentLeases.status,
+          expiresAt: environmentLeases.expiresAt,
+        })
+        .from(environmentLeases)
+        .where(
+          and(
+            eq(environmentLeases.id, expectedLeaseId),
+            eq(environmentLeases.companyId, claims.companyId),
+          ),
+        )
+        .limit(1);
+      const expiryMs =
+        liveLease?.expiresAt != null
+          ? new Date(liveLease.expiresAt).getTime()
+          : null;
+      if (
+        !liveLease ||
+        liveLease.companyId !== claims.companyId ||
+        liveLease.status !== "active" ||
+        (expiryMs !== null && (!Number.isFinite(expiryMs) || expiryMs <= nowMs))
+      ) {
+        writeJsonProxyError(
+          res,
+          401,
+          "Foundry inference proxy probe session is no longer active.",
+          "authentication_error",
+        );
+        return;
+      }
     }
   }
 

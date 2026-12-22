@@ -4,13 +4,13 @@ export { managedAiSessionFingerprintConfig } from "@paperclipai/adapter-utils/ma
 import { environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
 import type { ManagedAiCredentialWritebackBinding } from "./managed-ai-credential-writeback.js";
 import { OPENROUTER_ATTRIBUTION_HEADERS, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { HttpError, unprocessable } from "../errors.js";
 import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
-import { type Db, aiProviderDefaults, companySecrets, connectionGrants } from "@paperclipai/db";
+import { type Db, aiProviderDefaults, companySecrets, connectionGrants, environmentLeases } from "@paperclipai/db";
 import {
   AI_CONNECTION_CAPABILITIES,
   aiConnectionMetadataSchema,
@@ -282,6 +282,7 @@ export async function prepareManagedAiRuntime(
     pluginWorkerManager?: PluginWorkerManager;
     foundryTokenCache?: EntraTokenCache;
     foundryProxyUpstreamFetch?: typeof fetch;
+    executionTarget?: AdapterExecutionTarget | null;
     isRemoteTarget?: boolean;
     runId?: string | null;
     config: Record<string, unknown>;
@@ -591,7 +592,8 @@ export async function prepareManagedAiRuntime(
         harness === "claude_local"
           ? `${parsedFoundry.accountOrigin}/anthropic`
           : parsedFoundry.openAiBaseUrl;
-      const isRemoteTarget = Boolean(input.isRemoteTarget);
+      const isRemoteTarget =
+        input.isRemoteTarget ?? input.executionTarget?.kind === "remote";
       let publicServerBaseUrl: string | null = null;
       if (isRemoteTarget) {
         const serverRunEnv = await serverEnvironmentForRuns();
@@ -610,6 +612,42 @@ export async function prepareManagedAiRuntime(
           );
         }
       }
+      let probeLeaseId: string | null = null;
+      let releaseProbeLease: (() => Promise<void>) | undefined;
+      if (isRemoteTarget && !input.runId) {
+        probeLeaseId = randomUUID();
+        await db.insert(environmentLeases).values({
+          id: probeLeaseId,
+          companyId: input.companyId,
+          environmentId: null,
+          status: "active",
+          leasePolicy: "ephemeral",
+          provider: "foundry-ai-probe",
+          providerLeaseId: `foundry-probe:${probeLeaseId}`,
+          expiresAt: new Date(Date.now() + 5 * 60_000),
+        });
+        let probeLeaseDeleted = false;
+        const createdProbeLeaseId = probeLeaseId;
+        releaseProbeLease = async () => {
+          if (probeLeaseDeleted) return;
+          await db
+            .delete(environmentLeases)
+            .where(
+              and(
+                eq(environmentLeases.companyId, input.companyId),
+                eq(environmentLeases.id, createdProbeLeaseId),
+              ),
+            );
+          probeLeaseDeleted = true;
+        };
+        releaseFoundryProxy = releaseProbeLease;
+      }
+      const targetLeaseId =
+        input.executionTarget?.kind === "remote" &&
+        typeof input.executionTarget.leaseId === "string" &&
+        input.executionTarget.leaseId.trim().length > 0
+          ? input.executionTarget.leaseId.trim()
+          : null;
       try {
         const foundryProxy = await startFoundryEntraInferenceProxy({
           tokenCache,
@@ -633,10 +671,15 @@ export async function prepareManagedAiRuntime(
             secretId: credentialRef?.secretId ?? null,
             secretEpoch: freshness?.epoch ?? null,
             runId: input.runId ?? null,
+            probeLeaseId,
+            targetLeaseId,
           },
           upstreamFetch: input.foundryProxyUpstreamFetch,
         });
-        releaseFoundryProxy = foundryProxy.release;
+        releaseFoundryProxy = async () => {
+          await foundryProxy.release();
+          await releaseProbeLease?.();
+        };
         runtimeRoutingCredential = foundryProxy.apiKey;
         effectiveRouting = { ...effectiveRouting, baseUrl: foundryProxy.baseUrl };
       } catch (error) {
@@ -882,8 +925,12 @@ export async function prepareManagedAiRuntime(
       // The Google account a subscription grant signs in with; the Runner compares only its digest.
       ...(antigravitySubscription && selection.grant.providerTenant?.name ? { accountEmail: selection.grant.providerTenant.name } : {}),
       identity,
-      ...(input.isRemoteTarget !== undefined
-        ? { preparedForRemoteTarget: Boolean(input.isRemoteTarget) }
+      ...(input.isRemoteTarget !== undefined || input.executionTarget !== undefined
+        ? {
+            preparedForRemoteTarget: Boolean(
+              input.isRemoteTarget ?? input.executionTarget?.kind === "remote",
+            ),
+          }
         : {}),
       ...(input.runId !== undefined ? { boundRunId: input.runId } : {}),
       home,
