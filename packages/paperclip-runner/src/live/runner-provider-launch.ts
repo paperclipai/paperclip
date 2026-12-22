@@ -28,7 +28,7 @@ export interface RunnerProviderLaunchRequirements {
   includeCollaborationModeInstructions: boolean;
   settings: Pick<CapabilityRunnerdCodexTransportOptions,
     "acpxAgent" | "acpxMode" | "acpxPermissionMode" | "acpxPermissionModePinned" |
-    "piThinkingLevel" | "claudeEffort" | "grokEffort" | "grokDisableWebSearch" | "managedProfile" | "agentCoreProfile" | "opencodePermissionMode" | "disableCodexWebSearch" | "disableCodexProjectInstructions">;
+    "piThinkingLevel" | "claudeEffort" | "grokEffort" | "grokDisableWebSearch" | "managedProfile" | "agentCoreProfile" | "azureFoundryProfile" | "opencodePermissionMode" | "disableCodexWebSearch" | "disableCodexProjectInstructions">;
   instructions: string;
   runtimeContext: NativeRuntimeContextSnapshot | null;
 }
@@ -62,7 +62,7 @@ export function runnerProviderLaunchRequirements(
       acpxPermissionMode: options.acpxPermissionMode,
       acpxPermissionModePinned: options.acpxPermissionModePinned,
       piThinkingLevel: options.piThinkingLevel, claudeEffort: options.claudeEffort, grokEffort: options.grokEffort, grokDisableWebSearch: options.grokDisableWebSearch,
-      managedProfile: options.managedProfile, agentCoreProfile: options.agentCoreProfile,
+      managedProfile: options.managedProfile, agentCoreProfile: options.agentCoreProfile, azureFoundryProfile: options.azureFoundryProfile,
       opencodePermissionMode: options.opencodePermissionMode,
       ...(options.disableCodexWebSearch === true ? { disableCodexWebSearch: true } : {}),
       ...(options.disableCodexProjectInstructions === true ? { disableCodexProjectInstructions: true } : {}),
@@ -169,7 +169,8 @@ export function validatePreparedRunnerLaunch(
     return;
   }
   if (!requirements.runtimeContext && descriptor.runtimeContext != null) reject();
-  if (descriptor.kind !== requirements.provider || descriptor.model !== requirements.model) reject();
+  if (descriptor.kind !== requirements.provider) reject();
+  if (requirements.provider !== "azure_foundry" && descriptor.model !== requirements.model) reject();
   if (requirements.provider === "codex" && (descriptor.approvalPolicy !== requirements.approvalPolicy
     || Boolean(descriptor.readOnly) !== requirements.readOnly)) reject();
   if (requirements.provider === "codex" && (requirements.settings.disableCodexWebSearch === true
@@ -271,6 +272,7 @@ export function createRunnerProviderLaunch(
       : null;
   const managedProfile = settings.managedProfile;
   const agentCoreProfile = settings.agentCoreProfile;
+  const azureFoundryProfile = settings.azureFoundryProfile;
   if (provider === "claude_managed") {
     if (!managedProfile) {
       throw new Error(
@@ -292,6 +294,13 @@ export function createRunnerProviderLaunch(
     if (requestedModel !== agentCoreProfile.model) {
       throw new Error(
         "AWS AgentCore requested model does not match its qualified profile",
+      );
+    }
+  }
+  if (provider === "azure_foundry") {
+    if (!azureFoundryProfile) {
+      throw new Error(
+        "Azure Foundry runner transport requires an Azure Foundry agent profile",
       );
     }
   }
@@ -378,6 +387,22 @@ export function createRunnerProviderLaunch(
                   instructions: baseInstructions,
                   runtimeContext,
                 }
+              : provider === "azure_foundry"
+                ? {
+                    kind: "azure_foundry",
+                    profileId: azureFoundryProfile!.profileId,
+                    connectionId: azureFoundryProfile!.connectionId,
+                    projectEndpoint: azureFoundryProfile!.projectEndpoint,
+                    agentName: azureFoundryProfile!.agentName,
+                    ...(azureFoundryProfile!.agentVersion ? { agentVersion: azureFoundryProfile!.agentVersion } : {}),
+                    protocol: azureFoundryProfile!.protocol,
+                    ...(azureFoundryProfile!.foundryPortalUrl ? { foundryPortalUrl: azureFoundryProfile!.foundryPortalUrl } : {}),
+                    enablePaperclipMcp: azureFoundryProfile!.enablePaperclipMcp,
+                    maxEstimatedSessionCostUsd: azureFoundryProfile!.maxEstimatedSessionCostUsd,
+                    companyContextInstructions: azureFoundryProfile!.companyContextInstructions ?? "",
+                    instructions: baseInstructions,
+                    runtimeContext,
+                  }
               : {
                   kind: provider,
                   provider,

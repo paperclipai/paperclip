@@ -3174,6 +3174,7 @@ export function createHeartbeatRunPreparation(db: Db) {
         projectId: issues.projectId,
         projectWorkspaceId: issues.projectWorkspaceId,
         executionWorkspaceId: issues.executionWorkspaceId,
+        sourceTrust: issues.sourceTrust,
         executionWorkspacePreference: issues.executionWorkspacePreference,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeAdapterOverrides: issues.assigneeAdapterOverrides,
@@ -3311,10 +3312,11 @@ export function createHeartbeatRunPreparation(db: Db) {
   const getRoutineEnvForExecutionIssue = (
     companyId: string,
     issueContext: Parameters<typeof readRoutineExecutionEnvironment>[2],
-  ) => readRoutineExecutionEnvironment(db, companyId, issueContext);
+    reader: Pick<Db, "select"> = db,
+  ) => readRoutineExecutionEnvironment(reader, companyId, issueContext);
 
-  async function resolveCompanyDefaultResponsibleUserId(companyId: string) {
-    const company = await db
+  async function resolveCompanyDefaultResponsibleUserId(reader: Pick<Db, "select">, companyId: string) {
+    const company = await reader
       .select({ defaultResponsibleUserId: companies.defaultResponsibleUserId })
       .from(companies)
       .where(eq(companies.id, companyId))
@@ -3324,7 +3326,7 @@ export function createHeartbeatRunPreparation(db: Db) {
     );
     if (explicitDefault) return explicitDefault;
 
-    const owner = await db
+    const owner = await reader
       .select({ userId: companyMemberships.principalId })
       .from(companyMemberships)
       .where(
@@ -3340,7 +3342,7 @@ export function createHeartbeatRunPreparation(db: Db) {
       .then((rows) => rows[0] ?? null);
     if (owner?.userId) return owner.userId;
 
-    const firstUser = await db
+    const firstUser = await reader
       .select({ userId: companyMemberships.principalId })
       .from(companyMemberships)
       .where(
@@ -3357,11 +3359,12 @@ export function createHeartbeatRunPreparation(db: Db) {
   }
 
   async function resolveParentIssueResponsibleUserId(
+    reader: Pick<Db, "select">,
     companyId: string,
     parentId: string | null | undefined,
   ) {
     if (!parentId) return null;
-    const parent = await db
+    const parent = await reader
       .select({
         responsibleUserId: issues.responsibleUserId,
         createdByUserId: issues.createdByUserId,
@@ -3407,6 +3410,7 @@ export function createHeartbeatRunPreparation(db: Db) {
           >;
         }
     ),
+    reader: Pick<Db, "select"> = db,
   ) {
     const contextResponsibleUserId = readNonEmptyString(
       input.contextSnapshot.responsibleUserId,
@@ -3427,7 +3431,7 @@ export function createHeartbeatRunPreparation(db: Db) {
       messageIds.length &&
       !input.contextSnapshot.retryOfRunId
     ) {
-      const messages = await db
+      const messages = await reader
         .select({
           id: issueComments.id,
           authorUserId: issueComments.authorUserId,
@@ -3452,7 +3456,7 @@ export function createHeartbeatRunPreparation(db: Db) {
     }
     const retryOfRunId = readNonEmptyString(input.contextSnapshot.retryOfRunId);
     if (retryOfRunId) {
-      const [origin] = await db
+      const [origin] = await reader
         .select({ responsibleUserId: heartbeatRuns.responsibleUserId })
         .from(heartbeatRuns)
         .where(
@@ -3475,13 +3479,14 @@ export function createHeartbeatRunPreparation(db: Db) {
     if (input.issueContext?.responsibleUserId)
       return input.issueContext.responsibleUserId;
     const parentResponsibleUserId = await resolveParentIssueResponsibleUserId(
+      reader,
       input.companyId,
       input.issueContext?.parentId,
     );
     if (parentResponsibleUserId) return parentResponsibleUserId;
     if (!input.issueContext && requestedUserId) return requestedUserId;
     input.contextSnapshot.executionIdentityCause = "company_default";
-    return resolveCompanyDefaultResponsibleUserId(input.companyId);
+    return resolveCompanyDefaultResponsibleUserId(reader, input.companyId);
   }
 
   async function resolveResponsibleUserIdForRun(input: {

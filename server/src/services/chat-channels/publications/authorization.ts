@@ -147,7 +147,7 @@ export function createChatPublicationAuthorization(db: Db, options: PublicationA
                   eq(chatEndpointResources.id, conversation.resourceId),
                 ),
               )
-              .for("update")
+              .for("share")
               .then((rows) => rows[0] ?? null)
           : null;
       const attachmentFailureNoticeSuperseded =

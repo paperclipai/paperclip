@@ -30,6 +30,7 @@ import { runningProcesses } from "../adapters/index.ts";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { issueService } from "../services/issues.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { routineService } from "../services/routines.js";
 
 const mockAdapterExecute = vi.hoisted(() =>
@@ -435,6 +436,50 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
     }
     expect(mockAdapterExecute).toHaveBeenCalledTimes(runs.length);
   });
+
+  it.each([false, true])("attributes a chat wake without a second queue connection (isolated workspaces %s)", async (isolated) => {
+    const { companyId, agentId, ownerUserId } = await seedCompany();
+    await db.update(agents).set({ status: "paused", lifecycleState: "verifying" }).where(eq(agents.id, agentId));
+    const commenter = randomUUID();
+    await db.insert(authUsers).values({
+      id: commenter, name: "Chat author", email: commenter + "@example.test", createdAt: new Date(), updatedAt: new Date(),
+    });
+    await db.insert(companyMemberships).values({
+      companyId, principalType: "user", principalId: commenter, membershipRole: "member", status: "active",
+    });
+    const [issue] = await db.insert(issues).values({
+      companyId, title: "Chat admission", status: "in_review", conversationState: "waiting",
+      assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: commenter, responsibleUserId: ownerUserId,
+    }).returning();
+    const [message] = await db.insert(issueComments).values({
+      companyId, issueId: issue!.id, authorUserId: commenter, body: "Check the queue",
+    }).returning();
+    const settings = instanceSettingsService(db);
+    const previous = (await settings.getExperimental()).enableIsolatedWorkspaces;
+    const single = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await settings.updateExperimental({ enableIsolatedWorkspaces: isolated });
+      const run = await Promise.race([
+        heartbeatService(single).wakeup(agentId, {
+          source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+          requestedByActorType: "user", requestedByActorId: commenter,
+          payload: { issueId: issue!.id, commentId: message!.id },
+          contextSnapshot: { issueId: issue!.id, wakeCommentIds: [message!.id] },
+        }),
+        new Promise<never>((_, reject) => {
+          // test-budget:allow-sleep: Bound the stalled checkout so the test can close its own pool.
+          timer = setTimeout(() => reject(new Error("Chat admission stalled with one connection")), 5_000);
+        }),
+      ]);
+      expect(run).toMatchObject({ status: "queued", responsibleUserId: commenter });
+      expect(mockAdapterExecute).not.toHaveBeenCalled();
+    } finally {
+      clearTimeout(timer);
+      await single.$client.end({ timeout: 1 });
+      await settings.updateExperimental({ enableIsolatedWorkspaces: previous });
+    }
+  }, 15_000);
 
   it.each(["issue_commented"])(
     "uses the persisted message author for %s without changing issue ownership",
