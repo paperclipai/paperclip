@@ -7599,6 +7599,8 @@ async function rollBackUnconnectedContinuationRotation(input: {
   const { root, execution } = input;
   let diskEpoch: string | null = null;
   let localTarget = true;
+  let retiredPriorArchive = false;
+  let retiredPriorPluginReceipt = false;
   let recovered: Awaited<ReturnType<typeof resolveNativeControllerRecovery>> | null = null;
   try {
     if (!existsSync(root) || !isSafeNativeStateDirectory(root)) return false;
@@ -7623,29 +7625,69 @@ async function rollBackUnconnectedContinuationRotation(input: {
       || control.replayDeliveries !== 0
       || control.duplicateCommandResults !== 0) return false;
     const commands = Array.isArray(control.commands) ? control.commands.map(record) : [];
+    const replacementBootstrap = commands.length === 2
+      && commands[0]?.type === "run.prepare"
+      && commands[1]?.type === "session.open";
     const allowedCommands = commands.length === 0
-      || (commands.length === 1 && commands[0]?.type === "run.attach");
+      || (commands.length === 1 && commands[0]?.type === "run.attach")
+      || replacementBootstrap;
     if (!allowedCommands || commands.some(command => command.status !== "pending" || (command.result !== null && command.result !== undefined))) {
       return false;
     }
 
     localTarget = !input.runnerExecutionTarget || input.runnerExecutionTarget.kind === "local";
-    if (localTarget && lstatSync(resolve(root, "runner"), { throwIfNoEntry: false })
-      && !isSafeNativeStateDirectory(resolve(root, "runner"))) {
-      return false;
+    const runnerDir = resolve(root, "runner");
+    if (lstatSync(runnerDir, { throwIfNoEntry: false })) {
+      if (!isSafeNativeStateDirectory(runnerDir)) return false;
+      if (replacementBootstrap && readdirSync(runnerDir).length > 0) return false;
     }
     diskEpoch = latestArchivedEpoch(root, prior => prior.runId !== identity.runId
       && ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId"].every(key => prior[key] === identity[key]),
     { requireRunnerState: localTarget });
-    if (!diskEpoch && localTarget) return false;
-    recovered = diskEpoch
+    const retiredPriorRunIds = !diskEpoch && replacementBootstrap
+      ? retiredPriorArchiveRunIds(root, execution)
+      : new Set<string>();
+    retiredPriorArchive = retiredPriorRunIds.size > 0;
+    if (retiredPriorArchive) {
+      const pluginReceiptPath = resolve(root, "plugin-runner-state.json");
+      const pluginReceiptStats = lstatSync(pluginReceiptPath, { throwIfNoEntry: false });
+      if (pluginReceiptStats) {
+        if (pluginReceiptStats.isSymbolicLink() || !pluginReceiptStats.isFile()) return false;
+        const pluginState = record(JSON.parse(
+          readBoundedNativeFile(pluginReceiptPath, NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8"),
+        ));
+        if (pluginState.schema !== RUNNERD_STATE_SCHEMA
+          || pluginState.lifecycle !== "suspended"
+          || !durableIdentityMatchesSession(pluginState, execution)
+          || typeof pluginState.runId !== "string"
+          || !retiredPriorRunIds.has(pluginState.runId)) {
+          return false;
+        }
+        retiredPriorPluginReceipt = true;
+      }
+      const allowedReplacementEntries = new Set([
+        ...NATIVE_SESSION_ROOT_RETIRED_ENTRIES,
+        "control-plane",
+        "runner",
+        "codex-home",
+        "opencode",
+        "acpx",
+        "launch-preparation.json",
+        ...(retiredPriorPluginReceipt ? ["plugin-runner-state.json"] : []),
+      ]);
+      if (readdirSync(root).some(entry => !allowedReplacementEntries.has(entry))) {
+        return false;
+      }
+    }
+    if (!diskEpoch && !retiredPriorArchive && localTarget) return false;
+    recovered = diskEpoch || retiredPriorArchive
       ? null
       : await resolveNativeControllerRecovery(input.db, {
           ...execution.binding,
           currentRunId: execution.binding.runId,
           normalizedSessionId: nativeSessionKey(execution),
         });
-    if (!diskEpoch && recovered?.kind !== "recoverable") return false;
+    if (!diskEpoch && !retiredPriorArchive && recovered?.kind !== "recoverable") return false;
 
     const admitted = await admitUnconnectedContinuationRetry({
       db: input.db,
@@ -7704,6 +7746,12 @@ async function rollBackUnconnectedContinuationRotation(input: {
         // takes the idempotent archived-control-plane path instead of expecting
         // live runner-state.json to still be outside authority-epochs on sandbox.
         renameSync(stagedControlPlane, liveControlPlane);
+      } else if (retiredPriorArchive) {
+        moveNativeContinuityState(
+          root,
+          breakRoot,
+          retiredPriorPluginReceipt ? ["plugin-runner-state.json"] : [],
+        );
       }
     } catch (swapError) {
       if (movedLocalRunnerState && diskEpoch && existsSync(liveRunnerState) && !existsSync(resolve(diskEpoch, "runner-state.json"))) {
@@ -9646,25 +9694,31 @@ function hasRetiredSessionContinuityBreak(
   return hasRetiredPriorRunArchive(root, execution);
 }
 
-/** True when `continuity-breaks/` archives a retired prior run of this session. */
-function hasRetiredPriorRunArchive(root: string, execution: NativeExecutionInput): boolean {
+/** Returns archived prior run ids in `continuity-breaks/` for this session. */
+function retiredPriorArchiveRunIds(root: string, execution: NativeExecutionInput): Set<string> {
+  const runIds = new Set<string>();
   const archiveRoot = resolve(root, "continuity-breaks");
-  if (!isSafeNativeStateDirectory(archiveRoot)) return false;
+  if (!isSafeNativeStateDirectory(archiveRoot)) return runIds;
   let archiveEntries: string[];
   try {
     archiveEntries = readdirSync(archiveRoot);
   } catch {
-    return false;
+    return runIds;
   }
   for (const entry of archiveEntries) {
     const archiveDir = resolve(archiveRoot, entry);
     if (!isSafeNativeStateDirectory(archiveDir)) continue;
     const identity = readRunnerdDurableIdentity(archiveDir) ?? readRunnerdDurableIdentity(archiveDir, true);
     if (identity && durableIdentityMatchesSession(identity, execution) && identity.runId !== execution.binding.runId) {
-      return true;
+      runIds.add(identity.runId);
     }
   }
-  return false;
+  return runIds;
+}
+
+/** True when `continuity-breaks/` archives a retired prior run of this session. */
+function hasRetiredPriorRunArchive(root: string, execution: NativeExecutionInput): boolean {
+  return retiredPriorArchiveRunIds(root, execution).size > 0;
 }
 
 /**
@@ -9784,6 +9838,9 @@ async function restoreWarmRunnerdController(input: {
     retainedRunId: idleWarmNativeSessionOwnerRunId(input),
     existingIdentity: readRunnerdDurableIdentity(root),
   })) {
+    return;
+  }
+  if (readRunnerdDurableIdentity(root)?.runId === input.execution.binding.runId) {
     return;
   }
   if (!retiredContinuityBreak) {
