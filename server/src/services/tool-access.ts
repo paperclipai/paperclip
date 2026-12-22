@@ -61,6 +61,8 @@ import { createOAuthClientRegistration } from "./tool-access/oauth/client-regist
 import { createOAuthRefreshLeases } from "./tool-access/oauth/refresh-leases.js";
 import { createLegacyOAuthRefresh } from "./tool-access/oauth/connection-refresh.js";
 import { createClientCredentialsService } from "./tool-access/oauth/client-credentials-service.js";
+import { createWorkloadGrantSetup } from "./connectors/workload-grant/setup.js";
+import { withProtectedWorkloadGrantConfig } from "./connectors/workload-grant/minter.js";
 import { createOAuthGrantRefresh } from "./tool-access/oauth/grant-refresh.js";
 import { createGitHubGrantContinuity } from "./tool-access/github-grant-continuity.js";
 import { createToolRuntimeHealth } from "./tool-access/runtime/health.js";
@@ -1119,12 +1121,21 @@ export function toolAccessService(
     ),
   });
   const { requestClientCredentialsToken } = clientCredentials;
+  const workloadGrantSetup = createWorkloadGrantSetup(db, {
+    now, getConnectionRow, fetchRemoteHttpUrl, assertOAuthEndpointUrl,
+    assertRemoteConnectionEndpointsAllowed, ensureDefaultOrganizationGrant, nextAvailableConnectionName,
+    checkConnectionHealth: (connectionId, actor) => checkConnectionHealth(connectionId, actor),
+    refreshCatalog: (connectionId, actor, refreshOptions) => refreshCatalog(connectionId, actor, refreshOptions),
+    probeServerWithToken: (connection, authorization, actor) => catalogDiscovery.remoteTools(
+      connection, { ...projectedConnectionHeaders(connection), Authorization: authorization }, actor, undefined, [], { live: true },
+    ),
+  });
   const maybeRefreshOAuthCredentials = createLegacyOAuthRefresh(db, { now, secrets, store: credentialStore, leases: refreshLeases, getConnectionRow, exchangeOAuthToken, requestClientCredentialsToken });
   const refreshOAuthGrantCredentials = createOAuthGrantRefresh(db, { now, store: credentialStore, leases: refreshLeases, currentCloudConnector, getConnectionRow, exchangeOAuthToken, requestClientCredentialsToken });
   const { refreshManagedGitHubGrantAccess, syncGitHubGrantBindings, sweepGitHubConnectionContinuity, nextGitHubConnectionContinuityAt, githubConnectionContinuitySchedule } = createGitHubGrantContinuity(db, { now, currentCloudConnector, refreshOAuthGrantCredentials, resolveOAuthGrantSecret });
   const vercelCredentials = createVercelCredentialService(db, now, vercelConnect);
   const { resolveVercelCredentialHeaders, vercelGrantForConnection } = vercelCredentials;
-  const credentialAccess = createConnectionCredentialAccess(db, { secrets, audit, vercel: vercelCredentials, resolveOAuthGrantSecret, maybeRefreshOAuthCredentials, refreshOAuthGrantCredentials, awsMcpClients: options.awsMcpClients });
+  const credentialAccess = createConnectionCredentialAccess(db, { secrets, audit, vercel: vercelCredentials, resolveOAuthGrantSecret, maybeRefreshOAuthCredentials, refreshOAuthGrantCredentials, awsMcpClients: options.awsMcpClients, fetchRemoteHttpUrl });
   const { vaultGrantForConnection, resolveCredentialHeaders, resolvedRemoteEndpoint } = credentialAccess;
   const setupPolicy = createConnectionSetupPolicy(db);
   const { assertConnectorConnectionSetupEnabled, assertExperimentalConnectorSetupEnabled } = setupPolicy;
@@ -5122,6 +5133,9 @@ export function toolAccessService(
     rotateMachineSignIn: clientCredentials.rotateMachineSignIn,
     completeMachineSignInRotation: clientCredentials.completeMachineSignInRotation,
     getMachineSignIn: clientCredentials.getMachineSignIn,
+    createWorkloadGrantConnection: workloadGrantSetup.createWorkloadGrantConnection,
+    getWorkloadGrant: workloadGrantSetup.getWorkloadGrant,
+    testWorkloadGrant: workloadGrantSetup.testWorkloadGrant,
     getAwsSetup,
 
     reconnectGalleryApp: withPluginApps(async (...args: Parameters<typeof reconnectGalleryApp>) => {
@@ -5649,9 +5663,9 @@ export function toolAccessService(
         throw unprocessable("Only tool connections can be created here");
       if (transport === "chat_sdk" || transport === "voice")
         throw unprocessable("Chat and voice connections cannot be created here");
-      const config = normalizeGoogleSheetsConnectionConfig(
+      const config = withProtectedWorkloadGrantConfig(normalizeGoogleSheetsConnectionConfig(
         input.config ?? input.transportConfig ?? {},
-      );
+      ), null);
       await assertConnectorConnectionSetupEnabled({ config, applicationId, companyId });
       // Validate company-scoped references before touching a caller-supplied
       // network endpoint. Besides failing fast, this keeps cross-company
@@ -5787,9 +5801,9 @@ export function toolAccessService(
         });
       }
       if (existing.connectionPurpose === "ai" && (input.config || input.transportConfig || input.credentialRefs || input.credentialSecretRefs || (input.credentialPolicy && input.credentialPolicy !== existing.credentialPolicy))) throw badRequest("Use AI account reconnect to change credentials. Provider, sign-in method, and ownership cannot be changed.");
-      const config = normalizeGoogleSheetsConnectionConfig(
+      const config = withProtectedWorkloadGrantConfig(normalizeGoogleSheetsConnectionConfig(
         input.config ?? input.transportConfig ?? existing.config,
-      );
+      ), existing.config);
       if (input.config?.methodConfig !== undefined && typeof config.sourceTemplateKey === "string") {
         const app = getConnectableAppDefinition(config.sourceTemplateKey);
         if (app) normalizeConnectionMethodConfig(connectionMethodForConnection(app, { ...existing, config }), asRecord(config.methodConfig));

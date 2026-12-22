@@ -3,6 +3,7 @@ import { connectionActorUserId } from "./actor.js";
 import { AwsMcpCredentialError, isAwsMcpConnection, resolveAwsMcpAuthorization, sharedAwsMcpCredentialMinter, type AwsMcpClients } from "../connectors/aws/mcp-credentials.js";
 import { GitHubAppCredentialError, isGitHubAppConnection, resolveGitHubAppAuthorization, sharedGitHubAppCredentialMinter } from "../connectors/github/app-credentials.js";
 import { workloadIdentityService } from "../workload-identity.js";
+import { WorkloadGrantError, isWorkloadGrantConnection, sharedWorkloadGrantMinter, workloadGrantSettings, workloadGrantTokenRequest } from "../connectors/workload-grant/minter.js";
 import type { ActorInfo } from "./types.js";
 import { oauthConfig } from "./oauth/metadata.js";
 import { remoteEndpoint } from "./connection-methods.js";
@@ -33,6 +34,7 @@ type CredentialAccessDependencies = {
   secrets: ReturnType<typeof secretService>;
   /** Test seam for the AWS calls behind minted AWS MCP credentials. */
   awsMcpClients?: AwsMcpClients;
+  fetchRemoteHttpUrl?: (value: string, init?: RequestInit) => Promise<Response>;
   audit: ToolAccessAudit;
   vercel: VercelCredentialService;
   resolveOAuthGrantSecret: OAuthCredentialStore["resolveOAuthGrantSecret"];
@@ -40,10 +42,11 @@ type CredentialAccessDependencies = {
   refreshOAuthGrantCredentials: ReturnType<typeof createOAuthGrantRefresh>;
 };
 
-export function createConnectionCredentialAccess(db: Db, { secrets, audit, vercel, resolveOAuthGrantSecret, maybeRefreshOAuthCredentials, refreshOAuthGrantCredentials, awsMcpClients }: CredentialAccessDependencies) {
+export function createConnectionCredentialAccess(db: Db, { secrets, audit, vercel, resolveOAuthGrantSecret, maybeRefreshOAuthCredentials, refreshOAuthGrantCredentials, awsMcpClients, fetchRemoteHttpUrl }: CredentialAccessDependencies) {
   const signAwsConnectionToken = (input: { companyId: string; connectionId: string; audience: string }) =>
     workloadIdentityService(db).signConnectionToken(input);
   const awsMcpMinter = sharedAwsMcpCredentialMinter(db, signAwsConnectionToken, awsMcpClients);
+  const workloadGrantMinter = sharedWorkloadGrantMinter(db, (input) => workloadIdentityService(db).signWorkloadGrant(input));
   const { resolveVercelCredentialHeaders, vercelGrantForConnection } = vercel;
   async function vaultGrantForConnection(
     connection: typeof toolConnections.$inferSelect,
@@ -233,6 +236,30 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     }
   }
 
+  async function resolveWorkloadGrantHeaders(
+    connection: typeof toolConnections.$inferSelect,
+    actor: ActorInfo | undefined,
+    options: { forceRefresh?: boolean },
+  ): Promise<Record<string, string>> {
+    if (!fetchRemoteHttpUrl) throw new HttpError(503, "Workload tokens are not available here.", { code: "workload_grant_unavailable" });
+    try {
+      return await workloadGrantMinter.authorization({
+        companyId: connection.companyId,
+        connectionId: connection.id,
+        agentId: actor?.actorType === "agent" ? actor.actorId ?? null : null,
+        settings: workloadGrantSettings(connection),
+        postTokenRequest: workloadGrantTokenRequest(fetchRemoteHttpUrl),
+        forceRefresh: options.forceRefresh,
+      });
+    } catch (error) {
+      if (!(error instanceof WorkloadGrantError)) throw error;
+      throw new HttpError(error.status, error.message, {
+        code: error.code, connectionId: connection.id,
+        ...(error.oauthError ? { oauthError: error.oauthError } : {}),
+      });
+    }
+  }
+
   async function resolveCredentialHeaders(
     connection: typeof toolConnections.$inferSelect,
     actor?: ActorInfo,
@@ -245,6 +272,7 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     }
     if (isAwsMcpConnection(connection)) return resolveAwsMcpHeaders(connection, actor, options);
     if (isGitHubAppConnection(connection)) return resolveGitHubAppHeaders(connection, actor, options);
+    if (isWorkloadGrantConnection(connection)) return resolveWorkloadGrantHeaders(connection, actor, options);
     let grant: typeof connectionGrants.$inferSelect | null = null;
     try {
       if (

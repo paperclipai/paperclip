@@ -67,6 +67,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   // Compatibility only: old stored and managed values must still parse.
   enableMcpAggregators: z.boolean().default(true),
   enableMemoryConnectors: z.boolean().default(false),
+  enableWorkloadAuthorizationGrant: z.boolean().default(false),
   enablePaperclipNotebook: z.boolean().default(false),
   enableGoogleWorkspaceConnector: z.boolean().default(false),
   enableDreamdataConnector: z.boolean().default(false),

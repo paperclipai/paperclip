@@ -1,6 +1,7 @@
 import { createPrivateKey, createPublicKey, randomUUID, sign, type KeyObject } from "node:crypto";
 import { and, eq, gt, inArray, lte, or } from "drizzle-orm";
 import {
+  agents,
   companies,
   companyWorkloadIdentityKeys,
   toolAccessAuditEvents,
@@ -72,6 +73,14 @@ export function workloadIdentityIssuer(origin: string, companyId: string): strin
 
 export function workloadIdentitySubject(connectionId: string): string {
   return `connection:${connectionId}`;
+}
+
+export const WORKLOAD_GRANT_JWT_TYPE = "oauth-wag+jwt";
+export const WORKLOAD_GRANT_LIFETIME_SECONDS = 45;
+const WORKLOAD_GRANT_NICKNAME_MAX_LENGTH = 64;
+
+export function workloadGrantSubject(input: { connectionId: string; agentId: string | null }): string {
+  return input.agentId ? `agent:${input.agentId}` : workloadIdentitySubject(input.connectionId);
 }
 
 /** Only public EC members, so private material can never reach the published key set. */
@@ -306,6 +315,68 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date } = 
         keyId: key.keyId,
         expiresAt: new Date(expiresAt * 1000),
       };
+    },
+
+    async signWorkloadGrant(input: {
+      companyId: string;
+      connectionId: string;
+      agentId: string | null;
+      audience: string;
+      expectedIssuer?: string | null;
+      origin?: WorkloadIdentityIssuerOrigin;
+    }) {
+      const origin = input.origin ?? workloadIdentityIssuerOrigin();
+      if (!origin.available) {
+        throw unprocessable("This Paperclip instance needs a public HTTPS address to sign identity tokens.", {
+          code: "workload_identity_unavailable", reason: origin.reason,
+        });
+      }
+      const issuer = workloadIdentityIssuer(origin.origin, input.companyId);
+      if (input.expectedIssuer && input.expectedIssuer !== issuer) {
+        throw conflict("This Paperclip instance's address changed. Update the trusted issuer in the authorization server.", {
+          code: "workload_identity_issuer_changed",
+        });
+      }
+      const [connection] = await db.select({ status: toolConnections.status, enabled: toolConnections.enabled })
+        .from(toolConnections).where(and(
+          eq(toolConnections.id, input.connectionId), eq(toolConnections.companyId, input.companyId),
+        ));
+      if (!connection) throw notFound("Connection not found");
+      const usable = connection.status === "draft" || (connection.status === "active" && connection.enabled);
+      if (!usable) {
+        throw unprocessable("This connection is not active.", { code: "workload_identity_connection_inactive" });
+      }
+      let nickname: string | null = null;
+      if (input.agentId) {
+        const [agent] = await db.select({ name: agents.name }).from(agents)
+          .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)));
+        if (!agent) throw notFound("Agent not found");
+        nickname = agent.name.slice(0, WORKLOAD_GRANT_NICKNAME_MAX_LENGTH);
+      }
+
+      const key = await ensureActiveKey(input.companyId);
+      const privateKey = await privateKeyFor(key);
+      const issuedAt = Math.floor(now().getTime() / 1000);
+      const expiresAt = issuedAt + WORKLOAD_GRANT_LIFETIME_SECONDS;
+      const subject = workloadGrantSubject(input);
+      const header = { alg: WORKLOAD_IDENTITY_ALGORITHM, typ: WORKLOAD_GRANT_JWT_TYPE, kid: key.keyId };
+      const claims = {
+        iss: issuer, sub: subject, aud: input.audience,
+        iat: issuedAt, exp: expiresAt, jti: randomUUID(),
+        ...(nickname ? { nickname } : {}),
+      };
+      const signingInput = `${base64Url(JSON.stringify(header))}.${base64Url(JSON.stringify(claims))}`;
+      const signature = sign("sha256", Buffer.from(signingInput), { key: privateKey, dsaEncoding: "ieee-p1363" });
+      await db.insert(toolAccessAuditEvents).values({
+        companyId: input.companyId,
+        connectionId: input.connectionId,
+        actorType: input.agentId ? "agent" : "system",
+        actorId: input.agentId ?? "workload-identity",
+        action: "workload_identity.grant_issued",
+        outcome: "success",
+        details: { keyId: key.keyId, subject, audience: input.audience, expiresAt: new Date(expiresAt * 1000).toISOString() },
+      });
+      return { assertion: `${signingInput}.${base64Url(signature)}`, issuer, subject, expiresAt: new Date(expiresAt * 1000) };
     },
 
     /** Board view: issuer and the published keys with their states, with no private material. */

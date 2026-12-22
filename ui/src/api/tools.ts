@@ -348,6 +348,12 @@ export const toolsApi = {
     api.get<import("@paperclipai/shared").AwsConnectionSetup>(
       `/tool-connections/${connectionId}/aws-setup${accessLevel ? `?accessLevel=${accessLevel}` : ""}`,
     ),
+  createWorkloadGrant: (companyId: string, input: import("@paperclipai/shared").CreateWorkloadGrantConnection) =>
+    api.post<import("@paperclipai/shared").WorkloadGrantSetupResult>(`/companies/${companyId}/tools/workload-grant`, input),
+  getWorkloadGrant: (connectionId: string) =>
+    api.get<import("@paperclipai/shared").WorkloadGrantStatus>(`/tool-connections/${connectionId}/workload-grant`),
+  testWorkloadGrant: (connectionId: string) =>
+    api.post<ConnectToolAppResult>(`/tool-connections/${connectionId}/workload-grant/test`, {}),
   getMachineSignIn: (connectionId: string) =>
     api.get<import("@paperclipai/shared").MachineSignInStatus>(`/tool-connections/${connectionId}/machine-sign-in`),
   testMachineSignIn: (connectionId: string, input: import("@paperclipai/shared").TestMachineSignIn) =>
