@@ -347,8 +347,6 @@ FROM runner-artifacts-slim AS runner-artifacts
 COPY --link --from=runner-artifacts-build /out-archives/ /
 COPY --link --from=runner-artifacts-build /out-transport/ /
 
-# Inherit directly from `deps` instead of `FROM base` + `COPY --from=deps /app /app`,
-# avoiding a ~41s cross-stage copy of 2.9 GB of installed node_modules on every build.
 FROM deps AS build
 WORKDIR /app
 COPY --exclude=docker/remote-runtimes . .
