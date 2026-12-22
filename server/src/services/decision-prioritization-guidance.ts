@@ -109,17 +109,9 @@ export function decisionPrioritizationGuidanceService(db: Db) {
         });
       }
 
-      // Clear stale cached scores for this user so obsolete/resolved cards are
-      // never re-scored, while current open cards on /decisions are re-enqueued
-      // on the next read against the updated guidance.
-      await tx
-        .delete(userAttentionScores)
-        .where(
-          and(
-            eq(userAttentionScores.companyId, companyId),
-            eq(userAttentionScores.userId, userId),
-          ),
-        );
+      // Existing userAttentionScores rows are retained for Runs history;
+      // attachCachedScoresForRead detects profileVersion < currentProfileVersion
+      // and re-enqueues only currently active cards on /decisions read.
     });
 
     return getGuidance(companyId, userId);

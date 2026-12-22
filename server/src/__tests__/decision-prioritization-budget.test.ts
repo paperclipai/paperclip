@@ -726,13 +726,12 @@ describe("decision-prioritization budget reservation & security", () => {
     expect(bobRuns).toHaveLength(1);
     expect(bobRuns[0]?.title).toBe("Bob private card");
 
-    // Updating guidance clears stale cached scores for alice so obsolete cards
-    // are never re-scored while current /decisions cards re-enqueue on read
-    await guidanceSvc.updateGuidance(companyId, "alice", "- Put security first");
-    const aliceScoresAfterEdit = await db
-      .select({ id: userAttentionScores.id })
-      .from(userAttentionScores)
-      .where(and(eq(userAttentionScores.companyId, companyId), eq(userAttentionScores.userId, "alice")));
-    expect(aliceScoresAfterEdit).toHaveLength(0);
+    // Updating guidance preserves scoring history in listRuns while bumping
+    // profileVersion so attachCachedScoresForRead re-arms only active cards
+    const updatedAfterEdit = await guidanceSvc.updateGuidance(companyId, "alice", "- Put security first");
+    expect(updatedAfterEdit.profileVersion).toBe(3);
+    const aliceRunsAfterEdit = await guidanceSvc.listRuns(companyId, "alice", aliceActor);
+    expect(aliceRunsAfterEdit).toHaveLength(2);
+    expect(aliceRunsAfterEdit[1]?.title).toBe("Approve staging pool bump");
   });
 });

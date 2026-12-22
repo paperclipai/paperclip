@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
 import {
   agents,
   approvals,
@@ -470,6 +470,7 @@ export function decisionPrioritizationService(
     ]);
 
     const profile = profileRows[0];
+    const currentProfileVersion = profile?.profileVersion ?? 0;
     const scoreByKey = new Map(
       scoreRows.map((row) => [
         scoreKey(row.sourceKind, row.sourceId, row.changeFingerprint),
@@ -487,6 +488,10 @@ export function decisionPrioritizationService(
       const key = scoreKey(item.sourceKind, item.subject.id, fp);
       const cached = scoreByKey.get(key);
       if (cached?.status === "scored" && cached.priorityScore != null && cached.scoredAt) {
+        if (cached.profileVersion < currentProfileVersion) {
+          rearmRowIdsByKey.set(key, cached.id);
+          continue;
+        }
         const quickProb = cached.quickUnblockProb ?? 0;
         const priority: AttentionPriorityScore = {
           score: cached.priorityScore,
@@ -521,6 +526,7 @@ export function decisionPrioritizationService(
       },
       needsEnqueueKeys,
       rearmRowIdsByKey,
+      currentProfileVersion,
     };
   }
 
@@ -538,6 +544,7 @@ export function decisionPrioritizationService(
       meta: AttentionPrioritizationMeta;
       needsEnqueueKeys: Set<string>;
       rearmRowIdsByKey: Map<string, string>;
+      currentProfileVersion?: number;
     },
   ): Promise<AttentionPrioritizationMeta> {
     if (!attached.meta.active) return attached.meta;
@@ -604,6 +611,7 @@ export function decisionPrioritizationService(
               ],
             });
         }
+        const currentProfileVersion = attached.currentProfileVersion ?? 0;
         for (const row of toRearm) {
           await tx
             .update(userAttentionScores)
@@ -619,8 +627,13 @@ export function decisionPrioritizationService(
             .where(
               and(
                 eq(userAttentionScores.id, row.id),
-                eq(userAttentionScores.status, "failed"),
-                isNull(userAttentionScores.retryAfter),
+                or(
+                  and(eq(userAttentionScores.status, "failed"), isNull(userAttentionScores.retryAfter)),
+                  and(
+                    eq(userAttentionScores.status, "scored"),
+                    lt(userAttentionScores.profileVersion, currentProfileVersion),
+                  ),
+                ),
               ),
             );
         }
