@@ -10,6 +10,7 @@ import type { LiveEvent } from "@paperclipai/shared";
 import { createTarballFromDirectory } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { stageRemoteRunnerDirectory } from "../services/native-runtime/native-session-executor.js";
 import {
   listIssueNavigationState,
   listIssueReadAuthzRows,
@@ -51,7 +52,8 @@ describe("upstream tar/stream, tool definitions, and issue-list CPU fixes", () =
       codeModeEnabled: true,
       assignedMcpTools: {
         get directToolNames() {
-          return directNames;
+          // Match createLiveAssignedMcpTools().directToolNames, which returns a fresh array per read.
+          return [...directNames];
         },
         definitions: definitionsSpy as never,
         prepareDirectTools: prepareDirectToolsSpy,
@@ -140,24 +142,32 @@ describe("upstream tar/stream, tool definitions, and issue-list CPU fixes", () =
     const readShape = { boardShape: boardShape!, userId };
     const readCondition = await issueReadSqlCondition(ctx.db, actor);
 
-    // Warm up prepared statements and verify parity against dynamic SQL path.
-    const expectedSummaries = await listIssueSummaries(ctx.db, companyId, [parentId, childId], readCondition);
-    const preparedSummaries = await listIssueSummaries(ctx.db, companyId, [parentId, childId], readCondition, readShape);
-    expect(preparedSummaries).toEqual(expectedSummaries);
-
-    const expectedAuthz = await listIssueReadAuthzRows(ctx.db, companyId, [parentId, childId], readCondition);
-    const preparedAuthz = await listIssueReadAuthzRows(ctx.db, companyId, [parentId, childId], readCondition, readShape);
-    expect(preparedAuthz).toEqual(expectedAuthz);
-
-    const expectedNav = await listIssueNavigationState(ctx.db, companyId, [parentId], readCondition, userId);
-    const preparedNav = await listIssueNavigationState(ctx.db, companyId, [parentId], readCondition, userId, readShape);
-    expect(preparedNav).toEqual(expectedNav);
-    expect(preparedNav.get(parentId)?.subtaskCount).toBe(1);
-
-    // After warmup, repeated calls must build 0 new Drizzle select/execute ASTs.
+    // Install spies before warmup to prove positive control (the spies observe
+    // Drizzle AST builds on the dynamic/first-compile paths), then clear them
+    // and assert 0 repeat AST builds on steady-state prepared calls.
     const selectSpy = vi.spyOn(ctx.db, "select");
     const executeSpy = vi.spyOn(ctx.db, "execute");
     try {
+      // Warm up prepared statements and verify parity against dynamic SQL path.
+      const expectedSummaries = await listIssueSummaries(ctx.db, companyId, [parentId, childId], readCondition);
+      const preparedSummaries = await listIssueSummaries(ctx.db, companyId, [parentId, childId], readCondition, readShape);
+      expect(preparedSummaries).toEqual(expectedSummaries);
+
+      const expectedAuthz = await listIssueReadAuthzRows(ctx.db, companyId, [parentId, childId], readCondition);
+      const preparedAuthz = await listIssueReadAuthzRows(ctx.db, companyId, [parentId, childId], readCondition, readShape);
+      expect(preparedAuthz).toEqual(expectedAuthz);
+
+      const expectedNav = await listIssueNavigationState(ctx.db, companyId, [parentId], readCondition, userId);
+      const preparedNav = await listIssueNavigationState(ctx.db, companyId, [parentId], readCondition, userId, readShape);
+      expect(preparedNav).toEqual(expectedNav);
+      expect(preparedNav.get(parentId)?.subtaskCount).toBe(1);
+
+      expect(selectSpy).toHaveBeenCalled();
+      expect(executeSpy).toHaveBeenCalled();
+      selectSpy.mockClear();
+      executeSpy.mockClear();
+
+      // After warmup, repeated calls must build 0 new Drizzle select/execute ASTs.
       for (let i = 0; i < 5; i += 1) {
         await listIssueSummaries(ctx.db, companyId, [parentId, childId], readCondition, readShape);
         await listIssueReadAuthzRows(ctx.db, companyId, [parentId, childId], readCondition, readShape);
@@ -236,5 +246,45 @@ describe("upstream tar/stream, tool definitions, and issue-list CPU fixes", () =
     expect(sent[149]).toBe(150);
     expect(delivery.metrics()).toMatchObject({ retainedBytes: 0, retainedItems: 0 });
     delivery.dispose();
+  });
+
+  it("stageRemoteRunnerDirectory stages a >64 MiB compressible directory with exclusions without hitting maxBuffer", async () => {
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "paperclip-large-stage-test-"));
+    try {
+      const sourceDir = path.join(tempRoot, "source");
+      await mkdir(sourceDir, { recursive: true });
+      // 68 MiB highly compressible payload (> 64 MiB uncompressed tar) plus an excluded file.
+      const largeBytes = Buffer.alloc(68 * 1024 * 1024, 0x61);
+      await writeFile(path.join(sourceDir, "large.txt"), largeBytes);
+      await writeFile(path.join(sourceDir, "excluded.log"), "secret", "utf8");
+
+      let syncedDirHasLarge = false;
+      let syncedDirHasExcluded = false;
+      await stageRemoteRunnerDirectory({
+        target: { kind: "remote", remoteCwd: "/remote" } as never,
+        runner: {
+          execute: async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false }),
+          syncIn: async (operations: Array<{ operationId: string; files: Array<{ sourcePath: string }> }>) => {
+            const stagedPath = operations[0]!.files[0]!.sourcePath;
+            const stagedLarge = await readFile(path.join(stagedPath, "large.txt"));
+            syncedDirHasLarge = stagedLarge.byteLength === largeBytes.byteLength;
+            syncedDirHasExcluded = await readFile(path.join(stagedPath, "excluded.log")).then(
+              () => true,
+              () => false,
+            );
+            return { operations: [{ operationId: operations[0]!.operationId, filesTransferred: 1, bytesTransferred: stagedLarge.byteLength }] };
+          },
+        } as never,
+        sourcePath: sourceDir,
+        targetPath: "/remote/session",
+        mode: 0o700,
+        excludeEntries: ["excluded.log"],
+      });
+
+      expect(syncedDirHasLarge).toBe(true);
+      expect(syncedDirHasExcluded).toBe(false);
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
   });
 });

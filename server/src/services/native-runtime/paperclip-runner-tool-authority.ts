@@ -553,8 +553,7 @@ export class PaperclipRunnerToolAuthority {
   #definitionsCache: {
     apiToolsEnabled: boolean;
     assignedMcpTools: Binding["assignedMcpTools"];
-    directToolNamesRef: readonly string[] | undefined;
-    directToolNamesLength: number;
+    directToolNames: readonly string[] | undefined;
     hasCustomByteBudget: boolean;
     withPreview: Array<Record<string, unknown>> | null;
     withoutPreview: Array<Record<string, unknown>> | null;
@@ -570,16 +569,21 @@ export class PaperclipRunnerToolAuthority {
   #getDefinitionsCache() {
     const apiToolsEnabled = runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled);
     const assignedMcpTools = this.binding.assignedMcpTools;
-    const directToolNamesRef = assignedMcpTools?.directToolNames;
-    const directToolNamesLength = directToolNamesRef?.length ?? 0;
+    const currentDirectToolNames = assignedMcpTools?.directToolNames;
     const hasCustomByteBudget = Boolean(assignedMcpTools?.hasCustomByteBudget);
     const cached = this.#definitionsCache;
+    const directNamesMatch =
+      cached !== null &&
+      ((cached.directToolNames === undefined && currentDirectToolNames === undefined) ||
+        (cached.directToolNames !== undefined &&
+          currentDirectToolNames !== undefined &&
+          cached.directToolNames.length === currentDirectToolNames.length &&
+          cached.directToolNames.every((name, index) => name === currentDirectToolNames[index])));
     if (
       cached &&
       cached.apiToolsEnabled === apiToolsEnabled &&
       cached.assignedMcpTools === assignedMcpTools &&
-      cached.directToolNamesRef === directToolNamesRef &&
-      cached.directToolNamesLength === directToolNamesLength &&
+      directNamesMatch &&
       cached.hasCustomByteBudget === hasCustomByteBudget
     ) {
       return cached;
@@ -587,8 +591,7 @@ export class PaperclipRunnerToolAuthority {
     const fresh = {
       apiToolsEnabled,
       assignedMcpTools,
-      directToolNamesRef,
-      directToolNamesLength,
+      directToolNames: currentDirectToolNames ? [...currentDirectToolNames] : undefined,
       hasCustomByteBudget,
       withPreview: null,
       withoutPreview: null,
