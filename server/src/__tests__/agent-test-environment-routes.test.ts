@@ -1501,6 +1501,19 @@ describe("agent test-environment route", () => {
       expect(testEnvironmentSpy).not.toHaveBeenCalled();
     });
 
+    it("checks the plugin driver against the resolved Runner adapter when inheriting the instance default plugin environment", async () => {
+      mockInstanceSettingsService.get.mockResolvedValueOnce({ defaultEnvironmentId: pluginEnvironment.id });
+      mockResolveNewAgentRunnerForCompany.mockResolvedValueOnce({ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "claude" } });
+      const app = await createApp();
+      const res = await request(app)
+        .post("/api/companies/company-1/adapters/claude_local/test-environment")
+        .send({ adapterConfig: {} });
+      expect(mockResolveNewAgentRunnerForCompany).toHaveBeenCalledWith(expect.anything(), "company-1",
+        expect.objectContaining({ adapterType: "claude_local", defaultEnvironmentId: pluginEnvironment.id }));
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.adapterType).toBe("paperclip_runner");
+    });
+
     it("checks the plugin driver against the resolved Runner adapter, not the requested harness", async () => {
       mockResolveNewAgentRunnerForCompany.mockResolvedValueOnce({ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "claude" } });
       const app = await createApp();
