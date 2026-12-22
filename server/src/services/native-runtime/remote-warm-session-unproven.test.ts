@@ -122,5 +122,27 @@ describe("plugin Runner identity mismatch and remote warm session unproven class
     expect(err.message).toContain("native_adopted_runner_exited");
     expect(err.message).not.toContain("sk-secret-token-value-1234");
     expect(readRemoteRunnerRecoveryError(err)).toEqual(recoveryError.remoteRunnerRecovery);
+
+    // Depth-6 wrap (depth > 4) must still resolve through readRemoteRunnerRecoveryError.
+    let deepWrapped: Error = recoveryError;
+    for (let i = 1; i <= 6; i++) {
+      deepWrapped = new Error(`wrapper-${i}`, { cause: deepWrapped });
+    }
+    expect(readRemoteRunnerRecoveryError(deepWrapped)).toEqual(recoveryError.remoteRunnerRecovery);
+
+    // Cyclic cause chains must terminate cleanly without hanging.
+    const cycleA = new Error("cycle-a") as Error & { cause?: unknown };
+    const cycleB = new Error("cycle-b", { cause: cycleA });
+    cycleA.cause = cycleB;
+    expect(readRemoteRunnerRecoveryError(cycleA)).toBeNull();
+    const cyclicErr = createRemoteWarmSessionUnprovenError(
+      {
+        identity: { runId: "prior-run-cycle" },
+        remote: { providerLeaseId: "sandbox-lease-cycle", remoteCwd: "/workspace" },
+      },
+      { recovered: false, reason: "cyclic refusal", cause: cycleA } as never,
+    );
+    expect(cyclicErr).toBeInstanceOf(NativePredecessorRetirementUnprovenError);
+    expect(cyclicErr.message).toContain("cycle-a");
   });
 });
