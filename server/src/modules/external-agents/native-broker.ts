@@ -30,7 +30,13 @@ type Database=Db|ExternalAdmissionTransaction;
 interface Binding extends Record<string,unknown> {id:string;companyId:string;agentId:string;generation:number;operatorId:string;status:string;revokedAt:Date|null;grantId:string|null;providerKind:"openai_dot"|"grok_bot"|null}
 interface Assignment extends Record<string,unknown> {id:string;companyId:string;agentId:string;bindingId:string;bindingGeneration:number;runId:string;normalizedSessionId:string;turnId:string;revision:number;controllerGeneration:number;status:string;acceptBy:Date|string;expiresAt:Date|string;createdAt:Date|string;claimedAt:Date|string|null;projection:Record<string,unknown>}
 interface Receipt extends Record<string,unknown> {id:string;companyId:string;assignmentId:string;requestId:string;digest:string;command:Record<string,unknown>;status:string;outcome:Record<string,unknown>|null;continuationReceiptId:string|null}
-interface Authority {binding:{id:string;companyId:string;agentId:string;generation:number};assignment:Pick<Assignment,"id"|"companyId"|"agentId"|"bindingId"|"bindingGeneration"|"runId"|"normalizedSessionId"|"turnId"|"revision"|"controllerGeneration"|"status"> & {expiresAt:Date;createdAt:Date;claimedAt?:Date|null}}
+interface Authority {
+  binding: Pick<Binding, "id" | "companyId" | "agentId" | "generation"> & { providerKind?: Binding["providerKind"] };
+  assignment: Pick<Assignment,
+    "id" | "companyId" | "agentId" | "bindingId" | "bindingGeneration" | "runId" |
+    "normalizedSessionId" | "turnId" | "revision" | "controllerGeneration" | "status"
+  > & { expiresAt: Date; createdAt: Date; claimedAt?: Date | null };
+}
 interface Identity<S> {
   authorize(subject:S,assignmentId:string,settled?:boolean):Promise<Authority>;
   enabled(database:Pick<Db,"select">,provider?:"openai_dot"|"grok_bot"):Promise<boolean>;
@@ -245,22 +251,23 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     const reserved=await reserveNativeOperation(subject,authority,command,proof);
     if(store.replay.some(status=>status===reserved.status))void forward(reserved).catch(()=>{});
     const runnerConnected = () => ports.get(a.runId)?.isRunnerConnected?.() === true;
-    const extendedReportWait = waitForInlineGrokReport && runnerConnected();
+    const grokAccept = provider === "openai_dot" && b.providerKind === "grok_bot" && action === "accept";
+    const waitForCommit = (grokAccept || waitForInlineGrokReport) && runnerConnected();
     const waitStartedAt = performance.now();
-    const deadline = waitStartedAt + (extendedReportWait ? 12_000 : 1_500);
-    const observer = extendedReportWait ? receiptSignals.observe(reserved.id) : null;
+    const deadline = waitStartedAt + (waitForCommit ? 12_000 : 1_500);
+    const observer = waitForCommit ? receiptSignals.observe(reserved.id) : null;
     try {
       for (;;) {
         const r=await receipt(db,reserved.id);
         if(r?.outcome){await identity.authorize(subject,id,true);if(provider==="openai_dot"){const [binding]=await db.select({providerKind:dotAgentBindings.providerKind}).from(dotAgentBindings).where(eq(dotAgentBindings.id,b.id));if(binding?.providerKind==="grok_bot")await db.update(dotRunnerOperations).set({observedAt:new Date()}).where(eq(dotRunnerOperations.id,r.id));}await consumeHistory(r);return r.outcome;}
         if(r?.status==="unknown"){await identity.authorize(subject,id,true);return {status:"unknown",assignmentId:id,requestId,canReplay:false};}
         const now = performance.now();
-        if (now >= deadline || (extendedReportWait && !runnerConnected())) break;
-        const interval = extendedReportWait && now - waitStartedAt >= 400 ? 550 : 50;
+        if (now >= deadline || (waitForCommit && !runnerConnected())) break;
+        const interval = waitForCommit && now - waitStartedAt >= 400 ? 550 : 50;
         const delay = Math.min(interval, deadline - now);
         if (observer) await observer.wait(delay);
         else await new Promise(resolve => setTimeout(resolve, delay));
-        if (!extendedReportWait && performance.now() >= deadline) break;
+        if (!waitForCommit && performance.now() >= deadline) break;
       }
     } finally {
       observer?.close();
