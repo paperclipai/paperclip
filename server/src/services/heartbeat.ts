@@ -57,6 +57,7 @@ import { preparePredecessorRetirementFallback } from "./heartbeat/predecessor-re
 import { prepareHeartbeatRuntimeServiceIntents, startHeartbeatRuntimeServices, recordHeartbeatAdapterRuntimeServices } from "./heartbeat/runtime-services.js";
 import { bindHeartbeatRunnerHomeMode, buildHeartbeatWorkspaceConfiguration, prepareHeartbeatExecutionConfiguration } from "./heartbeat/execution-configuration.js";
 import { prefetchHeartbeatWarmExecutionConfiguration, type WarmPrepareSpeculation } from "./heartbeat/warm-prepare-speculation.js";
+import { defaultWarmTurnPrepareCache, type WarmTurnEarlyFingerprintPrefetch } from "./heartbeat/warm-turn-prepare-cache.js";
 import {
   createAgentPrewarmCoordinator,
   type AgentPrewarmCoordinator,
@@ -2687,6 +2688,29 @@ export function heartbeatService(
         Awaited<ReturnType<typeof readPostCheckoutWorkspaceScope>>,
         Awaited<ReturnType<typeof resolveSshAuthenticationBeforeRouting>>
       >> | null = null;
+      // Overlap read-only warm-turn fingerprint validation + local skill-bundle
+      // stat checks with `issue_checkout` -> `run_identity` -> `task_context`.
+      // Zero DB work when no fresh candidate exists; consumers verify exact key
+      // and environment match and fall back fail-closed on any mismatch.
+      let earlyWarmFingerprintPrefetch: WarmTurnEarlyFingerprintPrefetch | null = null;
+      if (issueId && issueContext && issueContext.workMode !== "skill_test") {
+        const earlyTaskEnvId =
+          parseIssueExecutionWorkspaceSettings(issueContext.executionWorkspaceSettings, {
+            includeEnvironmentId: true,
+          })?.environmentId ?? null;
+        const earlyDerivedCommentId = deriveCommentId(context);
+        const earlyWakeCommentIds = [
+          ...new Set([
+            ...extractWakeCommentIds(context),
+            ...(earlyDerivedCommentId ? [earlyDerivedCommentId] : []),
+          ]),
+        ];
+        earlyWarmFingerprintPrefetch = defaultWarmTurnPrepareCache.startEarlyFingerprintPrefetch(db, {
+          key: { companyId: agent.companyId, agentId: agent.id, issueId },
+          selectedEnvironmentId: earlyTaskEnvId ?? agent.defaultEnvironmentId ?? null,
+          wakeCommentIds: earlyWakeCommentIds,
+        });
+      }
       if (
         issueId &&
         issueContext &&
@@ -2741,7 +2765,7 @@ export function heartbeatService(
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
         } catch (error) {
           if (!isCheckoutConflictError(error)) {
-            await checkoutOverlappedPrefetch.drain();
+            await Promise.allSettled([checkoutOverlappedPrefetch.drain(), earlyWarmFingerprintPrefetch?.drain()]);
             throw error;
           }
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = false;
@@ -2751,7 +2775,7 @@ export function heartbeatService(
             ? mergeCheckedOutIssueIntoExecutionContext(issueContext, checkedOutIssue)
             : await timePreparation("issue_context", () => getIssueExecutionContext(agent.companyId, issueId));
         } catch (error) {
-          await checkoutOverlappedPrefetch.drain();
+          await Promise.allSettled([checkoutOverlappedPrefetch.drain(), earlyWarmFingerprintPrefetch?.drain()]);
           throw error;
         }
       }
@@ -3308,6 +3332,7 @@ export function heartbeatService(
             },
             environment: selection,
             pluginWorkerManager,
+            earlyFingerprintPrefetch: earlyWarmFingerprintPrefetch,
             bindHomeMode: bindHeartbeatRunnerHomeMode,
           });
         }
@@ -3350,9 +3375,13 @@ export function heartbeatService(
           onCloudTrialRuntimeCleanup: (cleanup) => { cloudTrialRuntimeCleanup = cleanup; },
           onIdentityRedactorPrepared: (redactor) => { identityRedactor = redactor; },
           prefetchedWarm,
+          earlyFingerprintPrefetch: earlyWarmFingerprintPrefetch,
         }));
       } finally {
-        await (prefetchedWarm as WarmPrepareSpeculation | null)?.dispose();
+        await Promise.allSettled([
+          (prefetchedWarm as WarmPrepareSpeculation | null)?.dispose(),
+          earlyWarmFingerprintPrefetch?.drain(),
+        ]);
       }
       const {
         continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
@@ -3571,9 +3600,28 @@ export function heartbeatService(
           },
         );
       }
+      const runReadOnlyDispatchGate = () =>
+        measureRunPhase("execution.dispatch_gate", () =>
+          Promise.allSettled([
+            authorizeFailedChatRetryExecution("dispatching"),
+            withChatControlRecoveryGate(
+              run,
+              "dispatch",
+              async () => run,
+              Boolean(
+                runOptions.nativeLeaseOwner || runOptions.nativeRestartRecovery,
+              ),
+            ),
+            parseObject(context.legacyDispositionEpisode).id
+              ? recovery.legacyRepairDispatchBlock(run.id)
+              : Promise.resolve(null),
+          ]),
+        );
+      type ReadOnlyDispatchGateResult = Awaited<ReturnType<typeof runReadOnlyDispatchGate>>;
       const dispatchResolvedInteractionContinuationAfterAdmission = async <T>(
         dispatch: (markDispatchStarted: () => void) => Promise<T>,
         reservation: { id: string; reused: boolean },
+        precheckedReadOnlyGate?: ReadOnlyDispatchGateResult,
       ): Promise<
         { dispatched: true; resultPromise: Promise<T> } | { dispatched: false }
       > => {
@@ -3582,22 +3630,7 @@ export function heartbeatService(
         let chatGateResult: PromiseSettledResult<typeof run | null>;
         let repairBlockResult: PromiseSettledResult<string | null>;
         if (!needsFailedChatRetryAuthorization) {
-          const [leaseCheckResult, gateRes, repairRes] = await measureRunPhase("execution.dispatch_gate", () =>
-            Promise.allSettled([
-              authorizeFailedChatRetryExecution("dispatching"),
-              withChatControlRecoveryGate(
-                run,
-                "dispatch",
-                async () => run,
-                Boolean(
-                  runOptions.nativeLeaseOwner || runOptions.nativeRestartRecovery,
-                ),
-              ),
-              parseObject(context.legacyDispositionEpisode).id
-                ? recovery.legacyRepairDispatchBlock(run.id)
-                : Promise.resolve(null),
-            ]),
-          );
+          const [leaseCheckResult, gateRes, repairRes] = precheckedReadOnlyGate ?? await runReadOnlyDispatchGate();
           if (leaseCheckResult.status === "rejected") throw leaseCheckResult.reason;
           chatGateResult = gateRes;
           repairBlockResult = repairRes;
@@ -3671,10 +3704,33 @@ export function heartbeatService(
           db, companyId: run.companyId, runId: run.id, leaseOwner: runOptions.nativeLeaseOwner });
         // Admission can wait for accounting locks. Finish that wait before the
         // final ownership gate, whose callback must enter the adapter directly.
-        const reservation = await measureRunPhase("execution.budget_reservation", () =>
+        // When the read-only dispatch gate does not require failed-chat retry
+        // authorization, overlap it with budget reservation while preserving
+        // reservation error precedence and the post-reservation crashPoint.
+        const reservationPromise = measureRunPhase("execution.budget_reservation", () =>
           reserveRunBudget(db, run.companyId, run.id,
-            readNonEmptyString(runLedgerScope.projectId), runLedgerScope, runOptions.nativeLeaseOwner, run.agentId))
-          .catch(async (error: unknown) => { throw await relinquished() ? new NativeControllerDetachedForRestartError() : error; });
+            readNonEmptyString(runLedgerScope.projectId), runLedgerScope, runOptions.nativeLeaseOwner, run.agentId));
+        let reservation: Awaited<typeof reservationPromise>;
+        let precheckedReadOnlyGate: ReadOnlyDispatchGateResult | undefined;
+        if (!needsFailedChatRetryAuthorization) {
+          const [reservationSettled, gateSettled] = await Promise.allSettled([
+            reservationPromise,
+            runReadOnlyDispatchGate(),
+          ]);
+          if (reservationSettled.status === "rejected") {
+            throw await relinquished() ? new NativeControllerDetachedForRestartError() : reservationSettled.reason;
+          }
+          reservation = reservationSettled.value;
+          if (gateSettled.status === "fulfilled") {
+            precheckedReadOnlyGate = gateSettled.value;
+          } else {
+            // Re-run inside the try/finally below so reservation cleanup runs.
+            precheckedReadOnlyGate = undefined;
+          }
+        } else {
+          reservation = await reservationPromise
+            .catch(async (error: unknown) => { throw await relinquished() ? new NativeControllerDetachedForRestartError() : error; });
+        }
         crashPoint("budget.reservation.after_hold_before_dispatch");
         let entered = false, handedOff = false;
         try {
@@ -3682,7 +3738,7 @@ export function heartbeatService(
             entered = true;
             dispatchGateEntered = true;
             return dispatch(markDispatchStarted);
-          }, reservation);
+          }, reservation, precheckedReadOnlyGate);
         } catch (error) {
           if (!entered && await relinquished()) {
             handedOff = true;
