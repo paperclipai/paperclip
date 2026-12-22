@@ -71,7 +71,7 @@
     "packages/shared/src/ai-connection-usage.ts": "3af07226dcd1005c8ca6e9008c4def32ec0331ce",
     "packages/shared/src/ai-connections.ts": "27525e71162c908e5d78556789473f737ae75aa6",
     "packages/shared/src/ai-provider-plugin.ts": "00aa9b1446ac98a48b588969849004bea1a13f4b",
-    "packages/shared/src/ai-provider-routing.ts": "f1e2a58fc46913c557d4cfca47182bd4bfb36e7d",
+    "packages/shared/src/ai-provider-routing.ts": "47e898ace92c1a4af0de4515ee164cbe26e8e518",
     "packages/shared/src/analytics-consent.test.ts": "0c69d867d4f108cb57c07b4e71633e058cb7506b",
     "packages/shared/src/analytics-consent.ts": "00c4bfbd24ac3a288a68caae52468dfcd26df3e7",
     "packages/shared/src/announcements.test.ts": "121ed97b560e0dd271fe6602c97e2415ee4e4bf7",

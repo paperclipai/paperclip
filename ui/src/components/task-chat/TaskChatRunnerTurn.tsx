@@ -183,15 +183,20 @@ function agentQueueWaitFor({ status, execution }: Pick<RunnerHeaderProps, "statu
 }
 
 /** One identity stays mounted while admission discovers the run's renderer. */
-export function TaskChatRunnerHeader({ statusContent, queueWaitAction, ...props }: RunnerHeaderProps & {
+export function TaskChatRunnerHeader({ statusContent, waitAction, ...props }: RunnerHeaderProps & {
   statusContent?: ReactNode;
-  queueWaitAction?: ReactNode;
+  waitAction?: ReactNode;
 }) {
   const waitingToStart = useRunnerWaitingToStart(props);
   const waitingLabel = runnerWaitingLabel(props, waitingToStart);
   const agentQueue = agentQueueWaitFor(props);
-  const waitingAction = waitingToStart && waitingLabel === WAITING_TO_START_LABEL && !statusContent && !agentQueue
-    ? queueWaitAction : null;
+  const providerWaitSince = props.status === "running" && props.execution?.phase === "waiting_for_provider"
+    ? props.execution.lastConfirmedActivityAt : null;
+  const providerWaitSinceMs = providerWaitSince ? Date.parse(providerWaitSince) : null;
+  const providerPickupDelayed = useWaitingToStart(Boolean(waitAction) && Number.isFinite(providerWaitSinceMs), providerWaitSinceMs);
+  const showWaitAction = !statusContent && !agentQueue &&
+    (providerPickupDelayed || (waitingToStart && waitingLabel === WAITING_TO_START_LABEL));
+  const waitingAction = showWaitAction ? waitAction : null;
   return <div className={cn("flex min-h-6 min-w-0 items-center gap-2 pb-1", !props.agentName && "px-1", waitingAction && "flex-wrap")} data-testid="task-chat-runner-identity-row">
     {props.agentName ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
     {statusContent ?? (agentQueue ? <AgentQueueWait queue={agentQueue} /> : null) ?? <RunnerTurnStatus status={props.status} startedAtMs={props.startedAtMs} finishedAtMs={props.finishedAtMs}
@@ -251,7 +256,7 @@ export function TaskChatRunnerTurn({
   status,
   execution,
   preparationLabel,
-  queueWaitAction,
+  waitAction,
   startupStage = null,
   startupSessionResumed = false,
   startedAtMs,
@@ -277,7 +282,7 @@ export function TaskChatRunnerTurn({
   execution?: ExecutionProjection | null;
   /** Presentation only while Send/Retry admission has no run yet. */
   preparationLabel?: string;
-  queueWaitAction?: ReactNode;
+  waitAction?: ReactNode;
   /** The claimed run's current startup step, until its agent turn starts. */
   startupStage?: RunStartupStage | null;
   startupSessionResumed?: boolean;
@@ -394,7 +399,7 @@ export function TaskChatRunnerTurn({
       data-phase={status === "queued" ? "startup" : undefined}
     >
       {showHeader && !appendToFastReply ? <TaskChatRunnerHeader runId={runId} agentName={fastReplyText ? null : agentName} agentIcon={agentIcon} agent={agent}
-        status={status} execution={execution} preparationLabel={preparationLabel} queueWaitAction={queueWaitAction} startedAtMs={startedAtMs}
+        status={status} execution={execution} preparationLabel={preparationLabel} waitAction={waitAction} startedAtMs={startedAtMs}
         finishedAtMs={finishedAtMs} continuedAfterSteering={continuedAfterSteering} /> : null}
       <TaskChatRunHealthBanner failures={mcpStartupFailures} />
       {activityUnavailable ? (
