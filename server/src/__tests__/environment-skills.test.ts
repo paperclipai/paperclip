@@ -282,6 +282,99 @@ describeDatabase("environment managed skills", () => {
       await vi.waitFor(async () => expect(await installed()).toHaveLength(1), { timeout: 20_000, interval: 50 });
     } finally { await instanceSettingsService(db).update({ defaultEnvironmentId: null }); }
   });
+  it("imports environment skills before returning from direct hire, direct create, and environment update", async () => {
+    const [env] = await db.insert(environments).values({ name: randomUUID(), ...environment, status: "active" }).returning();
+    await instanceSettingsService(db).update({ defaultEnvironmentId: env.id });
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: "owner", isInstanceAdmin: true, companyIds: [companyId] }; next(); });
+    app.use("/api", agentRoutes(db)); app.use(errorHandler);
+    const installed = () => db.select().from(companySkills).where(and(eq(companySkills.companyId, companyId), eq(companySkills.key, `plugin/fixture-${pluginId}/computer-use`)));
+    try {
+      // 1. Direct hire without a prior setup draft imports synchronously before 201.
+      const hireRes = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({
+        name: "Direct Hire",
+        adapterType: "process",
+      });
+      expect(hireRes.status).toBe(201);
+      expect(await installed()).toHaveLength(1);
+      const runtimeSelection = await environmentSkillConfig(db, companyId, environment, {}, false, true);
+      expect(runtimeSelection.skillKeys).toEqual([`plugin/fixture-${pluginId}/computer-use`]);
+
+      // 2. Direct agent creation without setupId imports synchronously before 201,
+      //    and still succeeds (201) if the provider plugin is temporarily disabled.
+      const peerCompanyId = randomUUID();
+      await db.insert(companies).values({ id: peerCompanyId, name: "Peer Direct", issuePrefix: `D${peerCompanyId.slice(0, 6)}` });
+      const peerApp = express(); peerApp.use(express.json());
+      peerApp.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: "owner", isInstanceAdmin: true, companyIds: [peerCompanyId] }; next(); });
+      peerApp.use("/api", agentRoutes(db)); peerApp.use(errorHandler);
+      const peerInstalled = () => db.select().from(companySkills).where(and(eq(companySkills.companyId, peerCompanyId), eq(companySkills.key, `plugin/fixture-${pluginId}/computer-use`)));
+
+      await db.update(plugins).set({ status: "disabled" }).where(eq(plugins.id, pluginId));
+      const disabledRes = await request(peerApp).post(`/api/companies/${peerCompanyId}/agents`).send({
+        name: "Disabled Plugin Agent",
+        adapterType: "process",
+      });
+      expect(disabledRes.status).toBe(201);
+      expect(await peerInstalled()).toHaveLength(0);
+
+      await db.update(plugins).set({ status: "ready" }).where(eq(plugins.id, pluginId));
+      const directCreateRes = await request(peerApp).post(`/api/companies/${peerCompanyId}/agents`).send({
+        name: "Direct Create",
+        adapterType: "process",
+      });
+      expect(directCreateRes.status).toBe(201);
+      expect(await peerInstalled()).toHaveLength(1);
+
+      // 3. PATCH /agents/:id changing defaultEnvironmentId to a plugin environment
+      //    (and clearing back to an instance default plugin environment) imports synchronously before 200.
+      const patchCompanyId = randomUUID();
+      await db.insert(companies).values({ id: patchCompanyId, name: "Patch Env", issuePrefix: `P${patchCompanyId.slice(0, 6)}` });
+      const [localEnv] = await db.select().from(environments).where(eq(environments.driver, "local"));
+      expect(localEnv).toBeTruthy();
+      await instanceSettingsService(db).update({ defaultEnvironmentId: null });
+      const patchApp = express(); patchApp.use(express.json());
+      patchApp.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: "owner", isInstanceAdmin: true, companyIds: [patchCompanyId] }; next(); });
+      patchApp.use("/api", agentRoutes(db)); patchApp.use(errorHandler);
+      const patchInstalled = () => db.select().from(companySkills).where(and(eq(companySkills.companyId, patchCompanyId), eq(companySkills.key, `plugin/fixture-${pluginId}/computer-use`)));
+
+      const [switchAgent] = await db.insert(agents).values({
+        companyId: patchCompanyId,
+        name: "Switch Env Agent",
+        adapterType: "paperclip_runner",
+        defaultEnvironmentId: localEnv.id,
+      }).returning();
+      expect(await patchInstalled()).toHaveLength(0);
+
+      const patchRes = await request(patchApp).patch(`/api/agents/${switchAgent.id}`).send({
+        defaultEnvironmentId: env.id,
+      });
+      expect(patchRes.status).toBe(200);
+      expect(await patchInstalled()).toHaveLength(1);
+
+      // Clearing defaultEnvironmentId back to null (inheriting instance default) also imports.
+      const inheritCompanyId = randomUUID();
+      await db.insert(companies).values({ id: inheritCompanyId, name: "Inherit Env", issuePrefix: `I${inheritCompanyId.slice(0, 6)}` });
+      await instanceSettingsService(db).update({ defaultEnvironmentId: env.id });
+      const inheritApp = express(); inheritApp.use(express.json());
+      inheritApp.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: "owner", isInstanceAdmin: true, companyIds: [inheritCompanyId] }; next(); });
+      inheritApp.use("/api", agentRoutes(db)); inheritApp.use(errorHandler);
+      const inheritInstalled = () => db.select().from(companySkills).where(and(eq(companySkills.companyId, inheritCompanyId), eq(companySkills.key, `plugin/fixture-${pluginId}/computer-use`)));
+
+      const [inheritAgent] = await db.insert(agents).values({
+        companyId: inheritCompanyId,
+        name: "Inherit Env Agent",
+        adapterType: "paperclip_runner",
+        defaultEnvironmentId: localEnv.id,
+      }).returning();
+      expect(await inheritInstalled()).toHaveLength(0);
+
+      const clearRes = await request(inheritApp).patch(`/api/agents/${inheritAgent.id}`).send({
+        defaultEnvironmentId: null,
+      });
+      expect(clearRes.status).toBe(200);
+      expect(await inheritInstalled()).toHaveLength(1);
+    } finally { await instanceSettingsService(db).update({ defaultEnvironmentId: null }); }
+  });
   it("keeps installations company-scoped and rejects disabled providers", async () => {
     const peerId = randomUUID();
     await db.insert(companies).values({ id: peerId, name: "Peer", issuePrefix: `P${peerId.slice(0, 6)}` });
