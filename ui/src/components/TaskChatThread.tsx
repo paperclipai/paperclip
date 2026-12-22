@@ -537,19 +537,29 @@ function durableInputLabel(
   ) {
     return interaction.title ?? "Review plan";
   }
-  if (interaction.payload.toolAction) {
-    const { appDisplayName, toolDisplayName } = interaction.payload.toolAction;
+  if (interaction.payload.toolAction)
+    return interaction.title ?? "Approve tool action";
+  if (interaction.payload.secretProposal)
+    return interaction.title ?? "Review secret proposal";
+  return interaction.title ?? "Confirmation";
+}
+
+function pendingQueueItemLabel(input: PendingComposerInput): string {
+  if (
+    input.kind === "durable" &&
+    input.interaction.kind === "request_confirmation" &&
+    input.interaction.payload.toolAction
+  ) {
+    const { appDisplayName, toolDisplayName } = input.interaction.payload.toolAction;
     const customTitle =
-      interaction.title && interaction.title !== "Approve tool action"
-        ? interaction.title
+      input.interaction.title && input.interaction.title !== "Approve tool action"
+        ? input.interaction.title
         : null;
     if (customTitle) return customTitle;
     if (appDisplayName && toolDisplayName) return `${appDisplayName} · ${toolDisplayName}`;
     return toolDisplayName || appDisplayName || "Approve tool action";
   }
-  if (interaction.payload.secretProposal)
-    return interaction.title ?? "Review secret proposal";
-  return interaction.title ?? "Confirmation";
+  return input.label;
 }
 
 /**
@@ -3447,7 +3457,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             pendingReminderInputs.length > 1 && selectedPendingReminderIndex >= 0
               ? pendingReminderInputs.map((input) => ({
                   id: input.key,
-                  label: input.label,
+                  label: pendingQueueItemLabel(input),
                   active: input.key === selectedPendingInput.key,
                 }))
               : undefined,

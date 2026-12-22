@@ -5135,6 +5135,7 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
 
     expect(progress()).toBe("1 of 3");
     expect(takeover()?.textContent).toContain("3 pending");
+    expect(takeover()?.querySelector('[aria-label="Dismiss Approve tool action"]')).not.toBeNull();
     expect(body()).toContain("Send launch confirmation email to Maya.");
     const queueButtons = Array.from(queue()!.querySelectorAll("button")).map((btn) => btn.textContent);
     expect(queueButtons).toEqual([
