@@ -376,7 +376,7 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
       throw unprocessable("This app does not support sign in");
     // A plugin method takes its endpoints only from what the person entered for
     // this connection, never from the plugin's manifest: the client secret and
-    // the refresh token go to the token endpoint. They pass the same gate below.
+    // the refresh token go to the token endpoint.
     const plugin = method.transport === "plugin";
     const enteredText = (key: string) => {
       const value = connectionSettings[key];
