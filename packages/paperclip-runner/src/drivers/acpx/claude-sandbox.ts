@@ -25,7 +25,6 @@ export function claudeSandboxRequired(agent: string, environment: NodeJS.Process
   return agent === "claude" && process.platform === "linux" && !usesExternalRunnerSandbox(environment ?? {});
 }
 
-/** Bubblewrap forwards no signals, so the bridge passes these on to the guardian. */
 const FORWARDED_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"] as const;
 
 // Reopens inherited host directory descriptors inside the sandbox, so /proc/<pid>/fd
@@ -52,7 +51,6 @@ for (const fd of reopened) fs.closeSync(fd);
 for (let fd = 3; fd < stdio.length; fd++) {
   if (!hostDirectories.includes(fd)) { try { fs.closeSync(fd); } catch {} }
 }
-// Bubblewrap forwards no signals, so the Runner signals this bridge, which passes them on.
 const forwarded = ${JSON.stringify(FORWARDED_SIGNALS)};
 for (const signal of forwarded) process.on(signal, () => { try { child.kill(signal); } catch {} });
 child.on("exit", (code, signal) => {
@@ -78,17 +76,14 @@ function nestedBindArgs(read: readonly unknown[], write: readonly unknown[]): st
     if (flag !== "--ro-bind") continue;
     const real = realOrSelf(path);
     for (const [alias, target] of writable) {
-      const dest = real.startsWith(`${target}/`) ? alias + real.slice(target.length) : undefined;
-      if (dest !== undefined && !modes.has(dest)) modes.set(dest, "--ro-bind");
+      if (!real.startsWith(`${target}/`)) continue;
+      const dest = alias + real.slice(target.length);
+      if (!modes.has(dest)) modes.set(dest, "--ro-bind");
     }
   }
   return [...modes].filter(([path]) => existsSync(path))
     .sort(([a], [b]) => a.split("/").length - b.split("/").length)
     .flatMap(([path, flag]) => [flag, path, path]);
-}
-
-function withTargets(paths: readonly string[]): string[] {
-  return paths.flatMap((path) => [path, realOrSelf(path)]);
 }
 
 /** The folders a sandboxed Claude may read and write, beyond the run's own directories. */
@@ -97,13 +92,13 @@ function claudeSandboxEnvironmentRoots(environment: NodeJS.ProcessEnv, readOnly:
   // A read-only task starts no stdio MCP servers, and reads Git metadata without changing it.
   const mcp = readOnly ? [] : stdioMcpLaunchBindings(environment);
   return {
-    read: withTargets(absoluteRoots([
+    read: absoluteRoots([
       ...git.read, ...(readOnly ? git.write : []), environment.PAPERCLIP_GITHUB_LAUNCHER_DIR,
       ...CERTIFICATE_ENVIRONMENT_KEYS.map((key) => environment[key]),
       environment.PAPERCLIP_NATIVE_MCP_PROXY ? dirname(environment.PAPERCLIP_NATIVE_MCP_PROXY) : undefined,
       // Claude starts the assigned stdio MCP servers through the proxy, inside the sandbox.
       ...mcp.map((binding) => dirname(binding.command)),
-    ])),
+    ]).flatMap((path) => [path, realOrSelf(path)]),
     write: [
       ...(readOnly ? [] : git.write),
       environment.PAPERCLIP_GITHUB_BROKER_TOKEN ? environment.GH_CONFIG_DIR : undefined,
@@ -242,7 +237,6 @@ function sandboxBridgePid(pid: number): number | null {
   return null;
 }
 
-const { SIGCONT } = osConstants.signals;
 const SANDBOX_FORWARDED_SIGNALS = new Set<number>(FORWARDED_SIGNALS.map((signal) => osConstants.signals[signal]));
 
 /**
@@ -264,7 +258,7 @@ function sandboxedKill(child: ChildProcess): ChildProcess["kill"] {
       }
     }
     const sent = kill(signal);
-    if (requested === SIGCONT && pid !== undefined) {
+    if (requested === osConstants.signals.SIGCONT && pid !== undefined) {
       for (const descendant of processDescendants(pid)) {
         try { process.kill(descendant, "SIGCONT"); } catch { /* Already exited. */ }
       }
