@@ -34914,7 +34914,7 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
         } else if (mode === "active_predecessor_run") {
           await expect(runPromise).rejects.toThrow("Plugin Runner retained session is not authorized (reason: predecessor_run_active)");
         } else {
-          await expect(runPromise).rejects.toThrow("Plugin Runner retained session is not authorized (reason: predecessor_candidate_missing)");
+          await expect(runPromise).rejects.toThrow("Plugin Runner retained session is not authorized (reason: predecessor_candidate_missing_identity_mismatch)");
         }
       } finally {
         restoreSpy?.mockRestore();
