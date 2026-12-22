@@ -30,6 +30,9 @@ import { issueService } from "../../services/issues.js";
 import { directHumanCommentCondition } from "../../services/issue-participation.js";
 import { deriveCommentId, extractWakeCommentIds } from "../run-dispatch/index.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
+import { resolveNativeCompletionPolicy } from "../../services/native-runtime/completion-contracts.js";
+import { isExternalChatPresentationContext } from "../../services/heartbeat-run-summary.js";
+import { isConversation } from "../../lib/conversation-wake-policy.js";
 import { columnPlaceholder, preparedStatement } from "../../services/prepared-statements.js";
 
 const dotActiveBindingStatement = preparedStatement((db) =>
@@ -125,6 +128,10 @@ const GROK_DIRECT_CHAT_INSTRUCTIONS =
   "Answer self-contained requests from the supplied current message. Never use read_current_wake_comments for this Paperclip personal chat. " +
   "Use get_task_history directly when you need more conversation context. Before finishing, drain paperclip_grok_inbox and use get_task_history to incorporate any queued feedback. " +
   "Put the exact reply in the paperclip_finish summary. Paperclip publishes it when you finish the turn. Do not post a separate reply, comment or progress message for this short answer.";
+
+const GROK_SINGLE_TASK_COMMENT_INSTRUCTIONS =
+  "When the only requested deliverable is one exact task comment and posting at completion satisfies the request, put only the requested comment text in the paperclip_finish summary. Paperclip publishes that text when the task completes. " +
+  "Use report_progress for a separately requested earlier comment or live progress update. If a prior comment receipt is required as evidence, post the comment first and preserve the receipt. Follow all file, evidence, and approval requirements.";
 
 async function isDirectOperatorChatMessage(
   db: Db,
@@ -458,12 +465,17 @@ function createBroker(db: Db) {
         ? isGrokProactiveRequest(run?.contextSnapshot, binding)
         : issue?.originId?.startsWith(dotIntakeOriginPrefix(binding)) === true;
       const directChatReply = !fromBotConversation && await isDirectOperatorChatMessage(db, binding, issue, run);
+      const ordinaryGrokTask = grok && issue?.workMode === "standard" && run?.invocationSource === "assignment" &&
+        !isConversation(issue) && issue.originKind !== "chat_channel" && !isExternalChatPresentationContext(run.contextSnapshot) &&
+        run.contextSnapshot?.skipIssueComment !== true && !readNativeReviewAssignmentContext(run.contextSnapshot) &&
+        resolveNativeCompletionPolicy(issue).risk === "low";
       return { assignmentId, revision: assignment.revision, status: assignment.status,
         expiresAt: assignment.expiresAt, ...assignment.projection,
         requestOrigin: fromBotConversation ? (grok ? "grok_conversation" : "dot_conversation") : "paperclip",
         assignmentInstructions: fromBotConversation
           ? `This assignment carries a request from your ${grok ? "Grok Bot" : "Dot"} conversation. Use the current request and its assignment tools to complete it.`
-          : directChatReply ? DIRECT_CHAT_INSTRUCTIONS + (grok ? ` ${GROK_DIRECT_CHAT_INSTRUCTIONS}` : "") : PAPERCLIP_ASSIGNMENT_INSTRUCTIONS,
+          : directChatReply ? DIRECT_CHAT_INSTRUCTIONS + (grok ? ` ${GROK_DIRECT_CHAT_INSTRUCTIONS}` : "")
+            : PAPERCLIP_ASSIGNMENT_INSTRUCTIONS + (ordinaryGrokTask ? ` ${GROK_SINGLE_TASK_COMMENT_INSTRUCTIONS}` : ""),
         ...(directChatReply ? { directChatReply: { sender: "pairing_operator", destination: "same_paperclip_chat" } } : {}),
         completionInstructions: completionInstructions(toolPrefix),
         leaseInstructions: `Renew before expiry using ${toolPrefix}_renew and a stable requestId. Renewal is bounded to 24 hours from admission and cannot revive an expired or fenced run.`,
