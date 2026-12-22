@@ -89,7 +89,7 @@ import { markIdleStartupComplete, registerIdleLocalWorkProbe } from "./services/
 import { idleBackupWakeMarker } from "./services/idle-database-backup.js";
 import { createDatabaseBackupOwner } from "./services/database-backup-owner.js";
 import { cloudWarmStandbyServerOptions } from "./middleware/cloud-warm-standby.js";
-import { createCloudWarmStandby } from "./services/cloud-warm-standby.js";
+import { createCloudWarmStandby, isCloudBootstrapBackgroundHeld } from "./services/cloud-warm-standby.js";
 import { initializeCloudBootstrapDiagnostics } from "./services/cloud-bootstrap-diagnostics.js";
 import { chatCompletionDeliveryService } from "./services/chat-completion-delivery.js";
 /// <reference path="./types/express.d.ts" />
@@ -836,7 +836,10 @@ async function startServerWithDatabaseTeardown(
   if (deploymentListenUrl !== null) await assertEphemeralServerData(db as any);
   startupTimeline.mark("volume_free_data_gate");
 
-  const isWarmStandby = await createCloudWarmStandby(db as any);
+  const isHttpWarmStandby = await createCloudWarmStandby(db as any);
+  // HTTP/WebSocket admission opens as soon as identity commits, while
+  // background pollers stay held until the signed bootstrap response finishes.
+  const isWarmStandby = () => isHttpWarmStandby() || isCloudBootstrapBackgroundHeld();
 
   if (config.deploymentMode === "local_trusted" && !isLoopbackHost(config.host)) {
     throw new Error(
@@ -1045,7 +1048,7 @@ async function startServerWithDatabaseTeardown(
     prepareIdleDatabaseBackup: idleDatabaseBackupEnabled
       ? async () => (await runServerDatabaseBackup("idle")) !== null
       : undefined,
-    cloudWarmStandby: isWarmStandby,
+    cloudWarmStandby: isHttpWarmStandby,
     uiMode,
     serverPort: listenPort,
     storageService,
@@ -1113,7 +1116,7 @@ async function startServerWithDatabaseTeardown(
   // Upgrade admission runs before every WebSocket listener, outside Express.
   const server = createPaperclipHttpServer(app as unknown as RequestListener, {
     apiUrl: configuredApiUrl,
-    httpOptions: cloudWarmStandbyServerOptions(() => isWarmStandby() || isIdleTaskDrainActive()),
+    httpOptions: cloudWarmStandbyServerOptions(() => isHttpWarmStandby() || isIdleTaskDrainActive()),
   });
   // Outlive reverse-proxy idle timeouts to avoid intermittent resets.
   server.keepAliveTimeout = 185000;
