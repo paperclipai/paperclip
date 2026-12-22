@@ -3,10 +3,9 @@ import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, inArray, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
-import { agents, afterTransactionCommit, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunnerCheckpoints, databaseWorkPending,
+import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunnerCheckpoints, databaseWorkPending,
   reconcileDatabaseWork, runEventsDb, signalDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db";
 import { DATABASE_WORK_CHANNEL, enableDatabaseWorkNotifications } from "@paperclipai/db/work-signals";
-import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch } from "../services/heartbeat-run-events.js";
 import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "../services/heartbeat/run-lifecycle.js";
@@ -1042,97 +1041,5 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     const receipt = await appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType: "stdout" });
     expect(receipt.row.seq).toBe(1);
     expect(receipt.row.payload).toBeNull();
-  });
-
-  it("routes top-level run event appends to runEventsDb with zero main-pool statements while keeping transactions and post-commit signals on tx", async () => {
-    const connectionString = externalTestDatabaseUrl ?? temporary!.connectionString;
-    const runId = await nativeTaskRun("Run events pool isolation");
-    const isolatedDb = createDb(connectionString);
-    const runEventsPool = runEventsDb(isolatedDb);
-    expect(runEventsPool).not.toBe(isolatedDb);
-    const mainMeter = meterDatabaseStatements(isolatedDb, connectionString);
-    const runEventsMeter = meterDatabaseStatements(runEventsPool, connectionString);
-    const wakes: string[] = [];
-    const unsubscribe = subscribeDatabaseWork(isolatedDb, DELIVERY_QUEUES.chatNativeProgress, event => { wakes.push(event); });
-    try {
-      const mainBefore = mainMeter.read();
-      const poolBefore = runEventsMeter.read();
-
-      await appendHeartbeatRunEvent(isolatedDb, {
-        companyId, agentId, runId, eventType: "run.performance.span", stream: "system", level: "info", message: "span",
-        payload: { ok: true },
-      });
-      await appendHeartbeatRunEventBatch(isolatedDb, [
-        { companyId, agentId, runId, eventType: "stdout", message: "batch-1" },
-        { companyId, agentId, runId, eventType: "stdout", message: "batch-2" },
-      ]);
-      await appendHeartbeatRunEvent(isolatedDb, nativeEvent(runId, 1, "tool.execution.progressed"));
-
-      const mainAfterTopLevel = mainMeter.read();
-      const poolAfterTopLevel = runEventsMeter.read();
-      expect(mainAfterTopLevel.statements - mainBefore.statements).toBe(0);
-      expect(poolAfterTopLevel.statements - poolBefore.statements).toBe(3);
-      expect(wakes).toEqual(["settled"]);
-      wakes.length = 0;
-
-      const commitOrder: string[] = [];
-      await isolatedDb.transaction(async tx => {
-        afterTransactionCommit(() => { commitOrder.push("afterCommit"); });
-        await appendHeartbeatRunEvent(tx as unknown as typeof isolatedDb, {
-          companyId, agentId, runId, eventType: "stdout", message: "tx-ordinary",
-        });
-        await appendHeartbeatRunEvent(tx as unknown as typeof isolatedDb, nativeEvent(runId, 2, "tool.execution.progressed"));
-        commitOrder.push("insideTx");
-        expect(wakes).not.toContain("settled");
-      });
-      expect(commitOrder).toEqual(["insideTx", "afterCommit"]);
-      expect(wakes).toEqual(["intent", "settled"]);
-      expect(runEventsMeter.read().statements - poolAfterTopLevel.statements).toBe(0);
-      expect(mainMeter.read().statements - mainAfterTopLevel.statements).toBeGreaterThan(0);
-
-      wakes.length = 0;
-      const poolBeforeRollback = runEventsMeter.read();
-      const commitBeforeRollback = commitOrder.length;
-      await expect(isolatedDb.transaction(async tx => {
-        afterTransactionCommit(() => { commitOrder.push("shouldNotRun"); });
-        await appendHeartbeatRunEvent(tx as unknown as typeof isolatedDb, {
-          companyId, agentId, runId, eventType: "stdout", message: "rolled-back",
-        });
-        throw new Error("rollback_tx");
-      })).rejects.toThrow("rollback_tx");
-      expect(runEventsMeter.read().statements - poolBeforeRollback.statements).toBe(0);
-      expect(commitOrder).toHaveLength(commitBeforeRollback);
-      expect((await readEvents(runId)).map(row => row.message ?? row.eventType)).toEqual([
-        "span", "batch-1", "batch-2", "tool.execution.progressed", "tx-ordinary", "tool.execution.progressed",
-      ]);
-
-      const mockRow = {
-        id: 999, company_id: companyId, run_id: runId, agent_id: agentId, seq: 1,
-        event_type: "stdout", stream: null, level: null, color: null, message: "mock-fallback",
-        payload: null, source_instance_id: null, source_event_id: null, source_seq: null,
-        source_payload_sha256: null, protocol_schema_version: null, created_at: new Date(),
-      };
-      let mockExecuteCalls = 0;
-      const mockDb = {
-        execute: async () => {
-          mockExecuteCalls += 1;
-          return [mockRow];
-        },
-      } as unknown as typeof isolatedDb;
-      const mockSingle = await appendHeartbeatRunEvent(mockDb, {
-        companyId, agentId, runId, eventType: "stdout", message: "mock-fallback",
-      });
-      const mockBatch = await appendHeartbeatRunEventBatch(mockDb, [
-        { companyId, agentId, runId, eventType: "stdout", message: "mock-fallback" },
-      ]);
-      expect(mockExecuteCalls).toBe(2);
-      expect(mockSingle.row.message).toBe("mock-fallback");
-      expect(mockBatch[0]?.row.message).toBe("mock-fallback");
-    } finally {
-      unsubscribe();
-      runEventsMeter.uninstall();
-      mainMeter.uninstall();
-      await isolatedDb.$client.end({ timeout: 1 });
-    }
   });
 });

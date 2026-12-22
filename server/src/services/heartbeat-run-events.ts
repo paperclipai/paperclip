@@ -9,7 +9,7 @@ import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { and, asc, eq, getTableColumns, is, sql } from "drizzle-orm";
 import { PgDialect, PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
-import { heartbeatRunEvents, heartbeatRuns, primeDatabaseWorkTransactionId, runEventsDb } from "@paperclipai/db";
+import { heartbeatRunEvents, heartbeatRuns, primeDatabaseWorkTransactionId, recordDatabaseStatement, runEventsDb } from "@paperclipai/db";
 import { DATABASE_WORK_CHANNEL } from "@paperclipai/db/work-signals";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { isUniqueViolation } from "../db-errors.js";
@@ -131,21 +131,6 @@ export async function appendHeartbeatRunEvent(
   return trackRunIntake(input.runId, "write", input.eventType, () => appendRunEvent(db, input));
 }
 
-const APPEND_ORDINARY_RUN_EVENT_SQL = `
-  with allocated_run_event as (
-    update heartbeat_runs
-    set next_event_seq = next_event_seq + 1,
-        updated_at = $4::timestamptz
-    where id = $1::uuid and company_id = $2::uuid and agent_id = $3::uuid
-    returning company_id, id as run_id, agent_id, next_event_seq - 1 as seq
-  )
-  insert into heartbeat_run_events
-    (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, payload)
-  select company_id, run_id, agent_id, seq,
-    $5::text, $6::text, $7::text, $8::text, $9::text, $10::jsonb
-  from allocated_run_event
-  returning *`;
-
 const APPEND_ORDINARY_RUN_EVENT_BATCH_SQL = `
   with allocated_run_events as (
     update heartbeat_runs
@@ -163,6 +148,47 @@ const APPEND_ORDINARY_RUN_EVENT_BATCH_SQL = `
   order by event.ordinal
   returning *`;
 
+async function appendOrdinaryRunEvents(
+  targetDb: Db,
+  inputs: readonly AppendHeartbeatRunEventInput[],
+): Promise<AppendHeartbeatRunEventResult[]> {
+  const first = inputs[0]!;
+  const updatedAt = new Date();
+  const rows = JSON.stringify(inputs.map(input => ({
+    eventType: input.eventType,
+    stream: input.stream ?? null,
+    level: input.level ?? null,
+    color: input.color ?? null,
+    message: input.message ?? null,
+    payload: input.payload ? heartbeatRunEvents.payload.mapToDriverValue(input.payload) : null,
+  })));
+  const inserted = !is(targetDb, PgTransaction) && typeof targetDb.$client?.unsafe === "function"
+    ? await (recordDatabaseStatement(), targetDb.$client.unsafe<Record<string, unknown>[]>(
+        APPEND_ORDINARY_RUN_EVENT_BATCH_SQL,
+        [first.runId, first.companyId, first.agentId, String(inputs.length), updatedAt.toISOString(), rows],
+      ))
+    : await targetDb.execute<Record<string, unknown>>(sql`
+        with allocated_run_events as (
+          update heartbeat_runs
+          set next_event_seq = next_event_seq + ${inputs.length}::integer,
+              updated_at = ${sql.param(updatedAt, heartbeatRuns.updatedAt)}
+          where id = ${first.runId} and company_id = ${first.companyId} and agent_id = ${first.agentId}
+          returning company_id, id as run_id, agent_id, next_event_seq - ${inputs.length}::integer as first_seq
+        )
+        insert into heartbeat_run_events
+          (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, payload)
+        select allocated.company_id, allocated.run_id, allocated.agent_id, allocated.first_seq + event.ordinal - 1,
+          event.value ->> 'eventType', event.value ->> 'stream', event.value ->> 'level', event.value ->> 'color',
+          event.value ->> 'message', (event.value ->> 'payload')::jsonb
+        from allocated_run_events allocated cross join jsonb_array_elements(${rows}::jsonb) with ordinality as event(value, ordinal)
+        order by event.ordinal
+        returning *
+      `);
+  if (inserted.length !== inputs.length) throw new Error("heartbeat_run_event_binding_mismatch");
+  return inserted.map(decodeRunEventRow).sort((a, b) => a.seq - b.seq)
+    .map(row => ({ row, disposition: "committed" as const, highestContiguousSourceSeq: 0 }));
+}
+
 async function appendRunEvent(
   db: Db,
   input: AppendHeartbeatRunEventInput,
@@ -172,39 +198,8 @@ async function appendRunEvent(
   const targetDb = is(db, PgTransaction) ? db : runEventsDb(db);
   const wakes = runEventWakes(input);
   if (!input.runUpdate && !input.nativeSource && !input.retryExhaustion && !input.assertWritable && !Object.values(wakes).some(Boolean)) {
-    const payload = input.payload ? String(heartbeatRunEvents.payload.mapToDriverValue(input.payload)) : null;
-    const [appended] = !is(targetDb, PgTransaction) && typeof targetDb.$client?.unsafe === "function"
-      ? await targetDb.$client.unsafe<Record<string, unknown>[]>(APPEND_ORDINARY_RUN_EVENT_SQL, [
-          input.runId,
-          input.companyId,
-          input.agentId,
-          new Date().toISOString(),
-          input.eventType,
-          input.stream ?? null,
-          input.level ?? null,
-          input.color ?? null,
-          input.message ?? null,
-          payload,
-        ])
-      : await targetDb.execute<Record<string, unknown>>(sql`
-          with allocated_run_event as (
-            update heartbeat_runs
-            set next_event_seq = next_event_seq + 1,
-                updated_at = ${sql.param(new Date(), heartbeatRuns.updatedAt)}
-            where id = ${input.runId} and company_id = ${input.companyId} and agent_id = ${input.agentId}
-            returning company_id, id as run_id, agent_id, next_event_seq - 1 as seq
-          )
-          insert into heartbeat_run_events
-            (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, payload)
-          select company_id, run_id, agent_id, seq,
-            ${input.eventType}, ${input.stream ?? null}, ${input.level ?? null},
-            ${input.color ?? null}, ${input.message ?? null},
-            ${sql.param(input.payload ?? null, heartbeatRunEvents.payload)}
-          from allocated_run_event
-          returning *
-        `);
-    if (!appended) throw new Error("heartbeat_run_event_binding_mismatch");
-    return { row: decodeRunEventRow(appended), disposition: "committed", highestContiguousSourceSeq: 0 };
+    const [receipt] = await appendOrdinaryRunEvents(targetDb, [input]);
+    return receipt!;
   }
   const progressOnly = wakes.progress && !wakes.recovery && !wakes.reassessment && !wakes.response && !wakes.retention;
   if (input.nativeSource && !input.runUpdate && !input.retryExhaustion && (progressOnly || !Object.values(wakes).some(Boolean))
@@ -260,40 +255,9 @@ async function appendRunEventBatch(
       || input.companyId !== first.companyId || input.runId !== first.runId || input.agentId !== first.agentId
       || Object.values(runEventWakes(input)).some(Boolean))) throw new Error("heartbeat_run_event_batch_unsupported");
     assertWritable?.();
-    const rows = JSON.stringify(inputs.map(input => ({
-      eventType: input.eventType, stream: input.stream ?? null, level: input.level ?? null, color: input.color ?? null,
-      message: input.message ?? null, payload: input.payload ? heartbeatRunEvents.payload.mapToDriverValue(input.payload) : null,
-    })));
-    const inserted = !is(targetDb, PgTransaction) && typeof targetDb.$client?.unsafe === "function"
-      ? await targetDb.$client.unsafe<Record<string, unknown>[]>(APPEND_ORDINARY_RUN_EVENT_BATCH_SQL, [
-          first.runId,
-          first.companyId,
-          first.agentId,
-          String(inputs.length),
-          new Date().toISOString(),
-          rows,
-        ])
-      : await targetDb.execute<Record<string, unknown>>(sql`
-          with allocated_run_events as (
-            update heartbeat_runs
-            set next_event_seq = next_event_seq + ${inputs.length}::integer,
-                updated_at = ${sql.param(new Date(), heartbeatRuns.updatedAt)}
-            where id = ${first.runId} and company_id = ${first.companyId} and agent_id = ${first.agentId}
-            returning company_id, id as run_id, agent_id, next_event_seq - ${inputs.length}::integer as first_seq
-          )
-          insert into heartbeat_run_events
-            (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, payload)
-          select allocated.company_id, allocated.run_id, allocated.agent_id, allocated.first_seq + event.ordinal - 1,
-            event.value ->> 'eventType', event.value ->> 'stream', event.value ->> 'level', event.value ->> 'color',
-            event.value ->> 'message', (event.value ->> 'payload')::jsonb
-          from allocated_run_events allocated cross join jsonb_array_elements(${rows}::jsonb) with ordinality as event(value, ordinal)
-          order by event.ordinal
-          returning *
-        `);
-    if (inserted.length !== inputs.length) throw new Error("heartbeat_run_event_binding_mismatch");
+    const receipts = await appendOrdinaryRunEvents(targetDb, inputs);
     assertWritable?.();
-    return inserted.map(decodeRunEventRow).sort((a, b) => a.seq - b.seq)
-      .map(row => ({ row, disposition: "committed" as const, highestContiguousSourceSeq: 0 }));
+    return receipts;
   }
   if (inputs.some(input => !input.nativeSource || input.runUpdate || input.retryExhaustion
     || input.companyId !== first.companyId || input.runId !== first.runId || input.agentId !== first.agentId
@@ -473,6 +437,7 @@ async function appendNewNativeSourceEvents(
     new Date().toISOString(), eventIds, rows];
   let inserted: Record<string, unknown>[];
   try {
+    recordDatabaseStatement();
     inserted = progressWake
       ? await db.$client.unsafe<Record<string, unknown>[]>(APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_SQL, [...parameters,
         chatNativeProgressCommitNotification(db), DATABASE_WORK_CHANNEL])
