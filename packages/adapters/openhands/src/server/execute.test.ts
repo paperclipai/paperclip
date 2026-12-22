@@ -406,6 +406,8 @@ describe("openhands execute", () => {
     expect(isOperatorEnvSecret("CUSTOM_VALUE", "some-opaque-string")).toBe(true);
     expect(isOperatorEnvSecret("FEATURE_ENABLED", "true")).toBe(false);
     expect(isOperatorEnvSecret("WORKERS", "4")).toBe(false);
+    expect(isOperatorEnvSecret("SERVICE_PASSWORD", "12345678")).toBe(true);
+    expect(isOperatorEnvSecret("API_TOKEN", "true")).toBe(true);
     expect(isOperatorEnvSecret("GIT_CONFIG_KEY_0", "http.extraheader")).toBe(false);
     expect(isSensitiveEnv("PAPERCLIP_NOTE", "ghp_abcdefghijklmnopqrstuvwxyz")).toBe(true);
     expect(isSensitiveEnv("SERVICE_PAT", "x")).toBe(true);

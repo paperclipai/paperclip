@@ -35,12 +35,23 @@ export function splitSkillMarkdown(markdown: string): { description: string | nu
   const match = /^---\n([\s\S]*?)\n---\n?/.exec(normalized);
   if (!match) return { description: null, body: normalized.trim() };
   let description: string | null = null;
-  for (const line of match[1].split("\n")) {
-    const field = /^description:\s*(.*)$/.exec(line);
-    if (field) {
-      const value = unquote(field[1]);
-      description = value.length > 0 ? value.slice(0, MAX_DESCRIPTION_CHARS) : null;
+  const lines = match[1].split("\n");
+  for (let index = 0; index < lines.length; index += 1) {
+    const field = /^description:\s*(.*)$/.exec(lines[index]!);
+    if (!field) continue;
+    let value = field[1]!.trim();
+    const block = /^([>|])[+-]?$/.exec(value);
+    if (block) {
+      const parts: string[] = [];
+      while (index + 1 < lines.length && (/^\s+\S/.test(lines[index + 1]!) || lines[index + 1]!.trim() === "")) {
+        index += 1;
+        parts.push(lines[index]!.trim());
+      }
+      value = block[1] === ">" ? parts.filter(Boolean).join(" ") : parts.join("\n").trim();
+    } else {
+      value = unquote(value);
     }
+    description = value.length > 0 ? value.slice(0, MAX_DESCRIPTION_CHARS) : null;
   }
   return { description, body: normalized.slice(match[0].length).trim() };
 }

@@ -224,6 +224,7 @@ export function isSensitiveEnv(key: string, value: string): boolean {
 export function isOperatorEnvSecret(key: string, value: string): boolean {
   if (SENSITIVE_ENV_VALUE.test(value)) return true;
   if (NON_SECRET_ENV_KEYS.has(key) || NON_SECRET_ENV_KEY.test(key)) return false;
+  if (SENSITIVE_ENV_KEY.test(key)) return true;
   return !TRIVIAL_ENV_VALUE.test(value.trim());
 }
 

@@ -63,7 +63,7 @@ The Paperclip run token (`PAPERCLIP_API_KEY`) and `env.*` values go to the conve
 Some values are not secrets, and OpenHands would mask them everywhere in the output. These values go in the prompt instead, and the agent exports them when it needs them:
 
 - Paperclip run values, such as `PAPERCLIP_TASK_ID` and `PAPERCLIP_API_URL`.
-- `env.*` values that are only `true`, `false`, `yes`, `no`, `on`, `off`, or a number.
+- `env.*` values that are only `true`, `false`, `yes`, `no`, `on`, `off`, or a number, when the name does not look like a credential (`*_KEY`, `*_TOKEN`, `*_PASSWORD`, `*_PAT`, and similar).
 - `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `HOME`, `LANG`, `LC_ALL`, `NODE_ENV`, `PATH`, `SHELL`, `TERM`, `TMPDIR`, and `TZ`.
 
 A value that looks like a credential is always a secret. This includes `Authorization` headers, URLs with a password, private keys, and common token formats.
