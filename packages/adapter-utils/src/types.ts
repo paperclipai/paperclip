@@ -298,6 +298,8 @@ export interface AdapterExecutionContext {
 export interface AdapterModel {
   id: string;
   label: string;
+  /** Optional provider access gating tier (e.g. `"apply"` for models requiring approval). */
+  access?: string;
 }
 
 export type AdapterEnvironmentCheckLevel = "info" | "warn" | "error";
