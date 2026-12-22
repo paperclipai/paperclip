@@ -30,8 +30,9 @@ import {
   type PluginTaskDescribeCache,
 } from "./native-runtime/plugin-task-describe-cache.js";
 import {
+  PREWARM_STANDBY_LEASE_MIN_EXECUTION_REMAINING_MS,
   PREWARM_STANDBY_LEASE_TTL_MS,
-  computePluginStandbyConfigDigest,
+  buildPrewarmStandbyLeaseKey,
   defaultPrewarmStandbyLeaseRegistry,
   type PrewarmStandbyLeaseKey,
   type PrewarmStandbyLeaseRegistry,
@@ -950,7 +951,11 @@ export async function acquireStandbyPluginEnvironmentLease(input: {
   signal?: AbortSignal;
   onWorkerSettled?: () => void;
   standbyRegistry?: PrewarmStandbyLeaseRegistry;
-}): Promise<{ providerLease: PluginEnvironmentLease; key: PrewarmStandbyLeaseKey; standbyRunId: string } | null> {
+}): Promise<
+  | { status: "acquired"; providerLease: PluginEnvironmentLease; key: PrewarmStandbyLeaseKey; standbyRunId: string }
+  | { status: "already_fresh" }
+  | null
+> {
   const registry = input.standbyRegistry ?? defaultPrewarmStandbyLeaseRegistry;
   let forwardedToWorker = false;
   try {
@@ -974,24 +979,26 @@ export async function acquireStandbyPluginEnvironmentLease(input: {
     const lifecyclePolicy = warm
       ? { mode: "warm" as const, idleTimeoutMs: input.config.runnerIdleTimeoutMs ?? 300_000 }
       : { mode: "per_turn" as const, idleTimeoutMs: null };
-    const key: PrewarmStandbyLeaseKey = {
+    const key = buildPrewarmStandbyLeaseKey({
       companyId: input.companyId,
       agentId: input.agentId,
       environmentId: input.environmentId,
       pluginId: plugin.id,
       driverKey: input.config.driverKey,
-      configDigest: computePluginStandbyConfigDigest({
-        driverConfig: input.config.driverConfig,
-        runnerIdleTimeoutMs: input.config.runnerIdleTimeoutMs,
-        lifecycleMode: lifecyclePolicy.mode,
-      }),
+      driverConfig: input.config.driverConfig,
+      runnerIdleTimeoutMs: input.config.runnerIdleTimeoutMs,
       lifecycleMode: lifecyclePolicy.mode,
       workerProcessToken: worker.processToken ?? null,
-    };
-    if (registry.hasFresh(key, input.userId)) return null;
+    });
+    if (registry.hasFresh(key, input.userId)) return { status: "already_fresh" };
 
     const ttlMs = input.ttlMs ?? PREWARM_STANDBY_LEASE_TTL_MS;
     const standbyRunId = randomUUID();
+    const workerRpcTimeoutMs =
+      resolvePluginExecuteRpcTimeoutMs({
+        requestedTimeoutMs: driver.defaultAcquireTimeoutMs,
+        config: input.config.driverConfig,
+      }) ?? 120_000;
     forwardedToWorker = true;
     const workerAcquirePromise = input.workerManager.call(
       plugin.id,
@@ -1007,10 +1014,9 @@ export async function acquireStandbyPluginEnvironmentLease(input: {
         adapterType: "paperclip_runner",
         ...(lifecyclePolicy.mode === "warm" ? { runnerLifecyclePolicy: lifecyclePolicy } : {}),
       },
-      // Do not pass the short prewarm timeout to workerManager.call: workerManager
-      // discards late replies on timeout, which would strand a late allocation.
-      // Instead bound the wait locally and release any late reply below.
-      undefined,
+      // Use the driver's full acquire timeout on workerManager.call so late replies
+      // are delivered and released instead of dropped after the shorter local prewarm wait.
+      workerRpcTimeoutMs,
       undefined,
       input.onWorkerSettled,
     );
@@ -1071,10 +1077,13 @@ export async function acquireStandbyPluginEnvironmentLease(input: {
     if (!providerLease?.providerLeaseId) return null;
 
     // Verify provider-attested expiry when present: reject invalid or short-lived
-    // leases so a claimed first turn never inherits an imminent deadline.
+    // leases (< 10 min execution lifetime) so a claimed first turn never inherits an imminent deadline.
     if (providerLease.expiresAt !== undefined && providerLease.expiresAt !== null) {
       const parsedExpiryMs = Date.parse(providerLease.expiresAt);
-      if (!Number.isFinite(parsedExpiryMs) || parsedExpiryMs - Date.now() < ttlMs) {
+      if (
+        !Number.isFinite(parsedExpiryMs) ||
+        parsedExpiryMs - Date.now() < PREWARM_STANDBY_LEASE_MIN_EXECUTION_REMAINING_MS
+      ) {
         await releaseLease(providerLease);
         return null;
       }
@@ -1093,7 +1102,7 @@ export async function acquireStandbyPluginEnvironmentLease(input: {
       ttlMs,
       onRelease: () => releaseLease(providerLease),
     });
-    return { providerLease, key, standbyRunId };
+    return { status: "acquired", providerLease, key, standbyRunId };
   } finally {
     if (!forwardedToWorker) {
       input.onWorkerSettled?.();

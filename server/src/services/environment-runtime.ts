@@ -155,7 +155,7 @@ import {
   resumePluginEnvironmentLease,
 } from "./plugin-environment-driver.js";
 import {
-  computePluginStandbyConfigDigest,
+  buildPrewarmStandbyLeaseKey,
   defaultPrewarmStandbyLeaseRegistry,
 } from "./native-runtime/prewarm-standby-lease-registry.js";
 import { collectSecretRefPaths, readConfigValueAtPath } from "./json-schema-secret-refs.js";
@@ -4170,36 +4170,34 @@ function createPluginEnvironmentDriver(
           resumed = undefined;
         }
       }
-      const hasCustomNetworkEgress = Boolean(input.executionWorkspaceSettings?.networkEgress);
-      const claimedStandby =
+      const canClaimStandby = Boolean(
         !resumed &&
         !handoffPrevious &&
-        !hasCustomNetworkEgress &&
+        !input.executionWorkspaceSettings?.networkEgress &&
         !input.requestedExpiresAt &&
         !input.replacementWorkspaceCreation &&
         input.adapterType === "paperclip_runner" &&
         input.purpose !== "login" &&
         input.heartbeatRunId &&
         input.agentId &&
-        input.actingUserId
-          ? defaultPrewarmStandbyLeaseRegistry.claim(
-              {
-                companyId: input.companyId,
-                agentId: input.agentId,
-                environmentId: input.environment.id,
-                pluginId: plugin.id,
-                driverKey: parsed.config.driverKey,
-                configDigest: computePluginStandbyConfigDigest({
-                  driverConfig: parsed.config.driverConfig,
-                  runnerIdleTimeoutMs: parsed.config.runnerIdleTimeoutMs,
-                  lifecycleMode: lifecyclePolicy.mode === "warm" ? "warm" : "per_turn",
-                }),
-                lifecycleMode: lifecyclePolicy.mode === "warm" ? "warm" : "per_turn",
-                workerProcessToken: workerManager.getWorker(plugin.id)?.processToken ?? null,
-              },
-              { actingUserId: input.actingUserId },
-            )
-          : null;
+        input.actingUserId,
+      );
+      const claimedStandby = canClaimStandby
+        ? defaultPrewarmStandbyLeaseRegistry.claim(
+            buildPrewarmStandbyLeaseKey({
+              companyId: input.companyId,
+              agentId: input.agentId!,
+              environmentId: input.environment.id,
+              pluginId: plugin.id,
+              driverKey: parsed.config.driverKey,
+              driverConfig: parsed.config.driverConfig,
+              runnerIdleTimeoutMs: parsed.config.runnerIdleTimeoutMs,
+              lifecycleMode: lifecyclePolicy.mode === "warm" ? "warm" : "per_turn",
+              workerProcessToken: workerManager.getWorker(plugin.id)?.processToken ?? null,
+            }),
+            { actingUserId: input.actingUserId },
+          )
+        : null;
       const providerLease = resumed ?? claimedStandby?.providerLease ?? await createOwnedSandbox(db, {
         companyId: input.companyId, environmentId: input.environment.id, heartbeatRunId: input.heartbeatRunId,
         issueId: input.issueId, executionWorkspaceId: input.executionWorkspaceId,

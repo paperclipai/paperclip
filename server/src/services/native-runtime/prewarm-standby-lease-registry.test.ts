@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as pluginRegistryModule from "../plugin-registry.js";
+import * as environmentsModule from "../environments.js";
+import { environmentRuntimeService } from "../environment-runtime.js";
 import { acquireStandbyPluginEnvironmentLease } from "../plugin-environment-driver.js";
+import { resolveRunnerEnvironmentForRun } from "../runner-environment-lifecycle.js";
 import {
   PREWARM_STANDBY_LEASE_MIN_REMAINING_MS,
   PrewarmStandbyLeaseRegistry,
   computePluginStandbyConfigDigest,
+  defaultPrewarmStandbyLeaseRegistry,
   type PrewarmStandbyLeaseKey,
 } from "./prewarm-standby-lease-registry.js";
 
@@ -171,7 +175,7 @@ describe("PrewarmStandbyLeaseRegistry", () => {
         "plugin-1",
         "environmentAcquireLease",
         expect.objectContaining({ issueId: null, agentId: "agent-1", adapterType: "paperclip_runner" }),
-        undefined,
+        120_000,
         undefined,
         undefined,
       ),
@@ -277,5 +281,129 @@ describe("PrewarmStandbyLeaseRegistry", () => {
     expect(shortLived).toBeNull();
     expect(releasedIds).toContain("standby-short-expiry");
     expect(registry.size).toBe(0);
+  });
+
+  it("claims a prewarmed standby lease in environmentRuntime.acquireRunLease with 0 extra RPCs and enforces actingUserId", async () => {
+    await defaultPrewarmStandbyLeaseRegistry.shutdown();
+    const workerToken = Symbol("worker-e2e");
+    const longExpiry = new Date(Date.now() + 60 * 60_000).toISOString();
+    const acquireCalls: unknown[] = [];
+
+    const plugin = {
+      id: "plugin-1",
+      pluginKey: "paperclip-cloud.plugin-agent-computer",
+      status: "ready",
+      manifestJson: {
+        capabilities: ["environment.drivers.register"],
+        environmentDrivers: [
+          { driverKey: "unikraft-tasks", supportsTasks: true, warmTaskVersion: 1 },
+        ],
+      },
+    };
+    vi.spyOn(pluginRegistryModule, "pluginRegistryService").mockReturnValue({
+      getByKey: async () => plugin,
+      getById: async () => plugin,
+    } as never);
+
+    const workerManager = {
+      isRunning: () => true,
+      getWorker: () => ({
+        processToken: workerToken,
+        supportedMethods: [
+          "environmentAcquireLease",
+          "environmentReleaseLease",
+          "environmentResumeLease",
+          "environmentTask",
+        ],
+      }),
+      call: vi.fn(async (_pluginId: string, method: string, params: Record<string, unknown>) => {
+        if (method === "environmentAcquireLease") {
+          acquireCalls.push(params);
+          return {
+            providerLeaseId: `standby-lease-${acquireCalls.length}`,
+            expiresAt: longExpiry,
+            metadata: { region: "us" },
+          };
+        }
+        return undefined;
+      }),
+    } as never;
+
+    const savedEnv = {
+      id: "00000000-0000-4000-8000-0000000000e1",
+      name: "Unikraft Computer",
+      driver: "plugin" as const,
+      status: "active" as const,
+      config: {
+        pluginKey: "paperclip-cloud.plugin-agent-computer",
+        driverKey: "unikraft-tasks",
+        driverConfig: { region: "us" },
+      },
+    };
+    const resolvedForPrewarm = resolveRunnerEnvironmentForRun(
+      savedEnv,
+      "paperclip_runner",
+      { provider: "codex" },
+      undefined,
+      "prewarm-managed",
+      { reusableLeaseSupported: true },
+    );
+    const resolvedForRun = resolveRunnerEnvironmentForRun(
+      savedEnv,
+      "paperclip_runner",
+      { provider: "codex" },
+      undefined,
+      "managed-cred-rev-1",
+      { reusableLeaseSupported: true },
+    );
+
+    const standby = await acquireStandbyPluginEnvironmentLease({
+      db: {} as never,
+      workerManager,
+      companyId: "00000000-0000-4000-8000-0000000000c1",
+      userId: "user-a",
+      agentId: "00000000-0000-4000-8000-0000000000a1",
+      environmentId: savedEnv.id,
+      config: resolvedForPrewarm.config as never,
+    });
+    expect(standby?.status).toBe("acquired");
+    expect(acquireCalls).toHaveLength(1);
+
+    const persistedLeases: Array<Record<string, unknown>> = [];
+    vi.spyOn(environmentsModule, "environmentService").mockReturnValue({
+      acquireLease: vi.fn(async (input: Record<string, unknown>) => {
+        persistedLeases.push(input);
+        return { id: "db-lease-1", ...input };
+      }),
+    } as never);
+
+    const emptyQuery = () => Object.assign(Promise.resolve([]), { limit: () => Promise.resolve([]) });
+    const fakeDb = {
+      select: () => ({
+        from: () => ({
+          where: emptyQuery,
+        }),
+      }),
+    } as never;
+
+    const runtime = environmentRuntimeService(fakeDb, { pluginWorkerManager: workerManager });
+    const record = await runtime.acquireRunLease({
+      companyId: "00000000-0000-4000-8000-0000000000c1",
+      environment: resolvedForRun as never,
+      issueId: "00000000-0000-4000-8000-0000000000i1",
+      agentId: "00000000-0000-4000-8000-0000000000a1",
+      actingUserId: "user-a",
+      heartbeatRunId: "00000000-0000-4000-8000-0000000000r1",
+      persistedExecutionWorkspace: null,
+      adapterType: "paperclip_runner",
+    });
+
+    // Claimed standby lease: zero additional environmentAcquireLease RPCs!
+    expect(acquireCalls).toHaveLength(1);
+    expect(record.lease.providerLeaseId).toBe("standby-lease-1");
+    expect(record.lease.metadata?.prewarmStandbyClaimed).toBe(true);
+    expect(persistedLeases[0]?.assertCompanyBinding).toBe(true);
+    expect((persistedLeases[0]?.expiresAt as Date)?.toISOString()).toBe(longExpiry);
+    expect(defaultPrewarmStandbyLeaseRegistry.size).toBe(0);
   });
 });

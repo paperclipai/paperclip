@@ -179,10 +179,14 @@ export class AgentPrewarmCoordinator {
   private pruneExpired(userKey: string, nowMs: number): void {
     const userMap = this.activeByUser.get(userKey);
     if (!userMap) return;
+    const [companyId, userId] = userKey.split(":");
     for (const [agentId, entry] of userMap.entries()) {
       if (entry.expiresAtMs <= nowMs) {
         clearTimeout(entry.idleTimer);
         entry.controller.abort();
+        if (companyId && userId) {
+          void this.standbyLeaseRegistry.cancelForUserAgent(companyId, userId, agentId);
+        }
         userMap.delete(agentId);
       }
     }
@@ -332,6 +336,7 @@ export class AgentPrewarmCoordinator {
       const current = currentMap?.get(input.agentId);
       if (current && current.controller === controller) {
         controller.abort();
+        void this.standbyLeaseRegistry.cancelForUserAgent(input.companyId, input.userId, input.agentId);
         currentMap?.delete(input.agentId);
         if (currentMap && currentMap.size === 0) {
           this.activeByUser.delete(userKey);
@@ -842,10 +847,18 @@ export async function runAgentPrewarmWork(
 
         if (input.signal.aborted) return;
         const standbyRegistry = deps.standbyLeaseRegistry ?? defaultPrewarmStandbyLeaseRegistry;
+        const sourceAdapterConfig = parseObject(agent.adapterConfig);
+        const preconfiguredHome =
+          agent.adapterType === "paperclip_runner" && sourceAdapterConfig.homeMode === "preconfigured";
+        const hasManagedAiBinding =
+          !preconfiguredHome && Boolean(agent.runtimeConfig?.aiConnection);
         const resolvedEnvForStandby = resolveRunnerEnvironmentForRun(
           selectedEnvironmentForConfig,
           agent.adapterType,
-          parseObject(agent.adapterConfig),
+          sourceAdapterConfig,
+          undefined,
+          hasManagedAiBinding ? "prewarm-managed" : undefined,
+          { reusableLeaseSupported: true },
         );
         const standbyEnvConfig = resolvedEnvForStandby.config as unknown as PluginEnvironmentConfig;
         const acquireStandby = async () => {
@@ -865,18 +878,18 @@ export async function runAgentPrewarmWork(
             }),
             standbySettled,
           ]);
-          const acquired = settled[0]?.status === "fulfilled" ? settled[0].value : null;
-          if (!input.signal.aborted && acquired?.providerLease.providerLeaseId) {
+          const result = settled[0]?.status === "fulfilled" ? settled[0].value : null;
+          if (!input.signal.aborted && result?.status === "acquired" && result.providerLease.providerLeaseId) {
             const describeTask = deps.describePluginEnvironmentTaskForPrewarm ?? describePluginEnvironmentTaskForPrewarm;
             await describeTask({
               db, workerManager, companyId: agent.companyId, agentId: agent.id,
               environmentId: envId, projectId: resolvedProject?.id ?? null,
-              config: standbyEnvConfig, providerLeaseId: acquired.providerLease.providerLeaseId,
-              leaseMetadata: parseObject(acquired.providerLease.metadata), timeoutMs,
+              config: standbyEnvConfig, providerLeaseId: result.providerLease.providerLeaseId,
+              leaseMetadata: parseObject(result.providerLease.metadata), timeoutMs,
               describeCache: deps.pluginTaskDescribeCache ?? defaultPluginTaskDescribeCache,
             }).catch(() => undefined);
           }
-          return acquired;
+          return result;
         };
         if (reusableLease?.providerLeaseId) {
           const useRealDriver = !deps.resumePluginEnvironmentLease;
@@ -887,22 +900,19 @@ export async function runAgentPrewarmWork(
                 resolveWorkerSettled = resolve;
               })
             : Promise.resolve();
-          const [resumeSettled] = await Promise.all([
-            Promise.allSettled([
-              resumeLease({
-                db,
-                workerManager,
-                companyId: agent.companyId,
-                environmentId: envId,
-                config: envConfig,
-                providerLeaseId: reusableLease.providerLeaseId,
-                leaseMetadata: parseObject(reusableLease.metadata),
-                timeoutMs,
-                onWorkerSettled: resolveWorkerSettled,
-              }),
-              workerSettled,
-            ]),
-            acquireStandby().catch(() => null),
+          const resumeSettled = await Promise.allSettled([
+            resumeLease({
+              db,
+              workerManager,
+              companyId: agent.companyId,
+              environmentId: envId,
+              config: envConfig,
+              providerLeaseId: reusableLease.providerLeaseId,
+              leaseMetadata: parseObject(reusableLease.metadata),
+              timeoutMs,
+              onWorkerSettled: resolveWorkerSettled,
+            }),
+            workerSettled,
           ]);
           const resumedLease =
             resumeSettled[0]?.status === "fulfilled" ? resumeSettled[0].value : null;

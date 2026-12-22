@@ -4,6 +4,7 @@ import { trackIdleWork } from "../task-admission.js";
 
 export const PREWARM_STANDBY_LEASE_TTL_MS = 150_000;
 export const PREWARM_STANDBY_LEASE_MIN_REMAINING_MS = 10_000;
+export const PREWARM_STANDBY_LEASE_MIN_EXECUTION_REMAINING_MS = 10 * 60_000;
 export const PREWARM_STANDBY_LEASE_MAX_PER_USER = 2;
 export const PREWARM_STANDBY_LEASE_MAX_TOTAL = 128;
 
@@ -25,6 +26,7 @@ export interface PrewarmStandbyLeaseRecord {
   providerLease: PluginEnvironmentLease;
   acquiredAtMs: number;
   expiresAtMs: number;
+  providerExpiresAtMs: number | null;
 }
 
 export type PrewarmStandbyLeaseReleaseFn = (
@@ -62,6 +64,33 @@ export function computePluginStandbyConfigDigest(input: {
     runnerIdleTimeoutMs: normalizedIdleTimeoutMs,
   });
   return `sha256:${createHash("sha256").update(canonical, "utf8").digest("hex")}`;
+}
+
+export function buildPrewarmStandbyLeaseKey(input: {
+  companyId: string;
+  agentId: string;
+  environmentId: string;
+  pluginId: string;
+  driverKey: string;
+  driverConfig: Record<string, unknown>;
+  runnerIdleTimeoutMs?: number | null;
+  lifecycleMode: "warm" | "per_turn";
+  workerProcessToken: symbol | string | null;
+}): PrewarmStandbyLeaseKey {
+  return {
+    companyId: input.companyId,
+    agentId: input.agentId,
+    environmentId: input.environmentId,
+    pluginId: input.pluginId,
+    driverKey: input.driverKey,
+    configDigest: computePluginStandbyConfigDigest({
+      driverConfig: input.driverConfig,
+      runnerIdleTimeoutMs: input.runnerIdleTimeoutMs,
+      lifecycleMode: input.lifecycleMode,
+    }),
+    lifecycleMode: input.lifecycleMode,
+    workerProcessToken: input.workerProcessToken,
+  };
 }
 
 function keyMatches(a: PrewarmStandbyLeaseKey, b: PrewarmStandbyLeaseKey): boolean {
@@ -183,10 +212,13 @@ export class PrewarmStandbyLeaseRegistry {
     }
 
     const ttlMs = Math.max(1_000, input.ttlMs ?? PREWARM_STANDBY_LEASE_TTL_MS);
-    const providerExpiresAtMs = input.providerLease.expiresAt
+    const parsedProviderExpiryMs = input.providerLease.expiresAt
       ? Date.parse(input.providerLease.expiresAt)
       : Number.NaN;
-    const expiresAtMs = Number.isFinite(providerExpiresAtMs)
+    const providerExpiresAtMs = Number.isFinite(parsedProviderExpiryMs)
+      ? parsedProviderExpiryMs
+      : null;
+    const expiresAtMs = providerExpiresAtMs !== null
       ? Math.min(nowMs + ttlMs, providerExpiresAtMs)
       : nowMs + ttlMs;
 
@@ -198,6 +230,7 @@ export class PrewarmStandbyLeaseRegistry {
       providerLease: structuredClone(input.providerLease),
       acquiredAtMs: nowMs,
       expiresAtMs,
+      providerExpiresAtMs,
     };
 
     const delayMs = Math.max(1, expiresAtMs - nowMs);
@@ -237,7 +270,10 @@ export class PrewarmStandbyLeaseRegistry {
         continue;
       }
       if (!keyMatches(entry.record.key, key)) continue;
-      if (entry.record.expiresAtMs - nowMs < this.minRemainingMs) {
+      const providerTooShort =
+        entry.record.providerExpiresAtMs !== null &&
+        entry.record.providerExpiresAtMs - nowMs < PREWARM_STANDBY_LEASE_MIN_EXECUTION_REMAINING_MS;
+      if (entry.record.expiresAtMs - nowMs < this.minRemainingMs || providerTooShort) {
         void this.releaseEntry(entry);
         continue;
       }
