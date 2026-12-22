@@ -318,12 +318,6 @@ export function hasCompanyAccess(req: Request, companyId: string): boolean {
   return (req.actor.companyIds ?? []).includes(companyId);
 }
 
-/**
- * Whether the HTTP board actor already has verified formal-approval authority
- * for `companyId` (matches `approvals.ts`: `local_implicit`, `isInstanceAdmin`,
- * or an active non-viewer company membership). Returns `undefined` when
- * `req.actor.memberships` is not populated so the service falls back to DB.
- */
 export function resolveBoardFormalApprovalAuthority(
   req: Request,
   companyId: string,
