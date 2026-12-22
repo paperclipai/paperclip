@@ -35,7 +35,11 @@ export function managedProviderRouting(
       route.auth === "api_key" ? "ANTHROPIC_API_KEY" : "ANTHROPIC_AUTH_TOKEN"
     ] = credential;
     env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
-    if (route.kind === "boundless" || route.kind === "youcom-inference") {
+    if (
+      route.kind === "boundless" ||
+      route.kind === "youcom-inference" ||
+      route.kind === "microsoft-foundry"
+    ) {
       env.CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT = "1";
     }
     if (model) {
@@ -48,6 +52,12 @@ export function managedProviderRouting(
   } else if (harness === "pi_local" && route.kind === "openrouter") {
     env.OPENROUTER_API_KEY = credential;
     config.model = aiRoutingModel(route, harness, model);
+  } else if (harness === "pi_local" && route.kind === "microsoft-foundry") {
+    env.OPENAI_BASE_URL = baseUrl;
+    env.OPENAI_API_KEY = credential;
+    if (model) {
+      config.model = model.startsWith("openai/") ? model : `openai/${model}`;
+    }
   } else if (harness === "opencode_local") {
     const provider = route.kind === "openrouter" ? "openrouter" : "paperclip";
     if (route.kind === "openrouter") env.OPENROUTER_API_KEY = credential;

@@ -33,6 +33,13 @@ import { prepareAntigravityCredentialWriteback } from "./native-runtime/antigrav
 import { quotaCredentialHash, quotaCredentialRecovery, RetiredCredentialRecoveryError } from "./quota-credential-recovery.js";
 import { bindRetainedAiCredentialHome, reconcileRetainedAiCleanup, retainAiCredentialCleanup } from "./retained-ai-credential-cleanup.js";
 import { ManagedProjectAuthCheckUnavailableError } from "./managed-project-auth-check-unavailable-error.js";
+import {
+  defaultEntraTokenCache,
+  EntraTokenError,
+  FOUNDRY_INFERENCE_TOKEN_SCOPE,
+  hashSecretForTokenCache,
+  type EntraTokenCache,
+} from "./microsoft-foundry/entra-token-cache.js";
 
 export function isAiConnectionBusy(error: unknown): error is HttpError {
   return error instanceof HttpError && error.status === 422 &&
@@ -268,6 +275,7 @@ export async function prepareManagedAiRuntime(
     allowUninstalledShared?: boolean;
     allowLegacyValidation?: boolean;
     pluginWorkerManager?: PluginWorkerManager;
+    foundryTokenCache?: EntraTokenCache;
     config: Record<string, unknown>;
   },
 ) {
@@ -552,7 +560,39 @@ export async function prepareManagedAiRuntime(
       : routing;
     const effectiveModel = preparedPluginAi?.model
       ?? (typeof input.config.model === "string" ? input.config.model : "");
-    const projected = effectiveRouting ? managedProviderRouting(effectiveRouting, harness, value, effectiveModel) : undefined;
+    let runtimeRoutingCredential = value;
+    if (
+      effectiveRouting?.kind === "microsoft-foundry" &&
+      effectiveRouting.foundry?.authMode === "entra_service_principal"
+    ) {
+      const tokenCache = input.foundryTokenCache ?? defaultEntraTokenCache;
+      try {
+        runtimeRoutingCredential = await tokenCache.getAccessToken({
+          companyId: input.companyId,
+          connectionId: selection.connection.id,
+          secretRevisionOrHash: freshness
+            ? `v${freshness.version}-e${freshness.epoch}`
+            : hashSecretForTokenCache(value),
+          tenantId: effectiveRouting.foundry.tenantId!,
+          clientId: effectiveRouting.foundry.clientId!,
+          clientSecret: value,
+          scope: FOUNDRY_INFERENCE_TOKEN_SCOPE,
+        });
+      } catch (error) {
+        if (error instanceof EntraTokenError) {
+          throw unprocessable(error.message, { code: error.code });
+        }
+        throw error;
+      }
+    }
+    const projected = effectiveRouting
+      ? managedProviderRouting(
+          effectiveRouting,
+          harness,
+          runtimeRoutingCredential,
+          effectiveModel,
+        )
+      : undefined;
     if (projected) {
       const customHeaders = env.ANTHROPIC_CUSTOM_HEADERS ?? (await serverEnvironmentForRuns()).ANTHROPIC_CUSTOM_HEADERS;
       Object.assign(env, projected.env);

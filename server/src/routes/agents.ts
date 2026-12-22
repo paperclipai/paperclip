@@ -348,6 +348,7 @@ import {
 } from "../services/native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "../services/managed-agent-profiles.js";
 import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
+import { resolveMicrosoftFoundryConnection } from "../services/native-runtime/azure-foundry-connection-resolver.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
 
@@ -2132,6 +2133,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
         profile.agentCoreProfileId,
         "aws_bedrock_agentcore_harness",
       );
+    } else if (profile.provider === "azure_foundry") {
+      await resolveMicrosoftFoundryConnection(
+        db,
+        companyId,
+        profile.connectionId,
+      );
     }
   }
 
@@ -2147,7 +2154,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     ) {
       return input.nextAdapterConfig;
     }
-    if (["openai_dot", "muse"].includes(String(input.nextAdapterConfig.provider))) return input.nextAdapterConfig;
+    if (["openai_dot", "muse", "azure_foundry"].includes(String(input.nextAdapterConfig.provider))) return input.nextAdapterConfig;
     // A provisional setup harness supplies no Cursor model or permissions.
     // Legacy Cursor conversion still retains its provider-specific defaults.
     if (input.nextAdapterConfig.provider === "cursor_cloud" && input.previousAdapterType !== "cursor_cloud") return input.nextAdapterConfig;
@@ -3422,7 +3429,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       ? provider === "acpx" && req.query.acpxAgent === "grok" ? "grok_local"
         : provider === "acpx" || provider === "claude_managed" ? "claude_local"
         : provider === "opencode" ? "opencode_local"
-          : provider === "aws_agentcore" ? type : "codex_local"
+          : provider === "aws_agentcore" || provider === "azure_foundry" ? type : "codex_local"
       : type;
     if (modelAdapterType === "opencode_local" && environment && environment.driver !== "local") {
       res.json(requireServerAdapter(modelAdapterType).models ?? []);

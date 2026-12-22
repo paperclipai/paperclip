@@ -105,6 +105,7 @@ import { ACPX_CREDENTIAL_BINDING_ENV, createAcpxCredentialBinding, createSanitiz
 import { ACPX_AUTH_JSON_FILE_ENV, assertAcpxCredentialFileAdmissible } from "../drivers/acpx/credential-file.js";
 import {
   createSanitizedAwsAgentCoreEnvironment,
+  createSanitizedAzureFoundryEnvironment,
   createSanitizedClaudeManagedEnvironment,
 } from "../drivers/claude-managed/environment.js";
 import { retargetNativeSystemInstructions as retargetComposedInstructions, composeNativeSystemInstructions, type NativeRunRuntimeGrant, type NativeRuntimeContextSnapshot } from "../contracts/runtime-context.js";
@@ -668,10 +669,13 @@ function retargetRunAttachPayload(
       provider.runtimeContext = structuredClone(runtimeContext);
     }
     payload.provider = provider;
-  } else if (provider.kind === "cursor_cloud" && currentInstructions !== undefined) {
+  } else if ((provider.kind === "cursor_cloud" || provider.kind === "azure_foundry") && currentInstructions !== undefined) {
     provider.instructions = currentInstructions.context && runtimeContext !== undefined
       ? retargetComposedInstructions(currentInstructions.text, currentInstructions.context, runtimeContext)
       : currentInstructions.text;
+    if (provider.kind === "azure_foundry" && runtimeContext !== undefined) {
+      provider.runtimeContext = structuredClone(runtimeContext);
+    }
     payload.provider = provider;
   } else if (provider.kind === "opencode" && opencodeLaunch !== undefined) {
     provider.command = opencodeLaunch.command;
@@ -1999,7 +2003,7 @@ export interface CapabilityRunnerdProcessEvidence {
 export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionDriver {
   observability?: import("../drivers/agent-observability.js").ProviderObservabilityLaunch;
   homeMode?: "isolated" | "preconfigured";
-  provider?: "cursor_cloud" | "codex" | "opencode" | "claude_managed" | "aws_agentcore" | "acpx";
+  provider?: "cursor_cloud" | "codex" | "opencode" | "claude_managed" | "aws_agentcore" | "azure_foundry" | "acpx";
   observeCredentials?: boolean;
   onCredentialsUpdated?: (event: PrpEvent) => Promise<void>;
   onAccountingEvent?: (event: PrpEvent) => Promise<void>;
@@ -2068,6 +2072,18 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
     maxOutputTokens: number;
     timeoutSeconds: number;
     model: string;
+  };
+  azureFoundryProfile?: {
+    profileId: string;
+    connectionId: string;
+    projectEndpoint: string;
+    agentName: string;
+    agentVersion?: string;
+    protocol: "responses" | "a2a";
+    foundryPortalUrl?: string;
+    enablePaperclipMcp: boolean;
+    companyContextInstructions?: string;
+    maxEstimatedSessionCostUsd: number;
   };
   runnerBinary?: string;
   /** Identity reported by an execution environment that owns its Runner artifact. */
@@ -4340,6 +4356,15 @@ function createCapabilityRunnerdProviderEnvironmentBase(input: {
       ...commonIdentity,
     };
   }
+  if (input.provider === "azure_foundry") {
+    return {
+      ...createSanitizedAzureFoundryEnvironment(
+        input.options.environment,
+        input.codexHome,
+      ),
+      ...commonIdentity,
+    };
+  }
   const environment = createSanitizedCodexEnvironment({
     ...input.options.environment,
     HOME: input.options.homeMode === "preconfigured" ? input.options.environment?.HOME : input.codexHome,
@@ -4845,6 +4870,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
                     options.environment,
                     resolve(this.#root, "codex-home"),
                   )
+                : options.provider === "azure_foundry"
+                  ? createSanitizedAzureFoundryEnvironment(
+                      options.environment,
+                      resolve(this.#root, "codex-home"),
+                    )
                 : createSanitizedCodexEnvironment(options.environment),
       ).sort(),
       diagnostics: ["lab transport selected authenticated durable PRP"],
@@ -6015,7 +6045,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const filename =
       provider === "acpx"
         ? "acpx-provider-state.json"
-        : provider === "claude_managed" || provider === "aws_agentcore"
+        : provider === "claude_managed" || provider === "aws_agentcore" || provider === "azure_foundry"
           ? "managed-provider-state.json"
           : "codex-provider-state.json";
     const stateDirectory =
@@ -6983,7 +7013,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       : this.options.runnerFilesystemRoot
         ? resolve(this.options.runnerFilesystemRoot, "codex-home")
         : localCodexHome;
-    if (provider === "aws_agentcore") {
+    if (provider === "aws_agentcore" || provider === "azure_foundry") {
       mkdirSync(codexHome, { recursive: true, mode: 0o700 });
     }
     if (provider === "codex" && this.options.homeMode !== "preconfigured") {
@@ -7520,7 +7550,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.options.runnerStateDirectory === undefined &&
       this.options.runnerFilesystemRoot === undefined && !this.options.prepareLaunch;
     const supportsColdRotation = supportsWarmRecovery ||
-      (this.options.provider === "cursor_cloud" && localStateOwner);
+      ((this.options.provider === "cursor_cloud" || this.options.provider === "azure_foundry") && localStateOwner);
     const localRunnerStatePath = resolve(
       this.#root,
       "runner",
@@ -8352,7 +8382,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         { mode: 0o600 },
       );
     }
-    if (provider === "aws_agentcore" && preparesProviderLaunch)
+    if ((provider === "aws_agentcore" || provider === "azure_foundry") && preparesProviderLaunch)
       mkdirSync(codexHome, { recursive: true, mode: 0o700 });
     if (preparesProviderLaunch && provider === "codex" && this.options.homeMode !== "preconfigured") {
       const auth = {
@@ -10911,6 +10941,7 @@ function openedThreadModelProvider(
   if (provider === "cursor_cloud") return "cursor";
   if (provider === "claude_managed") return "anthropic";
   if (provider === "aws_agentcore") return "aws";
+  if (provider === "azure_foundry") return "microsoft_foundry";
   if (provider === "acpx") {
     if (acpxAgent === "pi") return "openrouter";
     if (acpxAgent === "grok") return "xai";

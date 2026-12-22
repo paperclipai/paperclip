@@ -1,7 +1,9 @@
 import { z } from "zod";
 import { tailscaleConnectionService } from "./connectors/tailscale/connections.js";
 import { randomUUID } from "node:crypto";
+import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { connectionGrants, toolConnections } from "@paperclipai/db";
 import type {
   Environment,
   EnvironmentDriver,
@@ -16,6 +18,7 @@ import type {
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { parseObject } from "../adapters/utils.js";
+import { aiConnectionService } from "./ai-connections.js";
 import { secretService } from "./secrets.js";
 import {
   resolvePluginSandboxProviderConfigSchema,
@@ -434,6 +437,186 @@ async function resolveConfigSecretRefsForProbe(input: {
   return nextConfig;
 }
 
+async function hydrateAzureFoundryLinkedConnectionConfig(input: {
+  db: Db;
+  companyId: string;
+  provider: string;
+  config: Record<string, unknown>;
+  mode: "probe" | "runtime" | "cleanup";
+  accessContext?: ProbeAccessContext;
+  runtimeContext?: {
+    consumerId: string;
+    issueId?: string | null;
+    heartbeatRunId?: string | null;
+    readOnlyInspection?: boolean;
+  };
+}): Promise<Record<string, unknown>> {
+  if (input.provider !== "azure-foundry") return input.config;
+  const connectionId =
+    typeof input.config.connectionId === "string" ? input.config.connectionId.trim() : "";
+  if (!connectionId || !isUuidSecretRef(connectionId)) return input.config;
+
+  const [connection] = await input.db
+    .select()
+    .from(toolConnections)
+    .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, input.companyId)))
+    .limit(1);
+
+  if (!connection) {
+    throw unprocessable(
+      `Linked Microsoft Foundry connection "${connectionId}" was not found in this organization.`,
+    );
+  }
+
+  const rawConnConfig = parseObject(connection.config);
+  const aiRouting = parseObject(parseObject(rawConnConfig.ai).routing);
+  const connConfig =
+    aiRouting.kind === "microsoft-foundry" &&
+    typeof aiRouting.foundry === "object" &&
+    aiRouting.foundry !== null
+      ? parseObject(aiRouting.foundry)
+      : rawConnConfig;
+  const next: Record<string, unknown> = { ...input.config };
+
+  const copyIfMissing = (targetKey: string, sourceKey = targetKey) => {
+    const existing = next[targetKey];
+    if (typeof existing === "string" && existing.trim().length > 0) return;
+    const candidate = connConfig[sourceKey];
+    if (typeof candidate === "string" && candidate.trim().length > 0) {
+      next[targetKey] = candidate.trim();
+    }
+  };
+
+  copyIfMissing("projectEndpoint");
+  copyIfMissing("authMode");
+  copyIfMissing("tenantId");
+  copyIfMissing("clientId");
+  copyIfMissing("aksResourceId");
+
+  if (
+    !(typeof next.blobContainerUrl === "string" && next.blobContainerUrl.trim().length > 0) &&
+    typeof connConfig.blobAccountUrl === "string" &&
+    connConfig.blobAccountUrl.trim().length > 0 &&
+    typeof connConfig.blobContainer === "string" &&
+    connConfig.blobContainer.trim().length > 0
+  ) {
+    next.blobContainerUrl = `${connConfig.blobAccountUrl.trim().replace(/\/+$/, "")}/${connConfig.blobContainer.trim().replace(/^\/+/, "")}`;
+  }
+
+  const authMode = typeof next.authMode === "string" ? next.authMode : "entra_service_principal";
+  const secretField = authMode === "api_key" ? "apiKey" : "clientSecret";
+  const alreadyHasSecret =
+    typeof next[secretField] === "string" && (next[secretField] as string).trim().length > 0;
+
+  if (!alreadyHasSecret) {
+    let candidateRefs = Array.isArray(connection.credentialSecretRefs)
+      ? [...connection.credentialSecretRefs]
+      : [];
+    let activeGrant: typeof connectionGrants.$inferSelect | null = null;
+    if (candidateRefs.length === 0) {
+      const grants = await input.db
+        .select()
+        .from(connectionGrants)
+        .where(
+          and(
+            eq(connectionGrants.companyId, input.companyId),
+            eq(connectionGrants.connectionId, connectionId),
+          ),
+        );
+      activeGrant = (grants.find((g) => g.status === "active") ?? grants[0]) ?? null;
+      if (activeGrant && Array.isArray(activeGrant.credentialSecretRefs)) {
+        candidateRefs = [...activeGrant.credentialSecretRefs];
+      }
+    }
+    if (activeGrant) {
+      const resolved = await aiConnectionService(input.db).credential({
+        connection,
+        grant: activeGrant,
+      });
+      if (resolved) {
+        next[secretField] = resolved;
+      }
+    } else {
+    const preferredKeys = authMode === "api_key"
+      ? ["apiKey", "api_key", "ai.credential", "secret", "clientSecret"]
+      : ["clientSecret", "client_secret", "ai.credential", "secret", "apiKey"];
+    const matchesRef = (
+      ref: (typeof candidateRefs)[number],
+      candidateKey: string,
+    ) => {
+      if (!ref || typeof ref.secretId !== "string") return false;
+      const cfgPath = typeof ref.configPath === "string" ? ref.configPath : "";
+      const label = typeof ref.label === "string" ? ref.label : "";
+      return (
+        cfgPath === candidateKey ||
+        cfgPath.endsWith(`.${candidateKey}`) ||
+        label === candidateKey
+      );
+    };
+    const matchingRef =
+      preferredKeys
+        .map((key) => candidateRefs.find((ref) => matchesRef(ref, key)))
+        .find(Boolean) ??
+      candidateRefs.find((ref) => ref && typeof ref.secretId === "string");
+
+    if (matchingRef?.secretId) {
+      const secrets = secretService(input.db);
+      const versionSelector = matchingRef.versionSelector ?? "latest";
+      const resolved =
+        input.mode === "probe"
+          ? await resolveProbeSecretValue({
+              db: input.db,
+              companyId: input.companyId,
+              secretId: matchingRef.secretId,
+              version: versionSelector,
+              configPath: `connection:${connectionId}:${secretField}`,
+              accessContext: input.accessContext,
+            })
+          : input.mode === "cleanup"
+            ? await secrets.resolveSecretValueForSandboxCleanup(
+                input.companyId,
+                matchingRef.secretId,
+                versionSelector,
+                {
+                  configPath: `connection:${connectionId}:${secretField}`,
+                  issueId: input.runtimeContext?.issueId ?? null,
+                  heartbeatRunId: input.runtimeContext?.heartbeatRunId ?? null,
+                },
+              )
+            : input.runtimeContext?.readOnlyInspection
+            ? await secrets.resolveSecretValueForReadOnlyEnvironmentInspection(
+                input.companyId,
+                matchingRef.secretId,
+                versionSelector,
+                {
+                  environmentId: input.runtimeContext.consumerId,
+                  configPath: `connection:${connectionId}:${secretField}`,
+                  issueId: input.runtimeContext.issueId,
+                  heartbeatRunId: input.runtimeContext.heartbeatRunId,
+                },
+              )
+            : await secrets.resolveSecretValue(
+                input.companyId,
+                matchingRef.secretId,
+                versionSelector,
+                {
+                  consumerType: "environment",
+                  consumerId: input.runtimeContext?.consumerId ?? connectionId,
+                  actorType: "system",
+                  actorId: null,
+                  issueId: input.runtimeContext?.issueId ?? null,
+                  heartbeatRunId: input.runtimeContext?.heartbeatRunId ?? null,
+                  configPath: `connection:${connectionId}:${secretField}`,
+                },
+              );
+      next[secretField] = resolved;
+    }
+    }
+  }
+
+  return next;
+}
+
 export async function collectEnvironmentSecretRefs(input: {
   db: Db;
   environment: Pick<Environment, "id" | "driver" | "config">;
@@ -589,9 +772,8 @@ export function normalizeEnvironmentConfigForProbe(input: {
       workerManager: input.pluginWorkerManager,
       provider: parsed.data.provider,
       config: stripSandboxProviderEnvelope(parsed.data),
-    }).then(async (validated) => ({
-      provider: parsed.data.provider,
-      ...(await resolveConfigSecretRefsForProbe({
+    }).then(async (validated) => {
+      const withSecrets = await resolveConfigSecretRefsForProbe({
         db: input.db,
         companyId: input.companyId,
         config: applyHostOwnedSandboxFlags(
@@ -605,8 +787,20 @@ export function normalizeEnvironmentConfigForProbe(input: {
           !Array.isArray(validated.driver.configSchema)
             ? validated.driver.configSchema as Record<string, unknown>
             : null,
-      })),
-    }));
+      });
+      const hydrated = await hydrateAzureFoundryLinkedConnectionConfig({
+        db: input.db,
+        companyId: input.companyId,
+        provider: parsed.data.provider,
+        config: withSecrets,
+        mode: "probe",
+        accessContext: input.accessContext,
+      });
+      return {
+        provider: parsed.data.provider,
+        ...hydrated,
+      };
+    });
   }
 
   return normalizeEnvironmentConfig({
@@ -803,7 +997,7 @@ export async function resolveEnvironmentDriverConfigForRuntime(
     const schema = schemaResult.value;
     let runtimeConfig = parsed.config;
     if (companyId) {
-      runtimeConfig = await resolveConfigSecretRefsForRuntime({
+      const resolvedSecrets = await resolveConfigSecretRefsForRuntime({
         db,
         companyId,
         config: parsed.config as Record<string, unknown>,
@@ -814,7 +1008,20 @@ export async function resolveEnvironmentDriverConfigForRuntime(
           issueId: context?.issueId ?? null,
           heartbeatRunId: context?.heartbeatRunId ?? null,
         },
-      }) as SandboxEnvironmentConfig;
+      });
+      runtimeConfig = (await hydrateAzureFoundryLinkedConnectionConfig({
+        db,
+        companyId,
+        provider: parsed.config.provider,
+        config: resolvedSecrets,
+        mode: "runtime",
+        runtimeContext: {
+          consumerId: environmentId!,
+          issueId: context?.issueId ?? null,
+          heartbeatRunId: context?.heartbeatRunId ?? null,
+          readOnlyInspection: context?.readOnlyInspection,
+        },
+      })) as SandboxEnvironmentConfig;
     } else {
       for (const path of collectSecretRefPaths(schema)) {
         const current = readConfigValueAtPath(parsed.config as Record<string, unknown>, path);
@@ -882,6 +1089,18 @@ export async function resolveSandboxCleanupConfigSecrets(
       }),
     );
   }
+  nextConfig = await hydrateAzureFoundryLinkedConnectionConfig({
+    db,
+    companyId,
+    provider: config.provider,
+    config: nextConfig,
+    mode: "cleanup",
+    runtimeContext: {
+      consumerId: "sandbox-cleanup",
+      issueId: context?.issueId ?? null,
+      heartbeatRunId: context?.heartbeatRunId ?? null,
+    },
+  });
   return nextConfig as SandboxEnvironmentConfig;
 }
 

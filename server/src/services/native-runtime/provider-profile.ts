@@ -1,5 +1,10 @@
 import { resolveGrokDisableWebSearch } from "../../vendor/paperclip-runner/index.js";
-import { agentHarnessType, normalizeClaudeRunnerOptions } from "@paperclipai/shared";
+import {
+  agentHarnessType,
+  azureFoundryRunnerAgentConfigSchema,
+  buildMicrosoftFoundryPortalUrl,
+  normalizeClaudeRunnerOptions,
+} from "@paperclipai/shared";
 import { resolveClaudeEffort, resolveGrokEffort, resolveQualifiedAcpxProfile } from "../../vendor/paperclip-runner/index.js";
 import {
   isPaperclipRunnerProvider,
@@ -83,6 +88,19 @@ export type PaperclipRunnerProviderProfile =
       maxEstimatedSessionCostUsd: number | null;
     }
   | {
+      provider: "azure_foundry";
+      backend: "azure_foundry_agent_api";
+      connectionId: string;
+      foundryAgentName: string;
+      foundryAgentVersion?: string;
+      foundryProtocol: "responses" | "a2a";
+      enablePaperclipMcp: boolean;
+      foundryPortalUrl?: string;
+      companyContextInstructions?: string;
+      maxEstimatedSessionCostUsd: number;
+      model: null;
+    }
+  | {
       provider: "acpx";
       backend: "acpx_runtime";
       model: string;
@@ -146,6 +164,22 @@ export type PaperclipRunnerNativeProviderInput =
         maxOutputTokens: number;
         timeoutSeconds: number;
       };
+    }
+  | {
+      provider: "azure_foundry";
+      model: null;
+      azureFoundryProfile: {
+        profileId: string;
+        connectionId: string;
+        projectEndpoint: string;
+        agentName: string;
+        agentVersion?: string;
+        protocol: "responses" | "a2a";
+        foundryPortalUrl?: string;
+        enablePaperclipMcp: boolean;
+        companyContextInstructions?: string;
+      };
+      maxEstimatedSessionCostUsd: number;
     }
   | {
       provider: "acpx";
@@ -615,6 +649,43 @@ export function resolvePaperclipRunnerProviderProfile(
     };
   }
 
+  if (candidate === "azure_foundry") {
+    const parsed = azureFoundryRunnerAgentConfigSchema.safeParse({
+      provider: "azure_foundry",
+      connectionId: config.connectionId,
+      foundryAgentName: config.foundryAgentName,
+      ...(optionalString(config.foundryAgentVersion) ? { foundryAgentVersion: optionalString(config.foundryAgentVersion) } : {}),
+      ...(config.foundryProtocol !== undefined ? { foundryProtocol: config.foundryProtocol } : {}),
+      ...(config.enablePaperclipMcp !== undefined ? { enablePaperclipMcp: config.enablePaperclipMcp } : {}),
+      ...(optionalString(config.foundryPortalUrl) ? { foundryPortalUrl: optionalString(config.foundryPortalUrl) } : {}),
+      ...(typeof config.companyContextInstructions === "string" && config.companyContextInstructions.length > 0
+        ? { companyContextInstructions: config.companyContextInstructions }
+        : {}),
+      ...(config.maxEstimatedSessionCostUsd !== undefined && config.maxEstimatedSessionCostUsd !== null && config.maxEstimatedSessionCostUsd !== ""
+        ? { maxEstimatedSessionCostUsd: Number(config.maxEstimatedSessionCostUsd) }
+        : {}),
+    });
+    if (!parsed.success) {
+      throw new PaperclipRunnerProviderProfileError(
+        "paperclip_runner_azure_foundry_config_invalid",
+        parsed.error.issues[0]?.message ?? "Microsoft Foundry agent configuration is invalid.",
+      );
+    }
+    return {
+      provider: "azure_foundry",
+      backend: "azure_foundry_agent_api",
+      connectionId: parsed.data.connectionId,
+      foundryAgentName: parsed.data.foundryAgentName,
+      foundryAgentVersion: parsed.data.foundryAgentVersion,
+      foundryProtocol: parsed.data.foundryProtocol,
+      enablePaperclipMcp: parsed.data.enablePaperclipMcp,
+      foundryPortalUrl: parsed.data.foundryPortalUrl,
+      companyContextInstructions: parsed.data.companyContextInstructions,
+      maxEstimatedSessionCostUsd: parsed.data.maxEstimatedSessionCostUsd,
+      model: null,
+    };
+  }
+
   const acpxAgent = config.acpxAgent ?? "claude";
   if (acpxAgent === "copilot" && (!model || ["auto", "default"].includes(model.toLowerCase()))) {
     throw new PaperclipRunnerProviderProfileError("paperclip_runner_acpx_model_required", "GitHub Copilot requires an explicit model ID; there is no default model.");
@@ -745,6 +816,10 @@ export function resolvePaperclipRunnerNativeProviderInput(input: {
     id: string;
     profileKey: string;
     configuration: Record<string, unknown>;
+  } | null;
+  azureFoundryConnection?: {
+    id: string;
+    projectEndpoint: string;
   } | null;
 }): PaperclipRunnerNativeProviderInput {
   const config = asRecord(input.adapterConfig);
@@ -960,6 +1035,38 @@ export function resolvePaperclipRunnerNativeProviderInput(input: {
           "AWS AgentCore timeoutSeconds",
         ),
       },
+    };
+  }
+  if (profile.provider === "azure_foundry") {
+    const conn = input.azureFoundryConnection;
+    if (!conn || conn.id !== profile.connectionId) {
+      throw new PaperclipRunnerProviderProfileError(
+        "paperclip_runner_azure_foundry_connection_mismatch",
+        "The Microsoft Foundry connection does not match this hired agent's configured connection.",
+      );
+    }
+    return {
+      provider: "azure_foundry",
+      model: null,
+      azureFoundryProfile: {
+        profileId: `${conn.id}:${profile.foundryAgentName}`,
+        connectionId: conn.id,
+        projectEndpoint: conn.projectEndpoint,
+        agentName: profile.foundryAgentName,
+        ...(profile.foundryAgentVersion ? { agentVersion: profile.foundryAgentVersion } : {}),
+        protocol: profile.foundryProtocol,
+        foundryPortalUrl:
+          profile.foundryPortalUrl ??
+          buildMicrosoftFoundryPortalUrl({
+            projectEndpoint: conn.projectEndpoint,
+            agentName: profile.foundryAgentName,
+          }),
+        enablePaperclipMcp: profile.enablePaperclipMcp,
+        ...(profile.companyContextInstructions
+          ? { companyContextInstructions: profile.companyContextInstructions }
+          : {}),
+      },
+      maxEstimatedSessionCostUsd: profile.maxEstimatedSessionCostUsd,
     };
   }
   const effort = config.modelReasoningEffort ?? config.reasoningEffort ?? config.effort;

@@ -31,6 +31,12 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { AiConnectionCredentialStep } from "./AiConnectionCredentialStep";
+import {
+  buildMicrosoftFoundryConfig,
+  initialMicrosoftFoundryFormState,
+  MicrosoftFoundryFields,
+  type MicrosoftFoundryFormState,
+} from "./MicrosoftFoundryFields";
 import { isHiddenFromProviderPicker } from "./managed-harness";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
@@ -70,6 +76,12 @@ const providers = [
     id: "bedrock",
     name: "Amazon Bedrock",
     description: "Bedrock API key and AWS region",
+    advanced: true,
+  },
+  {
+    id: "microsoft-foundry",
+    name: "Microsoft Foundry",
+    description: "Azure Foundry models, hosted sandboxes, and deployed agents",
     advanced: true,
   },
   {
@@ -135,7 +147,8 @@ export function AiProviderSetup({
         reconnect.routing?.kind === "local" ||
         reconnect.routing?.kind === "bedrock" ||
         reconnect.routing?.kind === "youcom-inference" ||
-        reconnect.routing?.kind === "boundless"
+        reconnect.routing?.kind === "boundless" ||
+        reconnect.routing?.kind === "microsoft-foundry"
         ? reconnect.routing.kind
         : reconnect.routing?.kind === "plugin"
           ? undefined
@@ -163,6 +176,9 @@ export function AiProviderSetup({
   const [models, setModels] = useState(
     reconnect?.routing?.models.map((m) => m.id).join(", ") ?? "",
   );
+  const [foundryState, setFoundryState] = useState<MicrosoftFoundryFormState>(() =>
+    initialMicrosoftFoundryFormState(reconnect?.routing?.foundry),
+  );
   const [apiKey, setApiKey] = useState("");
   const client = useQueryClient();
   const accounts = useQuery(aiConnectionsQueryOptions(companyId, { agentId }));
@@ -181,7 +197,15 @@ export function AiProviderSetup({
   const isPluginProvider = Boolean(pluginKey);
   const label = providerLabel ?? selectedPlugin?.name ?? providers.find((p) => p.id === provider)?.name ?? (provider === "github" ? "GitHub Copilot" : "provider");
   const youCom = provider === "youcom-inference";
-  const advanced = reconnect ? Boolean(reconnect.routing) : isPluginProvider || youCom || ["openrouter", "boundless", "bedrock", "gateway", "local"].includes(provider ?? "");
+  const isMicrosoftFoundry = provider === "microsoft-foundry";
+  const advanced = reconnect
+    ? Boolean(reconnect.routing)
+    : isPluginProvider ||
+      youCom ||
+      isMicrosoftFoundry ||
+      ["openrouter", "boundless", "bedrock", "gateway", "local"].includes(
+        provider ?? "",
+      );
   const effectiveProtocol = selectedPlugin?.protocol ?? (reconnect?.routing?.kind === "plugin" ? reconnect.routing.protocol : protocol);
   const nativeProvider: AiProvider =
     isPluginProvider
@@ -190,7 +214,7 @@ export function AiProviderSetup({
         : "openai"
       : provider === "bedrock"
         ? "anthropic"
-        : youCom || provider === "boundless"
+        : youCom || provider === "boundless" || isMicrosoftFoundry
           ? "openai"
           : provider === "gateway" || provider === "local"
             ? protocol === "messages"
@@ -226,6 +250,15 @@ export function AiProviderSetup({
   };
   const save = useMutation({
     mutationFn: () => {
+      const explicitModels = models
+        .split(",")
+        .map((id) => id.trim())
+        .filter(Boolean)
+        .map((id) => ({ id }));
+      const parsedModels =
+        isMicrosoftFoundry && explicitModels.length === 0 && foundryState.defaultModel.trim()
+          ? [{ id: foundryState.defaultModel.trim() }]
+          : explicitModels;
       const routing = isPluginProvider
         ? aiProviderRoutingSchema.parse({
             kind: "plugin",
@@ -238,24 +271,28 @@ export function AiProviderSetup({
               ...(m.label ? { label: m.label } : {}),
             })),
           })
-        : reconnect?.routing ??
-          aiProviderRoutingSchema.parse({
-            kind: provider,
-            protocol: provider === "bedrock" ? "bedrock" : youCom || provider === "boundless" ? "chat" : protocol,
-            auth: provider === "openrouter" || youCom || provider === "boundless" ? "bearer" : auth,
-            ...(provider === "bedrock"
-              ? { region }
-              : provider === "boundless"
-                ? { region: region === "eu" ? "eu" : "us" }
-                : provider === "gateway" || provider === "local"
-                  ? { baseUrl }
-                  : {}),
-            models: models
-              .split(",")
-              .map((id) => id.trim())
-              .filter(Boolean)
-              .map((id) => ({ id })),
-          });
+        : isMicrosoftFoundry
+          ? aiProviderRoutingSchema.parse({
+              kind: "microsoft-foundry",
+              protocol: "responses",
+              auth: "bearer",
+              foundry: buildMicrosoftFoundryConfig(foundryState),
+              models: parsedModels,
+            })
+          : reconnect?.routing ??
+            aiProviderRoutingSchema.parse({
+              kind: provider,
+              protocol: provider === "bedrock" ? "bedrock" : youCom || provider === "boundless" ? "chat" : protocol,
+              auth: provider === "openrouter" || youCom || provider === "boundless" ? "bearer" : auth,
+              ...(provider === "bedrock"
+                ? { region }
+                : provider === "boundless"
+                  ? { region: region === "eu" ? "eu" : "us" }
+                  : provider === "gateway" || provider === "local"
+                    ? { baseUrl }
+                    : {}),
+              models: parsedModels,
+            });
       return aiConnectionsApi.create(
         companyId,
         createAiConnectionSchema.parse({
@@ -288,6 +325,7 @@ export function AiProviderSetup({
       setProvider(id as ProviderChoice);
       if (id === "boundless") setRegion("us");
       else if (id === "bedrock") setRegion("us-east-1");
+      else if (id === "microsoft-foundry") setFoundryState(initialMicrosoftFoundryFormState());
     }
     setStep("connect");
     setApiKey("");
@@ -570,7 +608,23 @@ export function AiProviderSetup({
               </Select>
             </label>
           )}
-          {!isPluginProvider && provider !== "openrouter" && provider !== "boundless" && !youCom && (
+          {isMicrosoftFoundry && (
+            <MicrosoftFoundryFields
+              companyId={companyId}
+              state={foundryState}
+              credential={apiKey}
+              reconnect={Boolean(reconnect)}
+              disabled={save.isPending}
+              onChange={setFoundryState}
+              onCredentialChange={setApiKey}
+              onPreflightModels={(discovered) => {
+                if (discovered.length > 0) {
+                  setModels(discovered.map((m) => m.id).join(", "));
+                }
+              }}
+            />
+          )}
+          {!isPluginProvider && !isMicrosoftFoundry && provider !== "openrouter" && provider !== "boundless" && !youCom && (
             <label className="block space-y-2 text-xs text-muted-foreground">
               Authentication
               <Select
@@ -602,7 +656,7 @@ export function AiProviderSetup({
             </label>
           )}
           {
-            !isPluginProvider && auth !== "none" && (
+            !isPluginProvider && !isMicrosoftFoundry && auth !== "none" && (
               <label className="block space-y-2 text-xs text-muted-foreground">
                 API key
                 <Input
@@ -642,7 +696,15 @@ export function AiProviderSetup({
               disabled={
                 save.isPending || accounts.isPending || accountsView.kind === "reconnecting" || accountsView.kind === "error" ||
                 (!reconnect && ownership === "shared" && !allAgents && agentIds.size === 0) ||
-                (isPluginProvider ? Boolean(selectedPlugin && !selectedPlugin.available) : (auth !== "none" && !apiKey.trim()))
+                (isPluginProvider
+                  ? Boolean(selectedPlugin && !selectedPlugin.available)
+                  : isMicrosoftFoundry
+                    ? !foundryState.projectEndpoint.trim() ||
+                      !apiKey.trim() ||
+                      (foundryState.authMode === "entra_service_principal" &&
+                        (!foundryState.tenantId.trim() ||
+                          !foundryState.clientId.trim()))
+                    : auth !== "none" && !apiKey.trim())
               }
             >
               {save.isPending
