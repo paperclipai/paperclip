@@ -427,7 +427,7 @@
     "packages/shared/src/app-definitions/world-bank.json": "6c986714604c637f57f941adfee6837d426a8d29",
     "packages/shared/src/app-definitions/xai.json": "6b60b0211124fc49cbba6ee44e66950fc55e1e81",
     "packages/shared/src/app-definitions/xero.json": "3a9de0e9aa9223d15379eb0cdece9ac6707f73c3",
-    "packages/shared/src/app-definitions/youcom-inference.json": "e9e54a96974302274e0ba10730972c61c1d10166",
+    "packages/shared/src/app-definitions/youcom-inference.json": "c1e0453e914818c9d843a87b47a025d652eca95a",
     "packages/shared/src/app-definitions/youcom.json": "769e34d1cbd854cef253045beb5b93bce7ec4bd6",
     "packages/shared/src/app-definitions/zapier.json": "3e18a1fdacbd559b758b163310c85220d723f89b",
     "packages/shared/src/app-definitions/zenodo.json": "4c90f00dcfa2e5021c9b193426034b00d349a201",
