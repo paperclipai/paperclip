@@ -9842,6 +9842,28 @@ export function shouldFastPathWarmControllerRestore(input: {
     && input.existingIdentity.runId === input.retainedRunId;
 }
 
+export function shouldFastPathBrandNewWarmControllerRestore(input: {
+  brandNewNativeSession?: boolean;
+  runnerExecutionTarget?: AdapterExecutionTarget | null;
+  retiredContinuityBreak: boolean;
+  retainedRunId: string | undefined;
+  unconnected: unknown;
+  existingIdentity: Record<string, unknown> | null;
+  existingBackupIdentity: Record<string, unknown> | null;
+  hasLocalCheckpoint: boolean;
+}): boolean {
+  return (
+    input.brandNewNativeSession === true &&
+    input.runnerExecutionTarget?.kind === "remote" &&
+    !input.retiredContinuityBreak &&
+    !input.retainedRunId &&
+    !input.unconnected &&
+    input.existingIdentity === null &&
+    input.existingBackupIdentity === null &&
+    !input.hasLocalCheckpoint
+  );
+}
+
 /** Materialize opaque controller state before ordinary warm admission reads it.
  * A retained owner or server checkpoint identifies the last completed run;
  * the original external marker can precede several in-process warm turns. */
@@ -9850,11 +9872,14 @@ async function restoreWarmRunnerdController(input: {
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   restartRecovery?: NativeRestartRecoveryClaim;
   ignoreWarmOwner?: boolean;
+  brandNewNativeSession?: boolean;
 }): Promise<void> {
   if (input.restartRecovery || input.runnerExecutionTarget?.kind !== "remote" ||
       input.execution.session.lifecyclePolicy.mode !== "warm") return;
   const root = scopedRunnerdStateRoot(input.execution);
   const retiredContinuityBreak = hasRetiredSessionContinuityBreak(root, input.execution);
+  const initialRetainedRunId = idleWarmNativeSessionOwnerRunId(input);
+  const existingIdentity = readRunnerdDurableIdentity(root);
   // Fast-path an active in-memory warm owner reusing a proven resumed sandbox
   // when the durable identity on disk already matches that owner. Retaining
   // that owner makes the checkpoint restore steps below no-ops; if a resumed
@@ -9864,8 +9889,24 @@ async function restoreWarmRunnerdController(input: {
     execution: input.execution,
     runnerExecutionTarget: input.runnerExecutionTarget,
     retiredContinuityBreak,
-    retainedRunId: idleWarmNativeSessionOwnerRunId(input),
-    existingIdentity: readRunnerdDurableIdentity(root),
+    retainedRunId: initialRetainedRunId,
+    existingIdentity,
+  })) {
+    return;
+  }
+  const unconnected = readUnconnectedSameRunContinuationControl(root, input.execution);
+  // A freshly minted session ID with no prior run, no retained owner, and no
+  // local identity/checkpoint cannot have a durable harness backup or prior
+  // controller projection; skip the two no-op DB/S3 restore round-trips.
+  if (shouldFastPathBrandNewWarmControllerRestore({
+    brandNewNativeSession: input.brandNewNativeSession,
+    runnerExecutionTarget: input.runnerExecutionTarget,
+    retiredContinuityBreak,
+    retainedRunId: initialRetainedRunId,
+    unconnected,
+    existingIdentity,
+    existingBackupIdentity: existingIdentity ? null : readRunnerdDurableIdentity(root, true),
+    hasLocalCheckpoint: existsSync(nativeSessionCheckpointPath(input.execution)),
   })) {
     return;
   }
@@ -9875,7 +9916,6 @@ async function restoreWarmRunnerdController(input: {
   // [] / [run.attach] continuation rollbacks and connected same-run warm
   // retries, download the durable harness backup first and then return before
   // predecessor controller projections can overwrite current-run state.
-  const unconnected = readUnconnectedSameRunContinuationControl(root, input.execution);
   if (!retiredContinuityBreak && !unconnected?.replacementBootstrap) {
     await restoreDurableHarnessForExecution(input.db, input.execution, root);
   }
@@ -12921,6 +12961,8 @@ export async function executePaperclipNativeSession(input: {
   /** Private server preparation proof; never persisted or accepted from a tool. */
   preparedExecutionAdmission?: NativePreparedExecutionAdmission;
   runnerInstanceId: string;
+  /** True when runtime selection minted a brand-new native session with no prior run. */
+  brandNewNativeSession?: boolean;
   /** Trusted task identity from the heartbeat orchestration. */
   conversationMode?: boolean;
   /** Configured total turn bound; zero/unset is unlimited. */
@@ -20571,6 +20613,8 @@ export async function createRunnerdBackend(input: {
   execution: NativeExecutionInput;
   preparedExecutionAdmission?: NativePreparedExecutionAdmission;
   runnerInstanceId: string;
+  /** True when runtime selection minted a brand-new native session with no prior run. */
+  brandNewNativeSession?: boolean;
   chatAttachmentReadScope?: NativeChatAttachmentReadScope;
   restartRecovery?: NativeRestartRecoveryClaim;
   recoveryPurpose?: "execution" | "stop_cleanup";

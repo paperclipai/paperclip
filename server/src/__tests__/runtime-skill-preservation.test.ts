@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { activityLog, agentFileRoots, agentInstructionRevisions, agents, assets, companies, heartbeatRuns, issues, companySkillRepositorySnapshots as snapshots,
   nativeRunFinalizations, storedObjectDeletions, createDb } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import * as storageModule from "../storage/index.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
@@ -617,9 +618,12 @@ describe("admitted unversioned runtime skill preservation", () => {
       coldGetSpy.mockRestore();
     }
 
-    // Warm turn with the same content-addressed bundle: reuses verified durable package without S3 download.
+    // Warm turn with the same content-addressed bundle: reuses verified durable package without S3 download
+    // and overlaps the receipt check with the batched snapshot durability query in 1 DB wait.
     const warmGetSpy = vi.spyOn(storage, "getObject");
+    const meter = meterDatabaseStatements(db, database.connectionString);
     try {
+      const before = meter.read();
       const warmStaged = await stageNativeRuntimeSkillAssets(db, {
         companyId: first.companyId,
         agentId: first.agentId,
@@ -627,10 +631,13 @@ describe("admitted unversioned runtime skill preservation", () => {
         issueId: first.issueId,
         execution: secondExecution,
       }, storage);
+      const after = meter.read();
       expect(warmStaged).not.toBeNull();
       expect(warmStaged!.receipt.assets[0]!.packageSnapshotId).toBe(firstStaged!.receipt.assets[0]!.packageSnapshotId);
       expect(warmGetSpy).not.toHaveBeenCalled();
+      expect(after.waits - before.waits).toBe(1);
     } finally {
+      meter.uninstall();
       warmGetSpy.mockRestore();
     }
 

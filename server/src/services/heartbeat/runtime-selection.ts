@@ -178,6 +178,7 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   selected: true;
   nativeExecution: NativeExecutionInput | null;
   nativeRunnerInstanceId: string | null;
+  brandNewNativeSession?: boolean;
   pluginTaskDescription?: PluginTaskDescription;
   toolRefreshOnResume?: boolean;
   getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
@@ -392,6 +393,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
   let toolRefreshOnResume: boolean | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
+  let brandNewNativeSession = false;
   let pluginTaskDescription = activeEnvironmentLease?.pluginTaskDescription;
   let nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>> = null;
   let providerResourceDispositionForRun: ProviderResourceDisposition | undefined;
@@ -1117,6 +1119,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       });
       nativeExecution = nativeExecutionWithCheckpoint.execution;
       nativeResumeCheckpoint = nativeExecutionWithCheckpoint.checkpoint;
+      brandNewNativeSession =
+        !persistedNativeExecutionInput &&
+        !runOptions.nativeRestartRecovery &&
+        !nativeReviewRequest &&
+        run.nativeSessionId == null &&
+        resumableTaskSessionId == null &&
+        previousNativeRun == null;
       if (
         nativeSessionId !==
         nativeExecutionWithCheckpoint.normalizedSessionId
@@ -1167,10 +1176,17 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             ? "destroy"
             : undefined;
     onProviderResourceDisposition(providerResourceDispositionForRun);
-    await awaitRuntimeSelectionCommitBarrier();
-    const stagedRuntimeSkills = await measureRunPhase("runtime_selection.skill_assets", () => stageNativeRuntimeSkillAssets(db, {
-      companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: issueRef.id, execution: nativeExecution!,
-    }));
+    // Overlap read-only skill staging with the commit barrier while preserving
+    // commit-barrier error precedence if both reject.
+    const [commitBarrierSettled, stagedSkillsSettled] = await Promise.allSettled([
+      awaitRuntimeSelectionCommitBarrier(),
+      measureRunPhase("runtime_selection.skill_assets", () => stageNativeRuntimeSkillAssets(db, {
+        companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: issueRef.id, execution: nativeExecution!,
+      })),
+    ]);
+    if (commitBarrierSettled.status === "rejected") throw commitBarrierSettled.reason;
+    if (stagedSkillsSettled.status === "rejected") throw stagedSkillsSettled.reason;
+    const stagedRuntimeSkills = stagedSkillsSettled.value;
     await beforeNativeRuntimeSelection?.(run.id);
     let ownershipHeld = false;
     const nativeSelected = await retryTransientLockContention(() =>
@@ -1421,5 +1437,5 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       })
       .where(eq(heartbeatRuns.id, run.id)));
   }
-  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, getNativeFreshSessionHandoff, nativeWorkspaceSync };
+  return { selected: true, nativeExecution, nativeRunnerInstanceId, brandNewNativeSession, pluginTaskDescription, toolRefreshOnResume, getNativeFreshSessionHandoff, nativeWorkspaceSync };
 }

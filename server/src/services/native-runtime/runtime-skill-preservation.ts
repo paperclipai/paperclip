@@ -153,44 +153,60 @@ function rememberVerifiedPreservedSkill(
   map.set(key, entry);
 }
 
+function collectVerifiedPreservedSkills(
+  companyId: string,
+  storage: StorageService,
+  admitted: ReturnType<typeof admittedRuntimeSkills>,
+): Map<number, { cacheKey: string; candidate: PreservedRuntimeSkill }> {
+  const cacheMap = verifiedPreservedSkillsMap(storage);
+  const now = Date.now();
+  const cachedBySkillIndex = new Map<number, { cacheKey: string; candidate: PreservedRuntimeSkill }>();
+  for (let index = 0; index < admitted.skills.length; index++) {
+    const skill = admitted.skills[index]!;
+    const cacheKey = verifiedPreservedSkillKey(companyId, storage, skill.bundle);
+    const cached = cacheMap.get(cacheKey);
+    if (cached && now - cached.verifiedAt < VERIFIED_PRESERVED_SKILL_TTL_MS) {
+      cachedBySkillIndex.set(index, {
+        cacheKey,
+        candidate: {
+          key: skill.key,
+          runtimeName: skill.runtimeName,
+          bundle: skill.bundle,
+          manifestText: cached.manifestText,
+          packageSnapshotId: cached.packageSnapshotId,
+          packageContentHash: cached.packageContentHash,
+        },
+      });
+    } else if (cached) {
+      cacheMap.delete(cacheKey);
+    }
+  }
+  return cachedBySkillIndex;
+}
+
 async function captureSkills(
   db: Db,
   companyId: string,
   admitted: ReturnType<typeof admittedRuntimeSkills>,
   storage?: StorageService,
   signal?: AbortSignal,
-  options?: { allowVerifiedCache?: boolean },
+  options?: {
+    allowVerifiedCache?: boolean;
+    preloadedCache?: {
+      cachedBySkillIndex: Map<number, { cacheKey: string; candidate: PreservedRuntimeSkill }>;
+      batchedRows: Map<string, NonNullable<PackageRow>>;
+    };
+  },
 ) {
   const shared = storage ?? getStorageService();
   const store = skillPackageStore(db, shared);
   const allowCache = options?.allowVerifiedCache === true;
   const cacheMap = allowCache ? verifiedPreservedSkillsMap(shared) : null;
-  const now = Date.now();
-  const cachedBySkillIndex = new Map<number, { cacheKey: string; candidate: PreservedRuntimeSkill }>();
-  if (cacheMap) {
-    for (let index = 0; index < admitted.skills.length; index++) {
-      const skill = admitted.skills[index]!;
-      const cacheKey = verifiedPreservedSkillKey(companyId, shared, skill.bundle);
-      const cached = cacheMap.get(cacheKey);
-      if (cached && now - cached.verifiedAt < VERIFIED_PRESERVED_SKILL_TTL_MS) {
-        cachedBySkillIndex.set(index, {
-          cacheKey,
-          candidate: {
-            key: skill.key,
-            runtimeName: skill.runtimeName,
-            bundle: skill.bundle,
-            manifestText: cached.manifestText,
-            packageSnapshotId: cached.packageSnapshotId,
-            packageContentHash: cached.packageContentHash,
-          },
-        });
-      } else if (cached) {
-        cacheMap.delete(cacheKey);
-      }
-    }
-  }
-  const batchedRows = cachedBySkillIndex.size > 0
-    ? await loadPreservedAssetPackageRows(
+  const cachedBySkillIndex = cacheMap
+    ? options?.preloadedCache?.cachedBySkillIndex ?? collectVerifiedPreservedSkills(companyId, shared, admitted)
+    : new Map<number, { cacheKey: string; candidate: PreservedRuntimeSkill }>();
+  const batchedRows = cacheMap && cachedBySkillIndex.size > 0
+    ? options?.preloadedCache?.batchedRows ?? await loadPreservedAssetPackageRows(
         db,
         companyId,
         [...cachedBySkillIndex.values()].map((entry) => entry.candidate.packageSnapshotId),
@@ -257,8 +273,22 @@ export async function stageNativeRuntimeSkillAssets(db: Db, input: Admission & {
   if (!admitted.skills.length) return null;
   const shared = storage ?? getStorageService();
   if (shared.provider !== "s3") return null;
-  const [current] = await db.select({ receipt: sql<unknown>`${heartbeatRuns.runnerProfileJson}->${RUNTIME_SKILL_PRESERVATION_KEY}` }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.id, input.runId)));
+  const cachedBySkillIndex = collectVerifiedPreservedSkills(input.companyId, shared, admitted);
+  // Overlap the run's existing-receipt check with the batched snapshot
+  // durability lookup for verified cached skills so warm staging takes 1 DB
+  // round-trip instead of 2 serial queries.
+  const [currentRows, preloadedCachedRows] = await Promise.all([
+    db.select({ receipt: sql<unknown>`${heartbeatRuns.runnerProfileJson}->${RUNTIME_SKILL_PRESERVATION_KEY}` }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.id, input.runId))),
+    cachedBySkillIndex.size > 0
+      ? loadPreservedAssetPackageRows(
+          db,
+          input.companyId,
+          [...cachedBySkillIndex.values()].map((entry) => entry.candidate.packageSnapshotId),
+        ).catch(() => new Map<string, NonNullable<PackageRow>>())
+      : Promise.resolve(new Map<string, NonNullable<PackageRow>>()),
+  ]);
+  const [current] = currentRows;
   if (!current) throw new Error("runtime_skill_source_unavailable");
   const previous = current.receipt;
   let receipt = previous == null ? null : readRuntimeSkillPreservation({ ...source,
@@ -274,7 +304,10 @@ export async function stageNativeRuntimeSkillAssets(db: Db, input: Admission & {
       throw new Error("runtime_skill_package_not_durable");
     }
   } else receipt = { schema: RUNTIME_SKILL_PRESERVATION_SCHEMA, inputDigest: admitted.inputDigest,
-    bindingDigest: admitted.bindingDigest, assets: await captureSkills(db, input.companyId, admitted, shared, input.signal, { allowVerifiedCache: true }) };
+    bindingDigest: admitted.bindingDigest, assets: await captureSkills(db, input.companyId, admitted, shared, input.signal, {
+      allowVerifiedCache: true,
+      preloadedCache: { cachedBySkillIndex, batchedRows: preloadedCachedRows },
+    }) };
   return { inputDigest: admitted.inputDigest, receipt };
 }
 
