@@ -29,6 +29,7 @@ jobs:
       merge_group_run_id: ${{ steps.merge_group.outputs.run_id }}
       incremental_active: ${{ steps.merge_group.outputs.incremental_active }}
       incremental_plan: ${{ steps.merge_group.outputs.incremental_plan }}
+      incremental_skip_tokens: ${{ steps.merge_group.outputs.incremental_skip_tokens }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -90,6 +91,7 @@ jobs:
       vitest_retry: ${{ vars.CI_VITEST_RETRY || '1' }}
       incremental_from_verified_parent: ${{ github.event_name == 'push' && needs.admission.outputs.incremental_active == 'true' }}
       incremental_plan: ${{ github.event_name == 'push' && needs.admission.outputs.incremental_active == 'true' && needs.admission.outputs.incremental_plan || '' }}
+      incremental_skip_tokens: ${{ github.event_name == 'push' && needs.admission.outputs.incremental_active == 'true' && needs.admission.outputs.incremental_skip_tokens || '' }}
 
   # Owner decision (2026-11-12): the Runner chaos evals are NOT a publication
   # prerequisite. They still run on every admitted master commit and still

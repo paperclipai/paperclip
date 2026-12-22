@@ -57,25 +57,32 @@ test("Runner chaos evals still run but stay out of the publication gate", async 
 
 test("Cloud readiness wires verified-parent incremental scope only on master pushes and release-verify fails closed otherwise", async () => {
   const { runInNewContext } = await import("node:vm");
+  const { encodeIncrementalSkipTokens } = await import("../../../scripts/cloud-merge-group-receipt.mjs");
   const jobs = Object.fromEntries([...workflow.split(/^jobs:\n/m)[1].matchAll(/^  ([a-z_]+):\n([\s\S]*?)(?=^  [a-z_]+:\n|(?![\s\S]))/gm)]
     .map(([, name, body]) => [name, body]));
 
   assert.match(jobs.admission, /incremental_active: \$\{\{ steps\.merge_group\.outputs\.incremental_active \}\}/);
   assert.match(jobs.admission, /incremental_plan: \$\{\{ steps\.merge_group\.outputs\.incremental_plan \}\}/);
+  assert.match(jobs.admission, /incremental_skip_tokens: \$\{\{ steps\.merge_group\.outputs\.incremental_skip_tokens \}\}/);
   assert.match(jobs.admission, /GITHUB_REPO_READ_TOKEN: \$\{\{ github\.token \}\}/);
   assert.match(jobs.source_verified, /GITHUB_REPO_READ_TOKEN: \$\{\{ github\.token \}\}/);
   assert.match(jobs.verify, /incremental_from_verified_parent: \$\{\{ github\.event_name == 'push' && needs\.admission\.outputs\.incremental_active == 'true' \}\}/);
   assert.match(jobs.verify, /incremental_plan: \$\{\{ github\.event_name == 'push' && needs\.admission\.outputs\.incremental_active == 'true' && needs\.admission\.outputs\.incremental_plan \|\| '' \}\}/);
+  assert.match(jobs.verify, /incremental_skip_tokens: \$\{\{ github\.event_name == 'push' && needs\.admission\.outputs\.incremental_active == 'true' && needs\.admission\.outputs\.incremental_skip_tokens \|\| '' \}\}/);
 
   const releaseVerify = readFileSync(new URL("../../workflows/release-verify.yml", import.meta.url), "utf8");
   assert.match(releaseVerify, /incremental_from_verified_parent:\n\s+description: [^\n]+\n\s+required: false\n\s+default: false\n\s+type: boolean/);
   assert.match(releaseVerify, /incremental_plan:\n\s+description: [^\n]+\n\s+required: false\n\s+default: ""\n\s+type: string/);
+  assert.match(releaseVerify, /incremental_skip_tokens:\n\s+description: [^\n]+\n\s+required: false\n\s+default: ""\n\s+type: string/);
+  assert.match(releaseVerify, /run: node scripts\/cloud-merge-group-receipt\.mjs --verify-incremental-inputs/);
 
   const sha = "a".repeat(40);
   const planObj = {
     version: 1,
     baseSha: "b".repeat(40),
+    baseRunId: 8100,
     headSha: sha,
+    changedCount: 1,
     typecheck: true,
     general_tests: true,
     general_groups: "|general-workspaces-a|",
@@ -87,6 +94,13 @@ test("Cloud readiness wires verified-parent incremental scope only on master pus
     build: true,
   };
   const planJson = JSON.stringify(planObj);
+  const skipTokens = encodeIncrementalSkipTokens(planObj, sha);
+  assert.ok(skipTokens.startsWith(`|v1|head:${sha}|`));
+
+  const ghExprHelpers = {
+    contains: (search, item) => String(search ?? "").includes(String(item)),
+    format: (tpl, ...args) => String(tpl).replace(/\{(\d+)\}/g, (_, i) => String(args[Number(i)] ?? "")),
+  };
 
   for (const [jobName, expectedWhenIncremental] of [
     ["typecheck", true],
@@ -100,9 +114,10 @@ test("Cloud readiness wires verified-parent incremental scope only on master pus
     assert.ok(jobBody, `missing ${jobName} in release-verify.yml`);
     const expr = jobBody.match(/^    if: \$\{\{ (.+) \}\}$/m)?.[1];
     assert.ok(expr, `missing single-line if expression on ${jobName}`);
+    assert.doesNotMatch(expr, /\bfromJSON\s*\(|==\s*false\b|false\s*==/, `${jobName} must not use fromJSON or null==false coercion`);
 
     const evalIf = (githubOverrides = {}, inputOverrides = {}) => runInNewContext(expr, {
-      fromJSON: JSON.parse,
+      ...ghExprHelpers,
       github: {
         repository: "paperclipai/paperclip",
         repository_id: "1170821064",
@@ -116,19 +131,22 @@ test("Cloud readiness wires verified-parent incremental scope only on master pus
         runner_binaries_only: false,
         incremental_from_verified_parent: true,
         incremental_plan: planJson,
+        incremental_skip_tokens: skipTokens,
         ...inputOverrides,
       },
     });
 
     assert.equal(evalIf(), expectedWhenIncremental, `${jobName} canonical incremental push`);
-    assert.equal(evalIf({}, { incremental_from_verified_parent: false, incremental_plan: "" }), true, `${jobName} release.yml default`);
-    assert.equal(evalIf({}, { incremental_plan: "" }), true, `${jobName} empty plan fails closed to full run`);
+    assert.equal(evalIf({}, { incremental_from_verified_parent: false, incremental_plan: "", incremental_skip_tokens: "" }), true, `${jobName} release.yml default`);
+    assert.equal(evalIf({}, { incremental_skip_tokens: "" }), true, `${jobName} empty skip tokens fail closed to full run`);
+    assert.equal(evalIf({}, { incremental_skip_tokens: "{malformed-json" }), true, `${jobName} malformed string fails closed without throwing`);
+    assert.equal(evalIf({}, { incremental_skip_tokens: encodeIncrementalSkipTokens({ ...planObj, serialized_tests: null }, sha) }), true, `${jobName} null field fails closed to full run`);
     assert.equal(evalIf({ event_name: "workflow_dispatch" }), true, `${jobName} manual dispatch runs full suite`);
     assert.equal(evalIf({ repository: "fork/paperclip" }), true, `${jobName} fork runs full suite`);
     assert.equal(evalIf({ repository_id: "999" }), true, `${jobName} wrong repo id runs full suite`);
     assert.equal(evalIf({ ref: "refs/tags/v2026.1222.0" }), true, `${jobName} tag release runs full suite`);
     assert.equal(evalIf({}, { ref: "c".repeat(40) }), true, `${jobName} non-HEAD ref runs full suite`);
-    assert.equal(evalIf({}, { incremental_plan: JSON.stringify({ ...planObj, headSha: "c".repeat(40) }) }), true, `${jobName} mismatched plan headSha fails closed`);
+    assert.equal(evalIf({}, { incremental_skip_tokens: encodeIncrementalSkipTokens({ ...planObj, headSha: "c".repeat(40) }, "c".repeat(40)) }), true, `${jobName} mismatched plan headSha fails closed`);
     assert.equal(evalIf({}, { runner_binaries_only: true }), false, `${jobName} runner_binaries_only skips`);
   }
 });
