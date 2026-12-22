@@ -30,6 +30,7 @@ import {
   isAgentPrewarmEligibleStatus,
   type AgentPrewarmCoordinator,
 } from "../services/heartbeat/agent-prewarm.js";
+import { defaultPrewarmStandbyLeaseRegistry } from "../services/native-runtime/prewarm-standby-lease-registry.js";
 import { qualifyAgentRunner } from "../services/agent-runner-qualification.js";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { isAgentSetupDraft } from "../modules/agent-lifecycle/index.js";
@@ -7124,6 +7125,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
   const prewarmAgentSchema = z.object({
     source: z.enum(["composer", "onboarding"]).optional(),
+    mode: z.enum(["memory_only", "full"]).optional(),
     previousAgentId: z.string().uuid().optional(),
     projectId: z.string().uuid().nullable().optional(),
     mentionedSkillKeys: z
@@ -7187,11 +7189,25 @@ function inlineAgentFileMimeType(filename: string): string | null {
       userId,
       agentId: agent.id,
       source: parsedBody.data.source,
+      mode: parsedBody.data.mode,
       previousAgentId: parsedBody.data.previousAgentId,
       projectId: requestedProjectId,
       mentionedSkillKeys: parsedBody.data.mentionedSkillKeys,
     });
     res.status(202).json(result);
+  });
+
+  router.get("/companies/:companyId/prewarm-stats", async (req, res) => {
+    assertAuthenticated(req);
+    assertBoard(req);
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    res.set("Cache-Control", "no-cache, no-store");
+    const includeProcessActiveCount = Boolean(req.actor.type === "board" && req.actor.isInstanceAdmin);
+    const stats = options.agentPrewarmCoordinator
+      ? options.agentPrewarmCoordinator.getStandbyLeaseStats(companyId, { includeProcessActiveCount })
+      : defaultPrewarmStandbyLeaseRegistry.getStatsForCompany(companyId, { includeProcessActiveCount });
+    res.json(stats);
   });
 
   router.post("/agents/:id/wakeup", validate(wakeAgentSchema), async (req, res) => {
