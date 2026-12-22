@@ -9282,6 +9282,7 @@ export function issueService(db: Db) {
       const latest = await tx
         .select({
           id: issues.id,
+          companyId: issues.companyId,
           status: issues.status,
           assigneeAgentId: issues.assigneeAgentId,
           checkoutRunId: issues.checkoutRunId,
@@ -15352,6 +15353,7 @@ export function issueService(db: Db) {
         db
           .select({
             id: issues.id,
+            companyId: issues.companyId,
             status: issues.status,
             assigneeAgentId: issues.assigneeAgentId,
             checkoutRunId: issues.checkoutRunId,
@@ -15363,6 +15365,36 @@ export function issueService(db: Db) {
       const current = await loadCurrent();
 
       if (!current) throw notFound("Issue not found");
+
+      // Adoption at in_progress writes lock fields only (no transition), so it
+      // keeps the pre-widening semantics. Adopting any other non-terminal
+      // status moves the issue to in_progress — that transition must hold the
+      // same dependency-readiness and subtree-pause-hold gates svc.checkout
+      // enforces before it may proceed. A declined gate falls through to the
+      // ownership 409 below instead of adopting.
+      const widenedAdoptionAllowed = async (candidate: {
+        id: string;
+        companyId: string;
+        status: string;
+      }) => {
+        if (candidate.status === "in_progress") return true;
+        const [readinessMap, pauseHold] = await Promise.all([
+          listIssueDependencyReadinessMap(db, candidate.companyId, [candidate.id]),
+          treeControlSvc.getActivePauseHoldGate(candidate.companyId, candidate.id),
+        ]);
+        const readiness = readinessMap.get(candidate.id);
+        if ((readiness?.unresolvedBlockerIssueIds ?? []).length > 0) return false;
+        if (
+          pauseHold &&
+          !(await isTreeHoldInteractionCheckoutAllowed(
+            candidate.companyId,
+            actorRunId,
+            pauseHold,
+          ))
+        )
+          return false;
+        return true;
+      };
 
       const resolveSameRunOwnership = (candidate: {
         id: string;
@@ -15397,6 +15429,7 @@ export function issueService(db: Db) {
 
       const resolveOwnership = async (candidate: {
         id: string;
+        companyId: string;
         status: string;
         assigneeAgentId: string | null;
         checkoutRunId: string | null;
@@ -15406,7 +15439,10 @@ export function issueService(db: Db) {
         if (sameRunOwnership)
           return { ownership: sameRunOwnership, latest: null };
 
-        if (canAdoptUnownedCheckout(candidate)) {
+        if (
+          canAdoptUnownedCheckout(candidate) &&
+          (await widenedAdoptionAllowed(candidate))
+        ) {
           const adopted = await adoptUnownedCheckoutRun({
             issueId: id,
             actorAgentId,
@@ -15430,7 +15466,8 @@ export function issueService(db: Db) {
           candidate.status !== "blocked" &&
           candidate.assigneeAgentId === actorAgentId &&
           candidate.checkoutRunId &&
-          candidate.checkoutRunId !== actorRunId
+          candidate.checkoutRunId !== actorRunId &&
+          (await widenedAdoptionAllowed(candidate))
         ) {
           const previousCheckoutRunId = candidate.checkoutRunId;
           const staleAdoption = await adoptStaleCheckoutRun({

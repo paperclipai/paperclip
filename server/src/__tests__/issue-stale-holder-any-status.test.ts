@@ -14,11 +14,13 @@ import {
   issueComments,
   issueInboxArchives,
   issueRelations,
+  issueTreeHolds,
   issues,
   projectWorkspaces,
   projects,
 } from "@paperclipai/db";
 import { issueService } from "../services/issues.js";
+import { issueTreeControlService } from "../services/issue-tree-control.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -49,6 +51,7 @@ describeEmbeddedPostgres("issueService stale-holder recovery at every status (T4
   afterEach(async () => {
     await db.delete(issueComments);
     await db.delete(issueRelations);
+    await db.delete(issueTreeHolds);
     await db.delete(issueInboxArchives);
     await db.delete(activityLog);
     await db.delete(issues);
@@ -289,5 +292,85 @@ describeEmbeddedPostgres("issueService stale-holder recovery at every status (T4
     expect(checkedOut.status).toBe("in_progress");
     expect(checkedOut.unblockDescriptor).toBeNull();
     expect(checkedOut.blockedTransitionAt).toBeNull();
+  });
+
+  /** Open blocker issue related to the seeded issue with a "blocks" relation. */
+  async function seedUnresolvedBlocker(seeded: { companyId: string; issueId: string }) {
+    const blockerId = randomUUID();
+    await db.insert(issues).values({
+      id: blockerId,
+      companyId: seeded.companyId,
+      title: "Unresolved blocker",
+      status: "todo",
+      priority: "medium",
+    });
+    await db.insert(issueRelations).values({
+      companyId: seeded.companyId,
+      issueId: blockerId,
+      relatedIssueId: seeded.issueId,
+      type: "blocks",
+    });
+    return blockerId;
+  }
+
+  it("declines widened adoption while the issue has unresolved blockers: the todo issue stays todo", async () => {
+    const seeded = await seedLatchedIssue({ holderStatus: "failed", issueStatus: "todo" });
+    await seedUnresolvedBlocker(seeded);
+
+    await expect(svc.assertCheckoutOwner(seeded.issueId, seeded.actorAgentId, seeded.actorRunId))
+      .rejects.toMatchObject({ status: 409 });
+
+    // The latch was swept (terminal holder), but the widened adoption was
+    // declined by the dependency-readiness gate: no status move, no new locks.
+    const after = await svc.getById(seeded.issueId);
+    expect(after?.status).toBe("todo");
+    expect(after?.checkoutRunId).toBeNull();
+    expect(after?.executionRunId).toBeNull();
+  });
+
+  it("declines widened adoption while a subtree pause hold is active: the todo issue stays todo", async () => {
+    const seeded = await seedLatchedIssue({ holderStatus: "failed", issueStatus: "todo" });
+    const treeControl = issueTreeControlService(db);
+    const created = await treeControl.createHold(seeded.companyId, seeded.issueId, {
+      mode: "pause",
+      reason: "operator pause",
+      actor: { actorType: "user", actorId: "board-user", userId: "board-user" },
+    });
+    expect(created.hold.status).toBe("active");
+
+    await expect(svc.assertCheckoutOwner(seeded.issueId, seeded.actorAgentId, seeded.actorRunId))
+      .rejects.toMatchObject({ status: 409 });
+
+    const after = await svc.getById(seeded.issueId);
+    expect(after?.status).toBe("todo");
+    expect(after?.checkoutRunId).toBeNull();
+    expect(after?.executionRunId).toBeNull();
+  });
+
+  it("in_progress adoption still proceeds with unresolved blockers: locks only, no transition", async () => {
+    const seeded = await seedLatchedIssue({ holderStatus: "failed", issueStatus: "in_progress" });
+    await seedUnresolvedBlocker(seeded);
+
+    const ownership = await svc.assertCheckoutOwner(seeded.issueId, seeded.actorAgentId, seeded.actorRunId);
+
+    expect(ownership.checkoutRunId).toBe(seeded.actorRunId);
+    const after = await svc.getById(seeded.issueId);
+    expect(after?.status).toBe("in_progress");
+  });
+
+  it("in_progress adoption still proceeds under an active pause hold: locks only, no transition", async () => {
+    const seeded = await seedLatchedIssue({ holderStatus: "failed", issueStatus: "in_progress" });
+    const treeControl = issueTreeControlService(db);
+    await treeControl.createHold(seeded.companyId, seeded.issueId, {
+      mode: "pause",
+      reason: "operator pause",
+      actor: { actorType: "user", actorId: "board-user", userId: "board-user" },
+    });
+
+    const ownership = await svc.assertCheckoutOwner(seeded.issueId, seeded.actorAgentId, seeded.actorRunId);
+
+    expect(ownership.checkoutRunId).toBe(seeded.actorRunId);
+    const after = await svc.getById(seeded.issueId);
+    expect(after?.status).toBe("in_progress");
   });
 });
