@@ -484,9 +484,6 @@ async function restoreCurrentNativeHarnessBackup(input: {
     const actual = await digest(archive, input.signal);
     if (actual.sha256 !== wrapped.plaintext?.sha256 || actual.byteSize !== wrapped.plaintext?.byteSize) fail("plaintext_mismatch");
     const checkMs = lap();
-    // Unpack beside `current` so publication is one rename. A copy from the
-    // OS temporary directory rewrote every file a second time, and on a busy
-    // restart it alone could outlast the interrupted-start restore deadline.
     const { mkdir } = await import("node:fs/promises");
     await mkdir(input.backupRoot, { recursive: true, mode: 0o700 });
     const pending = join(input.backupRoot, `.durable-${randomUUID()}`);
@@ -503,7 +500,6 @@ async function restoreCurrentNativeHarnessBackup(input: {
       if (ref.providerArtifacts) await restoreNativeProviderArtifacts({ ...input, receipt: ref.providerArtifacts,
         targetRoot: join(pending, "provider-artifacts") });
       providerArtifactsMs = lap();
-      // A deadline or Stop that fired during a step that ignored it must not publish.
       input.signal?.throwIfAborted();
       progress.phase = "publish";
       await publishNativeHarnessBackup({ db: input.db, companyId: input.companyId, scopeDigest: input.scopeDigest,
