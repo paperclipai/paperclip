@@ -80,9 +80,10 @@ interface TaskChipProps {
   task: MentionOption;
   directory: MentionDirectory;
   preview: ReturnType<typeof useTaskPreview>;
+  refreshFailed?: boolean;
 }
 
-function TaskPreview({ task, directory, preview }: TaskChipProps) {
+function TaskPreview({ task, directory, preview, refreshFailed }: TaskChipProps) {
   const { open, setOpen, link } = preview;
   if (!open || !link) return null;
   const assignee = task.issueAssigneeKey
@@ -113,6 +114,11 @@ function TaskPreview({ task, directory, preview }: TaskChipProps) {
         </div>
         <div data-slot="task-preview-title" className="line-clamp-2 wrap-anywhere">{issueMentionTitle(task)}</div>
         <div data-slot="task-preview-description" className="truncate">{assignee}</div>
+        {refreshFailed && (
+          <div role="status" className="text-xs text-muted-foreground">
+            Couldn’t refresh. Task details may be out of date.
+          </div>
+        )}
       </PopoverContent>
     </Popover>
   );
@@ -143,13 +149,16 @@ function LiveTaskChip({ chip, identifier, companyId, directory, preview }: {
   }, [chip.display, chip.task]);
   // Recent chips can paint from the pool. Check the current assignee and
   // status on hover because a live update can just reorder that pool.
-  const { data, isError } = useQuery({
+  const { data, isError, failureReason } = useQuery({
     ...taskMentionQuery(companyId, identifier),
     enabled: preview.open || (!chip.task && visible),
     placeholderData: chip.task,
   });
-  if (!data || isError) return null;
-  return <TaskChipContent task={data} directory={directory} preview={preview} />;
+  // A failed first read drops placeholderData. Only undefined can fall back
+  // to the pool. A null result means the task is no longer available.
+  const task = data === undefined ? chip.task : data;
+  if (!task) return null;
+  return <TaskChipContent task={task} directory={directory} preview={preview} refreshFailed={isError || !!failureReason} />;
 }
 
 function TaskChip({ chip, companyId, directory }: {

@@ -2149,12 +2149,55 @@ describe("MarkdownEditor", () => {
       await vi.waitFor(() => expect(display.querySelector('[aria-label="Done"]')).toBeTruthy());
       link.dispatchEvent(new MouseEvent("mouseenter"));
       await vi.waitFor(() => expect(document.querySelector("[data-quicklook]")?.textContent).toContain("Updated"));
+      read.mockRejectedValue({ status: 503 });
+      await client.invalidateQueries({ queryKey: queryKeys.issues.list("company") });
+      await vi.waitFor(() => expect(document.querySelector("[data-quicklook]")?.textContent).toContain("Couldn’t refresh"));
+      expect(display.querySelector('[aria-label="Done"]')).toBeTruthy();
+      expect(document.querySelector("[data-quicklook]")?.textContent).toContain("Updated");
     } finally {
       await act(() => root.unmount());
       read.mockRestore();
       client.clear();
       link.remove();
       vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps recent details on temporary failure but drops them after loss of access", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = createRoot(container);
+    const display = document.createElement("span");
+    const link = document.createElement("a");
+    document.body.append(link);
+    link.append(display);
+    const read = vi.spyOn(issuesApi, "listCompact").mockRejectedValue({ status: 503 });
+    try {
+      await act(() => root.render(
+        <QueryClientProvider client={client}>
+          <EditorMentionChips companyId="company" directory={new Map()} chips={[{
+            display, kind: "issue", identifier: "PAP-1", label: "PAP-1",
+            task: { id: "issue:one", kind: "issue", name: "PAP-1 Recent", issueIdentifier: "PAP-1", issueStatus: { status: "done" } },
+          }]} />
+        </QueryClientProvider>,
+      ));
+      link.dispatchEvent(new MouseEvent("mouseenter"));
+      await vi.waitFor(() => expect(document.querySelector("[data-quicklook]")?.textContent).toContain("Couldn’t refresh"));
+      expect(document.querySelector("[data-quicklook]")?.textContent).toContain("Recent");
+      expect(display.querySelector('[aria-label="Done"]')).toBeTruthy();
+      read.mockRejectedValue({ status: 403 });
+      await client.invalidateQueries({ queryKey: queryKeys.issues.list("company") });
+      await vi.waitFor(() => expect(document.querySelector("[data-quicklook]")).toBeNull());
+      expect(display.querySelector("svg")).toBeNull();
+      expect(display.textContent).toBe("PAP-1");
+      read.mockRejectedValue({ status: 503 });
+      await client.invalidateQueries({ queryKey: queryKeys.issues.list("company") });
+      await flush();
+      expect(display.querySelector("svg")).toBeNull();
+    } finally {
+      await act(() => root.unmount());
+      read.mockRestore();
+      client.clear();
+      link.remove();
     }
   });
 

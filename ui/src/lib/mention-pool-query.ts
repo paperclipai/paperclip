@@ -1,5 +1,6 @@
 import { queryOptions } from "@tanstack/react-query";
 import type { CompactIssue } from "@paperclipai/shared";
+import { classifyError } from "@/api/errors";
 import { issuesApi } from "@/api/issues";
 import { buildIssueMentionOptions } from "@/lib/company-members";
 import { keepPreviousDataForSameQueryTail } from "@/lib/query-placeholder-data";
@@ -13,11 +14,19 @@ export function taskMentionQuery(companyId: string, identifier: string) {
   return queryOptions({
     queryKey: [...queryKeys.issues.list(companyId), "mention-reference", identifier] as const,
     queryFn: async ({ signal }) => {
-      const rows = await issuesApi.listCompact(companyId, {
-        projection: "index", q: identifier, limit: 20, includeRoutineExecutions: true,
-      }, { signal });
-      const exact = rows.find(row => row.identifier === identifier);
-      return exact ? buildIssueMentionOptions([exact])[0] ?? null : null;
+      try {
+        const rows = await issuesApi.listCompact(companyId, {
+          projection: "index", q: identifier, limit: 20, includeRoutineExecutions: true,
+        }, { signal });
+        const exact = rows.find(row => row.identifier === identifier);
+        return exact ? buildIssueMentionOptions([exact])[0] ?? null : null;
+      } catch (error) {
+        // Replace cached details on access loss so a later outage cannot
+        // restore them from the last successful read or the recent pool.
+        const kind = classifyError(error);
+        if (kind === "auth" || kind === "forbidden" || kind === "not_found") return null;
+        throw error;
+      }
     },
   });
 }
