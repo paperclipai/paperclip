@@ -1337,13 +1337,11 @@ async function resolveQuarantineSqlFilterForActor(
 export async function issueReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
   const personal = dashboardConversationCondition(actor);
   const { hideQuarantined, allowedTaskScopedIssueId } = await resolveQuarantineSqlFilterForActor(db, actor);
-  const quarantineFilter = hideQuarantined && actor.type === "agent" && actor.agentId
+  const quarantineFilter = hideQuarantined
     ? allowedTaskScopedIssueId
-      ? sql<boolean>`(${issueNotQuarantinedCondition} or ${issues.createdByAgentId} = ${actor.agentId} or ${issues.id} = ${allowedTaskScopedIssueId})`
-      : sql<boolean>`(${issueNotQuarantinedCondition} or ${issues.createdByAgentId} = ${actor.agentId})`
-    : hideQuarantined
-      ? issueNotQuarantinedCondition
-      : null;
+      ? sql<boolean>`(${issueNotQuarantinedCondition} or ${issues.id} = ${allowedTaskScopedIssueId})`
+      : issueNotQuarantinedCondition
+    : null;
   const base = quarantineFilter ? sql<boolean>`(${personal} and ${quarantineFilter})` : personal;
   if (actor.authorizingUserId) return sql<boolean>`(${base} and ${issuePrivacyCondition(actor)})`;
   if (issuePrivacyMode() !== "enforce") return base;
@@ -3393,10 +3391,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           agent: actorAgent,
           run: actorRun,
         });
-        const authoredBySelf =
-          targetIssue.createdByAgentId === actorAgent.id ||
-          targetIssue.sourceTrust?.sourceAgentId === actorAgent.id;
-        if (!isActorLowTrustFromCoreResolution(actorOnlyTrust) && !authoredBySelf) {
+        if (!isActorLowTrustFromCoreResolution(actorOnlyTrust)) {
           const boundRunIssueId = input.actor.runId
             ? await loadRunIssueId(input.actor.runId, companyId, actorAgent.id)
             : null;

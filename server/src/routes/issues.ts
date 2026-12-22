@@ -13625,22 +13625,6 @@ export function issueRoutes(
         workProduct: product,
         actor,
       });
-      if (
-        promotedIssueWakeTarget &&
-        promotedIssueWakeTarget.assigneeAgentId &&
-        promotedIssueWakeTarget.status === "todo" &&
-        !promotedIssueWakeTarget.executionRunId
-      ) {
-        void queueIssueAssignmentWakeup({
-          heartbeat,
-          issue: promotedIssueWakeTarget,
-          reason: "issue_assigned",
-          mutation: "low_trust_promotion",
-          contextSource: "issue.low_trust.promote",
-          requestedByActorType: actor.actorType,
-          requestedByActorId: actor.actorId,
-        });
-      }
 
       res.status(201).json(product);
     },
@@ -13831,13 +13815,15 @@ export function issueRoutes(
           sourceTrust: promotionTrust,
           updatedAt: promotedAt,
         };
-        let promotedIssue: {
-          id: string;
-          assigneeAgentId: string | null;
-          status: string;
-          executionRunId: string | null;
-        } | null = null;
-        const updatedSource = await (async () => {
+        const { updatedSource, promotedIssue } = await (async (): Promise<{
+          updatedSource: Array<{ id: string }>;
+          promotedIssue: {
+            id: string;
+            assigneeAgentId: string | null;
+            status: string;
+            executionRunId: string | null;
+          } | null;
+        }> => {
           if (req.body.sourceArtifactKind === "issue") {
             const promotedRows = await tx
               .update(issueRows)
@@ -13854,11 +13840,10 @@ export function issueRoutes(
                 status: issueRows.status,
                 executionRunId: issueRows.executionRunId,
               });
-            promotedIssue = promotedRows[0] ?? null;
-            return promotedRows;
+            return { updatedSource: promotedRows, promotedIssue: promotedRows[0] ?? null };
           }
           if (req.body.sourceArtifactKind === "comment") {
-            return tx
+            const rows = await tx
               .update(issueComments)
               .set(markPromoted)
               .where(
@@ -13869,9 +13854,10 @@ export function issueRoutes(
                 ),
               )
               .returning({ id: issueComments.id });
+            return { updatedSource: rows, promotedIssue: null };
           }
           if (req.body.sourceArtifactKind === "document") {
-            return tx
+            const rows = await tx
               .update(documents)
               .set(markPromoted)
               .where(
@@ -13881,8 +13867,9 @@ export function issueRoutes(
                 ),
               )
               .returning({ id: documents.id });
+            return { updatedSource: rows, promotedIssue: null };
           }
-          return tx
+          const rows = await tx
             .update(issueWorkProducts)
             .set(markPromoted)
             .where(
@@ -13893,6 +13880,7 @@ export function issueRoutes(
               ),
             )
             .returning({ id: issueWorkProducts.id });
+          return { updatedSource: rows, promotedIssue: null };
         })();
         if (!updatedSource[0]) return { product: null, promotedIssueWakeTarget: null };
 
