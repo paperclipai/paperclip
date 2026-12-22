@@ -3638,7 +3638,7 @@ export function createToolGatewayService(
       .where(eq(issues.id, issueId))
       .limit(1);
     const task = issue?.identifier ?? issueId;
-    return `A human approval card was posted on task ${task}. Do not retry this call now. Wrap up other work and end your run noting you are waiting on tool approval (status in_review). You will be woken when it is decided; if approved, the action runs automatically and your wake includes the result.`;
+    return `A human approval card was posted on task ${task}. Do not retry this call now. If you have additional independent actions ready to propose that also require approval, call them now in this same turn so all approval cards are queued together for the user to review in one batch (with zero agent turns in between). Once all independent actions are queued, wrap up other work and end your run once noting you are waiting on tool approval (status in_review). You will be woken once when all pending approvals are decided; approved actions run automatically and your wake includes all outcomes.`;
   }
 
   async function throwApprovalRequired(input: {
