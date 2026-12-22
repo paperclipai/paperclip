@@ -155,7 +155,7 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
       const issue = await server.api<{ id: string }>("POST", `/companies/${companyId}/issues`, { title: "Independent attention owner", status: "todo" });
       const card = await server.api<{ id: string }>("POST", `/issues/${issue.id}/interactions`, { kind: "request_confirmation", title: "Attention after goal failure",
         resolverPolicy: "human_only", continuationPolicy: "none", payload: { version: 1, prompt: "Choose a color?" } });
-      await server.advance(1_000); await settleClock(server);
+      await server.advance(ATTENTION_RETENTION_PASS_INTERVAL_MS); await settleClock(server);
       const [archived] = await fixture.$client`select archived_reason, archived_at is not null as archived from decision_retention where source_id=${card.id}`;
       expect(archived).toMatchObject({ archived_reason: "idle_ttl", archived: true });
       await writeFile(path.join(server.directory, "startup-failure-measurement.json"), JSON.stringify({ phase: "actual-goal-startup-failure-isolation",
