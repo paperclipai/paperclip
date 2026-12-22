@@ -17,9 +17,14 @@ import {
   principalPermissionGrants,
   type Db,
 } from "@paperclipai/db";
-import { sidebarBadgeRoutes } from "../routes/sidebar-badges.js";
+import {
+  __clearSidebarBadgesCacheForTests,
+  sidebarBadgeRoutes,
+} from "../routes/sidebar-badges.js";
+import { publishLiveEvent } from "../services/live-events.js";
 import { issueService } from "../services/issues.js";
 import { sidebarBadgeService } from "../services/sidebar-badges.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import {
   describeEmbeddedPostgres,
   routeApp,
@@ -151,6 +156,7 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
       joinRequests: 1,
       unreadIssueIds: [unreadIssueId],
     });
+    __clearSidebarBadgesCacheForTests(ctx.db);
 
     const queries: string[] = [];
     const concurrency = { active: 0, max: 0 };
@@ -465,5 +471,148 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
       restoreViewer();
     }
     expect(viewerQueries.filter((q) => q.includes('"issues"') || q.includes('"approvals"') || q.includes('"heartbeat_runs"'))).toHaveLength(0);
+  });
+
+  it("coalesces concurrent identical badge bursts, serves short-TTL and strong ETag 304, isolates actors, and invalidates on live events", async () => {
+    const { companyId, userId, actor } = await seedCompanyWithBoardAccess(ctx.db, "Sidebar coalesce");
+    const viewerId = `viewer-${randomUUID()}`;
+    await ctx.db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: viewerId,
+      status: "active",
+      membershipRole: "viewer",
+      updatedAt: new Date(),
+    });
+    const t0 = new Date("2026-10-01T00:00:00.000Z");
+    const t1 = new Date("2026-10-01T00:01:00.000Z");
+    const unreadIssueId = randomUUID();
+    await ctx.db.insert(issues).values({
+      id: unreadIssueId,
+      companyId,
+      title: "Burst Unread",
+      createdByUserId: userId,
+      createdAt: t0,
+      updatedAt: t0,
+    });
+    await ctx.db.insert(issueComments).values({
+      companyId,
+      issueId: unreadIssueId,
+      authorType: "user",
+      authorUserId: "other-user",
+      body: "Reply",
+      createdAt: t1,
+    });
+
+    const freshDb = createDb(ctx.connectionString);
+    const meter = meterDatabaseStatements(freshDb, ctx.connectionString);
+    try {
+      const app = routeApp(freshDb, actor, sidebarBadgeRoutes);
+      const url = `/api/companies/${companyId}/sidebar-badges`;
+
+      const warmupRes = await request(app).get(url).expect(200);
+      expect(warmupRes.body.unreadIssueIds).toEqual([unreadIssueId]);
+      __clearSidebarBadgesCacheForTests(freshDb);
+
+      const burstQueries: string[] = [];
+      let releaseFirstQuery: () => void = () => {};
+      let restoreBurstCounter: () => void = () => {};
+      const firstQueryEntered = new Promise<void>((resolve) => {
+        restoreBurstCounter = countExecutedQueries(freshDb, burstQueries, undefined, async () => {
+          if (burstQueries.length === 1) {
+            resolve();
+            await new Promise<void>((unblock) => {
+              releaseFirstQuery = unblock;
+            });
+          }
+        });
+      });
+      const beforeBurst = meter.read();
+      let burstResponses: request.Response[];
+      try {
+        const burstPromise = Promise.all(Array.from({ length: 10 }, () => request(app).get(url)));
+        await firstQueryEntered;
+        releaseFirstQuery();
+        burstResponses = await burstPromise;
+      } finally {
+        restoreBurstCounter();
+      }
+      const afterBurst = meter.read();
+
+      for (const res of burstResponses) {
+        expect(res.status).toBe(200);
+        expect(res.body).toEqual(warmupRes.body);
+        expect(typeof res.headers.etag).toBe("string");
+      }
+      expect(burstQueries.filter((q) => q.includes('"top_mine"'))).toHaveLength(1);
+      expect(afterBurst.statements - beforeBurst.statements).toBeLessThanOrEqual(8);
+      expect(afterBurst.waits - beforeBurst.waits).toBeLessThanOrEqual(6);
+
+      const etag = burstResponses[0]!.headers.etag!;
+      const beforeHit = meter.read();
+      const hitRes = await request(app).get(url).expect(200);
+      const notModifiedRes = await request(app).get(url).set("If-None-Match", etag).expect(304);
+      const afterHit = meter.read();
+      expect(hitRes.headers["x-paperclip-request-cache"]).toBe("hit");
+      expect(hitRes.body).toEqual(warmupRes.body);
+      expect(notModifiedRes.text).toBe("");
+      expect(afterHit.statements - beforeHit.statements).toBe(0);
+      expect(afterHit.waits - beforeHit.waits).toBe(0);
+
+      const viewerActor = {
+        type: "board" as const,
+        source: "session" as const,
+        userId: viewerId,
+        companyIds: [companyId],
+        memberships: [{ companyId, membershipRole: "viewer", status: "active" }],
+        isInstanceAdmin: false,
+      };
+      const viewerApp = routeApp(freshDb, viewerActor, sidebarBadgeRoutes);
+      const viewerRes = await request(viewerApp).get(url).expect(200);
+      expect(viewerRes.body).toEqual({
+        inbox: 0,
+        approvals: 0,
+        failedRuns: 0,
+        joinRequests: 0,
+        unreadIssueIds: [],
+      });
+      await request(viewerApp)
+        .get(`/api/companies/${randomUUID()}/sidebar-badges`)
+        .set("If-None-Match", etag)
+        .expect(403);
+
+      const agentActor = {
+        type: "agent" as const,
+        source: "agent_jwt" as const,
+        agentId: randomUUID(),
+        companyId,
+        onBehalfOfUserId: userId,
+        onBehalfOfMemberships: [{ companyId, membershipRole: "owner", status: "active" }],
+      };
+      const agentRes = await request(
+        routeApp(freshDb, agentActor as unknown as Parameters<typeof routeApp>[1], sidebarBadgeRoutes),
+      ).get(url).expect(200);
+      expect(agentRes.body.unreadIssueIds).toEqual([]);
+
+      const unrecognizedActor = {
+        ...actor,
+        customOpaqueContext: "fail-closed",
+      };
+      const unrecognizedRes = await request(
+        routeApp(freshDb, unrecognizedActor as unknown as Parameters<typeof routeApp>[1], sidebarBadgeRoutes),
+      ).get(url).expect(200);
+      expect(unrecognizedRes.headers["x-paperclip-request-cache"]).toBe("bypass");
+
+      publishLiveEvent({
+        companyId,
+        type: "activity.logged",
+        payload: { entityType: "issue", entityId: unreadIssueId },
+      });
+      const afterLiveEvent = await request(app).get(url).expect(200);
+      expect(afterLiveEvent.headers["x-paperclip-request-cache"]).toBe("miss");
+    } finally {
+      meter.uninstall();
+      await freshDb.$client.end({ timeout: 1 });
+    }
   });
 });

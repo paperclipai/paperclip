@@ -8383,6 +8383,28 @@ export function issueService(db: Db) {
     return enriched;
   }
 
+  async function getBaseIssueByUuid(id: string) {
+    return retryIdempotentDatabaseOperation(() => db
+      .select({
+        ...publicIssueColumns,
+        claimTokenHash: sql<string | null>`null`,
+      })
+      .from(issues)
+      .where(eq(issues.id, id))
+      .then((rows) => rows[0] ?? null));
+  }
+
+  async function getBaseIssueByIdentifier(identifier: string) {
+    return retryIdempotentDatabaseOperation(() => db
+      .select({
+        ...publicIssueColumns,
+        claimTokenHash: sql<string | null>`null`,
+      })
+      .from(issues)
+      .where(eq(issues.identifier, identifier.toUpperCase()))
+      .then((rows) => rows[0] ?? null));
+  }
+
   const issueReadAccessContextColumns = {
     id: issues.id,
     companyId: issues.companyId,
@@ -10661,6 +10683,27 @@ export function issueService(db: Db) {
       }
       return getIssueByUuid(id);
     },
+
+    getBaseById: async (raw: string) => {
+      const id = raw.trim();
+      const identifier = normalizeIssueReferenceIdentifier(id);
+      if (identifier) {
+        return getBaseIssueByIdentifier(identifier);
+      }
+      if (!isUuidLike(id)) {
+        return null;
+      }
+      return getBaseIssueByUuid(id);
+    },
+
+    getExternalConversationStateById: async (id: string) =>
+      retryIdempotentDatabaseOperation(() => db
+        .select({
+          externalConversationState: externalConversationStateSql(),
+        })
+        .from(issues)
+        .where(eq(issues.id, id))
+        .then((rows) => rows[0]?.externalConversationState ?? null)),
 
     getReadAccessContextById: async (raw: string) => {
       const id = raw.trim();
@@ -13324,12 +13367,23 @@ export function issueService(db: Db) {
          * tree changed since that check) is rejected instead of written.
          */
         expectedParentId?: string | null;
+        includeLabelsAndWatchdog?: boolean;
       },
-      dbOrTx: any = db,
+      dbOrTxArg: any = db,
       postCommitActivityPublications?: ActivityPublication[],
       postCommitActions?: IssuePostCommitAction[],
-      options: { bindRuntimeSharedWorkspace?: boolean } = {},
+      options: { bindRuntimeSharedWorkspace?: boolean; includeLabelsAndWatchdog?: boolean } = {},
     ) => {
+      const isOptionsAsThirdArg =
+        dbOrTxArg != null &&
+        typeof dbOrTxArg === "object" &&
+        typeof (dbOrTxArg as { select?: unknown }).select !== "function" &&
+        typeof (dbOrTxArg as { transaction?: unknown }).transaction !== "function" &&
+        ("includeLabelsAndWatchdog" in dbOrTxArg || "bindRuntimeSharedWorkspace" in dbOrTxArg);
+      const dbOrTx = isOptionsAsThirdArg ? db : dbOrTxArg;
+      const resolvedOptions = isOptionsAsThirdArg
+        ? (dbOrTxArg as { bindRuntimeSharedWorkspace?: boolean; includeLabelsAndWatchdog?: boolean })
+        : options;
       const ownedActivityPublications: ActivityPublication[] = [];
       const activityPublications =
         postCommitActivityPublications ?? ownedActivityPublications;
@@ -13424,8 +13478,11 @@ export function issueService(db: Db) {
         expectedParentId: _expectedParentId,
         // Creation provenance never changes after create.
         originIssueId: _originIssueId,
+        includeLabelsAndWatchdog: dataIncludeLabelsAndWatchdog,
         ...issueData
       } = data;
+      const includeLabelsAndWatchdog =
+        resolvedOptions.includeLabelsAndWatchdog ?? dataIncludeLabelsAndWatchdog ?? true;
       if (expectedExecutionStageAttemptId !== undefined && expectedExecutionStageId === undefined) {
         throw unprocessable("expectedExecutionStageAttemptId requires expectedExecutionStageId");
       }
@@ -13471,7 +13528,7 @@ export function issueService(db: Db) {
       const isolatedWorkspacesEnabled = (
         await instanceSettings.getExperimental({ db: dbOrTx })
       ).enableIsolatedWorkspaces;
-      if (options.bindRuntimeSharedWorkspace) {
+      if (resolvedOptions.bindRuntimeSharedWorkspace) {
         const workspaceId = issueData.executionWorkspaceId ?? existing.executionWorkspaceId;
         if (!workspaceId) {
           throw unprocessable("Runtime workspace binding requires an existing shared workspace");
@@ -13494,7 +13551,7 @@ export function issueService(db: Db) {
       // Warm sandbox continuity is runtime bookkeeping, independent of the
       // opt-in UI for creating isolated worktrees. Public updates still obey
       // the feature gate; only the internal shared-workspace binding bypasses it.
-      if (!isolatedWorkspacesEnabled && !options.bindRuntimeSharedWorkspace) {
+      if (!isolatedWorkspacesEnabled && !resolvedOptions.bindRuntimeSharedWorkspace) {
         delete issueData.executionWorkspaceId;
         delete issueData.executionWorkspacePreference;
         delete issueData.executionWorkspaceSettings;
@@ -14394,7 +14451,20 @@ export function issueService(db: Db) {
               .where(eq(executionWorkspaces.id, workspace.id));
           }
         }
-        const [enriched] = await withIssueLabels(tx, [updated]);
+        const [enriched] =
+          includeLabelsAndWatchdog === false && nextLabelIds === undefined
+            ? [
+                (({ claimTokenHash: _omittedClaimTokenHash, ...rest }) => ({
+                  ...rest,
+                  kvLabels: updated.kvLabels ?? {},
+                  labels: [],
+                  labelIds: [],
+                  watchdog: null,
+                }))(updated) as unknown as IssueWithLabels,
+              ]
+            : await withIssueLabels(tx, [updated], {
+                omitWatchdog: includeLabelsAndWatchdog === false,
+              });
         if (
           !updated.conversationAgentId &&
           (receiptExisting.status !== updated.status ||
