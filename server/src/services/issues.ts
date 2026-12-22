@@ -14907,6 +14907,7 @@ export function issueService(db: Db) {
       options: {
         blockedState?: { lastStatusDecisionId: string; statusVersion: number };
         actorUserId?: string | null;
+        actorRunIdVerified?: boolean;
         companyId?: string;
         includeLabels?: boolean;
       } = {},
@@ -15062,7 +15063,15 @@ export function issueService(db: Db) {
                   eq(issues.statusVersion, options.blockedState.statusVersion)),
               ) : undefined,
               or(
-                and(isNull(issues.assigneeAgentId), isNull(issues.checkoutRunId)),
+                and(
+                  isNull(issues.assigneeAgentId),
+                  options.actorRunIdVerified && checkoutRunId
+                    ? or(
+                        isNull(issues.checkoutRunId),
+                        eq(issues.checkoutRunId, checkoutRunId),
+                      )
+                    : isNull(issues.checkoutRunId),
+                ),
                 sameRunAssigneeCondition,
               ),
               executionLockCondition,

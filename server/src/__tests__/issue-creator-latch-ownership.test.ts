@@ -322,6 +322,44 @@ describeEmbeddedPostgres("issueService creator latch ownership", () => {
     expect(checkedOut.assigneeAgentId).toBe(otherAgentId);
   });
 
+  it("T1/C1: the verified holder run reclaims its own creator latch on an unassigned issue", async () => {
+    const { companyId, agentId } = await seedCompanyAgent();
+    const creatorRunId = await seedRun({ companyId, agentId });
+    const issue = await svc.create(companyId, {
+      title: "Unassigned latched, self reclaim",
+      status: "todo",
+      actorRunId: creatorRunId,
+      latchCreatorRun: true,
+    });
+
+    const checkedOut = await svc.checkout(issue.id, agentId, ["todo"], creatorRunId, {
+      actorRunIdVerified: true,
+    });
+
+    expect(checkedOut.checkoutRunId).toBe(creatorRunId);
+    expect(checkedOut.executionRunId).toBe(creatorRunId);
+    expect(checkedOut.assigneeAgentId).toBe(agentId);
+    expect(checkedOut.status).toBe("in_progress");
+  });
+
+  it("T1/C1: without a verified run id the holder cannot reclaim a creator latch on an unassigned issue", async () => {
+    const { companyId, agentId } = await seedCompanyAgent();
+    const creatorRunId = await seedRun({ companyId, agentId });
+    const issue = await svc.create(companyId, {
+      title: "Unassigned latched, unverified reclaim",
+      status: "todo",
+      actorRunId: creatorRunId,
+      latchCreatorRun: true,
+    });
+
+    await expect(svc.checkout(issue.id, agentId, ["todo"], creatorRunId))
+      .rejects.toMatchObject({ status: 409 });
+    const after = await svc.getById(issue.id);
+    expect(after?.checkoutRunId).toBe(creatorRunId);
+    expect(after?.assigneeAgentId).toBeNull();
+    expect(after?.status).toBe("todo");
+  });
+
   it("T3: adopts from a terminal creator latch (creator finished before the claim)", async () => {
     const { companyId, agentId } = await seedCompanyAgent();
     const creatorRunId = await seedRun({ companyId, agentId });
