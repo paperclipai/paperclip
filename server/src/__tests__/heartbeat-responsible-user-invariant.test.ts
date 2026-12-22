@@ -30,6 +30,7 @@ import { runningProcesses } from "../adapters/index.ts";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { issueService } from "../services/issues.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { routineService } from "../services/routines.js";
 
 const mockAdapterExecute = vi.hoisted(() =>
@@ -436,7 +437,7 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
     expect(mockAdapterExecute).toHaveBeenCalledTimes(runs.length);
   });
 
-  it("attributes a chat wake without a second queue connection", async () => {
+  it.each([false, true])("attributes a chat wake without a second queue connection (isolated workspaces %s)", async (isolated) => {
     const { companyId, agentId, ownerUserId } = await seedCompany();
     await db.update(agents).set({ status: "paused", lifecycleState: "verifying" }).where(eq(agents.id, agentId));
     const commenter = randomUUID();
@@ -453,9 +454,12 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
     const [message] = await db.insert(issueComments).values({
       companyId, issueId: issue!.id, authorUserId: commenter, body: "Check the queue",
     }).returning();
+    const settings = instanceSettingsService(db);
+    const previous = (await settings.getExperimental()).enableIsolatedWorkspaces;
     const single = createDb(tempDb!.connectionString, { maxConnections: 1 });
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
+      await settings.updateExperimental({ enableIsolatedWorkspaces: isolated });
       const run = await Promise.race([
         heartbeatService(single).wakeup(agentId, {
           source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
@@ -473,6 +477,7 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
     } finally {
       clearTimeout(timer);
       await single.$client.end({ timeout: 1 });
+      await settings.updateExperimental({ enableIsolatedWorkspaces: previous });
     }
   }, 15_000);
 
