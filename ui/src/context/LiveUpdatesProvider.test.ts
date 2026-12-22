@@ -2385,10 +2385,10 @@ describe("activity toast attribution", () => {
     expect(toast?.body).toBe(body);
     expect(toast?.action).toEqual({ label: "View task", href: "/issues/PAP-1234" });
   });
-  it("shows the commenter as the title and the comment text as the body", () => {
+  it("shows the commenter as the title and preserves comment markdown in the body", () => {
     const toast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", notificationDetails: { commentId: "c", bodySnippet: "## Ready **for review**\nSee [the plan](/plan)." } }, viewer);
     expect(toast?.title).toBe("Alex Example");
-    expect(toast?.body).toBe("Ready for review See the plan.");
+    expect(toast?.body).toBe("## Ready **for review**\nSee [the plan](/plan).");
     expect(toast?.action).toEqual({ label: "View task", href: "/issues/PAP-1234" });
   });
   it("uses a generic task title when the title and identifier are unavailable", () => {

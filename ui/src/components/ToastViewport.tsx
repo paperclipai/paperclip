@@ -14,6 +14,7 @@ import {
 } from "../context/ToastContext";
 import { cn } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { MarkdownBody } from "./MarkdownBody";
 
 const toneClasses: Record<ToastTone, string> = {
   info: uiStyle("border-sky-300 bg-sky-50 text-sky-900 dark:border-sky-500/25 dark:bg-sky-950/60 dark:text-sky-100", brandChipBadge.blue),
@@ -73,11 +74,27 @@ function AnimatedToast({
           )
         )}
         <div className={cn("min-w-0 flex-1 wrap-anywhere", ANALYTICS_MASK_CLASS)}>
-          <p className="text-sm font-semibold leading-5">{toast.title}</p>
+          <div className="text-sm font-semibold leading-5">
+            <MarkdownBody
+              linkIssueReferences={false}
+              mediaMode="reference"
+              softBreaks={false}
+              className="paperclip-markdown-on-accent paperclip-toast-markdown paperclip-toast-markdown-title"
+            >
+              {toast.title}
+            </MarkdownBody>
+          </div>
           {toast.body && (
-            <p className={uiStyle("mt-1 text-xs leading-4 opacity-70", "mt-1 text-xs leading-4")}>
-              {toast.body}
-            </p>
+            <div className={uiStyle("mt-1 text-xs leading-4 opacity-70", "mt-1 text-xs leading-4")}>
+              <MarkdownBody
+                linkIssueReferences={false}
+                mediaMode="reference"
+                softBreaks
+                className="paperclip-markdown-on-accent paperclip-toast-markdown"
+              >
+                {toast.body}
+              </MarkdownBody>
+            </div>
           )}
           {toast.action &&
             (toast.action.onClick ? (

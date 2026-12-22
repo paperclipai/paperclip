@@ -94,7 +94,6 @@ import { isReplayWorkContentSourceChange, replayWorkContentQueryKeys } from "../
 import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
 import { useLocation } from "../lib/router";
 import { agentRouteRef } from "../lib/utils";
-import { markdownToPlainText } from "../lib/markdown-plain-text";
 import { buildSameOriginWebSocketUrl } from "../lib/websocket-url";
 import { tryCreateWebSocket } from "../lib/websocket";
 
@@ -1975,7 +1974,7 @@ function buildActivityToast(
 
   const commentId = readString(details?.commentId);
   const isFastResponse = readString(details?.origin) === "fast_response";
-  const snippet = markdownToPlainText(readString(details?.bodySnippet) ?? "");
+  const snippet = (readString(details?.bodySnippet) ?? "").trim();
   const change = changeDesc ? changeDesc.charAt(0).toUpperCase() + changeDesc.slice(1) : null;
   const taskTitle = issue.title?.trim() ? title : null;
   const fallback = change ?? (taskTitle ? `Commented on ${taskTitle}` : "Added a comment");
