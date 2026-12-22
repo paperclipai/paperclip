@@ -17518,7 +17518,29 @@ export function issueRoutes(
             postCommitActions: actions,
           });
         }
-        return svc.update(id, issueUpdateData, tx ?? db, publications, actions);
+        if (tx) {
+          if (shouldCollectCompletionPublication) {
+            return svc.update(
+              id,
+              issueUpdateData,
+              tx,
+              postCommitActivityPublications,
+              postCommitIssueActions,
+            );
+          }
+          return shouldCollectTerminalIssueActions
+            ? svc.update(
+                id,
+                issueUpdateData,
+                tx,
+                undefined,
+                postCommitIssueActions,
+              )
+            : svc.update(id, issueUpdateData, tx);
+        }
+        return shouldCollectCompletionPublication
+          ? svc.update(id, issueUpdateData, db, postCommitActivityPublications)
+          : svc.update(id, issueUpdateData);
       };
       const assertLockedReviewPolicyAllowsMutation = async (
         tx: Parameters<typeof svc.update>[2],
