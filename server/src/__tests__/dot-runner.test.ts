@@ -1778,6 +1778,48 @@ describe("durable Dot Runner integration", () => {
     }
   }, 30_000);
 
+  it("settles denied Grok attachment reads so the same assignment can finish", async () => {
+    const { assignment, heartbeat, assignmentId, call, status, work, close } = await startGrokChatAssignment("Check the available file sources.");
+    try {
+      for (const tool of [
+        { name: "call_api", arguments: { operationId: "GET /api/attachments/{attachmentId}/content", pathParams: { attachmentId: randomUUID() } } },
+        { name: "list_chat_attachments", arguments: {} },
+        { name: "read_chat_attachment", arguments: { sourceCommentId: randomUUID(), attachmentId: randomUUID() } },
+        { name: "reuse_chat_attachment", arguments: {
+          idempotencyKey: randomUUID(), sourceCommentId: randomUUID(), attachmentId: randomUUID(), title: "Unavailable source",
+        } },
+      ]) {
+        const requestId = randomUUID();
+        await call("paperclip_grok_tool", { assignmentId, requestId, ...tool });
+        await vi.waitFor(async () => expect(await status(requestId)).toMatchObject({
+          status: "completed", isError: true, result: { outcome: "failed", code: "grok_attachment_scope_unavailable" },
+        }), { timeout: 3_000 });
+      }
+      const reportId = randomUUID();
+      await call("paperclip_grok_tool", { assignmentId, requestId: reportId, name: "paperclip_finish", arguments: {
+        reportedWorkDisposition: "completed", summary: "These file sources are unavailable.",
+        completionClaim: {
+          contractRevision: work.completionContract.revision, objectiveSatisfied: true,
+          criteria: work.completionContract.criterionIds.map((criterionId: string) => ({ criterionId, status: "passed", evidenceRefs: [] })),
+          remainingWork: [],
+        },
+        evidence: [], verification: [],
+      } });
+      const result = await vi.waitFor(async () => {
+        const receipt = await status(reportId);
+        expect(receipt).toMatchObject({ status: "completed", isError: false });
+        return receipt.result.completionReport;
+      });
+      const finishId = randomUUID();
+      await call("paperclip_grok_finish", { assignmentId, requestId: finishId, result });
+      await vi.waitFor(async () => expect(await status(finishId)).toMatchObject({ status: "completed" }), { timeout: 3_000 });
+      await vi.waitFor(async () => expect(await heartbeat.getRun(assignment.runId)).toMatchObject({ status: "succeeded" }), { timeout: 8_000 });
+      await heartbeat.waitForRunExecutionDrain(assignment.runId);
+    } finally {
+      await close();
+    }
+  }, 30_000);
+
   it("creates one unassigned Todo through an accepted Grok chat assignment", async () => {
     const title = "Review synthetic backlog";
     const { f, assignmentId, call, status, work, close } = await startGrokChatAssignment(
@@ -1861,8 +1903,8 @@ describe("durable Dot Runner integration", () => {
         expect(await status(finishId)).toMatchObject({ status: "completed" });
         const [settled] = await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, assignmentId));
         expect(settled?.status).toBe("settled");
-        expect(await heartbeat.getRun(assignment.runId)).toMatchObject({ status: "succeeded" });
       });
+      await vi.waitFor(async () => expect(await heartbeat.getRun(assignment.runId)).toMatchObject({ status: "succeeded" }), { timeout: 8_000 });
       await heartbeat.waitForRunExecutionDrain(assignment.runId);
     } finally {
       try {
