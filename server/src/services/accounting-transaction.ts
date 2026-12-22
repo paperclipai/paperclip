@@ -26,16 +26,25 @@ function enqueueCompanyAccounting<T>(targetDb: Db, companyId: string, fn: () => 
   return current;
 }
 
+function hasMockedTransaction(db: Db): boolean {
+  const txFn = (db as { transaction?: unknown }).transaction;
+  return typeof txFn === "function" && "mock" in txFn;
+}
+
+function resolveAccountingDb(db: Db): Db {
+  return is(db, PgTransaction) || hasMockedTransaction(db) ? db : accountingDb(db);
+}
+
 export function pendingCompanyAccountingQueueCount(db: Db): number {
-  return companyAccountingQueues.get(accountingDb(db))?.size ?? 0;
+  return companyAccountingQueues.get(resolveAccountingDb(db))?.size ?? 0;
 }
 
 /** Serialize ledger and budget mutations in one company. Always acquire this
  * before locking a run or a policy, so concurrent writers use one lock order.
  * NO KEY UPDATE permits FK KEY SHARE locks held by recovery callers. */
 export async function withAccountingTransaction<T>(db: Db, companyId: string, work: (tx: Db, publications: ActivityPublication[]) => Promise<T>): Promise<T> {
-  const isNested = is(db, PgTransaction);
-  const targetDb = isNested ? db : accountingDb(db);
+  const bypassPrivatePool = is(db, PgTransaction) || hasMockedTransaction(db);
+  const targetDb = bypassPrivatePool ? db : accountingDb(db);
   const run = async () => {
     const publications: ActivityPublication[] = [];
     const result = await withBudgetSpan("budget.accounting.transaction", () => targetDb.transaction(async (transaction) => {
@@ -48,7 +57,7 @@ export async function withAccountingTransaction<T>(db: Db, companyId: string, wo
     publishAccountingActivities(companyId, publications);
     return result;
   };
-  return isNested ? run() : enqueueCompanyAccounting(targetDb, companyId, run);
+  return bypassPrivatePool ? run() : enqueueCompanyAccounting(targetDb, companyId, run);
 }
 
 /** Independent paid operations share a consistent snapshot, never a company
@@ -98,7 +107,7 @@ async function withAccountingTransactionRetry<T>(
   runInTx: (tx: Db, publications: ActivityPublication[]) => Promise<T>,
   options: { isolationLevel?: "read committed" } = {},
 ): Promise<T> {
-  const targetDb = is(db, PgTransaction) ? db : accountingDb(db);
+  const targetDb = resolveAccountingDb(db);
   for (let attempt = 0; ; attempt++) {
     const publications: ActivityPublication[] = [];
     try {

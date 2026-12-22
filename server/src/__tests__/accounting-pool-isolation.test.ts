@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { accountingDb, companies, createDb } from "@paperclipai/db";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -212,6 +212,34 @@ describeEmbeddedPostgres("accountingDb pool isolation and per-company queue", ()
       expect(insidePublishedCount).toBe(0);
       expect(publishedActions).toEqual(["accounting.top_level_committed"]);
       expect(pendingCompanyAccountingQueueCount(isolatedDb)).toBe(0);
+
+      const originalTx = isolatedDb.transaction.bind(isolatedDb);
+      let reentered = false;
+      const txSpy = vi.spyOn(isolatedDb, "transaction").mockImplementation(async (callback, config) => {
+        const value = await originalTx(callback, config);
+        if (!reentered) {
+          reentered = true;
+          await withAccountingTransaction(isolatedDb, companyId, async (innerTx) => {
+            await innerTx.execute(sql`select 1`);
+          });
+        }
+        return value;
+      });
+      try {
+        const accBeforeSpy = accountingMeter.read();
+        const mainBeforeSpy = mainMeter.read();
+        await withAccountingTransaction(isolatedDb, companyId, async (innerTx) => {
+          await innerTx.execute(sql`select 1`);
+        });
+        await withOperationAccountingTransaction(isolatedDb, companyId, async (innerTx) => {
+          await innerTx.execute(sql`select 1`);
+        });
+        expect(reentered).toBe(true);
+        expect(accountingMeter.read().statements - accBeforeSpy.statements).toBe(0);
+        expect(mainMeter.read().statements - mainBeforeSpy.statements).toBeGreaterThan(0);
+      } finally {
+        txSpy.mockRestore();
+      }
     } finally {
       unsubscribe();
       accountingMeter.uninstall();

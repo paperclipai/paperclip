@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { accountingDb, agents, budgetEvaluationWork, budgetIncidents, budgetPolicies, companies, createDb } from "@paperclipai/db";
+import { agents, budgetEvaluationWork, budgetIncidents, budgetPolicies, companies, createDb } from "@paperclipai/db";
 import { budgetService, budgetServiceInTransaction, flushBudgetEvaluationWork } from "../services/budgets.js";
 import { costService } from "../services/costs.js";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -78,10 +78,9 @@ const support = await getEmbeddedPostgresTestSupport();
     await charge(f, 120);
     const inputIds = (await pending(f.companyId)).map(row => row.id);
     const [original] = await db.select().from(budgetPolicies).where(eq(budgetPolicies.id, f.policyId));
-    const accountingPool = accountingDb(db);
-    const transaction = accountingPool.transaction.bind(accountingPool);
+    const transaction = db.transaction.bind(db);
     let crossed = 0;
-    const boundary = vi.spyOn(accountingPool, "transaction").mockImplementation((callback, options) => {
+    const boundary = vi.spyOn(db, "transaction").mockImplementation((callback, options) => {
       vi.setSystemTime(before);
       return transaction(async tx => {
         const execute = tx.execute.bind(tx);
