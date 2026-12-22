@@ -33061,6 +33061,105 @@ it("classifies stopped sandbox container-IP 400 errors as provider_transport_fai
   expect(nativeSessionFailureSourceCode(new Error("generic unexpected failure"))).toBe("native_session_interrupted");
 });
 
+it("classifies pre-dispatch runnerd process failed startup errors as native_runner_process_exited and only admits bootstrap_retry before provider work", async () => {
+  const makeFakeDb = (options: {
+    runnerProfileJson?: Record<string, unknown>;
+    durableEventTypes?: string[];
+  } = {}) => ({
+    select: () => ({
+      from: (table: unknown) => ({
+        where: () => ({
+          limit: async () =>
+            table === heartbeatRuns
+              ? [{
+                  id: "run-runnerd-process-failed",
+                  companyId: "company-1",
+                  nativeIssueId: "issue-1",
+                  nativeSessionId: "session-1",
+                  runnerInstanceId: "runner-1",
+                  createdAt: new Date(),
+                  runnerProfileJson: options.runnerProfileJson ?? {},
+                }]
+              : table === heartbeatRunEvents
+                ? (options.durableEventTypes ?? []).map((eventType) => ({ eventType }))
+                : [],
+        }),
+      }),
+    }),
+  });
+
+  const timeoutError = new DOMException("The operation was aborted due to timeout", "TimeoutError");
+  for (const startupCode of ["runner_ingress_unavailable", "runner_local_connect_failed", "runner_direct_wss_failed", "native_runner_process_exited"]) {
+    const failure = new Error(`${startupCode}: runnerd process failed: ${timeoutError.message}`, { cause: timeoutError });
+    const code = nativeSessionFailureSourceCode(failure);
+    expect(code, startupCode).toBe("native_runner_process_exited");
+    expect(nativeSessionFailureDisposition(1, new Date(), code)).toMatchObject({
+      phase: "retryable_failure",
+      failureCode: "native_session_interrupted",
+    });
+    await expect(
+      nativeProviderRecoveryEvidence({
+        db: makeFakeDb() as never,
+        runId: "run-runnerd-process-failed",
+        executionTargetKind: "remote",
+        sourceFailureCode: code,
+      }),
+    ).resolves.toEqual({
+      recoveryMode: "bootstrap_retry",
+      providerSessionEstablished: false,
+      providerEventsExist: false,
+      checkpointExists: false,
+    });
+  }
+
+  // If provider work or a partial checkpoint already exists, recovery must stay fail-closed (ambiguous_state).
+  await expect(
+    nativeProviderRecoveryEvidence({
+      db: makeFakeDb({ runnerProfileJson: { sessionCheckpoint: { cursor: 1 } } }) as never,
+      runId: "run-runnerd-process-failed",
+      executionTargetKind: "remote",
+      sourceFailureCode: "native_runner_process_exited",
+    }),
+  ).resolves.toMatchObject({
+    recoveryMode: "ambiguous_state",
+    checkpointExists: true,
+    providerEventsExist: false,
+  });
+
+  await expect(
+    nativeProviderRecoveryEvidence({
+      db: makeFakeDb({ durableEventTypes: ["turn.started"] }) as never,
+      runId: "run-runnerd-process-failed",
+      executionTargetKind: "remote",
+      sourceFailureCode: "native_runner_process_exited",
+    }),
+  ).resolves.toMatchObject({
+    recoveryMode: "ambiguous_state",
+    checkpointExists: false,
+    providerEventsExist: true,
+  });
+
+  // Unconfirmed supervision failures must never classify as native_runner_process_exited, even if the wrapped cause text mentions runnerd.
+  for (const unconfirmed of [
+    "runner_process_termination_unconfirmed: runnerd process supervision failed: probe timed out",
+    "runner_process_termination_unconfirmed: runnerd process supervision failed: runnerd process failed",
+    "runner_process_termination_unconfirmed: runnerd process supervision ended: runnerd exited",
+  ]) {
+    const code = nativeSessionFailureSourceCode(new Error(unconfirmed));
+    expect(code, unconfirmed).toBe("native_session_interrupted");
+    await expect(
+      nativeProviderRecoveryEvidence({
+        db: makeFakeDb() as never,
+        runId: "run-runnerd-process-failed",
+        executionTargetKind: "remote",
+        sourceFailureCode: code,
+      }),
+    ).resolves.toMatchObject({
+      recoveryMode: "ambiguous_state",
+    });
+  }
+});
+
 it("classifies dot_remote_workspace_access_unavailable as permanent pre-session refusal instead of retryable or ambiguous interruption", async () => {
   for (const error of [
     new Error("dot_remote_workspace_access_unavailable"),

@@ -10219,28 +10219,36 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         );
       },
       (error) => {
+        const exitConfirmed = handle.isExitConfirmed?.() ?? true;
+        const detail = error instanceof Error ? error.message : String(error);
+        if (this.#handle === handle) {
+          this.#evidence.runnerExited = exitConfirmed;
+          if (detail) this.#diagnostic(detail.slice(-4_096));
+          this.#publish();
+        }
+        if (exitConfirmed) {
+          if (!this.#closed) this.#lostRunnerHandle = handle;
+          else if (!this.#closeReleasedRunner) this.#lostWhileClosing = { handle, at: Date.now() };
+        }
         if (this.#closed || this.#failure !== null || this.#handle !== handle)
           return;
         if (
           this.#startupComplete &&
-          handle.isExitConfirmed?.() !== false &&
+          exitConfirmed &&
           this.options.runnerReconnectGraceMs !== undefined &&
           handle.restart
         ) {
-          this.#recoverOrFailRunnerProcess(
-            handle,
-            error instanceof Error ? error.message : String(error),
-          );
+          this.#recoverOrFailRunnerProcess(handle, detail);
           return;
         }
-        const code = handle.isExitConfirmed?.() === false
+        const code = !exitConfirmed
           ? "runner_process_termination_unconfirmed"
           : this.#startupComplete
             ? "native_runner_process_exited"
             : this.#startupFailureCode;
         this.#failTransport(
           new Error(
-            `${code}: runnerd ${handle.isExitConfirmed?.() === false ? "process supervision" : "process"} failed: ${error instanceof Error ? error.message : String(error)}`,
+            `${code}: runnerd ${!exitConfirmed ? "process supervision" : "process"} failed: ${detail}`,
             { cause: error },
           ),
         );
