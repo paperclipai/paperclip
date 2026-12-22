@@ -3142,82 +3142,96 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
   --tw-prose-invert-td-borders: color-mix(in oklab, currentColor 22%, transparent);
 }
 
-.paperclip-markdown.paperclip-toast-markdown {
+.paperclip-toast-markdown {
+  color: inherit;
   font-size: inherit;
   line-height: inherit;
   max-height: 12rem;
   overflow-y: auto;
 }
 
-.paperclip-markdown.paperclip-toast-markdown :where(p, ul, ol, blockquote, pre, .paperclip-markdown-table-scroll) {
+.paperclip-toast-markdown :where(p, ul, ol, blockquote, pre) {
   margin-top: 0.25rem;
   margin-bottom: 0.25rem;
 }
 
-.paperclip-markdown.paperclip-toast-markdown > :first-child {
+.paperclip-toast-markdown > :first-child {
   margin-top: 0;
 }
 
-.paperclip-markdown.paperclip-toast-markdown > :last-child {
+.paperclip-toast-markdown > :last-child {
   margin-bottom: 0;
 }
 
-.paperclip-markdown.paperclip-toast-markdown :where(h1, h2, h3, h4, h5, h6) {
+.paperclip-toast-markdown :where(h1, h2, h3, h4, h5, h6) {
   margin-top: 0.35rem;
   margin-bottom: 0.15rem;
   font-size: inherit;
   font-weight: var(--font-weight-semibold);
   line-height: inherit;
-  letter-spacing: normal;
   color: inherit;
 }
 
-.paperclip-markdown.paperclip-toast-markdown :where(ul, ol) {
+.paperclip-toast-markdown strong {
+  font-weight: var(--font-weight-semibold);
+}
+
+.paperclip-toast-markdown :where(ul, ol) {
   padding-left: 1.15rem;
 }
 
-.paperclip-markdown.paperclip-toast-markdown li {
-  margin: 0.1rem 0;
-  padding-left: 0;
+.paperclip-toast-markdown ul {
+  list-style-type: disc;
 }
 
-.paperclip-markdown.paperclip-toast-markdown li > :where(p, ul, ol) {
+.paperclip-toast-markdown ol {
+  list-style-type: decimal;
+}
+
+.paperclip-toast-markdown li {
+  margin: 0.1rem 0;
+}
+
+.paperclip-toast-markdown li > :where(p, ul, ol) {
   margin-top: 0.15rem;
   margin-bottom: 0.15rem;
 }
 
-.paperclip-markdown.paperclip-toast-markdown :not(pre) > code {
+.paperclip-toast-markdown blockquote {
+  border-left: 2px solid color-mix(in oklab, currentColor 40%, transparent);
+  padding-left: 0.5rem;
+}
+
+.paperclip-toast-markdown code {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+
+.paperclip-toast-markdown :not(pre) > code {
   background-color: color-mix(in oklab, currentColor 12%, transparent);
-  color: currentColor;
+  padding: 0.1em 0.3em;
+  border-radius: 3px;
+  font-weight: var(--font-weight-medium);
 }
 
-.paperclip-markdown.paperclip-toast-markdown pre {
-  background-color: color-mix(in oklab, currentColor 8%, transparent) !important;
-  border-color: color-mix(in oklab, currentColor 18%, transparent) !important;
-  color: currentColor !important;
-  padding: 0.3rem 0.45rem !important;
-  margin: 0.25rem 0 !important;
-  font-size: 0.9em !important;
+.paperclip-toast-markdown pre {
+  border: 1px solid color-mix(in oklab, currentColor 18%, transparent);
+  border-radius: var(--radius-md);
+  background-color: color-mix(in oklab, currentColor 8%, transparent);
+  padding: 0.3rem 0.45rem;
+  overflow-x: auto;
+  white-space: pre;
 }
 
-.paperclip-markdown.paperclip-toast-markdown .paperclip-markdown-codeblock-actions {
-  display: none;
+.paperclip-toast-markdown pre code {
+  background: none;
+  padding: 0;
 }
 
-.paperclip-markdown.paperclip-toast-markdown a {
+.paperclip-toast-markdown a {
   color: inherit;
   text-decoration: underline;
   text-underline-offset: 2px;
-}
-
-.paperclip-markdown.paperclip-toast-markdown-title {
-  max-height: none;
-  overflow: visible;
-}
-
-.paperclip-markdown.paperclip-toast-markdown-title p {
-  display: inline;
-  margin: 0;
 }
 
 .paperclip-markdown > :first-child {

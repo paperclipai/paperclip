@@ -81,6 +81,7 @@ import { authApi } from "../api/auth";
 import type { CompanyListResult } from "../api/companies-query";
 import { healthApi } from "../api/health";
 import { useCompany } from "./CompanyContext";
+import { prepareToastMarkdown } from "../lib/toast-markdown";
 import type { ToastActor, ToastInput } from "./ToastContext";
 import { useToastActions } from "./ToastContext";
 import { upsertIssueCommentInPages } from "../lib/optimistic-issue-comments";
@@ -1974,15 +1975,19 @@ function buildActivityToast(
 
   const commentId = readString(details?.commentId);
   const isFastResponse = readString(details?.origin) === "fast_response";
-  const snippet = (readString(details?.bodySnippet) ?? "").trim();
+  const rawSnippet = (readString(details?.bodySnippet) ?? "").trim();
   const change = changeDesc ? changeDesc.charAt(0).toUpperCase() + changeDesc.slice(1) : null;
   const taskTitle = issue.title?.trim() ? title : null;
   const fallback = change ?? (taskTitle ? `Commented on ${taskTitle}` : "Added a comment");
+  const body = rawSnippet
+    ? prepareToastMarkdown(change ? `${change}: ${rawSnippet}` : rawSnippet, 240)
+    : truncate(fallback, 240);
   return {
     actor: toastActor,
     ...(isFastResponse && toastActor ? { actorPosition: "top-right" as const } : {}),
     title: truncate(actor.replace(/\s+/g, " "), 120),
-    body: truncate(snippet ? (change ? `${change}: ${snippet}` : snippet) : fallback, 240),
+    body,
+    ...(rawSnippet ? { bodyFormat: "markdown" as const } : {}),
     tone: "info",
     action: actionLink,
     dedupeKey: `activity:${action}:${entityId}:${commentId ?? "na"}`,

@@ -14,7 +14,62 @@ import {
 } from "../context/ToastContext";
 import { cn } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
-import { MarkdownBody } from "./MarkdownBody";
+import Markdown, { type Components, type Options } from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { remarkSoftBreaks } from "../lib/remark-soft-breaks";
+import { safeNavigableUrl } from "../lib/safe-url";
+
+const TOAST_REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [
+  remarkGfm,
+  remarkSoftBreaks,
+];
+
+function isExternalHttpUrl(href: string): boolean {
+  try {
+    const url = new URL(href);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    return typeof window === "undefined" || url.origin !== window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
+const TOAST_MARKDOWN_COMPONENTS: Components = {
+  a: ({ node: _node, href, children, title }) => {
+    const safeHref = safeNavigableUrl(href);
+    if (!safeHref) return <span>{children}</span>;
+    const external = isExternalHttpUrl(safeHref);
+    return (
+      <a
+        href={safeHref}
+        title={title}
+        {...(external ? { target: "_blank", rel: "noopener noreferrer" } : { rel: "noreferrer" })}
+      >
+        {children}
+      </a>
+    );
+  },
+  img: ({ src, alt, title }) => (
+    <span data-markdown-image-reference title={title}>
+      Image: {alt || "Untitled image"}
+      {src ? ` (${src})` : ""}
+    </span>
+  ),
+};
+
+function ToastMarkdown({ children }: { children: string }) {
+  return (
+    <div className="paperclip-toast-markdown min-w-0 max-w-full break-words overflow-hidden">
+      <Markdown
+        remarkPlugins={TOAST_REMARK_PLUGINS}
+        components={TOAST_MARKDOWN_COMPONENTS}
+        urlTransform={(url) => safeNavigableUrl(url) ?? ""}
+      >
+        {children}
+      </Markdown>
+    </div>
+  );
+}
 
 const toneClasses: Record<ToastTone, string> = {
   info: uiStyle("border-sky-300 bg-sky-50 text-sky-900 dark:border-sky-500/25 dark:bg-sky-950/60 dark:text-sky-100", brandChipBadge.blue),
@@ -74,27 +129,17 @@ function AnimatedToast({
           )
         )}
         <div className={cn("min-w-0 flex-1 wrap-anywhere", ANALYTICS_MASK_CLASS)}>
-          <div className="text-sm font-semibold leading-5">
-            <MarkdownBody
-              linkIssueReferences={false}
-              mediaMode="reference"
-              softBreaks={false}
-              className="paperclip-markdown-on-accent paperclip-toast-markdown paperclip-toast-markdown-title"
-            >
-              {toast.title}
-            </MarkdownBody>
-          </div>
+          <p className="text-sm font-semibold leading-5">{toast.title}</p>
           {toast.body && (
-            <div className={uiStyle("mt-1 text-xs leading-4 opacity-70", "mt-1 text-xs leading-4")}>
-              <MarkdownBody
-                linkIssueReferences={false}
-                mediaMode="reference"
-                softBreaks
-                className="paperclip-markdown-on-accent paperclip-toast-markdown"
-              >
+            toast.bodyFormat === "markdown" ? (
+              <div className={uiStyle("mt-1 text-xs leading-4 opacity-70", "mt-1 text-xs leading-4")}>
+                <ToastMarkdown>{toast.body}</ToastMarkdown>
+              </div>
+            ) : (
+              <p className={uiStyle("mt-1 text-xs leading-4 opacity-70", "mt-1 text-xs leading-4")}>
                 {toast.body}
-              </MarkdownBody>
-            </div>
+              </p>
+            )
           )}
           {toast.action &&
             (toast.action.onClick ? (

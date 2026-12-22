@@ -23,7 +23,7 @@ import { MarkdownRecordLink } from "./MarkdownRecordLink";
 import { parseRecordLinkHref } from "../lib/record-link";
 import { recognizeLinkPreview, type LinkPreviewState } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
-import { useResolvedTheme } from "../context/ThemeContext";
+import { useTheme } from "../context/ThemeContext";
 import { useOptionalCompany } from "../context/CompanyContext";
 import { mentionChipInlineStyle, parseMentionChipHref } from "../lib/mention-chips";
 import { issuesApi } from "../api/issues";
@@ -1097,7 +1097,7 @@ function MarkdownBodyImpl({
   resolveWorkspaceFileRef,
   replayContent = "customer",
 }: MarkdownBodyProps) {
-  const theme = useResolvedTheme();
+  const { theme } = useTheme();
   const coordinator = useCoordinatorPresentation();
   const streamWords = useContext(MarkdownWordStreaming);
   const scopedUrlTransform = useCallback((url: string, key: string) => {

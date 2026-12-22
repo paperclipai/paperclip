@@ -67,7 +67,7 @@ describe("toast session replay", () => {
 });
 
 describe("toast markdown rendering", () => {
-  it("renders markdown formatting, links, headings, lists, and inert image references in toast title and body", () => {
+  it("renders markdown formatting, links, headings, lists, code blocks, and inert image references when bodyFormat is markdown", () => {
     const container = document.createElement("div");
     const root = createRoot(container);
     try {
@@ -75,19 +75,20 @@ describe("toast markdown rendering", () => {
         <ToastProvider>
           <Notify
             toast={{
-              title: "Deployed `v2.4` **live**",
-              body: "## Ready **for review**\nSee [the plan](/plan) and [docs](https://example.com/docs).\n\n- Check `pnpm verify`\n- ~~Old item~~ *updated*\n\n![Preview](https://example.com/preview.png)",
+              title: "Alex Example",
+              body: "## Ready **for review**\nSee [the plan](/plan), [docs](https://example.com/docs), and [record](/PAP/records/item/r1).\n\n- Check `pnpm verify`\n- ~~Old item~~ *updated*\n\n```ts\nconst ok = true;\n```\n\n![Preview](https://example.com/preview.png)",
+              bodyFormat: "markdown",
             }}
           />
         </ToastProvider>,
       ));
 
-      const strongTexts = Array.from(container.querySelectorAll("strong")).map((el) => el.textContent);
-      expect(strongTexts).toEqual(["live", "for review"]);
-
-      const codeTexts = Array.from(container.querySelectorAll("code")).map((el) => el.textContent);
-      expect(codeTexts).toEqual(["v2.4", "pnpm verify"]);
-
+      expect(Array.from(container.querySelectorAll("strong")).map((el) => el.textContent)).toEqual(["for review"]);
+      expect(Array.from(container.querySelectorAll("code")).map((el) => el.textContent)).toEqual([
+        "pnpm verify",
+        "const ok = true;\n",
+      ]);
+      expect(container.querySelector(".paperclip-markdown-codeblock-actions")).toBeNull();
       expect(container.querySelector("h2")?.textContent).toBe("Ready for review");
       expect(container.querySelector("del")?.textContent).toBe("Old item");
       expect(container.querySelector("em")?.textContent).toBe("updated");
@@ -97,11 +98,38 @@ describe("toast markdown rendering", () => {
       expect(links.map((a) => [a.textContent, a.getAttribute("href")])).toEqual([
         ["the plan", "/plan"],
         ["docs", "https://example.com/docs"],
+        ["record", "/PAP/records/item/r1"],
       ]);
       expect(links[1]?.getAttribute("target")).toBe("_blank");
 
       expect(container.querySelector("img")).toBeNull();
       expect(container.querySelector("[data-markdown-image-reference]")?.textContent).toContain("Image: Preview");
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("preserves literal markdown characters in toast titles and plain-text toasts", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      act(() => root.render(
+        <ToastProvider>
+          <Notify
+            toast={{
+              title: "Fix [UI](https://evil.example) *regression* in `toast`",
+              body: "Keep [label](https://example.com), **stars**, and `backticks` literal",
+            }}
+          />
+        </ToastProvider>,
+      ));
+
+      expect(container.querySelector("a")).toBeNull();
+      expect(container.querySelector("strong")).toBeNull();
+      expect(container.querySelector("em")).toBeNull();
+      expect(container.querySelector("code")).toBeNull();
+      expect(container.textContent).toContain("Fix [UI](https://evil.example) *regression* in `toast`");
+      expect(container.textContent).toContain("Keep [label](https://example.com), **stars**, and `backticks` literal");
     } finally {
       act(() => root.unmount());
     }
@@ -115,16 +143,17 @@ describe("toast markdown rendering", () => {
         <ToastProvider>
           <Notify
             toast={{
-              title: "Secret **title**",
+              title: "Secret title",
               body: "Check [bad link](javascript:alert(1)) for **secret-body**",
+              bodyFormat: "markdown",
             }}
           />
         </ToastProvider>,
       ));
 
-      const anchor = container.querySelector("a");
-      expect(anchor?.getAttribute("href") ?? "").not.toMatch(/^javascript:/i);
-      expect(replayLeaks("Secret", container)).toEqual({ rendered: true, recorded: false });
+      expect(container.querySelector("a")).toBeNull();
+      expect(container.textContent).toContain("bad link");
+      expect(replayLeaks("Secret title", container)).toEqual({ rendered: true, recorded: false });
       expect(replayLeaks("secret-body", container)).toEqual({ rendered: true, recorded: false });
     } finally {
       act(() => root.unmount());
