@@ -940,4 +940,67 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     expect(current).toMatchObject({ state: "failed", canRetry: true, configurationLimitFailure: { manageSkills: true } });
     expect(current?.configurationLimitFailure?.message).toContain("Codex");
   });
+
+  it("loads preDispatchTaskWait and zero-provider-work receipts through PostgreSQL so waiting tasks hide the failure banner", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Task wait fixture", issuePrefix: `W${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Wait agent", adapterType: "paperclip_runner" });
+    const [fallbackIssue, transientIssue, unprovenIssue] = await db.insert(issues).values([
+      { companyId, title: "Predecessor fallback waiting", status: "in_review", assigneeAgentId: agentId },
+      { companyId, title: "Transient pre-dispatch waiting", status: "in_review", assigneeAgentId: agentId },
+      { companyId, title: "Unproven task wait", status: "in_review", assigneeAgentId: agentId },
+    ]).returning();
+    const wait = { version: 1, providerWorkStarted: false, errorCode: "issue_waiting_for_response" };
+    await db.insert(heartbeatRuns).values([
+      {
+        companyId,
+        agentId,
+        nativeIssueId: fallbackIssue!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "native_predecessor_retirement_unproven",
+        finishedAt: new Date(Date.now() - 60_000),
+        resultJson: {
+          predecessorRetirementFallback: { version: 1, providerWorkStarted: false, predecessorRunId: randomUUID(), replacedProviderLeaseIds: ["sandbox-1"] },
+          continuationScheduling: "refused",
+          preDispatchTaskWait: wait,
+        },
+      },
+      {
+        companyId,
+        agentId,
+        nativeIssueId: transientIssue!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "adapter_failed",
+        finishedAt: new Date(Date.now() - 60_000),
+        resultJson: {
+          failureCause: "40001",
+          nativePreDispatchFailure: { version: 1, providerWorkStarted: false },
+          preDispatchTaskWait: wait,
+        },
+      },
+      {
+        companyId,
+        agentId,
+        nativeIssueId: unprovenIssue!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "native_session_interrupted",
+        finishedAt: new Date(Date.now() - 60_000),
+        resultJson: {
+          preDispatchTaskWait: wait,
+        },
+      },
+    ]);
+
+    const presentations = await taskInterruptionPresentations(db, companyId, [fallbackIssue!, transientIssue!, unprovenIssue!]);
+    expect(presentations.get(fallbackIssue!.id)).toMatchObject({ state: "resolved", canRetry: false });
+    expect(presentations.get(transientIssue!.id)).toMatchObject({ state: "resolved", canRetry: false });
+    expect(presentations.get(unprovenIssue!.id)).toMatchObject({ state: "failed", canRetry: true });
+  });
 });
