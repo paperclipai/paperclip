@@ -140,7 +140,7 @@ describeEmbeddedPostgres("issueService stale-holder recovery at every status (T4
       executionRunId: params.withUnlatchedExecution ? holderRunId : holderRunId,
       executionLockedAt: new Date(),
       ...(params.issueStatus === "blocked"
-        ? { unblockDescriptor: { question: "stale holder" }, blockedTransitionAt: new Date() }
+        ? { unblockDescriptor: { owner: "board" as const, action: "clear the stale holder latch" }, blockedTransitionAt: new Date() }
         : {}),
     });
     return { companyId, holderAgentId, actorAgentId, holderRunId, actorRunId, issueId };
