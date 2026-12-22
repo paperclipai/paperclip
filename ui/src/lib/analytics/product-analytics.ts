@@ -19,12 +19,14 @@ export interface ExternalProductAnalyticsClient {
   onFeatureFlags?(
     callback: (flags: string[], variants: Record<string, FeatureFlagValue>) => void,
   ): (() => void) | void;
+  managesReplayWorkContent?: boolean;
 }
 
 export type ExternalProductAnalyticsRegistration = {
   client: ExternalProductAnalyticsClient;
   userId?: string | null;
   consentRequired?: boolean;
+  managesReplayWorkContent?: boolean;
 };
 
 type CaptureScope = { userId: string; onceKey: string };
@@ -43,6 +45,7 @@ type ExternalState = {
   client: ExternalProductAnalyticsClient;
   userId: string | null;
   consentRequired: boolean;
+  managesReplayWorkContent: boolean;
   flagsLoaded: boolean;
   flagsIdentityVersion: number;
   unsubscribeFeatureFlags: (() => void) | null;
@@ -52,8 +55,19 @@ let externalState: ExternalState | null = null;
 let identifiedUserId: string | null = null;
 let preStartQueued: QueuedProductEvent[] = [];
 const featureFlagListeners = new Set<() => void>();
+const externalClientListeners = new Set<() => void>();
 let featureFlagsVersion = 0;
 let featureFlagIdentityVersion = 0;
+
+function notifyExternalClientListeners(): void {
+  for (const listener of [...externalClientListeners]) {
+    try {
+      listener();
+    } catch {
+      // Analytics listeners must never break rendering.
+    }
+  }
+}
 
 function notifyFeatureFlagListeners(): void {
   featureFlagsVersion += 1;
@@ -110,6 +124,7 @@ function detachExternalProductAnalyticsClient(): void {
   if (!externalState) return;
   externalState.unsubscribeFeatureFlags?.();
   externalState = null;
+  notifyExternalClientListeners();
   identifiedUserId = null;
   featureFlagIdentityVersion += 1;
   notifyFeatureFlagListeners();
@@ -127,11 +142,15 @@ export function registerExternalProductAnalyticsClient(
     client: registration.client,
     userId: registration.userId ?? null,
     consentRequired: registration.consentRequired === true,
+    managesReplayWorkContent:
+      registration.managesReplayWorkContent === true
+      || registration.client.managesReplayWorkContent === true,
     flagsLoaded: false,
     flagsIdentityVersion: -1,
     unsubscribeFeatureFlags: null,
   };
   externalState = next;
+  notifyExternalClientListeners();
   identifiedUserId = next.userId;
   featureFlagIdentityVersion += 1;
   notifyFeatureFlagListeners();
@@ -224,6 +243,17 @@ export function hasProductAnalyticsClient(): boolean {
   return Boolean(externalState?.client);
 }
 
+export function externalProductAnalyticsManagesReplayWorkContent(): boolean {
+  return externalState?.managesReplayWorkContent === true;
+}
+
+export function subscribeExternalProductAnalyticsClient(listener: () => void): () => void {
+  externalClientListeners.add(listener);
+  return () => {
+    externalClientListeners.delete(listener);
+  };
+}
+
 export function getFeatureFlagsVersion(): number {
   return featureFlagsVersion;
 }
@@ -249,5 +279,6 @@ export function resetProductAnalyticsForTest(): void {
   identifiedUserId = null;
   preStartQueued = [];
   featureFlagIdentityVersion = 0;
+  notifyExternalClientListeners();
   notifyFeatureFlagListeners();
 }

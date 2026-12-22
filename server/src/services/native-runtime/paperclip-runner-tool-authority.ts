@@ -3258,7 +3258,9 @@ export class PaperclipRunnerToolAuthority {
           entityId: this.binding.issueId,
           details: {
             commentId: comment.id,
-            bodySnippet: comment.body.slice(0, 120),
+            bodySnippet: isLowTrustQuarantined(comment.sourceTrust)
+              ? LOW_TRUST_QUARANTINED_BODY
+              : comment.body.slice(0, 120),
             identifier: context.issue.identifier,
             issueTitle: context.issue.title,
             authorizationReason: "paperclip_runner_protocol",

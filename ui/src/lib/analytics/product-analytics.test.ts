@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   areFeatureFlagsLoaded,
   captureProductAnalyticsEvent,
+  externalProductAnalyticsManagesReplayWorkContent,
   getFeatureFlag,
   getFeatureFlagPayload,
   hasProductAnalyticsClient,
@@ -13,6 +14,7 @@ import {
   registerExternalProductAnalyticsClient,
   resetProductAnalyticsForTest,
   resetProductAnalyticsIdentity,
+  subscribeExternalProductAnalyticsClient,
   type FeatureFlagValue,
 } from "./product-analytics";
 
@@ -173,5 +175,39 @@ describe("product analytics", () => {
     window.dispatchEvent(new CustomEvent(PRODUCT_ANALYTICS_CLIENT_EVENT, { detail: null }));
     expect(unsubscribeFlags).toHaveBeenCalledTimes(1);
     expect(hasProductAnalyticsClient()).toBe(false);
+  });
+
+  it("tracks managesReplayWorkContent on external analytics registrations and notifies subscribers", () => {
+    const listener = vi.fn();
+    const unsubscribe = subscribeExternalProductAnalyticsClient(listener);
+
+    expect(externalProductAnalyticsManagesReplayWorkContent()).toBe(false);
+
+    registerExternalProductAnalyticsClient({
+      client: { reset: vi.fn(), managesReplayWorkContent: true },
+    });
+    expect(externalProductAnalyticsManagesReplayWorkContent()).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    registerExternalProductAnalyticsClient({
+      client: { reset: vi.fn() },
+      managesReplayWorkContent: false,
+    });
+    expect(externalProductAnalyticsManagesReplayWorkContent()).toBe(false);
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    window.dispatchEvent(
+      new CustomEvent(PRODUCT_ANALYTICS_CLIENT_EVENT, {
+        detail: { client: { reset: vi.fn() }, managesReplayWorkContent: true },
+      }),
+    );
+    expect(externalProductAnalyticsManagesReplayWorkContent()).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(3);
+
+    registerExternalProductAnalyticsClient(null);
+    expect(externalProductAnalyticsManagesReplayWorkContent()).toBe(false);
+    expect(listener).toHaveBeenCalledTimes(4);
+
+    unsubscribe();
   });
 });

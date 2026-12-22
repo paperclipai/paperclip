@@ -834,6 +834,32 @@ describe("hand-off of a run that failed before any provider work", () => {
     expect(projectTaskInterruption(inReview, { run: suppressed, agent, paused: false, approval: false }, now))
       .toMatchObject({ state: "resolved", canRetry: false });
   });
+
+  it("surfaces previous_run_cleanup_required on a queued run instead of showing working or move_forward", () => {
+    const queuedRun = { ...run, status: "queued" as const, finishedAt: null };
+    expect(projectTaskInterruption(inProgress, {
+      run: queuedRun,
+      agent,
+      paused: false,
+      approval: false,
+      predecessorCleanupRequired: true,
+      waitingContinuation: { queuedAt: now - 600_000, personRequested: false },
+    }, now)).toMatchObject({
+      state: "failed",
+      canRetry: false,
+      retryWait: {
+        reason: "previous_run_cleanup_required",
+        message: expect.stringContaining("cleanup did not finish automatically"),
+      },
+    });
+    expect(projectTaskInterruption(inProgress, {
+      run: queuedRun,
+      agent,
+      paused: false,
+      approval: false,
+      predecessorCleanupRequired: false,
+    }, now)).toMatchObject({ state: "working", canRetry: false });
+  });
 });
 
 describe("missing low-trust boundary setup failure", () => {

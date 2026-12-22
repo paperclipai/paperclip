@@ -23,9 +23,10 @@ packages:
   - ../../packages/plugins/sandbox-providers/novita
 
 # CreateOS declares tar ^8.0.2. This pin makes the lockfile refresh resolve
-# CreateOS's tar to 8.1.7, a release past the refresh's 3-day release-age gate.
+# CreateOS's tar to 8.1.10, a release past the refresh's 3-day release-age gate
+# that includes the GHSA-4fq2-59rh-c7cw fix (first patched in 8.1.9).
 # Only CreateOS's tar is pinned; other providers keep their own ranges. pnpm 9 reads
 # package.json#pnpm.overrides; scripts/__tests__/pnpm-overrides-sync.test.mjs
 # keeps the two equal.
 overrides:
-  "@paperclipai/plugin-createos>tar": "8.1.7"
+  "@paperclipai/plugin-createos>tar": "8.1.10"
