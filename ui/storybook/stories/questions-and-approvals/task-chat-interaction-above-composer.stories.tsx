@@ -5,7 +5,7 @@ import { expect, userEvent, within } from "storybook/test";
 import { ONBOARDING_WELCOME_CHOICE_KEY_PREFIX, type IssueThreadInteraction, type IssueWorkMode } from "@paperclipai/shared";
 import { ChevronLeft, Ellipsis } from "lucide-react";
 import { MobileBottomNav } from "@/components/MobileBottomNav";
-import { extractToolActionPreviewSnippet } from "@/components/TaskChatThread";
+import { disambiguateToolActionQueueItems } from "@/components/TaskChatThread";
 import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
 import { TaskChatComposerDock } from "@/components/task-chat/TaskChatComposerDock";
 import { TaskChatInteractionCard } from "@/components/task-chat/TaskChatInteractionCard";
@@ -652,12 +652,12 @@ const sameToolSupportReplies: IssueThreadInteraction[] = [
         ...pendingToolActionWriteInteraction.payload.toolAction!,
         actionRequestId: "same-tool-req-1",
         invocationId: "same-tool-inv-1",
-        appDisplayName: "Plain",
-        toolName: "plain.replyToThread",
-        toolDisplayName: "replyToThread",
+        appDisplayName: "Plain Customer Support",
+        toolName: "plain.replyToCustomerSupportThread",
+        toolDisplayName: "replyToCustomerSupportThread",
         risk: "destructive",
         previewMarkdown:
-          "replyToThread. This can permanently change or remove data.\n\n**Markdown Content:**\n\nHi Maya,\n\nSorry you hit this issue — we merged the fix and it is live now. Could you try again?",
+          "replyToCustomerSupportThread. This can permanently change or remove data. · **Channel:** #customer-support\n\n**Markdown Content:**\n\nHi Maya,\n\nSorry you hit this issue — we merged the fix and it is live now. Could you try again?",
       },
     },
   },
@@ -671,12 +671,12 @@ const sameToolSupportReplies: IssueThreadInteraction[] = [
         ...pendingToolActionWriteInteraction.payload.toolAction!,
         actionRequestId: "same-tool-req-2",
         invocationId: "same-tool-inv-2",
-        appDisplayName: "Plain",
-        toolName: "plain.replyToThread",
-        toolDisplayName: "replyToThread",
+        appDisplayName: "Plain Customer Support",
+        toolName: "plain.replyToCustomerSupportThread",
+        toolDisplayName: "replyToCustomerSupportThread",
         risk: "destructive",
         previewMarkdown:
-          "replyToThread. This can permanently change or remove data.\n\n**Markdown Content:**\n\nHi Jordan,\n\nWe fixed the API key permissions regression in the latest release. Let us know if it works cleanly now.",
+          "replyToCustomerSupportThread. This can permanently change or remove data. · **Channel:** #customer-support\n\n**Markdown Content:**\n\nHi Jordan,\n\nWe fixed the API key permissions regression in the latest release. Let us know if it works cleanly now.",
       },
     },
   },
@@ -690,12 +690,12 @@ const sameToolSupportReplies: IssueThreadInteraction[] = [
         ...pendingToolActionWriteInteraction.payload.toolAction!,
         actionRequestId: "same-tool-req-3",
         invocationId: "same-tool-inv-3",
-        appDisplayName: "Plain",
-        toolName: "plain.replyToThread",
-        toolDisplayName: "replyToThread",
+        appDisplayName: "Plain Customer Support",
+        toolName: "plain.replyToCustomerSupportThread",
+        toolDisplayName: "replyToCustomerSupportThread",
         risk: "destructive",
         previewMarkdown:
-          "replyToThread. This can permanently change or remove data. · **Subject:** Re: Gateway onboarding\n\n**Markdown Content:**\n\nHi Alex,\n\nOutbound gateway testing without a managed sandbox is now supported.",
+          "replyToCustomerSupportThread. This can permanently change or remove data. · **Subject:** Re: Gateway onboarding\n\n**Markdown Content:**\n\nHi Alex,\n\nOutbound gateway testing without a managed sandbox is now supported.",
       },
     },
   },
@@ -753,16 +753,17 @@ function SameToolBatchReviewAboveComposer() {
             pendingCount: queue.length,
             pendingIndex: activeIndex,
             pendingItems: queue.length > 1
-              ? queue.map((item) => {
-                  const action = item.kind === "request_confirmation" ? item.payload.toolAction : null;
-                  const base = action ? `${action.appDisplayName} · ${action.toolDisplayName}` : "Approve tool action";
-                  const snippet = action ? extractToolActionPreviewSnippet(action.previewMarkdown, action.toolDisplayName) : null;
-                  return {
-                    id: item.id,
-                    label: snippet ? `${base} — ${snippet}` : base,
-                    active: item.id === activeInteraction.id,
-                  };
-                })
+              ? disambiguateToolActionQueueItems(
+                  queue.map((item) => {
+                    const action = item.kind === "request_confirmation" ? item.payload.toolAction : null;
+                    return {
+                      id: item.id,
+                      baseLabel: action ? `${action.appDisplayName} · ${action.toolDisplayName}` : "Approve tool action",
+                      active: item.id === activeInteraction.id,
+                      toolAction: action,
+                    };
+                  }),
+                )
               : undefined,
             hideLabel: true,
             hideSkip: true,
@@ -795,8 +796,10 @@ export const SameToolBatchReview: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     const queue = canvas.getByTestId("task-chat-composer-pending-queue");
-    await expect(within(queue).getByRole("button", { name: /Hi Maya/ })).toBeVisible();
-    await expect(within(queue).getByRole("button", { name: /Hi Jordan/ })).toBeVisible();
-    await expect(within(queue).getByRole("button", { name: /Re: Gateway onboarding/ })).toBeVisible();
+    const details = within(queue).getAllByTestId("pending-queue-item-detail");
+    await expect(details).toHaveLength(3);
+    await expect(details[0]).toHaveTextContent(/Hi Maya/);
+    await expect(details[1]).toHaveTextContent(/Hi Jordan/);
+    await expect(details[2]).toHaveTextContent(/Re: Gateway onboarding/);
   },
 };

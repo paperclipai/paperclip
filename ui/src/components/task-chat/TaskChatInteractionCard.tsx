@@ -115,7 +115,7 @@ export function TaskChatInteractionCard({
       .filter(Boolean);
     const firstParagraph = paragraphs[0] || action.toolDisplayName;
     const bodyExcerpt =
-      !firstParagraph.includes(" · ") && paragraphs.length > 1
+      paragraphs.length > 1
         ? markdownToPlainText(
             paragraphs
               .slice(1)

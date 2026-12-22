@@ -166,7 +166,10 @@ import {
   TaskChatThreadView,
   taskChatContentKey,
 } from "@/components/task-chat/TaskChatThreadView";
-import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
+import {
+  TaskChatComposer,
+  type TaskChatComposerPendingItem,
+} from "@/components/task-chat/TaskChatComposer";
 import { TaskChatComposerDock } from "@/components/task-chat/TaskChatComposerDock";
 import {
   RunnerGoalWidget,
@@ -546,35 +549,109 @@ function durableInputLabel(
   return interaction.title ?? "Confirmation";
 }
 
-export function extractToolActionPreviewSnippet(previewMarkdown: string, toolDisplayName: string): string | null {
+function truncatePreviewSnippet(value: string): string {
+  return value.length > 44 ? `${value.slice(0, 43).trimEnd()}…` : value;
+}
+
+export function extractToolActionPreviewSnippets(
+  previewMarkdown: string,
+  toolDisplayName: string,
+): { meta: string | null; body: string | null } {
   const paragraphs = previewMarkdown
     .split(/\n\s*\n/)
     .map((part) => part.trim())
     .filter(Boolean);
-  if (paragraphs.length === 0) return null;
+  if (paragraphs.length === 0) return { meta: null, body: null };
   const first = paragraphs[0]!;
   const metaIndex = first.indexOf(" · ");
-  if (metaIndex >= 0) {
-    const metaPlain = markdownToPlainText(first.slice(metaIndex + 3)).replace(/\s+/g, " ").trim();
-    if (metaPlain) return metaPlain.length > 44 ? `${metaPlain.slice(0, 43).trimEnd()}…` : metaPlain;
-  }
+  const metaRaw =
+    metaIndex >= 0
+      ? markdownToPlainText(first.slice(metaIndex + 3)).replace(/\s+/g, " ").trim()
+      : "";
+  const meta = metaRaw ? truncatePreviewSnippet(metaRaw) : null;
+
   const bodyParts = paragraphs
     .slice(1)
     .filter((part) => !/^\*\*[^*\n]+:\*\*$/.test(part));
   if (bodyParts.length > 0) {
-    const bodyPlain = markdownToPlainText(bodyParts.join(" ")).replace(/\s+/g, " ").trim();
-    if (bodyPlain) return bodyPlain.length > 44 ? `${bodyPlain.slice(0, 43).trimEnd()}…` : bodyPlain;
+    const bodyRaw = markdownToPlainText(bodyParts.join(" ")).replace(/\s+/g, " ").trim();
+    if (bodyRaw) return { meta, body: truncatePreviewSnippet(bodyRaw) };
   }
-  const firstPlain = markdownToPlainText(first).replace(/\s+/g, " ").trim();
-  const normalizedName = toolDisplayName.trim();
-  if (
-    firstPlain &&
-    firstPlain !== normalizedName &&
-    firstPlain !== `${normalizedName}. This can permanently change or remove data.`
-  ) {
-    return firstPlain.length > 44 ? `${firstPlain.slice(0, 43).trimEnd()}…` : firstPlain;
+
+  if (!meta) {
+    const firstPlain = markdownToPlainText(first).replace(/\s+/g, " ").trim();
+    const normalizedName = toolDisplayName.trim();
+    if (
+      firstPlain &&
+      firstPlain !== normalizedName &&
+      firstPlain !== `${normalizedName}. This can permanently change or remove data.`
+    ) {
+      return { meta: null, body: truncatePreviewSnippet(firstPlain) };
+    }
   }
-  return null;
+  return { meta, body: null };
+}
+
+export function extractToolActionPreviewSnippet(previewMarkdown: string, toolDisplayName: string): string | null {
+  const { meta, body } = extractToolActionPreviewSnippets(previewMarkdown, toolDisplayName);
+  return meta ?? body;
+}
+
+export interface DisambiguatedQueueCandidate {
+  id: string;
+  baseLabel: string;
+  active: boolean;
+  toolAction?: {
+    previewMarkdown: string;
+    toolDisplayName: string;
+  } | null;
+}
+
+export function disambiguateToolActionQueueItems(
+  entries: readonly DisambiguatedQueueCandidate[],
+): TaskChatComposerPendingItem[] {
+  const baseCounts = new Map<string, number>();
+  for (const entry of entries) {
+    baseCounts.set(entry.baseLabel, (baseCounts.get(entry.baseLabel) ?? 0) + 1);
+  }
+
+  const extracted = entries.map((entry) => {
+    if ((baseCounts.get(entry.baseLabel) ?? 0) <= 1 || !entry.toolAction) {
+      return { snippets: null, primary: null as string | null };
+    }
+    const snippets = extractToolActionPreviewSnippets(
+      entry.toolAction.previewMarkdown,
+      entry.toolAction.toolDisplayName,
+    );
+    return { snippets, primary: snippets.meta ?? snippets.body };
+  });
+
+  const primaryCounts = new Map<string, number>();
+  entries.forEach((entry, index) => {
+    const primary = extracted[index]!.primary;
+    if (!primary) return;
+    const key = `${entry.baseLabel}\0${primary}`;
+    primaryCounts.set(key, (primaryCounts.get(key) ?? 0) + 1);
+  });
+
+  return entries.map((entry, index) => {
+    const { snippets, primary } = extracted[index]!;
+    if (!primary) {
+      return { id: entry.id, label: entry.baseLabel, active: entry.active };
+    }
+    const key = `${entry.baseLabel}\0${primary}`;
+    const collidesOnPrimary = (primaryCounts.get(key) ?? 0) > 1;
+    const detail =
+      collidesOnPrimary && snippets?.body && snippets.body !== primary
+        ? snippets.body
+        : primary;
+    return {
+      id: entry.id,
+      label: entry.baseLabel,
+      ...(detail ? { detail } : {}),
+      active: entry.active,
+    };
+  });
 }
 
 function pendingQueueItemBaseLabel(input: PendingComposerInput): string {
@@ -595,26 +672,23 @@ function pendingQueueItemBaseLabel(input: PendingComposerInput): string {
   return input.label;
 }
 
-function buildPendingQueueItemLabels(inputs: readonly PendingComposerInput[]): string[] {
-  const baseLabels = inputs.map(pendingQueueItemBaseLabel);
-  const counts = new Map<string, number>();
-  for (const label of baseLabels) {
-    counts.set(label, (counts.get(label) ?? 0) + 1);
-  }
-  return inputs.map((input, index) => {
-    const base = baseLabels[index]!;
-    if ((counts.get(base) ?? 0) <= 1) return base;
-    if (
-      input.kind === "durable" &&
-      input.interaction.kind === "request_confirmation" &&
-      input.interaction.payload.toolAction
-    ) {
-      const { previewMarkdown, toolDisplayName } = input.interaction.payload.toolAction;
-      const snippet = extractToolActionPreviewSnippet(previewMarkdown, toolDisplayName);
-      if (snippet) return `${base} — ${snippet}`;
-    }
-    return base;
-  });
+function buildPendingQueueItems(
+  inputs: readonly PendingComposerInput[],
+  activeKey: string,
+): TaskChatComposerPendingItem[] {
+  return disambiguateToolActionQueueItems(
+    inputs.map((input) => ({
+      id: input.key,
+      baseLabel: pendingQueueItemBaseLabel(input),
+      active: input.key === activeKey,
+      toolAction:
+        input.kind === "durable" &&
+        input.interaction.kind === "request_confirmation" &&
+        input.interaction.payload.toolAction
+          ? input.interaction.payload.toolAction
+          : null,
+    })),
+  );
 }
 
 /**
@@ -3515,14 +3589,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           pendingIndex: selectedPendingReminderIndex >= 0 ? selectedPendingReminderIndex : undefined,
           pendingItems:
             pendingReminderInputs.length > 1 && selectedPendingReminderIndex >= 0
-              ? (() => {
-                  const labels = buildPendingQueueItemLabels(pendingReminderInputs);
-                  return pendingReminderInputs.map((input, idx) => ({
-                    id: input.key,
-                    label: labels[idx]!,
-                    active: input.key === selectedPendingInput.key,
-                  }));
-                })()
+              ? buildPendingQueueItems(pendingReminderInputs, selectedPendingInput.key)
               : undefined,
           content: takeoverContent,
           onDismiss: () => {
