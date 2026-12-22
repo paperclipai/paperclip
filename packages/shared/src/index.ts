@@ -1819,6 +1819,7 @@ export type {
   RoutineRevisionSnapshotV1,
   RoutineRevisionSnapshot,
   RoutineRevision,
+  RoutineRevisionDiffResponse,
   RoutineTrigger,
   RoutineWebhookDelivery,
   RoutineRun,

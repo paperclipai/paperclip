@@ -1,8 +1,9 @@
 import { Router, type Request, type Response } from "express";
+import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { triggerUpdateActivityAction } from "../services/routine-trigger-update-plan.js";
 import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } from "../services/protected-environment-keys.js";
-import type { Db } from "@paperclipai/db";
+import { heartbeatRuns, type Db } from "@paperclipai/db";
 import {
   createRoutineSchema,
   createDocumentAnnotationCommentSchema,
@@ -15,6 +16,8 @@ import {
   updateDocumentAnnotationThreadSchema,
   updateRoutineSchema,
   updateRoutineTriggerSchema,
+  type RoutineRevisionDiffResponse,
+  type RoutineStatus,
 } from "@paperclipai/shared";
 import { trackRoutineCreated } from "@paperclipai/shared/telemetry";
 import { validate, validateIssueMutationBody } from "../middleware/validate.js";
@@ -177,16 +180,68 @@ export function routineRoutes(
     return routine;
   }
 
+  const RUN_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  async function resolveSourceIssueId(req: Request, companyId: string): Promise<string | null> {
+    const actor = getActorInfo(req);
+    if (!actor.runId || !RUN_UUID_RE.test(actor.runId)) return null;
+    if (typeof (db as { select?: unknown })?.select !== "function") return null;
+    const [existingRun] = await db
+      .select({
+        issueId: heartbeatRuns.issueId,
+        nativeIssueId: heartbeatRuns.nativeIssueId,
+        contextSnapshot: heartbeatRuns.contextSnapshot,
+      })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.id, actor.runId),
+          eq(heartbeatRuns.companyId, companyId),
+          ...(actor.agentId ? [eq(heartbeatRuns.agentId, actor.agentId)] : []),
+        ),
+      )
+      .limit(1);
+    if (!existingRun) return null;
+    const snapshotIssueId =
+      existingRun.contextSnapshot &&
+      typeof existingRun.contextSnapshot === "object" &&
+      typeof (existingRun.contextSnapshot as Record<string, unknown>).issueId === "string"
+        ? ((existingRun.contextSnapshot as Record<string, unknown>).issueId as string)
+        : null;
+    const candidate = existingRun.nativeIssueId ?? existingRun.issueId ?? snapshotIssueId;
+    return candidate && RUN_UUID_RE.test(candidate) ? candidate : null;
+  }
+
+  async function canRestoreRoutine(
+    req: Request,
+    routine: { companyId: string; assigneeAgentId: string | null; responsibleUserId: string | null },
+  ): Promise<boolean> {
+    if (!hasCompanyAccess(req, routine.companyId)) return false;
+    if (req.actor.type === "board") {
+      return canChangeResponsibleUser(req, routine.companyId);
+    }
+    if (req.actor.type === "agent" && req.actor.agentId) {
+      if (routine.assigneeAgentId === req.actor.agentId) return true;
+      const actsFor = await agentActsForRoutinePerson(req, routine);
+      return Boolean(actsFor && (await access.canUser(routine.companyId, actsFor, "tasks:assign")));
+    }
+    return false;
+  }
+
   async function logRoutineRevisionCreated(req: Request, input: {
     companyId: string;
     routineId: string;
+    routineTitle?: string | null;
     revisionId: string | null;
     revisionNumber: number;
+    previousRevisionId?: string | null;
+    previousRevisionNumber?: number | null;
     changeSummary?: string | null;
     triggerCount?: number | null;
   }) {
     if (!input.revisionId) return;
     const actor = getActorInfo(req);
+    const sourceIssueId = await resolveSourceIssueId(req, input.companyId);
     await logActivity(db, {
       companyId: input.companyId,
       actorType: actor.actorType,
@@ -194,12 +249,17 @@ export function routineRoutes(
       agentId: actor.agentId,
       runId: actor.runId,
       agentApiKeyId: actor.agentApiKeyId,
+      ...(sourceIssueId ? { issueId: sourceIssueId } : {}),
       action: "routine.revision_created",
       entityType: "routine",
       entityId: input.routineId,
       details: {
         revisionId: input.revisionId,
         revisionNumber: input.revisionNumber,
+        previousRevisionId: input.previousRevisionId ?? null,
+        previousRevisionNumber: input.previousRevisionNumber ?? null,
+        routineTitle: input.routineTitle ?? null,
+        sourceIssueId,
         changeSummary: input.changeSummary ?? null,
         triggerCount: input.triggerCount ?? null,
       },
@@ -256,8 +316,11 @@ export function routineRoutes(
     await logRoutineRevisionCreated(req, {
       companyId,
       routineId: created.id,
+      routineTitle: created.title,
       revisionId: created.latestRevisionId,
       revisionNumber: created.latestRevisionNumber,
+      previousRevisionId: null,
+      previousRevisionNumber: null,
       changeSummary: "Created routine",
       triggerCount: 0,
     });
@@ -291,6 +354,33 @@ export function routineRoutes(
     }
     const revisions = await svc.listRevisionsForRoutine(routine);
     res.json(revisions);
+  });
+
+  router.get("/routines/:id/revisions/:revisionId/diff", async (req, res) => {
+    const routine = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Routine not found");
+    if (!routine) return;
+    const rawBaseRevisionId = typeof req.query.baseRevisionId === "string" && req.query.baseRevisionId.trim().length > 0
+      ? req.query.baseRevisionId.trim()
+      : null;
+    const [diff, canRestore] = await Promise.all([
+      svc.getRevisionDiffForRoutine(routine, req.params.revisionId as string, rawBaseRevisionId),
+      canRestoreRoutine(req, routine),
+    ]);
+    const payload: RoutineRevisionDiffResponse = {
+      routine: {
+        id: routine.id,
+        companyId: routine.companyId,
+        title: routine.title,
+        status: routine.status as RoutineStatus,
+        latestRevisionId: routine.latestRevisionId,
+        latestRevisionNumber: routine.latestRevisionNumber,
+        canRestore,
+      },
+      baseRevision: diff.baseRevision,
+      targetRevision: diff.targetRevision,
+      lookups: diff.lookups,
+    };
+    res.json(payload);
   });
 
   router.get("/routines/:id/description/annotations", async (req, res) => {
@@ -563,8 +653,11 @@ export function routineRoutes(
       await logRoutineRevisionCreated(req, {
         companyId: routine.companyId,
         routineId: routine.id,
+        routineTitle: updated.title,
         revisionId: updated.latestRevisionId,
         revisionNumber: updated.latestRevisionNumber,
+        previousRevisionId: routine.latestRevisionId,
+        previousRevisionNumber: routine.latestRevisionNumber,
         changeSummary: "Updated routine",
         triggerCount: null,
       });
@@ -597,6 +690,7 @@ export function routineRoutes(
       requester: req.actor,
     });
     const actor = getActorInfo(req);
+    const sourceIssueId = await resolveSourceIssueId(req, routine.companyId);
     await logActivity(db, {
       companyId: routine.companyId,
       actorType: actor.actorType,
@@ -604,12 +698,17 @@ export function routineRoutes(
       agentId: actor.agentId,
       runId: actor.runId,
       agentApiKeyId: actor.agentApiKeyId,
+      ...(sourceIssueId ? { issueId: sourceIssueId } : {}),
       action: "routine.revision_restored",
       entityType: "routine",
       entityId: routine.id,
       details: {
         revisionId: result.revision.id,
         revisionNumber: result.revision.revisionNumber,
+        previousRevisionId: routine.latestRevisionId,
+        previousRevisionNumber: routine.latestRevisionNumber,
+        routineTitle: result.routine.title,
+        sourceIssueId,
         restoredFromRevisionId: result.restoredFromRevisionId,
         restoredFromRevisionNumber: result.restoredFromRevisionNumber,
         triggerCount: result.revision.snapshot.triggers.length,
@@ -662,8 +761,11 @@ export function routineRoutes(
     await logRoutineRevisionCreated(req, {
       companyId: routine.companyId,
       routineId: routine.id,
+      routineTitle: routine.title,
       revisionId: created.revision.id,
       revisionNumber: created.revision.revisionNumber,
+      previousRevisionId: routine.latestRevisionId,
+      previousRevisionNumber: routine.latestRevisionNumber,
       changeSummary: created.revision.changeSummary,
       triggerCount: created.revision.snapshot.triggers.length,
     });
@@ -705,8 +807,11 @@ export function routineRoutes(
       await logRoutineRevisionCreated(req, {
         companyId: routine.companyId,
         routineId: routine.id,
+        routineTitle: routine.title,
         revisionId: updated.revision.id,
         revisionNumber: updated.revision.revisionNumber,
+        previousRevisionId: routine.latestRevisionId,
+        previousRevisionNumber: routine.latestRevisionNumber,
         changeSummary: updated.revision.changeSummary,
         triggerCount: updated.revision.snapshot.triggers.length,
       });
@@ -749,8 +854,11 @@ export function routineRoutes(
       await logRoutineRevisionCreated(req, {
         companyId: routine.companyId,
         routineId: routine.id,
+        routineTitle: routine.title,
         revisionId: deleted.revision.id,
         revisionNumber: deleted.revision.revisionNumber,
+        previousRevisionId: routine.latestRevisionId,
+        previousRevisionNumber: routine.latestRevisionNumber,
         changeSummary: deleted.revision.changeSummary,
         triggerCount: deleted.revision.snapshot.triggers.length,
       });
@@ -794,8 +902,11 @@ export function routineRoutes(
       await logRoutineRevisionCreated(req, {
         companyId: routine.companyId,
         routineId: routine.id,
+        routineTitle: routine.title,
         revisionId: rotated.revision.id,
         revisionNumber: rotated.revision.revisionNumber,
+        previousRevisionId: routine.latestRevisionId,
+        previousRevisionNumber: routine.latestRevisionNumber,
         changeSummary: rotated.revision.changeSummary,
         triggerCount: rotated.revision.snapshot.triggers.length,
       });

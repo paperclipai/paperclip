@@ -5,6 +5,7 @@ import type {
   RoutineDetail,
   RoutineListItem,
   RoutineRevision,
+  RoutineRevisionDiffResponse,
   RoutineRun,
   RoutineRunSummary,
   RoutineTrigger,
@@ -54,6 +55,10 @@ export const routinesApi = {
       : api.get<RoutineDetail>(`/routines/${id}`),
   update: (id: string, data: Record<string, unknown>) => api.patch<Routine>(`/routines/${id}`, data),
   listRevisions: (id: string) => api.get<RoutineRevision[]>(`/routines/${id}/revisions`),
+  getRevisionDiff: (id: string, revisionId: string, baseRevisionId?: string | null) => {
+    const query = baseRevisionId ? `?baseRevisionId=${encodeURIComponent(baseRevisionId)}` : "";
+    return api.get<RoutineRevisionDiffResponse>(`/routines/${id}/revisions/${revisionId}/diff${query}`);
+  },
   restoreRevision: (
     id: string,
     revisionId: string,

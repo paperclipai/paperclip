@@ -1,0 +1,102 @@
+import { useMemo } from "react";
+import { useQueries } from "@tanstack/react-query";
+import type { ActivityEvent } from "@paperclipai/shared";
+import { ApiError } from "@/api/client";
+import { routinesApi } from "@/api/routines";
+import { queryKeys } from "@/lib/queryKeys";
+import {
+  buildRoutineEditCardData,
+  coalesceRoutineEditReceipts,
+  extractRoutineEditReceipts,
+  type TaskChatRoutineEditItem,
+} from "@/components/task-chat/routine-edit-items";
+
+const MAX_HYDRATED_ROUTINE_EDITS = 20;
+
+/**
+ * Hydrates routine revision diff cards for `routine.revision_created` and
+ * `routine.revision_restored` activity events emitted during this task's runs.
+ * Multi-step edits to the same routine in one run are coalesced into a single
+ * net diff card, and 403/404 responses degrade to a quiet notice card.
+ */
+export function useRoutineEditItems(
+  events: readonly ActivityEvent[],
+  companyId?: string | null,
+): TaskChatRoutineEditItem[] {
+  const groups = useMemo(() => {
+    const receipts = extractRoutineEditReceipts(events);
+    const coalesced = coalesceRoutineEditReceipts(receipts);
+    return coalesced.length > MAX_HYDRATED_ROUTINE_EDITS
+      ? coalesced.slice(-MAX_HYDRATED_ROUTINE_EDITS)
+      : coalesced;
+  }, [events]);
+
+  const queries = useQueries({
+    queries: groups.map((group) => ({
+      queryKey: queryKeys.routines.revisionDiff(
+        group.routineId,
+        group.toRevisionId,
+        group.fromRevisionId,
+      ),
+      queryFn: () =>
+        routinesApi.getRevisionDiff(
+          group.routineId,
+          group.toRevisionId,
+          group.fromRevisionId,
+        ),
+      enabled: Boolean(companyId),
+      staleTime: 60_000,
+      retry: (failureCount: number, error: unknown) => {
+        if (error instanceof ApiError && (error.status === 403 || error.status === 404)) {
+          return false;
+        }
+        return failureCount < 1;
+      },
+    })),
+  });
+
+  return useMemo(() => {
+    const items: TaskChatRoutineEditItem[] = [];
+    for (let i = 0; i < groups.length; i += 1) {
+      const group = groups[i]!;
+      const query = queries[i];
+      if (!query) continue;
+
+      if (query.data) {
+        items.push({
+          id: group.id,
+          kind: "routine_edit",
+          timestamp: group.timestamp,
+          routineId: group.routineId,
+          presentation: {
+            variant: "diff",
+            card: buildRoutineEditCardData(group, query.data),
+          },
+        });
+        continue;
+      }
+
+      if (query.error instanceof ApiError && (query.error.status === 403 || query.error.status === 404)) {
+        const isForbidden = query.error.status === 403;
+        items.push({
+          id: group.id,
+          kind: "routine_edit",
+          timestamp: group.timestamp,
+          routineId: group.routineId,
+          presentation: {
+            variant: "notice",
+            notice: {
+              kind: isForbidden ? "restricted" : "deleted",
+              routineTitle: group.routineTitle,
+              revisionNumber: group.toRevisionNumber,
+              message: isForbidden
+                ? "You don't have access to view this routine's revision diff."
+                : "This routine or revision is no longer available.",
+            },
+          },
+        });
+      }
+    }
+    return items;
+  }, [groups, queries]);
+}

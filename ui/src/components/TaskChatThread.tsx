@@ -26,6 +26,7 @@ import { usePaperclipRunnerTaskCommentPresentation } from "@/adapters/paperclip-
 import { useSettledLegacyRunTranscriptCache } from "@/lib/issueDetailCache";
 import { useProjectCreatedItems } from "@/hooks/useProjectCreatedItems";
 import { useRecordActivityItems } from "@/hooks/useRecordActivityItems";
+import { useRoutineEditItems } from "@/hooks/useRoutineEditItems";
 import { skillCreatedItems } from "@/components/task-chat/skill-created-items";
 import { taskCreatedItems } from "@/components/task-chat/task-created-items";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
@@ -719,6 +720,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const createdProjectItems = useProjectCreatedItems(props.creationActivity ?? [], companyId);
   const createdSkillItems = useMemo(() => skillCreatedItems(props.creationActivity ?? []), [props.creationActivity]);
   const recordActivityItems = useRecordActivityItems(props.creationActivity ?? [], companyId);
+  const routineEditItems = useRoutineEditItems(props.creationActivity ?? [], companyId);
   const createdTaskItems = useMemo(() => {
     const representedTaskIds = new Set(taskHandoffs.handoffs.map((handoff) => handoff.issueId));
     for (const interaction of interactions ?? []) {
@@ -1667,6 +1669,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     for (const item of recordActivityItems) {
       entries.push({ id: item.id, item, ms: toMs(item.timestamp), order: 2 });
     }
+    for (const item of routineEditItems) {
+      entries.push({ id: item.id, item, ms: toMs(item.timestamp), order: 2 });
+    }
     for (const item of createdTaskItems) {
       entries.push({ id: item.id, item, ms: toMs(item.timestamp), order: 3 });
     }
@@ -1698,6 +1703,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     createdProjectItems,
     createdSkillItems,
     recordActivityItems,
+    routineEditItems,
     createdTaskItems,
     browsers,
     hasOlderComments,

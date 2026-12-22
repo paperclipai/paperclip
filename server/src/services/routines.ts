@@ -3409,6 +3409,138 @@ export function routineService(
       return this.listRevisionsForRoutine(routine);
     },
 
+    getRevisionDiffForRoutine: async (
+      routine: { id: string; companyId: string },
+      targetRevisionId: string,
+      baseRevisionId?: string | null,
+    ): Promise<{
+      baseRevision: RoutineRevision | null;
+      targetRevision: RoutineRevision;
+      lookups: {
+        agents: Record<string, string>;
+        projects: Record<string, string>;
+        secrets: Record<string, string>;
+      };
+    }> => {
+      if (!isRoutineUuidInput(routine.id) || !isRoutineUuidInput(routine.companyId) || !isRoutineUuidInput(targetRevisionId)) {
+        throw notFound("Routine revision not found");
+      }
+      if (baseRevisionId !== undefined && baseRevisionId !== null && !isRoutineUuidInput(baseRevisionId)) {
+        throw badRequest("Invalid baseRevisionId");
+      }
+
+      let targetRow: typeof routineRevisions.$inferSelect | null = null;
+      let baseRow: typeof routineRevisions.$inferSelect | null = null;
+
+      if (baseRevisionId) {
+        const ids = baseRevisionId === targetRevisionId ? [targetRevisionId] : [targetRevisionId, baseRevisionId];
+        const rows = await db
+          .select()
+          .from(routineRevisions)
+          .where(
+            and(
+              eq(routineRevisions.companyId, routine.companyId),
+              eq(routineRevisions.routineId, routine.id),
+              inArray(routineRevisions.id, ids),
+            ),
+          );
+        targetRow = rows.find((row) => row.id === targetRevisionId) ?? null;
+        baseRow = rows.find((row) => row.id === baseRevisionId) ?? null;
+        if (!targetRow) throw notFound("Routine revision not found");
+        if (!baseRow) throw notFound("Base routine revision not found");
+      } else {
+        targetRow = await db
+          .select()
+          .from(routineRevisions)
+          .where(
+            and(
+              eq(routineRevisions.companyId, routine.companyId),
+              eq(routineRevisions.routineId, routine.id),
+              eq(routineRevisions.id, targetRevisionId),
+            ),
+          )
+          .then((rows) => rows[0] ?? null);
+        if (!targetRow) throw notFound("Routine revision not found");
+        if (targetRow.revisionNumber > 1) {
+          baseRow = await db
+            .select()
+            .from(routineRevisions)
+            .where(
+              and(
+                eq(routineRevisions.companyId, routine.companyId),
+                eq(routineRevisions.routineId, routine.id),
+                sql`${routineRevisions.revisionNumber} < ${targetRow.revisionNumber}`,
+              ),
+            )
+            .orderBy(desc(routineRevisions.revisionNumber))
+            .limit(1)
+            .then((rows) => rows[0] ?? null);
+        }
+      }
+
+      const targetRevision = mapRoutineRevision(targetRow);
+      const baseRevision = baseRow ? mapRoutineRevision(baseRow) : null;
+
+      const agentIds = new Set<string>();
+      const projectIds = new Set<string>();
+      const secretIds = new Set<string>();
+      for (const rev of [baseRevision, targetRevision]) {
+        if (!rev) continue;
+        const snap = rev.snapshot.routine;
+        if (snap.assigneeAgentId && isRoutineUuidInput(snap.assigneeAgentId)) {
+          agentIds.add(snap.assigneeAgentId);
+        }
+        if (snap.projectId && isRoutineUuidInput(snap.projectId)) {
+          projectIds.add(snap.projectId);
+        }
+        if (snap.env) {
+          for (const binding of Object.values(snap.env)) {
+            if (
+              binding &&
+              typeof binding === "object" &&
+              "type" in binding &&
+              binding.type === "secret_ref" &&
+              typeof binding.secretId === "string" &&
+              isRoutineUuidInput(binding.secretId)
+            ) {
+              secretIds.add(binding.secretId);
+            }
+          }
+        }
+      }
+
+      const [agentRows, projectRows, secretRows] = await Promise.all([
+        agentIds.size > 0
+          ? db
+              .select({ id: agents.id, name: agents.name })
+              .from(agents)
+              .where(and(eq(agents.companyId, routine.companyId), inArray(agents.id, [...agentIds])))
+          : Promise.resolve([]),
+        projectIds.size > 0
+          ? db
+              .select({ id: projects.id, name: projects.name })
+              .from(projects)
+              .where(and(eq(projects.companyId, routine.companyId), inArray(projects.id, [...projectIds])))
+          : Promise.resolve([]),
+        secretIds.size > 0
+          ? db
+              .select({ id: companySecrets.id, name: companySecrets.name })
+              .from(companySecrets)
+              .where(and(eq(companySecrets.companyId, routine.companyId), inArray(companySecrets.id, [...secretIds])))
+          : Promise.resolve([]),
+      ]);
+
+      return {
+        baseRevision,
+        targetRevision,
+        lookups: {
+          agents: Object.fromEntries(agentRows.map((row) => [row.id, row.name])),
+          projects: Object.fromEntries(projectRows.map((row) => [row.id, row.name])),
+          secrets: Object.fromEntries(secretRows.map((row) => [row.id, row.name])),
+        },
+      };
+    },
+
     restoreRevision: async (
       routineId: string,
       revisionId: string,
