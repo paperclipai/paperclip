@@ -759,8 +759,6 @@ export async function deliverConversationComments(
       return "delivered" as const;
     });
   };
-  // Admission and conversation resets acquire their own primary-pool
-  // connections while this transaction holds the conversation lock.
   const useDedicatedConnection = dedicatedDbConnectionStats(db) !== null;
   for (;;) {
     const delivered = useDedicatedConnection

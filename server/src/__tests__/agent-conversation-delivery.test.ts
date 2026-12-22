@@ -54,8 +54,6 @@ const support = await getEmbeddedPostgresTestSupport();
     const constrainedDb = createDb(temporary.connectionString, { maxConnections: 1, dedicatedConnectionMax: 2 });
     const admit = enqueue(constrainedDb);
     const wake: Parameters<typeof deliverConversationComments>[2] = async (agentId, options) => {
-      // Bound the starvation regression so the lock can roll back and the
-      // client can close even when admission cannot acquire a connection.
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([
