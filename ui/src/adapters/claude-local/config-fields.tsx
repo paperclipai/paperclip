@@ -199,7 +199,12 @@ export function ClaudeLocalAdvancedFields({
                   className={inputClass}
                   placeholder="/path/to/acp-state"
                 />
-                <ChoosePathButton />
+                <ChoosePathButton
+                  value={isCreate ? values!.claudeAcpStateDir ?? "" : eff("adapterConfig", "stateDir", String(config.stateDir ?? ""))}
+                  onChange={(v) =>
+                    isCreate ? set!({ claudeAcpStateDir: v }) : mark("adapterConfig", "stateDir", v || undefined)
+                  }
+                />
               </div>
             </Field>
           )}

@@ -468,7 +468,7 @@ export function AdapterManager() {
                       value={installPackage}
                       onChange={(e) => setInstallPackage(e.target.value)}
                     />
-                    <ChoosePathButton />
+                    <ChoosePathButton value={installPackage} onChange={setInstallPackage} />
                   </div>
                   <p className="text-xs text-muted-foreground">
                     Accepts Linux, WSL, and Windows paths. Windows paths are auto-converted.

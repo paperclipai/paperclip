@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { Apple, Monitor, Terminal } from "lucide-react";
 import {
   Dialog,
@@ -8,6 +8,7 @@ import {
   DialogDescription,
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
+import { FolderPickerDialog } from "./FolderPickerDialog";
 
 type Platform = "mac" | "windows" | "linux";
 
@@ -119,12 +120,16 @@ export function PathInstructionsModal({
   );
 }
 
-/**
- * Small "Choose" button that opens the PathInstructionsModal.
- * Drop-in replacement for the old showDirectoryPicker buttons.
- */
-export function ChoosePathButton({ className }: { className?: string }) {
-  const [open, setOpen] = useState(false);
+interface ChoosePathButtonProps {
+  className?: string;
+  value?: string;
+  onChange?: (path: string) => void;
+}
+
+export function ChoosePathButton({ className, value, onChange }: ChoosePathButtonProps) {
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [instructionsOpen, setInstructionsOpen] = useState(false);
+  const showInstructions = useCallback(() => setInstructionsOpen(true), []);
   return (
     <>
       <button
@@ -133,11 +138,20 @@ export function ChoosePathButton({ className }: { className?: string }) {
           "inline-flex items-center rounded-md border border-border px-2 py-0.5 text-xs text-muted-foreground hover:bg-accent/50 transition-colors shrink-0",
           className,
         )}
-        onClick={() => setOpen(true)}
+        onClick={() => (onChange ? setPickerOpen(true) : setInstructionsOpen(true))}
       >
         Choose
       </button>
-      <PathInstructionsModal open={open} onOpenChange={setOpen} />
+      {pickerOpen && onChange && (
+        <FolderPickerDialog
+          open
+          onOpenChange={setPickerOpen}
+          initialPath={value}
+          onSelect={onChange}
+          onUnavailable={showInstructions}
+        />
+      )}
+      <PathInstructionsModal open={instructionsOpen} onOpenChange={setInstructionsOpen} />
     </>
   );
 }

@@ -139,7 +139,12 @@ export function GeminiLocalConfigFields({
                   className={inputClass}
                   placeholder="/path/to/acp-state"
                 />
-                <ChoosePathButton />
+                <ChoosePathButton
+                  value={isCreate ? values!.geminiAcpStateDir ?? "" : eff("adapterConfig", "stateDir", String(config.stateDir ?? ""))}
+                  onChange={(v) =>
+                    isCreate ? set!({ geminiAcpStateDir: v }) : mark("adapterConfig", "stateDir", v || undefined)
+                  }
+                />
               </div>
             </Field>
           )}

@@ -125,6 +125,7 @@ import { companySkillPolicyRoutes } from "./routes/company-skill-policy.js";
 import { inboxAgentPolicyRoutes } from "./routes/inbox-agent-policy.js";
 import { builtInAgentRoutes } from "./routes/built-in-agents.js";
 import { folderRoutes } from "./routes/folders.js";
+import { filesystemRoutes } from "./routes/filesystem.js";
 import { summarySlotRoutes } from "./routes/summary-slots.js";
 import { statusCardRoutes } from "./routes/status-cards.js";
 import { recordRoutes } from "./routes/records.js";
@@ -865,6 +866,7 @@ export async function createApp(
   apiDispatch.use("/companies", companyRoutes(db, opts.storageService, { companyDeletionDisabled: opts.companyDeletionDisabled }));
   apiDispatch.use(llmRoutes(db));
   apiDispatch.use(folderRoutes(db));
+  apiDispatch.use(filesystemRoutes(db));
   apiDispatch.use(companySkillRoutes(db, { pluginWorkerManager: workerManager }), { scopeMiddlewareToRoutes: true });
   apiDispatch.use(companySkillPolicyRoutes(db));
   apiDispatch.use(inboxAgentPolicyRoutes(db));

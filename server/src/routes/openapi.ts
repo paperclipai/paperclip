@@ -165,6 +165,7 @@ import {
   createFolderSchema,
   ensureMySkillFolderSchema,
   folderKindSchema,
+  directoryListingQuerySchema,
   moveFolderItemSchema,
   moveFolderSchema,
   updateFolderSchema,
@@ -11866,6 +11867,15 @@ for (const route of [
     summary: route[2],
   });
 }
+
+registerCurrentRoute({
+  method: "get",
+  path: "/api/filesystem/directories",
+  tags: ["filesystem"],
+  summary: "List the sub-folders of a folder on the host (instance admins only)",
+  description: "Returns sub-folders only, never files. Callers must be instance admins or the local board user; agents get 403 and unauthenticated requests get 401. Errors carry details.code. See docs/api/filesystem.md.",
+  query: directoryListingQuerySchema,
+});
 
 registerCurrentRoute({
   method: "get",
