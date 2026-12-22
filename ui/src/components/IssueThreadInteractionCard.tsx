@@ -2149,7 +2149,9 @@ function RequestToolActionCard({
   const [actionError, setActionError] = useState<string | null>(null);
   const resolutionErrorMessage = useResolutionErrorMessage();
   const isPending = state === "pending";
-  const variant = payload.risk === "destructive" ? "destructive" : "cta";
+  const isDestructive = payload.risk === "destructive";
+  const canRememberAction = !isDestructive && Boolean(payload.rememberActionScope);
+  const variant = isDestructive ? "destructive" : "cta";
   // This server projection is already redacted and bounded by the interaction schema.
   const inspectableArguments = typeof payload.argumentsSummaryJson === "string"
     && payload.argumentsSummaryJson.length <= 20_000 && payload.argumentsSummaryJson.trim().length > 0
@@ -2215,13 +2217,13 @@ function RequestToolActionCard({
               {working === "reject" ? "Denying…" : "Deny"}
             </Button>
             <div className="inline-flex" role="group" aria-label="Approve request">
-              <Button size="sm" variant={payload.risk === "destructive" ? "destructive" : "default"} className={payload.rememberActionScope ? "rounded-r-none" : undefined} disabled={!onAcceptInteraction || working !== null} onClick={() => void decide("accept")}>
+              <Button size="sm" variant={isDestructive ? "destructive" : "default"} className={canRememberAction ? "rounded-r-none" : undefined} disabled={!onAcceptInteraction || working !== null} onClick={() => void decide("accept")}>
                 {working === "accept" || working === "always" ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />{working === "always" ? "Saving…" : "Allowing…"}</> : "Allow once"}
               </Button>
-              {payload.rememberActionScope ? (
+              {canRememberAction ? (
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
-                    <Button size="icon-sm" variant={payload.risk === "destructive" ? "destructive" : "default"} className="rounded-l-none border-l border-background/30" aria-label="Approval options" disabled={!onAcceptInteraction || working !== null}>
+                    <Button size="icon-sm" variant={isDestructive ? "destructive" : "default"} className="rounded-l-none border-l border-background/30" aria-label="Approval options" disabled={!onAcceptInteraction || working !== null}>
                       <ChevronDown className="h-4 w-4" />
                     </Button>
                   </DropdownMenuTrigger>
@@ -2264,6 +2266,12 @@ function RequestToolActionCard({
           <ToolActionAuditHashCopy hash={payload.argumentsHash} />
         </details>
       ) : <p className="mt-3 text-xs text-muted-foreground">Request arguments are unavailable.</p> : null}
+      {isPending && isDestructive ? (
+        <p className="mt-2.5 flex items-center gap-1.5 text-xs text-destructive">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden />
+          <span>Destructive action — runs once immediately when approved.</span>
+        </p>
+      ) : null}
       {isPending ? (
         <DecisionCardFooter leading={footerSlot} className="mt-3">
           <div className={cn(!footerSlot && "mt-3", "flex flex-wrap items-center justify-end gap-2")}>
@@ -2271,10 +2279,10 @@ function RequestToolActionCard({
             {working === "reject" ? "Declining…" : "Decline"}
           </Button>
           <div className="inline-flex" role="group" aria-label="Approve request">
-            <Button size="sm" variant={variant} className={payload.rememberActionScope ? "rounded-r-none" : undefined} disabled={!onAcceptInteraction || working !== null} onClick={() => void decide("accept")}>
+            <Button size="sm" variant={variant} className={canRememberAction ? "rounded-r-none" : undefined} disabled={!onAcceptInteraction || working !== null} onClick={() => void decide("accept")}>
               {working === "accept" || working === "always" ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />{working === "always" ? "Saving…" : "Approving…"}</> : "Approve & run"}
             </Button>
-            {payload.rememberActionScope ? (
+            {canRememberAction ? (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <Button size="icon-sm" variant={variant} className="rounded-l-none border-l border-background/30" aria-label="Approval options" disabled={!onAcceptInteraction || working !== null}>
@@ -2292,7 +2300,9 @@ function RequestToolActionCard({
           </div>
         </DecisionCardFooter>
       ) : <DecisionCardFooter leading={footerSlot} className="mt-3" />}
-      <InteractionActionError message={actionError} />
+      <div className={actionError ? "mt-2.5" : undefined}>
+        <InteractionActionError message={actionError} />
+      </div>
     </div>
   );
 }
