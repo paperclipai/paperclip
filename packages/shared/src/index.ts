@@ -89,6 +89,7 @@ export { decisionEffectTargetIssueIds } from "./types/decision.js";
 
 export type {
   ConnectionAvailabilityState,
+  ConnectionSearchSavedAiConnection,
   ConnectionSearchResultItem,
   ConnectionsSearchResult,
   ConnectionRequestResult,
