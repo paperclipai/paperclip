@@ -197,8 +197,6 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
       const health = await server.api<{ status: string; startupRecovery: { phase: string } }>("GET", "/health");
       expect(health).toMatchObject({ status: "ok", startupRecovery: { phase: "ready" } });
       await reserved`select pg_advisory_unlock(913703)`; reserved.release(); reserved = undefined;
-      // Archiving invalidates this decision. The next retention pass has to
-      // reconcile that write before the full quiet window can begin.
       await server.settled(500, 0, { retentionPassMs: ATTENTION_RETENTION_PASS_INTERVAL_MS });
       const [archived] = await fixture.$client`select archived_reason, archived_at is not null as archived from decision_retention where source_id=${interactionId}`;
       expect(archived).toMatchObject({ archived_reason: "idle_ttl", archived: true });
