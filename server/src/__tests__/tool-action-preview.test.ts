@@ -3,6 +3,7 @@ import {
   buildHumanizedActionPreview,
   isIdentifierArgumentKey,
 } from "../services/tool-action-preview.js";
+import { summarizeToolValue } from "../services/tool-content-guards.js";
 
 function previewFor(
   args: unknown,
@@ -83,10 +84,41 @@ describe("buildHumanizedActionPreview", () => {
     expect(preview).toContain("Reply to thread");
     expect(preview).not.toContain("th_01JXYZ999999");
     expect(preview).not.toContain("Thread Id");
-    // Prefers markdownContent and avoids duplicating textContent
     expect(preview).toContain("Credit applied: $120.00");
     expect(preview).not.toContain("Text Content");
     expect(preview).not.toMatch(/```/);
+  });
+
+  it("builds a full preview from complete redacted parameters even when summarizeToolValue truncates at 4000 chars", () => {
+    const longParagraph = "We audited the billing ledger and confirmed the adjustment applies to all active seats. ".repeat(24);
+    const parameters = {
+      input: {
+        threadId: "th_01JXYZ999999",
+        password: "super-secret-password",
+        textContent: `Hi Alex,\n\n${longParagraph}`,
+        markdownContent: `Hi Alex,\n\n**Summary:** ${longParagraph}\nAuthorization: Bearer sk_live_1234567890abcdef`,
+      },
+    };
+    const argumentsSummary = summarizeToolValue(parameters);
+    expect(argumentsSummary.summary.endsWith("...")).toBe(true);
+
+    const preview = buildHumanizedActionPreview({
+      tool: {
+        name: "mcp.plain.replyToThread",
+        displayName: "Reply to thread",
+        risk: "write",
+      },
+      parameters,
+      argumentsSummary,
+    });
+
+    expect(preview).toContain("Reply to thread");
+    expect(preview).toContain("**Markdown Content:**");
+    expect(preview).toContain("We audited the billing ledger");
+    expect(preview).not.toContain("th_01JXYZ999999");
+    expect(preview).not.toContain("super-secret-password");
+    expect(preview).not.toContain("sk_live_1234567890abcdef");
+    expect(preview).toContain("hidden for privacy");
   });
 
   it("unwraps nested single-key envelopes (data, payload, params, body, arguments) but keeps string body", () => {
@@ -169,7 +201,6 @@ describe("buildHumanizedActionPreview", () => {
     );
     expect(hugePreview).toContain("…");
     expect(hugePreview.length).toBeLessThan(2100);
-    // Surrogate-safe: no lone high surrogate at truncation boundary
     expect(hugePreview).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
   });
 

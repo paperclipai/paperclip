@@ -1,3 +1,5 @@
+import { redactEventPayload, redactSensitiveText } from "../redaction.js";
+
 const REDACTED_ARGUMENT_SENTINEL = "***REDACTED***";
 
 const ENVELOPE_KEYS = new Set([
@@ -55,7 +57,6 @@ function normalizeFieldKey(key: string): string {
   return key.replace(/[_-]+/g, "").toLowerCase();
 }
 
-/** Cuts to at most `max` UTF-16 code units without splitting a surrogate pair. */
 function cutWholeCharacters(text: string, max: number): string {
   if (text.length <= max) return text;
   const last = text.charCodeAt(max - 1);
@@ -68,11 +69,11 @@ function truncateText(text: string, max: number): string {
 }
 
 function sanitizeRedactedText(text: string): string {
-  if (!text.includes(REDACTED_ARGUMENT_SENTINEL)) return text;
-  return text.split(REDACTED_ARGUMENT_SENTINEL).join("hidden for privacy");
+  const redacted = redactSensitiveText(text);
+  if (!redacted.includes(REDACTED_ARGUMENT_SENTINEL)) return redacted;
+  return redacted.split(REDACTED_ARGUMENT_SENTINEL).join("hidden for privacy");
 }
 
-/** Turn a machine field key (`note_body`, `noteBody`, `note-body`) into a Title-Cased label. */
 export function humanizeArgumentKey(key: string): string {
   const words = key
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
@@ -86,7 +87,6 @@ export function humanizeArgumentKey(key: string): string {
     .join(" ");
 }
 
-/** Identifier-ish fields leak raw IDs into the prosumer card; the vocab gate forbids them. */
 export function isIdentifierArgumentKey(key: string): boolean {
   return (
     /(^|[_-])(id|ids|uuid|guid|key|token|hash|sha\d*)$/i.test(key) ||
@@ -243,13 +243,29 @@ function collectFlattenedFields(
   }
 }
 
-/**
- * Build the prosumer-facing "Ask first" preview (M5/M7/M9). Deliberately free of the
- * words tool/risk/transport/arguments and of raw JSON — those only belong on the
- * Advanced surfaces (M8a/M8b) and the board-only formal-approval interaction.
- */
+function resolveRedactedArgumentsObject(input: {
+  parameters?: unknown;
+  argumentsSummary: { summary: string };
+}): Record<string, unknown> | null {
+  if (input.parameters !== undefined) {
+    const redacted = isPlainObject(input.parameters)
+      ? redactEventPayload(input.parameters)
+      : input.parameters;
+    return isPlainObject(redacted) ? redacted : null;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(input.argumentsSummary.summary);
+  } catch {
+    return null;
+  }
+  return isPlainObject(parsed) ? parsed : null;
+}
+
 export function buildHumanizedActionPreview(input: {
   tool: ToolActionPreviewTool;
+  parameters?: unknown;
   argumentsSummary: { summary: string };
 }): string {
   const actionName = input.tool.displayName?.trim() || input.tool.name;
@@ -258,13 +274,8 @@ export function buildHumanizedActionPreview(input: {
       ? `${actionName}. This can permanently change or remove data.`
       : actionName;
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(input.argumentsSummary.summary);
-  } catch {
-    return trustLine;
-  }
-  if (!isPlainObject(parsed)) return trustLine;
+  const parsed = resolveRedactedArgumentsObject(input);
+  if (!parsed) return trustLine;
 
   const unwrapped = unwrapEnvelopeObject(parsed);
   const collected: CollectedField[] = [];

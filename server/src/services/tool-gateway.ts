@@ -3753,6 +3753,7 @@ export function createToolGatewayService(
       actionRequest.previewMarkdown?.trim() ||
       buildHumanizedActionPreview({
         tool: input.tool,
+        parameters: input.parameters,
         argumentsSummary: input.argumentsSummary,
       });
 
@@ -14764,6 +14765,7 @@ export function createToolGatewayService(
         }
         const previewMarkdown = buildHumanizedActionPreview({
           tool,
+          parameters: canonicalArguments,
           argumentsSummary: argumentValidation.summary,
         });
         await writeToolReviewChange(db, pendingActionRequest.companyId, tx => tx
