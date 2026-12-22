@@ -23,8 +23,6 @@ function files(root, dir) {
   }).sort();
 }
 
-// Storybook's CSF parser returned Babel nodes through Storybook 10 and ESTree
-// nodes from Storybook 11, so accept both shapes for the same literal subset.
 function isLiteralProperty(property) {
   if (property?.type === "ObjectProperty") return !property.computed;
   return property?.type === "Property" && property.kind === "init" && !property.method && !property.computed;

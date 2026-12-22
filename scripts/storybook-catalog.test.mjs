@@ -62,8 +62,6 @@ test("parameter spreads cannot silently overwrite a source annotation", t => {
   assert.throws(() => scanStories(f.root), /must be a literal property/);
 });
 
-// Storybook 11's CSF parser returns ESTree nodes (Property, Literal) where
-// Storybook 10 returned Babel nodes, so build both shapes explicitly.
 const estree = {
   literal: value => ({ type: "Literal", value }),
   property: (key, value, extra = {}) => ({ type: "Property", key: { type: "Identifier", name: key }, value, kind: "init", method: false, shorthand: false, computed: false, ...extra }),
