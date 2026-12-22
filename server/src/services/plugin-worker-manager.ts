@@ -50,6 +50,7 @@ import {
   decodeChannelBytes,
   hostCallRefusalErrorData,
   oauthBrokerErrorData,
+  mcpBrokerErrorData,
 } from "@paperclipai/plugin-sdk";
 import type {
   JsonRpcId,
@@ -331,9 +332,18 @@ export const SENSITIVE_PLUGIN_RPC_METHODS: ReadonlySet<string> = new Set([
   "claimBrokerCredentials",
   "refreshBrokerCredentials",
   "revokeBrokerToken",
+  "syncMcpClientMirror",
+  "syncMcpRevocationIndex",
+  "verifyMcpSubscriptionAuthority",
 ]);
 
-const SENSITIVE_RAW_LINE_PATTERN = /"(?:accessToken|refreshToken|token|code|state|returnState|redemptionId|session|claimId)"\s*:/i;
+const MCP_BROKER_SENSITIVE_RPC_METHODS: ReadonlySet<string> = new Set([
+  "syncMcpClientMirror",
+  "syncMcpRevocationIndex",
+  "verifyMcpSubscriptionAuthority",
+]);
+
+const SENSITIVE_RAW_LINE_PATTERN = /"(?:accessToken|refreshToken|token|code|state|returnState|redemptionId|session|claimId|deviceKey|proof)"\s*:/i;
 
 export function isSensitivePluginRpcMethod(method: string): boolean {
   return SENSITIVE_PLUGIN_RPC_METHODS.has(method);
@@ -344,6 +354,16 @@ export function sanitizeSensitiveRpcError(
   error: { code: number; message: string; data?: unknown },
 ): { code: number; message: string; data?: unknown } {
   if (!isSensitivePluginRpcMethod(method)) return error;
+  if (MCP_BROKER_SENSITIVE_RPC_METHODS.has(method)) {
+    const brokerData = mcpBrokerErrorData(error.data);
+    return {
+      code: error.code,
+      message: brokerData
+        ? `MCP broker RPC "${method}" failed (${brokerData.brokerErrorCode})`
+        : `MCP broker RPC "${method}" failed`,
+      ...(brokerData ? { data: brokerData } : {}),
+    };
+  }
   const brokerData = oauthBrokerErrorData(error.data);
   return {
     code: error.code,

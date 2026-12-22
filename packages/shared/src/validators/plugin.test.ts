@@ -775,3 +775,22 @@ describe("webhooks.broker.provide capability", () => {
     ).toBe(false);
   });
 });
+
+describe("mcp.broker.provide capability", () => {
+  it("includes mcp.broker.provide in PLUGIN_CAPABILITIES and accepts manifests declaring it", () => {
+    expect(PLUGIN_CAPABILITIES).toContain("mcp.broker.provide");
+    expect(
+      pluginManifestV1Schema.safeParse({
+        id: "example.mcp-broker",
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "MCP Broker",
+        description: "Generic MCP broker plugin",
+        author: "Tests",
+        categories: ["connector"],
+        capabilities: ["mcp.broker.provide"],
+        entrypoints: { worker: "dist/worker.js" },
+      }).success,
+    ).toBe(true);
+  });
+});
