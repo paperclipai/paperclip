@@ -3138,6 +3138,29 @@ function handleLiveEvent(
     return;
   }
 
+  if (event.type === "ai_provider.budget_exhausted") {
+    queryClient.invalidateQueries({
+      queryKey: queryKeys.aiConnections.all(expectedCompanyId),
+    });
+    queryClient.invalidateQueries({
+      queryKey: queryKeys.agents.list(expectedCompanyId),
+    });
+    if (typeof window !== "undefined") {
+      const pluginKey = readString(payload.pluginKey);
+      const agentId = readString(payload.agentId);
+      window.dispatchEvent(
+        new CustomEvent("paperclip:ai-provider-budget-exhausted", {
+          detail: {
+            companyId: expectedCompanyId,
+            ...(pluginKey ? { pluginKey } : {}),
+            ...(agentId ? { agentId } : {}),
+          },
+        }),
+      );
+    }
+    return;
+  }
+
   if (event.type === "cloud_trial.status.updated") {
     queryClient.invalidateQueries({
       queryKey: queryKeys.cloudInference.status(expectedCompanyId),
