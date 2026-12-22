@@ -188,6 +188,11 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
           cursorFilter,
         ),
       );
+    const visibleQueuedReceipt = alias(agentWakeupRequests, "chat_notice_visible_receipt");
+    const visibleQueuedOwner = alias(agentWakeupRequests, "chat_notice_visible_owner");
+    const visibleCoalescedOwnerId = sql`${visibleQueuedReceipt.payload}->>'coalescedIntoWakeupRequestId'`;
+    const visiblePayloadUuid = (value: SQL) =>
+      sql<string>`(case when ${value} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${value})::uuid end)`;
     const visibleQueuedNotices = db
       .select({ id: chatActions.id })
       .from(chatPublications)
@@ -215,6 +220,11 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
           sql`${chatActions.payload}->>'commentId' = ${chatPublications.commentId}::text`,
         ),
       )
+      .innerJoin(visibleQueuedReceipt, eq(visibleQueuedReceipt.id, chatActions.id))
+      .innerJoin(
+        visibleQueuedOwner,
+        sql`${visibleQueuedOwner.id} = case when ${visibleCoalescedOwnerId} is null then ${visibleQueuedReceipt.id} else ${visiblePayloadUuid(visibleCoalescedOwnerId)} end`,
+      )
       .where(
         and(
           sql`${chatPublications.state} = 'published'`,
@@ -222,6 +232,22 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
           sql`${chatPublications.idempotencyKey} like 'wake:%:queued:%'`,
           scope ? eq(chatPublications.companyId, scope.companyId) : undefined,
           cursorFilter,
+          // Skip queued notices that were already retired by a terminal notice.
+          sql`not exists (select 1 from ${chatPublications} retired
+            where retired.company_id = ${chatPublications.companyId}
+              and retired.idempotency_key in (
+                replace(${chatPublications.idempotencyKey}, ':queued:', ':removed:'),
+                replace(${chatPublications.idempotencyKey}, ':queued:', ':not_started:')
+              ))`,
+          // Skip completed/promoted runs unless the source comment was soft-deleted.
+          sql`((${visibleQueuedOwner.runId} is null
+              and (${visibleQueuedOwner.status} in ('cancelled', 'failed', 'skipped')
+                or ${visibleQueuedReceipt.status} in ('cancelled', 'failed', 'skipped')))
+            or exists (select 1 from ${issueComments} removed_comment
+              where removed_comment.company_id = ${chatPublications.companyId}
+                and removed_comment.issue_id = ${chatPublications.issueId}
+                and removed_comment.id = ${chatPublications.commentId}
+                and removed_comment.deleted_at is not null))`,
         ),
       );
     return db.$with("notice_candidate_ids").as(

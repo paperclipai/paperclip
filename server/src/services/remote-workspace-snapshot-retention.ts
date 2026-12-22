@@ -475,11 +475,20 @@ export function registerRemoteWorkspaceSnapshotRetentionWork(
   let next: number | null = null;
   let deadlineTimerAt: number | null = null;
   let fullScanPending = true;
+  let deferredGlobalOrphanSweep = false;
   let lastGlobalOrphanSweepAt: number | null = null;
   let orphanSweepInProgress = false;
   const pendingWorkspaceIds = new Set<string>();
   const pendingIssueHints = new Map<string, { companyId: string; issueId: string }>();
   const pendingRunHints = new Map<string, { companyId: string; runId: string }>();
+  const nextScheduledAt = (nowMs: number) => {
+    const orphanDueAt = deferredGlobalOrphanSweep && lastGlobalOrphanSweepAt !== null
+      ? Math.max(nowMs, lastGlobalOrphanSweepAt + globalOrphanSweepIntervalMs)
+      : null;
+    if (deadlineTimerAt === null) return orphanDueAt;
+    if (orphanDueAt === null) return deadlineTimerAt;
+    return Math.min(deadlineTimerAt, orphanDueAt);
+  };
   return coordinator.register(DELIVERY_QUEUES.remoteWorkspaceSnapshots, {
     retryMs: REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS, coalesceMs, pausePassiveMaintenance: true,
     onSettled: hints => {
@@ -503,18 +512,28 @@ export function registerRemoteWorkspaceSnapshotRetentionWork(
       next = null;
       const nowMs = Date.now();
       const timerDue = deadlineTimerAt !== null && nowMs >= deadlineTimerAt;
+      const globalOrphanSweepDue = lastGlobalOrphanSweepAt === null
+        || (nowMs - lastGlobalOrphanSweepAt) >= globalOrphanSweepIntervalMs;
+      if (deferredGlobalOrphanSweep && globalOrphanSweepDue) {
+        fullScanPending = true;
+      }
       if (!fullScanPending && !timerDue && (pendingIssueHints.size > 0 || pendingRunHints.size > 0)) {
-        const issueHints = [...pendingIssueHints.values()];
-        const runHints = [...pendingRunHints.values()];
-        pendingIssueHints.clear();
-        pendingRunHints.clear();
-        if (issueHints.length + runHints.length > MAX_SCOPED_WORKSPACE_HINTS) {
+        const issueEntries = [...pendingIssueHints.entries()];
+        const runEntries = [...pendingRunHints.entries()];
+        if (issueEntries.length + runEntries.length > MAX_SCOPED_WORKSPACE_HINTS) {
           fullScanPending = true;
         } else {
-          const resolvedIds = await service.resolveHintedWorkspaceIds({ issueHints, runHints });
+          // Preserve hints until resolution succeeds so a transient DB error
+          // cannot drop cleanup wakes on coordinator retry.
+          const resolvedIds = await service.resolveHintedWorkspaceIds({
+            issueHints: issueEntries.map(([, hint]) => hint),
+            runHints: runEntries.map(([, hint]) => hint),
+          });
+          for (const [key] of issueEntries) pendingIssueHints.delete(key);
+          for (const [key] of runEntries) pendingRunHints.delete(key);
           for (const id of resolvedIds) pendingWorkspaceIds.add(id);
           if (pendingWorkspaceIds.size === 0) {
-            next = deadlineTimerAt;
+            next = nextScheduledAt(Date.now());
             return;
           }
         }
@@ -523,32 +542,50 @@ export function registerRemoteWorkspaceSnapshotRetentionWork(
         && pendingWorkspaceIds.size > 0 && pendingWorkspaceIds.size <= MAX_SCOPED_WORKSPACE_HINTS;
       if (runScoped) {
         const workspaceIds = [...pendingWorkspaceIds];
-        pendingWorkspaceIds.clear();
         const result = await service.tick(signal, { workspaceIds });
+        for (const id of workspaceIds) pendingWorkspaceIds.delete(id);
         onResult(result);
         if (result.truncated) {
           fullScanPending = true;
           next = Date.now() + 1000;
         } else if (result.scheduled > 0 || result.deleted > 0 || result.failed > 0) {
           deadlineTimerAt = await service.nextDeadlineAt();
-          next = deadlineTimerAt;
+          next = nextScheduledAt(Date.now());
         } else {
-          next = deadlineTimerAt;
+          next = nextScheduledAt(Date.now());
         }
         return;
       }
       const wasFullScanPending = fullScanPending;
-      fullScanPending = false;
-      pendingIssueHints.clear();
-      pendingRunHints.clear();
-      if (pendingWorkspaceIds.size > 0) {
-        service.resetCursor();
-        pendingWorkspaceIds.clear();
+      const hadPendingHints = pendingWorkspaceIds.size > 0 || pendingIssueHints.size > 0 || pendingRunHints.size > 0;
+      const includeOrphanedCommitted = orphanSweepInProgress
+        || ((wasFullScanPending || deferredGlobalOrphanSweep || pendingWorkspaceIds.size > MAX_SCOPED_WORKSPACE_HINTS)
+          && globalOrphanSweepDue);
+      if (wasFullScanPending || pendingWorkspaceIds.size > MAX_SCOPED_WORKSPACE_HINTS) {
+        fullScanPending = false;
+        if (includeOrphanedCommitted) {
+          pendingIssueHints.clear();
+          pendingRunHints.clear();
+          if (pendingWorkspaceIds.size > 0) {
+            service.resetCursor();
+            pendingWorkspaceIds.clear();
+          }
+        } else {
+          // A global orphan pass was requested during cooldown; schedule one
+          // deferred orphan pass at cooldown expiry so released committed rows
+          // are never forgotten.
+          deferredGlobalOrphanSweep = true;
+          pendingIssueHints.clear();
+          pendingRunHints.clear();
+          if (pendingWorkspaceIds.size > 0) {
+            service.resetCursor();
+            pendingWorkspaceIds.clear();
+          }
+        }
       }
-      const globalOrphanSweepDue = lastGlobalOrphanSweepAt === null
-        || (nowMs - lastGlobalOrphanSweepAt) >= globalOrphanSweepIntervalMs;
-      const includeOrphanedCommitted = orphanSweepInProgress || (wasFullScanPending && globalOrphanSweepDue);
-      const result = await service.tick(signal, { includeOrphanedCommitted });
+      const result = includeOrphanedCommitted
+        ? await service.tick(signal)
+        : await service.tick(signal, { includeOrphanedCommitted: false });
       onResult(result);
       if (result.truncated) {
         fullScanPending = true;
@@ -557,10 +594,15 @@ export function registerRemoteWorkspaceSnapshotRetentionWork(
       } else {
         if (includeOrphanedCommitted) {
           orphanSweepInProgress = false;
+          deferredGlobalOrphanSweep = false;
           lastGlobalOrphanSweepAt = Date.now();
         }
         deadlineTimerAt = await service.nextDeadlineAt();
-        next = deadlineTimerAt;
+        // If timerDue ran a fast non-orphan pass while scoped hints were queued,
+        // run those scoped hints right away instead of dropping them.
+        const stillHasScopedHints = !wasFullScanPending && hadPendingHints
+          && (pendingWorkspaceIds.size > 0 || pendingIssueHints.size > 0 || pendingRunHints.size > 0);
+        next = stillHasScopedHints ? Date.now() : nextScheduledAt(Date.now());
       }
     },
     hasPending: async () => false, nextRunAt: () => next,

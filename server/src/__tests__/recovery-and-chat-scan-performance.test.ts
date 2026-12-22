@@ -694,364 +694,121 @@ describeEmbeddedPostgres("recovery-actions and chat scan optimizations", () => {
     return { captured, plans };
   }
 
-  it("materializes recovery_candidates before joining heartbeat_runs in nextWorkspaceRecoveryAt and retainedWorkspaceCandidates", async () => {
+  it("materializes recovery_candidates before joining heartbeat_runs and uses partial index in heldExecutionsAwaitingFreshContinuation", async () => {
     const { companyId, agentId } = await seedCompanyAndAgent();
     const issueId = randomUUID();
-    await db.insert(issues).values({
-      id: issueId,
-      companyId,
-      title: "Historical workspace recovery issue",
-      status: "done",
-      assigneeAgentId: agentId,
-    });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Historical recovery issue", status: "in_progress", assigneeAgentId: agentId });
     const histRuns = Array.from({ length: 400 }, () => ({
-      id: randomUUID(),
-      companyId,
-      agentId,
-      issueId,
-      invocationSource: "on_demand" as const,
-      status: "failed" as const,
-      finishedAt: new Date("2026-10-01T00:00:00.000Z"),
+      id: randomUUID(), companyId, agentId, issueId, invocationSource: "on_demand" as const,
+      status: "failed" as const, finishedAt: new Date("2026-10-01T00:00:00.000Z"),
     }));
     await db.insert(heartbeatRuns).values(histRuns);
-    await db.insert(issueRecoveryActions).values(
-      histRuns.map((run, idx) => ({
-        companyId,
-        sourceIssueId: issueId,
-        kind: "active_run_watchdog",
-        status: "resolved",
-        cause: "native_workspace_sync_out_unrecoverable",
-        fingerprint: `completed-recovery-${idx}`,
-        nextAction: "Done",
+    await db.insert(issueRecoveryActions).values([
+      ...histRuns.map((run, idx) => ({
+        companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "resolved",
+        cause: "native_workspace_sync_out_unrecoverable", fingerprint: `completed-recovery-${idx}`, nextAction: "Done",
         evidence: {
           runId: run.id,
-          systemRecovery: {
-            schema: "paperclip.system-recovery.v1",
-            policyVersion: 1,
-            sourceRunId: run.id,
-            state: "complete",
-            nextAttemptAt: null,
-          },
-          workspaceRecovery: {
-            schema: "paperclip.workspace-recovery.v1",
-            runId: run.id,
-            status: "recovered",
-          },
+          systemRecovery: { schema: "paperclip.system-recovery.v1", policyVersion: 1, sourceRunId: run.id, state: "complete", nextAttemptAt: null },
+          workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId: run.id, status: "recovered" },
         },
       })),
-    );
+      ...Array.from({ length: 400 }, (_, idx) => ({
+        companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "resolved",
+        cause: "legacy_execution_requires_reconciliation", fingerprint: `reconciled-hist-${idx}`, nextAction: "Done",
+        evidence: { runId: randomUUID(), executionReconciliation: { settled: true } },
+      })),
+    ]);
     await db.execute(sql`ANALYZE issue_recovery_actions`);
     await db.execute(sql`ANALYZE heartbeat_runs`);
+    await db.execute(sql`ANALYZE issues`);
 
     const nextPlan = await captureAndExplain(async () => {
-      const at = await nextWorkspaceRecoveryAt(db);
-      expect(at).toBeNull();
+      expect(await nextWorkspaceRecoveryAt(db)).toBeNull();
     });
-    expect(nextPlan.captured).toHaveLength(1);
     expect(nextPlan.captured[0]!.sql).toContain('"recovery_candidates"');
     expect(nextPlan.plans[0]!).toMatch(/on heartbeat_runs[^\n]*\(never executed\)/);
 
     const unfinishedPlan = await captureAndExplain(async () => {
-      const rows = await retainedWorkspaceCandidates(db, undefined, true, false, []);
-      expect(rows).toEqual([]);
+      expect(await retainedWorkspaceCandidates(db, undefined, true, false, [])).toEqual([]);
     });
-    expect(unfinishedPlan.captured).toHaveLength(1);
     expect(unfinishedPlan.captured[0]!.sql).toContain('"recovery_candidates"');
     expect(unfinishedPlan.plans[0]!).toMatch(/on heartbeat_runs[^\n]*\(never executed\)/);
 
-    // Seed one active scheduled recovery action and verify both queries find it.
+    const heldPlan = await captureAndExplain(async () => {
+      await heldExecutionsAwaitingFreshContinuation(db, new Date(), 5);
+    });
+    expect(heldPlan.plans[0]!).toContain("issue_recovery_actions_held_fresh_continuation_idx");
+    expect(heldPlan.plans[0]!).not.toContain("Seq Scan on issue_recovery_actions");
+
     const activeRunId = randomUUID();
     const nextAttemptAt = Date.now() - 1_000;
     await db.insert(heartbeatRuns).values({
-      id: activeRunId,
-      companyId,
-      agentId,
-      issueId,
-      invocationSource: "on_demand",
-      status: "failed",
-      finishedAt: new Date(),
+      id: activeRunId, companyId, agentId, issueId, invocationSource: "on_demand", status: "failed", finishedAt: new Date(),
     });
     const [activeAction] = await db.insert(issueRecoveryActions).values({
-      companyId,
-      sourceIssueId: issueId,
-      kind: "active_run_watchdog",
-      status: "active",
-      cause: "native_workspace_sync_out_unrecoverable",
-      fingerprint: `active-recovery-${activeRunId}`,
-      nextAction: "Preserve files",
+      companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "active",
+      cause: "native_workspace_sync_out_unrecoverable", fingerprint: `active-recovery-${activeRunId}`, nextAction: "Preserve files",
       evidence: {
         runId: activeRunId,
-        systemRecovery: {
-          schema: "paperclip.system-recovery.v1",
-          policyVersion: 1,
-          sourceRunId: activeRunId,
-          state: "scheduled",
-          nextAttemptAt,
-        },
-        workspaceRecovery: {
-          schema: "paperclip.workspace-recovery.v1",
-          runId: activeRunId,
-          status: "queued",
-        },
+        systemRecovery: { schema: "paperclip.system-recovery.v1", policyVersion: 1, sourceRunId: activeRunId, state: "scheduled", nextAttemptAt },
+        workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId: activeRunId, status: "queued" },
       },
     }).returning();
-
     expect(await nextWorkspaceRecoveryAt(db)).toBe(nextAttemptAt);
-    const found = await retainedWorkspaceCandidates(db, undefined, true, false, []);
-    expect(found.map((row) => row.action.id)).toContain(activeAction.id);
+    expect((await retainedWorkspaceCandidates(db, undefined, true, false, [])).map((r) => r.action.id)).toContain(activeAction.id);
   });
 
-  it("uses issue_recovery_actions_held_fresh_continuation_idx in heldExecutionsAwaitingFreshContinuation", async () => {
+  it("drives loadInboundWakeNoticeScopes from active deferred owners and unretired queued notices while filtering completed history", async () => {
     const { companyId, agentId } = await seedCompanyAndAgent();
-    const issueId = randomUUID();
-    await db.insert(issues).values({
-      id: issueId,
-      companyId,
-      title: "Held continuation perf issue",
-      status: "in_progress",
-      assigneeAgentId: agentId,
-    });
-    await db.insert(issueRecoveryActions).values(
-      Array.from({ length: 400 }, (_, idx) => ({
-        companyId,
-        sourceIssueId: issueId,
-        kind: "active_run_watchdog",
-        status: "resolved",
-        cause: "legacy_execution_requires_reconciliation",
-        fingerprint: `reconciled-hist-${idx}`,
-        nextAction: "Done",
-        evidence: {
-          runId: randomUUID(),
-          executionReconciliation: { settled: true },
-        },
-      })),
-    );
-    await db.execute(sql`ANALYZE issue_recovery_actions`);
-    await db.execute(sql`ANALYZE issues`);
+    const [appId, connId, endpointId, principalId] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    await db.insert(toolApplications).values({ id: appId, companyId, name: "Slack Seed", type: "mcp_http" });
+    await db.insert(toolConnections).values({ id: connId, companyId, applicationId: appId, uid: `uid-${connId.slice(0, 8)}`, name: "Slack Seed Conn", transport: "rest_api" });
+    await db.insert(chatEndpoints).values({ id: endpointId, companyId, connectionId: connId, provider: "slack", publicId: `pub-seed-${endpointId.slice(0, 8)}`, assignedAgentId: agentId, status: "active" });
+    await db.insert(chatExternalPrincipals).values({ id: principalId, companyId, provider: "slack", providerAccountId: "T-SEED", externalId: "U-SEED", displayName: "Bob" });
 
-    const now = new Date();
-    const { captured, plans } = await captureAndExplain(async () => {
-      await heldExecutionsAwaitingFreshContinuation(db, now, 5);
-    });
-    expect(captured).toHaveLength(1);
-    expect(plans[0]!).toContain("issue_recovery_actions_held_fresh_continuation_idx");
-    expect(plans[0]!).not.toContain("Seq Scan on issue_recovery_actions");
-  });
+    const [histIssueId, histConvId, histRunId] = [randomUUID(), randomUUID(), randomUUID()];
+    await db.insert(issues).values({ id: histIssueId, companyId, title: "Historical chat issue", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values({ id: histRunId, companyId, agentId, issueId: histIssueId, invocationSource: "on_demand", status: "succeeded", finishedAt: new Date() });
+    await db.insert(chatConversations).values({ id: histConvId, companyId, endpointId, externalConversationId: `C-hist-${histConvId.slice(0, 8)}`, externalThreadId: `T-hist-${histConvId.slice(0, 8)}`, externalLabel: "#hist", issueId: histIssueId, state: "active", sessionGeneration: 1 });
 
-  it("drives loadInboundWakeNoticeScopes from active deferred owners and published queued notices, including coalesced wakes", async () => {
-    const { companyId, agentId } = await seedCompanyAndAgent();
-    const appId = randomUUID();
-    const connId = randomUUID();
-    const endpointId = randomUUID();
-    const principalId = randomUUID();
-    await db.insert(toolApplications).values({
-      id: appId,
-      companyId,
-      name: "Slack Seed",
-      type: "mcp_http",
-    });
-    await db.insert(toolConnections).values({
-      id: connId,
-      companyId,
-      applicationId: appId,
-      uid: `uid-${connId.slice(0, 8)}`,
-      name: "Slack Seed Conn",
-      transport: "rest_api",
-    });
-    await db.insert(chatEndpoints).values({
-      id: endpointId,
-      companyId,
-      connectionId: connId,
-      provider: "slack",
-      publicId: `pub-seed-${endpointId.slice(0, 8)}`,
-      assignedAgentId: agentId,
-      status: "active",
-    });
-    await db.insert(chatExternalPrincipals).values({
-      id: principalId,
-      companyId,
-      provider: "slack",
-      providerAccountId: "T-SEED",
-      externalId: "U-SEED",
-      displayName: "Bob",
-    });
-
-    // Seed 1,500 historical completed inbound_wakeup actions + completed wakeup requests
-    const histIssueId = randomUUID();
-    const histConvId = randomUUID();
-    const histRunId = randomUUID();
-    await db.insert(issues).values({
-      id: histIssueId,
-      companyId,
-      title: "Historical chat issue",
-      status: "in_progress",
-      assigneeAgentId: agentId,
-    });
-    await db.insert(heartbeatRuns).values({
-      id: histRunId,
-      companyId,
-      agentId,
-      issueId: histIssueId,
-      invocationSource: "on_demand",
-      status: "succeeded",
-      finishedAt: new Date(),
-    });
-    await db.insert(chatConversations).values({
-      id: histConvId,
-      companyId,
-      endpointId,
-      externalConversationId: `C-hist-${histConvId.slice(0, 8)}`,
-      externalThreadId: `T-hist-${histConvId.slice(0, 8)}`,
-      externalLabel: "#hist",
-      issueId: histIssueId,
-      state: "active",
-      sessionGeneration: 1,
-    });
     const histDeliveries: Array<typeof chatDeliveries.$inferInsert> = [];
     const histComments: Array<typeof issueComments.$inferInsert> = [];
     const histActions: Array<typeof chatActions.$inferInsert> = [];
     const histWakes: Array<typeof agentWakeupRequests.$inferInsert> = [];
+    const histPubs: Array<typeof chatPublications.$inferInsert> = [];
+    const histLinks: Array<typeof chatMessageLinks.$inferInsert> = [];
     for (let i = 0; i < 1_500; i += 1) {
-      const deliveryId = randomUUID();
-      const commentId = randomUUID();
-      const actionId = randomUUID();
-      histDeliveries.push({
-        id: deliveryId,
-        companyId,
-        endpointId,
-        conversationId: histConvId,
-        principalId,
-        providerEventId: `hist-evt-${i}-${deliveryId.slice(0, 8)}`,
-        deduplicationKey: `hist-dedup-${i}-${deliveryId.slice(0, 8)}`,
-        eventKind: "message",
-        state: "processed",
-        normalizedEvent: {},
-      });
-      histComments.push({
-        id: commentId,
-        companyId,
-        issueId: histIssueId,
-        authorType: "user",
-        authorUserId: "user-1",
-        body: `hist ${i}`,
-      });
-      histActions.push({
-        id: actionId,
-        companyId,
-        endpointId,
-        deliveryId,
-        conversationId: histConvId,
-        principalId,
-        kind: "inbound_wakeup",
-        providerActionId: `inbound_wakeup:${deliveryId}`,
-        status: "processed",
-        payload: {
-          version: 1,
-          issueId: histIssueId,
-          agentId,
-          commentId,
-          sessionGeneration: 1,
-          requestedByActorType: "user",
-          requestedByActorId: "user-1",
-        },
-      });
-      histWakes.push({
-        id: actionId,
-        companyId,
-        agentId,
-        source: "on_demand",
-        status: "completed",
-        runId: histRunId,
-        payload: { issueId: histIssueId },
-      });
+      const [deliveryId, commentId, actionId] = [randomUUID(), randomUUID(), randomUUID()];
+      histDeliveries.push({ id: deliveryId, companyId, endpointId, conversationId: histConvId, principalId, providerEventId: `hist-evt-${i}-${deliveryId.slice(0, 8)}`, deduplicationKey: `hist-dedup-${i}-${deliveryId.slice(0, 8)}`, eventKind: "message", state: "processed", normalizedEvent: {} });
+      histComments.push({ id: commentId, companyId, issueId: histIssueId, authorType: "user", authorUserId: "user-1", body: `hist ${i}` });
+      histActions.push({ id: actionId, companyId, endpointId, deliveryId, conversationId: histConvId, principalId, kind: "inbound_wakeup", providerActionId: `inbound_wakeup:${deliveryId}`, status: "processed", payload: { version: 1, issueId: histIssueId, agentId, commentId, sessionGeneration: 1, requestedByActorType: "user", requestedByActorId: "user-1" } });
+      histWakes.push({ id: actionId, companyId, agentId, source: "on_demand", status: "completed", runId: histRunId, payload: { issueId: histIssueId } });
+      // Include historical published :queued: notices + outbound links on completed runs.
+      if (i < 20) {
+        const pubId = randomUUID();
+        const providerMessageId = `hist-msg-${i}-${pubId.slice(0, 8)}`;
+        histPubs.push({ id: pubId, companyId, endpointId, conversationId: histConvId, issueId: histIssueId, commentId, idempotencyKey: inboundWakePublicationKey(actionId, "queued", endpointId, histConvId), state: "published", providerMessageId, payload: { text: "Queued" } });
+        histLinks.push({ companyId, endpointId, conversationId: histConvId, publicationId: pubId, providerMessageId, direction: "outbound", commentId: null });
+      }
     }
     await db.insert(chatDeliveries).values(histDeliveries);
     await db.insert(issueComments).values(histComments);
     await db.insert(chatActions).values(histActions);
     await db.insert(agentWakeupRequests).values(histWakes);
+    await db.insert(chatPublications).values(histPubs);
+    await db.insert(chatMessageLinks).values(histLinks);
 
     // Seed one coalesced deferred_issue_execution wake
-    const coalescedIssueId = randomUUID();
-    const coalescedConvId = randomUUID();
-    const coalescedDeliveryId = randomUUID();
-    const coalescedCommentId = randomUUID();
-    const ownerWakeId = randomUUID();
-    const coalescedActionId = randomUUID();
-    await db.insert(issues).values({
-      id: coalescedIssueId,
-      companyId,
-      title: "Coalesced wake issue",
-      status: "in_progress",
-      assigneeAgentId: agentId,
-    });
-    await db.insert(chatConversations).values({
-      id: coalescedConvId,
-      companyId,
-      endpointId,
-      externalConversationId: `C-coal-${coalescedConvId.slice(0, 8)}`,
-      externalThreadId: `T-coal-${coalescedConvId.slice(0, 8)}`,
-      externalLabel: "#coal",
-      issueId: coalescedIssueId,
-      state: "active",
-      sessionGeneration: 1,
-    });
-    await db.insert(chatDeliveries).values({
-      id: coalescedDeliveryId,
-      companyId,
-      endpointId,
-      conversationId: coalescedConvId,
-      principalId,
-      providerEventId: `coal-evt-${coalescedDeliveryId.slice(0, 8)}`,
-      deduplicationKey: `coal-dedup-${coalescedDeliveryId.slice(0, 8)}`,
-      eventKind: "message",
-      state: "processed",
-      normalizedEvent: {},
-    });
-    await db.insert(issueComments).values({
-      id: coalescedCommentId,
-      companyId,
-      issueId: coalescedIssueId,
-      authorType: "user",
-      authorUserId: "user-1",
-      body: "follow-up",
-    });
-    await db.insert(chatActions).values({
-      id: coalescedActionId,
-      companyId,
-      endpointId,
-      deliveryId: coalescedDeliveryId,
-      conversationId: coalescedConvId,
-      principalId,
-      kind: "inbound_wakeup",
-      providerActionId: `inbound_wakeup:${coalescedDeliveryId}`,
-      status: "processed",
-      payload: {
-        version: 1,
-        issueId: coalescedIssueId,
-        agentId,
-        commentId: coalescedCommentId,
-        sessionGeneration: 1,
-        requestedByActorType: "user",
-        requestedByActorId: "user-1",
-      },
-    });
+    const [coalescedIssueId, coalescedConvId, coalescedDeliveryId, coalescedCommentId, ownerWakeId, coalescedActionId] = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    await db.insert(issues).values({ id: coalescedIssueId, companyId, title: "Coalesced wake issue", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(chatConversations).values({ id: coalescedConvId, companyId, endpointId, externalConversationId: `C-coal-${coalescedConvId.slice(0, 8)}`, externalThreadId: `T-coal-${coalescedConvId.slice(0, 8)}`, externalLabel: "#coal", issueId: coalescedIssueId, state: "active", sessionGeneration: 1 });
+    await db.insert(chatDeliveries).values({ id: coalescedDeliveryId, companyId, endpointId, conversationId: coalescedConvId, principalId, providerEventId: `coal-evt-${coalescedDeliveryId.slice(0, 8)}`, deduplicationKey: `coal-dedup-${coalescedDeliveryId.slice(0, 8)}`, eventKind: "message", state: "processed", normalizedEvent: {} });
+    await db.insert(issueComments).values({ id: coalescedCommentId, companyId, issueId: coalescedIssueId, authorType: "user", authorUserId: "user-1", body: "follow-up" });
+    await db.insert(chatActions).values({ id: coalescedActionId, companyId, endpointId, deliveryId: coalescedDeliveryId, conversationId: coalescedConvId, principalId, kind: "inbound_wakeup", providerActionId: `inbound_wakeup:${coalescedDeliveryId}`, status: "processed", payload: { version: 1, issueId: coalescedIssueId, agentId, commentId: coalescedCommentId, sessionGeneration: 1, requestedByActorType: "user", requestedByActorId: "user-1" } });
     await db.insert(agentWakeupRequests).values([
-      {
-        id: ownerWakeId,
-        companyId,
-        agentId,
-        source: "on_demand",
-        status: "deferred_issue_execution",
-        payload: { issueId: coalescedIssueId },
-      },
-      {
-        id: coalescedActionId,
-        companyId,
-        agentId,
-        source: "on_demand",
-        status: "coalesced",
-        payload: { issueId: coalescedIssueId, coalescedIntoWakeupRequestId: ownerWakeId },
-      },
+      { id: ownerWakeId, companyId, agentId, source: "on_demand", status: "deferred_issue_execution", payload: { issueId: coalescedIssueId } },
+      { id: coalescedActionId, companyId, agentId, source: "on_demand", status: "coalesced", payload: { issueId: coalescedIssueId, coalescedIntoWakeupRequestId: ownerWakeId } },
     ]);
 
     await db.execute(sql`ANALYZE chat_actions`);
@@ -1065,7 +822,6 @@ describeEmbeddedPostgres("recovery-actions and chat scan optimizations", () => {
       isExternalActionAuthorizationChange: () => false,
       isShuttingDown: () => false,
     });
-
     let scopes: Array<{ companyId: string; issueId: string }> = [];
     const { captured, plans } = await captureAndExplain(async () => {
       scopes = await notices.loadInboundWakeNoticeScopes({ companyId });

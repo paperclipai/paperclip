@@ -524,7 +524,7 @@ describeEmbeddedPostgres("remoteWorkspaceSnapshotRetentionService", () => {
     try {
       await worker.ready;
       expect(tickCalls).toHaveLength(1);
-      expect(tickCalls[0]).toEqual({ includeOrphanedCommitted: true });
+      expect(tickCalls[0]).toBeUndefined();
 
       // Unrelated issue hint resolves to 0 workspaces and skips tick() entirely.
       await db.transaction(async (tx) => {
@@ -542,7 +542,8 @@ describeEmbeddedPostgres("remoteWorkspaceSnapshotRetentionService", () => {
       });
       expect(tickCalls[1]).toEqual({ workspaceIds: [wsId] });
 
-      // Unscoped wake within the 1h cooldown runs fast non-orphan pass only.
+      // Unscoped wake within the 1h cooldown runs fast non-orphan pass only
+      // and schedules a deferred global orphan sweep at cooldown expiry.
       await db.transaction(async (tx) => {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.remoteWorkspaceSnapshots);
       });
@@ -550,8 +551,46 @@ describeEmbeddedPostgres("remoteWorkspaceSnapshotRetentionService", () => {
         expect(tickCalls).toHaveLength(3);
       });
       expect(tickCalls[2]).toEqual({ includeOrphanedCommitted: false });
+      const nextWake = coordinator.nextWakeAt();
+      expect(nextWake).not.toBeNull();
+      expect(nextWake!).toBeGreaterThan(Date.now() + 30 * 60_000);
     } finally {
       await coordinator.stop();
     }
+
+    // Transient failure in resolveHintedWorkspaceIds must preserve hints for retry.
+    let failOnce = true;
+    const retryTicks: Array<{ workspaceIds?: readonly string[]; includeOrphanedCommitted?: boolean } | undefined> = [];
+    const flakyService: ReturnType<typeof remoteWorkspaceSnapshotRetentionService> = {
+      ...service,
+      tick: async (signal, scope) => {
+        retryTicks.push(scope);
+        return service.tick(signal, scope);
+      },
+      resolveHintedWorkspaceIds: async (input) => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("transient_db_error");
+        }
+        return service.resolveHintedWorkspaceIds(input);
+      },
+    };
+    let retryOnSettled: ((hints?: ReadonlySet<string>) => void) | undefined;
+    let retryRun: ((signal: AbortSignal) => Promise<unknown>) | undefined;
+    const fakeCoordinator = {
+      register: (_q: unknown, task: { onSettled?: (hints?: ReadonlySet<string>) => void; run: (signal: AbortSignal) => Promise<unknown> }) => {
+        retryOnSettled = task.onSettled;
+        retryRun = task.run;
+        return { ready: Promise.resolve(), wake: () => undefined, reschedule: () => undefined, stop: async () => undefined };
+      },
+    } as unknown as ReturnType<typeof createDeliveryWorkCoordinator>;
+    registerRemoteWorkspaceSnapshotRetentionWork(fakeCoordinator, flakyService, () => {}, { globalOrphanSweepIntervalMs: 60 * 60_000 });
+    await retryRun!(new AbortController().signal);
+    expect(retryTicks).toHaveLength(1);
+    retryOnSettled!(new Set([`issue:${companyId}:${issueId}`]));
+    await expect(retryRun!(new AbortController().signal)).rejects.toThrow("transient_db_error");
+    await retryRun!(new AbortController().signal);
+    expect(retryTicks).toHaveLength(2);
+    expect(retryTicks[1]).toEqual({ workspaceIds: [wsId] });
   });
 });
