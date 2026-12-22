@@ -143,22 +143,12 @@ export async function hasRunningHeartbeatRunForIssue(
     )`);
   }
   if (input.executionRunId) {
-    // A create-time latch (spec THI-5037 T1) points executionRunId at a live
-    // run bound to a different issue (the creator's parent task). That holder
-    // does not use this issue's workspace, so a run provably bound elsewhere
-    // is not a holder here. Unbound runs keep their legacy treatment.
     branches.push(sql`(
       select id
       from heartbeat_runs
       where company_id = ${input.companyId}::uuid
         and status = 'running'
         and id = ${input.executionRunId}::uuid
-        and not (
-          (native_issue_id is not null and native_issue_id <> ${input.issueId}::uuid)
-          or (issue_id is not null and issue_id <> ${input.issueId}::uuid)
-          or (coalesce(context_snapshot->>'issueId', context_snapshot->>'taskId') is not null
-              and coalesce(context_snapshot->>'issueId', context_snapshot->>'taskId') <> ${input.issueId})
-        )
         ${excludeClause}
       limit 1
     )`);
