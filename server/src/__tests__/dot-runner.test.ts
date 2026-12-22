@@ -262,6 +262,9 @@ describe("durable Dot Runner integration", () => {
         companyId: f.company.id, issueId: task!.id, authorType: "user", authorUserId: f.userId,
         body: "Read this complete external chat message.",
       }).returning();
+      await db.update(heartbeatRuns).set({
+        status: "running", runtimeMode: "native", nativeIssueId: task!.id, nativeSessionId: assignment.normalizedSessionId,
+      }).where(eq(heartbeatRuns.id, run.id));
       await db.insert(nativeRunFinalizations).values({
         runId: run.id, companyId: f.company.id, issueId: task!.id, phase: "observed",
         controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000),
@@ -273,7 +276,6 @@ describe("durable Dot Runner integration", () => {
 
       for (const fallbackFetchNeeded of [false, true]) {
         await db.update(heartbeatRuns).set({
-          status: "running", runtimeMode: "native", nativeIssueId: task!.id, nativeSessionId: assignment.normalizedSessionId,
           contextSnapshot: { paperclipWake: {
             externalChatProvider: "slack", checkedOutByHarness: true, fallbackFetchNeeded,
             commentIds: [comment!.id], latestCommentId: comment!.id, commentWindow: { requestedCount: 1 },
