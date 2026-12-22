@@ -6,7 +6,7 @@
  * `getAdapterDisplay()`.
  */
 import type { ComponentType } from "react";
-import { agentHarnessType } from "@paperclipai/shared";
+import { agentHarnessName } from "@paperclipai/shared";
 import {
   Bot,
   Cloud,
@@ -229,16 +229,28 @@ export function agentDisplayAdapterType(agent: { adapterType: string; adapterCon
   const pendingSetup = pendingAgentSetupDisplayAdapter(agent);
   if (pendingSetup) return pendingSetup;
   if (agent.adapterType !== "paperclip_runner") return agent.adapterType;
+  const config = agent.adapterConfig ?? {};
   if (
-    agent.adapterConfig.provider === "openai_dot" ||
-    agent.adapterConfig.provider === "grok_bot" ||
-    agent.adapterConfig.provider === "muse" ||
-    agent.adapterConfig.provider === "azure_foundry"
+    config.provider === "openai_dot" ||
+    config.provider === "grok_bot" ||
+    config.provider === "muse" ||
+    config.provider === "azure_foundry"
   ) {
-    return agent.adapterConfig.provider;
+    return config.provider;
   }
-  const harness = agentHarnessType(agent.adapterType, agent.adapterConfig);
-  return ["codex_local", "claude_local", "opencode_local", "pi_local", "antigravity_runtime"].includes(harness) ? harness : agent.adapterType;
+  const harness = agentHarnessName(agent.adapterType, config);
+  return [
+    "codex_local",
+    "claude_local",
+    "opencode_local",
+    "pi_local",
+    "grok_local",
+    "kimi_local",
+    "cursor",
+    "cursor_cloud",
+    "antigravity_runtime",
+    "copilot_runtime",
+  ].includes(harness) ? harness : agent.adapterType;
 }
 
 export function isKnownAdapterType(type: string): boolean {
