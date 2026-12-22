@@ -83,7 +83,6 @@ const meta = {
         "Prototype routine edit diff card using Paperclip semantic tokens, unified diff hunks, structured field diffs, and non-destructive revision restore confirmation.",
     },
   },
-  globals: { theme: "dark" },
 } satisfies Meta<typeof RoutineEditFeedStoryHost>;
 
 export default meta;

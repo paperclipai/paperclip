@@ -278,7 +278,7 @@ export function RoutineEditDiffCard({
               icon={chip.icon}
             />
             {data.editCount && data.editCount > 1 ? (
-              <span className="rounded-full border border-border bg-muted/50 px-2 py-0.5 font-mono text-(length:--text-micro) text-muted-foreground tabular-nums">
+              <span className="rounded-full border border-border bg-muted/50 px-2 py-0.5 font-mono text-xs text-muted-foreground tabular-nums">
                 {data.editCount} edits
               </span>
             ) : null}
@@ -326,7 +326,7 @@ export function RoutineEditDiffCard({
             >
               <div className="flex w-full shrink-0 items-center gap-1.5 text-muted-foreground sm:w-28">
                 {fieldIcon(change.kind)}
-                <span className="truncate font-medium">{change.label}</span>
+                <span className="truncate font-semibold">{change.label}</span>
               </div>
               <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
                 {change.before != null && change.after != null ? (
@@ -345,7 +345,7 @@ export function RoutineEditDiffCard({
                     />
                     <span
                       className={cn(
-                        "break-words font-medium text-foreground",
+                        "break-words font-semibold text-foreground",
                         change.mono && "font-mono",
                       )}
                     >
@@ -355,7 +355,7 @@ export function RoutineEditDiffCard({
                 ) : (
                   <span
                     className={cn(
-                      "break-words font-medium text-foreground",
+                      "break-words font-semibold text-foreground",
                       change.mono && "font-mono",
                     )}
                   >
@@ -363,7 +363,7 @@ export function RoutineEditDiffCard({
                   </span>
                 )}
                 {change.detail ? (
-                  <span className="font-mono text-(length:--text-micro) text-muted-foreground">
+                  <span className="font-mono text-xs text-muted-foreground">
                     {change.detail}
                   </span>
                 ) : null}
@@ -382,7 +382,7 @@ export function RoutineEditDiffCard({
             <button
               type="button"
               onClick={() => setInstructionsExpanded((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground hover:text-foreground/80"
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground hover:text-foreground/80"
               aria-expanded={instructionsExpanded}
             >
               <FileText className="size-3.5 text-muted-foreground" aria-hidden="true" />
@@ -390,7 +390,7 @@ export function RoutineEditDiffCard({
               <TaskChatDiffCounts
                 added={diffData.added}
                 removed={diffData.removed}
-                className="ml-1 text-(length:--text-micro)"
+                className="ml-1 text-xs"
               />
               {instructionsExpanded ? (
                 <ChevronUp className="size-3.5 text-muted-foreground" aria-hidden="true" />
@@ -399,14 +399,14 @@ export function RoutineEditDiffCard({
               )}
             </button>
             {instructionsExpanded && data.kind !== "created" && (diffData.hasCollapsedContext || showFullDiff) ? (
-              <div className="inline-flex items-center gap-1 rounded-md border border-border bg-muted/40 p-0.5 text-(length:--text-micro)">
+              <div className="inline-flex items-center gap-1 rounded-md border border-border bg-muted/40 p-0.5 text-xs">
                 <button
                   type="button"
                   onClick={() => setShowFullDiff(false)}
                   className={cn(
                     "rounded px-1.5 py-0.5 transition-colors",
                     !showFullDiff
-                      ? "bg-selected font-medium text-foreground"
+                      ? "bg-selected font-semibold text-foreground"
                       : "text-muted-foreground hover:text-foreground",
                   )}
                 >
@@ -418,7 +418,7 @@ export function RoutineEditDiffCard({
                   className={cn(
                     "rounded px-1.5 py-0.5 transition-colors",
                     showFullDiff
-                      ? "bg-selected font-medium text-foreground"
+                      ? "bg-selected font-semibold text-foreground"
                       : "text-muted-foreground hover:text-foreground",
                   )}
                 >
@@ -442,7 +442,7 @@ export function RoutineEditDiffCard({
           className="space-y-2 border-t border-border/70 bg-muted/30 px-3 py-2.5 text-xs sm:px-4"
           data-testid="routine-edit-undo-confirm"
         >
-          <p className="font-medium text-foreground">
+          <p className="font-semibold text-foreground">
             Restore revision {undoTargetRevision} as revision {data.toRevisionNumber + 1}?
           </p>
           <p className="text-muted-foreground">
@@ -485,13 +485,13 @@ export function RoutineEditDiffCard({
 
       <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 bg-muted/20 px-3 py-2 text-xs text-muted-foreground sm:px-4">
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-          <span className="truncate font-medium text-foreground/85">{data.actorName}</span>
+          <span className="truncate font-semibold text-foreground/85">{data.actorName}</span>
           <span aria-hidden="true">·</span>
-          <span className="font-mono text-(length:--text-micro)">{data.timestamp}</span>
+          <span className="font-mono text-xs">{data.timestamp}</span>
           {restoredAsRevision != null ? (
             <>
               <span aria-hidden="true">·</span>
-              <span className="inline-flex items-center gap-1 font-medium text-success">
+              <span className="inline-flex items-center gap-1 font-semibold text-success">
                 <Check className="size-3" aria-hidden="true" />
                 Restored rev {undoTargetRevision} as rev {restoredAsRevision}
               </span>
@@ -499,7 +499,7 @@ export function RoutineEditDiffCard({
           ) : isSuperseded ? (
             <>
               <span aria-hidden="true">·</span>
-              <span className="font-mono text-(length:--text-micro)">
+              <span className="font-mono text-xs">
                 Superseded by rev {data.supersededByRevisionNumber}
               </span>
             </>
@@ -546,10 +546,10 @@ export function RoutineEditNoticeCard({ notice }: { notice: RoutineEditNoticeDat
       <div className="flex items-start gap-2.5 px-3 py-2.5 text-xs text-muted-foreground sm:px-4">
         <Lock className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
         <div className="min-w-0 space-y-0.5">
-          <p className="font-medium text-foreground">
+          <p className="font-semibold text-foreground">
             {notice.routineTitle ?? "Routine edit"}
             {notice.revisionNumber != null ? (
-              <span className="ml-1.5 font-mono text-(length:--text-micro) text-muted-foreground">
+              <span className="ml-1.5 font-mono text-xs text-muted-foreground">
                 rev {notice.revisionNumber}
               </span>
             ) : null}
