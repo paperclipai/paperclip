@@ -804,7 +804,6 @@ export function projectExecution(
     }
     if (leaseConfirmed && waitingForProvider) {
       projection.nextAction = "The assignment is offered. Waiting for the external agent to accept it.";
-      // For a Grok wait, the durable offer confirms when pickup could begin.
       if (waitingForProvider.offeredAt) projection.lastConfirmedActivityAt = waitingForProvider.offeredAt.toISOString();
       return set("waiting_for_provider", `Waiting for ${externalProviderLabels[waitingForProvider.provider]}`);
     }

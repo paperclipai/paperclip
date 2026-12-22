@@ -11,7 +11,7 @@ export const QUEUED_START_GRACE_MS = 30_000;
 export const WAITING_TO_START_LABEL = "Waiting to start";
 
 /**
- * True once an eligible turn has waited past the grace period since
+ * True once an eligible queued turn has waited past the grace period since
  * `sinceMs`. One timer at the threshold; no per-second ticking.
  */
 export function useWaitingToStart(eligible: boolean, sinceMs: number | null): boolean {

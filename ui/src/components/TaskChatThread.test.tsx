@@ -1619,6 +1619,17 @@ function nativeRunningRun() {
   };
 }
 
+function grokRunnerAgent(id: string): Agent {
+  return {
+    id, companyId: "company", name: "Grok Bot", urlKey: "my-grok",
+    role: "general", title: null, icon: null, status: "active", reportsTo: null, capabilities: null,
+    adapterType: "paperclip_runner", adapterConfig: { provider: "grok_bot" }, runtimeConfig: {},
+    budgetMonthlyCents: 0, spentMonthlyCents: 0, pauseReason: null, pausedAt: null,
+    permissions: { canCreateAgents: false }, lastHeartbeatAt: null, metadata: null,
+    createdAt: new Date(), updatedAt: new Date(),
+  };
+}
+
 function nativePlanRun(id: string): NonNullable<ComponentProps<typeof TaskChatThread>["activeRun"]> {
   return {
     id: id,
@@ -2009,14 +2020,7 @@ describe("TaskChatThread runtime transcript selection", () => {
 
   it("offers to check the Grok Bot connection after a personal chat waits to start", async () => {
     const run = { ...nativeRunningRun(), status: "queued" as const, startedAt: null };
-    const grok: Agent = {
-      id: run.agentId, companyId: "company", name: "Grok Bot", urlKey: "my-grok",
-      role: "general", title: null, icon: null, status: "active", reportsTo: null, capabilities: null,
-      adapterType: "paperclip_runner", adapterConfig: { provider: "grok_bot" }, runtimeConfig: {},
-      budgetMonthlyCents: 0, spentMonthlyCents: 0, pauseReason: null, pausedAt: null,
-      permissions: { canCreateAgents: false }, lastHeartbeatAt: null, metadata: null,
-      createdAt: new Date(), updatedAt: new Date(),
-    };
+    const grok = grokRunnerAgent(run.agentId);
     const props = {
       comments: [], onAdd: async () => {}, issueStatus: "in_progress", conversationMode: true,
       agentMap: new Map([[grok.id, grok]]),
@@ -2068,8 +2072,7 @@ describe("TaskChatThread runtime transcript selection", () => {
 
   it.each([false, true])("offers to view a delayed Grok Bot connection (personal chat=%s)", async (conversationMode) => {
     const run = nativeRunningRun();
-    const grok = { id: run.agentId, name: "Grok Bot", urlKey: "my-grok",
-      adapterType: "paperclip_runner", adapterConfig: { provider: "grok_bot" } } as Agent;
+    const grok = grokRunnerAgent(run.agentId);
     const onCancelRun = vi.fn(async () => {});
     const props = {
       comments: [], onAdd: async () => {}, issueStatus: "in_progress", conversationMode, onCancelRun,
