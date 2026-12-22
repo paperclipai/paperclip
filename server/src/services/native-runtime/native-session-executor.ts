@@ -13415,6 +13415,8 @@ export function partitionProviderPerformanceSpans(
 const ACPX_BOOTSTRAP_TIMING_SPAN_NAMES = new Set([
   "acpx.verify_installation",
   "acpx.sandbox",
+  "acpx.credential",
+  "acpx.configuration",
   "acpx.command_and_bridge",
   "acpx.spawn",
   "acpx.initialize",
