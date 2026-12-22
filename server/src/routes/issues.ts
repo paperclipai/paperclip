@@ -14705,10 +14705,6 @@ export function issueRoutes(
         createdByAgentId: actor.agentId,
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
         actorRunId: actor.runId,
-        // Creator-latch ownership (T1/C4): only a JWT-verified agent run
-        // latches its run id onto the issues it creates. svc.create resolves
-        // the final run id (including the plugin-origin override) and applies
-        // the feature flag.
         latchCreatorRun: creatorRunLatchEligible(actor),
         actorResponsibleUserId: authenticatedActorResponsibleUserId(req),
         trustExplicitResponsibleUserId: actor.actorType === "user",

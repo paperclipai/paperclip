@@ -2221,16 +2221,6 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
   watchdog?: { agentId: string; instructions?: string | null } | null;
   watchdogActorRunId?: string | null;
   actorRunId?: string | null;
-  /**
-   * Creator-latch ownership (T1): when true, `actorRunId` (after the
-   * plugin-origin override) latches onto the created issue as
-   * `checkoutRunId`/`executionRunId` so the creating run holds the lock until
-   * its wake claim adopts it. Only the authenticated issues-create route sets
-   * this, and only for JWT-verified agent-run actors (see
-   * `creatorRunLatchEligible`); internal callers and board/API-key actors
-   * never latch. Gated by the `enableCreateLatchOwnership` flag and skipped
-   * (never fatal) when the run cannot be verified in the issue's company.
-   */
   latchCreatorRun?: boolean;
   actorResponsibleUserId?: string | null;
   trustExplicitResponsibleUserId?: boolean;
@@ -9381,28 +9371,6 @@ export function issueService(db: Db) {
     });
   }
 
-  /**
-   * Creator-latch adoption (T3, "assignment_claim"): the wake claim of the run
-   * a latched creator was created for takes over the creator's checkout latch.
-   * Legal at any non-terminal issue status — the creator may have parked the
-   * issue as todo/blocked/in_review before ending its turn. Guards, in order:
-   *
-   * - C1 (holder identity): the latch holder run is loaded AND locked, and its
-   *   `agentId` must equal the claiming agent. Never inferred from assignee
-   *   matching alone — failing any leg rejects the adoption (409 upstream).
-   * - C2 (bound-issue authority): the claiming run must be server-bound to
-   *   THIS issue (`heartbeat_runs.issue_id`/`native_issue_id`, with
-   *   `contextSnapshot.issueId` as legacy fallback only). A run bound to a
-   *   different issue can never claim a latch merely by knowing its id.
-   * - C3 (CAS): the adoption UPDATE re-asserts every precondition the direct
-   *   claim UPDATE would have checked — expected statuses, assignee, and the
-   *   exact current `checkoutRunId` — so a racing mutation loses cleanly
-   *   instead of overwriting it.
-   *
-   * A live holder is fine here (unlike stale-holder recovery): the holder is
-   * the same agent's creator run by definition, and adopting its latch is the
-   * designed handoff. Returns the adopted row, or null when any guard fails.
-   */
   async function adoptCreatorCheckoutLatch(input: {
     issueId: string;
     companyId: string;
@@ -9413,8 +9381,6 @@ export function issueService(db: Db) {
     blockedState?: { lastStatusDecisionId: string; statusVersion: number };
   }) {
     return db.transaction(async (tx) => {
-      // Lock the issue before the runs, matching the other adoption paths so
-      // concurrent ownership checks cannot deadlock against this transaction.
       const lockedIssue = await tx
         .select({
           id: issues.id,
@@ -9450,18 +9416,14 @@ export function issueService(db: Db) {
         tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.holderRunId)).then((rows) => rows[0] ?? null),
         tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.actorRunId)).then((rows) => rows[0] ?? null),
       ]);
-      // C1: the latch holder must belong to the claiming agent.
       if (!holderRun || holderRun.companyId !== input.companyId || holderRun.agentId !== input.actorAgentId) {
         return null;
       }
-      // The claim must come from a live run of this company.
       if (!actorRun || actorRun.companyId !== input.companyId
+        || actorRun.agentId !== input.actorAgentId
         || TERMINAL_HEARTBEAT_RUN_STATUSES.has(actorRun.status)) {
         return null;
       }
-      // C2: server-owned binding. The claim run must be bound to THIS issue;
-      // the legacy snapshot's issueId is accepted only as a fallback, and the
-      // generic task-key fallbacks are deliberately NOT honored here.
       const snapshot = actorRun.contextSnapshot
         && typeof actorRun.contextSnapshot === "object"
         && !Array.isArray(actorRun.contextSnapshot)
@@ -9499,7 +9461,6 @@ export function issueService(db: Db) {
             blockedOwnerNotifiedAt: sql`case when ${issues.status} = 'blocked' then null else ${issues.blockedOwnerNotifiedAt} end`,
           } : {}),
         })
-        // C3: re-assert the direct claim's guard set.
         .where(and(
           eq(issues.id, input.issueId),
           eq(issues.companyId, input.companyId),
@@ -13069,13 +13030,6 @@ export function issueService(db: Db) {
         if (values.status === "cancelled") {
           values.cancelledAt = new Date();
         }
-        // Creator-latch ownership (T1): a JWT-verified agent-run creator holds
-        // the checkout lock from creation until its wake claim adopts the latch
-        // (assignment_claim) or stale-holder recovery sweeps it. The latch uses
-        // the same run id as activity attribution (including the plugin-origin
-        // override above). Skipped, never fatal, when the run cannot be
-        // verified in this company — an unlatched create is the status-quo
-        // behavior, so a verification miss must not fail the create.
         if (
           data.latchCreatorRun
           && actorRunId
@@ -13088,15 +13042,6 @@ export function issueService(db: Db) {
             .where(and(eq(heartbeatRuns.id, actorRunId), eq(heartbeatRuns.companyId, companyId)))
             .limit(1);
           if (creatorRun) {
-            // Latch checkout ownership ONLY. `executionRunId` must stay null:
-            // downstream bookkeeping keys on it as "this run executed the
-            // issue" — wake-run coalescing would attach the assignment to the
-            // creator's live conversation run, and the missing-issue-comment
-            // sweeper would fabricate a retry whose continuation lineage
-            // points at the creator run, failing execution setup with
-            // `continuation_source_context_missing` (e2e: split handoff).
-            // The creator-mutation 409 that T1 exists to provide comes from
-            // `sameRunLock` on `checkoutRunId` alone.
             values.checkoutRunId = actorRunId;
           }
         }
@@ -15116,7 +15061,10 @@ export function issueService(db: Db) {
                 and(eq(issues.lastStatusDecisionId, options.blockedState.lastStatusDecisionId),
                   eq(issues.statusVersion, options.blockedState.statusVersion)),
               ) : undefined,
-              or(isNull(issues.assigneeAgentId), sameRunAssigneeCondition),
+              or(
+                and(isNull(issues.assigneeAgentId), isNull(issues.checkoutRunId)),
+                sameRunAssigneeCondition,
+              ),
               executionLockCondition,
             ),
           )
@@ -15214,17 +15162,13 @@ export function issueService(db: Db) {
         }
       }
 
-      // Creator-latch adoption (T3): this run is server-bound to the issue and
-      // the latch holder is a creator run of the SAME agent, so the wake claim
-      // takes over the latch at any non-terminal status instead of 409-ing on
-      // its own agent's lock. Stale-holder recovery below stays reserved for
-      // foreign or terminal holders.
       if (
         checkoutRunId
         && current.assigneeAgentId === agentId
         && current.checkoutRunId
         && current.checkoutRunId !== checkoutRunId
         && !ISSUE_TERMINAL_STATUSES.has(current.status)
+        && (await instanceSettings.getExperimental({ db })).enableCreateLatchOwnership
       ) {
         const claimAdopted = await adoptCreatorCheckoutLatch({
           issueId: id,

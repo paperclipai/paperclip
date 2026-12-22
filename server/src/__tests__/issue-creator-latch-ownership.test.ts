@@ -29,11 +29,6 @@ import {
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
-/**
- * Creator-latch ownership (issue-ownership spec rev 2, THI-5037):
- * T1 create latch + T3 assignment_claim adoption. Stale-holder recovery at
- * every status (T4) is covered by issue-stale-holder-any-status.test.ts.
- */
 describeEmbeddedPostgres("issueService creator latch ownership", () => {
   let db!: ReturnType<typeof createDb>;
   let svc!: ReturnType<typeof issueService>;
@@ -60,7 +55,6 @@ describeEmbeddedPostgres("issueService creator latch ownership", () => {
     await db.delete(instanceSettings);
     await db.delete(companyMemberships);
     await db.delete(companies);
-    // Restore the default-ON flag for the next test.
     await instanceSettingsService(db).updateExperimental({ enableCreateLatchOwnership: true });
   });
 
@@ -129,9 +123,6 @@ describeEmbeddedPostgres("issueService creator latch ownership", () => {
     });
 
     expect(issue.checkoutRunId).toBe(creatorRunId);
-    // executionRunId stays null until a run claims the assignment: bookkeeping
-    // (wake coalescing, missing-comment sweeps) keys on it as "this run
-    // executed the issue", and the creator did not execute it.
     expect(issue.executionRunId).toBeNull();
     expect(issue.executionLockedAt).toBeNull();
     expect(issue.status).toBe("todo");
@@ -227,6 +218,108 @@ describeEmbeddedPostgres("issueService creator latch ownership", () => {
       checkoutRunId: wakeRunId,
       reason: "assignment_claim",
     });
+  });
+
+  it("T3: the flag disables adoption so a wake claim 409s against the latch", async () => {
+    const { companyId, agentId } = await seedCompanyAgent();
+    const creatorRunId = await seedRun({ companyId, agentId });
+    const issue = await svc.create(companyId, {
+      title: "Latched, flag off",
+      status: "todo",
+      assigneeAgentId: agentId,
+      actorRunId: creatorRunId,
+      latchCreatorRun: true,
+    });
+    await instanceSettingsService(db).updateExperimental({ enableCreateLatchOwnership: false });
+    const wakeRunId = await seedRun({ companyId, agentId, issueId: issue.id });
+
+    await expect(svc.checkout(issue.id, agentId, ["todo"], wakeRunId))
+      .rejects.toMatchObject({ status: 409 });
+    const after = await svc.getById(issue.id);
+    expect(after?.checkoutRunId).toBe(creatorRunId);
+  });
+
+  it("T3: an actor run belonging to another agent is never adopted", async () => {
+    const { companyId, agentId } = await seedCompanyAgent();
+    const otherAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: otherAgentId,
+      companyId,
+      name: "Other",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const creatorRunId = await seedRun({ companyId, agentId });
+    const issue = await svc.create(companyId, {
+      title: "Latched, cross-agent actor",
+      status: "todo",
+      assigneeAgentId: agentId,
+      actorRunId: creatorRunId,
+      latchCreatorRun: true,
+    });
+    const foreignRunId = await seedRun({ companyId, agentId: otherAgentId, issueId: issue.id });
+
+    await expect(svc.checkout(issue.id, agentId, ["todo"], foreignRunId))
+      .rejects.toMatchObject({ status: 409 });
+    const after = await svc.getById(issue.id);
+    expect(after?.checkoutRunId).toBe(creatorRunId);
+  });
+
+  it("T1/C1: a live latch protects an unassigned issue from another agent's checkout", async () => {
+    const { companyId, agentId } = await seedCompanyAgent();
+    const creatorRunId = await seedRun({ companyId, agentId });
+    const issue = await svc.create(companyId, {
+      title: "Unassigned latched",
+      status: "todo",
+      actorRunId: creatorRunId,
+      latchCreatorRun: true,
+    });
+    const otherAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: otherAgentId,
+      companyId,
+      name: "Taker",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const takerRunId = await seedRun({ companyId, agentId: otherAgentId });
+
+    await expect(svc.checkout(issue.id, otherAgentId, ["todo"], takerRunId))
+      .rejects.toMatchObject({ status: 409 });
+    const after = await svc.getById(issue.id);
+    expect(after?.checkoutRunId).toBe(creatorRunId);
+    expect(after?.assigneeAgentId).toBeNull();
+  });
+
+  it("T1/C1: an unlatched unassigned issue stays takeable by any agent", async () => {
+    const { companyId, agentId } = await seedCompanyAgent();
+    const issue = await svc.create(companyId, { title: "Unassigned unlatched", status: "todo" });
+    const otherAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: otherAgentId,
+      companyId,
+      name: "Taker",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const takerRunId = await seedRun({ companyId, agentId: otherAgentId });
+
+    const checkedOut = await svc.checkout(issue.id, otherAgentId, ["todo"], takerRunId);
+
+    expect(checkedOut.checkoutRunId).toBe(takerRunId);
+    expect(checkedOut.assigneeAgentId).toBe(otherAgentId);
   });
 
   it("T3: adopts from a terminal creator latch (creator finished before the claim)", async () => {
@@ -339,7 +432,6 @@ describeEmbeddedPostgres("issueService creator latch ownership", () => {
       actorRunId: creatorRunId,
       latchCreatorRun: true,
     });
-    // The issue was parked as blocked after the latch; the claim expects todo.
     await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issue.id));
     const wakeRunId = await seedRun({ companyId, agentId, issueId: issue.id });
 

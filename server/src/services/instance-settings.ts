@@ -378,7 +378,10 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableMcpTasks: false,
     enableInteractiveDecisionViews: false,
     enableCodeMode: false,
-    enableCreateLatchOwnership: true,
+    enableCreateLatchOwnership: !(
+      raw !== null && typeof raw === "object" && !Array.isArray(raw)
+      && "enableCreateLatchOwnership" in raw && raw.enableCreateLatchOwnership === false
+    ),
     enableAntigravitySwarm: false,
     enableRunnerPreviewIngress: false,
     enableWorktreeRunExecution: false,

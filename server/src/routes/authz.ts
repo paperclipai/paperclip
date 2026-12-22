@@ -420,13 +420,6 @@ export function getActorInfo(req: Request): (
   };
 }
 
-/**
- * Creator-latch eligibility (issue-ownership spec T1/C4): only a JWT-verified
- * agent run may latch its run id onto the issues it creates. Raw
- * `X-Paperclip-Run-Id` headers on board sessions and API keys are never
- * verified against a signed run identity, so they must never latch — the
- * header is client-controlled and would let a caller claim any run's identity.
- */
 export function creatorRunLatchEligible(actor: ReturnType<typeof getActorInfo>): boolean {
   return actor.actorType === "agent"
     && actor.actorSource === "agent_jwt"

@@ -187,12 +187,6 @@ export interface InstanceExperimentalSettings {
    * runs actually execute inside the preview. Ignored outside a worktree.
    */
   enableWorktreeRunExecution: boolean;
-  /**
-   * Creator-latch ownership: an agent run that creates an issue holds the
-   * checkout lock from creation until its wake claim adopts the latch or the
-   * latch is swept stale. Rollback switch for the latch/adopt pipeline; the
-   * stale-holder recovery paths are unconditional and not gated by this flag.
-   */
   enableCreateLatchOwnership: boolean;
   /**
    * Allow agents to attach sandboxed interactive HTML/JS review and decision

@@ -116,10 +116,6 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableWorktreeRunExecution: z.boolean().default(false),
   enableInteractiveDecisionViews: z.boolean().default(false),
   enableCodeMode: z.boolean().default(false),
-  // Creator-latch ownership: an agent run that creates an issue holds the
-  // checkout lock from creation until its wake claim adopts the latch or the
-  // latch is swept stale. Rollback switch for the latch/adopt pipeline (the
-  // stale-holder recovery paths are unconditional and not gated by this flag).
   enableCreateLatchOwnership: z.boolean().default(true),
   worktreeRunExecutionActivatedAt: z.string().datetime().nullable().default(null),
   worktreeRunExecutionActivationInstanceId: z.string().min(1).nullable().default(null),
