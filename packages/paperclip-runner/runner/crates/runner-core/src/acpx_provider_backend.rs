@@ -3720,6 +3720,7 @@ impl CommandExecutor for AcpxCommandExecutor {
     }
 
     fn shutdown(&mut self) -> Result<(), DurableRunnerError> {
+        self.discard_prefetched_sidecar();
         if let Some(error) = self.persistence_error.clone() {
             // Reap our owned process even when durable cleanup is uncertain,
             // but do not overwrite the last atomic snapshot or claim success.
