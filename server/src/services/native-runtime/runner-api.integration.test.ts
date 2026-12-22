@@ -1,3 +1,4 @@
+import { companySkillService } from "../company-skills.js";
 import { existsSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, writeFile, symlink, mkdir, open } from "node:fs/promises";
@@ -439,14 +440,9 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
       { companyId: fixture.companyId, principalType: "agent", principalId: fixture.agentId, permissionKey: "tasks:assign" },
       { companyId: fixture.companyId, principalType: "user", principalId: fixture.responsibleUserId!, permissionKey: "tasks:assign" },
     ]);
-    const skillDir = join(server.root, `parity-skill-${randomUUID()}`);
-    await mkdir(skillDir);
-    await writeFile(join(skillDir, "SKILL.md"), "# Parity skill\nReturn the supplied fixture input.\n");
-    const [skill] = await server.db.insert(companySkills).values({
-      companyId: fixture.companyId, key: `company/${fixture.companyId}/parity`, slug: "parity", name: "Parity skill",
-      markdown: "# Parity skill\n", sourceType: "local_path", sourceLocator: skillDir,
-      trustLevel: "markdown_only", compatibility: "compatible", fileInventory: [{ path: "SKILL.md", kind: "skill" }], metadata: { sourceKind: "managed_local" },
-    }).returning();
+    const skill = await companySkillService(server.db).createLocalSkill(fixture.companyId, {
+      name: "Parity skill", slug: "parity", markdown: "# Parity skill\nReturn the supplied fixture input.\n",
+    });
     const call = { tool: "call_api", callId: "skill-test-create", arguments: {
       operationId: "POST /api/companies/{companyId}/skills/{skillId}/test-runs", pathParams: { skillId: skill.id },
       body: { agentId: fixture.agentId, content: "Fixture input" },

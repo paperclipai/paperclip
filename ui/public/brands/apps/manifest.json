@@ -2190,6 +2190,13 @@
       "darkAsset": "/brands/apps/youcom-dark.svg"
     },
     {
+      "slug": "youcom-inference",
+      "provider": "You.com Inference Router",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/youcom.svg",
+      "darkAsset": "/brands/apps/youcom-dark.svg"
+    },
+    {
       "slug": "zapier",
       "provider": "Zapier",
       "catalogVisible": true,

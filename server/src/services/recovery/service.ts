@@ -26,6 +26,10 @@ import { REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE } from "../repositor
 import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE } from "../managed-project-auth-check-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
+import {
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+} from "../native-runtime/native-staged-attachment-diagnostics.js";
 import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-context-read.js";
 import { recoveryRunResultColumn } from "./run-result-read.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
@@ -624,6 +628,7 @@ export type StrandedRecoveryCause =
   | "codex_output_inactivity_monitor"
   | "workspace_validation_failed"
   | "configuration_incomplete"
+  | "dot_remote_workspace_access_unavailable"
   | "native_session_interrupted"
   | "native_runner_process_exited"
   | "provider_transport_failed"
@@ -683,6 +688,8 @@ function recoveryCauseTitle(cause: StrandedRecoveryCause) {
       return "workspace validation failed";
     case "configuration_incomplete":
       return "configuration incomplete";
+    case "dot_remote_workspace_access_unavailable":
+      return "dot workspace access unavailable";
     case "execution_review_participant_recovery":
       return "reviewer recovery failed";
     case "provider_quota":
@@ -911,6 +918,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   NATIVE_SANDBOX_DISK_FULL,
   "adapter_engine_unavailable",
   CLAUDE_CODE_VERSION_FAILURE,
+  "dot_remote_workspace_access_unavailable",
   "agent_not_invokable",
   "agent_not_found",
   "budget_blocked",
@@ -949,6 +957,8 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   // A low-trust secret binding denial repeats until a person changes the
   // agent's secrets or its trust preset.
   "binding_not_allowed",
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
   ...TRUST_PRESET_DENY_REASONS,
 ]);
 
@@ -997,7 +1007,8 @@ export function classifyAdapterFailureForRecovery(
   // engine to retry. Use the existing configuration-blocker path.
   if (latestRun.errorCode === "adapter_engine_unavailable" || latestRun.errorCode === "provider_tool_definition_invalid"
       || latestRun.errorCode === "provider_input_too_large"
-      || latestRun.errorCode === "native_provider_model_rejected" || latestRun.errorCode === CLAUDE_CODE_VERSION_FAILURE) {
+      || latestRun.errorCode === "native_provider_model_rejected" || latestRun.errorCode === CLAUDE_CODE_VERSION_FAILURE
+      || latestRun.errorCode === "dot_remote_workspace_access_unavailable") {
     return { kind: "configuration_incomplete" };
   }
   if (

@@ -164,6 +164,20 @@ other harness uses one turn at a time, whatever lifecycle the agent has saved.
 - The field is absent when the environment does not run Paperclip Runner tasks
   through a plugin. The agent's saved lifecycle then applies as usual.
 
+### OpenAI Dot workspace access
+
+OpenAI Dot (`adapterType: "paperclip_runner"`, `adapterConfig.provider: "openai_dot"`)
+supports `adapterConfig.dotWorkspaceAccess: true` only on local non-sandbox
+environments. Create, hire, update, and configuration rollback check
+`dotWorkspaceAccess` against the agent's target environment (the agent's
+`defaultEnvironmentId`, or the instance default when it has none, as well as
+managed-only and Kubernetes execution policies):
+
+- Enabling `dotWorkspaceAccess: true` on a managed-only instance, a
+  Kubernetes-forced instance, or a non-local environment (`sandbox`, `ssh`,
+  or `plugin`) fails with `422` and `details.code` set to `dot_workspace`.
+- Local non-sandbox Dot agents keep `dotWorkspaceAccess: true` support.
+
 ## Pause Agent
 
 ```
@@ -204,6 +218,42 @@ POST /api/agents/{agentId}/keys
 ```
 
 Returns a long-lived API key for the agent. Store it securely — the full value is only shown once.
+
+## Pre-warm Agent
+
+```
+POST /api/agents/{agentId}/prewarm
+```
+
+Asynchronously warms the caller's agent-scoped runtime snapshot (`WarmTurnPrepareCache`) and wakes or probes a retained reusable plugin environment lease before the user submits their first message or task. Pre-warming is read-only: it does not create issues, heartbeat runs, billing rows, connection intents, or live AI credentials.
+
+**Access requirements:**
+
+- Requires authentication (`401` when unauthenticated).
+- Requires a board actor (`403` for agent actors) with company access (`404` for unknown or foreign-company agents) and `agent:wake` permission on the target agent (`403` when denied).
+
+**Request body (JSON, optional fields):**
+
+```json
+{
+  "source": "composer",
+  "previousAgentId": "00000000-0000-4000-8000-000000000001",
+  "projectId": "00000000-0000-4000-8000-000000000002",
+  "mentionedSkillKeys": ["company/deploy-checklist"]
+}
+```
+
+- `source` (`"composer" | "onboarding"`, optional, default `"composer"`): Selects the matching default new-issue snapshot scope (`manual` vs `onboarding_first_task`).
+- `previousAgentId` (UUID, optional): Cancels any in-flight pre-warm for the previously selected agent for the same `(companyId, userId)` immediately, even when the new target agent is skipped as non-invokable.
+- `projectId` (UUID or `null`, optional): Scopes the pre-warmed runtime snapshot and plugin task describe cache to the specified project. Returns `404` if the project does not exist in the agent's company.
+- `mentionedSkillKeys` (string array, optional, max 20 keys, max 160 chars each): Pre-materializes the referenced company skill bundles into the server skill asset cache (strictly read-only on DB issue/run state). Changing `projectId` or the sorted set of `mentionedSkillKeys` cancels any stale in-flight pre-warm for the same agent and triggers a new pre-warm for the updated scope.
+- Unknown properties or invalid values return `400`.
+
+**Response (`202 Accepted`):**
+
+- `{ "status": "started", "agentId": "...", "reason": "restarting_after_cancel"?, "cancelledPreviousAgentId": "..." | null, "evictedAgentId": "..." | null }` — Pre-warming started asynchronously (or coalesced to restart once a cancelled run for the same agent settles).
+- `{ "status": "debounced", "agentId": "...", "reason": "debounced" | "in_flight", "cancelledPreviousAgentId": "..." | null }` — A pre-warm for the same `(companyId, userId, agentId)` ran within the 60-second debounce window (not reset by cancellation) or is currently in flight.
+- `{ "status": "skipped", "agentId": "...", "reason": "agent_not_invokable" | "concurrency_limit" | "rate_limited", "cancelledPreviousAgentId": "..." | null }` — Target agent is `paused`, `terminated`, or `pending_approval`, or the caller exceeded the concurrency cap (2 per user) or sliding-window start limit (10 per 60 seconds; idle TTL 150 seconds).
 
 ## Invoke Heartbeat / Wake Agent
 

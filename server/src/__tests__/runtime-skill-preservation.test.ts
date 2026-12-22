@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { activityLog, agentFileRoots, agentInstructionRevisions, agents, assets, companies, heartbeatRuns, issues, companySkillRepositorySnapshots as snapshots,
   nativeRunFinalizations, storedObjectDeletions, createDb } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import * as storageModule from "../storage/index.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
@@ -396,7 +397,12 @@ describe("admitted unversioned runtime skill preservation", () => {
     expect(await fs.readFile(path.join(multiBundle.rootPath, "notes", "context.md"), "utf8")).toBe("Connector reference notes.\n");
   });
 
-  it("rehydrates pinned instruction assets via prepareRuntimeContextSource before staging and repairs partial bundle dirs", async () => {
+  it.each([
+    { mode: "local", deferUntilStaged: false, remoteLaunch: false, archives: false },
+    { mode: "resume", deferUntilStaged: true, remoteLaunch: false, archives: false },
+    { mode: "remote directory", deferUntilStaged: false, remoteLaunch: true, archives: false },
+    { mode: "remote archive", deferUntilStaged: false, remoteLaunch: true, archives: true },
+  ])("repairs partial pinned instructions for $mode staging", async ({ deferUntilStaged, remoteLaunch, archives }) => {
     const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Staging rehydration", issuePrefix: `S${companyId.slice(0, 6)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "StagingAgent" });
@@ -428,8 +434,9 @@ describe("admitted unversioned runtime skill preservation", () => {
     await removeRuntimeAssetTree(bundle.rootPath);
     await fs.mkdir(bundle.rootPath, { recursive: true });
 
-    const prepared = await prepareRuntimeContextSource(db, { companyId, runId, agentId }, context, { deferUntilStaged: true });
-    const staged = await prepared.forStaging();
+    const prepared = await prepareRuntimeContextSource(db, { companyId, runId, agentId }, context, { deferUntilStaged, remoteLaunch });
+    expect(await fs.readdir(bundle.rootPath)).toEqual(deferUntilStaged || remoteLaunch ? [] : ["AGENTS.md"]);
+    const staged = await prepared.forStaging(archives ? new Map() : undefined);
     expect(staged.instructions.bundle).toEqual(bundle);
     expect(await fs.readFile(path.join(bundle.rootPath, "AGENTS.md"), "utf8")).toBe("# Staged instruction bundle\n");
   });
@@ -611,9 +618,12 @@ describe("admitted unversioned runtime skill preservation", () => {
       coldGetSpy.mockRestore();
     }
 
-    // Warm turn with the same content-addressed bundle: reuses verified durable package without S3 download.
+    // Warm turn with the same content-addressed bundle: reuses verified durable package without S3 download
+    // and overlaps the receipt check with the batched snapshot durability query in 1 DB wait.
     const warmGetSpy = vi.spyOn(storage, "getObject");
+    const meter = meterDatabaseStatements(db, database.connectionString);
     try {
+      const before = meter.read();
       const warmStaged = await stageNativeRuntimeSkillAssets(db, {
         companyId: first.companyId,
         agentId: first.agentId,
@@ -621,10 +631,32 @@ describe("admitted unversioned runtime skill preservation", () => {
         issueId: first.issueId,
         execution: secondExecution,
       }, storage);
+      const after = meter.read();
       expect(warmStaged).not.toBeNull();
       expect(warmStaged!.receipt.assets[0]!.packageSnapshotId).toBe(firstStaged!.receipt.assets[0]!.packageSnapshotId);
       expect(warmGetSpy).not.toHaveBeenCalled();
+      expect(after.waits - before.waits).toBe(1);
+
+      // Retried/recovered run with a saved receipt: reuses the preloaded package row instead of issuing a 3rd query.
+      await db.update(heartbeatRuns).set({
+        runnerProfileJson: { nativeRuntimeSkillPreservation: warmStaged!.receipt },
+      }).where(eq(heartbeatRuns.id, secondRunId));
+      const beforeRetry = meter.read();
+      const retryStaged = await stageNativeRuntimeSkillAssets(db, {
+        companyId: first.companyId,
+        agentId: first.agentId,
+        runId: secondRunId,
+        issueId: first.issueId,
+        execution: secondExecution,
+      }, storage);
+      const afterRetry = meter.read();
+      expect(retryStaged).not.toBeNull();
+      expect(retryStaged!.receipt.assets[0]!.packageSnapshotId).toBe(firstStaged!.receipt.assets[0]!.packageSnapshotId);
+      expect(afterRetry.waits - beforeRetry.waits).toBe(1);
+      expect(afterRetry.statements - beforeRetry.statements).toBe(2);
+      await db.update(heartbeatRuns).set({ runnerProfileJson: {} }).where(eq(heartbeatRuns.id, secondRunId));
     } finally {
+      meter.uninstall();
       warmGetSpy.mockRestore();
     }
 

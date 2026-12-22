@@ -22,6 +22,7 @@ import {
 } from "./TaskChatThread";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import { STARTUP_LABEL_SHOW_DELAY_MS, startupLabelHoldMs } from "./task-chat/run-startup-stage";
+import { QUEUED_START_GRACE_MS } from "./task-chat/useWaitingToStart";
 import { IssueChatThread } from "./IssueChatThread";
 import { TaskChatAgentIdentity, TaskTranscriptAgents } from "./task-chat/TaskChatBubble";
 import type {
@@ -2003,6 +2004,150 @@ describe("TaskChatThread runtime transcript selection", () => {
       activeRun: { ...run, status: "queued", startedAt: null, startupStage: "connecting_tools" },
     });
     expect(container.textContent).not.toContain("Connecting tools");
+  });
+
+  it("offers to check the Grok Bot connection after a personal chat waits to start", async () => {
+    const run = { ...nativeRunningRun(), status: "queued" as const, startedAt: null };
+    const grok: Agent = {
+      id: run.agentId, companyId: "company", name: "Grok Bot", urlKey: "my-grok",
+      role: "general", title: null, icon: null, status: "active", reportsTo: null, capabilities: null,
+      adapterType: "paperclip_runner", adapterConfig: { provider: "grok_bot" }, runtimeConfig: {},
+      budgetMonthlyCents: 0, spentMonthlyCents: 0, pauseReason: null, pausedAt: null,
+      permissions: { canCreateAgents: false }, lastHeartbeatAt: null, metadata: null,
+      createdAt: new Date(), updatedAt: new Date(),
+    };
+    const props = {
+      comments: [], onAdd: async () => {}, issueStatus: "in_progress", conversationMode: true,
+      agentMap: new Map([[grok.id, grok]]),
+    };
+    const connectionLink = () => container.querySelector('a[href="/agents/my-grok/runtime"]');
+    const status = () => container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent;
+    vi.useFakeTimers();
+    try {
+      renderThread({ ...props, activeRun: { ...run, createdAt: new Date(Date.now() - QUEUED_START_GRACE_MS + 1_000).toISOString() } });
+      expect(status()).toContain("Working");
+      expect(connectionLink()).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_100); });
+      expect(status()).toContain("Waiting to start");
+      expect(connectionLink()?.textContent).toBe("Check Grok Bot connection");
+    } finally {
+      vi.useRealTimers();
+    }
+
+    const waitingRun = { ...run, createdAt: new Date(Date.now() - 60_000).toISOString() };
+    renderThread({ ...props, activeRun: waitingRun });
+    expect(status()).toContain("Waiting to start");
+    expect(connectionLink()?.textContent).toBe("Check Grok Bot connection");
+
+    renderThread({ ...props, activeRun: { ...waitingRun, execution: {
+      phase: "waiting_for_provider", label: "Waiting for acknowledgement", cause: null,
+      lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null,
+      nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+    } } });
+    expect(status()).toContain("Waiting for acknowledgement");
+    expect(connectionLink()).toBeNull();
+
+    renderThread({ ...props, activeRun: { ...waitingRun, status: "running" } });
+    expect(connectionLink()).toBeNull();
+    renderThread({ ...props, conversationMode: false, activeRun: waitingRun });
+    expect(connectionLink()).toBeNull();
+    renderThread({
+      ...props, activeRun: waitingRun,
+      agentMap: new Map([[grok.id, { ...grok, adapterConfig: { provider: "codex" } }]]),
+    });
+    expect(connectionLink()).toBeNull();
+    renderThread({
+      ...props, activeRun: waitingRun,
+      agentMap: new Map([[grok.id, { ...grok, runtimeConfig: { aiConnection: {
+        mode: "router", connectionId: "00000000-0000-4000-8000-000000000001",
+      } } }]]),
+    });
+    expect(connectionLink()).toBeNull();
+  });
+
+  it.each(["echo", "different answer", "yielded wait"] as const)("keeps a saved Grok comment visible with %s", (mode) => {
+    const run = { ...nativeRunningRun(), agentName: "Grok Bot" };
+    const agent: Agent = {
+      id: run.agentId, companyId: "company", name: "Grok Bot", urlKey: "my-grok",
+      role: "general", title: null, icon: null, status: "active", reportsTo: null, capabilities: null,
+      adapterType: "paperclip_runner", adapterConfig: { provider: "grok_bot" }, runtimeConfig: {},
+      budgetMonthlyCents: 0, spentMonthlyCents: 0, pauseReason: null, pausedAt: null,
+      permissions: { canCreateAgents: false }, lastHeartbeatAt: null, metadata: null,
+      createdAt: new Date(), updatedAt: new Date(),
+    };
+    const body = mode === "yielded wait" ? "Waiting for the review." : "The checkpoint comment is saved.";
+    const reply = mode === "different answer" ? "The Grok task is done." : body;
+    const commentAt = "2026-08-25T18:00:02.000Z";
+    const finalAt = "2026-08-25T18:00:05.000Z";
+    const comment = {
+      id: "grok-saved-checkpoint", companyId: "company", issueId: "issue", createdByRunId: run.id, runId: run.id,
+      authorType: "agent" as const, authorAgentId: run.agentId, authorUserId: null,
+      body, presentation: null, metadata: null,
+      createdAt: new Date(commentAt), updatedAt: new Date(commentAt),
+    };
+    const props = { onAdd: async () => {}, agentMap: new Map([[agent.id, agent]]), issueStatus: "in_progress" };
+    const liveProps = { ...props, activeRun: run };
+    const occurrences = (text: string) => (container.textContent ?? "").split(text).length - 1;
+    const progress = assistantEntry("2026-08-25T18:00:01.000Z", "Working on the checkpoint.", "progress");
+    nativeTranscriptState.transcriptByRun.set(run.id, [progress]);
+    nativeTranscriptState.terminalHydratedRunIds = new Set();
+    renderThread({ ...liveProps, comments: [] });
+
+    renderThread({ ...liveProps, comments: [comment] });
+    expect(occurrences(body)).toBe(1);
+    expect(container.textContent).toContain("Working on the checkpoint.");
+
+    renderThread({ ...props, comments: [comment] });
+    expect(occurrences(body)).toBe(1);
+
+    if (mode === "yielded wait") {
+      nativeTranscriptState.transcriptByRun.set(run.id, [
+        progress, assistantEntry(finalAt, reply, "final"),
+        {
+          kind: "run_result", ts: "2026-08-25T18:00:06.000Z", disposition: "yielded",
+          summary: body, objectiveSatisfied: false, verification: [], remainingWork: [], blocker: null, artifacts: [],
+        },
+      ]);
+      renderThread({ ...props, comments: [comment] });
+      expect(occurrences(body)).toBe(1);
+      return;
+    }
+
+    nativeTranscriptState.transcriptByRun.set(run.id, [progress, assistantEntry(finalAt, reply, "final")]);
+    renderThread({ ...props, comments: [comment] });
+    expect(occurrences(body)).toBe(1);
+    expect(occurrences(reply)).toBe(1);
+
+    nativeTranscriptState.transcriptByRun.set(run.id, [progress]);
+    renderThread({ ...props, comments: [comment] });
+    expect(occurrences(body)).toBe(1);
+    expect(occurrences(reply)).toBe(1);
+
+    const finalComment = mode === "echo" ? comment : {
+      ...comment, id: "grok-saved-final", body: reply, createdAt: new Date(finalAt), updatedAt: new Date(finalAt),
+    };
+    const linkedRun = {
+      ...run, runId: run.id, status: "succeeded", finishedAt: finalAt,
+      resultJson: { presentationDecision: {
+        schema: "paperclip.run_presentation_decision.v1",
+        chosenSource: "final_agent_message",
+        commentId: finalComment.id,
+      } },
+    };
+    if (mode === "different answer") {
+      renderThread({ ...props, linkedRuns: [{ ...linkedRun, resultJson: null }], comments: [comment] });
+      expect(occurrences(body)).toBe(1);
+      expect(occurrences(reply)).toBe(1);
+    }
+    nativeTranscriptState.transcriptByRun.set(run.id, [progress, assistantEntry(finalAt, reply, "final")]);
+    nativeTranscriptState.terminalHydratedRunIds = new Set([run.id]);
+    renderThread({
+      ...props, issueStatus: "done", linkedRuns: [linkedRun],
+      comments: mode === "echo" ? [comment] : [comment, finalComment],
+    });
+    expect(occurrences(body)).toBe(1);
+    expect(occurrences(reply)).toBe(1);
+    expect(container.querySelector('[data-testid="task-chat-live-transcript"]')).toBeNull();
   });
 
   it.each([false, true].flatMap(mobile => ["streamed", "late", "absent"].map(reply => ({ mobile, reply }))))(

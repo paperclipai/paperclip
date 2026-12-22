@@ -88,6 +88,20 @@ afterEach(async () => {
 });
 
 describe("remote native artifact preparation", () => {
+  it("negotiates package staging from the current binary and drops it after a downgrade", async () => {
+    const f = await fixture();
+    const artifacts = createRemoteNativeArtifactPreparation(f.options);
+    await artifacts.verifyRemoteRunner("listen_ws", f.runnerSource);
+    expect(artifacts.supportsSkillPackages()).toBe(false);
+    await writeFile(f.runnerSource, f.runnerScript.replace(JSON.stringify(metadata),
+      JSON.stringify({ ...metadata, runtimeSkillPackagesVersion: 1 })));
+    await artifacts.verifyRemoteRunner("listen_ws", f.runnerSource);
+    expect(artifacts.supportsSkillPackages()).toBe(true);
+    await writeFile(f.runnerSource, f.runnerScript);
+    await artifacts.verifyRemoteRunner("listen_ws", f.runnerSource);
+    expect(artifacts.supportsSkillPackages()).toBe(false);
+  });
+
   it("overlaps the default runner and harness while retaining both executable checks", async () => {
     const f = await fixture();
     await createRemoteNativeArtifactPreparation(f.options).prepare("listen_ws");

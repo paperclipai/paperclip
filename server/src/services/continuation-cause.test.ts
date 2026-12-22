@@ -17,6 +17,7 @@ import {
   WORKSPACE_STORAGE_PENDING_CODE,
 } from "./workspace-provider-failure.js";
 import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavailable.js";
+import { PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE } from "./execution-workspace-policy.js";
 
 describe("continuation-cause dedicated wait-retry classification", () => {
   it.each([
@@ -26,6 +27,7 @@ describe("continuation-cause dedicated wait-retry classification", () => {
     { code: WORKSPACE_STORAGE_PENDING_CODE, retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },
     { code: WORKSPACE_STORAGE_INCOMPLETE_CODE, retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },
     { code: WORKSPACE_RUNTIME_UNAVAILABLE_CODE, retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },
+    { code: PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE, retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },
   ])("excludes exhausted $code runs from generic automatic continuation", ({ code, retryReason, wakeReason, attempt }) => {
     const exhaustedRetryRun = {
       status: "failed",
@@ -234,5 +236,47 @@ describe("continuation-cause dedicated wait-retry classification", () => {
     expect(isSetupFailureBeforeProviderWork(retryableSetupRun)).toBe(true);
     expect(continuationCauseIsSystemOwned(retryableSetupRun)).toBe(true);
     expect(continuesAutomatically(retryableSetupRun)).toBe(true);
+
+    const predecessorRetirementFallbackRun = {
+      status: "failed",
+      errorCode: "native_predecessor_retirement_unproven",
+      error: "The previous run's session on this sandbox could not be retired",
+      retryOfRunId: null,
+      scheduledRetryReason: null,
+      contextSnapshot: { wakeReason: "issue_assigned" },
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "codex" } } },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    };
+    expect(isSetupFailureBeforeProviderWork(predecessorRetirementFallbackRun)).toBe(true);
+    expect(continuesAutomatically(predecessorRetirementFallbackRun)).toBe(true);
+    expect(continuesAutomatically({ ...predecessorRetirementFallbackRun, resultJson: null })).toBe(false);
+
+    const portableOwnershipRun = {
+      status: "failed",
+      errorCode: "native_portable_task_ownership_unverified",
+      error: "native_portable_task_ownership_unverified (reason: portable_claim_missing)",
+      retryOfRunId: "11111111-1111-4111-8111-111111111111",
+      scheduledRetryReason: null,
+      contextSnapshot: { wakeReason: "issue_assigned", freshContinuationIsolation: true },
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "codex" } } },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    };
+    expect(isSystemOwnedFailureCode(portableOwnershipRun.errorCode)).toBe(false);
+    expect(continuesAutomatically(portableOwnershipRun)).toBe(false);
+
+    for (const stagingCode of [
+      "paperclip_runner_attachment_staging_not_authorized",
+      "paperclip_runner_attachment_staging_count_denied",
+    ] as const) {
+      const stagingRefusalRun = {
+        ...portableOwnershipRun,
+        errorCode: stagingCode,
+        error: stagingCode,
+        retryOfRunId: null,
+        contextSnapshot: { wakeReason: "issue_assigned" },
+      };
+      expect(isSystemOwnedFailureCode(stagingCode)).toBe(false);
+      expect(continuesAutomatically(stagingRefusalRun)).toBe(false);
+    }
   });
 });
