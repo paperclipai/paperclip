@@ -1,7 +1,10 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { HttpError } from "@openhands/typescript-client/client/http-client";
+import { OpenHandsHttpError } from "./api.js";
 import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
-import { execute, type OpenHandsConversationApi } from "./execute.js";
+import { execute, isOperatorEnvSecret, isSensitiveEnv, type OpenHandsConversationApi } from "./execute.js";
 
 type FakeEvent = Record<string, unknown> & { id: string; timestamp: string; kind: string; source: string };
 
@@ -51,7 +54,7 @@ function createFake(options: FakeOptions = {}) {
     },
     async getConversation(id) {
       calls.push({ method: "getConversation", args: [id] });
-      if (!existing.has(id)) throw new HttpError(404, "Not Found");
+      if (!existing.has(id)) throw new OpenHandsHttpError(404, "Not Found", null);
       if (sent && statuses.length > 0) status = statuses.shift()!;
       if (status === "finished" && sent) stats = options.statsAfter ?? stats;
       return { id, execution_status: status, stats };
@@ -81,7 +84,7 @@ function createFake(options: FakeOptions = {}) {
     },
     async interruptConversation(id) {
       calls.push({ method: "interruptConversation", args: [id] });
-      if (options.interrupt404) throw new HttpError(404, "Not Found");
+      if (options.interrupt404) throw new OpenHandsHttpError(404, "Not Found", null);
       status = "paused";
       return { success: true };
     },
@@ -295,9 +298,117 @@ describe("openhands execute", () => {
   it("maps authentication failures", async () => {
     const fake = createFake();
     fake.api.createConversation = async () => {
-      throw new HttpError(401, "Unauthorized");
+      throw new OpenHandsHttpError(401, "Unauthorized", null);
     };
     const result = await execute(makeCtx().ctx, fastDeps(fake.api));
     expect(result.errorCode).toBe("openhands_auth_failed");
+  });
+  it("registers for cancellation before any request and stops when already cancelled", async () => {
+    const fake = createFake();
+    const controller = new AbortController();
+    const order: string[] = [];
+    const { ctx } = makeCtx({
+      signal: controller.signal,
+      onCancellationReady: async () => {
+        order.push(`ready:${fake.calls.length}`);
+        controller.abort();
+      },
+    });
+    const result = await execute(ctx, fastDeps(fake.api));
+    expect(order).toEqual(["ready:0"]);
+    expect(fake.calls).toHaveLength(0);
+    expect(result.errorCode).toBe("openhands_cancelled");
+    expect(result.executionRecovery).toEqual({ kind: "bootstrap", providerWorkStarted: false });
+  });
+
+  it("aborts a hung poll request when the run is cancelled", async () => {
+    const fake = createFake({ statuses: Array(10).fill("running") });
+    const controller = new AbortController();
+    let hung = false;
+    const original = fake.api.getConversation.bind(fake.api);
+    fake.api.getConversation = async (id, options) => {
+      if (fake.calls.some((call) => call.method === "sendEvent") && !hung) {
+        hung = true;
+        setTimeout(() => controller.abort(), 10);
+        return new Promise((_, reject) => {
+          options?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+      }
+      return original(id, options);
+    };
+    const { ctx } = makeCtx({ signal: controller.signal });
+    const result = await execute(ctx, fastDeps(fake.api));
+    expect(result.errorCode).toBe("openhands_cancelled");
+    expect(fake.calls.some((call) => call.method === "interruptConversation")).toBe(true);
+  });
+
+  it("stops the conversation when a request fails after the prompt is sent", async () => {
+    const fake = createFake({ statuses: Array(10).fill("running") });
+    let polls = 0;
+    fake.api.searchEvents = async () => {
+      polls += 1;
+      if (polls > 1) throw new OpenHandsHttpError(500, "Internal Server Error", "boom");
+      return { items: [], next_page_id: null };
+    };
+    const result = await execute(makeCtx().ctx, fastDeps(fake.api));
+    expect(result.errorCode).toBe("openhands_request_failed");
+    expect(result.errorMessage).toContain("boom");
+    expect(fake.calls.some((call) => call.method === "interruptConversation")).toBe(true);
+  });
+
+  it("sends the selected Paperclip skills to OpenHands", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "openhands-skills-"));
+    const skillDir = path.join(root, "release-notes");
+    await fs.mkdir(skillDir);
+    await fs.writeFile(
+      path.join(skillDir, "SKILL.md"),
+      "---\nname: release-notes\ndescription: \"Write release notes\"\n---\n\n# Release notes\nUse the changelog.\n",
+    );
+    const fake = createFake();
+    const { ctx } = makeCtx({}, {
+      paperclipRuntimeSkills: [
+        { key: "acme/release-notes", runtimeName: "release-notes", source: skillDir },
+        { key: "acme/unused", runtimeName: "unused", source: path.join(root, "unused") },
+      ],
+      paperclipSkillSync: { desiredSkills: ["acme/release-notes"] },
+    });
+    const result = await execute(ctx, fastDeps(fake.api));
+    expect(result.exitCode).toBe(0);
+    const create = fake.calls.find((call) => call.method === "createConversation")!.args[0] as Record<string, any>;
+    expect(create.agent_launch_additions.skills).toEqual([
+      {
+        name: "release-notes",
+        content: "# Release notes\nUse the changelog.",
+        description: "Write release notes",
+        is_agentskills_format: true,
+        trigger: null,
+      },
+    ]);
+  });
+
+  it("refuses to start when a selected skill is missing", async () => {
+    const fake = createFake();
+    const { ctx } = makeCtx({}, {
+      paperclipRuntimeSkills: [
+        { key: "acme/gone", runtimeName: "gone", source: "", sourceStatus: "missing", missingDetail: "Skill gone was deleted." },
+      ],
+      paperclipSkillSync: { desiredSkills: ["acme/gone"] },
+    });
+    const result = await execute(ctx, fastDeps(fake.api));
+    expect(result.errorCode).toBe("openhands_skills_unavailable");
+    expect(result.errorMessage).toContain("Skill gone was deleted.");
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it("treats operator env values as secrets unless they are trivial", () => {
+    expect(isOperatorEnvSecret("GITHUB_PAT", "abcdefghijklmnop")).toBe(true);
+    expect(isOperatorEnvSecret("DATABASE_URL", "postgres://app:pw@db/app")).toBe(true);
+    expect(isOperatorEnvSecret("CUSTOM_VALUE", "some-opaque-string")).toBe(true);
+    expect(isOperatorEnvSecret("FEATURE_ENABLED", "true")).toBe(false);
+    expect(isOperatorEnvSecret("WORKERS", "4")).toBe(false);
+    expect(isOperatorEnvSecret("GIT_CONFIG_KEY_0", "http.extraheader")).toBe(false);
+    expect(isSensitiveEnv("PAPERCLIP_NOTE", "ghp_abcdefghijklmnopqrstuvwxyz")).toBe(true);
+    expect(isSensitiveEnv("SERVICE_PAT", "x")).toBe(true);
+    expect(isSensitiveEnv("PAPERCLIP_TASK_ID", "issue-9")).toBe(false);
   });
 });

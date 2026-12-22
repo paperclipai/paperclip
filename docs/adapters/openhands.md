@@ -3,7 +3,7 @@ title: OpenHands
 summary: Run the OpenHands agent through an OpenHands Agent Server
 ---
 
-The `openhands_agent_server` adapter runs the [OpenHands](https://github.com/OpenHands/software-agent-sdk) agent. Paperclip talks to an OpenHands Agent Server with the SDK's TypeScript client, `@openhands/typescript-client`. Each Paperclip agent session maps to one durable OpenHands conversation. Each heartbeat sends one message to that conversation and waits for the run to finish.
+The `openhands_agent_server` adapter runs the [OpenHands](https://github.com/OpenHands/software-agent-sdk) agent. Paperclip talks to an OpenHands Agent Server over its REST API. Each Paperclip agent session maps to one durable OpenHands conversation. Each heartbeat sends one message to that conversation and waits for the run to finish.
 
 ## When to Use
 
@@ -45,18 +45,27 @@ docker run -p 127.0.0.1:8000:8000 -e SESSION_API_KEY=change-me \
 | `env.OPENHANDS_SESSION_API_KEY` | secret | No | The server's `SESSION_API_KEY` |
 | `env.LLM_API_KEY` | secret | No | LLM provider key |
 | `env.LLM_BASE_URL` | string | No | Custom LLM base URL |
-| `env.*` | secret | No | Other values. The agent can use them as environment variables in its terminal. |
+| `env.*` | secret | No | Other values. Most become terminal environment variables. See [Secrets](#secrets). |
 
 ## How It Works
 
 1. On the first heartbeat, Paperclip creates a conversation with `POST /api/conversations`. Later heartbeats reuse it while the server URL and working directory stay the same.
-2. Paperclip sends the wake prompt with `POST /api/conversations/{id}/events` and `run: true`.
-3. Paperclip reads new events with bounded pages from `GET /api/conversations/{id}/events/search`, and it reads the run state from `GET /api/conversations/{id}`.
-4. When the run finishes, Paperclip reports the tokens and cost that this run added to the conversation's LLM metrics.
-5. On cancel or timeout, Paperclip interrupts the conversation. The conversation stays paused and can continue on the next heartbeat.
+2. Paperclip sends the selected Paperclip skills with the new conversation. The agent sees each skill's name and description, and it loads a skill when it needs it. A resumed conversation keeps the skills it started with.
+3. Paperclip sends the wake prompt with `POST /api/conversations/{id}/events` and `run: true`.
+4. Paperclip reads new events with bounded pages from `GET /api/conversations/{id}/events/search`, and it reads the run state from `GET /api/conversations/{id}`.
+5. When the run finishes, Paperclip reports the tokens and cost that this run added to the conversation's LLM metrics.
+6. On cancel, timeout, or a failed request after the prompt is sent, Paperclip interrupts the conversation and waits up to 15 seconds for the server to confirm. The conversation stays paused and can continue on the next heartbeat.
 
 ## Secrets
 
-The Paperclip run token (`PAPERCLIP_API_KEY`), other Paperclip credentials, and every `env.*` value go to the conversation as OpenHands secrets. OpenHands sets a secret in the terminal when a command refers to it by name, and it masks secret values in tool output. Non-secret Paperclip values, such as `PAPERCLIP_TASK_ID`, are listed in the prompt.
+The Paperclip run token (`PAPERCLIP_API_KEY`) and `env.*` values go to the conversation as OpenHands secrets. OpenHands sets a secret in the terminal when a command refers to it by name, and it masks secret values in tool output.
+
+Some values are not secrets, and OpenHands would mask them everywhere in the output. These values go in the prompt instead, and the agent exports them when it needs them:
+
+- Paperclip run values, such as `PAPERCLIP_TASK_ID` and `PAPERCLIP_API_URL`.
+- `env.*` values that are only `true`, `false`, `yes`, `no`, `on`, `off`, or a number.
+- `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `HOME`, `LANG`, `LC_ALL`, `NODE_ENV`, `PATH`, `SHELL`, `TERM`, `TMPDIR`, and `TZ`.
+
+A value that looks like a credential is always a secret. This includes `Authorization` headers, URLs with a password, private keys, and common token formats.
 
 Use a loopback address, a private network, or HTTPS for `serverUrl`, and set `SESSION_API_KEY` on any server that is not on loopback.

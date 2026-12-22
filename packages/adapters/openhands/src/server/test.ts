@@ -1,11 +1,10 @@
-import { ServerClient } from "@openhands/typescript-client/clients";
-import { isHttpError } from "@openhands/typescript-client/client/http-client";
 import type {
   AdapterEnvironmentCheck,
   AdapterEnvironmentTestContext,
   AdapterEnvironmentTestResult,
 } from "@paperclipai/adapter-utils";
 import { asString, parseObject } from "@paperclipai/adapter-utils/server-utils";
+import { createOpenHandsServerApi, isOpenHandsHttpError, type FetchLike } from "./api.js";
 import { LLM_API_KEY_ENV, SESSION_KEY_ENV } from "./constants.js";
 import { normalizeServerUrl } from "./execute.js";
 
@@ -16,6 +15,7 @@ export type OpenHandsServerProbe = {
 
 export type TestEnvironmentDeps = {
   createServerClient?: (options: { host: string; apiKey?: string }) => OpenHandsServerProbe;
+  fetch?: FetchLike;
 };
 
 function summarizeStatus(checks: AdapterEnvironmentCheck[]): AdapterEnvironmentTestResult["status"] {
@@ -105,7 +105,7 @@ export async function testEnvironment(
   if (serverUrl) {
     const apiKey = sessionApiKey && sessionApiKey !== "[secret]" ? sessionApiKey : undefined;
     const client = deps.createServerClient?.({ host: serverUrl, ...(apiKey ? { apiKey } : {}) }) ??
-      new ServerClient({ host: serverUrl, ...(apiKey ? { apiKey } : {}) });
+      createOpenHandsServerApi({ host: serverUrl, ...(apiKey ? { apiKey } : {}), ...(deps.fetch ? { fetch: deps.fetch } : {}) });
     try {
       await client.getHealth();
       const info = parseObject(await client.getServerInfo());
@@ -116,7 +116,7 @@ export async function testEnvironment(
         message: version ? `OpenHands Agent Server ${version} is reachable.` : "OpenHands Agent Server is reachable.",
       });
     } catch (err) {
-      const status = isHttpError(err) ? err.status : null;
+      const status = isOpenHandsHttpError(err) ? err.status : null;
       checks.push({
         code: status === 401 || status === 403 ? "openhands_server_auth_failed" : "openhands_server_unreachable",
         level: "error",

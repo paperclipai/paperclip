@@ -880,13 +880,18 @@ const cursorCloudAdapter: ServerAdapterModule = {
   getConfigSchema: getCursorCloudConfigSchema,
 };
 
+function openHandsNetworkDeps(): { fetch?: (url: string, init: RequestInit) => Promise<Response> } {
+  const network = gatewayAdapterNetwork();
+  return network ? { fetch: (url, init) => network.fetch(url, init) } : {};
+}
+
 const openHandsAdapter: ServerAdapterModule = {
   type: "openhands_agent_server",
   startsNoHostProcess: openHandsStartsNoHostProcess,
   needsNoManagedSandbox: true,
   runtimeToolDelivery: "invocation_context",
-  execute: (ctx) => openHandsExecute(ctx),
-  testEnvironment: (ctx) => openHandsTestEnvironment(ctx),
+  execute: (ctx) => openHandsExecute(ctx, openHandsNetworkDeps()),
+  testEnvironment: (ctx) => openHandsTestEnvironment(ctx, openHandsNetworkDeps()),
   sessionCodec: openHandsSessionCodec,
   sessionManagement: getAdapterSessionManagement("openhands_agent_server") ?? undefined,
   models: [],

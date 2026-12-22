@@ -33,7 +33,7 @@ Core fields:
 - instructionsFilePath (string, optional): agent instructions file prepended to the prompt.
 - promptTemplate (string, optional): heartbeat prompt template.
 - bootstrapPromptTemplate (string, optional): first-run-only bootstrap prompt template.
-- env.* (optional): other values are sent as conversation secrets. The agent can use them as environment variables in its terminal, and OpenHands masks their values in tool output.
+- env.* (optional): other values are sent as conversation secrets. The agent can use them as environment variables in its terminal, and OpenHands masks their values in tool output. Values that are only a boolean or a number, and GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n>, HOME, LANG, LC_ALL, NODE_ENV, PATH, SHELL, TERM, TMPDIR and TZ, go in the prompt instead.
 
 Runtime mapping:
 - Creates a conversation with POST /api/conversations, or resumes the stored one.

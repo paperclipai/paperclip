@@ -50,7 +50,6 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@openhands/typescript-client": "1.73.1",
     "@paperclipai/adapter-utils": "workspace:*",
     "picocolors": "^1.1.1"
   },

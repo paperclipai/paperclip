@@ -1,6 +1,13 @@
 import path from "node:path";
-import { ConversationClient } from "@openhands/typescript-client/clients";
-import { isHttpError } from "@openhands/typescript-client/client/http-client";
+import {
+  createOpenHandsApi,
+  isOpenHandsHttpError,
+  type ConversationInfoLike,
+  type FetchLike,
+  type OpenHandsConversationApi,
+  type RequestOptions,
+  type StaticSecret,
+} from "./api.js";
 import type {
   AdapterExecutionContext,
   AdapterExecutionResult,
@@ -47,36 +54,16 @@ import {
   type OpenHandsEvent,
 } from "./events.js";
 import { readSession, type OpenHandsSession } from "./session.js";
+import { readRuntimeSkills } from "./skills.js";
 import { diffUsage, readUsageSnapshot } from "./usage.js";
 
-type StaticSecret = { kind: "StaticSecret"; value: string; description?: string };
+export type { OpenHandsConversationApi } from "./api.js";
 
-type ConversationInfoLike = Record<string, unknown> & { id?: unknown; execution_status?: unknown };
-
-type EventPage = { items: OpenHandsEvent[]; next_page_id?: string | null };
-
-export type OpenHandsConversationApi = {
-  createConversation(payload: Record<string, unknown>): Promise<ConversationInfoLike>;
-  getConversation(conversationId: string): Promise<ConversationInfoLike>;
-  searchEvents(
-    conversationId: string,
-    options: {
-      page_id?: string;
-      limit?: number;
-      sort_order?: "TIMESTAMP" | "TIMESTAMP_DESC";
-      timestamp__gte?: string;
-    },
-  ): Promise<EventPage>;
-  sendEvent(conversationId: string, event: object, options?: { run?: boolean }): Promise<void>;
-  pauseConversation(conversationId: string): Promise<unknown>;
-  interruptConversation(conversationId: string): Promise<unknown>;
-  updateSecrets(conversationId: string, request: { secrets: Record<string, StaticSecret> }): Promise<unknown>;
-};
-
-export type OpenHandsClientFactory = (options: { host: string; apiKey?: string }) => OpenHandsConversationApi;
+export type OpenHandsClientFactory = (options: { host: string; apiKey?: string; fetch?: FetchLike }) => OpenHandsConversationApi;
 
 export type ExecuteDeps = {
   createClient?: OpenHandsClientFactory;
+  fetch?: FetchLike;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   now?: () => number;
 };
@@ -89,8 +76,8 @@ type RunOutcome =
 const ACTIVE_STATUSES = new Set(["running", "waiting_for_confirmation"]);
 const TERMINAL_STATUSES = new Set(["finished", "error", "stuck", "paused", "idle"]);
 
-function defaultClientFactory(options: { host: string; apiKey?: string }): OpenHandsConversationApi {
-  return new ConversationClient(options) as unknown as OpenHandsConversationApi;
+function defaultClientFactory(options: { host: string; apiKey?: string; fetch?: FetchLike }): OpenHandsConversationApi {
+  return createOpenHandsApi(options);
 }
 
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -146,7 +133,7 @@ function providerFromModel(model: string | null): string {
 }
 
 function formatError(err: unknown): string {
-  if (isHttpError(err)) {
+  if (isOpenHandsHttpError(err)) {
     return err.detail ? `HTTP ${err.status}: ${err.detail}` : err.message;
   }
   if (err instanceof Error && err.message.trim().length > 0) return err.message.trim();
@@ -154,7 +141,7 @@ function formatError(err: unknown): string {
 }
 
 function isNotFound(err: unknown): boolean {
-  return isHttpError(err) && err.status === 404;
+  return isOpenHandsHttpError(err) && err.status === 404;
 }
 
 function createRedactor(secrets: string[]): (text: string) => string {
@@ -204,19 +191,44 @@ export function buildPaperclipRuntimeEnv(
   return Object.fromEntries(Object.entries(env).filter(([, value]) => value.length > 0));
 }
 
-const SENSITIVE_ENV_KEY = /(^|_)(KEY|TOKEN|SECRET|PASSWORD|CREDENTIALS?)(_|$)/i;
+const SENSITIVE_ENV_KEY =
+  /(^|_)(KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|PASS|PAT|AUTH|CREDENTIALS?|PRIVATE|COOKIE|DSN)(_|$)/i;
+const SENSITIVE_ENV_VALUE = new RegExp(
+  [
+    "authorization:",
+    "bearer\\s",
+    "basic\\s",
+    ":\\/\\/[^/\\s:@]+:[^/\\s@]+@",
+    "-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    "\\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}",
+    "\\bgithub_pat_[A-Za-z0-9_]{20,}",
+    "\\bglpat-[A-Za-z0-9_-]{20,}",
+    "\\bxox[abpors]-[A-Za-z0-9-]{10,}",
+    "\\bsk-[A-Za-z0-9_-]{20,}",
+    "\\bAKIA[0-9A-Z]{16}\\b",
+    "\\bAIza[0-9A-Za-z_-]{30,}",
+    "\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.",
+  ].join("|"),
+  "i",
+);
+const NON_SECRET_ENV_KEYS = new Set(["GIT_CONFIG_COUNT", "HOME", "LANG", "LC_ALL", "NODE_ENV", "PATH", "SHELL", "TERM", "TMPDIR", "TZ"]);
 const NON_SECRET_ENV_KEY = /^GIT_CONFIG_KEY_\d+$/;
-const SENSITIVE_ENV_VALUE = /(authorization:|bearer\s|basic\s|:\/\/[^/\s:@]+:[^/\s@]+@)/i;
+const TRIVIAL_ENV_VALUE = /^(true|false|yes|no|on|off|-?\d{1,9}(\.\d+)?)$/i;
 
 export function isSensitiveEnv(key: string, value: string): boolean {
   if (SENSITIVE_ENV_VALUE.test(value)) return true;
-  if (NON_SECRET_ENV_KEY.test(key)) return false;
+  if (NON_SECRET_ENV_KEYS.has(key) || NON_SECRET_ENV_KEY.test(key)) return false;
   return SENSITIVE_ENV_KEY.test(key);
+}
+
+export function isOperatorEnvSecret(key: string, value: string): boolean {
+  if (SENSITIVE_ENV_VALUE.test(value)) return true;
+  if (NON_SECRET_ENV_KEYS.has(key) || NON_SECRET_ENV_KEY.test(key)) return false;
+  return !TRIVIAL_ENV_VALUE.test(value.trim());
 }
 
 export function renderRuntimeNote(paperclipValues: Record<string, string>, secretNames: string[]): string {
   const values = Object.entries(paperclipValues)
-    .filter(([key, value]) => !isSensitiveEnv(key, value))
     .sort(([a], [b]) => a.localeCompare(b));
   const lines = [
     "Runtime values for this run:",
@@ -321,8 +333,8 @@ class EventTail {
     private readonly conversationId: string,
   ) {}
 
-  async seedFromTail(): Promise<void> {
-    const page = await this.api.searchEvents(this.conversationId, { limit: 1, sort_order: "TIMESTAMP_DESC" });
+  async seedFromTail(options: RequestOptions = {}): Promise<void> {
+    const page = await this.api.searchEvents(this.conversationId, { limit: 1, sort_order: "TIMESTAMP_DESC" }, options);
     const last = page.items[0];
     if (last && typeof last.timestamp === "string") {
       this.cursor = last.timestamp;
@@ -330,7 +342,7 @@ class EventTail {
     }
   }
 
-  async drain(): Promise<OpenHandsEvent[]> {
+  async drain(options: RequestOptions = {}): Promise<OpenHandsEvent[]> {
     const fresh: OpenHandsEvent[] = [];
     let pageId: string | undefined;
     for (let pageCount = 0; pageCount < MAX_EVENT_PAGES_PER_POLL; pageCount += 1) {
@@ -339,7 +351,7 @@ class EventTail {
         sort_order: "TIMESTAMP",
         ...(this.cursor ? { timestamp__gte: this.cursor } : {}),
         ...(pageId ? { page_id: pageId } : {}),
-      });
+      }, options);
       for (const event of page.items) {
         const id = typeof event.id === "string" ? event.id : null;
         const timestamp = typeof event.timestamp === "string" ? event.timestamp : null;
@@ -366,6 +378,7 @@ export async function execute(
   const createClient = deps.createClient ?? defaultClientFactory;
   const sleep = deps.sleep ?? defaultSleep;
   const now = deps.now ?? Date.now;
+  const executeStartedAt = now();
 
   const serverUrlValue = asString(config.serverUrl ?? config.url, "").trim();
   if (!serverUrlValue) {
@@ -408,8 +421,8 @@ export async function execute(
       !key.startsWith("PAPERCLIP_") &&
       !isForbiddenConfigEnvKey(key),
   );
-  const passthroughSecrets = Object.fromEntries(passthroughEnv.filter(([key, value]) => isSensitiveEnv(key, value)));
-  const passthroughValues = Object.fromEntries(passthroughEnv.filter(([key, value]) => !isSensitiveEnv(key, value)));
+  const passthroughSecrets = Object.fromEntries(passthroughEnv.filter(([key, value]) => isOperatorEnvSecret(key, value)));
+  const passthroughValues = Object.fromEntries(passthroughEnv.filter(([key, value]) => !isOperatorEnvSecret(key, value)));
   const paperclipSecrets = Object.fromEntries(
     Object.entries(paperclipEnv).filter(([key, value]) => isSensitiveEnv(key, value)),
   );
@@ -438,7 +451,65 @@ export async function execute(
     );
   }
 
-  const api = createClient({ host: serverUrl, ...(sessionApiKey ? { apiKey: sessionApiKey } : {}) });
+  const runtimeSkills = await readRuntimeSkills(config);
+  if (!runtimeSkills.ok) {
+    await onLog("stderr", `${LOG_PREFIX} Cannot start without the selected Paperclip skills: ${runtimeSkills.reason}\n`);
+    return failure("openhands_skills_unavailable", `OpenHands cannot start: ${runtimeSkills.reason}`, {
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    });
+  }
+
+  await ctx.onCancellationReady?.();
+  if (ctx.signal?.aborted) {
+    return failure("openhands_cancelled", "The run was cancelled before OpenHands started.", {
+      signal: "SIGTERM",
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    });
+  }
+
+  const api = createClient({
+    host: serverUrl,
+    ...(sessionApiKey ? { apiKey: sessionApiKey } : {}),
+    ...(deps.fetch ? { fetch: deps.fetch } : {}),
+  });
+  const deadline = timeoutSec > 0 ? executeStartedAt + timeoutSec * 1000 : null;
+  const runRequest = (): RequestOptions => {
+    const signals: AbortSignal[] = [];
+    if (ctx.signal) signals.push(ctx.signal);
+    if (deadline !== null) signals.push(AbortSignal.timeout(Math.max(1, deadline - now())));
+    return signals.length > 0 ? { signal: AbortSignal.any(signals) } : {};
+  };
+  const stopRequest = (until: number): RequestOptions => ({
+    signal: AbortSignal.timeout(Math.max(1000, until - now())),
+  });
+  let promptSent = false;
+
+  const stopConversation = async (id: string): Promise<boolean> => {
+    const stopDeadline = now() + STOP_GRACE_MS;
+    try {
+      await api.interruptConversation(id, stopRequest(stopDeadline));
+    } catch (err) {
+      if (!isNotFound(err)) {
+        await onLog("stderr", `${LOG_PREFIX} Failed to interrupt conversation: ${redact(formatError(err))}\n`);
+      }
+      try {
+        await api.pauseConversation(id, stopRequest(stopDeadline));
+      } catch (pauseErr) {
+        await onLog("stderr", `${LOG_PREFIX} Failed to pause conversation: ${redact(formatError(pauseErr))}\n`);
+      }
+    }
+    while (now() < stopDeadline) {
+      try {
+        const conversation = await api.getConversation(id, stopRequest(stopDeadline));
+        if (!ACTIVE_STATUSES.has(asString(conversation.execution_status, ""))) return true;
+      } catch (err) {
+        await onLog("stderr", `${LOG_PREFIX} Failed to confirm the stop: ${redact(formatError(err))}\n`);
+      }
+      await sleep(pollIntervalMs);
+    }
+    await onLog("stderr", `${LOG_PREFIX} OpenHands did not confirm the stop within ${STOP_GRACE_MS / 1000}s.\n`);
+    return false;
+  };
 
   let conversationId: string | null = null;
   let resumed = false;
@@ -447,7 +518,7 @@ export async function execute(
     onDispatch?.();
     if (canResume && storedSession) {
       try {
-        await api.getConversation(storedSession.conversationId);
+        await api.getConversation(storedSession.conversationId, runRequest());
         conversationId = storedSession.conversationId;
         resumed = true;
       } catch (err) {
@@ -553,14 +624,15 @@ export async function execute(
         max_iterations: maxIterations,
         ...(maxBudgetUsd > 0 ? { max_budget_per_run: maxBudgetUsd } : {}),
         ...(Object.keys(secrets).length > 0 ? { secrets: toStaticSecrets(secrets) } : {}),
+        ...(runtimeSkills.skills.length > 0 ? { agent_launch_additions: { skills: runtimeSkills.skills } } : {}),
         tags: { paperclipagent: agent.id.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 64) || "agent" },
-      });
+      }, runRequest());
       conversationId = trimNullable(created.id);
       if (!conversationId) {
         return failure("openhands_protocol_error", "The Agent Server did not return a conversation id.");
       }
     } else if (conversationId && Object.keys(secrets).length > 0) {
-      await api.updateSecrets(conversationId, { secrets: toStaticSecrets(secrets) });
+      await api.updateSecrets(conversationId, { secrets: toStaticSecrets(secrets) }, runRequest());
     }
 
     const activeConversationId = conversationId as string;
@@ -575,14 +647,23 @@ export async function execute(
       `${EVENT_LOG_PREFIX} ${JSON.stringify({ kind: "PaperclipInit", conversationId: activeConversationId, model: model ?? agentProfileId ?? "", resumed })}\n`,
     );
 
-    const tail = new EventTail(api, activeConversationId);
-    if (resumed) await tail.seedFromTail();
-    const before = readUsageSnapshot(await api.getConversation(activeConversationId));
+    if (resumed && runtimeSkills.skills.length > 0) {
+      await onLog(
+        "stdout",
+        `${LOG_PREFIX} Resumed conversations keep the skills they started with. Reset the session to load changed skills.\n`,
+      );
+    }
 
+    const tail = new EventTail(api, activeConversationId);
+    if (resumed) await tail.seedFromTail(runRequest());
+    const before = readUsageSnapshot(await api.getConversation(activeConversationId, runRequest()));
+
+    promptSent = true;
     await api.sendEvent(
       activeConversationId,
       { role: "user", content: [{ type: "text", text: prompt }] },
       { run: true },
+      runRequest(),
     );
 
     const agentMessages: string[] = [];
@@ -600,7 +681,6 @@ export async function execute(
     };
 
     const startedAt = now();
-    const deadline = timeoutSec > 0 ? startedAt + timeoutSec * 1000 : null;
     let sawRun = false;
     let outcome: RunOutcome | null = null;
     while (!outcome) {
@@ -612,10 +692,24 @@ export async function execute(
         outcome = { kind: "timeout" };
         break;
       }
-      const fresh = await tail.drain();
+      let fresh: OpenHandsEvent[];
+      let conversation: ConversationInfoLike;
+      try {
+        fresh = await tail.drain(runRequest());
+        conversation = await api.getConversation(activeConversationId, runRequest());
+      } catch (err) {
+        if (ctx.signal?.aborted) {
+          outcome = { kind: "cancelled" };
+          break;
+        }
+        if (deadline !== null && now() >= deadline) {
+          outcome = { kind: "timeout" };
+          break;
+        }
+        throw err;
+      }
       if (fresh.some((event) => event.source === "agent")) sawRun = true;
       await emitEvents(fresh);
-      const conversation = await api.getConversation(activeConversationId);
       const status = asString(conversation.execution_status, "");
       if (ACTIVE_STATUSES.has(status)) sawRun = true;
       const startGraceOver = now() - startedAt >= START_GRACE_MS;
@@ -626,29 +720,14 @@ export async function execute(
       await sleep(pollIntervalMs, ctx.signal);
     }
 
+    let stopConfirmed = true;
     if (outcome.kind !== "terminal") {
-      try {
-        await api.interruptConversation(activeConversationId);
-      } catch (err) {
-        if (!isNotFound(err)) {
-          await onLog("stderr", `${LOG_PREFIX} Failed to interrupt conversation: ${redact(formatError(err))}\n`);
-        }
-        try {
-          await api.pauseConversation(activeConversationId);
-        } catch (pauseErr) {
-          await onLog("stderr", `${LOG_PREFIX} Failed to pause conversation: ${redact(formatError(pauseErr))}\n`);
-        }
-      }
-      const stopDeadline = now() + STOP_GRACE_MS;
-      while (now() < stopDeadline) {
-        const conversation = await api.getConversation(activeConversationId);
-        if (!ACTIVE_STATUSES.has(asString(conversation.execution_status, ""))) break;
-        await sleep(pollIntervalMs);
-      }
+      stopConfirmed = await stopConversation(activeConversationId);
     }
 
-    await emitEvents(await tail.drain());
-    const finalConversation = await api.getConversation(activeConversationId);
+    const finishBy = now() + STOP_GRACE_MS;
+    await emitEvents(await tail.drain(stopRequest(finishBy)));
+    const finalConversation = await api.getConversation(activeConversationId, stopRequest(finishBy));
     const finalStatus = asString(finalConversation.execution_status, "unknown");
     const runUsage = diffUsage(before, readUsageSnapshot(finalConversation));
     const reportedModel = runUsage.model ?? model;
@@ -691,7 +770,9 @@ export async function execute(
         signal: null,
         timedOut: true,
         errorCode: "openhands_timeout",
-        errorMessage: `OpenHands run timed out after ${timeoutSec}s; the conversation was paused.`,
+        errorMessage: stopConfirmed
+          ? `OpenHands run timed out after ${timeoutSec}s; the conversation was paused.`
+          : `OpenHands run timed out after ${timeoutSec}s; the Agent Server did not confirm the stop.`,
         ...accounting,
         ...sessionResult,
         resultJson,
@@ -704,7 +785,9 @@ export async function execute(
         signal: "SIGTERM",
         timedOut: false,
         errorCode: "openhands_cancelled",
-        errorMessage: "The run was cancelled; the OpenHands conversation was paused.",
+        errorMessage: stopConfirmed
+          ? "The run was cancelled; the OpenHands conversation was paused."
+          : "The run was cancelled; the Agent Server did not confirm the stop.",
         ...accounting,
         ...sessionResult,
         resultJson,
@@ -742,14 +825,36 @@ export async function execute(
       clearSession: false,
     };
   } catch (err) {
-    const message = redact(formatError(err));
-    await onLog("stderr", `${LOG_PREFIX} ${message}\n`);
+    const cancelled = Boolean(ctx.signal?.aborted);
+    const timedOut = !cancelled && deadline !== null && now() >= deadline;
+    const message = cancelled
+      ? "The run was cancelled."
+      : timedOut
+        ? `OpenHands run timed out after ${timeoutSec}s.`
+        : redact(formatError(err));
+    if (!cancelled && !timedOut) await onLog("stderr", `${LOG_PREFIX} ${message}\n`);
+    let stopConfirmed = true;
+    if (promptSent && conversationId) {
+      stopConfirmed = await stopConversation(conversationId);
+    }
+    const stopNote = promptSent && conversationId
+      ? stopConfirmed
+        ? " The OpenHands conversation was stopped."
+        : " The Agent Server did not confirm the stop."
+      : "";
     return failure(
-      isHttpError(err) && (err.status === 401 || err.status === 403)
-        ? "openhands_auth_failed"
-        : "openhands_request_failed",
-      message,
+      cancelled
+        ? "openhands_cancelled"
+        : timedOut
+          ? "openhands_timeout"
+          : isOpenHandsHttpError(err) && (err.status === 401 || err.status === 403)
+            ? "openhands_auth_failed"
+            : "openhands_request_failed",
+      `${message}${stopNote}`,
       {
+        ...(cancelled ? { signal: "SIGTERM" } : {}),
+        ...(timedOut ? { timedOut: true } : {}),
+        ...(promptSent ? {} : { executionRecovery: { kind: "bootstrap" as const, providerWorkStarted: false as const } }),
         ...(conversationId
           ? {
               sessionId: conversationId,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { HttpError } from "@openhands/typescript-client/client/http-client";
+import { OpenHandsHttpError } from "./api.js";
 import type { AdapterEnvironmentTestContext } from "@paperclipai/adapter-utils";
 import { testEnvironment } from "./test.js";
 
@@ -48,7 +48,7 @@ describe("openhands testEnvironment", () => {
         createServerClient: () => ({
           getHealth: async () => ({ status: "ok" }),
           getServerInfo: async () => {
-            throw new HttpError(401, "Unauthorized");
+            throw new OpenHandsHttpError(401, "Unauthorized", null);
           },
         }),
       },
