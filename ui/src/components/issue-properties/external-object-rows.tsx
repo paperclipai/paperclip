@@ -44,9 +44,9 @@ function externalObjectRowLabel(group: IssueExternalObjectGroup): ReactNode {
   const displayKey = externalObjectRowDisplayKey(group);
   const Icon = externalObjectIconForKey(pill.iconKey);
   return (
-    <span className="inline-flex min-w-0 items-start gap-1" title={displayKey}>
+    <span className="flex min-w-0 max-w-full items-start gap-1" title={displayKey}>
       {Icon ? <Icon aria-hidden="true" className="h-3.5 w-3.5 shrink-0 mt-0.5" /> : null}
-      <span className={cn("truncate", ANALYTICS_MASK_CLASS)}>{displayKey}</span>
+      <span className={cn("min-w-0 truncate", ANALYTICS_MASK_CLASS)}>{displayKey}</span>
     </span>
   );
 }

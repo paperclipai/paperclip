@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act } from "react";
+import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -459,5 +459,38 @@ describe("IssueProperties lazy query gating", () => {
     await flush();
     await setSearchInput("blocker");
     expect(vi.mocked(issuesApi.list).mock.calls.filter((call) => call[1]?.q === "blocker")).toHaveLength(1);
+  });
+});
+
+describe("IssueProperties external object rows", () => {
+  it("lets a long row label shrink to the label column and truncate", async () => {
+    const externalObject = {
+      group: { object: { id: "object-1" } },
+      sourceLabels: [],
+      pill: {
+        providerKey: "github",
+        objectType: "pull_request",
+        displayKey: "GitHub Pull Request",
+        iconKey: "github",
+        statusCategory: "unknown",
+        liveness: "fresh",
+      },
+    } as unknown as NonNullable<ComponentProps<typeof IssueProperties>["externalObjects"]>[number];
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <IssueProperties issue={makeIssue()} onUpdate={vi.fn()} externalObjects={[externalObject]} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    const label = container.querySelector('[title="GitHub Pull Request"]');
+    expect(label?.classList).toContain("flex");
+    expect(label?.classList).toContain("max-w-full");
+    expect(label?.querySelector("span")?.classList).toContain("min-w-0");
   });
 });
