@@ -1,7 +1,5 @@
 import { isAbsolute, join, resolve } from "node:path";
 
-/** Host folders that every provider sandbox on the Runner opens, whichever harness runs. */
-
 /** Absolute paths other than the filesystem root, normalized. */
 export function absoluteRoots(paths: readonly unknown[]): string[] {
   return paths.filter((path): path is string => typeof path === "string" && isAbsolute(path) && resolve(path) !== "/")

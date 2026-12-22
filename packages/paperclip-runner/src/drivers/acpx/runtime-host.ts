@@ -881,9 +881,7 @@ export class AcpxRuntimeHost {
       if (claudeSandboxRequired(options.agent, options.environment)) {
         admissionStage = "sandbox";
         const environment = options.environment ?? process.env;
-        const hostHome = usesPreconfiguredHome(environment) ? environment.HOME : undefined;
-        const preparedHome = preparedHarnessHome(environment, options.agent);
-        const runtimeContext = options.runtimeContext ?? null;
+        const runtimeContext = options.runtimeContext;
         command = withClaudeSandbox(command, await (dependencies.openClaudeSandbox ?? openClaudeSandbox)({
           environment,
           readOnly: options.providerPolicy?.readOnly === true,
@@ -891,14 +889,14 @@ export class AcpxRuntimeHost {
           writablePaths: [
             sandbox.root, sandbox.stateDirectory, sandbox.homeDirectory,
             sandbox.configDirectory, sandbox.dataDirectory, sandbox.cacheDirectory, sandbox.agentHomeDirectory,
-            ...(sandbox.harnessStateRoot ? [sandbox.harnessStateRoot] : []),
+            sandbox.harnessStateRoot,
             // As Codex does, a host or prepared home stays writable for the provider.
-            ...(hostHome ? [hostHome] : []), ...(preparedHome ? [preparedHome] : []),
-            ...(runtimeContext?.instructions?.workingCopy ? [runtimeContext.instructions.workingCopy.rootPath] : []),
+            preconfigured ? environment.HOME : undefined, preparedHome,
+            runtimeContext?.instructions?.workingCopy?.rootPath,
           ],
           readablePaths: [
             ...trustedRuntimeReadOnlyRoots(environment),
-            ...(runtimeContext?.instructions?.bundle ? [runtimeContext.instructions.bundle.rootPath] : []),
+            runtimeContext?.instructions?.bundle?.rootPath,
             ...(runtimeContext?.skills ?? []).map((skill) => skill.bundle.rootPath),
           ],
         }));

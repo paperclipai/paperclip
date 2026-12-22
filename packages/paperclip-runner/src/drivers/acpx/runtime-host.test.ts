@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, type ChildProcess } from "node:child_process";
 import { createPiLaunchSpec } from "./pi-acp-runtime.js";
 import { createCopilotToolEvidence } from "./copilot-tool-evidence.js";
 import { readNativeSemanticReceipt, type SemanticToolResult } from "../semantic-tool-receipt.js";
@@ -2936,8 +2936,9 @@ async function hostFixture() {
         }),
         // The real sandbox is covered by the installation-integrity tests, where bubblewrap is available.
         openClaudeSandbox: async () => {
-          const launch = { command: "/usr/bin/bwrap", args: () => [], runtime: (executable: string) => executable, release: () => undefined };
-          return { command: launch.command, args: launch.args, launch: () => launch, close: async () => undefined };
+          const launch = { command: "/usr/bin/bwrap", args: () => [], runtime: (executable: string) => executable,
+            kill: (child: ChildProcess) => child.kill.bind(child), release: () => undefined };
+          return { launch: () => launch, close: async () => undefined };
         },
         retainAdmissionCleanup: trackAdmissionCleanup,
         reportRetainedCleanupFailure:

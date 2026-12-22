@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
-import os from "node:os";
+import os, { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
 import { CERTIFICATE_ENVIRONMENT_KEYS } from "../../configured-environment.js";
 import { absoluteRoots, gitFilesystemRoots, usesExternalRunnerSandbox } from "../../sandbox-roots.js";
@@ -24,6 +24,9 @@ const SANDBOX_FLAGS = ["--die-with-parent", "--new-session", "--unshare-all", "-
 export function claudeSandboxRequired(agent: string, environment: NodeJS.ProcessEnv | undefined): boolean {
   return agent === "claude" && process.platform === "linux" && !usesExternalRunnerSandbox(environment ?? {});
 }
+
+/** Bubblewrap forwards no signals, so the bridge passes these on to the guardian. */
+const FORWARDED_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"] as const;
 
 // Reopens inherited host directory descriptors inside the sandbox, so /proc/<pid>/fd
 // cannot reach host directories, then starts Claude.
@@ -50,38 +53,46 @@ for (let fd = 3; fd < stdio.length; fd++) {
   if (!hostDirectories.includes(fd)) { try { fs.closeSync(fd); } catch {} }
 }
 // Bubblewrap forwards no signals, so the Runner signals this bridge, which passes them on.
-const forwarded = ["SIGTERM", "SIGINT", "SIGHUP"];
+const forwarded = ${JSON.stringify(FORWARDED_SIGNALS)};
 for (const signal of forwarded) process.on(signal, () => { try { child.kill(signal); } catch {} });
 child.on("exit", (code, signal) => {
   for (const name of forwarded) process.removeAllListeners(name);
   if (signal) process.kill(process.pid, signal); else process.exit(code ?? 1);
 });`;
 
-function bindArgs(flag: "--ro-bind" | "--bind", paths: readonly string[]): string[] {
-  return [...new Set(paths)].filter((path) => existsSync(path)).flatMap((path) => [flag, path, path]);
+function realOrSelf(path: string): string {
+  try { return realpathSync(path); } catch { return path; }
 }
 
 /**
  * Binds parents before children, so each folder keeps its own mode whatever its
- * parent's is. A folder listed both ways is writable.
+ * parent's is. A folder listed both ways is writable. A read-only folder is bound
+ * read-only again under every writable folder it can be reached through.
  */
-function nestedBindArgs(read: readonly string[], write: readonly string[]): string[] {
+function nestedBindArgs(read: readonly unknown[], write: readonly unknown[]): string[] {
   const modes = new Map<string, "--ro-bind" | "--bind">();
-  for (const path of read) modes.set(path, "--ro-bind");
-  for (const path of write) modes.set(path, "--bind");
+  for (const path of absoluteRoots(read)) modes.set(path, "--ro-bind");
+  for (const path of absoluteRoots(write)) modes.set(path, "--bind");
+  const writable = [...modes].filter(([, flag]) => flag === "--bind").map(([path]) => [path, realOrSelf(path)] as const);
+  for (const [path, flag] of [...modes]) {
+    if (flag !== "--ro-bind") continue;
+    const real = realOrSelf(path);
+    for (const [alias, target] of writable) {
+      const dest = real.startsWith(`${target}/`) ? alias + real.slice(target.length) : undefined;
+      if (dest !== undefined && !modes.has(dest)) modes.set(dest, "--ro-bind");
+    }
+  }
   return [...modes].filter(([path]) => existsSync(path))
     .sort(([a], [b]) => a.split("/").length - b.split("/").length)
     .flatMap(([path, flag]) => [flag, path, path]);
 }
 
 function withTargets(paths: readonly string[]): string[] {
-  return paths.flatMap((path) => {
-    try { return [path, realpathSync(path)]; } catch { return [path]; }
-  });
+  return paths.flatMap((path) => [path, realOrSelf(path)]);
 }
 
 /** The folders a sandboxed Claude may read and write, beyond the run's own directories. */
-function claudeSandboxEnvironmentRoots(environment: NodeJS.ProcessEnv, readOnly: boolean): { read: string[]; write: string[] } {
+function claudeSandboxEnvironmentRoots(environment: NodeJS.ProcessEnv, readOnly: boolean): { read: string[]; write: unknown[] } {
   const git = gitFilesystemRoots(environment);
   // A read-only task starts no stdio MCP servers, and reads Git metadata without changing it.
   const mcp = readOnly ? [] : stdioMcpLaunchBindings(environment);
@@ -93,19 +104,25 @@ function claudeSandboxEnvironmentRoots(environment: NodeJS.ProcessEnv, readOnly:
       // Claude starts the assigned stdio MCP servers through the proxy, inside the sandbox.
       ...mcp.map((binding) => dirname(binding.command)),
     ])),
-    write: absoluteRoots([
+    write: [
       ...(readOnly ? [] : git.write),
       environment.PAPERCLIP_GITHUB_BROKER_TOKEN ? environment.GH_CONFIG_DIR : undefined,
       // The proxy locks each MCP server's socket with a file beside it.
       ...mcp.map((binding) => dirname(binding.serialResource)),
-    ]),
+    ],
   };
+}
+
+/** Arguments every sandbox starts with, before its own folders. */
+function baseArgs(): string[] {
+  return [...SANDBOX_FLAGS, ...SYSTEM_READ_PATHS.filter((path) => existsSync(path)).flatMap((path) => ["--ro-bind", path, path]),
+    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"];
 }
 
 async function probeSandbox(): Promise<string | null> {
   if (!existsSync(BWRAP_PATH)) return "Claude on the Paperclip Runner requires bubblewrap (/usr/bin/bwrap) on Linux";
   const probe = await new Promise<{ status: number | null; stderr: string; error?: Error }>((resolve) => {
-    const child = spawn(BWRAP_PATH, [...SANDBOX_FLAGS, ...bindArgs("--ro-bind", SYSTEM_READ_PATHS), "--", "/usr/bin/true"],
+    const child = spawn(BWRAP_PATH, [...baseArgs(), "--", "/usr/bin/true"],
       { stdio: ["ignore", "ignore", "pipe"], timeout: 10_000 });
     let stderr = "";
     child.stderr.on("data", (chunk) => { stderr += chunk; });
@@ -137,7 +154,7 @@ export async function claudeSandboxAvailable(): Promise<boolean> {
 /** One launch inside the sandbox; `release` removes its runtime copy once its process has exited. */
 type ClaudeSandboxLaunch = VerifiedAcpxSandboxLaunch & { release(child: ChildProcess | null): void };
 
-type ClaudeSandbox = Omit<VerifiedAcpxSandboxLaunch, "runtime"> & {
+type ClaudeSandbox = {
   launch(): ClaudeSandboxLaunch;
   close(): Promise<void>;
 };
@@ -146,8 +163,9 @@ export async function openClaudeSandbox(input: {
   environment: NodeJS.ProcessEnv;
   /** Writable unless the task is read-only. */
   workspacePath?: string;
-  writablePaths: readonly string[];
-  readablePaths?: readonly string[];
+  /** Absolute paths; anything else is left out. */
+  writablePaths: readonly (string | null | undefined)[];
+  readablePaths?: readonly (string | null | undefined)[];
   /** Whether the task may only read its workspace and Git metadata. */
   readOnly?: boolean;
 }): Promise<ClaudeSandbox> {
@@ -158,26 +176,21 @@ export async function openClaudeSandbox(input: {
   const workspace = input.workspacePath === undefined ? [] : [input.workspacePath];
   const read = [...roots.read, ...(input.readablePaths ?? []), ...(readOnly ? workspace : [])];
   const write = [...input.writablePaths, ...roots.write, ...(readOnly ? [] : workspace)];
-  const baseArgs = [
-    ...SANDBOX_FLAGS,
-    ...bindArgs("--ro-bind", SYSTEM_READ_PATHS),
-    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-  ];
+  const base = baseArgs();
   const directory = await mkdtemp(join(os.tmpdir(), "paperclip-claude-sandbox-"));
   const runtimeDirectory = join(directory, "runtime");
   let launches = 0;
   const args = (fdCount: number, readablePaths: readonly string[], runtimeExecutable: string) => [
-    ...baseArgs, ...nestedBindArgs([...read, ...readablePaths, dirname(runtimeExecutable)], write),
+    ...base, ...nestedBindArgs([...read, ...readablePaths, dirname(runtimeExecutable)], write),
     "--", runtimeExecutable, "-e", BRIDGE_SOURCE, String(fdCount),
   ];
   return {
-    command: BWRAP_PATH,
-    args,
     launch() {
       let copy: string | undefined;
       return {
         command: BWRAP_PATH,
         args,
+        kill: sandboxedKill,
         runtime(executable, sourceFd) {
           if (sourceFd === null) return realpathSync(executable);
           // The verified runtime is a sealed memfd, which bubblewrap cannot execute on Ubuntu,
@@ -197,6 +210,66 @@ export async function openClaudeSandbox(input: {
       };
     },
     close: () => rm(directory, { recursive: true, force: true }),
+  };
+}
+
+/** Host PIDs below a process, from the kernel's per-thread child lists. */
+export function processDescendants(pid: number): number[] {
+  const found: number[] = [];
+  const visit = (parent: number) => {
+    let tasks: string[] = [];
+    try { tasks = readdirSync(`/proc/${parent}/task`); } catch { return; }
+    for (const task of tasks) {
+      let children = "";
+      try { children = readFileSync(`/proc/${parent}/task/${task}/children`, "utf8"); } catch { continue; }
+      for (const child of children.split(" ").filter(Boolean).map(Number)) {
+        found.push(child);
+        visit(child);
+      }
+    }
+  };
+  visit(pid);
+  return found;
+}
+
+/** The sandbox bridge: the first process below bubblewrap that bubblewrap did not start for itself. */
+function sandboxBridgePid(pid: number): number | null {
+  for (const descendant of processDescendants(pid)) {
+    try {
+      if (readFileSync(`/proc/${descendant}/comm`, "utf8").trim() !== "bwrap") return descendant;
+    } catch { /* Already exited. */ }
+  }
+  return null;
+}
+
+const { SIGCONT } = osConstants.signals;
+const SANDBOX_FORWARDED_SIGNALS = new Set<number>(FORWARDED_SIGNALS.map((signal) => osConstants.signals[signal]));
+
+/**
+ * Bubblewrap forwards no signals. Stop signals go to the sandbox bridge, which
+ * passes them to the guardian, and SIGCONT resumes every process inside.
+ */
+function sandboxedKill(child: ChildProcess): ChildProcess["kill"] {
+  const kill = child.kill.bind(child);
+  return (signal?: NodeJS.Signals | number): boolean => {
+    const pid = child.pid;
+    const requested = typeof signal === "number" ? signal : osConstants.signals[signal ?? "SIGTERM"];
+    if (pid !== undefined && SANDBOX_FORWARDED_SIGNALS.has(requested)) {
+      const bridge = sandboxBridgePid(pid);
+      if (bridge !== null) {
+        try {
+          process.kill(bridge, requested);
+          return true;
+        } catch { /* The bridge exited: signal bubblewrap instead. */ }
+      }
+    }
+    const sent = kill(signal);
+    if (requested === SIGCONT && pid !== undefined) {
+      for (const descendant of processDescendants(pid)) {
+        try { process.kill(descendant, "SIGCONT"); } catch { /* Already exited. */ }
+      }
+    }
+    return sent;
   };
 }
 

@@ -10,7 +10,7 @@ import {
   type SpawnOptionsWithoutStdio,
   type IOType,
 } from "node:child_process";
-import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import {
   lstat,
   open,
@@ -20,7 +20,6 @@ import {
   type FileHandle,
 } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { constants as osConstants } from "node:os";
 import { fileURLToPath } from "node:url";
 import {
   basename,
@@ -566,6 +565,8 @@ export interface VerifiedAcpxSandboxLaunch {
   /** The runtime to start inside the sandbox; sourceFd is set when the verified runtime is a descriptor. */
   runtime(executable: string, sourceFd: number | null): string;
   args(fdCount: number, readablePaths: readonly string[], runtimeExecutable: string): string[];
+  /** Replaces the launched child's kill, since the sandbox forwards no signals itself. */
+  kill(child: ChildProcess): ChildProcess["kill"];
 }
 
 export interface VerifiedAcpxProviderLifetime {
@@ -1800,7 +1801,8 @@ function commandLease(
           },
         );
         spawnedChild = child;
-        if (sandbox !== undefined) child.kill = sandboxedKill(child);
+        // Before protectProviderGroupKill, which signals the guardian through this kill.
+        if (sandbox !== undefined) child.kill = sandbox.kill(child);
         if (privateSnapshot !== null) {
           childExit = new Promise<void>((resolve) => {
             child.once("exit", () => resolve());
@@ -1863,66 +1865,6 @@ function commandLease(
       return child;
     },
     close,
-  };
-}
-
-/** Host PIDs below a process, from the kernel's per-thread child lists. */
-export function processDescendants(pid: number): number[] {
-  const found: number[] = [];
-  const visit = (parent: number) => {
-    let tasks: string[] = [];
-    try { tasks = readdirSync(`/proc/${parent}/task`); } catch { return; }
-    for (const task of tasks) {
-      let children = "";
-      try { children = readFileSync(`/proc/${parent}/task/${task}/children`, "utf8"); } catch { continue; }
-      for (const child of children.split(" ").filter(Boolean).map(Number)) {
-        found.push(child);
-        visit(child);
-      }
-    }
-  };
-  visit(pid);
-  return found;
-}
-
-/** The sandbox bridge: the first process below bubblewrap that bubblewrap did not start for itself. */
-function sandboxBridgePid(pid: number): number | null {
-  for (const descendant of processDescendants(pid)) {
-    try {
-      if (readFileSync(`/proc/${descendant}/comm`, "utf8").trim() !== "bwrap") return descendant;
-    } catch { /* Already exited. */ }
-  }
-  return null;
-}
-
-const { SIGCONT, SIGHUP, SIGINT, SIGTERM } = osConstants.signals;
-const SANDBOX_FORWARDED_SIGNALS = new Set<number>([SIGTERM, SIGINT, SIGHUP]);
-
-/**
- * Bubblewrap forwards no signals. Stop signals go to the sandbox bridge, which
- * passes them to the guardian, and SIGCONT resumes every process inside.
- */
-function sandboxedKill(child: ChildProcess): ChildProcess["kill"] {
-  const kill = child.kill.bind(child);
-  return (signal?: NodeJS.Signals | number): boolean => {
-    const pid = child.pid;
-    const requested = typeof signal === "number" ? signal : osConstants.signals[signal ?? "SIGTERM"];
-    if (pid !== undefined && SANDBOX_FORWARDED_SIGNALS.has(requested)) {
-      const bridge = sandboxBridgePid(pid);
-      if (bridge !== null) {
-        try {
-          process.kill(bridge, requested);
-          return true;
-        } catch { /* The bridge exited: signal bubblewrap instead. */ }
-      }
-    }
-    const sent = kill(signal);
-    if (requested === SIGCONT && pid !== undefined) {
-      for (const descendant of processDescendants(pid)) {
-        try { process.kill(descendant, "SIGCONT"); } catch { /* Already exited. */ }
-      }
-    }
-    return sent;
   };
 }
 

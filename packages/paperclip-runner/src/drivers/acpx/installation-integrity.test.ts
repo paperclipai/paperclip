@@ -23,13 +23,12 @@ import { dirname, isAbsolute, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { resolveQualifiedAcpxProfile } from "./qualified-profiles.js";
-import { claudeSandboxAvailable, openClaudeSandbox, withClaudeSandbox } from "./claude-sandbox.js";
+import { claudeSandboxAvailable, openClaudeSandbox, processDescendants, withClaudeSandbox } from "./claude-sandbox.js";
 import {
   verifyProvisionedGrokExecutable,
   builtinGrokLauncherPath,
   awaitVerifiedAcpxProviderExit,
   awaitVerifiedAcpxProviderOwnership,
-  processDescendants,
   createAcpxPackageJsonResolver,
   guardSnapshotModuleLookup,
   guardSnapshotModuleResolution,
@@ -968,7 +967,8 @@ describe("ACPX installation integrity", () => {
       const inside = async (script: string, directory?: string) => {
         const directoryFd = directory === undefined ? undefined : openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY);
         const stdio = ["ignore", "pipe", "ignore", ...(directoryFd === undefined ? [] : [directoryFd])] as const;
-        const child = spawn(sandbox.command, [...sandbox.args(stdio.length, directory ? [directory] : [], process.execPath),
+        const launch = sandbox.launch();
+        const child = spawn(launch.command, [...launch.args(stdio.length, directory ? [directory] : [], process.execPath),
           realpathSync(process.execPath), "-e", script], { env: { PATH: "/usr/bin:/bin" }, stdio: [...stdio] });
         if (directoryFd !== undefined) closeSync(directoryFd);
         let stdout = "";
