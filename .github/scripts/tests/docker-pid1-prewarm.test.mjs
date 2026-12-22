@@ -4,7 +4,6 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { imageMetadata } from "../../../scripts/docker-image-metadata.mjs";
 
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../..");
 const workflow = readFileSync(path.join(root, ".github/workflows/docker.yml"), "utf8");
@@ -15,7 +14,7 @@ function writeExecutable(file, content) {
   chmodSync(file, 0o755);
 }
 
-test("docker.yml gates base-layer pre-warm to AWS master builds and cleans up before and after the PID 1 probe", () => {
+test("docker.yml pre-warms tiny base probe image, inspects pushed OCI entrypoint without docker pull, and runs assert-orphan-reaping.sh", () => {
   const leg = workflow.split("\n  build-and-push:\n")[1].split("\n  publication_verification:\n")[0];
   const steps = leg.split(/\n(?=      - name: )/);
   const step = (name) => {
@@ -28,14 +27,23 @@ test("docker.yml gates base-layer pre-warm to AWS master builds and cleans up be
   const prewarm = step("Pre-warm base layers for PID 1 probe");
   assert.match(prewarm, /if: steps\.promote\.outputs\.digest == '' && vars\.CORE_RELEASE_AWS_ENABLED == 'true' && github\.repository == 'paperclipai\/paperclip' && github\.repository_id == '1170821064' && github\.event_name == 'push' && github\.ref == 'refs\/heads\/master'/);
   assert.match(prewarm, /continue-on-error: true/);
+  assert.match(prewarm, /CACHE_REF: ghcr\.io\/\$\{\{ github\.repository \}\}:buildcache-\$\{\{ matrix\.arch \}\}/);
+  assert.match(prewarm, /PROBE_IMAGE: paperclip-pid1-probe:\$\{\{ matrix\.arch \}\}/);
   assert.match(prewarm, /run: bash scripts\/docker-pid1-prewarm\.sh start/);
   assert.ok(order("Docker meta") < order("Pre-warm base layers for PID 1 probe"));
   assert.ok(order("Pre-warm base layers for PID 1 probe") < order("Build and push by digest"));
 
   const probe = step("Verify PID 1 reaps orphaned processes");
+  assert.doesNotMatch(probe, /docker pull/);
   assert.match(probe, /bash scripts\/docker-pid1-prewarm\.sh stop 15/);
-  assert.match(probe, /docker run --rm -i --pull always --platform "\$PLATFORM" "\$IMAGE_NAME@\$IMAGE_DIGEST" sh -s < scripts\/assert-orphan-reaping\.sh/);
-  assert.ok(probe.indexOf("docker-pid1-prewarm.sh stop") < probe.indexOf("docker run --rm -i --pull always"));
+  assert.match(probe, /bash scripts\/docker-pid1-prewarm\.sh verify-entrypoint/);
+  assert.match(probe, /bash scripts\/docker-pid1-prewarm\.sh ensure "\$probe_image"/);
+  assert.match(probe, /docker run --rm -i --pull never --platform "\$PLATFORM"/);
+  assert.match(probe, /--entrypoint \/usr\/bin\/tini/);
+  assert.match(probe, /"\$probe_image" -s -- docker-entrypoint\.sh sh -s < scripts\/assert-orphan-reaping\.sh/);
+  assert.ok(probe.indexOf("docker-pid1-prewarm.sh stop") < probe.indexOf("docker-pid1-prewarm.sh verify-entrypoint"));
+  assert.ok(probe.indexOf("docker-pid1-prewarm.sh verify-entrypoint") < probe.indexOf("docker-pid1-prewarm.sh ensure"));
+  assert.ok(probe.indexOf("docker-pid1-prewarm.sh ensure") < probe.indexOf("docker run --rm -i --pull never"));
 
   const cleanup = step("Stop background base-layer pre-warm if still running");
   assert.match(cleanup, /if: always\(\)/);
@@ -44,48 +52,83 @@ test("docker.yml gates base-layer pre-warm to AWS master builds and cleans up be
   assert.ok(order("Upload digest") < order("Stop background base-layer pre-warm if still running"));
 });
 
-test("docker-pid1-prewarm.sh finds the newest published ancestor image, pulls in background, and stops cleanly", () => {
+test("docker-pid1-prewarm.sh builds tiny --target base image in background, reuses it on ensure, and stops cleanly", () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "docker-pid1-prewarm-"));
   try {
     const bin = path.join(tmp, "bin");
     const calls = path.join(tmp, "calls.log");
     const pidFile = path.join(tmp, "prewarm.pid");
     const logFile = path.join(tmp, "prewarm.log");
+    const imageState = path.join(tmp, "probe-platform.txt");
     spawnSync("mkdir", ["-p", bin]);
 
-    const sha1 = "1".repeat(40);
-    const sha2 = "2".repeat(40);
-    const publishedMetadata = imageMetadata({
-      repository: "paperclipai/paperclip",
-      sha: sha2,
-      ref: "refs/heads/master",
-      event: "push",
-      lastMigration: "0000_fixture.sql",
-      migrationCount: "1",
-      created: "2000-01-01T00:00:00.000Z",
-    });
-    const expectedTag = `ghcr.io/paperclipai/paperclip:sha-${sha2}`;
-    assert.ok(
-      publishedMetadata.tags.includes(expectedTag),
-      `docker-image-metadata.mjs must publish ${expectedTag} for master pushes`,
-    );
-    writeExecutable(path.join(bin, "git"), `#!/usr/bin/env bash
-case "$3" in
-  HEAD~1^{commit}) echo "${sha1}" ;;
-  HEAD~2^{commit}) echo "${sha2}" ;;
-  *) exit 1 ;;
-esac
-`);
     writeExecutable(path.join(bin, "docker"), `#!/usr/bin/env bash
 echo "docker $*" >> "${calls}"
-if [ "$1" = "manifest" ] && [ "$2" = "inspect" ]; then
-  if [ "$3" = "ghcr.io/paperclipai/paperclip:sha-${sha2}" ]; then
+if [ "$1" = "buildx" ] && [ "$2" = "build" ]; then
+  sleep 0.15
+  printf 'linux/amd64\n' > "${imageState}"
+  exit 0
+fi
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+  if [ -f "${imageState}" ]; then
+    cat "${imageState}"
     exit 0
   fi
   exit 1
 fi
-if [ "$1" = "pull" ]; then
-  sleep 0.2
+exit 1
+`);
+
+    const env = {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      IMAGE_NAME: "ghcr.io/paperclipai/paperclip",
+      CACHE_REF: "ghcr.io/paperclipai/paperclip:buildcache-amd64",
+      PLATFORM: "linux/amd64",
+      PROBE_IMAGE: "paperclip-pid1-probe:amd64",
+      PID_FILE: pidFile,
+      LOG_FILE: logFile,
+    };
+
+    const started = spawnSync("bash", [scriptPath, "start"], { env, encoding: "utf8" });
+    assert.equal(started.status, 0, started.stderr);
+    assert.match(started.stdout, /Pre-warming linux\/amd64 PID 1 base probe image \(paperclip-pid1-probe:amd64\) in background/);
+    assert.ok(existsSync(pidFile), "pidfile must be written when background prewarm starts");
+
+    const stopped = spawnSync("bash", [scriptPath, "stop", "5"], { env, encoding: "utf8" });
+    assert.equal(stopped.status, 0, stopped.stderr);
+    assert.equal(existsSync(pidFile), false, "pidfile must be removed on stop");
+
+    // `ensure` sees the pre-warmed linux/amd64 image and does not invoke buildx again.
+    const ensured = spawnSync("bash", [scriptPath, "ensure", "paperclip-pid1-probe:amd64"], { env, encoding: "utf8" });
+    assert.equal(ensured.status, 0, ensured.stderr);
+    assert.match(ensured.stdout, /Using pre-warmed PID 1 base probe image paperclip-pid1-probe:amd64/);
+
+    const recorded = readFileSync(calls, "utf8").trim().split("\n");
+    assert.equal(recorded.filter((line) => line.includes("buildx build")).length, 1);
+    assert.match(
+      recorded[0],
+      /^docker buildx build --quiet --platform linux\/amd64 --target base --cache-from type=registry,ref=ghcr\.io\/paperclipai\/paperclip:buildcache-amd64 --load --tag paperclip-pid1-probe:amd64 \.$/,
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("docker-pid1-prewarm.sh ensure builds --target base on cache miss and never kills non-docker PIDs on stop", () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "docker-pid1-prewarm-ensure-"));
+  try {
+    const bin = path.join(tmp, "bin");
+    const calls = path.join(tmp, "calls.log");
+    const pidFile = path.join(tmp, "prewarm.pid");
+    spawnSync("mkdir", ["-p", bin]);
+
+    writeExecutable(path.join(bin, "docker"), `#!/usr/bin/env bash
+echo "docker $*" >> "${calls}"
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+  exit 1
+fi
+if [ "$1" = "buildx" ] && [ "$2" = "build" ]; then
   exit 0
 fi
 exit 1
@@ -94,58 +137,17 @@ exit 1
     const env = {
       ...process.env,
       PATH: `${bin}:${process.env.PATH}`,
-      IMAGE_NAME: "ghcr.io/paperclipai/paperclip",
-      PLATFORM: "linux/amd64",
-      PID_FILE: pidFile,
-      LOG_FILE: logFile,
-    };
-
-    const started = spawnSync("bash", [scriptPath, "start"], { env, encoding: "utf8" });
-    assert.equal(started.status, 0, started.stderr);
-    assert.match(started.stdout, new RegExp(`Pre-warming linux/amd64 base layers in background from ghcr\\.io/paperclipai/paperclip:sha-${sha2}`));
-    assert.ok(existsSync(pidFile), "pidfile must be written when a published ancestor exists");
-
-    const stopped = spawnSync("bash", [scriptPath, "stop", "5"], { env, encoding: "utf8" });
-    assert.equal(stopped.status, 0, stopped.stderr);
-    assert.equal(existsSync(pidFile), false, "pidfile must be removed on stop");
-
-    const recorded = readFileSync(calls, "utf8");
-    assert.match(recorded, new RegExp(`docker manifest inspect ghcr\\.io/paperclipai/paperclip:sha-${sha1}`));
-    assert.match(recorded, new RegExp(`docker manifest inspect ghcr\\.io/paperclipai/paperclip:sha-${sha2}`));
-    assert.match(recorded, new RegExp(`docker pull --quiet --platform linux/amd64 ghcr\\.io/paperclipai/paperclip:sha-${sha2}`));
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test("docker-pid1-prewarm.sh skips cleanly when no recent ancestor image is published and never kills non-docker PIDs", () => {
-  const tmp = mkdtempSync(path.join(os.tmpdir(), "docker-pid1-prewarm-skip-"));
-  try {
-    const bin = path.join(tmp, "bin");
-    const pidFile = path.join(tmp, "prewarm.pid");
-    const logFile = path.join(tmp, "prewarm.log");
-    spawnSync("mkdir", ["-p", bin]);
-
-    writeExecutable(path.join(bin, "git"), `#!/usr/bin/env bash
-exit 1
-`);
-    writeExecutable(path.join(bin, "docker"), `#!/usr/bin/env bash
-exit 1
-`);
-
-    const env = {
-      ...process.env,
-      PATH: `${bin}:${process.env.PATH}`,
-      IMAGE_NAME: "ghcr.io/paperclipai/paperclip",
       PLATFORM: "linux/arm64",
       PID_FILE: pidFile,
-      LOG_FILE: logFile,
     };
 
-    const started = spawnSync("bash", [scriptPath, "start"], { env, encoding: "utf8" });
-    assert.equal(started.status, 0, started.stderr);
-    assert.match(started.stdout, /skipping base-layer pre-warm/);
-    assert.equal(existsSync(pidFile), false);
+    const ensured = spawnSync("bash", [scriptPath, "ensure"], { env, encoding: "utf8" });
+    assert.equal(ensured.status, 0, ensured.stderr);
+    assert.match(ensured.stdout, /Building local PID 1 base probe image paperclip-pid1-probe:linux-arm64 \(linux\/arm64\)/);
+    assert.match(
+      readFileSync(calls, "utf8"),
+      /docker buildx build --quiet --platform linux\/arm64 --target base --load --tag paperclip-pid1-probe:linux-arm64 \./,
+    );
 
     // Writing our own node PID into pidFile must NOT kill this process.
     writeFileSync(pidFile, `${process.pid}\n`, "utf8");
@@ -157,7 +159,7 @@ exit 1
   }
 });
 
-test("docker-pid1-prewarm.sh terminates a still-running docker pull when stop wait expires", () => {
+test("docker-pid1-prewarm.sh terminates a still-running docker buildx pre-warm when stop wait expires", () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "docker-pid1-prewarm-kill-"));
   try {
     const bin = path.join(tmp, "bin");
@@ -165,13 +167,8 @@ test("docker-pid1-prewarm.sh terminates a still-running docker pull when stop wa
     const logFile = path.join(tmp, "prewarm.log");
     spawnSync("mkdir", ["-p", bin]);
 
-    const sha1 = "a".repeat(40);
-    writeExecutable(path.join(bin, "git"), `#!/usr/bin/env bash
-echo "${sha1}"
-`);
     writeExecutable(path.join(bin, "docker"), `#!/usr/bin/env bash
-if [ "$1" = "manifest" ]; then exit 0; fi
-if [ "$1" = "pull" ]; then
+if [ "$1" = "buildx" ] && [ "$2" = "build" ]; then
   trap 'exit 0' TERM
   sleep 30 &
   wait $!
@@ -197,13 +194,12 @@ exit 1
       assert.equal(stopped.status, 0, stopped.stderr);
       assert.match(stopped.stdout, /Stopping still-running base-layer pre-warm/);
       assert.equal(existsSync(pidFile), false);
-      // Give the trapped shell a moment to exit, then confirm it is gone.
       let alive = true;
       for (let i = 0; i < 20; i++) {
         try { process.kill(pid, 0); } catch { alive = false; break; }
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
       }
-      assert.equal(alive, false, "stop must terminate the background docker pull process");
+      assert.equal(alive, false, "stop must terminate the background docker buildx process");
     } finally {
       try { process.kill(pid, "SIGKILL"); } catch {}
     }

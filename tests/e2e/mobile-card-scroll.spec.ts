@@ -59,27 +59,36 @@ for (const surface of ["Chat", "Tasks"]) test(`long mobile approval cards scroll
   const card = page.getByTestId("task-chat-composer-takeover");
   await card.getByText("Details", { exact: true }).tap();
   await expect(card.getByText("Detail 24:", { exact: false })).toBeAttached();
-  const bounds = await card.boundingBox();
+  const body = card.getByTestId("task-chat-composer-takeover-body");
+  const less = card.getByRole("button", { name: "See less" });
+  await expect(less).toHaveAttribute("aria-expanded", "true");
+  const bounds = await body.boundingBox();
   expect(bounds).toBeTruthy();
   const x = Math.round(bounds!.x + bounds!.width / 2);
   const y = Math.round(Math.min(bounds!.y + bounds!.height - 24, 550));
   const before = await card.evaluate(node => ({
-    height: node.clientHeight, scrollHeight: node.scrollHeight,
     top: node.getBoundingClientRect().top, bottom: node.getBoundingClientRect().bottom,
     viewport: window.visualViewport?.height ?? window.innerHeight,
   }));
   expect.soft(before.top, "The expanded card must not start offscreen").toBeGreaterThanOrEqual(0);
   expect.soft(before.bottom, "The expanded card must fit in the visible viewport").toBeLessThanOrEqual(before.viewport);
-  expect.soft(before.scrollHeight, "Long content must overflow inside the card").toBeGreaterThan(before.height);
+  expect(await body.evaluate(node => node.scrollHeight > node.clientHeight)).toBe(true);
   await swipeUp(page, x, y);
-  await expect.poll(() => card.evaluate(node => node.scrollTop)).toBeGreaterThan(40);
+  await expect.poll(() => body.evaluate(node => node.scrollTop)).toBeGreaterThan(40);
   for (let i = 0; i < 12; i++) {
-    const more = await card.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop);
+    const more = await body.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop);
     if (more <= 5) break;
     await swipeUp(page, x, y);
   }
   const action = card.getByRole("button", { name: "Approve test request", exact: true });
   await expect(action).toBeInViewport({ ratio: 1 });
+  await expect(less).toBeInViewport({ ratio: 1 });
+  await less.tap();
+  await expect(body).toBeHidden();
+  const more = card.getByRole("button", { name: "See more" });
+  await expect(more).toHaveAttribute("aria-expanded", "false");
+  await more.tap();
+  await expect(action).toBeVisible();
   const compactHeight = await card.evaluate(node => {
     const shell = node.closest<HTMLElement>(".paperclip-app-shell")!;
     const original = shell.style.getPropertyValue("--mobile-chat-viewport-height");

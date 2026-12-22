@@ -46,14 +46,13 @@ describe("Composio app setup recovery", () => {
     body: { error: "Composio did not return a sign-in link for this app.", details: { code: COMPOSIO_SIGN_IN_LINK_MISSING } },
   };
 
-  it("opens the existing MCP setup with Buffer's official endpoint when Composio has no link", async () => {
+  it("opens the native Buffer connector setup when Composio has no link", async () => {
     setup.mockRejectedValueOnce(missingLink);
     await submit("buffer", container => {
       expect(container.querySelector('[role="alert"]')?.textContent).toContain("custom OAuth app");
       const link = new URL(container.querySelector("a")!.href);
-      expect(link.pathname).toBe("/apps/byo");
-      expect(link.searchParams.get("name")).toBe("Buffer");
-      expect(link.searchParams.get("link")).toBe("https://mcp.buffer.com/mcp");
+      expect(link.pathname).toBe("/apps/connect");
+      expect(link.searchParams.get("source")).toBe("buffer");
     });
   });
 

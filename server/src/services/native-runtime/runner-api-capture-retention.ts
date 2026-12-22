@@ -26,15 +26,33 @@ function terminalRunStatusList() {
 }
 
 export async function runnerApiCaptureUsageBytes(tx: Db, companyId: string): Promise<number> {
-  const [row] = await tx.execute<{ bytes: string | number }>(sql`select
-    coalesce((select sum(${assets.byteSize}) from ${assets}
-      where ${assets.companyId} = ${companyId}
-        and (${assets.objectKey} like ${`${companyId}/runner-api/%`}
-          or exists (select 1 from ${runnerApiResponseReservations} capture
-            where capture.asset_id = ${assets.id} and capture.company_id = ${companyId}))), 0)
-    + coalesce((select sum(${runnerApiResponseReservations.reservedBytes}) from ${runnerApiResponseReservations}
+  const prefix = `${companyId}/runner-api/%`;
+  const [row] = await tx.execute<{ bytes: string | number }>(sql`
+    with company_reservations as materialized (
+      select ${runnerApiResponseReservations.assetId} as asset_id,
+        ${runnerApiResponseReservations.reservedBytes} as reserved_bytes
+      from ${runnerApiResponseReservations}
       where ${runnerApiResponseReservations.companyId} = ${companyId}
-        and ${runnerApiResponseReservations.assetId} is null), 0) as bytes`);
+    ),
+    captured_assets as (
+      select a.id, a.byte_size
+      from ${assets} a
+      where a.company_id = ${companyId}
+        and a.object_key like ${prefix}
+      union
+      select a.id, a.byte_size
+      from (
+        select distinct asset_id
+        from company_reservations
+        where asset_id is not null
+      ) r
+      inner join ${assets} a
+        on a.id = r.asset_id
+       and a.company_id = ${companyId}
+    )
+    select
+      coalesce((select sum(byte_size) from captured_assets), 0)
+      + coalesce((select sum(reserved_bytes) from company_reservations where asset_id is null), 0) as bytes`);
   return Number(row?.bytes ?? 0);
 }
 
@@ -66,7 +84,6 @@ export async function markRunnerApiCaptureEvictions(tx: Db, companyId: string, n
         join heartbeat_runs run on run.id = capture.run_id
         where capture.asset_id = ${assets.id} and run.status not in (${terminalRunStatusList()}))`,
       sql`not exists (select 1 from issue_attachments link where link.asset_id = ${assets.id})`,
-      sql`not exists (select 1 from case_attachments link where link.asset_id = ${assets.id})`,
       sql`not exists (select 1 from company_logos link where link.asset_id = ${assets.id})`,
     )).orderBy(asc(assets.createdAt), asc(assets.id)).limit(EVICTION_PAGE_SIZE);
     const chosen: typeof candidates = [];

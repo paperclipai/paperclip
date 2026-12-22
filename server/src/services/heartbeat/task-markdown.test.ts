@@ -47,6 +47,27 @@ describe("heartbeat task markdown rendering", () => {
     }
     expect(buildPaperclipTaskMarkdown({ issue })).not.toContain("Onboarding conversation:");
   });
+  it("hands public evidence only to the goals interview and keeps task guidance on later turns", () => {
+    const input = { issue: { ...issue, conversationAgentId: "agent" }, onboardingChat: true,
+      responsibilitiesEnabled: false, interviewLookup: { sources: "https://example.test/team", name: "Ada", domain: "example.test" } };
+    const interview = buildPaperclipTaskMarkdown({ ...input, onboardingStartingPoint: "interview" });
+    expect(interview).toContain("https://example.test/team");
+    expect(interview).toContain("Is that you?");
+    expect(interview).toContain("Slack, Gmail, GitHub and Notion");
+    expect(interview).toContain('use “Other apps” for the custom answer and “Name any other tools” for its placeholder');
+    expect(interview).toContain("Keep the daily-apps question optional so the card shows its Skip button");
+    expect(interview).toContain("do not add a Skip choice or mention skipping in option labels, placeholders, or prefilled answers");
+    expect(interview).toContain("observable definition of done");
+    expect(interview).toContain('interactionKind: "suggest_tasks"');
+    const resumed = buildPaperclipTaskMarkdown({ ...input, includeDescription: false });
+    expect(resumed).toContain("continue from the answers already given");
+    expect(resumed).toContain("Keep the daily-apps question optional so the card shows its Skip button");
+    for (const choice of ["do_task", "show_capabilities"]) {
+      const other = buildPaperclipTaskMarkdown({ ...input, onboardingStartingPoint: choice });
+      expect(other).not.toContain("https://example.test/team");
+      expect(other).not.toContain("Is that you?");
+    }
+  });
   it.each([true, false])("keeps native task clarification in the current task on full and resumed assignments (description=%s)", (includeDescription) => {
     const markdown = buildPaperclipTaskMarkdown({
       issue: { ...issue, description: "Write a blog post about our launch." },
@@ -58,7 +79,9 @@ describe("heartbeat task markdown rendering", () => {
     expect(markdown).toContain("Inspect the available task description, plan, conversation, prior answers, and relevant references before asking");
     expect(markdown).toContain("ask one focused question at a time in this task");
     expect(markdown).toContain('interactionKind: "questions", payload.questions');
-    expect(markdown).toContain('resolverPolicy: "human_only", continuationPolicy: "wake_assignee"');
+    expect(markdown).toContain('continuationPolicy: "wake_assignee"');
+    expect(markdown).toContain("omit resolverPolicy");
+    expect(markdown).not.toContain('resolverPolicy: "human_only"');
     expect(markdown).toContain("stable idempotencyKey");
     expect(markdown).toContain("do not send the user to a separate chat or create a replacement task");
     expect(markdown).toContain("Reuse an existing relevant pending question");
@@ -123,7 +146,7 @@ describe("heartbeat task markdown rendering", () => {
   });
   it("gives a standing chat real company page paths instead of a /<prefix>/ placeholder it could copy into a link", () => {
     const chat = { id: "chat", identifier: "COM-12", title: "Chat", conversationAgentId: "ceo" };
-    const markdown = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, conferenceRoomEnabled: true, statusCardsEnabled: true, casesEnabled: true, coordinatorWorkspace: true })!;
+    const markdown = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, conferenceRoomEnabled: true, statusCardsEnabled: true, coordinatorWorkspace: true })!;
     expect(markdown).not.toContain("/<prefix>/");
     expect(markdown).toContain("profile settings at /COM/company/settings/instance/profile");
     expect(markdown).toContain("/COM/issues/<identifier>");
@@ -159,19 +182,51 @@ describe("heartbeat task markdown rendering", () => {
     expect(buildPaperclipTaskMarkdown({ issue: { ...chat, conversationAgentId: null }, nativeRunner: true, statusCardsEnabled: true }))
       .not.toContain("Status Cards:");
   });
-  it("tells a standing chat to link a case's page by its identifier, only while the Cases experiment is enabled", () => {
-    const chat = { id: "chat", identifier: "RUN-1", title: "Chat", conversationAgentId: "ceo" };
-    const enabled = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, casesEnabled: true })!;
-    expect(enabled).toContain("Cases:");
-    expect(enabled).toContain("/RUN/cases/<case identifier>");
-    expect(enabled).toContain("[RUN-C1](/RUN/cases/RUN-C1)");
-    // The named page is the board's real route.
-    const app = readFileSync(new URL("../../../../ui/src/App.tsx", import.meta.url), "utf8");
-    expect(app).toMatch(/path="cases\/:caseIdentifier"/);
-    expect(buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true })).not.toContain("Cases:");
-    expect(buildPaperclipTaskMarkdown({ issue: { ...chat, conversationAgentId: null }, nativeRunner: true, casesEnabled: true }))
-      .not.toContain("Cases:");
+  it("does not present another agent's issue as the addressee's assignment", () => {
+    const issue = { id: "issue-1", identifier: "PAP-18", title: "Build the core", description: "Ship it." };
+    const owner = buildPaperclipTaskMarkdown({ issue });
+    expect(owner?.endsWith("Use this task context as the current assignment.")).toBe(true);
+
+    const addressee = buildPaperclipTaskMarkdown({ issue, addressedInteraction: { id: "card-1" } });
+    expect(addressee).not.toContain("Use this task context as the current assignment.");
+    expect(addressee?.endsWith(
+      'This task belongs to another agent. Use this context only to answer the question card "card-1" addressed to you; it is not your assignment.',
+    )).toBe(true);
   });
+
+  it.each([
+    { name: "planning mode with a provisional title", issue: { workMode: "planning", titleNeedsGeneration: true } },
+    { name: "an accepted plan", issue: { workMode: "planning" }, extra: {
+      interaction: { kind: "request_confirmation", status: "accepted" },
+      acceptedPlan: { documentId: "doc-1", revisionId: "rev-1", revisionNumber: 2 } } },
+    { name: "a rejected plan", issue: { workMode: "planning" }, extra: { planReview: { status: "rejected", reason: "Too broad." } } },
+    { name: "ask mode", issue: { workMode: "ask" } },
+    { name: "skill test mode", issue: { workMode: "skill_test" } },
+    { name: "a chat conversation", issue: { conversationAgentId: "agent-owner" } },
+    { name: "a native runner with a required review", issue: { executionPolicy: { qualityReview: { required: true } } },
+      extra: { nativeRunner: true, coordinatorWorkspace: true } },
+  ])("gives an addressee no owner-work directives for $name", ({ issue: overrides, extra }) => {
+    const issue = { id: "issue-1", identifier: "PAP-18", title: "Build the core", description: "Ship it.", ...overrides };
+    const taskPlan = { documentId: "doc-1", revisionId: "rev-1", revisionNumber: 2, body: "1. Build. 2. Test." };
+    const owner = buildPaperclipTaskMarkdown({ issue, taskPlan, ...extra });
+    const addressee = buildPaperclipTaskMarkdown({ issue, taskPlan, ...extra, addressedInteraction: { id: "card-1" } })!;
+
+    const ownerWork = [
+      "Task question guidance:", "Task clarification directive:", "Requested quality review:", "Task title directive:",
+      "Chat mode directive:", "Ask mode directive:", "Planning mode directive:", "Skill test mode directive:",
+      "Accepted plan directive:", "Rejected plan review directive:", "- Approved plan:", "Use this plan as assignment context",
+    ];
+    for (const directive of ownerWork) expect(addressee, directive).not.toContain(directive);
+    expect(ownerWork.some((directive) => owner?.includes(directive))).toBe(true);
+    expect(addressee).toContain("Addressed question directive:");
+    expect(addressee).toContain('answer the question card "card-1"');
+    expect(addressee).toContain('- Issue: "PAP-18"');
+    if (!overrides.conversationAgentId) {
+      expect(addressee).toContain("Ship it.");
+      expect(addressee).toContain("Reference only: this plan belongs to the task owner.");
+    }
+  });
+
   it("points a standing chat at the responsibility tools, or says the feature is off", () => {
     const chat = { id: "chat", identifier: "RUN-1", title: "Chat", conversationAgentId: "ceo" };
     const enabled = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, responsibilitiesEnabled: true })!;
@@ -188,6 +243,7 @@ describe("heartbeat task markdown rendering", () => {
     expect(buildPaperclipTaskMarkdown({ issue: { ...chat, conversationAgentId: null }, nativeRunner: true, responsibilitiesEnabled: true }))
       .not.toContain("Areas and responsibilities");
   });
+
   it("returns null without a task or a nonempty wake comment", () => {
     expect(buildPaperclipTaskMarkdown({ issue: null })).toBeNull();
     expect(buildPaperclipTaskMarkdown({
@@ -305,5 +361,63 @@ describe("heartbeat task markdown rendering", () => {
     expect(markdown).toContain("````text\nRevise the scope.");
     expect(markdown).not.toContain("Implement the accepted plan");
     expect(markdown).not.toContain("old-approved-revision");
+  });
+
+  it("renders the Code Mode directive only for eligible nativeRunner runs with codeModeEnabled and tailors write advice by workMode", () => {
+    const standard = buildPaperclipTaskMarkdown({
+      issue: { ...issue, workMode: "standard" },
+      nativeRunner: true,
+      codeModeEnabled: true,
+    })!;
+    expect(standard).toContain("Code Mode directive:");
+    expect(standard).toContain("Code Mode (`run_paperclip_script`) is enabled.");
+    expect(standard).toContain("batch-updating");
+    expect(standard).toContain("`await paperclip.<toolName>(...)`");
+    expect(standard).toContain("`Promise.all`");
+
+    const chat = buildPaperclipTaskMarkdown({
+      issue: { ...issue, conversationAgentId: "agent-1" },
+      nativeRunner: true,
+      codeModeEnabled: true,
+    })!;
+    expect(chat).toContain("Code Mode directive:");
+    expect(chat).toContain("batch-updating");
+
+    for (const workMode of ["planning", "ask"] as const) {
+      const readOnlyMarkdown = buildPaperclipTaskMarkdown({
+        issue: { ...issue, workMode },
+        nativeRunner: true,
+        codeModeEnabled: true,
+      })!;
+      expect(readOnlyMarkdown).toContain("Code Mode directive:");
+      expect(readOnlyMarkdown).toContain("enabled in read-only mode");
+      expect(readOnlyMarkdown).toContain("`readOnly: true`");
+      expect(readOnlyMarkdown).not.toContain("batch-updating");
+    }
+
+    const askChat = buildPaperclipTaskMarkdown({
+      issue: { ...issue, workMode: "ask", conversationAgentId: "agent-1" },
+      nativeRunner: true,
+      codeModeEnabled: true,
+    })!;
+    expect(askChat).toContain("enabled in read-only mode");
+    expect(askChat).not.toContain("batch-updating");
+
+    for (const omitted of [
+      { issue, nativeRunner: true },
+      { issue, nativeRunner: true, codeModeEnabled: false },
+      { issue, nativeRunner: false, codeModeEnabled: true },
+      { issue, codeModeEnabled: true },
+      { issue, nativeRunner: true, codeModeEnabled: true, codeModeToolAvailable: false },
+      { issue: { ...issue, workMode: "skill_test" }, nativeRunner: true, codeModeEnabled: true },
+      {
+        issue: { ...issue, conversationAgentId: "agent-1" },
+        nativeRunner: true,
+        codeModeEnabled: true,
+        onboardingGreeting: true,
+      },
+    ]) {
+      expect(buildPaperclipTaskMarkdown(omitted)).not.toContain("Code Mode directive:");
+    }
   });
 });

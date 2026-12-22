@@ -31,15 +31,24 @@ describe("bounded Codex model fallback", () => {
     expect(compatibleCodexModel("gpt-6.2-astra", "0.160.0")).toBe("gpt-6-astra");
   });
 
-  it("keeps GPT-6.2 on the pinned 0.170.0 CLI", () => {
-    expect(compatibleCodexModel("gpt-6.2-sol", "0.170.0")).toBe("gpt-6.2-sol");
-    expect(compatibleCodexModel("gpt-6.2-astra", "0.170.0")).toBe("gpt-6.2-astra");
+  it("keeps GPT-6.2 and GPT-6.3 Astra on the pinned 0.177.4 CLI", () => {
+    expect(compatibleCodexModel("gpt-6.2-sol", "0.177.4")).toBe("gpt-6.2-sol");
+    expect(compatibleCodexModel("gpt-6.2-astra", "0.177.4")).toBe("gpt-6.2-astra");
+    expect(compatibleCodexModel("gpt-6.3-astra", "0.177.4")).toBe("gpt-6.3-astra");
+    expect(compatibleCodexModel("gpt-6.3-astra", "0.177.3")).toBe("gpt-6.3-astra");
+  });
+
+  it("moves GPT-6.3 Astra to GPT-6.2 Astra on a CLI older than its 0.177.3 floor", () => {
+    expect(codexModelFallbackCandidates("gpt-6.3-astra")).toEqual(["gpt-6.2-astra", "gpt-6-astra", "gpt-5.6-sol"]);
+    expect(compatibleCodexModel("gpt-6.3-astra", "0.177.1")).toBe("gpt-6.2-astra");
+    expect(compatibleCodexModel("gpt-6.3-astra", "0.170.0")).toBe("gpt-6.2-astra");
+    expect(compatibleCodexModel("gpt-6.3-astra", "0.160.0")).toBe("gpt-6-astra");
   });
 
   it.each([
     ["gpt-6.1-sol", "0.159.0"], ["gpt-6-sol", "0.157.0"], ["gpt-5.6-sol", "0.156.0"],
     ["team-model", "0.156.0"], [null, "0.156.0"], ["gpt-6.1-sol", null],
-    ["gpt-6.1-sol", "0.148.9"], ["gpt-6.1-sol", "0.171.0"], ["gpt-6.1-sol", "0.160.0-alpha.1"],
+    ["gpt-6.1-sol", "0.148.9"], ["gpt-6.1-sol", "0.178.0"], ["gpt-6.1-sol", "0.160.0-alpha.1"],
   ])("preserves %s on %s when no safe startup substitution applies", (model, version) => {
     expect(compatibleCodexModel(model, version)).toBe(model);
   });
@@ -91,7 +100,7 @@ describe("remote model compatibility preflight", () => {
   });
 
   it.each([
-    ["codex-cli 0.148.9", {}], ["codex-cli 0.171.0", {}], ["codex-cli 0.160.0-alpha.1", {}],
+    ["codex-cli 0.148.9", {}], ["codex-cli 0.178.0", {}], ["codex-cli 0.160.0-alpha.1", {}],
     ["codex-cli 0.156.0\ncodex-cli 0.160.0", {}], ["codex-cli 0.156.0", { timedOut: true }],
     ["codex-cli 0.156.0", { exitCode: 1 }],
   ])("keeps the launch verifier authoritative for invalid probes: %s %j", async (stdout, overrides) => {

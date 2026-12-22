@@ -13,6 +13,7 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { mcpSkillRelativePath, mcpSkillRequestedTools, stringifyFrontmatter } from "@paperclipai/shared";
 import type { McpSkillRow } from "./mcp-skills.js";
+import { preparedSkillSource } from "./native-runtime/skill-asset-cache.js";
 import { materializeAsset } from "./native-runtime/runtime-context.js";
 
 export type LoadedMcpSkill = { skill: McpSkillRow; appName: string; markdown: string };
@@ -94,9 +95,9 @@ export async function applyMcpConnectionSkills<T extends Record<string, unknown>
   for (const item of loaded) {
     const runtimeName = mcpSkillRuntimeName(item.appName, item.skill, taken);
     taken.add(runtimeName);
-    const bundle = await materializeAsset([{ path: "SKILL.md", content: Buffer.from(renderMcpSkillMarkdown(item, runtimeName)), mode: 0o444 }]);
+    const bundle = await materializeAsset([{ path: "SKILL.md", content: Buffer.from(renderMcpSkillMarkdown(item, runtimeName)), mode: 0o444 }], "skill");
     const key = `${MCP_SKILL_KEY_PREFIX}${item.skill.id}`;
-    skills.push({ key, runtimeName, source: bundle.rootPath, sourceStatus: "available" });
+    skills.push({ key, runtimeName, ...preparedSkillSource(bundle), sourceStatus: "available" });
     desired.push({ key, versionId: null });
   }
   return { ...writePaperclipSkillSyncPreference(config, desired), paperclipRuntimeSkills: skills } as T;

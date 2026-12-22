@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useMemo, type MouseEvent } from "react";
 import { Link } from "react-router-dom";
 import type { SummarySlotIssueRef } from "@paperclipai/shared";
@@ -152,7 +153,7 @@ export function StatusCardTile({
                 // reads as actual progress.
                 <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-muted-foreground" />
               ) : (
-                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                <AlertTriangle className={uiStyle("h-3.5 w-3.5 shrink-0 text-amber-500", "h-3.5 w-3.5 shrink-0 text-warning")} />
               )}
               <span>{setupRunning ? "Setting up your card…" : "Setup didn’t finish"}</span>
             </div>
@@ -213,12 +214,12 @@ export function StatusCardTile({
             type="button"
             onClick={stopClick(onRefresh)}
             disabled={refreshPending}
-            className="flex w-full items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-amber-500/10 disabled:opacity-60"
+            className={`flex w-full items-center justify-between gap-2 rounded-md border ${uiStyle("border-amber-500/40 bg-amber-500/5 px-3 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-amber-500/10", "border-warning/30 bg-warning-surface px-3 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-warning/15")} disabled:opacity-60`}
           >
             <span>
               {card.pendingChangeCount} {card.pendingChangeCount === 1 ? "change" : "changes"} since last update
             </span>
-            <span className="shrink-0 font-medium text-amber-700 dark:text-amber-400">Refresh</span>
+            <span className={uiStyle("shrink-0 font-medium text-amber-700 dark:text-amber-400", "shrink-0 font-medium text-warning")}>Refresh</span>
           </button>
         ) : null}
 
@@ -240,8 +241,8 @@ export function StatusCardTile({
         ) : null}
 
         {lifecycle === "paused_budget" || lifecycle === "paused_hours" ? (
-          <div className="flex items-center gap-2 rounded-md border border-orange-500/40 bg-orange-500/5 px-3 py-1.5 text-xs text-foreground">
-            <PauseCircle className="h-3.5 w-3.5 shrink-0 text-orange-500" />
+          <div className={`flex items-center gap-2 rounded-md border ${uiStyle("border-orange-500/40 bg-orange-500/5", "border-warning/30 bg-warning-surface")} px-3 py-1.5 text-xs text-foreground`}>
+            <PauseCircle className={uiStyle("h-3.5 w-3.5 shrink-0 text-orange-500", "h-3.5 w-3.5 shrink-0 text-warning")} />
             <span>
               {lifecycle === "paused_budget"
                 ? "Daily token cap reached — auto-updates paused"

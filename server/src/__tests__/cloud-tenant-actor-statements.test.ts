@@ -5,6 +5,8 @@ import {
   activityLog,
   authUsers,
   companies,
+  companySkills,
+  folders,
   companyMemberships,
   createDb,
   instanceUserRoles,
@@ -55,6 +57,8 @@ describeEmbeddedPostgres("cloud tenant actor statements per request", () => {
     await db?.delete(activityLog);
     await db?.delete(principalPermissionGrants);
     await db?.delete(companyMemberships);
+    await db?.delete(companySkills);
+    await db?.delete(folders);
     await db?.delete(companies);
     await db?.delete(instanceUserRoles);
     await db?.delete(authUsers);

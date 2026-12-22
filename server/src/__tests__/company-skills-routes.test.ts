@@ -85,6 +85,10 @@ const mockCatalogService = vi.hoisted(() => ({
   listCatalogSkillsOrEmpty: vi.fn(),
   getCatalogSkillOrThrow: vi.fn(),
   readCatalogSkillFile: vi.fn(),
+  resolveCatalogSkillReference: vi.fn((): { skill: { slug: string } | null; ambiguous: boolean } => ({
+    skill: null,
+    ambiguous: false,
+  })),
 }));
 
 const mockLogActivity = vi.hoisted(() => vi.fn());
@@ -146,7 +150,8 @@ function registerModuleMocks() {
   vi.doMock("../services/skill-sources.js", () => ({ skillSourceService: () => mockSkillSourceService }));
   vi.doMock("../routes/authz.js", async () => vi.importActual("../routes/authz.js"));
 
-  vi.doMock("@paperclipai/shared/telemetry", () => ({
+  vi.doMock("@paperclipai/shared/telemetry", async () => ({
+    ...await vi.importActual<typeof import("@paperclipai/shared/telemetry")>("@paperclipai/shared/telemetry"),
     trackSkillImported: mockTrackSkillImported,
     trackErrorHandlerCrash: vi.fn(),
   }));
@@ -2233,5 +2238,157 @@ describe("company skill mutation permissions", () => {
     });
     expect(mockCompanySkillService.deleteSkill).toHaveBeenCalledWith("company-1", "skill-1", expect.any(Function), expect.any(Function));
     expect(mockLogActivity).not.toHaveBeenCalled();
+  });
+
+  describe("skills route telemetry", () => {
+    it("emits skill.source_action with discovery.candidates.length on skill-sources/discover", async () => {
+      const track = vi.fn();
+      mockGetTelemetryClient.mockReturnValue({ track });
+      mockSkillSourceService.discover.mockResolvedValueOnce({
+        fullName: "acme/skills",
+        trackingRef: "main",
+        scanCommit: "abc123",
+        candidates: [
+          { path: "a/SKILL.md", slug: "a", name: "A" },
+          { path: "b/SKILL.md", slug: "b", name: "B" },
+        ],
+        warnings: [],
+      });
+
+      const res = await request(await createApp(boardActor()))
+        .post("/api/companies/company-1/skill-sources/discover")
+        .send({ repositoryUrl: "https://github.com/acme/skills" });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(track).toHaveBeenCalledWith("skill.source_action", {
+        actor_kind: "user",
+        action: "source_discovered",
+        skill_count: 2,
+      });
+    });
+
+    it("emits skill.catalog_installed for created and updated, but skips unchanged", async () => {
+      const track = vi.fn();
+      mockGetTelemetryClient.mockReturnValue({ track });
+      const catalogSkill = {
+        id: "paperclipai:bundled:docs:doc-maintenance",
+        key: "paperclipai/bundled/docs/doc-maintenance",
+        slug: "doc-maintenance",
+        kind: "bundled",
+        category: "docs",
+        contentHash: "hash-1",
+      };
+      const installedSkill = {
+        id: "skill-1",
+        slug: "doc-maintenance",
+        key: catalogSkill.key,
+        sourceType: "catalog",
+        metadata: { catalogId: catalogSkill.id },
+      };
+
+      const app = await createApp(boardActor());
+
+      mockCompanySkillService.installFromCatalog.mockResolvedValueOnce({
+        action: "created",
+        skill: installedSkill,
+        catalogSkill,
+        warnings: [],
+      });
+      const createdRes = await request(app)
+        .post("/api/companies/company-1/skills/install-catalog")
+        .send({ catalogSkillId: catalogSkill.id, slug: catalogSkill.slug });
+      expect(createdRes.status).toBe(201);
+      expect(track).toHaveBeenCalledWith("skill.catalog_installed", {
+        actor_kind: "user",
+        catalog_kind: "bundled",
+        catalog_skill_slug: "doc-maintenance",
+        catalog_category: "docs",
+        is_update: false,
+      });
+
+      track.mockClear();
+      mockCompanySkillService.installFromCatalog.mockResolvedValueOnce({
+        action: "updated",
+        skill: installedSkill,
+        catalogSkill,
+        warnings: [],
+      });
+      const updatedRes = await request(app)
+        .post("/api/companies/company-1/skills/install-catalog")
+        .send({ catalogSkillId: catalogSkill.id, slug: catalogSkill.slug });
+      expect(updatedRes.status).toBe(200);
+      expect(track).toHaveBeenCalledWith("skill.catalog_installed", {
+        actor_kind: "user",
+        catalog_kind: "bundled",
+        catalog_skill_slug: "doc-maintenance",
+        catalog_category: "docs",
+        is_update: true,
+      });
+
+      track.mockClear();
+      mockCompanySkillService.installFromCatalog.mockResolvedValueOnce({
+        action: "unchanged",
+        skill: installedSkill,
+        catalogSkill,
+        warnings: [],
+      });
+      const unchangedRes = await request(app)
+        .post("/api/companies/company-1/skills/install-catalog")
+        .send({ catalogSkillId: catalogSkill.id, slug: catalogSkill.slug });
+      expect(unchangedRes.status).toBe(200);
+      expect(track).not.toHaveBeenCalledWith("skill.catalog_installed", expect.anything());
+    });
+
+    it("attributes skill.updated on star and audit with verified catalog slug only for first-party skills", async () => {
+      const track = vi.fn();
+      mockGetTelemetryClient.mockReturnValue({ track });
+      const app = await createApp(boardActor());
+
+      mockCompanySkillService.starSkill.mockResolvedValueOnce({ starred: true, starCount: 1 });
+      mockCompanySkillService.getById.mockResolvedValue({
+        id: "skill-1",
+        key: "paperclipai/bundled/docs/doc-maintenance",
+        sourceType: "catalog",
+        metadata: { catalogId: "paperclipai:bundled:docs:doc-maintenance" },
+      });
+      mockCatalogService.resolveCatalogSkillReference.mockReturnValue({
+        skill: { slug: "doc-maintenance" },
+        ambiguous: false,
+      });
+      const starRes = await request(app).post("/api/companies/company-1/skills/skill-1/star");
+      expect(starRes.status).toBe(200);
+      expect(track).toHaveBeenCalledWith("skill.updated", {
+        actor_kind: "user",
+        change_kind: "starred",
+        source_type: "catalog",
+        catalog_skill_slug: "doc-maintenance",
+      });
+
+      track.mockClear();
+      mockCompanySkillService.auditSkill.mockResolvedValueOnce({
+        verdict: "clean",
+        codes: [],
+        installedHash: "h1",
+        originHash: "h1",
+        scanVersion: 1,
+      });
+      mockCompanySkillService.getById.mockResolvedValue({
+        id: "skill-2",
+        key: "acme/private-playbook",
+        sourceType: "managed",
+        metadata: {},
+      });
+      mockCatalogService.resolveCatalogSkillReference.mockReturnValue({
+        skill: null,
+        ambiguous: false,
+      });
+      const auditRes = await request(app).post("/api/companies/company-1/skills/skill-2/audit");
+      expect(auditRes.status).toBe(200);
+      expect(track).toHaveBeenCalledWith("skill.updated", {
+        actor_kind: "user",
+        change_kind: "audited",
+        source_type: "managed",
+      });
+    });
   });
 });

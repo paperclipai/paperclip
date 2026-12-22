@@ -138,12 +138,12 @@ export function registerTokenCommands(program: Command): void {
     { includeCompany: false },
   );
 
-  const board = token.command("board").description("Manage board API keys");
+  const board = token.command("board").description("Manage user API keys");
 
   addCommonClientOptions(
     board
       .command("create")
-      .description("Create a named board API key")
+      .description("Create a named user API key")
       .option("-C, --company-id <id>", "Company ID used for audit context")
       .option("--name <name>", "API key label", "cli-board")
       .option("--expires-at <iso8601>", "Expiration timestamp")
@@ -159,7 +159,7 @@ export function registerTokenCommands(program: Command): void {
             expiresAt,
           });
           const key = await ctx.api.post<CreatedBoardKey>("/api/board-api-keys", payload);
-          if (!key) throw new Error("Failed to create board API key");
+          if (!key) throw new Error("Failed to create user API key");
           printOutput({ key }, { json: ctx.json });
         } catch (err) {
           handleCommandError(err);
@@ -171,7 +171,7 @@ export function registerTokenCommands(program: Command): void {
   addCommonClientOptions(
     board
       .command("list")
-      .description("List board API keys for the current board user")
+      .description("List user API keys for the current user")
       .action(async (opts: BaseClientOptions) => {
         try {
           const ctx = resolveCommandContext(opts);
@@ -200,8 +200,8 @@ export function registerTokenCommands(program: Command): void {
   addCommonClientOptions(
     board
       .command("revoke")
-      .description("Revoke a board API key")
-      .argument("<keyId>", "Board API key ID")
+      .description("Revoke a user API key")
+      .argument("<keyId>", "User API key ID")
       .action(async (keyId: string, opts: BaseClientOptions) => {
         try {
           const ctx = resolveCommandContext(opts);

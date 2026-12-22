@@ -36,6 +36,29 @@ describe("INSTANCE_FEATURE_CATALOG", () => {
     });
     expect(buildFeatureCatalogArtifact("2026.1020.0").features.enablePaperclipNotebook).toEqual({ tier: "managed" });
   });
+  it("keeps Code Mode a managed rollout disabled by default on Cloud and self-hosted instances", () => {
+    expect(INSTANCE_FEATURE_CATALOG.enableCodeMode).toMatchObject({
+      tier: "managed",
+      cloudDefault: false,
+      selfHostedDefault: false,
+    });
+    expect(buildFeatureCatalogArtifact("2026.1020.0").features.enableCodeMode).toEqual({ tier: "managed" });
+  });
+  it("enables chat connectors by default on Cloud while keeping self-hosted opt-in", () => {
+    expect(INSTANCE_FEATURE_CATALOG.enableChatConnectors).toMatchObject({
+      tier: "managed", cloudDefault: true, selfHostedDefault: false,
+    });
+  });
+  it("keeps Decision Prioritization a managed rollout disabled by default on Cloud and self-hosted instances", () => {
+    expect(INSTANCE_FEATURE_CATALOG.enableDecisionPrioritization).toMatchObject({
+      tier: "managed",
+      cloudDefault: false,
+      selfHostedDefault: false,
+    });
+    expect(buildFeatureCatalogArtifact("2026.1020.0").features.enableDecisionPrioritization).toEqual({
+      tier: "managed",
+    });
+  });
   it("covers exactly the boolean flag keys of the experimental settings schema", () => {
     expect([...INSTANCE_FEATURE_KEYS]).toEqual(schemaBooleanFlagKeys());
   });

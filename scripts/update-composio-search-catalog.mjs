@@ -9,8 +9,11 @@ const html = process.argv[2] ? await readFile(process.argv[2], "utf8") : await r
 const decode = (value) => value.replace(/&#x([0-9a-f]+);|&#(\d+);|&(amp|quot|apos|lt|gt);/gi,
   (_, hex, decimal, named) => hex || decimal ? String.fromCodePoint(parseInt(hex ?? decimal, hex ? 16 : 10))
     : ({ amp: "&", quot: '"', apos: "'", lt: "<", gt: ">" })[named.toLowerCase()]);
+// Slack and Slackbot use Paperclip's native connectors only.
+const EXCLUDED_TOOLKITS = new Set(["slack", "slackbot"]);
 const entries = new Map();
 for (const match of html.matchAll(/<a\b[^>]*href="\/toolkits\/([a-z0-9_]+)"[^>]*>([\s\S]*?)<\/a>/g)) {
+  if (EXCLUDED_TOOLKITS.has(match[1])) continue;
   const name = match[2].match(/<span\b[^>]*class="truncate text-sm font-medium[^"\n]*"[^>]*>([^<]+)<\/span>/)?.[1];
   if (name) entries.set(match[1], decode(name));
 }

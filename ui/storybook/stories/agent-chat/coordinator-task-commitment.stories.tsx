@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
+import { expect, userEvent, within } from "storybook/test";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { TaskChatCompactInteractionCard } from "@/components/task-chat/TaskChatCompactInteractionCard";
 import { TaskChatPlanPreviewCard } from "@/components/task-chat/TaskChatPlanPreviewCard";
@@ -13,7 +14,14 @@ import { storybookIssueDocuments } from "../../fixtures/paperclipData";
 function suggestion(): SuggestTasksInteraction {
   return { ...pendingSuggestedTasksInteraction, id: `story-suggestion-${Date.now()}`, status: "pending", result: null,
     createdAt: new Date(), resolvedAt: null, payload: { ...pendingSuggestedTasksInteraction.payload,
-      tasks: [{ clientKey: "launch", title: "Write the launch post", description: "Explain scoped connector access for teammates setting up their first agents.", priority: "medium" }] } };
+      tasks: [{
+        clientKey: "launch",
+        title: "Write the launch post",
+        description: "Explain scoped connector access for teammates setting up their first agents.\n\n- Highlight least-privilege defaults\n- Include a short walkthrough for Slack and GitHub connections",
+        initialPlan: "1. Draft outline with key security principles\n2. Add screenshots of connection setup\n3. Review with product team",
+        priority: "medium",
+        labels: ["Launch", "Docs"],
+      }] } };
 }
 
 function TaskCommitment() {
@@ -40,3 +48,12 @@ type Story = StoryObj<typeof meta>;
 export const Light: Story = { globals: { theme: "light" } };
 export const Dark: Story = { globals: { theme: "dark" } };
 export const Phone: Story = { globals: { viewport: { value: "mobile1" } } };
+export const TaskDetailModal: Story = {
+  globals: { theme: "dark" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(canvas.getByRole("button", { name: "Write the launch post" }));
+    const body = within(canvasElement.ownerDocument.body);
+    await expect(await body.findByRole("dialog")).toBeVisible();
+  },
+};

@@ -199,7 +199,7 @@ export function createDiscordRootThreads(db: Db, options: DiscordRootThreadsOpti
                     eq(companyMemberships.principalId, endpoint.sponsorUserId),
                   ),
                 )
-                .for("update")
+                .for("share")
                 .then((rows) => rows[0] ?? null);
               allowed =
                 sponsor?.status === "active" &&

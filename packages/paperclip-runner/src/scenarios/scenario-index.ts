@@ -133,13 +133,12 @@ const GROUP_CLAIMS: Record<string, string[]> = {
 };
 
 /**
- * `rf` is the 22-case reference-surface family; its capability set follows the
+ * `rf` is the 19-case reference-surface family; its capability set follows the
  * case-ID family segment rather than the group.
  */
 const RF_FAMILY_CLAIMS: Array<[string, string[]]> = [
   ["rf-api-", DISCOVERY_CLAIMS],
   ["rf-art-", []],
-  ["rf-case-", ["cases:read", "cases:write"]],
   ["rf-cskill-", ["company_skills:read", "company_skills:write"]],
   ["rf-iws-", ["workspace:read", "workspace:control"]],
   ["rf-routine-", ["routines:read", "routines:write"]],

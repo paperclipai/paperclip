@@ -6,15 +6,23 @@ import { importRecentTasksSchema, recordRecentTaskSchema } from "@paperclipai/sh
 import { validate } from "../middleware/validate.js";
 import { forbidden } from "../errors.js";
 import { accessService, logActivity, recentTaskService } from "../services/index.js";
+import { issuePrivacyMode, issueReadSqlCondition } from "../services/authorization.js";
+import { createRecentTasksReadTiming, type RecentTasksReadTiming } from "../services/live-runs-timing.js";
 import { dashboardConversationReadable } from "../services/responsibility-privacy.js";
 import { assertBoard, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CLIENT_MUTATION_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
+
+function readClientMutationId(req: Request): string | undefined {
+  const raw = typeof req.query.clientMutationId === "string" ? req.query.clientMutationId.trim() : "";
+  return CLIENT_MUTATION_ID_PATTERN.test(raw) ? raw : undefined;
+}
 
 function requireBoardUserId(req: Request, res: Response): string | null {
   assertBoard(req);
   if (!req.actor.userId) {
-    res.status(403).json({ error: "Board user context required" });
+    res.status(403).json({ error: "User context required" });
     return null;
   }
   return req.actor.userId;
@@ -79,10 +87,39 @@ export function recentTaskRoutes(db: Db) {
       .map((row) => row.id));
   }
 
-  async function readableList(req: Request, companyId: string, userId: string) {
-    const list = await svc.list(companyId, userId);
-    const readable = await readableIssueIds(req, companyId, list.entries.map((entry) => entry.issueId));
-    return { entries: list.entries.filter((entry) => readable.has(entry.issueId)) };
+  async function readableList(
+    req: Request,
+    companyId: string,
+    userId: string,
+    timing?: RecentTasksReadTiming,
+  ) {
+    const time = <T>(phase: Parameters<RecentTasksReadTiming["time"]>[0], work: () => Promise<T>) =>
+      timing ? timing.time(phase, work) : work();
+
+    // Keep exact fallback for mcp_oauth, ignoreInstanceAdmin, authorizingUserId,
+    // or shadow-mode logging where decideReads differs from SQL pushdown.
+    if (
+      req.actor.source === "mcp_oauth"
+      || req.actor.ignoreInstanceAdmin
+      || req.actor.authorizingUserId
+      || issuePrivacyMode() === "shadow"
+    ) {
+      const list = await time("query", () => svc.list(companyId, userId));
+      const readable = await time("access", () => readableIssueIds(req, companyId, list.entries.map((entry) => entry.issueId)));
+      return { entries: list.entries.filter((entry) => readable.has(entry.issueId)) };
+    }
+
+    const readCondition = await time("access", () => issueReadSqlCondition(db, req.actor));
+    const [companyDecision, list] = await Promise.all([
+      time("company_access", () => access.decide({
+        actor: req.actor,
+        action: "company_scope:read",
+        resource: { type: "company", companyId },
+      })),
+      time("query", () => svc.listReadable(companyId, userId, readCondition)),
+    ]);
+    if (!companyDecision.allowed) return { entries: [] };
+    return list;
   }
 
   async function logChange(
@@ -92,6 +129,7 @@ export function recentTaskRoutes(db: Db) {
     details: Record<string, unknown>,
   ) {
     const actor = getActorInfo(req);
+    const clientMutationId = readClientMutationId(req);
     // A company entry keeps these personal navigation receipts out of task
     // activity. It never names a task, so the company activity feed cannot
     // reveal which (possibly private) task someone opened. The live event
@@ -106,7 +144,7 @@ export function recentTaskRoutes(db: Db) {
       action,
       entityType: "company",
       entityId: companyId,
-      details,
+      details: clientMutationId ? { ...details, clientMutationId } : details,
     });
   }
 
@@ -115,8 +153,15 @@ export function recentTaskRoutes(db: Db) {
     assertCompanyAccess(req, companyId);
     const userId = requireBoardUserId(req, res);
     if (!userId) return;
+    const timing = createRecentTasksReadTiming();
+    const list = await timing.run(async () => {
+      const result = await readableList(req, companyId, userId, timing);
+      timing.setAttributes({ "recent_tasks.entry_count": result.entries.length });
+      return result;
+    });
     res.setHeader("Cache-Control", "private, no-store");
-    res.json(await readableList(req, companyId, userId));
+    res.setHeader("Server-Timing", timing.header());
+    res.json(list);
   });
 
   router.post("/companies/:companyId/recent-tasks/me", validate(recordRecentTaskSchema), async (req, res) => {

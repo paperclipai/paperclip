@@ -16,6 +16,16 @@ export interface ToolCallProgress {
   updatedAt: string;
 }
 
+// Keep the stable gateway-name hash and the end of the action name. Reserve
+// 14 characters of the 64-character native name for the operation revision.
+export function directAppDisplayName(nativeName: string): string {
+  return "app_" + nativeName.slice(4).slice(-46);
+}
+
+export function directAppToolName(nativeName: string, operationDigest: string): string {
+  return directAppDisplayName(nativeName) + "_v" + operationDigest.slice(0, 12);
+}
+
 /** A running tool call's progress, as the task chat reads it. */
 export interface ToolCallProgressSnapshot extends ToolCallProgress {
   invocationId: string;

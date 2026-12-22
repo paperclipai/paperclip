@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "slug": "buttondown",
+  "name": "Buttondown",
+  "description": "Inspect newsletters, subscribers, tags, and emails, add subscribers, and draft newsletter issues in Buttondown.",
+  "categories": [
+    "communication",
+    "content"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/buttondown.png"
+  },
+  "urlPatterns": [
+    "https://api.buttondown.com/*",
+    "https://buttondown.com/*"
+  ],
+  "docsUrl": "https://docs.buttondown.com/api-introduction",
+  "redirectConstraints": "https-or-loopback-http",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://docs.buttondown.com/api-introduction",
+    "read": [
+      "buttondown_list_newsletters",
+      "buttondown_list_subscribers",
+      "buttondown_get_subscriber",
+      "buttondown_list_emails",
+      "buttondown_get_email",
+      "buttondown_list_tags"
+    ],
+    "write": [
+      "buttondown_create_subscriber",
+      "buttondown_create_draft_email"
+    ],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "buttondown-default-v1",
+    "version": 1,
+    "text": "When using Buttondown, check existing subscribers or draft emails before creating new ones to avoid duplicates, and page through large lists incrementally using the returned nextPage number. Created emails are always saved as drafts rather than sent immediately. Never blindly retry a timed-out write — inspect existing subscribers or drafts first to confirm whether the previous request already succeeded."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Use a Buttondown API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect to Buttondown's REST API v1 with your personal Buttondown API key from Settings → API.",
+      "defaults": {
+        "serverUrl": "https://api.buttondown.com/v1"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Buttondown API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Buttondown API key",
+          "secret": true,
+          "helperMd": "Copy your API key from Buttondown under Settings → API (https://buttondown.com/settings/api). Paperclip sends it as Authorization: Token <api_key> to https://api.buttondown.com/v1."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Token "
+      },
+      "guidanceMd": "Copy your API key from Buttondown under Settings → API (https://buttondown.com/settings/api), then paste it here. Paperclip stores it in the vault and sends it to https://api.buttondown.com/v1.",
+      "warnings": [
+        "Your Buttondown API key grants access to subscribers, emails, and tags for the connected newsletter.",
+        "Discovered read and write actions start Allowed; switch any action to Ask first or Off on the Permissions screen, and newly added tools are quarantined until reviewed."
+      ],
+      "consoleLinks": {
+        "keys": "https://buttondown.com/settings/api",
+        "docs": "https://docs.buttondown.com/api-introduction"
+      },
+      "riskTier": "S3",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read newsletter data, add subscribers, and draft emails",
+        "description": "List newsletters, subscribers, tags, and emails, add new subscribers, and create draft emails."
+      }
+    }
+  ]
+}

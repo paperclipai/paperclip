@@ -1,3 +1,4 @@
+import { bindTaskViewport } from "@/hooks/task-viewport";
 import type { CSSProperties } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, waitFor } from "storybook/test";
@@ -47,7 +48,7 @@ function MobileChromeAutoHide() {
             } as CSSProperties}
             className="flex-1 overflow-visible p-4 pb-(--tc-composer-visible-nav-offset) outline-none"
           >
-            <div data-task-chat-shell="" className="-mx-4 flex h-full min-h-0 w-full flex-1 flex-col">
+            <div ref={bindTaskViewport} data-task-chat-shell="" className="-mx-4 flex h-full min-h-0 w-full flex-1 flex-col">
               <div data-testid="task-chat-thread" className="relative flex min-h-0 flex-1 flex-col">
                 <TaskChatThreadView items={items} />
                 <TaskChatComposerDock mobile streamlined={false}>
@@ -108,7 +109,7 @@ const meta = {
       ],
       "implementation": "production",
       "boundary": "fixtures",
-      "notes": "Production thread scroller, composer dock, bottom navigation, and useMobileNavVisibility in the Layout's mobile task-page frame. Static fixture messages; no agent or provider calls. Physical iPhone touch acceptance is still required.",
+      "notes": "Uses the production task viewport binding. Production thread scroller, composer dock, bottom navigation, and useMobileNavVisibility in the Layout's mobile task-page frame. Static fixture messages; no agent or provider calls. Physical iPhone touch acceptance is still required.",
     },
   },
   globals: { theme: "light", viewport: { value: "mobile", isRotated: false } },

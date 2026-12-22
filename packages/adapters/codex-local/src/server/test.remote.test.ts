@@ -211,6 +211,52 @@ describe("codex remote environment diagnostics", () => {
     expect(restoreWorkspace).toHaveBeenCalledTimes(1);
   });
 
+  it("reports a failed upload to an SSH environment as a failed check instead of throwing", async () => {
+    // An SSH transport that drops during the probe upload (for example a
+    // Tailscale-proxied host closing the connection) is an environment
+    // finding. Throwing turned the Test request into an unhandled 500.
+    prepareAdapterExecutionTargetRuntime.mockRejectedValueOnce(
+      new Error("Connection closed by UNKNOWN port 65535"),
+    );
+    const remoteTarget: AdapterExecutionTarget = {
+      kind: "remote",
+      transport: "ssh",
+      remoteCwd: "/remote/workspace",
+      spec: {
+        host: "127.0.0.1",
+        port: 22,
+        username: "agent",
+        privateKey: "PRIVATE KEY",
+        knownHosts: "KNOWN HOSTS",
+        remoteCwd: "/remote/workspace",
+        remoteWorkspacePath: "/remote/workspace",
+        strictHostKeyChecking: false,
+      },
+    };
+
+    const result = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "codex_local",
+      config: { engine: "cli", command: "codex" },
+      executionTarget: remoteTarget,
+      environmentName: "QA SSH",
+    });
+
+    expect(result.status).toBe("fail");
+    expect(result.checks).toContainEqual(expect.objectContaining({ code: "codex_environment_unprepared", level: "error" }));
+    // The raw transport text can name hosts and ports; keep it out of the result.
+    expect(JSON.stringify(result.checks)).not.toContain("65535");
+    expect(runAdapterExecutionTargetProcess).not.toHaveBeenCalled();
+    // The local staging directories are removed even though the upload failed.
+    const runtimeCalls = prepareAdapterExecutionTargetRuntime.mock.calls as unknown as Array<[
+      { workspaceLocalDir: string; assets?: AdapterManagedRuntimeAsset[] },
+    ]>;
+    const runtimeInput = runtimeCalls[0]?.[0];
+    expect(await fs.stat(runtimeInput!.workspaceLocalDir).catch(() => null)).toBeNull();
+    const homeAsset = runtimeInput?.assets?.find((asset) => asset.key === "home");
+    expect(await fs.stat(homeAsset!.localDir).catch(() => null)).toBeNull();
+  });
+
   it("avoids /tmp CODEX_HOME for remote API-key hello probes", async () => {
     const remoteTarget: AdapterExecutionTarget = {
       kind: "remote",

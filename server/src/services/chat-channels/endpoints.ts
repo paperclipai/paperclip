@@ -1,3 +1,4 @@
+import { lockPhotonCompanyMutation } from "./imessage-photon/company-retirement.js";
 import { notifyChatCompanyAuthorityChange } from "../chat-run-milestone-notifications.js";
 import { chatConnectionTransport } from "./provider-catalog.js";
 import type { ConnectionManagementContext } from "../connection-management.js";
@@ -24,7 +25,9 @@ import {
   desc,
   eq,
   ne,
+  sql,
 } from "drizzle-orm";
+import { preparedStatement } from "../prepared-statements.js";
 
 import type { Db } from "@paperclipai/db";
 
@@ -67,6 +70,40 @@ type ChatEndpointsOptions = {
   getWebhookPublicBaseUrl: () => string | null;
   slackRegistration: Pick<ReturnType<typeof slackChatRegistrationService>, "cleanup" | "managerGrants">;
 };
+const listActiveEndpointsStatement = preparedStatement((db) =>
+  db
+    .select({
+      endpoint: chatEndpoints,
+      assignedAgentName: agents.name,
+      connectionName: toolConnections.name,
+      applicationId: toolConnections.applicationId,
+      credentialSecretRefs: toolConnections.credentialSecretRefs,
+    })
+    .from(chatEndpoints)
+    .innerJoin(
+      agents,
+      and(
+        eq(agents.id, chatEndpoints.assignedAgentId),
+        eq(agents.companyId, chatEndpoints.companyId),
+      ),
+    )
+    .innerJoin(
+      toolConnections,
+      and(
+        eq(toolConnections.id, chatEndpoints.connectionId),
+        eq(toolConnections.companyId, chatEndpoints.companyId),
+      ),
+    )
+    .where(
+      and(
+        eq(chatEndpoints.companyId, sql.placeholder("companyId")),
+        ne(chatEndpoints.status, "archived"),
+      ),
+    )
+    .orderBy(desc(chatEndpoints.updatedAt))
+    .prepare("chat_endpoints_list_active"),
+);
+
 export function createChatEndpoints(db: Db, options: ChatEndpointsOptions) {
   const { endpointRecord, CAPABILITIES, PROVIDER_LABELS, withCredentialMutationLease, getPublicBaseUrl, getWebhookPublicBaseUrl } = options;
 
@@ -131,6 +168,10 @@ function providerSetupState(
     case "telegram":
       return {
         step,
+        testStartedAt: endpoint.setup.testStartedAt ?? null,
+        testSkipped: endpoint.setup.testSkipped,
+        webhookVerifiedAt: endpoint.setup.webhookVerifiedAt ?? null,
+        telegramTransport: endpoint.setup.telegramTransport ?? null,
         providerUrl: endpoint.botUsername
           ? `https://t.me/${encodeURIComponent(endpoint.botUsername)}`
           : "https://t.me/BotFather",
@@ -201,36 +242,7 @@ function providerSetupState(
   }
 
   async function list(companyId: string) {
-    const rows = await db
-      .select({
-        endpoint: chatEndpoints,
-        assignedAgentName: agents.name,
-        connectionName: toolConnections.name,
-        applicationId: toolConnections.applicationId,
-        credentialSecretRefs: toolConnections.credentialSecretRefs,
-      })
-      .from(chatEndpoints)
-      .innerJoin(
-        agents,
-        and(
-          eq(agents.id, chatEndpoints.assignedAgentId),
-          eq(agents.companyId, chatEndpoints.companyId),
-        ),
-      )
-      .innerJoin(
-        toolConnections,
-        and(
-          eq(toolConnections.id, chatEndpoints.connectionId),
-          eq(toolConnections.companyId, chatEndpoints.companyId),
-        ),
-      )
-      .where(
-        and(
-          eq(chatEndpoints.companyId, companyId),
-          ne(chatEndpoints.status, "archived"),
-        ),
-      )
-      .orderBy(desc(chatEndpoints.updatedAt));
+    const rows = await listActiveEndpointsStatement(db).execute({ companyId });
     return rows.map((row) => serializeEndpoint(row));
   }
 
@@ -254,7 +266,10 @@ function providerSetupState(
     await managementContext?.reauthorize();
     if ((input.provider as string) === "agentmail") throw badRequest("Use the email inbox setup API for AgentMail");
     if ((input.slackApp || input.slackSetupMethod) && input.provider !== "slack") throw unprocessable("Slack app details only apply to Slack connections");
-    if (input.slackSetupMethod === "managed" && options.slackRegistration.managerGrants.defaultMethod() !== "managed") throw conflict("Managed Slack setup is unavailable");
+    const defaultSlackMethod = input.provider === "slack"
+      ? await options.slackRegistration.managerGrants.defaultMethod(companyId)
+      : undefined;
+    if (input.slackSetupMethod === "managed" && defaultSlackMethod !== "managed") throw conflict("Managed Slack setup is unavailable");
     const agent = await db
       .select({ id: agents.id, name: agents.name, status: agents.status })
       .from(agents)
@@ -286,6 +301,7 @@ function providerSetupState(
     ).slice(0, 145);
     await managementContext?.reauthorize();
       await db.transaction(async (tx) => {
+      await lockPhotonCompanyMutation(tx, companyId, input.provider);
       if (input.applicationId) {
         const application = await tx
           .select({
@@ -367,7 +383,7 @@ function providerSetupState(
           step: "provider_setup",
           ...(input.provider === "slack"
             ? { slackApp: input.slackApp ?? defaultSlackAppConfiguration(agent.name),
-                command: (input.slackApp ?? defaultSlackAppConfiguration(agent.name)).command, slackSetupMethod: input.slackSetupMethod ?? options.slackRegistration.managerGrants.defaultMethod() }
+                command: (input.slackApp ?? defaultSlackAppConfiguration(agent.name)).command, slackSetupMethod: input.slackSetupMethod ?? defaultSlackMethod! }
             : {}),
         },
       });
@@ -409,12 +425,12 @@ function providerSetupState(
           updatedAt: new Date(),
         };
         if (input.communicationInstructions !== undefined) {
-          if (existing.endpoint.provider !== "slack") {
-            throw unprocessable("Communication instructions are currently supported for Slack connections");
+          if (!["slack", "telegram"].includes(existing.endpoint.provider)) {
+            throw unprocessable("Communication instructions are currently supported for Slack and Telegram connections");
           }
           values.communicationInstructions = input.communicationInstructions;
         }
-        if (input.slackSetupMethod === "managed" && options.slackRegistration.managerGrants.defaultMethod() !== "managed") throw conflict("Managed Slack setup is unavailable");
+        if (input.slackSetupMethod === "managed" && (await options.slackRegistration.managerGrants.defaultMethod(existing.endpoint.companyId)) !== "managed") throw conflict("Managed Slack setup is unavailable");
         if (input.slackSetupMethod && (existing.endpoint.provider !== "slack" || existing.endpoint.botExternalId || existing.endpoint.status !== "draft")) {
           throw conflict("Setup method can only change before connecting the app");
         }

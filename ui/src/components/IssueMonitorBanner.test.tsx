@@ -4,11 +4,17 @@ import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Issue, IssueWorkProduct } from "@paperclipai/shared";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
+import { ToastProvider } from "../context/ToastContext";
 import {
   hasVisibleMonitorSurface,
   IssueMonitorBanner,
   IssueMonitorComposerStrip,
 } from "./IssueMonitorBanner";
+import { IssueScheduledRetryCard } from "./IssueScheduledRetryCard";
+
+vi.mock("@/lib/router", async () => ({ Link: (await import("react-router-dom")).Link }));
 
 const mounted: Array<{ root: Root; container: HTMLDivElement }> = [];
 
@@ -121,8 +127,9 @@ it("tells a user that a reply rechecks usage and keeps Check now vertically cent
 });
 
 it("omits the reply wake copy for an ordinary scheduled retry", () => {
+  const checkNow = vi.fn();
   const container = render(
-    <IssueMonitorComposerStrip issue={waitingIssue("transient_failure")} onCheckNow={() => {}} />,
+    <IssueMonitorComposerStrip issue={waitingIssue("transient_failure")} onCheckNow={checkNow} />,
   );
   expect(container.textContent).not.toContain("wakes the agent now");
   expect(container.textContent).not.toContain("before the scheduled check");
@@ -130,6 +137,8 @@ it("omits the reply wake copy for an ordinary scheduled retry", () => {
 
   const button = findCheckNowButton(container);
   expect(button).toBeDefined();
+  button!.click();
+  expect(checkNow).toHaveBeenCalledWith("scheduled-retry");
   expect(button!.parentElement?.classList.contains("sm:flex-row")).toBe(true);
   expect(button!.parentElement?.classList.contains("sm:items-center")).toBe(true);
 });
@@ -234,10 +243,98 @@ it("restores the PR review links and Check status after the active run ends", ()
   ]);
 });
 
-it.each(["workspace_busy", "ai_connection_pool_wait"])("keeps the %s retry wait visible when a run is present", (reason) => {
+it.each([
+  ["workspace_busy", "Waiting for workspace"],
+  ["ai_connection_pool_wait", "Pool exhausted"],
+  ["provider_limit_wait", "Provider usage limit"],
+  ["runtime_update_wait", "Waiting for computer update"],
+  ["runner_revision_wait", "Waiting for Runner update"],
+  ["storage_unavailable_wait", "Waiting for file storage"],
+  ["ai_connection_busy", "Waiting for AI connection"],
+  ["interrupted_preparation", "Restarting interrupted setup"],
+  ["server_restart", "Resuming after server update"],
+] as const)("keeps the %s retry wait visible when a run is present", (reason, expectedTitle) => {
   const issue = waitingIssue(reason);
   expect(hasVisibleMonitorSurface(issue, true)).toBe(true);
   const container = render(<IssueMonitorComposerStrip issue={issue} hasActiveRun />);
   expect(container.querySelector('[role="note"]')).not.toBeNull();
-  expect(container.textContent).toContain(reason === "workspace_busy" ? "Waiting for workspace" : "Pool exhausted");
+  expect(container.textContent).toContain(expectedTitle);
+});
+
+it("keeps top pinned IssueMonitorBanner quiet for on-schedule transient retries and surfaces it only if overdue", () => {
+  const onSchedule = waitingIssue("transient_failure");
+  const quietContainer = render(<IssueMonitorBanner issue={onSchedule} onCheckNow={() => {}} />);
+  expect(quietContainer.innerHTML).toBe("");
+
+  const overdue = waitingIssue("transient_failure");
+  overdue.scheduledRetry!.scheduledRetryAt = new Date(Date.now() - 5 * 60_000).toISOString();
+  const overdueContainer = render(<IssueMonitorBanner issue={overdue} onCheckNow={() => {}} />);
+  expect(overdueContainer.querySelector('[role="note"]')).not.toBeNull();
+  expect(overdueContainer.textContent).toContain("Agent retry overdue");
+});
+
+it("hides IssueScheduledRetryCard for quiet infrastructure waits and tucks raw errors behind disclosure for transient retries", () => {
+  const client = new QueryClient();
+  const renderCard = (reason: string, error?: string) =>
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={client}>
+          <ToastProvider>
+            <IssueScheduledRetryCard
+              issueId="issue-1"
+              scheduledRetry={{
+                id: "retry-run-1",
+                agentId: "agent-1",
+                status: "scheduled_retry",
+                scheduledRetryAt: new Date(Date.now() + 30_000).toISOString(),
+                scheduledRetryAttempt: 1,
+                scheduledRetryReason: reason,
+                retryOfRunId: "failed-run-12345678",
+                error: error ?? null,
+              } as unknown as Issue["scheduledRetry"]}
+            />
+          </ToastProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+  for (const quietReason of [
+    "storage_unavailable_wait",
+    "ai_connection_busy",
+    "agent_directory_wait",
+    "interrupted_preparation",
+    "server_restart",
+  ]) {
+    expect(renderCard(quietReason, "internal rpc stack trace").innerHTML).toBe("");
+
+    const overdueWait = waitingIssue(quietReason);
+    overdueWait.scheduledRetry!.scheduledRetryAt = new Date(Date.now() - 5 * 60_000).toISOString();
+    const checkNow = vi.fn();
+    const overdueBanner = render(<IssueMonitorBanner issue={overdueWait} onCheckNow={checkNow} />);
+    expect(overdueBanner.textContent).toContain("Agent retry overdue");
+    expect(findCheckNowButton(overdueBanner)).toBeDefined();
+
+    const overdueCard = render(
+      <MemoryRouter>
+        <QueryClientProvider client={client}>
+          <ToastProvider>
+            <IssueScheduledRetryCard
+              issueId="issue-1"
+              scheduledRetry={overdueWait.scheduledRetry}
+            />
+          </ToastProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    expect(overdueCard.textContent).toContain("Retry now");
+  }
+
+  const transientCard = renderCard("transient_failure", "ECONNRESET 10.0.0.12:5432 socket hang up");
+  expect(transientCard.textContent).toContain("Paperclip will retry automatically.");
+  expect(transientCard.textContent).not.toContain("ECONNRESET 10.0.0.12:5432");
+
+  const toggle = findButton(transientCard, "Show technical details");
+  expect(toggle).toBeDefined();
+  flushSync(() => toggle!.click());
+  expect(transientCard.textContent).toContain("ECONNRESET 10.0.0.12:5432");
 });

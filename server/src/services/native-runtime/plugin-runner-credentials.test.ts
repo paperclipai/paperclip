@@ -29,6 +29,26 @@ describe("plugin Runner selected credentials", () => {
     expect(transfer.writeback).toBeUndefined();
     expect(transfer.credential).toEqual({ type: "auth-file", provider: "codex", content: JSON.stringify({ OPENAI_API_KEY: "fixture-key" }) });
   });
+  it("throws typed codex_auth_required without leaking host paths when codex auth.json is missing", async () => {
+    const emptyHome = await mkdtemp(join(tmpdir(), "plugin-runner-codex-empty-"));
+    homes.push(emptyHome);
+    const result = preparePluginRunnerCredentials({
+      provider: "codex",
+      identity: "revision",
+      accountIdentity: "account",
+      home: emptyHome,
+      environment: { OPENROUTER_API_KEY: "fixture-openrouter" },
+    });
+    await expect(result).rejects.toMatchObject({
+      status: 422,
+      details: { code: "codex_auth_required" },
+    });
+    await result.catch((error: Error) => {
+      expect(error.message).not.toContain("/proc/self/fd");
+      expect(error.message).not.toContain(emptyHome);
+      expect(error.message).not.toContain("ENOENT");
+    });
+  });
   it("transfers only the selected Claude authentication variable", async () => {
     const transfer = await preparePluginRunnerCredentials({ provider: "claude", identity: "revision", environment: { CLAUDE_CODE_OAUTH_TOKEN: "fixture-oauth", HOME: "/controller/private", OTHER_SECRET: "fixture-unrelated" } });
     expect(transfer.credential).toEqual({ type: "claude-env", environment: { CLAUDE_CODE_OAUTH_TOKEN: "fixture-oauth" } });
@@ -78,6 +98,16 @@ describe("plugin Runner Google Antigravity credentials", () => {
     expect(delivered).not.toContain("fixture-access");
     expect(delivered).not.toContain("alice@example.test");
     expect(transfer.onCredentials).toBeUndefined();
+  });
+  it("embeds usePaidCredits=false in the Antigravity auth-file when disabled in antigravity-acp/settings.json", async () => {
+    const saved = signIn();
+    const directory = await googleHome(saved);
+    await writeFile(join(directory, "antigravity-acp", "settings.json"), JSON.stringify({ auth: { type: "oauth-personal" }, usePaidCredits: false }), { mode: 0o600 });
+    const transfer = await preparePluginRunnerCredentials({ provider: "antigravity", identity: "revision", accountIdentity: "account",
+      home: directory, environment: blankManagedEnvironment });
+    expect(transfer.credential?.type).toBe("auth-file");
+    const delivered = transfer.credential?.type === "auth-file" ? JSON.parse(transfer.credential.content) : null;
+    expect(delivered).toEqual({ ...JSON.parse(saved), paperclip: { usePaidCredits: false } });
   });
   it("prefers a selected Gemini API key over a managed home", async () => {
     const directory = await googleHome(signIn());

@@ -9,6 +9,7 @@ import { errorHandler } from "../middleware/error-handler.js";
 import { issueRoutes } from "../routes/issues.js";
 import { AUTHORIZATION_READ_MAX_AGE_MS, authorizationReadScope, readOncePerAuthorizationCheck, readOncePerRequest, withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import { readInstanceAdmin } from "../services/authorization.js";
+import { clearMembershipReadCacheForDb } from "../services/membership-read-cache.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
@@ -44,26 +45,30 @@ describeEmbeddedPostgres("authorization reads per request", () => {
     return { ...company, issue: issue! };
   }
 
-  it("reads the instance role once per request and the membership once for the authorization of one issue read", async () => {
+  it("reads the instance role once per cold request and serves warm repeats from the membership read cache", async () => {
     const { host, port } = (ctx.db.$client as unknown as { options: { host: string[]; port: number[] } }).options;
     const meter = meterDatabaseStatements(ctx.db, `postgres://${host[0]}:${port[0]}/authorization`);
     try {
       const fixture = await seed("Reads");
       const app = appFor(fixture.userId);
-      await request(app).get(`/api/issues/${fixture.issue.id}`).expect(200);
+      clearMembershipReadCacheForDb(ctx.db);
       meter.startLog();
       await request(app).get(`/api/issues/${fixture.issue.id}`).expect(200);
-      const log = meter.stopLog();
-      const roleReads = log.filter((entry) => /from "instance_user_roles"/.test(entry.sql));
-      const membershipReads = log.filter((entry) => /from "company_memberships"/.test(entry.sql));
-      expect(roleReads).toHaveLength(1);
-      expect(membershipReads).toHaveLength(2);
+      const coldLog = meter.stopLog();
+      expect(coldLog.filter((entry) => /from "instance_user_roles"/.test(entry.sql))).toHaveLength(1);
+      expect(coldLog.filter((entry) => /from "company_memberships"/.test(entry.sql))).toHaveLength(2);
+
+      meter.startLog();
+      await request(app).get(`/api/issues/${fixture.issue.id}`).expect(200);
+      const warmLog = meter.stopLog();
+      expect(warmLog.filter((entry) => /from "instance_user_roles"/.test(entry.sql))).toHaveLength(0);
+      expect(warmLog.filter((entry) => /from "company_memberships"/.test(entry.sql))).toHaveLength(0);
 
       meter.startLog();
       await request(app).get(`/api/companies/${fixture.companyId}/issues`).expect(200);
       await request(app).get(`/api/companies/${fixture.companyId}/issues/summaries?ids=${fixture.issue.id}`).expect(200);
       const listLog = meter.stopLog();
-      expect(listLog.filter((entry) => /from "instance_user_roles"/.test(entry.sql))).toHaveLength(2);
+      expect(listLog.filter((entry) => /from "instance_user_roles"/.test(entry.sql))).toHaveLength(0);
     } finally {
       meter.uninstall();
     }

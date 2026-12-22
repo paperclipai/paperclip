@@ -4,7 +4,7 @@ import { routinesApi } from "@/api/routines";
 import { responsibilitiesApi } from "@/api/responsibilities";
 import { EMPTY_ROUTINE_FORM_DRAFT } from "./RoutineEditDialog";
 import { PartialRoutineSaveError, buildRoutineResponsibilityChoices, routineFieldsChanged, routineFieldsPayload, syncRoutineResponsibility, syncRoutineSchedule } from "./routine-form";
-import { resolveRoutineAddress, routinePath } from "./routine-routes";
+import { resolveRoutineAddress, routineEditPath, routinePath } from "./routine-routes";
 import { routinePausedNotice, routineStatusDetail, webhookHealth, webhookStatusKey } from "./routine-summary";
 
 vi.mock("@/api/routines", () => ({ routinesApi: { createTrigger: vi.fn(), updateTrigger: vi.fn() } }));
@@ -59,6 +59,8 @@ describe("routine form saving", () => {
 describe("routine addresses", () => {
   it("sends old section links to the page and keeps the two sub-views", () => {
     expect(routinePath("r")).toBe("/routines/r");
+    expect(routineEditPath("r")).toBe("/routines/r?edit=1");
+    expect(resolveRoutineAddress({ routineId: "r" }).redirectTo).toBeNull();
     for (const section of ["overview", "triggers", "variables", "secrets", "delivery", "runs"]) {
       expect(resolveRoutineAddress({ routineId: "r", section })).toEqual({ view: "routine", redirectTo: "/routines/r" });
     }

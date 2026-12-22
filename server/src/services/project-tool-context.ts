@@ -2,7 +2,7 @@ import type { Request } from "express";
 import { and, eq } from "drizzle-orm";
 import { issues, type Db } from "@paperclipai/db";
 import { forbidden } from "../errors.js";
-import { captureRunIdentity, type RunIdentityCapture } from "./run-identity.js";
+import { captureRunIdentityWithRetry, type RunIdentityCapture } from "./run-identity.js";
 
 type ProjectToolResult<Run> = { run: Run; issue: typeof issues.$inferSelect; userId: string | null; localTrusted: boolean };
 /** Resolve authority from the authenticated run, never caller-supplied user/task IDs. */
@@ -15,8 +15,8 @@ export async function projectToolContext(db: Db, actor: Request["actor"], write 
   // Acquire task/run locks before checking mode and session generation. A reset,
   // cancellation, or steering update cannot race a committing project mutation.
   const binding = { companyId: actor.companyId, agentId: actor.agentId, runId: actor.runId };
-  const identity = options?.includeExecutionInput ? await captureRunIdentity(db, binding, { readScope: "project_execution" }) :
-    await captureRunIdentity(db, binding, { readScope: "task_authorization" });
+  const identity = options?.includeExecutionInput ? await captureRunIdentityWithRetry(db, binding, { readScope: "project_execution" }) :
+    await captureRunIdentityWithRetry(db, binding, { readScope: "task_authorization" });
   const run = identity.run;
   const snapshot = run.contextSnapshot ?? {};
   const issueId = run.nativeIssueId ?? (typeof snapshot.issueId === "string" ? snapshot.issueId : null);

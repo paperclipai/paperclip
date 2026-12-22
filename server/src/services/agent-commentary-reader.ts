@@ -28,7 +28,7 @@ export function agentCommentaryReader(db: Db) {
   }
 
   function entries() {
-    return db.select(entryFields).from(agentCommentary)
+    return db.select({ ...entryFields, total: sql<number>`count(*) over()::int` }).from(agentCommentary)
       .innerJoin(agents, and(eq(agents.id, agentCommentary.agentId), eq(agents.companyId, agentCommentary.companyId)))
       .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, agentCommentary.runId), eq(heartbeatRuns.companyId, agentCommentary.companyId)))
       .leftJoin(issues, and(eq(issues.id, agentCommentary.issueId), eq(issues.companyId, agentCommentary.companyId)));
@@ -42,17 +42,27 @@ export function agentCommentaryReader(db: Db) {
         query.kind ? eq(agentCommentary.kind, query.kind) : undefined,
         query.q ? ilike(agentCommentary.body, `%${query.q.replace(/[\\%_]/g, "\\$&")}%`) : undefined,
       );
-      const [rows, totals] = await Promise.all([
-        entries().where(where).orderBy(desc(agentCommentary.createdAt), desc(agentCommentary.id)).limit(query.limit).offset(query.offset),
-        db.select({ total: count() }).from(agentCommentary)
+      const rows = await entries()
+        .where(where)
+        .orderBy(desc(agentCommentary.createdAt), desc(agentCommentary.id))
+        .limit(query.limit)
+        .offset(query.offset);
+      let total: number;
+      if (rows.length > 0) {
+        total = Number(rows[0].total);
+      } else if (query.offset === 0) {
+        total = 0;
+      } else {
+        const [totals] = await db.select({ total: count() }).from(agentCommentary)
           .innerJoin(agents, and(eq(agents.id, agentCommentary.agentId), eq(agents.companyId, agentCommentary.companyId)))
           .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, agentCommentary.runId), eq(heartbeatRuns.companyId, agentCommentary.companyId)))
           .leftJoin(issues, and(eq(issues.id, agentCommentary.issueId), eq(issues.companyId, agentCommentary.companyId)))
-          .where(where),
-      ]);
+          .where(where);
+        total = totals?.total ?? 0;
+      }
       return {
-        items: rows.map((row): AgentCommentaryEntry => ({ ...row, createdAt: row.createdAt.toISOString() })),
-        total: totals[0]?.total ?? 0,
+        items: rows.map(({ total: _total, ...row }): AgentCommentaryEntry => ({ ...row, createdAt: row.createdAt.toISOString() })),
+        total,
         limit: query.limit,
         offset: query.offset,
       };

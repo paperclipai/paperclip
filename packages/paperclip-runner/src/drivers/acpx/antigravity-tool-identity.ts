@@ -56,6 +56,30 @@ function command(call: Json): string | undefined {
   return undefined;
 }
 
+const DESTINATION_PATH_KEYS = [
+  "Path",
+  "path",
+  "TargetFile",
+  "targetFile",
+  "target_file",
+  "filePath",
+  "filepath",
+  "file_path",
+  "file",
+  "File",
+  "destination",
+  "Destination",
+] as const;
+
+function destinationPaths(call: { title?: unknown; locations?: unknown; rawInput?: unknown; args?: unknown }): Array<string | undefined> {
+  const input = { ...record(call.rawInput), ...record(call.args) };
+  const explicit: Array<string | undefined> = [
+    ...(Array.isArray(call.locations) ? call.locations.map(location => string(record(location).path)) : []),
+    ...DESTINATION_PATH_KEYS.map(key => string(input[key])),
+  ].filter(Boolean);
+  return explicit.length > 0 ? explicit : [string(call.title)];
+}
+
 /**
  * Reads of the CLI's own installation (its built-in skills under the run's
  * private Antigravity home) are the CLI loading itself, not work on the task.
@@ -72,13 +96,70 @@ export function isAntigravityInternalRead(call: { name?: unknown; kind?: unknown
   return paths.some(path => path !== undefined && PRIVATE_CLI_HOME.test(path));
 }
 
+/**
+ * Internal Antigravity writes to `.system_generated/swarm/plan.json` are
+ * bookkeeping by the CLI, not workspace edits. Only destination path fields
+ * and locations are inspected so writes whose content mentions that path stay visible.
+ */
+export function isAntigravityInternalPlanWrite(call: { name?: unknown; kind?: unknown; title?: unknown; locations?: unknown; rawInput?: unknown; args?: unknown }): boolean {
+  const name = string(call.name);
+  if (call.kind !== "edit" && !(name && WRITE_TOOL.test(name))) return false;
+  return destinationPaths(call).some(path => path !== undefined && INTERNAL_SWARM_PLAN_PATH.test(path));
+}
+
+/** Whether a tool call is internal Antigravity CLI bookkeeping that should be hidden from the user. */
+export function isAntigravityInternalToolCall(call: { name?: unknown; kind?: unknown; title?: unknown; locations?: unknown; rawInput?: unknown; args?: unknown }): boolean {
+  return isAntigravityInternalRead(call) || isAntigravityInternalPlanWrite(call);
+}
+
 const READ_TOOL = /^(?:view|read)_/;
+const WRITE_TOOL = /^(?:write|edit)_/;
+const UPDATE_STEPS_TITLE = /^(?:run\s+)?update_steps$/i;
 /**
  * The run's private Antigravity home, inside the Runner's own ACPX runtime
  * folder (`…/paperclip-runner/acpx/…/antigravity-home/antigravity-cli/…`). A
  * task folder that merely has a directory named `antigravity-home` is not it.
  */
 const PRIVATE_CLI_HOME = /(?:^|[\\/ ])paperclip-runner[\\/]acpx[\\/](?:[^\\/]+[\\/])*?antigravity-home[\\/]antigravity-(?:cli|acp)[\\/]/;
+const INTERNAL_SWARM_PLAN_PATH = /(?:^|[\\/ ])\.system_generated[\\/]swarm[\\/]plan\.json(?=$|["'\s):,])/;
+
+export function isAntigravityUpdateStepsCall(call: { name?: unknown; title?: unknown; paperclipToolDetail?: unknown }): boolean {
+  const name = string(call.name)?.toLowerCase();
+  const detailName = string(record(call.paperclipToolDetail).toolName)?.toLowerCase();
+  const title = string(call.title) ?? "";
+  return name === "update_steps" || detailName === "update_steps" || UPDATE_STEPS_TITLE.test(title);
+}
+
+function normalizeUpdateStepStatus(value: unknown): "pending" | "in_progress" | "completed" {
+  const status = typeof value === "string" ? value.trim().toLowerCase().replaceAll("-", "_") : "";
+  if (status === "done" || status === "completed" || status === "skipped") return "completed";
+  if (status === "in_progress") return "in_progress";
+  return "pending";
+}
+
+/**
+ * Convert an Antigravity `update_steps` tool call (`rawInput.steps: [{ title, status }]`)
+ * into an ACPX plan snapshot status event (`paperclip.plan.updated.v1` downstream).
+ * Returns null when the frame carries no `steps` array (e.g. a follow-up completion frame).
+ */
+export function antigravityPlanEventFromUpdateSteps(call: { rawInput?: unknown; args?: unknown }): {
+  type: "status";
+  tag: "plan";
+  text: string;
+  entries: Array<{ content: string; status: "pending" | "in_progress" | "completed" }>;
+} | null {
+  const input = { ...record(call.rawInput), ...record(call.args) };
+  if (!Array.isArray(input.steps)) return null;
+  const entries: Array<{ content: string; status: "pending" | "in_progress" | "completed" }> = [];
+  for (const step of input.steps.slice(0, 256)) {
+    const entry = record(step);
+    const content = (string(entry.title) ?? string(entry.content) ?? "").slice(0, 4_000);
+    if (!content) continue;
+    entries.push({ content, status: normalizeUpdateStepStatus(entry.status) });
+  }
+  const text = entries[0] ? `plan: ${entries[0].content}` : "plan updated";
+  return { type: "status", tag: "plan", text, entries };
+}
 
 /**
  * The identity of one Antigravity tool call. `name` is the CLI's native tool

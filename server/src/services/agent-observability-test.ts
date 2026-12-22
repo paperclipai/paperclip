@@ -10,6 +10,7 @@ const failureMessages: Record<string, string> = {
   configuration_invalid: "The saved configuration is invalid. Save it again.",
   timeout: "The receiver did not respond within ten seconds.",
   network_error: "The receiver could not be reached from this server.",
+  private_endpoint_blocked: "This server's network policy blocks private or reserved addresses. No test request was sent.",
   receiver_rejected: "The receiver rejected the test records. Check credentials and destination routing.",
   partial_rejection: "The receiver reported rejected test records.",
   invalid_response: "The receiver returned an invalid OTLP response.",
@@ -74,12 +75,14 @@ export async function testAgentObservability(input: {
       const payload = signal === "logs" ? ProtobufLogsSerializer.serializeRequest([log]) : ProtobufTraceSerializer.serializeRequest([span]);
       if (!payload) return failed("configuration_invalid");
       let status: number | null = null;
+      const privateEndpointError = new Error("Private observability endpoint blocked");
       try {
         const response = await guardedRemoteHttpFetch(signal === "logs" ? input.resolved.logsEndpoint : input.resolved.tracesEndpoint, {
           method: "POST", headers: { ...input.resolved.headers, "content-type": "application/x-protobuf", accept: "application/x-protobuf, application/json" },
           body: Buffer.from(payload), signal: abort.signal,
         }, { allowPrivateNetwork: input.allowPrivateNetwork, dnsTimeoutMs: timeoutMs, connectTimeoutMs: timeoutMs,
-          responseTimeoutMs: timeoutMs, error: () => new Error("Observability endpoint is unavailable") });
+          responseTimeoutMs: timeoutMs, error: (_message, code) => code === "remote_http_private_endpoint"
+            ? privateEndpointError : new Error("Observability endpoint is unavailable") });
         status = response.status;
         const bytes = await boundedBody(response);
         if (!response.ok) return failed("receiver_rejected", duration(), status);
@@ -103,7 +106,10 @@ export async function testAgentObservability(input: {
         } catch { return failed("invalid_response", duration(), status); }
         return { status: rejected ? "rejected" : "accepted", httpStatus: status, rejectedRecords: rejected,
           errorCode: rejected ? "partial_rejection" : null, message: rejected ? failureMessages.partial_rejection : null, durationMs: duration() };
-      } catch { return failed(abort.signal.aborted ? "timeout" : "network_error", duration(), status); }
+      } catch (error) {
+        if (error === privateEndpointError) return failed("private_endpoint_blocked", duration(), status);
+        return failed(abort.signal.aborted ? "timeout" : "network_error", duration(), status);
+      }
     };
     const [logs, traces] = await Promise.all([send("logs"), send("traces")]);
     const accepted = [logs, traces].filter(result => result.status === "accepted").length;

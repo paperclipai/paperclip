@@ -3,14 +3,16 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
-import { agents, environmentLeases, environments, agentInstructionWorkingCopies as copies, withDedicatedDbConnection, type Db } from "@paperclipai/db";
-import { syncDirectoryToSsh, restoreWorkspaceFromSshExecution } from "@paperclipai/adapter-utils/ssh";
+import { agents, environmentLeases, environments, agentInstructionWorkingCopies as copies, fileStorageDb, withDedicatedDbConnection, type Db } from "@paperclipai/db";
+import { runSshCommand, syncDirectoryToSsh, restoreWorkspaceFromSshExecution } from "@paperclipai/adapter-utils/ssh";
+import { pointWorktreesToRun } from "@paperclipai/adapter-utils/worktree-run-paths";
 import { prepareAdapterExecutionTargetRuntime, runAdapterExecutionTargetShellCommand, type AdapterExecutionTarget, type PreparedAdapterExecutionTargetRuntime } from "@paperclipai/adapter-utils/execution-target";
 import { withDirectoryMergeLock, directorySnapshotSha256, parseDirectorySnapshot, serializeDirectorySnapshot, type DirectoryMergeLockOperation } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { AGENT_FILES_CONTRACT, AgentFileLimitError, agentFileStore, agentStorageWarning, inspectAgentDirectory } from "./agent-file-store.js";
 import { agentInstructionsBundleMode, deriveBundleState, resolveManagedInstructionsRoot } from "./agent-instructions.js";
 import { excludeRuntimeFromRemoteGit } from "./agent-instruction-files.js";
-import { resolveInstructionActor } from "./agent-instruction-authorization.js";
+import { authorizeInstructionRead, resolveInstructionActor } from "./agent-instruction-authorization.js";
+import { withSharedAgentFileProjectionRead } from "./agent-file-durability.js";
 import { HttpError, conflict, notFound } from "../errors.js";
 import type { AuthorizationActor } from "./authorization.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
@@ -50,7 +52,7 @@ function baseline(row: Copy) {
 function actor(row: Copy): AuthorizationActor {
   return { type: "agent", companyId: row.companyId, agentId: row.agentId, runId: row.runId, onBehalfOfUserId: row.responsibleUserId };
 }
-export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string, runId: string) => Promise<Copy | null>, patch: (row: Copy, values: Partial<typeof copies.$inferInsert>, condition?: SQL) => Promise<Copy>, environmentRuntime?: EnvironmentRuntimeService) {
+export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string, runId: string) => Promise<Copy | null>, patch: (row: Copy, values: Partial<typeof copies.$inferInsert>, condition?: SQL, tx?: Db) => Promise<Copy>, environmentRuntime?: EnvironmentRuntimeService) {
   const store = agentFileStore(db);
   async function insertCopy(values: typeof copies.$inferInsert) {
     return db.transaction(async tx => {
@@ -77,19 +79,39 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     if (!row || row.agentId !== agentId || row.state !== "warm_saved" || row.errorCode || !await owns(row)) return false;
     const entry = baseline(row).entries.get(row.entryFile);
     if (entry?.kind !== "file" || entry.hash !== row.receipt?.sessionEntryHash) return false;
-    return store.locked(companyId, agentId, actor(row), false, async (_tx, _agent, root) =>
-      directorySnapshotSha256(checkpointSnapshot(await cachedAgentFileManifest(root))) === row.baseHash);
+    const copyActor = actor(row);
+    return withSharedAgentFileProjectionRead(
+      fileStorageDb(db),
+      { companyId, id: agentId },
+      (agent) => (agentInstructionsBundleMode(agent) !== "external" ? resolveManagedInstructionsRoot(agent) : null),
+      async (tx, agent, root) => {
+        await authorizeInstructionRead(tx, copyActor, agent);
+        return directorySnapshotSha256(checkpointSnapshot(await cachedAgentFileManifest(root))) === row.baseHash;
+      },
+      () => store.locked(companyId, agentId, copyActor, false, async (_tx, _agent, root) =>
+        directorySnapshotSha256(checkpointSnapshot(await cachedAgentFileManifest(root))) === row.baseHash),
+    );
   }
-  async function transport(row: Copy, target: AdapterExecutionTarget, recovering: boolean) {
+  async function transport(row: Copy, target: AdapterExecutionTarget, recovering: boolean, notify?: (message: string) => Promise<void>) {
+    const onNotice = async (message: string) => {
+      const text = message.replace(/^\[paperclip\]\s*/, "").trim();
+      const write = (err?: unknown) => logger.warn({ err, runId: row.runId, agentId: row.agentId }, text);
+      if (notify) await notify(text).catch(write);
+      else write();
+    };
     if (target.kind !== "remote" || row.location !== `remote:${target.environmentId ?? ""}`) throw new Error("Agent directory environment changed");
     if (target.transport === "ssh") {
       // Reuse SSH's plain directory transfer without its task-workspace suffix
       // or Git-history discovery. The registered root is the exact writable root.
-      if (!recovering) await syncDirectoryToSsh({ spec: target.spec, localDir: row.localRoot, remoteDir: row.executionRoot, exclude: [".paperclip-runtime"] });
+      if (!recovering) {
+        await syncDirectoryToSsh({ spec: target.spec, localDir: row.localRoot, remoteDir: row.executionRoot, exclude: [".paperclip-runtime"] });
+        await pointWorktreesToRun({ localDir: row.localRoot, runDir: row.executionRoot, entries: baseline(row).entries, onNotice,
+          run: (command) => runSshCommand(target.spec, command, { timeoutMs: 15_000 }) });
+      }
       return { target, workspaceRemoteDir: row.executionRoot, runtimeRootDir: null,
         assetDirs: {}, additionalSourceDirs: {}, additionalSourceFailures: [], workspaceSyncSnapshot: null,
         restoreWorkspace: () => restoreWorkspaceFromSshExecution({ spec: target.spec, localDir: row.localRoot,
-          remoteDir: row.executionRoot, baselineSnapshot: { ...baseline(row), exclude: [".paperclip-runtime"] }, restoreGitHistory: false }) };
+          remoteDir: row.executionRoot, baselineSnapshot: { ...baseline(row), exclude: [".paperclip-runtime"] }, restoreGitHistory: false, onNotice }) };
     }
     return prepareAdapterExecutionTargetRuntime({ target, runId: row.runId, adapterKey: "agent-files",
       workspaceLocalDir: row.localRoot, workspaceRemoteDir: row.executionRoot,
@@ -99,7 +121,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       runtimeRootDir: sandboxTransferRoot(row, target.remoteCwd),
       syncWorkspace: true, workspaceInboundMode: recovering ? "adopt_remote" : undefined,
       workspaceBaseline: baseline(row), workspaceGitSnapshot: null, workspaceRepositories: [], workspaceFileMode: "all",
-      workspaceExclude: [".paperclip-runtime", ".paperclip-runtime/**"] });
+      workspaceExclude: [".paperclip-runtime", ".paperclip-runtime/**"], onNotice });
   }
   async function observe(row: Copy, target?: AdapterExecutionTarget | null) {
     if (row.location === "local") {
@@ -117,14 +139,51 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     if (!value || typeof value.digest !== "string" || !/^[a-f0-9]{64}$/.test(value.digest) || typeof value.identity !== "string") throw new Error("Invalid agent directory observation");
     return value as { digest: string; identity: string };
   }
-  async function prepareCopy(input: { companyId: string; agentId: string; runId: string; target?: AdapterExecutionTarget | null; cwd: string; warm?: boolean; reuseRunId?: string; onWarmHandoff?: (copy: Copy) => void }, serialHeld = false): Promise<Copy | null> {
-    const [agent] = await db.select().from(agents).where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)));
+  async function prepareCopy(input: {
+    companyId: string;
+    agentId: string;
+    runId: string;
+    target?: AdapterExecutionTarget | null;
+    cwd: string;
+    warm?: boolean;
+    reuseRunId?: string;
+    existing?: Copy | null;
+    prefetched?: {
+      agentResult: PromiseSettledResult<(typeof agents.$inferSelect)[]>;
+      boundResult: PromiseSettledResult<AuthorizationActor>;
+      reuseCopyResult?: PromiseSettledResult<Copy | null>;
+    };
+    onWarmHandoff?: (copy: Copy) => void;
+    onNotice?: (message: string) => Promise<void>;
+  }, serialHeld = false): Promise<Copy | null> {
+    const usePrefetched = !serialHeld && input.prefetched !== undefined;
+    const [agentResult, boundResult, prefetchedCopyResult] = usePrefetched
+      ? [
+          input.prefetched!.agentResult,
+          input.prefetched!.boundResult,
+          input.reuseRunId
+            ? input.prefetched!.reuseCopyResult ?? (await Promise.allSettled([get(input.companyId, input.reuseRunId)]))[0]!
+            : ({ status: "fulfilled" as const, value: input.existing ?? null }),
+        ]
+      : await Promise.allSettled([
+          db.select().from(agents).where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId))),
+          resolveInstructionActor(db, { type: "agent", companyId: input.companyId, agentId: input.agentId, runId: input.runId }),
+          input.reuseRunId
+            ? get(input.companyId, input.reuseRunId)
+            : !serialHeld && input.existing !== undefined
+              ? Promise.resolve(input.existing)
+              : get(input.companyId, input.runId),
+        ]);
+    if (agentResult.status === "rejected") throw agentResult.reason;
+    const [agent] = agentResult.value;
     if (!agent) throw notFound("Agent not found");
     if (agentInstructionsBundleMode(agent) !== "managed") return null;
-    const bound = await resolveInstructionActor(db, { type: "agent", companyId: input.companyId, agentId: input.agentId, runId: input.runId });
+    if (boundResult.status === "rejected") throw boundResult.reason;
+    const bound = boundResult.value;
+    if (prefetchedCopyResult.status === "rejected") throw prefetchedCopyResult.reason;
     const root = resolveManagedInstructionsRoot(agent);
     if (input.reuseRunId) {
-      const prior = await get(input.companyId, input.reuseRunId);
+      const prior = prefetchedCopyResult.value;
       if (!prior || prior.agentId !== input.agentId) throw conflict("Managed warm directory owner changed");
       return serial(prior, async current => {
         if (current.state !== "warm_saved" || current.errorCode || !await owns(current) || current.location !== (input.target?.kind === "remote" ? `remote:${input.target.environmentId ?? ""}` : "local")) throw conflict("Managed warm directory is not reusable");
@@ -134,7 +193,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
         const [successor] = await insertCopy({ runId: input.runId, companyId: input.companyId, agentId: input.agentId, responsibleUserId: bound.onBehalfOfUserId!,
           entryFile: current.entryFile, baseHash: current.baseHash, localRoot: current.localRoot, executionRoot: current.executionRoot, location: current.location, state: "prepared", receipt });
         let handedOff = false;
-        try { return await store.locked(input.companyId, input.agentId, bound, false, async (_tx, lockedAgent, canonical) => {
+        const completeHandoff = async (tx: Parameters<Parameters<typeof store.locked>[4]>[0], lockedAgent: Parameters<Parameters<typeof store.locked>[4]>[1], canonical: string) => {
           // The reservation's earlier check is only a hint. Serialize this last
           // validation and ownership transfer with every canonical writer.
           if (current.entryFile !== deriveBundleState(lockedAgent).entryFile ||
@@ -151,9 +210,21 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
           const runtime = transports.get(key(current));
           if (runtime) transports.set(key(successor!), runtime);
           transports.delete(key(current));
-          await patch(current, { state: "superseded", receipt: { schema: AGENT_FILES_CONTRACT, warm: true, successorRunId: input.runId } });
+          await patch(current, { state: "superseded", receipt: { schema: AGENT_FILES_CONTRACT, warm: true, successorRunId: input.runId } }, undefined, tx as unknown as Db);
           return successor!;
-        }); } catch (error) {
+        };
+        try {
+          return await withSharedAgentFileProjectionRead(
+            fileStorageDb(db),
+            { companyId: input.companyId, id: input.agentId },
+            (lockedAgent) => (agentInstructionsBundleMode(lockedAgent) !== "external" ? resolveManagedInstructionsRoot(lockedAgent) : null),
+            async (tx, lockedAgent, canonical) => {
+              await authorizeInstructionRead(tx, bound, lockedAgent);
+              return completeHandoff(tx, lockedAgent, canonical);
+            },
+            () => store.locked(input.companyId, input.agentId, bound, false, completeHandoff),
+          );
+        } catch (error) {
           // No process used this proposed owner. Remove it after the canonical
           // lock releases so the same run can restore a fresh directory.
           if (!handedOff) await db.delete(copies).where(and(eq(copies.companyId, input.companyId), eq(copies.runId, input.runId)));
@@ -161,7 +232,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
         }
       }, "agent_directory_handoff");
     }
-    let row = await get(input.companyId, input.runId);
+    let row = prefetchedCopyResult.value;
     if (row?.receipt?.retainedByRunId) throw conflict("Agent directory ownership passed to another run");
     const origin = typeof row?.receipt?.materializationRunId === "string" ? row.receipt.materializationRunId : input.runId;
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(origin)) throw conflict("Invalid agent directory owner");
@@ -197,8 +268,8 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       nextAttemptAt: null, errorCode: null, errorMessage: null };
     if (row) row = await patch(row, preparing);
     else {
-      await insertCopy({ runId: input.runId, companyId: input.companyId, agentId: input.agentId, responsibleUserId: bound.onBehalfOfUserId!, ...preparing });
-      row = (await get(input.companyId, input.runId))!;
+      const [inserted] = await insertCopy({ runId: input.runId, companyId: input.companyId, agentId: input.agentId, responsibleUserId: bound.onBehalfOfUserId!, ...preparing });
+      row = inserted!;
     }
     const { snapshot, storageWarning } = await store.locked(input.companyId, input.agentId, bound, false, async (_tx, _agent, canonical) => {
       // Storage quotas govern saves, never admission to a future run. Restore
@@ -235,9 +306,16 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     }
     try {
       if (input.target?.kind === "remote") {
-        await excludeRuntimeFromRemoteGit(input.runId, input.target, "Could not exclude agent files from task Git staging");
-        const runtime = await transport(row, input.target, false);
-        transports.set(key(row), runtime);
+        const [excludeResult, transportResult] = await Promise.allSettled([
+          excludeRuntimeFromRemoteGit(input.runId, input.target, "Could not exclude agent files from task Git staging"),
+          transport(row, input.target, false, input.onNotice),
+        ]);
+        if (transportResult.status === "fulfilled") {
+          transports.set(key(row), transportResult.value);
+        }
+        if (excludeResult.status === "rejected") throw excludeResult.reason;
+        if (transportResult.status === "rejected") throw transportResult.reason;
+        const runtime = transportResult.value;
         if (input.target.transport === "sandbox") {
           if (runtime.runtimeRootDir !== sandboxTransferRoot(row, input.target.remoteCwd)) throw new Error("Agent directory transfer scratch path changed");
         }

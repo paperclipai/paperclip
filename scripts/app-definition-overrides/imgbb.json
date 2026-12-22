@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "slug": "imgbb",
+  "name": "ImgBB",
+  "description": "Upload and host images on ImgBB with shareable CDN URLs, thumbnails, and optional auto-expiration.",
+  "categories": [
+    "content",
+    "productivity"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/imgbb.png"
+  },
+  "urlPatterns": [
+    "https://imgbb.com/*",
+    "https://api.imgbb.com/*",
+    "https://ibb.co/*"
+  ],
+  "docsUrl": "https://api.imgbb.com/",
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "quarantineNewEntries": true,
+    "read": [],
+    "write": [
+      "imgbb_upload_image_base64",
+      "imgbb_upload_image_url"
+    ],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "imgbb-default-v1",
+    "version": 1,
+    "title": "ImgBB Image Hosting Guidance",
+    "text": "Uploaded ImgBB images are publicly accessible via their returned URLs, so never upload sensitive or private files; set an expiration lifetime for temporary assets and check for duplicates before retrying if an upload returns an unknown outcome."
+  },
+  "methods": [
+    {
+      "key": "imgbb-api-key",
+      "label": "Connect ImgBB",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Upload images to ImgBB from base64 payloads or public URLs using your ImgBB API key.",
+      "defaults": {
+        "serverUrl": "https://api.imgbb.com/1"
+      },
+      "guidanceMd": "Get your API key from the [ImgBB API page](https://api.imgbb.com/) and paste it below. Paperclip stores it in your encrypted vault and verifies it with a zero-upload probe.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "ImgBB API Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your ImgBB API key",
+          "secret": true,
+          "helperMd": "Sign in to ImgBB and copy your API v1 key from https://api.imgbb.com/. Paperclip stores it in its encrypted vault."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://api.imgbb.com/",
+        "docs": "https://api.imgbb.com/"
+      }
+    }
+  ]
+}

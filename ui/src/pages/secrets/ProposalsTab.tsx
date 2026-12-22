@@ -391,6 +391,7 @@ export function ProposalsTab({
     queryKey: queryKeys.secrets.proposals(companyId, "pending"),
     queryFn: () => secretsApi.listProposals(companyId, "pending"),
     enabled: Boolean(companyId),
+    staleTime: 30_000,
   });
   const decidedQueries = useQueries({
     queries: DECIDED_STATUSES.map((status) => ({
@@ -399,6 +400,7 @@ export function ProposalsTab({
       // in the page even when the request itself is old.
       queryFn: () => secretsApi.listProposals(companyId, status, { order: "resolved", limit: DECIDED_LIMIT }),
       enabled: Boolean(companyId),
+      staleTime: 30_000,
     })),
   });
 

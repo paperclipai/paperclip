@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { type FormEvent, type ReactNode, useEffect, useMemo, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, KeyRound, Plus } from "lucide-react";
@@ -40,9 +41,9 @@ function defaultExpiry(): string {
 }
 
 const STATUS_CLASS: Record<TokenStatus, string> = {
-  pending: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
-  active: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-  expiring: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  pending: uiStyle("border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300", "border-warning/30 bg-warning-surface text-warning"),
+  active: uiStyle("border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300", "border-success/30 bg-success-surface text-success"),
+  expiring: uiStyle("border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300", "border-warning/30 bg-warning-surface text-warning"),
   expired: "border-border bg-muted text-muted-foreground",
   revoked: "border-foreground bg-foreground text-background",
 };
@@ -332,7 +333,7 @@ export function TokensPanel({
             <span className="flex items-center gap-2 text-sm font-semibold text-foreground">
               <KeyRound className="h-4 w-4 text-muted-foreground" />
               Token history
-              <span className="font-normal text-muted-foreground">{tokens.length}</span>
+              <span className="count-badge font-normal text-muted-foreground">{tokens.length}</span>
             </span>
             {historyOpen ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
           </Button>
@@ -456,7 +457,7 @@ export function TokensPanel({
       </Collapsible>
 
       {confirmToken ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true">
+        <div className={`fixed inset-0 z-50 flex items-center justify-center ${uiStyle("bg-black/40", "bg-scrim")} p-4`} role="dialog" aria-modal="true">
           <div className="w-full max-w-md space-y-3 rounded-lg border border-border bg-card p-5 shadow-lg">
             <div>
               <h3 className="text-sm font-semibold text-foreground">Revoke this token?</h3>

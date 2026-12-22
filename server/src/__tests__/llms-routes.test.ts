@@ -107,4 +107,43 @@ describe("llm routes", () => {
     expect(res.text).toContain("http://host.docker.internal:8642");
     expect(res.text).toContain("https://hermes-gateway.example");
   });
+
+  it("documents paperclip_runner runtimeConfig.aiConnection modes, discovery, and readiness checks", async () => {
+    const actualAdapters = await vi.importActual<typeof import("../adapters/index.js")>(
+      "../adapters/index.js",
+    );
+    const runnerAdapter = actualAdapters
+      .listServerAdapters()
+      .find((entry) => entry.type === "paperclip_runner");
+    expect(runnerAdapter).toBeDefined();
+    mockListServerAdapters.mockReturnValue([runnerAdapter!]);
+
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      companyIds: ["company-1"],
+      source: "local_implicit",
+      isInstanceAdmin: true,
+    });
+
+    const res = await request(app).get("/api/llms/agent-configuration/paperclip_runner.txt");
+
+    expect(res.status).toBe(200);
+    expect(res.text).toContain("Adapter: paperclip_runner");
+    expect(res.text).toContain("runtimeConfig.aiConnection");
+    expect(res.text).toContain("shared");
+    expect(res.text).toContain("connectionId");
+    expect(res.text).toContain("grantId");
+    expect(res.text).toContain("provider");
+    expect(res.text).toContain("method");
+    expect(res.text).toContain("responsible_user");
+    expect(res.text).toContain("router");
+    expect(res.text).toMatch(/never use.*router.*single saved connection/i);
+    expect(res.text).toContain("GET /api/companies/{companyId}/ai-connections");
+    expect(res.text).toContain("GET /api/companies/{companyId}/adapters/paperclip_runner/models");
+    expect(res.text).toContain("opencode_local");
+    expect(res.text).toContain("POST /api/companies/{companyId}/adapters/paperclip_runner/test-environment");
+    expect(res.text).toContain("lifecycleState");
+    expect(res.text).toContain("ready");
+  });
 });

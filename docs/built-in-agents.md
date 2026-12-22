@@ -2,7 +2,7 @@
 
 Built-in agents are first-party, company-scoped agents that Paperclip can resolve by a stable registry key. They are normal rows in `agents`, but they carry immutable metadata under `metadata.paperclipBuiltInAgent` so services can find them without hardcoding a database id.
 
-The first built-ins are `briefs` and `learning`. Operators can provision them from the API without going through board hire approval, but the route still requires the same `agents:create` permission as normal agent creation.
+The first built-ins are `briefs` and `learning`. Operators can provision them from the API without going through hire approval, but the route still requires the same `agents:create` permission as normal agent creation.
 
 ## Runtime Model
 
@@ -69,7 +69,7 @@ Hypothetical registry diff:
 +    key: "digest",
 +    displayName: "Digest Agent",
 +    featureKeys: ["digest"],
-+    shortPurpose: "Summarizes recent company activity into a board-readable digest.",
++    shortPurpose: "Summarizes recent company activity into a readable digest.",
 +    defaultInstructions:
 +      "You are Paperclip's built-in Digest agent. Produce short, sourced summaries of recent company activity, decisions, blockers, and next actions.",
 +    defaultRole: "general",
@@ -124,7 +124,7 @@ If the agent is missing or not configured, the helper throws:
 
 - Registry definition has a stable key and at least one feature key.
 - `allowedAdapterTypes` is intentionally narrow.
-- Provisioning does not require board hire approval.
+- Provisioning does not require hire approval.
 - Generic agent create/update cannot forge or remove the marker.
 - Routes remain company-scoped and write activity for mutations.
 - Background consumers use `requireBuiltInAgent(companyId, key)` instead of open-coding marker lookup.

@@ -1,6 +1,7 @@
 import { experimentalSettingKey, INSTANCE_FEATURE_KEYS, parseHiddenSettingsList } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
+import { getManagedInstanceConfig, MANAGED_CONFIG_ENV_KEY } from "./managed-config.js";
 
 /**
  * Operator-hidden settings, from the `PAPERCLIP_HIDDEN_SETTINGS` env var
@@ -10,16 +11,89 @@ import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./clo
  */
 export const HIDDEN_SETTINGS_ENV_KEY = "PAPERCLIP_HIDDEN_SETTINGS";
 
+/**
+ * Optional operator-configured list of experimental feature keys exposed in the
+ * UI (comma-separated feature keys). When set (or when `visibleExperimentalSettings`
+ * is declared in `PAPERCLIP_MANAGED_CONFIG`), Core uses that explicit list
+ * directly instead of falling back to the legacy staging hostname check.
+ */
+export const VISIBLE_EXPERIMENTAL_SETTINGS_ENV_KEY = "PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS";
+
 export type HiddenSettingsEnv = Record<string, string | undefined>;
 
-let cache: { raw: string | undefined; staging: boolean; hidden: ReadonlySet<string> } | null = null;
+export type ResolvedVisibleExperimentalSettings =
+  | { configured: true; keys: ReadonlySet<string> }
+  | { configured: false };
+
+const KNOWN_EXPERIMENTAL_FEATURE_KEYS: ReadonlySet<string> = new Set(INSTANCE_FEATURE_KEYS);
+
+function parseCommaSeparatedKeys(raw: string): string[] {
+  const keys: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(",")) {
+    const key = part.trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    keys.push(key);
+  }
+  return keys;
+}
+
+export function resolveVisibleExperimentalSettings(
+  env: HiddenSettingsEnv = process.env,
+): ResolvedVisibleExperimentalSettings {
+  const rawManaged = env[MANAGED_CONFIG_ENV_KEY];
+  if (rawManaged !== undefined && rawManaged.trim().length > 0) {
+    try {
+      const managedConfig = getManagedInstanceConfig(env);
+      if (managedConfig?.visibleExperimentalSettings !== undefined) {
+        return {
+          configured: true,
+          keys: new Set(managedConfig.visibleExperimentalSettings),
+        };
+      }
+    } catch {
+      // Malformed PAPERCLIP_MANAGED_CONFIG fails closed at startup/instanceSettingsService.
+    }
+  }
+
+  const rawVisible = env[VISIBLE_EXPERIMENTAL_SETTINGS_ENV_KEY];
+  if (rawVisible !== undefined) {
+    return {
+      configured: true,
+      keys: new Set(parseCommaSeparatedKeys(rawVisible)),
+    };
+  }
+
+  return { configured: false };
+}
+
+let cache: {
+  raw: string | undefined;
+  rawManaged: string | undefined;
+  rawVisible: string | undefined;
+  staging: boolean;
+  hidden: ReadonlySet<string>;
+} | null = null;
 
 export function getHiddenSettings(
   env: HiddenSettingsEnv = process.env,
 ): ReadonlySet<string> {
   const raw = env[HIDDEN_SETTINGS_ENV_KEY];
-  const staging = isCloudStagingInstance(env);
-  if (cache && cache.raw === raw && cache.staging === staging) return cache.hidden;
+  const rawManaged = env[MANAGED_CONFIG_ENV_KEY];
+  const rawVisible = env[VISIBLE_EXPERIMENTAL_SETTINGS_ENV_KEY];
+  const explicitVisible = resolveVisibleExperimentalSettings(env);
+  const staging = explicitVisible.configured ? false : isCloudStagingInstance(env);
+  if (
+    cache
+    && cache.raw === raw
+    && cache.rawManaged === rawManaged
+    && cache.rawVisible === rawVisible
+    && cache.staging === staging
+  ) {
+    return cache.hidden;
+  }
+
   const { hidden, unknown } = parseHiddenSettingsList(raw);
   if (unknown.length > 0) {
     logger.warn(
@@ -27,12 +101,55 @@ export function getHiddenSettings(
       `${HIDDEN_SETTINGS_ENV_KEY} contains unknown keys; they are ignored`,
     );
   }
+
+  if (explicitVisible.configured) {
+    const knownVisible = new Set<string>();
+    const unknownVisible: string[] = [];
+    for (const key of explicitVisible.keys) {
+      if (KNOWN_EXPERIMENTAL_FEATURE_KEYS.has(key)) {
+        knownVisible.add(key);
+      } else {
+        unknownVisible.push(key);
+      }
+    }
+    if (unknownVisible.length > 0) {
+      logger.warn(
+        { unknownKeys: unknownVisible },
+        `${VISIBLE_EXPERIMENTAL_SETTINGS_ENV_KEY} contains unknown experimental keys; they are ignored`,
+      );
+    }
+    if (knownVisible.size === 0) {
+      cache = { raw, rawManaged, rawVisible, staging, hidden: new Set(hidden) };
+      return cache.hidden;
+    }
+    const isVisibleExperimental = (key: string) =>
+      key === "instance.experimental"
+      || (key.startsWith("instance.experimental.") && knownVisible.has(key.slice("instance.experimental.".length)));
+    const expanded = hidden.includes("instance.experimental")
+      ? [...hidden, ...INSTANCE_FEATURE_KEYS.map(experimentalSettingKey)]
+      : hidden;
+    cache = {
+      raw,
+      rawManaged,
+      rawVisible,
+      staging,
+      hidden: new Set(expanded.filter((key) => !isVisibleExperimental(key))),
+    };
+    return cache.hidden;
+  }
+
   const visibleOnStaging = (key: string) =>
     key === "instance.experimental"
     || (key.startsWith("instance.experimental.") && isCloudStagingExperimentalSetting(key.slice("instance.experimental.".length)));
   const expanded = staging && hidden.includes("instance.experimental")
     ? [...hidden, ...INSTANCE_FEATURE_KEYS.map(experimentalSettingKey)]
     : hidden;
-  cache = { raw, staging, hidden: new Set(staging ? expanded.filter((key) => !visibleOnStaging(key)) : hidden) };
+  cache = {
+    raw,
+    rawManaged,
+    rawVisible,
+    staging,
+    hidden: new Set(staging ? expanded.filter((key) => !visibleOnStaging(key)) : hidden),
+  };
   return cache.hidden;
 }

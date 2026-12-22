@@ -119,6 +119,40 @@ process.exit(result.status ?? 98);
     await expect(exec("git", ["-C", root, "config", "--local", "--get", "user.name"])).rejects.toThrow();
     await expect(exec("git", ["-C", root, "config", "--local", "--get", "user.email"])).rejects.toThrow();
   });
+
+  it("disables interactive GitHub CLI prompts in both broker environment and staged launcher", async () => {
+    const brokerEnv = githubBrokerEnvironment({}, { url: "http://127.0.0.1:1", token: "run-capability" });
+    expect(brokerEnv.GH_PROMPT_DISABLED).toBe("1");
+    expect(brokerEnv.GIT_TERMINAL_PROMPT).toBe("0");
+
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-prompt-disabled-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const managed = path.join(root, "managed");
+    const real = path.join(root, "real");
+    await mkdir(managed);
+    await mkdir(real);
+    await writeFile(path.join(managed, "gh"), githubLauncherSource(), { mode: 0o700 });
+    await writeFile(
+      path.join(real, "gh"),
+      "#!/bin/sh\nprintf 'GH_PROMPT_DISABLED=%s GIT_TERMINAL_PROMPT=%s\\n' \"$GH_PROMPT_DISABLED\" \"$GIT_TERMINAL_PROMPT\"\n",
+      { mode: 0o700 },
+    );
+    const server = createServer((_req, res) => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ status: "unavailable", reason: "No GitHub connection" }));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const { port } = server.address() as { port: number };
+    const env = {
+      ...process.env,
+      ...githubBrokerEnvironment({}, { url: `http://127.0.0.1:${port}`, token: "run-capability" }),
+      GH_PROMPT_DISABLED: "",
+      PATH: `${managed}:${real}:${process.env.PATH}`,
+    };
+    const result = await exec(path.join(managed, "gh"), ["pr", "status"], { cwd: root, env });
+    expect(result.stdout.trim()).toBe("GH_PROMPT_DISABLED=1 GIT_TERMINAL_PROMPT=0");
+  });
   it.each(["repository", "command"])("uses explicit %s identity for local commits without managed credentials", async (identitySource) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-local-identity-"));
     cleanups.push(() => rm(root, { recursive: true, force: true }));

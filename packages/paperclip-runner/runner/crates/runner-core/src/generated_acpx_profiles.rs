@@ -102,7 +102,7 @@ pub(crate) fn acpx_release_profile(agent: &str) -> Option<AcpxReleaseProfile> {
             agent_server_package: "@agentclientprotocol/claude-agent-acp",
             agent_server_version: "0.73.0",
             agent_runtime_package: Some("@anthropic-ai/claude-agent-sdk"),
-            agent_runtime_version: Some("0.3.328"),
+            agent_runtime_version: Some("0.3.354"),
             command_digest:
                 "sha256:9d73d1f0f121fb96cc8badb28c22d5bff02d8582eb2e40360a81c189e1b9422a",
             requires_provider_policy: false,
@@ -112,7 +112,7 @@ pub(crate) fn acpx_release_profile(agent: &str) -> Option<AcpxReleaseProfile> {
             agent_server_package: "@agentclientprotocol/codex-acp",
             agent_server_version: "1.6.2",
             agent_runtime_package: Some("@openai/codex"),
-            agent_runtime_version: Some("0.170.0"),
+            agent_runtime_version: Some("0.177.4"),
             command_digest:
                 "sha256:443491f4e814501a5dc47347e4510e84faeec9c9382e2d4e53bfe69386d5aabc",
             requires_provider_policy: false,

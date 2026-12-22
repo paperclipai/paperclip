@@ -1,3 +1,4 @@
+import { assertCredentialDestination } from "../../connection-credential-destination.js";
 import { writeToolConnectionHealthChange } from "../../tool-connection-health-notifications.js";
 import type { ActorInfo } from "../types.js";
 import { createOAuthClientProtocol, storedOAuthTokenEndpointAuthMethod } from "./client.js";
@@ -6,6 +7,7 @@ import { connectionHasOAuthCredential } from "../connections/first-sign-in.js";
 import { oauthConfig, normalizeOauthScopes } from "./metadata.js";
 import { emitConnectionUpdated } from "../../connector-telemetry.js";
 import { and, eq, sql } from "drizzle-orm";
+import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../../assigned-mcp-invalidation-guard.js";
 import type { Db } from "@paperclipai/db";
 import { companySecrets, toolConnections } from "@paperclipai/db";
 import { conflict, HttpError, unprocessable } from "../../../errors.js";
@@ -168,6 +170,7 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
     if (client && !client.clientId)
       throw unprocessable(
         `OAuth client id is not configured for ${oauth.provider}`,
+        { code: "oauth_client_not_configured" },
       );
     const [refreshSecret] = refreshRef
       ? await db
@@ -182,6 +185,7 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
           .limit(1)
       : [undefined];
     const refreshTokenVersion = refreshSecret?.latestVersion ?? null;
+    if (refreshRef) await assertCredentialDestination(db, connection);
     const refreshToken =
       refreshRef && refreshTokenVersion !== null
         ? await secrets.resolveSecretValue(
@@ -319,35 +323,37 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
         },
       },
     };
-    const [updated] = await db
-      .update(toolConnections)
-      .set({
-        config: nextConfig,
-        transportConfig: nextConfig,
-        credentialSecretRefs: nextCredentialSecretRefs,
-        credentialRefs: [
-          ...connection.credentialRefs.filter(
-            (ref) => ref.name !== "oauth.access_token",
+    const [updated] = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+      db
+        .update(toolConnections)
+        .set({
+          config: nextConfig,
+          transportConfig: nextConfig,
+          credentialSecretRefs: nextCredentialSecretRefs,
+          credentialRefs: [
+            ...connection.credentialRefs.filter(
+              (ref) => ref.name !== "oauth.access_token",
+            ),
+            {
+              name: "oauth.access_token",
+              secretId: accessRef.secretId,
+              version: "latest" as const,
+              placement: "header" as const,
+              key: "Authorization",
+              prefix: "Bearer ",
+            },
+          ],
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(toolConnections.id, connection.id),
+            eq(toolConnections.companyId, connection.companyId),
+            sql`${toolConnections.config} -> 'oauth' -> 'refreshLease' ->> 'id' = ${leaseId}`,
           ),
-          {
-            name: "oauth.access_token",
-            secretId: accessRef.secretId,
-            version: "latest" as const,
-            placement: "header" as const,
-            key: "Authorization",
-            prefix: "Bearer ",
-          },
-        ],
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          eq(toolConnections.id, connection.id),
-          eq(toolConnections.companyId, connection.companyId),
-          sql`${toolConnections.config} -> 'oauth' -> 'refreshLease' ->> 'id' = ${leaseId}`,
-        ),
-      )
-      .returning();
+        )
+        .returning(),
+    );
     if (!updated) {
       throw conflict(
         "OAuth credentials changed while refresh was in progress. Retry the request.",

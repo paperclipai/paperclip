@@ -1,6 +1,8 @@
+import { readPhotonIdleIncomingProof } from "./chat-channels/imessage-photon/idle-incoming.js";
 import { idleChatHistoryChecksForOwner } from "./chat-channels/idle-history-proof.js";
 import { readSlackIdleIncomingProof, slackHasRegisteredOptionsAtCurrentBuild } from "./chat-channels/slack/idle-incoming.js";
 import { readIdleMcpSleepProof, type IdleMcpSleepProof } from "./public-mcp/idle-sleep-proof.js";
+import type { IdleMcpBrokerIdentitySnapshot } from "./public-mcp/idle-wake-proof.js";
 import { idleMcpWorkQuery } from "./public-mcp/idle-work-query.js";
 import { idleExternalAgentIncomingWorkQuery } from "../modules/external-agents/index.js";
 import { apiWakeFingerprint, createApiWakeAdmission, type ApiWakeAdmission } from "./idle-api-wake-admission.js";
@@ -18,7 +20,7 @@ import type {
   VerifiedIdleCapabilities,
 } from "./idle-incoming-wake-capability.js";
 import { githubConnectionEventBindings } from "./github-connection-events.js";
-import { paperclipCloudConnectorConfigFromEnv } from "./paperclip-cloud-connector.js";
+import { cloudStackAuthConfigFromEnv } from "./cloud-stack-jws.js";
 import { hasConnectionEventWakeReceiver } from "./connection-event-wake.js";
 
 export interface IdleIncomingWakeProof {
@@ -57,6 +59,7 @@ export async function readIdleIncomingWakeProof(
     receiverOwner: object;
     now?: () => number;
     inspectionNow?: number;
+    mcpBrokerIdentitySnapshot?: IdleMcpBrokerIdentitySnapshot;
   },
 ): Promise<IdleIncomingWakeProof | undefined> {
   const capability = input.capabilities?.incomingWake;
@@ -106,7 +109,7 @@ export async function readIdleIncomingWakeProof(
     });
   }
   if (capability.routes.includes("slack-broker-events-v1")) {
-    const config = paperclipCloudConnectorConfigFromEnv();
+    const config = cloudStackAuthConfigFromEnv();
     const slack = await readSlackIdleIncomingProof(tx, { capabilities: input.capabilities,
       identity: config ? { instanceId: config.instanceId, environment: config.environment } : undefined,
       receiverBound: hasConnectionEventWakeReceiver(input.receiverOwner), beforeRead, remaining,
@@ -117,11 +120,21 @@ export async function readIdleIncomingWakeProof(
       if (slack.completedActionIds.length) proof.completedActionIds = slack.completedActionIds;
     }
   }
+  if (capability.routes.includes("photon-broker-events-v1")) {
+    const config = cloudStackAuthConfigFromEnv();
+    const photon = await readPhotonIdleIncomingProof(tx, { capabilities: input.capabilities!,
+      identity: config ? { instanceId: config.instanceId, environment: config.environment } : undefined,
+      receiverOwner: input.receiverOwner as Db, receiverBound: hasConnectionEventWakeReceiver(input.receiverOwner), beforeRead, remaining, inspectionNow });
+    if (!photon) throw new Error("Photon incoming ownership is not settled");
+    proof.endpointIds.push(...photon.endpointIds); proof.connectionIds.push(...photon.connectionIds);
+  }
   if (capability.routes.includes("mcp-oauth-http-v1")) {
     const stackId = process.env.PAPERCLIP_CLOUD_STACK_ID;
     if (!stackId || !capability.mcpOAuthProof) throw new Error("MCP wake challenge is missing");
     proof.mcp = await readIdleMcpSleepProof(tx, input.receiverOwner, { stackId, ownerId: input.ownerId,
-      capabilityGeneration: capability.generation, challenge: capability.mcpOAuthProof.challenge, now: inspectionNow, budget: { beforeRead, check: () => { remaining(); } } });
+      capabilityGeneration: capability.generation, challenge: capability.mcpOAuthProof.challenge, now: inspectionNow,
+      brokerIdentitySnapshot: input.mcpBrokerIdentitySnapshot,
+      budget: { beforeRead, check: () => { remaining(); } } });
     remaining();
   }
   if (!capability.routes.includes("github-broker-events-v1")) {
@@ -130,7 +143,7 @@ export async function readIdleIncomingWakeProof(
     return proof;
   }
   const broker = capability.githubBroker;
-  const config = paperclipCloudConnectorConfigFromEnv();
+  const config = cloudStackAuthConfigFromEnv();
   if (
     !broker ||
     config?.instanceId !== broker.instanceId ||

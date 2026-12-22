@@ -855,6 +855,63 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     expect(events[0]).toMatchObject({ entityId: blockedIssueId });
   });
 
+  it("attributes workspace.finalize blockers_resolved_wake_emitted to the woken dependent run instead of the blocker run", async () => {
+    const { companyId, agentId, blockedIssueId, blockerIssueId } =
+      await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
+    const blockerRunId = randomUUID();
+    const blockerAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: blockerAgentId,
+      companyId,
+      name: "Implementer",
+      role: "engineer",
+      status: "idle",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+    });
+    await db.insert(heartbeatRuns).values({
+      id: blockerRunId,
+      companyId,
+      agentId: blockerAgentId,
+      invocationSource: "assignment",
+      status: "succeeded",
+      contextSnapshot: { issueId: blockerIssueId },
+    });
+
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes({
+      runId: blockerRunId,
+      companyId,
+      blockerIssueId,
+      source: "workspace.finalize",
+    });
+
+    expect(result.healed).toBe(1);
+    const events = await db
+      .select({
+        agentId: activityLog.agentId,
+        runId: activityLog.runId,
+        entityId: activityLog.entityId,
+        details: activityLog.details,
+      })
+      .from(activityLog)
+      .where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, "issue.blockers_resolved_wake_emitted")));
+    expect(events).toHaveLength(1);
+    const wakeupRunId = (events[0]?.details as Record<string, unknown>)?.wakeupRunId;
+    expect(typeof wakeupRunId).toBe("string");
+    expect(wakeupRunId).not.toBe(blockerRunId);
+    expect(events[0]).toMatchObject({
+      entityId: blockedIssueId,
+      agentId,
+      runId: wakeupRunId,
+      details: expect.objectContaining({
+        source: "workspace.finalize",
+        wakeupRunId,
+        triggerRunId: blockerRunId,
+      }),
+    });
+  });
+
   it("reconciles a resolved blocked dependency after the assignee-null window closes", async () => {
     const { agentId, blockedIssueId, blockerIssueId } =
       await seedResolvedDependencyBackstopFixture({ workspaceState: "none", assignee: null });

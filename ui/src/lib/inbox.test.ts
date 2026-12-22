@@ -342,12 +342,10 @@ describe("inbox helpers", () => {
 
     expect(getApprovalsForTab(approvals, "mine", "all", "user-1").map((approval) => approval.id)).toEqual([
       "approval-revision",
-      "approval-approved",
       "approval-pending",
     ]);
     expect(getApprovalsForTab(approvals, "recent", "all").map((approval) => approval.id)).toEqual([
       "approval-revision",
-      "approval-approved",
       "approval-pending",
     ]);
     expect(getApprovalsForTab(approvals, "unread", "all").map((approval) => approval.id)).toEqual([
@@ -357,6 +355,16 @@ describe("inbox helpers", () => {
     expect(getApprovalsForTab(approvals, "all", "resolved").map((approval) => approval.id)).toEqual([
       "approval-approved",
     ]);
+  });
+
+  it("keeps resolved approvals behind explicit history, including with old saved defaults", () => {
+    const approvals = [makeApproval("pending"), makeApproval("approved"), makeApproval("rejected")];
+    for (const tab of ["mine", "recent", "unread", "all"] as const) {
+      expect(getApprovalsForTab(approvals, tab, "all", "user-1").map((entry) => entry.status)).toEqual(["pending"]);
+    }
+    expect(getApprovalsForTab(approvals, "all", "resolved").map((entry) => entry.status)).toEqual(["approved", "rejected"]);
+    localStorage.setItem("paperclip:inbox:filters:company-1", JSON.stringify({ allApprovalFilter: "all" }));
+    expect(loadInboxFilterPreferences("company-1").allApprovalFilter).toBe("actionable");
   });
 
   it("surfaces agent-requested actionable approvals in mine", () => {
@@ -1080,7 +1088,7 @@ describe("inbox helpers", () => {
 
     expect(loadInboxFilterPreferences("company-1")).toEqual({
       allCategoryFilter: "everything",
-      allApprovalFilter: "all",
+      allApprovalFilter: "actionable",
       issueFilters: {
         statuses: ["todo"],
         priorities: [],

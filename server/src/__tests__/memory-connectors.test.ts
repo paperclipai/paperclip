@@ -4,12 +4,16 @@ import { COGNEE_STDIO_TEMPLATE, cogneeCloudUrl, callCogneeCloud } from "../servi
 
 describe("memory tool governance", () => {
   it.each([
-    ["mem0", "add_memory", "write"], ["mem0", "search_memories", "read"],
+    ["mem0", "add_memory", "destructive"], ["mem0", "search_memories", "read"],
     ["mem0", "delete_entities", "destructive"], ["zep", "add_memory_to_graph", "write"],
     ["supermemory", "add_memory", "destructive"], ["supermemory", "select-space", "write"],
     ["supermemory", "get_profile", "read"], ["cognee", "remember", "write"],
     ["cognee", "recall", "read"], ["cognee", "forget", "destructive"],
     ["honcho", "create_peer", "write"], ["honcho", "future_unknown_action", "write"],
+    ["honcho", "inspect_workspace", "read"], ["honcho", "workspace_chat", "read"],
+    ["honcho", "chat", "read"], ["honcho", "inspect_session", "read"],
+    ["honcho", "delete_session", "destructive"], ["honcho", "schedule_dream", "destructive"],
+    ["honcho", "set_metadata", "destructive"],
   ])("classifies %s %s even with a misleading read hint", (provider, name, expected) => {
     expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, provider)).toBe(expected);
   });

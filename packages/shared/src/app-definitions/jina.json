@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 1,
+  "slug": "jina",
+  "name": "Jina AI",
+  "description": "Read web pages and PDFs as clean markdown, search the web and academic papers, rerank passages, and deduplicate text with Jina AI from your Paperclip agents.",
+  "categories": [
+    "data",
+    "productivity"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/jina.png"
+  },
+  "urlPatterns": [
+    "https://jina.ai/*",
+    "https://mcp.jina.ai/*",
+    "https://r.jina.ai/*",
+    "https://s.jina.ai/*"
+  ],
+  "docsUrl": "https://jina.ai/mcp/",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "capture_screenshot_url",
+      "deduplicate_strings",
+      "extract_pdf",
+      "guess_datetime_url",
+      "primer",
+      "read_url",
+      "search_arxiv",
+      "search_images",
+      "search_jina_blog",
+      "search_ssrn",
+      "search_web",
+      "sort_by_relevance"
+    ]
+  },
+  "agentInstructions": {
+    "id": "jina-default-v1",
+    "version": 1,
+    "text": "When working with Jina AI:\n- Prefer targeted questions when reading long web pages or PDFs so only relevant passages enter context.\n- Verify exact version numbers, pricing, quotes, and technical specs against the source page rather than relying on search snippets alone.\n- Cite source URLs alongside retrieved findings, and batch independent queries or URL reads when checking multiple sources."
+  },
+  "methods": [
+    {
+      "key": "mcp-api-key",
+      "label": "Connect Jina AI",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Jina AI's official hosted MCP server with an API key from your Jina AI API Dashboard.",
+      "defaults": {
+        "serverUrl": "https://mcp.jina.ai/v1"
+      },
+      "guidanceMd": "Create or copy your API key from the [Jina AI API Dashboard](https://jina.ai/api-dashboard/). Paperclip stores the key in its encrypted vault and authenticates against `https://mcp.jina.ai/v1`.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Jina AI API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "jina_...",
+          "secret": true,
+          "helperMd": "Copy your API key from the Jina AI API Dashboard."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://jina.ai/api-dashboard/",
+        "docs": "https://jina.ai/mcp/"
+      }
+    }
+  ]
+}

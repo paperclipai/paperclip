@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "slug": "zerobounce",
+  "name": "ZeroBounce",
+  "description": "Validate email addresses, check deliverability and inbox activity, find domain email formats, and monitor ZeroBounce validation credits.",
+  "categories": [
+    "data",
+    "communication"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/zerobounce.png"
+  },
+  "urlPatterns": [
+    "https://www.zerobounce.net/*",
+    "https://api.zerobounce.net/*"
+  ],
+  "docsUrl": "https://www.zerobounce.net/docs/email-validation-api-quickstart/",
+  "agentInstructions": {
+    "id": "zerobounce-default-v1",
+    "version": 1,
+    "text": "Use ZeroBounce to validate email deliverability, find domain email formats, inspect inbox activity, and monitor validation credits:\n- Use `zerobounce_get_credits` and `zerobounce_get_api_usage` freely (0 credits consumed) before running paid validations.\n- Single-email lookups (`zerobounce_validate_email`, `zerobounce_get_email_activity`, `zerobounce_score_email`) and `zerobounce_guess_email_format` consume credits on live addresses; avoid redundant lookups and use sandbox addresses (such as `valid@example.com`) when testing.\n- Check `status`, `sub_status`, and `did_you_mean` fields when classifying leads before sending campaigns."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://www.zerobounce.net/docs/email-validation-api-quickstart/",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "zerobounce_get_credits",
+      "zerobounce_get_api_usage",
+      "zerobounce_validate_email",
+      "zerobounce_guess_email_format",
+      "zerobounce_get_email_activity",
+      "zerobounce_score_email"
+    ]
+  },
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect ZeroBounce",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect ZeroBounce email validation and deliverability tools using a ZeroBounce API key.",
+      "defaults": {
+        "serverUrl": "https://api.zerobounce.net/v2"
+      },
+      "guidanceMd": "Copy your ZeroBounce API key from ZeroBounce Dashboard -> API. Paperclip invokes only read-only credit, usage, validation, format, activity, and AI scoring endpoints.",
+      "riskTier": "S1",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "ZeroBounce API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your ZeroBounce API key",
+          "secret": true,
+          "helperMd": "Copy your ZeroBounce API key from ZeroBounce Dashboard -> API. Paperclip invokes only read-only credit, usage, validation, format, activity, and AI scoring endpoints."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://www.zerobounce.net/members/API/",
+        "docs": "https://www.zerobounce.net/docs/email-validation-api-quickstart/"
+      }
+    }
+  ]
+}

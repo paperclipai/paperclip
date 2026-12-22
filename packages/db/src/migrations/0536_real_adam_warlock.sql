@@ -1,0 +1,2 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_runs_native_workspace_sync_prepared_idx" ON "heartbeat_runs" USING btree ("id") WHERE "heartbeat_runs"."runner_profile_json"->'nativeWorkspaceSync'->>'state' = 'prepared';--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_runs_remote_workspace_prepared_idx" ON "heartbeat_runs" USING btree ("id") WHERE "heartbeat_runs"."runner_profile_json"->'remoteWorkspace'->>'state' = 'prepared';

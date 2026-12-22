@@ -40,4 +40,41 @@ describe("useAccountIdentity", () => {
     await vi.waitFor(() => expect(seen.at(-1)).toEqual({ userId: "user-2", settled: true, current: true }));
     await act(async () => root.unmount());
   });
+
+  it("keeps auth.session fresh for 2 minutes across route remounts while still refreshing immediately on explicit invalidation", async () => {
+    vi.useFakeTimers();
+    try {
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } });
+      mockAuthApi.getSession.mockReset();
+      mockAuthApi.getSession.mockResolvedValue({ user: { id: "user-1" } });
+
+      function Probe() {
+        useAccountIdentity();
+        return null;
+      }
+
+      const container = document.createElement("div");
+      let root = createRoot(container);
+      await act(async () => { root.render(<QueryClientProvider client={queryClient}><Probe /></QueryClientProvider>); });
+      await act(async () => { await Promise.resolve(); });
+      expect(mockAuthApi.getSession).toHaveBeenCalledTimes(1);
+
+      // Unmount and remount 45s later (past global 30s staleTime, within 2m session staleTime).
+      await act(async () => root.unmount());
+      vi.advanceTimersByTime(45_000);
+      root = createRoot(container);
+      await act(async () => { root.render(<QueryClientProvider client={queryClient}><Probe /></QueryClientProvider>); });
+      await act(async () => { await Promise.resolve(); });
+      expect(mockAuthApi.getSession).toHaveBeenCalledTimes(1);
+
+      // Explicit invalidation (sign-in / accept-invite / sign-out) still refetches immediately.
+      mockAuthApi.getSession.mockResolvedValue({ user: { id: "user-2" } });
+      await act(async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.auth.session }); });
+      expect(mockAuthApi.getSession).toHaveBeenCalledTimes(2);
+
+      await act(async () => root.unmount());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

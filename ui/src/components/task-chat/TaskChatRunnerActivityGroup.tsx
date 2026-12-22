@@ -9,8 +9,9 @@ import {
   Gauge,
   ShieldX,
 } from "lucide-react";
-import { useReducedMotion } from "motion/react";
-import { MarkdownBody } from "@/components/MarkdownBody";
+import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
+import { TaskChatMessageBody } from "./TaskChatBubble";
+import { MarkdownWordStreaming } from "../MarkdownWordStreaming";
 import { cn } from "@/lib/utils";
 import { useTaskChatExpansion } from "./expansion-state";
 import type { TaskChatActivityPhaseItem, TaskChatAutoReview } from "./task-chat-model";
@@ -345,7 +346,7 @@ function RollingActivity({
   item: Activity;
   active: boolean;
 }) {
-  const reducedMotion = useReducedMotion();
+  const reducedMotion = usePrefersReducedMotion();
   const [frame, setFrame] = useState({
     current: item,
     previous: null as Activity | null,
@@ -462,12 +463,14 @@ function hasActivityDetails(item: Activity): boolean {
   );
 }
 
-function ExpandedActivity({
+export function ExpandedActivity({
   item,
   active,
+  showDetails = false,
 }: {
   item: Activity;
   active: boolean;
+  showDetails?: boolean;
 }) {
   const [open, setOpen] = useTaskChatExpansion(
     `runner-detail:${item.id}`,
@@ -480,7 +483,7 @@ function ExpandedActivity({
   const note = row?.note;
   return (
     <li className="min-w-0" data-activity-item-id={item.id}>
-      {expandable ? (
+      {expandable && !showDetails ? (
         <button
           type="button"
           className="group/activity-row flex h-8 w-full min-w-0 items-center gap-2 rounded-sm text-left text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -515,7 +518,7 @@ function ExpandedActivity({
       {!open && item.kind === "protocol" && item.surface === "provider_activity" && item.family === "research" && item.status !== "running" ? (
         <ResearchSourceStrip item={item} />
       ) : null}
-      {expandable && open ? (
+      {expandable && (showDetails || open) ? (
         <div
           id={detailId}
           className="flex min-w-0 flex-col gap-2 overflow-hidden rounded-md bg-muted/40 p-3 text-xs leading-relaxed text-muted-foreground"
@@ -595,6 +598,58 @@ function ReadRunActivity({ items }: { items: ToolActivity[] }) {
   );
 }
 
+export function ActivityDisclosureButton({ expanded, onToggle, controls, label, testId, children }: {
+  expanded: boolean;
+  onToggle: () => void;
+  controls: string;
+  label?: string;
+  testId?: string;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      className="group/activity-phase flex min-h-8 w-full min-w-0 items-center gap-2 rounded-sm text-left text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      data-testid={testId}
+      onClick={onToggle}
+      aria-expanded={expanded}
+      aria-controls={expanded ? controls : undefined}
+      aria-label={label}
+    >
+      {children}
+      <ChevronRight
+        className={cn(
+          DISCLOSURE_CARET_CLASS,
+          "group-hover/activity-phase:opacity-100 group-focus-visible/activity-phase:opacity-100",
+          expanded ? "rotate-90 opacity-80" : "opacity-0",
+        )}
+        aria-hidden="true"
+        data-testid="task-chat-activity-phase-caret"
+      />
+    </button>
+  );
+}
+
+export function CompletedActivityLabel({ icon: Icon, label, title = label }: {
+  icon: ToolIcon;
+  label: string;
+  title?: string;
+}) {
+  return (
+    <span
+      className="flex h-8 min-w-0 flex-1 items-center gap-2 text-xs"
+      data-completed-summary
+    >
+      <span className="flex size-5 shrink-0 items-center justify-center">
+        <Icon className="size-3.5" aria-hidden="true" />
+      </span>
+      <span className="truncate" title={title}>
+        {label}
+      </span>
+    </span>
+  );
+}
+
 /** One rolling activity between commentary messages, with persistent optional history. */
 export function TaskChatRunnerActivityGroup({
   item,
@@ -630,40 +685,21 @@ export function TaskChatRunnerActivityGroup({
       data-expanded={expanded}
     >
       {item.interstitial ? (
-        <div
-          className="min-w-0 px-1 text-sm text-foreground/90"
-          data-testid="task-chat-phase-interstitial"
-          data-reply-run={item.interstitial.channel === "final" ? item.interstitial.sourceRunId : undefined}
-          data-conversation-text={item.interstitial.channel === "final" ? "final" : "progress"}
-        >
-          <MarkdownBody softBreaks linkIssueReferences>
-            {item.interstitial.text}
-          </MarkdownBody>
-        </div>
+        <MarkdownWordStreaming.Provider value={Boolean(item.interstitial.streaming)}>
+          <TaskChatMessageBody item={item.interstitial} testId="task-chat-phase-interstitial" />
+        </MarkdownWordStreaming.Provider>
       ) : null}
       {latest ? (
         <div className="min-w-0">
-          <button
-            type="button"
-            className="group/activity-phase flex min-h-8 w-full min-w-0 items-center gap-2 rounded-sm text-left text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            data-testid="task-chat-activity-phase-toggle"
-            onClick={() => setExpanded(!expanded)}
-            aria-expanded={expanded}
-            aria-controls={expanded ? historyId : undefined}
-            aria-label={`${expanded ? "Collapse" : "Expand"} ${item.active ? countLabel : `${summary.fullLabel.toLowerCase()} (${countLabel})`}`}
+          <ActivityDisclosureButton
+            expanded={expanded}
+            controls={historyId}
+            testId="task-chat-activity-phase-toggle"
+            onToggle={() => setExpanded(!expanded)}
+            label={`${expanded ? "Collapse" : "Expand"} ${item.active ? countLabel : `${summary.fullLabel.toLowerCase()} (${countLabel})`}`}
           >
             {!item.active ? (
-              <span
-                className="flex h-8 min-w-0 flex-1 items-center gap-2 text-xs"
-                data-completed-summary
-              >
-                <span className="flex size-5 shrink-0 items-center justify-center">
-                  <SummaryIcon className="size-3.5" aria-hidden="true" />
-                </span>
-                <span className="truncate" title={summary.fullLabel}>
-                  {summary.label}
-                </span>
-              </span>
+              <CompletedActivityLabel icon={SummaryIcon} label={summary.label} title={summary.fullLabel} />
             ) : expanded ? (
               <span className="flex min-h-8 flex-1 items-center gap-2 text-xs">
                 <span className="flex size-5 shrink-0 items-center justify-center">
@@ -683,17 +719,8 @@ export function TaskChatRunnerActivityGroup({
                 />
               ) : null}
               {expanded ? countLabel : item.active ? activities.length : null}
-              <ChevronRight
-                className={cn(
-                  DISCLOSURE_CARET_CLASS,
-                  "group-hover/activity-phase:opacity-100 group-focus-visible/activity-phase:opacity-100",
-                  expanded ? "rotate-90 opacity-80" : "opacity-0",
-                )}
-                aria-hidden="true"
-                data-testid="task-chat-activity-phase-caret"
-              />
             </span>
-          </button>
+          </ActivityDisclosureButton>
           {expanded ? (
             <ol
               id={historyId}

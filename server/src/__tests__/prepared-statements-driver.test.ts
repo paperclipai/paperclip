@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { createDb, type Db } from "@paperclipai/db";
+import { eq, sql } from "drizzle-orm";
+import { createDb, databaseStatementCount, issues, type Db } from "@paperclipai/db";
 import { nativeProgressPageQuery, nativeProgressPageStatement } from "../services/chat-native-progress.js";
+import { compileSqlTemplate, executeUnsafeSql, getUnsafeSqlClient, preparedStatement } from "../services/prepared-statements.js";
 import { stallWaiterPageQuery, stallWaiterPageStatement } from "../services/recovery/blocker-stall-wakeups.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -65,5 +67,39 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(builder.serverStatements).toHaveLength(named ? 1 : 0);
       expect(builder.serverStatements.join()).not.toContain(read.statementName);
     }
+  });
+
+  it("rebinds preparedStatement across transactions without re-running Drizzle prepare", async () => {
+    const db = createDb(temporary.connectionString, { maxConnections: 1, idleTimeoutSeconds: 0, maxLifetimeSeconds: 0 });
+    clients.push(db);
+    let prepareCalls = 0;
+    const stmt = preparedStatement((client: Db) => {
+      prepareCalls += 1;
+      return client
+        .select({ parentId: issues.parentId })
+        .from(issues)
+        .where(eq(issues.id, sql.placeholder("issueId")))
+        .prepare("test_tx_rebind_parent_id");
+    });
+
+    for (let i = 0; i < 4; i += 1) {
+      await db.transaction(async (tx) => {
+        const rows = await stmt(tx as unknown as Db).execute({ issueId: randomUUID() });
+        expect(rows).toEqual([]);
+      });
+    }
+    expect(prepareCalls).toBe(1);
+
+    const sentinel = "00000000-0000-4000-8000-000000000099";
+    const compiled = compileSqlTemplate<{ id: string }>(
+      sql`select ${issues.parentId} as parent_id from ${issues} where ${issues.id} = ${sentinel}::uuid`,
+      (param) => (param === sentinel ? (ctx) => ctx.id : null),
+    );
+    const unsafeClient = getUnsafeSqlClient(db);
+    expect(unsafeClient).not.toBeNull();
+    const beforeCount = databaseStatementCount();
+    const rows = await executeUnsafeSql<{ parent_id: string | null }>(unsafeClient!, compiled.sql, compiled.bind({ id: randomUUID() }));
+    expect(rows).toEqual([]);
+    expect(databaseStatementCount() - beforeCount).toBe(1);
   });
 });

@@ -19,12 +19,15 @@
  * @see doc/plugins/PLUGIN_SPEC.md for the full plugin specification
  */
 
+import { assertNotSupportSession, assertSupportSessionMayReadRun } from "../services/cloud-support-session.js";
+import { LOCAL_OPERATOR_SOCKET_PARAM } from "@paperclipai/shared/local-operator-constants";
 import { access, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { pluginApiUpgrade, proxyPluginApiWebSocket } from "../realtime/plugin-api-ws.js";
 import { trustedBoardMutationOrigin } from "../middleware/board-mutation-guard.js";
 import { authorizationService } from "../services/authorization.js";
+import { clearDeclaredAgentSlotActivationsCache } from "../services/plugin-task-panels.js";
 import { fileURLToPath } from "node:url";
 import { Router } from "express";
 import type { Request, Response } from "express";
@@ -556,6 +559,18 @@ export function pluginRoutes(
     workerManager: bridgeDeps?.workerManager ?? webhookDeps?.workerManager,
   });
   const issuesSvc = issueService(db);
+  const configSyncQueues = new Map<string, Promise<void>>();
+  function enqueueConfigSync(pluginId: string, run: () => Promise<void>): Promise<void> {
+    const prev = configSyncQueues.get(pluginId) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(run);
+    const tracked = next.finally(() => {
+      if (configSyncQueues.get(pluginId) === tracked) {
+        configSyncQueues.delete(pluginId);
+      }
+    });
+    configSyncQueues.set(pluginId, tracked);
+    return next;
+  }
 
   function matchScopedApiRoute(route: PluginApiRouteDeclaration, method: string, requestPath: string) {
     if (route.method !== method) return null;
@@ -674,7 +689,7 @@ export function pluginRoutes(
     }
     assertAuthenticated(req);
     if (req.actor.type !== "board" && req.actor.type !== "agent") {
-      throw forbidden("Board or agent access required");
+      throw forbidden("User or agent access required");
     }
   }
 
@@ -1107,6 +1122,9 @@ export function pluginRoutes(
       res.status(403).json({ error: scopeError });
       return;
     }
+    // A tool runs with the named run's context, so a support session may only
+    // name a run whose content it may read. An agent only ever names its own.
+    if (req.actor.type === "board") await assertSupportSessionMayReadRun(db, req.actor, { id: runContext.runId, companyId: runContext.companyId });
 
     if (req.actor.type === "agent" && toolGatewayDeps) {
       try {
@@ -1284,6 +1302,7 @@ export function pluginRoutes(
           version: updated?.version ?? existingPlugin.version,
           source: isLocalPath ? "local_path" : "npm",
         });
+        clearDeclaredAgentSlotActivationsCache();
         publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: existingPlugin.id, action: "installed" } });
         res.json(updated);
       } else {
@@ -1828,6 +1847,7 @@ export function pluginRoutes(
    */
   router.get("/plugins/:pluginId/bridge/stream/:channel", async (req, res) => {
     assertBoardOrgAccess(req);
+    assertNotSupportSession(req.actor);
 
     if (!bridgeDeps?.streamBus) {
       res.status(501).json({ error: "Plugin stream bridge is not enabled" });
@@ -1970,7 +1990,10 @@ export function pluginRoutes(
         method: req.method,
         path: requestPath,
         params: match.params,
-        query: normalizeQuery(req.query),
+        // The board page's operator token authenticates the socket; it never reaches plugin code.
+        query: normalizeQuery(Object.fromEntries(
+          Object.entries(req.query).filter(([key]) => key !== LOCAL_OPERATOR_SOCKET_PARAM),
+        ) as typeof req.query),
         body: requestBody,
         actor: {
           actorType: actor.actorType,
@@ -2085,6 +2108,7 @@ export function pluginRoutes(
         pluginKey: plugin.pluginKey,
         purge,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "uninstalled" } });
       res.json(result);
     } catch (err) {
@@ -2121,6 +2145,7 @@ export function pluginRoutes(
         pluginKey: plugin.pluginKey,
         version: result?.version ?? plugin.version,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "enabled" } });
       res.json(result);
     } catch (err) {
@@ -2162,6 +2187,7 @@ export function pluginRoutes(
         pluginKey: plugin.pluginKey,
         reason: reason ?? null,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "disabled" } });
       res.json(result);
     } catch (err) {
@@ -2341,6 +2367,7 @@ export function pluginRoutes(
         version: result?.version ?? plugin.version,
         targetVersion: version ?? null,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "upgraded" } });
       res.json(result);
     } catch (err) {
@@ -2452,6 +2479,7 @@ export function pluginRoutes(
         companyId,
         configJson: body.configJson,
       });
+      bridgeDeps?.workerManager.markConfigPersisted?.(plugin.id);
       await logPluginMutationActivity(req, "plugin.config.updated", plugin.id, {
         pluginId: plugin.id,
         pluginKey: plugin.pluginKey,
@@ -2461,45 +2489,53 @@ export function pluginRoutes(
       });
 
       // Notify the running worker about the config change (PLUGIN_SPEC §25.4.4).
-      // If the worker implements onConfigChanged, send the new config via RPC.
-      // If it doesn't (METHOD_NOT_IMPLEMENTED), restart the worker so it picks
-      // up the new config on re-initialize. If no worker is running, skip.
-      if (bridgeDeps?.workerManager.isRunning(plugin.id)) {
-        // Refresh the worker's authorized proactive company scopes so the
-        // just-configured company can be acted on from proactive loops (e.g.
-        // the chat gateway's notifier drain) without requiring a restart
-        // (LOOA-629). The set is exactly the plugin's configured companies.
-        try {
-          const configRows = await registry.listConfigs(plugin.id);
-          bridgeDeps.workerManager.setProactiveCompanyScopes(
-            plugin.id,
-            configRows.map((row) => row.companyId),
-          );
-        } catch {
-          // Non-fatal: the set is rebuilt from the DB on the next worker start.
-        }
-
-        try {
-          await bridgeDeps.workerManager.call(
-            plugin.id,
-            "configChanged",
-            { config: body.configJson, companyId },
-          );
-        } catch (rpcErr) {
-          if (
-            rpcErr instanceof JsonRpcCallError &&
-            rpcErr.code === PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED
-          ) {
-            // Worker doesn't handle live config — restart it.
-            try {
-              await lifecycle.restartWorker(plugin.id);
-            } catch {
-              // Restart failure is non-fatal for the config save response.
+      // Serialize per-plugin notifications and re-read the persisted config row
+      // inside the serialized step so overlapping HTTP saves never push an older
+      // payload over a newer saved configuration.
+      if (bridgeDeps) {
+        await enqueueConfigSync(plugin.id, async () => {
+          if (!bridgeDeps.workerManager.isRunning(plugin.id)) return;
+          // Refresh the worker's authorized proactive company scopes so the
+          // just-configured company can be acted on from proactive loops (e.g.
+          // the chat gateway's notifier drain) without requiring a restart
+          // (LOOA-629). The set is exactly the plugin's configured companies.
+          let latestConfigJson: Record<string, unknown> = body.configJson ?? {};
+          try {
+            const configRows = await registry.listConfigs(plugin.id);
+            bridgeDeps.workerManager.setProactiveCompanyScopes(
+              plugin.id,
+              configRows.map((row) => row.companyId),
+            );
+            const storedRow = configRows.find((row) => row.companyId === companyId);
+            if (storedRow) {
+              latestConfigJson = (storedRow.configJson ?? {}) as Record<string, unknown>;
             }
+          } catch {
+            // Non-fatal: the set is rebuilt from the DB on the next worker start.
           }
-          // Other RPC errors (timeout, unavailable) are non-fatal — config is
-          // already persisted and will take effect on next worker restart.
-        }
+
+          try {
+            await bridgeDeps.workerManager.call(
+              plugin.id,
+              "configChanged",
+              { config: latestConfigJson, companyId },
+            );
+          } catch (rpcErr) {
+            if (
+              rpcErr instanceof JsonRpcCallError &&
+              rpcErr.code === PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED
+            ) {
+              // Worker doesn't handle live config — restart it.
+              try {
+                await lifecycle.restartWorker(plugin.id);
+              } catch {
+                // Restart failure is non-fatal for the config save response.
+              }
+            }
+            // Other RPC errors (timeout, unavailable) are non-fatal — config is
+            // already persisted and will take effect on next worker restart.
+          }
+        });
       }
 
       res.json(result);

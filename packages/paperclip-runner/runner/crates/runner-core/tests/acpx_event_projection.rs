@@ -152,6 +152,7 @@ fn keeps_durable_correlation_separate_from_the_active_provider_turn() {
         &AcpxProviderStateEvent::AssistantMessage {
             turn_id: "provider-turn-1".to_owned(),
             text: "Done".to_owned(),
+            segment: 0,
         },
     )
     .unwrap();
@@ -339,6 +340,7 @@ fn projects_assistant_terminal_and_diagnostic_events_fail_closed() {
     let assistant = project(AcpxProviderStateEvent::AssistantMessage {
         turn_id: "turn-1".to_owned(),
         text: "Done".to_owned(),
+        segment: 0,
     });
     assert_eq!(assistant[0].event_type, "item.completed");
     assert_eq!(
@@ -628,6 +630,7 @@ fn recovery_preserves_the_preceding_provider_turn_answer() {
     let first = project(AcpxProviderStateEvent::AssistantMessage {
         turn_id: "turn-1".to_owned(),
         text: "Useful answer".to_owned(),
+        segment: 0,
     });
     let mut recovery = context();
     recovery.provider_turn_id = Some("recovery-turn".to_owned());
@@ -636,6 +639,7 @@ fn recovery_preserves_the_preceding_provider_turn_answer() {
         &AcpxProviderStateEvent::AssistantMessage {
             turn_id: "recovery-turn".to_owned(),
             text: "Recovery update".to_owned(),
+            segment: 0,
         },
     )
     .unwrap();

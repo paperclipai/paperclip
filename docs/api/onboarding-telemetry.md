@@ -17,7 +17,7 @@ Requires an authenticated board session (`assertBoard`). When `companyId` is inc
 
 ### Request Body
 
-A strict discriminated union keyed by `event` (`onboardingTelemetryEventSchema` in `@paperclipai/shared`). All fields are constrained to enums, booleans, bounded integers, UUIDs (`companyId`), or lowercase safe slugs (`^[a-z0-9_-]{1,48}$`) — free-form text and secrets are rejected.
+A strict discriminated union keyed by `event` (`onboardingTelemetryEventSchema` in `@paperclipai/shared`). All fields are constrained to enums, booleans, bounded integers, UUIDs (`companyId`), optional ISO-8601 UTC timestamps (`occurredAt`, clamped within ±5 minutes of server time to preserve client-side ordering across concurrent requests), or lowercase safe slugs (`^[a-z0-9_-]{1,48}$`) — free-form text and secrets are rejected.
 
 Supported `event` values:
 

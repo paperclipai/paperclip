@@ -1,12 +1,12 @@
 import {z} from "zod";
 import type {Db} from "@paperclipai/db";
 import {getCloudRuntimeIdentity} from "../cloud-runtime-identity.js";
-import {paperclipCloudConnectorConfigFromEnv} from "../paperclip-cloud-connector.js";
+import {resolveMcpBrokerInstanceId} from "../mcp-broker-plugin.js";
 import {readIdleMcpClientMirror} from "./idle-client-mirror.js";
 import {McpEventError} from "./event-webhooks.js";
 import type {PublicMcpConfig} from "./oauth.js";
 
-export const cloudEventAuthoritySchema=z.object({token:z.string().min(1).max(24000),expiresAt:z.number().finite(),transport:z.literal("tenant-personal-v1").optional()}).strict();
+export const cloudEventAuthoritySchema=z.object({token:z.string().min(1).max(24000),expiresAt:z.number().finite(),transport:z.enum(["tenant-personal-v1","tenant-dot-v1"]).optional()}).strict();
 export type CloudEventAuthority=z.infer<typeof cloudEventAuthoritySchema>;
 export function currentTenantEventOrigin(config:PublicMcpConfig){
   const identity=getCloudRuntimeIdentity();
@@ -17,9 +17,12 @@ export async function cloudEventValidationOrigin(db:Db,config:PublicMcpConfig,ce
   const parsed=cloudEventAuthoritySchema.safeParse(authority);
   if(!parsed.success)throw new McpEventError(-32602,"Invalid hosted subscription authority.");
   if(parsed.data.transport===undefined)return centralOrigin;
-  const identity=currentTenantEventOrigin(config),connector=paperclipCloudConnectorConfigFromEnv();
-  if(!centralOrigin||!connector)throw new McpEventError(-32602,"The hosted subscription authority is unavailable.");
-  const proof=await readIdleMcpClientMirror(db,{enabled:true,origin:identity.canonicalOrigin,authorizationOrigin:config.authorizationOrigin,instanceId:connector.instanceId,managedStackId:identity.stackId,budget:{beforeRead:async()=>{},check:()=>{}}});
+  if(parsed.data.transport!=="tenant-personal-v1")throw new McpEventError(-32602,"Invalid hosted subscription authority.");
+  const identity=currentTenantEventOrigin(config);
+  if(!centralOrigin)throw new McpEventError(-32602,"The hosted subscription authority is unavailable.");
+  const instanceId=await resolveMcpBrokerInstanceId(db);
+  if(!instanceId)throw new McpEventError(-32602,"The hosted subscription authority is unavailable.");
+  const proof=await readIdleMcpClientMirror(db,{enabled:true,origin:identity.canonicalOrigin,authorizationOrigin:config.authorizationOrigin,instanceId,managedStackId:identity.stackId,budget:{beforeRead:async()=>{},check:()=>{}}});
   if(proof.blocked)throw new McpEventError(-32602,"The hosted subscription authority is being reconciled.");
   return identity.canonicalOrigin;
 }

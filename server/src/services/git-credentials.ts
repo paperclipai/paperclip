@@ -569,7 +569,14 @@ export async function resolveManagedGitHubCredential(
     allowStandingDelegation?: boolean;
     explicitGrantId?: string;
   },
-): Promise<{ configured: boolean; identitySource?: "personal" | "dedicated"; credential?: GitCredential; error?: string }> {
+): Promise<{
+  configured: boolean;
+  identitySource?: "personal" | "dedicated";
+  credential?: GitCredential;
+  error?: string;
+  /** Acquisition failed (refresh in progress, vault outage); the authorization itself may still be valid. */
+  temporary?: true;
+}> {
   const selection = await resolveManagedGitHubIdentitySelection(db, companyId, context);
   if (!selection.configured) return { configured: false };
   if (!selection.grant) return { configured: true, identitySource: selection.identitySource, error: selection.error };
@@ -654,13 +661,13 @@ export async function resolveManagedGitHubCredential(
       },
     };
   };
-  let failure: { configured: boolean; identitySource?: "personal" | "dedicated"; error?: string };
+  let failure: { configured: boolean; identitySource?: "personal" | "dedicated"; error?: string; temporary?: true };
   try {
     const result = await acquire(selection);
     if (result.credential) return result;
     failure = result;
   } catch {
-    failure = { configured: true, identitySource: selection.identitySource, error: "GitHub credentials are temporarily unavailable" };
+    failure = { configured: true, identitySource: selection.identitySource, error: "GitHub credentials are temporarily unavailable", temporary: true };
   }
   if (context.explicitGrantId) return failure;
   // Retry credential acquisition, never the GitHub operation. An alternate

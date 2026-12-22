@@ -274,3 +274,25 @@ export interface RoutineListItem extends Routine {
   lastRun: RoutineRunSummary | null;
   activeIssue: RoutineIssueSummary | null;
 }
+
+export type RoutineAutocompleteItem = Pick<Routine, "id" | "title" | "status">;
+
+export interface RoutineRevisionDiffResponse {
+  routine: {
+    id: string;
+    companyId: string;
+    title: string;
+    status: RoutineStatus;
+    latestRevisionId: string | null;
+    latestRevisionNumber: number;
+    canRestore: boolean;
+  };
+  baseRevision: RoutineRevision | null;
+  targetRevision: RoutineRevision;
+  /** Sanitized display names for entities referenced by either revision snapshot (never secret values). */
+  lookups: {
+    agents: Record<string, string>;
+    projects: Record<string, string>;
+    secrets: Record<string, string>;
+  };
+}

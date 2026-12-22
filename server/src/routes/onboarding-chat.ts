@@ -12,7 +12,7 @@ export function onboardingChatRoutes(db: Db) {
   const handle = (greeting: boolean): RequestHandler => async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    if (req.actor.type !== "board" || !req.actor.userId) throw forbidden("Board user access required");
+    if (req.actor.type !== "board" || !req.actor.userId) throw forbidden("User access required");
     if (!(await instanceSettingsService(db).getExperimental()).enableAgentChat) throw notFound("Agent Chat is disabled");
     const resolved = await agentService(db).resolveByReference(companyId, req.params.agentRef as string);
     if (!resolved.agent || resolved.ambiguous) throw notFound("Agent not found");

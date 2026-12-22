@@ -16,6 +16,12 @@ import type {
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { parseObject } from "../adapters/utils.js";
+import {
+  FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY,
+  hydrateAzureFoundryEnvironmentConfigForPersistence,
+  hydrateAzureFoundryLinkedConnectionConfig,
+  stampPersistedFoundryBindingAuthority,
+} from "./microsoft-foundry/environment-hydration.js";
 import { secretService } from "./secrets.js";
 import {
   resolvePluginSandboxProviderConfigSchema,
@@ -30,7 +36,10 @@ import {
   readConfigValueAtPath,
   writeConfigValueAtPath,
 } from "./json-schema-secret-refs.js";
-import { resolveActiveEnvironmentCustomImageTemplateForRuntime } from "./environment-custom-image-runtime.js";
+import {
+  applyActiveEnvironmentCustomImageTemplateRowForRuntime,
+  fetchActiveEnvironmentCustomImageTemplateRow,
+} from "./environment-custom-image-runtime.js";
 
 const secretRefSchema = z.object({
   type: z.literal("secret_ref"),
@@ -206,6 +215,7 @@ async function getSandboxProviderConfigSchema(
   return resolvePluginSandboxProviderConfigSchema({
     db,
     driverKey: provider,
+    clone: false,
   });
 }
 
@@ -326,33 +336,76 @@ async function resolveConfigSecretRefsForRuntime(input: {
   };
 }): Promise<Record<string, unknown>> {
   const secrets = secretService(input.db);
-  let nextConfig = { ...input.config };
+  const targets: Array<{ path: string; secretId: string }> = [];
   for (const path of collectSecretRefPaths(input.schema)) {
-    const current = canonicalizeSecretRefValue(readConfigValueAtPath(nextConfig, path), path);
+    const current = canonicalizeSecretRefValue(readConfigValueAtPath(input.config, path), path);
     if (typeof current !== "string") continue;
     const trimmed = current.trim();
     if (!isUuidSecretRef(trimmed)) continue;
     if (!input.context.consumerId) {
       throw unprocessable("Runtime secret resolution requires an environment id");
     }
-    nextConfig = writeConfigValueAtPath(
-      nextConfig,
-      path,
-      input.readOnlyInspection ? await secrets.resolveSecretValueForReadOnlyEnvironmentInspection(input.companyId, trimmed, "latest", {
-        environmentId: input.context.consumerId, configPath: path,
-        issueId: input.context.issueId, heartbeatRunId: input.context.heartbeatRunId,
-      }) : await secrets.resolveSecretValue(input.companyId, trimmed, "latest", {
-        consumerType: "environment",
-        consumerId: input.context.consumerId,
-        actorType: "system",
-        actorId: null,
-        issueId: input.context.issueId ?? null,
-        heartbeatRunId: input.context.heartbeatRunId ?? null,
-        configPath: path,
-      }),
-    );
+    targets.push({ path, secretId: trimmed });
+  }
+  if (targets.length === 0) return { ...input.config };
+
+  const resolvedValues = await Promise.all(
+    targets.map(({ path, secretId }) =>
+      input.readOnlyInspection
+        ? secrets.resolveSecretValueForReadOnlyEnvironmentInspection(input.companyId, secretId, "latest", {
+            environmentId: input.context.consumerId,
+            configPath: path,
+            issueId: input.context.issueId,
+            heartbeatRunId: input.context.heartbeatRunId,
+          })
+        : secrets.resolveSecretValue(input.companyId, secretId, "latest", {
+            consumerType: "environment",
+            consumerId: input.context.consumerId,
+            actorType: "system",
+            actorId: null,
+            issueId: input.context.issueId ?? null,
+            heartbeatRunId: input.context.heartbeatRunId ?? null,
+            configPath: path,
+          }),
+    ),
+  );
+
+  let nextConfig = { ...input.config };
+  for (let i = 0; i < targets.length; i += 1) {
+    nextConfig = writeConfigValueAtPath(nextConfig, targets[i]!.path, resolvedValues[i]!);
   }
   return nextConfig;
+}
+
+type ProbeAccessContext = {
+  actorType: "agent" | "user";
+  actorId: string;
+  actorSource?: "local_implicit" | "session" | "board_key" | "agent_key" | "agent_jwt" | "mcp_oauth" | "cloud_tenant";
+  heartbeatRunId?: string | null;
+};
+
+async function resolveProbeSecretValue(input: {
+  db: Db;
+  companyId: string;
+  secretId: string;
+  version: number | "latest";
+  configPath: string;
+  accessContext?: ProbeAccessContext;
+}): Promise<string> {
+  return secretService(input.db).resolveSecretValueForEphemeralAccess(
+    input.companyId,
+    input.secretId,
+    input.version,
+    {
+      consumerType: "system",
+      consumerId: "environment-probe-config",
+      configPath: input.configPath,
+      actorType: input.accessContext?.actorType ?? "system",
+      actorId: input.accessContext?.actorId ?? null,
+      actorSource: input.accessContext?.actorSource,
+      heartbeatRunId: input.accessContext?.heartbeatRunId ?? null,
+    },
+  );
 }
 
 async function resolveConfigSecretRefsForProbe(input: {
@@ -360,14 +413,8 @@ async function resolveConfigSecretRefsForProbe(input: {
   companyId: string;
   config: Record<string, unknown>;
   schema: Record<string, unknown> | null;
-  accessContext?: {
-    actorType: "agent" | "user";
-    actorId: string;
-    actorSource?: "local_implicit" | "session" | "board_key" | "agent_key" | "agent_jwt" | "mcp_oauth" | "cloud_tenant";
-    heartbeatRunId?: string | null;
-  };
+  accessContext?: ProbeAccessContext;
 }): Promise<Record<string, unknown>> {
-  const secrets = secretService(input.db);
   let nextConfig = { ...input.config };
   for (const path of collectSecretRefPaths(input.schema)) {
     const current = canonicalizeSecretRefValue(readConfigValueAtPath(nextConfig, path), path);
@@ -380,14 +427,13 @@ async function resolveConfigSecretRefsForProbe(input: {
     nextConfig = writeConfigValueAtPath(
       nextConfig,
       path,
-      await secrets.resolveSecretValueForEphemeralAccess(input.companyId, trimmed, "latest", {
-        consumerType: "system",
-        consumerId: "environment-probe-config",
+      await resolveProbeSecretValue({
+        db: input.db,
+        companyId: input.companyId,
+        secretId: trimmed,
+        version: "latest",
         configPath: path,
-        actorType: input.accessContext?.actorType ?? "system",
-        actorId: input.accessContext?.actorId ?? null,
-        actorSource: input.accessContext?.actorSource,
-        heartbeatRunId: input.accessContext?.heartbeatRunId ?? null,
+        accessContext: input.accessContext,
       }),
     );
   }
@@ -426,6 +472,7 @@ export function stripSandboxProviderEnvelope(config: SandboxEnvironmentConfig): 
   const {
     provider: _provider,
     streamRunLogs: _streamRunLogs,
+    [FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY]: _foundryBoundBy,
     ...driverConfig
   } = config as Record<string, unknown>;
   return driverConfig;
@@ -503,12 +550,7 @@ export function normalizeEnvironmentConfigForProbe(input: {
   companyId: string;
   driver: EnvironmentDriver;
   config: Record<string, unknown> | null | undefined;
-  accessContext?: {
-    actorType: "agent" | "user";
-    actorId: string;
-    actorSource?: "local_implicit" | "session" | "board_key" | "agent_key" | "agent_jwt" | "mcp_oauth" | "cloud_tenant";
-    heartbeatRunId?: string | null;
-  };
+  accessContext?: ProbeAccessContext;
   pluginWorkerManager?: PluginWorkerManager;
 }): Promise<Record<string, unknown>> | Record<string, unknown> {
   if (input.driver === "ssh") {
@@ -517,6 +559,20 @@ export function normalizeEnvironmentConfigForProbe(input: {
     if (!parsed.success) {
       throw unprocessable(toErrorMessage(parsed.error), {
         issues: parsed.error.issues,
+      });
+    }
+    if (!parsed.data.privateKey && parsed.data.privateKeySecretRef) {
+      const binding = parsed.data.privateKeySecretRef;
+      return resolveProbeSecretValue({
+        db: input.db,
+        companyId: input.companyId,
+        secretId: binding.secretId,
+        version: binding.version ?? "latest",
+        configPath: "privateKeySecretRef",
+        accessContext: input.accessContext,
+      }).then((privateKey): Record<string, unknown> => {
+        const resolved: SshEnvironmentConfig = { ...parsed.data, privateKey };
+        return { ...resolved };
       });
     }
     return parsed.data satisfies SshEnvironmentConfig;
@@ -535,29 +591,27 @@ export function normalizeEnvironmentConfigForProbe(input: {
     if (!input.pluginWorkerManager) {
       throw unprocessable("Sandbox provider config validation requires a running plugin worker manager.");
     }
-    return validatePluginSandboxProviderConfig({
-      db: input.db,
-      workerManager: input.pluginWorkerManager,
-      provider: parsed.data.provider,
-      config: stripSandboxProviderEnvelope(parsed.data),
-    }).then(async (validated) => ({
-      provider: parsed.data.provider,
-      ...(await resolveConfigSecretRefsForProbe({
-        db: input.db,
-        companyId: input.companyId,
-        config: applyHostOwnedSandboxFlags(
-          validated.normalizedConfig,
-          parsed.data,
-        ),
+    return hydrateAzureFoundryLinkedConnectionConfig({
+      db: input.db, companyId: input.companyId, provider: parsed.data.provider,
+      config: stripSandboxProviderEnvelope(parsed.data), mode: "probe", accessContext: input.accessContext,
+    }).then((preHydrated) =>
+      validatePluginSandboxProviderConfig({
+        db: input.db, workerManager: input.pluginWorkerManager!, provider: parsed.data.provider, config: preHydrated,
+      }),
+    ).then(async (validated) => {
+      const withSecrets = await resolveConfigSecretRefsForProbe({
+        db: input.db, companyId: input.companyId,
+        config: applyHostOwnedSandboxFlags(validated.normalizedConfig, parsed.data),
         accessContext: input.accessContext,
-        schema:
-          validated.driver.configSchema &&
-          typeof validated.driver.configSchema === "object" &&
-          !Array.isArray(validated.driver.configSchema)
-            ? validated.driver.configSchema as Record<string, unknown>
-            : null,
-      })),
-    }));
+        schema: validated.driver.configSchema && typeof validated.driver.configSchema === "object" && !Array.isArray(validated.driver.configSchema)
+          ? validated.driver.configSchema as Record<string, unknown> : null,
+      });
+      const hydrated = await hydrateAzureFoundryLinkedConnectionConfig({
+        db: input.db, companyId: input.companyId, provider: parsed.data.provider,
+        config: withSecrets, mode: "probe", accessContext: input.accessContext,
+      });
+      return { provider: parsed.data.provider, ...hydrated };
+    });
   }
 
   return normalizeEnvironmentConfig({
@@ -574,6 +628,7 @@ export async function normalizeEnvironmentConfigForPersistence(input: {
   driver: EnvironmentDriver;
   secretProvider: SecretProvider;
   config: Record<string, unknown> | null | undefined;
+  previousPersistedConfig?: Record<string, unknown> | null;
   actor?: { userId?: string | null; agentId?: string | null };
   pluginWorkerManager?: PluginWorkerManager;
 }): Promise<Record<string, unknown>> {
@@ -639,13 +694,14 @@ export async function normalizeEnvironmentConfigForPersistence(input: {
     if (!input.pluginWorkerManager) {
       throw unprocessable("Sandbox provider config validation requires a running plugin worker manager.");
     }
-    const validated = await validatePluginSandboxProviderConfig({
-      db: input.db,
-      workerManager: input.pluginWorkerManager,
-      provider: parsed.data.provider,
-      config: stripSandboxProviderEnvelope(parsed.data),
+    const hydratedForPersistence = await hydrateAzureFoundryEnvironmentConfigForPersistence({
+      db: input.db, companyId: input.companyId, provider: parsed.data.provider,
+      config: stripSandboxProviderEnvelope(parsed.data), actor: input.actor,
     });
-    return await persistConfigSecretRefs({
+    const validated = await validatePluginSandboxProviderConfig({
+      db: input.db, workerManager: input.pluginWorkerManager, provider: parsed.data.provider, config: hydratedForPersistence,
+    });
+    const persisted = await persistConfigSecretRefs({
       db: input.db,
       companyId: input.companyId,
       environmentName: input.environmentName,
@@ -660,6 +716,11 @@ export async function normalizeEnvironmentConfigForPersistence(input: {
           ? validated.driver.configSchema as Record<string, unknown>
           : null,
       actor: input.actor,
+    });
+    return stampPersistedFoundryBindingAuthority(persisted, {
+      provider: parsed.data.provider,
+      actorUserId: input.actor?.userId ?? null,
+      previousPersistedConfig: input.previousPersistedConfig,
     });
   }
 
@@ -693,10 +754,9 @@ export async function resolveEnvironmentDriverConfigForRuntime(
   context?: {
     issueId?: string | null;
     heartbeatRunId?: string | null;
+    leaseId?: string | null;
     // Force applying the active custom-image template even without a run/issue
-    // context. Operator-initiated `Test` probes have no issueId/heartbeatRunId
-    // but must still resolve the active custom image as prepared runtime
-    // configuration and tooling so the test reflects what real agent runs use.
+    // context so operator Test probes reflect prepared runtime configuration.
     applyCustomImageTemplate?: boolean;
     readOnlyCustomImageTemplate?: boolean;
     readOnlyInspection?: boolean;
@@ -741,10 +801,20 @@ export async function resolveEnvironmentDriverConfigForRuntime(
   }
 
   if (parsed.driver === "sandbox" && parsed.config.provider !== "fake") {
-    const schema = await getSandboxProviderConfigSchema(db, parsed.config.provider);
+    const shouldApplyCustomImage = Boolean(
+      environmentId && (context?.issueId || context?.heartbeatRunId || context?.applyCustomImageTemplate),
+    );
+    const [schemaResult, templateRowResult] = await Promise.allSettled([
+      getSandboxProviderConfigSchema(db, parsed.config.provider),
+      shouldApplyCustomImage
+        ? fetchActiveEnvironmentCustomImageTemplateRow(db, environmentId!, parsed.config.provider)
+        : Promise.resolve(null),
+    ]);
+    if (schemaResult.status === "rejected") throw schemaResult.reason;
+    const schema = schemaResult.value;
     let runtimeConfig = parsed.config;
     if (companyId) {
-      runtimeConfig = await resolveConfigSecretRefsForRuntime({
+      const resolvedSecrets = await resolveConfigSecretRefsForRuntime({
         db,
         companyId,
         config: parsed.config as Record<string, unknown>,
@@ -755,7 +825,21 @@ export async function resolveEnvironmentDriverConfigForRuntime(
           issueId: context?.issueId ?? null,
           heartbeatRunId: context?.heartbeatRunId ?? null,
         },
-      }) as SandboxEnvironmentConfig;
+      });
+      runtimeConfig = (await hydrateAzureFoundryLinkedConnectionConfig({
+        db,
+        companyId,
+        provider: parsed.config.provider,
+        config: resolvedSecrets,
+        mode: "runtime",
+        runtimeContext: {
+          consumerId: environmentId!,
+          issueId: context?.issueId ?? null,
+          heartbeatRunId: context?.heartbeatRunId ?? null,
+          leaseId: context?.leaseId ?? null,
+          readOnlyInspection: context?.readOnlyInspection,
+        },
+      })) as SandboxEnvironmentConfig;
     } else {
       for (const path of collectSecretRefPaths(schema)) {
         const current = readConfigValueAtPath(parsed.config as Record<string, unknown>, path);
@@ -764,21 +848,23 @@ export async function resolveEnvironmentDriverConfigForRuntime(
         }
       }
     }
+    if (!shouldApplyCustomImage) {
+      return { driver: "sandbox", config: runtimeConfig };
+    }
+    if (templateRowResult.status === "rejected") throw templateRowResult.reason;
     return {
       driver: "sandbox",
-      config: environmentId && (context?.issueId || context?.heartbeatRunId || context?.applyCustomImageTemplate)
-        ? await resolveActiveEnvironmentCustomImageTemplateForRuntime(db, {
-            environmentId,
-            baseConfig: parsed.config,
-            runtimeConfig,
-            // Match the capture-time fingerprint exclusions: secret-ref paths
-            // are excluded when the template's source fingerprint is computed,
-            // so they must be excluded when re-checking it here.
-            secretRefExcludePaths: collectSecretRefPaths(schema),
-            readOnly: context?.readOnlyCustomImageTemplate,
-            onResolvedTemplate: context?.onResolvedCustomImageTemplate,
-          })
-        : runtimeConfig,
+      config: await applyActiveEnvironmentCustomImageTemplateRowForRuntime(db, {
+        row: templateRowResult.value,
+        baseConfig: parsed.config,
+        runtimeConfig,
+        // Match the capture-time fingerprint exclusions: secret-ref paths
+        // are excluded when the template's source fingerprint is computed,
+        // so they must be excluded when re-checking it here.
+        secretRefExcludePaths: collectSecretRefPaths(schema),
+        readOnly: context?.readOnlyCustomImageTemplate,
+        onResolvedTemplate: context?.onResolvedCustomImageTemplate,
+      }),
     };
   }
 
@@ -800,7 +886,12 @@ export async function resolveSandboxCleanupConfigSecrets(
   db: Db,
   companyId: string,
   config: SandboxEnvironmentConfig,
-  context?: { issueId?: string | null; heartbeatRunId?: string | null },
+  context?: {
+    issueId?: string | null;
+    heartbeatRunId?: string | null;
+    leaseId?: string | null;
+    creationOperationId?: string | null;
+  },
 ): Promise<SandboxEnvironmentConfig> {
   if (config.provider === "fake") return config;
   const schema = await getSandboxProviderConfigSchema(db, config.provider);
@@ -821,6 +912,20 @@ export async function resolveSandboxCleanupConfigSecrets(
       }),
     );
   }
+  nextConfig = await hydrateAzureFoundryLinkedConnectionConfig({
+    db,
+    companyId,
+    provider: config.provider,
+    config: nextConfig,
+    mode: "cleanup",
+    runtimeContext: {
+      consumerId: "sandbox-cleanup",
+      issueId: context?.issueId ?? null,
+      heartbeatRunId: context?.heartbeatRunId ?? null,
+      leaseId: context?.leaseId ?? null,
+      creationOperationId: context?.creationOperationId ?? null,
+    },
+  });
   return nextConfig as SandboxEnvironmentConfig;
 }
 

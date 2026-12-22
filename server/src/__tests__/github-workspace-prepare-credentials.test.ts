@@ -74,7 +74,7 @@ const support = external
     async function seedLowTrustFixture(opts?: {
       repoUrl?: string;
       extraProjects?: Array<{ repoUrl: string; inBoundary: boolean }>;
-      allowedToolClasses?: string[];
+      allowedToolClasses?: string[] | null;
       quarantined?: boolean;
       responsibleUserId?: string;
       cause?: "instruction" | "company_default";
@@ -142,7 +142,9 @@ const support = external
         mode: LOW_TRUST_REVIEW_PRESET,
         companyId,
         projectIds: boundaryProjectIds,
-        allowedToolClasses: opts?.allowedToolClasses ?? ["git.read"],
+        ...(opts?.allowedToolClasses === null
+          ? {}
+          : { allowedToolClasses: opts?.allowedToolClasses ?? ["git.read"] }),
       };
       await db.insert(agents).values({
         id: agentId,
@@ -460,6 +462,39 @@ const support = external
       });
       expect(quarantinedResult.status).toBe("unavailable");
       expect(quarantinedResult.env).toEqual({});
+    });
+
+    it("defaults omitted allowedToolClasses to LOW_TRUST_TOOL_CLASSES for workspace_prepare while keeping narrowed lists denied", async () => {
+      const omitted = await seedLowTrustFixture({ allowedToolClasses: null });
+      await addManagedOAuthGrant(omitted, "gho_default_tool_classes");
+
+      const prepareResult = await resolveGitHubWorkspacePrepareCredentials(db, {
+        companyId: omitted.companyId,
+        agentId: omitted.agentId,
+        runId: omitted.runId,
+        remoteUrl: omitted.repoUrl,
+      });
+      expect(prepareResult.status).toBe("available");
+      expect(prepareResult.env.PAPERCLIP_GIT_TOKEN).toBe("gho_default_tool_classes");
+
+      const runtimeResult = await resolveGitHubOperationCredentials(db, {
+        companyId: omitted.companyId,
+        agentId: omitted.agentId,
+        runId: omitted.runId,
+      });
+      expect(runtimeResult.status).toBe("unavailable");
+      expect(runtimeResult.env).toEqual({});
+
+      const narrowed = await seedLowTrustFixture({ allowedToolClasses: ["github.pr.read"] });
+      await addManagedOAuthGrant(narrowed, "gho_narrowed_tool_classes");
+      const narrowedResult = await resolveGitHubWorkspacePrepareCredentials(db, {
+        companyId: narrowed.companyId,
+        agentId: narrowed.agentId,
+        runId: narrowed.runId,
+        remoteUrl: narrowed.repoUrl,
+      });
+      expect(narrowedResult.status).toBe("unavailable");
+      expect(narrowedResult.env).toEqual({});
     });
 
     it("prefers an active dedicated agent PAT grant and rejects revoked PAT grants", async () => {

@@ -195,9 +195,9 @@ it.skipIf(!appUrl || !stateFile)("enabled Slack finishes ordinary useful tasks a
     await service.configure(f.endpointId, { action: "verify" }, f.actorId);
     const [principal] = await db.insert(chatExternalPrincipals).values({ companyId: f.companyId, provider: "slack", providerAccountId: f.teamId, externalId: f.userId, kind: "user", displayName: "Operator" }).returning();
     expect(principal).toBeDefined();
-    const link = await service.createLinkIntent(f.endpointId, principal!.id, 1800);
+    const link = await service.createLinkIntent(f.endpointId, principal!.id, 1800, null);
     const token = new URL(link.confirmationUrl).searchParams.get("token"); if (!token) throw new Error("Missing normal identity link token");
-    await service.confirmIdentityLink(token, f.actorId);
+    await service.confirmIdentityLink(token, f.actorId, null);
     expect((await service.test(f.endpointId, { optionalSlackTestForUser: f.actorId })).status).toBe("active");
     const endpoint = async () => (await database.select().from(chatEndpoints).where(eq(chatEndpoints.id, f.endpointId)))[0]!;
     await vi.waitFor(async () => {

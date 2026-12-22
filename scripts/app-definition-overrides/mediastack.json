@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "slug": "mediastack",
+  "name": "Mediastack",
+  "description": "Search live and historical global news articles and media sources from Mediastack.",
+  "categories": [
+    "content",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/mediastack.png"
+  },
+  "urlPatterns": [
+    "https://mediastack.com/*",
+    "https://api.mediastack.com/*"
+  ],
+  "docsUrl": "https://mediastack.com/documentation",
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "quarantineNewEntries": true,
+    "read": [
+      "mediastack_search_news",
+      "mediastack_list_sources"
+    ],
+    "write": [],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "mediastack-default-v1",
+    "version": 1,
+    "title": "Mediastack News & Sources Guidance",
+    "text": "Use `mediastack_search_news` to search live and historical global news with filters (`keywords`, `sources`, `categories`, `countries`, `languages`, `date`, `sort`, `limit`, `offset`) and `mediastack_list_sources` to discover supported news source codes. Keep `limit` small and avoid rapid parallel bursts on Free plans to stay within Mediastack rate limits."
+  },
+  "methods": [
+    {
+      "key": "mediastack-api-key",
+      "label": "Connect Mediastack",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Search global news articles and media sources using your Mediastack API access key.",
+      "defaults": {
+        "serverUrl": "https://api.mediastack.com/v1"
+      },
+      "guidanceMd": "Copy your API Access Key from the [Mediastack Dashboard](https://mediastack.com/dashboard) and paste it below. Paperclip stores it in your encrypted vault and authenticates requests over HTTPS.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Mediastack API Access Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Mediastack API access key",
+          "secret": true,
+          "helperMd": "Find your API Access Key in your Mediastack Dashboard (https://mediastack.com/dashboard). Paperclip stores it in its encrypted vault."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://mediastack.com/dashboard",
+        "docs": "https://mediastack.com/documentation"
+      }
+    }
+  ]
+}

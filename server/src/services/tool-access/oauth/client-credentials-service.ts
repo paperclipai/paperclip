@@ -1,3 +1,4 @@
+import { assertCredentialDestination, credentialDestinations, destinationsAfterDiscovery, lockConnectionAddress } from "../../connection-credential-destination.js";
 import { randomUUID } from "node:crypto";
 import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { and, eq, ne, sql } from "drizzle-orm";
@@ -281,6 +282,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
   async function vaultValue(connection: typeof toolConnections.$inferSelect, configPath: string, actor?: ActorInfo) {
     const ref = connection.credentialSecretRefs.find((candidate) => candidate.configPath === configPath);
     if (!ref) return null;
+    await assertCredentialDestination(db, connection);
     return secrets.resolveSecretValue(connection.companyId, ref.secretId, ref.versionSelector ?? "latest", {
       consumerType: "tool_connection",
       consumerId: connection.id,
@@ -431,9 +433,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
     // it per write inside this transaction could deadlock with a token refresh
     // that holds it while waiting on a row this transaction has locked.
     const updated = await withAccountHomeSecretMutationLock(undefined, previous.companyId, () => db.transaction(async (tx) => {
-      const [locked] = await tx.select().from(toolConnections)
-        .where(and(eq(toolConnections.id, previous.id), eq(toolConnections.companyId, previous.companyId)))
-        .for("update");
+      const locked = await lockConnectionAddress(tx, previous);
       if (!locked || connectionRemovedOrSignInCancelled(locked) || signInState(locked) !== signInState(previous)) {
         throw machineSignInChangedError();
       }
@@ -454,7 +454,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
       const revision = Number(oauthConfig(locked).credentialRevision ?? 0) + 1;
       const config = { ...baseConfig, oauth: { ...asRecord(asRecord(baseConfig).oauth), credentialRevision: revision } };
       const [row] = await tx.update(toolConnections)
-        .set({ ...resolved, config, transportConfig: config, updatedAt: now() })
+        .set({ ...resolved, config, transportConfig: config, credentialDestinations: await destinationsAfterDiscovery(tx, locked, config), updatedAt: now() })
         .where(eq(toolConnections.id, locked.id))
         .returning();
       return row!;
@@ -548,6 +548,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
           connectionKind: "managed",
           ownership: "customer",
           authKind: "oauth",
+          credentialDestinations: credentialDestinations(config),
           credentialSource: "paperclip_vault",
           transport: "mcp_remote",
           status: "draft",
@@ -748,9 +749,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
     const pendingRef = connection.credentialSecretRefs.find((ref) => ref.configPath === CLIENT_PRIVATE_KEY_NEXT_PATH);
     // One locked step: the row still stages this key, then the vault and config change together.
     const updated = await withAccountHomeSecretMutationLock(undefined, companyId, () => db.transaction(async (tx) => {
-      const [locked] = await tx.select().from(toolConnections)
-        .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, companyId)))
-        .for("update");
+      const locked = await lockConnectionAddress(tx, connection);
       const lockedSettings = locked ? clientCredentialsSettings(locked) : null;
       if (!locked || lockedSettings?.pendingKey?.keyId !== promoted.keyId) throw rotationChangedError();
       const current = locked.credentialSecretRefs.find((ref) => ref.configPath === CLIENT_PRIVATE_KEY_PATH);

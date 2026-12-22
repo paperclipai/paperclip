@@ -1,0 +1,78 @@
+{
+  "schemaVersion": 1,
+  "slug": "kitful",
+  "name": "Kitful",
+  "description": "Write SEO articles in your site's voice, publish them to your site, and ask about your Google Search Console data.",
+  "categories": [
+    "content"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/kitful.svg"
+  },
+  "urlPatterns": [
+    "https://kitful.ai/mcp"
+  ],
+  "docsUrl": "https://kitful.ai/docs/integrations/mcp",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Kitful",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Use browser sign-in for Kitful's hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://kitful.ai/mcp",
+        "scopesHint": [
+          "mcp:read",
+          "mcp:write"
+        ]
+      },
+      "guidanceMd": "Sign in to Kitful and approve access. The connection acts as the Kitful account that signs in and sees that account's sites, articles and Search Console data. New connections start write and destructive actions on Ask first; read actions are usable right away.",
+      "warnings": [
+        "A Kitful account. A free account includes 30 credits; paid plans add more.",
+        "write_article spends 20 credits for each article and publish_article puts an article live on the site's connected WordPress, Shopify, Ghost, Framer, headless blog or webhook destination. Each one first returns the cost or the destination and acts only when the call repeats it. New connections start these actions on Ask first."
+      ],
+      "consoleLinks": {
+        "docs": "https://kitful.ai/docs/integrations/mcp"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Read sites, articles, article runs and Google Search Console data, add a site, save draft articles and host images. write_article spends credits and publish_article puts an article live on the site. Write and destructive actions start on Ask first."
+      }
+    }
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-03",
+    "sourceUrl": "https://kitful.ai/docs/integrations/mcp",
+    "read": [
+      "list_sites",
+      "list_articles",
+      "get_article",
+      "get_article_status",
+      "site_summary",
+      "find_opportunities",
+      "page_detail",
+      "search_console_query",
+      "fix_impact",
+      "article_journeys"
+    ],
+    "write": [
+      "add_site",
+      "save_article",
+      "upload_image"
+    ],
+    "destructive": [
+      "write_article",
+      "publish_article"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  }
+}

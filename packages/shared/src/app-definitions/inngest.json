@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "slug": "inngest",
+  "name": "Inngest",
+  "description": "Inspect Inngest events, function runs, and bulk cancellations, and manage run cancellations via the Inngest v1 REST API.",
+  "categories": [
+    "developer",
+    "productivity"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/inngest.png"
+  },
+  "urlPatterns": [
+    "https://app.inngest.com/*",
+    "https://api.inngest.com/*"
+  ],
+  "docsUrl": "https://api-docs.inngest.com/docs/inngest-api",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Inngest",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect your Inngest environment using an Inngest Signing Key (Authorization: Bearer <signing_key>).",
+      "defaults": {
+        "serverUrl": "https://api.inngest.com/v1"
+      },
+      "guidanceMd": "Open Inngest Cloud -> Manage -> Signing Key for the target environment, copy the Signing Key, and paste it below. Paperclip stores the key in its encrypted vault and authenticates requests with `Authorization: Bearer <signing_key>`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Inngest Signing Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "signkey-prod-...",
+          "secret": true,
+          "helperMd": "Copy your Inngest Signing Key from Inngest Cloud -> Manage -> Signing Key for the target environment. The key stays encrypted in the Paperclip vault."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://app.inngest.com/env/production/manage/signing-key",
+        "docs": "https://api-docs.inngest.com/docs/inngest-api"
+      }
+    }
+  ],
+  "agentInstructions": {
+    "id": "inngest-default-v1",
+    "version": 1,
+    "text": "When using Inngest REST tools, start with read-only tools (inngest_list_events, inngest_get_event, inngest_list_event_runs, inngest_get_run, inngest_list_cancellations) to discover event IDs, triggered function run IDs, and active bulk cancellations. When creating a bulk cancellation via inngest_create_cancellation, always verify appId, functionId, and valid UTC ISO-8601 timestamps with startedBefore strictly after startedAfter. Only call inngest_cancel_run or inngest_delete_cancellation when explicitly requested. If a call fails with 401/403, report that the Signing Key is invalid; if a write or delete fails with inngest_outcome_unknown or a timeout, inspect inngest_get_run or inngest_list_cancellations before retrying."
+  }
+}

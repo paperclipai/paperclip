@@ -63,6 +63,12 @@ describe("saved-skill native OpenCode builtin loader", () => {
     const value = observations(); output(value, text => text.replace("/workspace/", "/work space/")
       .replace(`${runtimeName}\n`, `${runtimeName}/\n`)); expect(read(value)).toHaveLength(1);
   });
+  it("accepts the admitted runtime name in both OpenCode wrapper labels", () => {
+    const value = observations();
+    output(value, text => text.replace(`name="${fixture.slug}"`, `name="${runtimeName}"`)
+      .replace(`# Skill: ${fixture.slug}`, `# Skill: ${runtimeName}`));
+    expect(read(value)).toEqual([{ runId: "run", executionId: "load", seq: 2 }]);
+  });
   it.each(["1: ", "2|", "3→"])("preserves literal native skill procedure prefixes %s", prefix => {
     const procedure = `${prefix}${fixture.procedure}`;
     const sourceFixture = { ...fixture, procedure, markdown: fixture.markdown.replace(fixture.procedure, procedure) };
@@ -113,6 +119,9 @@ describe("saved-skill native OpenCode builtin loader", () => {
     ["copied shell output", (v: Observations) => { for (const row of v.events) row.payload.prpEvent.payload.name = "bash"; }],
     ["foreign skill name", (v: Observations) => { output(v, text => text.replaceAll(fixture.slug, "foreign")); }],
     ["foreign heading", (v: Observations) => { output(v, text => text.replace(`# Skill: ${fixture.slug}`, "# Skill: foreign")); }],
+    ["mixed saved name and runtime heading", (v: Observations) => { output(v, text => text.replace(`# Skill: ${fixture.slug}`, `# Skill: ${runtimeName}`)); }],
+    ["mixed runtime name and saved heading", (v: Observations) => { output(v, text => text.replace(`name="${fixture.slug}"`, `name="${runtimeName}"`)); }],
+    ["matching foreign runtime labels", (v: Observations) => { output(v, text => text.replaceAll(fixture.slug, "foreign").replace("foreign--0123456789", runtimeName)); }],
     ["nonce only", (v: Observations) => { output(v, text => text.replace(fixture.procedure.trim(), fixture.expected.reference)); }],
     ["changed source body", (v: Observations) => { output(v, text => text.replace(fixture.procedure.trim(), fixture.procedure.trim() + "\nChanged.")); }],
     ["foreign base directory", (v: Observations) => { output(v, text => text.replace(runtimeName, "foreign")); }],

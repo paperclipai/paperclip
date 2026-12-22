@@ -43,10 +43,11 @@ export function agentBudgetSummary(overview: BudgetOverview | undefined, agent: 
 export function AgentBudgetsPanel({ agent, companyId }: { agent: BudgetAgent; companyId: string }) {
   const queryClient = useQueryClient();
   const overview = useQuery({
-    queryKey: queryKeys.budgets.overview(companyId),
-    queryFn: () => budgetsApi.overview(companyId),
+    queryKey: [...queryKeys.budgets.overview(companyId), "agent", agent.id],
+    queryFn: ({ signal }) => budgetsApi.overview(companyId, { scopeType: "agent", scopeId: agent.id, signal }),
     refetchInterval: 30_000,
-    staleTime: 5_000,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const summary = agentBudgetSummary(overview.data, agent, companyId);
   const incidents = (overview.data?.activeIncidents ?? []).filter(

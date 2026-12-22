@@ -10,7 +10,7 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
     sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
     sql`${issueRecoveryActions.evidence}->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'`,
     sql`(${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'
-      or ${inArray(issueRecoveryActions.cause, workspaceExportCauses)})`,
+      or ${issueRecoveryActions.cause} in ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted'))`,
   )).orderBy(asc(issueRecoveryActions.id)).limit(50);
   for (const action of rows) await adoptSystemRecovery(db, {
     companyId: action.companyId, issueId: action.sourceIssueId, actionId: action.id, runId: String(action.evidence.runId),

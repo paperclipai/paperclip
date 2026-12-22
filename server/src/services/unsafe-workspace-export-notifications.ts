@@ -7,7 +7,7 @@ export async function notifyUnsafeWorkspaceExportRecovery(transaction: object, s
     JSON.stringify({ companyId: scope.companyId, issueId: scope.issueId }));
   // Recovery settlement can release a retained remote workspace snapshot.
   await notifyDeliveryWork(transaction, DELIVERY_QUEUES.remoteWorkspaceSnapshots,
-    scope.issueId ? `issue:${scope.issueId}` : `company:${scope.companyId}`);
+    scope.issueId ? `issue:${scope.companyId}:${scope.issueId}` : `company:${scope.companyId}`);
 }
 
 export async function notifyUnsafeWorkspaceExportRunChange(transaction: object, run: {

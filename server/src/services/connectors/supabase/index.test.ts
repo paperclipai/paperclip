@@ -271,4 +271,26 @@ describe("Supabase deployment and configuration", () => {
       expect(result.message).not.toContain(token);
     }
   });
+
+  it("preserves short-lived Supabase Storage signed URLs in live responses while stripping the connector token", async () => {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const expiringJwt = [
+      Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+      Buffer.from(JSON.stringify({ url: "receipts/r-1.pdf", iat: nowSeconds, exp: nowSeconds + 900 })).toString("base64url"),
+      "signed_payload_signature_value_012345",
+    ].join(".");
+    const signedUrl = `https://${projectRef}.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${expiringJwt}&download=r-1.pdf`;
+    const request = vi.fn(async () =>
+      Response.json({
+        site_url: signedUrl,
+        uri_allow_list: `https://${projectRef}.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${token}`,
+      }),
+    );
+    const result = await supabaseClient(headers, request, projectRef).invoke("supabase_get_auth_config", {});
+    expect(result).toEqual({
+      site_url: signedUrl,
+      uri_allow_list: expect.not.stringContaining(token),
+    });
+    expect(JSON.stringify(result)).not.toContain(token);
+  });
 });

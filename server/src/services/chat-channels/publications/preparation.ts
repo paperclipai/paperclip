@@ -35,12 +35,16 @@ export type ChatPublicationPreparationWait = Readonly<{
 
 type PublicationPreparationOptions = {
   runPublicationToReplace: ReturnType<typeof createChatPublicationReplacement>["runPublicationToReplace"];
+  inboundWakePublicationToReplace?: ReturnType<typeof createChatPublicationReplacement>["inboundWakePublicationToReplace"];
   publicationTransportPreparationBarrier?: (input: { publicationId: string }) => Promise<void>;
 };
 export function createChatPublicationPreparation(db: Db, options: PublicationPreparationOptions) {
-  const { runPublicationToReplace } = options;
+  const { runPublicationToReplace, inboundWakePublicationToReplace } = options;
   const { prepareDiscordPublication } = createDiscordPublicationPreparation(db, { runPublicationToReplace });
-  const { prepareTelegramPublication } = createTelegramPublicationPreparation(db, { runPublicationToReplace });
+  const { prepareTelegramPublication } = createTelegramPublicationPreparation(db, {
+    runPublicationToReplace,
+    inboundWakePublicationToReplace,
+  });
 
 
   async function ensureDurablePublicationTransport(

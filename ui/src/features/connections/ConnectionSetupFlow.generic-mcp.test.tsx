@@ -647,4 +647,101 @@ describe("ConnectionSetupFlow — generic MCP OAuth recovery and draft resume", 
     );
     expect(fixture.putConnectionInstalls).not.toHaveBeenCalled();
   });
+
+  it("displays the Cloud MCP OAuth relay callback URL when advertised by the gallery", async () => {
+    const relayCallbackUrl = "https://my.paperclip.app/v1/connector/oauth/mcp/callback";
+    fixture.listGallery.mockResolvedValue({
+      apps: [],
+      oauthCallbackUrl: CALLBACK_URL,
+      mcpOAuthCallbackUrl: relayCallbackUrl,
+      capabilities: { canCreateOrganizationGrant: true, canSetCompanyInstall: true },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ConnectionSetupFlow host="page" byoOnly />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+
+    await act(async () => {
+      findButton("Change").click();
+    });
+    await settle();
+
+    const oauthRadio = [...container.querySelectorAll('[role="radio"]')].find((el) =>
+      el.textContent?.includes("Browser sign-in"),
+    ) as HTMLElement | undefined;
+    expect(oauthRadio).toBeDefined();
+    await act(async () => {
+      oauthRadio!.click();
+    });
+    await settle();
+
+    await act(async () => {
+      findButton("Use your own client ID").click();
+    });
+    await settle();
+
+    expect(container.textContent).toContain(relayCallbackUrl);
+    expect(container.textContent).not.toContain(CALLBACK_URL);
+  });
+
+  it("shows the saved direct callback while reusing an existing manual client on reconnect/editAuth, and switches to the relay callback for a new client ID", async () => {
+    const relayCallbackUrl = "https://my.paperclip.app/v1/connector/oauth/mcp/callback";
+    const savedManual = {
+      ...draftConnection("conn-manual-1", "shared"),
+      status: "active",
+      enabled: true,
+      authKind: "oauth",
+      ownership: "customer",
+      config: {
+        url: DREAMDATA_URL,
+        unverifiedServer: true,
+        oauth: {
+          clientId: "existing-manual-client-1",
+          clientRegistrationSource: "manual",
+          clientRedirectUri: CALLBACK_URL,
+        },
+      },
+    };
+    fixture.search = "byo=1&reconnect=conn-manual-1&editAuth=1";
+    fixture.listGallery.mockResolvedValue({
+      apps: [],
+      oauthCallbackUrl: CALLBACK_URL,
+      mcpOAuthCallbackUrl: relayCallbackUrl,
+      capabilities: { canCreateOrganizationGrant: true, canSetCompanyInstall: true },
+    });
+    fixture.probeGenericMcp.mockResolvedValue({
+      endpointUrl: DREAMDATA_URL,
+      detectedAuth: "oauth_manual",
+      registrationMethod: null,
+      authorizationHost: "authenticate.dreamdata.io",
+      issuer: "https://authenticate.dreamdata.io/oauth/2.1",
+      suggestedName: "Dreamdata",
+      toolCount: null,
+      oauthCallbackUrl: relayCallbackUrl,
+    });
+    fixture.getConnection.mockResolvedValue(savedManual);
+    fixture.listConnections.mockResolvedValue({ connections: [savedManual] });
+    fixture.listApplications.mockResolvedValue({
+      applications: [{ id: savedManual.applicationId, applicationKey: `app-gallery:link:${savedManual.applicationId}`, companyId: "company-1", name: "Dreamdata", type: "mcp_http", status: "active" }],
+    });
+
+    await renderFlow({ byoOnly: true });
+
+    const clientIdInput = container.querySelector<HTMLInputElement>("#generic-mcp-client-id");
+    expect(clientIdInput?.value).toBe("existing-manual-client-1");
+    // While reusing the existing manual client ID, show its saved direct callback (not the relay URL).
+    expect(container.textContent).toContain(CALLBACK_URL);
+    expect(container.textContent).not.toContain(relayCallbackUrl);
+
+    // Replacing the client ID with a new one switches the displayed callback to the relay URL.
+    await setInputValue(clientIdInput!, "brand-new-relay-client-2");
+    await settle();
+    expect(container.textContent).toContain(relayCallbackUrl);
+    expect(container.textContent).not.toContain(CALLBACK_URL);
+  });
 });

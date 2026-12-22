@@ -732,7 +732,7 @@ describe("personal Muse control plane",()=>{
       expect(names).not.toContain("prepare_repository");
       const call = { tool: "request_human_input", callId: randomUUID(), arguments: { idempotencyKey: "release-path",
         interactionKind: "questions", title: "Choose release path", prompt: "Upgrade changes the deployment. Defer keeps the current version.",
-        resolverPolicy: "human_only", continuationPolicy: "wake_assignee", payload: { questionSet: { schema: "paperclip.question_set.v1",
+        continuationPolicy: "wake_assignee", payload: { questionSet: { schema: "paperclip.question_set.v1",
           questions: [{ id: "path", prompt: "Which release path should I use?", answerMode: "single_select", required: true,
             options: [{ id: "upgrade", label: "Upgrade" }, { id: "defer", label: "Defer" }] }] } } } };
       const saved = await authority.execute(call) as { interaction: { id: string } };

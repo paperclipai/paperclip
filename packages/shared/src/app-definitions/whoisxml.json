@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "slug": "whoisxml",
+  "name": "WhoisXML API",
+  "description": "Look up domain WHOIS registration records, DNS records, domain availability, and API credit balances via the WhoisXML API.",
+  "categories": [
+    "data",
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/whoisxml.png",
+    "darkLogoUrl": "/brands/apps/whoisxml-dark.svg"
+  },
+  "urlPatterns": [
+    "https://www.whoisxmlapi.com/*",
+    "https://user.whoisxmlapi.com/*"
+  ],
+  "docsUrl": "https://whois.whoisxmlapi.com/documentation/making-requests",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "whoisxml_check_availability",
+      "whoisxml_get_balance",
+      "whoisxml_lookup_dns",
+      "whoisxml_lookup_whois"
+    ]
+  },
+  "agentInstructions": {
+    "id": "whoisxml-default-v1",
+    "version": 1,
+    "text": "When working with WhoisXML API: use whoisxml_lookup_whois for structured registrar, expiry, and nameserver metadata, whoisxml_lookup_dns with specific record types and small limits for DNS inspection, whoisxml_check_availability to verify whether a domain is available, and whoisxml_get_balance to check remaining credits at zero cost; all tools are strictly read-only. Send only public domain names and DNS record types—never private user data, credentials, or internal secrets. If a lookup returns insufficient credits or fails, report the error clearly instead of retrying in a tight loop."
+  },
+  "methods": [
+    {
+      "key": "api-key",
+      "label": "API Key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect using your WhoisXML API key from your WhoisXML account.",
+      "defaults": {
+        "serverUrl": "https://www.whoisxmlapi.com"
+      },
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "API key",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Paste your WhoisXML API key (at_...)",
+          "helperMd": "Copy your API key from the WhoisXML API My Products dashboard. Paperclip stores it in the vault and verifies it at zero credit cost."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Copy your API key from the [WhoisXML API Dashboard](https://user.whoisxmlapi.com/products). Paperclip connects over HTTPS for read-only WHOIS, DNS, domain availability, and credit balance lookups.",
+      "riskTier": "S1",
+      "consoleLinks": {
+        "docs": "https://whois.whoisxmlapi.com/documentation/making-requests",
+        "keys": "https://user.whoisxmlapi.com/products"
+      }
+    }
+  ]
+}

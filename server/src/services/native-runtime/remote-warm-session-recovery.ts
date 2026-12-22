@@ -89,10 +89,40 @@ function postTerminalEvents(control: Record<string, unknown>): unknown[] {
  * are reported instead. Every event must still authenticate as this session's. */
 const RUNNER_LIFECYCLE_COMMAND_TYPES = new Set(["runner.suspend", "runner.drain", "runner.shutdown"]);
 
-function outcomeUnknown(command: Record<string, unknown>): boolean {
+export function isIndeterminateControllerCommand(command: Record<string, unknown>): boolean {
   return command.status === "indeterminate" ||
     (command.status === "failed" && (record(command.result).code === "execution_indeterminate" ||
       record(record(command.result).result).code === "execution_indeterminate"));
+}
+
+/** True for an unexecuted recovery barrier (`command_resume_probe_*` `runner.drain` with empty payload). */
+export function isUnsettledRecoveryProbeDrainCommand(command: Record<string, unknown>): boolean {
+  return (
+    command.type === "runner.drain" &&
+    command.status === "pending" &&
+    command.result == null &&
+    typeof command.commandId === "string" &&
+    command.commandId.startsWith("command_resume_probe_") &&
+    Object.keys(record(command.payload)).length === 0
+  );
+}
+
+/** True when `commands[index]` and every subsequent command are unexecuted recovery-probe drains. */
+export function isTrailingRecoveryProbeDrainCommand(
+  commands: readonly Record<string, unknown>[],
+  index: number,
+): boolean {
+  const command = commands[index];
+  if (!command || !isUnsettledRecoveryProbeDrainCommand(command)) return false;
+  if (!commands.slice(index + 1).every(isUnsettledRecoveryProbeDrainCommand)) return false;
+  if (!Number.isSafeInteger(command.controllerSeq)) return true;
+  const seq = Number(command.controllerSeq);
+  return commands.every(
+    (other) =>
+      !Number.isSafeInteger(other.controllerSeq) ||
+      Number(other.controllerSeq) <= seq ||
+      isUnsettledRecoveryProbeDrainCommand(other),
+  );
 }
 
 export function unsettledControllerCommands(commands: readonly Record<string, unknown>[]): Record<string, unknown>[] {
@@ -101,7 +131,7 @@ export function unsettledControllerCommands(commands: readonly Record<string, un
     .map(command => Number(command.controllerSeq)));
   return commands.filter(command => {
     if (command.status === "completed") return false;
-    if (outcomeUnknown(command)) {
+    if (isIndeterminateControllerCommand(command)) {
       return !(command.type === "turn.start" && Number(command.controllerSeq) < lastCompletedTurnStart);
     }
     return !((command.status === "failed" || command.status === "rejected") &&
@@ -112,8 +142,16 @@ export function unsettledControllerCommands(commands: readonly Record<string, un
 export function isSettledRemoteWarmControlState(control: Record<string, unknown>, identity: Record<string, unknown>): boolean {
   const commands = control.commands;
   const events = control.committedEvents;
-  if (!Array.isArray(commands) || unsettledControllerCommands(commands.map(record)).length > 0 ||
-      !Array.isArray(events) || Object.entries(identity).some(([key, value]) => record(control.identity)[key] !== value)) return false;
+  if (!Array.isArray(commands) || !Array.isArray(events)
+    || Object.entries(identity).some(([key, value]) => record(control.identity)[key] !== value)) return false;
+  const commandRecords = commands.map(record);
+  const trailingProbeSet = new Set(
+    commandRecords.filter((_, index) => isTrailingRecoveryProbeDrainCommand(commandRecords, index)),
+  );
+  const remainingUnsettled = unsettledControllerCommands(commandRecords).filter(
+    (command) => !trailingProbeSet.has(command),
+  );
+  if (remainingUnsettled.length > 0) return false;
   const terminalIndex = events.findLastIndex(event => record(event).eventType === "run.terminal");
   if (terminalIndex < 0) return false;
   const matchesSession = (event: unknown) => {
@@ -178,9 +216,9 @@ export async function inspectRemoteWarmSessionRecovery(input: {
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
   identity: Record<string, unknown>;
   readControlState: () => Record<string, unknown>;
-  matchesExecution: (previous: NativeExecutionInput) => boolean;
-  loadCheckpoint: (previous: NativeExecutionInput) => PersistedNativeSession | null;
-  canReuseProcess: (previous: NativeExecutionInput) => boolean;
+  matchesExecution: (previous: NativeExecutionInput, previousProfile?: Record<string, unknown>) => boolean;
+  loadCheckpoint: (previous: NativeExecutionInput, previousProfile?: Record<string, unknown>) => PersistedNativeSession | null;
+  canReuseProcess: (previous: NativeExecutionInput, previousProfile?: Record<string, unknown>) => boolean;
   portableSourceTaskId?: string;
 }): Promise<RemoteWarmSessionRecovery | null> {
   const { binding } = input.execution;
@@ -221,8 +259,9 @@ export async function inspectRemoteWarmSessionRecovery(input: {
       eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, binding.issueId)));
   if (!prior || prior.run.status !== "succeeded" || !prior.owner.resultId || !prior.owner.controllerPid ||
       !prior.owner.controllerProcessStartedAt || !prior.owner.controllerBootId) return deny("owner_unsettled");
-  const previous = parseNativeExecutionInput(prior.run.runnerProfileJson?.nativeExecutionInput);
-  if (previous.binding.runId !== identity.runId || !input.matchesExecution(previous)) return deny("execution_mismatch");
+  const previousProfile = prior.run.runnerProfileJson ?? undefined;
+  const previous = parseNativeExecutionInput(previousProfile?.nativeExecutionInput);
+  if (previous.binding.runId !== identity.runId || !input.matchesExecution(previous, previousProfile)) return deny("execution_mismatch");
   if (prior.owner.leaseOwner && prior.owner.leaseExpiresAt && prior.owner.leaseExpiresAt > new Date()) {
     throw new NativeControllerRecoveryWaitingError(prior.owner.leaseExpiresAt);
   }
@@ -233,7 +272,7 @@ export async function inspectRemoteWarmSessionRecovery(input: {
     throw new NativeControllerRecoveryWaitingError(liveOwnerRetryAt, { runId: identity.runId, controllerBootId: prior.owner.controllerBootId });
   }
   if (sourceProviderLeaseId === providerLeaseId) settledPredecessor = { runId: identity.runId, providerLeaseId };
-  const checkpoint = input.loadCheckpoint(previous);
+  const checkpoint = input.loadCheckpoint(previous, previousProfile);
   if (!checkpoint || checkpoint.identity.runId !== identity.runId ||
       checkpoint.identity.companyId !== binding.companyId || checkpoint.identity.issueId !== binding.issueId ||
       checkpoint.identity.agentId !== binding.agentId || checkpoint.identity.sessionId !== identity.normalizedSessionId ||
@@ -262,7 +301,7 @@ export async function inspectRemoteWarmSessionRecovery(input: {
     return deny("prior_lease_mismatch");
   }
   return {
-    identity, checkpoint, previousExecution: previous, reuseProcess: input.canReuseProcess(previous),
+    identity, checkpoint, previousExecution: previous, reuseProcess: input.canReuseProcess(previous, previousProfile),
     portableSourceTaskId: input.portableSourceTaskId,
     remote: { providerLeaseId, remoteCwd: target.remoteCwd },
     revalidate: async leaseOwner => {

@@ -256,6 +256,7 @@
         "source": "core",
         "pluginId": null,
         "displayName": "Core / local",
+        "requiresGitAuthorization": false,
         "providers": [],
         "effectivePolicy": null,
         "error": null

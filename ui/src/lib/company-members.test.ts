@@ -31,7 +31,7 @@ describe("company-members helpers", () => {
     ]);
 
     expect(labels.get("user-1")).toBe("Taylor");
-    expect(labels.get("local-board")).toBe("Board");
+    expect(labels.get("local-board")).toBe("Local user");
   });
 
   it("builds user profiles with labels and avatars", () => {
@@ -48,7 +48,7 @@ describe("company-members helpers", () => {
       image: "https://example.com/taylor.png",
     });
     expect(profiles.get("local-board")).toEqual({
-      label: "Board",
+      label: "Local user",
       image: null,
     });
   });
@@ -85,8 +85,8 @@ describe("company-members helpers", () => {
 
   it("builds issue mention options with identifier + title search text", () => {
     const options = buildIssueMentionOptions([
-      { id: "issue-1", identifier: "PAP-102", title: "@task references" },
-      { id: "issue-2", identifier: "PAP-7", title: "" },
+      { id: "issue-1", identifier: "PAP-102", title: "@task references", assigneeAgentId: "iris" },
+      { id: "issue-2", identifier: "PAP-7", title: "", assigneeUserId: "local-board" },
     ]);
 
     expect(options).toEqual([
@@ -96,6 +96,7 @@ describe("company-members helpers", () => {
         kind: "issue",
         issueId: "issue-1",
         issueIdentifier: "PAP-102",
+        issueAssigneeKey: "agent:iris",
       },
       {
         id: "issue:issue-2",
@@ -103,6 +104,7 @@ describe("company-members helpers", () => {
         kind: "issue",
         issueId: "issue-2",
         issueIdentifier: "PAP-7",
+        issueAssigneeKey: "user:local-board",
       },
     ]);
   });

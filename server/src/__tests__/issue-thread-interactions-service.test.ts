@@ -46,6 +46,7 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
 import * as productTelemetry from "../services/product-telemetry.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { presentReviewQuestion } from "../services/question-interaction-answers.js";
 import { agentService } from "../services/agents.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_INTERACTIONS_TEST_DATABASE_URL");
@@ -321,6 +322,16 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const created = await interactionsSvc.create(issue, input, { userId: "local-board" });
     if (created.kind !== "ask_user_questions") throw new Error("expected questions");
     expect(created.payload.questionSet).toEqual(questionSet);
+    const [pending] = await interactionsSvc.listForIssue(issueId);
+    if (pending?.kind !== "ask_user_questions") throw new Error("expected pending questions");
+    expect(pending.payload.questionSet).toEqual(questionSet);
+    const presented = presentReviewQuestion(pending);
+    if (presented.kind !== "ask_user_questions") throw new Error("expected a question card");
+    expect(presented.payload.questionSet?.questions).toEqual([
+      questionSet.questions[0],
+      { ...questionSet.questions[1], customAnswer: { enabled: true } },
+      { ...questionSet.questions[2], customAnswer: { enabled: true } },
+    ]);
     expect(created.payload.questions.map((question) => question.id)).toEqual(["repo", "scope", "hosting"]);
     expect(await interactionsSvc.create(issue, input, { userId: "local-board" })).toEqual(created);
     await expect(interactionsSvc.answerQuestions(issue, created.id, { answers: [{ questionId: "repo", optionIds: [], otherText: "https://example.com/repo" }] }, { userId: "local-board" })).rejects.toThrow("requires an answer");
@@ -328,12 +339,30 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.question, notified);
     const answered = await interactionsSvc.answerQuestions(issue, created.id, { answers: [
       { questionId: "repo", optionIds: [], otherText: "https://example.com/repo" },
-      { questionId: "scope", optionIds: ["all"] },
-      { questionId: "hosting", optionIds: ["existing", "new"] },
+      { questionId: "scope", optionIds: [], otherText: "Only the billing changes" },
+      { questionId: "hosting", optionIds: ["existing", "new"], otherText: "Also prepare staging" },
     ] }, { userId: "local-board" });
     unsubscribe();
     expect(notified).toHaveBeenCalledTimes(1);
     expect(answered.status).toBe("answered");
+  });
+
+  it("keeps explicitly closed legacy and canonical choices closed through resolution", async () => {
+    const { companyId, issueId } = await seedSourceQuestionFixture({});
+    const issue = { id: issueId, companyId };
+    const options = [{ id: "email", label: "Email" }, { id: "inbox", label: "Inbox" }];
+    const common = { id: "channel", prompt: "Which channel?", required: true, options };
+    for (const payload of [
+      { version: 1 as const, questions: [{ ...common, selectionMode: "single" as const, allowOther: false }] },
+      { version: 1 as const, questionSet: { schema: "paperclip.question_set.v1" as const,
+        questions: [{ ...common, answerMode: "single_select" as const, customAnswer: { enabled: false } }] } },
+    ]) {
+      const card = await interactionsSvc.create(issue, { kind: "ask_user_questions", payload }, { userId: "local-board" });
+      await expect(interactionsSvc.answerQuestions(issue, card.id, { answers: [{ questionId: "channel", optionIds: [], otherText: "Custom" }] },
+        { userId: "local-board" })).rejects.toThrow("only allows listed options");
+      const answered = await interactionsSvc.answerQuestions(issue, card.id, { answers: [{ questionId: "channel", optionIds: ["email"] }] }, { userId: "local-board" });
+      expect(answered.status).toBe("answered");
+    }
   });
 
   it("rejects canonical text and custom answers that violate constraints before resolution", async () => {
@@ -414,7 +443,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const fixture = await seedChatQuestion();
     const scope = { id: fixture.issueId, companyId: fixture.companyId };
     const created = await interactionsSvc.create(scope, {
-      ...questionCreateInput(fixture.runId), resolverPolicy: "human_only",
+      ...questionCreateInput(fixture.runId),
     }, { agentId: fixture.agentId });
     expect(created.addresseeUserId).toBe(fixture.userId);
     const answer = { answers: [{ questionId: "scope", optionIds: ["phase-1"] }] };
@@ -489,7 +518,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
   it("keeps ordinary task addressing optional and enforces valid explicit recipients", async () => {
     const fixture = await seedSourceQuestionFixture({});
     const scope = { id: fixture.issueId, companyId: fixture.companyId };
-    const input = { ...questionCreateInput(fixture.runId), resolverPolicy: "human_only" as const };
+    const input = { ...questionCreateInput(fixture.runId) };
     const actor = { agentId: fixture.agentId };
     const open = await interactionsSvc.create(scope, input, actor);
     expect(open.addresseeUserId).toBeNull();
@@ -500,6 +529,75 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const answer = { answers: [{ questionId: "scope", optionIds: ["phase-1"] }] };
     await expect(interactionsSvc.answerQuestions(scope, addressed.id, answer, { userId: "other-user" })).rejects.toMatchObject({ status: 403 });
     expect(await interactionsSvc.answerQuestions(scope, addressed.id, answer, { userId })).toMatchObject({ status: "answered", resolvedByUserId: userId });
+  });
+
+  it("disallows agents from setting human_only or board_only on ask_user_questions while preserving human callers, governance, confirmations, and internal bridges", async () => {
+    const fixture = await seedSourceQuestionFixture({});
+    const scope = { id: fixture.issueId, companyId: fixture.companyId };
+    const agentActor = { agentId: fixture.agentId, runId: fixture.runId };
+
+    for (const resolverPolicy of ["human_only", "board_only"] as const) {
+      await expect(
+        interactionsSvc.create(
+          scope,
+          { ...questionCreateInput(fixture.runId), resolverPolicy },
+          agentActor,
+        ),
+      ).rejects.toMatchObject({
+        status: 422,
+        details: { code: "interaction_agent_human_only_disallowed" },
+      });
+    }
+
+    const openQuestion = await interactionsSvc.create(
+      scope,
+      questionCreateInput(fixture.runId),
+      agentActor,
+    );
+    expect(openQuestion.effectiveResolverPolicy).toBe("anyone");
+
+    const humanQuestion = await interactionsSvc.create(
+      scope,
+      { ...questionCreateInput(fixture.runId), resolverPolicy: "human_only" },
+      { userId: "board-user" },
+    );
+    expect(humanQuestion.effectiveResolverPolicy).toBe("human_only");
+
+    const agentConfirmation = await interactionsSvc.create(
+      scope,
+      {
+        kind: "request_confirmation",
+        resolverPolicy: "human_only",
+        continuationPolicy: "wake_assignee",
+        title: "Confirm deploy",
+        payload: { version: 1, prompt: "Deploy now?" },
+      },
+      agentActor,
+    );
+    expect(agentConfirmation.effectiveResolverPolicy).toBe("human_only");
+
+    const bridgeQuestion = await interactionsSvc.create(
+      scope,
+      { ...questionCreateInput(fixture.runId), resolverPolicy: "human_only" },
+      agentActor,
+      { supersedePendingSiblingInteractions: false, allowAgentHumanOnlyQuestion: true },
+    );
+    expect(bridgeQuestion.effectiveResolverPolicy).toBe("human_only");
+
+    await db
+      .update(companies)
+      .set({
+        interactionResolverGovernance: {
+          ask_user_questions: { cap: "human_only" },
+        },
+      })
+      .where(eq(companies.id, fixture.companyId));
+    const cappedQuestion = await interactionsSvc.create(
+      scope,
+      questionCreateInput(fixture.runId),
+      agentActor,
+    );
+    expect(cappedQuestion.effectiveResolverPolicy).toBe("human_only");
   });
 
   it.each(["unknown", "prefix-dropped", "cross-company", "inactive", "viewer"])("rejects %s explicit task recipients before saving", async (kind) => {
@@ -1034,7 +1132,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         resolverPolicy: "board_only",
         idempotencyKey: "addressed:board-only",
       },
-      { agentId: creatorAgentId },
+      { userId: "board-user" },
     );
     await expect(interactionsSvc.answerQuestions(
       { id: issueId, companyId },
