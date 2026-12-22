@@ -47,6 +47,19 @@ describe("instance settings service", () => {
     expect(applyExperimentalSettingsPatch(disabled, { remoteWorkspaceStorageEnabled: true }).remoteWorkspaceStorageEnabled).toBe(true);
   });
 
+  it("defaults create latch ownership on while preserving explicit operator choices", () => {
+    expect(instanceExperimentalSettingsSchema.parse({}).enableCreateLatchOwnership).toBe(true);
+    expect(INSTANCE_FEATURE_CATALOG.enableCreateLatchOwnership).toMatchObject({ cloudDefault: true, selfHostedDefault: true });
+    for (const stored of [undefined, null, {}, { enableApps: true }, { enableCreateLatchOwnership: "invalid" }]) {
+      expect(normalizeExperimentalSettings(stored).enableCreateLatchOwnership).toBe(true);
+    }
+    const disabled = applyExperimentalSettingsPatch({}, { enableCreateLatchOwnership: false });
+    expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(disabled))).enableCreateLatchOwnership).toBe(false);
+    expect(normalizeExperimentalSettings({ enableCreateLatchOwnership: false, enableDecisions: "invalid" }).enableCreateLatchOwnership).toBe(false);
+    expect(applyExperimentalSettingsPatch(disabled, { enableStatusCards: true }).enableCreateLatchOwnership).toBe(false);
+    expect(applyExperimentalSettingsPatch(disabled, { enableCreateLatchOwnership: true }).enableCreateLatchOwnership).toBe(true);
+  });
+
   it.each([
     { stored: {}, managed: undefined, expected: true },
     { stored: { remoteWorkspaceStorageEnabled: false }, managed: undefined, expected: false },
