@@ -6764,3 +6764,10 @@ it("includes Supermetrics as a hosted MCP OAuth DCR and API key connector", () =
   expect(app!.reviewedTools?.write).toHaveLength(12);
   expect(app!.agentInstructions?.id).toBe("supermetrics-default-v1");
 });
+
+it("assigns at least one discovery category to every store-visible app definition", () => {
+  const uncategorized = APP_STORE_DEFINITIONS
+    .filter((app) => !Array.isArray(app.categories) || app.categories.length === 0)
+    .map((app) => app.slug);
+  expect(uncategorized).toEqual([]);
+});
