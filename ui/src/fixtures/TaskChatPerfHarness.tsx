@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { TaskChatThreadView } from "@/components/task-chat/TaskChatThreadView";
 import type { TaskChatItem } from "@/components/task-chat/task-chat-model";
+import { TaskChatReplyLayoutHarness } from "./TaskChatReplyLayoutHarness";
 import "@/index.css";
 
 const paragraphs = Array.from({ length: 8 }, (_, i) =>
@@ -52,6 +53,9 @@ function Harness() {
   );
 }
 
+const layout = new URLSearchParams(location.search).get("replyLayout");
 createRoot(document.getElementById("root")!).render(
-  <QueryClientProvider client={client}><MemoryRouter><ThemeProvider><Harness /></ThemeProvider></MemoryRouter></QueryClientProvider>,
+  <QueryClientProvider client={client}><MemoryRouter><ThemeProvider>
+    {layout ? <TaskChatReplyLayoutHarness coordinator={layout === "chat"} /> : <Harness />}
+  </ThemeProvider></MemoryRouter></QueryClientProvider>,
 );

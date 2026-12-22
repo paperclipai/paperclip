@@ -250,3 +250,60 @@ for (const delayWorkspacePreference of [false, true]) test(delayWorkspacePrefere
     await request.patch(`/api/companies/${company.id}`, { data: { status: "archived" } });
   }
 });
+
+test("a reload right after a title is saved does not save it again or reopen it", async ({ page, request }) => {
+  const company = await json(await request.post("/api/companies", { data: { name: `Saved title reload ${Date.now()}` } }));
+  try {
+    const issue = await json(await request.post(`/api/companies/${company.id}/issues`, { data: { title: "Title before the edit", status: "backlog" } }));
+    await page.goto(`/${company.issuePrefix}/issues/${issue.identifier}`);
+    await expect(page.getByTestId("task-chat-history-content")).toBeVisible({ timeout: 30_000 });
+    const header = page.getByTestId("issue-detail-header");
+
+    const readStored = (prefix: string) => page.evaluate((keyPrefix) =>
+      Object.entries(localStorage).filter(([key]) => key.startsWith(keyPrefix)), prefix);
+    await expect.poll(async () => JSON.stringify(await readStored("paperclip:query-cache:"))).toContain("Title before the edit");
+    const savedPage = await readStored("paperclip:query-cache:");
+
+    let saves = 0;
+    await page.route("**/api/issues/*", async (route) => {
+      if (route.request().method() !== "PATCH") return route.fallback();
+      saves += 1;
+      const response = await route.fetch();
+      if (saves === 1) return;
+      await route.fulfill({ response });
+    });
+    await header.getByRole("heading", { name: issue.title, exact: true }).click();
+    await header.locator("textarea").fill("Title after the edit");
+    const savedDraft = await readStored("paperclip:inline-draft:");
+    expect(savedDraft).toHaveLength(1);
+    await header.locator("textarea").press("Enter");
+    await expect.poll(async () => (await json(await request.get(`/api/issues/${issue.id}`))).title).toBe("Title after the edit");
+    await page.addInitScript((entries) => {
+      for (const [key, value] of entries) localStorage.setItem(key, value);
+      const pageReadsReleased = new Promise<void>((resolve) => {
+        (window as unknown as { releasePageReads: () => void }).releasePageReads = resolve;
+      });
+      const originalFetch = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const request = new Request(input, init);
+        const { pathname, search } = new URL(request.url);
+        const isConfirmationRead = request.cache === "no-store" && search === "?view=core";
+        const readsIssues = request.method === "GET" && pathname.includes("/issues");
+        if (readsIssues && !isConfirmationRead) await pageReadsReleased;
+        return originalFetch(input, init);
+      };
+    }, [...savedPage, ...savedDraft]);
+    await page.reload();
+
+    await expect(header.getByRole("heading", { name: "Title after the edit", exact: true })).toBeVisible();
+    await expect(header.locator("textarea")).toHaveCount(0);
+    await page.evaluate(() => (window as unknown as { releasePageReads: () => void }).releasePageReads());
+    await expect(page.getByTestId("task-chat-history-content")).toBeVisible({ timeout: 30_000 });
+    await expect(header.getByRole("heading", { name: "Title after the edit", exact: true })).toBeVisible();
+    await expect(header.locator("textarea")).toHaveCount(0);
+    expect(saves).toBe(1);
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await request.patch(`/api/companies/${company.id}`, { data: { status: "archived" } });
+  }
+});

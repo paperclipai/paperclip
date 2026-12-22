@@ -17,11 +17,12 @@ export type RoutineViewState = Record<RoutineFilterKey, string[]> & {
   sortDir: RoutineSortDir;
   groupBy: RoutineGroupBy;
   collapsedGroups: string[];
+  folderRailCollapsed: boolean;
   columns: RoutineColumn[];
 };
 export const defaultRoutineView: RoutineViewState = {
   query: "", projects: [], agents: [], statuses: [], responsibleUsers: [], origins: [],
-  sortField: "title", sortDir: "asc", groupBy: "folder", collapsedGroups: [],
+  sortField: "title", sortDir: "asc", groupBy: "folder", collapsedGroups: [], folderRailCollapsed: false,
   columns: routineColumns.map(column => column.id),
 };
 function strings(value: unknown): string[] {
@@ -44,6 +45,7 @@ export function readRoutineView(params: URLSearchParams, saved: unknown = {}): R
     groupBy: choice(params.get("groupBy") ?? raw.groupBy, ["folder", "none", "project", "assignee"], "folder"),
     columns: Array.isArray(raw.columns) ? routineColumns.filter(column => strings(raw.columns).includes(column.id)).map(column => column.id) : [...defaultRoutineView.columns],
     collapsedGroups: strings(raw.collapsedGroups),
+    folderRailCollapsed: raw.folderRailCollapsed === true,
   };
 }
 export function writeRoutineViewParams(current: URLSearchParams, view: RoutineViewState) {

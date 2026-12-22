@@ -10,6 +10,15 @@ Read [Sandbox file-sync lifecycle hooks](./SANDBOX_FILE_SYNC_HOOKS.md) for the
 native file-transfer hooks. Read the driver declaration shape in
 [the plugin specification](./PLUGIN_SPEC.md).
 
+## Agent concurrency
+
+A plugin Runner task driver can set `defaultMaxConcurrentRuns` to an integer
+from 1 to 50. When Core hires an agent on that driver, it saves the declared
+value in `runtimeConfig.heartbeat.maxConcurrentRuns` unless the caller supplied
+a limit. This also applies when the agent inherits the instance environment.
+Drivers that omit the field use the Core default. Changing the declaration
+affects future hires. Provider-specific single-run limits still apply.
+
 ## Fresh lease acquisition timeout
 
 A driver can declare `defaultAcquireTimeoutMs` as a positive integer of at most

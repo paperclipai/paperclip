@@ -7,6 +7,7 @@ import {
   type OnboardingVariant,
 } from "@paperclipai/shared";
 import { isCloudManagedInstance, type CloudInstanceEnv } from "./cloud-instance.js";
+import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import {
   getResolvedCloudTrialInferenceEnabled,
   getResolvedOnboardingVariant,
@@ -133,6 +134,7 @@ export type CloudPostHogConfig = {
   host: string; // PAPERCLIP_POSTHOG_HOST, default "https://us.i.posthog.com"
   environment: string | null; // PAPERCLIP_POSTHOG_ENVIRONMENT
   stackId: string; // PAPERCLIP_CLOUD_STACK_ID
+  stackUrl?: string; // canonical stack origin, e.g. "https://paperclip.staging.paperclip.app"
   directEnabled: boolean; // PAPERCLIP_POSTHOG_DIRECT !== "0"
   browserEnabled: boolean; // PAPERCLIP_POSTHOG_BROWSER_ENABLED === "1"
   replayEnabled: boolean; // browserEnabled && PAPERCLIP_POSTHOG_REPLAY_ENABLED !== "0"
@@ -150,6 +152,24 @@ function readEnv(env: CloudInstanceEnv, name: string): string | null {
   return value ? value : null;
 }
 
+export function normalizeCloudStackUrl(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed.includes("://") ? trimmed : `https://${trimmed}`);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function resolveCloudStackUrl(env: CloudInstanceEnv): string | null {
+  const origin = runtimePublicOrigin(env);
+  if (origin) return origin;
+  return normalizeCloudStackUrl(readEnv(env, "PAPERCLIP_PRIMARY_HOST"));
+}
+
 export function resolveCloudPostHogConfig(
   env: Record<string, string | undefined> = process.env,
 ): CloudPostHogConfig | null {
@@ -162,11 +182,13 @@ export function resolveCloudPostHogConfig(
   const replayEnabled = browserEnabled && readEnv(env, "PAPERCLIP_POSTHOG_REPLAY_ENABLED") !== "0";
   const onboardingVariant = resolveOnboardingVariant(env);
   const onboardingVariantResolved = isOnboardingVariantExplicitlyResolved(env);
+  const stackUrl = resolveCloudStackUrl(env);
   return {
     token,
     host: (readEnv(env, "PAPERCLIP_POSTHOG_HOST") ?? DEFAULT_CLOUD_POSTHOG_HOST).replace(/\/+$/, ""),
     environment: readEnv(env, "PAPERCLIP_POSTHOG_ENVIRONMENT"),
     stackId,
+    ...(stackUrl ? { stackUrl } : {}),
     directEnabled: readEnv(env, "PAPERCLIP_POSTHOG_DIRECT") !== "0",
     browserEnabled,
     replayEnabled,

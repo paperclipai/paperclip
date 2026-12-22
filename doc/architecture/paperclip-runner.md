@@ -177,6 +177,18 @@ Command identity is idempotent. Reusing a command ID with the same canonical
 input returns the stored result. Reusing the ID with different input fails
 closed. A repeated semantic tool call cannot repeat an application effect.
 
+On ACPX recovery, the runner requests the backend session ID from the checkpoint.
+If the local ACPX record is missing, the provider must still load that exact
+conversation. A conflicting record or provider lifetime fence stops attachment
+with `native_provider_state_incompatible`. A settled checkpoint whose provider
+profile differs from the new attachment (for example, after a deploy or a model
+or permission change) is refused with the same class. When a follow-up's attachment is
+refused because the saved state is incompatible and the run has done no provider
+work, the server schedules one linked run in the same workspace with a fresh
+conversation and the task context. A checkpoint that is not settled (an active
+turn, an undelivered event or an unconfirmed provider exit) is refused without
+that class and is not replaced automatically. Pending side effects still require reconciliation.
+
 Recovery is bounded. Exhausted storage, reconnect, command, or time limits end
 the run with a classified failure instead of an unbounded loop.
 
@@ -215,6 +227,12 @@ not create a second interaction or continuation.
 
 ## Persistence and finalization
 
+ACPX passes `XDG_CACHE_HOME` to the provider as a launch setting. Changing the
+cache directory preserves a new conversation's record key. Earlier checkpoints
+that included an explicit cache path can reopen under their old key when the
+configured path or the standard home cache reproduces that key. An old custom
+path that has since moved cannot be inferred from the saved hash.
+
 Native run records are additive. Existing heartbeat and issue records remain
 readable. A runner result is an untrusted claim. It does not directly update an
 issue status.
@@ -245,10 +263,15 @@ master image build. The input digest covers the Runner build inputs and the
 macOS build recipe. Pull request artifacts never supply this reuse authority.
 
 For a macOS SSH target, Core selects the `darwin-arm64` runtime under
-`/opt/paperclip-runner/remote-runtimes`. Operators can set
+`/opt/paperclip-runner/remote-runtimes`. For a cross-architecture Linux SSH
+target (such as an `arm64` Linux VM from an `amd64` controller, or vice versa),
+Core selects the matching `linux-arm64` or `linux-x64` runtime from the same
+directory, packaged during the standard image build from the attested
+multi-platform Runner image. Operators can set
 `PAPERCLIP_RUNNER_REMOTE_RUNTIMES_PATH` to another absolute runtime parent.
-The existing default Linux provider pack remains in place for Linux targets.
-Explicit custom provider-pack or daemon overrides keep their existing meaning.
+The existing default Linux provider pack remains in place for same-architecture
+Linux targets. Explicit custom provider-pack or daemon overrides keep their
+existing meaning.
 
 Runner verifies the selected daemon and pack, then stages private launch files
 under the SSH account's home. Node and OpenCode must have Mach-O headers for

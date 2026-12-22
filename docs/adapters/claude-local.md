@@ -41,6 +41,13 @@ On the CLI engine, version and `--effort` capability probes have a bounded
 20-second budget when `timeoutSec` is zero or unset. A positive run timeout below
 20 seconds also limits these probes, with a minimum probe budget of one second.
 
+The local ACP engine normally uses the Claude Code bundled with the ACP bridge.
+If that version is too old for the selected model, the task shows the bundled
+version and the minimum it needs. Paperclip saves follow-up messages while the
+incompatible ACP configuration is blocked. To continue, select a compatible model,
+set `CLAUDE_CODE_EXECUTABLE` in the agent's `env` to the absolute path of a compatible
+Claude Code executable, or set `engine: cli` to use a compatible local CLI.
+
 ## Default model
 
 An omitted, empty, or whitespace-only `model` uses Claude Opus 5

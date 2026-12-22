@@ -6,6 +6,8 @@ import {
   activityLog,
   authUsers,
   companies,
+  companySkills,
+  folders,
   companyMemberships,
   createDb,
   instanceUserRoles,
@@ -86,6 +88,8 @@ describeEmbeddedPostgres("cloud tenant actor round trips", () => {
     await directDb?.delete(activityLog);
     await directDb?.delete(principalPermissionGrants);
     await directDb?.delete(companyMemberships);
+    await directDb?.delete(companySkills);
+    await directDb?.delete(folders);
     await directDb?.delete(companies);
     await directDb?.delete(instanceUserRoles);
     await directDb?.delete(authUsers);
@@ -106,6 +110,7 @@ describeEmbeddedPostgres("cloud tenant actor round trips", () => {
     });
 
     // First request provisions the tenant; its writes are debounced afterwards.
+    await resolveCloudTenantActor(directDb, headers);
     const first = await resolveCloudTenantActor(slowDb, headers);
     expect(first?.type).toBe("board");
     // Open enough pooled connections that connection setup is not measured.

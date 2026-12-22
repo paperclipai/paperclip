@@ -1,0 +1,15 @@
+export type {
+  ChatRecordAssetItem,
+  ChatRecordBulkGroup,
+  ChatRecordCleanupItem,
+  ChatRecordDatabaseRef,
+  ChatRecordEdgeNotice,
+  ChatRecordFieldDiff,
+  ChatRecordPropertyValue,
+  ChatRecordRelationChip,
+  ChatRecordRequirementCheck,
+  ChatRecordSummary,
+  ChatRecordTableColumn,
+  ChatRecordTableRow,
+  RecordMutationKind,
+} from "@/components/task-chat/chat-record-card-types";

@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { GitFork, Loader2, Users } from "lucide-react";
@@ -179,7 +180,7 @@ export function ForkSkillDialog({
         <div
           className={cn(
             "rounded-md border p-3",
-            agentCount > 0 ? "border-amber-500/40 bg-amber-500/5" : "border-border bg-muted/30",
+            agentCount > 0 ? uiStyle("border-amber-500/40 bg-amber-500/5", "border-warning/30 bg-warning-surface") : "border-border bg-muted/30",
           )}
         >
           <div className="flex items-center gap-2 text-sm font-medium text-foreground">

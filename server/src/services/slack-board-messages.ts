@@ -17,9 +17,84 @@ import { projectSafeChatPublication } from "./chat-publication-projection.js";
 import { logActivity } from "./activity-log.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { slackBoardAuthor } from "./slack-board-authority.js";
+import { preparedStatement } from "./prepared-statements.js";
 import { forbidden } from "../errors.js";
 
 type Executor = Pick<Db, "select" | "insert">;
+
+const slackBoardReplyBindingsSingleCommentStatement = preparedStatement<
+  ReturnType<ReturnType<Db["select"]>["from"]> extends never ? never : any,
+  Executor
+>((db) =>
+  db
+    .select({
+      companyId: chatActions.companyId,
+      endpointId: chatActions.endpointId,
+      conversationId: chatConversations.id,
+      endpoint: chatEndpoints,
+      principalId: sql<string>`${chatActions.payload}->>'principalId'`,
+    })
+    .from(chatActions)
+    .innerJoin(
+      issueComments,
+      and(
+        eq(issueComments.companyId, sql.placeholder("companyId")),
+        eq(issueComments.issueId, sql.placeholder("issueId")),
+        sql`${issueComments.id}::text = ${chatActions.payload}->>'commentId'`,
+      ),
+    )
+    .innerJoin(
+      chatConversations,
+      and(
+        eq(chatConversations.id, chatActions.conversationId),
+        eq(chatConversations.companyId, sql.placeholder("companyId")),
+        eq(chatConversations.issueId, sql.placeholder("issueId")),
+      ),
+    )
+    .innerJoin(
+      chatEndpoints,
+      and(
+        eq(chatEndpoints.id, chatActions.endpointId),
+        eq(chatEndpoints.companyId, sql.placeholder("companyId")),
+        eq(chatEndpoints.provider, "slack"),
+        eq(chatEndpoints.assignedAgentId, sql.placeholder("agentId")),
+      ),
+    )
+    .innerJoin(
+      companyMemberships,
+      and(
+        eq(companyMemberships.companyId, sql.placeholder("companyId")),
+        eq(companyMemberships.principalType, "user"),
+        eq(companyMemberships.principalId, sql.placeholder("userId")),
+        eq(companyMemberships.status, "active"),
+      ),
+    )
+    .where(
+      and(
+        eq(chatActions.companyId, sql.placeholder("companyId")),
+        eq(chatActions.kind, "slack_board_message"),
+        eq(
+          sql<string>`${chatActions.payload}->>'commentId'`,
+          sql.placeholder("commentId"),
+        ),
+        eq(
+          sql<string>`${chatActions.payload}->>'userId'`,
+          sql.placeholder("userId"),
+        ),
+        eq(
+          sql<string>`${chatActions.payload}->>'agentId'`,
+          sql.placeholder("agentId"),
+        ),
+        eq(issueComments.authorType, "user"),
+        eq(issueComments.authorUserId, sql.placeholder("userId")),
+        isNull(issueComments.deletedAt),
+        eq(issueComments.id, sql.placeholder("commentId")),
+        inArray(chatEndpoints.status, ["active", "verifying"]),
+        inArray(chatConversations.state, ["active", "waiting", "completed"]),
+      ),
+    )
+    .prepare("chat_slack_board_reply_bindings_single"),
+);
 
 /** Called only for an authenticated Board comment, in its insert transaction.
  * Provider ingress and agent-authored comments never enter this path. */
@@ -145,7 +220,7 @@ export async function mirrorSlackBoardComment(
       .onConflictDoNothing()
       .returning();
     if (!publication)
-      throw new Error("Slack Board publication identity already exists");
+      throw new Error("Slack User publication identity already exists");
     const files = await db
       .select({ id: issueAttachments.id, name: assets.originalFilename })
       .from(issueAttachments)
@@ -215,63 +290,89 @@ export async function slackBoardReplyBindings(
   },
 ) {
   if (!input.commentIds.length || !input.userId) return [];
-  const bindings = await db
-    .select({
-      companyId: chatActions.companyId,
-      endpointId: chatActions.endpointId,
-      conversationId: chatConversations.id,
-      endpoint: chatEndpoints,
-      principalId: sql<string>`${chatActions.payload}->>'principalId'`,
-    })
-    .from(chatActions)
-    .innerJoin(
-      issueComments,
-      and(
-        eq(issueComments.companyId, input.companyId),
-        eq(issueComments.issueId, input.issueId),
-        sql`${issueComments.id}::text = ${chatActions.payload}->>'commentId'`,
-      ),
-    )
-    .innerJoin(
-      chatConversations,
-      and(
-        eq(chatConversations.id, chatActions.conversationId),
-        eq(chatConversations.companyId, input.companyId),
-        eq(chatConversations.issueId, input.issueId),
-      ),
-    )
-    .innerJoin(
-      chatEndpoints,
-      and(
-        eq(chatEndpoints.id, chatActions.endpointId),
-        eq(chatEndpoints.companyId, input.companyId),
-        eq(chatEndpoints.provider, "slack"),
-        eq(chatEndpoints.assignedAgentId, input.agentId),
-      ),
-    )
-    .innerJoin(
-      companyMemberships,
-      and(
-        eq(companyMemberships.companyId, input.companyId),
-        eq(companyMemberships.principalType, "user"),
-        eq(companyMemberships.principalId, input.userId),
-        eq(companyMemberships.status, "active"),
-      ),
-    )
-    .where(
-      and(
-        eq(chatActions.companyId, input.companyId),
-        eq(chatActions.kind, "slack_board_message"),
-        eq(sql<string>`${chatActions.payload}->>'userId'`, input.userId),
-        eq(sql<string>`${chatActions.payload}->>'agentId'`, input.agentId),
-        eq(issueComments.authorType, "user"),
-        eq(issueComments.authorUserId, input.userId),
-        isNull(issueComments.deletedAt),
-        inArray(issueComments.id, input.commentIds),
-        inArray(chatEndpoints.status, ["active", "verifying"]),
-        inArray(chatConversations.state, ["active", "waiting", "completed"]),
-      ),
-    );
+  const bindings: Array<{
+    companyId: string;
+    endpointId: string;
+    conversationId: string;
+    endpoint: typeof chatEndpoints.$inferSelect;
+    principalId: string;
+  }> =
+    input.commentIds.length === 1
+      ? await slackBoardReplyBindingsSingleCommentStatement(db).execute({
+          companyId: input.companyId,
+          issueId: input.issueId,
+          agentId: input.agentId,
+          userId: input.userId,
+          commentId: input.commentIds[0]!,
+        })
+      : await db
+          .select({
+            companyId: chatActions.companyId,
+            endpointId: chatActions.endpointId,
+            conversationId: chatConversations.id,
+            endpoint: chatEndpoints,
+            principalId: sql<string>`${chatActions.payload}->>'principalId'`,
+          })
+          .from(chatActions)
+          .innerJoin(
+            issueComments,
+            and(
+              eq(issueComments.companyId, input.companyId),
+              eq(issueComments.issueId, input.issueId),
+              sql`${issueComments.id}::text = ${chatActions.payload}->>'commentId'`,
+            ),
+          )
+          .innerJoin(
+            chatConversations,
+            and(
+              eq(chatConversations.id, chatActions.conversationId),
+              eq(chatConversations.companyId, input.companyId),
+              eq(chatConversations.issueId, input.issueId),
+            ),
+          )
+          .innerJoin(
+            chatEndpoints,
+            and(
+              eq(chatEndpoints.id, chatActions.endpointId),
+              eq(chatEndpoints.companyId, input.companyId),
+              eq(chatEndpoints.provider, "slack"),
+              eq(chatEndpoints.assignedAgentId, input.agentId),
+            ),
+          )
+          .innerJoin(
+            companyMemberships,
+            and(
+              eq(companyMemberships.companyId, input.companyId),
+              eq(companyMemberships.principalType, "user"),
+              eq(companyMemberships.principalId, input.userId),
+              eq(companyMemberships.status, "active"),
+            ),
+          )
+          .where(
+            and(
+              eq(chatActions.companyId, input.companyId),
+              eq(chatActions.kind, "slack_board_message"),
+              inArray(
+                sql<string>`${chatActions.payload}->>'commentId'`,
+                input.commentIds,
+              ),
+              eq(sql<string>`${chatActions.payload}->>'userId'`, input.userId),
+              eq(
+                sql<string>`${chatActions.payload}->>'agentId'`,
+                input.agentId,
+              ),
+              eq(issueComments.authorType, "user"),
+              eq(issueComments.authorUserId, input.userId),
+              isNull(issueComments.deletedAt),
+              inArray(issueComments.id, input.commentIds),
+              inArray(chatEndpoints.status, ["active", "verifying"]),
+              inArray(chatConversations.state, [
+                "active",
+                "waiting",
+                "completed",
+              ]),
+            ),
+          );
   const authorized = [];
   for (const { endpoint, principalId, ...binding } of bindings) {
     const principal = await slackBoardAuthor(db, endpoint, input.userId);

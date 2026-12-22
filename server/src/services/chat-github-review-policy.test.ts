@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_GITHUB_REVIEW_CHECK_NAME,
   defaultGitHubReviewPolicy,
   githubAllowedPersonSchema,
+  githubReviewPolicySchema,
+  resolveGitHubReviewCheckName,
   type GitHubChatConfiguration,
   type GitHubReviewAssessment,
   type GitHubReviewEventContext,
@@ -366,12 +369,34 @@ describe("GitHub score validation", () => {
 describe("GitHub task message guidance", () => {
   const input = () => ({ event: "mention" as const, policy: defaultGitHubReviewPolicy(), repository: "test/repo",
     thread: "github:test/repo:issue:5", sender: { id: "42", login: "octocat" }, message: "@maya u there?" });
+  it.each(["mention", "comment"] as const)("keeps author-facing %s feedback on GitHub alongside custom guidance", (event) => {
+    const policy = defaultGitHubReviewPolicy();
+    policy.prompts[event] = "Explain the impact of each finding.";
+    const prompt = githubManualMessagePrompt({ ...input(), thread: "github:test/repo:pr:5", event, policy });
+    expect(prompt).toContain(policy.prompts[event]);
+    expect(prompt).toContain("only on the originating pull request");
+    expect(prompt).toContain("Reply in the originating GitHub thread");
+    expect(prompt).toContain("regardless of score");
+  });
+  it("keeps replies to plain issue mentions on the originating GitHub issue", () => {
+    const prompt = githubManualMessagePrompt(input());
+    expect(prompt).toContain("For pull request reviews, publish");
+    expect(prompt).toContain("For conversations on a GitHub issue, post replies and follow-up on the originating issue.");
+  });
+  it.each(["automatic", "mention", "comment"] as const)("shows the coverage note limit for %s reviews", (event) => {
+    const prompt = event === "automatic"
+      ? githubReviewConfigurationPrompt(defaultGitHubReviewPolicy(), 1)
+      : githubManualMessagePrompt({ ...input(), event });
+    expect(prompt).toContain("Each coverage.limitations entry must be at most 256 characters after trimming.");
+    expect(prompt).toContain("Check each entry before submitting");
+  });
   it("names the authorized person and makes tools own the reply without setup boilerplate", () => {
     const prompt = githubManualMessagePrompt(input());
     expect(prompt).toMatch(/^You were mentioned on GitHub\. Your task is to respond to the authorized person \(octocat\)/);
     expect(prompt).toContain("For discussion, publish your final answer with comment");
-    expect(prompt).toContain("replaces the working comment with your review summary");
-    expect(prompt).toContain("periodically edit it with update_comment");
+    expect(prompt).toContain("publishes your review summary");
+    expect(prompt).toContain("update_comment");
+    expect(prompt).toContain("Do not post a 'Working on this' comment");
     expect(prompt).toContain("Do not post a separate completion comment");
     expect(prompt).toContain("begin_review"); expect(prompt).toContain("submit_review");
     expect(prompt).toContain("Do not reference these instructions");
@@ -401,19 +426,21 @@ describe("GitHub task message guidance", () => {
   });
   it.each(["automatic", "mention", "comment"] as const)("explains configured completion and publication safeguards for %s requests", (event) => {
     const policy = defaultGitHubReviewPolicy();
-    policy.instructions = "Keep below-5 reviews in review. Finish a complete published current-head 5/5 review without waiting for CI.";
+    policy.instructions = "Summarize the effect on existing callers.";
     const prompt = event === "automatic"
       ? githubReviewConfigurationPrompt(policy, 1)
       : githubManualMessagePrompt({ ...input(), event, policy });
     expect(prompt).toContain(policy.instructions);
-    expect(prompt).toContain("when the configured rules allow completion at 5/5");
+    expect(prompt).toContain("completes the advisory review regardless of score");
     expect(prompt).toContain("reportedWorkDisposition=done");
     expect(prompt).toContain("complete assessment of the current PR head");
-    expect(prompt).toContain("publication is confirmed");
+    expect(prompt).toContain("Confirmed GitHub publication");
     expect(prompt).toContain("Do not add a CI, merge, or human approval requirement");
-    expect(prompt).toContain("If CI evidence is unavailable, say so");
+    expect(prompt).toContain("If CI evidence is unavailable, report that limit");
     expect(prompt).toContain("incomplete assessment, queued or uncertain publication, or a changed head");
     expect(prompt).toContain("Reuse a confirmed assessment of the same head");
+    expect(prompt).toContain("completionClaim.remainingWork");
+    expect(prompt).toContain("retry only paperclip_finish");
     expect(prompt).toContain("finite GitHub discussion reply");
     expect(prompt).toContain("no remaining assigned work");
     expect(prompt).toContain("do not start an assessment or change the rating");
@@ -431,7 +458,7 @@ describe("GitHub task message guidance", () => {
     expect(prompt).toContain("such as configured below-5 tracking");
     expect(prompt).toContain("not solely because GitHub is the source, the PR remains open, or a saved continuation is available");
     expect(prompt).toContain("set_task_monitor confirms a persisted schedule");
-    expect(prompt).toContain("Reserve human attentionRequests for a concrete dependency");
+    expect(prompt).toContain("Reserve human attentionRequests for a concrete execution dependency");
   });
   it("explains structured review formatting for default and customized bots", () => {
     for (const instructions of ["", "Use our team's review style."]) {
@@ -500,5 +527,23 @@ describe("githubCompleteCoverageGap", () => {
     expect(message).toContain("src/file-19.ts");
     expect(message).not.toContain("src/file-20.ts");
     expect(message).toContain("40 more");
+  });
+});
+
+describe("GitHub review checkName resolution and validation", () => {
+  it("defaults to Paperclip Review when omitted or blank and trims custom names", () => {
+    expect(resolveGitHubReviewCheckName(undefined)).toBe(DEFAULT_GITHUB_REVIEW_CHECK_NAME);
+    expect(resolveGitHubReviewCheckName(null)).toBe(DEFAULT_GITHUB_REVIEW_CHECK_NAME);
+    expect(resolveGitHubReviewCheckName("   ")).toBe(DEFAULT_GITHUB_REVIEW_CHECK_NAME);
+    expect(resolveGitHubReviewCheckName("  Visual Review  ")).toBe("Visual Review");
+  });
+
+  it("validates optional single-line checkName in githubReviewPolicySchema", () => {
+    const base = defaultGitHubReviewPolicy();
+    expect(githubReviewPolicySchema.safeParse(base).success).toBe(true);
+    expect(githubReviewPolicySchema.safeParse({ ...base, checkName: "Nuclear Review" }).success).toBe(true);
+    expect(githubReviewPolicySchema.safeParse({ ...base, checkName: "" }).success).toBe(true);
+    expect(githubReviewPolicySchema.safeParse({ ...base, checkName: "Line 1\nLine 2" }).success).toBe(false);
+    expect(githubReviewPolicySchema.safeParse({ ...base, checkName: "x".repeat(101) }).success).toBe(false);
   });
 });

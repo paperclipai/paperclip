@@ -61,6 +61,24 @@ function fallbackToBrowserAnalytics(payload: OnboardingTelemetryEventInput): voi
 }
 
 function defaultSendOnboardingTelemetry(payload: OnboardingTelemetryEventInput): void {
+  if (typeof window !== "undefined" && typeof CustomEvent === "function") {
+    try {
+      const properties = onboardingTelemetryEventToPostHogProperties(payload);
+      const event = new CustomEvent("paperclip:onboarding-telemetry", {
+        detail: {
+          event: payload.event,
+          ...(payload.companyId ? { companyId: payload.companyId } : {}),
+          properties,
+          ...(payload.occurredAt ? { occurredAt: payload.occurredAt } : {}),
+        },
+        cancelable: true,
+      });
+      window.dispatchEvent(event);
+      if (event.defaultPrevented) return;
+    } catch {
+      // Best-effort bridge dispatch must never interrupt onboarding.
+    }
+  }
   if (typeof fetch !== "function") return;
   try {
     void fetch("/api/onboarding/telemetry", {
@@ -87,6 +105,13 @@ function defaultSendOnboardingTelemetry(payload: OnboardingTelemetryEventInput):
 }
 
 let sender: OnboardingTelemetrySender = defaultSendOnboardingTelemetry;
+let lastOccurredAtMs = 0;
+
+function nextMonotonicOccurredAt(): string {
+  const nextMs = Math.max(Date.now(), lastOccurredAtMs + 1);
+  lastOccurredAtMs = nextMs;
+  return new Date(nextMs).toISOString();
+}
 
 export function setOnboardingTelemetrySenderForTest(next: OnboardingTelemetrySender): void {
   sender = next;
@@ -94,10 +119,14 @@ export function setOnboardingTelemetrySenderForTest(next: OnboardingTelemetrySen
 
 export function resetOnboardingTelemetryForTest(): void {
   sender = defaultSendOnboardingTelemetry;
+  lastOccurredAtMs = 0;
 }
 
 function sendEvent(payload: OnboardingTelemetryEventInput): void {
-  sender(payload);
+  sender({
+    ...payload,
+    occurredAt: payload.occurredAt ?? nextMonotonicOccurredAt(),
+  });
 }
 
 function normalizeSlug(value?: string | null): string | undefined {
@@ -346,11 +375,13 @@ export function captureOnboardingLaunchClicked(input: {
 
 export function captureAgentChatMessageSent(
   surface: AgentChatSurface,
-  meta?: { companyId?: string | null },
+  meta?: { companyId?: string | null; chatId?: string; messageId?: string },
 ): void {
   const companyId = normalizeCompanyId(meta?.companyId);
   sendEvent({
     event: ONBOARDING_TELEMETRY_EVENTS.chatMessageSent,
+    ...(meta?.chatId && UUID_RE.test(meta.chatId) ? { chatId: meta.chatId } : {}),
+    ...(meta?.messageId && UUID_RE.test(meta.messageId) ? { messageId: meta.messageId } : {}),
     ...(companyId ? { companyId } : {}),
     surface,
   });

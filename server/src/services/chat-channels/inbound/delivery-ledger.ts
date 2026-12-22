@@ -240,6 +240,26 @@ const DELIVERY_PROCESSING_STALE_MS = 60_000;
     )`;
   }
 
+  /**
+   * IDs of globally open inbound deliveries: received, retry, or processing
+   * deliveries, plus processed deliveries with an issued/processing inbound
+   * wakeup action. Starts from the two small active sets instead of scanning
+   * historical processed deliveries.
+   */
+  function openGlobalDeliveryIds(): SQL {
+    return sql`(
+      select open_delivery.id
+      from ${chatDeliveries} open_delivery
+      where open_delivery.state in ('received', 'retry', 'processing')
+      union all
+      select pending_wake.delivery_id
+      from ${chatActions} pending_wake
+      where pending_wake.kind = 'inbound_wakeup'
+        and pending_wake.delivery_id is not null
+        and pending_wake.status in ('issued', 'processing')
+    )`;
+  }
+
   function lifecycleRuntimeFence(
     delivery: DeliveryRow,
   ): LifecycleRuntimeFence | null {
@@ -277,4 +297,4 @@ const DELIVERY_PROCESSING_STALE_MS = 60_000;
     return { ...normalized, runtimeContext };
   }
 
-export { DELIVERY_PROCESSING_STALE_MS, deliveryContentWasRedacted, setupDestinationActivationSuppressed, normalizedDeliveryThreadId, normalizedLifecycleTargetEventId, normalizedLifecycleEffect, deliveryReady, conversationDeliveryOrder, pendingInboundWakeupCondition, openConversationDeliveryIds, lifecycleRuntimeFence, normalizedLifecycleWithRuntimeFence };
+export { DELIVERY_PROCESSING_STALE_MS, deliveryContentWasRedacted, setupDestinationActivationSuppressed, normalizedDeliveryThreadId, normalizedLifecycleTargetEventId, normalizedLifecycleEffect, deliveryReady, conversationDeliveryOrder, pendingInboundWakeupCondition, openConversationDeliveryIds, openGlobalDeliveryIds, lifecycleRuntimeFence, normalizedLifecycleWithRuntimeFence };

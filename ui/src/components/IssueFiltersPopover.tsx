@@ -1,3 +1,4 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -5,13 +6,16 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Bot, Check, Filter, Search, User, X } from "lucide-react";
+import { resolveAsanaLabelSwatch } from "@paperclipai/shared";
 import { PriorityIcon } from "./PriorityIcon";
 import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
 import { StatusIcon } from "./StatusIcon";
 import {
   defaultIssueFilterState,
+  displayLabelForCatalogFilterOption,
   externalObjectFilterLabel,
   externalObjectFilterOrder,
+  filterTokenForCatalogLabel,
   issueFilterArraysEqual,
   issueFilterLabel,
   issuePriorityOrder,
@@ -74,9 +78,8 @@ const INBOX_CATEGORY_OPTIONS: ReadonlyArray<[InboxCategoryFilter, string]> = [
 ];
 
 const INBOX_APPROVAL_STATUS_OPTIONS: ReadonlyArray<[InboxApprovalFilter, string]> = [
-  ["all", "All approval statuses"],
   ["actionable", "Needs action"],
-  ["resolved", "Resolved"],
+  ["resolved", "Resolved (history)"],
 ];
 
 const SEARCHABLE_FILTER_THRESHOLD = 6;
@@ -154,7 +157,10 @@ export function IssueFiltersPopover({
     [projects, projectSearch],
   );
   const visibleLabels = useMemo(
-    () => searchIssueFilterOptions(labels, labelSearch, (option) => option.name),
+    () =>
+      searchIssueFilterOptions(labels, labelSearch, (option) =>
+        displayLabelForCatalogFilterOption(option),
+      ),
     [labels, labelSearch],
   );
   const creatorOptions = creators ?? [];
@@ -194,11 +200,14 @@ export function IssueFiltersPopover({
   const popover = (
     <Popover>
       <PopoverTrigger asChild>
-        <Button variant={buttonVariant} size={iconOnly ? "icon" : "sm"} className={`text-xs ${iconOnly ? "relative h-8 w-8 shrink-0" : ""} ${activeFilterCount > 0 ? "text-blue-600 dark:text-blue-400" : ""}`} title={iconOnly ? (activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter") : undefined}>
+        <Button
+          data-active={uiRefresh && activeFilterCount > 0 || undefined}
+          variant={buttonVariant}
+          size={iconOnly ? "icon" : "sm"} className={`text-xs ${iconOnly ? "relative h-8 w-8 shrink-0" : ""} ${activeFilterCount > 0 ? uiStyle("text-blue-600 dark:text-blue-400", "text-info") : ""}`} title={iconOnly ? (activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter") : undefined}>
           <Filter className={iconOnly ? "h-3.5 w-3.5" : "h-3.5 w-3.5 sm:h-3 sm:w-3 sm:mr-1"} />
           {!iconOnly && <span className="hidden sm:inline">{activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter"}</span>}
-          {!iconOnly && activeFilterCount > 0 ? <span className="ml-0.5 text-(length:--text-nano) font-medium sm:hidden">{activeFilterCount}</span> : null}
-          {iconOnly && activeFilterCount > 0 ? <span className="absolute -right-1 -top-1 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white">{activeFilterCount}</span> : null}
+          {!iconOnly && activeFilterCount > 0 ? <span className="ml-0.5 text-(length:--text-nano) font-medium sm:hidden">{uiRefresh ? <span className="count-badge count-filter count-compact">{activeFilterCount}</span> : activeFilterCount}</span> : null}
+          {iconOnly && activeFilterCount > 0 ? <span className={`absolute -right-1 -top-1 ${uiStyle("flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white", "count-badge count-compact count-filter")}`}>{activeFilterCount}</span> : null}
           {!iconOnly && activeFilterCount > 0 ? (
             <X
               className="ml-1 hidden h-3 w-3 sm:block"
@@ -501,16 +510,26 @@ export function IssueFiltersPopover({
                     <FilterOptionSearch value={labelSearch} onChange={setLabelSearch} label="Labels" />
                   ) : null}
                   <div data-filter-options="labels" className={streamlined ? "space-y-0.5" : "max-h-32 space-y-0.5 overflow-y-auto"}>
-                    {(streamlined ? visibleLabels : labels).map((label) => (
-                      <label key={label.id} className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1 hover:bg-accent/50">
-                        <Checkbox
-                          checked={state.labels.includes(label.id)}
-                          onCheckedChange={() => onChange({ labels: toggleIssueFilterValue(state.labels, label.id) })}
-                        />
-                        <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: label.color }} />
-                        <span className="text-sm">{label.name}</span>
-                      </label>
-                    ))}
+                    {(streamlined ? visibleLabels : labels).map((label) => {
+                      const token = filterTokenForCatalogLabel(label);
+                      const swatch = resolveAsanaLabelSwatch(label.color);
+                      return (
+                        <label key={label.id} className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1 hover:bg-accent/50">
+                          <Checkbox
+                            checked={state.labels.includes(token)}
+                            onCheckedChange={() => onChange({ labels: toggleIssueFilterValue(state.labels, token) })}
+                          />
+                          <span
+                            data-label-swatch={swatch?.id}
+                            className={cn(
+                              "h-2.5 w-2.5 shrink-0 rounded-sm",
+                              swatch ? "unified-label-dot" : "border border-border bg-muted",
+                            )}
+                          />
+                          <span className="text-sm">{displayLabelForCatalogFilterOption(label)}</span>
+                        </label>
+                      );
+                    })}
                   </div>
                 </div>
               ) : null}

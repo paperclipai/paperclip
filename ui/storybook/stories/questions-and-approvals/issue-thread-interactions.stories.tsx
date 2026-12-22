@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
+import { expect } from "storybook/test";
 import { IssueChatThread } from "@/components/IssueChatThread";
 import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
 import {
@@ -521,6 +522,64 @@ export const AskUserQuestionsPending: Story = {
       </ScenarioCard>
     </StoryFrame>
   ),
+};
+
+export const AskUserQuestionsNarrow: Story = {
+  parameters: {
+    paperclip: {
+      capabilities: ["questions-and-approvals/questions"],
+      implementation: "production",
+      boundary: "fixtures",
+      notes: "Checks that long question choices and actions fit in narrow Decisions and issue-thread cards.",
+    },
+  },
+  render: () => {
+    const longPath = "https://example.com/" + "generated-path-segment".repeat(10);
+    return (
+      <div className="mx-auto w-full max-w-xs space-y-4">
+        {(["coordinator-decision", "default"] as const).map((presentation) => (
+          <article key={presentation} className={presentation === "coordinator-decision" ? "coordinator-decision-card" : undefined}>
+            <IssueThreadInteractionCard
+              interaction={{
+                ...pendingAskUserQuestionsInteraction,
+                id: `narrow-questions-${presentation}`,
+                payload: {
+                  ...pendingAskUserQuestionsInteraction.payload,
+                  questionSet: {
+                    schema: "paperclip.question_set.v1",
+                    submitLabel: "Send the answers and continue with the requested implementation",
+                    questions: [{
+                      id: "targets",
+                      prompt: `Which targets should we use?\n\n\`\`\`sh\ncheck ${longPath}\n\`\`\``,
+                      required: true,
+                      answerMode: "multi_select",
+                      options: [
+                        { id: "preview", label: "Preview" },
+                        { id: "custom", label: longPath, description: "Use the custom preview target." },
+                      ],
+                    }],
+                  },
+                },
+              }}
+              presentationVariant={presentation}
+              agentMap={storybookAgentMap}
+              currentUserId={issueThreadInteractionFixtureMeta.currentUserId}
+              onSubmitInteractionAnswers={() => undefined}
+              onCancelInteraction={() => undefined}
+            />
+          </article>
+        ))}
+      </div>
+    );
+  },
+  play: async ({ canvasElement }) => {
+    const cards = canvasElement.querySelectorAll<HTMLElement>("[data-presentation]");
+    await expect(cards).toHaveLength(2);
+    for (const card of cards) {
+      await expect(card.querySelector('[role="checkbox"]')).toBeVisible();
+      await expect(card.scrollWidth).toBeLessThanOrEqual(card.clientWidth + 1);
+    }
+  },
 };
 
 export const AskUserQuestionsAnswered: Story = {

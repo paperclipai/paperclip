@@ -1,4 +1,26 @@
-import { isAgentCreatedIssue, type ExternalObjectSummary, type Issue } from "@paperclipai/shared";
+import {
+  effectiveLabelCatalogKey,
+  isAgentCreatedIssue,
+  matchesUnifiedIssueLabelFilter,
+  type ExternalObjectSummary,
+  type Issue,
+  type IssueLabel,
+} from "@paperclipai/shared";
+
+export function filterTokenForCatalogLabel(
+  label: Pick<IssueLabel, "id" | "name" | "labelKey" | "labelValue">,
+): string {
+  return label.id;
+}
+
+export function displayLabelForCatalogFilterOption(
+  label: Pick<IssueLabel, "name" | "labelKey" | "labelValue">,
+): string {
+  if (label.labelValue != null && label.labelValue !== "") {
+    return `${effectiveLabelCatalogKey(label)} = ${label.labelValue}`;
+  }
+  return label.name;
+}
 
 export type IssueFilterWorkspaceLookup = {
   mode?: string | null;
@@ -10,6 +32,7 @@ export type IssueFilterWorkspaceContext = {
   defaultProjectWorkspaceIdByProjectId?: ReadonlyMap<string, string>;
   externalObjectSummaryByIssueId?: ReadonlyMap<string, ExternalObjectSummary>;
   externalObjectSummariesReady?: boolean;
+  labelCatalogById?: ReadonlyMap<string, IssueLabel>;
 };
 
 export type IssueFilterState = {
@@ -432,7 +455,11 @@ export function applyIssueFilters(
     });
   }
   if (state.labels.length > 0) {
-    result = result.filter((issue) => (issue.labelIds ?? []).some((id) => state.labels.includes(id)));
+    result = result.filter((issue) =>
+      state.labels.some((token) =>
+        matchesUnifiedIssueLabelFilter(issue, token, workspaceContext.labelCatalogById),
+      ),
+    );
   }
   if (state.projects.length > 0) {
     result = result.filter((issue) => issue.projectId != null && state.projects.includes(issue.projectId));

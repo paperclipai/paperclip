@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { IssueComment } from "@paperclipai/shared";
@@ -299,7 +300,7 @@ export function OnboardingChat({
                   {isAgent ? agentName : "You"}
                 </span>
                 {isPlan && (
-                  <span className="inline-flex items-center gap-0.5 text-(length:--text-nano) text-green-600 dark:text-green-400 font-medium">
+                  <span className={`inline-flex items-center gap-0.5 text-(length:--text-nano) ${uiStyle("text-green-600 dark:text-green-400", "text-success")} font-medium`}>
                     <CheckCircle2 className="h-3 w-3" />
                     Hiring plan detected
                   </span>
@@ -323,8 +324,8 @@ export function OnboardingChat({
               {hasActiveRun ? (
                 <>
                   <span className="relative flex h-2.5 w-2.5 shrink-0">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75" />
-                    <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-blue-500" />
+                    <span className={`animate-ping absolute inline-flex h-full w-full rounded-full ${uiStyle("bg-blue-400", "bg-interactive")} opacity-75`} />
+                    <span className={`relative inline-flex rounded-full h-2.5 w-2.5 ${uiStyle("bg-blue-500", "bg-interactive")}`} />
                   </span>
                   {getRunStatusMessage(activeRun.status, agentName, elapsed)}
                 </>
@@ -344,10 +345,10 @@ export function OnboardingChat({
 
       {/* Plan ready CTA */}
       {detectedPlanCommentId && onReviewPlan && (
-        <div className="rounded-md border border-green-500/30 bg-green-500/5 px-3 py-3 mb-3">
+        <div className={`rounded-md border ${uiStyle("border-green-500/30 bg-green-500/5", "border-success/30 bg-success-surface")} px-3 py-3 mb-3`}>
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2">
-              <CheckCircle2 className="h-4 w-4 text-green-500 shrink-0" />
+              <CheckCircle2 className={uiStyle("h-4 w-4 text-green-500 shrink-0", "h-4 w-4 text-success shrink-0")} />
               <div>
                 <p className="text-sm font-medium">
                   {agentName} has prepared a hiring plan
@@ -370,7 +371,7 @@ export function OnboardingChat({
         <input
           ref={inputRef}
           type="text"
-          className="flex-1 rounded-md border border-border bg-transparent px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring placeholder:text-muted-foreground/50"
+          className={`flex-1 rounded-md border ${uiStyle("border-border bg-transparent px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring placeholder:text-muted-foreground/50", "field-outline bg-transparent px-3 py-2 text-sm")}`}
           placeholder={detectedPlanCommentId ? `Ask ${agentName} to revise the plan...` : `Message ${agentName}...`}
           value={input}
           onChange={(e) => setInput(e.target.value)}
@@ -468,8 +469,8 @@ function WelcomeMessage({
       {!showMessage && (
         <div className="flex items-center gap-2 text-sm text-muted-foreground px-3 py-2">
           <span className="relative flex h-2.5 w-2.5 shrink-0">
-            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75" />
-            <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-blue-500" />
+            <span className={`animate-ping absolute inline-flex h-full w-full rounded-full ${uiStyle("bg-blue-400", "bg-interactive")} opacity-75`} />
+            <span className={`relative inline-flex rounded-full h-2.5 w-2.5 ${uiStyle("bg-blue-500", "bg-interactive")}`} />
           </span>
           {phase === "waking"
             ? `${agentName} is waking up...`

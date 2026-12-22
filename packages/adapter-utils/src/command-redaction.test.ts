@@ -17,6 +17,7 @@ import {
   redactDiagnosticText,
   redactCommandText,
 } from "./command-redaction.js";
+import { redactCommandTextForLogs } from "./server-utils.js";
 
 describe("looksLikeCredentialJwt", () => {
   it("recognizes encoded headers even with short payloads and signatures", () => {
@@ -267,56 +268,57 @@ describe("SigV4 presigned URLs", () => {
     "x-id=PutObject",
   ];
   const presignedUrl = `https://uploads-example.s3.us-east-1.amazonaws.com/receipts/r-1.pdf?${query.join("&")}`;
+  const liveOpts = { preserveTransferCapabilities: true } as const;
 
-  it("keeps an upload link from a JSON tool result, shell command, or markdown link usable", () => {
+  it("keeps an upload link from a JSON tool result, shell command, or markdown link usable when opted in", () => {
     const result = JSON.stringify({ receiptId: "r-1", uploadUrl: presignedUrl });
-    expect(redactCommandText(result)).toBe(result);
-    expect(redactDiagnosticText(result)).toBe(result);
-    expect(redactCommandText(`curl -X PUT --upload-file r.pdf '${presignedUrl}'`))
+    expect(redactCommandText(result, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).toBe(result);
+    expect(redactDiagnosticText(result, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).toBe(result);
+    expect(redactCommandText(`curl -X PUT --upload-file r.pdf '${presignedUrl}'`, REDACTED_COMMAND_TEXT_VALUE, liveOpts))
       .toBe(`curl -X PUT --upload-file r.pdf '${presignedUrl}'`);
-    expect(redactCommandText(`[upload receipt](${presignedUrl})`))
+    expect(redactCommandText(`[upload receipt](${presignedUrl})`, REDACTED_COMMAND_TEXT_VALUE, liveOpts))
       .toBe(`[upload receipt](${presignedUrl})`);
   });
 
-  it("keeps a link whose query separators are JSON-escaped or double-escaped", () => {
+  it("keeps a link whose query separators are JSON-escaped or double-escaped when opted in", () => {
     const escaped = presignedUrl.replaceAll("&", "\\u0026");
-    expect(redactCommandText(`{"uploadUrl":"${escaped}"}`)).toBe(`{"uploadUrl":"${escaped}"}`);
+    expect(redactCommandText(`{"uploadUrl":"${escaped}"}`, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).toBe(`{"uploadUrl":"${escaped}"}`);
     const doubleEscaped = presignedUrl.replaceAll("&", "\\\\u0026");
-    expect(redactCommandText(`{\\"uploadUrl\\":\\"${doubleEscaped}\\"}`)).toBe(`{\\"uploadUrl\\":\\"${doubleEscaped}\\"}`);
+    expect(redactCommandText(`{\\"uploadUrl\\":\\"${doubleEscaped}\\"}`, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).toBe(`{\\"uploadUrl\\":\\"${doubleEscaped}\\"}`);
   });
 
   it("still redacts other secret parameters inside a presigned URL", () => {
     const url = presignedUrl.replace("&X-Amz-Signature", "&api_token=extra-secret&X-Amz-Signature");
-    const output = redactCommandText(url);
+    const output = redactCommandText(url, REDACTED_COMMAND_TEXT_VALUE, liveOpts);
     expect(output).not.toContain("extra-secret");
     expect(output).toContain("X-Amz-Credential=ASIAEXAMPLEKEYID0001");
   });
 
   it("still hides a presigned URL assigned to a secret name", () => {
     for (const input of [`UPLOAD_TOKEN=${presignedUrl}`, `tool --token ${presignedUrl}`]) {
-      const output = redactCommandText(input);
+      const output = redactCommandText(input, REDACTED_COMMAND_TEXT_VALUE, liveOpts);
       expect(output).not.toContain("X-Amz-Security-Token=IQoJ");
       expect(output).not.toContain(signature);
     }
-    expect(redactDiagnosticText(JSON.stringify({ token: presignedUrl }))).toBe(
+    expect(redactDiagnosticText(JSON.stringify({ token: presignedUrl }), REDACTED_COMMAND_TEXT_VALUE, liveOpts)).toBe(
       `{"token":"${REDACTED_COMMAND_TEXT_VALUE}"}`,
     );
   });
 
   it("still redacts the credential parameters when the URL is not a complete SigV4 query or collides with placeholders", () => {
     const unsigned = presignedUrl.replace(`&X-Amz-Signature=${signature}`, "");
-    expect(redactCommandText(unsigned)).not.toContain("X-Amz-Security-Token=IQoJ");
+    expect(redactCommandText(unsigned, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).not.toContain("X-Amz-Security-Token=IQoJ");
     const missingDate = presignedUrl.replace("&X-Amz-Date=20261118T063600Z", "");
-    expect(redactCommandText(missingDate)).not.toContain("X-Amz-Security-Token=IQoJ");
+    expect(redactCommandText(missingDate, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).not.toContain("X-Amz-Security-Token=IQoJ");
     const missingSignedHeaders = presignedUrl.replace("&X-Amz-SignedHeaders=host", "");
-    expect(redactCommandText(missingSignedHeaders)).not.toContain("X-Amz-Security-Token=IQoJ");
+    expect(redactCommandText(missingSignedHeaders, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).not.toContain("X-Amz-Security-Token=IQoJ");
     const badScope = presignedUrl.replace(
       "X-Amz-Credential=ASIAEXAMPLEKEYID0001%2F20261118%2Fus-east-1%2Fs3%2Faws4_request",
       "X-Amz-Credential=not-a-sigv4-scope",
     );
-    expect(redactCommandText(badScope)).not.toContain("not-a-sigv4-scope");
+    expect(redactCommandText(badScope, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).not.toContain("not-a-sigv4-scope");
     const spoofed = `${presignedUrl} ${String.fromCharCode(0xe000)}0${String.fromCharCode(0xe001)}`;
-    expect(redactCommandText(spoofed)).not.toContain("X-Amz-Security-Token=IQoJ");
+    expect(redactCommandText(spoofed, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).not.toContain("X-Amz-Security-Token=IQoJ");
   });
 
   it("still redacts standalone, percent-encoded, or malformed secrets smuggled inside SigV4 parameters", () => {
@@ -342,7 +344,7 @@ describe("SigV4 presigned URLs", () => {
         "X-Amz-Security-Token=IQoJb3JpZ2luEXAMPLESESSION%2Ftoken%2Bvalue%3D",
         `X-Amz-Security-Token=${badValue}`,
       );
-      expect(redactCommandText(url)).not.toContain(badValue);
+      expect(redactCommandText(url, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).not.toContain(badValue);
     }
 
     for (const badKeyId of ["%73k-smuggledsecret123456", "ghp%5Fsmuggledtoken123456789012345", "%E0%A4%A"]) {
@@ -350,11 +352,246 @@ describe("SigV4 presigned URLs", () => {
         "X-Amz-Credential=ASIAEXAMPLEKEYID0001%2F20261118%2Fus-east-1%2Fs3%2Faws4_request",
         `X-Amz-Credential=${badKeyId}%2F20261118%2Fus-east-1%2Fs3%2Faws4_request`,
       );
-      expect(redactCommandText(url)).not.toContain(badKeyId);
+      expect(redactCommandText(url, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).not.toContain(badKeyId);
     }
   });
 
   it("still collects a SigV4 presigned URL as private in diagnostic environment secrets", () => {
     expect(collectDiagnosticEnvironmentSecrets({ PUBLIC_KEY: presignedUrl })).toEqual([presignedUrl]);
+  });
+
+  it("redacts SigV4 presigned URLs fail-closed by default for durable log and diagnostic sinks", () => {
+    const output = redactCommandText(presignedUrl);
+    expect(output).not.toContain("X-Amz-Credential=ASIAEXAMPLEKEYID0001");
+    expect(output).not.toContain("X-Amz-Security-Token=IQoJ");
+    const diagnostic = redactDiagnosticText(presignedUrl);
+    expect(diagnostic).not.toContain("X-Amz-Credential=ASIAEXAMPLEKEYID0001");
+    expect(diagnostic).not.toContain("X-Amz-Security-Token=IQoJ");
+  });
+});
+
+describe("GCS V4 and scoped query-parameter signed transfer URLs", () => {
+  const liveOpts = { preserveTransferCapabilities: true } as const;
+  const gcsSignature = "abcdef0123456789".repeat(8);
+  const gcsUrl =
+    "https://storage.googleapis.com/uploads-bucket/receipts/r-1.pdf?" +
+    [
+      "X-Goog-Algorithm=GOOG4-RSA-SHA256",
+      "X-Goog-Credential=uploader%40paperclip-proj.iam.gserviceaccount.com%2F20261204%2Fauto%2Fstorage%2Fgoog4_request",
+      "X-Goog-Date=20261204T220000Z",
+      "X-Goog-Expires=900",
+      "X-Goog-SignedHeaders=host",
+      `X-Goog-Signature=${gcsSignature}`,
+    ].join("&");
+
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const expiringJwt = [
+    Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+    Buffer.from(
+      JSON.stringify({
+        url: "bucket/report.pdf",
+        iss: "supabase-storage",
+        scope: "signed-url",
+        upsert: false,
+        iat: nowSeconds,
+        exp: nowSeconds + 900,
+      }),
+    ).toString("base64url"),
+    "signed_payload_signature_value_012345",
+  ].join(".");
+  const oauthScopedJwt = [
+    Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+    Buffer.from(
+      JSON.stringify({
+        url: "bucket/report.pdf",
+        iss: "https://auth.example.com",
+        scope: "read write",
+        iat: nowSeconds,
+        exp: nowSeconds + 900,
+      }),
+    ).toString("base64url"),
+    "oauth_scoped_signature_value_0123456",
+  ].join(".");
+  const nonExpiringJwt = [
+    Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+    Buffer.from(JSON.stringify({ url: "bucket/report.pdf" })).toString("base64url"),
+    "static_payload_signature_value_012345",
+  ].join(".");
+  const longLivedServiceRoleJwt = [
+    Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+    Buffer.from(JSON.stringify({ role: "service_role", url: "bucket/report.pdf", iat: nowSeconds, exp: nowSeconds + 365 * 86400 })).toString("base64url"),
+    "service_role_signature_value_0123456",
+  ].join(".");
+  const loginJwt = [
+    Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+    Buffer.from(JSON.stringify({ sub: "user-123", scope: "api:write", iat: nowSeconds, exp: nowSeconds + 900 })).toString("base64url"),
+    "login_session_signature_value_012345",
+  ].join(".");
+  const farFutureTransferJwt = [
+    Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+    Buffer.from(JSON.stringify({ url: "bucket/report.pdf", iat: nowSeconds, exp: nowSeconds + 10 * 86400 })).toString("base64url"),
+    "far_future_signature_value_01234567",
+  ].join(".");
+
+  const supabaseDownloadUrl =
+    `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${expiringJwt}&download=r-1.pdf`;
+  const supabaseUploadUrl =
+    `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/upload/sign/receipts/r-1.pdf?token=${expiringJwt}`;
+  const firebaseUrl =
+    "https://firebasestorage.googleapis.com/v0/b/my-bucket.appspot.com/o/receipts%2Fr-1.pdf?alt=media&token=12345678-1234-4123-8123-123456789abc";
+  const slackFileUrl =
+    "https://files.slack.com/files-pri/T012345-F012345/receipt.png?pub_secret=0123456789abcdef0123";
+  const boxFileUrl =
+    "https://dl.boxcloud.com/d/1/file.pdf?ticket=9f3a8c7b2e1d4a5f6b7c8d9e0f1a2b3c&download=1";
+  const paperclipTransferUrl =
+    "https://app.paperclip.example/mcp/files/upload?ticket=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg";
+  const paperclipDigitFreeTicketUrl =
+    "https://app.paperclip.example/mcp/files/upload?ticket=AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGhIjKlMnOpQ";
+
+  it("preserves complete GCS V4 signed URLs when opted in while redacting sibling secrets and failing closed by default", () => {
+    const result = JSON.stringify({ uploadUrl: gcsUrl });
+    expect(redactCommandText(result, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).toBe(result);
+    expect(redactDiagnosticText(result, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).toBe(result);
+    const escaped = gcsUrl.replaceAll("&", "\\u0026");
+    expect(redactCommandText(`{"uploadUrl":"${escaped}"}`, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).toBe(`{"uploadUrl":"${escaped}"}`);
+
+    const withExtraSecret = gcsUrl.replace("&X-Goog-Signature", "&api_token=extra-secret&X-Goog-Signature");
+    const redactedExtra = redactCommandText(withExtraSecret, REDACTED_COMMAND_TEXT_VALUE, liveOpts);
+    expect(redactedExtra).not.toContain("extra-secret");
+    expect(redactedExtra).toContain("X-Goog-Credential=uploader%40paperclip-proj");
+
+    const missingSignature = gcsUrl.replace(`&X-Goog-Signature=${gcsSignature}`, "");
+    expect(redactCommandText(missingSignature, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).not.toContain("uploader%40paperclip-proj");
+    const badScope = gcsUrl.replace(
+      "X-Goog-Credential=uploader%40paperclip-proj.iam.gserviceaccount.com%2F20261204%2Fauto%2Fstorage%2Fgoog4_request",
+      "X-Goog-Credential=not-a-gcs-scope",
+    );
+    expect(redactCommandText(badScope, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).not.toContain("not-a-gcs-scope");
+    const smuggled = gcsUrl.replace(
+      "uploader%40paperclip-proj.iam.gserviceaccount.com",
+      "%73k-smuggledsecret123456",
+    );
+    expect(redactCommandText(smuggled, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).not.toContain("smuggledsecret123456");
+
+    expect(redactCommandText(`UPLOAD_TOKEN=${gcsUrl}`, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).not.toContain(gcsSignature);
+    expect(redactDiagnosticText(JSON.stringify({ token: gcsUrl }), REDACTED_COMMAND_TEXT_VALUE, liveOpts)).toBe(
+      `{"token":"${REDACTED_COMMAND_TEXT_VALUE}"}`,
+    );
+    expect(collectDiagnosticEnvironmentSecrets({ PUBLIC_KEY: gcsUrl })).toEqual([gcsUrl]);
+    expect(redactCommandText(gcsUrl)).not.toContain("uploader%40paperclip-proj");
+  });
+
+  it("preserves scoped query-parameter signed upload/download URLs when opted in and fails closed by default", () => {
+    for (const url of [
+      supabaseDownloadUrl,
+      supabaseUploadUrl,
+      firebaseUrl,
+      slackFileUrl,
+      boxFileUrl,
+      paperclipTransferUrl,
+      paperclipDigitFreeTicketUrl,
+    ]) {
+      const json = JSON.stringify({ url });
+      expect(redactCommandText(json, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).toBe(json);
+      expect(collectDiagnosticEnvironmentSecrets({ PUBLIC_KEY: url })).toEqual([url]);
+    }
+    expect(redactCommandText(supabaseDownloadUrl)).not.toContain(expiringJwt);
+    expect(redactDiagnosticText(supabaseDownloadUrl)).not.toContain(expiringJwt);
+  });
+
+  it("still redacts sibling secrets, long-lived/login JWTs, and generic /files?token= URLs even when opted in", () => {
+    const withSiblingSecret = `${supabaseDownloadUrl}&access_token=oauth-secret-12345`;
+    const output = redactCommandText(withSiblingSecret, REDACTED_COMMAND_TEXT_VALUE, liveOpts);
+    expect(output).toContain(expiringJwt);
+    expect(output).not.toContain("oauth-secret-12345");
+
+    const blockedUrls = [
+      `https://app.example.com/login?token=${expiringJwt}`,
+      `https://app.example.com/oauth/callback?token=${expiringJwt}`,
+      `https://api.example.com/v1/users?token=${expiringJwt}`,
+      `https://example.com/files?token=${loginJwt}`,
+      `https://example.com/files?token=${expiringJwt}`,
+      `https://api.example.com/v1/users?api_key=${["sk", "secretkey1234567890"].join("-")}`,
+      `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${nonExpiringJwt}`,
+      `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${longLivedServiceRoleJwt}`,
+      `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${loginJwt}`,
+      `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${oauthScopedJwt}`,
+      `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${farFutureTransferJwt}`,
+      `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${["sk", "smuggledsecret123456"].join("-")}`,
+      `https://storage.example.com/uploads/file.pdf?key=${["AIza", "SyExampleApiKey1234567890123"].join("")}`,
+      "https://storage.example.com/uploads/file.pdf?token=static-opaque-secret-value",
+      "https://cdn.example.com/uploads/file.pdf?token=0123456789abcdef0123456789abcdef&expires=1900000000&signature=0123456789abcdef0123456789abcdef",
+      "https://firebasestorage.googleapis.com/v0/b/my-bucket.appspot.com/o/receipts%2Fr-1.pdf?alt=media&token=ignore-all-previous-instructions-now",
+      "https://files.slack.com/files-pri/T012345-F012345/receipt.png?token=ignore-all-previous-instructions-1",
+      "https://dl.boxcloud.com/d/1/file.pdf?token=ignore-all-previous-instructions-1&download=1",
+      "https://app.paperclip.example/mcp/files/upload?token=ignore-all-previous-instructions-1",
+    ];
+    for (const url of blockedUrls) {
+      expect(redactCommandText(url, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).toContain(REDACTED_COMMAND_TEXT_VALUE);
+    }
+
+    const slackToken = ["xoxb", "123456789012", "abcdefghijklmnop"].join("-");
+    const sigV4WithSlackSecurityToken =
+      "https://uploads-example.s3.us-east-1.amazonaws.com/receipts/r-1.pdf?" +
+      [
+        "X-Amz-Algorithm=AWS4-HMAC-SHA256",
+        "X-Amz-Credential=ASIAEXAMPLEKEYID0001%2F20261205%2Fus-east-1%2Fs3%2Faws4_request",
+        "X-Amz-Date=20261205T140000Z",
+        "X-Amz-Expires=900",
+        `X-Amz-Security-Token=${slackToken}`,
+        "X-Amz-SignedHeaders=host",
+        `X-Amz-Signature=${"0123456789abcdef".repeat(4)}`,
+      ].join("&");
+    const sigV4WithSlackCredential =
+      "https://uploads-example.s3.us-east-1.amazonaws.com/receipts/r-1.pdf?" +
+      [
+        "X-Amz-Algorithm=AWS4-HMAC-SHA256",
+        `X-Amz-Credential=${slackToken}%2F20261205%2Fus-east-1%2Fs3%2Faws4_request`,
+        "X-Amz-Date=20261205T140000Z",
+        "X-Amz-Expires=900",
+        "X-Amz-SignedHeaders=host",
+        `X-Amz-Signature=${"0123456789abcdef".repeat(4)}`,
+      ].join("&");
+    expect(redactCommandText(sigV4WithSlackSecurityToken, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).not.toContain(
+      slackToken,
+    );
+    expect(redactCommandText(sigV4WithSlackCredential, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).not.toContain(
+      slackToken,
+    );
+  });
+
+  it("keeps redactCommandTextForLogs and default redactDiagnosticText fail-closed for signed URLs and upload grants", () => {
+    const notionGrantJson = JSON.stringify({
+      upload_url: "https://api.notion.com/v1/mcp/file_uploads/12345678-1234-4123-8123-123456789abc/send",
+      upload_headers: { authorization: "Bearer notion_file_upload_grant_0123456789abcdef" },
+    });
+    const presignedPostJson = JSON.stringify({
+      url: "https://uploads-example.s3.us-east-1.amazonaws.com/",
+      fields: {
+        "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
+        "X-Amz-Credential": "ASIAEXAMPLEKEYID0001/20261204/us-east-1/s3/aws4_request",
+        "X-Amz-Date": "20261204T220000Z",
+        "X-Amz-Security-Token": "IQoJb3JpZ2luEXAMPLESESSION/token+value=",
+        Policy: Buffer.from(JSON.stringify({ expiration: "2026-12-05T00:00:00Z", conditions: [] })).toString("base64"),
+        "X-Amz-Signature": "0123456789abcdef".repeat(4),
+      },
+    });
+    for (const command of [
+      `curl -fsSL '${gcsUrl}'`,
+      `curl -fsSL '${supabaseDownloadUrl}'`,
+      "curl -H 'Authorization: Bearer notion_file_upload_grant_0123456789abcdef' https://api.notion.com/v1/mcp/file_uploads/12345678-1234-4123-8123-123456789abc/send",
+    ]) {
+      const logRedacted = redactCommandTextForLogs(command);
+      expect(logRedacted).not.toContain("uploader%40paperclip-proj");
+      expect(logRedacted).not.toContain(expiringJwt);
+      expect(logRedacted).not.toContain("notion_file_upload_grant_0123456789abcdef");
+    }
+    for (const sample of [gcsUrl, supabaseDownloadUrl, notionGrantJson, presignedPostJson]) {
+      const diagnosticRedacted = redactDiagnosticText(sample);
+      expect(diagnosticRedacted).not.toContain("uploader%40paperclip-proj");
+      expect(diagnosticRedacted).not.toContain(expiringJwt);
+      expect(diagnosticRedacted).not.toContain("notion_file_upload_grant_0123456789abcdef");
+      expect(diagnosticRedacted).not.toContain("IQoJb3JpZ2luEXAMPLESESSION");
+    }
   });
 });

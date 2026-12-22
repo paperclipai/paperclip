@@ -29,7 +29,12 @@ export async function createNativeGitHubAccess(input: {
   resolveCredentials: (binding: Binding) => Promise<unknown>;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   launcherKey?: string;
-}, startBridge = startAdapterExecutionTargetPaperclipBridge) {
+}, startBridge = startAdapterExecutionTargetPaperclipBridge, deps: {
+  prepareLaunchers?: typeof prepareGitHubOperationLaunchers;
+  runProcess?: typeof runAdapterExecutionTargetProcess;
+} = {}) {
+  const prepareLaunchers = deps.prepareLaunchers ?? prepareGitHubOperationLaunchers;
+  const runProcess = deps.runProcess ?? runAdapterExecutionTargetProcess;
   const duplexRequested = adapterExecutionTargetEnablesSandboxDuplexBridge(input.target);
   const token = randomBytes(32).toString("hex");
   const location = { runId: `native-session-${randomUUID()}`, target: input.target };
@@ -115,7 +120,22 @@ export async function createNativeGitHubAccess(input: {
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("GitHub broker did not listen");
     const url = `http://127.0.0.1:${address.port}`;
-    const startVerifiedBridge = async (enableSandboxDuplexBridge: boolean) => {
+    const stageLaunchers = (broker: { url: string; token: string }) => {
+      launcherOwners.set(launcherDirectory, launcherOwner);
+      return prepareLaunchers({
+        ...launcherLocation, cwd: input.cwd, ...(input.target?.kind === "remote" ? { broker } : {}),
+        env: {
+          ...githubBrokerEnvironment({ PATH: input.env.PATH }, broker),
+          // Never retain an old run's bridge authentication override.
+          PAPERCLIP_GITHUB_BRIDGE_TOKEN: broker.token,
+        },
+      });
+    };
+    const startVerifiedBridge = async (enableSandboxDuplexBridge: boolean): Promise<{
+      bridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>>;
+      env: Record<string, string> | null;
+      launcherError?: unknown;
+    }> => {
       bridge = await startBridge({
         ...location,
         runtimeRootDir: input.target?.kind === "remote"
@@ -131,12 +151,19 @@ export async function createNativeGitHubAccess(input: {
       if (input.target?.kind === "remote" && !bridge) {
         throw new Error("GitHub session requires a remote callback bridge");
       }
-      if (!bridge) return null;
+      if (!bridge) return { bridge: null, env: null };
       // A gateway greeting does not prove that HTTP/2 can carry a request.
-      // Probe from the execution target before publishing its endpoint. No run
-      // is active yet, so this checks transport/authentication without acquiring
-      // a GitHub credential or performing any provider operation.
-      const probe = await runAdapterExecutionTargetProcess(location.runId, input.target, "node", ["-e", `
+      // Probe from the execution target in parallel with launcher staging
+      // before publishing the endpoint. No run is active yet, so this checks
+      // transport/authentication without acquiring a GitHub credential, and
+      // Promise.allSettled ensures launcher staging drains before any retry
+      // or anonymous overwrite.
+      const candidateBroker = {
+        url: bridge.env.PAPERCLIP_API_URL ?? url,
+        token: bridge.env.PAPERCLIP_API_KEY ?? token,
+      };
+      const [probeResult, launchersResult] = await Promise.allSettled([
+        runProcess(location.runId, input.target, "node", ["-e", `
         (async () => {
           const response = await fetch(process.env.PAPERCLIP_API_URL + '/runtime-tools/github/credentials', {
             method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
@@ -146,46 +173,56 @@ export async function createNativeGitHubAccess(input: {
           const body = await response.json();
           if (response.status !== 403 || body.error !== 'No active GitHub run') process.exitCode = 1;
         })().catch(() => { process.exitCode = 1; });
-      `], { cwd: input.cwd, env: bridge.env, timeoutSec: 15, graceSec: 1, onLog: async () => {} });
-      if (probe.exitCode !== 0 || probe.timedOut || bridge.readRunDisposition?.().failed) {
+      `], { cwd: input.cwd, env: bridge.env, timeoutSec: 15, graceSec: 1, onLog: async () => {} }),
+        stageLaunchers(candidateBroker),
+      ]);
+      const probeOk = probeResult.status === "fulfilled"
+        && probeResult.value.exitCode === 0
+        && !probeResult.value.timedOut
+        && !bridge.readRunDisposition?.().failed;
+      if (!probeOk) {
         throw new Error("GitHub session transport verification failed");
       }
-      return bridge;
+      if (launchersResult.status === "rejected") {
+        return { bridge, env: null, launcherError: launchersResult.reason };
+      }
+      return { bridge, env: launchersResult.value };
     };
+    let stagedEnv: Record<string, string> | null = null;
+    let launcherError: unknown = undefined;
+    const currentBridge = () => bridge;
     try {
+      let verified: Awaited<ReturnType<typeof startVerifiedBridge>>;
       try {
-        bridge = await startVerifiedBridge(duplexRequested);
+        verified = await startVerifiedBridge(duplexRequested);
       } catch (error) {
-        if (!duplexRequested || bridge?.env.PAPERCLIP_API_BRIDGE_MODE !== "http2_v1") throw error;
+        if (!duplexRequested || currentBridge()?.env.PAPERCLIP_API_BRIDGE_MODE !== "http2_v1") throw error;
         // Only the inactive readiness probe can have crossed this bridge.
         // Replacing it cannot replay an agent command or change its identity.
         await stopBridge();
         await input.onLog?.("stderr", "[paperclip] GitHub HTTP/2 startup check failed; retrying with the file bridge.\n").catch(() => undefined);
-        bridge = await startVerifiedBridge(false);
+        verified = await startVerifiedBridge(false);
       }
+      bridge = verified.bridge;
+      stagedEnv = verified.env;
+      launcherError = verified.launcherError;
     } catch {
       // GitHub remains optional. Stage anonymous wrappers for this session;
       // the supervisor retries transport setup on the next run.
       ready = false;
+      stagedEnv = null;
       // Stop an unverified transport now, including its remote queue polling.
       // Retain ownership if cleanup throws so the outer teardown can retry it.
       await stopBridge();
       await new Promise<void>(resolve => server.close(() => resolve()));
       await input.onLog?.("stderr", "[paperclip] GitHub runtime transport unavailable; continuing without managed GitHub access.\n").catch(() => undefined);
     }
+    if (launcherError !== undefined) throw launcherError;
     const broker = {
       url: ready ? bridge?.env.PAPERCLIP_API_URL ?? url : "",
       token: ready ? bridge?.env.PAPERCLIP_API_KEY ?? token : "",
     };
-    launcherOwners.set(launcherDirectory, launcherOwner);
-    const env = await prepareGitHubOperationLaunchers({
-      ...launcherLocation, cwd: input.cwd, ...(input.target?.kind === "remote" ? { broker } : {}),
-      env: {
-        ...githubBrokerEnvironment({ PATH: input.env.PATH }, broker),
-        // Never retain an old run's bridge authentication override.
-        PAPERCLIP_GITHUB_BRIDGE_TOKEN: broker.token,
-      },
-    });
+    const env = stagedEnv ?? await stageLaunchers(broker);
     return {
       env,
       get ready() { return ready && !stopped && bridge?.readRunDisposition?.().failed !== true; },

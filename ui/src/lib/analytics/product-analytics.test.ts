@@ -3,12 +3,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BrowserAnalyticsConfig } from "@paperclipai/shared";
 import {
+  areFeatureFlagsLoaded,
   buildPostHogInitOptions,
   cancelPendingProductAnalytics,
+  captureProductAnalyticsEvent,
+  getFeatureFlag,
+  getFeatureFlagPayload,
+  hasProductAnalyticsClient,
+  PRODUCT_ANALYTICS_CLIENT_EVENT,
+  REFRESH_SESSION_REPLAY_EVENT,
+  refreshSessionReplay,
   resetProductAnalyticsForTest,
+  resetProductAnalyticsIdentity,
   scrubCapturedEvent,
   setProductAnalyticsUser,
   startProductAnalytics,
+  type FeatureFlagValue,
   type ProductAnalyticsClient,
 } from "./product-analytics";
 
@@ -119,6 +129,42 @@ describe("product analytics", () => {
     expect(client.identify).toHaveBeenLastCalledWith("user-2", {});
   });
 
+  it("binds queued first displays to the original identity and honors consent and reload receipts", async () => {
+    const capture = vi.fn();
+    const optedOut = vi.fn(() => false);
+    Object.assign(client, { capture, has_opted_out_capturing: optedOut });
+    const scope = { userId: "owner", onceKey: "fixture:first-display" };
+    const send = () => captureProductAnalyticsEvent("display", {}, scope);
+    const start = async (userId: string) => {
+      setProductAnalyticsUser({ id: userId, email: null, name: null });
+      startProductAnalytics(config, { load, schedule });
+      scheduled!();
+      await flush();
+    };
+    try {
+      send();
+      await start("other");
+      expect(capture).not.toHaveBeenCalled();
+      setProductAnalyticsUser({ id: "owner", email: null, name: null });
+      localStorage.setItem("paperclip.analyticsConsent", "denied");
+      send();
+      localStorage.removeItem("paperclip.analyticsConsent");
+      optedOut.mockReturnValue(true);
+      send();
+      expect(capture).not.toHaveBeenCalled();
+      optedOut.mockReturnValue(false);
+      send();
+      send();
+      resetProductAnalyticsForTest();
+      await start("owner");
+      send();
+      expect(capture).toHaveBeenCalledTimes(1);
+    } finally {
+      localStorage.removeItem(scope.onceKey);
+      localStorage.removeItem("paperclip.analyticsConsent");
+    }
+  });
+
   it("does not reset an anonymous visitor", async () => {
     startProductAnalytics(config, { load, schedule });
     scheduled!();
@@ -132,6 +178,9 @@ describe("product analytics", () => {
     expect(options).toMatchObject({
       api_host: "/_ph",
       ui_host: "https://us.posthog.com",
+      persistence: "localStorage",
+      cross_subdomain_cookie: false,
+      secure_cookie: true,
       person_profiles: "identified_only",
       capture_pageview: "history_change",
       capture_pageleave: true,
@@ -246,5 +295,153 @@ describe("product analytics", () => {
         initial_onboarding_variant: "free_inference_1",
       },
     );
+  });
+
+  it("reads feature flags and payloads once onFeatureFlags fires and returns undefined when uninitialized", async () => {
+    let onFlags: ((keys: string[], variants: Record<string, FeatureFlagValue>) => void) | null = null;
+    const getFlag = vi.fn((key: string) => (key === "board-exp" ? "v2" : undefined));
+    const getPayload = vi.fn((key: string) => (key === "board-exp" ? { label: "New" } : undefined));
+    Object.assign(client, {
+      onFeatureFlags: (cb: (keys: string[], variants: Record<string, FeatureFlagValue>) => void) => {
+        onFlags = cb;
+      },
+      getFeatureFlag: getFlag,
+      getFeatureFlagPayload: getPayload,
+    });
+
+    expect(areFeatureFlagsLoaded()).toBe(false);
+    expect(getFeatureFlag("board-exp")).toBeUndefined();
+
+    startProductAnalytics(config, { load, schedule });
+    scheduled!();
+    await flush();
+    expect(areFeatureFlagsLoaded()).toBe(false);
+
+    onFlags!(["board-exp"], { "board-exp": "v2" });
+    expect(areFeatureFlagsLoaded()).toBe(true);
+    expect(getFeatureFlag("board-exp", { sendEvent: false })).toBe("v2");
+    expect(getFlag).toHaveBeenCalledWith("board-exp", { send_event: false });
+    expect(getFeatureFlagPayload("board-exp")).toEqual({ label: "New" });
+  });
+
+  it("restarts active session recording and notifies plugin-analytics on refreshSessionReplay", async () => {
+    const events: string[] = [];
+    const onRefresh = (event: Event) => events.push(event.type);
+    window.addEventListener(REFRESH_SESSION_REPLAY_EVENT, onRefresh);
+    try {
+      // Dispatches the refresh custom event even when Core analytics is inactive
+      // (Cloud Phase 2/3 plugin-analytics owns the PostHog client).
+      refreshSessionReplay();
+      expect(events).toEqual(["paperclip:refresh-session-replay"]);
+
+      const stopSessionRecording = vi.fn();
+      const startSessionRecording = vi.fn();
+      Object.assign(client, { stopSessionRecording, startSessionRecording });
+      startProductAnalytics(config, { load, schedule });
+      scheduled!();
+      await flush();
+
+      refreshSessionReplay();
+      expect(stopSessionRecording).toHaveBeenCalledTimes(1);
+      expect(startSessionRecording).toHaveBeenCalledTimes(1);
+      expect(events).toEqual([
+        "paperclip:refresh-session-replay",
+        "paperclip:refresh-session-replay",
+      ]);
+
+      // A throwing window listener on the refresh event is isolated so Core recording still restarts.
+      const faultyWindowListener = () => {
+        throw new Error("plugin window listener boom");
+      };
+      vi.spyOn(window, "dispatchEvent").mockImplementationOnce(() => {
+        faultyWindowListener();
+        return true;
+      });
+      expect(() => refreshSessionReplay()).not.toThrow();
+      expect(stopSessionRecording).toHaveBeenCalledTimes(2);
+      expect(startSessionRecording).toHaveBeenCalledTimes(2);
+    } finally {
+      window.removeEventListener(REFRESH_SESSION_REPLAY_EVENT, onRefresh);
+    }
+  });
+
+  it("bridges queued events, live events, feature flags, and identity reset to an external analytics plugin client", () => {
+    let onFlags: ((keys: string[], variants: Record<string, FeatureFlagValue>) => void) | null = null;
+    const unsubscribeFlags = vi.fn();
+    const externalCapture = vi.fn();
+    const externalReset = vi.fn();
+    const externalGetFlag = vi.fn((key: string) => (key === "plugin-exp" ? "variant-a" : undefined));
+    const externalGetPayload = vi.fn((key: string) => (key === "plugin-exp" ? { step: 2 } : undefined));
+
+    captureProductAnalyticsEvent("skills_surface.viewed", { tab: "installed" });
+    expect(externalCapture).not.toHaveBeenCalled();
+    expect(hasProductAnalyticsClient()).toBe(false);
+
+    window.dispatchEvent(
+      new CustomEvent(PRODUCT_ANALYTICS_CLIENT_EVENT, {
+        detail: {
+          userId: "paperclip-id:u1",
+          client: {
+            capture: externalCapture,
+            reset: externalReset,
+            getFeatureFlag: externalGetFlag,
+            getFeatureFlagPayload: externalGetPayload,
+            onFeatureFlags: (cb: (keys: string[], variants: Record<string, FeatureFlagValue>) => void) => {
+              onFlags = cb;
+              return unsubscribeFlags;
+            },
+          },
+        },
+      }),
+    );
+
+    expect(hasProductAnalyticsClient()).toBe(true);
+
+    expect(externalCapture).toHaveBeenCalledTimes(1);
+    expect(externalCapture).toHaveBeenCalledWith(
+      "skills_surface.viewed",
+      { tab: "installed" },
+      expect.objectContaining({ timestamp: expect.any(Date) }),
+    );
+
+    captureProductAnalyticsEvent("plugin_request_submitted", { source: "apps" });
+    expect(externalCapture).toHaveBeenCalledTimes(2);
+    expect(externalCapture).toHaveBeenLastCalledWith(
+      "plugin_request_submitted",
+      { source: "apps" },
+      expect.objectContaining({ timestamp: expect.any(Date) }),
+    );
+
+    expect(areFeatureFlagsLoaded()).toBe(false);
+    onFlags!(["plugin-exp"], { "plugin-exp": "variant-a" });
+    expect(areFeatureFlagsLoaded()).toBe(true);
+    expect(getFeatureFlag("plugin-exp", { sendEvent: false })).toBe("variant-a");
+    expect(getFeatureFlagPayload("plugin-exp")).toEqual({ step: 2 });
+
+    resetProductAnalyticsIdentity();
+    expect(externalReset).toHaveBeenCalledTimes(1);
+    expect(areFeatureFlagsLoaded()).toBe(false);
+
+    const anonymousCapture = vi.fn();
+    window.dispatchEvent(
+      new CustomEvent(PRODUCT_ANALYTICS_CLIENT_EVENT, {
+        detail: { userId: "paperclip-id:u1", client: { capture: externalCapture } },
+      }),
+    );
+    window.dispatchEvent(
+      new CustomEvent(PRODUCT_ANALYTICS_CLIENT_EVENT, {
+        detail: { client: { capture: anonymousCapture } },
+      }),
+    );
+    captureProductAnalyticsEvent(
+      "scoped_event",
+      { tab: "home" },
+      { userId: "paperclip-id:u1", onceKey: "scoped-anon-check" },
+    );
+    expect(anonymousCapture).not.toHaveBeenCalled();
+
+    window.dispatchEvent(new CustomEvent(PRODUCT_ANALYTICS_CLIENT_EVENT, { detail: null }));
+    expect(unsubscribeFlags).toHaveBeenCalledTimes(1);
+    expect(hasProductAnalyticsClient()).toBe(false);
   });
 });

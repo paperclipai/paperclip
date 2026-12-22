@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "slug": "unsplash",
+  "name": "Unsplash",
+  "description": "Search high-resolution stock photos, curated collections, editorial feeds, topics, and photographer portfolios with Unsplash from your Paperclip agents.",
+  "categories": [
+    "content",
+    "productivity"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/unsplash.png",
+    "darkLogoUrl": "/brands/apps/unsplash-dark.png"
+  },
+  "urlPatterns": [
+    "https://unsplash.com/*",
+    "https://api.unsplash.com/*"
+  ],
+  "docsUrl": "https://unsplash.com/documentation",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "unsplash_get_photo",
+      "unsplash_get_random_photo",
+      "unsplash_get_user_photos",
+      "unsplash_list_photos",
+      "unsplash_list_topics",
+      "unsplash_search_collections",
+      "unsplash_search_photos"
+    ]
+  },
+  "agentInstructions": {
+    "id": "unsplash-default-v1",
+    "version": 1,
+    "text": "When working with Unsplash:\n- Include photographer attribution (name, profile link, and Unsplash link) whenever presenting or embedding Unsplash photos, per Unsplash API guidelines.\n- Use small page sizes and specific orientation or color filters to stay within Demo or Production hourly rate limits.\n- Prefer the `regular` or `small` image URL for previews and web layouts unless full-resolution output is explicitly needed."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Unsplash",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Unsplash's REST API with an Access Key from your Unsplash Developers dashboard.",
+      "defaults": {
+        "serverUrl": "https://api.unsplash.com"
+      },
+      "guidanceMd": "Create or open an application in the [Unsplash Developers Dashboard](https://unsplash.com/oauth/applications) and copy its **Access Key**. Paperclip stores the key in its encrypted vault and authenticates against `https://api.unsplash.com`.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Unsplash Access Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Your Unsplash Access Key",
+          "secret": true,
+          "helperMd": "Copy the Access Key from your Unsplash application under Your Apps."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://unsplash.com/oauth/applications",
+        "docs": "https://unsplash.com/documentation"
+      }
+    }
+  ]
+}

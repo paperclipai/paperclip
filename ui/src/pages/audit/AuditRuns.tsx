@@ -1,14 +1,16 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { HeartbeatRun, RoutineRunSummary } from "@paperclipai/shared";
 import { Activity, CircleDotDashed } from "lucide-react";
-import { agentsApi } from "@/api/agents";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { routinesApi } from "@/api/routines";
 import { EmptyState } from "@/components/EmptyState";
-import { QueryErrorState, useQueryView, type QueryViewState } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView, type QueryViewState } from "@/components/QueryView";
 import { StatusBadge } from "@/components/StatusBadge";
 import { Button } from "@/components/ui/button";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { formatRunDuration, invocationSourceLabel, readableSource, runInvocationSource } from "@/lib/heartbeat-runs";
 import {
   Select,
   SelectContent,
@@ -18,29 +20,19 @@ import {
 } from "@/components/ui/select";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useSearchParams } from "@/lib/router";
-import { relativeTime } from "@/lib/utils";
+import { issueUrl, relativeTime } from "@/lib/utils";
+import { AgentScopedRuns } from "./AgentScopedRuns";
 
 const ALL = "__all";
-const RUN_LIMIT = 200;
+const RUN_PAGE_SIZE = 50;
+const MAX_RUN_LIMIT = 200;
+const ROUTINE_RUN_MAX_LIMIT = 200;
+const RUNS_STALE_TIME_MS = 30_000;
 
 function runSummary(run: HeartbeatRun) {
   const result = run.resultJson as { summary?: unknown; result?: unknown } | null;
   const value = result?.summary ?? result?.result ?? run.error;
   return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function runDuration(run: HeartbeatRun) {
-  const start = run.startedAt ? new Date(run.startedAt).getTime() : null;
-  const end = run.finishedAt ? new Date(run.finishedAt).getTime() : null;
-  if (start == null || end == null || !Number.isFinite(start) || !Number.isFinite(end)) return null;
-  const seconds = Math.max(0, Math.round((end - start) / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  return `${minutes}m ${seconds % 60}s`;
-}
-
-function readableSource(source: string) {
-  return source.replaceAll("_", " ");
 }
 
 function routineRunTitle(run: RoutineRunSummary) {
@@ -50,9 +42,17 @@ function routineRunTitle(run: RoutineRunSummary) {
 function RoutineScopedRuns({
   runs,
   view,
+  canLoadMore,
+  loadingMore,
+  disableLoadMore,
+  onLoadMore,
 }: {
   runs: RoutineRunSummary[];
   view: QueryViewState<RoutineRunSummary[]>;
+  canLoadMore: boolean;
+  loadingMore: boolean;
+  disableLoadMore: boolean;
+  onLoadMore: () => void;
 }) {
   // A loaded list stays on screen through a failed refetch; an outage before
   // the first load reads as loading, and only a real failure shows copy.
@@ -112,7 +112,7 @@ function RoutineScopedRuns({
           return (
             <li key={run.id}>
               {run.linkedIssue ? (
-                <Link to={`/issues/${run.linkedIssue.identifier ?? run.linkedIssue.id}`} className={rowClassName}>
+                <Link to={issueUrl(run.linkedIssue)} className={rowClassName}>
                   {content}
                 </Link>
               ) : (
@@ -122,7 +122,21 @@ function RoutineScopedRuns({
           );
         })}
       </ul>
-      <p className="text-xs text-muted-foreground">Showing the {RUN_LIMIT} most recent routine runs.</p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-xs text-muted-foreground">
+          Showing {runs.length} most recent routine {runs.length === 1 ? "run" : "runs"}.
+        </p>
+        {canLoadMore ? (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={onLoadMore}
+            disabled={disableLoadMore}
+          >
+            {loadingMore ? "Loading more…" : "Load more"}
+          </Button>
+        ) : null}
+      </div>
     </div>
   );
 }
@@ -140,41 +154,87 @@ export function AuditRuns({
   hideHeader?: boolean;
 }) {
   const [searchParams, setSearchParams] = useSearchParams();
+  const [routineLimitState, setRoutineLimitState] = useState<{
+    routineId: string | undefined;
+    limit: number;
+  }>({
+    routineId,
+    limit: RUN_PAGE_SIZE,
+  });
+  const routineLimit =
+    routineLimitState.routineId === routineId ? routineLimitState.limit : RUN_PAGE_SIZE;
+
   const agentId = lockedAgentId ?? searchParams.get("agentId") ?? ALL;
   const status = searchParams.get("runStatus") ?? ALL;
+  const runScopeKey = `${companyId}:${agentId}`;
+  const [runLimitState, setRunLimitState] = useState<{ scopeKey: string; limit: number }>({
+    scopeKey: runScopeKey,
+    limit: RUN_PAGE_SIZE,
+  });
+  const runLimit = runLimitState.scopeKey === runScopeKey ? runLimitState.limit : RUN_PAGE_SIZE;
   const agents = useQuery({
-    queryKey: queryKeys.agents.list(companyId),
-    queryFn: () => agentsApi.list(companyId),
-    enabled: !routineId,
+    ...companyAgentsQuery(companyId),
+    enabled: Boolean(companyId) && !routineId && !lockedAgentId,
   });
   const runs = useQuery({
-    queryKey: queryKeys.audit.runs(companyId, agentId === ALL ? null : agentId),
-    queryFn: () =>
-      heartbeatsApi.list(companyId, agentId === ALL ? undefined : agentId, RUN_LIMIT, {
+    queryKey: [...queryKeys.audit.runs(companyId, agentId === ALL ? null : agentId), runLimit],
+    queryFn: ({ signal }) =>
+      heartbeatsApi.list(companyId, agentId === ALL ? undefined : agentId, runLimit, {
         summary: true,
+        signal,
       }),
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[1] === companyId &&
+      previousQuery?.queryKey[3] === (agentId === ALL ? "__all" : agentId)
+        ? previousData
+        : undefined,
+    staleTime: RUNS_STALE_TIME_MS,
     refetchInterval: 15_000,
-    enabled: !routineId,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: false,
+    enabled: Boolean(companyId) && !routineId,
   });
   const routineRuns = useQuery({
-    queryKey: [...queryKeys.routines.runs(routineId ?? ""), "audit"],
-    queryFn: () => routinesApi.listRuns(routineId!, RUN_LIMIT),
+    queryKey: [...queryKeys.routines.runs(routineId ?? ""), "audit", routineLimit],
+    queryFn: ({ signal }) => routinesApi.listRuns(routineId!, routineLimit, { signal }),
     enabled: Boolean(routineId),
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[2] === (routineId ?? "") ? previousData : undefined,
+    staleTime: RUNS_STALE_TIME_MS,
     refetchInterval: 15_000,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: false,
   });
   const runsView = useQueryView(runs);
   const routineRunsView = useQueryView(routineRuns);
+  const activeRunsView = routineId ? routineRunsView : runsView;
+  usePageContentReady(isQueryViewSettled(activeRunsView.kind), null, {
+    enabled: Boolean(routineId || companyId),
+  });
+  const loadedRuns = runs.data ?? [];
+  const loadingMoreRuns = runs.isFetching && runs.isPlaceholderData;
+  const hasMoreRuns = loadedRuns.length >= runLimit && runLimit < MAX_RUN_LIMIT;
+  const loadMoreRuns = () => {
+    if (runs.isFetching) return;
+    setRunLimitState((current) => ({
+      scopeKey: runScopeKey,
+      limit: Math.min(
+        MAX_RUN_LIMIT,
+        (current.scopeKey === runScopeKey ? current.limit : RUN_PAGE_SIZE) + RUN_PAGE_SIZE,
+      ),
+    }));
+  };
   const agentById = useMemo(
     () => new Map((agents.data ?? []).map((agent) => [agent.id, agent])),
     [agents.data],
   );
   const statuses = useMemo(
-    () => Array.from(new Set((runs.data ?? []).map((run) => run.status))).sort(),
-    [runs.data],
+    () => Array.from(new Set(loadedRuns.map((run) => run.status))).sort(),
+    [loadedRuns],
   );
   const visibleRuns = useMemo(
-    () => (runs.data ?? []).filter((run) => status === ALL || run.status === status),
-    [runs.data, status],
+    () => loadedRuns.filter((run) => status === ALL || run.status === status),
+    [loadedRuns, status],
   );
 
   const updateFilter = (key: "agentId" | "runStatus", value: string) => {
@@ -202,10 +262,24 @@ export function AuditRuns({
   };
 
   if (routineId) {
+    const routineRunItems = routineRuns.data ?? [];
     return (
       <RoutineScopedRuns
-        runs={routineRuns.data ?? []}
+        runs={routineRunItems}
         view={routineRunsView}
+        canLoadMore={routineRunItems.length >= routineLimit && routineLimit < ROUTINE_RUN_MAX_LIMIT}
+        loadingMore={routineRuns.isFetching && routineRuns.isPlaceholderData}
+        disableLoadMore={routineRuns.isFetching}
+        onLoadMore={() => {
+          if (routineRuns.isFetching) return;
+          setRoutineLimitState((current) => ({
+            routineId,
+            limit: Math.min(
+              ROUTINE_RUN_MAX_LIMIT,
+              (current.routineId === routineId ? current.limit : RUN_PAGE_SIZE) + RUN_PAGE_SIZE,
+            ),
+          }));
+        }}
       />
     );
   }
@@ -278,12 +352,15 @@ export function AuditRuns({
           icon={agentId !== ALL || status !== ALL ? CircleDotDashed : Activity}
           message={agentId !== ALL || status !== ALL ? "No runs match these filters." : "No runs yet."}
         />
+      ) : lockedAgentId ? (
+        <AgentScopedRuns companyId={companyId} runs={visibleRuns} />
       ) : (
         <ul className="divide-y divide-border border-y border-border" aria-label="Recent runs">
           {visibleRuns.map((run) => {
             const agent = agentById.get(run.agentId);
             const summary = runSummary(run);
-            const duration = runDuration(run);
+            const sourceLabel = invocationSourceLabel(runInvocationSource(run));
+            const duration = formatRunDuration(run);
             return (
               <li key={run.id}>
                 <Link
@@ -301,11 +378,11 @@ export function AuditRuns({
                       <StatusBadge status={run.status} />
                     </div>
                     <p className="mt-1 truncate text-sm text-muted-foreground">
-                      {summary ?? `${readableSource(run.invocationSource)} run`}
+                      {summary ?? `${sourceLabel} run`}
                     </p>
                   </div>
                   <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground sm:justify-end">
-                    <span className="capitalize">{readableSource(run.invocationSource)}</span>
+                    <span>{sourceLabel}</span>
                     {duration ? <span>{duration}</span> : null}
                     <time dateTime={new Date(run.createdAt).toISOString()}>
                       {relativeTime(run.createdAt)}
@@ -318,7 +395,25 @@ export function AuditRuns({
         </ul>
       )}
 
-      <p className="text-xs text-muted-foreground">Showing the {RUN_LIMIT} most recent runs.</p>
+      {runsView.kind === "ready" || runsView.kind === "stale" ? (
+        loadedRuns.length > 0 ? (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs text-muted-foreground">
+              Showing {loadedRuns.length} most recent {loadedRuns.length === 1 ? "run" : "runs"}.
+            </p>
+            {hasMoreRuns ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={loadMoreRuns}
+                disabled={runs.isFetching}
+              >
+                {loadingMoreRuns ? "Loading more…" : "Load more"}
+              </Button>
+            ) : null}
+          </div>
+        ) : null
+      ) : null}
     </div>
   );
 }

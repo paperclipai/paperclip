@@ -12,14 +12,20 @@ import type { SlackFormProtocol } from "./form-owner.js";
 import { resolveSlackCloudSigningSecret } from "./cloud-signing-secret.js";
 
 export function createSlackFormDeliveryOwner(db: Db, options: {
-  connector(): unknown; protocol: SlackFormProtocol;
+  connector(companyId?: string): unknown | Promise<unknown>; protocol: SlackFormProtocol;
   withCredentialMutationLease: ReturnType<typeof chatCredentialMutationLease>;
   resolveCredentials: ReturnType<typeof createChatCredentials>["resolveCredentials"];
   webhookUrl(publicId: string): string;
   handleWebhook(publicId: string, request: Request, generation: number, acceptedAt: number): Promise<Response>;
 }) {
   return async (event: SlackCloudEvent): Promise<void> => {
-    const identity = slackFormConnectorIdentity(options.connector());
+    const rawPacket = event.payload.slackFormOpen;
+    const rawOp = rawPacket && typeof rawPacket === "object" && !Array.isArray(rawPacket) ? Reflect.get(rawPacket, "operation") : undefined;
+    const rawBinding = rawOp && typeof rawOp === "object" && !Array.isArray(rawOp) ? Reflect.get(rawOp, "binding") : undefined;
+    const hintedCompanyId = rawBinding && typeof rawBinding === "object" && !Array.isArray(rawBinding) && typeof Reflect.get(rawBinding, "companyId") === "string"
+      ? (Reflect.get(rawBinding, "companyId") as string)
+      : undefined;
+    const identity = slackFormConnectorIdentity(await options.connector(hintedCompanyId));
     if (!identity) throw new SlackCloudReceiptError("form_connector_identity_unavailable", "attention");
     const packet = event.payload.slackFormOpen;
     if (!packet || typeof packet !== "object" || Array.isArray(packet)) throw new SlackCloudReceiptError("form_receipt_invalid", "invalid");

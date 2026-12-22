@@ -63,7 +63,7 @@ unknown optional property. Existing runner binaries ignore the optional flag
 and do not provide observation; absence of an event does not establish support.
 
 The current Unix runner observes native Codex's managed `CODEX_HOME/auth.json`
-and the Codex/Grok ACPX session homes. It uses a non-recursive directory watch
+and the Codex/Grok ACPX session homes. For Antigravity it compares the refresh token in the ACP server or unified CLI credential file against the session seed. It uses a non-recursive directory watch
 plus a one-second polling fallback, so atomic file replacement is handled.
 Grok's initial inline subscription credential is the baseline, allowing a
 refresh during launcher startup to be detected. A first valid credential file

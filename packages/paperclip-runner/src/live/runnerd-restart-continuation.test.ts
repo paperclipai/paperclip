@@ -684,3 +684,158 @@ it("starts a new turn when the checkpoint names an accepted turn whose start was
     await rm(root, { recursive: true, force: true });
   }
 }, 45_000);
+
+it("recovers and continues a checkpointed active turn stopped by suspension during an interrupted attempt", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runner-suspend-active-turn-"));
+  const identity = { runId: "run-suspend-active", sessionId: "session-suspend-active", companyId: "company-suspend-active", issueId: "issue-suspend-active", agentId: "agent-suspend-active" };
+  const execution: NativeExecutionInputV1 = {
+    schema: "paperclip.native-execution-input.v1",
+    binding: { runId: identity.runId, companyId: identity.companyId, issueId: identity.issueId, agentId: identity.agentId, executionWorkspaceId: "workspace-suspend-active" },
+    session: { normalizedSessionId: identity.sessionId, driverKind: "codex_app_server", protocolVersion: 1, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+    task: { identifier: "TEST-7", title: "Finish checks", description: null, prompt: "Watch the already running checks and finish the request.", workMode: "standard" },
+    workspace: { cwd: root, repoUrl: null, repoRef: null, branchName: null },
+    provider: { kind: "codex", model: null },
+    completionContract: { id: "contract-suspend-active", sha256: "digest", schemaVersion: "paperclip.completion-contract.v1", contract: {
+      revision: "1", objective: "Finish checks", criteria: [{ id: "checks", requirement: "Check the outcome" }],
+    } },
+    interactionResponses: [], credentialBindings: [],
+  };
+  const options = {
+    runnerBinary: defaultCapabilityRunnerdBinary(),
+    codexCommand: resolve(import.meta.dirname, "../../runner/target/debug/fake-codex-app-server"),
+    codexArgs: ["--state-file", join(root, "fake-state.json"), "--call-log", join(root, "calls.log"), "--durable-turn-ids", "--hold-first-durable-turn"],
+    stateDirectory: root,
+    lifecyclePolicy: { mode: "per_turn" as const, idleTimeoutMs: null },
+    prpIdentity: { runnerInstanceId: "runner-suspend-active", environmentLeaseId: "lease-suspend-active", runId: identity.runId, normalizedSessionId: identity.sessionId, turnId: "turn-suspend-active", itemId: "item-suspend-active" },
+  };
+  const first = createRunnerdCodexTransport(options);
+  let restored: ReturnType<typeof createRunnerdCodexTransport> | undefined;
+  const kill = (pid: number | null) => {
+    if (!pid) return;
+    try { process.kill(pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+  };
+  try {
+    const durableEvents: PrpEvent[] = [];
+    let latestCheckpoint: PersistedNativeSession | null = null;
+    let shouldFailAppend = false;
+    const appendFailure = new Error("transient appendEvent failure");
+    const firstBackend = createRunnerdNativeSessionBackend(execution, {
+      runnerInstanceId: "runner-suspend-active",
+      transportFactory: () => first.transport,
+    });
+    await expect(
+      executeNativeSession({
+        input: execution,
+        backend: firstBackend,
+        runnerInstanceId: "runner-suspend-active",
+        controlPlaneInstanceId: "controller-suspend-active-1",
+        requireSessionCloseBeforeReturn: true,
+        timeoutMs: 15_000,
+        controlPlane: {
+          async openRun() {},
+          async checkpointSession(snapshot) {
+            latestCheckpoint = structuredClone(snapshot);
+            if (snapshot.activeTurnId === "provider-turn-1") {
+              shouldFailAppend = true;
+            }
+          },
+          async appendEvent(event) {
+            if (!("sourceSeq" in event)) throw new Error("Expected a durable PRP event");
+            if (shouldFailAppend && event.eventType !== "session.started" && event.eventType !== "turn.started") {
+              shouldFailAppend = false;
+              throw appendFailure;
+            }
+            durableEvents.push(event);
+            return { cursor: durableEvents.length, highestContiguousSourceSeq: event.sourceSeq, disposition: "committed" };
+          },
+          async replayEvents(request) {
+            const source = durableEvents.filter(event => event.sourceInstanceId === request.sourceInstanceId);
+            return { events: source.filter(event => event.sourceSeq > request.afterSourceSeq), highestContiguousSourceSeq: source.at(-1)?.sourceSeq ?? 0 };
+          },
+          async completeRun() {},
+        },
+      }),
+    ).rejects.toThrow("transient appendEvent failure");
+
+    expect(latestCheckpoint).not.toBeNull();
+    expect(latestCheckpoint!.activeTurnId).toBe("provider-turn-1");
+    expect(latestCheckpoint!.terminal ?? null).toBeNull();
+
+    // Closing the interrupted attempt cleanly suspended the runner via turn.stop,
+    // clearing activeProviderTurnId without emitting a turn.* terminal event.
+    expect(JSON.parse(await readFile(join(root, "runner", "codex-provider-state.json"), "utf8"))).toMatchObject({
+      lifecycle: "prepared",
+      activeProviderTurnId: null,
+    });
+    const journal = JSON.parse(await readFile(join(root, "control-plane", "control-plane-state.json"), "utf8"));
+    expect(
+      journal.commands.some(
+        (command: { type: string; status: string; result?: { result?: { status?: string; providerTurnId?: string; providerExitConfirmed?: boolean } } }) =>
+          command.type === "turn.stop" &&
+          command.status === "completed" &&
+          command.result?.result?.status === "stopped" &&
+          command.result?.result?.providerTurnId === "provider-turn-1" &&
+          command.result?.result?.providerExitConfirmed === true,
+      ),
+    ).toBe(true);
+
+    const recovering = createRunnerdNativeSessionBackend(execution, {
+      runnerInstanceId: "runner-suspend-active",
+      transportFactory: (context) => {
+        restored = createRunnerdCodexTransport({
+          ...options,
+          resumeDynamicTools: [],
+          resumeActiveTurnId: context?.persistedSession?.activeTurnId ?? null,
+          resumeProviderSession: context?.persistedSession
+            ? {
+                driverSessionId: context.persistedSession.driverSessionId,
+                providerSessionId: context.persistedSession.providerSessionId,
+                providerIdentity: context.persistedSession.providerIdentity,
+              }
+            : undefined,
+        });
+        return restored.transport;
+      },
+    });
+    const completion = await executeNativeSession({
+      input: execution,
+      backend: recovering,
+      persistedSession: latestCheckpoint!,
+      resumeInterruptedTurn: true,
+      runnerInstanceId: "runner-suspend-active",
+      controlPlaneInstanceId: "controller-suspend-active-2",
+      timeoutMs: 25_000,
+      controlPlane: {
+        async openRun() {},
+        async checkpointSession() {},
+        async appendEvent(event) {
+          if (!("sourceSeq" in event)) throw new Error("Expected a durable PRP event");
+          durableEvents.push(event);
+          return { cursor: durableEvents.length, highestContiguousSourceSeq: event.sourceSeq, disposition: "committed" };
+        },
+        async replayEvents(request) {
+          const source = durableEvents.filter(event => event.sourceInstanceId === request.sourceInstanceId);
+          return { events: source.filter(event => event.sourceSeq > request.afterSourceSeq), highestContiguousSourceSeq: source.at(-1)?.sourceSeq ?? 0 };
+        },
+        async completeRun() {},
+      },
+    });
+
+    expect(completion).toMatchObject({
+      providerSessionId: latestCheckpoint!.providerSessionId,
+      turnId: "provider-turn-2",
+      terminal: { runTerminalState: "succeeded" },
+    });
+    expect(durableEvents.find(event => event.eventType === "session.failed")).toBeUndefined();
+    expect((await readFile(join(root, "calls.log"), "utf8")).match(/^turn\/start$/gm)).toHaveLength(2);
+  } finally {
+    await restored?.transport.close().catch(() => undefined);
+    for (const bundle of [first, restored]) {
+      if (!bundle) continue;
+      const evidence = bundle.evidence();
+      kill(evidence.runnerPid);
+      kill(evidence.providerPid);
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+}, 45_000);

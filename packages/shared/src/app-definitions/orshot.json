@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "slug": "orshot",
+  "name": "Orshot",
+  "description": "Inspect Orshot workspace credits, brand colors, brand images, and Studio templates, and render automated images or PDFs.",
+  "categories": [
+    "content",
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/orshot.svg"
+  },
+  "urlPatterns": [
+    "https://orshot.com/*",
+    "https://api.orshot.com/*"
+  ],
+  "docsUrl": "https://orshot.com/docs/api-reference",
+  "agentInstructions": {
+    "id": "orshot-default-v1",
+    "version": 1,
+    "text": "Use Orshot to inspect workspace credit balances and brand assets, and to render Studio templates:\n- Check remaining render credits and existing brand assets before creating new colors or rendering templates.\n- Rendering consumes workspace credits, so confirm the target template ID, output format, and modifications before rendering.\n- If a write returns `orshot_outcome_unknown`, inspect existing brand assets or credit usage before retrying to avoid duplicate assets or extra charges."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://orshot.com/docs/api-reference",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "orshot_get_account",
+      "orshot_list_brand_colors",
+      "orshot_list_brand_images",
+      "orshot_list_studio_templates"
+    ],
+    "write": [
+      "orshot_create_brand_color",
+      "orshot_render_studio_template"
+    ]
+  },
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Orshot",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Orshot brand assets and Studio rendering using an Orshot Bearer API key.",
+      "defaults": {
+        "serverUrl": "https://api.orshot.com/v1"
+      },
+      "guidanceMd": "Create an API key in Orshot Workspace Settings -> API Keys. Paperclip invokes only reviewed account, brand asset, template listing, color creation, and Studio render endpoints.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Orshot API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "os-...",
+          "secret": true,
+          "helperMd": "Create an API key in Orshot Workspace Settings -> API Keys. Paperclip invokes only reviewed account, brand asset, template listing, color creation, and Studio render endpoints."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://orshot.com/dashboard",
+        "docs": "https://orshot.com/docs/api-reference"
+      }
+    }
+  ]
+}

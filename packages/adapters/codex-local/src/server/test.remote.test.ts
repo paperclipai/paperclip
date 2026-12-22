@@ -211,6 +211,52 @@ describe("codex remote environment diagnostics", () => {
     expect(restoreWorkspace).toHaveBeenCalledTimes(1);
   });
 
+  it("reports a failed upload to an SSH environment as a failed check instead of throwing", async () => {
+    // An SSH transport that drops during the probe upload (for example a
+    // Tailscale-proxied host closing the connection) is an environment
+    // finding. Throwing turned the Test request into an unhandled 500.
+    prepareAdapterExecutionTargetRuntime.mockRejectedValueOnce(
+      new Error("Connection closed by UNKNOWN port 65535"),
+    );
+    const remoteTarget: AdapterExecutionTarget = {
+      kind: "remote",
+      transport: "ssh",
+      remoteCwd: "/remote/workspace",
+      spec: {
+        host: "127.0.0.1",
+        port: 22,
+        username: "agent",
+        privateKey: "PRIVATE KEY",
+        knownHosts: "KNOWN HOSTS",
+        remoteCwd: "/remote/workspace",
+        remoteWorkspacePath: "/remote/workspace",
+        strictHostKeyChecking: false,
+      },
+    };
+
+    const result = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "codex_local",
+      config: { engine: "cli", command: "codex" },
+      executionTarget: remoteTarget,
+      environmentName: "QA SSH",
+    });
+
+    expect(result.status).toBe("fail");
+    expect(result.checks).toContainEqual(expect.objectContaining({ code: "codex_environment_unprepared", level: "error" }));
+    // The raw transport text can name hosts and ports; keep it out of the result.
+    expect(JSON.stringify(result.checks)).not.toContain("65535");
+    expect(runAdapterExecutionTargetProcess).not.toHaveBeenCalled();
+    // The local staging directories are removed even though the upload failed.
+    const runtimeCalls = prepareAdapterExecutionTargetRuntime.mock.calls as unknown as Array<[
+      { workspaceLocalDir: string; assets?: AdapterManagedRuntimeAsset[] },
+    ]>;
+    const runtimeInput = runtimeCalls[0]?.[0];
+    expect(await fs.stat(runtimeInput!.workspaceLocalDir).catch(() => null)).toBeNull();
+    const homeAsset = runtimeInput?.assets?.find((asset) => asset.key === "home");
+    expect(await fs.stat(homeAsset!.localDir).catch(() => null)).toBeNull();
+  });
+
   it("avoids /tmp CODEX_HOME for remote API-key hello probes", async () => {
     const remoteTarget: AdapterExecutionTarget = {
       kind: "remote",
@@ -267,12 +313,12 @@ describe("codex remote environment diagnostics", () => {
     };
   }
 
-  it("fails before the hello probe when the sandbox Codex CLI is older than the model's floor", async () => {
+  it.each(["0.156.0", "0.159.0-alpha.1"])("stops the hello probe for Codex CLI %s below the model's floor", async (version) => {
     // A sandbox image baked before gpt-6.1-sol reached the catalog still runs
     // Codex 0.156.0. The backend would reject every turn with "not supported
     // when using Codex with a ChatGPT account"; the Test must name the real
     // gap (the CLI in the image) instead of running that doomed probe.
-    runAdapterExecutionTargetProcess.mockResolvedValueOnce(versionProbeResult("codex-cli 0.156.0\n"));
+    runAdapterExecutionTargetProcess.mockResolvedValueOnce(versionProbeResult(`codex-cli ${version}\n`));
 
     const result = await testEnvironment({
       companyId: "company-1",
@@ -287,7 +333,7 @@ describe("codex remote environment diagnostics", () => {
     expect(incompatible).toMatchObject({
       level: "error",
       message: "gpt-6.1-sol requires Codex CLI 0.159.0 or newer with ChatGPT sign-in.",
-      detail: "Detected Codex CLI 0.156.0.",
+      detail: `Detected Codex CLI ${version}.`,
     });
     expect(incompatible?.hint).toContain("sandbox image");
     expect(result.checks.some((check) => check.code === "codex_hello_probe_skipped_cli_version")).toBe(true);
@@ -299,8 +345,8 @@ describe("codex remote environment diagnostics", () => {
     expect(prepareAdapterExecutionTargetRuntime).not.toHaveBeenCalled();
   });
 
-  it("runs the hello probe when the sandbox Codex CLI satisfies the model's floor", async () => {
-    runAdapterExecutionTargetProcess.mockResolvedValueOnce(versionProbeResult("codex-cli 0.160.0\n"));
+  it.each(["0.160.0", "0.164.0-alpha.11.1"])("runs the hello probe for compatible Codex CLI %s", async (version) => {
+    runAdapterExecutionTargetProcess.mockResolvedValueOnce(versionProbeResult(`codex-cli ${version}\n`));
 
     const result = await testEnvironment({
       companyId: "company-1",
@@ -313,7 +359,7 @@ describe("codex remote environment diagnostics", () => {
     expect(result.status).toBe("pass");
     expect(result.checks.find((check) => check.code === "codex_cli_version_compatible")).toMatchObject({
       level: "info",
-      message: "Codex CLI 0.160.0 satisfies the 0.159.0 minimum for gpt-6.1-sol.",
+      message: `Codex CLI ${version} satisfies the 0.159.0 minimum for gpt-6.1-sol.`,
     });
     expect(result.checks.some((check) => check.code === "codex_hello_probe_passed")).toBe(true);
     expect(runAdapterExecutionTargetProcess).toHaveBeenCalledTimes(2);

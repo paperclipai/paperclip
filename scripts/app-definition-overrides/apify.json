@@ -1,0 +1,99 @@
+{
+  "schemaVersion": 1,
+  "slug": "apify",
+  "name": "Apify",
+  "description": "Search and run Apify Store scrapers, crawlers, and web automation Actors, inspect datasets and key-value stores, and perform web search and fetch via Apify's official hosted MCP server.",
+  "categories": [
+    "data",
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/apify.svg"
+  },
+  "urlPatterns": [
+    "https://apify.com/*",
+    "https://console.apify.com/*",
+    "https://mcp.apify.com/*",
+    "https://api.apify.com/*"
+  ],
+  "docsUrl": "https://docs.apify.com/platform/integrations/mcp",
+  "agentInstructions": {
+    "id": "apify-default-v1",
+    "version": 1,
+    "text": "Use Apify to discover Actors, inspect runs, datasets, and key-value stores, and run web automation tasks:\n- Inspect Actor details and input schemas before starting a new Actor run, and check existing datasets or runs before re-running scrapers.\n- Running Actors consumes Apify compute credits; confirm scope, item limits, and target URLs before launching large or recurring crawls.\n- Abort a running Actor only when explicitly requested or when a run is clearly stuck."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://mcp.apify.com",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "search-actors",
+      "fetch-actor-details",
+      "get-actor-run",
+      "get-dataset-items",
+      "get-key-value-store-record",
+      "search-apify-docs",
+      "fetch-apify-docs",
+      "search-actors-widget",
+      "fetch-actor-details-widget",
+      "apify--web-search",
+      "apify--web-fetch"
+    ],
+    "write": [
+      "fetch-actor-mcp-tool-list",
+      "report-problem"
+    ],
+    "destructive": [
+      "call-actor",
+      "abort-actor-run",
+      "call-actor-mcp-tool",
+      "send-server-actor-request"
+    ]
+  },
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "methods": [
+    {
+      "key": "mcp-api-key",
+      "label": "Connect Apify",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect headlessly to Apify's official hosted MCP server using an Apify personal API token.",
+      "defaults": {
+        "serverUrl": "https://mcp.apify.com"
+      },
+      "guidanceMd": "Create an Apify API token in Apify Console -> Settings -> Integrations. Paperclip stores the token in its encrypted vault and connects to Apify's official hosted MCP server.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Apify API token",
+          "type": "password",
+          "required": true,
+          "placeholder": "apify_api_...",
+          "secret": true,
+          "helperMd": "Create an Apify personal API token in Apify Console -> Settings -> Integrations. Paperclip stores the token in its encrypted vault and sends it as a Bearer token to https://mcp.apify.com."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://console.apify.com/settings/integrations?createApiToken=true&for=MCP",
+        "docs": "https://docs.apify.com/platform/integrations/mcp"
+      }
+    }
+  ]
+}

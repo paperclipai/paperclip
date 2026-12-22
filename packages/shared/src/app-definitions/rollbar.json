@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "slug": "rollbar",
+  "name": "Rollbar",
+  "description": "Inspect Rollbar error items, occurrences, deploys, and environments, and update item status or assignment via the Rollbar v1 REST API.",
+  "categories": [
+    "developer",
+    "analytics"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/rollbar.png"
+  },
+  "urlPatterns": [
+    "https://app.rollbar.com/*",
+    "https://api.rollbar.com/*"
+  ],
+  "docsUrl": "https://docs.rollbar.com/reference/introduction",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Rollbar",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect a Rollbar project using a Project Access Token (X-Rollbar-Access-Token).",
+      "defaults": {
+        "serverUrl": "https://api.rollbar.com/api/1"
+      },
+      "guidanceMd": "Open Rollbar Project Settings -> Project Access Tokens, copy a token with `read` (and `write` if agents should resolve or update items), and paste it below. Paperclip stores the token in its encrypted vault and authenticates requests with `X-Rollbar-Access-Token`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "x-rollbar-access-token",
+          "label": "Rollbar Project Access Token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Rollbar Project Access Token",
+          "secret": true,
+          "helperMd": "Copy a Project Access Token with read (and optional write) scope from Rollbar Project Settings -> Project Access Tokens. The token stays encrypted in the Paperclip vault."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "X-Rollbar-Access-Token",
+        "prefix": ""
+      },
+      "consoleLinks": {
+        "keys": "https://app.rollbar.com/",
+        "docs": "https://docs.rollbar.com/reference/introduction"
+      }
+    }
+  ],
+  "agentInstructions": {
+    "id": "rollbar-default-v1",
+    "version": 1,
+    "text": "When using Rollbar REST tools, start with read-only tools (rollbar_list_items, rollbar_get_item, rollbar_list_item_instances, rollbar_get_instance, rollbar_list_deploys, rollbar_list_environments) to inspect error items, stack traces, deployments, and environments. Always use numeric item IDs (not project counters) for rollbar_get_item, rollbar_list_item_instances, and rollbar_update_item. Only call rollbar_update_item when explicitly asked to resolve, mute, reopen, reprioritize, or assign an item. If a call fails with 401/403, report that the Project Access Token is invalid or lacks scope; if rollbar_update_item returns rollbar_outcome_unknown or a timeout, inspect rollbar_get_item before retrying."
+  }
+}

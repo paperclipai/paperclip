@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import type { ReactNode } from "react";
 import { Clock, Pencil, ShieldCheck } from "lucide-react";
 import type { ToolRiskLevel } from "@paperclipai/shared";
@@ -134,10 +135,10 @@ function initials(name: string): string {
 function bindingRows(binding: ActionCardBinding, isStale: boolean): BindingRow[] {
   const catalogValue = isStale && binding.previousCatalogSha256 ? (
     <span className="inline-flex flex-wrap items-center gap-1.5">
-      <span className="text-muted-foreground line-through decoration-amber-500" title="Previous catalog hash">
+      <span className={`text-muted-foreground line-through ${uiStyle("decoration-amber-500", "decoration-warning/30")}`} title="Previous catalog hash">
         {shortSha(binding.previousCatalogSha256)}
       </span>
-      <span className="text-amber-600 dark:text-amber-400" title="Current catalog hash">
+      <span className={uiStyle("text-amber-600 dark:text-amber-400", "text-warning")} title="Current catalog hash">
         {shortSha(binding.catalogSha256)}
       </span>
     </span>
@@ -161,7 +162,7 @@ function bindingRows(binding: ActionCardBinding, isStale: boolean): BindingRow[]
       label: "Payload",
       value: (
         <span className="inline-flex items-center gap-1.5">
-          <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+          <ShieldCheck className={uiStyle("h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400", "h-3.5 w-3.5 shrink-0 text-success")} />
           <span>{shortSha(binding.payloadSha256)}</span>
           <span className="font-sans text-(length:--text-micro) uppercase tracking-normal text-muted-foreground">signed</span>
         </span>
@@ -223,7 +224,7 @@ export function ActionCard({
     <Card
       className={cn(
         "gap-0 py-0",
-        isStale && "border-amber-500/50 dark:border-amber-500/40",
+        isStale && uiStyle("border-amber-500/50 dark:border-amber-500/40", "border-warning/30"),
         className,
       )}
       data-variant={variant}

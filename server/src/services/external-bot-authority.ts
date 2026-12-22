@@ -1,10 +1,26 @@
-import { and, eq, isNull } from "drizzle-orm";
-import { agents, dotAgentBindings, mcpOauthGrants, type Db } from "@paperclipai/db";
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { agents, dotAgentBindings, mcpOauthGrants, mcpOauthTokens, type Db } from "@paperclipai/db";
 import { canConfigureAgentConnection } from "../modules/agent-lifecycle/index.js";
 import { accessService } from "./access.js";
 import { boardAuthService } from "./board-auth.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { McpOAuthError, type McpPrincipal } from "./public-mcp/oauth.js";
+
+export function requireGrokRefreshScope(scopes: readonly string[]) {
+  if (!scopes.includes("offline_access")) {
+    throw new McpOAuthError("invalid_scope", "Grok Bot requires ongoing Paperclip access. Reconnect its MCP plugin with the offline_access scope.");
+  }
+}
+
+/** Legacy Grok grants with no renewal keep their original access lifetime. */
+export const grokGrantAccessIsCurrent = sql<boolean>`case
+  when ${mcpOauthGrants.scopes} @> '["offline_access"]'::jsonb then true
+  else exists (
+    select 1 from ${mcpOauthTokens}
+    where ${mcpOauthTokens.grantId} = ${mcpOauthGrants.id}
+      and ${mcpOauthTokens.kind} = 'access'
+      and ${mcpOauthTokens.expiresAt} > statement_timestamp()
+  ) end`;
 
 export async function externalBotEnabled(db: Db, provider: "openai_dot" | "grok_bot", queryOwner?: Pick<Db, "select">) {
   const settings = instanceSettingsService(db);
@@ -27,7 +43,8 @@ export async function authorizeExternalBotBinding(db: Db, principal: McpPrincipa
   if (!binding || (options.provider && binding.providerKind !== options.provider)
       || (requireReady && binding.status !== "ready")) throw new McpOAuthError("access_denied", "Connect this agent and complete its wake verification first.", 409);
   if (!await externalBotEnabled(db, binding.providerKind)) throw new McpOAuthError("access_denied", "This external provider is disabled.", 409);
-  const [grant] = await db.select().from(mcpOauthGrants).where(and(eq(mcpOauthGrants.id, principal.grant.id), isNull(mcpOauthGrants.revokedAt)));
+  const [grant] = await db.select().from(mcpOauthGrants).where(and(eq(mcpOauthGrants.id, principal.grant.id),
+    isNull(mcpOauthGrants.revokedAt), binding.providerKind === "grok_bot" ? grokGrantAccessIsCurrent : undefined));
   const [agent] = await db.select().from(agents).where(and(eq(agents.id, binding.agentId), eq(agents.companyId, binding.companyId)));
   const access = grant ? await boardAuthService(db).resolveBoardAccess(grant.userId) : null;
   const membership = access?.memberships.find(m => m.companyId === binding.companyId && m.status === "active");

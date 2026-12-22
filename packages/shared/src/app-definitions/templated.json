@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "slug": "templated",
+  "name": "Templated",
+  "description": "Inspect Templated templates, layers, folders, and renders, and generate dynamic image or PDF renders via the Templated v1 REST API.",
+  "categories": [
+    "content",
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/templated.png"
+  },
+  "urlPatterns": [
+    "https://templated.io/*",
+    "https://app.templated.io/*",
+    "https://api.templated.io/*"
+  ],
+  "docsUrl": "https://templated.io/docs",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Templated",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect your Templated workspace using a Templated API key (Authorization: Bearer <api_key>).",
+      "defaults": {
+        "serverUrl": "https://api.templated.io/v1"
+      },
+      "guidanceMd": "Open the Templated dashboard, copy your API key from API Keys, and paste it below. Paperclip stores the key in its encrypted vault and authenticates requests with `Authorization: Bearer <api_key>`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Templated API Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Templated API Key",
+          "secret": true,
+          "helperMd": "Copy your API key from the Templated dashboard under API Keys. The key stays encrypted in the Paperclip vault."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://app.templated.io/api",
+        "docs": "https://templated.io/docs"
+      }
+    }
+  ],
+  "agentInstructions": {
+    "id": "templated-default-v1",
+    "version": 1,
+    "text": "Check account credit quota and inspect available templates and their layer names before triggering a render, because rendering consumes API credits. Confirm exact layer keys and target output format before generating assets, and only delete templates when explicitly requested. If a call fails with 401/403, report that the API key is invalid; if a render or delete returns templated_outcome_unknown or times out, inspect existing renders or templates before retrying."
+  }
+}

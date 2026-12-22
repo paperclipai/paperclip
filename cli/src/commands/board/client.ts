@@ -183,14 +183,17 @@ export function parseLabelsList(rawLabels: string[] | undefined): {
 export function parseKeyValuePairs(items: string[] | undefined, flagName = "label"): Record<string, string> {
   const result: Record<string, string> = {};
   for (const item of items ?? []) {
-    const eqIdx = item.indexOf("=");
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf("=");
     if (eqIdx === -1) {
-      throw new Error(`Invalid ${flagName} "${item}": expected <key>=<value>`);
+      result[trimmed] = "";
+      continue;
     }
-    const key = item.slice(0, eqIdx).trim();
-    const val = item.slice(eqIdx + 1).trim();
-    if (!key || !val) {
-      throw new Error(`Invalid ${flagName} "${item}": expected non-empty <key>=<value>`);
+    const key = trimmed.slice(0, eqIdx).trim();
+    const val = trimmed.slice(eqIdx + 1).trim();
+    if (!key) {
+      throw new Error(`Invalid ${flagName} "${item}": expected non-empty key`);
     }
     result[key] = val;
   }

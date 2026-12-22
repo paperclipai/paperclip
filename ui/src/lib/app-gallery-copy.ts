@@ -62,6 +62,10 @@ const APP_COPY: Record<string, AppCopy> = {
     tagline: "Send and read messages in your team's channels.",
     short: "Send and read messages in your channels.",
   },
+  slackbot: {
+    tagline: "Let people start and continue Paperclip work with an agent from Slack.",
+    short: "Chat with an agent in Slack.",
+  },
   notion: {
     tagline: "Read and update pages in your workspace.",
     short: "Read and update pages in your workspace.",

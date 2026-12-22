@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 1,
+  "slug": "browserless",
+  "name": "Browserless",
+  "description": "Render JavaScript-heavy web pages, scrape structured elements, and capture screenshots or PDFs using Browserless headless Chromium.",
+  "categories": [
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/browserless.png"
+  },
+  "urlPatterns": [
+    "https://www.browserless.io/*",
+    "https://production-sfo.browserless.io/*"
+  ],
+  "docsUrl": "https://docs.browserless.io/rest-apis/intro",
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://docs.browserless.io/rest-apis/intro",
+    "quarantineNewEntries": true,
+    "read": [
+      "browserless_get_content",
+      "browserless_scrape",
+      "browserless_screenshot",
+      "browserless_generate_pdf"
+    ],
+    "write": [],
+    "unlisted": "write"
+  },
+  "agentInstructions": {
+    "id": "browserless-default-v1",
+    "version": 1,
+    "text": "Use Browserless read-only tools freely to fetch rendered HTML, extract CSS-selected elements, or capture screenshots and PDFs of public http(s) pages. This connector has no write tools; pass only public non-secret URLs and never target private, local, or credentialed endpoints. If a render times out, hits a rate limit, or returns a 4xx/5xx error, inspect the error message and target URL before retrying to avoid burning unit quota."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Browserless API token",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Browserless using an API token from your Browserless account dashboard.",
+      "defaults": {
+        "serverUrl": "https://production-sfo.browserless.io"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Browserless API token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Enter your Browserless API token",
+          "secret": true,
+          "helperMd": "Copy your API token from your Browserless account dashboard. Paperclip vaults it and authenticates read-only headless Chromium requests."
+        }
+      ],
+      "guidanceMd": "Enter your Browserless API token. Paperclip verifies access with a lightweight inline HTML render and defaults all 4 read-only tools to Allowed.",
+      "warnings": [
+        "Each render consumes units from your Browserless plan quota. Pre-dispatch validation blocks non-HTTP(S), credentialed, localhost/local/internal hostnames, and private/reserved IP-literal URLs."
+      ],
+      "consoleLinks": {
+        "keys": "https://www.browserless.io/account/home",
+        "docs": "https://docs.browserless.io/rest-apis/intro"
+      },
+      "riskTier": "S1",
+      "capabilityProfile": {
+        "key": "read",
+        "label": "Read only",
+        "description": "Fetch rendered HTML, scrape CSS selectors, and capture screenshots or PDFs of public web pages."
+      }
+    }
+  ]
+}

@@ -95,6 +95,15 @@ export interface McpConnectionCredentialRef {
   prefix?: string | null;
 }
 
+/** Origins that receive a connection's saved credentials. */
+export interface ConnectionCredentialDestinations {
+  endpoint?: string;
+  tokenEndpoint?: string;
+  broker?: string[];
+  /** Connection settings that a provider client turns into its host, such as a cluster or a region. */
+  settings?: Record<string, string>;
+}
+
 export interface ToolCredentialSecretRef {
   secretId: string;
   versionSelector?: number | "latest";
@@ -207,6 +216,42 @@ export interface ToolConnection {
   installs?: ToolConnectionInstall[];
   grants?: ConnectionGrant[];
 }
+
+/**
+ * Narrow `config`/`transportConfig` projection returned by
+ * `GET /api/companies/:companyId/tools/connections?view=permissions`.
+ */
+export interface ToolConnectionPermissionsViewConfig {
+  sourceTemplateKey?: string;
+}
+
+/**
+ * Narrow projection of `ToolConnection` returned by
+ * `GET /api/companies/:companyId/tools/connections?view=permissions`.
+ */
+export type ToolConnectionPermissionsView = Pick<
+  ToolConnection,
+  | "id"
+  | "companyId"
+  | "applicationId"
+  | "name"
+  | "uid"
+  | "connectionKind"
+  | "connectionPurpose"
+  | "ownership"
+  | "transport"
+  | "authKind"
+  | "credentialSource"
+  | "credentialPolicy"
+  | "status"
+  | "enabled"
+  | "healthStatus"
+  | "createdByUserId"
+  | "installs"
+> & {
+  config?: ToolConnectionPermissionsViewConfig;
+  transportConfig: ToolConnectionPermissionsViewConfig;
+};
 
 export interface ConnectionGrant {
   id: string;
@@ -340,6 +385,8 @@ export interface ConnectionGrantsResponse {
   capabilities: ToolConnectionCapabilities;
   currentUserId: string | null;
   members: ConnectionAudienceMember[];
+  dedicatedAgentIds?: string[];
+  canShareDedicatedIdentity?: boolean;
 }
 
 /** A company member that can appear in an organization grant's audience. */
@@ -421,6 +468,7 @@ export interface ToolConnectionRemovalSummary {
   gatewayTokensRevoked: number;
   gatewaySessionsRevoked: number;
   applicationArchived: boolean;
+  openToolCallsClosed: number;
   externalCredentialCleanup?: {
     provider: "vercel_connect";
     userSubjectsAttempted: number;
@@ -919,6 +967,18 @@ export interface ToolProfileNewToolsReviewResult {
   reviewedCatalogEntryIds: string[];
 }
 
+export type ToolCatalogSummaryEntry = Pick<
+  ToolCatalogEntry,
+  | "id"
+  | "connectionId"
+  | "toolName"
+  | "title"
+  | "riskLevel"
+  | "isReadOnly"
+  | "isWrite"
+  | "isDestructive"
+>;
+
 export interface ToolProfileEffectiveSummary {
   agentId: string;
   profiles: ToolProfileWithDetails[];
@@ -926,6 +986,18 @@ export interface ToolProfileEffectiveSummary {
   bindings: ToolProfileBinding[];
   allowedTools: ToolCatalogEntry[];
   allowedToolNames: string[];
+  installedConnections: ToolConnection[];
+}
+
+export interface ToolProfileEffectiveSummaryView
+  extends Omit<ToolProfileEffectiveSummary, "allowedTools"> {
+  allowedTools: ToolCatalogSummaryEntry[];
+}
+
+export interface ToolProfileEffectiveConnectionsView {
+  agentId: string;
+  profileIds: string[];
+  allowedConnectionIds: string[];
   installedConnections: ToolConnection[];
 }
 
@@ -1281,10 +1353,14 @@ export interface ToolAppConnectionActionSummary {
 export type ToolOAuthClientRegistrationSource =
   "preconfigured" | "cimd" | "dcr" | "manual";
 
-/** Opaque managed-Cloud exchange; clients never treat the session as a URL. */
+/** Opaque managed-Cloud or plugin same-origin OAuth handoff; clients never treat the session as a URL. */
 export interface ToolOAuthHandoff {
-  kind: "paperclip_cloud";
+  kind: "paperclip_cloud" | "tenant_background";
   session: string;
+  /** Optional server-provided same-origin POST path for exchanging the handoff session. */
+  handoffPath?: string;
+  /** Optional server-provided same-origin path for reauthentication redirects. */
+  reauthPath?: string;
 }
 
 /**
@@ -1380,6 +1456,24 @@ export interface ToolAppMetadataPreflightAttempt {
   status: number;
   ok: boolean;
   contentType: string | null;
+}
+
+export type GenericMcpProbeAuthKind =
+  | "none"
+  | "oauth_auto"
+  | "oauth_manual"
+  | "bearer";
+
+/** Read-only auto-detection summary for a pasted custom MCP server URL. */
+export interface GenericMcpProbeResult {
+  endpointUrl: string;
+  detectedAuth: GenericMcpProbeAuthKind;
+  registrationMethod: "cimd" | "dcr" | null;
+  authorizationHost: string | null;
+  issuer: string | null;
+  suggestedName: string | null;
+  toolCount: number | null;
+  oauthCallbackUrl: string | null;
 }
 
 /** Credential-free inspection of a curated app's public MCP/OAuth metadata. */

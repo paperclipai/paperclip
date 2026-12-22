@@ -125,4 +125,21 @@ describe("resolveCloudPostHogConfig", () => {
       PAPERCLIP_POSTHOG_REPLAY_ENABLED: "0",
     })?.replayWorkContentEnabled).toBe(false);
   });
+
+  it("resolves stackUrl from public URL or primary host", () => {
+    expect(
+      resolveCloudPostHogConfig({
+        ...CLOUD,
+        PAPERCLIP_PUBLIC_URL: "https://paperclip.staging.paperclip.app/some/path",
+        PAPERCLIP_PRIMARY_HOST: "fallback.staging.paperclip.app",
+      })?.stackUrl,
+    ).toBe("https://paperclip.staging.paperclip.app");
+    expect(
+      resolveCloudPostHogConfig({
+        ...CLOUD,
+        PAPERCLIP_PRIMARY_HOST: "acme.paperclip.app",
+      })?.stackUrl,
+    ).toBe("https://acme.paperclip.app");
+    expect(resolveCloudPostHogConfig(CLOUD)).not.toHaveProperty("stackUrl");
+  });
 });

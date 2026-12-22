@@ -1,7 +1,8 @@
 import type { AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
 import type { Db } from "@paperclipai/db";
-import { isAgentUsingCloudTrialInference } from "@paperclipai/shared";
+import { isAgentUsingCloudTrialInference, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { parseEnvironmentDriverConfig } from "./environment-config.js";
+import { pluginDriverSupportedAdapters } from "./plugin-environment-driver.js";
 
 /**
  * A plugin environment that runs Runner tasks executes only runs with a
@@ -54,12 +55,15 @@ export async function pluginEnvironmentRunnerTaskDriver(db: Db, environment: Par
     return undefined;
   }
   const { pluginRegistryService } = await import("./plugin-registry.js");
-  const plugin = await pluginRegistryService(db).getByKey(config.pluginKey);
+  return declaredPluginRunnerTaskDriver(await pluginRegistryService(db).getByKey(config.pluginKey), config.driverKey, workers);
+}
+
+export function declaredPluginRunnerTaskDriver(plugin: { id: string; manifestJson: PaperclipPluginManifestV1 } | null,
+  driverKey: string, workers?: PluginRunnerTaskWorkers) {
   const driver = plugin?.manifestJson.capabilities.includes("environment.drivers.register")
-    ? plugin.manifestJson.environmentDrivers?.find(driver => driver.driverKey === config.driverKey && driver.supportsTasks === true) : undefined;
+    ? plugin.manifestJson.environmentDrivers?.find(driver => driver.driverKey === driverKey && driver.supportsTasks === true) : undefined;
   const methods = driver?.supportedAdapters && plugin ? workers?.getWorker(plugin.id)?.supportedMethods : undefined;
   if (!driver || !methods) return driver;
-  const { pluginDriverSupportedAdapters } = await import("./plugin-environment-driver.js");
   return { ...driver, supportedAdapters: pluginDriverSupportedAdapters(driver, methods) };
 }
 

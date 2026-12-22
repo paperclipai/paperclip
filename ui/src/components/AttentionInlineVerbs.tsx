@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useRef, useState, type ReactNode } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, ExternalLink, Loader2, RotateCcw, TriangleAlert } from "lucide-react";
@@ -59,6 +60,8 @@ export function FailedRunActions({
   companyId,
   leading,
   footerContext,
+  onResolving,
+  onResolveFailed,
   onResolved,
   presentation = "panel",
 }: {
@@ -66,6 +69,8 @@ export function FailedRunActions({
   companyId: string;
   leading?: ReactNode;
   footerContext?: ReactNode;
+  onResolving?: (optimistic?: { label?: string; outcome?: string }) => void;
+  onResolveFailed?: () => void;
   onResolved?: () => void;
   presentation?: InlineVerbsPresentation;
 }) {
@@ -80,7 +85,10 @@ export function FailedRunActions({
       idempotencyKey.current ??= crypto.randomUUID();
       return issuesApi.retryTask(issueId!, { idempotencyKey: idempotencyKey.current, observedRunId: item.subject.id });
     },
-    onMutate: () => setRetryNotice(null),
+    onMutate: () => {
+      setRetryNotice(null);
+      onResolving?.({ label: "Retry requested", outcome: "retried" });
+    },
     onSuccess: (result) => {
       const notStarted = taskRetryNotStartedReason(result);
       setRetryNotice(notStarted);
@@ -91,10 +99,12 @@ export function FailedRunActions({
       });
       void queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) });
       if (issueId) void queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(issueId) });
-      if (!notStarted) onResolved?.();
+      if (notStarted) onResolveFailed?.();
+      else onResolved?.();
     },
     onError: (error) => {
       idempotencyKey.current = null;
+      onResolveFailed?.();
       toasts?.pushToast({ title: "Could not retry this run", body: error instanceof Error ? error.message : undefined, tone: "error" });
     },
   });
@@ -169,6 +179,8 @@ export function BudgetAlertActions({
   companyId,
   leading,
   footerContext,
+  onResolving,
+  onResolveFailed,
   onResolved,
   presentation = "panel",
 }: {
@@ -176,6 +188,8 @@ export function BudgetAlertActions({
   companyId: string;
   leading?: ReactNode;
   footerContext?: ReactNode;
+  onResolving?: (optimistic?: { label?: string; outcome?: string }) => void;
+  onResolveFailed?: () => void;
   onResolved?: () => void;
   presentation?: InlineVerbsPresentation;
 }) {
@@ -192,6 +206,12 @@ export function BudgetAlertActions({
   const resolve = useMutation({
     mutationFn: (input: { action: "keep_paused" | "raise_budget_and_resume"; amount?: number }) =>
       budgetsApi.resolveIncident(companyId, item.subject.id, input),
+    onMutate: (input) => {
+      onResolving?.({
+        label: input.action === "keep_paused" ? (isWarning ? "Warning dismissed" : "Kept paused") : "Limit raised",
+        outcome: "resolved",
+      });
+    },
     onSuccess: (_result, input) => {
       toasts?.pushToast({
         title: input.action === "keep_paused" ? (isWarning ? "Warning dismissed" : "Kept paused") : "Limit raised",
@@ -203,6 +223,7 @@ export function BudgetAlertActions({
       onResolved?.();
     },
     onError: (error) => {
+      onResolveFailed?.();
       toasts?.pushToast({ title: "Could not update the budget", body: error instanceof Error ? error.message : undefined, tone: "error" });
     },
   });
@@ -235,7 +256,7 @@ export function BudgetAlertActions({
           <span className="shrink-0 text-xs text-muted-foreground">{`${percent}% used`}</span>
         </div>
         <div className="h-1 overflow-hidden rounded-full bg-muted" role="progressbar" aria-label="Budget used" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(percent, 100)}>
-          <div className={cn("h-full rounded-full", !isWarning || percent >= 100 ? "bg-destructive" : "bg-amber-500")} style={{ width: `${Math.min(percent, 100)}%` }} />
+          <div className={cn("h-full rounded-full", !isWarning || percent >= 100 ? "bg-destructive" : uiStyle("bg-amber-500", "bg-warning"))} style={{ width: `${Math.min(percent, 100)}%` }} />
         </div>
         <NeedsYouPanelNote>
           {[scope ? `${scope[0]!.toUpperCase()}${scope.slice(1)} limit` : "Limit", isWarning ? "Work continues until the limit is reached" : "New runs are paused"].join(" · ")}

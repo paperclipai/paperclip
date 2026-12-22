@@ -1,9 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { CompanyUserDirectoryEntry } from "../api/access";
-import { humanAgentCreatorUserId, resolveAgentCreatorLabel } from "./agent-creator";
+import { buildCompanyUserProfileMap } from "./company-members";
+import { humanAgentCreatorUserId, resolveAgentCreatorLabel, resolveAgentCreatorProfile } from "./agent-creator";
 
-function member(principalId: string, name: string | null, email: string | null = null): CompanyUserDirectoryEntry {
-  return { principalId, status: "active", membershipRole: null, user: { id: principalId, name, email, image: null } };
+function member(
+  principalId: string,
+  name: string | null,
+  email: string | null = null,
+  image: string | null = null,
+): CompanyUserDirectoryEntry {
+  return { principalId, status: "active", membershipRole: null, user: { id: principalId, name, email, image } };
 }
 
 describe("agent creator label", () => {
@@ -30,5 +36,43 @@ describe("agent creator label", () => {
 
   it("labels a creator who is no longer an active member", () => {
     expect(resolveAgentCreatorLabel("user-carol", [alice, bob])).toBe("Former member");
+  });
+});
+
+describe("resolveAgentCreatorProfile", () => {
+  const alice = member("user-alice", "Alice", "alice@example.com", "/api/assets/avatar-alice/content");
+  const bob = member("user-bob", null, "bob@example.com", null);
+  const profiles = buildCompanyUserProfileMap([alice, bob]);
+
+  it("returns name and avatar for an active member in the directory", () => {
+    expect(resolveAgentCreatorProfile("user-alice", profiles, true)).toEqual({
+      label: "Alice",
+      avatarUrl: "/api/assets/avatar-alice/content",
+    });
+    expect(resolveAgentCreatorProfile("user-bob", profiles, true)).toEqual({
+      label: "bob@example.com",
+      avatarUrl: null,
+    });
+  });
+
+  it("falls back to Local user for local-board when absent from directory", () => {
+    expect(resolveAgentCreatorProfile("local-board", profiles, true)).toEqual({
+      label: "Local user",
+      avatarUrl: null,
+    });
+  });
+
+  it("returns Former member only after the directory finishes loading", () => {
+    expect(resolveAgentCreatorProfile("user-carol", profiles, false)).toBeNull();
+    expect(resolveAgentCreatorProfile("user-carol", profiles, true)).toEqual({
+      label: "Former member",
+      avatarUrl: null,
+      isFormerMember: true,
+    });
+  });
+
+  it("returns null when createdByUserId is missing", () => {
+    expect(resolveAgentCreatorProfile(null, profiles, true)).toBeNull();
+    expect(resolveAgentCreatorProfile(undefined, profiles, true)).toBeNull();
   });
 });

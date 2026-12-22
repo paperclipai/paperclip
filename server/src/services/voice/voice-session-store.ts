@@ -159,11 +159,15 @@ export function voiceSessionStore(db: Db, options: { allowLocalBoard: boolean; n
     return { ...context, session, conversation, task };
   }
   async function reserve(input: {
-    companyId: string; endpointId: string; caller: VoiceCaller; idempotencyKey: string; requestFingerprint: string; maxDurationSeconds: number; mode?: "browser" | "outbound_phone" | "inbound_phone"; providerSessionId?: string; toolToken?: string;
+    companyId: string; endpointId: string; caller: VoiceCaller; idempotencyKey: string; requestFingerprint: string; maxDurationSeconds: number; mode?: "browser" | "outbound_phone" | "inbound_phone"; providerSessionId?: string; toolToken?: string; webhookBounded?: boolean;
     /** Runs only for a NEW request and in the same transaction as the session. */
     prepareBinding(tx: VoiceTransaction): Promise<{ issueId: string; conversationId: string }>;
   }) {
     return db.transaction(async (tx) => {
+      if (input.webhookBounded) {
+        await tx.execute(sql`set local lock_timeout = '500ms'`);
+        await tx.execute(sql`set local statement_timeout = '2000ms'`);
+      }
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`voice:${input.companyId}:${input.caller.id}:${input.idempotencyKey}`}, 0))`);
       await authorizeCaller(tx, input.companyId, input.caller);
       const previous = await tx.select().from(chatVoiceSessions).where(and(eq(chatVoiceSessions.companyId, input.companyId), eq(chatVoiceSessions.callerId, input.caller.id), eq(chatVoiceSessions.idempotencyKey, input.idempotencyKey))).then((rows) => rows[0]);
@@ -359,6 +363,8 @@ export function voiceSessionStore(db: Db, options: { allowLocalBoard: boolean; n
     accept(tx: VoiceTransaction, context: Awaited<ReturnType<typeof authorizeSession>>, text: string, providerToolCallId: string): Promise<string>;
   }) {
     return db.transaction(async (tx) => {
+      await tx.execute(sql`set local lock_timeout = '500ms'`);
+      await tx.execute(sql`set local statement_timeout = '2000ms'`);
       const context = await authorizeSession(tx, input.companyId, input.sessionId), { session } = context;
       if (session.endpointId !== input.endpointId || session.providerSessionId !== input.envelope.session_id || !timingSafeEqual(Buffer.from(session.toolTokenHash, "hex"), Buffer.from(voiceTokenHash(input.token), "hex"))) throw forbidden("Voice tool scope does not match this session");
       if (session.state === "connecting") {

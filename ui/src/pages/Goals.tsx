@@ -1,10 +1,10 @@
 import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { goalsApi } from "../api/goals";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
-import { queryKeys } from "../lib/queryKeys";
+import { usePageContentReady } from "../hooks/usePageContentReady";
+import { companyGoalsQuery } from "../lib/company-goals-query";
 import { GoalTree } from "../components/GoalTree";
 import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
@@ -22,12 +22,17 @@ export function Goals() {
   }, [setBreadcrumbs]);
 
   const goalsQuery = useQuery({
-    queryKey: queryKeys.goals.list(selectedCompanyId!),
-    queryFn: () => goalsApi.list(selectedCompanyId!),
+    ...companyGoalsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
   const { data: goals, isLoading } = goalsQuery;
   const goalsView = useQueryView(goalsQuery);
+  usePageContentReady(
+    !selectedCompanyId ||
+      (!isLoading && !goalsQuery.isPending && goalsView.kind !== "loading" && goalsView.kind !== "reconnecting"),
+    null,
+    { enabled: Boolean(selectedCompanyId) },
+  );
 
   if (!selectedCompanyId) {
     return <EmptyState placement="upper" icon={Target} message="Select an organization to view goals." />;

@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "slug": "semantic-scholar",
+  "name": "Semantic Scholar",
+  "description": "Search academic papers, authors, citations, references, and related research recommendations via the Semantic Scholar Academic Graph API.",
+  "categories": [
+    "data",
+    "content"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/semantic-scholar.svg",
+    "darkLogoUrl": "/brands/apps/semantic-scholar-dark.svg"
+  },
+  "urlPatterns": [
+    "https://www.semanticscholar.org/*",
+    "https://api.semanticscholar.org/*"
+  ],
+  "docsUrl": "https://api.semanticscholar.org/api-docs/",
+  "methods": [
+    {
+      "key": "rest-public",
+      "label": "Connect Semantic Scholar",
+      "transport": "rest_api",
+      "auth": "none",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect immediately to the public Semantic Scholar Academic Graph and Recommendations APIs with no API key required.",
+      "defaults": {
+        "serverUrl": "https://api.semanticscholar.org/graph/v1"
+      },
+      "guidanceMd": "Connect Semantic Scholar's public Academic Graph and Recommendations APIs immediately without creating an account or API key. Public access shares a rate-limit pool; if you run heavy literature searches, switch to the API key method with a dedicated `x-api-key` from https://www.semanticscholar.org/product/api#api-key.",
+      "riskTier": "S1",
+      "consoleLinks": {
+        "keys": "https://www.semanticscholar.org/product/api#api-key",
+        "docs": "https://api.semanticscholar.org/api-docs/"
+      },
+      "warnings": [
+        "Queries are sent to Semantic Scholar's public API. Do not include secrets, personal data, or confidential text in search queries.",
+        "Unauthenticated requests share Semantic Scholar's public rate-limit pool. Configure an optional API key if you need higher dedicated throughput."
+      ]
+    },
+    {
+      "key": "rest-api-key",
+      "label": "Connect with API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Use a dedicated Semantic Scholar API key (`x-api-key`) for higher dedicated rate limits.",
+      "defaults": {
+        "serverUrl": "https://api.semanticscholar.org/graph/v1"
+      },
+      "guidanceMd": "Request an API key at https://www.semanticscholar.org/product/api#api-key and paste it here. Paperclip stores the key in its encrypted vault and sends it in the `x-api-key` header.",
+      "riskTier": "S1",
+      "credentialFields": [
+        {
+          "key": "x-api-key",
+          "label": "Semantic Scholar API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Your Semantic Scholar x-api-key",
+          "secret": true,
+          "helperMd": "Semantic Scholar API keys (x-api-key) grant dedicated rate limits on the read-only Academic Graph and Recommendations APIs."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "x-api-key",
+        "prefix": ""
+      },
+      "consoleLinks": {
+        "keys": "https://www.semanticscholar.org/product/api#api-key",
+        "docs": "https://api.semanticscholar.org/api-docs/"
+      }
+    }
+  ],
+  "agentInstructions": {
+    "id": "semantic-scholar-default-v1",
+    "version": 1,
+    "text": "Use Semantic Scholar for read-only literature discovery, citation traversal, and author research:\n- Start with `semantic_scholar_search_papers` or `semantic_scholar_search_authors` using focused queries and modest `limit` values (5-15) to avoid rate-limit pressure on the shared public pool.\n- Once you have a `paperId` or prefixed identifier (`ARXIV:...`, `DOI:...`, `CorpusId:...`), call `semantic_scholar_get_paper` for full metadata (abstract, TLDR, venue, citation counts, open-access PDF), `semantic_scholar_get_paper_citations` or `semantic_scholar_get_paper_references` for citation graphs, and `semantic_scholar_recommend_papers` for related work.\n- Never include private user data, credentials, or confidential internal text in public search queries.\n- If Semantic Scholar returns HTTP 429 on the public tier, pause briefly and avoid issuing parallel bursts of queries."
+  }
+}

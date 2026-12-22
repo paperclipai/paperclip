@@ -729,4 +729,30 @@ describe("@paperclipai/sdk", () => {
       rmSync(repoDir, { recursive: true, force: true });
     }
   });
+
+  it("disallows agents from setting humanOnly on ask while allowing board callers and omitted humanOnly", async () => {
+    const mem = createInMemoryPaperclipBackend({ agentIdentityPolicy: "delegated_profiles" });
+    mem.seedAgent({ name: "worker-1", role: "engineer", apiKey: "pcp_worker_1" });
+    mem.seedBoardToken({ token: "brd_lead", userId: "user-lead" });
+    const board = paperclip({ fetch: mem.fetch, apiKey: "brd_lead" }).as("lead");
+    const agent = paperclip({ fetch: mem.fetch, apiKey: "pcp_worker_1" });
+
+    const task = await board.tasks.create("qa/ask-policy", { title: "Ask policy check" });
+
+    await expect(
+      agent.ask(task.identifier, "Which option?", { choices: ["A", "B"], humanOnly: true }),
+    ).rejects.toMatchObject({
+      status: 422,
+      code: "interaction_agent_human_only_disallowed",
+    });
+
+    const agentAsk = await agent.ask(task.identifier, "Which option?", { choices: ["A", "B"] });
+    expect(agentAsk.resolverPolicy).toBe("anyone");
+
+    const boardAsk = await board.ask(task.identifier, "Board human-only question?", {
+      choices: ["Yes", "No"],
+      humanOnly: true,
+    });
+    expect(boardAsk.resolverPolicy).toBe("human_only");
+  });
 });

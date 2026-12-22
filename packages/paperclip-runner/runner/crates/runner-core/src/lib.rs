@@ -389,3 +389,5 @@ mod tests {
 
 #[cfg(unix)]
 pub mod runtime_notifications;
+#[cfg(unix)]
+pub mod runtime_skills;

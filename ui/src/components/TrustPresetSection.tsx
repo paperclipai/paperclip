@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import type { AgentPermissions, TrustPreset } from "@paperclipai/shared";
 import { Check, Lock, ShieldAlert } from "lucide-react";
@@ -20,7 +21,7 @@ import {
 import { cn } from "../lib/utils";
 
 const inputClass =
-  "w-full rounded-md border border-border px-2.5 py-1.5 bg-transparent outline-none text-sm font-mono placeholder:text-muted-foreground/40";
+  `w-full rounded-md border ${uiStyle("border-border px-2.5 py-1.5 bg-transparent outline-none text-sm font-mono placeholder:text-muted-foreground/40", "field-outline px-2.5 py-1.5 bg-transparent text-sm font-mono")}`;
 
 function formatCount(value: readonly unknown[] | undefined, singular: string, plural: string) {
   const count = value?.length ?? 0;
@@ -80,7 +81,10 @@ export function TrustPresetSection({
   const preset = getTrustPreset(permissions);
   const boundary = getLowTrustBoundary(permissions);
   const boundaryTarget = getSingleLowTrustBoundaryTarget(boundary);
-  const [targetType, setTargetType] = useState<LowTrustBoundaryTargetType>(boundaryTarget?.type ?? "project");
+  const defaultTargetType: LowTrustBoundaryTargetType =
+    boundaryTarget?.type ??
+    (projectCandidates.length === 0 && issueCandidates.length > 0 ? "root_issue" : "project");
+  const [targetType, setTargetType] = useState<LowTrustBoundaryTargetType>(defaultTargetType);
   const lowTrust = preset === "low_trust_review";
   const hasScope = lowTrustBoundaryHasScope(boundary);
   const boundaryEditable = isCeLowTrustBoundaryEditable(boundary);
@@ -93,6 +97,12 @@ export function TrustPresetSection({
   useEffect(() => {
     if (boundaryTarget) setTargetType(boundaryTarget.type);
   }, [boundaryTarget?.type]);
+
+  useEffect(() => {
+    if (!boundaryTarget && projectCandidates.length === 0 && issueCandidates.length > 0) {
+      setTargetType((current) => (current === "project" ? "root_issue" : current));
+    }
+  }, [boundaryTarget, projectCandidates.length, issueCandidates.length]);
 
   function handlePresetChange(value: string) {
     const nextPreset: TrustPreset = value === "low_trust_review" ? "low_trust_review" : "standard";
@@ -118,7 +128,7 @@ export function TrustPresetSection({
             className={cn(
               "rounded-md border px-3 py-2.5 text-sm flex gap-2",
               hasScope
-                ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-100"
+                ? uiStyle("border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-100", "border-warning/30 bg-warning-surface text-warning")
                 : "border-destructive/30 bg-destructive/10 text-destructive",
             )}
           >

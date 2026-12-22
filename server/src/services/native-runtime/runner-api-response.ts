@@ -39,7 +39,6 @@ export async function captureRunnerApiResponse(response: Response, inlineBytes: 
     }
     let checkedAt = Date.now();
     let checkedBytes = 0;
-    await checkAuthority?.();
     if (reader) {
       while (true) {
         controller.signal.throwIfAborted();

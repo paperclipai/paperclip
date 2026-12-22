@@ -4,7 +4,11 @@ import { normalizeOAuthProviderError, oauthProviderErrorMessage } from "./provid
 import type { OAuthProviderEndpoints, OAuthTokenEndpointAuthMethod, OAuthTransport } from "./types.js";
 import { oauthApplicationType } from "./client-metadata.js";
 import { CLIENT_ASSERTION_TYPE } from "./client-credentials.js";
-import { recordOAuthProviderFailure } from "./provider-failure-diagnostics.js";
+import {
+  classifyOAuthProviderContentType,
+  classifyOAuthProviderResponseBody,
+  recordOAuthProviderFailure,
+} from "./provider-failure-diagnostics.js";
 import { markMcpHttpResponseFailure } from "../../mcp-connection-failure.js";
 
 const MAX_OAUTH_DCR_CLIENT_ID_LENGTH = 4_096;
@@ -23,12 +27,21 @@ function invalidOAuthDcrResponse(field: string, reason: string): HttpError {
   );
 }
 
+function parseOAuthDcrJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return {};
+  }
+}
+
 function parseOAuthDcrString(
   record: Record<string, unknown>,
   field: "client_id" | "client_secret",
   input: { required: boolean; maxLength: number },
 ): string | null {
   const value = record[field];
+  if (field === "client_secret" && !input.required && value === "") return null;
   if (value === undefined || value === null) {
     if (input.required) throw invalidOAuthDcrResponse(field, "missing");
     return null;
@@ -205,9 +218,8 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
         body: JSON.stringify(requestedMetadata),
       },
     );
-    const record = asRecord(
-      (await response.json().catch(() => ({}))) as unknown,
-    );
+    const responseText = await response.text().catch(() => "");
+    const record = asRecord(parseOAuthDcrJson(responseText));
     if (!response.ok) {
       const providerError = normalizeOAuthProviderError(record.error);
       const error = new HttpError(
@@ -226,6 +238,8 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
         operation: "dynamic_client_registration",
         httpStatus: response.status,
         providerError,
+        responseBody: classifyOAuthProviderResponseBody(responseText),
+        responseContentType: classifyOAuthProviderContentType(response.headers.get("content-type")),
       });
       throw markMcpHttpResponseFailure(response, error);
     }

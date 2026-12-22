@@ -412,6 +412,111 @@ describe("agent routes adapter validation: runner rollout and upgrades", () => {
     });
   });
 
+  it("drops Grok-specific settings when switching a Paperclip Runner agent from Grok to Codex", async () => {
+    const existing = await mockAgentService.getById();
+    mockAgentService.getById.mockResolvedValue({
+      ...existing,
+      adapterType: "paperclip_runner",
+      adapterConfig: {
+        provider: "acpx",
+        acpxAgent: "grok",
+        model: "grok-4.7",
+        disableWebSearch: true,
+        acpxPermissionMode: "approve-all",
+        lifecycleMode: "per_turn",
+        cwd: "/workspace/project",
+      },
+    });
+    const app = await createApp();
+    const res = await requestApp(app, baseUrl => request(baseUrl).patch(`/api/agents/${existing.id}`)
+      .send({
+        adapterType: "codex_local",
+        runner: "auto",
+        adapterConfig: { timeoutSec: 0, graceSec: 15, search: false, fastMode: false },
+      }));
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const saved = mockAgentService.update.mock.calls.at(-1)?.[1];
+    expect(saved).toMatchObject({
+      adapterType: "paperclip_runner",
+      adapterConfig: {
+        provider: "codex",
+        cwd: "/workspace/project",
+        timeoutSec: 0,
+        graceSec: 15,
+      },
+    });
+    expect(saved.adapterConfig).not.toHaveProperty("disableWebSearch");
+    expect(saved.adapterConfig).not.toHaveProperty("acpxAgent");
+    expect(saved.adapterConfig).not.toHaveProperty("acpxPermissionMode");
+    expect(saved.adapterConfig.model).not.toBe("grok-4.7");
+  });
+
+  it("drops Grok-specific settings when switching a Paperclip Runner agent to another ACPX agent via adapterType", async () => {
+    const existing = await mockAgentService.getById();
+    mockAgentService.getById.mockResolvedValue({
+      ...existing,
+      adapterType: "paperclip_runner",
+      adapterConfig: {
+        provider: "acpx",
+        acpxAgent: "grok",
+        model: "grok-4.7",
+        disableWebSearch: true,
+        cwd: "/workspace/project",
+      },
+    });
+    const app = await createApp();
+    const res = await requestApp(app, baseUrl => request(baseUrl).patch(`/api/agents/${existing.id}`)
+      .send({
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" },
+      }));
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const saved = mockAgentService.update.mock.calls.at(-1)?.[1];
+    expect(saved).toMatchObject({
+      adapterType: "paperclip_runner",
+      adapterConfig: {
+        provider: "acpx",
+        acpxAgent: "claude",
+        model: "claude-sonnet-4-6",
+        cwd: "/workspace/project",
+      },
+    });
+    expect(saved.adapterConfig).not.toHaveProperty("disableWebSearch");
+  });
+
+  it("preserves Grok settings on partial paperclip_runner PATCH that omits acpxAgent", async () => {
+    const existing = await mockAgentService.getById();
+    mockAgentService.getById.mockResolvedValue({
+      ...existing,
+      adapterType: "paperclip_runner",
+      adapterConfig: {
+        provider: "acpx",
+        acpxAgent: "grok",
+        model: "grok-4.7",
+        disableWebSearch: true,
+        cwd: "/workspace/project",
+      },
+    });
+    const app = await createApp();
+    const res = await requestApp(app, baseUrl => request(baseUrl).patch(`/api/agents/${existing.id}`)
+      .send({
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx" },
+      }));
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const saved = mockAgentService.update.mock.calls.at(-1)?.[1];
+    expect(saved).toMatchObject({
+      adapterType: "paperclip_runner",
+      adapterConfig: {
+        provider: "acpx",
+        acpxAgent: "grok",
+        model: "grok-4.7",
+        disableWebSearch: true,
+        cwd: "/workspace/project",
+      },
+    });
+  });
+
   it.each(["codex_local", "claude_local"])("upgrades an existing %s through runner selection with its saved settings", async adapterType => {
     const existing = await mockAgentService.getById();
     const env = { MIGRATION_MARKER: { type: "plain", value: "keep" } };
@@ -940,6 +1045,193 @@ describe("agent routes adapter validation: runner rollout and upgrades", () => {
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(mockAgentService.update).toHaveBeenCalledOnce();
   });
+
+  it.each(["create", "hire", "patch", "rollback"] as const)(
+    "rejects dotWorkspaceAccess=true on managed-only or sandbox environments for %s while allowing local Dot",
+    async mode => {
+      mockInstanceSettingsService.getExperimental.mockResolvedValue({
+        enableNativeRunner: true,
+        enableOpenAiDot: true,
+        enableManagedSandboxOnly: true,
+      });
+      const existing = await mockAgentService.getById();
+      const baseDotConfig = { provider: "openai_dot", lifecycleMode: "per_turn", allowUnmeteredProvider: true };
+      mockAgentService.getById.mockResolvedValue({
+        ...existing,
+        adapterType: "paperclip_runner",
+        adapterConfig: baseDotConfig,
+      });
+      mockAgentService.getConfigRevision.mockResolvedValue({
+        afterConfig: {
+          name: existing.name,
+          role: existing.role,
+          adapterType: "paperclip_runner",
+          adapterConfig: { ...baseDotConfig, dotWorkspaceAccess: true },
+          runtimeConfig: {},
+          defaultEnvironmentId: null,
+          budgetMonthlyCents: existing.budgetMonthlyCents,
+        },
+      });
+      const app = await createApp();
+      const sendManaged = () => mode === "create"
+        ? requestApp(app, base => request(base).post("/api/companies/company-1/agents").send({
+            name: "Dot", adapterType: "paperclip_runner", adapterConfig: { ...baseDotConfig, dotWorkspaceAccess: true },
+          }))
+        : mode === "hire"
+          ? requestApp(app, base => request(base).post("/api/companies/company-1/agent-hires").send({
+              name: "Dot", role: "engineer", adapterType: "paperclip_runner", adapterConfig: { ...baseDotConfig, dotWorkspaceAccess: true },
+            }))
+          : mode === "patch"
+            ? requestApp(app, base => request(base).patch(`/api/agents/${existing.id}`).send({
+                adapterConfig: { dotWorkspaceAccess: true },
+              }))
+            : requestApp(app, base => request(base).post(`/api/agents/${existing.id}/config-revisions/33333333-3333-4333-8333-333333333333/rollback`).send({}));
+
+      const managedRes = await sendManaged();
+      expect(managedRes.status, JSON.stringify(managedRes.body)).toBe(422);
+      expect(managedRes.body.details).toMatchObject({ code: "dot_workspace" });
+      expect(managedRes.body.error).toContain("Managed Dot runners do not expose workspace access");
+      expect(mockAgentService.create).not.toHaveBeenCalled();
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+      expect(mockAgentService.rollbackConfigRevision).not.toHaveBeenCalled();
+
+      // Even when managed-only is off, an explicit sandbox environment must reject dotWorkspaceAccess=true.
+      mockInstanceSettingsService.getExperimental.mockResolvedValue({
+        enableNativeRunner: true,
+        enableOpenAiDot: true,
+        enableManagedSandboxOnly: false,
+      });
+      const environments = await import("../services/environments.js");
+      const sandboxEnv = { id: "44444444-4444-4444-8444-444444444444", companyId: "company-1", driver: "sandbox", config: { provider: "daytona" } };
+      const localEnv = { id: "55555555-5555-4555-8555-555555555555", companyId: "company-1", driver: "local", config: {} };
+      const envSpy = vi.spyOn(environments, "environmentService").mockReturnValue({
+        getById: vi.fn(async (id: string) => id === sandboxEnv.id ? sandboxEnv : id === localEnv.id ? localEnv : null),
+        findManagedSandboxEnvironment: vi.fn(async () => sandboxEnv),
+        listBoundCompanyIds: vi.fn(async () => []),
+      } as never);
+      const envApp = await createApp();
+      const sendWithEnvApp = () => mode === "create"
+        ? requestApp(envApp, base => request(base).post("/api/companies/company-1/agents").send({
+            name: "Dot", adapterType: "paperclip_runner", defaultEnvironmentId: sandboxEnv.id,
+            adapterConfig: { ...baseDotConfig, dotWorkspaceAccess: true },
+          }))
+        : mode === "hire"
+          ? requestApp(envApp, base => request(base).post("/api/companies/company-1/agent-hires").send({
+              name: "Dot", role: "engineer", adapterType: "paperclip_runner", defaultEnvironmentId: sandboxEnv.id,
+              adapterConfig: { ...baseDotConfig, dotWorkspaceAccess: true },
+            }))
+          : mode === "patch"
+            ? requestApp(envApp, base => request(base).patch(`/api/agents/${existing.id}`).send({
+                adapterConfig: { dotWorkspaceAccess: true },
+              }))
+            : requestApp(envApp, base => request(base).post(`/api/agents/${existing.id}/config-revisions/33333333-3333-4333-8333-333333333333/rollback`).send({}));
+      try {
+        mockAgentService.getById.mockResolvedValue({
+          ...existing,
+          adapterType: "paperclip_runner",
+          adapterConfig: baseDotConfig,
+          defaultEnvironmentId: sandboxEnv.id,
+        });
+        mockAgentService.getConfigRevision.mockResolvedValue({
+          afterConfig: {
+            name: existing.name,
+            role: existing.role,
+            adapterType: "paperclip_runner",
+            adapterConfig: { ...baseDotConfig, dotWorkspaceAccess: true },
+            runtimeConfig: {},
+            defaultEnvironmentId: sandboxEnv.id,
+            budgetMonthlyCents: existing.budgetMonthlyCents,
+          },
+        });
+        const sandboxRes = await sendWithEnvApp();
+        expect(sandboxRes.status, JSON.stringify(sandboxRes.body)).toBe(422);
+        expect(sandboxRes.body.details).toMatchObject({ code: "dot_workspace" });
+
+        // Local non-sandbox Dot still allows dotWorkspaceAccess=true.
+        mockAgentService.getById.mockResolvedValue({
+          ...existing,
+          adapterType: "paperclip_runner",
+          adapterConfig: baseDotConfig,
+          defaultEnvironmentId: localEnv.id,
+        });
+        mockAgentService.getConfigRevision.mockResolvedValue({
+          afterConfig: {
+            name: existing.name,
+            role: existing.role,
+            adapterType: "paperclip_runner",
+            adapterConfig: { ...baseDotConfig, dotWorkspaceAccess: true },
+            runtimeConfig: {},
+            defaultEnvironmentId: localEnv.id,
+            budgetMonthlyCents: existing.budgetMonthlyCents,
+          },
+        });
+        mockAgentService.rollbackConfigRevision.mockResolvedValue({
+          ...existing,
+          adapterType: "paperclip_runner",
+          adapterConfig: { ...baseDotConfig, dotWorkspaceAccess: true },
+          defaultEnvironmentId: localEnv.id,
+        });
+        const localRes = await (mode === "create"
+          ? requestApp(envApp, base => request(base).post("/api/companies/company-1/agents").send({
+              name: "Dot", adapterType: "paperclip_runner", defaultEnvironmentId: localEnv.id,
+              adapterConfig: { ...baseDotConfig, dotWorkspaceAccess: true },
+            }))
+          : mode === "hire"
+            ? requestApp(envApp, base => request(base).post("/api/companies/company-1/agent-hires").send({
+                name: "Dot", role: "engineer", adapterType: "paperclip_runner", defaultEnvironmentId: localEnv.id,
+                adapterConfig: { ...baseDotConfig, dotWorkspaceAccess: true },
+              }))
+            : sendWithEnvApp());
+        expect(localRes.status, JSON.stringify(localRes.body)).toBe(mode === "create" || mode === "hire" ? 201 : 200);
+
+        // Kubernetes-forced mode rejects dotWorkspaceAccess=true even when the target environment is absent or local.
+        if (mode === "create" || mode === "patch") {
+          mockInstanceSettingsService.getGeneral.mockResolvedValue({ censorUsernameInLogs: false, executionMode: "kubernetes" } as never);
+          mockAgentService.getById.mockResolvedValue({
+            ...existing,
+            adapterType: "paperclip_runner",
+            adapterConfig: baseDotConfig,
+            defaultEnvironmentId: localEnv.id,
+          });
+          const k8sRes = await (mode === "create"
+            ? requestApp(envApp, base => request(base).post("/api/companies/company-1/agents").send({
+                name: "Dot", adapterType: "paperclip_runner", defaultEnvironmentId: localEnv.id,
+                adapterConfig: { ...baseDotConfig, dotWorkspaceAccess: true },
+              }))
+            : requestApp(envApp, base => request(base).patch(`/api/agents/${existing.id}`).send({
+                adapterConfig: { dotWorkspaceAccess: true },
+              })));
+          expect(k8sRes.status, JSON.stringify(k8sRes.body)).toBe(422);
+          expect(k8sRes.body.details).toMatchObject({ code: "dot_workspace" });
+
+          // Null agent defaultEnvironmentId falls back to instanceSettings.defaultEnvironmentId sandbox environment.
+          mockInstanceSettingsService.getGeneral.mockResolvedValue({ censorUsernameInLogs: false, executionMode: "local" } as never);
+          mockInstanceSettingsService.get.mockResolvedValue({ defaultEnvironmentId: sandboxEnv.id } as never);
+          mockAgentService.getById.mockResolvedValue({
+            ...existing,
+            adapterType: "paperclip_runner",
+            adapterConfig: baseDotConfig,
+            defaultEnvironmentId: null,
+          });
+          const inheritedSandboxRes = await (mode === "create"
+            ? requestApp(envApp, base => request(base).post("/api/companies/company-1/agents").send({
+                name: "Dot", adapterType: "paperclip_runner",
+                adapterConfig: { ...baseDotConfig, dotWorkspaceAccess: true },
+              }))
+            : requestApp(envApp, base => request(base).patch(`/api/agents/${existing.id}`).send({
+                adapterConfig: { dotWorkspaceAccess: true },
+              })));
+          expect(inheritedSandboxRes.status, JSON.stringify(inheritedSandboxRes.body)).toBe(422);
+          expect(inheritedSandboxRes.body.details).toMatchObject({ code: "dot_workspace" });
+          mockInstanceSettingsService.get.mockResolvedValue({ defaultEnvironmentId: null });
+        }
+      } finally {
+        mockInstanceSettingsService.getGeneral.mockResolvedValue({ censorUsernameInLogs: false });
+        mockInstanceSettingsService.get.mockResolvedValue({ defaultEnvironmentId: null });
+        envSpy.mockRestore();
+      }
+    },
+  );
 });
 
 vi.mock("../services/agent-lifecycle.js", async (importOriginal) => {

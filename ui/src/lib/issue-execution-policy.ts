@@ -1,9 +1,69 @@
-import type { IssueExecutionPolicy, IssueExecutionStageParticipant, IssueExecutionStagePrincipal } from "@paperclipai/shared";
+import type {
+  Issue,
+  IssueExecutionPolicy,
+  IssueExecutionStageParticipant,
+  IssueExecutionStagePrincipal,
+} from "@paperclipai/shared";
 import { issueExecutionPolicySchema } from "@paperclipai/shared";
 import { parseAssigneeValue } from "./assignees.js";
 import { createUuid as newId } from "./uuid.js";
 
 type StageType = "review" | "approval";
+
+export interface PendingExecutionStageForUser {
+  stageId: string;
+  stageAttemptId: string | null;
+  stageType: StageType;
+  canRequestChanges: boolean;
+}
+
+export function getPendingExecutionStageForUser(
+  issue: Pick<Issue, "status" | "executionState">,
+  currentUserId: string | null | undefined,
+): PendingExecutionStageForUser | null {
+  if (!currentUserId) return null;
+  if (issue.status === "done" || issue.status === "cancelled") return null;
+  const state = issue.executionState;
+  if (!state || state.status !== "pending") return null;
+  if (!state.currentStageId) return null;
+  if (state.currentStageType !== "review" && state.currentStageType !== "approval") return null;
+  if (state.currentParticipant?.type !== "user" || state.currentParticipant.userId !== currentUserId) {
+    return null;
+  }
+  return {
+    stageId: state.currentStageId,
+    stageAttemptId: state.currentStageAttemptId ?? null,
+    stageType: state.currentStageType,
+    canRequestChanges: Boolean(state.returnAssignee),
+  };
+}
+
+export function statusRequiresExecutionStageDecision(
+  status: unknown,
+  stage: PendingExecutionStageForUser | null,
+): boolean {
+  if (!stage) return false;
+  return status === "done" || (status === "in_progress" && stage.canRequestChanges);
+}
+
+export function buildExecutionStageDecisionUpdate(input: {
+  stageId: string;
+  stageAttemptId?: string | null;
+  decision: "approve" | "request_changes";
+  comment: string;
+}): {
+  status: "done" | "in_progress";
+  comment: string;
+  expectedExecutionStageId: string;
+  expectedExecutionStageAttemptId: string | null;
+} {
+  return {
+    status: input.decision === "approve" ? "done" : "in_progress",
+    comment: input.comment.trim(),
+    expectedExecutionStageId: input.stageId,
+    expectedExecutionStageAttemptId: input.stageAttemptId ?? null,
+  };
+}
 const nullablePolicySchema = issueExecutionPolicySchema.nullable();
 
 /** Apply wire-format defaults without treating an invalid policy as no policy. */

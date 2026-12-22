@@ -42,7 +42,7 @@ export default defineConfig({
     outDir: resolve(packageRoot, "dist-scenarios"),
     emptyOutDir: true,
     target: "esnext",
-    rollupOptions: {
+    rolldownOptions: {
       input: resolve(packageRoot, "examples/scenario-explorer/index.html"),
     },
   },

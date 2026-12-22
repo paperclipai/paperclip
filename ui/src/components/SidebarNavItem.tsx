@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import type { ReactNode } from "react";
 import { NavLink } from "@/lib/router";
 import type { IssueNavigationPrefetchHandlers } from "@/hooks/useIssueNavigationPrefetch";
@@ -93,7 +94,7 @@ export function SidebarNavItem({
           {alert && (
             <span
               data-slot="sidebar-icon-alert-badge"
-              className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-red-500 shadow-(--shadow-sidebar-icon-badge)"
+              className={`absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ${uiStyle("bg-red-500", "bg-destructive")} shadow-(--shadow-sidebar-icon-badge)`}
               aria-hidden="true"
             />
           )}
@@ -106,7 +107,7 @@ export function SidebarNavItem({
           className={cn(
             "ml-auto px-1.5 text-(length:--text-nano) leading-none",
             textBadgeTone === "amber"
-              ? "bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-400"
+              ? uiStyle("bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-400", "bg-warning-surface text-warning")
               : "bg-muted text-muted-foreground",
           )}
         >
@@ -119,10 +120,10 @@ export function SidebarNavItem({
           {hasLive && (
             <>
               <span className="relative flex h-2 w-2">
-                <span className="animate-pulse absolute inline-flex h-full w-full rounded-full bg-blue-600 dark:bg-blue-400 opacity-75" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-blue-600 dark:bg-blue-400" />
+                <span className={`animate-pulse absolute inline-flex h-full w-full rounded-full ${uiStyle("bg-blue-600 dark:bg-blue-400", "bg-interactive")} opacity-75`} />
+                <span className={`relative inline-flex rounded-full h-2 w-2 ${uiStyle("bg-blue-600 dark:bg-blue-400", "bg-interactive")}`} />
               </span>
-              <span className="text-(length:--text-micro) font-medium text-blue-600 dark:text-blue-400">{liveCount} live</span>
+              <span className={`text-(length:--text-micro) font-medium ${uiStyle("text-blue-600 dark:text-blue-400", "text-info")}`}>{liveCount} live</span>
             </>
           )}
         </span>
@@ -133,10 +134,10 @@ export function SidebarNavItem({
           className={cn(
             "ml-auto px-1.5 leading-none",
             badgeTone === "danger"
-              ? "bg-red-600/90 text-red-50"
+              ? uiStyle("bg-red-600/90 text-red-50", "bg-danger-surface text-destructive")
               : badgeTone === "warning"
-                ? "bg-amber-500/90 text-amber-50"
-                : "bg-primary text-primary-foreground",
+                ? uiStyle("bg-amber-500/90 text-amber-50", "bg-warning-surface text-warning")
+                : uiStyle("bg-primary text-primary-foreground", "count-unread"),
           )}
         >
           {badge}

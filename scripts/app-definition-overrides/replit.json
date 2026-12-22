@@ -1,0 +1,78 @@
+{
+  "schemaVersion": 1,
+  "slug": "replit",
+  "name": "Replit",
+  "description": "Create, iterate on, and ask questions about full-stack Replit applications through Replit's official hosted MCP server.",
+  "categories": [
+    "developer",
+    "content"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/replit.svg"
+  },
+  "urlPatterns": [
+    "https://replit.com/*",
+    "https://mcp.replit.com/*"
+  ],
+  "docsUrl": "https://docs.replit.com",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "replit-default-v1",
+    "version": 1,
+    "text": "When using Replit, use `ask_question` to inspect architecture, build status, or behavior before requesting code changes. Confirm the target app and planned edits before invoking `create_app_from_prompt` or `update_app_using_prompt`, since Replit Agent builds consume account credits and can modify live Repls."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-19",
+    "sourceUrl": "https://mcp.replit.com/server/mcp",
+    "read": [
+      "ask_question"
+    ],
+    "write": [
+      "create_app_from_prompt",
+      "update_app_using_prompt"
+    ],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Replit",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Use browser sign-in for Replit's official hosted MCP server via OAuth 2.0 + PKCE with automatic Dynamic Client Registration.",
+      "defaults": {
+        "serverUrl": "https://mcp.replit.com/server/mcp",
+        "discoveryUrl": "https://mcp.replit.com/.well-known/oauth-protected-resource/server/mcp",
+        "authorizationEndpoint": "https://replit.com/oidc/auth",
+        "tokenEndpoint": "https://replit.com/oidc/token",
+        "scopesHint": [
+          "apps:read",
+          "apps:write",
+          "offline_access"
+        ]
+      },
+      "guidanceMd": "Sign in with your Replit account to authorize access to Replit's hosted MCP server. Paperclip registers automatically via OAuth DCR on both loopback and HTTPS instances.",
+      "warnings": [
+        "Creating or updating Replit apps invokes Replit Agent and can consume account usage credits."
+      ],
+      "consoleLinks": {
+        "docs": "https://docs.replit.com"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Ask questions about Replit apps and create or iterate on full-stack Replit applications via Replit's official hosted MCP server."
+      }
+    }
+  ]
+}

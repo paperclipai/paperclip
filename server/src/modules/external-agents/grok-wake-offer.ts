@@ -1,0 +1,55 @@
+import { McpOAuthError } from "../../services/public-mcp/oauth.js";
+
+type GrokWakeReceipt = {
+  assignmentId?: string | null;
+  [key: string]: unknown;
+};
+
+type GrokAssignment = {
+  status: string;
+  [key: string]: unknown;
+};
+
+async function readCurrentOffer(
+  assignmentId: string,
+  readAssignment: (id: string) => Promise<GrokAssignment>,
+) {
+  try {
+    const assignment = await readAssignment(assignmentId);
+    return assignment.status === "offered" ? assignment : null;
+  } catch (error) {
+    if (error instanceof McpOAuthError && error.code === "access_denied" && error.status === 409) return null;
+    throw error;
+  }
+}
+
+/** Attach an offer only while the acknowledged wake still has current authority. */
+export async function maybeIncludeGrokWakeOffer<TReceipt extends GrokWakeReceipt, TAssignment extends GrokAssignment>(
+  receipt: TReceipt,
+  includeAssignment: boolean,
+  readAssignment: (assignmentId: string) => Promise<TAssignment>,
+): Promise<Record<string, unknown>> {
+  if (!includeAssignment || !receipt.assignmentId) return receipt;
+
+  const assignment = await readCurrentOffer(receipt.assignmentId, readAssignment);
+  if (assignment) return { ...receipt, assignment };
+  const { assignmentId: _assignmentId, ...contact } = receipt;
+  return { ...contact, offerAvailable: false };
+}
+
+/** Intake retries reuse the admission receipt. Never replay a cached assignment payload. */
+export async function maybeIncludeGrokIntakeOffer(
+  receipt: { assignment?: { id: string; status: string } | null; [key: string]: unknown },
+  includeAssignment: boolean,
+  readAssignment: (id: string) => Promise<GrokAssignment>,
+) {
+  if (!includeAssignment || !receipt.assignment) return receipt;
+  const instructions = (message: string) => "instruction" in receipt ? { message, instruction: message } : { message };
+  if (receipt.assignment.status === "accepted") {
+    return { ...receipt, ...instructions("Already accepted. Continue the same assignment without accepting again.") };
+  }
+  const offer = await readCurrentOffer(receipt.assignment.id, readAssignment);
+  if (!offer) return { ...receipt, assignment: null, offerAvailable: false,
+    ...instructions("This offer is no longer available. Stop and check the original run before continuing.") };
+  return { ...receipt, offer, ...instructions("Use offer directly. Accept it separately with paperclip_grok_accept and a stable UUID, then use its catalog.") };
+}

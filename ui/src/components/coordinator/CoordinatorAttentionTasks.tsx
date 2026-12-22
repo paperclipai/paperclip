@@ -8,6 +8,8 @@ import { useNavigate } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { StatusIcon } from "@/components/StatusIcon";
 import { ToolbarSearch } from "@/components/ToolbarSearch";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 
 /** Distinct tasks from Needs You, not a second status-based attention guess. */
 export function CoordinatorAttentionTasks({ toolbar }: { toolbar: ReactNode }) {
@@ -30,7 +32,7 @@ export function CoordinatorAttentionTasks({ toolbar }: { toolbar: ReactNode }) {
     {(feedView.kind === "error") ? <div role="alert" className="space-y-2"><p>Tasks needing attention could not be loaded.</p><Button variant="outline" onClick={() => void feed.refetch()}>Retry</Button></div> : null}
     {!waiting && !(feedView.kind === "error") && !tasks.length ? <p className="py-8 text-sm text-muted-foreground">{search ? "No tasks match this search." : "No tasks need a decision."}</p> : null}
     <div className="divide-y divide-border">{tasks.map((task) => <button key={task.id} type="button" disabled={!task.href} onClick={() => { if (task.href) navigate(task.href); }} className="flex w-full items-center gap-3 py-4 text-left hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-      <StatusIcon status={task.status ?? "todo"} /><span className="text-sm text-muted-foreground">{task.identifier}</span><span className="flex-1 text-sm">{task.title}</span><span className="text-sm text-muted-foreground">{items.filter((item) => item.relatedIssue?.id === task.id || item.subject.id === task.id).length} pending</span><ArrowUpRight className="size-4 text-muted-foreground" />
+      <StatusIcon status={task.status ?? "todo"} /><span className="text-sm text-muted-foreground">{task.identifier}</span><span className={cn("flex-1 text-sm", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span><span className="text-sm text-muted-foreground">{items.filter((item) => item.relatedIssue?.id === task.id || item.subject.id === task.id).length} pending</span><ArrowUpRight className="size-4 text-muted-foreground" />
     </button>)}</div>
   </section>;
 }

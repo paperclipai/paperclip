@@ -2,6 +2,9 @@ import { describeError } from "@/api/errors";
 import { useQuery } from "@tanstack/react-query";
 import { grokBotApi } from "@/api/grokBot";
 import { Link } from "@/lib/router";
+
+export const GROK_BOT_APPROVAL_GUIDANCE = "If work stalls, check the Grok Bot desktop app for pending approvals, especially during file uploads.";
+
 /** Reports observed Paperclip activity; this is not a provider availability indicator. */
 export function GrokBotWorkSummary({ companyId, agentId }: { companyId: string; agentId: string }) {
   const state = useQuery({ queryKey: ["grok-binding", companyId, agentId], queryFn: ({ signal }) => grokBotApi.connection(companyId, agentId, signal), refetchInterval: 10000 });
@@ -12,6 +15,6 @@ export function GrokBotWorkSummary({ companyId, agentId }: { companyId: string; 
     {data?.currentTask && <Link className="underline" to={`/issues/${data.currentTask.id}`}>{data.currentTask.identifier}: {data.currentTask.title}</Link>}
     <p className="text-muted-foreground">Queued tasks: {data?.queuedTaskCount ?? "Checking…"}</p>
     <p className="text-muted-foreground">Last contact: {routine?.lastContactAt ? new Date(routine.lastContactAt).toLocaleString() : "Not observed"}</p>
-    <p className="text-xs text-muted-foreground">Shows Paperclip-reported activity. Open the Grok Bot desktop app to inspect the Bot’s complete activity.</p>
+    <p className="text-xs text-muted-foreground">Shows Paperclip-reported activity. {binding?.assignment && binding.assignment.status !== "offered" ? GROK_BOT_APPROVAL_GUIDANCE : "Open the Grok Bot desktop app to inspect the Bot’s complete activity."}</p>
   </div>;
 }

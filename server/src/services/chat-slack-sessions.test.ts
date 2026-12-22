@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   parseSlackSessionStop,
+  setSlackAssistantThreadStatus,
   setSlackSessionStatus,
+  slackAssistantThreadStatusText,
   slackSessionStatusForPublication,
 } from "./chat-slack-sessions.js";
 
@@ -178,5 +180,65 @@ describe("Slack agent sessions", () => {
       }),
     ).rejects.toThrow("Invalid Slack session");
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("derives short assistant thread status text while processing and clears otherwise", () => {
+    expect(
+      slackAssistantThreadStatusText(
+        { text: "Maya is reading files…\n\n[View task](https://example.test/t/1)", progressState: "working" },
+        "processing",
+      ),
+    ).toBe("Maya is reading files…");
+    expect(
+      slackAssistantThreadStatusText({ text: "", progressState: "working" }, "processing"),
+    ).toBe("Working…");
+    expect(
+      slackAssistantThreadStatusText({ text: "Maya is reading files…", progressState: "working" }, "active"),
+    ).toBe("");
+    expect(
+      slackAssistantThreadStatusText({ text: "Done", progressState: "completed" }, "closed"),
+    ).toBe("");
+  });
+
+  it("sends assistant.threads.setStatus and degrades cleanly when unavailable", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({ ok: true }));
+    await expect(
+      setSlackAssistantThreadStatus({
+        botToken: "synthetic-canary",
+        threadId: "slack:C123456:1788790000.123456",
+        status: "Maya is editing files…",
+        fetch,
+      }),
+    ).resolves.toBe("updated");
+    const [url, request] = fetch.mock.calls[0]!;
+    expect(url).toBe("https://slack.com/api/assistant.threads.setStatus");
+    expect(JSON.parse(String(request?.body))).toEqual({
+      channel_id: "C123456",
+      thread_ts: "1788790000.123456",
+      status: "Maya is editing files…",
+    });
+
+    const unavailableFetch = vi.fn<typeof globalThis.fetch>(async () =>
+      Response.json({ ok: false, error: "method_not_supported_for_channel_type" }),
+    );
+    await expect(
+      setSlackAssistantThreadStatus({
+        botToken: "synthetic-canary",
+        threadId: "slack:C123456:1788790000.123456",
+        status: "",
+        fetch: unavailableFetch,
+      }),
+    ).resolves.toBe("unavailable");
+
+    const rejectedFetch = vi.fn<typeof globalThis.fetch>();
+    await expect(
+      setSlackAssistantThreadStatus({
+        botToken: "synthetic-canary",
+        threadId: "slack:C123456:1788790000.1:extra",
+        status: "Working…",
+        fetch: rejectedFetch,
+      }),
+    ).rejects.toThrow("Invalid Slack assistant thread destination");
+    expect(rejectedFetch).not.toHaveBeenCalled();
   });
 });

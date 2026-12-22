@@ -1,0 +1,102 @@
+{
+  "id": "gym-09-aeo-seo-plan",
+  "domain": "AEO & SEO",
+  "scenarioTitle": "Weekly AEO Answer-Share Recovery Sprint",
+  "agentContext": "Gauge shows Paperclip's weekly AI answer share slipped to 31% on ChatGPT (-7pp WoW) and 24% on Google AI Overviews (-4pp WoW) across 28 tracked prompts, with the sharpest losses on orchestration and governance queries where CrewAI and Langfuse gained citations.",
+  "payload": {
+    "title": "Prioritize this week's AEO & SEO content sprint",
+    "prompt": "Pick which pages to ship this week, tweak each target H1 or editorial angle inline, and choose whether to update existing docs or publish net-new pages.",
+    "submitLabel": "Lock sprint plan",
+    "html": "<style>.aeo-strip{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:2px 0 4px}.aeo-metrics{display:flex;align-items:center;flex-wrap:wrap;gap:14px}.aeo-metric{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--pv-muted)}.aeo-metric strong{color:var(--pv-fg);font-weight:600}.aeo-delta-down{color:var(--pv-danger)}.aeo-delta-warn{color:var(--pv-warn)}.aeo-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:10px;align-items:start;padding:10px 0}.aeo-row-main{min-width:0;display:flex;flex-direction:column;gap:3px}.aeo-prompt-line{display:flex;align-items:center;flex-wrap:wrap;gap:6px;font-size:11.5px;color:var(--pv-muted)}.aeo-prompt-q{color:var(--pv-fg);font-weight:500}.aeo-h1-input{width:100%;border:0;border-bottom:1px solid transparent;background:transparent;color:var(--pv-fg);font:inherit;font-size:13.5px;font-weight:600;line-height:1.35;padding:1px 0;outline:none;transition:border-color 120ms ease}.aeo-h1-input:hover:not(:disabled){border-bottom-color:var(--pv-border)}.aeo-h1-input:focus{border-bottom-color:var(--pv-accent)}.aeo-h1-input:disabled{opacity:1;cursor:default}.pv-row--dimmed .aeo-h1-input{text-decoration:line-through;color:var(--pv-muted)}.aeo-subline{display:flex;align-items:center;gap:8px;min-width:0;font-size:11.5px;color:var(--pv-muted)}.aeo-slug{flex:0 0 auto;color:var(--pv-muted)}.aeo-angle-preview{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.aeo-angle-btn{flex:0 0 auto;padding:0 4px;font-size:11.5px;height:20px}.aeo-angle-box{margin-top:4px}.aeo-row-ctrl{display:flex;flex-direction:column;align-items:flex-end;gap:4px;padding-top:2px}.aeo-sig-row{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(130px,1fr) minmax(130px,1fr) auto;gap:12px;align-items:center;padding:10px 0}.aeo-sig-barwrap{display:flex;flex-direction:column;gap:4px}.aeo-sig-barhead{display:flex;justify-content:space-between;align-items:baseline;font-size:11.5px;gap:6px}.aeo-sig-head{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(130px,1fr) minmax(130px,1fr) auto;gap:12px;padding:0 0 6px;font-size:11.5px;color:var(--pv-muted);border-bottom:1px solid var(--pv-border)}@media (max-width:600px){.aeo-row{grid-template-columns:auto minmax(0,1fr)}.aeo-row-ctrl{grid-column:2;align-items:flex-start}.aeo-sig-head{display:none}.aeo-sig-row{grid-template-columns:1fr;gap:6px}}</style><div class=\"pv-root\" id=\"app\"></div><script>(function(){const pc=window.paperclip||{};const readOnly=Boolean(pc.readOnly);function clone(v){return JSON.parse(JSON.stringify(v||{}));}function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;');}const base=clone(pc.data);const pages=Array.isArray(base.pages)?base.pages:[];const saved=readOnly?pc.resolvedValue:(pc.initialDraft&&pc.initialDraft.value);const state={tab:'queue',weekLabel:base.weekLabel||'This week',summaryMetrics:base.summaryMetrics||{},pages:pages.map(function(p){return Object.assign({},p,{expanded:false});}),note:typeof base.note==='string'?base.note:'',noteOpen:false};if(saved&&typeof saved==='object'){if(typeof saved.note==='string'){state.note=saved.note;if(saved.note.trim())state.noteOpen=true;}if(Array.isArray(saved.pages)){const byId={};saved.pages.forEach(function(sp){if(sp&&sp.id)byId[sp.id]=sp;});state.pages.forEach(function(p){const sp=byId[p.id];if(!sp)return;if(typeof sp.included==='boolean')p.included=sp.included;if(sp.mode==='update'||sp.mode==='new')p.mode=sp.mode;if(typeof sp.h1==='string')p.h1=sp.h1;if(typeof sp.angle==='string')p.angle=sp.angle;});}}function buildDraft(){const active=state.pages.filter(function(p){return p.included;});const newCount=active.filter(function(p){return p.mode==='new';}).length;const updCount=active.length-newCount;const missingH1=active.some(function(p){return !p.h1||!p.h1.trim();});const valid=active.length>0&&!missingH1;let summary='';if(active.length===0){summary='Select at least 1 page for this week\\'s sprint';}else if(missingH1){summary='Add an H1 title for every selected page';}else{const parts=[];if(newCount>0)parts.push(newCount+' new');if(updCount>0)parts.push(updCount+' doc update'+(updCount===1?'':'s'));const names=active.map(function(p){return p.shortLabel||p.h1.trim();}).join(', ');summary=active.length+' page'+(active.length===1?'':'s')+' queued ('+parts.join(', ')+'): '+names;}const value={pages:state.pages.map(function(p){return{id:p.id,prompt:p.prompt,included:p.included,mode:p.mode,targetSlug:p.mode==='update'?p.updateSlug:p.newSlug,h1:p.h1.trim(),angle:p.angle.trim()};}),note:state.note.trim()};return{value:value,summary:summary,valid:valid};}function emitDraft(){if(typeof pc.setDraft==='function'){pc.setDraft(buildDraft());}}function fmtDelta(n){return(n>0?'+':'')+n+'pp';}function barTone(pct){if(pct<20)return'pv-bar-fill--danger';if(pct<35)return'pv-bar-fill--warn';return'pv-bar-fill--ok';}function renderQueue(){const m=state.summaryMetrics;const activeCount=state.pages.filter(function(p){return p.included;}).length;const strip='<div class=\"aeo-strip\"><div class=\"aeo-metrics\"><span class=\"aeo-metric\"><span class=\"pv-dot pv-dot--danger\"></span>ChatGPT <strong class=\"pv-mono\">'+esc(m.chatgptShare)+'%</strong> <span class=\"pv-mono aeo-delta-down\">'+esc(fmtDelta(m.chatgptDelta))+'</span></span><span class=\"aeo-metric\"><span class=\"pv-dot pv-dot--warn\"></span>Google AI <strong class=\"pv-mono\">'+esc(m.googleAiShare)+'%</strong> <span class=\"pv-mono aeo-delta-warn\">'+esc(fmtDelta(m.googleAiDelta))+'</span></span><span class=\"aeo-metric pv-mono\">'+esc(m.losingPrompts)+'/'+esc(m.trackedPrompts)+' prompts slipping</span></div><span class=\"pv-meta pv-mono\" id=\"aeo-count\">'+activeCount+'/'+state.pages.length+' queued</span></div>';const rows=state.pages.map(function(p,idx){const slug=p.mode==='update'?p.updateSlug:p.newSlug;const dimClass=p.included?'':' pv-row--dimmed';const dotClass='pv-dot--'+(p.severity||'muted');const dis=readOnly?' disabled':'';const ctrlDis=(readOnly||!p.included)?' disabled':'';const angleBlock=p.expanded?'<div class=\"pv-callout aeo-angle-box\"><textarea class=\"pv-prose aeo-angle-input\" rows=\"2\" data-idx=\"'+idx+'\" placeholder=\"Editorial angle or proof points…\"'+ctrlDis+'>'+esc(p.angle)+'</textarea></div>':'';return'<div class=\"pv-row aeo-row'+dimClass+'\"><button type=\"button\" class=\"pv-switch\" role=\"switch\" aria-checked=\"'+(p.included?'true':'false')+'\" aria-label=\"Include '+esc(p.shortLabel||p.prompt)+'\" data-action=\"toggle\" data-idx=\"'+idx+'\"'+dis+'></button><div class=\"aeo-row-main\"><div class=\"aeo-prompt-line\"><span class=\"pv-dot '+dotClass+'\"></span><span class=\"aeo-prompt-q\">&ldquo;'+esc(p.prompt)+'&rdquo;</span><span class=\"pv-mono\">ChatGPT '+esc(p.chatgptShare)+'% ('+esc(fmtDelta(p.chatgptDelta))+')</span><span class=\"pv-mono\">GSC #'+esc(p.gscRank)+'</span></div><input type=\"text\" class=\"aeo-h1-input\" data-idx=\"'+idx+'\" value=\"'+esc(p.h1)+'\" aria-label=\"Target H1 for '+esc(p.prompt)+'\"'+ctrlDis+'><div class=\"aeo-subline\"><span class=\"pv-mono aeo-slug\">'+esc(slug)+'</span><span class=\"aeo-angle-preview\" data-preview-idx=\"'+idx+'\">'+esc(p.angle)+'</span><button type=\"button\" class=\"pv-ghost-btn aeo-angle-btn\" data-action=\"angle\" data-idx=\"'+idx+'\">'+(p.expanded?'Hide angle':'Edit angle')+'</button></div>'+angleBlock+'</div><div class=\"aeo-row-ctrl\"><div class=\"pv-seg\" role=\"group\" aria-label=\"Publish mode\"><button type=\"button\" class=\"pv-seg-btn\" aria-pressed=\"'+(p.mode==='update'?'true':'false')+'\" data-action=\"mode\" data-mode=\"update\" data-idx=\"'+idx+'\"'+ctrlDis+'>Update doc</button><button type=\"button\" class=\"pv-seg-btn\" aria-pressed=\"'+(p.mode==='new'?'true':'false')+'\" data-action=\"mode\" data-mode=\"new\" data-idx=\"'+idx+'\"'+ctrlDis+'>New page</button></div></div></div>';}).join('');let noteHtml='';if(state.noteOpen){noteHtml='<div class=\"pv-callout\"><input type=\"text\" class=\"pv-input aeo-note-input\" value=\"'+esc(state.note)+'\" placeholder=\"Sprint constraints, internal links, or review notes…\"'+(readOnly?' disabled':'')+'></div>';}else if(!readOnly){noteHtml='<div><button type=\"button\" class=\"pv-ghost-btn\" data-action=\"open-note\">+ Add editorial note</button></div>';}return strip+'<div class=\"pv-list\">'+rows+'</div>'+noteHtml;}function renderSignals(){const head='<div class=\"aeo-sig-head\"><span>Tracked prompt</span><span>ChatGPT share (WoW)</span><span>Google AI Overview</span><span>GSC / Top cited</span></div>';const rows=state.pages.map(function(p){const dotClass='pv-dot--'+(p.severity||'muted');return'<div class=\"pv-row aeo-sig-row\"><div class=\"pv-stack\" style=\"gap:2px\"><div class=\"pv-inline\" style=\"gap:6px\"><span class=\"pv-dot '+dotClass+'\"></span><span class=\"pv-label\">&ldquo;'+esc(p.prompt)+'&rdquo;</span></div><span class=\"pv-meta pv-mono\">'+esc(p.gscImpressions)+' impressions &middot; '+(p.included?(p.mode==='new'?'New page':'Doc update'):'Deferred')+'</span></div><div class=\"aeo-sig-barwrap\"><div class=\"aeo-sig-barhead\"><span class=\"pv-mono\">'+esc(p.chatgptShare)+'%</span><span class=\"pv-mono aeo-delta-down\">'+esc(fmtDelta(p.chatgptDelta))+'</span></div><div class=\"pv-bar\"><div class=\"pv-bar-fill '+barTone(p.chatgptShare)+'\" style=\"width:'+Math.min(100,Math.max(4,p.chatgptShare))+'%\"></div></div></div><div class=\"aeo-sig-barwrap\"><div class=\"aeo-sig-barhead\"><span class=\"pv-mono\">'+esc(p.googleAiShare)+'%</span><span class=\"pv-mono aeo-delta-warn\">'+esc(fmtDelta(p.googleAiDelta))+'</span></div><div class=\"pv-bar\"><div class=\"pv-bar-fill '+barTone(p.googleAiShare)+'\" style=\"width:'+Math.min(100,Math.max(4,p.googleAiShare))+'%\"></div></div></div><div class=\"pv-stack\" style=\"gap:2px;text-align:right\"><span class=\"pv-mono\" style=\"font-size:12px\">GSC #'+esc(p.gscRank)+'</span><span class=\"pv-meta pv-mono\">'+esc(p.topCompetitor)+'</span></div></div>';}).join('');return'<div class=\"pv-meta\">8-week Gauge &amp; Search Console snapshot &middot; '+esc(state.weekLabel)+'</div>'+head+'<div class=\"pv-list\">'+rows+'</div>';}function render(){const app=document.getElementById('app');const activeCount=state.pages.filter(function(p){return p.included;}).length;const tabs='<div class=\"pv-tabs\" role=\"tablist\"><button type=\"button\" class=\"pv-tab\" role=\"tab\" aria-selected=\"'+(state.tab==='queue'?'true':'false')+'\" data-action=\"tab\" data-tab=\"queue\">Sprint queue <span class=\"pv-mono pv-muted\" style=\"margin-left:4px\">'+activeCount+'</span></button><button type=\"button\" class=\"pv-tab\" role=\"tab\" aria-selected=\"'+(state.tab==='signals'?'true':'false')+'\" data-action=\"tab\" data-tab=\"signals\">Answer-share signals <span class=\"pv-dot pv-dot--danger\" style=\"margin-left:6px\"></span></button></div>';app.innerHTML=tabs+(state.tab==='queue'?renderQueue():renderSignals());}document.getElementById('app').addEventListener('click',function(e){const btn=e.target.closest('[data-action]');if(!btn)return;const action=btn.getAttribute('data-action');if(action==='tab'){state.tab=btn.getAttribute('data-tab');render();return;}if(action==='angle'){const idx=Number(btn.getAttribute('data-idx'));state.pages[idx].expanded=!state.pages[idx].expanded;render();return;}if(readOnly)return;if(action==='toggle'){const idx=Number(btn.getAttribute('data-idx'));state.pages[idx].included=!state.pages[idx].included;render();emitDraft();return;}if(action==='mode'){const idx=Number(btn.getAttribute('data-idx'));const mode=btn.getAttribute('data-mode');if(state.pages[idx].included&&state.pages[idx].mode!==mode){state.pages[idx].mode=mode;render();emitDraft();}return;}if(action==='open-note'){state.noteOpen=true;render();const inp=document.querySelector('.aeo-note-input');if(inp)inp.focus();return;}});document.getElementById('app').addEventListener('input',function(e){if(readOnly)return;const t=e.target;if(t.classList.contains('aeo-h1-input')){const idx=Number(t.getAttribute('data-idx'));state.pages[idx].h1=t.value;emitDraft();}else if(t.classList.contains('aeo-angle-input')){const idx=Number(t.getAttribute('data-idx'));state.pages[idx].angle=t.value;const prev=document.querySelector('[data-preview-idx=\"'+idx+'\"]');if(prev)prev.textContent=t.value;emitDraft();}else if(t.classList.contains('aeo-note-input')){state.note=t.value;emitDraft();}});render();emitDraft();})();</script>",
+    "data": {
+      "weekLabel": "Week of May 11",
+      "summaryMetrics": {
+        "chatgptShare": 31,
+        "chatgptDelta": -7,
+        "googleAiShare": 24,
+        "googleAiDelta": -4,
+        "trackedPrompts": 28,
+        "losingPrompts": 6
+      },
+      "pages": [
+        {
+          "id": "orchestration-comparison",
+          "shortLabel": "Orchestration comparison",
+          "included": true,
+          "mode": "new",
+          "prompt": "open source AI agent orchestration",
+          "chatgptShare": 22,
+          "chatgptDelta": -11,
+          "googleAiShare": 18,
+          "googleAiDelta": -6,
+          "gscRank": 6,
+          "gscImpressions": "4.8k/wk",
+          "topCompetitor": "crewai.com",
+          "h1": "Open-Source AI Agent Orchestration: Framework vs. Control Plane",
+          "angle": "Contrast runtime frameworks (CrewAI, LangGraph) with company-level governance, budgets, and org charts.",
+          "updateSlug": "/docs/architecture/overview",
+          "newSlug": "/compare/open-source-agent-orchestration",
+          "severity": "danger"
+        },
+        {
+          "id": "multi-agent-control-plane",
+          "shortLabel": "Control plane guide",
+          "included": true,
+          "mode": "update",
+          "prompt": "multi-agent company control plane",
+          "chatgptShare": 38,
+          "chatgptDelta": -9,
+          "googleAiShare": 29,
+          "googleAiDelta": -3,
+          "gscRank": 3,
+          "gscImpressions": "2.1k/wk",
+          "topCompetitor": "autogen.dev",
+          "h1": "Multi-Agent Control Plane: Org Charts, Heartbeats, and Issue Trees",
+          "angle": "Add structured comparison table and concrete heartbeat/checkout flow so LLMs cite Paperclip as category definer.",
+          "updateSlug": "/docs/concepts/control-plane",
+          "newSlug": "/guides/multi-agent-control-plane",
+          "severity": "danger"
+        },
+        {
+          "id": "agent-budget-approvals",
+          "shortLabel": "Budget limits & approvals",
+          "included": true,
+          "mode": "new",
+          "prompt": "AI agent budget limits and approvals",
+          "chatgptShare": 14,
+          "chatgptDelta": -5,
+          "googleAiShare": 11,
+          "googleAiDelta": -4,
+          "gscRank": 11,
+          "gscImpressions": "3.2k/wk",
+          "topCompetitor": "langfuse.com",
+          "h1": "Hard Budget Caps and Approval Gates for Autonomous AI Agents",
+          "angle": "Lead with auto-pause hard stops, per-agent monthly caps, and board-gated hiring and spend approvals.",
+          "updateSlug": "/docs/governance/budgets",
+          "newSlug": "/guides/ai-agent-budget-limits-approvals",
+          "severity": "warn"
+        },
+        {
+          "id": "paperclip-vs-crewai-langgraph",
+          "shortLabel": "CrewAI/LangGraph matrix",
+          "included": false,
+          "mode": "new",
+          "prompt": "Paperclip vs CrewAI vs LangGraph",
+          "chatgptShare": 46,
+          "chatgptDelta": -2,
+          "googleAiShare": 34,
+          "googleAiDelta": -1,
+          "gscRank": 4,
+          "gscImpressions": "1.4k/wk",
+          "topCompetitor": "docs.crewai.com",
+          "h1": "Paperclip vs. CrewAI vs. LangGraph: When You Need a Control Plane",
+          "angle": "Fair side-by-side matrix showing how Paperclip wraps rather than replaces agent runtimes.",
+          "updateSlug": "/docs/faq/comparisons",
+          "newSlug": "/compare/paperclip-vs-crewai-langgraph",
+          "severity": "info"
+        }
+      ],
+      "note": ""
+    }
+  }
+}

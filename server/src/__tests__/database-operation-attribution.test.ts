@@ -43,7 +43,7 @@ it.each(["", "http://collector.test"])("attributes lazy queries to execution, pr
     await expect(withRunResponsePresentationTiming("private-run", () => query)).resolves.toBe("task.response_presentation");
     await expect(createRunPreparationTiming("private-run")("agent_read", () => query)).resolves.toBe("heartbeat.prepare.agent_read");
     await expect(createRunPreparationTiming("private-run", "native.controller")("backend_setup", () => query)).resolves.toBe("native.controller.backend_setup");
-    await expect(measureRunPhase("skills.inventory", () => query)).resolves.toBe("skills.inventory");
+    await expect(measureRunPhase("skills.rows", () => query)).resolves.toBe("skills.rows");
     await expect(withBudgetSpan("budget.accounting.transaction", () => query)).resolves.toBe("budget.accounting.transaction");
     await expect(query).resolves.toBe("http.request");
   });
@@ -55,7 +55,7 @@ it("keeps owner attribution after the span detail limit and restores nested scop
   const failure = new Error("private accounting failure");
   await withRunExecutionTiming("private-run", async () => {
     for (let i = 0; i < 18; i++) {
-      await expect(measureRunPhase("skills.inventory", () => new OwnerQuery())).resolves.toBe("skills.inventory");
+      await expect(measureRunPhase("skills.rows", () => new OwnerQuery())).resolves.toBe("skills.rows");
     }
     await expect(measureRunPhase("execution.budget_reservation", async () => {
       await expect(withBudgetSpan("budget.admission.reserve", async () => {
@@ -87,7 +87,7 @@ it("keeps concurrent HTTP requests and nested work in fixed scopes without using
     };
     const during = req.params.privateId === "first"
       ? await withBudgetSpan("budget.admission.reserve", work)
-      : await measureRunPhase("skills.inventory", work);
+      : await measureRunPhase("skills.rows", work);
     res.json({ before, during, after: await new OwnerQuery() });
   });
   const [first, second] = await Promise.all([
@@ -95,7 +95,7 @@ it("keeps concurrent HTTP requests and nested work in fixed scopes without using
     request(app).post("/second?secret=private-second").send({ private: "request-body" }).expect(200),
   ]);
   expect(first.body).toEqual({ before: "http.request", during: "budget.admission.reserve", after: "http.request" });
-  expect(second.body).toEqual({ before: "http.request", during: "skills.inventory", after: "http.request" });
+  expect(second.body).toEqual({ before: "http.request", during: "skills.rows", after: "http.request" });
   expect(owners.getStore()).toBeUndefined();
 });
 

@@ -41,7 +41,7 @@ function withinCallBudget(files: ToolFileChange[]): ToolFileChange[] {
 }
 
 /** Cut a patch to at most `maxBytes` UTF-8 bytes, at the last whole line. */
-function boundedPatch(diff: string, maxBytes: number): { diff: string; truncated: boolean } {
+export function boundedPatch(diff: string, maxBytes: number): { diff: string; truncated: boolean } {
   const bytes = Buffer.from(diff, "utf8");
   if (bytes.length <= maxBytes) return { diff, truncated: false };
   const prefix = bytes.subarray(0, maxBytes).toString("utf8").replace(/\uFFFD+$/u, "");
@@ -65,7 +65,7 @@ export function workspaceRootsFor(directory: string | null | undefined): string[
   }
 }
 
-function relativeWorkspacePath(value: unknown, workingDirectory: WorkspaceRoots): string | null {
+export function relativeWorkspacePath(value: unknown, workingDirectory: WorkspaceRoots): string | null {
   if (typeof value !== "string" || !value.trim()) return null;
   let candidate = value.trim().replace(/^file:\/\//, "").replaceAll("\\", "/");
   if (/^[A-Za-z]:\//.test(candidate) || candidate.startsWith("/")) {
@@ -85,6 +85,22 @@ function relativeWorkspacePath(value: unknown, workingDirectory: WorkspaceRoots)
   return candidate;
 }
 
+export function countPatchLines(diff: string): { additions: number; deletions: number } {
+  let additions = 0;
+  let deletions = 0;
+  // `---`/`+++` are file headers only before a hunk; inside one they are
+  // changed lines such as a removed `-- comment`.
+  let inHunk = false;
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("diff --git ")) inHunk = false;
+    else if (line.startsWith("@@")) inHunk = true;
+    else if (!inHunk && (line.startsWith("+++ ") || line.startsWith("--- "))) continue;
+    else if (line.startsWith("+")) additions += 1;
+    else if (line.startsWith("-")) deletions += 1;
+  }
+  return { additions, deletions };
+}
+
 /** Bound a unified diff at a line boundary, keeping counts from the full patch. */
 export function boundedToolFileChange(change: Omit<ToolFileChange, "diffTruncated" | "additions" | "deletions"> & {
   additions?: number;
@@ -94,16 +110,7 @@ export function boundedToolFileChange(change: Omit<ToolFileChange, "diffTruncate
   let additions = change.additions ?? 0;
   let deletions = change.deletions ?? 0;
   if (diff !== null && change.additions === undefined && change.deletions === undefined) {
-    // `---`/`+++` are file headers only before a hunk; inside one they are
-    // changed lines such as a removed `-- comment`.
-    let inHunk = false;
-    for (const line of diff.split("\n")) {
-      if (line.startsWith("diff --git ")) inHunk = false;
-      else if (line.startsWith("@@")) inHunk = true;
-      else if (!inHunk && (line.startsWith("+++ ") || line.startsWith("--- "))) continue;
-      else if (line.startsWith("+")) additions += 1;
-      else if (line.startsWith("-")) deletions += 1;
-    }
+    ({ additions, deletions } = countPatchLines(diff));
   }
   const bounded = diff === null ? null : boundedPatch(diff, MAX_TOOL_FILE_DIFF_BYTES);
   return { ...change, additions, deletions, diff: bounded?.diff ?? null, diffTruncated: bounded?.truncated ?? false };

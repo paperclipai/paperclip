@@ -1,4 +1,6 @@
 import { resolveClaudeEffort } from "../acpx/claude-effort.js";
+import { resolveGrokEffort } from "../acpx/grok-effort.js";
+import { resolveGrokDisableWebSearch } from "../acpx/grok-web-search.js";
 import { resolvePiThinkingLevel } from "../acpx/pi-thinking.js";
 import { isProviderMode } from "../../contracts/provider-mode.js";
 import type { PersistedHarnessProviderIdentity } from "../../contracts/harness-driver.js";
@@ -43,6 +45,15 @@ export const RUNNERD_CANONICAL_ITEM = Symbol.for(
 );
 
 export const RUNNERD_RUNTIME_ACTIVITY = Symbol("paperclip.runnerd.runtime-activity");
+
+/**
+ * Marks a `paperclip/runResult` notification reconstructed from runnerd's
+ * terminal fallback synthesis (`runnerFallback: true`). Process-local so a
+ * provider payload cannot forge it.
+ */
+export const RUNNERD_SYNTHESIZED_FALLBACK = Symbol(
+  "paperclip.runnerd.synthesized-fallback",
+);
 export const RUNNERD_RUN_TERMINAL = Symbol("paperclip.runnerd.run-terminal");
 
 export function text(value: unknown, fallback = ""): string {
@@ -88,6 +99,8 @@ export function parseProviderIdentity(
   }
   const piThinkingLevel = identity.piThinkingLevel === undefined ? undefined : resolvePiThinkingLevel("pi", identity.piThinkingLevel);
   const claudeEffort = resolveClaudeEffort("claude", identity.claudeEffort);
+  const grokEffort = resolveGrokEffort("grok", identity.grokEffort);
+  const grokDisableWebSearch = resolveGrokDisableWebSearch("grok", identity.grokDisableWebSearch);
   const mode = identity.mode;
   if (mode !== undefined && !isProviderMode(mode)) {
     throw new Error("ACPX provider identity contains an invalid provider mode");
@@ -120,6 +133,8 @@ export function parseProviderIdentity(
     ...(mode === undefined ? {} : { mode }),
     ...(piThinkingLevel === undefined ? {} : { piThinkingLevel }),
     ...(claudeEffort === undefined ? {} : { claudeEffort }),
+    ...(grokEffort === undefined ? {} : { grokEffort }),
+    ...(grokDisableWebSearch === undefined ? {} : { grokDisableWebSearch }),
     providerLifetimeFenceCandidates: fenceCandidates as [
       number,
       number,

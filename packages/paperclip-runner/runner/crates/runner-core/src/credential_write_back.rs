@@ -282,7 +282,7 @@ pub(crate) fn write_back(
 }
 
 #[cfg(unix)]
-fn replace_if_unchanged(
+pub(crate) fn replace_if_unchanged(
     source: &[u8],
     destination: &Path,
     metadata: &fs::Metadata,
@@ -324,6 +324,14 @@ fn replace_if_unchanged(
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+#[cfg(not(unix))]
+pub(crate) fn replace_if_unchanged(_: &[u8], _: &Path, _: &fs::Metadata) -> io::Result<WriteBack> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "credential files require Unix",
+    ))
 }
 
 #[cfg(not(unix))]

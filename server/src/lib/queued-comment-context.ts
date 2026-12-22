@@ -1,10 +1,18 @@
 export const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
 export const WAKE_COMMENT_IDS_KEY = "wakeCommentIds";
+/** The external chat conversation a wake answers. An issue can have several
+ * conversations, but a batch must answer only one of them. */
+export const CHAT_CONVERSATION_ID_KEY = "chatConversationId";
 
 function parseObject(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
+}
+
+export function readWakeChatConversationId(contextSnapshot: unknown): string | null {
+  const id = parseObject(contextSnapshot)[CHAT_CONVERSATION_ID_KEY];
+  return typeof id === "string" && id.trim().length > 0 ? id : null;
 }
 
 function uniqueIds(value: unknown): string[] {

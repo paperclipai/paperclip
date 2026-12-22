@@ -317,7 +317,7 @@ export function registerProviderLimitResumeWork(
       const rows = await db.select({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId })
         .from(issueRecoveryActions).where(and(
           scope ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
-          eq(issueRecoveryActions.status, "active"), eq(issueRecoveryActions.kind, "active_run_watchdog"),
+          sql`${issueRecoveryActions.status} = 'active'`, eq(issueRecoveryActions.kind, "active_run_watchdog"),
           eq(issueRecoveryActions.cause, NATIVE_PROVIDER_USAGE_LIMIT),
           sql`${issueRecoveryActions.evidence}->'providerLimitResume' is null`,
           isNull(issueRecoveryActions.resolvedAt),

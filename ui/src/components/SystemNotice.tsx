@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useId, useState, type ReactNode } from "react";
 import {
   ChevronDown,
@@ -62,39 +63,39 @@ const TONE_TOKENS: Record<SystemNoticeTone, ToneTokens> = {
   },
   info: {
     container:
-      "border-sky-300/70 bg-sky-50/70 dark:border-sky-500/30 dark:bg-sky-500/10",
-    iconWrap: "bg-sky-100 text-sky-700 dark:bg-sky-500/20 dark:text-sky-200",
+      uiStyle("border-sky-300/70 bg-sky-50/70 dark:border-sky-500/30 dark:bg-sky-500/10", "border-info/50 bg-info-surface"),
+    iconWrap: uiStyle("bg-sky-100 text-sky-700 dark:bg-sky-500/20 dark:text-sky-200", "bg-info-surface text-info"),
     icon: Info,
-    iconClass: "text-sky-700 dark:text-sky-300",
-    label: "text-sky-800 dark:text-sky-200",
-    divider: "border-sky-300/50 dark:border-sky-500/30",
+    iconClass: uiStyle("text-sky-700 dark:text-sky-300", "text-info"),
+    label: uiStyle("text-sky-800 dark:text-sky-200", "text-info"),
+    divider: uiStyle("border-sky-300/50 dark:border-sky-500/30", "border-info/30"),
   },
   success: {
     container:
-      "border-emerald-300/70 bg-emerald-50/70 dark:border-emerald-500/30 dark:bg-emerald-500/10",
-    iconWrap: "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-200",
+      uiStyle("border-emerald-300/70 bg-emerald-50/70 dark:border-emerald-500/30 dark:bg-emerald-500/10", "border-success/50 bg-success-surface"),
+    iconWrap: uiStyle("bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-200", "bg-success-surface text-success"),
     icon: CircleCheck,
-    iconClass: "text-emerald-700 dark:text-emerald-300",
-    label: "text-emerald-800 dark:text-emerald-200",
-    divider: "border-emerald-300/50 dark:border-emerald-500/30",
+    iconClass: uiStyle("text-emerald-700 dark:text-emerald-300", "text-success"),
+    label: uiStyle("text-emerald-800 dark:text-emerald-200", "text-success"),
+    divider: uiStyle("border-emerald-300/50 dark:border-emerald-500/30", "border-success/30"),
   },
   warning: {
     container:
-      "border-amber-300/70 bg-amber-50/80 dark:border-amber-500/30 dark:bg-amber-500/10",
-    iconWrap: "bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200",
+      uiStyle("border-amber-300/70 bg-amber-50/80 dark:border-amber-500/30 dark:bg-amber-500/10", "border-warning/50 bg-warning-surface"),
+    iconWrap: uiStyle("bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200", "bg-warning-surface text-warning"),
     icon: TriangleAlert,
-    iconClass: "text-amber-700 dark:text-amber-300",
-    label: "text-amber-900 dark:text-amber-200",
-    divider: "border-amber-300/60 dark:border-amber-500/30",
+    iconClass: uiStyle("text-amber-700 dark:text-amber-300", "text-warning"),
+    label: uiStyle("text-amber-900 dark:text-amber-200", "text-warning"),
+    divider: uiStyle("border-amber-300/60 dark:border-amber-500/30", "border-warning/30"),
   },
   danger: {
     container:
-      "border-red-400/60 bg-red-50/80 dark:border-red-500/35 dark:bg-red-500/10",
-    iconWrap: "bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-200",
+      uiStyle("border-red-400/60 bg-red-50/80 dark:border-red-500/35 dark:bg-red-500/10", "border-destructive/30 bg-danger-surface"),
+    iconWrap: uiStyle("bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-200", "bg-danger-surface text-destructive"),
     icon: OctagonAlert,
-    iconClass: "text-red-700 dark:text-red-300",
-    label: "text-red-900 dark:text-red-200",
-    divider: "border-red-400/50 dark:border-red-500/30",
+    iconClass: uiStyle("text-red-700 dark:text-red-300", "text-destructive"),
+    label: uiStyle("text-red-900 dark:text-red-200", "text-destructive"),
+    divider: uiStyle("border-red-400/50 dark:border-red-500/30", "border-destructive/30"),
   },
 };
 

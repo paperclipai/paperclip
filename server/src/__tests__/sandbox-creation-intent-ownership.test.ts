@@ -57,8 +57,8 @@ suite("sandbox_creation_intent on the shared ownership path", () => {
     return found!;
   }
 
-  async function pass(record = true) {
-    const report = await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), record });
+  async function pass() {
+    const report = await runOwnershipReconciliationPass(db, { state: createOwnershipReportState() });
     return report.kinds.find(entry => entry.kind === KIND)!;
   }
 
@@ -123,13 +123,5 @@ suite("sandbox_creation_intent on the shared ownership path", () => {
         .toEqual({ settled: false, reason });
       expect(await row(id)).toEqual(before);
     });
-  });
-
-  it("never changes an intent on a read-only pass", async () => {
-    const id = await intent({ bootId: "earlier-boot", pid: await exitedPid(), hostHash: currentProcessSpaceHash(),
-      processStartedAt: null });
-    const before = await row(id);
-    expect(await pass(false)).toMatchObject({ settled: 0, verdicts: { gone: 1 } });
-    expect(await row(id)).toEqual(before);
   });
 });
