@@ -91,9 +91,10 @@ const GROK_INTAKE_HANDOFF_INSTRUCTIONS =
   "Include any work or files the user expects you to deliver during this turn in the intake prompt.";
 
 const GROK_FINISH_INSTRUCTIONS =
-  "For every accepted assignment, including a short chat reply, use paperclip_grok_tool to submit a paperclip_finish or paperclip_block report. " +
-  "Then call paperclip_grok_finish with the accepted reportRequestId and a distinct stable requestId for the finish. You can pass the exact accepted completionReport as result instead of reportRequestId. " +
-  "To report and finish in one call, use paperclip_grok_finish with report containing the tool name and its arguments. Set reportRequestId for the report and a distinct stable requestId for the finish. Omit result.";
+  "Prefer one paperclip_grok_finish call for each accepted assignment, including a short chat reply. When the tool supports report and you have not submitted the report, set report.name to paperclip_finish or paperclip_block and pass the tool arguments as report.arguments. " +
+  "Set reportRequestId for the report and a distinct stable requestId for the finish. Omit result. " +
+  "If inline reporting is unavailable, use paperclip_grok_tool to submit paperclip_finish or paperclip_block, then call paperclip_grok_finish. If you already submitted a report, check its receipt before proceeding with the same reportRequestId. " +
+  "Finish with the accepted reportRequestId or with the exact accepted completionReport as result.";
 
 const GROK_BLOCKED_COMPLETION_INSTRUCTIONS =
   "Resolve the rejection before retrying paperclip_finish. " +
