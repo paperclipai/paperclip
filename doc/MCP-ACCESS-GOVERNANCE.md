@@ -147,8 +147,9 @@ provider as MCP image content, not as JSON text. The size caps above apply to
 the rest of the result. The images and the rest must fit in one 500,000-byte
 result together. Paperclip does not resize an image. An image qualifies when it
 is PNG, JPEG, WebP or GIF, its bytes match its declared type and decode in full,
-and no side exceeds 8,000 pixels. Up to eight images qualify per result. If the
-images do not fit, or one does not qualify, the whole result uses the
+and no side exceeds 8,000 pixels. Up to eight images qualify per result, with
+at most 33,177,600 pixels in all (one 7,680 × 4,320 frame). If the images do
+not fit, or one does not qualify, the whole result uses the
 saved-result path above, so a tool must return an image that fits.
 
 A sandbox that a plugin starts does not get images. A remote run gets images

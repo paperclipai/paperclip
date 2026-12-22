@@ -51,6 +51,11 @@ describe("assigned tool result images", () => {
       const result = gatewayResult([text("done"), block]);
       expect(await captureAssignedToolResult(result, io(), "claude", () => true)).toBe(result);
     }
+    // Small when encoded, but two of them decode past the result's pixel budget.
+    const half = (await sharp({ create: { width: 6_000, height: 3_000, channels: 3, background: "#fff" } })
+      .png({ palette: true, compressionLevel: 9 }).toBuffer()).toString("base64");
+    const overBudget = gatewayResult([image(half), image(half)]);
+    expect(await captureAssignedToolResult(overBudget, io(), undefined, () => true)).toBe(overBudget);
     const claimed = { schema: GENERATED_ACPX_TOOL_RESULT_IMAGES_SCHEMA, result: "text", images: [{ data: "AAAA", mimeType: "image/png" }] };
     expect(await captureAssignedToolResult(claimed, io(), undefined, () => true)).toEqual({ result: claimed });
     const storage = io();

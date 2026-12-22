@@ -47,24 +47,29 @@ const encodedBytes = (images: readonly GeneratedAcpxToolResultImage[]) =>
 // Providers reject a larger side outright (Anthropic: 8000 px).
 const MAX_IMAGE_SIDE = 8_000;
 
-async function isDeliverable(image: GeneratedAcpxToolResultImage): Promise<boolean> {
-  try {
-    const bytes = Buffer.from(image.data, "base64");
-    // Signature, declared format and pixel budget, before the full decode.
-    await validatePhotonImage(bytes, image.mimeType);
-    const decoded = sharp(bytes, { failOn: "error" });
-    const { width, height } = await decoded.metadata();
-    if (!width || !height || width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE) return false;
-    // Decode every pixel so a truncated or corrupt body is caught here.
-    await decoded.stats();
-    return true;
-  } catch {
-    return false;
-  }
-}
+// The images of one result decode to at most one 8K frame in all.
+const MAX_RESULT_PIXELS = 7_680 * 4_320;
 
-const areImages = async (images: readonly GeneratedAcpxToolResultImage[]) =>
-  (await Promise.all(images.map(isDeliverable))).every(Boolean);
+async function areImages(images: readonly GeneratedAcpxToolResultImage[]): Promise<boolean> {
+  let pixels = 0;
+  // One image at a time, and the full decode only within the result's pixel budget.
+  for (const image of images) {
+    try {
+      const bytes = Buffer.from(image.data, "base64");
+      // Signature, declared format and pixel budget, before the full decode.
+      await validatePhotonImage(bytes, image.mimeType);
+      const decoded = sharp(bytes, { failOn: "error" });
+      const { width, height } = await decoded.metadata();
+      if (!width || !height || width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE) return false;
+      if ((pixels += width * height) > MAX_RESULT_PIXELS) return false;
+      // Decode every pixel so a truncated or corrupt body is caught here.
+      await decoded.stats();
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
 
 export async function captureAssignedToolResult(
   result: unknown, io: CaptureIo, presentation: Presentation, nativeImages?: () => boolean,
