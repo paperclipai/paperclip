@@ -283,6 +283,7 @@ export async function prepareManagedAiRuntime(
     foundryTokenCache?: EntraTokenCache;
     foundryProxyUpstreamFetch?: typeof fetch;
     isRemoteTarget?: boolean;
+    runId?: string | null;
     config: Record<string, unknown>;
   },
 ) {
@@ -590,6 +591,25 @@ export async function prepareManagedAiRuntime(
         harness === "claude_local"
           ? `${parsedFoundry.accountOrigin}/anthropic`
           : parsedFoundry.openAiBaseUrl;
+      const isRemoteTarget = Boolean(input.isRemoteTarget);
+      let publicServerBaseUrl: string | null = null;
+      if (isRemoteTarget) {
+        const serverRunEnv = await serverEnvironmentForRuns();
+        const fallbackApiUrl =
+          (typeof configuredEnv.PAPERCLIP_API_URL === "string" &&
+            configuredEnv.PAPERCLIP_API_URL.trim()) ||
+          process.env.PAPERCLIP_RUNNER_PUBLIC_URL?.trim() ||
+          process.env.PUBLIC_BASE_URL?.trim() ||
+          serverRunEnv.PAPERCLIP_API_URL?.trim() ||
+          null;
+        publicServerBaseUrl = resolvePublicPaperclipBaseUrl(fallbackApiUrl);
+        if (!publicServerBaseUrl) {
+          throw unprocessable(
+            "Remote execution with Microsoft Foundry Entra Service Principal requires PAPERCLIP_PUBLIC_URL or PAPERCLIP_API_URL so Paperclip can renew short-lived Entra tokens during runs.",
+            { code: "microsoft_foundry_remote_callback_missing" },
+          );
+        }
+      }
       try {
         const foundryProxy = await startFoundryEntraInferenceProxy({
           tokenCache,
@@ -606,8 +626,14 @@ export async function prepareManagedAiRuntime(
           },
           upstreamBaseUrl,
           pathPrefix,
-          isRemoteTarget: Boolean(input.isRemoteTarget),
-          publicServerBaseUrl: resolvePublicPaperclipBaseUrl(),
+          isRemoteTarget,
+          publicServerBaseUrl,
+          remoteBinding: {
+            grantId: selection.grant.id,
+            secretId: credentialRef?.secretId ?? null,
+            secretEpoch: freshness?.epoch ?? null,
+            runId: input.runId ?? null,
+          },
           upstreamFetch: input.foundryProxyUpstreamFetch,
         });
         releaseFoundryProxy = foundryProxy.release;
@@ -856,6 +882,10 @@ export async function prepareManagedAiRuntime(
       // The Google account a subscription grant signs in with; the Runner compares only its digest.
       ...(antigravitySubscription && selection.grant.providerTenant?.name ? { accountEmail: selection.grant.providerTenant.name } : {}),
       identity,
+      ...(input.isRemoteTarget !== undefined
+        ? { preparedForRemoteTarget: Boolean(input.isRemoteTarget) }
+        : {}),
+      ...(input.runId !== undefined ? { boundRunId: input.runId } : {}),
       home,
       cleanup: cleanupRuntime,
     };

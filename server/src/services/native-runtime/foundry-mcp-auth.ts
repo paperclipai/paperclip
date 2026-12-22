@@ -190,7 +190,7 @@ export async function authenticateFoundryRunMcpToken(
   db: Db,
   pathRunId: string | undefined,
   authorizationHeader: string | undefined,
-  options?: { allowTokenRefreshPurpose?: boolean },
+  options?: { expectedPurpose?: FoundryRunTokenPurpose },
 ): Promise<FoundryRunMcpGrant | null> {
   if (!pathRunId || !UUID_RE.test(pathRunId) || !authorizationHeader) {
     return null;
@@ -233,7 +233,9 @@ export async function authenticateFoundryRunMcpToken(
   }
 
   const tokenPurpose: FoundryRunTokenPurpose = parsed.purpose ?? "mcp";
-  if (tokenPurpose === "token_refresh" && !options?.allowTokenRefreshPurpose) {
+  const expectedPurpose: FoundryRunTokenPurpose =
+    options?.expectedPurpose ?? "mcp";
+  if (tokenPurpose !== expectedPurpose) {
     return null;
   }
 

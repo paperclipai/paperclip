@@ -1,5 +1,6 @@
 import {
   createHash,
+  createHmac,
   randomBytes,
   randomUUID,
   timingSafeEqual,
@@ -11,6 +12,7 @@ import {
 } from "node:http";
 import type { Socket } from "node:net";
 import { Readable } from "node:stream";
+import { resolvePaperclipInstanceId } from "../../home-paths.js";
 import { logger } from "../../middleware/logger.js";
 
 export const FOUNDRY_AGENT_TOKEN_SCOPE = "https://ai.azure.com/.default";
@@ -22,7 +24,6 @@ export const FOUNDRY_STORAGE_TOKEN_SCOPE =
 export const DEFAULT_ENTRA_REFRESH_WINDOW_MS = 5 * 60 * 1000;
 export const DEFAULT_ENTRA_HARD_EXPIRY_BUFFER_MS = 30 * 1000;
 export const DEFAULT_ENTRA_LAUNCH_MIN_REMAINING_MS = 15 * 60 * 1000;
-export const DEFAULT_ENTRA_DIRECT_REMOTE_MIN_REMAINING_MS = 30 * 60 * 1000;
 export const DEFAULT_ENTRA_PROXY_REQUEST_MIN_REMAINING_MS = 2 * 60 * 1000;
 const DEFAULT_ENTRA_TOKEN_TIMEOUT_MS = 15_000;
 const MAX_ENTRA_ERROR_BODY_BYTES = 4 * 1024;
@@ -423,6 +424,27 @@ interface FoundryInferenceProxySession {
   revoked: boolean;
 }
 
+export interface RemoteFoundryProxyBinding {
+  grantId: string;
+  secretId: string | null;
+  secretEpoch: number | null;
+  runId?: string | null;
+  ttlSeconds?: number;
+}
+
+export interface FoundryInferenceProxyTokenClaims {
+  v: 1;
+  proxyId: string;
+  companyId: string;
+  connectionId: string;
+  grantId: string;
+  secretId: string | null;
+  secretEpoch: number | null;
+  pathPrefix: "/openai/v1" | "/anthropic";
+  runId?: string;
+  exp: number;
+}
+
 export interface StartedFoundryEntraInferenceProxy {
   baseUrl: string;
   apiKey: string;
@@ -436,13 +458,212 @@ export interface StartFoundryEntraInferenceProxyInput {
   pathPrefix: "/openai/v1" | "/anthropic";
   isRemoteTarget?: boolean;
   publicServerBaseUrl?: string | null;
+  remoteBinding?: RemoteFoundryProxyBinding;
   upstreamFetch?: typeof fetch;
 }
 
-const ACTIVE_REMOTE_FOUNDRY_PROXIES = new Map<
-  string,
-  FoundryInferenceProxySession
->();
+const PROXY_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const FOUNDRY_PROXY_SIGNING_DOMAIN = "paperclip.foundry-inference-proxy.v1";
+const FOUNDRY_PROXY_TOKEN_PREFIX = "pcfoundry_v1";
+const DEFAULT_REMOTE_PROXY_TTL_SECONDS = 24 * 60 * 60;
+const MAX_LOCAL_REVOKED_PROXIES = 4096;
+const EPHEMERAL_PROXY_TEST_SECRET = randomBytes(32).toString("hex");
+const REVOKED_FOUNDRY_PROXY_IDS = new Set<string>();
+
+function resolveFoundryProxyMasterSecret(): string | null {
+  const configured =
+    process.env.PAPERCLIP_AGENT_JWT_SECRET?.trim() ||
+    process.env.BETTER_AUTH_SECRET?.trim();
+  if (configured) return configured;
+  if (process.env.NODE_ENV === "test" || process.env.VITEST) {
+    return EPHEMERAL_PROXY_TEST_SECRET;
+  }
+  return null;
+}
+
+function deriveFoundryProxySigningKey(
+  masterSecret: string,
+  companyId: string,
+  instanceId: string,
+): Buffer {
+  return createHmac("sha256", masterSecret)
+    .update(`${FOUNDRY_PROXY_SIGNING_DOMAIN}:${instanceId}:${companyId}`)
+    .digest();
+}
+
+function signFoundryProxyClaims(
+  claims: FoundryInferenceProxyTokenClaims,
+): string {
+  const masterSecret = resolveFoundryProxyMasterSecret();
+  if (!masterSecret) {
+    throw new Error(
+      "Remote Foundry Entra inference proxy requires PAPERCLIP_AGENT_JWT_SECRET or BETTER_AUTH_SECRET",
+    );
+  }
+  const payloadB64 = Buffer.from(JSON.stringify(claims), "utf8").toString(
+    "base64url",
+  );
+  const signingKey = deriveFoundryProxySigningKey(
+    masterSecret,
+    claims.companyId,
+    resolvePaperclipInstanceId(),
+  );
+  const sigB64 = createHmac("sha256", signingKey)
+    .update(payloadB64, "utf8")
+    .digest("base64url");
+  return `${FOUNDRY_PROXY_TOKEN_PREFIX}.${payloadB64}.${sigB64}`;
+}
+
+export function verifyFoundryProxyClaims(
+  expectedProxyId: string | undefined,
+  rawToken: string | null,
+  nowMs: number,
+): FoundryInferenceProxyTokenClaims | null {
+  if (
+    !expectedProxyId ||
+    !PROXY_UUID_RE.test(expectedProxyId) ||
+    !rawToken ||
+    REVOKED_FOUNDRY_PROXY_IDS.has(expectedProxyId)
+  ) {
+    return null;
+  }
+  const masterSecret = resolveFoundryProxyMasterSecret();
+  if (!masterSecret) return null;
+  const parts = rawToken.split(".");
+  if (parts.length !== 3 || parts[0] !== FOUNDRY_PROXY_TOKEN_PREFIX) {
+    return null;
+  }
+  const [, payloadB64, sigB64] = parts as [string, string, string];
+  if (!payloadB64 || !sigB64) return null;
+
+  let parsed: Partial<FoundryInferenceProxyTokenClaims>;
+  try {
+    parsed = JSON.parse(
+      Buffer.from(payloadB64, "base64url").toString("utf8"),
+    ) as Partial<FoundryInferenceProxyTokenClaims>;
+  } catch {
+    return null;
+  }
+
+  if (
+    parsed.v !== 1 ||
+    parsed.proxyId !== expectedProxyId ||
+    typeof parsed.companyId !== "string" ||
+    !PROXY_UUID_RE.test(parsed.companyId) ||
+    typeof parsed.connectionId !== "string" ||
+    !PROXY_UUID_RE.test(parsed.connectionId) ||
+    typeof parsed.grantId !== "string" ||
+    !PROXY_UUID_RE.test(parsed.grantId) ||
+    (parsed.secretId !== null &&
+      (typeof parsed.secretId !== "string" ||
+        !PROXY_UUID_RE.test(parsed.secretId))) ||
+    (parsed.secretEpoch !== null &&
+      (typeof parsed.secretEpoch !== "number" ||
+        !Number.isInteger(parsed.secretEpoch))) ||
+    (parsed.pathPrefix !== "/openai/v1" && parsed.pathPrefix !== "/anthropic") ||
+    (parsed.runId !== undefined &&
+      (typeof parsed.runId !== "string" || !PROXY_UUID_RE.test(parsed.runId))) ||
+    typeof parsed.exp !== "number" ||
+    !Number.isFinite(parsed.exp) ||
+    parsed.exp <= Math.floor(nowMs / 1000)
+  ) {
+    return null;
+  }
+
+  const signingKey = deriveFoundryProxySigningKey(
+    masterSecret,
+    parsed.companyId,
+    resolvePaperclipInstanceId(),
+  );
+  const expectedSig = createHmac("sha256", signingKey)
+    .update(payloadB64, "utf8")
+    .digest("base64url");
+  if (!safeTokenEquals(expectedSig, sigB64)) {
+    return null;
+  }
+  return parsed as FoundryInferenceProxyTokenClaims;
+}
+
+function revokeFoundryProxyIdLocally(proxyId: string): void {
+  if (REVOKED_FOUNDRY_PROXY_IDS.has(proxyId)) return;
+  if (REVOKED_FOUNDRY_PROXY_IDS.size >= MAX_LOCAL_REVOKED_PROXIES) {
+    const oldest = REVOKED_FOUNDRY_PROXY_IDS.values().next().value;
+    if (oldest !== undefined) REVOKED_FOUNDRY_PROXY_IDS.delete(oldest);
+  }
+  REVOKED_FOUNDRY_PROXY_IDS.add(proxyId);
+}
+
+export function clearRevokedFoundryProxyIdsForTest(): void {
+  REVOKED_FOUNDRY_PROXY_IDS.clear();
+}
+
+export function hasForbiddenRawPathEncoding(rawPathname: string): boolean {
+  if (rawPathname.includes("\\")) return true;
+  if (/[\x00-\x1f\x7f]/.test(rawPathname)) return true;
+  // Block percent-encoded dots, slashes, backslashes, and NUL bytes so upstream
+  // URL normalization can never escape the allowed `/openai/v1` or `/anthropic` base path.
+  if (/%2e|%2f|%5c|%00/i.test(rawPathname)) return true;
+  return false;
+}
+
+export function resolveValidatedUpstreamTargetUrl(
+  upstreamBaseUrl: string,
+  upstreamOrigin: string,
+  rawFullPathname: string,
+  relativeSubpath: string,
+  querySuffix: string,
+): URL | null {
+  if (
+    hasForbiddenRawPathEncoding(rawFullPathname) ||
+    hasForbiddenRawPathEncoding(relativeSubpath)
+  ) {
+    return null;
+  }
+  const cleanRel = relativeSubpath.replace(/^\/+/, "");
+  const encodedSegments: string[] = [];
+  if (cleanRel.length > 0) {
+    for (const seg of cleanRel.split("/")) {
+      if (!seg || seg === "." || seg === "..") return null;
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(seg);
+      } catch {
+        return null;
+      }
+      if (
+        !decoded ||
+        decoded === "." ||
+        decoded === ".." ||
+        decoded.includes("/") ||
+        decoded.includes("\\") ||
+        /[\x00-\x1f\x7f]/.test(decoded)
+      ) {
+        return null;
+      }
+      encodedSegments.push(seg);
+    }
+  }
+  const normalizedBase = upstreamBaseUrl.replace(/\/+$/, "");
+  const parsedBase = new URL(normalizedBase);
+  const basePathname = parsedBase.pathname.replace(/\/+$/, "");
+  let targetUrl: URL;
+  try {
+    targetUrl = new URL(
+      `${normalizedBase}${encodedSegments.length > 0 ? `/${encodedSegments.join("/")}` : ""}${querySuffix}`,
+    );
+  } catch {
+    return null;
+  }
+  if (targetUrl.origin !== upstreamOrigin) return null;
+  if (
+    targetUrl.pathname !== basePathname &&
+    !targetUrl.pathname.startsWith(`${basePathname}/`)
+  ) {
+    return null;
+  }
+  return targetUrl;
+}
 
 function safeTokenEquals(expected: string, candidate: string): boolean {
   const left = Buffer.from(expected, "utf8");
@@ -451,7 +672,7 @@ function safeTokenEquals(expected: string, candidate: string): boolean {
   return timingSafeEqual(left, right);
 }
 
-function extractCallerProxyCredential(req: IncomingMessage): string | null {
+export function extractCallerProxyCredential(req: IncomingMessage): string | null {
   const auth = req.headers.authorization;
   if (typeof auth === "string") {
     const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
@@ -464,7 +685,7 @@ function extractCallerProxyCredential(req: IncomingMessage): string | null {
   return null;
 }
 
-function writeJsonProxyError(
+export function writeJsonProxyError(
   res: ServerResponse,
   status: number,
   message: string,
@@ -483,39 +704,18 @@ function writeJsonProxyError(
   res.end(payload);
 }
 
-async function forwardFoundryInferenceProxySession(
-  session: FoundryInferenceProxySession,
-  req: IncomingMessage & { rawBody?: Buffer; body?: unknown; originalUrl?: string },
-  res: ServerResponse,
-  relativeSubpath: string,
-  querySuffix: string,
-): Promise<void> {
-  const supplied = extractCallerProxyCredential(req);
-  if (session.revoked || !supplied || !safeTokenEquals(session.proxyToken, supplied)) {
-    writeJsonProxyError(
-      res,
-      401,
-      "Unauthorized or expired Paperclip Foundry inference proxy credential.",
-      "authentication_error",
-    );
-    return;
-  }
-  const cleanRel = relativeSubpath.replace(/^\/+/, "");
-  if (cleanRel.split("/").some((seg) => seg === "..")) {
-    writeJsonProxyError(res, 400, "Invalid Foundry inference request path.");
-    return;
-  }
-  const targetUrl = new URL(
-    `${session.upstreamBaseUrl.replace(/\/+$/, "")}${cleanRel ? `/${cleanRel}` : ""}${querySuffix}`,
-  );
-  if (targetUrl.origin !== session.upstreamOrigin) {
-    writeJsonProxyError(res, 400, "Invalid Foundry inference upstream target.");
-    return;
-  }
-
+export async function streamAuthenticatedFoundryProxyRequest(input: {
+  tokenCache: EntraTokenCache;
+  tokenRequest: EntraTokenRequest;
+  upstreamFetch: typeof fetch;
+  targetUrl: URL;
+  req: IncomingMessage & { rawBody?: Buffer; body?: unknown; originalUrl?: string };
+  res: ServerResponse;
+}): Promise<void> {
+  const { tokenCache, tokenRequest, upstreamFetch, targetUrl, req, res } = input;
   let entraToken: string;
   try {
-    entraToken = await session.tokenCache.getAccessToken(session.tokenRequest, {
+    entraToken = await tokenCache.getAccessToken(tokenRequest, {
       minRemainingMs: DEFAULT_ENTRA_PROXY_REQUEST_MIN_REMAINING_MS,
     });
   } catch (error) {
@@ -564,7 +764,7 @@ async function forwardFoundryInferenceProxySession(
 
   let upstreamRes: Response;
   try {
-    upstreamRes = await session.upstreamFetch(targetUrl.toString(), {
+    upstreamRes = await upstreamFetch(targetUrl.toString(), {
       method,
       headers: forwardHeaders,
       ...(bodyInit !== undefined ? { body: bodyInit } : {}),
@@ -612,50 +812,54 @@ async function forwardFoundryInferenceProxySession(
   }
 }
 
-export async function handleRemoteFoundryInferenceProxyRequest(
-  proxyId: string | undefined,
-  rawPathAfterProxyId: string,
+async function forwardLocalFoundryProxySession(
+  session: FoundryInferenceProxySession,
   req: IncomingMessage & { rawBody?: Buffer; body?: unknown; originalUrl?: string },
   res: ServerResponse,
+  rawFullPathname: string,
+  relativeSubpath: string,
+  querySuffix: string,
 ): Promise<void> {
-  const session = proxyId ? ACTIVE_REMOTE_FOUNDRY_PROXIES.get(proxyId) : undefined;
-  if (!session || session.revoked) {
+  const supplied = extractCallerProxyCredential(req);
+  if (session.revoked || !supplied || !safeTokenEquals(session.proxyToken, supplied)) {
     writeJsonProxyError(
       res,
       401,
-      "Unauthorized or expired Paperclip Foundry inference proxy session.",
+      "Unauthorized or expired Paperclip Foundry inference proxy credential.",
       "authentication_error",
     );
     return;
   }
-  const normalizedPath = `/${rawPathAfterProxyId.replace(/^\/+/, "")}`;
-  if (
-    normalizedPath !== session.pathPrefix &&
-    !normalizedPath.startsWith(`${session.pathPrefix}/`)
-  ) {
-    writeJsonProxyError(res, 404, "Foundry inference proxy route not found.");
+  const targetUrl = resolveValidatedUpstreamTargetUrl(
+    session.upstreamBaseUrl,
+    session.upstreamOrigin,
+    rawFullPathname,
+    relativeSubpath,
+    querySuffix,
+  );
+  if (!targetUrl) {
+    writeJsonProxyError(res, 400, "Invalid Foundry inference request path.");
     return;
   }
-  const relSubpath = normalizedPath.slice(session.pathPrefix.length);
-  const fullUrl = req.originalUrl ?? req.url ?? "";
-  const qIndex = fullUrl.indexOf("?");
-  const querySuffix = qIndex >= 0 ? fullUrl.slice(qIndex) : "";
-  await forwardFoundryInferenceProxySession(session, req, res, relSubpath, querySuffix);
+  await streamAuthenticatedFoundryProxyRequest({
+    tokenCache: session.tokenCache,
+    tokenRequest: session.tokenRequest,
+    upstreamFetch: session.upstreamFetch,
+    targetUrl,
+    req,
+    res,
+  });
 }
 
 export async function startFoundryEntraInferenceProxy(
   input: StartFoundryEntraInferenceProxyInput,
 ): Promise<StartedFoundryEntraInferenceProxy> {
-  const normalizedPublicBase = input.publicServerBaseUrl?.trim().replace(/\/+$/, "") || null;
+  const normalizedPublicBase =
+    input.publicServerBaseUrl?.trim().replace(/\/+$/, "") || null;
   if (input.isRemoteTarget && !normalizedPublicBase) {
-    const fresh = await input.tokenCache.getTokenEntry(input.tokenRequest, {
-      minRemainingMs: DEFAULT_ENTRA_DIRECT_REMOTE_MIN_REMAINING_MS,
-    });
-    return {
-      baseUrl: input.upstreamBaseUrl.replace(/\/+$/, ""),
-      apiKey: fresh.accessToken,
-      release: async () => {},
-    };
+    throw new Error(
+      "Remote execution with Microsoft Foundry Entra Service Principal requires PAPERCLIP_PUBLIC_URL or PAPERCLIP_API_URL so Paperclip can renew short-lived Entra tokens during runs.",
+    );
   }
 
   // Pre-warm with >= 15m remaining lifetime so invalid credentials fail fast at
@@ -666,6 +870,36 @@ export async function startFoundryEntraInferenceProxy(
 
   const parsedUpstream = new URL(input.upstreamBaseUrl);
   const proxyId = randomUUID();
+
+  if (input.isRemoteTarget && normalizedPublicBase) {
+    if (!input.remoteBinding) {
+      throw new Error(
+        "Remote Foundry Entra inference proxy requires connection grant binding metadata.",
+      );
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    const ttlSec = input.remoteBinding.ttlSeconds ?? DEFAULT_REMOTE_PROXY_TTL_SECONDS;
+    const signedToken = signFoundryProxyClaims({
+      v: 1,
+      proxyId,
+      companyId: input.tokenRequest.companyId,
+      connectionId: input.tokenRequest.connectionId,
+      grantId: input.remoteBinding.grantId,
+      secretId: input.remoteBinding.secretId,
+      secretEpoch: input.remoteBinding.secretEpoch,
+      pathPrefix: input.pathPrefix,
+      ...(input.remoteBinding.runId ? { runId: input.remoteBinding.runId } : {}),
+      exp: nowSec + ttlSec,
+    });
+    return {
+      baseUrl: `${normalizedPublicBase}/api/mcp/foundry-inference/${proxyId}${input.pathPrefix}`,
+      apiKey: signedToken,
+      release: async () => {
+        revokeFoundryProxyIdLocally(proxyId);
+      },
+    };
+  }
+
   const proxyToken = `pcfoundry_${randomBytes(32).toString("base64url")}`;
   const session: FoundryInferenceProxySession = {
     proxyId,
@@ -679,24 +913,16 @@ export async function startFoundryEntraInferenceProxy(
     revoked: false,
   };
 
-  if (input.isRemoteTarget && normalizedPublicBase) {
-    ACTIVE_REMOTE_FOUNDRY_PROXIES.set(proxyId, session);
-    return {
-      baseUrl: `${normalizedPublicBase}/api/mcp/foundry-inference/${proxyId}${input.pathPrefix}`,
-      apiKey: proxyToken,
-      release: async () => {
-        session.revoked = true;
-        ACTIVE_REMOTE_FOUNDRY_PROXIES.delete(proxyId);
-      },
-    };
-  }
-
   const sockets = new Set<Socket>();
   const server = createServer((req, res) => {
     const rawUrl = req.url ?? "/";
     const qIndex = rawUrl.indexOf("?");
     const pathname = qIndex >= 0 ? rawUrl.slice(0, qIndex) : rawUrl;
     const querySuffix = qIndex >= 0 ? rawUrl.slice(qIndex) : "";
+    if (hasForbiddenRawPathEncoding(pathname)) {
+      writeJsonProxyError(res, 400, "Invalid Foundry inference request path.");
+      return;
+    }
     if (
       pathname !== session.pathPrefix &&
       !pathname.startsWith(`${session.pathPrefix}/`)
@@ -705,7 +931,14 @@ export async function startFoundryEntraInferenceProxy(
       return;
     }
     const relSubpath = pathname.slice(session.pathPrefix.length);
-    void forwardFoundryInferenceProxySession(session, req, res, relSubpath, querySuffix);
+    void forwardLocalFoundryProxySession(
+      session,
+      req,
+      res,
+      pathname,
+      relSubpath,
+      querySuffix,
+    );
   });
 
   server.on("connection", (socket) => {

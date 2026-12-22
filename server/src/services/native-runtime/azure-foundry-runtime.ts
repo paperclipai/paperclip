@@ -129,13 +129,12 @@ export async function prepareAzureFoundryRuntime(input: {
 
   let mintedForRun = false;
   const baseUrl = resolvePublicPaperclipBaseUrl(input.runnerPublicUrl);
-  let mcpMinted: ReturnType<typeof mintFoundryRunMcpToken> | null = null;
   if (
     baseUrl &&
     profile.enablePaperclipMcp &&
     profile.protocol === "responses"
   ) {
-    mcpMinted = mintFoundryRunMcpToken({
+    const mcpMinted = mintFoundryRunMcpToken({
       runId: execution.binding.runId,
       companyId: execution.binding.companyId,
       agentId: execution.binding.agentId,
@@ -148,15 +147,17 @@ export async function prepareAzureFoundryRuntime(input: {
   }
 
   if (baseUrl && resolved.config.authMode === "entra_service_principal") {
-    const refreshMinted =
-      mcpMinted ??
-      mintFoundryRunMcpToken({
-        runId: execution.binding.runId,
-        companyId: execution.binding.companyId,
-        agentId: execution.binding.agentId,
-        issueId: execution.binding.issueId,
-        purpose: "token_refresh",
-      });
+    // Strictly separate `token_refresh` from `mcp`: the remote Foundry agent only
+    // receives the `mcp` token, whereas the local runner process holds the
+    // dedicated `token_refresh` token so the remote agent can never exchange for
+    // Paperclip's Entra bearer token.
+    const refreshMinted = mintFoundryRunMcpToken({
+      runId: execution.binding.runId,
+      companyId: execution.binding.companyId,
+      agentId: execution.binding.agentId,
+      issueId: execution.binding.issueId,
+      purpose: "token_refresh",
+    });
     environment.AZURE_FOUNDRY_TOKEN_REFRESH_URL = `${baseUrl}${refreshMinted.urlPath}`;
     environment.AZURE_FOUNDRY_TOKEN_REFRESH_BEARER = refreshMinted.token;
     mintedForRun = true;

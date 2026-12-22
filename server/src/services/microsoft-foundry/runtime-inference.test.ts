@@ -1,7 +1,14 @@
+import http from "node:http";
 import express from "express";
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
-import type { Db } from "@paperclipai/db";
+import {
+  companySecrets,
+  connectionGrants,
+  heartbeatRuns,
+  toolConnections,
+  type Db,
+} from "@paperclipai/db";
 import { aiProviderRoutingSchema } from "@paperclipai/shared";
 import { foundryMcpRoutes } from "../../routes/foundry-mcp.js";
 import { EntraTokenCache, FOUNDRY_INFERENCE_TOKEN_SCOPE } from "./entra-token-cache.js";
@@ -29,6 +36,7 @@ const AGENT_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const CONN_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 const GRANT_ID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 const SECRET_ID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+const RUN_ID = "ffffffff-ffff-4fff-8fff-ffffffffffff";
 const TENANT_ID = "11111111-1111-4111-8111-111111111111";
 const CLIENT_ID = "22222222-2222-4222-8222-222222222222";
 const PROJECT_ENDPOINT =
@@ -202,6 +210,42 @@ describe("Microsoft Foundry AI inference runtime integration", () => {
         auth: "Bearer entra-bearer-token-1",
       });
 
+      // Block percent-encoded dot / slash / backslash traversal before touching upstream!
+      const rawHttpRequest = (rawPath: string) => {
+        const parsedProxy = new URL(proxyUrl);
+        return new Promise<number>((resolve, reject) => {
+          const reqRaw = http.request(
+            {
+              hostname: parsedProxy.hostname,
+              port: Number(parsedProxy.port),
+              method: "POST",
+              path: rawPath,
+              headers: {
+                Authorization: `Bearer ${proxyKey}`,
+                "Content-Type": "application/json",
+                "Content-Length": 2,
+              },
+            },
+            (resRaw) => {
+              resRaw.resume();
+              resRaw.on("end", () => resolve(resRaw.statusCode ?? 0));
+            },
+          );
+          reqRaw.on("error", reject);
+          reqRaw.end("{}");
+        });
+      };
+
+      const upstreamCountBeforeTraversal = seenUpstreamCalls.length;
+      for (const maliciousPath of [
+        "/openai/v1/%2e%2e/deployments",
+        "/openai/v1/..%2fadmin",
+        "/openai/v1/chat\\..\\deployments",
+      ]) {
+        expect(await rawHttpRequest(maliciousPath)).toBe(400);
+      }
+      expect(seenUpstreamCalls.length).toBe(upstreamCountBeforeTraversal);
+
       // Simulate a >60-minute long-running task: advance clock 59 minutes so < 2m remain.
       // Next request through the SAME launched proxy URL transparently renews Entra token!
       nowMs += 59 * 60_000;
@@ -252,8 +296,55 @@ describe("Microsoft Foundry AI inference runtime integration", () => {
       await run2.cleanup();
     }
 
+    // Remote target WITHOUT PAPERCLIP_PUBLIC_URL or PAPERCLIP_API_URL MUST fail fast (422)
+    // instead of silently falling back to a static expiring Entra token!
+    const savedEnv = {
+      PAPERCLIP_PUBLIC_URL: process.env.PAPERCLIP_PUBLIC_URL,
+      PAPERCLIP_API_URL: process.env.PAPERCLIP_API_URL,
+      PAPERCLIP_RUNNER_PUBLIC_URL: process.env.PAPERCLIP_RUNNER_PUBLIC_URL,
+      PUBLIC_BASE_URL: process.env.PUBLIC_BASE_URL,
+      BETTER_AUTH_URL: process.env.BETTER_AUTH_URL,
+      BETTER_AUTH_BASE_URL: process.env.BETTER_AUTH_BASE_URL,
+      PAPERCLIP_AUTH_PUBLIC_BASE_URL: process.env.PAPERCLIP_AUTH_PUBLIC_BASE_URL,
+      PAPERCLIP_FOUNDRY_MCP_PUBLIC_BASE_URL:
+        process.env.PAPERCLIP_FOUNDRY_MCP_PUBLIC_BASE_URL,
+    };
+    for (const k of Object.keys(savedEnv) as Array<keyof typeof savedEnv>) {
+      delete process.env[k];
+    }
+    try {
+      await expect(
+        prepareManagedAiRuntime(stubDb(), {
+          companyId: COMPANY_ID,
+          agentId: AGENT_ID,
+          responsibleUserId: "user-1",
+          adapterType: "paperclip_runner",
+          binding: {
+            provider: "openai",
+            method: "api_key",
+            mode: "shared",
+            connectionId: CONN_ID,
+            grantId: GRANT_ID,
+          },
+          foundryTokenCache: tokenCache,
+          isRemoteTarget: true,
+          runId: RUN_ID,
+          config: {
+            provider: "opencode",
+            model: "gpt-5.4",
+          },
+        }),
+      ).rejects.toThrow(/requires PAPERCLIP_PUBLIC_URL or PAPERCLIP_API_URL/);
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+
     // Run 3: advance clock until only 45 seconds remain on token-2 -> pre-launch
-    // minRemainingMs (15m) synchronously refreshes to token-3 BEFORE launching!
+    // minRemainingMs (15m) synchronously refreshes to token-3 BEFORE launching, AND
+    // stateless signed remote proxy token works on a separate replica with 0 in-memory state!
     nowMs += 59 * 60_000 + 15_000;
     const prevPublicUrl = process.env.PAPERCLIP_PUBLIC_URL;
     process.env.PAPERCLIP_PUBLIC_URL = "https://paperclip.example.test";
@@ -272,28 +363,141 @@ describe("Microsoft Foundry AI inference runtime integration", () => {
       foundryTokenCache: tokenCache,
       foundryProxyUpstreamFetch: upstreamFetchMock,
       isRemoteTarget: true,
+      runId: RUN_ID,
       config: {
         provider: "opencode",
         model: "gpt-5.4",
       },
     });
     try {
+      expect(run3.preparedForRemoteTarget).toBe(true);
+      expect(run3.boundRunId).toBe(RUN_ID);
       expect(fetchMock).toHaveBeenCalledTimes(3);
       const env3 = run3.config.env as Record<string, string>;
       expect(env3.PAPERCLIP_AI_PROVIDER_URL).toMatch(
         /^https:\/\/paperclip\.example\.test\/api\/mcp\/foundry-inference\/[0-9a-f-]+\/openai\/v1$/,
       );
+      expect(env3.PAPERCLIP_AI_PROVIDER_KEY).toMatch(/^pcfoundry_v1\./);
       const remotePath = new URL(env3.PAPERCLIP_AI_PROVIDER_URL!).pathname;
+
+      // Simulate a completely separate web replica (fresh EntraTokenCache + DB state)
+      let currentRunStatus = "running";
+      let currentSecretEpoch = 1;
+      const replica2Cache = new EntraTokenCache({
+        fetch: fetchMock,
+        now: () => nowMs,
+      });
+      const replica2Db = {
+        select: () => ({
+          from: (table: unknown) => ({
+            innerJoin: () => ({
+              where: async () => [
+                {
+                  connection: {
+                    id: CONN_ID,
+                    companyId: COMPANY_ID,
+                    name: "Company Microsoft Foundry",
+                    connectionPurpose: "ai",
+                    enabled: true,
+                    status: "active",
+                    healthStatus: "ok",
+                    config: {
+                      ai: {
+                        provider: "openai",
+                        method: "api_key",
+                        routing,
+                      },
+                    },
+                  },
+                  grant: {
+                    id: GRANT_ID,
+                    companyId: COMPANY_ID,
+                    connectionId: CONN_ID,
+                    status: "active",
+                    subjectUserId: null,
+                    credentialSecretRefs: [
+                      {
+                        secretId: SECRET_ID,
+                        configPath: "ai.credential",
+                        versionSelector: "latest",
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            where: () => {
+              if (table === heartbeatRuns) {
+                return {
+                  limit: async () => [
+                    {
+                      id: RUN_ID,
+                      companyId: COMPANY_ID,
+                      status: currentRunStatus,
+                    },
+                  ],
+                };
+              }
+              if (table === companySecrets) {
+                return Promise.resolve([
+                  { epoch: currentSecretEpoch, version: 3 },
+                ]);
+              }
+              return Promise.resolve([]);
+            },
+          }),
+        }),
+      } as unknown as Db;
+
       const app = express();
       app.use(express.json());
-      app.use(foundryMcpRoutes(stubDb()));
+      app.use(
+        foundryMcpRoutes(replica2Db, {
+          foundryProxyTokenCache: replica2Cache,
+          foundryProxyUpstreamFetch: upstreamFetchMock,
+        }),
+      );
 
+      // Percent-encoded traversal against remote proxy route must return 400 with 0 upstream calls!
+      const beforeRemoteUpstream = seenUpstreamCalls.length;
+      for (const badSuffix of [
+        "%2e%2e/deployments",
+        "..%2fadmin",
+        "chat%5c..%5cdeployments",
+      ]) {
+        const badRes = await request(app)
+          .post(`${remotePath}/${badSuffix}`)
+          .set("Authorization", `Bearer ${env3.PAPERCLIP_AI_PROVIDER_KEY}`)
+          .send({ input: "bad" });
+        expect(badRes.status).toBe(400);
+      }
+      expect(seenUpstreamCalls.length).toBe(beforeRemoteUpstream);
+
+      // Stateless cross-replica call succeeds purely from signed token + DB!
       const remoteRes = await request(app)
         .post(`${remotePath}/responses`)
         .set("Authorization", `Bearer ${env3.PAPERCLIP_AI_PROVIDER_KEY}`)
         .send({ model: "gpt-5.4", input: "remote sandbox turn" });
       expect(remoteRes.status).toBe(200);
-      expect(seenUpstreamCalls[2]?.auth).toBe("Bearer entra-bearer-token-3");
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      expect(seenUpstreamCalls[2]?.auth).toBe("Bearer entra-bearer-token-4");
+
+      // Once secret session epoch increments (credential rotated), replica 2 rejects with 401!
+      currentSecretEpoch = 2;
+      const rotatedRes = await request(app)
+        .post(`${remotePath}/responses`)
+        .set("Authorization", `Bearer ${env3.PAPERCLIP_AI_PROVIDER_KEY}`)
+        .send({ model: "gpt-5.4", input: "after rotation" });
+      expect(rotatedRes.status).toBe(401);
+
+      // Once heartbeat_runs.status transitions to "succeeded", replica 2 rejects with 401!
+      currentSecretEpoch = 1;
+      currentRunStatus = "succeeded";
+      const endedRunRes = await request(app)
+        .post(`${remotePath}/responses`)
+        .set("Authorization", `Bearer ${env3.PAPERCLIP_AI_PROVIDER_KEY}`)
+        .send({ model: "gpt-5.4", input: "after run finished" });
+      expect(endedRunRes.status).toBe(401);
     } finally {
       if (prevPublicUrl === undefined) delete process.env.PAPERCLIP_PUBLIC_URL;
       else process.env.PAPERCLIP_PUBLIC_URL = prevPublicUrl;

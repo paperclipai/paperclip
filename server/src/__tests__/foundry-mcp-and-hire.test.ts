@@ -2033,6 +2033,13 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
         }),
       );
 
+    const mcpOnly = mintFoundryRunMcpToken({
+      runId,
+      companyId,
+      agentId,
+      issueId,
+      purpose: "mcp",
+    });
     const refreshOnly = mintFoundryRunMcpToken({
       runId,
       companyId,
@@ -2040,6 +2047,7 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
       issueId,
       purpose: "token_refresh",
     });
+    expect(mcpOnly.token).not.toBe(refreshOnly.token);
 
     const app = express();
     app.use(express.json());
@@ -2052,7 +2060,17 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
       .send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
     expect(mcpAttempt.status).toBe(401);
 
-    // 2. Refresh-only token succeeds on X-Paperclip-Foundry-Action: refresh_entra_token!
+    // 2. MCP-purpose token (handed to the remote Foundry agent) MUST be rejected with 401
+    //    when attempting X-Paperclip-Foundry-Action: refresh_entra_token!
+    const mcpRefreshAttempt = await request(app)
+      .post(mcpOnly.urlPath)
+      .set("Authorization", `Bearer ${mcpOnly.token}`)
+      .set("X-Paperclip-Foundry-Action", "refresh_entra_token")
+      .send({});
+    expect(mcpRefreshAttempt.status).toBe(401);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // 3. Refresh-only token succeeds on X-Paperclip-Foundry-Action: refresh_entra_token!
     const refreshRes = await request(app)
       .post(refreshOnly.urlPath)
       .set("Authorization", `Bearer ${refreshOnly.token}`)
