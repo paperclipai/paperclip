@@ -808,12 +808,9 @@ function issuePrivacyPrincipalConditionForPrincipal(
   }, principal);
   const notPrivateProject = options.joinedProject
     ? sql<boolean>`(${issues.projectId} is null or ${projects.id} is null or ${projects.companyId} <> ${issues.companyId} or ${projects.visibility} <> 'private')`
-    : sql<boolean>`(${issues.projectId} is null or not (
-      ${issues.projectId} = any(array(select pp.id from ${projects} pp where pp.visibility = 'private'))
-      and exists (
-        select 1 from ${projects} pp
-        where pp.id = ${issues.projectId} and pp.company_id = ${issues.companyId} and pp.visibility = 'private'
-      )
+    : sql<boolean>`(${issues.projectId} is null or not exists (
+      select 1 from ${projects} pp
+      where pp.id = ${issues.projectId} and pp.company_id = ${issues.companyId} and pp.visibility = 'private'
     ))`;
   const openUnrestricted = sql<boolean>`coalesce(${issues.visibility} = 'open'
     and ${issues.privacyParentIssueId} is null

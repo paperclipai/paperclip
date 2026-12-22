@@ -708,7 +708,15 @@ export function retainedWorkspaceCandidates(db: Db, cursor?: string, unfinishedO
  * `cursor`, `complete` and `restart` belong to the obligation pass; `dueCursor`
  * to the due lane; `firstLane` names the lane that has priority in the next run.
  */
-export type PassiveSweep = { cursor?: string; complete?: boolean; restart?: boolean; dueCursor?: string; firstLane?: number; adoptedEmpty?: boolean };
+export type PassiveSweep = {
+  cursor?: string;
+  complete?: boolean;
+  restart?: boolean;
+  dueCursor?: string;
+  firstLane?: number;
+  settledGeneration?: number;
+  adoptedEmptyGeneration?: number;
+};
 
 type CandidateRow = Awaited<ReturnType<typeof retainedWorkspaceCandidates>>[number];
 type CandidateLane = { rows: CandidateRow[]; index: number; advance: (actionId: string) => void };
@@ -726,9 +734,12 @@ type CandidateLane = { rows: CandidateRow[]; index: number; advance: (actionId: 
 export async function reconcileRetainedWorkspaces(db: Db, runtime: EnvironmentRuntimeService,
   onRecovered: (run: typeof heartbeatRuns.$inferSelect) => Promise<void>, obligationsOnly = false,
   onFinished?: (continueSweep: boolean) => void, passiveSweep?: PassiveSweep) {
-  if (!passiveSweep?.adoptedEmpty) {
+  const settledGeneration = passiveSweep?.settledGeneration ?? 0;
+  if (!passiveSweep || passiveSweep.adoptedEmptyGeneration !== settledGeneration) {
     const adopted = await adoptHistoricalWorkspaceRecoveries(db);
-    if (passiveSweep && adopted === 0) passiveSweep.adoptedEmpty = true;
+    if (passiveSweep && adopted === 0 && (passiveSweep.settledGeneration ?? 0) === settledGeneration) {
+      passiveSweep.adoptedEmptyGeneration = settledGeneration;
+    }
   }
   let pending = workInFlight.get(db);
   if (!pending) { pending = new Set(); workInFlight.set(db, pending); }

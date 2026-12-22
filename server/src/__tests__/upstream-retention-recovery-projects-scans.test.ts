@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
@@ -88,48 +88,52 @@ describe("upstream zero-write retention, recovery, projects, and capture scan st
     await temporary?.cleanup();
   });
 
-  it("avoids per-row projects Seq Scans in issueReadSqlCondition while preserving open/private visibility", async () => {
-    const openProjectIds: string[] = [];
-    for (let i = 0; i < 15; i += 1) {
-      const id = randomUUID();
-      openProjectIds.push(id);
-      await db.insert(projects).values({
+  it("reuses joined projects in decideSingleActorIssues and keeps issueReadSqlCondition bounded with unrelated private projects", async () => {
+    const openProjectIds = Array.from({ length: 15 }, () => randomUUID());
+    const privateProjectId = randomUUID();
+    const unrelatedPrivateProjectIds = Array.from({ length: 50 }, () => randomUUID());
+
+    await db.insert(projects).values([
+      ...openProjectIds.map((id, i) => ({
         id,
         companyId,
         name: `Open Project ${i}`,
-        visibility: "open",
-      });
-    }
-    const privateProjectId = randomUUID();
-    await db.insert(projects).values({
-      id: privateProjectId,
-      companyId,
-      name: "Private Project",
-      visibility: "private",
-    });
+        visibility: "open" as const,
+      })),
+      {
+        id: privateProjectId,
+        companyId,
+        name: "Private Project",
+        visibility: "private" as const,
+      },
+      ...unrelatedPrivateProjectIds.map((id, i) => ({
+        id,
+        companyId: otherCompanyId,
+        name: `Other Private Project ${i}`,
+        visibility: "private" as const,
+      })),
+    ]);
 
-    const openIssueIds: string[] = [];
-    for (let i = 0; i < 150; i += 1) {
-      const id = randomUUID();
-      openIssueIds.push(id);
-      await db.insert(issues).values({
+    const openIssueIds = Array.from({ length: 150 }, () => randomUUID());
+    const privateProjectIssueId = randomUUID();
+    await db.insert(issues).values([
+      ...openIssueIds.map((id, i) => ({
         id,
         companyId,
         projectId: openProjectIds[i % openProjectIds.length]!,
         title: `Open Project Issue ${i}`,
-        status: "todo",
-        visibility: "open",
-      });
-    }
-    const privateProjectIssueId = randomUUID();
-    await db.insert(issues).values({
-      id: privateProjectIssueId,
-      companyId,
-      projectId: privateProjectId,
-      title: "Private Project Issue",
-      status: "todo",
-      visibility: "open",
-    });
+        status: "todo" as const,
+        visibility: "open" as const,
+      })),
+      {
+        id: privateProjectIssueId,
+        companyId,
+        projectId: privateProjectId,
+        title: "Private Project Issue",
+        status: "todo" as const,
+        visibility: "open" as const,
+      },
+    ]);
 
     await db.$client.unsafe("VACUUM ANALYZE projects");
     await db.$client.unsafe("VACUUM ANALYZE issues");
@@ -158,10 +162,9 @@ describe("upstream zero-write retention, recovery, projects, and capture scan st
     expect(issueQuery).toBeDefined();
     const tree = await explainGenericPlanTree(db, issueQuery!);
     const projectScans = countRelationScans(tree, "projects");
-    // Uncorrelated InitPlan scans `projects` once per query (plus at most 1 check for the 1 private issue).
     expect(projectScans.totalLoops).toBeLessThanOrEqual(5);
 
-    // Also verify `authorizationPreparedStatements.decideSingleActorIssues` for an agent running on behalf
+    // Verify `authorizationPreparedStatements.decideSingleActorIssues` for an agent running on behalf
     // of a user (`agent:1`) reuses the already-LEFT-JOINed `projects` row instead of firing redundant `projects` SubPlans.
     const decideCapture = await captureClientQueries(db, () =>
       authorizationPreparedStatements
@@ -179,7 +182,7 @@ describe("upstream zero-write retention, recovery, projects, and capture scan st
     expect(decideProjectScans.totalLoops).toBeLessThanOrEqual(1);
   });
 
-  it("scans runner_api_response_reservations at most once and avoids assets OR-EXISTS Seq Scan in runnerApiCaptureUsageBytes", async () => {
+  it("scans runner_api_response_reservations once and uses index scans on assets in runnerApiCaptureUsageBytes", async () => {
     const captureCompanyId = randomUUID();
     await db.insert(companies).values({
       id: captureCompanyId,
@@ -188,27 +191,42 @@ describe("upstream zero-write retention, recovery, projects, and capture scan st
       requireBoardApprovalForNewAgents: false,
     });
 
-    // 1,500 unrelated assets + 20 runner-api assets (10 with reservation row, 10 without)
-    // + 5 non-runner-api assets that have a reservation row + 10 in-flight reservations (asset_id IS NULL)
-    // + 500 historical linked reservations for the 10 linked runner-api assets.
+    // Seed 10 decoy companies with 300 unrelated assets each (3,000 decoy assets)
+    // plus 200 unrelated assets in captureCompanyId (~6% selectivity, realistic multi-tenant DB),
+    // plus 20 runner-api assets (10 linked, 10 unlinked) and 5 non-prefix linked assets.
+    const decoyCompanies = Array.from({ length: 10 }, (_, i) => ({
+      id: randomUUID(),
+      name: `Capture Decoy Company ${i}`,
+      issuePrefix: `CD${i}${captureCompanyId.slice(0, 4)}`,
+      requireBoardApprovalForNewAgents: false,
+    }));
+    await db.insert(companies).values(decoyCompanies);
+
+    const decoyIdsSql = decoyCompanies.map((c) => `'${c.id}'::uuid`).join(", ");
     await db.$client.unsafe(`
       INSERT INTO assets (id, company_id, provider, object_key, content_type, byte_size, sha256)
       SELECT
         gen_random_uuid(),
-        '${captureCompanyId}'::uuid,
+        company_id,
         'local_disk',
-        '${captureCompanyId}/issues/' || n::text || '.bin',
+        company_id::text || '/issues/' || n::text || '.bin',
         'application/octet-stream',
         1000,
-        md5(n::text)
-      FROM generate_series(1, 1500) AS n
+        md5(company_id::text || ':' || n::text)
+      FROM (
+        SELECT '${captureCompanyId}'::uuid AS company_id, n FROM generate_series(1, 200) AS n
+        UNION ALL
+        SELECT cid AS company_id, n
+        FROM unnest(ARRAY[${decoyIdsSql}]) AS cid
+        CROSS JOIN generate_series(1, 300) AS n
+      ) seeded
     `);
 
-    const linkedRunnerApiAssetIds: string[] = [];
-    for (let i = 0; i < 10; i += 1) {
-      const id = randomUUID();
-      linkedRunnerApiAssetIds.push(id);
-      await db.insert(assets).values({
+    const linkedRunnerApiAssetIds = Array.from({ length: 10 }, () => randomUUID());
+    const nonPrefixLinkedAssetIds = Array.from({ length: 5 }, () => randomUUID());
+
+    await db.insert(assets).values([
+      ...linkedRunnerApiAssetIds.map((id, i) => ({
         id,
         companyId: captureCompanyId,
         provider: "local_disk",
@@ -216,10 +234,8 @@ describe("upstream zero-write retention, recovery, projects, and capture scan st
         contentType: "application/json",
         byteSize: 200,
         sha256: `linked-${i}`,
-      });
-    }
-    for (let i = 0; i < 10; i += 1) {
-      await db.insert(assets).values({
+      })),
+      ...Array.from({ length: 10 }, (_, i) => ({
         id: randomUUID(),
         companyId: captureCompanyId,
         provider: "local_disk",
@@ -227,13 +243,8 @@ describe("upstream zero-write retention, recovery, projects, and capture scan st
         contentType: "application/json",
         byteSize: 300,
         sha256: `unlinked-${i}`,
-      });
-    }
-    const nonPrefixLinkedAssetIds: string[] = [];
-    for (let i = 0; i < 5; i += 1) {
-      const id = randomUUID();
-      nonPrefixLinkedAssetIds.push(id);
-      await db.insert(assets).values({
+      })),
+      ...nonPrefixLinkedAssetIds.map((id, i) => ({
         id,
         companyId: captureCompanyId,
         provider: "local_disk",
@@ -241,41 +252,36 @@ describe("upstream zero-write retention, recovery, projects, and capture scan st
         contentType: "application/json",
         byteSize: 400,
         sha256: `custom-${i}`,
-      });
-    }
+      })),
+    ]);
 
     // Link reservations to assets (including duplicate reservation rows pointing at the same asset to verify no double-counting)
-    for (const assetId of linkedRunnerApiAssetIds) {
-      await db.insert(runnerApiResponseReservations).values([
+    // plus 10 in-flight / pending-delete reservations (asset_id IS NULL) and a decoy reservation in another company.
+    await db.insert(runnerApiResponseReservations).values([
+      ...linkedRunnerApiAssetIds.flatMap((assetId) => [
         { companyId: captureCompanyId, runId: null, assetId, reservedBytes: 200 },
         { companyId: captureCompanyId, runId: null, assetId, reservedBytes: 200 },
-      ]);
-    }
-    for (const assetId of nonPrefixLinkedAssetIds) {
-      await db.insert(runnerApiResponseReservations).values({
+      ]),
+      ...nonPrefixLinkedAssetIds.map((assetId) => ({
         companyId: captureCompanyId,
         runId: null,
         assetId,
         reservedBytes: 400,
-      });
-    }
-    // 10 in-flight / pending-delete reservations (asset_id IS NULL)
-    for (let i = 0; i < 10; i += 1) {
-      await db.insert(runnerApiResponseReservations).values({
+      })),
+      ...Array.from({ length: 10 }, (_, i) => ({
         companyId: captureCompanyId,
         runId: null,
         assetId: null,
         reservedBytes: 50,
         pendingDeleteObjectKey: i < 5 ? `${captureCompanyId}/runner-api/deleted-${i}.json` : null,
-      });
-    }
-    // Decoy reservation in another company (must not be counted)
-    await db.insert(runnerApiResponseReservations).values({
-      companyId: otherCompanyId,
-      runId: null,
-      assetId: null,
-      reservedBytes: 999_999,
-    });
+      })),
+      {
+        companyId: otherCompanyId,
+        runId: null,
+        assetId: null,
+        reservedBytes: 999_999,
+      },
+    ]);
 
     await db.$client.unsafe("VACUUM ANALYZE assets");
     await db.$client.unsafe("VACUUM ANALYZE runner_api_response_reservations");
@@ -288,15 +294,25 @@ describe("upstream zero-write retention, recovery, projects, and capture scan st
 
     const usageQuery = queries.find((q) => q.query.includes("runner_api_response_reservations"));
     expect(usageQuery).toBeDefined();
+    const nodes = await explainGenericPlan(db, usageQuery!);
     const tree = await explainGenericPlanTree(db, usageQuery!);
     const reservationScans = countRelationScans(tree, "runner_api_response_reservations");
     // Before fix: 2 separate scans of runner_api_response_reservations.
     // After fix: 1 single CTE scan of runner_api_response_reservations.
     expect(reservationScans.nodes).toBe(1);
     expect(reservationScans.totalLoops).toBe(1);
+    // Verify `assets` uses index scans rather than a full-table Seq Scan.
+    expect(nodes.some((n) => n.type === "Seq Scan" && n.relation === "assets")).toBe(false);
+    expect(
+      nodes.some(
+        (n) =>
+          n.relation === "assets" &&
+          (n.index === "assets_company_object_key_uq" || n.index === "assets_pkey" || n.index === "assets_company_created_idx"),
+      ),
+    ).toBe(true);
   });
 
-  it("avoids redundant empty-cursor workspace recovery scans and short-circuits disposition deadline scans", async () => {
+  it("avoids redundant empty-cursor workspace recovery scans, preserves settlement-generation re-adoption, and short-circuits disposition deadline scans", async () => {
     const runtime = {} as EnvironmentRuntimeService;
     const sweep: PassiveSweep = {};
 
@@ -315,10 +331,20 @@ describe("upstream zero-write retention, recovery, projects, and capture scan st
     const secondPass = await captureClientQueries(db, () =>
       reconcileRetainedWorkspaces(db, runtime, async () => {}, true, undefined, sweep),
     );
-    const adoptionQueries = secondPass.queries.filter((q) =>
+    const secondAdoptionQueries = secondPass.queries.filter((q) =>
       q.query.includes("systemRecoveryAdoption"),
     );
-    expect(adoptionQueries.length).toBe(0);
+    expect(secondAdoptionQueries.length).toBe(0);
+
+    // After a new settlement advances settledGeneration, the next pass MUST re-run adoption.
+    sweep.settledGeneration = (sweep.settledGeneration ?? 0) + 1;
+    const thirdPass = await captureClientQueries(db, () =>
+      reconcileRetainedWorkspaces(db, runtime, async () => {}, true, undefined, sweep),
+    );
+    const thirdAdoptionQueries = thirdPass.queries.filter((q) =>
+      q.query.includes("systemRecoveryAdoption"),
+    );
+    expect(thirdAdoptionQueries.length).toBeGreaterThan(0);
 
     // Seed an active recovery action that makes disposition() return retry() immediately:
     // disposition() should short-circuit before running nextFreshContinuationCheckAt / nextNativeInterruptionCheckAt.
@@ -378,29 +404,28 @@ describe("upstream zero-write retention, recovery, projects, and capture scan st
       requireBoardApprovalForNewAgents: false,
     });
 
-    const reviewIssueIds: string[] = [];
-    for (let i = 0; i < 40; i += 1) {
-      const id = randomUUID();
-      reviewIssueIds.push(id);
-      await db.insert(issues).values({
+    const reviewIssueIds = Array.from({ length: 40 }, () => randomUUID());
+    await db.insert(issues).values(
+      reviewIssueIds.map((id, i) => ({
         id,
         companyId: retentionCompanyId,
         title: `Review Issue ${i}`,
-        status: "in_review",
-      });
-    }
-    // Seed 55 decision_retention rows (mix of kept, archived, and plain).
-    for (let i = 0; i < 55; i += 1) {
-      await db.insert(decisionRetention).values({
+        status: "in_review" as const,
+      })),
+    );
+    // Seed 55 decision_retention rows (mix of kept, archived, and plain) in a single batch.
+    const now = new Date();
+    await db.insert(decisionRetention).values(
+      Array.from({ length: 55 }, (_, i) => ({
         companyId: retentionCompanyId,
-        sourceKind: i < 40 ? "review" : "decision",
+        sourceKind: i < 40 ? ("review" as const) : ("decision" as const),
         sourceId: i < 40 ? reviewIssueIds[i]! : randomUUID(),
-        sourceActivityAt: new Date(),
+        sourceActivityAt: now,
         keep: i % 5 === 0,
-        archivedAt: i % 7 === 0 ? new Date() : null,
-        archivedByType: i % 7 === 0 ? "system" : null,
-      });
-    }
+        archivedAt: i % 7 === 0 ? now : null,
+        archivedByType: i % 7 === 0 ? ("system" as const) : null,
+      })),
+    );
 
     await db.$client.unsafe("VACUUM ANALYZE decision_retention");
     await db.$client.unsafe("VACUUM ANALYZE issues");
