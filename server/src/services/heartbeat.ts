@@ -2299,6 +2299,7 @@ export function heartbeatService(
       | undefined;
     let managedAiRuntime: Awaited<ReturnType<typeof prepareManagedAiRuntime>> | undefined;
     let cloudTrialRuntimeCleanup: (() => Promise<void>) | undefined;
+    let earlyWarmFingerprintPrefetch: WarmTurnEarlyFingerprintPrefetch | null = null;
     let providerTraceCapture: Awaited<
       ReturnType<typeof traceStore.prepare>
     > | null = null;
@@ -2690,26 +2691,29 @@ export function heartbeatService(
       >> | null = null;
       // Overlap read-only warm-turn fingerprint validation + local skill-bundle
       // stat checks with `issue_checkout` -> `run_identity` -> `task_context`.
-      // Zero DB work when no fresh candidate exists; consumers verify exact key
-      // and environment match and fall back fail-closed on any mismatch.
-      let earlyWarmFingerprintPrefetch: WarmTurnEarlyFingerprintPrefetch | null = null;
+      // Zero DB work when no fresh candidate exists or when the effective
+      // environment is inherited (not yet known before `selectHeartbeatEnvironment`);
+      // consumers verify exact key/environment match and fall back fail-closed.
       if (issueId && issueContext && issueContext.workMode !== "skill_test") {
         const earlyTaskEnvId =
           parseIssueExecutionWorkspaceSettings(issueContext.executionWorkspaceSettings, {
             includeEnvironmentId: true,
           })?.environmentId ?? null;
-        const earlyDerivedCommentId = deriveCommentId(context);
-        const earlyWakeCommentIds = [
-          ...new Set([
-            ...extractWakeCommentIds(context),
-            ...(earlyDerivedCommentId ? [earlyDerivedCommentId] : []),
-          ]),
-        ];
-        earlyWarmFingerprintPrefetch = defaultWarmTurnPrepareCache.startEarlyFingerprintPrefetch(db, {
-          key: { companyId: agent.companyId, agentId: agent.id, issueId },
-          selectedEnvironmentId: earlyTaskEnvId ?? agent.defaultEnvironmentId ?? null,
-          wakeCommentIds: earlyWakeCommentIds,
-        });
+        const earlySelectedEnvironmentId = earlyTaskEnvId ?? agent.defaultEnvironmentId ?? null;
+        if (earlySelectedEnvironmentId !== null) {
+          const earlyDerivedCommentId = deriveCommentId(context);
+          const earlyWakeCommentIds = [
+            ...new Set([
+              ...extractWakeCommentIds(context),
+              ...(earlyDerivedCommentId ? [earlyDerivedCommentId] : []),
+            ]),
+          ];
+          earlyWarmFingerprintPrefetch = defaultWarmTurnPrepareCache.startEarlyFingerprintPrefetch(db, {
+            key: { companyId: agent.companyId, agentId: agent.id, issueId },
+            selectedEnvironmentId: earlySelectedEnvironmentId,
+            wakeCommentIds: earlyWakeCommentIds,
+          });
+        }
       }
       if (
         issueId &&
@@ -4743,6 +4747,7 @@ export function heartbeatService(
       await instructionWorkingCopy?.nativeInstructionReservation?.release().catch(error => logger.warn({ runId: run.id, err: error }, "Managed warm session preparation cleanup failed"));
       if (managedAiRuntime) await managedAiRuntime.cleanup().catch(() => logger.warn({ runId: run.id }, "AI connection refresh or cleanup failed"));
       if (cloudTrialRuntimeCleanup) await cloudTrialRuntimeCleanup().catch(() => logger.warn({ runId: run.id }, "Cloud trial inference proxy cleanup failed"));
+      await earlyWarmFingerprintPrefetch?.drain();
       let latestRun = await getRun(run.id).catch(() => null);
       if (preparationHandedOff() && (!latestRun || latestRun.status === "running")) nativeSessionResumeScheduled = true;
       try {
