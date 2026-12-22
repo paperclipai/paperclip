@@ -116,7 +116,7 @@ describeEmbeddedPostgres("issueService creator latch ownership", () => {
     return runId;
   }
 
-  it("T1: an opted-in run creator latches checkoutRunId and executionRunId at creation", async () => {
+  it("T1: an opted-in run creator latches checkoutRunId at creation (executionRunId stays null)", async () => {
     const { companyId, agentId } = await seedCompanyAgent();
     const creatorRunId = await seedRun({ companyId, agentId });
 
@@ -129,8 +129,11 @@ describeEmbeddedPostgres("issueService creator latch ownership", () => {
     });
 
     expect(issue.checkoutRunId).toBe(creatorRunId);
-    expect(issue.executionRunId).toBe(creatorRunId);
-    expect(issue.executionLockedAt).toBeInstanceOf(Date);
+    // executionRunId stays null until a run claims the assignment: bookkeeping
+    // (wake coalescing, missing-comment sweeps) keys on it as "this run
+    // executed the issue", and the creator did not execute it.
+    expect(issue.executionRunId).toBeNull();
+    expect(issue.executionLockedAt).toBeNull();
     expect(issue.status).toBe("todo");
   });
 
