@@ -664,7 +664,7 @@ export async function callFoundryMcpTool(
           title,
           properties: asRecord(args.properties),
           ...(typeof args.documentBody === "string"
-            ? { documentBody: args.documentBody }
+            ? { body: args.documentBody }
             : {}),
           issueIds: [grant.issueId],
         },

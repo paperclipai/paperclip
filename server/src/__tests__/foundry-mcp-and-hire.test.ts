@@ -392,10 +392,14 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
       update: updateIssue,
     } as never);
     const listDatabases = vi.fn().mockResolvedValue({ folders: [], databases: [] });
+    const upsertRecord = vi.fn().mockResolvedValue({
+      record: { id: randomUUID(), recordKey: "k-md", title: "Markdown Row" },
+      created: true,
+    });
     vi.spyOn(recordsModule, "recordsService").mockReturnValue({
       listDatabases,
       queryRecords: vi.fn(),
-      upsertRecord: vi.fn(),
+      upsertRecord,
     } as never);
     const logActivity = vi
       .spyOn(activityModule, "logActivity")
@@ -606,6 +610,38 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
         ).toContain(`read-only "${roMode}" work mode`);
       }
     }
+
+    // 7b. Standard work mode forwards documentBody as body into recordsSvc.upsertRecord!
+    const upsertMdRes = await executeFoundryMcpJsonRpc(mcpDb, grant, {
+      jsonrpc: "2.0",
+      id: 179,
+      method: "tools/call",
+      params: {
+        name: "paperclip_upsert_record",
+        arguments: {
+          database: "ops/items",
+          recordKey: "k-md",
+          title: "Markdown Row",
+          properties: { status: "open" },
+          documentBody: "## Summary\nFoundry findings",
+        },
+      },
+    });
+    expect(
+      (upsertMdRes.body as { result: { isError?: boolean } }).result.isError,
+    ).toBeUndefined();
+    expect(upsertRecord).toHaveBeenCalledWith(
+      companyA,
+      "ops/items",
+      expect.objectContaining({
+        recordKey: "k-md",
+        title: "Markdown Row",
+        properties: { status: "open" },
+        body: "## Summary\nFoundry findings",
+        issueIds: [issueA],
+      }),
+      expect.objectContaining({ sourceIssueId: issueA }),
+    );
 
     // 8. skill_test runs propagate keyScope={kind:"skill_test",issueId}, expose ONLY paperclip_get_task on own task, and block other tasks + writes
     const skillTestDb = createMockMcpDb({
