@@ -932,13 +932,6 @@ export async function releaseStandbyPluginEnvironmentLease(input: {
   });
 }
 
-/**
- * Pre-acquires a strictly isolated, user+agent-scoped standby plugin environment
- * lease during POST /api/agents/:id/prewarm so Turn 1 skips the cold
- * environmentAcquireLease RPC. Performs zero DB writes, enforces a short local
- * idle TTL (ttlMs) while preserving normal provider execution lifetime for
- * claimed leases, and immediately releases any late or aborted allocation.
- */
 export async function acquireStandbyPluginEnvironmentLease(input: {
   db: Db;
   workerManager: PluginWorkerManager;
@@ -995,32 +988,42 @@ export async function acquireStandbyPluginEnvironmentLease(input: {
 
     const ttlMs = input.ttlMs ?? PREWARM_STANDBY_LEASE_TTL_MS;
     const standbyRunId = randomUUID();
-    const workerRpcTimeoutMs =
+    const driverAcquireTimeoutMs =
       resolvePluginExecuteRpcTimeoutMs({
         requestedTimeoutMs: driver.defaultAcquireTimeoutMs,
         config: input.config.driverConfig,
-      }) ?? 120_000;
-    forwardedToWorker = true;
-    const workerAcquirePromise = input.workerManager.call(
-      plugin.id,
-      "environmentAcquireLease",
-      {
-        driverKey: input.config.driverKey,
-        companyId: input.companyId,
-        environmentId: input.environmentId,
-        issueId: null,
-        config: input.config.driverConfig,
-        runId: standbyRunId,
-        agentId: input.agentId,
-        adapterType: "paperclip_runner",
-        ...(lifecyclePolicy.mode === "warm" ? { runnerLifecyclePolicy: lifecyclePolicy } : {}),
-      },
-      // Use the driver's full acquire timeout on workerManager.call so late replies
-      // are delivered and released instead of dropped after the shorter local prewarm wait.
-      workerRpcTimeoutMs,
-      undefined,
-      input.onWorkerSettled,
+      }) ?? 30_000;
+    const workerRpcTimeoutMs = Math.min(
+      driverAcquireTimeoutMs,
+      Math.max(input.timeoutMs ?? 10_000, 30_000),
     );
+    const releaseInFlightSlot = registry.tryAcquireInFlightSlot(input.companyId, input.userId);
+    if (!releaseInFlightSlot) return null;
+    forwardedToWorker = true;
+    let workerAcquirePromise: Promise<unknown>;
+    try {
+      workerAcquirePromise = input.workerManager.call(
+        plugin.id,
+        "environmentAcquireLease",
+        {
+          driverKey: input.config.driverKey,
+          companyId: input.companyId,
+          environmentId: input.environmentId,
+          issueId: null,
+          config: input.config.driverConfig,
+          runId: standbyRunId,
+          agentId: input.agentId,
+          adapterType: "paperclip_runner",
+          ...(lifecyclePolicy.mode === "warm" ? { runnerLifecyclePolicy: lifecyclePolicy } : {}),
+        },
+        workerRpcTimeoutMs,
+        undefined,
+        input.onWorkerSettled,
+      );
+    } catch (err) {
+      releaseInFlightSlot();
+      throw err;
+    }
 
     const releaseLease = (lease: PluginEnvironmentLease) => {
       if (!lease.providerLeaseId) return Promise.resolve();
@@ -1037,16 +1040,21 @@ export async function acquireStandbyPluginEnvironmentLease(input: {
 
     let callerAbortedOrTimedOut = false;
     const settledAcquire = registry.trackBackgroundWork(
-      workerAcquirePromise.then(
-        async (lease) => {
-          if (callerAbortedOrTimedOut || input.signal?.aborted) {
-            if (lease?.providerLeaseId) await releaseLease(lease);
-            return null;
-          }
-          return lease ?? null;
-        },
-        () => null,
-      ),
+      workerAcquirePromise
+        .then(
+          async (rawLease) => {
+            const lease = (rawLease ?? null) as PluginEnvironmentLease | null;
+            if (callerAbortedOrTimedOut || input.signal?.aborted) {
+              if (lease?.providerLeaseId) await releaseLease(lease);
+              return null;
+            }
+            return lease;
+          },
+          () => null,
+        )
+        .finally(() => {
+          releaseInFlightSlot();
+        }),
     );
 
     let waitTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1079,8 +1087,6 @@ export async function acquireStandbyPluginEnvironmentLease(input: {
 
     if (!providerLease?.providerLeaseId) return null;
 
-    // Verify provider-attested expiry when present: reject invalid or short-lived
-    // leases that cannot cover both the standby idle TTL and the minimum execution window.
     if (providerLease.expiresAt !== undefined && providerLease.expiresAt !== null) {
       const parsedExpiryMs = Date.parse(providerLease.expiresAt);
       if (

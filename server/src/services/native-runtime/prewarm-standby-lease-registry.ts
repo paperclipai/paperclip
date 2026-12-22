@@ -106,15 +106,6 @@ function keyMatches(a: PrewarmStandbyLeaseKey, b: PrewarmStandbyLeaseKey): boole
   );
 }
 
-/**
- * Bounded, strictly isolated in-memory registry for standby plugin leases
- * pre-acquired during POST /api/agents/:id/prewarm.
- *
- * - Never shared across companies, agents, environments, plugins, configs, or worker processes.
- * - Enforces per-user cap (default 2) and global cap (default 128), immediately releasing
- *   evicted, cancelled, expired, or mismatched provider leases.
- * - Claims are one-shot and require at least PREWARM_STANDBY_LEASE_MIN_REMAINING_MS before expiry.
- */
 export class PrewarmStandbyLeaseRegistry {
   private readonly now: () => number;
   private readonly maxPerUser: number;
@@ -122,6 +113,8 @@ export class PrewarmStandbyLeaseRegistry {
   private readonly minRemainingMs: number;
   private readonly entries = new Map<string, StoredStandbyLeaseEntry>();
   private readonly pendingBackgroundWork = new Set<Promise<unknown>>();
+  private readonly inFlightByUser = new Map<string, number>();
+  private inFlightTotal = 0;
   private nextId = 1;
 
   constructor(options: {
@@ -134,6 +127,28 @@ export class PrewarmStandbyLeaseRegistry {
     this.maxPerUser = options.maxPerUser ?? PREWARM_STANDBY_LEASE_MAX_PER_USER;
     this.maxTotal = options.maxTotal ?? PREWARM_STANDBY_LEASE_MAX_TOTAL;
     this.minRemainingMs = options.minRemainingMs ?? PREWARM_STANDBY_LEASE_MIN_REMAINING_MS;
+  }
+
+  tryAcquireInFlightSlot(companyId: string, userId: string): (() => void) | null {
+    const userKey = `${companyId}:${userId}`;
+    const currentUserCount = this.inFlightByUser.get(userKey) ?? 0;
+    if (currentUserCount >= this.maxPerUser || this.inFlightTotal >= this.maxTotal) {
+      return null;
+    }
+    this.inFlightByUser.set(userKey, currentUserCount + 1);
+    this.inFlightTotal += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.inFlightTotal = Math.max(0, this.inFlightTotal - 1);
+      const nextCount = (this.inFlightByUser.get(userKey) ?? 1) - 1;
+      if (nextCount <= 0) {
+        this.inFlightByUser.delete(userKey);
+      } else {
+        this.inFlightByUser.set(userKey, nextCount);
+      }
+    };
   }
 
   trackBackgroundWork<T>(work: Promise<T>): Promise<T> {
@@ -208,7 +223,6 @@ export class PrewarmStandbyLeaseRegistry {
     const nowMs = this.now();
     this.pruneExpired(nowMs);
 
-    // Replace any existing standby lease for the same (companyId, userId, agentId)
     for (const existing of [...this.entries.values()]) {
       if (
         existing.record.key.companyId === input.key.companyId &&
@@ -219,7 +233,6 @@ export class PrewarmStandbyLeaseRegistry {
       }
     }
 
-    // Enforce per-user cap by releasing oldest standby lease(s) for this (companyId, userId)
     const userEntries = [...this.entries.values()].filter(
       (entry) =>
         entry.record.key.companyId === input.key.companyId &&
@@ -230,7 +243,6 @@ export class PrewarmStandbyLeaseRegistry {
       if (oldest) void this.releaseEntry(oldest);
     }
 
-    // Enforce global cap
     while (this.entries.size >= this.maxTotal) {
       const oldestKey = this.entries.keys().next().value;
       const oldest = oldestKey ? this.entries.get(oldestKey) : undefined;
@@ -303,7 +315,6 @@ export class PrewarmStandbyLeaseRegistry {
       }
       clearTimeout(entry.timer);
       this.entries.delete(entry.id);
-      // Mark claimed so any stale cancel handle cannot release the live lease.
       entry.released = true;
       return {
         ...entry.record,
@@ -344,12 +355,24 @@ export class PrewarmStandbyLeaseRegistry {
     return matching.length;
   }
 
-  async shutdown(): Promise<void> {
+  async shutdown(graceMs = 5_000): Promise<void> {
     const all = [...this.entries.values()];
     await Promise.allSettled(all.map((entry) => this.releaseEntry(entry)));
+    if (this.pendingBackgroundWork.size === 0) return;
+    const deadlineMs = Date.now() + Math.max(0, graceMs);
     while (this.pendingBackgroundWork.size > 0) {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) break;
       const pending = [...this.pendingBackgroundWork];
-      await Promise.allSettled(pending);
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, remainingMs);
+          timer.unref?.();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
     }
   }
 

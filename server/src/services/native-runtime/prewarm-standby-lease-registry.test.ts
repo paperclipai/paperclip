@@ -41,7 +41,6 @@ describe("PrewarmStandbyLeaseRegistry", () => {
       onRelease,
     });
 
-    // Cross-tenant / mismatched dimensions must fail closed
     expect(registry.claim(makeKey({ companyId: "company-2" }), { actingUserId: "user-1" })).toBeNull();
     expect(registry.claim(makeKey({ agentId: "agent-2" }), { actingUserId: "user-1" })).toBeNull();
     expect(registry.claim(makeKey({ environmentId: "env-2" }), { actingUserId: "user-1" })).toBeNull();
@@ -60,7 +59,6 @@ describe("PrewarmStandbyLeaseRegistry", () => {
     expect(registry.claim(key, { actingUserId: undefined })).toBeNull();
     expect(registry.size).toBe(1);
 
-    // Exact match claims once and does NOT trigger onRelease
     const claimed = registry.claim(key, { actingUserId: "user-1" });
     expect(claimed?.providerLease.providerLeaseId).toBe("lease-1");
     expect(registry.size).toBe(0);
@@ -89,17 +87,14 @@ describe("PrewarmStandbyLeaseRegistry", () => {
     registerAgent("agent-2", "lease-2");
     expect(registry.size).toBe(2);
 
-    // Third agent for same user evicts and releases agent-1 immediately
     registerAgent("agent-3", "lease-3");
     await vi.waitFor(() => expect(released).toEqual(["lease-1"]));
     expect(registry.size).toBe(2);
 
-    // Explicit cancelForUserAgent releases agent-2 immediately
     await registry.cancelForUserAgent("company-1", "user-1", "agent-2");
     expect(released).toEqual(["lease-1", "lease-2"]);
     expect(registry.size).toBe(1);
 
-    // Nearly-expired lease (< minRemainingMs) is refused on claim and released
     nowMs += 150_000 - PREWARM_STANDBY_LEASE_MIN_REMAINING_MS + 1;
     expect(registry.claim(makeKey({ agentId: "agent-3" }), { actingUserId: "user-1" })).toBeNull();
     await vi.waitFor(() => expect(released).toEqual(["lease-1", "lease-2", "lease-3"]));
@@ -175,7 +170,7 @@ describe("PrewarmStandbyLeaseRegistry", () => {
         "plugin-1",
         "environmentAcquireLease",
         expect.objectContaining({ issueId: null, agentId: "agent-1", adapterType: "paperclip_runner" }),
-        120_000,
+        30_000,
         undefined,
         undefined,
       ),
@@ -225,7 +220,6 @@ describe("PrewarmStandbyLeaseRegistry", () => {
               resolveLateAcquire = resolve;
             });
           }
-          // Second call returns a lease whose provider expiry is shorter than standby TTL
           return {
             providerLeaseId: "standby-short-expiry",
             expiresAt: new Date(Date.now() + 5_000).toISOString(),
@@ -257,7 +251,69 @@ describe("PrewarmStandbyLeaseRegistry", () => {
     });
     expect(timedOut).toBeNull();
 
-    // Late reply arrives after timeout -> shutdown() must await both late reply and release RPC
+    const cappedRegistry = new PrewarmStandbyLeaseRegistry({ maxPerUser: 1, maxTotal: 4 });
+    let resolveBlockedLate!: (lease: { providerLeaseId: string }) => void;
+    let blockedCalls = 0;
+    const cappedWorker = {
+      isRunning: () => true,
+      getWorker: () => ({
+        processToken: workerToken,
+        supportedMethods: ["environmentAcquireLease", "environmentReleaseLease"],
+      }),
+      call: vi.fn(async (_pluginId: string, method: string, params: Record<string, unknown>) => {
+        if (method === "environmentAcquireLease") {
+          blockedCalls += 1;
+          return await new Promise<{ providerLeaseId: string }>((resolve) => {
+            resolveBlockedLate = resolve;
+          });
+        }
+        if (method === "environmentReleaseLease") {
+          releasedIds.push(String(params.providerLeaseId));
+          return undefined;
+        }
+        return undefined;
+      }),
+    } as never;
+    const firstSlow = await acquireStandbyPluginEnvironmentLease({
+      db: {} as never,
+      workerManager: cappedWorker,
+      companyId: "company-1",
+      userId: "user-cap",
+      agentId: "agent-1",
+      environmentId: "env-1",
+      config: {
+        pluginKey: "paperclip-cloud.plugin-agent-computer",
+        driverKey: "unikraft-tasks",
+        driverConfig: { region: "us" },
+        runnerLifecycleMode: "warm",
+      },
+      timeoutMs: 15,
+      standbyRegistry: cappedRegistry,
+    });
+    expect(firstSlow).toBeNull();
+    expect(blockedCalls).toBe(1);
+    const secondWhileInFlight = await acquireStandbyPluginEnvironmentLease({
+      db: {} as never,
+      workerManager: cappedWorker,
+      companyId: "company-1",
+      userId: "user-cap",
+      agentId: "agent-2",
+      environmentId: "env-1",
+      config: {
+        pluginKey: "paperclip-cloud.plugin-agent-computer",
+        driverKey: "unikraft-tasks",
+        driverConfig: { region: "us" },
+        runnerLifecycleMode: "warm",
+      },
+      timeoutMs: 15,
+      standbyRegistry: cappedRegistry,
+    });
+    expect(secondWhileInFlight).toBeNull();
+    expect(blockedCalls).toBe(1);
+    resolveBlockedLate({ providerLeaseId: "standby-capped-late" });
+    await cappedRegistry.shutdown();
+    expect(releasedIds).toContain("standby-capped-late");
+
     let shutdownCompleted = false;
     const shutdownPromise = registry.shutdown().then(() => {
       shutdownCompleted = true;
@@ -270,7 +326,6 @@ describe("PrewarmStandbyLeaseRegistry", () => {
     expect(releasedIds).toContain("standby-late-1");
     expect(registry.size).toBe(0);
 
-    // hasFresh() must also reject and release a standby with <10 min provider lifetime remaining
     let nowMs = 1_000_000;
     const expiryRegistry = new PrewarmStandbyLeaseRegistry({ now: () => nowMs });
     const expiredReleases: string[] = [];
@@ -289,13 +344,12 @@ describe("PrewarmStandbyLeaseRegistry", () => {
       },
     });
     expect(expiryRegistry.hasFresh(expKey, "user-1")).toBe(true);
-    nowMs += 40_000; // now <10 min remaining on providerExpiresAt
+    nowMs += 40_000;
     expect(expiryRegistry.hasFresh(expKey, "user-1")).toBe(false);
     await expiryRegistry.shutdown();
     expect(expiredReleases).toContain("provider-near-expiry");
     expect(expiryRegistry.size).toBe(0);
 
-    // Short-lived provider expiry -> rejected and released immediately
     const shortLived = await acquireStandbyPluginEnvironmentLease({
       db: {} as never,
       workerManager,
@@ -431,7 +485,6 @@ describe("PrewarmStandbyLeaseRegistry", () => {
       adapterType: "paperclip_runner",
     });
 
-    // Claimed standby lease: zero additional environmentAcquireLease RPCs!
     expect(acquireCalls).toHaveLength(1);
     expect(record.lease.providerLeaseId).toBe("standby-lease-1");
     expect(record.lease.metadata?.prewarmStandbyClaimed).toBe(true);
