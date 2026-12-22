@@ -241,12 +241,22 @@ describe("durable Dot Runner integration", () => {
     await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId: f.company.id, issueId: task!.id,
       phase: "observed", controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000) });
     try {
+      const catalog = [{ operationId: "search_api" }, { operationId: "call_api" }];
+      await db.update(dotRunnerAssignments).set({ projection: { tools: catalog } }).where(eq(dotRunnerAssignments.id, assignment.id));
       const work = await f.broker.read(f.principal, assignment.id);
       expect(work).toMatchObject({ status: "offered", requestOrigin,
         assignmentInstructions: requestOrigin === "paperclip"
           ? expect.stringContaining("Accepting an offer starts work on the current assignment")
           : expect.stringContaining(provider === "grok_bot" ? "request from your Grok Bot conversation" : "request from your Dot conversation"),
       });
+      const lookup = "GET /api/issues/{id}/comments";
+      if (requestOrigin === "grok_conversation") {
+        expect(work.toolUsageInstructions).toContain(lookup);
+        await db.update(dotRunnerAssignments).set({ projection: { tools: catalog.slice(0, 1) } }).where(eq(dotRunnerAssignments.id, assignment.id));
+        expect((await f.broker.read(f.principal, assignment.id)).toolUsageInstructions).not.toContain(lookup);
+      } else {
+        expect(work.toolUsageInstructions ?? "").not.toContain(lookup);
+      }
       await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, task!.id));
       await expect(f.broker.read(f.principal, assignment.id)).rejects.toThrow("execution authority");
     } finally { if (provider === "openai_dot") await f.events.unsubscribe(f.principal, f.subscription); await f.events.stop(); }
