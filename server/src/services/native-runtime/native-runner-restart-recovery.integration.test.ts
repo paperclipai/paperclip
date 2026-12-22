@@ -1,8 +1,12 @@
 import { currentControllerProcess, currentProcessSpaceHash } from "../controller-process-identity.js";
 import { renewNativeSessionExecutionLease, startNativeSessionExecutionLeaseRenewal, type NativeExecutionLeaseRenewal } from "./native-execution-lease.js";
 import { enableRunFailureReporting } from "../../__tests__/helpers/run-failure-reporting.js";
-import { NativeControllerRecoveryWaitingError } from "./native-controller-recovery.js";
+import { NATIVE_REVIEWED_CHAT_BINDING_WAIT, NativeControllerRecoveryWaitingError } from "./native-controller-recovery.js";
 import { deferRunForBusyAgentDirectory, prepareWithAgentDirectoryDeferral } from "../heartbeat/agent-directory-busy.js";
+import {
+  deferResumedRunForReviewedChatBinding, REVIEWED_CHAT_RESUME_MAX_DEFERRALS, REVIEWED_CHAT_RESUME_RETRY_MS,
+} from "../heartbeat/reviewed-chat-binding-wait.js";
+import { ReviewedChatBindingNotReadyError } from "../reviewed-chat-binding-diagnostics.js";
 import { AgentDirectoryOperationBusyError } from "../agent-directory-working-copies.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
 import { hasNativeLocalProcessStop } from "../native-local-process-stop.js";
@@ -3445,6 +3449,55 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
     expect(coordinator.recoveryHistory.at(-1)).toMatchObject({ reason: "remote_bootstrap_restart_deferred_before_launch" });
     const [run] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
     expect(run).toMatchObject({ status: "running", errorCode: null });
+  });
+
+  // PAPERCLIP-BACKEND-7M (staging events eff1be4f and b7e4ef0e): the server
+  // restarted while a chat run was still preparing, restart recovery restarted
+  // its bootstrap on the same run, and the re-run reviewed chat attestation ran
+  // out of its short wait. The same run waits and restarts its bootstrap again,
+  // within the bound, instead of ending as setup_failed.
+  it("restarts a remote bootstrap again after its reviewed chat binding was not ready, within the bound", async () => {
+    const fixture = await seedUnlaunchedRemoteClaim("REVIEWED-CHAT-BOOTSTRAP",
+      { event: { eventType: "native.process_start_requested" } });
+    let [claim] = await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
+      restartKind: "hard", runIds: [fixture.runId] });
+    expect(claim).toMatchObject({ kind: "bootstrap_incomplete", runId: fixture.runId, controllerGeneration: 2 });
+    for (let cycle = 1; cycle <= REVIEWED_CHAT_RESUME_MAX_DEFERRALS; cycle++) {
+      if (claim?.kind !== "bootstrap_incomplete") throw new Error("restart recovery did not restart the bootstrap");
+      const schedule = vi.fn();
+      const record = vi.fn(async () => undefined);
+      const started = Date.now();
+      expect(await deferResumedRunForReviewedChatBinding(fixture.db, { run: { id: fixture.runId, companyId },
+        error: new ReviewedChatBindingNotReadyError(), restartRecovery: claim, schedule, record })).toBe("deferred");
+      const [, retryAt, mode] = schedule.mock.calls[0]! as [string, Date, string | undefined];
+      expect(mode).toBe("restart");
+      expect(retryAt.getTime() - started).toBeGreaterThanOrEqual(REVIEWED_CHAT_RESUME_RETRY_MS);
+      expect(record).toHaveBeenCalledWith(retryAt);
+      const [waiting] = await fixture.db.select().from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, fixture.runId));
+      expect(waiting).toMatchObject({ phase: "retryable_failure", leaseOwner: null, failureCode: NATIVE_REVIEWED_CHAT_BINDING_WAIT,
+        failureDetail: expect.objectContaining({ recoveryMode: "bootstrap_retry", providerSessionEstablished: false,
+          providerEventsExist: false }) });
+      // Not due yet: restart recovery leaves the waiting run alone.
+      expect(await claimNativeRestartRecoveries({ db: fixture.db, controller: successor, restartKind: "hard",
+        runIds: [fixture.runId], now: new Date(retryAt.getTime() - 1_000) })).toEqual([]);
+      [claim] = await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
+        restartKind: "hard", runIds: [fixture.runId], now: retryAt });
+      expect(claim).toMatchObject({ kind: "bootstrap_incomplete", runId: fixture.runId, controllerGeneration: 2 + cycle });
+      const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, fixture.runId));
+      expect(coordinator.recoveryHistory.at(-1)).toMatchObject({ reason: "remote_bootstrap_restart_deferred_before_launch" });
+      const [run] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+      expect(run).toMatchObject({ status: "running", errorCode: null,
+        contextSnapshot: expect.objectContaining({ reviewedChatBindingDeferrals: cycle }) });
+    }
+    // After the bound, the wait is refused, so the run fails and stays reportable.
+    if (claim?.kind !== "bootstrap_incomplete") throw new Error("restart recovery did not restart the bootstrap");
+    const schedule = vi.fn();
+    expect(await deferResumedRunForReviewedChatBinding(fixture.db, { run: { id: fixture.runId, companyId },
+      error: new ReviewedChatBindingNotReadyError(), restartRecovery: claim, schedule,
+      record: async () => undefined })).toBe("refused");
+    expect(schedule).not.toHaveBeenCalled();
   });
 
   // Daytona waves s9202 t02 (B1) and s9205 t04 (B2): a follow-up run on a
