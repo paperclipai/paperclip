@@ -28,6 +28,7 @@ import {
   readInstanceAdmin,
 } from "../services/authorization.js";
 import { resolveActorSourceTrustStateForIssue } from "../services/source-trust.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { captureClientQueries } from "./helpers/query-plan.js";
 
@@ -733,5 +734,191 @@ describe.skipIf(!supported)("prepared authorization hot-loop queries", () => {
 
     await db.update(agents).set({ lifecycleHolds: [], status: "terminated" }).where(eq(agents.id, scopedAgentId));
     await request(app).post("/mutate").set("authorization", `Bearer ${token}`).send({}).expect(401);
+  }, 60_000);
+
+  it("enforces forwarded run executionPolicy in decide() with one heartbeat_runs query and refreshes inside withFreshAuthorizationReads", async () => {
+    vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "prepared-authz-forwarding-secret");
+    const policyCompanyId = randomUUID();
+    const policyAgentId = randomUUID();
+    const scopedProjectId = randomUUID();
+    const outsideProjectId = randomUUID();
+    const scopedIssueId = randomUUID();
+    const outsideIssueId = randomUUID();
+    const policyRunId = randomUUID();
+    const restrictedExecutionPolicy = {
+      trustPreset: LOW_TRUST_REVIEW_PRESET,
+      authorizationPolicy: {
+        trustBoundary: {
+          mode: LOW_TRUST_REVIEW_PRESET,
+          companyId: policyCompanyId,
+          projectIds: [scopedProjectId],
+        },
+      },
+    };
+
+    await db.insert(companies).values({
+      id: policyCompanyId,
+      name: "Run Policy Authz Co",
+      issuePrefix: `RP${Math.floor(Math.random() * 900 + 100)}`,
+    });
+    await db.insert(agents).values({
+      id: policyAgentId,
+      companyId: policyCompanyId,
+      name: "Policy Agent",
+      role: "engineer",
+      status: "running",
+      adapterType: "process",
+      permissions: {},
+      lifecycleHolds: [],
+    });
+    await db.insert(companyMemberships).values({
+      companyId: policyCompanyId,
+      principalType: "agent",
+      principalId: policyAgentId,
+      status: "active",
+      membershipRole: "member",
+    });
+    await db.insert(projects).values([
+      { id: scopedProjectId, companyId: policyCompanyId, name: "Policy Scoped Project", status: "in_progress" },
+      { id: outsideProjectId, companyId: policyCompanyId, name: "Policy Outside Project", status: "in_progress" },
+    ]);
+    await db.insert(issues).values([
+      {
+        id: scopedIssueId,
+        companyId: policyCompanyId,
+        projectId: scopedProjectId,
+        title: "Policy Scoped Issue",
+        status: "in_progress",
+        assigneeAgentId: policyAgentId,
+      },
+      {
+        id: outsideIssueId,
+        companyId: policyCompanyId,
+        projectId: outsideProjectId,
+        title: "Policy Outside Issue",
+        status: "in_progress",
+        assigneeAgentId: policyAgentId,
+      },
+    ]);
+    await db.insert(heartbeatRuns).values({
+      id: policyRunId,
+      companyId: policyCompanyId,
+      agentId: policyAgentId,
+      invocationSource: "assignment",
+      status: "running",
+      issueId: scopedIssueId,
+      contextSnapshot: { issueId: scopedIssueId, executionPolicy: restrictedExecutionPolicy },
+    });
+
+    const app = express();
+    app.use(express.json());
+    app.use(actorMiddleware(db, { deploymentMode: "authenticated", resolveSession: async () => null }));
+    app.use(authorizationReadScope);
+    app.post("/policy-check", async (req, res, next) => {
+      try {
+        const authz = authorizationService(db);
+        const outside = await authz.decide({
+          actor: req.actor,
+          action: "issue:mutate",
+          resource: { type: "issue", companyId: policyCompanyId, issueId: outsideIssueId, projectId: outsideProjectId },
+        });
+        const scoped = await authz.decide({
+          actor: req.actor,
+          action: "issue:mutate",
+          resource: { type: "issue", companyId: policyCompanyId, issueId: scopedIssueId, projectId: scopedProjectId },
+        });
+        const [batchOutside] = await authz.decideReads(req.actor, [
+          { type: "issue", companyId: policyCompanyId, issueId: outsideIssueId, projectId: outsideProjectId },
+        ]);
+        res.json({
+          outsideAllowed: outside.allowed,
+          outsideReason: outside.reason,
+          scopedAllowed: scoped.allowed,
+          batchOutsideAllowed: batchOutside?.allowed,
+          batchOutsideReason: batchOutside?.reason,
+        });
+      } catch (err) {
+        next(err);
+      }
+    });
+    app.post("/policy-refresh", async (req, res, next) => {
+      try {
+        const authz = authorizationService(db);
+        const nextExecutionPolicy = req.body?.executionPolicy ?? null;
+        const before = await authz.decide({
+          actor: req.actor,
+          action: "issue:mutate",
+          resource: { type: "issue", companyId: policyCompanyId, issueId: outsideIssueId, projectId: outsideProjectId },
+        });
+        await db
+          .update(heartbeatRuns)
+          .set({ contextSnapshot: { issueId: scopedIssueId, executionPolicy: nextExecutionPolicy } })
+          .where(eq(heartbeatRuns.id, policyRunId));
+        const after = await withFreshAuthorizationReads(() =>
+          authz.decide({
+            actor: req.actor,
+            action: "issue:mutate",
+            resource: { type: "issue", companyId: policyCompanyId, issueId: outsideIssueId, projectId: outsideProjectId },
+          }),
+        );
+        res.json({
+          beforeAllowed: before.allowed,
+          beforeReason: before.reason,
+          afterAllowed: after.allowed,
+          afterReason: after.reason,
+        });
+      } catch (err) {
+        next(err);
+      }
+    });
+    app.use(errorHandler);
+
+    const token = createLocalAgentJwt(policyAgentId, policyCompanyId, "process", policyRunId)!;
+    const meter = meterDatabaseStatements(db, temporary!.connectionString);
+    try {
+      const before = meter.read();
+      meter.startLog();
+      const checkRes = await request(app)
+        .post("/policy-check")
+        .set("authorization", `Bearer ${token}`)
+        .expect(200);
+      const after = meter.read();
+      const statements = meter.stopLog();
+
+      expect(checkRes.body).toEqual({
+        outsideAllowed: false,
+        outsideReason: "deny_low_trust_boundary",
+        scopedAllowed: true,
+        batchOutsideAllowed: false,
+        batchOutsideReason: "deny_low_trust_boundary",
+      });
+      expect(after.statements - before.statements).toBeGreaterThan(0);
+      expect(after.waits - before.waits).toBeGreaterThan(0);
+      expect(statements.filter((entry) => /from "heartbeat_runs" where\b/i.test(entry.sql))).toHaveLength(1);
+    } finally {
+      meter.uninstall();
+    }
+
+    const relaxRes = await request(app)
+      .post("/policy-refresh")
+      .set("authorization", `Bearer ${token}`)
+      .send({ executionPolicy: null })
+      .expect(200);
+    expect(relaxRes.body).toMatchObject({
+      beforeAllowed: false,
+      beforeReason: "deny_low_trust_boundary",
+      afterAllowed: true,
+    });
+
+    const tightenRes = await request(app)
+      .post("/policy-refresh")
+      .set("authorization", `Bearer ${token}`)
+      .send({ executionPolicy: restrictedExecutionPolicy })
+      .expect(200);
+    expect(tightenRes.body).toMatchObject({
+      beforeAllowed: true,
+      afterAllowed: false,
+      afterReason: "deny_low_trust_boundary",
+    });
   }, 60_000);
 });
