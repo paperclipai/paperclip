@@ -20653,6 +20653,11 @@ async function createRunnerdBackendWithinSessionClaim(
     });
   }
   const localRuntimeApiUrl = resolveLocalRuntimeApiUrl();
+  const toSettled = <T>(promise: Promise<T>): Promise<PromiseSettledResult<T>> =>
+    promise.then(
+      (value): PromiseSettledResult<T> => ({ status: "fulfilled", value }),
+      (reason): PromiseSettledResult<T> => ({ status: "rejected", reason }),
+    );
   const earlyPluginTaskOwner = isPluginTaskWorkspace && input.beginRetainedRunAttachment
     && input.retainedPluginTaskOwner && !input.remoteWarmRecovery && !input.restartRecovery && !input.prepareRunnerEnvironment
     ? pluginTaskOwner = preparePluginTaskOwner().then(prepared => { input.beginRetainedRunAttachment!(); return prepared; })
@@ -20704,11 +20709,6 @@ async function createRunnerdBackendWithinSessionClaim(
         eq(heartbeatRuns.id, input.execution.binding.runId),
         eq(heartbeatRuns.companyId, input.execution.binding.companyId),
       )).limit(1).then((rows) => rows[0]));
-  const toSettled = <T>(promise: Promise<T>): Promise<PromiseSettledResult<T>> =>
-    promise.then(
-      (value): PromiseSettledResult<T> => ({ status: "fulfilled", value }),
-      (reason): PromiseSettledResult<T> => ({ status: "rejected", reason }),
-    );
   let pluginTaskPrefetchCancelled = false;
   const expectedSandboxTaskId =
     remoteTarget?.transport === "sandbox"
@@ -20728,6 +20728,20 @@ async function createRunnerdBackendWithinSessionClaim(
   const shouldPrefetchPluginTaskDescription = Boolean(
     canPrefetchPluginTaskReads && pluginTask && (needsResumedStopBeforeDescribe || !hasMatchingPriorDescription),
   );
+  const runReadOnlyPluginTaskDescribe = () =>
+    timeController("plugin_task_describe", async () => {
+      if (earlyPrefetchedPluginTaskDescription) {
+        const prefetched = await earlyPrefetchedPluginTaskDescription;
+        if (
+          prefetched &&
+          expectedSandboxTaskId &&
+          prefetched.taskId === expectedSandboxTaskId
+        ) {
+          return environmentTaskResultSchema.parse(prefetched);
+        }
+      }
+      return environmentTaskResultSchema.parse(await pluginTask!({ kind: "describe" }));
+    });
   const pluginTaskDescriptionPromise = shouldPrefetchPluginTaskDescription
     ? toSettled(reviewRunPromise.then(async (reviewRow) => {
         if (pluginTaskPrefetchCancelled || readNativeReviewAssignmentContext(reviewRow?.contextSnapshot)) return undefined;
@@ -20749,19 +20763,7 @@ async function createRunnerdBackendWithinSessionClaim(
           if (pluginTaskPrefetchCancelled || !stoppedCleanly) return undefined;
         }
         if (pluginTaskPrefetchCancelled) return undefined;
-        return timeController("plugin_task_describe", async () => {
-          if (earlyPrefetchedPluginTaskDescription) {
-            const prefetched = await earlyPrefetchedPluginTaskDescription;
-            if (
-              prefetched &&
-              expectedSandboxTaskId &&
-              prefetched.taskId === expectedSandboxTaskId
-            ) {
-              return environmentTaskResultSchema.parse(prefetched);
-            }
-          }
-          return environmentTaskResultSchema.parse(await pluginTask!({ kind: "describe" }));
-        });
+        return runReadOnlyPluginTaskDescribe();
       }))
     : undefined;
   const pluginTaskResumeFromPromise = canPrefetchPluginResume && prefetchedPluginPrior && remoteTarget?.leaseId
@@ -21211,6 +21213,14 @@ async function createRunnerdBackendWithinSessionClaim(
       }
       priorDescription = undefined;
     }
+    const harness = provider.kind === "acpx" ? provider.agent : provider.kind;
+    const settledCredentialsPromise = toSettled(
+      timeController("plugin_task_credentials", () => preparePluginRunnerCredentials({
+        provider: harness,
+        identity: input.managedAiCredentialIdentity, accountIdentity: input.managedAiAccountIdentity,
+        home: input.managedAiCredentialHome, environment: input.runnerEnvironment ?? {},
+      })),
+    );
     const settledDescription = prefetched?.description ? await prefetched.description : undefined;
     const description = priorDescription
       ?? (settledDescription?.status === "fulfilled" && settledDescription.value
@@ -21268,12 +21278,9 @@ async function createRunnerdBackendWithinSessionClaim(
       });
       if (refusal) throw new AntigravityConnectionConfigurationError(refusal);
     }
-    const harness = provider.kind === "acpx" ? provider.agent : provider.kind;
-    const credentials = await timeController("plugin_task_credentials", () => preparePluginRunnerCredentials({
-      provider: harness,
-      identity: input.managedAiCredentialIdentity, accountIdentity: input.managedAiAccountIdentity,
-      home: input.managedAiCredentialHome, environment: input.runnerEnvironment ?? {},
-    }));
+    const settledCredentials = await settledCredentialsPromise;
+    if (settledCredentials.status === "rejected") throw settledCredentials.reason;
+    const credentials = settledCredentials.value;
     if (credentials.writeback && (!input.managedAiCredentialWriteback
       || Boolean(credentials.writeback.requiresGoogleGeneration) !== Boolean(input.managedAiCredentialWriteback.google))) {
       throw new Error("Plugin Runner credential writeback authority unavailable");

@@ -115,6 +115,7 @@ export function pluginRunnerHarnessSupportsReleaseResume(
  * No provider pid is treated as a local pid. Only executionStopped settles it.
  */
 const DEFAULT_STATUS_POLL_BACKOFF_MS = [50, 100, 200, 350, 500] as const;
+const DEFAULT_STARTUP_STATUS_POLL_BACKOFF_MS = [20, 40, 75, 100, 150, 200] as const;
 
 export function createPluginRunnerTaskOwner(input: {
   executionContext?: NativeExecutionContext;
@@ -158,6 +159,8 @@ export function createPluginRunnerTaskOwner(input: {
   const explicitPollMs = input.pollMs;
   const pollDelayMs = (attempt: number) =>
     explicitPollMs ?? DEFAULT_STATUS_POLL_BACKOFF_MS[Math.min(attempt, DEFAULT_STATUS_POLL_BACKOFF_MS.length - 1)]!;
+  const startupPollDelayMs = (attempt: number) =>
+    explicitPollMs ?? DEFAULT_STARTUP_STATUS_POLL_BACKOFF_MS[Math.min(attempt, DEFAULT_STARTUP_STATUS_POLL_BACKOFF_MS.length - 1)]!;
   let registrationGeneration = 0;
   let registeredAuthority: DurablePrpControlPlane | null = null;
   let relaunchProgress: "none" | "sent" | "refused" = "none";
@@ -177,6 +180,18 @@ export function createPluginRunnerTaskOwner(input: {
   let adoptionVerified = false;
   let markReady!: () => void;
   let failReady!: (error: unknown) => void;
+  let submitAcceptedSettled = launched;
+  let markSubmitAccepted!: () => void;
+  let failSubmitAccepted!: (error: unknown) => void;
+  const submitAccepted = new Promise<void>((resolve, reject) => {
+    markSubmitAccepted = () => {
+      submitAcceptedSettled = true;
+      resolve();
+    };
+    failSubmitAccepted = reject;
+  });
+  void submitAccepted.catch(() => undefined);
+  if (launched) markSubmitAccepted();
   let confirmStopped: (code: number, error?: Error) => void = () => {};
   let stoppedState: Extract<PluginEnvironmentTaskResult, { kind: "status" }> | undefined;
   let completed = false;
@@ -446,7 +461,9 @@ export function createPluginRunnerTaskOwner(input: {
     });
     void (async () => {
       if (released || stopRequested) {
-        failReady(new Error("Plugin Runner startup cancelled"));
+        const cancelError = new Error("Plugin Runner startup cancelled");
+        failSubmitAccepted(cancelError);
+        failReady(cancelError);
         confirmStopped(1);
         return;
       }
@@ -455,7 +472,9 @@ export function createPluginRunnerTaskOwner(input: {
       // must reconcile this attempt and must never launch another task.
       await input.onDispatched?.();
       if (released || stopRequested) {
-        failReady(new Error("Plugin Runner startup cancelled"));
+        const cancelError = new Error("Plugin Runner startup cancelled");
+        failSubmitAccepted(cancelError);
+        failReady(cancelError);
         confirmStopped(1);
         return;
       }
@@ -468,10 +487,12 @@ export function createPluginRunnerTaskOwner(input: {
         submitted = false;
         removeStartupAbort();
         const error = new Error(`runner_task_admission_rejected: ${result.reason}`);
+        failSubmitAccepted(error);
         rejectFailure(error);
         confirmStopped(1, error);
         return;
       }
+      markSubmitAccepted();
       let pollAttempt = 0;
       while (child.exitCode === null) {
         if (detached) return;
@@ -483,10 +504,11 @@ export function createPluginRunnerTaskOwner(input: {
           return;
         }
         if (state.executionStopped === true) return;
-        const waitMs = pollDelayMs(pollAttempt++);
+        const waitMs = startupPollDelayMs(pollAttempt++);
         await delay(waitMs);
       }
     })().catch(error => {
+      failSubmitAccepted(error);
       if (stoppedState) return;
       failReady(error);
       rejectFailure(new Error("Plugin Runner operation failed; reconcile the saved task"));
@@ -513,7 +535,17 @@ export function createPluginRunnerTaskOwner(input: {
       startupFailureCode: "runner_ingress_unavailable" as const,
       prefetchEndpoint: () => {
         if (registrationReleased || signal?.aborted || prefetchedEndpoint) return;
-        prefetchedEndpoint = endpoint();
+        // On a fresh launch, wait until submit is accepted before prefetching the
+        // ingress endpoint so connection never races ahead of submit and fails prematurely,
+        // while still overlapping with status polling before running settles.
+        prefetchedEndpoint = submitAcceptedSettled
+          ? endpoint()
+          : submitAccepted.then(() => {
+              if (registrationReleased || signal?.aborted) {
+                throw new Error("Plugin Runner startup cancelled");
+              }
+              return endpoint();
+            });
         void prefetchedEndpoint.catch(() => undefined);
       },
       activate: () => {
