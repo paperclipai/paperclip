@@ -1301,6 +1301,7 @@ export function authorizationDeniedDetails(decision: AuthorizationDecision) {
 }
 
 type ReadAuthorizationSnapshot = {
+  boardPermission?: RetainedAuthorizationRows["boardPermission"];
   /** `readable` is absent when the actor's privacy predicate was not evaluated; decide() then reads it. */
   issues: Map<string, IssueAuthorizationRow & IssuePrivacyRow & { readable?: boolean }>;
   projects: Map<string, ProjectAuthorizationRow & Partial<ProjectPrivacyRow> & { readable?: boolean }>;
@@ -1355,9 +1356,14 @@ export function issueReadPrivacySelection(actor: AuthorizationActor): IssueReadP
  * runner's run/task/agent binding), so decide() does not read them again.
  * Every row must be the current row for its id; decide() applies its usual
  * company, status, policy, privacy and membership rules to them unchanged.
- * Membership, grants, project privacy, and anything not supplied are still read.
  */
 export type RetainedAuthorizationRows = {
+  boardPermission?: {
+    membership: Pick<typeof companyMemberships.$inferSelect, "companyId" | "principalType" | "principalId" | "status" | "membershipRole">;
+    instanceAdmin: Pick<typeof instanceUserRoles.$inferSelect, "userId" | "role"> | null;
+    permissionKey: PermissionKey;
+    grant: Pick<typeof principalPermissionGrants.$inferSelect, "companyId" | "principalType" | "principalId" | "permissionKey" | "scope"> | null;
+  };
   agent?: AgentAuthorizationRow;
   issue?: IssueAuthorizationRow & IssuePrivacyRow;
   /** The issue's project row. Project privacy is still read when needed. */
@@ -1378,6 +1384,9 @@ export type RetainedAuthorizationRows = {
 /** An authorization service that uses rows the caller already read in this request. */
 export function authorizationServiceWithRetainedRows(db: Db | DbTransaction, retained: RetainedAuthorizationRows) {
   const snapshot: ReadAuthorizationSnapshot = { issues: new Map(), projects: new Map(), agents: new Map(), runs: new Map(), memo: new Map(), users: new Map(), responsibleUserMemberships: new Map() };
+  if (retained.boardPermission?.membership.principalType === "user" && retained.boardPermission.membership.status === "active") {
+    snapshot.boardPermission = retained.boardPermission;
+  }
   if (retained.agent) {
     const { id, companyId, role, status, reportsTo, permissions } = retained.agent;
     snapshot.agents.set(id, { id, companyId, role, status, reportsTo, permissions });
@@ -1757,6 +1766,10 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
 
   async function isInstanceAdmin(userId: string | null | undefined): Promise<boolean> {
     if (!userId) return false;
+    const retained = readSnapshot?.boardPermission;
+    if (retained?.membership.principalId === userId) {
+      return retained.instanceAdmin?.userId === userId && retained.instanceAdmin.role === "instance_admin";
+    }
     return batchRead(`admin:${userId}`, () => readOncePerRequest(`admin:${userId}`, () => readInstanceAdmin(db, userId)));
   }
 
@@ -1765,6 +1778,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     principalType: PrincipalType,
     principalId: string,
   ) {
+    const current = readSnapshot?.boardPermission?.membership;
+    if (current?.companyId === companyId && current.principalType === principalType && current.principalId === principalId) return current;
     const key = `membership:${companyId}:${principalType}:${principalId}`;
     return batchRead(key, () => readOncePerRequest(key, () => readCachedActiveMembership(
       db,
@@ -1855,6 +1870,13 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     principalId: string,
     permissionKey: PermissionKey,
   ) {
+    const retained = readSnapshot?.boardPermission;
+    if (retained?.permissionKey === permissionKey && retained.membership.companyId === companyId &&
+        retained.membership.principalType === principalType && retained.membership.principalId === principalId) {
+      const { grant } = retained;
+      return grant?.companyId === companyId && grant.principalType === principalType &&
+        grant.principalId === principalId && grant.permissionKey === permissionKey ? grant : null;
+    }
     return readOncePerAuthorizationCheck(`grant:${companyId}:${principalType}:${principalId}:${permissionKey}`, () =>
       readCachedPermissionGrant(db, { companyId, principalType, principalId, permissionKey }, () =>
         (supportsPreparedStatements(db)
