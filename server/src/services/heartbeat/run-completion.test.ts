@@ -198,7 +198,15 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     }
     await db.execute(sql`set client_min_messages = warning`);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); vi.restoreAllMocks(); });
+  // Removing this suite's Postgres data directory took about 90 seconds under load.
+  afterAll(async () => {
+    try {
+      await db?.$client.end({ timeout: 1 });
+    } finally {
+      vi.restoreAllMocks();
+      await database?.cleanup();
+    }
+  }, 2 * EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   beforeEach(async () => { await db.execute(sql`truncate table companies restart identity cascade`); });
 
   async function fixture(patch: Partial<typeof heartbeatRuns.$inferInsert> = {}, issuePrefix = "CMP") {
@@ -3920,6 +3928,70 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     });
     expect(continuesAutomatically(missed)).toBe(false);
     expect(agentRunFailureCause({ errorCode: missed.errorCode, providerFailureCategory: null })).toBe("platform_error");
+  });
+
+  // PAPERCLIP-BACKEND-C0: an idle warm Runner on the reused sandbox exited, so
+  // its predecessor session could not be retired. The fresh-sandbox retry owns
+  // recovery; the report waits for that decision, as a Runner update wait does.
+  it.each(["scheduled", "retry_exhausted", "not_scheduled", "scheduler_failed"] as const)(
+    "reports an unretired predecessor only after its fresh-sandbox retry decision: %s", async scenario => {
+      const f = await fixture({ runtimeMode: "native" });
+      const [issue] = await db.insert(issues).values({ companyId: f.run.companyId, title: "Unretired predecessor on reused sandbox",
+        assigneeAgentId: f.agent.id, status: "in_progress" }).returning();
+      const predecessorRunId = randomUUID();
+      const err = new NativePredecessorRetirementUnprovenError(predecessorRunId, "sandbox-lease-1",
+        new Error("runner_state_identity_mismatch: remote_warm_session_unproven",
+          { cause: new Error("native_adopted_runner_exited: the verified runner exited while its durable authority was active") }));
+      if (scenario === "scheduler_failed") f.deps.scheduleBoundedRetryForRun.mockRejectedValueOnce(new Error("fixture scheduler failure"));
+      else f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce(scenario === "scheduled"
+        ? { outcome: "scheduled", run: f.run, dueAt: new Date("2099-01-01T00:00:00.000Z"), attempt: 1, maxAttempts: 12, reusedExisting: false }
+        : { outcome: scenario, reason: "Fixture scheduler boundary", issueId: null } as never);
+      vi.mocked(reportRunFailure).mockClear();
+      await f.completion.failRun({
+        ...f.failure(err),
+        issueId: issue!.id,
+        legacyAdapterEntered: false,
+        nativeDispatchMayHaveStarted: false,
+        predecessorRetirementFallback: { version: 1, providerWorkStarted: false, predecessorRunId,
+          replacedProviderLeaseIds: ["sandbox-lease-1"] },
+      });
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "native_predecessor_retirement_unproven" });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(
+        expect.objectContaining({ id: f.run.id }), f.agent, { retryReason: "interrupted_preparation" });
+      const write = f.deps.setRunStatusIfRunning.mock.calls.find(call => call[1] === "failed");
+      expect(write?.[3]).toMatchObject({ phase: "execute", predecessorRetirementRetry: "pending" });
+      expect(reportRunFailure).toHaveBeenCalledOnce();
+      expect(reportRunFailure).toHaveBeenCalledWith(db,
+        expect.objectContaining({ id: f.run.id, status: "failed", errorCode: "native_predecessor_retirement_unproven" }),
+        expect.objectContaining({ phase: "execute", error: err,
+          predecessorRetirementRetry: scenario === "scheduled" ? "scheduled" : "not_scheduled" }));
+    });
+
+  it("still reports an unretired predecessor when completion fails before its fresh-sandbox retry", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    vi.mocked(reportRunFailure).mockClear();
+    f.deps.classifyAndPersistRunLiveness.mockRejectedValueOnce(new Error("fixture liveness failure"));
+    const predecessorRunId = randomUUID();
+    const err = new NativePredecessorRetirementUnprovenError(predecessorRunId, "sandbox-lease-1",
+      new Error("runner_state_identity_mismatch: remote_warm_session_unproven"));
+    await expect(f.completion.failRun({ ...f.failure(err), legacyAdapterEntered: false, nativeDispatchMayHaveStarted: false,
+      predecessorRetirementFallback: { version: 1, providerWorkStarted: false, predecessorRunId,
+        replacedProviderLeaseIds: ["sandbox-lease-1"] } })).rejects.toThrow("fixture liveness failure");
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+    expect(reportRunFailure).toHaveBeenCalledOnce();
+    expect(reportRunFailure).toHaveBeenCalledWith(db,
+      expect.objectContaining({ id: f.run.id, errorCode: "native_predecessor_retirement_unproven" }),
+      expect.objectContaining({ phase: "execute", predecessorRetirementRetry: "not_scheduled" }));
+  });
+
+  it("does not defer the report of an unretired predecessor that has no fresh-sandbox fallback", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    const err = new NativePredecessorRetirementUnprovenError(randomUUID(), "sandbox-lease-1",
+      new Error("runner_state_identity_mismatch: remote_warm_session_unproven"));
+    await f.completion.failRun({ ...f.failure(err), legacyAdapterEntered: false, nativeDispatchMayHaveStarted: false,
+      predecessorRetirementFallback: null });
+    const write = f.deps.setRunStatusIfRunning.mock.calls.find(call => call[1] === "failed");
+    expect(write?.[3]).not.toHaveProperty("predecessorRetirementRetry");
   });
 
   it("classifies refused plugin task resumes in failRun out of adapter_failed while preserving exact resume diagnostics", async () => {

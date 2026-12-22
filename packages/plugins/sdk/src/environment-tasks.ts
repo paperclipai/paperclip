@@ -139,7 +139,7 @@ export type PluginEnvironmentTaskAssets = z.infer<typeof environmentTaskAssetsSc
 export const environmentRunnerLaunchRequirementsSchema = z.object({
   schema: z.literal("paperclip.runner.launch-requirements.v1"),
   identity: durableIdentity,
-  provider: z.enum(["codex", "opencode", "acpx", "claude_managed", "aws_agentcore"]),
+  provider: z.enum(["codex", "opencode", "acpx", "claude_managed", "aws_agentcore", "openai_dot", "grok_bot", "muse"]),
   model: z.string().min(1).nullable(), instructions: z.string().max(1024 * 1024),
   /** During prepare, roots are readable on the worker host except for explicitly offered package slots. */
   runtimeContext: z.record(z.string(), z.unknown()).nullable(),
@@ -165,6 +165,7 @@ const preparedLaunch = z.object({ configurationId: providerId.max(1024),
 /** One plugin-provided Runner execution attempt with a PRP connection. Secrets are transient RPC input. */
 export const environmentTaskOperationSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("describe") }).strict(),
+  z.object({ kind: z.literal("read_external_provider_state"), identity: durableIdentity }).strict(),
   z.object({ kind: z.literal("copilot_metadata"), token: credentialValue, model: z.string().min(1).max(1024).optional() }).strict(),
   z.object({ kind: z.literal("prepare"), requirements: environmentRunnerLaunchRequirementsSchema,
     assets: environmentTaskAssetsSchema.optional(),
@@ -300,6 +301,7 @@ export const environmentTaskResultSchema = z.discriminatedUnion("kind", [
     releaseResumeVersion: z.literal(1).optional(),
     sessionHandoffVersion: z.literal(1).optional(),
     launchPreparationVersion: z.literal(1).optional(),
+    externalProviderBridgeVersion: z.literal(1).optional(),
     executionContextVersion: z.literal(1).optional(),
     /** Each version attests stopped-source recovery for its provider independently. */
     codexSourceRecoveryVersion: z.literal(1).optional(),
@@ -392,7 +394,7 @@ export function parseEnvironmentTaskResult(operation: PluginEnvironmentTaskOpera
     }
     return result;
   }
-  const expected = operation.kind === "release" ? "released" : operation.kind === "resume" ? "resume" : operation.kind === "read_file" ? "file" : operation.kind === "write_file" ? "file_write" : operation.kind === "describe" ? "description" : operation.kind === "prepare" ? "prepared" : operation.kind === "check_project_auth" ? "project_auth" : ["read_state", "archive_state"].includes(operation.kind) ? "state" : ["status", "connection", "credentials", "copilot_metadata"].includes(operation.kind) ? operation.kind : "accepted";
+  const expected = operation.kind === "release" ? "released" : operation.kind === "resume" ? "resume" : operation.kind === "read_file" ? "file" : operation.kind === "write_file" ? "file_write" : operation.kind === "describe" ? "description" : operation.kind === "prepare" ? "prepared" : operation.kind === "check_project_auth" ? "project_auth" : ["read_state", "read_external_provider_state", "archive_state"].includes(operation.kind) ? "state" : ["status", "connection", "credentials", "copilot_metadata"].includes(operation.kind) ? operation.kind : "accepted";
   const rejectedSubmit = operation.kind === "submit" && result.kind === "admission_rejected";
   if (result.taskId !== taskId || (result.kind !== expected && !rejectedSubmit)) throw new Error("Invalid plugin-provided Runner execution response");
   if (operation.kind === "resume" && result.kind === "resume" && operation.runner && result.outcome === "resumed" && !result.runner) {

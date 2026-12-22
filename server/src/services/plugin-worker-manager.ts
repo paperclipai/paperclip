@@ -49,6 +49,7 @@ import {
   encodeChannelBytes,
   decodeChannelBytes,
   hostCallRefusalErrorData,
+  oauthBrokerErrorData,
 } from "@paperclipai/plugin-sdk";
 import type {
   JsonRpcId,
@@ -318,6 +319,40 @@ const MAX_DUPLEX_ROUTE_TOMBSTONES = 4096;
  * rate-limits the record so a flood of dropped chunks writes at most one line
  * per window with a running count. */
 const EXECUTE_LOG_DROP_LOG_INTERVAL_MS = 1_000;
+
+/**
+ * Host→worker RPC methods whose parameters and responses carry live OAuth
+ * tokens, authorization codes, or single-use handoff/state secrets. Neither
+ * params, results, nor raw worker output may ever be logged in plaintext.
+ */
+export const SENSITIVE_PLUGIN_RPC_METHODS: ReadonlySet<string> = new Set([
+  "startBrokerAuthorization",
+  "startMcpOAuthRelaySession",
+  "claimBrokerCredentials",
+  "refreshBrokerCredentials",
+  "revokeBrokerToken",
+]);
+
+const SENSITIVE_RAW_LINE_PATTERN = /"(?:accessToken|refreshToken|token|code|state|returnState|redemptionId|session|claimId)"\s*:/i;
+
+export function isSensitivePluginRpcMethod(method: string): boolean {
+  return SENSITIVE_PLUGIN_RPC_METHODS.has(method);
+}
+
+export function sanitizeSensitiveRpcError(
+  method: string,
+  error: { code: number; message: string; data?: unknown },
+): { code: number; message: string; data?: unknown } {
+  if (!isSensitivePluginRpcMethod(method)) return error;
+  const brokerData = oauthBrokerErrorData(error.data);
+  return {
+    code: error.code,
+    message: brokerData
+      ? `OAuth broker RPC "${method}" failed (${brokerData.brokerErrorCode})`
+      : `OAuth broker RPC "${method}" failed`,
+    ...(brokerData ? { data: brokerData } : {}),
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -1227,10 +1262,24 @@ export function createPluginWorkerHandle(
     try {
       message = parseMessage(line);
     } catch (err) {
+      const hasPendingSensitive = [...pendingRequests.values()].some((pending) =>
+        isSensitivePluginRpcMethod(pending.method),
+      );
+      const redactRaw = hasPendingSensitive || SENSITIVE_RAW_LINE_PATTERN.test(line);
       if (err instanceof JsonRpcParseError) {
-        log.warn({ rawLine: line.slice(0, 200) }, "unparsable message from worker");
+        log.warn(
+          redactRaw
+            ? { rawLineLength: line.length, redacted: true }
+            : { rawLine: line.slice(0, 200) },
+          "unparsable message from worker",
+        );
       } else {
-        log.warn({ err }, "error parsing worker message");
+        log.warn(
+          redactRaw
+            ? { errName: err instanceof Error ? err.name : typeof err, redacted: true }
+            : { err },
+          "error parsing worker message",
+        );
       }
       return;
     }
@@ -4037,7 +4086,7 @@ export function createPluginWorkerHandle(
             }
             settle(resolve, response.result as HostToWorkerMethods[M][1]);
           } else if ("error" in response && response.error) {
-            settle(reject, new JsonRpcCallError(response.error));
+            settle(reject, new JsonRpcCallError(sanitizeSensitiveRpcError(method, response.error)));
           } else {
             settle(reject, new Error(`Unexpected response format for "${method}"`));
           }
@@ -4066,9 +4115,11 @@ export function createPluginWorkerHandle(
         clearExecuteRoute(invocation?.id);
         reject(
           new Error(
-            `Failed to send "${method}" to worker: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
+            isSensitivePluginRpcMethod(method)
+              ? `Failed to send "${method}" to worker`
+              : `Failed to send "${method}" to worker: ${
+                  err instanceof Error ? err.message : String(err)
+                }`,
           ),
         );
         maybeRetireAbandonedFastResponseWorker();

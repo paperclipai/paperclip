@@ -731,6 +731,54 @@ it("proves a rotated continuation checkpoint never authenticated before connecti
   }
 });
 
+it("admits replacement-bootstrap [run.prepare, session.open] continuation checkpoints only while unauthenticated", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-unauthenticated-replacement-cont-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  let checkpoint!: DurablePrpCheckpoint;
+  core.setCheckpointPersistence(async value => { checkpoint = value; });
+  try {
+    const template = { provider: { provider: "codex", command: "fixture" }, authorizedTools: {} };
+    core.persistRunAttachTemplate(template);
+    core.queueCommand("run.prepare", template);
+    core.queueCommand("session.open", { reuse: "same_session" });
+    core.issueBootstrapTicket(60_000);
+    await core.flushCheckpoint();
+    expect(inspectUnauthenticatedContinuationCheckpoint(checkpoint.records, identity)).toBe(true);
+    expect(inspectUnauthenticatedContinuationCheckpoint(checkpoint.records, { ...identity, runId: "foreign" })).toBe(false);
+    for (const mutate of [
+      (header: { state: Record<string, unknown> }, _changed: Map<string, string>) => { header.state.connectionCount = 1; },
+      (header: { state: Record<string, unknown> }, _changed: Map<string, string>) => { header.state.lastLeaseId = "lease"; },
+      (_header: { state: Record<string, unknown> }, changed: Map<string, string>) => {
+        const raw = changed.get("command:1");
+        if (raw) {
+          const cmd = JSON.parse(raw) as Record<string, unknown>;
+          cmd.status = "completed";
+          changed.set("command:1", JSON.stringify(cmd));
+        }
+      },
+      (header: { state: Record<string, unknown> }, _changed: Map<string, string>) => {
+        header.state.commandDeliveryCounts = { cmd_1: 1 };
+      },
+      (header: { state: Record<string, unknown> }, _changed: Map<string, string>) => {
+        const tickets = header.state.tickets as Record<string, Record<string, unknown>>;
+        for (const ticket of Object.values(tickets)) ticket.usedAt = "2026-01-01T00:00:00.000Z";
+      },
+      (header: { state: Record<string, unknown> }, _changed: Map<string, string>) => {
+        if (header.state.bootstrapHistory) (header.state.bootstrapHistory as Record<string, unknown>).adopted = true;
+      },
+    ]) {
+      const changed = new Map(checkpoint.records);
+      const header = JSON.parse(changed.get("header")!);
+      mutate(header, changed);
+      changed.set("header", JSON.stringify(header));
+      expect(inspectUnauthenticatedContinuationCheckpoint(changed, identity)).toBe(false);
+    }
+    core.queueCommand("turn.start", { prompt: "disallowed in replacement continuation pre-auth check" });
+    await core.flushCheckpoint();
+    expect(inspectUnauthenticatedContinuationCheckpoint(checkpoint.records, identity)).toBe(false);
+  } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+});
+
 it("resumes a checkpoint saved for the parked build on a relaunched newer build, across a restart before authentication", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-relaunched-build-cutover-"));
   const relaunched = { version: "0.3.1", digest: `sha256:${"b".repeat(64)}` };
@@ -3680,6 +3728,47 @@ it.each([undefined, {}, {
     expect(launches).toHaveLength(1);
     for (const name of names) expect(launches[0]!.environment[name]).toBe(environment?.[name]);
     expect(launches[0]!.environment.PAPERCLIP_CURSOR_CLOUD_UNRELATED).toBeUndefined();
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it.each([undefined, {}, {
+  AZURE_FOUNDRY_BEARER_TOKEN: "explicit-foundry-bearer",
+  AZURE_FOUNDRY_AUTH_MODE: "entra_service_principal",
+  AZURE_FOUNDRY_TOKEN_REFRESH_URL: "https://relay.example.test/api/mcp/foundry-runs/11111111-1111-4111-8111-111111111111",
+  AZURE_FOUNDRY_TOKEN_REFRESH_BEARER: "explicit-foundry-refresh-token",
+  AZURE_FOUNDRY_TOKEN_EXPIRES_AT_UNIX: "1800000000",
+  PAPERCLIP_FOUNDRY_MCP_URL: "https://relay.example.test/api/mcp/foundry-runs/token-1",
+  PAPERCLIP_FOUNDRY_MCP_BEARER_TOKEN: "explicit-foundry-mcp-token",
+  PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT: "1",
+  AZURE_FOUNDRY_UNRELATED_SECRET: "must-not-cross",
+}])("forwards only explicitly supplied Azure Foundry launch bindings at the runner boundary (%j)", (environment: NodeJS.ProcessEnv | undefined) => {
+  const names = [
+    "AZURE_FOUNDRY_BEARER_TOKEN",
+    "AZURE_FOUNDRY_AUTH_MODE",
+    "AZURE_FOUNDRY_TOKEN_REFRESH_URL",
+    "AZURE_FOUNDRY_TOKEN_REFRESH_BEARER",
+    "AZURE_FOUNDRY_TOKEN_EXPIRES_AT_UNIX",
+    "PAPERCLIP_FOUNDRY_MCP_URL",
+    "PAPERCLIP_FOUNDRY_MCP_BEARER_TOKEN",
+    "PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT",
+  ] as const;
+  for (const name of names) vi.stubEnv(name, "ambient-must-not-cross");
+  const launches: RunnerProcessLaunchSpec[] = [];
+  try {
+    spawnRunner({
+      connection: { mode: "connect", connectUrl: "ws://127.0.0.1:43127" },
+      stateDirectory: "/tmp/paperclip-runner-test", identity, ticket: "bootstrap-ticket",
+      maxOutboxBytes: 256 * 1024, p0ReserveBytes: 64 * 1024,
+      runnerVersion: expectedRunnerVersion, runnerDigest: expectedRunnerDigest, environment,
+      processLauncher: spec => {
+        launches.push(spec);
+        return { child: { pid: 42, exitCode: null, signalCode: null, kill: () => true },
+          completion: Promise.resolve({ code: 0, signal: null, stdout: "", stderr: "" }) };
+      },
+    });
+    expect(launches).toHaveLength(1);
+    for (const name of names) expect(launches[0]!.environment[name]).toBe(environment?.[name]);
+    expect(launches[0]!.environment.AZURE_FOUNDRY_UNRELATED_SECRET).toBeUndefined();
   } finally { vi.unstubAllEnvs(); }
 });
 

@@ -28,6 +28,7 @@ import {
   STAGED_ATTACHMENT_REFUSAL_ACTION,
 } from "../native-runtime/native-staged-attachment-diagnostics.js";
 import {
+  AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
   CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
   withoutSqlStatementText,
@@ -36,6 +37,13 @@ import {
   isCloudTrialExhaustedError,
   isCloudTrialWorkRequiresModelError,
 } from "../cloud-trial-inference.js";
+import {
+  findExhaustedBoundAiProviderPluginKey,
+  isAiProviderBudgetExhaustedError,
+  publishAiProviderBudgetExhaustedEvent,
+  shouldCheckAiProviderBudgetExhaustion,
+} from "../ai-provider-exhaustion-signal.js";
+import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-task-session-publication.js";
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
 import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
@@ -168,6 +176,7 @@ export interface HeartbeatRunCompletionDependencies extends Pick<RunState,
   traceStore: Pick<ReturnType<typeof providerTraceStore>, "finalize">;
   processRunCancellationSettlements: Pick<HeartbeatRunControlDependencies["processRunCancellationSettlements"], "get">;
   failedProcessRunCancellations: HeartbeatRunCompletionDependencies["processRunCancellationSettlements"];
+  pluginWorkerManager?: PluginWorkerManager;
 }
 
 interface RunCompletionOutput {
@@ -211,6 +220,7 @@ export interface CompleteHeartbeatRunInput extends RunCompletionInput {
   // Update the executor immediately: a later completion step can still throw.
   onProviderTraceFinalized: () => void;
   issueContext: IssueContext;
+  resolvedAiConnectionId?: string | null;
   onLog: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
 }
 
@@ -591,6 +601,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     traceStore,
     processRunCancellationSettlements,
     failedProcessRunCancellations,
+    pluginWorkerManager,
   } = dependencies;
 
   async function completeRun(input: CompleteHeartbeatRunInput) {
@@ -664,15 +675,26 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             );
     const recordedResponsibleUserDenialCode =
       normalizeResponsibleUserDenialCode(latestRun?.errorCode);
+    const exhaustedAiProviderPluginKey =
+      outcome === "failed" && shouldCheckAiProviderBudgetExhaustion(adapterResult.errorCode)
+        ? await findExhaustedBoundAiProviderPluginKey(
+            db,
+            pluginWorkerManager,
+            agent,
+            input.resolvedAiConnectionId,
+          )
+        : null;
     const runErrorCode =
       outcome === "timed_out"
         ? "timeout"
         : outcome === "cancelled"
           ? (latestRun?.errorCode ?? "cancelled")
           : outcome === "failed"
-            ? (adapterResult.errorCode ??
-              recordedResponsibleUserDenialCode ??
-              "adapter_failed")
+            ? (exhaustedAiProviderPluginKey
+                ? AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE
+                : (adapterResult.errorCode ??
+                  recordedResponsibleUserDenialCode ??
+                  "adapter_failed"))
             : null;
     // A generic code alone does not say what failed; record a bounded cause.
     const failureCause = outcome === "failed" && runErrorCode && GENERIC_RUN_FAILURE_CODES.has(runErrorCode)
@@ -943,6 +965,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       }
     }
     if (persistedRun) {
+      if (exhaustedAiProviderPluginKey) {
+        publishAiProviderBudgetExhaustedEvent({
+          companyId: run.companyId,
+          pluginKey: exhaustedAiProviderPluginKey,
+          agentId: run.agentId,
+        });
+      }
       // Accounting recovery is independent of workspace or issue finalization.
       await measureRunPhase("completion.cost", () => accountRunCost(db, persistedRun!.id, budgetHooks)).catch((err) => {
         logger.error({ err, runId: run.id }, "Run accounting queued for recovery");
@@ -1780,6 +1809,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const failureOutcome = stoppedDuringFailure ? "cancelled" : "failed";
     // A Runner host that is still updating is reported only when no runner_revision_wait owns it.
     const deferRunnerRevisionReport = !stoppedDuringFailure && failureErrorCode === RUNNER_REVISION_MISMATCH_CODE;
+    // An unretired predecessor is reported only when no fresh-sandbox retry owns it.
+    const deferPredecessorRetirementReport = !stoppedDuringFailure && Boolean(predecessorRetirementFallback)
+      && failureErrorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
     const pluginTaskError = !stoppedDuringFailure ? readPluginTaskError(err) : null;
     const workspaceProviderFailure = !stoppedDuringFailure ? findWorkspaceProviderFailureSummary(err) : null;
     const nativePreDispatchFailure = !stoppedDuringFailure && nativeTerminalFailureCode === null
@@ -1832,6 +1864,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       phase: "execute" as const,
       secretValues: readFailureReportSecrets(),
       ...(deferRunnerRevisionReport ? { runnerRevisionRetry: "pending" as const } : {}),
+      ...(deferPredecessorRetirementReport ? { predecessorRetirementRetry: "pending" as const } : {}),
     };
     const failedRunWrite = await measureRunPhase("completion.terminal_write", () =>
       deferFailedStatusBroadcast
@@ -1903,6 +1936,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       void reportRunFailure(db, runnerRevisionReportRun, { error: err, phase: "execute",
         secretValues: readFailureReportSecrets(), runnerRevisionRetry: decision });
       runnerRevisionReportRun = null;
+    };
+    let predecessorRetirementReportRun = deferPredecessorRetirementReport && failedRunWrite.updated ? failedRun : null;
+    const reportPredecessorRetirementDecision = (decision: "scheduled" | "not_scheduled") => {
+      if (!predecessorRetirementReportRun) return;
+      void reportRunFailure(db, predecessorRetirementReportRun, { error: err, phase: "execute",
+        secretValues: readFailureReportSecrets(), predecessorRetirementRetry: decision });
+      predecessorRetirementReportRun = null;
     };
     const settleAgent = () => finalizeAgentStatus(agent.id, "failed", message, {
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
@@ -1984,6 +2024,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           : !stoppedDuringFailure && predecessorRetirementFallback
             ? await schedulePredecessorRetirementFallbackRetry(livenessRun, agent, predecessorRetirementFallback)
             : await scheduleNativePreDispatchRetry(livenessRun, agent);
+        reportPredecessorRetirementDecision(nativePreDispatchRetry?.outcome === "scheduled" ? "scheduled" : "not_scheduled");
         // The workspace may hold this run's setup files: the caller preserves it as today.
         preserveFailedWorkspace = nativePreDispatchRetry?.outcome === "workspace_preservation_required";
         let fallbackRetry: { outcome: string } | null | undefined = nativePreDispatchRetry;
@@ -2065,6 +2106,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       }
     } finally {
       reportRunnerRevisionDecision("not_scheduled");
+      reportPredecessorRetirementDecision("not_scheduled");
       if (broadcastFailedRun) {
         await publishDeferredRunStatus(broadcastFailedRun, autoRetryScheduled);
       }
@@ -2243,6 +2285,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const ownedAiSelectionRejection = isOwnedAiConnectionSelectionRejection(
       configurationIncompleteSetupFailure?.resultJson.configurationIncomplete);
     const setupFailureErrorCode =
+      (isAiProviderBudgetExhaustedError(outerErr) ? AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE : null) ??
       (isCloudTrialExhaustedError(outerErr) ? CLOUD_TRIAL_EXHAUSTED_ERROR_CODE : null) ??
       (isCloudTrialWorkRequiresModelError(outerErr) ? CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE : null) ??
       (controllerLeaseLost && !ownedAiSelectionRejection ? CONTROLLER_LEASE_LOST_FAILURE_CODE : null) ??

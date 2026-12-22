@@ -1,4 +1,4 @@
-import { and, eq, or } from "drizzle-orm";
+import { and, eq, ne, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
 import { hasRemoteTerminationReceipt, remoteExecutionHasStopped } from "./remote-execution-termination.js";
 
@@ -158,4 +158,138 @@ export async function resolvePluginTaskResume(db: Db, input: {
     : await remoteExecutionHasStopped(db, input.companyId, old.run.id);
   if (!stopped) throw pluginTaskResumeRefused("predecessor_not_stopped");
   return old.lease.providerLeaseId!;
+}
+
+/**
+ * Propagates stop and session-retention proof onto predecessor leases when
+ * `describe` replaces a reused or predecessor-stopped physical task.
+ */
+export async function propagatePredecessorPluginTaskRetention(db: Db, input: {
+  companyId: string;
+  leaseId: string;
+  provider: string;
+  taskId: string;
+  previousLeaseId?: unknown;
+  savedIdentity?: Record<string, unknown>;
+  sessionStateAvailable: boolean;
+}): Promise<void> {
+  const predecessorRetention = {
+    runnerTaskExecutionStopped: true,
+    runnerTaskSessionRetained: input.sessionStateAvailable,
+  };
+  const savedRunId = typeof input.savedIdentity?.runId === "string" ? input.savedIdentity.runId : undefined;
+  const canPropagateIdentity = input.sessionStateAvailable && !!input.savedIdentity && !!savedRunId;
+  const updates: Promise<unknown>[] = [];
+  if (typeof input.previousLeaseId === "string") {
+    const previousPatch = canPropagateIdentity
+      ? sql`case when ${environmentLeases.heartbeatRunId} = ${savedRunId}
+          then ${JSON.stringify({ ...predecessorRetention, runnerTaskIdentity: input.savedIdentity })}::jsonb
+          else ${JSON.stringify(predecessorRetention)}::jsonb end`
+      : sql`${JSON.stringify(predecessorRetention)}::jsonb`;
+    updates.push(db.update(environmentLeases).set({
+      metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || (${previousPatch})`,
+    }).where(and(eq(environmentLeases.id, input.previousLeaseId), eq(environmentLeases.companyId, input.companyId))));
+  }
+  if (savedRunId) {
+    updates.push(db.update(environmentLeases).set({
+      metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
+        ...predecessorRetention,
+        ...(canPropagateIdentity ? { runnerTaskIdentity: input.savedIdentity } : {}),
+      })}::jsonb`,
+    }).where(and(
+      eq(environmentLeases.companyId, input.companyId),
+      eq(environmentLeases.provider, input.provider),
+      eq(environmentLeases.providerLeaseId, input.taskId),
+      eq(environmentLeases.heartbeatRunId, savedRunId),
+      ne(environmentLeases.id, input.leaseId),
+      canPropagateIdentity
+        ? sql`${environmentLeases.metadata}->'portableTaskSuccessor' is null`
+        : sql`${environmentLeases.metadata}->'runnerTaskIdentity'->>'runId' = ${savedRunId}`,
+    )));
+  }
+  if (updates.length > 0) await Promise.all(updates);
+}
+
+/**
+ * Keeps `runnerTaskIdentity` synchronized when an active warm plugin lease
+ * rotates its current run via `release` or `resume` without calling `submit`.
+ */
+export async function recordRetainedPluginTaskTransition(db: Db, input: {
+  companyId: string;
+  lease: { id: string; status: string; releasedAt: Date | null; expiresAt: Date | null; metadata: Record<string, unknown> | null };
+  runId?: string | null;
+  runStatus?: string | null;
+  taskId: string;
+  operationKind: "release" | "resume";
+  outcome?: string;
+  identity: {
+    runnerInstanceId: string;
+    environmentLeaseId: string;
+    runId: string;
+    normalizedSessionId: string;
+    turnId: string;
+    itemId: string;
+  };
+  runner?: { runId: string; turnId: string; itemId: string };
+}): Promise<void> {
+  const metadata = input.lease.metadata ?? {};
+  const savedIdentity = metadata.runnerTaskIdentity as Record<string, unknown> | undefined;
+  const activeOwnedLease =
+    input.lease.status === "active" &&
+    !input.lease.releasedAt &&
+    (!input.lease.expiresAt || input.lease.expiresAt.getTime() > Date.now()) &&
+    input.runStatus === "running" &&
+    metadata.runnerTaskRetiring !== true &&
+    metadata.runnerTaskExecutionStopped !== true &&
+    (!savedIdentity || (
+      savedIdentity.runnerId === input.identity.runnerInstanceId &&
+      savedIdentity.leaseId === input.identity.environmentLeaseId &&
+      savedIdentity.sessionId === input.identity.normalizedSessionId
+    ));
+  if (!activeOwnedLease || !input.runId) return;
+  const patch = input.operationKind === "release" && input.identity.runId === input.runId
+    ? {
+        clearCompletedTaskId: false,
+        metadata: {
+          runnerTaskIdentity: {
+            runnerId: input.identity.runnerInstanceId,
+            leaseId: input.identity.environmentLeaseId,
+            runId: input.identity.runId,
+            sessionId: input.identity.normalizedSessionId,
+            turnId: input.identity.turnId,
+            itemId: input.identity.itemId,
+          },
+        },
+      }
+    : input.operationKind === "resume" && input.outcome === "resumed" && input.runner && input.runner.runId === input.runId
+      ? {
+          clearCompletedTaskId: true,
+          metadata: {
+            runnerTaskDispatched: true,
+            runnerTaskExecutionStopped: false,
+            runnerTaskSessionRetained: false,
+            runnerTaskIdentity: {
+              runnerId: input.identity.runnerInstanceId,
+              leaseId: input.identity.environmentLeaseId,
+              runId: input.runner.runId,
+              sessionId: input.identity.normalizedSessionId,
+              turnId: input.runner.turnId,
+              itemId: input.runner.itemId,
+            },
+          },
+        }
+      : null;
+  if (!patch) return;
+  const baseMetadata = patch.clearCompletedTaskId
+    ? sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'runnerTaskCompletedTaskId')`
+    : sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)`;
+  await db.update(environmentLeases).set({
+    metadata: sql`${baseMetadata} || ${JSON.stringify(patch.metadata)}::jsonb`,
+  }).where(and(
+    eq(environmentLeases.id, input.lease.id),
+    eq(environmentLeases.companyId, input.companyId),
+    eq(environmentLeases.providerLeaseId, input.taskId),
+    eq(environmentLeases.status, "active"),
+    sql`coalesce(${environmentLeases.metadata}->>'runnerTaskRetiring', 'false') != 'true'`,
+  ));
 }

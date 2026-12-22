@@ -110,7 +110,15 @@ const executionProjectionRunningAgentCountsStatement = preparedStatement((db: Db
     .groupBy(heartbeatRuns.agentId)
     .prepare("execution_projection_running_agent_counts"),
 );
-type WaitingExternalProvider = "muse" | "openai_dot";
+const externalProviderLabels = {
+  muse: "Muse",
+  openai_dot: "Dot",
+  grok_bot: "Grok Bot",
+} as const;
+type WaitingExternalProvider = {
+  provider: keyof typeof externalProviderLabels;
+  offeredAt?: Date;
+};
 type Recovery = Pick<
   typeof issueRecoveryActions.$inferSelect,
   "cause" | "nextAction"
@@ -193,7 +201,9 @@ export async function executionProjectionsForRuns(
     ? nativeRunIds
     : (nativeRunIds.length ? nativeRunIds : uniqueRunIds);
   const museRunIds = externalRunIds("muse_external");
-  const dotRunIds = externalRunIds("openai_dot_mcp");
+  const dotJournalProviderByRun = new Map<string, typeof dotAgentBindings.$inferSelect.providerKind>();
+  for (const id of externalRunIds("openai_dot_mcp")) dotJournalProviderByRun.set(id, "openai_dot");
+  for (const id of externalRunIds("grok_bot_mcp")) dotJournalProviderByRun.set(id, "grok_bot");
   const queuedRuns = runs.filter((run) => run.status === "queued");
   const unstartedQueuedRuns = queuedRuns.filter((run) => !run.startedAt);
   const unstartedAgentIds = [...new Set(unstartedQueuedRuns.map((run) => run.agentId))];
@@ -221,7 +231,7 @@ export async function executionProjectionsForRuns(
     pending,
     recovery,
     museOffered,
-    dotOffered,
+    dotJournalOffered,
     unstartedAgentRows,
     runningAgentRows,
     routineHolders,
@@ -301,9 +311,13 @@ export async function executionProjectionsForRuns(
           isNull(museRunnerAssignments.nativeAcceptedAt),
         )))
       : Promise.resolve([]),
-    dotRunIds.length
+    dotJournalProviderByRun.size
       ? read(async () => db
-        .select({ runId: dotRunnerAssignments.runId })
+        .select({
+          runId: dotRunnerAssignments.runId,
+          provider: dotAgentBindings.providerKind,
+          offeredAt: dotRunnerAssignments.createdAt,
+        })
         .from(dotRunnerAssignments)
         .innerJoin(dotAgentBindings, and(
           eq(dotAgentBindings.id, dotRunnerAssignments.bindingId),
@@ -314,7 +328,7 @@ export async function executionProjectionsForRuns(
         ))
         .where(and(
           eq(dotRunnerAssignments.companyId, companyId),
-          inUuidArray(dotRunnerAssignments.runId, dotRunIds),
+          inUuidArray(dotRunnerAssignments.runId, [...dotJournalProviderByRun.keys()]),
           sql`${dotRunnerAssignments.status} = 'offered'`,
           isNull(dotRunnerAssignments.acceptedAt),
         )))
@@ -438,8 +452,12 @@ export async function executionProjectionsForRuns(
   ]));
 
   const waitingByRun = new Map<string, WaitingExternalProvider>();
-  for (const row of museOffered) waitingByRun.set(row.runId, "muse");
-  for (const row of dotOffered) waitingByRun.set(row.runId, "openai_dot");
+  for (const { runId } of museOffered) waitingByRun.set(runId, { provider: "muse" });
+  for (const { runId, provider, offeredAt } of dotJournalOffered) {
+    if (dotJournalProviderByRun.get(runId) === provider) {
+      waitingByRun.set(runId, provider === "grok_bot" ? { provider, offeredAt } : { provider });
+    }
+  }
 
   const setupByAgent = new Map(unstartedAgentRows.map((agent) => {
     const op = agent.lifecycleOperation && typeof agent.lifecycleOperation === "object" && !Array.isArray(agent.lifecycleOperation)
@@ -786,7 +804,8 @@ export function projectExecution(
     }
     if (leaseConfirmed && waitingForProvider) {
       projection.nextAction = "The assignment is offered. Waiting for the external agent to accept it.";
-      return set("waiting_for_provider", `Waiting for ${waitingForProvider === "muse" ? "Muse" : "Dot"}`);
+      if (waitingForProvider.offeredAt) projection.lastConfirmedActivityAt = waitingForProvider.offeredAt.toISOString();
+      return set("waiting_for_provider", `Waiting for ${externalProviderLabels[waitingForProvider.provider]}`);
     }
     return leaseConfirmed || processConfirmed
       ? set("working", "Working")

@@ -54,32 +54,32 @@ const VERIFIED_PROVIDER_RUNTIME_TARGET_ENV =
 
 const QUALIFIED_CLAUDE_LINUX_X64_RUNTIME = Object.freeze({
   runtimePackageName: "@anthropic-ai/claude-agent-sdk",
-  runtimePackageVersion: "0.3.328",
+  runtimePackageVersion: "0.3.354",
   packageName: "@anthropic-ai/claude-agent-sdk-linux-x64",
-  packageVersion: "0.3.328",
-  dependencyDeclaration: "0.3.328",
+  packageVersion: "0.3.354",
+  dependencyDeclaration: "0.3.354",
   relativeExecutable: "claude",
   executableDigest:
-    "sha256:a982d38030b97e750848add2cbb2df6d9a70d5544a22ca9b216a349ba25865e8",
+    "sha256:90de4f327e39b750d9592f5c5254b398f43b5dbc6faa91dc688b7006966ed7e5",
   environmentVariable: "CLAUDE_CODE_EXECUTABLE",
 });
 
 const QUALIFIED_CLAUDE_LINUX_ARM64_RUNTIME = Object.freeze({
   ...QUALIFIED_CLAUDE_LINUX_X64_RUNTIME,
   packageName: "@anthropic-ai/claude-agent-sdk-linux-arm64",
-  executableDigest: "sha256:307f8bada27b37db7553fac75e86004e3dbff5a931ffc611b54fe710ce1eb521",
+  executableDigest: "sha256:55193c39ec51dd1c4629b69717761f1ce4ff2fa1f119f8d9d99e5a23c27546ef",
 });
 
 const QUALIFIED_CLAUDE_DARWIN_RUNTIMES = {
   arm64: Object.freeze({
     ...QUALIFIED_CLAUDE_LINUX_X64_RUNTIME,
     packageName: "@anthropic-ai/claude-agent-sdk-darwin-arm64",
-    executableDigest: "sha256:e85547190ef8cd983033ba61b17194045a6fea00035da349efeabed86badacc9",
+    executableDigest: "sha256:249230c523fc20284f09e5f944511769cc4662a0e5799b37dbe545bd8d887618",
   }),
   x64: Object.freeze({
     ...QUALIFIED_CLAUDE_LINUX_X64_RUNTIME,
     packageName: "@anthropic-ai/claude-agent-sdk-darwin-x64",
-    executableDigest: "sha256:bf40a5555c01e6afe6c028fbe0782f93580f4f0835fd5d13022e039ec76507e1",
+    executableDigest: "sha256:671920b2761e3bb95c2c2392d7500e1452d49662102b76c9e1125dbd00adf479",
   }),
 };
 
@@ -107,8 +107,8 @@ const QUALIFIED_CLAUDE_PROVIDER_DEPENDENCIES = Object.freeze([
   }),
   Object.freeze({
     packageName: "@anthropic-ai/claude-agent-sdk",
-    packageVersion: "0.3.328",
-    // The package's own package.json still declares 0.3.257 — 0.3.328 is
+    packageVersion: "0.3.354",
+    // The package's own package.json still declares 0.3.257 — 0.3.354 is
     // only what pnpm resolves, forced by the
     // "claude-agent-acp@0.73.0>@anthropic-ai/claude-agent-sdk" override in
     // the workspace root. This field binds the declared string, not the

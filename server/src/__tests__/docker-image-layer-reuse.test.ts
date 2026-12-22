@@ -34,22 +34,36 @@ function copiesFrom(body: string, stage: string): string[] {
   return instructions(body, "COPY").filter((line) => line.split(/\s+/).includes(`--from=${stage}`));
 }
 
-it("copies installed dependencies as their own linked layer, before the per-commit app files", () => {
+it("copies installed dependencies and static assets as linked layers before the per-commit app files", () => {
   const production = stageBody("production");
   const copies = instructions(production, "COPY");
   const dependencies = copies.findIndex((line) =>
     line.includes("--link") && line.includes("--from=prod-deps") && / \/app\/node_modules \/app\/node_modules$/.test(line));
+  const remoteRuntimes = copies.findIndex((line) =>
+    line.includes("--link") && line.includes("--from=macos-runner-runtime-install") && / \/opt\/paperclip-runner\/remote-runtimes \/opt\/paperclip-runner\/remote-runtimes$/.test(line));
+  const serverProviderAssets = copies.findIndex((line) =>
+    line.includes("--link") && line.includes("--from=build") && / \/app\/server\/provider-assets \/app\/server\/provider-assets$/.test(line));
   const app = copies.findIndex((line) => line.includes("--from=build") && / \/app \/app$/.test(line));
   expect(dependencies, "the root node_modules must come from the prod-deps stage with --link").toBeGreaterThanOrEqual(0);
+  expect(remoteRuntimes, "remote runtimes must use --link before /app so overlay2 pull chainID stays stable").toBeGreaterThan(dependencies);
+  expect(serverProviderAssets, "pinned server provider-assets must use --link before /app").toBeGreaterThan(dependencies);
   expect(app, "the app copy must come after the dependency layer").toBeGreaterThan(dependencies);
-  // A copy of all of /app from the build stage would put the build stage's
-  // full install back into the image, in the per-commit layer.
+  expect(app, "the app copy must come after remote runtimes").toBeGreaterThan(remoteRuntimes);
+  expect(app, "the app copy must come after server provider-assets").toBeGreaterThan(serverProviderAssets);
   expect(copies[app]).toContain("--exclude=node_modules");
-  // Per-package node_modules from the build stage link to dev-only packages
-  // that the production install leaves out; they come from prod-deps instead.
   expect(copies[app]).toContain("--exclude=**/node_modules");
+  expect(copies[app]).toContain("--exclude=server/provider-assets");
   const packageModules = copies.findIndex((line) => line.includes("--from=prod-deps") && line.includes("/package-modules/"));
   expect(packageModules, "per-package node_modules must come from prod-deps").toBeGreaterThan(app);
+
+  const appVerify = stageBody("production-app-verify");
+  const verifyCopies = instructions(appVerify, "COPY");
+  const verifyAssets = verifyCopies.findIndex((line) =>
+    line.includes("--link") && line.includes("--from=build") && / \/app\/server\/provider-assets \/app\/server\/provider-assets$/.test(line));
+  const verifyApp = verifyCopies.findIndex((line) => line.includes("--from=build") && / \/app \/app$/.test(line));
+  expect(verifyAssets).toBeGreaterThanOrEqual(0);
+  expect(verifyApp).toBeGreaterThan(verifyAssets);
+  expect(verifyCopies[verifyApp]).toContain("--exclude=server/provider-assets");
 });
 
 it("ships runtime dependencies only, never the build and test tooling", () => {
@@ -104,26 +118,28 @@ it("checks that the managed plugin runtime loader resolves from the production i
   expect(copiesFrom(stageBody("production"), "production-app-verify").length).toBeGreaterThan(0);
 });
 
-it("avoids RUN and non-linked COPY after the provider-pack check in production so cached base layers stay lazy", () => {
+it("avoids RUN and non-linked COPY after entrypoint setup in production so cached multi-GB layers stay lazy", () => {
   const production = stageBody("production");
-  const readabilityCheck = production.indexOf("gosu 65534:65534");
-  expect(readabilityCheck).toBeGreaterThanOrEqual(0);
-  const afterProviderPack = production.slice(production.indexOf("\n", readabilityCheck) + 1);
-  expect(instructions(afterProviderPack, "RUN")).toEqual([]);
-  const postCopies = instructions(afterProviderPack, "COPY");
+  const entrypoint = production.indexOf("RUN chmod +x /usr/local/bin/docker-entrypoint.sh");
+  expect(entrypoint).toBeGreaterThanOrEqual(0);
+  const afterEntrypoint = production.slice(production.indexOf("\n", entrypoint) + 1);
+  expect(instructions(afterEntrypoint, "RUN")).toEqual([]);
+  const postCopies = instructions(afterEntrypoint, "COPY");
   expect(postCopies.length).toBeGreaterThan(0);
   for (const copy of postCopies) {
-    expect(copy, `post-provider-pack copy must use --link: ${copy}`).toContain("--link");
+    expect(copy, `post-entrypoint copy must use --link: ${copy}`).toContain("--link");
   }
 });
 
-it("copies the large provider-pack files as a linked layer with fixed timestamps", () => {
+it("verifies provider-pack access in runner-provider-pack and copies all four pack layers with --link before /app", () => {
   const pack = stageBody("runner-provider-pack");
   const copy = pack.indexOf("cp -a /runner-artifacts/provider-pack/. /provider-pack/");
+  const readabilityCheck = pack.indexOf("gosu 65534:65534");
   const split = pack.indexOf("mv \"$1\" \"/provider-pack-large/$1\"");
   const timestamps = pack.indexOf("find /provider-pack-large -exec touch -h -d @0 {} +");
   expect(copy).toBeGreaterThanOrEqual(0);
-  expect(split).toBeGreaterThan(copy);
+  expect(readabilityCheck).toBeGreaterThan(copy);
+  expect(split).toBeGreaterThan(readabilityCheck);
   expect(timestamps).toBeGreaterThan(split);
   expect(pack.match(/^RUN /gm)).toHaveLength(1);
 
@@ -131,22 +147,40 @@ it("copies the large provider-pack files as a linked layer with fixed timestamps
   const large = production.search(
     /^COPY --link --chown=0:0 --from=runner-provider-pack \/provider-pack-large\/ \/opt\/paperclip-runner\/provider-pack\/$/m,
   );
+  const stableArchives = production.search(
+    /^COPY --link --chown=0:0 --from=runner-provider-pack \/provider-pack-archives-stable\/ \/opt\/paperclip-runner\/$/m,
+  );
   const rest = production.search(
-    /^COPY --chown=0:0 --from=runner-provider-pack \/provider-pack \/opt\/paperclip-runner\/provider-pack$/m,
+    /^COPY --link --chown=0:0 --from=runner-provider-pack \/provider-pack \/opt\/paperclip-runner\/provider-pack$/m,
   );
   const transport = production.search(
-    /^COPY --chown=0:0 --from=runner-provider-pack \/provider-pack-transport\/ \/opt\/paperclip-runner\/$/m,
+    /^COPY --link --chown=0:0 --from=runner-provider-pack \/provider-pack-transport\/ \/opt\/paperclip-runner\/$/m,
   );
-  const readabilityCheck = production.indexOf("gosu 65534:65534");
   const app = production.indexOf("--from=build /app /app");
   expect(large, "large files need --link so the layer does not depend on the app layer").toBeGreaterThanOrEqual(0);
-  expect(rest).toBeGreaterThan(large);
+  expect(stableArchives).toBeGreaterThan(large);
+  expect(rest).toBeGreaterThan(stableArchives);
   expect(transport).toBeGreaterThan(rest);
-  expect(readabilityCheck).toBeGreaterThan(transport);
-  // All provider-pack layers and their readability check must sit BEFORE the
-  // per-commit /app copy so overlay2 `docker pull` (CI PID 1 probe and deploys)
-  // reuses the ~2.08 GB of unchanged layers instead of breaking chainID at /app.
-  expect(app, "the per-commit /app copy must come after all runner-provider-pack layers and checks").toBeGreaterThan(readabilityCheck);
+  expect(app, "the per-commit /app copy must come after all runner-provider-pack layers").toBeGreaterThan(transport);
+});
+
+it("prunes non-runtime sources, test suites, and schema snapshots from /app in build", () => {
+  const build = stageBody("build");
+  const prune = instructions(build, "RUN").find((line) => line.startsWith("RUN rm -rf tests doc docs maps packages/paperclip-runner/runner"));
+  expect(prune).toBeDefined();
+  for (const dropped of [
+    "ui/src",
+    "ui/storybook",
+    "ui/public",
+    "screenshots",
+    "packages/db/src/migrations/meta/*_snapshot.json",
+    "-name __tests__",
+    "*.test.ts",
+    "*.tsbuildinfo",
+    "find /app/server/provider-assets -exec touch -h -d @0 {} +",
+  ]) {
+    expect(prune).toContain(dropped);
+  }
 });
 
 function linkedCopyOwners(text: string): string[] {
