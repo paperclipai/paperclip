@@ -449,6 +449,17 @@ async function dispatch(
     if (bootstrapTiming) {
       diagnostic("acpx_bootstrap_timing", JSON.stringify(bootstrapTiming));
     }
+    let initialGoal: ReturnType<typeof observedGoalProjection> | undefined;
+    if (typeof openedHost.goalCapability === "function" && typeof openedHost.goalSnapshot === "function") {
+      try {
+        const candidate = observedGoalProjection(openedHost.goalCapability(), openedHost.goalSnapshot(), false);
+        if (Buffer.byteLength(JSON.stringify(candidate), "utf8") <= 64 * 1024) {
+          initialGoal = candidate;
+        }
+      } catch {
+        // Fall back to explicit session.goal.get when initial goal observation is unavailable.
+      }
+    }
     return {
       identity: acpxProviderSessionIdentity(
         openedHost.identity(),
@@ -457,6 +468,7 @@ async function dispatch(
       sidecarPid: process.pid,
       status: opened.status,
       turnControls: openedHost.steeringCapability() ?? { steering: false, queuedFollowUp: false },
+      ...(initialGoal === undefined ? {} : { goal: initialGoal }),
     };
   }
   if (request.command === "run.attach") {

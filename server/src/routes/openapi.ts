@@ -1,4 +1,4 @@
-import { createAgentSetupProgressSchema, createComputerFileUploadSessionSchema, setAgentSetupChecklistSchema, submitAgentSetupOAuthClientSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
+import { createAgentSetupProgressSchema, createComputerFileUploadSessionSchema, setAgentSetupChecklistSchema, submitAgentSetupGitHubAppSchema, submitAgentSetupOAuthClientSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
 import {
   agentIdentityPolicySchema,
   BatchCreateIssuesSchema,
@@ -1439,6 +1439,7 @@ const AGENT_SETUP_TOKEN_OPERATIONS = new Set([
   "POST /api/agent-setup-progress/{id}/items/{key}",
   "POST /api/agent-setup-progress/{id}/finish",
   "POST /api/agent-setup-progress/{id}/oauth-client",
+  "POST /api/agent-setup-progress/{id}/github-app",
 ]);
 
 const PUBLIC_OPERATIONS = new Set([
@@ -1519,6 +1520,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "POST /api/companies/{companyId}/agent-setup-progress",
   "GET /api/agent-setup-progress/{id}",
   "GET /api/agent-setup-progress/{id}/oauth-client",
+  "GET /api/agent-setup-progress/{id}/github-app",
   "POST /api/companies/{companyId}/chats/{agentRef}/onboarding",
   "POST /api/companies/{companyId}/chats/{agentRef}/onboarding/greeting",
   "PATCH /api/agents/{id}/permission-grants",
@@ -4460,6 +4462,38 @@ registry.registerPath({
   summary: "Delete an agent API key",
   request: { params: z.object({ id: z.string(), keyId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/agents/{id}/prewarm",
+  tags: ["agents"],
+  summary: "Pre-warm an agent runtime snapshot and reusable plugin environment",
+  description:
+    "Asynchronously warms the caller's agent-scoped runtime snapshot and wakes or probes a retained reusable plugin environment lease before the first turn is submitted. Strictly read-only with respect to issues, runs, billing, and live AI credentials.",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(
+      z
+        .object({
+          source: z.enum(["composer", "onboarding"]).optional(),
+          previousAgentId: z.string().uuid().optional(),
+          projectId: z.string().uuid().nullable().optional(),
+          mentionedSkillKeys: z
+            .array(z.string().trim().min(1).max(160).regex(/^[^\x00-\x1f\x7f]+$/))
+            .max(20)
+            .optional(),
+        })
+        .strict(),
+    ),
+  },
+  responses: {
+    202: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
 });
 
 registry.registerPath({
@@ -10346,6 +10380,25 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "post", path: "/api/agent-setup-progress/{id}/github-app", tags: ["agent-setup-progress"],
+  summary: "Submit GitHub App credentials from the setup agent",
+  description: "Called by the person's own agent with Authorization: Bearer <token> for github_app_connection setups. Encrypts and stores the numeric App ID, optional Installation ID, and PEM private key without exposing private keys in progress responses.",
+  request: { params: agentSetupProgressId, body: { content: { "application/json": { schema: submitAgentSetupGitHubAppSchema } } } },
+  responses: { 200: r.ok(agentSetupProgressDoc), ...agentSetupAgentErrors },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/agent-setup-progress/{id}/github-app", tags: ["agent-setup-progress"],
+  summary: "Read submitted GitHub App credentials for a setup checklist",
+  description: "Users only, for the person who started the github_app_connection setup; anyone else gets 404. Returns the decrypted App ID, optional Installation ID, and PEM private key with Cache-Control: no-store.",
+  request: { params: agentSetupProgressId },
+  responses: {
+    200: r.ok(z.object({ appId: z.string(), installationId: z.string().nullable(), privateKey: z.string() }).strict()),
+    401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+  },
+});
+
+registry.registerPath({
   method: "get", path: "/api/companies/{companyId}/workload-identity", tags: ["workload-identity"],
   summary: "Company workload identity issuer and key states",
   description: "Users only. Returns the issuer (or why it is unavailable) and the published keys. No private key material.",
@@ -14448,6 +14501,7 @@ registerCurrentRoute({
 registerCurrentRoute({
   method: "delete", path: "/api/companies/{companyId}/agents/{agentId}/grok-binding", tags: ["agents"],
   summary: "Disconnect the Grok agent and fence its work sessions",
+  query: z.object({ expectedBindingId: z.uuid().optional() }),
   responses: { 204: { description: "Grok agent authority revoked; remote execution is unconfirmed" },
     400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });

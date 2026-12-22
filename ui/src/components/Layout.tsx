@@ -6,6 +6,7 @@ import { useBrowserTimeZoneSync } from "@/hooks/useBrowserTimeZoneSync";
 import { useDesignSandbox } from "@/context/DesignSandboxContext";
 import { BoardDialogs } from "./BoardDialogs";
 import { CloudTrialGate } from "./CloudTrialGate";
+import { AiProviderConnectHostDialog } from "./ai-connections/AiProviderConnectHostDialog";
 import { ChatSetupSidebarProvider } from "@/context/ChatSetupSidebarContext";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { ArrowLeft } from "lucide-react";
@@ -843,6 +844,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
       <DeferredCommandPalette />
       <BoardDialogs />
       <CloudTrialGate />
+      <AiProviderConnectHostDialog />
       {shortcutsOpen ? (
         <Suspense fallback={null}>
           <KeyboardShortcutsCheatsheet

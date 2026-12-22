@@ -113,3 +113,18 @@ GET    /api/companies/{companyId}/records/{recordId}/history
 - `GET /records/{recordId}/history` returns cursor-paginated sparse audit entries (`record_changes`) ordered newest-first by `(generation DESC, createdAt DESC, id DESC)` (`limit` 1–100, default 30; `cursor` from `nextCursor`).
   - **Filters:** `kind` (`created`, `updated`, `archived`, `restored`, `document_updated`, `relations_changed`, `attachments_changed`, `issues_changed` — matching both primary `eventKind` and mixed edits containing that change type), `actorType` (`user`, `agent`, `system`), and `columnId` (column UUID).
   - **Redaction:** Unreadable restricted-database relation targets are returned in `relatedRecordTitles` as `{ title: "Private record", redacted: true }`. Task references (`field: "issues"`) are checked against `issue:read` and `hiddenAt IS NULL`; unauthorized or hidden tasks are redacted to `{ issueId: null, identifier: null, redacted: true }` without disclosing task IDs, identifiers, or relationship metadata.
+
+## Low-Trust Containment & Record Promotion
+
+```
+POST   /api/companies/{companyId}/records/{recordId}/promote
+POST   /api/companies/{companyId}/record-databases/{dbRef}/records/{recordRef}/promote
+```
+
+- **Explicit-grant-only access for `low_trust_review` agents:** Agents running under the `low_trust_review` trust preset cannot list, read, or write `company_open` databases by default, and wildcard role grants (`role:*`, `role:agent`) do not apply. They can only access databases with an explicit direct `principalType: "agent"` grant in `record_database_permissions`. Database creation, folder renames, schema/permission mutations (`manage_schema` is always `false`), out-of-boundary task links, and cross-database relations to databases without direct `read` + `update` grants are unconditionally denied.
+- **Quarantine & redaction:** Records created or edited by a `low_trust_review` agent (or an unverified run) are stamped with `sourceTrust: { preset: "low_trust_review", disposition: "quarantined", ... }`, and `record_event` routine triggers targeting standard-trust agents are suppressed. While quarantined:
+  - Human/board users and positively low-trust agents see the full record.
+  - Higher-trust (`standard`) agents receive redacted values for untrusted fields (`title`, `recordKey`, `externalRef`, `body`, `document`, `text`/`url`/`email`/`json`/`files` properties, `attachments`, `linkedIssues[].note`, document revisions, history changes, and related quarantined titles) while structured metadata (`status`, `select`, `number`, `boolean`, `date`, `user`, `agent`) remains readable. Search, filters, and sorts on untrusted fields also mask quarantined rows for higher-trust agents, and bound asset downloads (`GET /api/assets/{assetId}/content`) are denied.
+- **Promoting a quarantined record:** Non-low-trust actors with `update` permission can promote a quarantined record (and its quarantined backing document, if any) via `POST /records/{recordId}/promote` or `POST /record-databases/{dbRef}/records/{recordRef}/promote`.
+  - **Request body:** `{ "expectedGeneration": <positive integer> }` (required). The server locks the record row and verifies `expectedGeneration` atomically; a stale generation returns `409` (`code: "record_generation_conflict"`).
+  - **Errors:** Returns `403` (`code: "record_promotion_denied"`) for low-trust actors or missing `update` permission, `422` (`code: "record_not_quarantined"`) if the record is not currently quarantined, and writes a `record.promoted` activity log entry on success.

@@ -133,6 +133,7 @@ export async function onRecordCreatedInTx(params: {
     beforeView: null,
     afterRelations,
     afterView,
+    recordSourceTrust: recordRow.sourceTrust,
   });
 
   return {
@@ -266,6 +267,7 @@ export async function onRecordPatchedInTx(params: {
     beforeRelations: beforeRelations ?? afterRelations,
     afterRelations,
     afterView,
+    recordSourceTrust: afterRow.sourceTrust,
   });
 
   return {

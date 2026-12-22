@@ -318,6 +318,7 @@ describe.each([
     queryClient.setQueryData(companyAgentsQuery(COMPANY_ID).queryKey, [makeAgent()], { updatedAt: now });
     queryClient.setQueryData(liveRunsQueryOptions(COMPANY_ID).queryKey, [], { updatedAt: now });
 
+    container.classList.add("paperclip-app-shell");
     root = createRoot(container);
     await act(async () => {
       root!.render(
@@ -328,6 +329,7 @@ describe.each([
     });
     await flush();
 
+    if (label === "Agents") expect(container.hasAttribute("data-layout-org")).toBe(true);
     expect(mockBuiltInAgentsList).toHaveBeenCalledTimes(1);
     expect(mockEnvironmentsList).toHaveBeenCalledTimes(1);
     expect(mockEnvironmentsCapabilities).toHaveBeenCalledTimes(1);
@@ -352,6 +354,7 @@ describe.each([
     await act(async () => {
       root!.unmount();
     });
+    expect(container.hasAttribute("data-layout-org")).toBe(false);
     root = createRoot(container);
     await act(async () => {
       root!.render(

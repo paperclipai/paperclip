@@ -39,6 +39,11 @@ export function agentIdentityService(db: Db) {
       const [row] = await db.select().from(agentIdentityKeys).where(ownership(companyId, agentId));
       return createAgentIdentityRedactor(row ? (await resolveIdentity(row)).privateKeyPem : undefined);
     },
+    /** Read-only lookup for pre-warming; never generates keys or writes DB rows. */
+    async getExistingAgentIdentity(companyId: string, agentId: string) {
+      const [existing] = await db.select().from(agentIdentityKeys).where(ownership(companyId, agentId));
+      return existing ? resolveIdentity(existing) : undefined;
+    },
 
     async ensureAgentIdentity(companyId: string, agentId: string) {
       return db.transaction(async (tx) => {
