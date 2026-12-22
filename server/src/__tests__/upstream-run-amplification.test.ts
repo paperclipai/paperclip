@@ -6,6 +6,7 @@ import {
   companies,
   controllerInstances,
   createDb,
+  environmentLeases,
   executionWorkspaces,
   executionWorkspaceSnapshots,
   heartbeatRuns,
@@ -15,6 +16,7 @@ import {
   nativeRunFinalizations,
   type Db,
 } from "@paperclipai/db";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   getEmbeddedPostgresTestSupport,
@@ -45,12 +47,14 @@ const describeDb = support.supported ? describe : describe.skip;
 describeDb("upstream run & control-plane amplification fixes", () => {
   let embeddedDb: EmbeddedPostgresTestDatabase;
   let db: Db;
+  let meter: ReturnType<typeof meterDatabaseStatements>;
   let companyId: string;
   let agentId: string;
 
   beforeAll(async () => {
     embeddedDb = await startEmbeddedPostgresTestDatabase("paperclip-upstream-run-amp-");
     db = createDb(embeddedDb.connectionString);
+    meter = meterDatabaseStatements(db, embeddedDb.connectionString);
     companyId = randomUUID();
     agentId = randomUUID();
     await db.insert(companies).values({
@@ -75,6 +79,7 @@ describeDb("upstream run & control-plane amplification fixes", () => {
     await db.execute(sql`
       truncate table
         controller_instances,
+        environment_leases,
         execution_workspace_snapshots,
         issue_recovery_actions,
         issue_watchdogs,
@@ -87,6 +92,7 @@ describeDb("upstream run & control-plane amplification fixes", () => {
   });
 
   afterAll(async () => {
+    meter?.uninstall();
     await embeddedDb?.cleanup();
   });
 
@@ -284,38 +290,74 @@ describeDb("upstream run & control-plane amplification fixes", () => {
     registeredOnSettled!(new Set([`workspace:${targetWsId}`]));
     await registeredRun!(new AbortController().signal);
     expect(tickSpy).toHaveBeenLastCalledWith(expect.any(AbortSignal), { workspaceIds: [targetWsId] });
+
+    // A workspace:<uuid> hint arriving during a truncated multi-page full scan
+    // must request a cursor reset before being cleared on the next full page.
+    const resetSpy = vi.spyOn(svc, "resetCursor");
+    tickSpy.mockResolvedValueOnce({ checked: 50, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: true });
+    registeredOnSettled!(undefined);
+    await registeredRun!(new AbortController().signal);
+    resetSpy.mockClear();
+    registeredOnSettled!(new Set([`workspace:${targetWsId}`]));
+    tickSpy.mockResolvedValueOnce({ checked: 1, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: false });
+    await registeredRun!(new AbortController().signal);
+    expect(resetSpy).toHaveBeenCalledTimes(1);
+    tickSpy.mockRestore();
+    resetSpy.mockRestore();
   });
 
-  it("rate-limits nextEnvironmentCleanupAt re-checks inside the spacing window", async () => {
-    const sweepPending = vi.fn().mockResolvedValue(undefined);
-    let registeredOnSettled: (() => void) | undefined;
-    let registeredRun: (() => Promise<unknown>) | undefined;
-    const fakeCoordinator = {
-      register: (_queue: unknown, task: { onSettled?: () => void; run: () => Promise<unknown> }) => {
-        registeredOnSettled = task.onSettled;
-        registeredRun = task.run;
-        return { ready: Promise.resolve(), wake: () => undefined, reschedule: () => undefined, stop: async () => undefined };
-      },
-    } as unknown as ReturnType<typeof createDeliveryWorkCoordinator>;
+  it("rate-limits nextEnvironmentCleanupAt DB statements inside the spacing window for both empty and future-deadline states", async () => {
+    const runBurstTest = async () => {
+      const sweepPending = vi.fn().mockResolvedValue(undefined);
+      let registeredOnSettled: (() => void) | undefined;
+      let registeredRun: (() => Promise<unknown>) | undefined;
+      const fakeCoordinator = {
+        register: (_queue: unknown, task: { onSettled?: () => void; run: () => Promise<unknown> }) => {
+          registeredOnSettled = task.onSettled;
+          registeredRun = task.run;
+          return { ready: Promise.resolve(), wake: () => undefined, reschedule: () => undefined, stop: async () => undefined };
+        },
+      } as unknown as ReturnType<typeof createDeliveryWorkCoordinator>;
 
-    registerEnvironmentCleanupWork(db, fakeCoordinator, {
-      sweepPending,
-      canRun: () => true,
-      minimumSpacingMs: 30_000,
-    });
+      registerEnvironmentCleanupWork(db, fakeCoordinator, {
+        sweepPending,
+        canRun: () => true,
+        minimumSpacingMs: 30_000,
+      });
 
-    // Initial sweep executes once.
-    await registeredRun!();
-    expect(sweepPending).toHaveBeenCalledTimes(1);
-
-    // Rapid bursts inside the spacing window must not re-run sweepPending or hammer DB.
-    const nextBefore = await nextEnvironmentCleanupAt(db);
-    expect(nextBefore).toBeNull();
-    for (let i = 0; i < 10; i += 1) {
-      registeredOnSettled!();
+      // Initial sweep executes once and records lastDeadlineCheckAt.
       await registeredRun!();
-    }
-    expect(sweepPending).toHaveBeenCalledTimes(1);
+      expect(sweepPending).toHaveBeenCalledTimes(1);
+
+      // 10 rapid wakes inside the 5s rate-limit window must emit 0 DB statements.
+      const before = meter.read().statements;
+      for (let i = 0; i < 10; i += 1) {
+        registeredOnSettled!();
+        await registeredRun!();
+      }
+      const delta = meter.read().statements - before;
+      expect(sweepPending).toHaveBeenCalledTimes(1);
+      expect(delta).toBe(0);
+    };
+
+    // Case 1: empty cleanup tables (nextEnvironmentCleanupAt returns null).
+    expect(await nextEnvironmentCleanupAt(db)).toBeNull();
+    await runBurstTest();
+
+    // Case 2: future deadline exists (pending_cleanup lease with future retry window).
+    const futureRetryMs = Date.now() + 10 * 60_000;
+    await db.insert(environmentLeases).values({
+      id: randomUUID(),
+      companyId,
+      status: "pending_cleanup",
+      leasePolicy: "ephemeral",
+      provider: "fake",
+      providerLeaseId: `sb-future-${randomUUID()}`,
+      metadata: { pendingCleanupRetryAfterMs: futureRetryMs },
+    });
+    const nextFuture = await nextEnvironmentCleanupAt(db);
+    expect(nextFuture).not.toBeNull();
+    await runBurstTest();
   });
 
   it("executes prepared statements for inspectRemoteWorkspacePersistence, lockSourceCoordinator, and taskWatchdogService.getActiveForIssue", async () => {

@@ -429,7 +429,10 @@ export function registerRemoteWorkspaceSnapshotRetentionWork(
         return;
       }
       fullScanPending = false;
-      pendingWorkspaceIds.clear();
+      if (pendingWorkspaceIds.size > 0) {
+        service.resetCursor();
+        pendingWorkspaceIds.clear();
+      }
       const result = await service.tick(signal);
       onResult(result);
       if (result.truncated) {

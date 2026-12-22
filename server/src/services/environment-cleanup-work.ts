@@ -27,10 +27,9 @@ export function registerEnvironmentCleanupWork(
         if (!input.canRun()) { requested++; next = null; return; }
         const now = Date.now();
         if (now < earliest) {
-          const hadNext = next !== null;
           next = earliest;
           const generation = requested;
-          if (sweepComplete && (!hadNext || now - lastDeadlineCheckAt >= deadlineRecheckMinMs)) {
+          if (sweepComplete && now - lastDeadlineCheckAt >= deadlineRecheckMinMs) {
             lastDeadlineCheckAt = now;
             if (await deadline() === null) { next = null; reconciled = generation; }
           }
