@@ -94,6 +94,18 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
         if (!await runStep("defer", () => retryRequired || verificationFailures !== undefined
           ? store.defer(agent, owner, message, new Date(), { retryRequired, ...(verificationFailures !== undefined ? { verificationFailures } : {}) })
           : store.defer(agent, owner, message, new Date()))) continue;
+        if (retryRequired && !stopped && canRun() && driver.onVerificationPaused) {
+          // Only notify after retryRequired actually committed (a concurrent
+          // repair or recheck clears retryRequired inside store.defer).
+          const paused = await attempt({ ...context, stage: "verification_paused" }, () => store.get(id)).catch(() => null);
+          if (paused && paused.lifecycleVersion === agent.lifecycleVersion
+            && paused.lifecycleOperation?.retryRequired === true
+            && !stopped && canRun()) {
+            await attempt({ ...context, stage: "verification_paused", phase: paused.lifecycleState,
+              version: paused.lifecycleVersion, operationId: paused.lifecycleOperation?.id },
+            async () => { await driver.onVerificationPaused?.(paused); }).catch(() => {});
+          }
+        }
         return;
       } finally {
         clearInterval(renewal);

@@ -34,11 +34,14 @@ export interface LifecycleDriver {
   runPlugin(agent: LifecycleAgent, pluginId: string): Promise<"complete" | "pending">;
   /** Notify the scheduler only after readiness has committed. */
   onReady?(agent: LifecycleAgent): Promise<void>;
+  /** Notify waiting work only after verification pauses for manual repair/retry. */
+  onVerificationPaused?(agent: LifecycleAgent): Promise<void>;
 }
 
 export interface LifecycleFailure {
   stage: "claim" | "renew" | "select_plugins" | "save_plugins" | "host" | "plugin"
-    | "complete_host" | "complete_plugin" | "transition" | "defer" | "scan" | "policy_scan" | "ready";
+    | "complete_host" | "complete_plugin" | "transition" | "defer" | "scan" | "policy_scan" | "ready"
+    | "verification_paused";
   agentId?: string;
   companyId?: string;
   phase?: AgentLifecycleState;

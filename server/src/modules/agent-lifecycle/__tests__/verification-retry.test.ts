@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { agents, companies, companyMemberships, createDb, applyPendingMigrations, closeRegisteredClients, type Db } from "@paperclipai/db";
-import { eq, sql } from "drizzle-orm";
+import { agents, companies, companyMemberships, heartbeatRuns, issueComments, issues, createDb, applyPendingMigrations, closeRegisteredClients, type Db } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
 import { createAgentLifecycle, configureAgentLifecycle } from "../../../services/agent-lifecycle.js";
 import { createAgentLifecycleEffects } from "../../../services/agent-lifecycle.js";
+import { createLifecycleDriver } from "../../../services/agent-lifecycle-driver.js";
 import { requestAgentLifecycleRecheckInTransaction, startAgentLifecycle } from "../index.js";
 import { createLifecycleStore } from "../adapters/postgres.js";
 import { createLifecycleWorker } from "../application/worker.js";
@@ -509,5 +510,125 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const manual = await failed();
     await db.transaction(async tx => { expect(await recheck(tx, manual.agent.id)).toBe(false); });
     expect((await current(manual.agent.id)).lifecycleOperation?.retryRequired).toBe(true);
+  });
+
+  it("posts a deduplicated system comment on waiting issues when verification pauses permanently, without firing on transient retries", async () => {
+    let failureCode: string | null = "harness_probe_timed_out";
+    const baseDriver = createLifecycleDriver(db, {} as never);
+    const driver = {
+      requiredPluginIds: async () => [],
+      runPlugin: async () => "complete" as const,
+      runHost: vi.fn(async (agent: LifecycleAgent) => {
+        if (agent.lifecycleState === "verifying" && failureCode) {
+          throw Object.assign(new Error("sk-secret-provider-token-123"), { code: failureCode });
+        }
+        return "complete" as const;
+      }),
+      onVerificationPaused: baseDriver.onVerificationPaused,
+    };
+    const work = configureAgentLifecycle(db, driver); workers.push(work);
+    const hired = await createAgentLifecycle(db).requestHire(companyId, {
+      name: "Wario Builder",
+      adapterType: "process",
+      adapterConfig: { command: "missing-command" },
+    });
+
+    const [waitingIssue] = await db.insert(issues).values({
+      companyId,
+      title: "Queued task waiting on Wario Builder",
+      status: "todo",
+      assigneeAgentId: hired.id,
+    }).returning();
+    const [doneIssue] = await db.insert(issues).values({
+      companyId,
+      title: "Already completed issue",
+      status: "done",
+      assigneeAgentId: hired.id,
+    }).returning();
+    const otherCompanyId = randomUUID();
+    await db.insert(companies).values({ id: otherCompanyId, name: "Other company", issuePrefix: `O${otherCompanyId.slice(0, 7)}` });
+    const [otherIssue] = await db.insert(issues).values({
+      companyId: otherCompanyId,
+      title: "Other company issue",
+      status: "todo",
+    }).returning();
+
+    const [queuedRun] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: hired.id,
+      scopeKind: "issue",
+      issueId: waitingIssue!.id,
+      status: "queued",
+      contextSnapshot: { issueId: waitingIssue!.id },
+    }).returning();
+    await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: hired.id,
+      scopeKind: "issue",
+      issueId: doneIssue!.id,
+      status: "queued",
+      contextSnapshot: { issueId: doneIssue!.id },
+    });
+    await db.insert(heartbeatRuns).values({
+      companyId: otherCompanyId,
+      agentId: hired.id,
+      scopeKind: "issue",
+      issueId: otherIssue!.id,
+      status: "queued",
+      contextSnapshot: { issueId: otherIssue!.id },
+    });
+
+    // 1. Transient timeout retry must NOT post a comment.
+    await work.process(hired.id);
+    expect((await current(hired.id)).lifecycleOperation?.retryRequired).toBeUndefined();
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, waitingIssue!.id))).toHaveLength(0);
+
+    // 2. Permanent failure (retryRequired: true) posts one safe system comment on the waiting issue.
+    failureCode = "harness_auth_failed";
+    await db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt'` }).where(eq(agents.id, hired.id));
+    await work.process(hired.id);
+    const pausedAgent = await current(hired.id);
+    expect(pausedAgent.lifecycleOperation?.retryRequired).toBe(true);
+
+    const commentsAfterPause = await db.select().from(issueComments).where(and(
+      eq(issueComments.companyId, companyId),
+      eq(issueComments.issueId, waitingIssue!.id),
+    ));
+    expect(commentsAfterPause).toHaveLength(1);
+    expect(commentsAfterPause[0]).toMatchObject({
+      authorType: "system",
+      authorAgentId: null,
+      authorUserId: null,
+      presentation: {
+        kind: "system_notice",
+        tone: "warning",
+      },
+    });
+    expect(commentsAfterPause[0]!.body).toContain("Wario Builder");
+    expect(commentsAfterPause[0]!.body).toContain(pausedAgent.lifecycleError!);
+    expect(commentsAfterPause[0]!.body).not.toContain("sk-secret-provider-token-123");
+
+    // Queued run and waiting issue stay queued/open so Retry Now can resume them.
+    const [runAfterPause] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queuedRun!.id));
+    expect(runAfterPause?.status).toBe("queued");
+    const [issueAfterPause] = await db.select().from(issues).where(eq(issues.id, waitingIssue!.id));
+    expect(issueAfterPause?.status).toBe("todo");
+
+    // Done issue and other-company issue received no comments.
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, doneIssue!.id))).toHaveLength(0);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, otherIssue!.id))).toHaveLength(0);
+
+    // 3. Repeated sweeps and direct replays at the same lifecycleVersion + error do NOT duplicate.
+    await work.sweep();
+    await baseDriver.onVerificationPaused?.(pausedAgent);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, waitingIssue!.id))).toHaveLength(1);
+
+    // 4. Retrying and failing with a DIFFERENT error posts the updated guidance once.
+    failureCode = "harness_model_unavailable";
+    await createAgentLifecycle(db).retry(hired.id);
+    await work.process(hired.id);
+    const commentsAfterNewError = await db.select().from(issueComments).where(eq(issueComments.issueId, waitingIssue!.id));
+    expect(commentsAfterNewError).toHaveLength(2);
+    expect(commentsAfterNewError[1]!.body).toContain("selected model is unavailable");
   });
 });

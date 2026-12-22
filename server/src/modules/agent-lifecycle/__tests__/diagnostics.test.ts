@@ -18,7 +18,8 @@ function fixture() {
     completePlugin: vi.fn().mockResolvedValue(true), defer: vi.fn().mockResolvedValue(true),
     change: vi.fn().mockResolvedValue({ ...agent, lifecycleState: "ready", lifecycleVersion: 4, lifecycleOperation: null }), pending: vi.fn().mockResolvedValue([agent.id]) } satisfies LifecycleStore;
   const driver = { requiredPluginIds: vi.fn().mockResolvedValue(["plugin"]), runHost: vi.fn().mockResolvedValue("complete"),
-    runPlugin: vi.fn().mockResolvedValue("complete"), onReady: vi.fn().mockResolvedValue(undefined) } satisfies LifecycleDriver;
+    runPlugin: vi.fn().mockResolvedValue("complete"), onReady: vi.fn().mockResolvedValue(undefined),
+    onVerificationPaused: vi.fn().mockResolvedValue(undefined) } satisfies LifecycleDriver;
   const report = vi.fn();
   return { store, driver, report, worker: createLifecycleWorker(store, driver, report) };
 }
@@ -75,6 +76,55 @@ describe("lifecycle readiness handoff", () => {
     expect(store.defer).not.toHaveBeenCalled();
     expect(driver.runHost).toHaveBeenCalledOnce();
     expect(store.change).toHaveBeenCalledOnce();
+    await worker.stop();
+  });
+
+  it("notifies onVerificationPaused only after retryRequired commits", async () => {
+    const { store, driver, worker } = fixture();
+    const paused: LifecycleAgent = {
+      ...agent,
+      lifecycleError: "Execution configuration check failed. Authentication failed. Check the agent's AI connection or sign in to its execution tool, then retry. Automatic verification is paused. Update Configuration or choose Retry now.",
+      lifecycleOperation: { ...agent.lifecycleOperation!, retryRequired: true },
+    };
+    driver.runHost.mockRejectedValue(Object.assign(new Error("secret token"), { code: "harness_auth_failed" }));
+    store.get.mockResolvedValue(paused);
+    await worker.process(agent.id);
+    expect(store.defer).toHaveBeenCalledWith(agent, expect.any(String), expect.stringContaining("Authentication failed"), expect.any(Date), { retryRequired: true });
+    expect(driver.onVerificationPaused).toHaveBeenCalledExactlyOnceWith(paused);
+    expect(driver.onReady).not.toHaveBeenCalled();
+    await worker.stop();
+  });
+
+  it("does not notify onVerificationPaused on transient retries or when a concurrent repair cleared retryRequired", async () => {
+    const transient = fixture();
+    transient.driver.runHost.mockRejectedValue(Object.assign(new Error("timed out"), { code: "harness_probe_timed_out" }));
+    await transient.worker.process(agent.id);
+    expect(transient.driver.onVerificationPaused).not.toHaveBeenCalled();
+    await transient.worker.stop();
+
+    const repaired = fixture();
+    repaired.driver.runHost.mockRejectedValue(Object.assign(new Error("auth failed"), { code: "harness_auth_failed" }));
+    repaired.store.get.mockResolvedValue({ ...agent, lifecycleError: null, lifecycleOperation: { ...agent.lifecycleOperation! } });
+    await repaired.worker.process(agent.id);
+    expect(repaired.driver.onVerificationPaused).not.toHaveBeenCalled();
+    await repaired.worker.stop();
+  });
+
+  it("reports onVerificationPaused errors without re-deferring or replaying setup", async () => {
+    const { store, driver, report, worker } = fixture();
+    const paused: LifecycleAgent = {
+      ...agent,
+      lifecycleError: "Execution configuration check failed.",
+      lifecycleOperation: { ...agent.lifecycleOperation!, retryRequired: true },
+    };
+    const notifyError = new Error("comment write failed");
+    driver.runHost.mockRejectedValue(Object.assign(new Error("auth failed"), { code: "harness_auth_failed" }));
+    store.get.mockResolvedValue(paused);
+    driver.onVerificationPaused.mockRejectedValue(notifyError);
+    await worker.process(agent.id);
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ stage: "verification_paused", phase: "verifying", version: 3 }), notifyError);
+    expect(store.defer).toHaveBeenCalledOnce();
+    expect(driver.runHost).toHaveBeenCalledOnce();
     await worker.stop();
   });
 });

@@ -1,14 +1,17 @@
-import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { createHash } from "node:crypto";
+import { and, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import { pendingFailedNativeRetryCancellationCondition } from "./native-runtime/native-cancellation-request.js";
 import { CANCELLABLE_HEARTBEAT_RUN_STATUSES } from "./heartbeat/recovery.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
-import { agents, companies, environments, heartbeatRuns, plugins, pluginCompanySettings, type Db } from "@paperclipai/db";
+import { agents, companies, environments, heartbeatRuns, issueComments, issues, plugins, pluginCompanySettings, type Db } from "@paperclipai/db";
+import type { IssueCommentPresentation } from "@paperclipai/shared";
 import { instanceSettingsService } from "./instance-settings.js";
 import { pluginHasAgentEnvironments, pluginServesAgentEnvironment } from "./plugin-environment-driver.js";
 import { heartbeatService } from "./heartbeat.js";
+import { issueService } from "./issues.js";
 import { listInvalidOrgChainDescendantIds } from "./agent-invokability.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
-import type { LifecycleDriver } from "../modules/agent-lifecycle/index.js";
+import type { LifecycleAgent, LifecycleDriver } from "../modules/agent-lifecycle/index.js";
 import { agentHarnessVerificationService } from "./agent-harness-verification.js";
 import { NATIVE_PROBE_CLEANUP_PENDING, isNativeProbeCleanupPending } from "./ai-connection-runtime.js";
 import { RUNNER_PROBE_INTERRUPTED_CODE } from "./native-runtime/setup-probe-failure.js";
@@ -17,6 +20,152 @@ import { agentInstanceSecretService } from "./agent-instance-secrets.js";
 import { AGENT_LIFECYCLE_STOP_REASON, COMPANY_ARCHIVED_STOP_REASON } from "./governance-pause-stop.js";
 
 const INTERRUPTED_TESTS_BEFORE_NOTICE = 3;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DEFAULT_VERIFICATION_PAUSED_REASON =
+  "Automatic verification is paused. Update Configuration or choose Retry now.";
+
+function extractQueuedRunIssueId(run: {
+  issueId: string | null;
+  nativeIssueId: string | null;
+  contextSnapshot: Record<string, unknown> | null;
+}): string | null {
+  for (const candidate of [
+    run.issueId,
+    run.nativeIssueId,
+    run.contextSnapshot?.issueId,
+    run.contextSnapshot?.taskId,
+  ]) {
+    if (typeof candidate === "string") {
+      const trimmed = candidate.trim();
+      if (UUID_PATTERN.test(trimmed)) return trimmed;
+    }
+  }
+  return null;
+}
+
+function truncateNoticeTitle(title: string): string {
+  const normalized = title.trim();
+  return normalized.length > 160 ? `${normalized.slice(0, 159)}…` : normalized;
+}
+
+async function notifyQueuedIssuesOfPausedVerification(db: Db, agent: LifecycleAgent): Promise<void> {
+  const [agentRow] = await db
+    .select({ name: agents.name })
+    .from(agents)
+    .where(and(eq(agents.id, agent.id), eq(agents.companyId, agent.companyId)))
+    .limit(1);
+  if (!agentRow) return;
+
+  const queuedRuns = await db
+    .select({
+      issueId: heartbeatRuns.issueId,
+      nativeIssueId: heartbeatRuns.nativeIssueId,
+      contextSnapshot: heartbeatRuns.contextSnapshot,
+    })
+    .from(heartbeatRuns)
+    .where(and(
+      eq(heartbeatRuns.companyId, agent.companyId),
+      eq(heartbeatRuns.agentId, agent.id),
+      eq(heartbeatRuns.status, "queued"),
+      isNull(heartbeatRuns.startedAt),
+    ));
+
+  const candidateIssueIds = [...new Set(
+    queuedRuns
+      .map(extractQueuedRunIssueId)
+      .filter((issueId): issueId is string => issueId !== null),
+  )];
+  if (candidateIssueIds.length === 0) return;
+
+  const waitingIssues = await db
+    .select({ id: issues.id })
+    .from(issues)
+    .where(and(
+      eq(issues.companyId, agent.companyId),
+      inArray(issues.id, candidateIssueIds),
+      isNull(issues.hiddenAt),
+      notInArray(issues.status, ["done", "cancelled"]),
+    ));
+  const waitingIssueIds = waitingIssues.map(row => row.id);
+  if (waitingIssueIds.length === 0) return;
+
+  const reason = agent.lifecycleError?.trim() || DEFAULT_VERIFICATION_PAUSED_REASON;
+  const errorHash = createHash("sha256").update(reason).digest("hex").slice(0, 16);
+  const dedupeKey = `agent-lifecycle-verification-paused:${agent.id}:v${agent.lifecycleVersion}:${errorHash}`;
+
+  const existingNotices = await db
+    .select({ issueId: issueComments.issueId })
+    .from(issueComments)
+    .where(and(
+      eq(issueComments.companyId, agent.companyId),
+      inArray(issueComments.issueId, waitingIssueIds),
+      eq(issueComments.authorType, "system"),
+      isNull(issueComments.deletedAt),
+      eq(issueComments.clientRequestId, dedupeKey),
+    ));
+  const alreadyNotified = new Set(existingNotices.map(row => row.issueId));
+  const targetIssueIds = waitingIssueIds.filter(issueId => !alreadyNotified.has(issueId));
+  if (targetIssueIds.length === 0) return;
+
+  const agentName = agentRow.name.trim() || "This agent";
+  const body = `**${agentName}** could not finish setup, so this task is waiting until its configuration is updated and verification is retried.\n\n${reason}`;
+  const presentation: IssueCommentPresentation = {
+    kind: "system_notice",
+    tone: "warning",
+    title: truncateNoticeTitle(`${agentName} setup needs attention`),
+    density: "compact",
+    detailsDefaultOpen: false,
+  };
+  const issuesSvc = issueService(db);
+
+  for (const issueId of targetIssueIds) {
+    try {
+      await db.transaction(async (tx) => {
+        const [lockedIssue] = await tx
+          .select({ id: issues.id })
+          .from(issues)
+          .where(and(
+            eq(issues.id, issueId),
+            eq(issues.companyId, agent.companyId),
+            isNull(issues.hiddenAt),
+            notInArray(issues.status, ["done", "cancelled"]),
+          ))
+          .for("update");
+        if (!lockedIssue) return;
+
+        const [existing] = await tx
+          .select({ id: issueComments.id })
+          .from(issueComments)
+          .where(and(
+            eq(issueComments.companyId, agent.companyId),
+            eq(issueComments.issueId, issueId),
+            eq(issueComments.authorType, "system"),
+            isNull(issueComments.deletedAt),
+            eq(issueComments.clientRequestId, dedupeKey),
+          ))
+          .limit(1);
+        if (existing) return;
+
+        await issuesSvc.addComment(
+          issueId,
+          body,
+          {},
+          {
+            authorType: "system",
+            presentation,
+            clientRequestId: dedupeKey,
+          },
+          tx,
+        );
+      });
+    } catch (err) {
+      logger.warn(
+        { err, companyId: agent.companyId, agentId: agent.id, issueId },
+        "failed to post verification-paused notice on waiting issue",
+      );
+    }
+  }
+}
 
 export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): LifecycleDriver {
   const { verify } = agentHarnessVerificationService(db, manager);
@@ -34,6 +183,9 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
     async onReady(agent) {
       await db.transaction(tx => promoteDeferredWorkIntents(tx, { companyId: agent.companyId, trigger: "pause_lifted" }));
       await heartbeat.resumeQueuedRunsForAgent(agent.companyId, agent.id);
+    },
+    async onVerificationPaused(agent) {
+      await notifyQueuedIssuesOfPausedVerification(db, agent);
     },
     async requiredPluginIds(agent) {
       const selected = agent.lifecycleRequiredPluginIds;
