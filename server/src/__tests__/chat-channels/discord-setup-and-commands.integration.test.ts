@@ -1896,6 +1896,84 @@ describeEmbeddedPostgres("chat channels: discord setup and commands", () => {
           await f.close();
         }
       });
+
+      async function relinkFixture() {
+        const f = await dmFixture();
+        await f.service.update(f.endpoint.id, { routeDirectMessagesToChat: true }, "owner-user");
+        const dmId = "666666666666666637";
+        const [first] = await f.receive(dmId, "555555555555555637", "Private plan for the owner");
+        const ownerChat = await f.issueOf(first!.issueId);
+        const now = new Date();
+        await db.insert(authUsers).values({
+          id: "relinked-user", name: "Relinked User", email: "relinked-user@example.com",
+          emailVerified: true, createdAt: now, updatedAt: now,
+        }).onConflictDoNothing();
+        await db.insert(companyMemberships).values({
+          companyId: f.fixture.companyId, principalType: "user", principalId: "relinked-user",
+          status: "active", membershipRole: "operator",
+        });
+        await db.update(chatIdentityLinks).set({ paperclipUserId: "relinked-user" }).where(and(
+          eq(chatIdentityLinks.endpointId, f.endpoint.id),
+          eq(chatIdentityLinks.principalId, f.principal.id),
+        ));
+        const nextMessageId = (offset: bigint) =>
+          (((BigInt(Date.now()) - 1420070400000n) << 22n) + offset).toString();
+        return { ...f, dmId, first: first!, ownerChat, nextMessageId };
+      }
+
+      it("moves a relinked person's direct message to their own chat", async () => {
+        const f = await relinkFixture();
+        try {
+          const conversations = await f.receive(f.dmId, f.nextMessageId(3000n), "Message from the new account");
+          expect(conversations).toHaveLength(2);
+          expect(conversations[0]).toMatchObject({ id: f.first.id, state: "completed", issueId: f.ownerChat.id });
+          expect(conversations[1]).toMatchObject({ state: "active", sessionGeneration: 2 });
+          expect(await f.issueOf(conversations[1]!.issueId)).toMatchObject({
+            conversationAgentId: f.fixture.assignedAgentId,
+            conversationUserId: "relinked-user",
+          });
+          expect((await f.userComments(f.ownerChat.id)).map((comment) => comment.body))
+            .toEqual(["Private plan for the owner"]);
+        } finally {
+          await f.close();
+        }
+      });
+
+      it("does not show the previous owner's chat to a relinked person's text status", async () => {
+        const f = await relinkFixture();
+        try {
+          await f.receive(f.dmId, f.nextMessageId(3001n), "/status");
+          await f.service.processPendingPublications(100);
+          const replies = [
+            ...(await f.publications()).map((publication) => JSON.stringify(publication.payload)),
+            ...f.runtime.get(f.endpoint.id)!.posts.map((post) => post.text),
+          ];
+          expect(replies.some((text) => text.includes(f.ownerChat.identifier!))).toBe(false);
+          expect(f.runtime.get(f.endpoint.id)!.posts.map((post) => post.text))
+            .toContain("No task is active in this conversation.");
+        } finally {
+          await f.close();
+        }
+      });
+
+      it("does not show the previous owner's chat to a relinked person's native status", async () => {
+        const f = await relinkFixture();
+        try {
+          const status = f.interaction("status", {
+            context: 1,
+            guildId: null,
+            channelId: f.dmId,
+            channel: { id: f.dmId, type: 1 },
+            authorizingIntegrationOwners: { guildId: "0", userId: null },
+          });
+          await f.adapter.handleGatewayInteraction(status);
+          expect(status.editReply).toHaveBeenCalledWith(expect.objectContaining({
+            content: "No task is active in this conversation.",
+          }));
+        } finally {
+          await f.close();
+        }
+      });
     });
 
     it.each(["retired runtime", "replaced lease"] as const)(

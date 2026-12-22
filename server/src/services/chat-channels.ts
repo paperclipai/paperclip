@@ -1999,6 +1999,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             : endpoint.provider === "slack" && thread.isDM && surfaceKind === "native_thread"
               ? async (conversationId, state) => state === "completed" && hasCommittedTaskControlCompletion(conversationId)
               : undefined,
+          // A relinked Discord account rebinds to its own chat instead of the previous owner's.
+          boundIssueBelongsToSomeoneElse: (issue) => directMessageChatOwnerMismatch(issue, principalResolution.userId),
         });
       const telegramControls = endpoint.provider === "telegram"
         ? telegramInboundControls(message.text, surfaceKind, {
