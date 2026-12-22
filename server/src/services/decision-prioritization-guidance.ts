@@ -14,7 +14,6 @@ import type {
 } from "@paperclipai/shared";
 import { issueReadSqlCondition } from "./authorization.js";
 import { decisionPrioritizationService } from "./decision-prioritization.js";
-import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
 const DISTILL_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
 const DISTILL_MIN_ACTIONS = 5;
@@ -110,30 +109,17 @@ export function decisionPrioritizationGuidanceService(db: Db) {
         });
       }
 
-      // Mark existing cached scores for this user pending so the background
-      // worker re-scores their cards against the updated guidance.
-      const rearmed = await tx
-        .update(userAttentionScores)
-        .set({
-          status: "pending",
-          priorityScore: null,
-          quickUnblockProb: null,
-          errorCode: null,
-          retryAfter: null,
-          scoredAt: null,
-          updatedAt: now,
-        })
+      // Clear stale cached scores for this user so obsolete/resolved cards are
+      // never re-scored, while current open cards on /decisions are re-enqueued
+      // on the next read against the updated guidance.
+      await tx
+        .delete(userAttentionScores)
         .where(
           and(
             eq(userAttentionScores.companyId, companyId),
             eq(userAttentionScores.userId, userId),
           ),
-        )
-        .returning({ id: userAttentionScores.id });
-
-      if (rearmed.length > 0) {
-        await notifyDeliveryWork(tx, DELIVERY_QUEUES.decisionPrioritization, companyId);
-      }
+        );
     });
 
     return getGuidance(companyId, userId);

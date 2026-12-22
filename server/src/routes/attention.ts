@@ -60,6 +60,7 @@ export function attentionRoutes(
     });
   };
   const runHistoryRateLimiter = createCompanySearchRateLimiter();
+  const prioritizationRunRateLimiter = createCompanySearchRateLimiter();
   const heartbeat = heartbeatService(db, { pluginWorkerManager: options.pluginWorkerManager });
   const decisions = decisionService(db, options.decisionServiceOptions ?? {
     wakeOriginAgent: createDecisionWakeOriginAgent(heartbeat.wakeup),
@@ -312,6 +313,21 @@ export function attentionRoutes(
     const userId = req.actor.userId;
     if (!userId) {
       res.status(403).json({ error: "User context required" });
+      return;
+    }
+    const rate = prioritizationRunRateLimiter.consume({
+      companyId,
+      actorType: "board",
+      actorId: userId,
+    });
+    res.setHeader("X-RateLimit-Limit", String(rate.limit));
+    res.setHeader("X-RateLimit-Remaining", String(rate.remaining));
+    if (!rate.allowed) {
+      res.setHeader("Retry-After", String(rate.retryAfterSeconds));
+      res.status(429).json({
+        error: "Prioritization run rate limit exceeded",
+        retryAfterSeconds: rate.retryAfterSeconds,
+      });
       return;
     }
     try {

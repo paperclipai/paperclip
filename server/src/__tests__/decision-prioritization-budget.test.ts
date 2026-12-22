@@ -726,12 +726,13 @@ describe("decision-prioritization budget reservation & security", () => {
     expect(bobRuns).toHaveLength(1);
     expect(bobRuns[0]?.title).toBe("Bob private card");
 
-    // Updating guidance re-queues existing scored cards for alice so new guidance applies
+    // Updating guidance clears stale cached scores for alice so obsolete cards
+    // are never re-scored while current /decisions cards re-enqueue on read
     await guidanceSvc.updateGuidance(companyId, "alice", "- Put security first");
     const aliceScoresAfterEdit = await db
-      .select({ status: userAttentionScores.status, priorityScore: userAttentionScores.priorityScore })
+      .select({ id: userAttentionScores.id })
       .from(userAttentionScores)
       .where(and(eq(userAttentionScores.companyId, companyId), eq(userAttentionScores.userId, "alice")));
-    expect(aliceScoresAfterEdit.every((row) => row.status === "pending" && row.priorityScore === null)).toBe(true);
+    expect(aliceScoresAfterEdit).toHaveLength(0);
   });
 });

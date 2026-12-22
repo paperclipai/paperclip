@@ -21,9 +21,12 @@ function splitNonEmptyLines(value: string | null | undefined): string[] {
   return value.replace(/\r\n/g, "\n").split("\n").filter((line) => line.trim().length > 0);
 }
 
+const MAX_LCS_CELLS = 40_000;
+
 /**
- * Ordered LCS line diff that preserves exact whitespace, indentation,
- * line order, and duplicate lines.
+ * Ordered line diff that preserves exact whitespace, indentation, line order,
+ * and duplicate lines. Trims identical prefix/suffix in O(n) and bounds DP
+ * memory strictly so large guidance inputs never stall the browser.
  */
 export function computeGuidanceDiff(
   previousText: string | null | undefined,
@@ -36,41 +39,72 @@ export function computeGuidanceDiff(
   if (prev.length === 0) return next.map((text) => ({ kind: "added", text }));
   if (next.length === 0) return prev.map((text) => ({ kind: "removed", text }));
 
-  const m = prev.length;
-  const n = next.length;
-  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
-  for (let i = m - 1; i >= 0; i -= 1) {
-    for (let j = n - 1; j >= 0; j -= 1) {
-      dp[i]![j] =
-        prev[i] === next[j]
-          ? dp[i + 1]![j + 1]! + 1
-          : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
-    }
+  let prefix = 0;
+  while (prefix < prev.length && prefix < next.length && prev[prefix] === next[prefix]) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    suffix < prev.length - prefix &&
+    suffix < next.length - prefix &&
+    prev[prev.length - 1 - suffix] === next[next.length - 1 - suffix]
+  ) {
+    suffix += 1;
   }
 
   const result: GuidanceDiffLine[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < m && j < n) {
-    if (prev[i] === next[j]) {
-      result.push({ kind: "context", text: prev[i]! });
-      i += 1;
-      j += 1;
-    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
-      result.push({ kind: "removed", text: prev[i]! });
-      i += 1;
+  for (let idx = 0; idx < prefix; idx += 1) {
+    result.push({ kind: "context", text: prev[idx]! });
+  }
+
+  const prevMid = prev.slice(prefix, prev.length - suffix);
+  const nextMid = next.slice(prefix, next.length - suffix);
+  const m = prevMid.length;
+  const n = nextMid.length;
+
+  if (m > 0 || n > 0) {
+    if (m * n > MAX_LCS_CELLS) {
+      for (const text of prevMid) result.push({ kind: "removed", text });
+      for (const text of nextMid) result.push({ kind: "added", text });
     } else {
-      result.push({ kind: "added", text: next[j]! });
-      j += 1;
+      const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+      for (let i = m - 1; i >= 0; i -= 1) {
+        for (let j = n - 1; j >= 0; j -= 1) {
+          dp[i]![j] =
+            prevMid[i] === nextMid[j]
+              ? dp[i + 1]![j + 1]! + 1
+              : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+        }
+      }
+
+      let i = 0;
+      let j = 0;
+      while (i < m && j < n) {
+        if (prevMid[i] === nextMid[j]) {
+          result.push({ kind: "context", text: prevMid[i]! });
+          i += 1;
+          j += 1;
+        } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+          result.push({ kind: "removed", text: prevMid[i]! });
+          i += 1;
+        } else {
+          result.push({ kind: "added", text: nextMid[j]! });
+          j += 1;
+        }
+      }
+      while (i < m) {
+        result.push({ kind: "removed", text: prevMid[i]! });
+        i += 1;
+      }
+      while (j < n) {
+        result.push({ kind: "added", text: nextMid[j]! });
+        j += 1;
+      }
     }
   }
-  while (i < m) {
-    result.push({ kind: "removed", text: prev[i]! });
-    i += 1;
-  }
-  while (j < n) {
-    result.push({ kind: "added", text: next[j]! });
-    j += 1;
+
+  for (let idx = prev.length - suffix; idx < prev.length; idx += 1) {
+    result.push({ kind: "context", text: prev[idx]! });
   }
   return result;
 }
@@ -320,8 +354,11 @@ function PrioritizationRunRow({
   onCloseModal: () => void;
 }) {
   const diffLines = useMemo(
-    () => (run.kind === "mining" ? computeGuidanceDiff(run.previousProfileText, run.profileText) : []),
-    [run.kind, run.previousProfileText, run.profileText],
+    () =>
+      open && run.kind === "mining"
+        ? computeGuidanceDiff(run.previousProfileText, run.profileText)
+        : [],
+    [open, run.kind, run.previousProfileText, run.profileText],
   );
 
   const viewTarget = run.decisionInvocationId

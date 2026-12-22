@@ -72,6 +72,7 @@ const MS_PER_DAY = 24 * MS_PER_HOUR;
 const MAX_ENQUEUE_PER_READ = 50;
 const MAX_COMPANY_SCORES_PER_HOUR = 100;
 const MAX_COMPANY_DISTILLATIONS_PER_DAY = 100;
+const MAX_USER_DISTILLATIONS_PER_DAY = 3;
 const SCORE_RETRY_DELAY_MS = 30 * 60 * 1000;
 const DISTILL_MIN_ACTIONS = 5;
 const DISTILL_INTERVAL_MS = MS_PER_DAY;
@@ -1243,7 +1244,7 @@ export function decisionPrioritizationService(
       }
       if (signal?.aborted) return null;
       // Serialize daily distillation cap checks per company so overlapping
-      // manual and scheduled runs cannot exceed MAX_COMPANY_DISTILLATIONS_PER_DAY.
+      // manual and scheduled runs cannot exceed company or per-user 24h caps.
       await tx.execute(
         sql`SELECT pg_advisory_xact_lock(hashtext(${`decision_profile_distill:${companyId}`}))`,
       );
@@ -1260,6 +1261,19 @@ export function decisionPrioritizationService(
           ),
         );
       if ((dailyCount ?? 0) >= MAX_COMPANY_DISTILLATIONS_PER_DAY) return null;
+
+      const [{ count: userDailyCount }] = await tx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(decisionInvocations)
+        .where(
+          and(
+            eq(decisionInvocations.companyId, companyId),
+            eq(decisionInvocations.responsibleUserId, userId),
+            eq(decisionInvocations.feature, attentionProfileDistillationFeature.id),
+            gte(decisionInvocations.startedAt, distillCooldownCutoff),
+          ),
+        );
+      if ((userDailyCount ?? 0) >= MAX_USER_DISTILLATIONS_PER_DAY) return null;
 
       const invocationId = randomUUID();
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
@@ -1534,23 +1548,13 @@ export function decisionPrioritizationService(
       .orderBy(desc(userDecisionBehaviorEvents.createdAt))
       .limit(DISTILL_MAX_EVENTS);
 
-    const distillCooldownCutoff = new Date(now.getTime() - DISTILL_INTERVAL_MS);
-    const [{ count: companyDailyCount }] = await db
-      .select({ count: sql<number>`count(*)::int` })
-      .from(decisionInvocations)
-      .where(
-        and(
-          eq(decisionInvocations.companyId, companyId),
-          eq(decisionInvocations.feature, attentionProfileDistillationFeature.id),
-          gte(decisionInvocations.startedAt, distillCooldownCutoff),
-        ),
-      );
-
-    const llmAllowed = (companyDailyCount ?? 0) < MAX_COMPANY_DISTILLATIONS_PER_DAY && events.length > 0;
     const prompt = formatEventsForDistillationPrompt(existing?.profileText?.trim() || null, events);
-    const llmResult = llmAllowed
-      ? await tryDistillWithSmallLlm(companyId, userId, prompt, signal)
-      : null;
+    // Daily company and per-user LLM caps are enforced atomically inside
+    // tryDistillWithSmallLlm under a per-company advisory lock.
+    const llmResult =
+      events.length > 0
+        ? await tryDistillWithSmallLlm(companyId, userId, prompt, signal)
+        : null;
 
     const profileText =
       llmResult?.text ??

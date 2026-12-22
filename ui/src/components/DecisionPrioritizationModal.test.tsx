@@ -44,4 +44,16 @@ describe("computeGuidanceDiff", () => {
   it("returns an empty list when both inputs are blank", () => {
     expect(computeGuidanceDiff("", "   \n")).toEqual([]);
   });
+
+  it("handles large identical and large differing guidance inputs in bounded memory", () => {
+    const identical = Array.from({ length: 4000 }, (_, i) => `- Rule ${i}`).join("\n");
+    const sameDiff = computeGuidanceDiff(identical, identical);
+    expect(sameDiff).toHaveLength(4000);
+    expect(sameDiff.every((l) => l.kind === "context")).toBe(true);
+
+    const changedA = Array.from({ length: 300 }, (_, i) => `- Old ${i}`).join("\n");
+    const changedB = Array.from({ length: 300 }, (_, i) => `- New ${i}`).join("\n");
+    const largeDiff = computeGuidanceDiff(changedA, changedB);
+    expect(largeDiff).toHaveLength(600);
+  });
 });
