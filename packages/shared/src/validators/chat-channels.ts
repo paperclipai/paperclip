@@ -100,6 +100,7 @@ export const updateChatEndpointSchema = z
     slackApp: slackAppConfigurationSchema.optional(),
     slackSetupMethod: z.enum(["managed", "automatic", "manual", "existing"]).optional(),
     allowDirectMessages: z.boolean().optional(),
+    routeDirectMessagesToChat: z.boolean().optional(),
     requireAtMention: z.boolean().optional(),
     allowGroupChats: z.boolean().optional(),
     allowUnlinkedPeople: z.boolean().optional(),

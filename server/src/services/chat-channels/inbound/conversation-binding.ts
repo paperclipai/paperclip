@@ -14,13 +14,15 @@ type ConversationBindingInput = {
   isLinear: () => boolean;
   lookupConversation?: () => Promise<ConversationRow | null>;
   conversationIsComplete?: (conversationId: string, state: ConversationRow["state"]) => Promise<boolean>;
+  /** A bound task the current sender may not continue, such as a chat owned by a previously linked person. */
+  boundIssueBelongsToSomeoneElse?: (issue: typeof issues.$inferSelect) => boolean;
 };
 
 export async function resolveInboundConversationBinding(
   db: Db,
   input: ConversationBindingInput,
 ) {
-  const { endpoint, thread, lookupConversation, conversationIsComplete } = input;
+  const { endpoint, thread, lookupConversation, conversationIsComplete, boundIssueBelongsToSomeoneElse } = input;
   const latestConversation =
     lookupConversation
       ? await lookupConversation()
@@ -57,11 +59,12 @@ export async function resolveInboundConversationBinding(
   if (
     isLinear &&
     existingConversation &&
+    ((existingIssue !== null && boundIssueBelongsToSomeoneElse?.(existingIssue) === true) ||
     (conversationIsComplete
       ? await conversationIsComplete(existingConversation.id, existingConversation.state)
       : existingConversation.state === "completed" ||
         existingIssue?.status === "done" ||
-        existingIssue?.status === "cancelled")
+        existingIssue?.status === "cancelled"))
   ) {
     if (existingConversation.state !== "completed") {
       await db

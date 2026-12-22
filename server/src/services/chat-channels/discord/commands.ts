@@ -1,3 +1,4 @@
+import { directMessageChatControlText, directMessageChatOwnerMismatch } from "./direct-message-chat.js";
 import type { EndpointRow, DbTransaction, DbOrTransaction, RuntimeContext, LifecycleRuntimeFence } from "../runtime-types.js";
 
 import { chatCredentialMutationLease, type CredentialMutationLeaseGuard } from "../../chat-credential-mutation-lease.js";
@@ -450,7 +451,7 @@ export function createDiscordCommands(db: Db, options: DiscordCommandsOptions) {
             authorization.userId !== principal.userId
           )
             return denied;
-          const issue = conversation
+          const boundIssue = conversation
             ? await tx
                 .select()
                 .from(issues)
@@ -463,7 +464,12 @@ export function createDiscordCommands(db: Db, options: DiscordCommandsOptions) {
                 .for("share")
                 .then((rows) => rows[0] ?? null)
             : null;
-          if (conversation && !issue) return denied;
+          if (conversation && !boundIssue) return denied;
+          // A relinked Discord account must not read or control the previous owner's chat.
+          const issue =
+            boundIssue && directMessageChatOwnerMismatch(boundIssue, authorization.userId)
+              ? null
+              : boundIssue;
           const ownership = getDiscordGatewayOwnership(scope.endpointId);
           if (
             !ownership ||
@@ -490,8 +496,11 @@ export function createDiscordCommands(db: Db, options: DiscordCommandsOptions) {
           )
             return denied;
           if (receipt)
-            return { kind: "accepted", content: receipt.result.content };
-          const target: DiscordNativeCommandTarget | null = conversation
+            // A saved reply can describe the previous owner's chat after a relink.
+            return boundIssue && !issue
+              ? denied
+              : { kind: "accepted", content: receipt.result.content };
+          const target: DiscordNativeCommandTarget | null = conversation && issue
             ? {
                 conversationId: conversation.id,
                 issueId: conversation.issueId,
@@ -546,8 +555,9 @@ export function createDiscordCommands(db: Db, options: DiscordCommandsOptions) {
             content =
               "This command predates an already completed chat control. Send a new command for the current conversation.";
           } else {
-            const publicText =
-              invocation.command === "new"
+            const publicText = issue.conversationAgentId
+              ? directMessageChatControlText(invocation.command === "new" ? "new" : "close")
+              : invocation.command === "new"
                 ? "Send your request to start a new Paperclip task."
                 : invocation.sourceKind === "direct_message"
                   ? "This chat conversation is closed. Send another message to start a new task."

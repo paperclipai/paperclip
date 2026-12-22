@@ -3998,6 +3998,13 @@
       "when": 1797870873850,
       "tag": "0572_wise_frightful_four",
       "breakpoints": true
+    },
+    {
+      "idx": 573,
+      "version": "7",
+      "when": 1797901195635,
+      "tag": "0573_quick_mister_sinister",
+      "breakpoints": true
     }
   ]
 }

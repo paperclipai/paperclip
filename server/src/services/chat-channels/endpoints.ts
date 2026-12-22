@@ -208,6 +208,7 @@ function providerSetupState(
       executionDefaults: normalizeChatExecutionDefaultsForProvider(endpoint.provider, endpoint.executionDefaults),
       ...(endpoint.provider === "imessage-photon" && endpoint.botExternalId ? { photonAllocation: endpoint.botExternalId.startsWith("photon-project:") ? "shared" as const : "dedicated" as const } : {}),
       allowDirectMessages: endpoint.allowDirectMessages,
+      routeDirectMessagesToChat: endpoint.routeDirectMessagesToChat,
       requireAtMention: endpoint.requireAtMention,
       allowGroupChats: endpoint.allowGroupChats,
       allowUnlinkedPeople: endpoint.allowUnlinkedPeople,
@@ -460,6 +461,11 @@ function providerSetupState(
         }
         if (input.allowDirectMessages !== undefined)
           values.allowDirectMessages = input.allowDirectMessages;
+        if (input.routeDirectMessagesToChat !== undefined) {
+          if (existing.endpoint.provider !== "discord")
+            throw unprocessable("Routing direct messages to chat only applies to Discord connections");
+          values.routeDirectMessagesToChat = input.routeDirectMessagesToChat;
+        }
         if (input.requireAtMention !== undefined) {
           if (existing.endpoint.provider !== "slack")
             throw unprocessable("Require at-mention only applies to Slack connections");
