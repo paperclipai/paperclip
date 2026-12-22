@@ -391,6 +391,28 @@ export function resolveControllerPeerMetadata(
   };
 }
 
+type PeerIpcKeyMaterial = {
+  cacheKey: string;
+  secret: string;
+  info: string;
+};
+
+function resolvePeerIpcKeyMaterial(
+  env: NodeJS.ProcessEnv = process.env,
+  overrideSecret?: string | null,
+): PeerIpcKeyMaterial | null {
+  const explicit = overrideSecret === undefined ? env.PAPERCLIP_PEER_IPC_SECRET?.trim() : overrideSecret?.trim();
+  if (explicit) {
+    return { cacheKey: `dedicated:${explicit}`, secret: explicit, info: HKDF_INFO_DEDICATED };
+  }
+  if (overrideSecret !== undefined) {
+    return null;
+  }
+  const fallback = env.BETTER_AUTH_SECRET?.trim() || env.PAPERCLIP_AGENT_JWT_SECRET?.trim();
+  if (!fallback) return null;
+  return { cacheKey: `derived:${fallback}`, secret: fallback, info: HKDF_INFO_DERIVED };
+}
+
 /**
  * Resolves the 32-byte HMAC-SHA256 signing key for peer IPC.
  * Uses `PAPERCLIP_PEER_IPC_SECRET` when set; otherwise derives a domain-separated
@@ -400,16 +422,9 @@ export function resolvePeerIpcKey(
   env: NodeJS.ProcessEnv = process.env,
   overrideSecret?: string | null,
 ): Buffer | null {
-  const explicit = overrideSecret === undefined ? env.PAPERCLIP_PEER_IPC_SECRET?.trim() : overrideSecret?.trim();
-  if (explicit) {
-    return Buffer.from(hkdfSync("sha256", explicit, HKDF_SALT, HKDF_INFO_DEDICATED, 32));
-  }
-  if (overrideSecret !== undefined) {
-    return null;
-  }
-  const fallback = env.BETTER_AUTH_SECRET?.trim() || env.PAPERCLIP_AGENT_JWT_SECRET?.trim();
-  if (!fallback) return null;
-  return Buffer.from(hkdfSync("sha256", fallback, HKDF_SALT, HKDF_INFO_DERIVED, 32));
+  const material = resolvePeerIpcKeyMaterial(env, overrideSecret);
+  if (!material) return null;
+  return Buffer.from(hkdfSync("sha256", material.secret, HKDF_SALT, material.info, 32));
 }
 
 function buildCanonicalSigningInput(input: {
@@ -621,9 +636,20 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
   const seenNonces = new Map<string, number>();
   let peerByBootCache = new WeakMap<Db, Map<string, CachedPeerEntry>>();
   let peerListCache = new WeakMap<Db, CachedPeerList>();
+  let cachedSigningKey: { cacheKey: string; key: Buffer } | null = null;
 
   function getSigningKey(): Buffer | null {
-    return resolvePeerIpcKey(resolveEnv(), options.secret);
+    const material = resolvePeerIpcKeyMaterial(resolveEnv(), options.secret);
+    if (!material) {
+      cachedSigningKey = null;
+      return null;
+    }
+    if (cachedSigningKey?.cacheKey === material.cacheKey) {
+      return cachedSigningKey.key;
+    }
+    const key = Buffer.from(hkdfSync("sha256", material.secret, HKDF_SALT, material.info, 32));
+    cachedSigningKey = { cacheKey: material.cacheKey, key };
+    return key;
   }
 
   function isNonceSeen(key: string, currentMs: number): boolean {
@@ -1168,6 +1194,7 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
   function resetForTests(): void {
     topicHandlers.clear();
     seenNonces.clear();
+    cachedSigningKey = null;
     invalidatePeerCache();
   }
 

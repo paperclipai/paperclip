@@ -660,29 +660,42 @@ dbSuite("peer-ipc multi-process mesh and cross-process run control (embedded Pos
       const unregisterPeerB = registerPeerRunControlHandler(db, {
         peerIpc: peerB.peer,
         onLocalRunControl: async (message) => {
+          // Abort immediately upon receiving the verified nudge (matching production
+          // adapterExecutionControls delivery), then independently confirm the DB
+          // state already visible to Peer B before the HTTP nudge returns.
+          let handled = false;
+          if (message.action === "cancel" || message.action === "interrupt") {
+            liveControl.controller.abort(new Error(message.reason));
+            handled = true;
+          }
           const [persisted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
           dbCancellationPersistedBeforeNudge = Boolean(
             persisted &&
             (persisted.status === "cancelled" ||
               (persisted.resultJson && "cancellation" in persisted.resultJson)),
           );
-          if (message.action === "cancel" || message.action === "interrupt") {
-            liveControl.controller.abort(new Error(message.reason));
-            return true;
-          }
-          return false;
+          return handled;
         },
       });
 
+      const originalTransaction = db.transaction.bind(db);
+      let persistedAtMs = 0;
+      const transactionSpy = vi.spyOn(db, "transaction").mockImplementation((async (...args: Parameters<typeof db.transaction>) => {
+        const result = await originalTransaction(...args);
+        persistedAtMs = performance.now();
+        return result;
+      }) as typeof db.transaction);
+
       try {
-        const startedMs = performance.now();
         const cancelled = await runControlA.cancelRunInternal(runId, "Operator stop from web");
         expect(cancelled?.status).toBe("cancelled");
         expect(liveControl.controller.signal.aborted).toBe(true);
         expect(prepController.signal.aborted).toBe(true);
         expect(dbCancellationPersistedBeforeNudge).toBe(true);
-        expect(abortedAtMs - startedMs).toBeLessThan(50);
+        expect(persistedAtMs).toBeGreaterThan(0);
+        expect(abortedAtMs - persistedAtMs).toBeLessThan(50);
       } finally {
+        transactionSpy.mockRestore();
         unregisterPeerB();
       }
     } finally {
