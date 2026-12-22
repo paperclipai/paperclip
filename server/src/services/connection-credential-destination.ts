@@ -286,7 +286,7 @@ async function addressChanged(db: DestinationDb, connection: Connection): Promis
 const CONNECTOR_KEYS = ["strategy", "connectorProfile"];
 
 /** Every setting that decides, directly or through discovery, where a credential goes. */
-function addressSettings(config: Record<string, unknown>): Map<string, string> {
+function addressSettings(config: Record<string, unknown>, transport: string): Map<string, string> {
   const settings = new Map<string, string>();
   const add = (key: string, value: unknown) => {
     if (typeof value === "string" && value.trim()) settings.set(key, value);
@@ -294,21 +294,28 @@ function addressSettings(config: Record<string, unknown>): Map<string, string> {
   add("endpoint", originOf(config.url ?? config.endpoint ?? config.remoteUrl));
   for (const key of ["sourceTemplateKey", "connectionMethodKey"]) add(key, config[key]);
   const oauth = asRecord(config.oauth);
-  for (const key of OAUTH_ADDRESS_KEYS) add(`oauth.${key}`, originOf(oauth[key]));
+  for (const key of OAUTH_ADDRESS_KEYS) {
+    add(`oauth.${key}`, key === "tokenUrl" || key === "authorizationUrl" ? signInServer(transport, oauth[key]) : originOf(oauth[key]));
+  }
+  // A plugin connection's sign-in addresses are the ones the person entered, whole, as sign-in compares them.
+  if (transport === "plugin") {
+    const entered = asRecord(config.settings);
+    for (const key of ["authorizationUrl", "tokenUrl"]) add(`entered.${key}`, entered[key]);
+  }
   for (const key of CONNECTOR_KEYS) add(`oauth.${key}`, oauth[key]);
   for (const [key, value] of Object.entries(hostSettings(config))) settings.set(`setting.${key}`, value);
   for (const origin of credentialDestinations(config).broker ?? []) settings.set(`broker.${origin}`, origin);
   return settings;
 }
 
-function keepsAddress(existing: Settings, next: Settings): boolean {
-  const saved = addressSettings(existing.config);
-  const savedTransport = addressSettings(existing.transportConfig ?? {});
-  const config = addressSettings(next.config);
+function keepsAddress(existing: Settings & Pick<Connection, "transport">, next: Settings): boolean {
+  const saved = addressSettings(existing.config, existing.transport);
+  const savedTransport = addressSettings(existing.transportConfig ?? {}, existing.transport);
+  const config = addressSettings(next.config, existing.transport);
   // Removing a setting moves the connection too: sign-in would look the address up again.
   if ([...saved.keys()].some((key) => !config.has(key) && !key.startsWith("broker."))) return false;
   if ([...config].some(([key, value]) => saved.get(key) !== value)) return false;
-  return [...addressSettings(next.transportConfig ?? {})]
+  return [...addressSettings(next.transportConfig ?? {}, existing.transport)]
     .every(([key, value]) => saved.get(key) === value || savedTransport.get(key) === value);
 }
 

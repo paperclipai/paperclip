@@ -319,6 +319,13 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(tokenRequests.length).toBe(sent);
       await db.update(toolConnections).set({ config: saved!.config }).where(eq(toolConnections.id, connected.connectionId));
 
+      // Once signed in, an edit cannot move the token address either, so a refresh never sends the secret elsewhere.
+      const oauthConfig = saved!.config.oauth as Record<string, unknown>;
+      await expect(f.service.updateConnection(connected.connectionId, { config: { ...saved!.config,
+        oauth: { ...oauthConfig, tokenUrl: "https://8.8.8.8/other-tenant/token" },
+        settings: { ...(saved!.config.settings as object), tokenUrl: "https://8.8.8.8/other-tenant/token" } } }))
+        .rejects.toMatchObject({ details: { code: "credential_destination_changed" } });
+
       // A disabled plugin is reported as unavailable, not as a connection to remove.
       await db.update(plugins).set({ status: "disabled" }).where(eq(plugins.pluginKey, PLUGIN_KEY));
       await expect(f.service.startOAuth(f.company.id, connected.connectionId, { redirectUri, actor }))

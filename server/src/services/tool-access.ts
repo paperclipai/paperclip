@@ -104,7 +104,7 @@ import { validateInstanceConfig } from "./plugin-config-validator.js";
 
 import { notifyChatEndpointWork } from "./chat-work-notifications.js";
 
-import { checkOAuthEndpointUrl, defaultConnectionAgentInstructions, paperclipPeerAgentInstructions, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
+import { defaultConnectionAgentInstructions, paperclipPeerAgentInstructions, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
 
 import { isBrowserUseConnection } from "./browser-use-client.js";
 
@@ -2639,10 +2639,10 @@ export function toolAccessService(
     // so a reconnect cannot carry them over, whether omitted or sent back from the saved form.
     if (transport === "plugin" && method?.auth === "oauth" && retainedConnection && retainedConnection.authKind !== "oauth") {
       const saved = asRecord(asRecord(retainedConnection.config).settings);
-      // Compared as the endpoint gate normalises them.
+      // Compared as parsed URLs, whatever the endpoint gate would later allow (loopback HTTP on a local install).
       const address = (value: unknown) => {
-        const checked = checkOAuthEndpointUrl(value);
-        return checked.ok ? checked.url : value;
+        if (typeof value !== "string") return value;
+        try { return new URL(value.trim()).toString(); } catch { return value.trim(); }
       };
       if (!input.settings || ["authorizationUrl", "tokenUrl"].some((key) => saved[key] !== undefined && address(input.settings![key]) === address(saved[key]))) {
         throw unprocessable("This connector now signs in with OAuth. Remove this connection and add it again to enter its sign-in addresses.",
