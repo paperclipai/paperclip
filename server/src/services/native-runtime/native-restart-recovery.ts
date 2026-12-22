@@ -283,6 +283,38 @@ async function nativeExecutionStartedSince(tx: Pick<Db, "select">, runId: string
   return started !== undefined;
 }
 
+/**
+ * Whether the run cleanly reconciled its session (`session.reconciled`) after
+ * the previous recovery claim without a subsequent turn or session failure. A
+ * clean reattach ends that interruption even when the continued turn runs past
+ * `NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS` before emitting a completed item
+ * or tool event.
+ */
+async function cleanReattachSincePreviousClaim(
+  tx: Pick<Db, "select">,
+  runId: string,
+  recoveryHistory: ReadonlyArray<RecoveryClaimProgressEntry>,
+): Promise<boolean> {
+  const previous = previousRecoveryClaim(recoveryHistory);
+  if (previous === "none" || previous === "unrecorded") return false;
+  const [latest] = await tx
+    .select({ eventType: heartbeatRunEvents.eventType })
+    .from(heartbeatRunEvents)
+    .where(and(
+      eq(heartbeatRunEvents.runId, runId),
+      gt(heartbeatRunEvents.seq, previous.watermark),
+      inArray(heartbeatRunEvents.eventType, [
+        "session.reconciled",
+        "turn.failed",
+        "turn.cancelled",
+        "session.failed",
+      ]),
+    ))
+    .orderBy(desc(heartbeatRunEvents.seq))
+    .limit(1);
+  return latest?.eventType === "session.reconciled";
+}
+
 async function nativeRunEventWatermark(tx: Pick<Db, "select">, runId: string): Promise<number> {
   const [row] = await tx
     .select({ seq: sql<string | number | null>`max(${heartbeatRunEvents.seq})` })
@@ -2060,7 +2092,8 @@ export async function claimNativeRestartRecoveries(input: {
         ? { keepsAttempt: true, noProgressRestarts: previousNoProgressRestarts(row.coordinator.recoveryHistory) }
         : progressCredit;
       const resumeKeepsAttempt = restartCredit.keepsAttempt;
-      const interruptionProgressed = progressCredit.noProgressRestarts === 0;
+      const interruptionProgressed = progressCredit.noProgressRestarts === 0
+        || await cleanReattachSincePreviousClaim(tx, row.run.id, row.coordinator.recoveryHistory);
       const priorInterruptionStart = previousInterruptionStartedAt(row.coordinator.recoveryHistory);
       const interruptionStartedAt = !interruptionProgressed && priorInterruptionStart !== null
         ? priorInterruptionStart : now.getTime();
