@@ -390,8 +390,22 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async cancelDeferredWake({ companyId, wakeId, agentId, reason, now }) {
+      const [existing] = await tx
+        .select({ payload: agentWakeupRequests.payload })
+        .from(agentWakeupRequests)
+        .where(
+          and(
+            eq(agentWakeupRequests.id, wakeId),
+            eq(agentWakeupRequests.agentId, agentId),
+            eq(agentWakeupRequests.companyId, companyId),
+            eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+          ),
+        )
+        .limit(1);
+      if (!existing) return false;
+      const issueId = readNonEmptyString(parseObject(existing.payload).issueId);
       await notifyStrandedAgentStatus(tx, { companyId, agentId });
-      await notifyChatInboundWakeNotices(tx, { companyId });
+      await notifyChatInboundWakeNotices(tx, { companyId, ...(issueId ? { issueId } : {}) });
       const rows = await tx
         .update(agentWakeupRequests)
         .set({ status: "cancelled", finishedAt: now, error: reason, updatedAt: now })
@@ -424,8 +438,22 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async failDeferredWake({ companyId, wakeId, agentId, now }) {
+      const [existing] = await tx
+        .select({ payload: agentWakeupRequests.payload })
+        .from(agentWakeupRequests)
+        .where(
+          and(
+            eq(agentWakeupRequests.id, wakeId),
+            eq(agentWakeupRequests.agentId, agentId),
+            eq(agentWakeupRequests.companyId, companyId),
+            eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+          ),
+        )
+        .limit(1);
+      if (!existing) return false;
+      const issueId = readNonEmptyString(parseObject(existing.payload).issueId);
       await notifyStrandedAgentStatus(tx, { companyId, agentId });
-      await notifyChatInboundWakeNotices(tx, { companyId });
+      await notifyChatInboundWakeNotices(tx, { companyId, ...(issueId ? { issueId } : {}) });
       const rows = await tx
         .update(agentWakeupRequests)
         .set({
@@ -578,7 +606,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         : Boolean(await earlierDeclinedOutcomeReply(tx, { companyId, issueId, agentId: wake.agentId, payload: wake.payload }));
       if (!reported) return false;
       await notifyStrandedAgentStatus(tx, { companyId, agentId: wake.agentId });
-      await notifyChatInboundWakeNotices(tx, { companyId });
+      await notifyChatInboundWakeNotices(tx, { companyId, issueId });
       const rows = await tx.update(agentWakeupRequests)
         .set({ status: "skipped", finishedAt: now, error: ALREADY_REPORTED_WAKE_REASON, updatedAt: now })
         .where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.agentId, wake.agentId),
@@ -1210,13 +1238,13 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
 
     async mergeIntoExistingDeferredWake(input) {
       assertAdmissionCompany(admittedCompanyId, input.companyId);
-      if (input.manualUserWakeActorId) await notifyChatInboundWakeNotices(tx, { companyId: input.companyId });
       const [prior] = await tx.select().from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.existingDeferredWakeId),
         eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
       )).for("update");
       if (!prior) throw new Error("wake-queue: the deferred wake to merge into was not found for this company");
       const priorPayload = parseObject(prior.payload), issueId = readNonEmptyString(priorPayload.issueId);
+      if (input.manualUserWakeActorId) await notifyChatInboundWakeNotices(tx, { companyId: input.companyId, ...(issueId ? { issueId } : {}) });
       const previousComments = new Set(queuedCommentIdsFromWakePayload(priorPayload));
       const newComments = queuedCommentIdsFromWakePayload(input.mergedPayload).some(id => !previousComments.has(id));
       const newInteraction = readNonEmptyString(input.mergedPayload.interactionId);
