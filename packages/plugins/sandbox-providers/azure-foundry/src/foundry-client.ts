@@ -582,6 +582,12 @@ export function createFoundryClient(options: FoundryClientOptions) {
         { op: "exec", payload },
         { timeoutMs: timeoutMs ?? payload.timeoutMs, includeRestoreHint: true },
       ),
+    getSnapshotStatus: async (sessionId: string, timeoutMs = 5_000) =>
+      await invoke<{ state?: string }>(
+        sessionId,
+        { op: "snapshot_status" },
+        { timeoutMs },
+      ),
     triggerAsyncSnapshot: async (sessionId: string) => {
       if (!config.blobSnapshotEnabled || !config.blobContainerUrl) {
         return { ok: true, accepted: false };
@@ -604,15 +610,32 @@ export function createFoundryClient(options: FoundryClientOptions) {
     waitForSnapshotBeforeStop: async (
       sessionId: string,
       maxWaitMs = config.timeoutMs,
+      signal?: AbortSignal,
     ): Promise<FoundrySnapshotWaitResult> => {
       const deadline = Date.now() + maxWaitMs;
       let lastState: string | undefined;
       while (Date.now() < deadline) {
+        if (signal?.aborted) {
+          return {
+            ok: false,
+            completed: false,
+            timedOut: false,
+            state: "aborted",
+          };
+        }
         const statusResp = await invoke<{ state?: string }>(
           sessionId,
           { op: "snapshot_status" },
           { timeoutMs: Math.min(5_000, Math.max(250, maxWaitMs)) },
         );
+        if (signal?.aborted) {
+          return {
+            ok: false,
+            completed: false,
+            timedOut: false,
+            state: "aborted",
+          };
+        }
         const state = statusResp.result?.state;
         lastState = state;
         if (!state || (state !== "queued" && state !== "running")) {
@@ -625,7 +648,25 @@ export function createFoundryClient(options: FoundryClientOptions) {
         }
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
-        await new Promise((resolve) => setTimeout(resolve, Math.min(250, remaining)));
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+          }, Math.min(250, remaining));
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+      if (signal?.aborted) {
+        return {
+          ok: false,
+          completed: false,
+          timedOut: false,
+          state: "aborted",
+        };
       }
       return {
         ok: false,

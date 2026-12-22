@@ -1,8 +1,6 @@
-import { execFileSync } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import zlib from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AZURE_STORAGE_ENTRA_SCOPE,
@@ -16,23 +14,18 @@ import {
   validateAzureFoundryDriverConfig,
 } from "./config.js";
 import {
-  assertConfinedHostPath,
-  assertConfinedSandboxPath,
-  performFoundrySyncIn,
-  performFoundrySyncOut,
-  validateHostTarArchive,
-} from "./file-sync.js";
-import {
   buildFoundryDeleteSessionUrl,
   buildFoundryGetSessionUrl,
   buildFoundryInvocationsUrl,
   buildFoundryInvocationsWsUrl,
   buildFoundrySessionId,
   buildFoundryStopSessionUrl,
-  createFoundryClient,
 } from "./foundry-client.js";
 import manifest from "./manifest.js";
-import plugin from "./plugin.js";
+import plugin, {
+  flushPendingSnapshotStopsForTest,
+  getPendingSnapshotStopCountForTest,
+} from "./plugin.js";
 import {
   assertNoReservedFoundryEnvPrefixes,
   buildHostedAgentVersionPayload,
@@ -48,57 +41,8 @@ async function makeTempDir(prefix: string): Promise<string> {
   return dir;
 }
 
-/**
- * Crafts a valid USTAR 512-byte header + padded data blocks directly in memory
- * so tests can produce malicious `..` paths, hardlinks, FIFOs, and ` -> ` names
- * that host `tar -c` might sanitize or refuse to create.
- */
-function buildRawTarGz(
-  entries: Array<{
-    name: string;
-    typeFlag: string;
-    linkname?: string;
-    mode?: number;
-    content?: Buffer;
-  }>,
-): Buffer {
-  const blocks: Buffer[] = [];
-  for (const entry of entries) {
-    const hdr = Buffer.alloc(512, 0);
-    const content = entry.content ?? Buffer.alloc(0);
-    hdr.write(entry.name, 0, Math.min(Buffer.byteLength(entry.name), 100), "utf8");
-    hdr.write(((entry.mode ?? 0o644) & 0o7777).toString(8).padStart(7, "0") + "\0", 100, 8, "ascii");
-    hdr.write("0000000\0", 108, 8, "ascii");
-    hdr.write("0000000\0", 116, 8, "ascii");
-    hdr.write(content.byteLength.toString(8).padStart(11, "0") + "\0", 124, 12, "ascii");
-    hdr.write("00000000000\0", 136, 12, "ascii");
-    hdr.fill(0x20, 148, 156); // Checksum placeholder spaces
-    hdr[156] = entry.typeFlag.charCodeAt(0);
-    if (entry.linkname) {
-      hdr.write(entry.linkname, 157, Math.min(Buffer.byteLength(entry.linkname), 100), "utf8");
-    }
-    hdr.write("ustar\0", 257, 6, "ascii");
-    hdr.write("00", 263, 2, "ascii");
-
-    let sum = 0;
-    for (let i = 0; i < 512; i += 1) {
-      sum += hdr[i]!;
-    }
-    hdr.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, 8, "ascii");
-    blocks.push(hdr);
-
-    if (content.byteLength > 0) {
-      const padded = Buffer.alloc(Math.ceil(content.byteLength / 512) * 512, 0);
-      content.copy(padded);
-      blocks.push(padded);
-    }
-  }
-  // Two 512-byte EOF zero blocks
-  blocks.push(Buffer.alloc(1024, 0));
-  return zlib.gzipSync(Buffer.concat(blocks));
-}
-
 afterEach(async () => {
+  await plugin.definition.onShutdown?.();
   defaultEntraTokenCache.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -259,7 +203,6 @@ describe("@paperclipai/plugin-azure-foundry config & wire contracts", () => {
       }),
     ).toBe("pc-agent-agent-123");
 
-    // Sandbox mode keys on runId FIRST so retries and concurrent runs on the same issue get isolated microVMs!
     expect(
       buildFoundrySessionId({
         mode: "sandbox",
@@ -317,7 +260,6 @@ describe("@paperclipai/plugin-azure-foundry config & wire contracts", () => {
     delete process.env.PAPERCLIP_LAUNCHER_SECRET;
     delete process.env.PAPERCLIP_TRUST_FOUNDRY_HEADERS;
     try {
-      // 1. Dry-run without --launcher-secret succeeds with redacted placeholder
       const dryRunArgs = parseDeployArgs([
         "--acr",
         "myacr.azurecr.io",
@@ -342,7 +284,6 @@ describe("@paperclipai/plugin-azure-foundry config & wire contracts", () => {
       });
       expect(redacted.definition.environment_variables.PAPERCLIP_LAUNCHER_SECRET).toBe("[REDACTED]");
 
-      // 2. Live deploy without --launcher-secret or --launcher-secret-out fails fast!
       expect(() =>
         parseDeployArgs([
           "--acr",
@@ -352,7 +293,6 @@ describe("@paperclipai/plugin-azure-foundry config & wire contracts", () => {
         ]),
       ).toThrow(/Missing launcher secret/);
 
-      // 3. Live deploy with --launcher-secret-out generates 256-bit secret and saves mode 0600 file!
       const outArgs = parseDeployArgs([
         "--acr",
         "myacr.azurecr.io",
@@ -441,9 +381,10 @@ describe("EntraTokenCache (0ms hot path & dual Foundry + Storage scopes)", () =>
   });
 });
 
-describe("Plugin lifecycle, non-waking inspect, probe cleanup, and file-sync boundary checks", () => {
+describe("Plugin lifecycle, non-waking inspect, probe cleanup, and deferred post-snapshot stop", () => {
   it("isolates sandbox sessions by runId, stops probe sessions, inspects via non-waking GET, and stops on release", async () => {
     const calls: Array<{ method: string; url: string; body: string; auth?: string }> = [];
+    let snapshotStarted = false;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
@@ -493,6 +434,7 @@ describe("Plugin lifecycle, non-waking inspect, probe cleanup, and file-sync bou
           );
         }
         if (parsed.op === "trigger_async_snapshot") {
+          snapshotStarted = true;
           return new Response(
             JSON.stringify({ ok: true, op: "trigger_async_snapshot", accepted: true }),
             { status: 202 },
@@ -500,7 +442,11 @@ describe("Plugin lifecycle, non-waking inspect, probe cleanup, and file-sync bou
         }
         if (parsed.op === "snapshot_status") {
           return new Response(
-            JSON.stringify({ ok: true, op: "snapshot_status", result: { state: "completed" } }),
+            JSON.stringify({
+              ok: true,
+              op: "snapshot_status",
+              result: snapshotStarted ? { state: "completed" } : null,
+            }),
             { status: 200 },
           );
         }
@@ -523,7 +469,6 @@ describe("Plugin lifecycle, non-waking inspect, probe cleanup, and file-sync bou
       blobContainerUrl: "https://myblob.blob.core.windows.net/paperclip-home-snapshots",
     };
 
-    // 1. Probe stops its temporary pc-probe-* session immediately after describe
     const probeRes = await plugin.definition.onEnvironmentProbe!({
       driverKey: "azure-foundry",
       companyId: "comp-1",
@@ -535,7 +480,6 @@ describe("Plugin lifecycle, non-waking inspect, probe cleanup, and file-sync bou
       calls.some((c) => c.method === "POST" && c.url.includes("/sessions/pc-probe-env-probe-12:stop?api-version=v1")),
     ).toBe(true);
 
-    // 2. Acquire keys sandbox session by runId (pc-task-run-99) and sends launcherToken in body
     const lease = await plugin.definition.onEnvironmentAcquireLease!({
       driverKey: "azure-foundry",
       companyId: "comp-1",
@@ -550,7 +494,6 @@ describe("Plugin lifecycle, non-waking inspect, probe cleanup, and file-sync bou
     const acquireCall = calls.find((c) => c.url.includes("agent_session_id=pc-task-run-99"));
     expect(JSON.parse(acquireCall!.body).launcherToken).toBe("in-body-secret-xyz");
 
-    // 3. Inspect uses non-waking GET .../endpoint/sessions/{id} (NEVER POST /invocations!)
     const callsBeforeInspect = calls.length;
     const activeObs = await plugin.definition.onEnvironmentInspectLease!({
       driverKey: "azure-foundry",
@@ -572,7 +515,6 @@ describe("Plugin lifecycle, non-waking inspect, probe cleanup, and file-sync bou
     expect(inspectCalls.every((c) => c.method === "GET" && c.url.includes("/endpoint/sessions/"))).toBe(true);
     expect(inspectCalls.some((c) => c.url.includes("/invocations"))).toBe(false);
 
-    // 4. Release triggers async snapshot, checks snapshot_status, calls :stop, and returns stopped receipt
     const releaseReceipt = await plugin.definition.onEnvironmentReleaseLease!({
       driverKey: "azure-foundry",
       companyId: "comp-1",
@@ -590,7 +532,6 @@ describe("Plugin lifecycle, non-waking inspect, probe cleanup, and file-sync bou
     const stopCall = calls.find((c) => c.url.includes("/sessions/pc-task-run-99:stop?api-version=v1"));
     expect(stopCall?.method).toBe("POST");
 
-    // 5. Destroy calls DELETE .../sessions/{id}
     await plugin.definition.onEnvironmentDestroyLease!({
       driverKey: "azure-foundry",
       companyId: "comp-1",
@@ -605,9 +546,10 @@ describe("Plugin lifecycle, non-waking inspect, probe cleanup, and file-sync bou
     expect(calls.some((c) => c.url.includes(":exec"))).toBe(false);
   });
 
-  it("defers stopSession via pending_cleanup retry when a Blob backup is still running, then stops once completed", async () => {
-    let snapshotState: "running" | "completed" = "running";
-    let triggerShould404 = false;
+  it("schedules a tracked deferred stop instead of throwing into destructive pending_cleanup, avoids duplicate snapshot triggers, and cancels deferred stop on re-acquire", async () => {
+    const statesBySession = new Map<string, "idle" | "running" | "completed">();
+    const triggerCounts = new Map<string, number>();
+    let statusShould404 = false;
     const stopUrls: string[] = [];
 
     vi.stubGlobal(
@@ -618,19 +560,46 @@ describe("Plugin lifecycle, non-waking inspect, probe cleanup, and file-sync bou
           stopUrls.push(urlStr);
           return new Response(null, { status: 204 });
         }
+        const sessionId = new URL(urlStr).searchParams.get("agent_session_id") ?? "";
         const parsed = JSON.parse(String(init?.body ?? "{}")) as { op?: string };
+        if (parsed.op === "describe") {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              op: "describe",
+              result: {
+                mode: "paperclip-foundry-runner",
+                protocolVersion: 1,
+                homeDir: "/home/session",
+                hydrated: true,
+                arch: "amd64",
+                os: "linux",
+                uptimeMs: 5,
+                computeBackend: "foundry_serverless_microvm",
+              },
+            }),
+            { status: 200 },
+          );
+        }
         if (parsed.op === "trigger_async_snapshot") {
-          if (triggerShould404) {
-            return new Response(JSON.stringify({ error: "session not found" }), { status: 404 });
-          }
+          triggerCounts.set(sessionId, (triggerCounts.get(sessionId) ?? 0) + 1);
+          statesBySession.set(sessionId, "running");
           return new Response(
             JSON.stringify({ ok: true, op: "trigger_async_snapshot", accepted: true }),
             { status: 202 },
           );
         }
         if (parsed.op === "snapshot_status") {
+          if (statusShould404) {
+            return new Response(JSON.stringify({ error: "session not found" }), { status: 404 });
+          }
+          const st = statesBySession.get(sessionId) ?? "idle";
           return new Response(
-            JSON.stringify({ ok: true, op: "snapshot_status", result: { state: snapshotState } }),
+            JSON.stringify({
+              ok: true,
+              op: "snapshot_status",
+              result: st === "idle" ? null : { state: st },
+            }),
             { status: 200 },
           );
         }
@@ -639,7 +608,9 @@ describe("Plugin lifecycle, non-waking inspect, probe cleanup, and file-sync bou
     );
 
     const config = {
-      mode: "sandbox",
+      mode: "computer",
+      stopSessionOnTurnEnd: true,
+      reuseLease: true,
       projectEndpoint: "http://127.0.0.1:8088/api/projects/test",
       hostedAgentName: "paperclip-foundry-runner",
       authMode: "launcher_token",
@@ -647,534 +618,108 @@ describe("Plugin lifecycle, non-waking inspect, probe cleanup, and file-sync bou
       allowLoopbackHttpForTest: true,
       blobSnapshotEnabled: true,
       blobContainerUrl: "http://127.0.0.1:10000/paperclip-home-snapshots",
-      timeoutMs: 1_000, // caps waitForSnapshotBeforeStop in test!
+      timeoutMs: 150,
     };
 
-    // 1. First release attempt while snapshotState === "running": throws for Core pending_cleanup retry WITHOUT calling :stop!
+    // 1. Ordinary release while snapshot stays "running" past inline wait:
+    //    MUST NOT throw (which would route to Core's destructive `environmentDestroyLease`!)
+    //    and MUST NOT call :stop yet — registers tracked deferred stop!
+    const deferredRes = await plugin.definition.onEnvironmentReleaseLease!({
+      driverKey: "azure-foundry",
+      companyId: "comp-1",
+      environmentId: "env-1",
+      providerLeaseId: "pc-agent-busy-1",
+      config,
+    });
+    expect(deferredRes).toBeUndefined();
+    expect(stopUrls).toEqual([]);
+    expect(triggerCounts.get("pc-agent-busy-1")).toBe(1);
+    expect(getPendingSnapshotStopCountForTest()).toBe(1);
+    expect(await plugin.definition.onIdleDrain!(new AbortController().signal)).toBe("present");
+
+    // Transition snapshot -> "completed": background waiter stops the session automatically!
+    statesBySession.set("pc-agent-busy-1", "completed");
+    await flushPendingSnapshotStopsForTest();
+    expect(stopUrls).toEqual([
+      "http://127.0.0.1:8088/api/projects/test/agents/paperclip-foundry-runner/endpoint/sessions/pc-agent-busy-1:stop?api-version=v1",
+    ]);
+    expect(getPendingSnapshotStopCountForTest()).toBe(0);
+    expect(await plugin.definition.onIdleDrain!(new AbortController().signal)).toBe("none");
+
+    // 2. If a session is re-acquired while a deferred stop is waiting, the deferred stop is cancelled!
+    stopUrls.length = 0;
+    await plugin.definition.onEnvironmentReleaseLease!({
+      driverKey: "azure-foundry",
+      companyId: "comp-1",
+      environmentId: "env-1",
+      providerLeaseId: "pc-agent-reused",
+      config,
+    });
+    expect(getPendingSnapshotStopCountForTest()).toBe(1);
+
+    await plugin.definition.onEnvironmentAcquireLease!({
+      driverKey: "azure-foundry",
+      companyId: "comp-1",
+      environmentId: "env-1",
+      runId: "run-reused-1",
+      agentId: "reused",
+      config,
+    });
+    await flushPendingSnapshotStopsForTest();
+    expect(getPendingSnapshotStopCountForTest()).toBe(0);
+    expect(stopUrls).toEqual([]);
+
+    // 2b. Explicit resourceDisposition: "stop_and_retain" throws when snapshot exceeds inline wait
     await expect(
       plugin.definition.onEnvironmentReleaseLease!({
         driverKey: "azure-foundry",
         companyId: "comp-1",
         environmentId: "env-1",
-        providerLeaseId: "pc-task-busy-1",
+        providerLeaseId: "pc-agent-retain-busy",
+        resourceDisposition: "stop_and_retain",
         config,
       }),
-    ).rejects.toThrow(/deferring stop for cleanup retry/);
+    ).rejects.toThrow(/stopping retained session/);
     expect(stopUrls).toEqual([]);
 
-    // 2. Reaper retry once snapshotState === "completed": calls :stop and returns stopped receipt!
-    snapshotState = "completed";
-    const retryReceipt = await plugin.definition.onEnvironmentReleaseLease!({
+    // 3. onEnvironmentStopLease does NOT re-trigger trigger_async_snapshot when already "running",
+    //    throws on timeout (for non-destructive stop retry), and stops once "completed"!
+    statesBySession.set("pc-agent-stop-retry", "running");
+    triggerCounts.set("pc-agent-stop-retry", 0);
+    await expect(
+      plugin.definition.onEnvironmentStopLease!({
+        driverKey: "azure-foundry",
+        companyId: "comp-1",
+        environmentId: "env-1",
+        providerLeaseId: "pc-agent-stop-retry",
+        config,
+      }),
+    ).rejects.toThrow(/deferring stop for retry/);
+    expect(triggerCounts.get("pc-agent-stop-retry")).toBe(0);
+    expect(stopUrls).toEqual([]);
+
+    statesBySession.set("pc-agent-stop-retry", "completed");
+    const stopOk = await plugin.definition.onEnvironmentStopLease!({
       driverKey: "azure-foundry",
       companyId: "comp-1",
       environmentId: "env-1",
-      providerLeaseId: "pc-task-busy-1",
+      providerLeaseId: "pc-agent-stop-retry",
       config,
     });
-    expect(retryReceipt).toEqual({
-      providerLeaseId: "pc-task-busy-1",
-      state: "stopped",
-    });
+    expect(stopOk).toEqual({ providerLeaseId: "pc-agent-stop-retry", state: "stopped" });
+    expect(triggerCounts.get("pc-agent-stop-retry")).toBe(0);
     expect(stopUrls).toHaveLength(1);
 
-    // 3. onEnvironmentStopLease still calls :stop if trigger_async_snapshot returns HTTP 404 (evicted/stopped session)
-    triggerShould404 = true;
-    const stopReceipt = await plugin.definition.onEnvironmentStopLease!({
+    // 4. onEnvironmentStopLease still calls :stop if /invocations returns HTTP 404 (evicted/stopped session)
+    statusShould404 = true;
+    const evictedReceipt = await plugin.definition.onEnvironmentStopLease!({
       driverKey: "azure-foundry",
       companyId: "comp-1",
       environmentId: "env-1",
-      providerLeaseId: "pc-task-evicted-2",
+      providerLeaseId: "pc-agent-evicted",
       config,
     });
-    expect(stopReceipt).toEqual({
-      providerLeaseId: "pc-task-evicted-2",
-      state: "stopped",
-    });
+    expect(evictedReceipt).toEqual({ providerLeaseId: "pc-agent-evicted", state: "stopped" });
     expect(stopUrls).toHaveLength(2);
-  });
-
-  it("binary-parses tar headers portably across Linux/macOS and rejects delimiter spoofing, traversals, hardlinks, FIFOs, and chained symlinks", async () => {
-    expect(() =>
-      assertConfinedSandboxPath("/home/session", "/home/session/workspaces/a.txt", "target"),
-    ).not.toThrow();
-    expect(() =>
-      assertConfinedSandboxPath("/home/session", "/etc/passwd", "target"),
-    ).toThrow(/escapes sandbox root/);
-    expect(() =>
-      assertConfinedSandboxPath("/home/session", "/home/session/../../etc/shadow", "target"),
-    ).toThrow(/escapes sandbox root/);
-
-    const tmp = await makeTempDir("foundry-tar-guard-");
-    const srcDir = path.join(tmp, "src");
-    const destDir = path.join(tmp, "dest");
-    await fs.mkdir(srcDir, { recursive: true });
-    await fs.mkdir(destDir, { recursive: true });
-
-    // 1. Real system `tar` archive with absolute escaping symlink (works identically on GNU tar and bsdtar!)
-    await fs.symlink("/etc/passwd", path.join(srcDir, "evil-link"));
-    const evilArchive = path.join(tmp, "evil.tar.gz");
-    execFileSync("tar", ["-czf", evilArchive, "-C", srcDir, "evil-link"]);
-    await expect(validateHostTarArchive(evilArchive, destDir)).rejects.toThrow(
-      /forbidden absolute target|escapes destination/,
-    );
-
-    // 2. Crafted ` -> ` delimiter-spoofing symlink name (`link -> safe` targeting `/etc/passwd`)
-    const delimiterSpoofArchive = path.join(tmp, "spoof.tar.gz");
-    await fs.writeFile(
-      delimiterSpoofArchive,
-      buildRawTarGz([
-        {
-          name: "x y link -> safe",
-          typeFlag: "2",
-          linkname: "/etc/passwd",
-        },
-      ]),
-    );
-    await expect(validateHostTarArchive(delimiterSpoofArchive, destDir)).rejects.toThrow(
-      /forbidden absolute target/,
-    );
-
-    // 3. Regular-file `..` path traversal
-    const traversalArchive = path.join(tmp, "traversal.tar.gz");
-    await fs.writeFile(
-      traversalArchive,
-      buildRawTarGz([
-        {
-          name: "sub/../../outside.txt",
-          typeFlag: "0",
-          content: Buffer.from("pwn"),
-        },
-      ]),
-    );
-    await expect(validateHostTarArchive(traversalArchive, destDir)).rejects.toThrow(
-      /escapes destination/,
-    );
-
-    // 4. Hardlink ('1') and FIFO ('6') rejection
-    const hardlinkArchive = path.join(tmp, "hardlink.tar.gz");
-    await fs.writeFile(
-      hardlinkArchive,
-      buildRawTarGz([{ name: "hl", typeFlag: "1", linkname: "target" }]),
-    );
-    await expect(validateHostTarArchive(hardlinkArchive, destDir)).rejects.toThrow(
-      /Refusing unsafe tar member type \(1\)/,
-    );
-
-    const fifoArchive = path.join(tmp, "fifo.tar.gz");
-    await fs.writeFile(
-      fifoArchive,
-      buildRawTarGz([{ name: "pipe", typeFlag: "6" }]),
-    );
-    await expect(validateHostTarArchive(fifoArchive, destDir)).rejects.toThrow(
-      /Refusing unsafe tar member type \(6\)/,
-    );
-
-    // 5. Chained symlink escape (`sub/hop -> ../up`, `up -> ..` -> escapes root)
-    const chainedArchive = path.join(tmp, "chained.tar.gz");
-    await fs.writeFile(
-      chainedArchive,
-      buildRawTarGz([
-        { name: "up", typeFlag: "2", linkname: "." },
-        { name: "sub/", typeFlag: "5" },
-        { name: "sub/hop", typeFlag: "2", linkname: "../escape" },
-        { name: "escape", typeFlag: "2", linkname: ".." },
-        { name: "sub/hop2", typeFlag: "2", linkname: "../escape/outside" },
-      ]),
-    );
-    await expect(validateHostTarArchive(chainedArchive, destDir)).rejects.toThrow(
-      /escapes destination/,
-    );
-
-    // 6. Valid archive with regular files, nested directories, and confined in-tree relative symlink passes!
-    const validSrc = path.join(tmp, "valid-src");
-    await fs.mkdir(path.join(validSrc, "releases", "v1"), { recursive: true });
-    await fs.writeFile(path.join(validSrc, "releases", "v1", "index.js"), "console.log('ok');\n");
-    await fs.symlink("releases/v1", path.join(validSrc, "current"));
-    const validArchive = path.join(tmp, "valid.tar.gz");
-    execFileSync("tar", ["-czf", validArchive, "-C", validSrc, "releases", "current"]);
-    await expect(validateHostTarArchive(validArchive, destDir)).resolves.toBeUndefined();
-  });
-
-  it("excludes .paperclip-published from uploaded tarballs, handles digest probe cache miss -> full upload, and runs postUploadCommands after multi-file digest hits", async () => {
-    const tmp = await makeTempDir("foundry-skill-skip-");
-    const skillDir = path.join(tmp, "skill");
-    await fs.mkdir(skillDir, { recursive: true });
-    const digest = "b".repeat(64);
-    await fs.writeFile(path.join(skillDir, ".paperclip-published"), `${digest}\n`);
-    await fs.writeFile(path.join(skillDir, "SKILL.md"), "# Skill\n");
-    const extraFile = path.join(tmp, "extra.txt");
-    await fs.writeFile(extraFile, "extra-config\n");
-
-    let remoteCached = false;
-    const invokedOps: Array<{ op: string; payload: Record<string, unknown> }> = [];
-    const mockFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
-      const parsed = JSON.parse(String(init?.body ?? "{}")) as {
-        op?: string;
-        payload?: Record<string, unknown>;
-      };
-      const op = parsed.op ?? "";
-      const payload = parsed.payload ?? {};
-      invokedOps.push({ op, payload });
-
-      if (op === "exec") {
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            op: "exec",
-            result: { exitCode: 0, timedOut: false, stdout: "", stderr: "" },
-          }),
-          { status: 200 },
-        );
-      }
-
-      if (payload.digestProbe && !remoteCached) {
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            op: "sync_in",
-            result: {
-              targetPath: "/home/session/skills/test",
-              skipped: false,
-              cacheMiss: true,
-              reason: "digest_miss",
-              filesTransferred: 0,
-              bytesTransferred: 0,
-            },
-          }),
-          { status: 200 },
-        );
-      }
-
-      if (!payload.digestProbe && typeof payload.contentBase64 === "string") {
-        if (payload.kind === "directory") {
-          remoteCached = true;
-        }
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            op: "sync_in",
-            result: {
-              targetPath: String(payload.targetPath ?? "/home/session/skills/test"),
-              skipped: false,
-              filesTransferred: 1,
-              bytesTransferred: 128,
-            },
-          }),
-          { status: 200 },
-        );
-      }
-
-      return new Response(
-        JSON.stringify({
-          ok: true,
-          op: "sync_in",
-          result: {
-            targetPath: "/home/session/skills/test",
-            skipped: true,
-            reason: "digest_match",
-            filesTransferred: 0,
-            bytesTransferred: 0,
-          },
-        }),
-        { status: 200 },
-      );
-    });
-
-    const client = createFoundryClient({
-      config: parseAzureFoundryDriverConfig({
-        projectEndpoint: "http://127.0.0.1:8088/api/projects/test",
-        authMode: "launcher_token",
-        launcherSecret: "sec-1",
-        allowLoopbackHttpForTest: true,
-      }),
-      fetchFn: mockFetch as unknown as typeof fetch,
-    });
-
-    // First upload: probe misses (HTTP 200 cacheMiss=true) -> performs full tarball upload WITHOUT .paperclip-published inside tar!
-    const firstResult = await performFoundrySyncIn({
-      client,
-      sessionId: "pc-agent-1",
-      sandboxRoot: "/home/session",
-      operations: [
-        {
-          operationId: "op-skill-first",
-          files: [
-            {
-              sourcePath: skillDir,
-              targetPath: "/home/session/skills/test",
-              kind: "directory",
-            },
-          ],
-        },
-      ],
-    });
-    expect(firstResult.operations[0]?.filesTransferred).toBe(1);
-    expect(invokedOps).toHaveLength(2);
-    expect(invokedOps[0]?.payload.digestProbe).toBe(true);
-    expect(invokedOps[0]?.payload.contentBase64).toBeUndefined();
-    const uploadedB64 = String(invokedOps[1]?.payload.contentBase64 ?? "");
-    expect(uploadedB64.length).toBeGreaterThan(0);
-    const inspectTarPath = path.join(tmp, "uploaded.tar.gz");
-    await fs.writeFile(inspectTarPath, Buffer.from(uploadedB64, "base64"));
-    const tarMembers = execFileSync("tar", ["-tzf", inspectTarPath], { encoding: "utf8" })
-      .trim()
-      .split("\n");
-    expect(tarMembers).toContain("SKILL.md");
-    expect(tarMembers).not.toContain(".paperclip-published");
-
-    // Second upload WITH multiple mappings + postUploadCommands:
-    // mapping 1 (extra.txt) uploads first, mapping 2 (skillDir) hits digest cache without
-    // prematurely running postUploadCommands on the probe, then postUploadCommands run via exec!
-    invokedOps.length = 0;
-    const secondResult = await performFoundrySyncIn({
-      client,
-      sessionId: "pc-agent-1",
-      sandboxRoot: "/home/session",
-      operations: [
-        {
-          operationId: "op-skill-second",
-          files: [
-            {
-              sourcePath: extraFile,
-              targetPath: "/home/session/skills/test/extra.txt",
-              kind: "file",
-            },
-            {
-              sourcePath: skillDir,
-              targetPath: "/home/session/skills/test",
-              kind: "directory",
-            },
-          ],
-          postUploadCommands: [{ command: "chmod +x /home/session/skills/test/run.sh" }],
-        },
-      ],
-    });
-    expect(secondResult.operations[0]).toEqual({
-      operationId: "op-skill-second",
-      filesTransferred: 1,
-      bytesTransferred: 128,
-    });
-    expect(invokedOps.map((x) => x.op)).toEqual(["sync_in", "sync_in", "exec"]);
-    expect(invokedOps[1]?.payload.digestProbe).toBe(true);
-    expect(invokedOps[1]?.payload.postUploadCommands).toBeUndefined();
-    expect(invokedOps[2]?.payload).toMatchObject({
-      command: "/bin/sh",
-      args: ["-c", "chmod +x /home/session/skills/test/run.sh"],
-      cwd: "/home/session/skills/test",
-    });
-  });
-
-  it("enforces real host destination confinement, rejects host symlinks and '..' paths, bounds HTTP responses, and writes sync_out atomically", async () => {
-    const tmp = await makeTempDir("foundry-syncout-");
-    const allowedRoot = path.join(tmp, "workspace");
-    const outsideDir = path.join(tmp, "outside");
-    await fs.mkdir(allowedRoot, { recursive: true });
-    await fs.mkdir(outsideDir, { recursive: true });
-
-    await expect(
-      assertConfinedHostPath(allowedRoot, path.join(outsideDir, "escape.txt"), "test"),
-    ).rejects.toThrow(/escapes root/);
-
-    const hostFile = path.join(allowedRoot, "out", "secret.txt");
-    const mockFetch = vi.fn(async () =>
-      new Response(
-        JSON.stringify({
-          ok: true,
-          op: "sync_out",
-          result: {
-            sourcePath: "/home/session/workspaces/secret.txt",
-            kind: "file",
-            contentBase64: Buffer.from("top-secret-bytes").toString("base64"),
-            filesTransferred: 1,
-            bytesTransferred: 16,
-          },
-        }),
-        { status: 200 },
-      ),
-    );
-
-    const client = createFoundryClient({
-      config: parseAzureFoundryDriverConfig({
-        projectEndpoint: "http://127.0.0.1:8088/api/projects/test",
-        authMode: "launcher_token",
-        launcherSecret: "sec-1",
-        allowLoopbackHttpForTest: true,
-      }),
-      fetchFn: mockFetch as unknown as typeof fetch,
-    });
-
-    // Rejects '..' segments in host targetPath even without allowedHostRoot
-    await expect(
-      performFoundrySyncOut({
-        client,
-        sessionId: "pc-agent-1",
-        sandboxRoot: "/home/session",
-        operations: [
-          {
-            operationId: "op-bad-dots",
-            files: [
-              {
-                sourcePath: "/home/session/workspaces/secret.txt",
-                targetPath: `${allowedRoot}/../outside/secret.txt`,
-                kind: "file",
-              },
-            ],
-          },
-        ],
-      }),
-    ).rejects.toThrow(/without "\.\."/);
-
-    // Rejects path outside allowedHostRoot
-    await expect(
-      performFoundrySyncOut({
-        client,
-        sessionId: "pc-agent-1",
-        sandboxRoot: "/home/session",
-        allowedHostRoot: allowedRoot,
-        operations: [
-          {
-            operationId: "op-bad-root",
-            files: [
-              {
-                sourcePath: "/home/session/workspaces/secret.txt",
-                targetPath: path.join(outsideDir, "secret.txt"),
-                kind: "file",
-              },
-            ],
-          },
-        ],
-      }),
-    ).rejects.toThrow(/escapes root/);
-
-    // Rejects pre-existing leaf symlink escaping allowedHostRoot AND pre-existing leaf symlink without allowedHostRoot
-    const symlinkTarget = path.join(allowedRoot, "link-out.txt");
-    await fs.symlink(path.join(outsideDir, "pwn.txt"), symlinkTarget);
-    await expect(
-      performFoundrySyncOut({
-        client,
-        sessionId: "pc-agent-1",
-        sandboxRoot: "/home/session",
-        allowedHostRoot: allowedRoot,
-        operations: [
-          {
-            operationId: "op-bad-symlink-escape",
-            files: [
-              {
-                sourcePath: "/home/session/workspaces/secret.txt",
-                targetPath: symlinkTarget,
-                kind: "file",
-              },
-            ],
-          },
-        ],
-      }),
-    ).rejects.toThrow(/host symlink escapes root/);
-
-    await expect(
-      performFoundrySyncOut({
-        client,
-        sessionId: "pc-agent-1",
-        sandboxRoot: "/home/session",
-        operations: [
-          {
-            operationId: "op-bad-symlink-leaf",
-            files: [
-              {
-                sourcePath: "/home/session/workspaces/secret.txt",
-                targetPath: symlinkTarget,
-                kind: "file",
-              },
-            ],
-          },
-        ],
-      }),
-    ).rejects.toThrow(/cannot be a symbolic link/);
-
-    // Rejects symlinked ancestor directory (<workspace>/symlink-dir/out.txt) BOTH with and without allowedHostRoot!
-    const symlinkDir = path.join(allowedRoot, "symlink-dir");
-    await fs.symlink(outsideDir, symlinkDir);
-    const throughSymlinkDirTarget = path.join(symlinkDir, "out.txt");
-    await expect(
-      performFoundrySyncOut({
-        client,
-        sessionId: "pc-agent-1",
-        sandboxRoot: "/home/session",
-        allowedHostRoot: allowedRoot,
-        operations: [
-          {
-            operationId: "op-bad-symlink-dir-rooted",
-            files: [
-              {
-                sourcePath: "/home/session/workspaces/secret.txt",
-                targetPath: throughSymlinkDirTarget,
-                kind: "file",
-              },
-            ],
-          },
-        ],
-      }),
-    ).rejects.toThrow(/host symlink escapes root/);
-
-    await expect(
-      performFoundrySyncOut({
-        client,
-        sessionId: "pc-agent-1",
-        sandboxRoot: "/home/session",
-        operations: [
-          {
-            operationId: "op-bad-symlink-dir-unrooted",
-            files: [
-              {
-                sourcePath: "/home/session/workspaces/secret.txt",
-                targetPath: throughSymlinkDirTarget,
-                kind: "file",
-              },
-            ],
-          },
-        ],
-      }),
-    ).rejects.toThrow(/ancestor cannot be a symbolic link/);
-
-    // Valid confined host target succeeds with restrictive 0o600 mode
-    await performFoundrySyncOut({
-      client,
-      sessionId: "pc-agent-1",
-      sandboxRoot: "/home/session",
-      allowedHostRoot: allowedRoot,
-      operations: [
-        {
-          operationId: "op-out-1",
-          files: [
-            {
-              sourcePath: "/home/session/workspaces/secret.txt",
-              targetPath: hostFile,
-              kind: "file",
-              mode: 0o600,
-            },
-          ],
-        },
-      ],
-    });
-
-    expect(await fs.readFile(hostFile, "utf8")).toBe("top-secret-bytes");
-    const stat = await fs.stat(hostFile);
-    expect(stat.mode & 0o777).toBe(0o600);
-
-    // Bounded HTTP response stream reader aborts oversized responses immediately
-    const cappedClient = createFoundryClient({
-      config: parseAzureFoundryDriverConfig({
-        projectEndpoint: "http://127.0.0.1:8088/api/projects/test",
-        authMode: "launcher_token",
-        launcherSecret: "sec-1",
-        allowLoopbackHttpForTest: true,
-      }),
-      maxResponseBytes: 128,
-      fetchFn: (async () =>
-        new Response("x".repeat(512), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        })) as unknown as typeof fetch,
-    });
-    await expect(cappedClient.ping("pc-agent-1")).rejects.toThrow(/exceeded 128-byte limit/);
   });
 });

@@ -1,5 +1,9 @@
 export { default as manifest } from "./manifest.js";
-export { default } from "./plugin.js";
+export {
+  default,
+  flushPendingSnapshotStopsForTest,
+  getPendingSnapshotStopCountForTest,
+} from "./plugin.js";
 export {
   ALLOWED_ENTRA_TOKEN_HOSTS,
   describeComputeTopology,

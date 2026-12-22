@@ -6,7 +6,6 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,7 +13,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,14 +22,7 @@ import (
 	"time"
 )
 
-const (
-	hydratedMarkerFilename       = ".paperclip-hydrated"
-	blobMetadataTimeout          = 60 * time.Second
-	blobBlockRequestTimeout      = 10 * time.Minute
-	defaultSinglePutBlobLimit    = 64 * 1024 * 1024
-	defaultBlockBlobChunkSize    = 32 * 1024 * 1024
-	responseHeaderReceiveTimeout = 60 * time.Second
-)
+const hydratedMarkerFilename = ".paperclip-hydrated"
 
 // SnapshotManifest is stored alongside the compressed $HOME archive in Azure Blob Storage.
 type SnapshotManifest struct {
@@ -89,6 +80,7 @@ type Snapshotter struct {
 	httpClient              *http.Client
 	singlePutBlobLimitBytes int64
 	blockBlobChunkBytes     int64
+	blobReadIdleTimeout     time.Duration
 
 	mu           sync.Mutex
 	hydrateMu    sync.Mutex
@@ -106,7 +98,7 @@ func NewSnapshotter(homeDir string) *Snapshotter {
 		homeDir: homeDir,
 		httpClient: &http.Client{
 			// Do not set a fixed client-wide Timeout that aborts multi-GiB streaming
-			// transfers; bound response headers via Transport and per-chunk contexts.
+			// transfers; bound response headers via Transport, per-chunk contexts, and idle readers.
 			Timeout: 0,
 			Transport: &http.Transport{
 				Proxy:                 http.ProxyFromEnvironment,
@@ -116,6 +108,7 @@ func NewSnapshotter(homeDir string) *Snapshotter {
 		},
 		singlePutBlobLimitBytes: defaultSinglePutBlobLimit,
 		blockBlobChunkBytes:     defaultBlockBlobChunkSize,
+		blobReadIdleTimeout:     defaultBlobReadIdleTimeout,
 	}
 }
 
@@ -262,38 +255,6 @@ func (s *Snapshotter) runSnapshotWorker(initialJob *SnapshotJobStatus, initialRe
 		s.mu.Unlock()
 		return
 	}
-}
-
-func (s *Snapshotter) fetchManifest(
-	ctx context.Context,
-	blobContainerURL string,
-	sessionID string,
-	sasToken string,
-	bearerToken string,
-) (*SnapshotManifest, int, error) {
-	manifestKey := sessionID + "/manifest.json"
-	manifestURL, err := buildBlobObjectURL(blobContainerURL, manifestKey, sasToken)
-	if err != nil {
-		return nil, 0, err
-	}
-	metaCtx, cancel := context.WithTimeout(ctx, blobMetadataTimeout)
-	defer cancel()
-
-	manifestBytes, status, err := s.getBlobBytes(metaCtx, manifestURL, bearerToken)
-	if err != nil {
-		return nil, status, err
-	}
-	if status == http.StatusNotFound {
-		return nil, status, nil
-	}
-	if status < 200 || status >= 300 {
-		return nil, status, fmt.Errorf("snapshot manifest fetch returned HTTP %d", status)
-	}
-	var manifest SnapshotManifest
-	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
-		return nil, status, fmt.Errorf("parse snapshot manifest: %w", err)
-	}
-	return &manifest, status, nil
 }
 
 func (s *Snapshotter) executeSnapshot(ctx context.Context, sessionID string, req SnapshotRequest) (*SnapshotManifest, error) {
@@ -575,18 +536,9 @@ func extractHomeTar(r io.Reader, homeDir string) error {
 			if hdr.Size < 0 {
 				return fmt.Errorf("negative tar entry size for %q", hdr.Name)
 			}
-			if st, lerr := os.Lstat(target); lerr == nil {
-				if st.IsDir() {
-					if err := os.RemoveAll(target); err != nil {
-						return err
-					}
-				} else if err := os.Remove(target); err != nil {
-					return err
-				}
-			} else if !os.IsNotExist(lerr) {
-				return lerr
+			if err := removeExistingTarget(target); err != nil {
+				return err
 			}
-
 			fileMode := os.FileMode(hdr.Mode & 0o777)
 			if fileMode == 0 {
 				fileMode = 0o644
@@ -618,16 +570,8 @@ func extractHomeTar(r io.Reader, homeDir string) error {
 			if hdr.Linkname == "" {
 				return fmt.Errorf("empty symlink target for %q", hdr.Name)
 			}
-			if st, lerr := os.Lstat(target); lerr == nil {
-				if st.IsDir() {
-					if err := os.RemoveAll(target); err != nil {
-						return err
-					}
-				} else if err := os.Remove(target); err != nil {
-					return err
-				}
-			} else if !os.IsNotExist(lerr) {
-				return lerr
+			if err := removeExistingTarget(target); err != nil {
+				return err
 			}
 			if err := os.Symlink(hdr.Linkname, target); err != nil {
 				return err
@@ -649,16 +593,8 @@ func extractHomeTar(r io.Reader, homeDir string) error {
 			if !srcStat.Mode().IsRegular() {
 				return fmt.Errorf("hardlink source %q is not a regular file", hdr.Linkname)
 			}
-			if st, lerr := os.Lstat(target); lerr == nil {
-				if st.IsDir() {
-					if err := os.RemoveAll(target); err != nil {
-						return err
-					}
-				} else if err := os.Remove(target); err != nil {
-					return err
-				}
-			} else if !os.IsNotExist(lerr) {
-				return lerr
+			if err := removeExistingTarget(target); err != nil {
+				return err
 			}
 			if err := os.Link(linkSrc, target); err != nil {
 				return err
@@ -671,6 +607,20 @@ func extractHomeTar(r io.Reader, homeDir string) error {
 			// Ignore PAX/GNU metadata records already consumed by tar.Reader.
 		}
 	}
+}
+
+func removeExistingTarget(target string) error {
+	st, lerr := os.Lstat(target)
+	if os.IsNotExist(lerr) {
+		return nil
+	}
+	if lerr != nil {
+		return lerr
+	}
+	if st.IsDir() {
+		return os.RemoveAll(target)
+	}
+	return os.Remove(target)
 }
 
 func extractHomeArchiveFile(ctx context.Context, archivePath, codec, homeDir string) error {
@@ -718,7 +668,6 @@ func extractHomeArchiveFile(ctx context.Context, archivePath, codec, homeDir str
 // attempt to download, verify, and extract the saved >30d snapshot.
 func (s *Snapshotter) EnsureHydrated(ctx context.Context, restoreReq *RestoreRequest) (HydrationResult, error) {
 	markerPath := filepath.Join(s.homeDir, hydratedMarkerFilename)
-	// Fast path: lock-free stat check.
 	if _, err := os.Stat(markerPath); err == nil {
 		return HydrationResult{Hydrated: true, Source: "already_hydrated", DurationMs: 0}, nil
 	}
@@ -746,7 +695,6 @@ func (s *Snapshotter) EnsureHydrated(ctx context.Context, restoreReq *RestoreReq
 		return HydrationResult{}, fmt.Errorf("fetch snapshot manifest: %w", err)
 	}
 	if status == http.StatusNotFound || manifest == nil {
-		// Brand new session with no prior snapshot — mark hydrated so future turns pay 0ms.
 		_ = writeHydratedMarker(markerPath, "fresh")
 		return HydrationResult{
 			Hydrated:   true,
@@ -809,277 +757,6 @@ func (s *Snapshotter) EnsureHydrated(ctx context.Context, restoreReq *RestoreReq
 func (s *Snapshotter) IsHydrated() bool {
 	_, err := os.Stat(filepath.Join(s.homeDir, hydratedMarkerFilename))
 	return err == nil
-}
-
-func appendQueryParams(rawURL string, extra url.Values) (string, error) {
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return "", err
-	}
-	encoded := extra.Encode()
-	if encoded != "" {
-		if parsed.RawQuery != "" {
-			parsed.RawQuery = parsed.RawQuery + "&" + encoded
-		} else {
-			parsed.RawQuery = encoded
-		}
-	}
-	return parsed.String(), nil
-}
-
-func (s *Snapshotter) putBlockBlobFile(ctx context.Context, targetURL, filePath string, size int64, contentType, bearerToken string) error {
-	f, err := os.Open(filePath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	singleLimit := s.singlePutBlobLimitBytes
-	if singleLimit <= 0 {
-		singleLimit = defaultSinglePutBlobLimit
-	}
-	if size <= singleLimit {
-		putCtx, cancel := context.WithTimeout(ctx, blobBlockRequestTimeout)
-		defer cancel()
-
-		req, err := http.NewRequestWithContext(putCtx, http.MethodPut, targetURL, f)
-		if err != nil {
-			return err
-		}
-		req.ContentLength = size
-		req.Header.Set("x-ms-blob-type", "BlockBlob")
-		req.Header.Set("Content-Type", contentType)
-		if bearerToken != "" {
-			req.Header.Set("Authorization", "Bearer "+bearerToken)
-			req.Header.Set("x-ms-version", "2023-11-03")
-		}
-
-		resp, err := s.httpClient.Do(req)
-		if err != nil {
-			return err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-			return fmt.Errorf("PUT blob returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-		}
-		return nil
-	}
-
-	// Multi-block streaming upload (`PUT ?comp=block&blockid=...` + `PUT ?comp=blocklist`)
-	// for archives > 64 MiB so multi-GiB homes stream with bounded memory and per-chunk timeouts.
-	chunkSize := s.blockBlobChunkBytes
-	if chunkSize <= 0 {
-		chunkSize = defaultBlockBlobChunkSize
-	}
-
-	var blockIDs []string
-	var offset int64
-	for blockIndex := 0; offset < size; blockIndex++ {
-		partLen := chunkSize
-		if offset+partLen > size {
-			partLen = size - offset
-		}
-		blockID := base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("pcblock-%08d", blockIndex)))
-		blockURL, err := appendQueryParams(targetURL, url.Values{
-			"comp":    {"block"},
-			"blockid": {blockID},
-		})
-		if err != nil {
-			return err
-		}
-
-		section := io.NewSectionReader(f, offset, partLen)
-		if err := func() error {
-			blockCtx, cancel := context.WithTimeout(ctx, blobBlockRequestTimeout)
-			defer cancel()
-
-			req, err := http.NewRequestWithContext(blockCtx, http.MethodPut, blockURL, section)
-			if err != nil {
-				return err
-			}
-			req.ContentLength = partLen
-			req.Header.Set("Content-Type", "application/octet-stream")
-			if bearerToken != "" {
-				req.Header.Set("Authorization", "Bearer "+bearerToken)
-				req.Header.Set("x-ms-version", "2023-11-03")
-			}
-			resp, err := s.httpClient.Do(req)
-			if err != nil {
-				return err
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-				return fmt.Errorf("PUT block %d returned HTTP %d: %s", blockIndex, resp.StatusCode, strings.TrimSpace(string(body)))
-			}
-			return nil
-		}(); err != nil {
-			return err
-		}
-
-		blockIDs = append(blockIDs, blockID)
-		offset += partLen
-	}
-
-	blockListURL, err := appendQueryParams(targetURL, url.Values{"comp": {"blocklist"}})
-	if err != nil {
-		return err
-	}
-	var xmlBuf strings.Builder
-	xmlBuf.WriteString(`<?xml version="1.0" encoding="utf-8"?><BlockList>`)
-	for _, id := range blockIDs {
-		xmlBuf.WriteString("<Latest>")
-		xmlBuf.WriteString(id)
-		xmlBuf.WriteString("</Latest>")
-	}
-	xmlBuf.WriteString(`</BlockList>`)
-	xmlBytes := []byte(xmlBuf.String())
-
-	commitCtx, cancel := context.WithTimeout(ctx, blobMetadataTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(commitCtx, http.MethodPut, blockListURL, bytes.NewReader(xmlBytes))
-	if err != nil {
-		return err
-	}
-	req.ContentLength = int64(len(xmlBytes))
-	req.Header.Set("Content-Type", "application/xml")
-	req.Header.Set("x-ms-blob-content-type", contentType)
-	if bearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+bearerToken)
-		req.Header.Set("x-ms-version", "2023-11-03")
-	}
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("PUT blocklist returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	return nil
-}
-
-func (s *Snapshotter) putBlockBlobBytes(ctx context.Context, targetURL string, data []byte, contentType, bearerToken string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, targetURL, bytes.NewReader(data))
-	if err != nil {
-		return err
-	}
-	req.ContentLength = int64(len(data))
-	req.Header.Set("x-ms-blob-type", "BlockBlob")
-	req.Header.Set("Content-Type", contentType)
-	if bearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+bearerToken)
-		req.Header.Set("x-ms-version", "2023-11-03")
-	}
-
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("PUT blob returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	return nil
-}
-
-func (s *Snapshotter) deleteBlob(ctx context.Context, containerURL, objectKey, sasToken, bearerToken string) error {
-	targetURL, err := buildBlobObjectURL(containerURL, objectKey, sasToken)
-	if err != nil {
-		return err
-	}
-	delCtx, cancel := context.WithTimeout(ctx, blobMetadataTimeout)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(delCtx, http.MethodDelete, targetURL, nil)
-	if err != nil {
-		return err
-	}
-	if bearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+bearerToken)
-		req.Header.Set("x-ms-version", "2023-11-03")
-	}
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
-		return nil
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return fmt.Errorf("DELETE blob returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-}
-
-func (s *Snapshotter) getBlobBytes(ctx context.Context, targetURL, bearerToken string) ([]byte, int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return nil, 0, err
-	}
-	if bearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+bearerToken)
-		req.Header.Set("x-ms-version", "2023-11-03")
-	}
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
-	return data, resp.StatusCode, err
-}
-
-func (s *Snapshotter) downloadBlobToFile(ctx context.Context, targetURL, destPath, bearerToken string) (int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return 0, err
-	}
-	if bearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+bearerToken)
-		req.Header.Set("x-ms-version", "2023-11-03")
-	}
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return resp.StatusCode, nil
-	}
-	out, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return 0, err
-	}
-	defer out.Close()
-	if _, err := io.Copy(out, resp.Body); err != nil {
-		return 0, err
-	}
-	return resp.StatusCode, nil
-}
-
-func buildBlobObjectURL(containerURL, objectPath, sasToken string) (string, error) {
-	parsed, err := url.Parse(strings.TrimSpace(containerURL))
-	if err != nil {
-		return "", err
-	}
-	if parsed.Scheme != "https" && parsed.Scheme != "http" {
-		return "", fmt.Errorf("unsupported blob URL scheme: %s", parsed.Scheme)
-	}
-	cleanPath := strings.TrimRight(parsed.Path, "/") + "/" + strings.TrimLeft(objectPath, "/")
-	parsed.Path = cleanPath
-
-	sas := strings.TrimPrefix(strings.TrimSpace(sasToken), "?")
-	if sas != "" {
-		if parsed.RawQuery != "" {
-			parsed.RawQuery = parsed.RawQuery + "&" + sas
-		} else {
-			parsed.RawQuery = sas
-		}
-	}
-	return parsed.String(), nil
 }
 
 func sanitizeSessionSegment(raw string) string {
