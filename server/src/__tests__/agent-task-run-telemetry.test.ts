@@ -609,6 +609,7 @@ describe("agentRunFailureCause", () => {
     [{ errorCode: "native_run_payload_too_large", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "native_provider_terminal_failed", providerFailureCategory: null }, "waiting_for_person"],
     [{ errorCode: "plugin_task_operation_failed", providerFailureCategory: null }, "platform_error"],
+    [{ errorCode: "plugin_task_operation_unavailable", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "runner_harness_state_mismatch", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "cloud_trial_exhausted", providerFailureCategory: null }, "missing_access"],
     [{ errorCode: "cloud_trial_work_requires_model", providerFailureCategory: null }, "missing_access"],
