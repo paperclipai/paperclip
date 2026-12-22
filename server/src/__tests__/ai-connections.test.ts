@@ -1795,6 +1795,22 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     expect(application).toMatchObject({ applicationKey: "app-gallery:github-copilot", name: "GitHub Copilot", metadata: { sourceTemplateKey: "github-copilot" } });
   });
 
+  it("refreshes the You.com catalog on reconnect but rejects a switch to another provider", async () => {
+    const intent = { provider: "openai", method: "api_key", name: "You.com", ownership: "personal", allAgents: true } as const;
+    const route = { kind: "youcom-inference", protocol: "chat", auth: "bearer" } as const;
+    const saved = await service.save(companyId, "alice", {
+      ...intent, agentIds: [], routing: { ...route, models: [{ id: "first" }] },
+    }, "first-key");
+    const reconnect = { ...intent, agentIds: [], connectionId: saved.connectionId };
+    const routing = { ...route, models: [{ id: "second" }] };
+    expect(await service.save(companyId, "alice", { ...reconnect, routing }, "second-key")).toEqual(saved);
+    await expect(service.save(companyId, "alice", {
+      ...reconnect, routing: { ...routing, kind: "boundless" },
+    }, "wrong-key")).rejects.toThrow("retain");
+    const [stored] = await db.select().from(toolConnections).where(eq(toolConnections.id, saved.connectionId));
+    expect(stored!.config).toMatchObject({ sourceTemplateKey: route.kind, ai: { routing } });
+  });
+
   it("reconnects JSONB routing without changing its identity or access", async () => {
     const routing = { kind: "gateway", protocol: "responses", auth: "bearer", baseUrl: "https://gateway.example/v1", models: [{ id: "gateway-model" }] } as const;
     const input = { provider: "openai", method: "api_key", name: "Reconnect gateway", ownership: "personal", allAgents: false, agentIds: [agentId], routing: { ...routing, models: [...routing.models] } } as const;

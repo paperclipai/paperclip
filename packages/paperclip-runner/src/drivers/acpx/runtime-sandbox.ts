@@ -462,24 +462,28 @@ export async function prepareAcpxRuntimeSandbox(input: {
   if (input.agent === "grok") {
     // Native project rules merge with global rules. Ask rules win over project
     // allows, keeping operation approval at the runner's authenticated boundary.
-    await writePrivateFile(join(agentHomeDirectory, "config.toml"), [
-      `disable_web_search = ${input.binding.grokDisableWebSearch === true}`,
-      "[permission]",
-      'ask = ["Bash", "Read", "Edit", "Grep", "MCPTool", "WebFetch", "WebSearch"]',
-      "[ui]", 'permission_mode = "ask"',
-      "[compat.claude]", "hooks = false", "mcps = false",
-      "[compat.cursor]", "hooks = false", "mcps = false",
-      "[managed_mcps]", "enabled = false", "gateway_tools_enabled = false",
-      "[toolset.bash]", "login_shell_capture = false",
-      "[shell_environment_policy]", 'exclude = ["XAI_API_KEY"]',
-      "[subagents]", "enabled = true",
-      "[workflows]", "enabled = false",
-      "[goal]", "enabled = false", "",
-    ].join("\n"));
     // Always-approve may otherwise be enabled by compatible project settings.
     // Even approve-all runs use one host decision per requested operation.
-    await writePrivateFile(join(agentHomeDirectory, "requirements.toml"),
-      `${input.binding.grokDisableWebSearch === true ? "disable_web_search = true\n" : ""}[ui]\ndisable_bypass_permissions_mode = true\n`);
+    const grokConfigResults = await Promise.allSettled([
+      writePrivateFile(join(agentHomeDirectory, "config.toml"), [
+        `disable_web_search = ${input.binding.grokDisableWebSearch === true}`,
+        "[permission]",
+        'ask = ["Bash", "Read", "Edit", "Grep", "MCPTool", "WebFetch", "WebSearch"]',
+        "[ui]", 'permission_mode = "ask"',
+        "[compat.claude]", "hooks = false", "mcps = false",
+        "[compat.cursor]", "hooks = false", "mcps = false",
+        "[managed_mcps]", "enabled = false", "gateway_tools_enabled = false",
+        "[toolset.bash]", "login_shell_capture = false",
+        "[shell_environment_policy]", 'exclude = ["XAI_API_KEY"]',
+        "[subagents]", "enabled = true",
+        "[workflows]", "enabled = false",
+        "[goal]", "enabled = false", "",
+      ].join("\n")),
+      writePrivateFile(join(agentHomeDirectory, "requirements.toml"),
+        `${input.binding.grokDisableWebSearch === true ? "disable_web_search = true\n" : ""}[ui]\ndisable_bypass_permissions_mode = true\n`),
+    ]);
+    const failedGrokConfig = grokConfigResults.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    if (failedGrokConfig !== undefined) throw failedGrokConfig.reason;
   }
   if (input.agent === "pi") {
     await writePrivateFile(

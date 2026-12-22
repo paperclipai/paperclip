@@ -31,9 +31,13 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
     ? { adapterType: data.adapterType ?? "process", adapterConfig: isPlainRecord(data.adapterConfig) ? data.adapterConfig : {} }
     : await resolveNewAgentRunnerForCompany(db, companyId, {
         ...data, adapterConfig: isPlainRecord(data.adapterConfig) ? data.adapterConfig : {}, runner,
+        defaultEnvironmentId: data.defaultEnvironmentId ?? undefined,
       });
   data.adapterType = selection.adapterType;
   data.adapterConfig = selection.adapterConfig;
+  if ("defaultEnvironmentId" in selection && typeof selection.defaultEnvironmentId === "string") {
+    data.defaultEnvironmentId = selection.defaultEnvironmentId;
+  }
   const { ensureManager, assertBuiltInAgentMetadataMutationAllowed } = agentRecordQueries(db);
   if (data.appearance?.customAvatarAssetId) throw unprocessable("Create the agent before uploading its avatar");
   assertBuiltInAgentMetadataMutationAllowed(null, data.metadata, options);

@@ -317,6 +317,25 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
     expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    { driverKind: "grok_bot_mcp", status: "running", showGuidance: true },
+    { driverKind: "grok_bot_mcp", status: "succeeded", showGuidance: false },
+    { driverKind: null, status: "running", showGuidance: false },
+  ] as const)("shows desktop approval guidance for $driverKind in $status status when applicable", async ({ driverKind, status, showGuidance }) => {
+    const run = makeRun({ driverKind, status, ...(status === "running" ? { finishedAt: null } : {}) });
+    mockHeartbeatsApi.get.mockResolvedValue(run);
+
+    await renderTree(<RunDetail run={run} agentRouteId="run-agent" adapterType="paperclip_runner" adapterConfig={{}} />);
+    await flushReact();
+
+    const guidance = "If work stalls, check the Grok Bot desktop app for pending approvals, especially during file uploads.";
+    expect(container.textContent?.includes(guidance)).toBe(showGuidance);
+    if (driverKind === "grok_bot_mcp") {
+      expect(container.textContent).toContain("Usage not reported");
+      expect(container.textContent).toContain("remote execution may continue");
+    }
+  });
+
   it("treats interrupted runs as terminal and refreshes capturing provider trace metadata on live-to-terminal transition", async () => {
     expect(isTerminalRunStatus("succeeded")).toBe(true);
     expect(isTerminalRunStatus("failed")).toBe(true);

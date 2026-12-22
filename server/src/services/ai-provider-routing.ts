@@ -35,7 +35,7 @@ export function managedProviderRouting(
       route.auth === "api_key" ? "ANTHROPIC_API_KEY" : "ANTHROPIC_AUTH_TOKEN"
     ] = credential;
     env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
-    if (route.kind === "boundless") {
+    if (route.kind === "boundless" || route.kind === "youcom-inference") {
       env.CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT = "1";
     }
     if (model) {

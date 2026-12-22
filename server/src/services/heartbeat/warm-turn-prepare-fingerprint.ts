@@ -230,6 +230,9 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
       fingerprint: WarmTurnPrepareRevisionFingerprint;
       watermarks: WarmTurnHeavyTableWatermarks;
     };
+    allowSyntheticPrewarmIssue?: boolean;
+    prewarmOriginKind?: "manual" | "onboarding_first_task";
+    prewarmProjectId?: string | null;
   },
 ): Promise<WarmTurnFingerprintReadResult> {
   try {
@@ -255,6 +258,12 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
     const priorToolCatalogEntriesWm = params.prior?.watermarks.toolCatalogEntries ?? null;
     const priorToolCatalogEntriesDigest = params.prior ? splitToolAuthPoliciesPart(params.prior.fingerprint.toolAuthPoliciesRev, 5) : null;
 
+    const syntheticProjectId =
+      params.allowSyntheticPrewarmIssue === true &&
+      typeof params.prewarmProjectId === "string" &&
+      /^[0-9a-f-]{36}$/i.test(params.prewarmProjectId)
+        ? params.prewarmProjectId
+        : null;
     const rows = await db.execute<Record<string, unknown>>(sql`
       WITH
         issue_row AS MATERIALIZED (
@@ -295,7 +304,7 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
           WHERE target_type = 'company'
             OR (target_type = 'agent' AND target_id = ${params.agentId}::text)
             OR (target_type = 'issue' AND target_id = ${params.issueId}::text)
-            OR (target_type = 'project' AND target_id = (SELECT project_id::text FROM issue_row))
+            OR (target_type = 'project' AND target_id = coalesce((SELECT project_id::text FROM issue_row), ${syntheticProjectId}::text))
             OR target_type = 'routine'
             OR (target_type = 'gateway' AND target_id IN (SELECT id::text FROM relevant_mcp_gateways))
         ),
@@ -459,7 +468,8 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
     if (!agentStatus || agentStatus === "paused" || agentStatus === "terminated") {
       return { ok: false, reason: "agent_inactive" };
     }
-    if (row.agent_config_digest == null || row.issue_config_rev == null) {
+    const syntheticIssueMissing = params.allowSyntheticPrewarmIssue === true && row.issue_config_rev == null;
+    if (row.agent_config_digest == null || (!syntheticIssueMissing && row.issue_config_rev == null)) {
       return { ok: false, reason: "missing_agent_or_issue" };
     }
 
@@ -489,20 +499,23 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
       chatEndpointsRev: asString(row.chat_endpoints_rev),
       instructionHeadRev: asString(row.instruction_head_rev),
       instanceSettingsRev: asString(row.instance_settings_rev),
-      issueConfigRev: asString(row.issue_config_rev),
+      issueConfigRev: syntheticIssueMissing ? "" : asString(row.issue_config_rev),
       observabilityRev: asString(row.observability_rev),
       mcpAppViewsRev: asString(row.mcp_app_views_rev),
       environmentRev: asString(row.environment_rev),
       pluginSettingsRev: asString(row.plugin_settings_rev),
     };
     const wakeCommentSkillMentions = Number(row.wake_comment_skill_mentions ?? 0);
-    const issueHasSkillMentions = asBooleanFailClosed(row.issue_has_skill_mentions);
+    const issueHasSkillMentions = syntheticIssueMissing ? false : asBooleanFailClosed(row.issue_has_skill_mentions);
     const hasIssueProfileBindings = asBooleanFailClosed(row.has_issue_profile_bindings);
     const hasIssueMcpGateways = asBooleanFailClosed(row.has_issue_mcp_gateways);
     const hasIssueChatConversation = asBooleanFailClosed(row.has_issue_chat_conversation);
     const hasIssueScopedToolPolicies = asBooleanFailClosed(row.has_issue_scoped_tool_policies);
+    const syntheticAgentScopedIssueConfigRev = `${syntheticProjectId ?? ""}:standard:${params.agentId}:${params.prewarmOriginKind ?? "manual"}:d41d8cd98f00b204e9800998ecf8427e`;
     const issueSnapshotOverrides: WarmTurnIssueSnapshotOverrides = {
-      agentScopedIssueConfigRev: asString(row.agent_scoped_issue_config_rev),
+      agentScopedIssueConfigRev: syntheticIssueMissing
+        ? syntheticAgentScopedIssueConfigRev
+        : asString(row.agent_scoped_issue_config_rev),
       issueHasSkillMentions,
       hasIssueProfileBindings,
       hasIssueMcpGateways,

@@ -656,6 +656,8 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
         expect.arrayContaining([
           "acpx.verify_installation",
           "acpx.sandbox",
+          "acpx.credential",
+          "acpx.configuration",
           "acpx.command_and_bridge",
           "acpx.spawn",
           "acpx.initialize",

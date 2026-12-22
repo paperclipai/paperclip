@@ -366,4 +366,13 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
     await db.delete(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.runId, f.sourceId));
     await expect(f.follow()).rejects.toThrow("native_controller_recovery_missing_evidence");
   });
+
+  it("does not attempt interrupted-start backup download when the run has no prior execution", async () => {
+    const f = await history(0);
+    await db.update(heartbeatRuns).set({ nativeSessionId: randomUUID() }).where(eq(heartbeatRuns.id, f.sourceId));
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { sessionCheckpoint: { providerSessionId: null } } }).where(eq(heartbeatRuns.id, f.currentId));
+    f.download.mockRejectedValue(new Error("native_harness_storage_download_stalled"));
+    await expect(f.follow(true)).resolves.toMatchObject({ priorOwnerRetired: false });
+    expect(f.download).not.toHaveBeenCalled();
+  });
 });
