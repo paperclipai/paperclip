@@ -55,6 +55,7 @@ import { createReleaseIssueExecution } from "../modules/wake-queue/application/u
 import { classifyAdapterFailureForRecovery, classifyContinuationFailure } from "../services/recovery/service.js";
 import { continuesAutomatically } from "../services/continuation-cause.js";
 import { assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
+import { meterDatabaseStatements, type MeteredStatement } from "./helpers/database-statement-meter.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_DOT_RUNNER_TEST_DATABASE_URL");
 
@@ -66,6 +67,7 @@ function uploadGrantUrl(grant: { url: string } | { attachment: unknown }) {
 describe("durable Dot Runner integration", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
+  let meter: ReturnType<typeof meterDatabaseStatements>;
   let root: string;
   beforeAll(async () => {
     const runnerRoot = fileURLToPath(new URL("../../../packages/paperclip-runner/", import.meta.url));
@@ -73,6 +75,7 @@ describe("durable Dot Runner integration", () => {
     if (externalUrl) await applyPendingMigrations(externalUrl);
     else temporary = await startEmbeddedPostgresTestDatabase("paperclip-dot-runner-");
     db = createDb(externalUrl ?? temporary.connectionString);
+    meter = meterDatabaseStatements(db, externalUrl ?? temporary.connectionString);
     root = await mkdtemp(join(tmpdir(), "paperclip-dot-state-"));
     vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
     vi.stubEnv("PAPERCLIP_RUNNER_BINARY", join(runnerRoot, "runner/target/release", process.platform === "win32" ? "paperclip-runnerd.exe" : "paperclip-runnerd"));
@@ -86,6 +89,7 @@ describe("durable Dot Runner integration", () => {
     await instanceSettingsService(db).updateExperimental({ enableGrokBot: false, enableNativeRunner: false });
   });
   afterAll(async () => {
+    meter?.uninstall();
     try {
       await db?.$client.end({ timeout: 1 });
       await temporary?.cleanup();
@@ -1360,7 +1364,19 @@ describe("durable Dot Runner integration", () => {
     await db.update(issues).set({ lastStatusDecisionId: decision!.id, executionRunId: run.id, checkoutRunId: source!.id }).where(eq(issues.id, issueId));
     await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId, issueId, phase: "observed", controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000) });
     await expect(f.broker.read(f.principal, assignment.id)).resolves.toMatchObject({ assignmentId: assignment.id });
-    await expect(f.broker.operation(f.principal, assignment.id, randomUUID(), "accept", {})).resolves.toMatchObject({ status: "pending" });
+    let statements: MeteredStatement[];
+    meter.startLog();
+    try {
+      await expect(f.broker.operation(f.principal, assignment.id, randomUUID(), "accept", {})).resolves.toMatchObject({ status: "pending" });
+    } finally {
+      statements = meter.stopLog();
+    }
+    const admissionStatements = statements.filter(statement => statement.inTransaction);
+    const grantRead = admissionStatements.findIndex(statement => statement.sql.includes('from "mcp_oauth_grants"'));
+    expect(grantRead).toBeGreaterThan(0);
+    const authorityReads = admissionStatements.slice(0, grantRead).filter(statement =>
+      /\bfrom "(?:agents|companies|user|company_memberships)"/.test(statement.sql));
+    expect(authorityReads).toHaveLength(1);
     await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
     await expect(f.broker.read(f.principal, assignment.id)).rejects.toThrow("execution authority");
     await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, issueId));
