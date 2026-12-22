@@ -59,6 +59,11 @@ export function NewAgent() {
   const paramAdapterType = params.get("adapterType");
   const paramRunnerProvider = params.get("runnerProvider");
   const paramName = params.get("name") ?? "";
+  const [hireFoundry, setHireFoundry] = useState(
+    () =>
+      paramAdapterType === "azure_foundry" ||
+      paramRunnerProvider === "azure_foundry",
+  );
 
   const existingQuery = useQuery({
     queryKey: queryKeys.agents.detail(targetAgentId ?? "new"),
@@ -136,12 +141,6 @@ export function NewAgent() {
           : initialName
             ? "adapter"
             : "name";
-
-  const [hireFoundry, setHireFoundry] = useState(
-    () =>
-      paramAdapterType === "azure_foundry" ||
-      paramRunnerProvider === "azure_foundry",
-  );
 
   if (hireFoundry) {
     return (

@@ -8,17 +8,18 @@ import {
 /**
  * Streamable HTTP MCP endpoint for Microsoft Foundry hired agents (Tier 1).
  *
- * Authentication is strictly run-scoped: the request must carry BOTH the
- * run-scoped `:runToken` path parameter AND a matching `Authorization: Bearer`
- * token minted for an active Paperclip run. Tokens are revoked immediately
- * when the run settles, cancels, or times out.
+ * Authentication is strictly header-only and run-scoped: `:runId` is the
+ * non-secret `heartbeat_runs.id` UUID, while `Authorization: Bearer <token>`
+ * carries an HMAC-SHA256 signed run grant verified against live database run
+ * state (`status === "running"`).
  */
 export function foundryMcpRoutes(db: Db) {
   const router = Router();
 
-  router.post("/api/mcp/foundry-runs/:runToken", async (req, res) => {
-    const grant = authenticateFoundryRunMcpToken(
-      req.params.runToken,
+  router.post("/api/mcp/foundry-runs/:runId", async (req, res) => {
+    const grant = await authenticateFoundryRunMcpToken(
+      db,
+      req.params.runId,
       req.header("authorization"),
     );
     if (!grant) {

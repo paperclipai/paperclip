@@ -1,33 +1,152 @@
+use std::future::{poll_fn, Future};
+use std::pin::pin;
+use std::task::Poll;
+
 use super::*;
+
+enum WaitOutcome<T> {
+    Ready(T),
+    Cancelled,
+    TimedOut,
+}
+
+async fn await_with_cancel_and_timeout<F: Future>(
+    fut: F,
+    timeout_duration: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> WaitOutcome<F::Output> {
+    let mut fut = pin!(fut);
+    let mut deadline = pin!(tokio::time::sleep(timeout_duration));
+    loop {
+        if *cancel_rx.borrow() {
+            return WaitOutcome::Cancelled;
+        }
+        let step = {
+            let mut changed = pin!(cancel_rx.changed());
+            poll_fn(|cx| {
+                if let Poll::Ready(output) = fut.as_mut().poll(cx) {
+                    return Poll::Ready(Some(Ok(output)));
+                }
+                if let Poll::Ready(res) = changed.as_mut().poll(cx) {
+                    return Poll::Ready(if res.is_ok() { None } else { Some(Err(false)) });
+                }
+                if deadline.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Some(Err(true)));
+                }
+                Poll::Pending
+            })
+            .await
+        };
+        match step {
+            Some(Ok(output)) => return WaitOutcome::Ready(output),
+            None => continue,
+            Some(Err(true)) => return WaitOutcome::TimedOut,
+            Some(Err(false)) => {
+                return match tokio::time::timeout_at(deadline.deadline(), fut).await {
+                    Ok(output) => WaitOutcome::Ready(output),
+                    Err(_) => WaitOutcome::TimedOut,
+                };
+            }
+        }
+    }
+}
+
+fn strip_fresh_session_handoff_prefix(prompt: &str) -> &str {
+    if !prompt.starts_with("## Fresh session handoff\n") {
+        return prompt;
+    }
+    let Some(boundary) = prompt.find("\n\n") else {
+        return prompt;
+    };
+    let header_section = &prompt[..boundary];
+    let Some(last_nl) = header_section.rfind('\n') else {
+        return prompt;
+    };
+    if let Ok(packet) = serde_json::from_str::<Value>(&header_section[last_nl + 1..]) {
+        if packet.get("schema").and_then(Value::as_str)
+            == Some("paperclip.native-session-handoff.v1")
+            && packet.get("entries").and_then(Value::as_array).is_some()
+        {
+            return prompt[boundary + 2..].trim();
+        }
+    }
+    prompt
+}
+
+fn extract_structural_wake_comment(prompt: &str) -> Option<String> {
+    let marker = "\nLatest wake comment:\n```";
+    let (after_marker_start, _) = if let Some(pos) = prompt.rfind(marker) {
+        (pos + "\nLatest wake comment:\n".len(), true)
+    } else if prompt.starts_with("Latest wake comment:\n```") {
+        ("Latest wake comment:\n".len(), true)
+    } else {
+        return None;
+    };
+
+    let fenced = &prompt[after_marker_start..];
+    let after_open = fenced.strip_prefix("```")?;
+    let body_start = after_open.find('\n').map(|idx| idx + 1)?;
+    let rest = &after_open[body_start..];
+    let close_idx = rest.find("\n```")?;
+    let after_close = rest[close_idx + 4..].trim();
+    if !after_close.is_empty()
+        && !after_close.starts_with("Use this task context")
+        && !after_close.starts_with("Before ending this turn")
+    {
+        return None;
+    }
+    let clean = rest[..close_idx].trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_owned())
+    }
+}
 
 pub(super) fn extract_clean_foundry_turn_input(raw_message: &str) -> String {
     let trimmed = raw_message.trim();
     if trimmed.starts_with('{') {
         if let Ok(envelope) = serde_json::from_str::<Value>(trimmed) {
             if let Some(schema) = envelope.get("schema").and_then(Value::as_str) {
+                if schema == "paperclip.native-continuation.v1" {
+                    let mut segments: Vec<String> = Vec::new();
+                    if let Some(steered) = envelope.get("steeredMessages").and_then(Value::as_array)
+                    {
+                        for item in steered {
+                            if let Some(text) =
+                                item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                segments.push(text.to_owned());
+                            }
+                        }
+                    }
+                    if let Some(events) = envelope
+                        .get("events")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Some(wake) = extract_structural_wake_comment(events) {
+                            segments.push(wake);
+                        } else {
+                            segments.push(events.to_owned());
+                        }
+                    }
+                    if !segments.is_empty() {
+                        return segments.join("\n\n");
+                    }
+                }
                 if schema.starts_with("paperclip.native-model-envelope.") {
                     if let Some(task) = envelope.get("task").and_then(Value::as_object) {
-                        let prompt = task
+                        let raw_prompt = task
                             .get("prompt")
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .trim();
-                        if let Some(marker_pos) = prompt.rfind("Latest wake comment:") {
-                            let after_marker =
-                                prompt[marker_pos + "Latest wake comment:".len()..].trim();
-                            if let Some(fence_start) = after_marker.find("```") {
-                                let after_open = &after_marker[fence_start + 3..];
-                                let body_start =
-                                    after_open.find('\n').map(|idx| idx + 1).unwrap_or(0);
-                                let rest = &after_open[body_start..];
-                                if let Some(fence_end) = rest.find("```") {
-                                    let clean_comment = rest[..fence_end].trim();
-                                    if !clean_comment.is_empty() {
-                                        return clean_comment.to_owned();
-                                    }
-                                }
-                            }
+                        if let Some(clean_comment) = extract_structural_wake_comment(raw_prompt) {
+                            return clean_comment;
                         }
+                        let prompt = strip_fresh_session_handoff_prefix(raw_prompt);
                         let title = task
                             .get("title")
                             .and_then(Value::as_str)
@@ -44,13 +163,16 @@ pub(super) fn extract_clean_foundry_turn_input(raw_message: &str) -> String {
                             }
                             return description.to_owned();
                         }
-                        if !title.is_empty()
-                            && !title.to_ascii_lowercase().starts_with("chat with ")
-                        {
-                            return title.to_owned();
-                        }
                         if !prompt.is_empty() {
+                            let is_chat_title =
+                                title.to_ascii_lowercase().starts_with("chat with ");
+                            if !title.is_empty() && !is_chat_title && !prompt.contains(title) {
+                                return format!("{title}\n\n{prompt}");
+                            }
                             return prompt.to_owned();
+                        }
+                        if !title.is_empty() {
+                            return title.to_owned();
                         }
                     }
                 }
@@ -189,28 +311,123 @@ pub(super) fn build_a2a_request_body(
     })
 }
 
+#[derive(Debug)]
+enum BoundedReadError {
+    Cancelled,
+    TimedOut,
+    TooLarge,
+    Transport(String),
+}
+
+async fn read_bounded_body(
+    response: &mut reqwest::Response,
+    max_bytes: usize,
+    truncate_instead_of_error: bool,
+    read_idle_timeout: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<Vec<u8>, BoundedReadError> {
+    if !truncate_instead_of_error {
+        if let Some(len) = response.content_length() {
+            if len > max_bytes as u64 {
+                return Err(BoundedReadError::TooLarge);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    loop {
+        match await_with_cancel_and_timeout(response.chunk(), read_idle_timeout, cancel_rx).await {
+            WaitOutcome::Cancelled => return Err(BoundedReadError::Cancelled),
+            WaitOutcome::TimedOut => return Err(BoundedReadError::TimedOut),
+            WaitOutcome::Ready(Err(error)) => {
+                return Err(BoundedReadError::Transport(error.to_string()));
+            }
+            WaitOutcome::Ready(Ok(None)) => break,
+            WaitOutcome::Ready(Ok(Some(chunk))) => {
+                for slice in chunk.chunks(MAX_STREAM_CHUNK_SLICE_BYTES) {
+                    if *cancel_rx.borrow() {
+                        return Err(BoundedReadError::Cancelled);
+                    }
+                    if out.len().saturating_add(slice.len()) > max_bytes {
+                        if truncate_instead_of_error {
+                            let remaining = max_bytes.saturating_sub(out.len());
+                            out.extend_from_slice(&slice[..remaining]);
+                            return Ok(out);
+                        }
+                        return Err(BoundedReadError::TooLarge);
+                    }
+                    out.extend_from_slice(slice);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn read_error_snippet(
+    response: &mut reqwest::Response,
+    read_idle_timeout: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> String {
+    let Ok(bytes) = read_bounded_body(
+        response,
+        MAX_ERROR_BODY_BYTES,
+        true,
+        read_idle_timeout.min(Duration::from_secs(5)),
+        cancel_rx,
+    )
+    .await
+    else {
+        return String::new();
+    };
+    String::from_utf8_lossy(&bytes)
+        .chars()
+        .take(500)
+        .collect::<String>()
+}
+
 pub(super) fn create_foundry_conversation(
     client: &Client,
     project_endpoint: &str,
+    timeout_duration: Duration,
 ) -> Option<FoundrySessionRef> {
     let base = project_endpoint.trim_end_matches('/');
     let url = format!("{base}/openai/v1/conversations");
-    let response = client
-        .post(&url)
-        .header(CONTENT_TYPE, "application/json")
-        .json(&json!({}))
-        .send()
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
         .ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    let payload: Value = response.json().ok()?;
-    let id = payload
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())?;
-    Some(FoundrySessionRef::Conversation(id.to_owned()))
+    runtime.block_on(async move {
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        let send_fut = client
+            .post(&url)
+            .header(CONTENT_TYPE, "application/json")
+            .json(&json!({}))
+            .send();
+        let mut response =
+            match await_with_cancel_and_timeout(send_fut, timeout_duration, &mut cancel_rx).await {
+                WaitOutcome::Ready(Ok(resp)) => resp,
+                _ => return None,
+            };
+        if !response.status().is_success() {
+            return None;
+        }
+        let raw = read_bounded_body(
+            &mut response,
+            MAX_CONVERSATION_BODY_BYTES,
+            false,
+            timeout_duration,
+            &mut cancel_rx,
+        )
+        .await
+        .ok()?;
+        let payload: Value = serde_json::from_slice(&raw).ok()?;
+        let id = payload
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())?;
+        Some(FoundrySessionRef::Conversation(id.to_owned()))
+    })
 }
 
 pub(super) fn extract_responses_text(response: &Value) -> String {
@@ -240,26 +457,90 @@ pub(super) fn extract_responses_text(response: &Value) -> String {
     parts.join("")
 }
 
+fn read_token_u64(obj: &Value, keys: &[&str]) -> Option<u64> {
+    for key in keys {
+        if let Some(val) = obj.get(*key).and_then(Value::as_u64) {
+            return Some(val);
+        }
+    }
+    None
+}
+
 pub(super) fn extract_responses_usage(response: &Value) -> (u64, u64, u64) {
     let Some(usage) = response.get("usage") else {
         return (0, 0, 0);
     };
-    let input = usage
-        .get("input_tokens")
-        .or_else(|| usage.get("prompt_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output = usage
-        .get("output_tokens")
-        .or_else(|| usage.get("completion_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let input =
+        read_token_u64(usage, &["input_tokens", "prompt_tokens", "inputTokens"]).unwrap_or(0);
+    let output = read_token_u64(
+        usage,
+        &["output_tokens", "completion_tokens", "outputTokens"],
+    )
+    .unwrap_or(0);
     let cached = usage
         .pointer("/input_tokens_details/cached_tokens")
-        .or_else(|| usage.get("cache_read_input_tokens"))
         .and_then(Value::as_u64)
+        .or_else(|| {
+            read_token_u64(
+                usage,
+                &[
+                    "cache_read_input_tokens",
+                    "cached_tokens",
+                    "cacheReadInputTokens",
+                ],
+            )
+        })
         .unwrap_or(0);
     (input, output, cached)
+}
+
+pub(super) fn extract_a2a_usage(payload: &Value) -> (u64, u64, u64) {
+    let result = payload.get("result").unwrap_or(payload);
+    let candidates = [
+        result.pointer("/metadata/usage"),
+        result.pointer("/status/metadata/usage"),
+        result.get("usage"),
+        payload.pointer("/metadata/usage"),
+        result.get("metadata"),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        let input = read_token_u64(
+            candidate,
+            &[
+                "input_tokens",
+                "prompt_tokens",
+                "inputTokens",
+                "promptTokens",
+            ],
+        );
+        let output = read_token_u64(
+            candidate,
+            &[
+                "output_tokens",
+                "completion_tokens",
+                "outputTokens",
+                "completionTokens",
+            ],
+        );
+        if input.is_some() || output.is_some() {
+            let cached = candidate
+                .pointer("/input_tokens_details/cached_tokens")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    read_token_u64(
+                        candidate,
+                        &[
+                            "cache_read_input_tokens",
+                            "cached_tokens",
+                            "cacheReadInputTokens",
+                        ],
+                    )
+                })
+                .unwrap_or(0);
+            return (input.unwrap_or(0), output.unwrap_or(0), cached);
+        }
+    }
+    (0, 0, 0)
 }
 
 pub(super) fn extract_responses_session_ref(response: &Value) -> Option<FoundrySessionRef> {
@@ -320,6 +601,25 @@ pub(super) fn extract_a2a_text_and_context(payload: &Value) -> (String, Option<S
     (texts.join("\n"), context_id)
 }
 
+fn classify_a2a_non_completed_state(raw_state: &str) -> Option<(&'static str, bool, String)> {
+    let normalized = raw_state.trim().to_ascii_lowercase().replace('_', "-");
+    let state = normalized
+        .strip_prefix("task-state-")
+        .unwrap_or(normalized.as_str());
+    if state.is_empty() || state == "completed" {
+        return None;
+    }
+    let (code, retryable) = match state {
+        "failed" => ("azure_foundry_a2a_task_failed", false),
+        "canceled" | "cancelled" => ("azure_foundry_a2a_task_canceled", false),
+        "rejected" => ("azure_foundry_a2a_task_rejected", false),
+        "input-required" => ("azure_foundry_a2a_input_required", false),
+        "auth-required" => ("azure_foundry_a2a_auth_required", false),
+        _ => ("azure_foundry_a2a_not_completed", true),
+    };
+    Some((code, retryable, state.to_owned()))
+}
+
 pub(super) fn classify_http_error(status: u16) -> (&'static str, bool) {
     match status {
         401 | 403 => ("azure_foundry_auth_failed", false),
@@ -331,7 +631,189 @@ pub(super) fn classify_http_error(status: u16) -> (&'static str, bool) {
     }
 }
 
-pub(super) fn run_responses_turn(
+enum SseAction {
+    Continue,
+    Completed,
+    DoneMarker,
+    TerminatedWithError,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_sse_event_frame(
+    current_event: &str,
+    payload_str: &str,
+    turn_id: &str,
+    item_id: &str,
+    accumulated_text: &mut String,
+    authoritative_text: &mut Option<String>,
+    new_session_ref: &mut Option<FoundrySessionRef>,
+    input_tokens: &mut u64,
+    output_tokens: &mut u64,
+    cache_read_tokens: &mut u64,
+    tx: &SyncSender<WorkerEvent>,
+) -> SseAction {
+    if payload_str.trim() == "[DONE]" {
+        return SseAction::DoneMarker;
+    }
+    let Ok(payload) = serde_json::from_str::<Value>(payload_str) else {
+        return SseAction::Continue;
+    };
+    let event_type = payload
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or(current_event);
+    match event_type {
+        "response.output_text.delta" => {
+            if let Some(delta) = payload.get("delta").and_then(Value::as_str) {
+                if !delta.is_empty() {
+                    if accumulated_text.len().saturating_add(delta.len())
+                        > MAX_ACCUMULATED_OUTPUT_BYTES
+                    {
+                        let _ = tx.send(WorkerEvent::Failed {
+                            turn_id: turn_id.to_owned(),
+                            code: "azure_foundry_response_too_large".to_owned(),
+                            message:
+                                "Microsoft Foundry streamed output exceeded maximum allowed size"
+                                    .to_owned(),
+                            retryable: false,
+                        });
+                        return SseAction::TerminatedWithError;
+                    }
+                    accumulated_text.push_str(delta);
+                    let _ = tx.send(WorkerEvent::Delta {
+                        turn_id: turn_id.to_owned(),
+                        item_id: item_id.to_owned(),
+                        delta: delta.to_owned(),
+                    });
+                }
+            }
+            SseAction::Continue
+        }
+        "response.output_text.done" => {
+            if let Some(text) = payload.get("text").and_then(Value::as_str) {
+                if text.len() > MAX_ACCUMULATED_OUTPUT_BYTES {
+                    let _ = tx.send(WorkerEvent::Failed {
+                        turn_id: turn_id.to_owned(),
+                        code: "azure_foundry_response_too_large".to_owned(),
+                        message: "Microsoft Foundry output exceeded maximum allowed size"
+                            .to_owned(),
+                        retryable: false,
+                    });
+                    return SseAction::TerminatedWithError;
+                }
+                if !text.is_empty() {
+                    *authoritative_text = Some(text.to_owned());
+                }
+            }
+            SseAction::Continue
+        }
+        "response.output_item.done" => {
+            if let Some(item) = payload.get("item") {
+                let item_text = extract_responses_text(&json!({ "output": [item] }));
+                if item_text.len() > MAX_ACCUMULATED_OUTPUT_BYTES {
+                    let _ = tx.send(WorkerEvent::Failed {
+                        turn_id: turn_id.to_owned(),
+                        code: "azure_foundry_response_too_large".to_owned(),
+                        message: "Microsoft Foundry output item exceeded maximum allowed size"
+                            .to_owned(),
+                        retryable: false,
+                    });
+                    return SseAction::TerminatedWithError;
+                }
+                if !item_text.is_empty() {
+                    *authoritative_text = Some(item_text);
+                }
+            }
+            SseAction::Continue
+        }
+        "response.incomplete" => {
+            let resp = payload.get("response").unwrap_or(&payload);
+            let reason = resp
+                .pointer("/incomplete_details/reason")
+                .and_then(Value::as_str)
+                .unwrap_or("incomplete");
+            let _ = tx.send(WorkerEvent::Failed {
+                turn_id: turn_id.to_owned(),
+                code: "azure_foundry_response_incomplete".to_owned(),
+                message: format!("Microsoft Foundry response ended incomplete ({reason})"),
+                retryable: false,
+            });
+            SseAction::TerminatedWithError
+        }
+        "response.completed" => {
+            let resp = payload.get("response").unwrap_or(&payload);
+            if let Some(status) = resp.get("status").and_then(Value::as_str) {
+                if status == "incomplete" {
+                    let reason = resp
+                        .pointer("/incomplete_details/reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("incomplete");
+                    let _ = tx.send(WorkerEvent::Failed {
+                        turn_id: turn_id.to_owned(),
+                        code: "azure_foundry_response_incomplete".to_owned(),
+                        message: format!("Microsoft Foundry response ended incomplete ({reason})"),
+                        retryable: false,
+                    });
+                    return SseAction::TerminatedWithError;
+                }
+                if matches!(status, "failed" | "cancelled" | "canceled") {
+                    let msg = resp
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Microsoft Foundry response did not complete successfully");
+                    let _ = tx.send(WorkerEvent::Failed {
+                        turn_id: turn_id.to_owned(),
+                        code: "azure_foundry_response_failed".to_owned(),
+                        message: msg.to_owned(),
+                        retryable: false,
+                    });
+                    return SseAction::TerminatedWithError;
+                }
+            }
+            if let Some(session) = extract_responses_session_ref(resp) {
+                *new_session_ref = Some(session);
+            }
+            let (in_tok, out_tok, cache_tok) = extract_responses_usage(resp);
+            *input_tokens = in_tok;
+            *output_tokens = out_tok;
+            *cache_read_tokens = cache_tok;
+            let resp_text = extract_responses_text(resp);
+            if resp_text.len() > MAX_ACCUMULATED_OUTPUT_BYTES {
+                let _ = tx.send(WorkerEvent::Failed {
+                    turn_id: turn_id.to_owned(),
+                    code: "azure_foundry_response_too_large".to_owned(),
+                    message: "Microsoft Foundry response output exceeded maximum allowed size"
+                        .to_owned(),
+                    retryable: false,
+                });
+                return SseAction::TerminatedWithError;
+            }
+            if !resp_text.is_empty() {
+                *authoritative_text = Some(resp_text);
+            }
+            SseAction::Completed
+        }
+        "response.failed" | "response.cancelled" | "error" => {
+            let message = payload
+                .pointer("/response/error/message")
+                .or_else(|| payload.pointer("/error/message"))
+                .or_else(|| payload.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("Microsoft Foundry response failed");
+            let _ = tx.send(WorkerEvent::Failed {
+                turn_id: turn_id.to_owned(),
+                code: "azure_foundry_response_failed".to_owned(),
+                message: message.to_owned(),
+                retryable: false,
+            });
+            SseAction::TerminatedWithError
+        }
+        _ => SseAction::Continue,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_responses_turn(
     client: &Client,
     config: &AzureFoundryProviderConfig,
     session_ref: &FoundrySessionRef,
@@ -339,7 +821,8 @@ pub(super) fn run_responses_turn(
     turn_id: &str,
     item_id: &str,
     mcp: Option<&TransientMcpBinding>,
-    cancel: &AtomicBool,
+    read_idle_timeout: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
     tx: &SyncSender<WorkerEvent>,
 ) {
     let base = config.project_endpoint.trim_end_matches('/');
@@ -348,35 +831,54 @@ pub(super) fn run_responses_turn(
         "{base}/agents/{agent}/endpoint/protocols/openai/responses?api-version={RESPONSES_API_VERSION}"
     );
     let body = build_responses_request_body(config, session_ref, message, mcp);
-    let response = match client
+    let send_fut = client
         .post(&url)
         .header(CONTENT_TYPE, "application/json")
         .header(ACCEPT, "text/event-stream")
         .json(&body)
-        .send()
-    {
-        Ok(resp) => resp,
-        Err(error) => {
-            let _ = tx.send(WorkerEvent::Failed {
-                turn_id: turn_id.to_owned(),
-                code: "azure_foundry_transport_error".to_owned(),
-                message: format!("Failed to reach Microsoft Foundry agent endpoint: {error}"),
-                retryable: true,
-            });
-            return;
-        }
-    };
+        .send();
+
+    let mut response =
+        match await_with_cancel_and_timeout(send_fut, read_idle_timeout, cancel_rx).await {
+            WaitOutcome::Cancelled => {
+                let _ = tx.send(WorkerEvent::Completed {
+                    turn_id: turn_id.to_owned(),
+                    item_id: item_id.to_owned(),
+                    text: String::new(),
+                    new_session_ref: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    interrupted: true,
+                });
+                return;
+            }
+            WaitOutcome::TimedOut => {
+                let _ = tx.send(WorkerEvent::Failed {
+                    turn_id: turn_id.to_owned(),
+                    code: "azure_foundry_timeout".to_owned(),
+                    message: "Timed out waiting for Microsoft Foundry response headers".to_owned(),
+                    retryable: true,
+                });
+                return;
+            }
+            WaitOutcome::Ready(Err(error)) => {
+                let _ = tx.send(WorkerEvent::Failed {
+                    turn_id: turn_id.to_owned(),
+                    code: "azure_foundry_transport_error".to_owned(),
+                    message: format!("Failed to reach Microsoft Foundry agent endpoint: {error}"),
+                    retryable: true,
+                });
+                return;
+            }
+            WaitOutcome::Ready(Ok(resp)) => resp,
+        };
 
     let status = response.status();
     if !status.is_success() {
         let code_u16 = status.as_u16();
         let (code, retryable) = classify_http_error(code_u16);
-        let snippet = response
-            .text()
-            .unwrap_or_default()
-            .chars()
-            .take(500)
-            .collect::<String>();
+        let snippet = read_error_snippet(&mut response, read_idle_timeout, cancel_rx).await;
         let _ = tx.send(WorkerEvent::Failed {
             turn_id: turn_id.to_owned(),
             code: code.to_owned(),
@@ -395,9 +897,39 @@ pub(super) fn run_responses_turn(
 
     // Non-streaming JSON fallback if the upstream agent answered synchronously.
     if content_type.contains("application/json") {
-        let raw = match response.bytes() {
-            Ok(bytes) if bytes.len() <= MAX_RESPONSE_BODY_BYTES => bytes,
-            Ok(_) => {
+        let raw = match read_bounded_body(
+            &mut response,
+            MAX_RESPONSE_BODY_BYTES,
+            false,
+            read_idle_timeout,
+            cancel_rx,
+        )
+        .await
+        {
+            Ok(bytes) => bytes,
+            Err(BoundedReadError::Cancelled) => {
+                let _ = tx.send(WorkerEvent::Completed {
+                    turn_id: turn_id.to_owned(),
+                    item_id: item_id.to_owned(),
+                    text: String::new(),
+                    new_session_ref: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    interrupted: true,
+                });
+                return;
+            }
+            Err(BoundedReadError::TimedOut) => {
+                let _ = tx.send(WorkerEvent::Failed {
+                    turn_id: turn_id.to_owned(),
+                    code: "azure_foundry_timeout".to_owned(),
+                    message: "Timed out reading Microsoft Foundry JSON response".to_owned(),
+                    retryable: true,
+                });
+                return;
+            }
+            Err(BoundedReadError::TooLarge) => {
                 let _ = tx.send(WorkerEvent::Failed {
                     turn_id: turn_id.to_owned(),
                     code: "azure_foundry_response_too_large".to_owned(),
@@ -406,7 +938,7 @@ pub(super) fn run_responses_turn(
                 });
                 return;
             }
-            Err(error) => {
+            Err(BoundedReadError::Transport(error)) => {
                 let _ = tx.send(WorkerEvent::Failed {
                     turn_id: turn_id.to_owned(),
                     code: "azure_foundry_stream_read_error".to_owned(),
@@ -428,6 +960,43 @@ pub(super) fn run_responses_turn(
                 return;
             }
         };
+        if let Some(err_obj) = parsed.get("error").filter(|v| !v.is_null()) {
+            let msg = err_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Microsoft Foundry response failed");
+            let _ = tx.send(WorkerEvent::Failed {
+                turn_id: turn_id.to_owned(),
+                code: "azure_foundry_response_failed".to_owned(),
+                message: msg.to_owned(),
+                retryable: false,
+            });
+            return;
+        }
+        if let Some(resp_status) = parsed.get("status").and_then(Value::as_str) {
+            if resp_status == "incomplete" {
+                let reason = parsed
+                    .pointer("/incomplete_details/reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("incomplete");
+                let _ = tx.send(WorkerEvent::Failed {
+                    turn_id: turn_id.to_owned(),
+                    code: "azure_foundry_response_incomplete".to_owned(),
+                    message: format!("Microsoft Foundry response ended incomplete ({reason})"),
+                    retryable: false,
+                });
+                return;
+            }
+            if matches!(resp_status, "failed" | "cancelled" | "canceled") {
+                let _ = tx.send(WorkerEvent::Failed {
+                    turn_id: turn_id.to_owned(),
+                    code: "azure_foundry_response_failed".to_owned(),
+                    message: format!("Microsoft Foundry response ended with status {resp_status}"),
+                    retryable: false,
+                });
+                return;
+            }
+        }
         let text = extract_responses_text(&parsed);
         let (input_tokens, output_tokens, cache_read_tokens) = extract_responses_usage(&parsed);
         let new_session_ref = extract_responses_session_ref(&parsed);
@@ -446,15 +1015,15 @@ pub(super) fn run_responses_turn(
             input_tokens,
             output_tokens,
             cache_read_tokens,
-            interrupted: cancel.load(Ordering::Acquire),
+            interrupted: *cancel_rx.borrow(),
         });
         return;
     }
 
-    let mut reader = BufReader::new(response);
-    let mut line = String::new();
+    let mut line_buf: Vec<u8> = Vec::new();
     let mut event_name = String::new();
     let mut data_lines: Vec<String> = Vec::new();
+    let mut data_bytes_total: usize = 0;
     let mut accumulated_text = String::new();
     let mut authoritative_text: Option<String> = None;
     let mut new_session_ref: Option<FoundrySessionRef> = None;
@@ -462,9 +1031,76 @@ pub(super) fn run_responses_turn(
     let mut output_tokens = 0_u64;
     let mut cache_read_tokens = 0_u64;
     let mut saw_completed = false;
+    let mut stream_done = false;
 
-    loop {
-        if cancel.load(Ordering::Acquire) {
+    let process_line = |raw_line_bytes: &[u8],
+                        event_name: &mut String,
+                        data_lines: &mut Vec<String>,
+                        data_bytes_total: &mut usize,
+                        accumulated_text: &mut String,
+                        authoritative_text: &mut Option<String>,
+                        new_session_ref: &mut Option<FoundrySessionRef>,
+                        input_tokens: &mut u64,
+                        output_tokens: &mut u64,
+                        cache_read_tokens: &mut u64,
+                        saw_completed: &mut bool|
+     -> Result<bool, ()> {
+        let line_str = String::from_utf8_lossy(raw_line_bytes);
+        let trimmed = line_str.trim_end_matches(&['\r', '\n'][..]);
+        if !trimmed.is_empty() {
+            if let Some(ev) = trimmed.strip_prefix("event:") {
+                *event_name = ev.trim().to_owned();
+            } else if let Some(data) = trimmed.strip_prefix("data:") {
+                let clean = data.trim_start();
+                if data_bytes_total.saturating_add(clean.len()) > MAX_SSE_LINE_BYTES {
+                    let _ = tx.send(WorkerEvent::Failed {
+                        turn_id: turn_id.to_owned(),
+                        code: "azure_foundry_response_too_large".to_owned(),
+                        message:
+                            "Microsoft Foundry SSE event payload exceeded maximum allowed size"
+                                .to_owned(),
+                        retryable: false,
+                    });
+                    return Err(());
+                }
+                *data_bytes_total += clean.len();
+                data_lines.push(clean.to_owned());
+            }
+            return Ok(false);
+        }
+
+        if data_lines.is_empty() {
+            return Ok(false);
+        }
+        let payload_str = data_lines.join("\n");
+        data_lines.clear();
+        *data_bytes_total = 0;
+        let current_event = std::mem::take(event_name);
+        match process_sse_event_frame(
+            &current_event,
+            &payload_str,
+            turn_id,
+            item_id,
+            accumulated_text,
+            authoritative_text,
+            new_session_ref,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            tx,
+        ) {
+            SseAction::Continue => Ok(false),
+            SseAction::Completed => {
+                *saw_completed = true;
+                Ok(true)
+            }
+            SseAction::DoneMarker => Ok(true),
+            SseAction::TerminatedWithError => Err(()),
+        }
+    };
+
+    while !stream_done {
+        if *cancel_rx.borrow() {
             let _ = tx.send(WorkerEvent::Completed {
                 turn_id: turn_id.to_owned(),
                 item_id: item_id.to_owned(),
@@ -477,10 +1113,30 @@ pub(super) fn run_responses_turn(
             });
             return;
         }
-        line.clear();
-        let bytes_read = match reader.read_line(&mut line) {
-            Ok(n) => n,
-            Err(error) => {
+        match await_with_cancel_and_timeout(response.chunk(), read_idle_timeout, cancel_rx).await {
+            WaitOutcome::Cancelled => {
+                let _ = tx.send(WorkerEvent::Completed {
+                    turn_id: turn_id.to_owned(),
+                    item_id: item_id.to_owned(),
+                    text: authoritative_text.unwrap_or(accumulated_text),
+                    new_session_ref,
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    interrupted: true,
+                });
+                return;
+            }
+            WaitOutcome::TimedOut => {
+                let _ = tx.send(WorkerEvent::Failed {
+                    turn_id: turn_id.to_owned(),
+                    code: "azure_foundry_timeout".to_owned(),
+                    message: "Timed out waiting for Microsoft Foundry SSE stream chunk".to_owned(),
+                    retryable: true,
+                });
+                return;
+            }
+            WaitOutcome::Ready(Err(error)) => {
                 let _ = tx.send(WorkerEvent::Failed {
                     turn_id: turn_id.to_owned(),
                     code: "azure_foundry_stream_read_error".to_owned(),
@@ -489,119 +1145,124 @@ pub(super) fn run_responses_turn(
                 });
                 return;
             }
-        };
-        if bytes_read > MAX_SSE_LINE_BYTES {
-            let _ = tx.send(WorkerEvent::Failed {
-                turn_id: turn_id.to_owned(),
-                code: "azure_foundry_response_too_large".to_owned(),
-                message: "Microsoft Foundry SSE line exceeded maximum allowed size".to_owned(),
-                retryable: false,
-            });
-            return;
-        }
-        let is_eof = bytes_read == 0;
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-        if !is_eof && !trimmed.is_empty() {
-            if let Some(ev) = trimmed.strip_prefix("event:") {
-                event_name = ev.trim().to_owned();
-            } else if let Some(data) = trimmed.strip_prefix("data:") {
-                data_lines.push(data.trim_start().to_owned());
-            }
-            continue;
-        }
-
-        if !data_lines.is_empty() {
-            let payload_str = data_lines.join("\n");
-            data_lines.clear();
-            let current_event = std::mem::take(&mut event_name);
-            if payload_str.trim() == "[DONE]" {
-                break;
-            }
-            if let Ok(payload) = serde_json::from_str::<Value>(&payload_str) {
-                let event_type = payload
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or(current_event.as_str());
-                match event_type {
-                    "response.output_text.delta" => {
-                        if let Some(delta) = payload.get("delta").and_then(Value::as_str) {
-                            if !delta.is_empty() {
-                                accumulated_text.push_str(delta);
-                                let _ = tx.send(WorkerEvent::Delta {
-                                    turn_id: turn_id.to_owned(),
-                                    item_id: item_id.to_owned(),
-                                    delta: delta.to_owned(),
-                                });
-                            }
-                        }
-                    }
-                    "response.output_text.done" => {
-                        if let Some(text) = payload.get("text").and_then(Value::as_str) {
-                            if !text.is_empty() {
-                                authoritative_text = Some(text.to_owned());
-                            }
-                        }
-                    }
-                    "response.output_item.done" => {
-                        if let Some(item) = payload.get("item") {
-                            let item_text = extract_responses_text(&json!({ "output": [item] }));
-                            if !item_text.is_empty() {
-                                authoritative_text = Some(item_text);
-                            }
-                        }
-                    }
-                    "response.completed" | "response.incomplete" => {
-                        let resp = payload.get("response").unwrap_or(&payload);
-                        if let Some(session) = extract_responses_session_ref(resp) {
-                            new_session_ref = Some(session);
-                        }
-                        let (in_tok, out_tok, cache_tok) = extract_responses_usage(resp);
-                        input_tokens = in_tok;
-                        output_tokens = out_tok;
-                        cache_read_tokens = cache_tok;
-                        let resp_text = extract_responses_text(resp);
-                        if !resp_text.is_empty() {
-                            authoritative_text = Some(resp_text);
-                        }
-                        saw_completed = true;
-                        break;
-                    }
-                    "response.failed" | "error" => {
-                        let message = payload
-                            .pointer("/response/error/message")
-                            .or_else(|| payload.pointer("/error/message"))
-                            .or_else(|| payload.get("message"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("Microsoft Foundry response failed");
-                        let _ = tx.send(WorkerEvent::Failed {
-                            turn_id: turn_id.to_owned(),
-                            code: "azure_foundry_response_failed".to_owned(),
-                            message: message.to_owned(),
-                            retryable: false,
-                        });
+            WaitOutcome::Ready(Ok(None)) => {
+                if !line_buf.is_empty() {
+                    let tail = std::mem::take(&mut line_buf);
+                    if process_line(
+                        &tail,
+                        &mut event_name,
+                        &mut data_lines,
+                        &mut data_bytes_total,
+                        &mut accumulated_text,
+                        &mut authoritative_text,
+                        &mut new_session_ref,
+                        &mut input_tokens,
+                        &mut output_tokens,
+                        &mut cache_read_tokens,
+                        &mut saw_completed,
+                    )
+                    .is_err()
+                    {
                         return;
                     }
-                    _ => {}
+                }
+                if !saw_completed && !data_lines.is_empty() {
+                    if process_line(
+                        b"",
+                        &mut event_name,
+                        &mut data_lines,
+                        &mut data_bytes_total,
+                        &mut accumulated_text,
+                        &mut authoritative_text,
+                        &mut new_session_ref,
+                        &mut input_tokens,
+                        &mut output_tokens,
+                        &mut cache_read_tokens,
+                        &mut saw_completed,
+                    )
+                    .is_err()
+                    {
+                        return;
+                    }
+                }
+                break;
+            }
+            WaitOutcome::Ready(Ok(Some(chunk))) => {
+                for slice in chunk.chunks(MAX_STREAM_CHUNK_SLICE_BYTES) {
+                    let mut start = 0;
+                    while let Some(rel_nl) = slice[start..].iter().position(|&b| b == b'\n') {
+                        let nl_end = start + rel_nl + 1;
+                        let part = &slice[start..nl_end];
+                        if line_buf.len().saturating_add(part.len()) > MAX_SSE_LINE_BYTES {
+                            let _ = tx.send(WorkerEvent::Failed {
+                                turn_id: turn_id.to_owned(),
+                                code: "azure_foundry_response_too_large".to_owned(),
+                                message: "Microsoft Foundry SSE line exceeded maximum allowed size"
+                                    .to_owned(),
+                                retryable: false,
+                            });
+                            return;
+                        }
+                        line_buf.extend_from_slice(part);
+                        let full_line = std::mem::take(&mut line_buf);
+                        match process_line(
+                            &full_line,
+                            &mut event_name,
+                            &mut data_lines,
+                            &mut data_bytes_total,
+                            &mut accumulated_text,
+                            &mut authoritative_text,
+                            &mut new_session_ref,
+                            &mut input_tokens,
+                            &mut output_tokens,
+                            &mut cache_read_tokens,
+                            &mut saw_completed,
+                        ) {
+                            Ok(true) => {
+                                stream_done = true;
+                                break;
+                            }
+                            Ok(false) => {}
+                            Err(()) => return,
+                        }
+                        start = nl_end;
+                    }
+                    if stream_done {
+                        break;
+                    }
+                    if start < slice.len() {
+                        let rem = &slice[start..];
+                        if line_buf.len().saturating_add(rem.len()) > MAX_SSE_LINE_BYTES {
+                            let _ = tx.send(WorkerEvent::Failed {
+                                turn_id: turn_id.to_owned(),
+                                code: "azure_foundry_response_too_large".to_owned(),
+                                message: "Microsoft Foundry SSE line exceeded maximum allowed size"
+                                    .to_owned(),
+                                retryable: false,
+                            });
+                            return;
+                        }
+                        line_buf.extend_from_slice(rem);
+                    }
                 }
             }
         }
-        if is_eof {
-            break;
-        }
+    }
+
+    if !saw_completed {
+        let _ = tx.send(WorkerEvent::Failed {
+            turn_id: turn_id.to_owned(),
+            code: "azure_foundry_stream_incomplete".to_owned(),
+            message: "Microsoft Foundry SSE stream closed without a response.completed event"
+                .to_owned(),
+            retryable: true,
+        });
+        return;
     }
 
     let final_text = authoritative_text
         .filter(|text| !text.is_empty())
         .unwrap_or(accumulated_text);
-    if !saw_completed && final_text.is_empty() {
-        let _ = tx.send(WorkerEvent::Failed {
-            turn_id: turn_id.to_owned(),
-            code: "azure_foundry_empty_stream".to_owned(),
-            message: "Microsoft Foundry SSE stream closed without a completed response".to_owned(),
-            retryable: true,
-        });
-        return;
-    }
 
     let _ = tx.send(WorkerEvent::Completed {
         turn_id: turn_id.to_owned(),
@@ -611,11 +1272,12 @@ pub(super) fn run_responses_turn(
         input_tokens,
         output_tokens,
         cache_read_tokens,
-        interrupted: cancel.load(Ordering::Acquire),
+        interrupted: *cancel_rx.borrow(),
     });
 }
 
-pub(super) fn run_a2a_turn(
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_a2a_turn(
     client: &Client,
     config: &AzureFoundryProviderConfig,
     session_ref: &FoundrySessionRef,
@@ -623,43 +1285,63 @@ pub(super) fn run_a2a_turn(
     turn_id: &str,
     item_id: &str,
     mcp: Option<&TransientMcpBinding>,
-    cancel: &AtomicBool,
+    read_idle_timeout: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
     tx: &SyncSender<WorkerEvent>,
 ) {
     let base = config.project_endpoint.trim_end_matches('/');
     let agent = percent_encode_path_segment(&config.agent_name);
     let url = format!("{base}/agents/{agent}/endpoint/protocols/a2a");
     let body = build_a2a_request_body(config, session_ref, message, turn_id, mcp);
-    let response = match client
+    let send_fut = client
         .post(&url)
         .header(CONTENT_TYPE, "application/json")
         .header("A2A-Version", A2A_VERSION)
         .header("Foundry-Features", FOUNDRY_A2A_FEATURES)
         .json(&body)
-        .send()
-    {
-        Ok(resp) => resp,
-        Err(error) => {
-            let _ = tx.send(WorkerEvent::Failed {
-                turn_id: turn_id.to_owned(),
-                code: "azure_foundry_transport_error".to_owned(),
-                message: format!("Failed to reach Microsoft Foundry A2A endpoint: {error}"),
-                retryable: true,
-            });
-            return;
-        }
-    };
+        .send();
+
+    let mut response =
+        match await_with_cancel_and_timeout(send_fut, read_idle_timeout, cancel_rx).await {
+            WaitOutcome::Cancelled => {
+                let _ = tx.send(WorkerEvent::Completed {
+                    turn_id: turn_id.to_owned(),
+                    item_id: item_id.to_owned(),
+                    text: String::new(),
+                    new_session_ref: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    interrupted: true,
+                });
+                return;
+            }
+            WaitOutcome::TimedOut => {
+                let _ = tx.send(WorkerEvent::Failed {
+                    turn_id: turn_id.to_owned(),
+                    code: "azure_foundry_timeout".to_owned(),
+                    message: "Timed out waiting for Microsoft Foundry A2A response".to_owned(),
+                    retryable: true,
+                });
+                return;
+            }
+            WaitOutcome::Ready(Err(error)) => {
+                let _ = tx.send(WorkerEvent::Failed {
+                    turn_id: turn_id.to_owned(),
+                    code: "azure_foundry_transport_error".to_owned(),
+                    message: format!("Failed to reach Microsoft Foundry A2A endpoint: {error}"),
+                    retryable: true,
+                });
+                return;
+            }
+            WaitOutcome::Ready(Ok(resp)) => resp,
+        };
 
     let status = response.status();
     if !status.is_success() {
         let code_u16 = status.as_u16();
         let (code, retryable) = classify_http_error(code_u16);
-        let snippet = response
-            .text()
-            .unwrap_or_default()
-            .chars()
-            .take(500)
-            .collect::<String>();
+        let snippet = read_error_snippet(&mut response, read_idle_timeout, cancel_rx).await;
         let _ = tx.send(WorkerEvent::Failed {
             turn_id: turn_id.to_owned(),
             code: code.to_owned(),
@@ -669,9 +1351,39 @@ pub(super) fn run_a2a_turn(
         return;
     }
 
-    let raw = match response.bytes() {
-        Ok(bytes) if bytes.len() <= MAX_RESPONSE_BODY_BYTES => bytes,
-        Ok(_) => {
+    let raw = match read_bounded_body(
+        &mut response,
+        MAX_RESPONSE_BODY_BYTES,
+        false,
+        read_idle_timeout,
+        cancel_rx,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(BoundedReadError::Cancelled) => {
+            let _ = tx.send(WorkerEvent::Completed {
+                turn_id: turn_id.to_owned(),
+                item_id: item_id.to_owned(),
+                text: String::new(),
+                new_session_ref: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                interrupted: true,
+            });
+            return;
+        }
+        Err(BoundedReadError::TimedOut) => {
+            let _ = tx.send(WorkerEvent::Failed {
+                turn_id: turn_id.to_owned(),
+                code: "azure_foundry_timeout".to_owned(),
+                message: "Timed out reading Microsoft Foundry A2A response body".to_owned(),
+                retryable: true,
+            });
+            return;
+        }
+        Err(BoundedReadError::TooLarge) => {
             let _ = tx.send(WorkerEvent::Failed {
                 turn_id: turn_id.to_owned(),
                 code: "azure_foundry_response_too_large".to_owned(),
@@ -680,7 +1392,7 @@ pub(super) fn run_a2a_turn(
             });
             return;
         }
-        Err(error) => {
+        Err(BoundedReadError::Transport(error)) => {
             let _ = tx.send(WorkerEvent::Failed {
                 turn_id: turn_id.to_owned(),
                 code: "azure_foundry_stream_read_error".to_owned(),
@@ -704,7 +1416,7 @@ pub(super) fn run_a2a_turn(
         }
     };
 
-    if let Some(error) = parsed.get("error") {
+    if let Some(error) = parsed.get("error").filter(|v| !v.is_null()) {
         let msg = error
             .get("message")
             .and_then(Value::as_str)
@@ -718,7 +1430,33 @@ pub(super) fn run_a2a_turn(
         return;
     }
 
+    let result = parsed.get("result").unwrap_or(&parsed);
     let (text, context_id) = extract_a2a_text_and_context(&parsed);
+    if let Some(raw_state) = result
+        .pointer("/status/state")
+        .or_else(|| result.get("state"))
+        .and_then(Value::as_str)
+    {
+        if let Some((code, retryable, state_label)) = classify_a2a_non_completed_state(raw_state) {
+            let message = if text.trim().is_empty() {
+                format!("Microsoft Foundry A2A task ended in non-completed state '{state_label}'")
+            } else {
+                format!(
+                    "Microsoft Foundry A2A task ended in non-completed state '{state_label}': {}",
+                    text.trim()
+                )
+            };
+            let _ = tx.send(WorkerEvent::Failed {
+                turn_id: turn_id.to_owned(),
+                code: code.to_owned(),
+                message,
+                retryable,
+            });
+            return;
+        }
+    }
+
+    let (input_tokens, output_tokens, cache_read_tokens) = extract_a2a_usage(&parsed);
     let new_session_ref = context_id.map(FoundrySessionRef::A2aContext);
     if !text.is_empty() {
         let _ = tx.send(WorkerEvent::Delta {
@@ -732,9 +1470,9 @@ pub(super) fn run_a2a_turn(
         item_id: item_id.to_owned(),
         text,
         new_session_ref,
-        input_tokens: 0,
-        output_tokens: 0,
-        cache_read_tokens: 0,
-        interrupted: cancel.load(Ordering::Acquire),
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        interrupted: *cancel_rx.borrow(),
     });
 }

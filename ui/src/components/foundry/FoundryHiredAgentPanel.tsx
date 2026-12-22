@@ -1,4 +1,8 @@
-import { buildMicrosoftFoundryPortalUrl, type MicrosoftFoundryProtocol } from "@paperclipai/shared";
+import {
+  buildMicrosoftFoundryPortalUrl,
+  sanitizeMicrosoftFoundryPortalUrl,
+  type MicrosoftFoundryProtocol,
+} from "@paperclipai/shared";
 import { Cloud, ExternalLink } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -46,14 +50,16 @@ export function FoundryHiredAgentPanel({
   onChangeMaxSessionCostUsd,
   onChangeCompanyContextInstructions,
 }: FoundryHiredAgentPanelProps) {
-  const resolvedPortalUrl =
-    foundryPortalUrl ||
-    (projectEndpoint
-      ? buildMicrosoftFoundryPortalUrl({
-          projectEndpoint,
-          agentName: foundryAgentName,
-        })
-      : "https://ai.azure.com");
+  const fallbackPortalUrl = projectEndpoint
+    ? buildMicrosoftFoundryPortalUrl({
+        projectEndpoint,
+        agentName: foundryAgentName,
+      })
+    : "https://ai.azure.com";
+  const resolvedPortalUrl = sanitizeMicrosoftFoundryPortalUrl(
+    foundryPortalUrl,
+    fallbackPortalUrl,
+  );
 
   return (
     <div

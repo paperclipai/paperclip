@@ -142,10 +142,11 @@ export class EntraTokenCache {
   }
 
   private buildCacheKey(req: EntraTokenRequest, scope: string): string {
-    const revision =
-      req.secretRevisionOrHash?.trim() ||
-      hashSecretForTokenCache(req.clientSecret);
-    return `${req.companyId}:${req.connectionId}:${revision}:${scope}`;
+    const secretHash = hashSecretForTokenCache(req.clientSecret);
+    const revision = req.secretRevisionOrHash?.trim();
+    return revision
+      ? `${req.companyId}:${req.connectionId}:${revision}:${secretHash}:${scope}`
+      : `${req.companyId}:${req.connectionId}:${secretHash}:${scope}`;
   }
 
   async getAccessToken(req: EntraTokenRequest): Promise<string> {

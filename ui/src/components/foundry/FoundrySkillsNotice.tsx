@@ -1,3 +1,4 @@
+import { sanitizeMicrosoftFoundryPortalUrl } from "@paperclipai/shared";
 import { Cloud, ExternalLink } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -15,7 +16,7 @@ export function FoundrySkillsNotice({
   foundryAgentName,
   foundryPortalUrl,
 }: FoundrySkillsNoticeProps) {
-  const portalUrl = foundryPortalUrl || "https://ai.azure.com";
+  const portalUrl = sanitizeMicrosoftFoundryPortalUrl(foundryPortalUrl);
 
   return (
     <div

@@ -754,4 +754,323 @@ fn unwraps_paperclip_native_model_envelope_to_clean_user_prompt_for_custom_found
         turns::extract_clean_foundry_turn_input(&task_envelope),
         "Coordinate Q1 Foundry rollout\n\nCall paperclip_create_subtask titled \"Audit Q1 Foundry latency metrics\"."
     );
+
+    // Real buildNativeModelEnvelope v3 shape omits task.description and carries task.prompt only.
+    let v3_prompt_only_envelope = json!({
+        "schema": "paperclip.native-model-envelope.v3",
+        "requestedSkills": [],
+        "task": {
+            "identifier": "FOU-12",
+            "title": "Investigate Foundry latency spike",
+            "prompt": "Inspect p99 latency across East US 2 and propose remediation steps.",
+            "workMode": "standard"
+        },
+        "workspace": { "cwd": "/tmp/ws" },
+        "completionContract": {
+            "revision": "rev-1",
+            "objective": "Investigate Foundry latency spike",
+            "criteria": [{ "id": "c1", "requirement": "Done" }]
+        },
+        "interactionResponses": []
+    })
+    .to_string();
+    assert_eq!(
+        turns::extract_clean_foundry_turn_input(&v3_prompt_only_envelope),
+        "Investigate Foundry latency spike\n\nInspect p99 latency across East US 2 and propose remediation steps."
+    );
+
+    // User prose mentioning "Latest wake comment:" inline must never be truncated or corrupted.
+    let inline_mention_envelope = json!({
+        "schema": "paperclip.native-model-envelope.v3",
+        "task": {
+            "identifier": "FOU-13",
+            "title": "Chat with Foundry Helper",
+            "prompt": "Explain why the phrase \"Latest wake comment:\" appeared in our logs yesterday.",
+            "workMode": "standard"
+        }
+    })
+    .to_string();
+    assert_eq!(
+        turns::extract_clean_foundry_turn_input(&inline_mention_envelope),
+        "Explain why the phrase \"Latest wake comment:\" appeared in our logs yesterday."
+    );
+}
+
+#[test]
+fn responses_sse_fails_on_incomplete_and_unexpected_eof_after_partial_delta() {
+    let incomplete_sse = concat!(
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Partial answer...\"}\n\n",
+        "event: response.incomplete\n",
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_inc\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n",
+    );
+    let truncated_eof_sse = concat!(
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Cut off mid-stream\"}\n\n",
+    );
+    let (endpoint, _captured, handle) = spawn_fake_foundry(vec![
+        ("application/json", json!({ "id": "conv_err" }).to_string()),
+        ("text/event-stream", incomplete_sse.to_owned()),
+        ("text/event-stream", truncated_eof_sse.to_owned()),
+    ]);
+    let cfg = base_config(endpoint, "responses");
+    let mut provider = AzureFoundryProvider::start_with_credentials(
+        &cfg,
+        SensitiveCredential("tok".to_owned()),
+        FoundryAuthMode::Bearer,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("start");
+
+    provider
+        .start_turn("Turn 1", "", "turn-inc")
+        .expect("start turn-inc");
+    let ev_inc = drain_turn(&mut provider);
+    assert!(ev_inc.iter().any(|ev| matches!(
+        ev,
+        ProviderEvent::Notification { method, params }
+            if method == "turn/completed"
+                && params["turn"]["status"] == "failed"
+                && params["error"]["code"] == "azure_foundry_response_incomplete"
+                && params["error"]["message"].as_str().unwrap_or("").contains("max_output_tokens")
+    )));
+
+    provider
+        .start_turn("Turn 2", "", "turn-eof")
+        .expect("start turn-eof");
+    let ev_eof = drain_turn(&mut provider);
+    assert!(ev_eof.iter().any(|ev| matches!(
+        ev,
+        ProviderEvent::Notification { method, params }
+            if method == "turn/completed"
+                && params["turn"]["status"] == "failed"
+                && params["error"]["code"] == "azure_foundry_stream_incomplete"
+    )));
+    handle.join().expect("server thread");
+}
+
+#[test]
+fn a2a_fails_on_non_completed_states_and_records_token_usage() {
+    let failed_resp = json!({
+        "jsonrpc": "2.0",
+        "id": "turn-fail",
+        "result": {
+            "contextId": "ctx-a2a-1",
+            "status": {
+                "state": "TASK_STATE_FAILED",
+                "message": {
+                    "role": "agent",
+                    "parts": [{ "kind": "text", "text": "Downstream tool crashed" }]
+                }
+            }
+        }
+    })
+    .to_string();
+    let input_req_resp = json!({
+        "jsonrpc": "2.0",
+        "id": "turn-input",
+        "result": {
+            "contextId": "ctx-a2a-1",
+            "status": {
+                "state": "input-required",
+                "message": {
+                    "role": "agent",
+                    "parts": [{ "kind": "text", "text": "Need subscription ID" }]
+                }
+            }
+        }
+    })
+    .to_string();
+    let ok_with_usage_resp = json!({
+        "jsonrpc": "2.0",
+        "id": "turn-ok",
+        "result": {
+            "contextId": "ctx-a2a-1",
+            "status": {
+                "state": "TASK_STATE_COMPLETED",
+                "message": {
+                    "role": "agent",
+                    "parts": [{ "kind": "text", "text": "All checks green" }]
+                }
+            },
+            "metadata": {
+                "usage": {
+                    "input_tokens": 250,
+                    "output_tokens": 75,
+                    "cached_tokens": 50
+                }
+            }
+        }
+    })
+    .to_string();
+    let (endpoint, _captured, handle) = spawn_fake_foundry(vec![
+        ("application/json", failed_resp),
+        ("application/json", input_req_resp),
+        ("application/json", ok_with_usage_resp),
+    ]);
+    let cfg = base_config(endpoint, "a2a");
+    let mut provider = AzureFoundryProvider::start_with_credentials(
+        &cfg,
+        SensitiveCredential("tok".to_owned()),
+        FoundryAuthMode::Bearer,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("start");
+
+    provider
+        .start_turn("Run check 1", "", "turn-fail")
+        .expect("turn-fail");
+    let ev1 = drain_turn(&mut provider);
+    assert!(ev1.iter().any(|ev| matches!(
+        ev,
+        ProviderEvent::Notification { method, params }
+            if method == "turn/completed"
+                && params["turn"]["status"] == "failed"
+                && params["error"]["code"] == "azure_foundry_a2a_task_failed"
+    )));
+
+    provider
+        .start_turn("Run check 2", "", "turn-input")
+        .expect("turn-input");
+    let ev2 = drain_turn(&mut provider);
+    assert!(ev2.iter().any(|ev| matches!(
+        ev,
+        ProviderEvent::Notification { method, params }
+            if method == "turn/completed"
+                && params["turn"]["status"] == "failed"
+                && params["error"]["code"] == "azure_foundry_a2a_input_required"
+    )));
+
+    provider
+        .start_turn("Run check 3", "", "turn-ok")
+        .expect("turn-ok");
+    let ev3 = drain_turn(&mut provider);
+    assert!(ev3.iter().any(|ev| matches!(
+        ev,
+        ProviderEvent::Notification { method, params }
+            if method == "turn/completed" && params["turn"]["status"] == "completed"
+    )));
+    let usage = provider.usage_snapshot().expect("usage snapshot");
+    assert_eq!(usage["inputTokens"], 250);
+    assert_eq!(usage["outputTokens"], 75);
+    assert_eq!(usage["cacheReadInputTokens"], 50);
+    handle.join().expect("server thread");
+}
+
+#[test]
+fn streaming_rejects_oversized_body_and_cancels_stalled_stream_promptly() {
+    // Server 1: advertises/streams > MAX_RESPONSE_BODY_BYTES JSON body and stops as soon as client drops socket.
+    let listener_big = TcpListener::bind("127.0.0.1:0").expect("bind big");
+    let port_big = listener_big.local_addr().unwrap().port();
+    let big_handle = thread::spawn(move || {
+        let (mut stream, _) = listener_big.accept().expect("accept big");
+        let mut req_buf = [0_u8; 4096];
+        let _ = stream.read(&mut req_buf);
+        let oversized_len = MAX_RESPONSE_BODY_BYTES + 64 * 1024;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversized_len}\r\n\r\n"
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let chunk = vec![b'a'; 16 * 1024];
+        for _ in 0..(oversized_len / chunk.len()) {
+            if stream.write_all(&chunk).is_err() {
+                break;
+            }
+        }
+    });
+
+    let cfg_big = base_config(
+        format!("http://127.0.0.1:{port_big}/api/projects/demo-proj"),
+        "a2a",
+    );
+    let mut provider_big = AzureFoundryProvider::start_with_credentials(
+        &cfg_big,
+        SensitiveCredential("tok".to_owned()),
+        FoundryAuthMode::Bearer,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("start big");
+    provider_big
+        .start_turn("Trigger big body", "", "turn-big")
+        .expect("start big turn");
+    let ev_big = drain_turn(&mut provider_big);
+    assert!(ev_big.iter().any(|ev| matches!(
+        ev,
+        ProviderEvent::Notification { method, params }
+            if method == "turn/completed"
+                && params["turn"]["status"] == "failed"
+                && params["error"]["code"] == "azure_foundry_response_too_large"
+    )));
+    big_handle.join().expect("big server");
+
+    // Server 2: sends SSE headers + one delta, then stalls forever until client cancels.
+    let listener_stall = TcpListener::bind("127.0.0.1:0").expect("bind stall");
+    let port_stall = listener_stall.local_addr().unwrap().port();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let stall_handle = thread::spawn(move || {
+        // First connection: conversation create -> 404 fallback so session starts immediately
+        let (mut conv_stream, _) = listener_stall.accept().expect("accept conv");
+        let mut buf = [0_u8; 2048];
+        let _ = conv_stream.read(&mut buf);
+        let _ = conv_stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        drop(conv_stream);
+
+        // Second connection: SSE stream that stalls mid-response
+        let (mut sse_stream, _) = listener_stall.accept().expect("accept sse");
+        let _ = sse_stream.read(&mut buf);
+        let _ = sse_stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Working...\"}\n\n",
+        );
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let cfg_stall = base_config(
+        format!("http://127.0.0.1:{port_stall}/api/projects/demo-proj"),
+        "responses",
+    );
+    let mut provider_stall = AzureFoundryProvider::start_with_credentials_and_timeout(
+        &cfg_stall,
+        SensitiveCredential("tok".to_owned()),
+        FoundryAuthMode::Bearer,
+        None,
+        None,
+        None,
+        true,
+        Duration::from_secs(30),
+    )
+    .expect("start stall");
+    provider_stall
+        .start_turn("Long running task", "", "turn-stall")
+        .expect("start stall turn");
+
+    // Wait briefly for initial delta, then interrupt and assert responsive shutdown (< 500ms).
+    thread::sleep(Duration::from_millis(50));
+    let cancel_started = std::time::Instant::now();
+    provider_stall
+        .interrupt_turn("turn-stall")
+        .expect("interrupt");
+    let ev_cancel = drain_turn(&mut provider_stall);
+    let elapsed = cancel_started.elapsed();
+    let _ = release_tx.send(());
+    stall_handle.join().expect("stall server");
+
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "cancellation took too long: {elapsed:?}"
+    );
+    assert!(ev_cancel.iter().any(|ev| matches!(
+        ev,
+        ProviderEvent::Notification { method, params }
+            if method == "turn/completed" && params["turn"]["status"] == "interrupted"
+    )));
 }

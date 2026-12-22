@@ -27,8 +27,41 @@ const FOUNDRY_HOST_SUFFIXES = [
 
 const ACR_HOST_SUFFIX = ".azurecr.io";
 const BLOB_HOST_SUFFIX = ".blob.core.windows.net";
+const TRUSTED_AZURE_PORTAL_HOSTS = new Set([
+  "ai.azure.com",
+  "portal.azure.com",
+  "ml.azure.com",
+]);
 const AKS_RESOURCE_ID_PATTERN =
   /^\/subscriptions\/[0-9a-f-]{36}\/resourceGroups\/[A-Za-z0-9._()-]{1,90}\/providers\/Microsoft\.ContainerService\/managedClusters\/[A-Za-z0-9_-]{1,63}$/i;
+
+export function isValidMicrosoftFoundryPortalUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  return TRUSTED_AZURE_PORTAL_HOSTS.has(host) || host.endsWith(".azure.com");
+}
+
+export function sanitizeMicrosoftFoundryPortalUrl(
+  rawUrl?: string | null,
+  fallback = "https://ai.azure.com",
+): string {
+  if (typeof rawUrl === "string" && isValidMicrosoftFoundryPortalUrl(rawUrl)) {
+    return new URL(rawUrl.trim()).toString();
+  }
+  return isValidMicrosoftFoundryPortalUrl(fallback)
+    ? fallback
+    : "https://ai.azure.com";
+}
 
 export interface ParsedMicrosoftFoundryEndpoint {
   projectEndpoint: string;
@@ -226,7 +259,14 @@ export const microsoftFoundryDiscoveredAgentSchema = z
       .array(z.enum(MICROSOFT_FOUNDRY_PROTOCOLS))
       .min(1)
       .default(["responses"]),
-    portalUrl: z.string().trim().max(2048),
+    portalUrl: z
+      .string()
+      .trim()
+      .max(2048)
+      .refine(
+        isValidMicrosoftFoundryPortalUrl,
+        "Foundry portal URL must be an https://*.azure.com URL",
+      ),
     skills: z.array(z.string().trim().min(1).max(256)).max(64).default([]),
   })
   .strict();
@@ -243,7 +283,15 @@ export const azureFoundryRunnerAgentConfigSchema = z
     foundryAgentVersion: z.string().trim().min(1).max(128).optional(),
     foundryProtocol: z.enum(MICROSOFT_FOUNDRY_PROTOCOLS).default("responses"),
     enablePaperclipMcp: z.boolean().default(false),
-    foundryPortalUrl: z.string().trim().max(2048).optional(),
+    foundryPortalUrl: z
+      .string()
+      .trim()
+      .max(2048)
+      .refine(
+        isValidMicrosoftFoundryPortalUrl,
+        "Foundry portal URL must be an https://*.azure.com URL",
+      )
+      .optional(),
     companyContextInstructions: z.string().max(65_536).optional(),
     maxEstimatedSessionCostUsd: z.number().positive().max(10_000).default(5),
   })
@@ -290,7 +338,15 @@ export const microsoftFoundryConnectionSummarySchema = z
     accountName: z.string().trim().min(1).max(128),
     projectName: z.string().trim().min(1).max(128),
     openAiBaseUrl: z.string().trim().min(1).max(2048),
-    portalUrl: z.string().trim().min(1).max(2048),
+    portalUrl: z
+      .string()
+      .trim()
+      .min(1)
+      .max(2048)
+      .refine(
+        isValidMicrosoftFoundryPortalUrl,
+        "Foundry portal URL must be an https://*.azure.com URL",
+      ),
     authMode: z.enum(MICROSOFT_FOUNDRY_AUTH_MODES),
     tenantId: z.string().trim().optional(),
     clientId: z.string().trim().optional(),
@@ -342,7 +398,15 @@ export const microsoftFoundryPreflightResultSchema = z
     accountName: z.string().trim().min(1).max(128),
     projectName: z.string().trim().min(1).max(128),
     openAiBaseUrl: z.string().trim().min(1).max(2048),
-    portalUrl: z.string().trim().min(1).max(2048),
+    portalUrl: z
+      .string()
+      .trim()
+      .min(1)
+      .max(2048)
+      .refine(
+        isValidMicrosoftFoundryPortalUrl,
+        "Foundry portal URL must be an https://*.azure.com URL",
+      ),
     authMode: z.enum(MICROSOFT_FOUNDRY_AUTH_MODES),
     models: z.array(microsoftFoundryDiscoveredModelSchema),
     agents: z.array(microsoftFoundryDiscoveredAgentSchema),

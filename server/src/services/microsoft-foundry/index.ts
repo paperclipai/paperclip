@@ -21,7 +21,18 @@ export {
 } from "./client.js";
 
 export {
+  authorizeCompanyMicrosoftFoundryConnection,
   listCompanyMicrosoftFoundryConnections,
   resolveCompanyMicrosoftFoundryConnection,
+  type AuthorizeMicrosoftFoundryConnectionInput,
+  type AuthorizedCompanyMicrosoftFoundryConnection,
+  type ResolveMicrosoftFoundryConnectionInput,
   type ResolvedCompanyMicrosoftFoundryConnection,
 } from "./connection-resolver.js";
+
+export {
+  hydrateAzureFoundryEnvironmentConfigForPersistence,
+  hydrateAzureFoundryLinkedConnectionConfig,
+  type FoundryEnvironmentProbeAccessContext,
+  type FoundryEnvironmentRuntimeContext,
+} from "./environment-hydration.js";

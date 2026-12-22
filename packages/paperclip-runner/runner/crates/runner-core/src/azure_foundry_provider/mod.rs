@@ -15,16 +15,14 @@
 //!   `http://127.0.0.1` callback URLs with HTTP 400.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::Client;
 use serde_json::{json, Value};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::local_runner::LocalRunnerError;
@@ -34,8 +32,15 @@ use crate::managed_provider::{
 use crate::provider_bridge::ToolResult;
 
 pub(crate) const MAX_AZURE_FOUNDRY_TOOLS: usize = crate::provider_bridge::MAX_AUTHORIZED_TOOLS;
-const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_STREAM_CHUNK_SLICE_BYTES: usize = 8 * 1024;
+pub(super) const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+pub(super) const MAX_CONVERSATION_BODY_BYTES: usize = 64 * 1024;
+pub(super) const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_ACCUMULATED_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const DEFAULT_CONVERSATION_CREATE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const DEFAULT_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 pub(super) const RESPONSES_API_VERSION: &str = "v1";
 const A2A_VERSION: &str = "1.0";
 const FOUNDRY_A2A_FEATURES: &str = "A2AAgents=V1Preview";
@@ -331,7 +336,8 @@ pub(super) fn build_http_client(
     }
     let mut builder = Client::builder()
         .default_headers(headers)
-        .connect_timeout(Duration::from_secs(15))
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .https_only(require_https);
     if !require_https {
         builder = builder.no_proxy();
@@ -352,8 +358,9 @@ pub struct AzureFoundryProvider {
     session_identity_wire: String,
     usage: UsageTotals,
     max_estimated_session_cost_usd: f64,
+    read_idle_timeout: Duration,
     active_turn_id: Option<String>,
-    active_cancel: Option<Arc<AtomicBool>>,
+    active_cancel: Option<watch::Sender<bool>>,
     active_rx: Option<Receiver<WorkerEvent>>,
     active_join: Option<JoinHandle<()>>,
     queued_events: VecDeque<ProviderEvent>,
@@ -417,6 +424,29 @@ impl AzureFoundryProvider {
         resume_usage: Option<&Value>,
         allow_loopback: bool,
     ) -> Result<Self, LocalRunnerError> {
+        Self::start_with_credentials_and_timeout(
+            config,
+            credential,
+            auth_mode,
+            mcp,
+            resume_session_id,
+            resume_usage,
+            allow_loopback,
+            DEFAULT_READ_IDLE_TIMEOUT,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_credentials_and_timeout(
+        config: &AzureFoundryProviderConfig,
+        credential: SensitiveCredential,
+        auth_mode: FoundryAuthMode,
+        mcp: Option<TransientMcpBinding>,
+        resume_session_id: Option<&str>,
+        resume_usage: Option<&Value>,
+        allow_loopback: bool,
+        read_idle_timeout: Duration,
+    ) -> Result<Self, LocalRunnerError> {
         if !is_valid_foundry_project_endpoint(&config.project_endpoint, allow_loopback) {
             return Err(LocalRunnerError::invalid(
                 "Azure Foundry projectEndpoint is invalid or not an admitted Azure Foundry origin",
@@ -433,8 +463,12 @@ impl AzureFoundryProvider {
             Some(existing) if !existing.trim().is_empty() => FoundrySessionRef::parse(existing),
             _ => {
                 if config.protocol == "responses" {
-                    create_foundry_conversation(&client, &config.project_endpoint)
-                        .unwrap_or_else(|| FoundrySessionRef::Pending(Uuid::new_v4().to_string()))
+                    create_foundry_conversation(
+                        &client,
+                        &config.project_endpoint,
+                        DEFAULT_CONVERSATION_CREATE_TIMEOUT.min(read_idle_timeout),
+                    )
+                    .unwrap_or_else(|| FoundrySessionRef::Pending(Uuid::new_v4().to_string()))
                 } else {
                     FoundrySessionRef::Pending(Uuid::new_v4().to_string())
                 }
@@ -450,6 +484,7 @@ impl AzureFoundryProvider {
             session_identity_wire,
             usage,
             max_estimated_session_cost_usd: config.max_estimated_session_cost_usd,
+            read_idle_timeout,
             active_turn_id: None,
             active_cancel: None,
             active_rx: None,
@@ -460,7 +495,7 @@ impl AzureFoundryProvider {
 
     fn join_worker(&mut self) {
         if let Some(cancel) = self.active_cancel.take() {
-            cancel.store(true, Ordering::Release);
+            let _ = cancel.send(true);
         }
         self.active_rx = None;
         if let Some(handle) = self.active_join.take() {
@@ -537,8 +572,7 @@ impl Provider for AzureFoundryProvider {
         }
         let item_id = format!("foundry-item-{}", Uuid::new_v4());
         let (tx, rx) = mpsc::sync_channel::<WorkerEvent>(256);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = Arc::clone(&cancel);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let client = self.client.clone();
         let config = self.config.clone();
         let session_ref = self.session_ref.clone();
@@ -546,32 +580,60 @@ impl Provider for AzureFoundryProvider {
         let msg = message.to_owned();
         let turn = turn_id.to_owned();
         let item = item_id.clone();
+        let read_idle_timeout = self.read_idle_timeout;
 
         let handle = thread::Builder::new()
             .name("paperclip-azure-foundry-turn".to_owned())
-            .spawn(move || match config.protocol.as_str() {
-                "a2a" => run_a2a_turn(
-                    &client,
-                    &config,
-                    &session_ref,
-                    &msg,
-                    &turn,
-                    &item,
-                    mcp.as_ref(),
-                    &worker_cancel,
-                    &tx,
-                ),
-                _ => run_responses_turn(
-                    &client,
-                    &config,
-                    &session_ref,
-                    &msg,
-                    &turn,
-                    &item,
-                    mcp.as_ref(),
-                    &worker_cancel,
-                    &tx,
-                ),
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(error) => {
+                        let _ = tx.send(WorkerEvent::Failed {
+                            turn_id: turn,
+                            code: "azure_foundry_runtime_error".to_owned(),
+                            message: format!("Failed to initialize Foundry async runtime: {error}"),
+                            retryable: true,
+                        });
+                        return;
+                    }
+                };
+                runtime.block_on(async move {
+                    match config.protocol.as_str() {
+                        "a2a" => {
+                            run_a2a_turn(
+                                &client,
+                                &config,
+                                &session_ref,
+                                &msg,
+                                &turn,
+                                &item,
+                                mcp.as_ref(),
+                                read_idle_timeout,
+                                &mut cancel_rx,
+                                &tx,
+                            )
+                            .await
+                        }
+                        _ => {
+                            run_responses_turn(
+                                &client,
+                                &config,
+                                &session_ref,
+                                &msg,
+                                &turn,
+                                &item,
+                                mcp.as_ref(),
+                                read_idle_timeout,
+                                &mut cancel_rx,
+                                &tx,
+                            )
+                            .await
+                        }
+                    }
+                });
             })
             .map_err(|error| {
                 LocalRunnerError::invalid(format!(
@@ -580,7 +642,7 @@ impl Provider for AzureFoundryProvider {
             })?;
 
         self.active_turn_id = Some(turn_id.to_owned());
-        self.active_cancel = Some(cancel);
+        self.active_cancel = Some(cancel_tx);
         self.active_rx = Some(rx);
         self.active_join = Some(handle);
         self.queued_events.push_back(ProviderEvent::Notification {
@@ -610,7 +672,7 @@ impl Provider for AzureFoundryProvider {
 
     fn interrupt_turn(&mut self, _turn_id: &str) -> Result<Value, LocalRunnerError> {
         if let Some(cancel) = self.active_cancel.as_ref() {
-            cancel.store(true, Ordering::Release);
+            let _ = cancel.send(true);
         }
         Ok(json!({ "interrupted": true }))
     }

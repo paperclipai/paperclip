@@ -253,6 +253,7 @@ export function isAiRoutingCompatible(
 export function aiRoutingBaseUrl(
   route: AiProviderRouting,
   harness: string,
+  options: { allowLoopbackHttpForTest?: boolean } = {},
 ): string {
   if (route.kind === "openrouter") {
     return `https://openrouter.ai/api${harness === "claude_local" ? "" : "/v1"}`;
@@ -266,7 +267,7 @@ export function aiRoutingBaseUrl(
   if (route.kind === "microsoft-foundry") {
     const parsed = route.foundry
       ? parseMicrosoftFoundryProjectEndpoint(route.foundry.projectEndpoint, {
-          allowLoopbackHttpForTest: true,
+          allowLoopbackHttpForTest: Boolean(options.allowLoopbackHttpForTest),
         })
       : null;
     if (!parsed) return "";

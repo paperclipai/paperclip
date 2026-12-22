@@ -66,7 +66,7 @@ import { antigravityConnectionRefusal } from "../services/native-runtime/antigra
 import { antigravityCandidateTarget, antigravityReleasePending } from "../services/native-runtime/antigravity-release.js";
 import { antigravityRemoteCandidateAdmitted, resolveAntigravityCandidateAdmission, resolveKimiCandidateAdmission } from "../services/native-runtime/acpx-qualification.js";
 import { defaultAiConnectionForHire } from "../services/agent-ai-connection-default.js";
-import { assertAiConnectionCreateAccess, canInstallSharedAiConnectionForNewAgent, responsibleUserForAiRequest } from "./ai-connections.js";
+import { assertAiConnectionCreateAccess, canInstallSharedAiConnectionForNewAgent, canManageAiConnections, responsibleUserForAiRequest } from "./ai-connections.js";
 import { isAiConnectionCompatible } from "@paperclipai/shared";
 import { applyConnectorSkills, resolveConnectorAssignments, annotateConnectorSkills, isConnectorSkill, withConnectorResources } from "../services/connector-runtime.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
@@ -348,7 +348,7 @@ import {
 } from "../services/native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "../services/managed-agent-profiles.js";
 import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
-import { resolveMicrosoftFoundryConnection } from "../services/native-runtime/azure-foundry-connection-resolver.js";
+import { authorizeCompanyMicrosoftFoundryConnection } from "../services/microsoft-foundry/index.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
 
@@ -2103,6 +2103,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
     companyId: string,
     adapterType: string,
     adapterConfig: Record<string, unknown>,
+    foundryAccess?: {
+      req?: Request;
+      agentId?: string | null;
+      newAgent?: boolean;
+    },
   ): Promise<void> {
     if (adapterType !== "paperclip_runner") return;
     let profile;
@@ -2134,11 +2139,20 @@ function inlineAgentFileMimeType(filename: string): string | null {
         "aws_bedrock_agentcore_harness",
       );
     } else if (profile.provider === "azure_foundry") {
-      await resolveMicrosoftFoundryConnection(
-        db,
-        companyId,
-        profile.connectionId,
+      const req = foundryAccess?.req;
+      const userId = req ? responsibleUserForAiRequest(req) : null;
+      const allowUninstalledShared = Boolean(
+        foundryAccess?.newAgent && req && (await canManageAiConnections(db, req, companyId)),
       );
+      await authorizeCompanyMicrosoftFoundryConnection(db, {
+        companyId,
+        connectionId: profile.connectionId,
+        userId,
+        agentId: foundryAccess?.agentId ?? null,
+        allowUninstalledPersonal: Boolean(foundryAccess?.newAgent),
+        allowUninstalledShared,
+        allowSystemSharedWithoutUser: !req,
+      });
     }
   }
 
@@ -4874,6 +4888,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         existing.companyId,
         rollbackAdapterType,
         rollbackAdapterConfig,
+        { req, agentId: existing.id },
       );
     }
 
@@ -5087,6 +5102,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       companyId,
       hireInput.adapterType,
       rawHireAdapterConfig,
+      { req, newAgent: true },
     );
     assertNoNewAgentLegacyPromptTemplate(
       hireInput.adapterType,
@@ -5445,6 +5461,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       companyId,
       createInput.adapterType,
       rawCreateAdapterConfig,
+      { req, agentId, newAgent: true },
     );
     assertNoNewAgentLegacyPromptTemplate(
       createInput.adapterType,
@@ -6366,6 +6383,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           existing.companyId,
           requestedAdapterType,
           rawEffectiveAdapterConfig,
+          { req, agentId: existing.id, newAgent: isAgentSetupDraft(existing) },
         );
       }
       const effectiveAdapterConfig = applyCodexLocalKeyIsolation(

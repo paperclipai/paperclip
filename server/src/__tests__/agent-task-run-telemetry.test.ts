@@ -772,6 +772,7 @@ describe("Paperclip runner adapter_type coverage", () => {
       opencode: "opencode_local",
       claude_managed: "claude_managed",
       aws_agentcore: "aws_agentcore",
+      azure_foundry: "azure_foundry",
       grok_bot: "grok_bot",
       muse: "muse",
       openai_dot: "openai_dot",

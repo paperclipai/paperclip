@@ -189,11 +189,18 @@ describe("EntraTokenCache", () => {
       secretRevisionOrHash: "v2",
       scope: FOUNDRY_AGENT_TOKEN_SCOPE,
     });
+    const inPlaceRotatedSecretTok = await cache.getAccessToken({
+      ...base,
+      secretRevisionOrHash: "v2",
+      clientSecret: "newly-rotated-secret-bytes-999",
+      scope: FOUNDRY_AGENT_TOKEN_SCOPE,
+    });
 
     expect(agentTok).toBe("tok-1");
     expect(inferenceTok).toBe("tok-2");
     expect(rotatedTok).toBe("tok-3");
-    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(inPlaceRotatedSecretTok).toBe("tok-4");
+    expect(fetchMock).toHaveBeenCalledTimes(4);
 
     cache.invalidate("comp-1", "conn-1");
     expect(cache.stats().cachedEntries).toBe(0);

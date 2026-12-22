@@ -874,22 +874,12 @@ export function AgentBasicsDialog({
                   {(onInvite || onHireFoundry) && (
                     <div className="flex flex-wrap items-center gap-4 pt-1">
                       {onHireFoundry && (
-                        <Button
-                          type="button"
-                          variant="link"
-                          className="px-0 text-foreground"
-                          onClick={onHireFoundry}
-                        >
+                        <Button type="button" variant="link" className="px-0 text-foreground" onClick={onHireFoundry}>
                           Hire from Microsoft Foundry
                         </Button>
                       )}
                       {onInvite && (
-                        <Button
-                          type="button"
-                          variant="link"
-                          className="px-0 text-muted-foreground"
-                          onClick={onInvite}
-                        >
+                        <Button type="button" variant="link" className="px-0 text-muted-foreground" onClick={onInvite}>
                           Invite an external agent
                         </Button>
                       )}

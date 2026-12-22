@@ -1,3 +1,4 @@
+import { queryOptions } from "@tanstack/react-query";
 import type {
   MicrosoftFoundryConnectionSummary,
   MicrosoftFoundryDiscoveredAgent,
@@ -7,8 +8,10 @@ import type {
 } from "@paperclipai/shared";
 import { api, type RequestOptions } from "./client";
 
+export const MICROSOFT_FOUNDRY_CONNECTIONS_STALE_TIME_MS = 30_000;
+
 export interface MicrosoftFoundryConnectionsResponse {
-  connections: MicrosoftFoundryConnectionSummary[];
+  connections: Array<MicrosoftFoundryConnectionSummary & { enabled?: boolean }>;
 }
 
 export interface MicrosoftFoundryModelsResponse {
@@ -19,6 +22,17 @@ export interface MicrosoftFoundryModelsResponse {
 }
 
 export interface MicrosoftFoundryAgentsResponse {
+  connection?: {
+    id: string;
+    name: string;
+    projectEndpoint: string;
+    projectName: string;
+    accountName: string;
+    authMode: "entra_service_principal" | "api_key";
+    portalUrl: string;
+    status: string;
+    enabled: boolean;
+  };
   connectionId: string;
   projectEndpoint: string;
   portalUrl: string;
@@ -28,7 +42,7 @@ export interface MicrosoftFoundryAgentsResponse {
 export const microsoftFoundryApi = {
   listConnections: (companyId: string, options?: RequestOptions) =>
     api.get<MicrosoftFoundryConnectionsResponse>(
-      `/companies/${companyId}/microsoft-foundry/connections`,
+      `/companies/${encodeURIComponent(companyId)}/microsoft-foundry/connections`,
       { timeoutMs: 15_000, ...options },
     ),
   preflight: (
@@ -37,7 +51,7 @@ export const microsoftFoundryApi = {
     options?: RequestOptions,
   ) =>
     api.post<MicrosoftFoundryPreflightResult>(
-      `/companies/${companyId}/microsoft-foundry/connections/preflight`,
+      `/companies/${encodeURIComponent(companyId)}/microsoft-foundry/connections/preflight`,
       input,
       { timeoutMs: 25_000, ...options },
     ),
@@ -47,7 +61,7 @@ export const microsoftFoundryApi = {
     options?: RequestOptions,
   ) =>
     api.get<MicrosoftFoundryModelsResponse>(
-      `/companies/${companyId}/microsoft-foundry/connections/${encodeURIComponent(connectionId)}/models`,
+      `/companies/${encodeURIComponent(companyId)}/microsoft-foundry/connections/${encodeURIComponent(connectionId)}/models`,
       { timeoutMs: 20_000, ...options },
     ),
   listAgents: (
@@ -56,7 +70,17 @@ export const microsoftFoundryApi = {
     options?: RequestOptions,
   ) =>
     api.get<MicrosoftFoundryAgentsResponse>(
-      `/companies/${companyId}/microsoft-foundry/connections/${encodeURIComponent(connectionId)}/agents`,
+      `/companies/${encodeURIComponent(companyId)}/microsoft-foundry/connections/${encodeURIComponent(connectionId)}/agents`,
       { timeoutMs: 20_000, ...options },
     ),
 };
+
+export function microsoftFoundryConnectionsQuery(companyId: string) {
+  return queryOptions({
+    queryKey: ["microsoft-foundry", "connections", companyId] as const,
+    queryFn: ({ signal }) =>
+      microsoftFoundryApi.listConnections(companyId, { signal }),
+    staleTime: MICROSOFT_FOUNDRY_CONNECTIONS_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+  });
+}

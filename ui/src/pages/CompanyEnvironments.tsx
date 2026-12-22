@@ -70,7 +70,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { useToast } from "@/context/ToastContext";
 import { companyEnvironmentsQuery } from "@/lib/company-environments-query";
 import { describeAzureFoundryConfig, environmentConnectionDetail } from "@/lib/environment-connection-detail";
-import { microsoftFoundryApi } from "@/api/microsoft-foundry";
+import { microsoftFoundryConnectionsQuery } from "@/api/microsoft-foundry";
 import { environmentDisplayLabel, isPlatformManagedEnvironment } from "@/lib/managed-sandbox-environment";
 import { queryKeys } from "@/lib/queryKeys";
 import { companySecretsQueryOptions } from "@/lib/secrets-queries";
@@ -1348,8 +1348,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
   const [environmentForm, setEnvironmentForm] = useState<EnvironmentFormState>(createEmptyEnvironmentForm);
   const hasConnectedTailnet = tailscaleConnections.data?.some(connection => connection.status === "connected") ?? false;
   const foundryConnectionsQuery = useQuery({
-    queryKey: ["microsoft-foundry", "connections", selectedCompanyId],
-    queryFn: () => microsoftFoundryApi.listConnections(selectedCompanyId!),
+    ...microsoftFoundryConnectionsQuery(selectedCompanyId ?? ""),
     enabled:
       isEnvironmentFormPage &&
       Boolean(selectedCompanyId) &&
@@ -2527,23 +2526,40 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                             onValueChange={(rawVal) => {
                               const nextId = rawVal === "__manual__" ? "" : rawVal;
                               const matched = foundryConns.find((c) => c.id === nextId);
-                              setEnvironmentForm((current) => ({
-                                ...current,
-                                sandboxConfig: {
-                                  ...current.sandboxConfig,
-                                  connectionId: nextId,
-                                  ...(matched ? {
-                                    projectEndpoint: matched.projectEndpoint,
-                                    authMode: matched.authMode,
-                                    ...(matched.tenantId ? { tenantId: matched.tenantId } : {}),
-                                    ...(matched.clientId ? { clientId: matched.clientId } : {}),
-                                    ...(matched.aksResourceId ? { aksResourceId: matched.aksResourceId } : {}),
-                                    ...(matched.blobAccountUrl && matched.blobContainer
-                                      ? { blobContainerUrl: `${matched.blobAccountUrl.replace(/\/+$/, "")}/${matched.blobContainer}` }
+                              setEnvironmentForm((current) => {
+                                const cleaned = { ...current.sandboxConfig };
+                                for (const ownedKey of [
+                                  "projectEndpoint",
+                                  "authMode",
+                                  "tenantId",
+                                  "clientId",
+                                  "aksResourceId",
+                                  "blobContainerUrl",
+                                ]) {
+                                  delete cleaned[ownedKey];
+                                }
+                                return {
+                                  ...current,
+                                  sandboxConfig: {
+                                    ...cleaned,
+                                    connectionId: nextId,
+                                    ...(matched
+                                      ? {
+                                          projectEndpoint: matched.projectEndpoint,
+                                          authMode: matched.authMode,
+                                          ...(matched.tenantId ? { tenantId: matched.tenantId } : {}),
+                                          ...(matched.clientId ? { clientId: matched.clientId } : {}),
+                                          ...(matched.aksResourceId ? { aksResourceId: matched.aksResourceId } : {}),
+                                          ...(matched.blobAccountUrl && matched.blobContainer
+                                            ? {
+                                                blobContainerUrl: `${matched.blobAccountUrl.replace(/\/+$/, "")}/${matched.blobContainer}`,
+                                              }
+                                            : {}),
+                                        }
                                       : {}),
-                                  } : {}),
-                                },
-                              }));
+                                  },
+                                };
+                              });
                             }}
                           >
                             <SelectTrigger aria-label="Saved Microsoft Foundry Connection" className="w-full">

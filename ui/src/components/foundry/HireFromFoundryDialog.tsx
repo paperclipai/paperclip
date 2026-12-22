@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AGENT_ROLE_LABELS,
   buildMicrosoftFoundryPortalUrl,
+  sanitizeMicrosoftFoundryPortalUrl,
   type Agent,
   type MicrosoftFoundryDiscoveredAgent,
   type MicrosoftFoundryProtocol,
@@ -18,8 +19,12 @@ import {
 } from "lucide-react";
 import { Link } from "@/lib/router";
 import { agentsApi } from "@/api/agents";
-import { microsoftFoundryApi } from "@/api/microsoftFoundry";
+import {
+  microsoftFoundryApi,
+  microsoftFoundryConnectionsQuery,
+} from "@/api/microsoft-foundry";
 import { describeError } from "@/api/errors";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
@@ -70,14 +75,12 @@ export function HireFromFoundryDialog({
   const queryClient = useQueryClient();
 
   const connectionsQuery = useQuery({
-    queryKey: ["microsoft-foundry", "connections", companyId],
-    queryFn: () => microsoftFoundryApi.listConnections(companyId),
+    ...microsoftFoundryConnectionsQuery(companyId),
     enabled: open && Boolean(companyId),
   });
 
   const existingAgentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(companyId),
-    queryFn: () => agentsApi.list(companyId),
+    ...companyAgentsQuery(companyId),
     enabled: open && Boolean(companyId),
   });
 
@@ -110,8 +113,10 @@ export function HireFromFoundryDialog({
       companyId,
       selectedConnectionId,
     ],
-    queryFn: () =>
-      microsoftFoundryApi.discoverAgents(companyId, selectedConnectionId),
+    queryFn: ({ signal }) =>
+      microsoftFoundryApi.listAgents(companyId, selectedConnectionId, {
+        signal,
+      }),
     enabled: open && Boolean(companyId) && Boolean(selectedConnectionId),
   });
 
@@ -150,12 +155,13 @@ export function HireFromFoundryDialog({
         throw new Error("Select a Microsoft Foundry agent to hire.");
       }
       const trimmedName = agentName.trim() || selectedFoundryAgent.displayName;
-      const portalUrl =
-        selectedFoundryAgent.portalUrl ||
+      const portalUrl = sanitizeMicrosoftFoundryPortalUrl(
+        selectedFoundryAgent.portalUrl,
         buildMicrosoftFoundryPortalUrl({
           projectEndpoint: activeConnection.projectEndpoint,
           agentName: selectedFoundryAgent.name,
-        });
+        }),
+      );
 
       return agentsApi.hire(companyId, {
         name: trimmedName,
@@ -234,12 +240,12 @@ export function HireFromFoundryDialog({
         </div>
 
         <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-6 py-5">
-          {connectionsQuery.isPending ? (
+          {connectionsQuery.data === undefined && connectionsQuery.isPending ? (
             <div className="flex items-center gap-2 py-8 text-sm text-muted-foreground">
               <Loader2 className="size-4 animate-spin" />
               Loading Microsoft Foundry connections…
             </div>
-          ) : connectionsQuery.isError ? (
+          ) : connectionsQuery.data === undefined && connectionsQuery.error ? (
             <div
               role="alert"
               className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive"
@@ -319,12 +325,12 @@ export function HireFromFoundryDialog({
                 <span className="text-xs font-medium text-foreground">
                   Deployed Foundry agents
                 </span>
-                {agentsDiscoveryQuery.isPending ? (
+                {agentsDiscoveryQuery.data === undefined && agentsDiscoveryQuery.isPending ? (
                   <div className="flex items-center gap-2 rounded-lg border border-border px-4 py-6 text-xs text-muted-foreground">
                     <Loader2 className="size-3.5 animate-spin" />
                     Discovering deployed agents in {activeConnection?.projectName}…
                   </div>
-                ) : agentsDiscoveryQuery.isError ? (
+                ) : agentsDiscoveryQuery.data === undefined && agentsDiscoveryQuery.error ? (
                   <div
                     role="alert"
                     className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-xs text-destructive"

@@ -1,23 +1,22 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, or } from "drizzle-orm";
 import {
   type Db,
   companySecrets,
   connectionGrantMembers,
   connectionGrants,
+  toolConnectionInstalls,
   toolConnections,
 } from "@paperclipai/db";
 import {
   aiConnectionMetadataSchema,
   buildMicrosoftFoundryPortalUrl,
-  microsoftFoundryConnectionConfigSchema,
   parseMicrosoftFoundryProjectEndpoint,
   type MicrosoftFoundryConnectionConfig,
   type MicrosoftFoundryConnectionSummary,
   type ParsedMicrosoftFoundryEndpoint,
 } from "@paperclipai/shared";
-import { notFound, unprocessable } from "../../errors.js";
+import { forbidden, notFound, unprocessable } from "../../errors.js";
 import { aiConnectionService } from "../ai-connections.js";
-import { secretService } from "../secrets.js";
 import {
   MicrosoftFoundryClient,
   type MicrosoftFoundryClientOptions,
@@ -28,24 +27,82 @@ import {
   hashSecretForTokenCache,
 } from "./entra-token-cache.js";
 
-export interface ResolvedCompanyMicrosoftFoundryConnection {
+export interface AuthorizedCompanyMicrosoftFoundryConnection {
   connectionId: string;
   grantId: string;
   companyId: string;
   name: string;
+  ownership: "personal" | "shared";
   config: MicrosoftFoundryConnectionConfig;
   parsedEndpoint: ParsedMicrosoftFoundryEndpoint;
+  portalUrl: string;
+  row: {
+    connection: typeof toolConnections.$inferSelect;
+    grant: typeof connectionGrants.$inferSelect;
+  };
+}
+
+export interface ResolvedCompanyMicrosoftFoundryConnection
+  extends AuthorizedCompanyMicrosoftFoundryConnection {
+  credentialValue: string;
   client: MicrosoftFoundryClient;
   getAccessToken: (scope?: string) => Promise<string>;
 }
 
-function canUserSeeGrant(
+export interface AuthorizeMicrosoftFoundryConnectionInput {
+  companyId: string;
+  connectionId: string;
+  grantId?: string;
+  userId?: string | null;
+  agentId?: string | null;
+  allowUninstalledPersonal?: boolean;
+  allowUninstalledShared?: boolean;
+  /**
+   * Explicitly permits unrestricted organization-wide shared grants when no
+   * responsible user exists (for example system background runs or orphan
+   * sandbox cleanup). Personal grants and audience-restricted grants still
+   * fail closed when `userId` is null.
+   */
+  allowSystemSharedWithoutUser?: boolean;
+  allowLoopbackHttpForTest?: boolean;
+}
+
+export interface ResolveMicrosoftFoundryConnectionInput
+  extends AuthorizeMicrosoftFoundryConnectionInput {
+  clientOptions?: MicrosoftFoundryClientOptions;
+  audit?: {
+    responsibleUserId: string | null;
+    actorType: "user" | "agent" | "system";
+    actorId: string;
+    issueId?: string | null;
+    heartbeatRunId?: string | null;
+  };
+}
+
+function shouldAllowLoopback(explicitFlag?: boolean): boolean {
+  if (explicitFlag !== undefined) return explicitFlag;
+  return (
+    process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "1" ||
+    process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "true"
+  );
+}
+
+function canActorUseGrant(
   grant: { kind: string; subjectUserId: string | null },
-  userId: string | null,
+  userId: string | null | undefined,
   audience: Array<{ subjectType: string; subjectId: string }>,
+  allowSystemSharedWithoutUser = false,
 ): boolean {
-  if (!userId) return false;
-  if (grant.kind === "user") return grant.subjectUserId === userId;
+  if (!userId) {
+    return (
+      allowSystemSharedWithoutUser &&
+      grant.kind === "organization" &&
+      audience.length === 0
+    );
+  }
+  if (grant.kind === "user") {
+    return grant.subjectUserId === userId;
+  }
   return (
     grant.kind === "organization" &&
     (audience.length === 0 ||
@@ -78,10 +135,12 @@ export async function listCompanyMicrosoftFoundryConnections(
   input: {
     companyId: string;
     userId: string | null;
+    allowSystemSharedWithoutUser?: boolean;
     allowLoopbackHttpForTest?: boolean;
   },
 ): Promise<MicrosoftFoundryConnectionSummary[]> {
-  const [rows, directRows, audienceRows] = await Promise.all([
+  const allowLoopback = shouldAllowLoopback(input.allowLoopbackHttpForTest);
+  const [rows, audienceRows] = await Promise.all([
     db
       .select({ connection: toolConnections, grant: connectionGrants })
       .from(toolConnections)
@@ -98,10 +157,6 @@ export async function listCompanyMicrosoftFoundryConnections(
           eq(toolConnections.connectionPurpose, "ai"),
         ),
       ),
-    db
-      .select()
-      .from(toolConnections)
-      .where(eq(toolConnections.companyId, input.companyId)),
     db
       .select({
         grantId: connectionGrantMembers.grantId,
@@ -124,22 +179,32 @@ export async function listCompanyMicrosoftFoundryConnections(
 
   const summaries: MicrosoftFoundryConnectionSummary[] = [];
   for (const { connection, grant } of rows) {
+    if (
+      connection.companyId !== input.companyId ||
+      connection.connectionPurpose !== "ai"
+    ) {
+      continue;
+    }
     const parsedMeta = aiConnectionMetadataSchema.safeParse(
-      connection.config.ai,
+      connection.config?.ai,
     );
     if (!parsedMeta.success) continue;
     const routing = parsedMeta.data.routing;
     if (routing?.kind !== "microsoft-foundry" || !routing.foundry) continue;
     if (
-      input.userId !== null &&
-      !canUserSeeGrant(grant, input.userId, membersByGrantId.get(grant.id) ?? [])
+      !canActorUseGrant(
+        grant,
+        input.userId,
+        membersByGrantId.get(grant.id) ?? [],
+        Boolean(input.allowSystemSharedWithoutUser),
+      )
     ) {
       continue;
     }
 
     const parsedEndpoint = parseMicrosoftFoundryProjectEndpoint(
       routing.foundry.projectEndpoint,
-      { allowLoopbackHttpForTest: Boolean(input.allowLoopbackHttpForTest) },
+      { allowLoopbackHttpForTest: allowLoopback },
     );
     if (!parsedEndpoint) continue;
 
@@ -184,236 +249,217 @@ export async function listCompanyMicrosoftFoundryConnections(
     });
   }
 
-  const seenIds = new Set(summaries.map((s) => s.id));
-  const allowLoopback =
-    Boolean(input.allowLoopbackHttpForTest) ||
-    process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "1" ||
-    process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "true" ||
-    process.env.NODE_ENV === "test";
-
-  for (const row of directRows) {
-    if (seenIds.has(row.id)) continue;
-    if (String(row.status) === "revoked" || String(row.status) === "archived") continue;
-    const cfg = (row.config ?? {}) as Record<string, unknown>;
-    if (typeof cfg.projectEndpoint !== "string" || !cfg.projectEndpoint.trim()) continue;
-    const parsedEndpoint = parseMicrosoftFoundryProjectEndpoint(cfg.projectEndpoint, {
-      allowLoopbackHttpForTest: allowLoopback,
-    });
-    if (!parsedEndpoint) continue;
-    const parsedCfg = microsoftFoundryConnectionConfigSchema.safeParse({
-      projectEndpoint: parsedEndpoint.projectEndpoint,
-      authMode: cfg.authMode ?? "entra_service_principal",
-      ...(typeof cfg.tenantId === "string" && cfg.tenantId.trim() ? { tenantId: cfg.tenantId.trim() } : {}),
-      ...(typeof cfg.clientId === "string" && cfg.clientId.trim() ? { clientId: cfg.clientId.trim() } : {}),
-      ...(typeof cfg.acrLoginServer === "string" && cfg.acrLoginServer.trim() ? { acrLoginServer: cfg.acrLoginServer.trim() } : {}),
-      ...(typeof cfg.blobAccountUrl === "string" && cfg.blobAccountUrl.trim() ? { blobAccountUrl: cfg.blobAccountUrl.trim() } : {}),
-      ...(typeof cfg.blobContainer === "string" && cfg.blobContainer.trim() ? { blobContainer: cfg.blobContainer.trim() } : {}),
-      ...(typeof cfg.aksResourceId === "string" && cfg.aksResourceId.trim() ? { aksResourceId: cfg.aksResourceId.trim() } : {}),
-      ...(typeof cfg.defaultModel === "string" && cfg.defaultModel.trim() ? { defaultModel: cfg.defaultModel.trim() } : {}),
-    });
-    if (!parsedCfg.success) continue;
-    summaries.push({
-      id: row.id,
-      grantId: row.id,
-      companyId: input.companyId,
-      name: row.name,
-      ownership: "shared",
-      status: !row.enabled || row.status !== "active" ? "needs_attention" : "connected",
-      projectEndpoint: parsedEndpoint.projectEndpoint,
-      accountName: parsedEndpoint.accountName,
-      projectName: parsedEndpoint.projectName,
-      openAiBaseUrl: parsedEndpoint.openAiBaseUrl,
-      portalUrl: buildMicrosoftFoundryPortalUrl({
-        projectEndpoint: parsedEndpoint.projectEndpoint,
-      }),
-      authMode: parsedCfg.data.authMode,
-      ...(parsedCfg.data.tenantId ? { tenantId: parsedCfg.data.tenantId } : {}),
-      ...(parsedCfg.data.clientId ? { clientId: parsedCfg.data.clientId } : {}),
-      ...(parsedCfg.data.acrLoginServer ? { acrLoginServer: parsedCfg.data.acrLoginServer } : {}),
-      ...(parsedCfg.data.blobAccountUrl ? { blobAccountUrl: parsedCfg.data.blobAccountUrl } : {}),
-      ...(parsedCfg.data.blobContainer ? { blobContainer: parsedCfg.data.blobContainer } : {}),
-      ...(parsedCfg.data.aksResourceId ? { aksResourceId: parsedCfg.data.aksResourceId } : {}),
-      ...(parsedCfg.data.defaultModel ? { defaultModel: parsedCfg.data.defaultModel } : {}),
-      hasAcr: Boolean(parsedCfg.data.acrLoginServer),
-      hasBlobStorage: Boolean(parsedCfg.data.blobAccountUrl && parsedCfg.data.blobContainer),
-      hasByoAks: Boolean(parsedCfg.data.aksResourceId),
-      models: [],
-    });
-  }
-
   return summaries.sort(
     (a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
   );
 }
 
 /**
- * Resolves a company-scoped Microsoft Foundry connection with its decrypted
- * credential and warm sleep-aware Entra token client.
- *
- * Shared integration boundary for Boundary B (Layer 1 Environment Driver) and
- * Boundary C (Layer 2 Managed Agent Provider).
+ * Validates company ownership, AI Microsoft Foundry purpose/routing, active
+ * connection + grant health, human grant audience/personal ownership, and
+ * optional agent install authorization without decrypting secrets.
  */
-export async function resolveCompanyMicrosoftFoundryConnection(
+export async function authorizeCompanyMicrosoftFoundryConnection(
   db: Db,
-  input: {
-    companyId: string;
-    connectionId: string;
-    grantId?: string;
-    userId?: string | null;
-    clientOptions?: MicrosoftFoundryClientOptions;
-  },
-): Promise<ResolvedCompanyMicrosoftFoundryConnection> {
-  const rows = await db
-    .select({ connection: toolConnections, grant: connectionGrants })
-    .from(toolConnections)
-    .innerJoin(
-      connectionGrants,
-      and(
-        eq(connectionGrants.companyId, toolConnections.companyId),
-        eq(connectionGrants.connectionId, toolConnections.id),
-      ),
-    )
-    .where(
-      and(
-        eq(toolConnections.companyId, input.companyId),
-        eq(toolConnections.id, input.connectionId),
-        eq(toolConnections.connectionPurpose, "ai"),
-      ),
-    );
-
-  if (rows.length === 0) {
-    const [direct] = await db
-      .select()
+  input: AuthorizeMicrosoftFoundryConnectionInput,
+): Promise<AuthorizedCompanyMicrosoftFoundryConnection> {
+  const rows = (
+    await db
+      .select({ connection: toolConnections, grant: connectionGrants })
       .from(toolConnections)
+      .innerJoin(
+        connectionGrants,
+        and(
+          eq(connectionGrants.companyId, toolConnections.companyId),
+          eq(connectionGrants.connectionId, toolConnections.id),
+        ),
+      )
       .where(
         and(
           eq(toolConnections.companyId, input.companyId),
           eq(toolConnections.id, input.connectionId),
+          eq(toolConnections.connectionPurpose, "ai"),
         ),
       )
-      .limit(1);
-    const cfg = (direct?.config ?? {}) as Record<string, unknown>;
-    if (!direct || typeof cfg.projectEndpoint !== "string") {
-      throw notFound("Microsoft Foundry connection not found");
-    }
-    if (!direct.enabled || direct.status !== "active") {
-      throw unprocessable(
-        "Reconnect or enable this Microsoft Foundry connection before using it.",
-      );
-    }
-    const allowLoopback =
-      Boolean(input.clientOptions?.allowLoopbackHttpForTest) ||
-      process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "1" ||
-      process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "true" ||
-      process.env.NODE_ENV === "test";
-    const parsedEndpoint = parseMicrosoftFoundryProjectEndpoint(cfg.projectEndpoint, {
-      allowLoopbackHttpForTest: allowLoopback,
-    });
-    if (!parsedEndpoint) {
-      throw notFound("Microsoft Foundry connection not found");
-    }
-    const parsedCfg = microsoftFoundryConnectionConfigSchema.parse({
-      projectEndpoint: parsedEndpoint.projectEndpoint,
-      authMode: cfg.authMode ?? "entra_service_principal",
-      ...(typeof cfg.tenantId === "string" && cfg.tenantId.trim() ? { tenantId: cfg.tenantId.trim() } : {}),
-      ...(typeof cfg.clientId === "string" && cfg.clientId.trim() ? { clientId: cfg.clientId.trim() } : {}),
-      ...(typeof cfg.acrLoginServer === "string" && cfg.acrLoginServer.trim() ? { acrLoginServer: cfg.acrLoginServer.trim() } : {}),
-      ...(typeof cfg.blobAccountUrl === "string" && cfg.blobAccountUrl.trim() ? { blobAccountUrl: cfg.blobAccountUrl.trim() } : {}),
-      ...(typeof cfg.blobContainer === "string" && cfg.blobContainer.trim() ? { blobContainer: cfg.blobContainer.trim() } : {}),
-      ...(typeof cfg.aksResourceId === "string" && cfg.aksResourceId.trim() ? { aksResourceId: cfg.aksResourceId.trim() } : {}),
-      ...(typeof cfg.defaultModel === "string" && cfg.defaultModel.trim() ? { defaultModel: cfg.defaultModel.trim() } : {}),
-    });
-    const refs = Array.isArray(direct.credentialSecretRefs) ? direct.credentialSecretRefs : [];
-    const secretId = refs.find((r) => typeof r?.secretId === "string")?.secretId ?? null;
-    if (!secretId) {
-      throw unprocessable("Microsoft Foundry connection is missing its credential secret");
-    }
-    const credentialValue = await secretService(db).resolveSecretValue(
-      input.companyId,
-      secretId,
-      "latest",
-    );
-    const client = new MicrosoftFoundryClient(
-      parsedCfg,
-      credentialValue,
-      {
-        companyId: input.companyId,
-        connectionId: direct.id,
-        secretRevisionOrHash: hashSecretForTokenCache(credentialValue),
-      },
-      {
-        tokenCache: defaultEntraTokenCache,
-        allowLoopbackHttpForTest: allowLoopback,
-        ...input.clientOptions,
-      },
-    );
-    return {
-      connectionId: direct.id,
-      grantId: direct.id,
-      companyId: input.companyId,
-      name: direct.name,
-      config: client.config,
-      parsedEndpoint: client.parsedEndpoint,
-      client,
-      getAccessToken: (scope = FOUNDRY_AGENT_TOKEN_SCOPE) =>
-        client.getAccessToken(scope),
-    };
-  }
-
-  let visibleRows = rows;
-  if (input.grantId) {
-    visibleRows = visibleRows.filter((row) => row.grant.id === input.grantId);
-  }
-  if (input.userId !== undefined && input.userId !== null) {
-    const audienceRows = await db
-      .select({
-        grantId: connectionGrantMembers.grantId,
-        subjectType: connectionGrantMembers.subjectType,
-        subjectId: connectionGrantMembers.subjectId,
-      })
-      .from(connectionGrantMembers)
-      .where(eq(connectionGrantMembers.companyId, input.companyId));
-    visibleRows = visibleRows.filter(({ grant }) =>
-      canUserSeeGrant(
-        grant,
-        input.userId!,
-        audienceRows.filter((member) => member.grantId === grant.id),
-      ),
-    );
-  }
-
-  const row =
-    visibleRows.find((candidate) => candidate.grant.status === "active") ??
-    visibleRows[0];
-  if (!row) {
-    throw notFound("Microsoft Foundry connection not found");
-  }
-
-  const parsedMeta = aiConnectionMetadataSchema.safeParse(
-    row.connection.config.ai,
+  ).filter(
+    (candidate) =>
+      candidate.connection.companyId === input.companyId &&
+      candidate.connection.id === input.connectionId &&
+      candidate.connection.connectionPurpose === "ai" &&
+      candidate.grant.companyId === input.companyId &&
+      candidate.grant.connectionId === input.connectionId,
   );
-  if (
-    !parsedMeta.success ||
-    parsedMeta.data.routing?.kind !== "microsoft-foundry" ||
-    !parsedMeta.data.routing.foundry
-  ) {
+
+  const foundryRows = rows.flatMap((candidate) => {
+    const parsedMeta = aiConnectionMetadataSchema.safeParse(
+      candidate.connection.config?.ai,
+    );
+    if (
+      !parsedMeta.success ||
+      parsedMeta.data.routing?.kind !== "microsoft-foundry" ||
+      !parsedMeta.data.routing.foundry
+    ) {
+      return [];
+    }
+    return [{ ...candidate, foundry: parsedMeta.data.routing.foundry }];
+  });
+
+  if (foundryRows.length === 0) {
     throw notFound("Microsoft Foundry connection not found");
   }
 
-  if (
-    row.grant.status !== "active" ||
-    !row.connection.enabled ||
-    row.connection.status !== "active"
-  ) {
+  const grantScopedRows = input.grantId
+    ? foundryRows.filter((candidate) => candidate.grant.id === input.grantId)
+    : foundryRows;
+  if (grantScopedRows.length === 0) {
+    throw notFound("Microsoft Foundry connection grant not found");
+  }
+
+  const audienceRows = await db
+    .select({
+      grantId: connectionGrantMembers.grantId,
+      subjectType: connectionGrantMembers.subjectType,
+      subjectId: connectionGrantMembers.subjectId,
+    })
+    .from(connectionGrantMembers)
+    .where(eq(connectionGrantMembers.companyId, input.companyId));
+
+  const visibleRows = grantScopedRows.filter(({ grant }) =>
+    canActorUseGrant(
+      grant,
+      input.userId,
+      audienceRows.filter((member) => member.grantId === grant.id),
+      Boolean(input.allowSystemSharedWithoutUser),
+    ),
+  );
+
+  if (visibleRows.length === 0) {
+    throw forbidden(
+      "This Microsoft Foundry connection is not shared with the acting user.",
+    );
+  }
+
+  const activeRows = visibleRows.filter(
+    (candidate) =>
+      candidate.grant.status === "active" &&
+      candidate.connection.enabled &&
+      candidate.connection.status === "active" &&
+      candidate.connection.healthStatus === "ok",
+  );
+  const selected = activeRows[0];
+  if (!selected) {
     throw unprocessable(
       "Reconnect or enable this Microsoft Foundry connection before using it.",
+      { code: "microsoft_foundry_connection_unavailable" },
     );
   }
 
-  const foundryConfig = parsedMeta.data.routing.foundry;
-  const credentialValue = await aiConnectionService(db).credential(row);
+  const credentialRef = selected.grant.credentialSecretRefs?.find(
+    (ref) => ref.configPath === "ai.credential" && Boolean(ref.secretId),
+  );
+  if (!credentialRef) {
+    throw unprocessable(
+      "Reconnect this Microsoft Foundry connection to restore its credential.",
+      { code: "microsoft_foundry_credential_missing" },
+    );
+  }
 
-  const credentialRef = row.grant.credentialSecretRefs.find(
+  if (input.agentId) {
+    const allInstalls = await db
+      .select({
+        targetType: toolConnectionInstalls.targetType,
+        targetId: toolConnectionInstalls.targetId,
+      })
+      .from(toolConnectionInstalls)
+      .where(
+        and(
+          eq(toolConnectionInstalls.companyId, input.companyId),
+          eq(toolConnectionInstalls.connectionId, selected.connection.id),
+        ),
+      );
+    const matchingInstall = allInstalls.some(
+      (install) =>
+        (install.targetType === "company" &&
+          install.targetId === input.companyId) ||
+        (install.targetType === "agent" && install.targetId === input.agentId),
+    );
+    const permittedPersonalUninstalled =
+      selected.grant.kind === "user" &&
+      Boolean(input.userId) &&
+      selected.grant.subjectUserId === input.userId &&
+      (input.allowUninstalledPersonal === true || allInstalls.length === 0);
+    const permittedSharedUninstalled =
+      input.allowUninstalledShared === true &&
+      selected.grant.kind === "organization";
+
+    if (
+      !matchingInstall &&
+      !permittedPersonalUninstalled &&
+      !permittedSharedUninstalled
+    ) {
+      throw forbidden(
+        "This Microsoft Foundry connection is not permitted for this agent.",
+      );
+    }
+  }
+
+  const allowLoopback = shouldAllowLoopback(input.allowLoopbackHttpForTest);
+  const parsedEndpoint = parseMicrosoftFoundryProjectEndpoint(
+    selected.foundry.projectEndpoint,
+    { allowLoopbackHttpForTest: allowLoopback },
+  );
+  if (!parsedEndpoint) {
+    throw unprocessable(
+      "Microsoft Foundry connection has an invalid project endpoint.",
+      { code: "microsoft_foundry_connection_invalid" },
+    );
+  }
+
+  return {
+    connectionId: selected.connection.id,
+    grantId: selected.grant.id,
+    companyId: input.companyId,
+    name: selected.connection.name,
+    ownership: selected.grant.kind === "user" ? "personal" : "shared",
+    config: selected.foundry,
+    parsedEndpoint,
+    portalUrl: buildMicrosoftFoundryPortalUrl({
+      projectEndpoint: parsedEndpoint.projectEndpoint,
+    }),
+    row: {
+      connection: selected.connection,
+      grant: selected.grant,
+    },
+  };
+}
+
+/**
+ * Resolves a company-scoped Microsoft Foundry connection with its decrypted
+ * credential and warm sleep-aware Entra token client.
+ *
+ * Canonical integration boundary for Boundary B (Layer 1 Environment Driver)
+ * and Boundary C (Layer 2 Managed Agent Provider).
+ */
+export async function resolveCompanyMicrosoftFoundryConnection(
+  db: Db,
+  input: ResolveMicrosoftFoundryConnectionInput,
+): Promise<ResolvedCompanyMicrosoftFoundryConnection> {
+  const allowLoopback = shouldAllowLoopback(
+    input.clientOptions?.allowLoopbackHttpForTest ??
+      input.allowLoopbackHttpForTest,
+  );
+  const authorized = await authorizeCompanyMicrosoftFoundryConnection(db, {
+    ...input,
+    allowLoopbackHttpForTest: allowLoopback,
+  });
+
+  const credentialValue = await aiConnectionService(db).credential(
+    authorized.row,
+    0,
+    input.audit,
+  );
+
+  const credentialRef = authorized.row.grant.credentialSecretRefs.find(
     (ref) => ref.configPath === "ai.credential",
   );
   let secretRevisionOrHash = hashSecretForTokenCache(credentialValue);
@@ -437,24 +483,26 @@ export async function resolveCompanyMicrosoftFoundryConnection(
   }
 
   const client = new MicrosoftFoundryClient(
-    foundryConfig,
+    authorized.config,
     credentialValue,
     {
       companyId: input.companyId,
-      connectionId: row.connection.id,
+      connectionId: authorized.connectionId,
       secretRevisionOrHash,
     },
     {
-      tokenCache: defaultEntraTokenCache,
+      ...(input.clientOptions?.fetch ||
+      input.clientOptions?.entraAuthorityOriginForTest
+        ? {}
+        : { tokenCache: defaultEntraTokenCache }),
+      allowLoopbackHttpForTest: allowLoopback,
       ...input.clientOptions,
     },
   );
 
   return {
-    connectionId: row.connection.id,
-    grantId: row.grant.id,
-    companyId: input.companyId,
-    name: row.connection.name,
+    ...authorized,
+    credentialValue,
     config: client.config,
     parsedEndpoint: client.parsedEndpoint,
     client,

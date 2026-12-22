@@ -9,13 +9,15 @@ import { HireFromFoundryDialog } from "./HireFromFoundryDialog";
 import { FoundryHiredAgentPanel } from "./FoundryHiredAgentPanel";
 import { FoundrySkillsNotice } from "./FoundrySkillsNotice";
 import { AgentSkillsTab } from "@/pages/agent-skills/AgentSkillsTab";
-import { microsoftFoundryApi } from "@/api/microsoftFoundry";
+import { microsoftFoundryApi } from "@/api/microsoft-foundry";
 import { agentsApi } from "@/api/agents";
 import * as companyContextModule from "@/context/CompanyContext";
 import { ToastProvider } from "@/context/ToastContext";
+import { BreadcrumbProvider } from "@/context/BreadcrumbContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { AgentBasicsDialog } from "@/components/new-agent/AgentBasicsDialog";
 import { AgentConfigForm } from "@/components/AgentConfigForm";
+import { NewAgent } from "@/pages/NewAgent";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -75,18 +77,29 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
       connections: [
         {
           id: "11111111-1111-4111-8111-111111111111",
+          grantId: "22222222-2222-4222-8222-222222222222",
+          companyId: "33333333-3333-4333-8333-333333333333",
           name: "Contoso Foundry Prod",
+          ownership: "shared",
           projectEndpoint: "https://contoso.services.ai.azure.com/api/projects/demo-proj",
+          openAiBaseUrl: "https://contoso.services.ai.azure.com/openai/v1",
           projectName: "demo-proj",
           accountName: "contoso",
           authMode: "entra_service_principal",
           portalUrl: "https://ai.azure.com/foundryProject/demo-proj",
           status: "connected",
           enabled: true,
+          hasAcr: false,
+          hasBlobStorage: false,
+          hasByoAks: false,
+          models: [],
         },
       ],
     });
-    vi.spyOn(microsoftFoundryApi, "discoverAgents").mockResolvedValue({
+    vi.spyOn(microsoftFoundryApi, "listAgents").mockResolvedValue({
+      connectionId: "11111111-1111-4111-8111-111111111111",
+      projectEndpoint: "https://contoso.services.ai.azure.com/api/projects/demo-proj",
+      portalUrl: "https://ai.azure.com/foundryProject/demo-proj",
       connection: {
         id: "11111111-1111-4111-8111-111111111111",
         name: "Contoso Foundry Prod",
@@ -277,6 +290,42 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
     });
   });
 
+  it("sanitizes unsafe javascript: or untrusted foundryPortalUrl values to trusted https://ai.azure.com links", async () => {
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <div>
+          <FoundryHiredAgentPanel
+            foundryAgentName="triage-bot"
+            foundryAgentVersion="1"
+            foundryProtocol="responses"
+            enablePaperclipMcp={false}
+            maxEstimatedSessionCostUsd={5}
+            companyContextInstructions=""
+            foundryPortalUrl="javascript:alert(1)"
+            projectEndpoint="https://contoso.services.ai.azure.com/api/projects/p1"
+            onChangeProtocol={vi.fn()}
+            onChangeEnablePaperclipMcp={vi.fn()}
+            onChangeMaxSessionCostUsd={vi.fn()}
+            onChangeCompanyContextInstructions={vi.fn()}
+          />
+          <FoundrySkillsNotice
+            foundryAgentName="triage-bot"
+            foundryPortalUrl="https://evil.example.com/phish"
+          />
+        </div>,
+      );
+    });
+    const links = Array.from(container.querySelectorAll("a")).map((a) => a.href);
+    expect(links).toEqual([
+      "https://ai.azure.com/foundryProject/p1/agents/triage-bot",
+      "https://ai.azure.com/",
+    ]);
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
   it("exposes a visible Hire from Microsoft Foundry button on step 1 of AgentBasicsDialog", async () => {
     vi.spyOn(companyContextModule, "useCompany").mockReturnValue({
       companies: [],
@@ -369,6 +418,72 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
     // Inert Paperclip Model picker and Harness dropdown must NOT render for hired Foundry agents
     expect(container.textContent).not.toContain("Detect model");
     expect(container.querySelector('[data-testid="model-dropdown"]')).toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("renders NewAgent across ?setupAgentId pending-to-loaded transition without hook-order crash and opens Choose an adapter", async () => {
+    vi.spyOn(companyContextModule, "useCompany").mockReturnValue({
+      companies: [],
+      selectedCompanyId: "company-1",
+      selectedCompany: null,
+      selectionSource: "manual",
+      loading: false,
+      error: null,
+      setSelectedCompanyId: vi.fn(),
+      reloadCompanies: vi.fn(),
+      createCompany: vi.fn(),
+    } as never);
+
+    type LoadedAgentDetail = Awaited<ReturnType<typeof agentsApi.get>>;
+    let resolveSetupAgent!: (agent: LoadedAgentDetail) => void;
+    vi.spyOn(agentsApi, "get").mockImplementation(
+      () =>
+        new Promise<LoadedAgentDetail>((resolve) => {
+          resolveSetupAgent = resolve;
+        }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/agents/new?setupAgentId=agent-setup-1"]}>
+            <BreadcrumbProvider>
+              <TooltipProvider>
+                <NewAgent />
+              </TooltipProvider>
+            </BreadcrumbProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(container.textContent).toContain("Loading agent setup");
+
+    await act(async () => {
+      resolveSetupAgent({
+        ...makeFoundryAgent({
+          id: "agent-setup-1",
+          name: "CEO",
+          status: "paused",
+          pauseReason: "setup",
+          adapterType: "process",
+          adapterConfig: {},
+          metadata: { setupAdapterPending: true },
+        }),
+        chainOfCommand: [],
+      } as unknown as LoadedAgentDetail);
+      await new Promise((r) => setTimeout(r, 25));
+    });
+
+    expect(document.body.textContent).toContain("Choose an adapter");
 
     await act(async () => {
       root.unmount();
