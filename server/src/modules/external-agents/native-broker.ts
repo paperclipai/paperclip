@@ -1,4 +1,5 @@
 import { publishLiveEvent } from "../../services/live-events.js";
+import { createReceiptSignals } from "./receipt-signals.js";
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { notifyExternalAgentSettlement } from "./muse-terminal-settlement.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
@@ -46,6 +47,7 @@ function isFutureAssignmentTime(value:unknown):boolean {
 /** Private shared broker. Its callers supply an identity adapter once, then
  * invoke whole domain operations; they cannot assemble lifecycle primitives. */
 export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:Identity<S>) {
+  const receiptSignals = createReceiptSignals();
   const store=STORES[provider];
   const bindingTable=sql.raw(store.binding),assignmentTable=sql.raw(store.assignment),operationTable=sql.raw(store.operation),mailboxTable=sql.raw(store.mailbox);
   const ports=new Map<string,{token:symbol;generation:number;send:(command:ExternalProviderOperation)=>Promise<void>;revoke?:()=>Promise<void>;isRunnerConnected?:()=>boolean}>();
@@ -246,15 +248,22 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     const extendedReportWait = waitForInlineGrokReport && runnerConnected();
     const waitStartedAt = performance.now();
     const deadline = waitStartedAt + (extendedReportWait ? 12_000 : 1_500);
-    for (;;) {
-      const r=await receipt(db,reserved.id);
-      if(r?.outcome){await identity.authorize(subject,id,true);if(provider==="openai_dot"){const [binding]=await db.select({providerKind:dotAgentBindings.providerKind}).from(dotAgentBindings).where(eq(dotAgentBindings.id,b.id));if(binding?.providerKind==="grok_bot")await db.update(dotRunnerOperations).set({observedAt:new Date()}).where(eq(dotRunnerOperations.id,r.id));}await consumeHistory(r);return r.outcome;}
-      if(r?.status==="unknown"){await identity.authorize(subject,id,true);return {status:"unknown",assignmentId:id,requestId,canReplay:false};}
-      const now = performance.now();
-      if (now >= deadline || (extendedReportWait && !runnerConnected())) break;
-      const interval = extendedReportWait && now - waitStartedAt >= 400 ? 550 : 50;
-      await new Promise(resolve => setTimeout(resolve, Math.min(interval, deadline - now)));
-      if (!extendedReportWait && performance.now() >= deadline) break;
+    const observer = extendedReportWait ? receiptSignals.observe(reserved.id) : null;
+    try {
+      for (;;) {
+        const r=await receipt(db,reserved.id);
+        if(r?.outcome){await identity.authorize(subject,id,true);if(provider==="openai_dot"){const [binding]=await db.select({providerKind:dotAgentBindings.providerKind}).from(dotAgentBindings).where(eq(dotAgentBindings.id,b.id));if(binding?.providerKind==="grok_bot")await db.update(dotRunnerOperations).set({observedAt:new Date()}).where(eq(dotRunnerOperations.id,r.id));}await consumeHistory(r);return r.outcome;}
+        if(r?.status==="unknown"){await identity.authorize(subject,id,true);return {status:"unknown",assignmentId:id,requestId,canReplay:false};}
+        const now = performance.now();
+        if (now >= deadline || (extendedReportWait && !runnerConnected())) break;
+        const interval = extendedReportWait && now - waitStartedAt >= 400 ? 550 : 50;
+        const delay = Math.min(interval, deadline - now);
+        if (observer) await observer.wait(delay);
+        else await new Promise(resolve => setTimeout(resolve, delay));
+        if (!extendedReportWait && performance.now() >= deadline) break;
+      }
+    } finally {
+      observer?.close();
     }
     if(provider==="openai_dot"){const [binding]=await db.select({providerKind:dotAgentBindings.providerKind}).from(dotAgentBindings).where(eq(dotAgentBindings.id,b.id));if(binding?.providerKind==="grok_bot"){await db.update(dotRunnerOperations).set({pendingReturnedAt:new Date()}).where(eq(dotRunnerOperations.id,reserved.id));return {status:"pending",assignmentId:id,requestId,message:"Poll paperclip_grok_operation_status with this assignmentId and requestId until its receipt is terminal. Keep handling this routine; Paperclip will not start another routine for a tool result. Do not repeat the operation with a new request ID or perform dependent work before its receipt completes."};}}
     return {status:"pending",assignmentId:id,requestId,message:provider==="openai_dot"?"Use paperclip_dot_operation_status or retry with the same requestId. Do not create a new request ID.":"Read the durable receipt or retry with the same request ID and identical arguments."};
@@ -376,7 +385,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       settle:async event=>{
         const p=event.payload,b=eventBinding(p),requestId=z.uuid().parse(p.requestId),outcome=z.record(z.string(),z.unknown()).parse(p.outcome);
         const [grokAccept]=provider==="openai_dot"?await db.select({id:dotRunnerOperations.id}).from(dotRunnerOperations).innerJoin(dotAgentBindings,eq(dotAgentBindings.id,b.bindingId)).where(and(eq(dotRunnerOperations.requestId,requestId),eq(dotAgentBindings.providerKind,"grok_bot"),sql`${dotRunnerOperations.command}->>'action' = 'accept'`,sql`${dotRunnerOperations.assignmentId} in (select id from dot_runner_assignments where run_id=${runId}::uuid and binding_id=${b.bindingId}::uuid)`)):[];
-        const accepted = await db.transaction(async tx=>{
+        const settled = await db.transaction(async tx=>{
           if(grokAccept)await lockGrokRoutineAcceptance(tx as unknown as Db,b.bindingId);
           return withExternalAdmissionGuard(tx,b.companyId,b.agentId,async()=>{
           const [binding]=await tx.execute<Binding>(sql`select ${bindingColumns} from ${bindingTable} where id=${b.bindingId}::uuid for update`);
@@ -415,10 +424,11 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
             await tx.execute(sql`update external_agent_holds set native_effects_unknown=${!!unknown},released_at=case when not worker_unknown and ${!unknown} then now() else null end,updated_at=now() where provider='muse' and assignment_id=${a.id}::uuid`);
           }
           if(action==="tool")await tx.execute(sql`insert into ${mailboxTable} (company_id,binding_id,binding_generation,assignment_id,kind,source_event_id,"references") values (${a.companyId}::uuid,${a.bindingId}::uuid,${a.bindingGeneration},${a.id}::uuid,'operation_result',${event.sourceEventId},${JSON.stringify({assignmentId:a.id,requestId})}::jsonb) on conflict do nothing`);
-          return binding.providerKind === "grok_bot" && a.status === "offered" && accepted;
+          return { receiptId: op.id, accepted: binding.providerKind === "grok_bot" && a.status === "offered" && accepted };
           });
         });
-        if (accepted) publishAssignmentProgress();
+        if (settled) receiptSignals.committed(settled.receiptId);
+        if (settled?.accepted) publishAssignmentProgress();
       },
       inputAvailable:async event=>{
         if(provider!=="muse")throw forbidden("Dot runtime questions remain disabled.");
