@@ -317,6 +317,12 @@ tool, and proactive calls do not carry this authority. Repository URLs come from
 stored project workspaces. Foreground preparation uses the live run's accepted
 identity and standard trust checks, even when background project consent exists.
 Maintenance ignores originating run/agent context and uses project consent only.
+A Runner task's `prepare` and `resume` (`environmentTask`) may also request a
+repository of the task's own project or of a project it mentions, so the provider
+can refresh secondary checkouts. Each request rechecks that the run is active,
+that the project is the task's own or mentioned by the task, and that the run's
+actor may read it, then uses the run's GitHub credential for that repository, as a
+local run's referenced-project checkout does. Project consent is never lent there.
 Core delivery-proof cleanup uses the same project consent before contacting GitHub,
 bound to the provider's stored source project and repository. It repeats authorization
 for the final proof before removal; a changed source or revoked grant retains storage.

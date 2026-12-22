@@ -359,6 +359,11 @@ export interface PluginInvocationScope {
   companyId: string;
   agentOrigin?: { agentId: string; runId?: string | null };
   projectGit?: { projectId: string; workspaceId?: string; runId?: string; agentId?: string; operation?: "prepare" | "inspect" | "remove" };
+  /**
+   * Runner task preparation or resume for an active run. Git credentials are available for repositories of the
+   * task's own project and the projects it references, after the host rechecks that the run may read each one.
+   */
+  taskProjectGit?: { projectIds: string[]; runId: string; agentId: string };
 }
 
 /**

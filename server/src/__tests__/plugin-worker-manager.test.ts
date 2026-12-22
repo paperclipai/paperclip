@@ -335,6 +335,17 @@ describe("plugin-worker-manager stderr failure context", () => {
         operation: { kind: "prepare", source: { id: "workspace-a" } } } as never)).resolves.toEqual({ companyId: "company-a", projectGit: { projectId: "project-a", workspaceId: "workspace-a", operation: "prepare" } });
       await expect(handle.call("workspaceOperation", { ...common, projectId: "project-a", runId: null, agentId: "agent-a",
         operation: { kind: "prepare", source: { id: "workspace-a" } } } as never)).resolves.toEqual({ companyId: "company-a" });
+      // Runner task preparation and resume may read the repositories of the task's projects; nothing else may.
+      const task = { ...common, taskId: "task-a", runId: "run-a", agentId: "agent-a", projectIds: ["project-a", "project-b", "project-a"] };
+      for (const kind of ["prepare", "resume"]) {
+        await expect(handle.call("environmentTask", { ...task, operation: { kind } } as never)).resolves.toEqual({ companyId: "company-a",
+          taskProjectGit: { projectIds: ["project-a", "project-b"], runId: "run-a", agentId: "agent-a" } });
+      }
+      for (const params of [{ ...task, operation: { kind: "status" } }, { ...task, runId: null, operation: { kind: "prepare" } },
+        { ...task, agentId: null, operation: { kind: "resume" } }, { ...task, projectIds: [], operation: { kind: "prepare" } },
+        { ...task, projectIds: ["project-a", ""], operation: { kind: "prepare" } }]) {
+        await expect(handle.call("environmentTask", params as never)).resolves.toEqual({ companyId: "company-a" });
+      }
     } finally { await handle.stop().catch(() => undefined); }
   });
 

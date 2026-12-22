@@ -1627,8 +1627,11 @@ share state because two workspaces have the same path alone.
 
 Trusted workspace providers can declare `projects.git-credentials` and call
 `ctx.projects.resolveGitCredential(projectId, workspaceId, companyId)` from the
-matching host-issued project lifecycle or workspace operation. Other invocations
-cannot obtain credentials through this method. The workspace must be a current
+matching host-issued project lifecycle or workspace operation. A Runner task's
+`prepare` and `resume` (`onEnvironmentTask`) can also request repositories of the
+task's own project and of projects it mentions (its `projectIds`); the host
+rechecks the run and its access on each request and uses the run's GitHub
+credential. Other invocations cannot obtain credentials through this method. The workspace must be a current
 repository in that project and company; plugins cannot supply arbitrary URLs.
 
 Background work uses a project writer's explicit consent to their own personal,

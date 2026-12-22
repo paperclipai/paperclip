@@ -1868,7 +1868,8 @@ export function buildHostServices(
       async resolveGitCredential(params, context) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
-        return projectGitAuthorizationService(db).resolve(params, context.invocationScope?.projectGit);
+        return projectGitAuthorizationService(db).resolve(params, context.invocationScope?.projectGit,
+          context.invocationScope?.taskProjectGit);
       },
       async getInstanceSecrets(params) {
         const companyId = ensureCompanyId(params.companyId);
