@@ -87,8 +87,16 @@ with input as materialized (
   select distinct l.company_id, (l.metadata->'nativeHarnessBackup'->>'normalizedSessionId') as session_id_text
   from unindexed_lease_companies c
   join environment_leases l on l.company_id = c.company_id
-  where l.status in ('active', 'released', 'retained', 'pending_cleanup')
+  where l.status in ('active', 'retained', 'pending_cleanup')
+    and l.status not in ('released', 'expired', 'failed')
     and l.metadata ? 'nativeHarnessBackup'
+    and c.session_id_set ? (l.metadata->'nativeHarnessBackup'->>'normalizedSessionId')
+  union
+  select distinct l.company_id, (l.metadata->'nativeHarnessBackup'->>'normalizedSessionId') as session_id_text
+  from unindexed_lease_companies c
+  join environment_leases l on l.company_id = c.company_id
+  where l.status = 'released'
+    and (l.metadata->'nativeHarnessBackup'->>'sessionScopeSha256') is not null
     and c.session_id_set ? (l.metadata->'nativeHarnessBackup'->>'normalizedSessionId')
 )
 select i.key, p.company_id, p.agent_id, p.run_ids, p.issue_ids, p.owner_issue_id, p.lease_ids, p.closed_at,
