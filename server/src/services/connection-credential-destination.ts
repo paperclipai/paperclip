@@ -398,8 +398,8 @@ export async function destinationsAfterReconnect(
  * tokens keep refreshing there and no other server receives them.
  */
 export async function assertSignInServer(db: DestinationDb, connection: Connection, tokenUrl: string): Promise<void> {
-  const saved = connection.transport === "plugin" ? signInServer(connection.transport, asRecord(connection.config.oauth).tokenUrl)
-    : connection.credentialDestinations?.tokenEndpoint ?? credentialDestinations(connection.config).tokenEndpoint;
+  const saved = (connection.transport === "plugin" ? undefined : connection.credentialDestinations?.tokenEndpoint)
+    ?? signInServer(connection.transport, asRecord(connection.config.oauth).tokenUrl);
   const found = signInServer(connection.transport, tokenUrl);
   if (!saved || saved === found || !await holdsSecret(db, connection)) return;
   // The app's own definition may name its provider's new sign-in server, as Asana's does.
@@ -422,8 +422,7 @@ export async function assertSignInServerUnchanged(db: DestinationDb, connection:
   const [saved] = await db.select({ config: toolConnections.config, transport: toolConnections.transport })
     .from(toolConnections).where(eq(toolConnections.id, connection.id));
   const transport = saved?.transport ?? "";
-  const recorded = transport === "plugin" ? signInServer(transport, asRecord(asRecord(saved?.config).oauth).tokenUrl)
-    : credentialDestinations(saved?.config ?? {}).tokenEndpoint;
+  const recorded = signInServer(transport, asRecord(asRecord(saved?.config).oauth).tokenUrl);
   if (recorded && recorded !== signInServer(transport, tokenUrl)) {
     throw conflict("This app's sign-in page changed while you were signing in. Start the sign-in again.", { code: CREDENTIAL_DESTINATION_CHANGED, connectionId: connection.id });
   }

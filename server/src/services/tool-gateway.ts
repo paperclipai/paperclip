@@ -180,7 +180,7 @@ import {
   toolProfiles,
   toolStdioCommandTemplates,
 } from "@paperclipai/db";
-import type { ToolRunContext } from "@paperclipai/plugin-sdk";
+import type { ConnectionCredential, ToolRunContext } from "@paperclipai/plugin-sdk";
 import type {
   CreateToolMcpGateway,
   CreateToolMcpGatewayToken,
@@ -6808,7 +6808,7 @@ export function createToolGatewayService(
     // The caller's timeout covers the whole call, retry included.
     const deadline = Date.now() + executionTimeoutMs;
     const grant = await resolveConnectionGrant(session, connection);
-    let credential: { kind: "api_key"; value: string } | { kind: "oauth"; accessToken: string } | undefined;
+    let credential: ConnectionCredential | undefined;
     if (connection.authKind === "api_key") {
       const ref = grant.credentialSecretRefs.find((candidate) => candidate.configPath.startsWith("credentials."));
       if (!ref) throw new ToolGatewayHttpError(409, "Reconnect this connection to add its credential.", "grant_credential_missing");

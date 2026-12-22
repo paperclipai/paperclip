@@ -452,8 +452,8 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
     // A plugin method that no longer signs in with OAuth has no endpoints either.
     const pluginMethod = galleryMethod?.transport === "plugin";
     // A connection saved for a non-OAuth version of the method holds settings the plugin may have fixed.
-    const stillPluginOAuth = pluginMethod && galleryMethod?.auth === "oauth" && connection.authKind === "oauth";
-    if (connection.transport === "plugin" ? !stillPluginOAuth : pluginMethod)
+    if (pluginMethod !== (connection.transport === "plugin")
+      || (pluginMethod && (galleryMethod?.auth !== "oauth" || connection.authKind !== "oauth")))
       throw unprocessable("This connector changed how it connects. Remove this connection and add it again.", { code: "connection_method_transport_changed" });
     // Pinned endpoints describe the provider's console-registered OAuth app.
     // A method that also offers dynamic registration registers against the MCP
