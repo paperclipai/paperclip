@@ -148,7 +148,7 @@ import {
   projects,
   issueThreadInteractions,
 } from "@paperclipai/db";
-import { CAPABILITY_CANONICAL_OPERATIONS, CAPABILITY_SEMANTIC_TOOL_CATALOG, parseNativeExecutionInput, runnerCodexDynamicToolsFit, SemanticToolOutcomeUnknownError, toolInputVariantError } from "../../vendor/paperclip-runner/index.js";
+import { CAPABILITY_CANONICAL_OPERATIONS, CAPABILITY_SEMANTIC_TOOL_CATALOG, parseNativeExecutionInput, runnerCodexDynamicToolsFit, SemanticToolOutcomeUnknownError, toolInputVariantError, withInteractiveDecisionViewRequestHumanInput } from "../../vendor/paperclip-runner/index.js";
 import { agentService } from "../agents.js";
 import { approvalService } from "../approvals.js";
 import { documentService } from "../documents.js";
@@ -176,6 +176,7 @@ import {
   LIST_CHAT_ATTACHMENTS_TOOL_DEFINITION,
   LIST_CHAT_ATTACHMENTS_TOOL_NAME,
   listAuthorizedChatAttachments,
+  isChatAttachmentPreDispatchDenial,
   prepareReusedChatAttachment,
   REUSE_CHAT_ATTACHMENT_TOOL_DEFINITION,
   REUSE_CHAT_ATTACHMENT_TOOL_NAME,
@@ -356,6 +357,8 @@ type Binding = {
   responsibilitiesEnabled?: boolean;
   /** Instance `enableCodeMode`, pinned when the turn opens. */
   codeModeEnabled?: boolean;
+  /** Instance `enableInteractiveDecisionViews`, pinned when the turn opens. */
+  interactiveDecisionViewsEnabled?: boolean;
   workspaceRoot?: string;
   workspaceBridge?: boolean;
   /** Pinned provider identity; configuration edits cannot remove API file guards. */
@@ -444,6 +447,21 @@ function canonicalJson(value: unknown): string {
 function apiToolResult(value: unknown) {
   const { operationId, ...response } = record(value);
   return { ...response, apiOperationId: operationId };
+}
+
+function requiresGrokFileGrant(path: string, input: { files?: RunnerApiFile[] }) {
+  return Boolean(input.files?.length) || /\/(?:attachments|assets)\/[^/]+\/content$/.test(path) || /\/file-resources\/content$/.test(path);
+}
+
+// These known attachment denials happen before a content read or file reuse
+// side effect. Return a failed tool result so the external operation gets a
+// terminal receipt and the Grok assignment can still finish.
+function grokAttachmentDenied() {
+  return {
+    outcome: "failed",
+    code: "grok_attachment_scope_unavailable",
+    message: "This file source is unavailable. Use paperclip_grok_get_download_url or paperclip_grok_get_upload_url for the current task only.",
+  };
 }
 
 const TASK_API_PATHS: Readonly<Record<string, readonly [string, string]>> = {
@@ -552,7 +570,7 @@ export class PaperclipRunnerToolAuthority {
     }); } catch (error) { if (!(await delivered()).length) throw error; }
   }
 
-  /** Reserve the exact first-party and discovery definitions before any catalog reads. */
+  /** Reserve the final first-party and discovery definitions before selecting app tools. */
   async prepareDirectTools() {
     if (this.binding.firstPartyOnly || this.binding.museRuntime || this.binding.nativeReview || this.binding.workMode === "skill_test") return;
     const existingDirect = new Set(this.binding.assignedMcpTools?.directToolNames ?? []);
@@ -602,38 +620,47 @@ export class PaperclipRunnerToolAuthority {
           (descriptor.operationId !== "register_deliverable" ||
             (Boolean(this.binding.workspaceRoot) &&
               ((this.binding.executionTargetKind ?? "local") === "local" || Boolean(this.binding.readRemoteWorkspaceFile || this.binding.readRemoteTaskFile)))),
-      ).map((descriptor) => ({
-        name: descriptor.operationId,
-        description:
-          descriptor.operationId === "register_deliverable"
-            ? "Prepare one verified workspace file for Paperclip's final task or external-chat response. This records the attachment, work product, and explicit same-run selection; it does not confirm provider delivery."
-            : descriptor.description,
-        inputSchema:
-          descriptor.operationId === "register_deliverable"
-            ? {
-                ...descriptor.inputSchema,
-                properties: {
-                  ...descriptor.inputSchema.properties,
-                  filename: {
-                    ...(descriptor.inputSchema.properties?.filename ?? {}),
-                    description:
-                      "Basename for the prepared attachment. Directory components are rejected.",
+      ).map((rawDescriptor) => {
+        const descriptor =
+          rawDescriptor.operationId === "request_human_input"
+            ? withInteractiveDecisionViewRequestHumanInput(
+                rawDescriptor,
+                this.binding.interactiveDecisionViewsEnabled === true,
+              )
+            : rawDescriptor;
+        return {
+          name: descriptor.operationId,
+          description:
+            descriptor.operationId === "register_deliverable"
+              ? "Prepare one verified workspace file for Paperclip's final task or external-chat response. This records the attachment, work product, and explicit same-run selection; it does not confirm provider delivery."
+              : descriptor.description,
+          inputSchema:
+            descriptor.operationId === "register_deliverable"
+              ? {
+                  ...descriptor.inputSchema,
+                  properties: {
+                    ...descriptor.inputSchema.properties,
+                    filename: {
+                      ...(descriptor.inputSchema.properties?.filename ?? {}),
+                      description:
+                        "Basename for the prepared attachment. Directory components are rejected.",
+                    },
+                    byteSize: {
+                      ...(descriptor.inputSchema.properties?.byteSize ?? {}),
+                      minimum: 1,
+                      maximum: MAX_ATTACHMENT_BYTES,
+                    },
+                    contentRef: {
+                      ...(descriptor.inputSchema.properties?.contentRef ?? {}),
+                      description: this.binding.readRemoteTaskFile
+                        ? "Path to the file on the execution host: workspace-relative or absolute within a location granted to this task, including its agent home."
+                        : "Workspace-relative source path under get_workspace.cwd. Create or copy the file there before registering; AGENT_HOME is for personal instructions and memory. Absolute paths, URLs, traversal, and symlinks are rejected.",
+                    },
                   },
-                  byteSize: {
-                    ...(descriptor.inputSchema.properties?.byteSize ?? {}),
-                    minimum: 1,
-                    maximum: MAX_ATTACHMENT_BYTES,
-                  },
-                  contentRef: {
-                    ...(descriptor.inputSchema.properties?.contentRef ?? {}),
-                    description: this.binding.readRemoteTaskFile
-                      ? "Path to the file on the execution host: workspace-relative or absolute within a location granted to this task, including its agent home."
-                      : "Workspace-relative source path under get_workspace.cwd. Create or copy the file there before registering; AGENT_HOME is for personal instructions and memory. Absolute paths, URLs, traversal, and symlinks are rejected.",
-                  },
-                },
-              }
-            : descriptor.inputSchema,
-      }));
+                }
+              : descriptor.inputSchema,
+        };
+      });
     // Keep the provider session's direct tool catalog stable across ordinary
     // and truncated external-chat turns: Codex thread/resume cannot add tools,
     // so a reader missing at thread/start stays missing. Execution still fails
@@ -878,6 +905,19 @@ export class PaperclipRunnerToolAuthority {
     return this.#execute(call);
   }
 
+  async #grokAttachmentResult<T>(
+    operation: () => Promise<T>,
+  ): Promise<T | ReturnType<typeof grokAttachmentDenied>> {
+    try {
+      return await operation();
+    } catch (error) {
+      if (this.binding.firstPartyOnly && isChatAttachmentPreDispatchDenial(error)) {
+        return grokAttachmentDenied();
+      }
+      throw error;
+    }
+  }
+
   async #execute(
     call: { tool: string; callId: string; arguments: unknown },
     options?: { forceScriptReadOnly?: boolean },
@@ -1074,15 +1114,16 @@ export class PaperclipRunnerToolAuthority {
       const scope = this.binding.chatAttachmentReadScope;
       const identityKeys = ["companyId", "issueId", "runId", "agentId"] as const;
       if (!scope || identityKeys.some((key) => scope.options.binding[key] !== this.binding[key])) {
+        if (this.binding.firstPartyOnly) return grokAttachmentDenied();
         throw new Error("paperclip_runner_chat_attachment_read_scope_unavailable");
       }
       if (Object.keys(input).some((key) => key !== "sourceCommentId" && key !== "attachmentId")) {
         throw new Error("paperclip_runner_chat_attachment_read_arguments_invalid");
       }
-      return scope.read({
+      return this.#grokAttachmentResult(() => scope.read({
         sourceCommentId: requiredUuid(input.sourceCommentId),
         attachmentId: requiredUuid(input.attachmentId),
-      });
+      }));
     }
     if (call.tool === READ_CURRENT_WAKE_COMMENTS_TOOL_NAME) {
       if (!this.binding.currentWakeComments) {
@@ -1102,7 +1143,7 @@ export class PaperclipRunnerToolAuthority {
       );
     }
     if (call.tool === LIST_CHAT_ATTACHMENTS_TOOL_NAME) {
-      return listAuthorizedChatAttachments({
+      return this.#grokAttachmentResult(() => listAuthorizedChatAttachments({
         db: this.db,
         binding: this.binding,
         sourceCommentId:
@@ -1114,10 +1155,10 @@ export class PaperclipRunnerToolAuthority {
           input.cursor === null || input.cursor === undefined
             ? null
             : requiredString(input.cursor),
-      });
+      }));
     }
     if (call.tool === REUSE_CHAT_ATTACHMENT_TOOL_NAME) {
-      return this.#reuseChatAttachment(input);
+      return this.#grokAttachmentResult(() => this.#reuseChatAttachment(input));
     }
     const descriptor = CAPABILITY_SEMANTIC_TOOL_CATALOG.find(
       (candidate) => candidate.operationId === call.tool,
@@ -1412,7 +1453,8 @@ export class PaperclipRunnerToolAuthority {
         // recent comments retain full blocks and older comments report truncation
         // before reversing into chronological order.
         const historyBlocksBudget = createSchemaBlocksResponseBudget();
-        const projectedNewestFirst = comments.map(({ updatedAt: _updatedAt, ...comment }) => {
+        const includeCommentRevision = this.binding.dotRuntime && context.actor.adapterConfig.provider === "grok_bot";
+        const projectedNewestFirst = comments.map(({ updatedAt, ...comment }) => {
           const redactQuarantined = !readerIsLowTrust && isLowTrustQuarantined(comment.sourceTrust);
           const visible = redactQuarantined ? sanitizeQuarantinedCommentForHigherTrust(comment) : comment;
           const projectedBlocks = redactQuarantined
@@ -1424,6 +1466,7 @@ export class PaperclipRunnerToolAuthority {
           return {
             ...visible,
             body: fastResponseHistoryBody(visible),
+            ...(includeCommentRevision ? { updatedAt: updatedAt.toISOString() } : {}),
             actorProfile: redactQuarantined ? null : (visible.actorProfile ?? null),
             kvLabels: redactQuarantined ? {} : (visible.kvLabels ?? {}),
             ...projectedBlocks,
@@ -1645,6 +1688,7 @@ export class PaperclipRunnerToolAuthority {
     };
     if (this.binding.firstPartyOnly && /\/(?:workspaces|workspace-runtime|repositories|tool-gateway|tool-connections|tool-profiles|tools|connection-intents|connections|plugins)(?:\/|$)/.test(operation.path)) throw forbidden("Third-party tools through Paperclip are unavailable for this Grok Bot connection.");
     const sensitiveResponse = runnerApiSensitiveResponse(operation.method, operation.path);
+    if (this.binding.firstPartyOnly && requiresGrokFileGrant(operation.path, input)) return grokAttachmentDenied();
     await this.#assertDotApiFileAccess(operation.path, input);
     const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
     if (!apiUrl) throw new Error("Paperclip API origin is unavailable");
@@ -2398,7 +2442,7 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #assertDotApiFileAccess(path: string, input: { pathParams?: Record<string, string>; files?: RunnerApiFile[] }) {
-    if (this.binding.firstPartyOnly && (input.files?.length || /\/(?:attachments|assets)\/[^/]+\/content$/.test(path) || /\/file-resources\/content$/.test(path))) {
+    if (this.binding.firstPartyOnly && requiresGrokFileGrant(path, input)) {
       throw forbidden("Use this Grok work session's bounded upload or download grant; direct file API access is unavailable.");
     }
     if (!this.binding.dotRuntime) return;
@@ -4664,6 +4708,9 @@ export class PaperclipRunnerToolAuthority {
 
   async #requestHumanInput(input: Record<string, unknown>, identityContextId: string | null, receiptOnly = false): Promise<unknown> {
     const interactionKind = requiredString(input.interactionKind);
+    if (interactionKind === "decision_view" && this.binding.interactiveDecisionViewsEnabled !== true) {
+      throw notFound("Interactive decision views are not enabled on this instance");
+    }
     const interactionKinds = {
       confirmation: "request_confirmation",
       project_git_authorization: "request_confirmation",
@@ -4671,6 +4718,7 @@ export class PaperclipRunnerToolAuthority {
       questions: "ask_user_questions",
       suggest_tasks: "suggest_tasks",
       item_verdicts: "request_item_verdicts",
+      decision_view: "request_decision_view",
     } as const;
     const kind = interactionKinds[
       interactionKind as keyof typeof interactionKinds

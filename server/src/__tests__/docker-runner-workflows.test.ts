@@ -124,7 +124,12 @@ describe("the Runner image an application image build copies in docker.yml", () 
     expect(/^ {4}needs: \[(.+)\]$/m.exec(legs)![1].split(", ")).toContain("runner_image");
     const reads = [...legs.matchAll(/needs\.runner_image\.[a-z_.]+/g)].map((match) => match[0]);
     expect(new Set(reads)).toEqual(new Set(["mode", "inputs_digest", "build_args", "build_contexts", "labels"].map((name) => `needs.runner_image.outputs.${name}`)));
-    for (const line of legs.split("\n").filter((entry) => entry.includes("needs.runner_image"))) expect(line).not.toContain("matrix.");
+    for (const line of legs.split("\n").filter((entry) => entry.includes("needs.runner_image") && !entry.trimStart().startsWith("key: cross-linux-ssh-v1-"))) {
+      expect(line).not.toContain("matrix.");
+    }
+    expect(named(legs, "Cache the cross-arch Linux SSH runtime")).toContain(
+      "key: cross-linux-ssh-v1-${{ matrix.arch }}-${{ needs.runner_image.outputs.inputs_digest }}-${{ needs.macos_runner_runtime.outputs.inputs_digest }}",
+    );
     expect(buildInputs(published)).toEqual({
       buildArgs: [...inlineBuild.buildArgs, BUILD_ARGS],
       buildContexts: [`runner-artifacts=docker-image://${IMAGE}`],

@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
-import { agentApiKeys, assets, chatTaskHandoffs, documents, heartbeatRunEvents, issueDocuments, issues } from "@paperclipai/db";
+import { agentApiKeys, assets, chatTaskHandoffs, documents, heartbeatRunEvents, issueDocuments, issues, runEventsDb } from "@paperclipai/db";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
 import { documentService } from "../documents.js";
@@ -40,12 +40,20 @@ describe("bulk issue documents through native API tools", () => {
     const found = await execute("search_api", { query: "bulk issue documents by key", limit: 10 });
     expect(JSON.stringify(found)).toContain(operationId);
     const queries: string[] = [];
-    const previousDebug = server.db.$client.options.debug;
-    server.db.$client.options.debug = (_connection, query) => { queries.push(query); };
+    const mainClient = server.db.$client;
+    const eventsClient = runEventsDb(server.db).$client;
+    const previousDebug = mainClient.options.debug;
+    const previousEventsDebug = eventsClient.options.debug;
+    const recordQuery: NonNullable<typeof mainClient.options.debug> = (_connection, query) => { queries.push(query); };
+    mainClient.options.debug = recordQuery;
+    if (eventsClient !== mainClient) eventsClient.options.debug = recordQuery;
     let saved: any;
     try {
       saved = await execute("save_api_response", { operationId, pathParams: { companyId: f.companyId }, query: { key: "sentry-case", issueIds: ids.join(",") } });
-    } finally { server.db.$client.options.debug = previousDebug; }
+    } finally {
+      mainClient.options.debug = previousDebug;
+      if (eventsClient !== mainClient) eventsClient.options.debug = previousEventsDebug;
+    }
     expect(saved).toMatchObject({ ok: true, status: 200, artifact: { byteSize: expect.any(Number), sha256: expect.any(String) } });
     const [asset] = await server.db.select().from(assets).where(eq(assets.id, saved.artifact.artifactId));
     const object = await server.storage.getObject(f.companyId, asset.objectKey);

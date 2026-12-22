@@ -24,7 +24,7 @@ import { supportsAcpxCredentialFile, validateCodexAuthDocument } from "./credent
 import { stageManagedAntigravityCredential } from "./antigravity-credentials.js";
 import { verifyAntigravityInstallation } from "./antigravity-installation.js";
 import { claudeNativeSkillPrompt } from "./native-skill-prompt.js";
-import { prepareStdioMcpBindings } from "../stdio-mcp.js";
+import { prepareStdioMcpBindings, stdioMcpLaunchBindings } from "../stdio-mcp.js";
 import { antigravityLocalLinkEvents } from "./antigravity-local-links.js";
 import { antigravityRouteChangeRefusal, antigravitySwarmArguments, antigravitySwarmBinding, antigravitySwarmLaunchEnvironment, type AntigravitySwarmChannel, antigravitySwarmTools, antigravitySwarmRouteRefusal, antigravitySwarmStateDirectory, isAntigravitySwarmRoute, verifyAntigravitySwarmInstallation } from "./antigravity-swarm-route.js";
 
@@ -660,10 +660,19 @@ export class AcpxRuntimeHost {
       if (options.agent === "antigravity") {
         assertAcpxProfileEnvironment(options.agent, options.environment ?? {});
         antigravityStateDirectory = antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
-        // Antigravity's environment is already validated and its lazy command args
-        // only read the state-directory path; start opening the verified command
-        // closure in parallel with credential staging, configuration, and mkdir.
+        // Antigravity's environment is already validated, its lazy command args
+        // only read the state-directory path, and its stdio MCP count can be
+        // read without mutating shared sandbox files; start opening the verified
+        // command closure and loopback tool bridge in parallel with credential
+        // staging, configuration, and mkdir.
+        const antigravityStdioMcpCount = options.providerPolicy?.readOnly
+          ? 0
+          : stdioMcpLaunchBindings(options.environment ?? {}).length;
         prefetchedCommand = startPrefetchedCommand();
+        if (options.semanticTools) {
+          prefetchedBridge = startBridge(antigravityStdioMcpCount);
+          void prefetchedBridge.catch(() => undefined);
+        }
       } else if (options.agent === "grok" || options.agent === "claude") {
         // Grok and Claude's verified command closures and loopback tool bridge do
         // not depend on staged credentials/lifetime leases, owned configuration,
@@ -674,65 +683,82 @@ export class AcpxRuntimeHost {
           void prefetchedBridge.catch(() => undefined);
         }
       }
-      if (options.agent === "codex" && !preconfigured) {
-        credential = await acquireAbortableAdmissionResource({
-          signal: options.signal,
-          acquire: async () => {
-            const lease = await (dependencies.stageCredential ?? stageManagedCodexCredential)({
-              agentHomeDirectory: sandbox.agentHomeDirectory,
-              environment: options.environment,
-              ...(options.managedCredentialSourcePath === undefined ? {} : {
-                sourcePath: options.managedCredentialSourcePath,
-                validateDocument: validateCodexAuthDocument,
+      credential = await measureBootstrapPhase("acpx.credential", async () => {
+        if (options.agent === "codex" && !preconfigured) {
+          return await acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: async () => {
+              const lease = await (dependencies.stageCredential ?? stageManagedCodexCredential)({
+                agentHomeDirectory: sandbox.agentHomeDirectory,
+                environment: options.environment,
+                ...(options.managedCredentialSourcePath === undefined ? {} : {
+                  sourcePath: options.managedCredentialSourcePath,
+                  validateDocument: validateCodexAuthDocument,
+                }),
+              });
+              return retainAcpxCredentialRefresh({
+                lease, agentHomeDirectory: sandbox.agentHomeDirectory,
+                retainRefresh: () => (admissionSucceeded || options.managedCredentialSourcePath !== undefined) && lease.mode !== "api_key",
+                keepPreviousRefresh: options.managedCredentialSourcePath !== undefined,
+              });
+            },
+            resource: "credential",
+            releaseLate: (lateCredential) => lateCredential.close(),
+            reportFailure: (failure) =>
+              dependencies.reportRetainedCleanupFailure(failure),
+          });
+        } else if (options.agent === "antigravity") {
+          return await acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: () => stageManagedAntigravityCredential({ agentHomeDirectory: sandbox.agentHomeDirectory,
+              environment: options.environment, retainRefresh: () => admissionSucceeded }),
+            resource: "credential", releaseLate: late => late.close(),
+            reportFailure: failure => dependencies.reportRetainedCleanupFailure(failure),
+          });
+        } else if (options.agent === "grok") {
+          return await acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: () => stageManagedGrokCredential({ agentHomeDirectory: sandbox.agentHomeDirectory, environment: options.environment,
+              sourcePath: options.managedCredentialSourcePath,
+              retainRefresh: () => admissionSucceeded || options.managedCredentialSourcePath !== undefined }),
+            resource: "credential", releaseLate: (lease) => lease.close(),
+            reportFailure: (failure) => dependencies.reportRetainedCleanupFailure(failure),
+          });
+        } else {
+          return await acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: () =>
+              acquireAcpxProviderLifetimeLease({
+                agentHomeDirectory: preconfigured ? sandbox.root : sandbox.agentHomeDirectory,
               }),
-            });
-            return retainAcpxCredentialRefresh({
-              lease, agentHomeDirectory: sandbox.agentHomeDirectory,
-              retainRefresh: () => (admissionSucceeded || options.managedCredentialSourcePath !== undefined) && lease.mode !== "api_key",
-              keepPreviousRefresh: options.managedCredentialSourcePath !== undefined,
-            });
-          },
-          resource: "credential",
-          releaseLate: (lateCredential) => lateCredential.close(),
-          reportFailure: (failure) =>
-            dependencies.reportRetainedCleanupFailure(failure),
-        });
-      } else if (options.agent === "antigravity") {
-        credential = await acquireAbortableAdmissionResource({
-          signal: options.signal,
-          acquire: () => stageManagedAntigravityCredential({ agentHomeDirectory: sandbox.agentHomeDirectory,
-            environment: options.environment, retainRefresh: () => admissionSucceeded }),
-          resource: "credential", releaseLate: late => late.close(),
-          reportFailure: failure => dependencies.reportRetainedCleanupFailure(failure),
-        });
-      } else if (options.agent === "grok") {
-        credential = await acquireAbortableAdmissionResource({
-          signal: options.signal,
-          acquire: () => stageManagedGrokCredential({ agentHomeDirectory: sandbox.agentHomeDirectory, environment: options.environment,
-            sourcePath: options.managedCredentialSourcePath,
-            retainRefresh: () => admissionSucceeded || options.managedCredentialSourcePath !== undefined }),
-          resource: "credential", releaseLate: (lease) => lease.close(),
-          reportFailure: (failure) => dependencies.reportRetainedCleanupFailure(failure),
-        });
-      } else {
-        credential = await acquireAbortableAdmissionResource({
-          signal: options.signal,
-          acquire: () =>
-            acquireAcpxProviderLifetimeLease({
-              agentHomeDirectory: preconfigured ? sandbox.root : sandbox.agentHomeDirectory,
-            }),
-          resource: "provider_lifetime",
-          releaseLate: (lateLifetime) => lateLifetime.close(),
-          reportFailure: (failure) =>
-            dependencies.reportRetainedCleanupFailure(failure),
-        });
-      }
+            resource: "provider_lifetime",
+            releaseLate: (lateLifetime) => lateLifetime.close(),
+            reportFailure: (failure) =>
+              dependencies.reportRetainedCleanupFailure(failure),
+          });
+        }
+      });
       options.signal?.throwIfAborted();
       admissionStage = "configuration";
       const configurationLifetime = credential;
-      await runAbortableAdmissionStage(
+      let antigravityStateDirectoryPrepared = false;
+      await measureBootstrapPhase("acpx.configuration", () => runAbortableAdmissionStage(
         options.signal,
-        async () => { await sandbox.initializeOwnedConfiguration?.(); },
+        async () => {
+          if (options.agent === "antigravity") {
+            antigravityStateDirectory ??= antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
+            const targetStateDir = antigravityStateDirectory;
+            const results = await Promise.allSettled([
+              sandbox.initializeOwnedConfiguration ? sandbox.initializeOwnedConfiguration() : Promise.resolve(),
+              mkdir(targetStateDir, { recursive: true, mode: 0o700 }),
+            ]);
+            const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+            if (failed !== undefined) throw failed.reason;
+            antigravityStateDirectoryPrepared = true;
+            return;
+          }
+          await sandbox.initializeOwnedConfiguration?.();
+        },
         cleanup => {
           pendingRuntimeOwnsCredential = true;
           const retained = cleanup.then(() => cleanupAbortedRuntimeAdmission(
@@ -741,7 +767,7 @@ export class AcpxRuntimeHost {
           retainRuntimeHostCleanup(retained);
           dependencies.retainAdmissionCleanup?.(retained);
         },
-      );
+      ));
       options.signal?.throwIfAborted();
       admissionStage = "credential";
       // Antigravity's selected OAuth document has already been validated and
@@ -751,7 +777,9 @@ export class AcpxRuntimeHost {
       let launchEnvironment = sandbox.launchEnvironment;
       if (options.agent === "antigravity") {
         antigravityStateDirectory ??= antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
-        await mkdir(antigravityStateDirectory, { recursive: true, mode: 0o700 });
+        if (!antigravityStateDirectoryPrepared) {
+          await mkdir(antigravityStateDirectory, { recursive: true, mode: 0o700 });
+        }
         if (swarmRoute) {
           launchEnvironment = Object.freeze(antigravitySwarmLaunchEnvironment(launchEnvironment, { agentHomeDirectory: sandbox.agentHomeDirectory }));
         }

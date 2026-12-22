@@ -27,6 +27,8 @@ const apiPrefixes: Record<string, string> = {
   "agent-profile-avatar.ts": "/api",
   "announcements.ts": "/api",
   "ai-connections.ts": "/api",
+  "microsoft-foundry.ts": "/api",
+  "foundry-mcp.ts": "/api",
   "decision-models.ts": "/api",
   "agent-observability.ts": "/api",
   "fast-responses.ts": "/api",
@@ -107,6 +109,7 @@ const apiPrefixes: Record<string, string> = {
   "status-cards.ts": "/api",
   "records.ts": "/api",
   "records-history.ts": "/api",
+  "records-trust.ts": "/api",
   "coordination.ts": "/api",
   "tailscale-connections.ts": "/api",
   "responsibilities.ts": "/api",
@@ -232,7 +235,7 @@ function resolveMountedPath(file: string, prefix: string, routePath: string) {
   if (file === "connection-event-wake.ts") return routePath;
   if (file === "photon-link-previews.ts") return routePath;
   if (file === "workload-identity.ts" && routePath.startsWith("/oidc/")) return routePath;
-  if (file === "agent-setup-progress.ts" && routePath.startsWith("/api/")) return routePath;
+  if ((file === "agent-setup-progress.ts" || file === "foundry-mcp.ts") && routePath.startsWith("/api/")) return routePath;
   if (file === "public-mcp.ts" && (routePath.startsWith("/mcp/oauth/") || routePath.startsWith("/.well-known/"))) return routePath;
   if (
     (file === "chat-channels.ts" || file === "email.ts") &&

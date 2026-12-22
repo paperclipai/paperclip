@@ -1,15 +1,23 @@
+import { drizzle } from "drizzle-orm/postgres-js";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  closeHealthDb,
   closeLivenessDb,
+  closeRegisteredClients,
+  closeRunEventsDb,
   createDb,
   DEFAULT_DATABASE_APPLICATION_NAME,
   DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
   DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
+  DEFAULT_DATABASE_POOL_MAX,
   databaseClientOptionsFromEnv,
+  healthDb,
   livenessDb,
   PRIVATE_POOL_MAX_CONNECTIONS,
   postgresJsOptions,
   resolveDatabaseClientOptions,
+  runEventsDb,
+  type Db,
 } from "./client.js";
 
 describe("databaseClientOptionsFromEnv", () => {
@@ -150,13 +158,29 @@ describe("databaseClientOptionsFromEnv", () => {
 });
 
 describe("resolveDatabaseClientOptions", () => {
-  it("reaps idle connections, bounds each address attempt and names the pool when the environment sets nothing", () => {
-    expect(resolveDatabaseClientOptions({})).toEqual({
+  it("sizes the default pool, reaps idle connections, bounds each address attempt and names the pool when the environment sets nothing", () => {
+    expect(resolveDatabaseClientOptions({}, {})).toEqual({
+      maxConnections: DEFAULT_DATABASE_POOL_MAX,
       idleTimeoutSeconds: DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
       connectAttemptTimeoutMs: DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
       applicationName: DEFAULT_DATABASE_APPLICATION_NAME,
     });
-    expect(postgresJsOptions(resolveDatabaseClientOptions(databaseClientOptionsFromEnv({})))).toEqual({
+    expect(postgresJsOptions(resolveDatabaseClientOptions(databaseClientOptionsFromEnv({}), {}))).toEqual({
+      max: DEFAULT_DATABASE_POOL_MAX,
+      idle_timeout: DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
+      auto_select_family_attempt_timeout: DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
+      connection: { application_name: DEFAULT_DATABASE_APPLICATION_NAME },
+    });
+  });
+
+  it("does not inflate multi-process pools to DEFAULT_DATABASE_POOL_MAX when no container cap is set", () => {
+    const multiProcessEnv = { PAPERCLIP_PROCESS_ROLE: "worker", PAPERCLIP_WORKER_COUNT: "6" };
+    expect(resolveDatabaseClientOptions({}, multiProcessEnv)).toEqual({
+      idleTimeoutSeconds: DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
+      connectAttemptTimeoutMs: DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
+      applicationName: DEFAULT_DATABASE_APPLICATION_NAME,
+    });
+    expect(postgresJsOptions(resolveDatabaseClientOptions(databaseClientOptionsFromEnv(multiProcessEnv), multiProcessEnv))).toEqual({
       idle_timeout: DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
       auto_select_family_attempt_timeout: DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
       connection: { application_name: DEFAULT_DATABASE_APPLICATION_NAME },
@@ -211,8 +235,62 @@ describe("createDb container pool wiring", () => {
       expect(db.$client.options.max).toBe(66);
       const liveness = livenessDb(db);
       expect(liveness.$client.options.max).toBe(PRIVATE_POOL_MAX_CONNECTIONS.liveness);
+      const health = healthDb(db);
+      expect(health.$client.options.max).toBe(PRIVATE_POOL_MAX_CONNECTIONS.health);
+      const runEvents = runEventsDb(db);
+      expect(runEvents.$client.options.max).toBe(PRIVATE_POOL_MAX_CONNECTIONS.runEvents);
+      expect(runEvents.$client.options.connection?.application_name).toBe("paperclip-run-events");
     } finally {
       await closeLivenessDb(db, 1);
+      await closeHealthDb(db, 1);
+      await closeRunEventsDb(db, 1);
+      await db.$client.end();
+    }
+  });
+
+  it("isolates runEventsDb lifecycle, guards post-close creation, and preserves non-owner clients", async () => {
+    const url = "postgres://fixture:fixture@127.0.0.1:1/run_events_pool_lifetime";
+    try {
+      const closedOwner = createDb(url);
+      await closeRunEventsDb(closedOwner, 1);
+      expect(() => runEventsDb(closedOwner)).toThrow("run_events_pool_closed");
+
+      const openOwner = createDb(url);
+      const pool = runEventsDb(openOwner);
+      expect(pool).not.toBe(openOwner);
+      expect(runEventsDb(openOwner)).toBe(pool);
+      expect(runEventsDb(pool)).toBe(pool);
+      expect(pool.$client.options.max).toBe(PRIVATE_POOL_MAX_CONNECTIONS.runEvents);
+      expect(pool.$client.options.connection?.application_name).toBe("paperclip-run-events");
+
+      const wrapper = drizzle(openOwner.$client) as unknown as Db;
+      expect(runEventsDb(wrapper)).toBe(wrapper);
+      const testDouble = {} as Db;
+      await closeRunEventsDb(testDouble, 1);
+      expect(runEventsDb(testDouble)).toBe(testDouble);
+
+      await openOwner.$client.end({ timeout: 1 });
+      expect(runEventsDb(openOwner)).toBe(pool);
+      await expect(pool.$client`select 1`).rejects.toMatchObject({ code: "CONNECTION_ENDED" });
+    } finally {
+      await closeRegisteredClients(url, { scope: "database" });
+    }
+  });
+
+  it("honors environment pool limits when createDb is called with partial explicit options", async () => {
+    for (const key of envKeys) saved.set(key, process.env[key]);
+    process.env.DATABASE_POOL_MAX = "3";
+    delete process.env.PAPERCLIP_PROCESS_ROLE;
+    delete process.env.PAPERCLIP_WORKER_COUNT;
+    delete process.env.PAPERCLIP_WEB_COUNT;
+    delete process.env.PAPERCLIP_CONTAINER_DB_POOL_MAX;
+    delete process.env.PAPERCLIP_PROCESS_DB_POOL_MAX;
+
+    const db = createDb("postgresql://runtime@localhost:5433/example", { prepare: false });
+    try {
+      expect(db.$client.options.max).toBe(3);
+      expect(db.$client.options.prepare).toBe(false);
+    } finally {
       await db.$client.end();
     }
   });

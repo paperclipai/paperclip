@@ -43,16 +43,19 @@ export function registerNativeIngressBootstrapRetrySuite(provider: "codex" | "op
       { cwd: runnerWorkspace, stdio: "ignore", timeout: 600_000 });
     }, 660_000);
 
-    it(`reacquires ${provider} ingress and commits exactly one result on the automatic second attempt`, async () => {
-      const fixture = await environment.seedRun(`INGRESS-BOOTSTRAP-RETRY-${provider}`);
+    const runControlledBootstrapRetry = async (scenario: {
+      suffix: string;
+      changeAttachTemplateOnRetry?: boolean;
+    }) => {
+      const fixture = await environment.seedRun(`INGRESS-BOOTSTRAP-RETRY-${provider}-${scenario.suffix}`);
       const { db, runId, issueId, native } = fixture;
       const { companyId, agentId, runtimeRoot } = environment.current;
       const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
       const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
-      const sandbox = join(runtimeRoot, `ingress-sandbox-${provider}`);
-      const stateBase = join(runtimeRoot, `ingress-controller-${provider}`);
-      const codexHome = join(runtimeRoot, `ingress-codex-home-${provider}`);
-      const filesystem = join(runtimeRoot, `ingress-filesystem-${provider}`);
+      const sandbox = join(runtimeRoot, `ingress-sandbox-${provider}-${scenario.suffix}`);
+      const stateBase = join(runtimeRoot, `ingress-controller-${provider}-${scenario.suffix}`);
+      const codexHome = join(runtimeRoot, `ingress-codex-home-${provider}-${scenario.suffix}`);
+      const filesystem = join(runtimeRoot, `ingress-filesystem-${provider}-${scenario.suffix}`);
       await mkdir(sandbox, { recursive: true });
       await mkdir(codexHome, { recursive: true });
       await mkdir(join(filesystem, "codex-home"), { recursive: true });
@@ -85,12 +88,14 @@ export function registerNativeIngressBootstrapRetrySuite(provider: "codex" | "op
         workspace: nativeSessionWorkspaceScope(execution), provider: { driverKind: execution.session.driverKind,
           identity: { kind: provider } }, normalizedSessionId: native.normalizedSessionId }));
       const digest = (file: string) => `sha256:${createHash("sha256").update(readFileSync(file)).digest("hex")}`;
-      const opencode = join(runtimeRoot, "fake-opencode-ingress");
+      const opencode = join(runtimeRoot, `fake-opencode-ingress-${scenario.suffix}`);
       const providerNode = provider === "opencode" && process.platform === "linux"
-        ? join(runtimeRoot, "node") : process.execPath;
+        ? join(runtimeRoot, scenario.suffix, "node") : process.execPath;
       const providerCalls = join(sandbox, "provider-calls.log");
       if (provider === "opencode") {
         if (process.platform === "linux") {
+          await mkdir(join(runtimeRoot, scenario.suffix), { recursive: true });
+          await chmod(providerNode, 0o700).catch(() => undefined);
           await copyFile(process.execPath, providerNode);
           await chmod(providerNode, 0o500);
         }
@@ -100,7 +105,16 @@ export function registerNativeIngressBootstrapRetrySuite(provider: "codex" | "op
         await chmod(opencode, 0o755);
       }
       const proxy = join(filesystem, "opencode-app-server-proxy.cjs");
-      if (provider === "opencode") await copyFile(resolve(runnerWorkspace, "../dist/cli/opencode-app-server-proxy.cjs"), proxy);
+      const proxyAttempt1 = join(filesystem, "opencode-app-server-proxy-attempt-1.cjs");
+      const proxyAttempt2 = join(filesystem, "opencode-app-server-proxy-attempt-2.cjs");
+      if (provider === "opencode") {
+        const proxySource = resolve(runnerWorkspace, "../dist/cli/opencode-app-server-proxy.cjs");
+        await copyFile(proxySource, proxy);
+        if (scenario.changeAttachTemplateOnRetry) {
+          await copyFile(proxySource, proxyAttempt1);
+          await copyFile(proxySource, proxyAttempt2);
+        }
+      }
       const identity = { runnerInstanceId: native.runnerInstanceId, environmentLeaseId: runId, runId,
         normalizedSessionId: native.normalizedSessionId, turnId: `turn-${runId}`, itemId: `item-${runId}` };
       const assertSealedSkills = async () => {
@@ -189,16 +203,22 @@ export function registerNativeIngressBootstrapRetrySuite(provider: "codex" | "op
         codexTransportFactory: () => {
           let started!: () => void;
           const processStarted = new Promise<void>(done => { started = done; });
+          const attemptProxy = scenario.changeAttachTemplateOnRetry ? (healthy ? proxyAttempt2 : proxyAttempt1) : proxy;
+          const attemptStateFile = join(
+            sandbox,
+            scenario.changeAttachTemplateOnRetry ? (healthy ? "provider-attempt-2.json" : "provider-attempt-1.json") : "provider.json",
+          );
           const bundle = createRunnerdCodexTransport({
-            provider, runnerBinary, codexCommand: fakeProvider, codexArgs: ["--state-file", join(sandbox, "provider.json"),
+            provider, runnerBinary, codexCommand: fakeProvider, codexArgs: ["--state-file", attemptStateFile,
               "--terminal-result-file", resultFile, "--call-log", providerCalls, "--record-process-start"],
             stateDirectory: root, runnerStateDirectory: join(sandbox, "runner"), runnerFilesystemRoot: filesystem,
             runtimeContext, runnerRuntimeContext: runtimeContext, closeGraceMs: 1_000,
             onDiagnostic: message => { diagnostics.push(message); },
             onAccountingEvent: async event => { await usageDelivery?.capture(event); },
-            environment: { CODEX_HOME: codexHome, PATH: process.env.PATH, OPENROUTER_API_KEY: "synthetic-fixture-key" }, sourceCodexHome: codexHome,
+            environment: { CODEX_HOME: codexHome, PATH: process.env.PATH, OPENROUTER_API_KEY: "synthetic-fixture-key" },
+            sourceCodexHome: codexHome,
             ...(provider === "opencode" ? { opencodeCommand: opencode, opencodeCommandSha256: digest(opencode),
-              opencodeProxyPath: proxy, opencodeProxySha256: digest(proxy), providerNodeCommand: providerNode,
+              opencodeProxyPath: attemptProxy, opencodeProxySha256: digest(attemptProxy), providerNodeCommand: providerNode,
               providerNodeCommandSha256: digest(providerNode), opencodePermissionMode: "allow" as const } : {}),
             prpIdentity: identity, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
             controlPlaneRegistration: async authority => {
@@ -240,6 +260,10 @@ export function registerNativeIngressBootstrapRetrySuite(provider: "codex" | "op
         const savedBootstrapIds = [...saved!.records].filter(([part]) => part.startsWith("command:"))
           .map(([, value]) => JSON.parse(value).commandId);
         expect(savedBootstrapIds).toHaveLength(2);
+        if (scenario.changeAttachTemplateOnRetry) {
+          expect(saved!.records.get("run-attach-template")).toContain("attempt-1");
+          expect(saved!.records.get("command:1")).toContain("attempt-1");
+        }
         const [beforeRetry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
         expect(beforeRetry.usageJson?.accountingProviderWorkStarted).not.toBe(false);
         expect(beforeRetry.costAccountedAt).toBeNull();
@@ -262,6 +286,13 @@ export function registerNativeIngressBootstrapRetrySuite(provider: "codex" | "op
         expect(handles).toHaveLength(1);
         await assertSealedSkills();
         const completed = await loadNativeRunnerCheckpoint(db, execution.binding);
+        if (scenario.changeAttachTemplateOnRetry) {
+          expect(completed!.records.get("run-attach-template")).toContain("attempt-2");
+          expect(completed!.records.get("run-attach-template")).not.toContain("attempt-1");
+          const completedPrepare = JSON.parse(completed!.records.get("command:1")!);
+          expect(completedPrepare.type).toBe("run.prepare");
+          expect(completedPrepare.payload).toEqual(JSON.parse(completed!.records.get("run-attach-template")!));
+        }
         const commands = [...completed!.records].filter(([part]) => part.startsWith("command:")).map(([, value]) => JSON.parse(value));
         expect(commands.filter(command => command.type === "run.prepare")).toHaveLength(1);
         expect(commands.filter(command => command.type === "session.open")).toHaveLength(1);
@@ -294,6 +325,14 @@ export function registerNativeIngressBootstrapRetrySuite(provider: "codex" | "op
         setDefaultCACertificates(previousCertificates);
         vi.unstubAllEnvs();
       }
+    };
+
+    it(`reacquires ${provider} ingress and commits exactly one result on the automatic second attempt`, async () => {
+      await runControlledBootstrapRetry({ suffix: "same-template" });
+    }, 60_000);
+
+    it(`replaces an unclaimed ${provider} bootstrap runAttachTemplate and run.prepare payload when retry changes launch args`, async () => {
+      await runControlledBootstrapRetry({ suffix: "changed-template", changeAttachTemplateOnRetry: true });
     }, 60_000);
   });
 }

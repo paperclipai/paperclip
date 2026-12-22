@@ -66,7 +66,7 @@
     "@chat-adapter/telegram": "4.39.0",
     "@discordjs/ws": "1.2.3",
     "@grpc/grpc-js": "1.14.5",
-    "@modelcontextprotocol/sdk": "^1.32.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@openrouter/ai-sdk-provider": "3.1.0",
     "@opentelemetry/api": "^1.9.0",
     "@opentelemetry/otlp-transformer": "0.221.0",
@@ -94,7 +94,7 @@
     "ai": "7.0.130",
     "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1",
-    "better-auth": "1.7.16",
+    "better-auth": "1.7.31",
     "chat": "4.39.0",
     "chokidar": "^5.0.0",
     "compression": "^1.8.2",
@@ -157,7 +157,7 @@
     "protobufjs": "7.6.6",
     "supertest": "^7.3.2",
     "typescript": "^7.0.2",
-    "vite": "^8.2.4",
+    "vite": "^8.4.4",
     "vitest": "^5.0.3"
   },
   "peerDependencies": {

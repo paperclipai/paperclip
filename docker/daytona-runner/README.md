@@ -20,11 +20,12 @@ image that this Dockerfile can extend directly.
 
 ## Harness versions
 
-The December 13, 2026 refresh pins Codex 0.177.4 in the shared provider pack;
-Claude Agent SDK stays at 0.3.328 (Claude Code 2.1.328) and OpenCode at
-1.18.34. Claude Code 2.1.280 is the minimum for
-[Opus 5.5](https://code.claude.com/docs/en/model-config), 2.1.284 for Sonnet 5.5,
-and 2.1.321 for Fable 5.2, so the pinned runtime supports all three and Fable 5.1.
+The December 21, 2026 refresh pins Claude Agent SDK 0.3.354 (Claude Code
+2.1.354) in the shared provider pack; Codex stays at 0.177.4 and OpenCode at
+1.18.34. Claude Code 2.1.354 is the minimum for
+[Opus 5.6 and Sonnet 5.6](https://code.claude.com/docs/en/model-config), 2.1.321
+for Fable 5.2, 2.1.284 for Sonnet 5.5 and 2.1.280 for Opus 5.5, so the pinned
+runtime supports all of them and Fable 5.1.
 Codex 0.177.4 ships bundled metadata for
 [GPT-6.3 Astra](https://learn.chatgpt.com/docs/models) (minimum 0.177.3),
 GPT-6.2 Sol and Astra (minimum 0.169.1), GPT-6.1 Sol, GPT-6 Sol, and GPT-6 Luna.

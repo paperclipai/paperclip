@@ -4,6 +4,10 @@ const current=vi.hoisted(()=>({identity:null as null|{stackId:string;canonicalOr
   readDotAuthority: vi.fn(),
 }));
 vi.mock("../cloud-runtime-identity.js",()=>({getCloudRuntimeIdentity:()=>current.identity}));
+vi.mock("../cloud-stack-jws.js",()=>({
+  cloudStackAuthConfigFromEnv:()=>current.instanceId?{instanceId:current.instanceId,baseUrl:"https://connector.example.test"}:null,
+  createCloudStackJwsClient:()=>({dotSubscriptionAuthority:current.readDotAuthority}),
+}));
 vi.mock("../paperclip-cloud-connector.js",()=>({
   paperclipCloudConnectorConfigFromEnv:()=>current.instanceId?{instanceId:current.instanceId,baseUrl:"https://connector.example.test"}:null,
   createPaperclipCloudConnector:()=>({dotSubscriptionAuthority:current.readDotAuthority}),

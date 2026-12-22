@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   DEDICATED_CONNECTION_IDLE_MAX,
+  DEFAULT_DATABASE_POOL_MAX,
   DEFAULT_DEDICATED_CONNECTION_MAX,
   PRIVATE_POOL_MAX_CONNECTIONS,
   checkpointDb,
@@ -9,13 +10,16 @@ import {
   closeDedicatedDbConnections,
   closeFileStorageDb,
   closeLivenessDb,
+  closeRunEventsDb,
   controllerInstanceLeaseDb,
   controllerLeaseDb,
   createDb,
   databaseConnectionBudget,
   dedicatedDbConnectionStats,
   fileStorageDb,
+  healthDb,
   livenessDb,
+  runEventsDb,
   withDedicatedDbConnection,
   type DatabaseClientOptions,
   type Db,
@@ -236,7 +240,7 @@ describe.skipIf(!support.supported)("withDedicatedDbConnection admission", () =>
 
   it("states a connection budget equal to the sum of every pool's maximum", async () => {
     const db = owner({ maxConnections: 7, dedicatedConnectionMax: 5 });
-    const pools = [livenessDb(db), controllerLeaseDb(db), controllerInstanceLeaseDb(db), checkpointDb(db), fileStorageDb(db)];
+    const pools = [livenessDb(db), controllerLeaseDb(db), controllerInstanceLeaseDb(db), checkpointDb(db), fileStorageDb(db), healthDb(db), runEventsDb(db)];
     const poolMax = (client: Db) => Number((client.$client as unknown as { options: { max: number } }).options.max);
     try {
       const budget = databaseConnectionBudget({ maxConnections: 7, dedicatedConnectionMax: 5 });
@@ -245,13 +249,14 @@ describe.skipIf(!support.supported)("withDedicatedDbConnection admission", () =>
       expect(budget.privatePools).toBe(Object.values(PRIVATE_POOL_MAX_CONNECTIONS).reduce((sum, value) => sum + value, 0));
       expect(budget.dedicated).toBe(2 * 5 + DEDICATED_CONNECTION_IDLE_MAX);
       expect(budget.total).toBe(7 + budget.privatePools + budget.listeners + budget.dedicated);
-      expect(databaseConnectionBudget()).toEqual({ main: 10, privatePools: 9, listeners: 2,
+      expect(databaseConnectionBudget()).toEqual({ main: DEFAULT_DATABASE_POOL_MAX, privatePools: 15, listeners: 2,
         dedicatedLimit: DEFAULT_DEDICATED_CONNECTION_MAX, dedicated: 2 * DEFAULT_DEDICATED_CONNECTION_MAX + DEDICATED_CONNECTION_IDLE_MAX,
-        total: 10 + 9 + 2 + 2 * DEFAULT_DEDICATED_CONNECTION_MAX + DEDICATED_CONNECTION_IDLE_MAX });
+        total: DEFAULT_DATABASE_POOL_MAX + 15 + 2 + 2 * DEFAULT_DEDICATED_CONNECTION_MAX + DEDICATED_CONNECTION_IDLE_MAX });
     } finally {
       await closeLivenessDb(db, 1);
       await closeCheckpointDb(db, 1);
       await closeFileStorageDb(db, 1);
+      await closeRunEventsDb(db, 1);
     }
   });
 });

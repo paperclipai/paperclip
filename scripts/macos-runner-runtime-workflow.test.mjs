@@ -56,12 +56,32 @@ for (const [path, job, buildStep] of [
     assert.equal(download.with.path, "docker/remote-runtimes/");
 
     const buildxIndex = build.steps.findIndex(step => step.name === "Set up Docker Buildx");
+    const cacheIndex = build.steps.findIndex(step => step.name === "Cache the cross-arch Linux SSH runtime");
     const crossIndex = build.steps.findIndex(step => step.name === "Package the cross-arch Linux SSH runtime");
+    const verifyCacheIndex = build.steps.findIndex(step => step.name === "Verify cached cross-arch Linux SSH runtime");
     const imageIndex = build.steps.findIndex(step => step.name === buildStep);
-    assert.ok(buildxIndex >= 0 && crossIndex > buildxIndex && crossIndex < imageIndex);
+    assert.ok(
+      buildxIndex >= 0 &&
+      cacheIndex > buildxIndex &&
+      crossIndex > cacheIndex &&
+      verifyCacheIndex > crossIndex &&
+      verifyCacheIndex < imageIndex,
+    );
+
+    const cacheStep = build.steps[cacheIndex];
+    assert.equal(cacheStep.id, "cross-linux-cache");
+    assert.match(cacheStep.uses, /^actions\/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9/);
+    assert.match(cacheStep.if, /needs\.runner_image\.outputs\.mode == 'published'/);
+    assert.equal(
+      cacheStep.with.key,
+      "cross-linux-ssh-v1-${{ matrix.arch }}-${{ needs.runner_image.outputs.inputs_digest }}-${{ needs.macos_runner_runtime.outputs.inputs_digest }}",
+    );
+    assert.match(cacheStep.with.path, /docker\/remote-runtimes\/linux-\*\.json/);
+    assert.match(cacheStep.with.path, /docker\/remote-runtimes\/linux-\*\.tar\.gz/);
 
     const cross = build.steps[crossIndex];
     assert.match(cross.if, /needs\.runner_image\.outputs\.mode == 'published'/);
+    assert.match(cross.if, /steps\.cross-linux-cache\.outputs\.cache-hit != 'true'/);
     assert.equal(cross.env.ARCH, "${{ matrix.arch }}");
     assert.equal(cross.env.RUNNER_BUILD_CONTEXTS, "${{ needs.runner_image.outputs.build_contexts }}");
     assert.equal(cross.env.RUNNER_INPUTS_DIGEST, "${{ needs.runner_image.outputs.inputs_digest }}");
@@ -70,6 +90,12 @@ for (const [path, job, buildStep] of [
       cross.run,
       'node scripts/macos-runner-runtime.mjs package-cross-linux "$ARCH" "$RUNNER_BUILD_CONTEXTS" "$RUNNER_INPUTS_DIGEST" "$RUNTIME_INPUTS_DIGEST" docker/remote-runtimes',
     );
+
+    const verifyCached = build.steps[verifyCacheIndex];
+    assert.match(verifyCached.if, /steps\.cross-linux-cache\.outputs\.cache-hit == 'true'/);
+    assert.equal(verifyCached.env.ARCH, "${{ matrix.arch }}");
+    assert.match(verifyCached.run, /test -s "docker\/remote-runtimes\/\$\{target\}\.json"/);
+    assert.match(verifyCached.run, /test -s "docker\/remote-runtimes\/\$\{target\}\.tar\.gz"/);
   });
 }
 
