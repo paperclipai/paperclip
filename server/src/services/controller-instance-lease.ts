@@ -11,6 +11,7 @@ import {
   resolveControllerPeerMetadata,
   type ControllerPeerMetadata,
 } from "./peer-ipc.js";
+import { preparedStatement, supportsPreparedStatements } from "./prepared-statements.js";
 import { idleWorkSnapshot, setControllerLeaseQuiesce, subscribeIdleWorkSettled } from "./task-admission.js";
 
 export const CONTROLLER_LEASE_TTL_MS = 90_000;
@@ -400,6 +401,50 @@ export async function stopControllerInstanceLease(db: Db | null = registeredDb):
     .catch(error => logger.warn({ err: error }, "controller instance stop record failed"));
 }
 
+const MAX_TERMINAL_BOOT_CACHE_ENTRIES = 1024;
+let terminalBootCacheGeneration = 0;
+const terminalBootStatesByDb = new WeakMap<Db, { generation: number; entries: Map<string, "stopped" | "fenced"> }>();
+
+function getCachedTerminalBootState(db: Db, bootId: string): "stopped" | "fenced" | null {
+  const bucket = terminalBootStatesByDb.get(db);
+  if (!bucket || bucket.generation !== terminalBootCacheGeneration) return null;
+  const cached = bucket.entries.get(bootId);
+  if (!cached) return null;
+  // Refresh LRU order
+  bucket.entries.delete(bootId);
+  bucket.entries.set(bootId, cached);
+  return cached;
+}
+
+function recordTerminalBootState(db: Db, bootId: string, terminal: "stopped" | "fenced"): void {
+  let bucket = terminalBootStatesByDb.get(db);
+  if (!bucket || bucket.generation !== terminalBootCacheGeneration) {
+    bucket = { generation: terminalBootCacheGeneration, entries: new Map() };
+    terminalBootStatesByDb.set(db, bucket);
+  }
+  if (bucket.entries.has(bootId)) {
+    bucket.entries.delete(bootId);
+  } else if (bucket.entries.size >= MAX_TERMINAL_BOOT_CACHE_ENTRIES) {
+    const oldestKey = bucket.entries.keys().next().value;
+    if (oldestKey !== undefined) bucket.entries.delete(oldestKey);
+  }
+  bucket.entries.set(bootId, terminal);
+}
+
+const proveControllerInstanceSelectStatement = preparedStatement((db: Db) =>
+  db.select({
+    fenced: sql<boolean>`${controllerInstances.fencedAt} is not null`,
+    stopped: sql<boolean>`${controllerInstances.stoppedAt} is not null`,
+    live: sql<boolean>`${controllerInstances.leaseExpiresAt} > now()`,
+    pastGrace: sql<boolean>`greatest(${controllerInstances.leaseExpiresAt},
+      (${sql.placeholder("touchedAtIso")})::timestamptz + (${sql.placeholder("leaseTtlInterval")})::interval)
+      < now() - (${sql.placeholder("fenceGraceInterval")})::interval`,
+  })
+    .from(controllerInstances)
+    .where(eq(controllerInstances.bootId, sql.placeholder("bootId")))
+    .prepare("controller_instance_prove_select"),
+);
+
 /**
  * The lease state of another boot, for a record it last wrote at `touchedAt`. The boot's last
  * sign of life is the later of its lease expiry and that write plus the TTL (a boot that resumed
@@ -409,19 +454,39 @@ export async function stopControllerInstanceLease(db: Db | null = registeredDb):
  */
 export async function proveControllerInstance(db: Db, bootId: string, touchedAt: Date | null,
   options: { readOnly?: boolean } = {}): Promise<ControllerInstanceState | null> {
+  // Stopped and fenced are monotonic terminal states for a boot id: once
+  // observed, a boot can never become live again, so skip repeat DB round-trips.
+  const cachedTerminal = getCachedTerminalBootState(db, bootId);
+  if (cachedTerminal) return cachedTerminal;
   const leaseTtlMs = effectiveControllerLeaseTtlMs();
   const fenceGraceMs = effectiveControllerLeaseFenceGraceMs();
-  const [row] = await db.select({
-    fenced: sql<boolean>`${controllerInstances.fencedAt} is not null`,
-    stopped: sql<boolean>`${controllerInstances.stoppedAt} is not null`,
-    live: sql<boolean>`${controllerInstances.leaseExpiresAt} > now()`,
-    pastGrace: sql<boolean>`greatest(${controllerInstances.leaseExpiresAt},
-      ${touchedAt?.toISOString() ?? null}::timestamptz + ${`${leaseTtlMs} milliseconds`}::interval)
-      < now() - ${`${fenceGraceMs} milliseconds`}::interval`,
-  }).from(controllerInstances).where(eq(controllerInstances.bootId, bootId));
+  const touchedAtIso = touchedAt?.toISOString() ?? null;
+  const leaseTtlInterval = `${leaseTtlMs} milliseconds`;
+  const fenceGraceInterval = `${fenceGraceMs} milliseconds`;
+  const [row] = supportsPreparedStatements(db)
+    ? await proveControllerInstanceSelectStatement(db).execute({
+        bootId,
+        touchedAtIso,
+        leaseTtlInterval,
+        fenceGraceInterval,
+      })
+    : await db.select({
+        fenced: sql<boolean>`${controllerInstances.fencedAt} is not null`,
+        stopped: sql<boolean>`${controllerInstances.stoppedAt} is not null`,
+        live: sql<boolean>`${controllerInstances.leaseExpiresAt} > now()`,
+        pastGrace: sql<boolean>`greatest(${controllerInstances.leaseExpiresAt},
+          ${touchedAtIso}::timestamptz + ${leaseTtlInterval}::interval)
+          < now() - ${fenceGraceInterval}::interval`,
+      }).from(controllerInstances).where(eq(controllerInstances.bootId, bootId));
   if (!row) return null;
-  if (row.stopped) return "stopped";
-  if (row.fenced) return "fenced";
+  if (row.stopped) {
+    recordTerminalBootState(db, bootId, "stopped");
+    return "stopped";
+  }
+  if (row.fenced) {
+    recordTerminalBootState(db, bootId, "fenced");
+    return "fenced";
+  }
   if (row.live) return "live";
   if (!touchedAt) return "expired";
   if (!row.pastGrace) return "grace";
@@ -437,10 +502,17 @@ export async function proveControllerInstance(db: Db, bootId: string, touchedAt:
         < now() - ${`${fenceGraceMs} milliseconds`}::interval`,
       sql`${controllerInstances.epoch} < ${epoch}`))
     .returning({ bootId: controllerInstances.bootId });
-  if (fenced) return "fenced";
+  if (fenced) {
+    recordTerminalBootState(db, bootId, "fenced");
+    return "fenced";
+  }
   const [after] = await db.select({ fenced: sql<boolean>`${controllerInstances.fencedAt} is not null` })
     .from(controllerInstances).where(eq(controllerInstances.bootId, bootId));
-  return after?.fenced ? "fenced" : "expired";
+  if (after?.fenced) {
+    recordTerminalBootState(db, bootId, "fenced");
+    return "fenced";
+  }
+  return "expired";
 }
 
 /** This boot's epoch, creating its row on first need (one statement). Null when the lease is off or unreachable. */
@@ -467,5 +539,6 @@ export function resetControllerInstanceLeaseForTests(): void {
   state?.unsubscribe();
   state = null;
   registeredDb = null;
+  terminalBootCacheGeneration += 1;
   setControllerLeaseQuiesce(false);
 }

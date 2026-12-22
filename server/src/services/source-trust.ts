@@ -158,6 +158,59 @@ export function sanitizeQuarantinedRevisionForHigherTrust<
   } as T;
 }
 
+export function stripLowTrustExecutionPolicyForPromotion(
+  executionPolicy: unknown,
+): Record<string, unknown> | null {
+  if (!executionPolicy || typeof executionPolicy !== "object" || Array.isArray(executionPolicy)) {
+    return (executionPolicy as Record<string, unknown> | null) ?? null;
+  }
+  const policy = { ...(executionPolicy as Record<string, unknown>) };
+  const isLowTrustPresetValue = (value: unknown): boolean =>
+    value === LOW_TRUST_REVIEW_PRESET ||
+    (typeof value === "object" &&
+      value !== null &&
+      !Array.isArray(value) &&
+      (value as Record<string, unknown>).id === LOW_TRUST_REVIEW_PRESET);
+
+  if (isLowTrustPresetValue(policy.reviewPreset)) {
+    delete policy.reviewPreset;
+  }
+
+  if (
+    policy.authorizationPolicy &&
+    typeof policy.authorizationPolicy === "object" &&
+    !Array.isArray(policy.authorizationPolicy)
+  ) {
+    const authPolicy = { ...(policy.authorizationPolicy as Record<string, unknown>) };
+    const hadLowTrustPreset =
+      authPolicy.trustPreset === LOW_TRUST_REVIEW_PRESET ||
+      isLowTrustPresetValue(authPolicy.reviewPreset);
+    if (authPolicy.trustPreset === LOW_TRUST_REVIEW_PRESET) {
+      delete authPolicy.trustPreset;
+    }
+    if (isLowTrustPresetValue(authPolicy.reviewPreset)) {
+      delete authPolicy.reviewPreset;
+    }
+    const boundary = authPolicy.trustBoundary;
+    if (
+      hadLowTrustPreset ||
+      (typeof boundary === "object" &&
+        boundary !== null &&
+        !Array.isArray(boundary) &&
+        (boundary as Record<string, unknown>).mode === LOW_TRUST_REVIEW_PRESET)
+    ) {
+      delete authPolicy.trustBoundary;
+    }
+    if (Object.keys(authPolicy).length === 0) {
+      delete policy.authorizationPolicy;
+    } else {
+      policy.authorizationPolicy = authPolicy;
+    }
+  }
+
+  return Object.keys(policy).length === 0 ? null : policy;
+}
+
 export function sanitizeQuarantinedWorkProductForHigherTrust<
   T extends {
     provider?: string | null;

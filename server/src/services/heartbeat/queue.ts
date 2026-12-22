@@ -153,6 +153,7 @@ import {
   withQueuedCommentIdsInWakePayload,
   withQueuedCommentIdsInRunContext,
 } from "../../lib/queued-comment-context.js";
+import { mapWithConcurrency } from "../../lib/map-with-concurrency.js";
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
@@ -804,6 +805,7 @@ export function shouldQueueFollowupForRunningIssueWake(input: {
 /** Agent Chat outbox receipts. The outbox, not a skipped receipt, owns a capped message. */
 const CONVERSATION_COMMENT_KEY_PREFIX = "conversation-comment:";
 const QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS = 24;
+const QUEUED_RUN_RESUME_AGENT_CONCURRENCY = 4;
 const QUEUED_RUN_CLAIM_BACKOFF_BASE_MS = 5_000;
 const QUEUED_RUN_CLAIM_BACKOFF_MAX_MS = 60_000;
 const QUEUED_PERSON_RUN_CLAIM_BACKOFF_MS = 2_000;
@@ -3380,8 +3382,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (refreshing) await refreshing;
     if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return;
     const cutoff = await getWorktreeExecutionCutoff();
-    const queuedRuns = await db
-      .select({ agentId: heartbeatRuns.agentId })
+    const queuedAgents = await db
+      .selectDistinct({ agentId: heartbeatRuns.agentId })
       .from(heartbeatRuns)
       .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
       .where(
@@ -3393,10 +3395,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         ),
       );
 
-    const agentIds = [...new Set(queuedRuns.map((r) => r.agentId))];
-    for (const agentId of agentIds) {
-      await startNextQueuedRunForAgent(agentId, true, true);
-    }
+    await mapWithConcurrency(queuedAgents, QUEUED_RUN_RESUME_AGENT_CONCURRENCY, ({ agentId }) =>
+      startNextQueuedRunForAgent(agentId, true, true));
   }
 
   // Startup fast path: start queued turns that never executed, on agents with

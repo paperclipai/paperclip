@@ -27,6 +27,7 @@ import { canonicalExecutionUuid } from "./execution-identity.js";
 import { chatActionDeadline } from "./chat-action-work.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
+import { isVerifiedPreDispatchTaskWaitRun } from "./heartbeat/run-failure-cause.js";
 import {
   NATIVE_RUN_PAYLOAD_TOO_LARGE,
   describeNativeRunConfigurationLimit,
@@ -350,9 +351,12 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     return { ...base, state: "failed", canRetry: !blocked,
       retryWait: { reason: CLAUDE_CODE_VERSION_FAILURE, message: blocked ?? describeClaudeCodeVersionFailure(run) } };
   }
-  // The task's existing dependency UI owns this wait. Keep actual recovery and
-  // Retry preparation failures authoritative; this does not change admission.
-  if (!action && !retryWait?.preparationStatus && (isQueuedDependencyWait(run) || isSuppressedDispositionRepairRun(run))) return base;
+  // The task's existing dependency or response-wait UI owns this wait. Keep
+  // actual recovery and saved Retry holds/preparation failures authoritative;
+  // this does not change admission.
+  if (!action && !retryWait?.preparationStatus
+    && (isQueuedDependencyWait(run) || isSuppressedDispositionRepairRun(run))) return base;
+  if (!action && !retryWait && isVerifiedPreDispatchTaskWaitRun(run)) return base;
   if (!wait && !action && isAcknowledgedLegacyUserStop(run)) return base;
   // Intentional Stop is not an unsuccessful attempt. This is presentation only;
   // physical containment and pending cleanup keep their execution-side gates.

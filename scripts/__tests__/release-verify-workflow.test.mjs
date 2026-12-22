@@ -968,8 +968,34 @@ test("release daemon production uses exact-source native hosts and no publisher 
   assert.match(runner.scripts['build:binary'], /cargo build --release --manifest-path runner\/Cargo.toml --locked/);
   assert.match(runner.scripts['build:binary'], /&& node scripts\/stage-runner-binary.mjs$/);
   assert.match(producer, /stage-release-runner-binaries.mjs record/);
+  const ghExprHelpers = {
+    fromJSON: JSON.parse,
+    contains: (search, item) => String(search ?? "").includes(String(item)),
+    format: (tpl, ...args) => String(tpl).replace(/\{(\d+)\}/g, (_, i) => String(args[Number(i)] ?? "")),
+  };
   for (const job of ["typecheck", "general_tests", "serialized_tests", "runner_workflow_evals", "verify_paperclip_runner", "build"]) {
-    assert.ok(workflow.includes(`${job}:\n    if: \${{ !inputs.runner_binaries_only }}`));
+    const jobIf = workflow.match(new RegExp(`^  ${job}:\\n    if: \\$\\{\\{ (.+) \\}\\}$`, "m"))?.[1];
+    assert.ok(jobIf, `missing if condition on ${job}`);
+    assert.ok(jobIf.startsWith("!inputs.runner_binaries_only"), `${job} must stay gated off when runner_binaries_only is true`);
+    assert.doesNotMatch(jobIf, /\bfromJSON\s*\(|==\s*false\b|false\s*==/, `${job} must avoid fail-open GitHub Actions null==false coercion and fromJSON parse crashes`);
+    assert.equal(
+      runInNewContext(jobIf, {
+        ...ghExprHelpers,
+        github: { repository: "paperclipai/paperclip", repository_id: "1170821064", event_name: "push", ref: "refs/heads/master", sha: "a".repeat(40) },
+        inputs: { ref: "a".repeat(40), runner_binaries_only: true, incremental_from_verified_parent: false, incremental_plan: "", incremental_skip_tokens: "" },
+      }),
+      false,
+      `${job} must skip when runner_binaries_only is true`,
+    );
+    assert.equal(
+      runInNewContext(jobIf, {
+        ...ghExprHelpers,
+        github: { repository: "paperclipai/paperclip", repository_id: "1170821064", event_name: "push", ref: "refs/heads/master", sha: "a".repeat(40) },
+        inputs: { ref: "a".repeat(40), runner_binaries_only: false, incremental_from_verified_parent: false, incremental_plan: "", incremental_skip_tokens: "" },
+      }),
+      true,
+      `${job} must run by default when runner_binaries_only is false`,
+    );
   }
   // Binary-only calls still skip the chaos evals; Cloud readiness also turns
   // them off here and runs them as its own non-gating job (2026-11-12).

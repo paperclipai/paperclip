@@ -44,6 +44,8 @@ export type RehomeWakeup = (agentId: string, options: {
  * is never revisited, and a failed guard leaves the task as it is. Returns the
  * IDs of the tasks that were moved and when the next owed wake is due.
  */
+const UUID_PATTERN = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+
 export async function rehomeStrandedLegacyWorkspaceTasks(db: Db, wake: RehomeWakeup | null,
   scope: { companyId?: string; issueId?: string; skipPendingWakes?: boolean } = {}) {
   const rehomed: string[] = [];
@@ -55,6 +57,10 @@ export async function rehomeStrandedLegacyWorkspaceTasks(db: Db, wake: RehomeWak
       actionId: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId, issueId: issueRecoveryActions.sourceIssueId,
     }).from(issueRecoveryActions)
       .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
+      .innerJoin(heartbeatRuns, and(
+        eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
+        eq(heartbeatRuns.id, sql`(case when (${issueRecoveryActions.evidence}->>'latestRunId') ~* ${UUID_PATTERN} then (${issueRecoveryActions.evidence}->>'latestRunId')::uuid end)`),
+      ))
       .where(and(
         scope.companyId ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
         scope.issueId ? eq(issueRecoveryActions.sourceIssueId, scope.issueId) : undefined,
@@ -63,7 +69,15 @@ export async function rehomeStrandedLegacyWorkspaceTasks(db: Db, wake: RehomeWak
         sql`${issueRecoveryActions.evidence}->>'routingPolicy' = ${BOARD_ESCALATION_POLICY}`,
         sql`${issueRecoveryActions.evidence}->>'latestRunErrorCode' = 'setup_failed'`,
         eq(issues.status, "blocked"), isNull(issues.hiddenAt), isNull(issues.assigneeUserId),
-        sql`${issues.assigneeAgentId} is not null`, sql`${issues.executionWorkspaceId} is not null`,
+        isNotNull(issues.assigneeAgentId), isNotNull(issues.executionWorkspaceId),
+        isNotNull(issues.blockedTransitionAt),
+        eq(heartbeatRuns.agentId, issues.assigneeAgentId),
+        eq(heartbeatRuns.status, "failed"),
+        eq(heartbeatRuns.errorCode, "setup_failed"),
+        eq(heartbeatRuns.error, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE),
+        isNotNull(heartbeatRuns.finishedAt),
+        sql`${heartbeatRuns.resultJson}->'executionRecovery'->>'kind' = 'bootstrap'`,
+        sql`(${heartbeatRuns.resultJson}->'executionRecovery'->'providerWorkStarted') = 'false'::jsonb`,
       )).orderBy(asc(issueRecoveryActions.id)).limit(PAGE_SIZE);
     candidateCount += candidates.length;
     for (const candidate of candidates) {

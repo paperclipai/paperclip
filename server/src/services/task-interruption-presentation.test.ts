@@ -819,6 +819,21 @@ describe("hand-off of a run that failed before any provider work", () => {
     expect(projectTaskInterruption(inProgress, { run: { ...failedWithErrorCode, finishedAt: new Date(now - 31_000) }, agent, paused: false, approval: false }, now))
       .toMatchObject({ state: "failed", canRetry: true });
   });
+
+  it("hides the failed-attempt banner when a zero-provider-work fallback was suppressed by a task-owned wait gate", () => {
+    const inReview = { ...issue, status: "in_review" };
+    const suppressed = {
+      ...failedWithErrorCode,
+      resultJson: {
+        ...failedWithErrorCode.resultJson,
+        predecessorRetirementFallback: { version: 1, providerWorkStarted: false },
+        continuationScheduling: "refused",
+        preDispatchTaskWait: { version: 1, providerWorkStarted: false, errorCode: "issue_waiting_for_response" },
+      },
+    };
+    expect(projectTaskInterruption(inReview, { run: suppressed, agent, paused: false, approval: false }, now))
+      .toMatchObject({ state: "resolved", canRetry: false });
+  });
 });
 
 describe("missing low-trust boundary setup failure", () => {
