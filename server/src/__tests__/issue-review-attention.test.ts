@@ -1458,11 +1458,11 @@ describeEmbeddedPostgres("issue review attention", () => {
     const externalWaitLateralQueries = executedSql.filter((q) => q.includes('"status_decisions"'));
     expect(externalWaitLateralQueries).toHaveLength(0);
 
-    // Blocker BFS queries inline positive integer LIMIT literals instead of parameterized `limit $N`!
+    // Blocker graph collapses into 1 single WITH RECURSIVE query with literal integer LIMITs (never `limit $N`)!
     const blockerBfsQueries = executedSql.filter(
       (q) => q.includes('"issue_relations"') || q.includes('"issues"."parent_id" in'),
     );
-    expect(blockerBfsQueries.length).toBeGreaterThanOrEqual(2);
+    expect(blockerBfsQueries).toHaveLength(1);
     for (const q of blockerBfsQueries) {
       expect(q).not.toMatch(/\blimit\s+\$\d+/i);
       expect(q).toMatch(/\blimit\s+\d+\b/i);

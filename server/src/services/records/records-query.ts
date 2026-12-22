@@ -11,14 +11,13 @@ import {
   type RecordColumnRow,
   type RecordDatabaseRow,
 } from "@paperclipai/db";
-import type {
-  ListCompanyRecordsQueryInput,
-  QueryCompanyRecordsInput,
-  QueryCompanyRecordsResponse,
-  RecordFilterClause,
-  RecordSelectOption,
-  RecordSortClause,
-  RecordStatusOption,
+import {
+  isRecordIdFilterField,
+  type ListCompanyRecordsQueryInput,
+  type QueryCompanyRecordsInput,
+  type QueryCompanyRecordsResponse,
+  type RecordFilterClause,
+  type RecordSortClause,
 } from "@paperclipai/shared";
 import { badRequest } from "../../errors.js";
 import { sqlPositiveIntLiteral } from "../../database-id-filter.js";
@@ -34,164 +33,30 @@ import {
 } from "./common.js";
 import { resolveDatabaseOrThrow } from "./databases.js";
 import {
+  buildTextExpressionCondition,
+  buildTimestampExpressionCondition,
+  buildUuidExpressionCondition,
+  escapeLikePattern,
+  parseBooleanValue,
+  parseNumericValue,
+  resolveOptionIdForFilter,
+} from "./record-filter-expressions.js";
+import {
   hydrateCompanyRecordsInTx,
   loadActiveColumnsForDatabase,
 } from "./records-hydrate.js";
+import {
+  isHigherTrustAgentForQuarantineRedaction,
+  UNTRUSTED_RECORD_COLUMN_KINDS,
+} from "./trust-policy.js";
 
-function escapeLikePattern(raw: string): string {
-  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
-}
+const QUARANTINED_RECORD_SQL = sql`COALESCE(${records.sourceTrust} ->> 'disposition', '') = 'quarantined'`;
+const NOT_QUARANTINED_RECORD_SQL = sql`COALESCE(${records.sourceTrust} ->> 'disposition', '') <> 'quarantined'`;
+const NOT_QUARANTINED_TARGET_TR_SQL = sql`COALESCE(tr.source_trust ->> 'disposition', '') <> 'quarantined'`;
 
-function resolveOptionIdForFilter(
-  options: ReadonlyArray<RecordSelectOption | RecordStatusOption> | undefined,
-  rawInput: unknown,
-): string {
-  const str = String(rawInput ?? "").trim();
-  if (!options || options.length === 0 || !str) return str;
-  for (const opt of options) {
-    if (opt.id === str) return opt.id;
-  }
-  const lower = str.toLowerCase();
-  for (const opt of options) {
-    if (opt.key.toLowerCase() === lower) return opt.id;
-  }
-  for (const opt of options) {
-    if (opt.label.trim().toLowerCase() === lower) return opt.id;
-  }
-  return str;
-}
-
-function parseNumericValue(raw: unknown, fieldName: string): number {
-  const num = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw) : NaN;
-  if (!Number.isFinite(num)) {
-    throw badRequest(`Filter on numeric field "${fieldName}" requires a finite number`);
-  }
-  return num;
-}
-
-function parseBooleanValue(raw: unknown, fieldName: string): boolean {
-  if (typeof raw === "boolean") return raw;
-  if (raw === "true") return true;
-  if (raw === "false") return false;
-  throw badRequest(`Filter on boolean field "${fieldName}" requires a boolean value`);
-}
-
-function parseTimestampIsoValue(raw: unknown, fieldName: string): string {
-  if (typeof raw !== "string" || raw.trim().length === 0 || Number.isNaN(Date.parse(raw.trim()))) {
-    throw badRequest(`Filter on date/timestamp field "${fieldName}" requires a valid ISO-8601 date or timestamp`);
-  }
-  return new Date(raw.trim()).toISOString();
-}
-
-function buildTextExpressionCondition(
-  expr: SQL,
-  clause: RecordFilterClause,
-  mapScalar: (v: unknown) => string = (v) => String(v ?? ""),
-): SQL {
-  const op = clause.operator;
-  switch (op) {
-    case "is_empty":
-      return sql`(${expr} IS NULL OR ${expr} = '')`;
-    case "is_not_empty":
-      return sql`(${expr} IS NOT NULL AND ${expr} <> '')`;
-    case "eq": {
-      if (clause.value === null) return sql`${expr} IS NULL`;
-      const val = mapScalar(clause.value);
-      return sql`${expr} = ${val}::text`;
-    }
-    case "neq": {
-      if (clause.value === null) return sql`${expr} IS NOT NULL`;
-      const val = mapScalar(clause.value);
-      return sql`${expr} IS DISTINCT FROM ${val}::text`;
-    }
-    case "in": {
-      const arr = Array.isArray(clause.value) ? clause.value.map(mapScalar) : [];
-      if (arr.length === 0) return sql`false`;
-      return sql`${expr} IN (${sql.join(
-        arr.map((v) => sql`${v}::text`),
-        sql`, `,
-      )})`;
-    }
-    case "not_in": {
-      const arr = Array.isArray(clause.value) ? clause.value.map(mapScalar) : [];
-      if (arr.length === 0) return sql`true`;
-      return sql`(${expr} IS NULL OR ${expr} NOT IN (${sql.join(
-        arr.map((v) => sql`${v}::text`),
-        sql`, `,
-      )}))`;
-    }
-    case "contains": {
-      const pattern = `%${escapeLikePattern(mapScalar(clause.value))}%`;
-      return sql`${expr} ILIKE ${pattern}::text ESCAPE '\\'`;
-    }
-    case "not_contains": {
-      const pattern = `%${escapeLikePattern(mapScalar(clause.value))}%`;
-      return sql`(${expr} IS NULL OR ${expr} NOT ILIKE ${pattern}::text ESCAPE '\\')`;
-    }
-    case "gt":
-      return sql`${expr} > ${mapScalar(clause.value)}::text`;
-    case "gte":
-      return sql`${expr} >= ${mapScalar(clause.value)}::text`;
-    case "lt":
-      return sql`${expr} < ${mapScalar(clause.value)}::text`;
-    case "lte":
-      return sql`${expr} <= ${mapScalar(clause.value)}::text`;
-  }
-}
-
-function buildTimestampExpressionCondition(
-  expr: SQL,
-  clause: RecordFilterClause,
-): SQL {
-  const op = clause.operator;
-  switch (op) {
-    case "is_empty":
-      return sql`${expr} IS NULL`;
-    case "is_not_empty":
-      return sql`${expr} IS NOT NULL`;
-    case "eq": {
-      if (clause.value === null) return sql`${expr} IS NULL`;
-      const iso = parseTimestampIsoValue(clause.value, clause.field);
-      return sql`${expr} = ${iso}::timestamptz`;
-    }
-    case "neq": {
-      if (clause.value === null) return sql`${expr} IS NOT NULL`;
-      const iso = parseTimestampIsoValue(clause.value, clause.field);
-      return sql`${expr} IS DISTINCT FROM ${iso}::timestamptz`;
-    }
-    case "gt":
-      return sql`${expr} > ${parseTimestampIsoValue(clause.value, clause.field)}::timestamptz`;
-    case "gte":
-      return sql`${expr} >= ${parseTimestampIsoValue(clause.value, clause.field)}::timestamptz`;
-    case "lt":
-      return sql`${expr} < ${parseTimestampIsoValue(clause.value, clause.field)}::timestamptz`;
-    case "lte":
-      return sql`${expr} <= ${parseTimestampIsoValue(clause.value, clause.field)}::timestamptz`;
-    case "in": {
-      const arr = Array.isArray(clause.value)
-        ? clause.value.map((v) => parseTimestampIsoValue(v, clause.field))
-        : [];
-      if (arr.length === 0) return sql`false`;
-      return sql`${expr} IN (${sql.join(
-        arr.map((v) => sql`${v}::timestamptz`),
-        sql`, `,
-      )})`;
-    }
-    case "not_in": {
-      const arr = Array.isArray(clause.value)
-        ? clause.value.map((v) => parseTimestampIsoValue(v, clause.field))
-        : [];
-      if (arr.length === 0) return sql`true`;
-      return sql`(${expr} IS NULL OR ${expr} NOT IN (${sql.join(
-        arr.map((v) => sql`${v}::timestamptz`),
-        sql`, `,
-      )}))`;
-    }
-    default:
-      throw badRequest(
-        `Operator "${op}" is not supported for date/timestamp field "${clause.field}"`,
-      );
-  }
+function maskQuarantinedTextExpr(expr: SQL, redactQuarantined: boolean): SQL {
+  if (!redactQuarantined) return expr;
+  return sql`(CASE WHEN ${QUARANTINED_RECORD_SQL} THEN NULL ELSE ${expr} END)`;
 }
 
 async function resolveFilterTargetIdsInTx(
@@ -199,18 +64,22 @@ async function resolveFilterTargetIdsInTx(
   companyId: string,
   targetDatabaseId: string,
   rawRefs: readonly string[],
+  redactQuarantined: boolean,
 ): Promise<string[]> {
   const nonEmpty = [...new Set(rawRefs.map((r) => r.trim()).filter((r) => r.length > 0))];
   if (nonEmpty.length === 0) return [];
   const uuidRefs = [...new Set(nonEmpty.filter((r) => isUuid(r)).map((r) => r.toLowerCase()))];
   const lowerRefs = [...new Set(nonEmpty.map((r) => r.toLowerCase()))];
 
-  const matchOr: SQL[] = [
+  const keyOrTitleMatch = or(
     inArray(records.recordKey, nonEmpty),
     sql`lower(btrim(${records.title})) IN (${sql.join(
       lowerRefs.map((v) => sql`${v}::text`),
       sql`, `,
     )})`,
+  )!;
+  const matchOr: SQL[] = [
+    redactQuarantined ? and(NOT_QUARANTINED_RECORD_SQL, keyOrTitleMatch)! : keyOrTitleMatch,
   ];
   if (uuidRefs.length > 0) {
     matchOr.unshift(inArray(records.id, uuidRefs));
@@ -340,6 +209,7 @@ async function buildRelationFilterConditionInTx(
   const useUuidFastPath =
     canReadTarget && allTokensAreUuids && UUID_FAST_PATH_RELATION_OPS.has(clause.operator);
 
+  const redactQuarantined = isHigherTrustAgentForQuarantineRedaction(actor);
   const targetIds =
     nonEmptyValues.length === 0
       ? []
@@ -350,6 +220,7 @@ async function buildRelationFilterConditionInTx(
             companyId,
             col.relationTargetDatabaseId,
             nonEmptyValues,
+            redactQuarantined,
           );
 
   if (targetIds.length === 0) {
@@ -376,6 +247,9 @@ async function buildRelationFilterConditionInTx(
       targetIds.map((v) => sql`${v}::text`),
       sql`, `,
     );
+    if (redactQuarantined) {
+      return sql`(${edgeTargetCol} IN (${targetIdSqlList}) OR (${NOT_QUARANTINED_TARGET_TR_SQL} AND (tr.record_key IN (${rawTokenSqlList}) OR lower(btrim(tr.title)) IN (${lowerTokenSqlList}))))`;
+    }
     return sql`(${edgeTargetCol} IN (${targetIdSqlList}) OR tr.record_key IN (${rawTokenSqlList}) OR lower(btrim(tr.title)) IN (${lowerTokenSqlList}))`;
   };
 
@@ -418,13 +292,17 @@ async function buildFilterConditionInTx(
 ): Promise<SQL> {
   const field = clause.field.trim();
   const lowerField = field.toLowerCase();
+  const redactQuarantined = isHigherTrustAgentForQuarantineRedaction(actor);
 
   // Built-in fields
+  if (isRecordIdFilterField(field, activeColumns)) {
+    return buildUuidExpressionCondition(sql`${records.id}`, clause);
+  }
   if (lowerField === "title") {
-    return buildTextExpressionCondition(sql`${records.title}`, clause);
+    return buildTextExpressionCondition(maskQuarantinedTextExpr(sql`${records.title}`, redactQuarantined), clause);
   }
   if (lowerField === "recordkey" || lowerField === "record_key") {
-    return buildTextExpressionCondition(sql`${records.recordKey}`, clause);
+    return buildTextExpressionCondition(maskQuarantinedTextExpr(sql`${records.recordKey}`, redactQuarantined), clause);
   }
   if (lowerField === "createdat" || lowerField === "created_at") {
     return buildTimestampExpressionCondition(sql`${records.createdAt}`, clause);
@@ -465,15 +343,26 @@ async function buildFilterConditionInTx(
     return buildRelationFilterConditionInTx(tx, companyId, col, clause, actor, targetDbReadCache);
   }
 
-  const jsonElem = sql`(${records.values} -> ${col.id}::text)`;
-  const jsonText = sql`(${records.values} ->> ${col.id}::text)`;
+  const rawJsonElem = sql`(${records.values} -> ${col.id}::text)`;
+  const jsonElem =
+    redactQuarantined && UNTRUSTED_RECORD_COLUMN_KINDS.has(col.kind)
+      ? sql`(CASE WHEN ${QUARANTINED_RECORD_SQL} THEN NULL::jsonb ELSE ${rawJsonElem} END)`
+      : rawJsonElem;
+  const rawJsonText = sql`(${records.values} ->> ${col.id}::text)`;
+  const jsonText =
+    redactQuarantined && UNTRUSTED_RECORD_COLUMN_KINDS.has(col.kind)
+      ? maskQuarantinedTextExpr(rawJsonText, true)
+      : rawJsonText;
 
   if (
     col.kind === "multi_select" ||
     col.kind === "files" ||
     ((col.kind === "user" || col.kind === "agent") && col.config?.multiple === true)
   ) {
-    const safeArray = sql`(CASE WHEN jsonb_typeof(${jsonElem}) = 'array' THEN ${jsonElem} ELSE '[]'::jsonb END)`;
+    const safeArray =
+      redactQuarantined && col.kind === "files"
+        ? sql`(CASE WHEN ${QUARANTINED_RECORD_SQL} THEN '[]'::jsonb WHEN jsonb_typeof(${jsonElem}) = 'array' THEN ${jsonElem} ELSE '[]'::jsonb END)`
+        : sql`(CASE WHEN jsonb_typeof(${jsonElem}) = 'array' THEN ${jsonElem} ELSE '[]'::jsonb END)`;
     const mapOption =
       col.kind === "multi_select"
         ? (v: unknown) => resolveOptionIdForFilter(col.config?.options, v)
@@ -665,6 +554,7 @@ async function buildFilterConditionInTx(
 function buildOrderByExpressions(
   activeColumns: readonly RecordColumnRow[],
   sorts: readonly RecordSortClause[],
+  redactQuarantined = false,
 ): SQL[] {
   if (sorts.length === 0) {
     return [asc(records.position), asc(records.createdAt), asc(records.id)];
@@ -681,7 +571,12 @@ function buildOrderByExpressions(
       continue;
     }
     if (lowerField === "title") {
-      orderExprs.push(isDesc ? desc(records.title) : asc(records.title));
+      if (redactQuarantined) {
+        const titleExpr = maskQuarantinedTextExpr(sql`${records.title}`, true);
+        orderExprs.push(isDesc ? sql`${titleExpr} DESC NULLS LAST` : sql`${titleExpr} ASC NULLS LAST`);
+      } else {
+        orderExprs.push(isDesc ? desc(records.title) : asc(records.title));
+      }
       continue;
     }
     if (lowerField === "createdat" || lowerField === "created_at") {
@@ -693,10 +588,11 @@ function buildOrderByExpressions(
       continue;
     }
     if (lowerField === "recordkey" || lowerField === "record_key") {
+      const keyExpr = maskQuarantinedTextExpr(sql`${records.recordKey}`, redactQuarantined);
       orderExprs.push(
         isDesc
-          ? sql`${records.recordKey} DESC NULLS LAST`
-          : sql`${records.recordKey} ASC NULLS LAST`,
+          ? sql`${keyExpr} DESC NULLS LAST`
+          : sql`${keyExpr} ASC NULLS LAST`,
       );
       continue;
     }
@@ -712,7 +608,11 @@ function buildOrderByExpressions(
     }
 
     const jsonElem = sql`(${records.values} -> ${col.id}::text)`;
-    const jsonText = sql`(${records.values} ->> ${col.id}::text)`;
+    const rawJsonText = sql`(${records.values} ->> ${col.id}::text)`;
+    const jsonText =
+      redactQuarantined && UNTRUSTED_RECORD_COLUMN_KINDS.has(col.kind)
+        ? maskQuarantinedTextExpr(rawJsonText, true)
+        : rawJsonText;
 
     if (col.kind === "number") {
       const numExpr = sql`(CASE WHEN jsonb_typeof(${jsonElem}) = 'number' THEN (${jsonText})::numeric ELSE NULL END)`;
@@ -815,6 +715,7 @@ function buildRowsAndCountQueries(
   orderExprs: readonly SQL[],
   limit: number,
   offset: number,
+  redactQuarantined = false,
 ) {
   const whereClauses: SQL[] = [
     eq(records.companyId, companyId),
@@ -825,8 +726,9 @@ function buildRowsAndCountQueries(
   const needsDocumentsJoin = trimmedSearch.length > 0;
   if (needsDocumentsJoin) {
     const pattern = `%${escapeLikePattern(trimmedSearch)}%`;
+    const searchMatch = sql`(${records.title} ILIKE ${pattern}::text ESCAPE '\\' OR coalesce(${documents.latestBody}, '') ILIKE ${pattern}::text ESCAPE '\\')`;
     whereClauses.push(
-      sql`(${records.title} ILIKE ${pattern}::text ESCAPE '\\' OR coalesce(${documents.latestBody}, '') ILIKE ${pattern}::text ESCAPE '\\')`,
+      redactQuarantined ? sql`(${NOT_QUARANTINED_RECORD_SQL} AND ${searchMatch})` : searchMatch,
     );
   }
   if (extraWhereClauses.length > 0) whereClauses.push(...extraWhereClauses);
@@ -854,6 +756,7 @@ function startSpeculativeRowsFetch(
   companyId: string,
   databaseId: string,
   input: QueryCompanyRecordsInput,
+  redactQuarantined: boolean,
 ): SpeculativeRowsFetch | undefined {
   if (!canSpeculateRowsQuery(input)) return undefined;
   const limit = Math.min(Math.max(Math.trunc(input.limit ?? 50), 1), MAX_QUERY_LIMIT);
@@ -867,7 +770,15 @@ function startSpeculativeRowsFetch(
     }
   }
   const { rowsQuery, buildCountQuery } = buildRowsAndCountQueries(
-    db, companyId, databaseId, input, [], buildOrderByExpressions([], input.sorts ?? []), limit, offset,
+    db,
+    companyId,
+    databaseId,
+    input,
+    [],
+    buildOrderByExpressions([], input.sorts ?? [], redactQuarantined),
+    limit,
+    offset,
+    redactQuarantined,
   );
   const rowsPromise = rowsQuery.execute();
   rowsPromise.catch(() => {});
@@ -885,7 +796,10 @@ async function loadPermissionsAndColumnsForQuery(
 ): Promise<{ activeColumns: RecordColumnRow[]; speculative?: SpeculativeRowsFetch }> {
   await assertDatabasePermission(db, database, actor, "read");
   const columnsPromise = loadActiveColumnsForDatabase(db, companyId, database.id);
-  const speculative = speculativeInput ? startSpeculativeRowsFetch(db, companyId, database.id, speculativeInput) : undefined;
+  const redactQuarantined = isHigherTrustAgentForQuarantineRedaction(actor);
+  const speculative = speculativeInput
+    ? startSpeculativeRowsFetch(db, companyId, database.id, speculativeInput, redactQuarantined)
+    : undefined;
   return { activeColumns: await columnsPromise, speculative };
 }
 
@@ -918,8 +832,19 @@ async function executeQueryForDatabase(
             filterClauses.map((clause) => buildFilterConditionInTx(db, companyId, activeColumns, clause, actor, targetDbReadCache)),
           )
         : [];
-    const orderExprs = buildOrderByExpressions(activeColumns, input.sorts ?? []);
-    const built = buildRowsAndCountQueries(db, companyId, database.id, input, extraWhereClauses, orderExprs, limit, offset);
+    const redactQuarantined = isHigherTrustAgentForQuarantineRedaction(actor);
+    const orderExprs = buildOrderByExpressions(activeColumns, input.sorts ?? [], redactQuarantined);
+    const built = buildRowsAndCountQueries(
+      db,
+      companyId,
+      database.id,
+      input,
+      extraWhereClauses,
+      orderExprs,
+      limit,
+      offset,
+      redactQuarantined,
+    );
     rowsPromise = built.rowsQuery.execute();
     buildCountQuery = built.buildCountQuery;
   }

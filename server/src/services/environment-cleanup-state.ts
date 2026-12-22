@@ -12,6 +12,21 @@ export const PENDING_CLEANUP_SWEEP_ATTEMPT_CAP = 5;
 // The reaper stores its retry attempt count under this key in the lease metadata.
 export const PENDING_CLEANUP_ATTEMPTS_METADATA_KEY = "pendingCleanupRetryAttempts";
 
+/**
+ * Whether a lease's `pendingCleanupInFlight` claim is still actively fencing
+ * other callers. Missing or non-numeric expiry fails closed (treated as
+ * active); an expiry at or before `nowMs` (including one explicitly ended by
+ * `settleEnvironmentTeardownClaim`) has lapsed and may be reclaimed.
+ */
+export function isPendingCleanupInFlight(
+  metadata: Record<string, unknown> | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (metadata?.pendingCleanupInFlight !== true) return false;
+  const expiresAt = metadata.pendingCleanupLeaseExpiresAtMs;
+  return typeof expiresAt !== "number" || !Number.isFinite(expiresAt) || expiresAt > nowMs;
+}
+
 // Read the stored retry attempt count as a safe value, directly in SQL. A
 // provider can write a malformed value under the attempts key. The type guard
 // makes any non-number value read as zero. The reader computes as numeric and
@@ -46,15 +61,21 @@ export function pendingCleanupMetadataObjectSql() {
 }
 
 export function recoverableSandboxCreationCondition() {
-  return or(eq(sandboxCreationOperations.state, "pending"), and(
-    eq(sandboxCreationOperations.state, "needs_reconciliation"),
-    sql`coalesce(${sandboxCreationOperations.metadata}->>'creationReconciliationReason', '') <> 'company_deleted'`,
-    sql`${sandboxCreationOperations.metadata}->>'runnerTaskLease' = 'true'`,
-    sql`jsonb_typeof(${sandboxCreationOperations.metadata}->'runnerTaskCreationContextId') = 'string' and ${sandboxCreationOperations.metadata}->>'runnerTaskCreationContextId' <> ''`,
-    or(sql`jsonb_typeof(${sandboxCreationOperations.metadata}->'creationProviderLeaseId') = 'string' and ${sandboxCreationOperations.metadata}->>'creationProviderLeaseId' <> ''`,
-      and(sql`${sandboxCreationOperations.metadata}->>'creationOperationVersion' = '1'`,
-        sql`jsonb_typeof(${sandboxCreationOperations.metadata}->'providerMetadata') = 'object'`)),
-  ));
+  return and(
+    sql`${sandboxCreationOperations.state} in ('pending', 'needs_reconciliation')`,
+    or(
+      sql`${sandboxCreationOperations.state} = 'pending'`,
+      and(
+        sql`${sandboxCreationOperations.state} = 'needs_reconciliation'`,
+        sql`coalesce(${sandboxCreationOperations.metadata}->>'creationReconciliationReason', '') <> 'company_deleted'`,
+        sql`${sandboxCreationOperations.metadata}->>'runnerTaskLease' = 'true'`,
+        sql`jsonb_typeof(${sandboxCreationOperations.metadata}->'runnerTaskCreationContextId') = 'string' and ${sandboxCreationOperations.metadata}->>'runnerTaskCreationContextId' <> ''`,
+        or(sql`jsonb_typeof(${sandboxCreationOperations.metadata}->'creationProviderLeaseId') = 'string' and ${sandboxCreationOperations.metadata}->>'creationProviderLeaseId' <> ''`,
+          and(sql`${sandboxCreationOperations.metadata}->>'creationOperationVersion' = '1'`,
+            sql`jsonb_typeof(${sandboxCreationOperations.metadata}->'providerMetadata') = 'object'`)),
+      ),
+    ),
+  );
 }
 
 export function recoveredCleanupFirstAttemptSql() {

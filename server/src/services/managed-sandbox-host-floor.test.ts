@@ -6,10 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertHostProcessAllowed, hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { materializeManagedProjectWorkspace } from "./managed-repository-checkout.js";
 import {
+  assertDotWorkspaceAccessAllowed,
   assertManagedSandboxAllowsHostWorkspaceCommand,
   assertManagedSandboxAllowsHostWorkspaceFolder,
   assertRepositorySourceAllowed,
   hostCommandsRestricted,
+  isDotWorkspaceAccessUnsupportedForTarget,
   managedSandboxFloorActive,
   managedSandboxFloorActiveForAdapter,
   permittedHostFolder,
@@ -163,5 +165,35 @@ describe("host process restriction wiring", () => {
       const other = firstImport(bootstrap);
       if (other >= 0) expect(floor, bootstrap).toBeLessThan(other);
     }
+  });
+});
+
+describe("isDotWorkspaceAccessUnsupportedForTarget", () => {
+  it("propagates instance settings read errors instead of failing open", async () => {
+    await expect(
+      isDotWorkspaceAccessUnsupportedForTarget({
+        instanceSettings: {
+          getExperimental: async () => ({ enableManagedSandboxOnly: false }),
+          getGeneral: async () => { throw new Error("general read failed"); },
+          get: async () => ({ defaultEnvironmentId: null }),
+        },
+        environments: { getById: async () => null },
+        defaultEnvironmentId: null,
+      }),
+    ).rejects.toThrow("general read failed");
+
+    await expect(
+      assertDotWorkspaceAccessAllowed({
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "openai_dot", dotWorkspaceAccess: true },
+        instanceSettings: {
+          getExperimental: async () => ({ enableManagedSandboxOnly: false }),
+          getGeneral: async () => ({ executionMode: "local" }),
+          get: async () => { throw new Error("settings read failed"); },
+        },
+        environments: { getById: async () => null },
+        defaultEnvironmentId: null,
+      }),
+    ).rejects.toThrow("settings read failed");
   });
 });

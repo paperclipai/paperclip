@@ -170,7 +170,7 @@ export function createPluginArtifactInstaller(write: PluginWorkspaceFileWrite): 
       await send("create");
       await input.authorize();
     } catch (error) {
-      if (!(error instanceof Error && error.message === "artifact_install_conflict")) throw unconfirmed(error);
+      if (!(error instanceof Error && (error.message === "artifact_install_conflict" || error.message === "artifact_install_missing"))) throw unconfirmed(error);
       throw error;
     }
   };

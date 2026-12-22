@@ -1,7 +1,7 @@
 import { connectionManagementGuard, connectionRequestActor, connectionRequestContext, connectionRequestUserId, aiLoginUserAction, filterConnectionManagementRows } from "./connection-management-authz.js";
 import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import { connectionManagementService } from "../services/connection-management.js";
-import { validateAiApiKey } from "../services/ai-api-key-test.js";
+import { loadYouComModels, validateAiApiKey } from "../services/ai-api-key-test.js";
 export { validateAiApiKey } from "../services/ai-api-key-test.js";
 import { supportsHostedGoogleAiLogin, supportsLocalAiLogin } from "../services/local-ai-login-policy.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
@@ -421,6 +421,11 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       } else if (input.provider === "github") {
         if (!input.apiKey?.startsWith("github_pat_")) throw unprocessable("Use a personal fine-grained token with Copilot Requests permission.", { code: "COPILOT_AUTH_REQUIRED" });
         await probeCopilotConnection(db, companyId, input.apiKey, input.environmentId, undefined, { pluginWorkerManager: options.pluginWorkerManager });
+      } else if (input.routing?.kind === "youcom-inference") {
+        const models = await loadYouComModels(input.apiKey!);
+        effectiveInput = { ...input, routing: { ...input.routing, models } };
+      } else if (input.routing?.kind === "boundless") {
+        await validateAiApiKey("boundless", input.apiKey!, undefined, { region: input.routing.region });
       } else if (!input.routing || input.routing.kind === "openrouter") await validateAiApiKey(input.provider, input.apiKey!);
       const result = await service.save(
         companyId,

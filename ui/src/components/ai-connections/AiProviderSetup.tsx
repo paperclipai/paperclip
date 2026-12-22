@@ -31,7 +31,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { AiConnectionCredentialStep } from "./AiConnectionCredentialStep";
-import { isHiddenManagedPluginProvider } from "./managed-harness";
+import { isHiddenFromProviderPicker } from "./managed-harness";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 
@@ -52,6 +52,18 @@ const providers = [
     id: "openrouter",
     name: "OpenRouter",
     description: "Models through one API key",
+    advanced: true,
+  },
+  {
+    id: "youcom-inference",
+    name: "You.com Inference Router",
+    description: "Use models available to your You.com API key",
+    advanced: true,
+  },
+  {
+    id: "boundless",
+    name: "Boundless",
+    description: "Open and frontier models with Zero Data Retention",
     advanced: true,
   },
   {
@@ -78,11 +90,13 @@ type ProviderChoice = (typeof providers)[number]["id"] | "github";
 export function AiProviderSetup({
   companyId,
   agentId,
+  initialAgentIds,
   environmentId,
   initialProvider,
   initialProtocol,
   initialPluginKey,
   providerLabel,
+  allowYouCom = true,
   advancedOnly = false,
   providerGrid = false,
   hideCancel = false,
@@ -94,11 +108,13 @@ export function AiProviderSetup({
 }: {
   companyId: string;
   agentId?: string;
+  initialAgentIds?: string[];
   environmentId?: string;
   initialProvider?: ProviderChoice;
   initialProtocol?: AiProviderRouting["protocol"];
   initialPluginKey?: string;
   providerLabel?: string;
+  allowYouCom?: boolean;
   advancedOnly?: boolean;
   providerGrid?: boolean;
   hideCancel?: boolean;
@@ -117,7 +133,9 @@ export function AiProviderSetup({
     reconnect
       ? reconnect.routing?.kind === "gateway" ||
         reconnect.routing?.kind === "local" ||
-        reconnect.routing?.kind === "bedrock"
+        reconnect.routing?.kind === "bedrock" ||
+        reconnect.routing?.kind === "youcom-inference" ||
+        reconnect.routing?.kind === "boundless"
         ? reconnect.routing.kind
         : reconnect.routing?.kind === "plugin"
           ? undefined
@@ -129,7 +147,9 @@ export function AiProviderSetup({
   );
   const [ownershipChoice, setOwnership] = useState<"personal" | "shared">();
   const [allAgentsChoice, setAllAgents] = useState<boolean>();
-  const [agentIds, setAgentIds] = useState(new Set(agentId ? [agentId] : []));
+  const [agentIds, setAgentIds] = useState(
+    new Set(initialAgentIds?.length ? initialAgentIds : agentId ? [agentId] : []),
+  );
   const [protocol, setProtocol] = useState<AiProviderRouting["protocol"]>(
     reconnect?.routing?.protocol ?? initialProtocol ?? "responses",
   );
@@ -138,7 +158,7 @@ export function AiProviderSetup({
   );
   const [baseUrl, setBaseUrl] = useState(reconnect?.routing?.baseUrl ?? "");
   const [region, setRegion] = useState(
-    reconnect?.routing?.region ?? "us-east-1",
+    reconnect?.routing?.region ?? (initialProvider === "boundless" ? "us" : "us-east-1"),
   );
   const [models, setModels] = useState(
     reconnect?.routing?.models.map((m) => m.id).join(", ") ?? "",
@@ -148,8 +168,9 @@ export function AiProviderSetup({
   const accounts = useQuery(aiConnectionsQueryOptions(companyId, { agentId }));
   const accountsView = useQueryView(accounts);
   const canManageConnections = accounts.data?.canManageConnections ?? false;
+  const hasPreselectedAgents = Boolean(agentId || initialAgentIds?.length);
   const ownership = reconnect?.ownership ?? ownershipChoice ?? (!agentId && canManageConnections ? "shared" : "personal");
-  const allAgents = allAgentsChoice ?? (!agentId && canManageConnections);
+  const allAgents = allAgentsChoice ?? (!hasPreselectedAgents && canManageConnections);
   const agents = useQuery({
     queryKey: ["agents", companyId, "provider-access"],
     queryFn: () => agentsApi.list(companyId),
@@ -159,7 +180,8 @@ export function AiProviderSetup({
   const selectedPlugin = pluginKey ? pluginProviders.find((p) => p.pluginKey === pluginKey) : undefined;
   const isPluginProvider = Boolean(pluginKey);
   const label = providerLabel ?? selectedPlugin?.name ?? providers.find((p) => p.id === provider)?.name ?? (provider === "github" ? "GitHub Copilot" : "provider");
-  const advanced = reconnect ? Boolean(reconnect.routing) : isPluginProvider || ["openrouter", "bedrock", "gateway", "local"].includes(provider ?? "");
+  const youCom = provider === "youcom-inference";
+  const advanced = reconnect ? Boolean(reconnect.routing) : isPluginProvider || youCom || ["openrouter", "boundless", "bedrock", "gateway", "local"].includes(provider ?? "");
   const effectiveProtocol = selectedPlugin?.protocol ?? (reconnect?.routing?.kind === "plugin" ? reconnect.routing.protocol : protocol);
   const nativeProvider: AiProvider =
     isPluginProvider
@@ -168,11 +190,13 @@ export function AiProviderSetup({
         : "openai"
       : provider === "bedrock"
         ? "anthropic"
-        : provider === "gateway" || provider === "local"
-          ? protocol === "messages"
-            ? "anthropic"
-            : "openai"
-          : (provider ?? "openai");
+        : youCom || provider === "boundless"
+          ? "openai"
+          : provider === "gateway" || provider === "local"
+            ? protocol === "messages"
+              ? "anthropic"
+              : "openai"
+            : (provider ?? "openai");
   const name =
     reconnect?.name ??
     `${ownership === "personal" ? "My" : "Company"} ${
@@ -217,13 +241,15 @@ export function AiProviderSetup({
         : reconnect?.routing ??
           aiProviderRoutingSchema.parse({
             kind: provider,
-            protocol: provider === "bedrock" ? "bedrock" : protocol,
-            auth: provider === "openrouter" ? "bearer" : auth,
+            protocol: provider === "bedrock" ? "bedrock" : youCom || provider === "boundless" ? "chat" : protocol,
+            auth: provider === "openrouter" || youCom || provider === "boundless" ? "bearer" : auth,
             ...(provider === "bedrock"
               ? { region }
-              : provider === "gateway" || provider === "local"
-                ? { baseUrl }
-                : {}),
+              : provider === "boundless"
+                ? { region: region === "eu" ? "eu" : "us" }
+                : provider === "gateway" || provider === "local"
+                  ? { baseUrl }
+                  : {}),
             models: models
               .split(",")
               .map((id) => id.trim())
@@ -260,6 +286,8 @@ export function AiProviderSetup({
     } else {
       setPluginKey(undefined);
       setProvider(id as ProviderChoice);
+      if (id === "boundless") setRegion("us");
+      else if (id === "bedrock") setRegion("us-east-1");
     }
     setStep("connect");
     setApiKey("");
@@ -270,7 +298,7 @@ export function AiProviderSetup({
     const pluginOptions = advancedFilter === true
       ? []
       : pluginProviders
-          .filter((p) => p.available && !isHiddenManagedPluginProvider(p))
+          .filter((p) => p.available && !isHiddenFromProviderPicker(p))
           .map((p) => ({
             id: `plugin:${p.pluginKey}`,
             name: p.name,
@@ -291,6 +319,7 @@ export function AiProviderSetup({
     const options = [
       ...pluginOptions,
       ...providers
+        .filter(p => allowYouCom || p.id !== "youcom-inference")
         .filter(p => advancedFilter === undefined || ("advanced" in p) === advancedFilter)
         .map(p => ({
           ...p,
@@ -329,7 +358,7 @@ export function AiProviderSetup({
     <ConnectionAccessDefaults
       flat={providerGrid}
       companyId={companyId}
-      extra={advanced && !isPluginProvider ? modelSettings : undefined}
+      extra={advanced && !isPluginProvider && !youCom ? modelSettings : undefined}
       agents={agents.data ?? []}
       sentence={connectionDefaultSummarySentence({ grantKind: ownership === "shared" ? "organization" : "user", authKind: isPluginProvider || auth === "none" ? "none" : "api_key", installChoice: allAgents ? "all" : "specific", installCount: agentIds.size })}
       capabilities={{ canCreateOrganizationGrant: canManageConnections, canSetCompanyInstall: canManageConnections }}
@@ -513,7 +542,35 @@ export function AiProviderSetup({
               />
             </label>
           )}
-          {!isPluginProvider && provider !== "openrouter" && (
+          {youCom && (
+            <p className="text-xs text-muted-foreground">
+              Get an API key at <a className="underline" href="https://you.com/platform" target="_blank" rel="noreferrer">you.com/platform</a>.
+              {" "}Reconnect to refresh the available models.
+            </p>
+          )}
+          {provider === "boundless" && (
+            <label className="block space-y-2 text-xs text-muted-foreground">
+              Region
+              <Select
+                value={region === "eu" ? "eu" : "us"}
+                onValueChange={(v) => setRegion(v)}
+                disabled={Boolean(reconnect)}
+              >
+                <SelectTrigger aria-label="Region" className={cn("w-full", ANALYTICS_MASK_CLASS)}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent className={ANALYTICS_MASK_CLASS}>
+                  <SelectItem value="us">
+                    US · api.inference.boundless.network
+                  </SelectItem>
+                  <SelectItem value="eu">
+                    EU · api.eu.inference.boundless.network
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </label>
+          )}
+          {!isPluginProvider && provider !== "openrouter" && provider !== "boundless" && !youCom && (
             <label className="block space-y-2 text-xs text-muted-foreground">
               Authentication
               <Select
@@ -558,7 +615,7 @@ export function AiProviderSetup({
               </label>
             )
           }
-          {reconnect && !isPluginProvider && <details><summary className="cursor-pointer text-sm text-muted-foreground">Model settings</summary>{modelSettings}</details>}
+          {reconnect && !isPluginProvider && !youCom && <details><summary className="cursor-pointer text-sm text-muted-foreground">Model settings</summary>{modelSettings}</details>}
           <p className="text-xs text-muted-foreground">
             Test the connection with your chosen model in the agent’s execution
             environment after connecting.

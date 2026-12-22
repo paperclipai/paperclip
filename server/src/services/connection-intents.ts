@@ -111,9 +111,31 @@ export function savedChatSetupPath(prefix: string, endpoint: { id: string; provi
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type DiscoveryGrant = Pick<typeof connectionGrants.$inferSelect, "kind" | "status" | "subjectUserId" | "subjectAgentId">;
 type DiscoveryCatalogEntry = Pick<typeof toolCatalogEntries.$inferSelect, "toolName" | "description" | "lastSeenAt">;
-type PendingManagement = Map<ConnectionSearchResultItem, () => Promise<ConnectionSearchResultItem["methods"]>>;
+type PendingManagement = Map<
+  ConnectionSearchResultItem,
+  (workerDb: Db) => Promise<ConnectionSearchResultItem["methods"]>
+>;
 /** Returned search results whose management capability is resolved at once. */
 const SEARCH_MANAGEMENT_CONCURRENCY = 4;
+/** Hard ceiling for a single `connections_search` call (below the 300s MCP client timeout). */
+export const CONNECTIONS_SEARCH_TIMEOUT_MS = 120_000;
+
+function connectionsSearchTimeoutError(timeoutMs: number) {
+  return new HttpError(
+    504,
+    `Connection search did not finish within ${Math.max(1, Math.ceil(timeoutMs / 1000))} seconds; retry with a more specific query.`,
+    { code: "connections_search_timeout" },
+  );
+}
+
+function isStatementTimeoutError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current && typeof current === "object"; depth++) {
+    if ((current as { code?: unknown }).code === "57014") return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
 
 function grantMatchesAudience(grant: DiscoveryGrant, userId: string, agentId: string) {
   return grant.kind === "organization" || (grant.kind === "user" && grant.subjectUserId === userId)
@@ -178,7 +200,7 @@ function scopedToolRequestGuidance(connectionId: string, catalog: ReadonlyArray<
   return `Call connection_request again with connectionId ${JSON.stringify(connectionId)} and toolNames set to only the exact names this task needs. Available indexed tool names (first ${listed.length} of ${names.length}): ${JSON.stringify(listed)}. No access was granted.`;
 }
 
-export function connectionIntentService(db: Db) {
+function createConnectionIntentService(db: Db) {
   const interactions = issueThreadInteractionService(db);
   const access = toolAccessService(db);
 
@@ -601,35 +623,110 @@ export function connectionIntentService(db: Db) {
     };
   }
 
-  async function search(claims: ConnectionRunClaims, query: string, options: { retryProviderChoice?: boolean } = {}): Promise<ConnectionsSearchResult> {
-    const pendingManagement: PendingManagement = new Map();
-    const result = await searchResults(claims, query, options, pendingManagement);
-    // Attach management only to returned results, a few at a time. The
-    // resolvers are keyed by the result objects searchResults returns; a
-    // failure stops the other workers before they take another result.
-    const pending = result.results.flatMap(item => {
-      const resolve = pendingManagement.get(item);
-      return resolve ? [{ item, resolve }] : [];
-    });
-    let next = 0;
-    let failed = false;
-    await Promise.all(Array.from({ length: Math.min(SEARCH_MANAGEMENT_CONCURRENCY, pending.length) }, async () => {
-      while (!failed && next < pending.length) {
-        const entry = pending[next++]!;
-        try {
-          entry.item.methods = await entry.resolve();
-        } catch (error) {
-          failed = true;
-          throw error;
-        }
+  async function search(
+    claims: ConnectionRunClaims,
+    query: string,
+    options: { retryProviderChoice?: boolean; timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<ConnectionsSearchResult> {
+    const timeoutMs = options.timeoutMs ?? CONNECTIONS_SEARCH_TIMEOUT_MS;
+    const bounded = timeoutMs > 0 && Number.isFinite(timeoutMs);
+    const deadlineAtMs = bounded ? Date.now() + timeoutMs : null;
+    const controller = new AbortController();
+    const onCallerAbort = () => controller.abort(options.signal?.reason);
+    if (options.signal) {
+      if (options.signal.aborted) controller.abort(options.signal.reason);
+      else options.signal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+    const timer = bounded
+      ? setTimeout(() => controller.abort(connectionsSearchTimeoutError(timeoutMs)), timeoutMs)
+      : null;
+    const { signal } = controller;
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<never>((_resolve, reject) => {
+      const fail = () => reject(signal.reason ?? connectionsSearchTimeoutError(timeoutMs));
+      if (signal.aborted) fail();
+      else {
+        onAbort = fail;
+        signal.addEventListener("abort", fail, { once: true });
       }
-    }));
-    return result;
+    });
+    async function withStatementTimeout<T>(
+      fn: (txDb: Db) => Promise<T>,
+      shouldRun?: () => boolean,
+    ): Promise<T | undefined> {
+      signal.throwIfAborted();
+      if (shouldRun && !shouldRun()) return undefined;
+      if (deadlineAtMs === null) return fn(db);
+      if (Date.now() >= deadlineAtMs) throw connectionsSearchTimeoutError(timeoutMs);
+      try {
+        return await db.transaction(async (rawTx) => {
+          if (signal.aborted) throw signal.reason ?? connectionsSearchTimeoutError(timeoutMs);
+          if (shouldRun && !shouldRun()) return undefined;
+          const tx = rawTx as unknown as Db;
+          const budgetMs = Math.max(1, Math.floor(deadlineAtMs - Date.now()));
+          await tx.execute(sql`select set_config('statement_timeout', ${`${budgetMs}ms`}, true)`);
+          return fn(tx);
+        });
+      } catch (error) {
+        if (isStatementTimeoutError(error)) {
+          const timeoutError = connectionsSearchTimeoutError(timeoutMs);
+          controller.abort(timeoutError);
+          throw timeoutError;
+        }
+        throw error;
+      }
+    }
+    const runSearch = (async () => {
+      signal.throwIfAborted();
+      const pendingManagement: PendingManagement = new Map();
+      const result = (await withStatementTimeout((txDb) =>
+        createConnectionIntentService(txDb).searchResults(claims, query, options, pendingManagement, signal),
+      ))!;
+      signal.throwIfAborted();
+      // Attach management only to returned results, a few at a time. The
+      // resolvers are keyed by the result objects searchResults returns; a
+      // failure stops the other workers before they take another result.
+      const pending = result.results.flatMap(item => {
+        const resolve = pendingManagement.get(item);
+        return resolve ? [{ item, resolve }] : [];
+      });
+      if (pending.length > 0) {
+        let next = 0;
+        let failed = false;
+        const workerCount = Math.min(SEARCH_MANAGEMENT_CONCURRENCY, pending.length);
+        await Promise.all(Array.from({ length: workerCount }, async () => {
+          await withStatementTimeout(async (workerDb) => {
+            while (!failed && !signal.aborted && next < pending.length) {
+              const entry = pending[next++]!;
+              try {
+                entry.item.methods = await entry.resolve(workerDb);
+              } catch (error) {
+                failed = true;
+                throw error;
+              }
+            }
+          }, () => !failed && !signal.aborted && next < pending.length);
+        }));
+      }
+      signal.throwIfAborted();
+      return result;
+    })();
+    // Prevent unhandled rejection if the timeout/abort wins the race while DB work is still unwinding.
+    runSearch.catch(() => undefined);
+    try {
+      return await Promise.race([runSearch, aborted]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+      if (options.signal) options.signal.removeEventListener("abort", onCallerAbort);
+    }
   }
 
   async function searchResults(claims: ConnectionRunClaims, query: string, options: { retryProviderChoice?: boolean },
-    pendingManagement: PendingManagement): Promise<ConnectionsSearchResult> {
+    pendingManagement: PendingManagement, signal?: AbortSignal): Promise<ConnectionsSearchResult> {
+    signal?.throwIfAborted();
     const { run, agent, issue } = await loadRunContext(claims);
+    signal?.throwIfAborted();
     const settings = await instanceSettingsService(db).getExperimental();
     const [company] = await db.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, run.companyId));
     if (!company) throw notFound("Company was not found");
@@ -670,29 +767,28 @@ export function connectionIntentService(db: Db) {
     // Deferred management enrichment for catalog and configured results, and
     // per-search memos so identical authorization questions are asked once.
     const capabilities = new Map<string, Promise<Awaited<ReturnType<ReturnType<typeof connectionManagementService>["capability"]>>>>();
-    const management = connectionManagementService(db);
     // One actor and probe scope for every probe: the actor's own agent, run
     // identity and task reads are shared by this search's descriptions.
     const managementActor = { type: "agent" as const, companyId: run.companyId,
       agentId: agent.id, runId: run.id, onBehalfOfUserId: run.responsibleUserId };
     const probeScope = createCapabilityProbeScope(managementActor);
-    function managementCapability(purpose: "chat" | "ai" | "tool", provider: string, ready: ToolConnection | null) {
+    function managementCapability(workerDb: Db, purpose: "chat" | "ai" | "tool", provider: string, ready: ToolConnection | null) {
       const selfServiceUserId = ready?.createdByUserId ?? (purpose === "ai" ? run.responsibleUserId : null);
       const key = JSON.stringify([purpose, provider, ready?.id ?? null, selfServiceUserId ?? null]);
       let capability = capabilities.get(key);
       if (!capability) {
-        capability = management.capability(managementActor, "connections:configure", { type: "connection_management",
+        capability = connectionManagementService(workerDb).capability(managementActor, "connections:configure", { type: "connection_management",
           companyId: run.companyId, purpose, provider, connectionId: ready?.id, operation: "configure", selfServiceUserId }, { probeScope });
         capabilities.set(key, capability);
       }
       return capability;
     }
     const toolAccessSummaries = new Map<string, Promise<{ allowedCount: number; askFirstCount: number }>>();
-    function connectionToolAccess(connectionId: string) {
+    function connectionToolAccess(workerDb: Db, connectionId: string) {
       let summary = toolAccessSummaries.get(connectionId);
       if (!summary) {
-        summary = import("./tool-gateway.js").then(({ createToolGatewayService }) => createToolGatewayService(db).summarizeConnectionAccessForAgent({
-          companyId: run.companyId, connectionId, agentId: agent.id, heartbeatRunId: run.id, issueId: issue?.id,
+        summary = import("./tool-gateway.js").then(({ createToolGatewayService }) => createToolGatewayService(workerDb).summarizeConnectionAccessForAgent({
+          companyId: run.companyId, connectionId, agentId: agent.id, heartbeatRunId: run.id, issueId: issue?.id, signal,
         }));
         toolAccessSummaries.set(connectionId, summary);
       }
@@ -713,6 +809,7 @@ export function connectionIntentService(db: Db) {
     }
 
     for (const [service, { definition, methods: availableMethods, aiOnly, matching }] of serviceConnections) {
+      signal?.throwIfAborted();
       const custom = service.startsWith("connection:");
       const connection = custom ? matching[0] : undefined;
       if (custom && !connection) continue;
@@ -771,16 +868,21 @@ export function connectionIntentService(db: Db) {
         connectionId: ready?.id ?? null,
       };
       const managedService = service;
-      pendingManagement.set(item, () => Promise.all(app.methods.map(async method => {
-        const declaredPurpose = availableMethods.find(candidate => candidate.key === method.key)?.purpose;
-        const purpose = declaredPurpose === "channel" ? "chat" : declaredPurpose === "ai" ? "ai" : "tool";
-        const capability = await managementCapability(purpose, managedService, ready);
-        const toolAccess = ready && purpose === "tool" ? await connectionToolAccess(ready.id) : null;
-        return { ...method, management: { ...capability, canUse: toolAccess ? toolAccess.allowedCount > 0 : Boolean(ready),
-          requiresApproval: Boolean(toolAccess?.askFirstCount), requiresHumanAuthentication: method.auth !== "none" && !ready,
-          nextApiOperation: purpose === "chat" ? "POST /api/companies/{companyId}/chat-endpoints"
-            : purpose === "ai" ? "POST /api/companies/{companyId}/ai-connections" : "POST /api/companies/{companyId}/tools/apps/connect" } };
-      })));
+      pendingManagement.set(item, async (workerDb) => {
+        const resolvedMethods: ConnectionSearchResultItem["methods"] = [];
+        for (const method of app.methods) {
+          signal?.throwIfAborted();
+          const declaredPurpose = availableMethods.find(candidate => candidate.key === method.key)?.purpose;
+          const purpose = declaredPurpose === "channel" ? "chat" : declaredPurpose === "ai" ? "ai" : "tool";
+          const capability = await managementCapability(workerDb, purpose, managedService, ready);
+          const toolAccess = ready && purpose === "tool" ? await connectionToolAccess(workerDb, ready.id) : null;
+          resolvedMethods.push({ ...method, management: { ...capability, canUse: toolAccess ? toolAccess.allowedCount > 0 : Boolean(ready),
+            requiresApproval: Boolean(toolAccess?.askFirstCount), requiresHumanAuthentication: method.auth !== "none" && !ready,
+            nextApiOperation: purpose === "chat" ? "POST /api/companies/{companyId}/chat-endpoints"
+              : purpose === "ai" ? "POST /api/companies/{companyId}/ai-connections" : "POST /api/companies/{companyId}/tools/apps/connect" } });
+        }
+        return resolvedMethods;
+      });
       candidates.push({ score, nameScore, item });
     }
     if (!settings.enableChatConnectors) for (const app of APP_STORE_DEFINITIONS) {
@@ -804,6 +906,7 @@ export function connectionIntentService(db: Db) {
     // native service remains the fallback.
     const yieldedRoutes: typeof candidates = [];
     for (const service of yieldingServices) {
+      signal?.throwIfAborted();
       const candidate = candidates.find(({ item }) => item.service === service);
       const routes = candidate ? await aggregatorAlternatives(service, candidate.item.name, findAggregatorService(service)) : [];
       if (!routes.length) continue;
@@ -1920,5 +2023,11 @@ export function connectionIntentService(db: Db) {
       }
       return interactions.updateConnectionIntentPhase(loaded.issue, interactionId, phase, { userId }, setupAccess);
     },
+    searchResults,
   };
+}
+
+export function connectionIntentService(db: Db) {
+  const { searchResults: _searchResults, ...service } = createConnectionIntentService(db);
+  return service;
 }

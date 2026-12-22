@@ -21,6 +21,8 @@ export function isRetryablePluginTaskCleanupReason(reason: string): boolean {
   return !PERMANENT_CLEANUP_FAILURE_REASONS.has(reason);
 }
 
+export const PLUGIN_RUNNER_TASK_CLEANUP_FAILED_CODE = "plugin_runner_task_cleanup_failed";
+
 /** A replacement run could not acquire a lease because the prior plugin task lease requires cleanup. */
 export class PluginRunnerTaskCleanupPendingError extends Error {
   readonly code = PLUGIN_RUNNER_TASK_CLEANUP_PENDING_CODE;
@@ -37,6 +39,21 @@ export class PluginRunnerTaskCleanupPendingError extends Error {
     this.cleanupDiagnostic = input.cleanupDiagnostic;
     if (input.pluginTaskError) this.pluginTaskError = input.pluginTaskError;
   }
+}
+
+export function pluginRunnerTaskCleanupError(input: {
+  message: string;
+  reason: string;
+  cleanupDiagnostic: Record<string, unknown>;
+  pluginTaskError?: Record<string, unknown>;
+}): Error {
+  const { reason, ...error } = input;
+  if (isRetryablePluginTaskCleanupReason(reason)) return new PluginRunnerTaskCleanupPendingError(error);
+  return Object.assign(new Error(input.message), {
+    code: PLUGIN_RUNNER_TASK_CLEANUP_FAILED_CODE,
+    cleanupDiagnostic: input.cleanupDiagnostic,
+    ...(input.pluginTaskError ? { pluginTaskError: input.pluginTaskError } : {}),
+  });
 }
 
 /** Find a cleanup-pending refusal through the orchestrator's error wrappers. */

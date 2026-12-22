@@ -10,7 +10,7 @@ import * as storageModule from "../storage/index.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { companySkillService } from "../services/company-skills.js";
-import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
+import { currentProcessSpaceHash, onControllerStamp } from "../services/controller-process-identity.js";
 import { skillPackageStore } from "../services/skill-package-store.js";
 import { skillPackageManifest } from "../services/skill-package-files.js";
 
@@ -102,13 +102,14 @@ describe.skipIf(!support.supported)("skill package upload recovery", () => {
     }
   });
 
-  it("retries the first agent's bundled skill initialization immediately after a storage failure", async () => {
+  it("retries bundled synchronization after storage failure before assigning the first agent", async () => {
     const companyId = await company();
     vi.spyOn(storageModule, "getStorageService").mockReturnValue(storage);
     vi.spyOn(storage, "putFile").mockRejectedValueOnce(new Error("upload disconnected"));
     const skills = companySkillService(db);
     const requested = ["paperclipai/paperclip/paperclip-create-agent", "paperclipai/paperclip/first-task"];
-    await expect(skills.resolveRequestedSkillEntries(companyId, requested)).rejects.toThrow("upload disconnected");
+    await expect(skills.syncBundledSkills(companyId)).rejects.toThrow("upload disconnected");
+    await skills.syncBundledSkills(companyId);
     const result = await skills.resolveRequestedSkillEntries(companyId, requested);
     expect(result.unresolved).toEqual([]);
     expect(result.resolved.map(entry => entry.key)).toEqual(requested);
@@ -413,5 +414,66 @@ describe.skipIf(!support.supported)("skill package upload recovery", () => {
     ).rejects.toThrow();
     const [saved] = await db.select().from(snapshots).where(eq(snapshots.id, pending!.id));
     expect(saved!.upload?.token).toBe(token);
+  });
+
+  it("does not trigger controller lease wakeups for a fast completed package upload", async () => {
+    const companyId = await company();
+    let stamps = 0;
+    const unsubscribe = onControllerStamp(() => { stamps++; });
+    try {
+      const id = await skillPackageStore(db, storage).prepare(companyId, files);
+      expect(id).toEqual(expect.any(String));
+      expect(stamps).toBe(0);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("still notifies the controller lease worker when a package upload outlives the notify delay", async () => {
+    const companyId = await company();
+    let stamps = 0;
+    const unsubscribe = onControllerStamp(() => { stamps++; });
+    const delayedStorage: typeof storage = {
+      ...storage,
+      putFile: async input => {
+        await new Promise(resolve => setTimeout(resolve, 60));
+        return storage.putFile(input);
+      },
+    };
+    try {
+      const id = await skillPackageStore(db, delayedStorage, db, { leaseNotifyDelayMs: 20 }).prepare(companyId, files);
+      expect(id).toEqual(expect.any(String));
+      expect(stamps).toBeGreaterThanOrEqual(1);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("bounds the default upload lease wakeup delay by short controller lease TTLs", async () => {
+    const previousTtl = process.env.PAPERCLIP_CONTROLLER_LEASE_TTL_MS;
+    process.env.PAPERCLIP_CONTROLLER_LEASE_TTL_MS = "1000";
+    const companyId = await company();
+    let stamps = 0;
+    const unsubscribe = onControllerStamp(() => { stamps++; });
+    let once = false;
+    const delayedStorage: typeof storage = {
+      ...storage,
+      putFile: async input => {
+        if (!once) {
+          once = true;
+          await new Promise(resolve => setTimeout(resolve, 420));
+        }
+        return storage.putFile(input);
+      },
+    };
+    try {
+      const id = await skillPackageStore(db, delayedStorage).prepare(companyId, files);
+      expect(id).toEqual(expect.any(String));
+      expect(stamps).toBeGreaterThanOrEqual(1);
+    } finally {
+      unsubscribe();
+      if (previousTtl === undefined) delete process.env.PAPERCLIP_CONTROLLER_LEASE_TTL_MS;
+      else process.env.PAPERCLIP_CONTROLLER_LEASE_TTL_MS = previousTtl;
+    }
   });
 });

@@ -1,3 +1,4 @@
+import { repositorySkillWrapper } from "./skill-repository-package.js";
 import { skillPackageManifest } from "./skill-package-files.js";
 import { skillPackageStorageEnabled, skillPackageStore } from "./skill-package-store.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from './delivery-work-notifications.js';
@@ -13,13 +14,22 @@ import { companySkillSources as sources, companySkillSourceEntries as entries, c
 import type { CompanySkill, SkillSource, SkillSourceCreateRequest, SkillSourceDiscoveryRequest, SkillSourceSelectionRequest, SkillSourceRefreshResult, SkillSourcePreviewRequest, SkillSourceSettingsRequest, SkillSourceDisconnectRequest, SkillSourceDisconnectResult, SkillSourceBranchesQuery } from '@paperclipai/shared';
 import { normalizeAgentUrlKey } from '@paperclipai/shared';
 import { conflict, notFound, unprocessable } from '../errors.js';
-import { companySkillService, parseSkillImportSourceInput } from './company-skills.js';
+import { skillPublisher } from '../modules/skills/index.js';
+import { companySkillService, parseSkillImportSourceInput, toCompanySkill } from './company-skills.js';
 import { scanGitHubSkillsWithPackageFallback as scanGitHubSkills, previewGitHubSkillFile, type GitHubRead, type ScannedSkillSource, type SkillScanOptions } from './github-skill-source.js';
 import { skillAccessService } from './skill-access.js';
 import { skillSnapshotHash } from './skill-snapshot.js';
 import { retryDeadlockVictim } from './transient-lock-contention.js';
 
-type PreparedPackages = Map<string, { id: string; restore: SkillPackageRestoreRecipe }>;
+type PreparedPackages = Map<string, { id: string; restore: SkillPackageRestoreRecipe; wrapper?: string }>;
+function selectedHashes(scan: ScannedSkillSource, paths: string[]) {
+  const candidates = scan.skills.filter(skill => paths.includes(skill.path) && !skill.error);
+  const repository = scan.packageMode === 'repository' && candidates.length && scan.repositoryFiles
+    ? skillSnapshotHash(scan.repositoryFiles) : null;
+  const hashes = new Map(candidates.map(skill => [skill.path, repository
+    ? createHash('sha256').update(`${repository}:${skill.path}`).digest('hex') : skillSnapshotHash(skill.files)]));
+  return { repository, hashes };
+}
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 type SourceRow = typeof sources.$inferSelect;
 export type SkillSourceContext = {
@@ -64,15 +74,21 @@ export function skillSourceService(db: Db) {
     const prepare = async (files: ScannedSkillSource['skills'][number]['files'], skillPath: string | null) => {
       const restore: SkillPackageRestoreRecipe = { version: 1, sourceId, repositoryId: scan.repositoryId,
         repositoryUrl: scan.repositoryUrl, commitSha: scan.commitSha, skillPath, manifest: skillPackageManifest(files) };
-      const id = await packages.prepare(companyId, files, true, signal, restore);
+      const { id, verifiedManifest } = await packages.preparePackage(companyId, files, true, signal, restore);
+      if (!verifiedManifest && !await packages.verifyDurable(companyId, id, signal)) {
+        throw unprocessable('Skill package is not durably available.');
+      }
       // Deduplication may preserve another version's kind/encoding metadata.
       // Recovery uses the manifest of the actual stored archive.
-      return { id, restore: { ...restore, manifest: await packages.manifest(companyId, id) } };
+      return { id, restore: { ...restore, manifest: verifiedManifest ?? await packages.manifest(companyId, id, signal) } };
     };
     if (scan.packageMode === 'repository') {
       if (scan.repositoryPackage?.error || !scan.repositoryFiles?.length) throw unprocessable(scan.repositoryPackage?.error ?? 'Repository package has no files.');
       const saved = await prepare(scan.repositoryFiles, null);
-      for (const candidate of candidates) prepared.set(candidate.path, saved);
+      const originals = new Map(scan.repositoryFiles.map(file => [file.path, file]));
+      for (const { path } of candidates) {
+        prepared.set(path, { ...saved, wrapper: repositorySkillWrapper(path, originals.get(path)) });
+      }
     } else {
       for (const candidate of candidates) prepared.set(candidate.path, await prepare(candidate.files, candidate.path));
     }
@@ -120,15 +136,24 @@ export function skillSourceService(db: Db) {
     await context.authorize('skills.import', { sourceType: 'git', sourceLocator: input.repositoryUrl });
     return previewGitHubSkillFile(input, context.read(input.connectionId ?? null));
   }
-  async function authorizeScan(source: SourceRow, scan: ScannedSkillSource, selectedPaths: string[], context: SkillSourceContext) {
+  async function authorizeScan(source: SourceRow, scan: ScannedSkillSource, hashes: Map<string, string>, context: SkillSourceContext) {
     const previous = await db.select().from(entries).where(and(eq(entries.companyId, source.companyId), eq(entries.sourceId, source.id)));
-    for (const candidate of scan.skills.filter(candidate => selectedPaths.includes(candidate.path) && !candidate.error)) {
+    const changed: string[] = [];
+    for (const candidate of scan.skills.filter(candidate => hashes.has(candidate.path))) {
       const old = previous.find(entry => entry.path === candidate.path);
       const skill = old?.skillId ? await skills.getById(source.companyId, old.skillId) : null;
+      if (!skill?.currentVersionId || skill.metadata?.snapshotHash !== hashes.get(candidate.path)) changed.push(candidate.path);
       await context.authorize(skill ? 'skills.update' : 'skills.import', {
         sourceType: 'git', sourceLocator: source.repositoryUrl, ...(skill ? { skillId: skill.id, skillKey: skill.key } : { skillKey: newSkillKey(scan, candidate.path, candidate.name, source.id, source.revision) }),
       });
     }
+    const present = new Set(scan.skills.map(skill => skill.path));
+    for (const entry of previous) {
+      if (!entry.present || !entry.skillId || present.has(entry.path)) continue;
+      const skill = await skills.getById(source.companyId, entry.skillId);
+      if (skill) await context.authorize('skills.update', { sourceType: 'git', sourceLocator: source.repositoryUrl, skillId: skill.id, skillKey: skill.key });
+    }
+    return changed;
   }
   async function authorizeSelection(source: SourceRow, selectedPaths: string[], context: SkillSourceContext) {
     for (const entry of (await detail(source.companyId, source.id)).entries) {
@@ -143,16 +168,16 @@ export function skillSourceService(db: Db) {
     const identity = createHash('sha256').update(`${scan.repositoryId}:${sourceId}${revision ? `:${revision}` : ''}:${skillPath}`).digest('hex').slice(0, 16);
     return `github/${scan.repositoryId}/${identity}/${normalizeAgentUrlKey(name) || 'skill'}`;
   }
-  async function publish(tx: Tx, source: SourceRow, scan: ScannedSkillSource, selectedPaths: string[], excludedFolders: string[], context: SkillSourceContext, selectionReviewed: boolean, prepared: PreparedPackages): Promise<Omit<SkillSourceRefreshResult, 'source'>> {
+  async function publish(tx: Tx, source: SourceRow, scan: ScannedSkillSource, selectedPaths: string[], excludedFolders: string[], context: SkillSourceContext, selectionReviewed: boolean, prepared: PreparedPackages, selection = selectedHashes(scan, selectedPaths)): Promise<Omit<SkillSourceRefreshResult, 'source'>> {
     await tx.execute(sql`SET CONSTRAINTS paperclip_skill_runtime_changed DEFERRED`);
     const mode = scan.packageMode ?? 'skills';
     if (mode === 'repository' && scan.skills.length > 0 && (scan.repositoryPackage?.error || !scan.repositoryFiles?.length)) {
       throw unprocessable(scan.repositoryPackage?.error ?? 'Repository package has no files. Scan it again before importing.');
     }
     let repositorySnapshotId = mode === 'repository' ? prepared.values().next().value?.id : undefined;
-    const hasSelected = scan.skills.some(candidate => selectedPaths.includes(candidate.path) && !candidate.error);
-    const repositoryHash = mode === 'repository' && hasSelected ? skillSnapshotHash(scan.repositoryFiles!) : null;
-    if (repositoryHash && !repositorySnapshotId) {
+    const publisher = skillPublisher(tx as unknown as Db, db);
+    const { repository: repositoryHash, hashes } = selection;
+    if (repositoryHash && !skillPackageStorageEnabled()) {
       // Compatibility writer for a rolling deployment. Never save an otherwise
       // unused repository when no valid skill is selected.
       const [saved] = await tx.insert(companySkillRepositorySnapshots).values({ companyId: source.companyId,
@@ -177,44 +202,47 @@ export function skillSourceService(db: Db) {
       let skillId = old?.skillId ?? null;
       const current = skillId ? await skills.getById(source.companyId, skillId, tx) : null;
       if (selection === 'selected' && !candidate.error) {
-        const hash = repositoryHash ? createHash('sha256').update(`${repositoryHash}:${candidate.path}`).digest('hex') : skillSnapshotHash(candidate.files);
+        const hash = hashes.get(candidate.path)!;
+        const changed = !current?.currentVersionId || current.metadata?.snapshotHash !== hash;
+        const ref = changed ? scan.commitSha : current.sourceRef;
         const slug = normalizeAgentUrlKey(candidate.name) || 'skill';
         const key = current?.key ?? newSkillKey(scan, candidate.path, candidate.name, source.id, source.revision);
         const ownerRepo = scan.fullName.split('/');
         const metadata = { ...(current?.metadata ?? {}), sourceKind: 'github', hostname: 'github.com',
-          owner: ownerRepo[0], repo: ownerRepo[1], ref: current?.metadata?.snapshotHash === hash && current.currentVersionId ? current.sourceRef : scan.commitSha, trackingRef: scan.trackingRef,
+          owner: ownerRepo[0], repo: ownerRepo[1], ref, trackingRef: scan.trackingRef,
           repoSkillDir: path.posix.dirname(candidate.path) === '.' ? '' : path.posix.dirname(candidate.path),
           skillSourceId: source.id, skillSourcePath: candidate.path, skillSourceState: 'synced', snapshotHash: hash, packageMode: mode };
         const trustFiles = mode === 'repository' ? scan.repositoryFiles! : candidate.files;
         const values = { name: candidate.name, description: candidate.description, markdown: candidate.files.find(file => file.path === 'SKILL.md')!.content,
           accessSourceId: source.accessScope === 'projects' ? source.id : current?.accessSourceId ?? null,
-          sourceType: 'github', sourceLocator: scan.repositoryUrl, sourceRef: current?.metadata?.snapshotHash === hash && current.currentVersionId ? current.sourceRef : scan.commitSha,
+          sourceType: 'github', sourceLocator: scan.repositoryUrl, sourceRef: ref,
           fileInventory: candidate.files.map(({ path, kind }) => ({ path, kind })),
           trustLevel: trustFiles.some(file => file.kind === 'script' || file.executable) ? 'scripts_executables' : trustFiles.some(file => file.kind === 'asset' || file.kind === 'other') ? 'assets' : 'markdown_only',
           metadata, updatedAt: new Date() };
-        const changed = !current?.currentVersionId || current.metadata?.snapshotHash !== hash;
-        if (current && changed) await tx.update(companySkills).set(values).where(and(eq(companySkills.companyId, source.companyId), eq(companySkills.id, current.id)));
-        else if (!current) {
-          const [created] = await tx.insert(companySkills).values({ ...values, companyId: source.companyId, key, slug, installCount: 1 }).returning({ id: companySkills.id });
-          skillId = created!.id;
-        }
-        else if (current.metadata?.skillSourceState !== 'synced' || current.trustLevel !== values.trustLevel) {
-          await tx.update(companySkills).set({ metadata, trustLevel: values.trustLevel }).where(and(eq(companySkills.companyId, source.companyId), eq(companySkills.id, current.id)));
-        }
-        const installed = (await skills.getById(source.companyId, skillId!, tx))!;
         if (changed) {
-          const version = await skills.createVersion(source.companyId, skillId!, { label: `GitHub ${scan.commitSha.slice(0, 8)}` }, context.actor, {
-            database: tx, skipInventoryRefresh: true, skill: installed, fileInventory: candidate.files,
-            packageSnapshotId: prepared.get(candidate.path)?.id,
-            packageFileMap: repositorySnapshotId && prepared.has(candidate.path) ? candidate.files.map(file => ({ path: file.path, kind: file.kind,
+          const packageSnapshotId = prepared.get(candidate.path)?.id;
+          if (skillPackageStorageEnabled() && !packageSnapshotId) throw conflict('Installed skill changed during refresh.');
+          const content = await publisher.prepareSnapshot(source.companyId, candidate.files, {
+            packageSnapshotId, manifest: prepared.get(candidate.path)?.restore.manifest,
+            packageFileMap: repositorySnapshotId ? candidate.files.map(file => ({ path: file.path, kind: file.kind,
               sourcePath: file.path === 'SKILL.md' ? candidate.path : path.posix.join(path.posix.dirname(candidate.path), file.path) })) : null,
-            ...(repositorySnapshotId ? { repositorySnapshotId, repositorySkillPath: candidate.path } : {}),
           });
-          installed.currentVersionId = version.id;
-          (current ? updated : imported).push(installed);
-        } else unchanged++;
-      } else if (current) {
-        await tx.update(companySkills).set({ metadata: { ...current.metadata, skillSourceId: source.id, skillSourcePath: candidate.path,
+          const revision = repositorySnapshotId
+            ? { repositorySnapshotId, repositorySkillPath: candidate.path, repositoryWrapper: prepared.get(candidate.path)?.wrapper } : {};
+          const label = `GitHub ${scan.commitSha.slice(0, 8)}`;
+          const saved = current
+            ? await publisher.publish(current, content, values, context.actor, { label }, revision)
+            : await publisher.create({ ...values, companyId: source.companyId, key, slug, installCount: 1 }, content, context.actor, { label }, revision);
+          skillId = saved.skill.id;
+          (current ? updated : imported).push(toCompanySkill(saved.skill));
+        } else {
+          if (current.metadata?.skillSourceState !== 'synced' || current.trustLevel !== values.trustLevel) {
+            await tx.update(companySkills).set({ metadata, trustLevel: values.trustLevel, updatedAt: new Date() }).where(and(eq(companySkills.companyId, source.companyId), eq(companySkills.id, current.id)));
+          }
+          unchanged++;
+        }
+      } else if (current && current.metadata?.skillSourceState !== 'removed') {
+        await tx.update(companySkills).set({ updatedAt: new Date(), metadata: { ...current.metadata, skillSourceId: source.id, skillSourcePath: candidate.path,
           skillSourceState: selection !== 'selected' ? 'not_syncing' : 'update_failed' } }).where(and(eq(companySkills.companyId, source.companyId), eq(companySkills.id, current.id)));
       }
       if (candidate.error && selection === 'selected') warnings.push(`${candidate.path}: ${candidate.error}`);
@@ -228,9 +256,9 @@ export function skillSourceService(db: Db) {
     }
     for (const old of previous.filter(entry => !scanned.has(entry.path))) {
       await tx.update(entries).set({ present: false, selection: selected.has(old.path) ? 'selected' : 'excluded', error: null }).where(eq(entries.id, old.id));
-      if (old.skillId) {
+      if (old.present && old.skillId) {
         const current = await skills.getById(source.companyId, old.skillId, tx);
-        if (current) await tx.update(companySkills).set({ metadata: { ...current.metadata, skillSourceId: source.id, skillSourcePath: old.path, skillSourceState: 'removed' } }).where(and(eq(companySkills.companyId, source.companyId), eq(companySkills.id, old.skillId)));
+        if (current) await tx.update(companySkills).set({ updatedAt: new Date(), metadata: { ...current.metadata, skillSourceId: source.id, skillSourcePath: old.path, skillSourceState: 'removed' } }).where(and(eq(companySkills.companyId, source.companyId), eq(companySkills.id, old.skillId)));
       }
     }
     const publicationStore = skillPackageStore(tx as unknown as Db);
@@ -303,22 +331,27 @@ export function skillSourceService(db: Db) {
         const head = await reader(`/repos/${source.fullName}/commits/${encodeURIComponent(ref)}`, options.signal) as { sha: string; commit?: { tree?: { sha?: string } } };
         const rawTreeSha = head.commit?.tree?.sha;
         const treeSha = rawTreeSha && /^[a-f0-9]{40}$/i.test(rawTreeSha) ? rawTreeSha.toLowerCase() : null;
-        const [legacyDependencyFailure] = await db.select({ id: entries.id }).from(entries).where(and(
-          eq(entries.companyId, companyId), eq(entries.sourceId, id),
+        // The commit says nothing about local deletion. Missing installations
+        // and previously unsupported dependencies need normal publication.
+        const [needsRepair] = await db.select({ id: entries.id }).from(entries).leftJoin(companySkills,
+          and(eq(companySkills.id, entries.skillId), eq(companySkills.companyId, entries.companyId)),
+        ).where(and(eq(entries.companyId, companyId), eq(entries.sourceId, id), or(
           sql`${entries.error} like 'This skill depends on files that its imported package cannot provide.%'`,
-        )).limit(1);
-        if (!legacyDependencyFailure && (head.sha === source.lastScanCommit || (treeSha && treeSha === source.lastScanTreeSha))) {
+          and(eq(entries.selection, 'selected'), eq(entries.present, true), isNull(entries.error), isNull(companySkills.currentVersionId)),
+        ))).limit(1);
+        if (!needsRepair && (head.sha === source.lastScanCommit || (treeSha && treeSha === source.lastScanTreeSha))) {
           await auditedTransaction(context, async tx => {
             if (!options.automatic) await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillSourceSync);
             const [locked] = await tx.select().from(sources).where(scope(companyId, id)).for('update');
-            if (!locked || locked.leaseToken !== token || locked.revision !== source.revision) throw conflict('Source refresh changed. Try again.');
+            if (!locked || locked.leaseToken !== token || locked.revision !== source.revision || !locked.leaseExpiresAt || locked.leaseExpiresAt < new Date()) throw conflict('Source refresh changed. Try again.');
             await context.audit(tx, id, 'company.skill_source_checked', { commit: head.sha, unchangedTree: head.sha !== source.lastScanCommit });
             await tx.update(sources).set({ leaseToken: null, leaseExpiresAt: null, lastError: null, lastSuccessAt: new Date(), failureCount: 0, lastScanCommit: head.sha, lastScanTreeSha: treeSha ?? source.lastScanTreeSha,
               connectionId: reader.connectionId ?? source.connectionId, refreshGrantId: reader.grantId ?? source.refreshGrantId,
               nextSyncAt: new Date(Date.now() + 5 * 60_000) }).where(scope(companyId, id));
           });
           context.publishCommittedActivity?.();
-          return { source: await detail(companyId, id), imported: [], updated: [], unchanged: (await detail(companyId, id)).entries.filter(entry => entry.selection === 'selected').length, warnings: [] };
+          const result = await detail(companyId, id);
+          return { source: result, imported: [], updated: [], unchanged: result.entries.filter(entry => entry.selection === 'selected').length, warnings: [] };
         }
       }
       const packageMode = selection?.packageMode ?? (source.accessScope === 'projects' ? 'repository' : source.packageMode);
@@ -346,15 +379,16 @@ export function skillSourceService(db: Db) {
           selectedPaths.push(candidate.path);
         }
       }
-      await authorizeScan(source, scan, selectedPaths, context);
-      const prepared = await preparePackages(companyId, scan, selectedPaths, id, options.signal ?? context.signal);
+      const snapshot = selectedHashes(scan, selectedPaths);
+      const changed = await authorizeScan(source, scan, snapshot.hashes, context);
+      const prepared = await preparePackages(companyId, scan, changed, id, options.signal ?? context.signal);
       (options.signal ?? context.signal)?.throwIfAborted();
       const published = await auditedTransaction(context, async tx => {
         if (!options.automatic) await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillSourceSync);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillPackages);
         const [locked] = await tx.select().from(sources).where(scope(companyId, id)).for('update');
         if (!locked || locked.leaseToken !== token || locked.revision !== source.revision || locked.leaseExpiresAt! < new Date()) throw conflict('Source refresh expired or changed. Try again.');
-        const result = await publish(tx, locked, scan, selectedPaths, selection?.excludedFolders ?? source.excludedFolders, context, Boolean(selection), prepared);
+        const result = await publish(tx, locked, scan, selectedPaths, selection?.excludedFolders ?? source.excludedFolders, context, Boolean(selection), prepared, snapshot);
         if (selection || scan.connectionId !== undefined) await tx.update(sources).set({ ...(selection ? { enabled: true } : {}), connectionId: scan.connectionId ?? connectionId,
           ...(source.refreshGrantId === null && reader.grantId ? { refreshGrantId: reader.grantId } : {}),
           ...(selection?.connectionId !== undefined || (!source.refreshUserId && !source.refreshLocalTrusted && context.setup) ? { refreshUserId: context.setup?.userId, refreshAgentId: context.setup?.agentId ?? null, refreshLocalTrusted: context.setup?.localTrusted ?? false, refreshGrantId: reader.grantId ?? null } : {}) }).where(scope(companyId, id));

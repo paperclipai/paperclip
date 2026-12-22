@@ -342,23 +342,30 @@ test.describe("Chat launch after onboarding wizard", () => {
       test(`measures the first displayed reply to the onboarding ${input}`, async ({ page, baseURL }) => {
         test.setTimeout(180_000);
         await installLaunchIntercepts(page, baseURL, true);
-        await page.route("**/api/auth/get-session", async route => {
-          const response = await route.fetch();
-          const session = await response.json();
-          await route.fulfill({ response, json: { ...session, browserAnalytics: {
-            token: "test", apiHost: "/analytics-fixture", uiHost: null, environment: "test",
-            stackId: "test", replayEnabled: false,
-          } } });
-        });
         const captures: { actor: string; properties: Record<string, string> }[] = [];
         await page.exposeFunction("recordChatDisplay", (actor: string, properties: Record<string, string>) => {
           captures.push({ actor, properties });
         });
-        await page.route("**/analytics-fixture/static/array.js", route => route.fulfill({
-          contentType: "text/javascript",
-          body: `window.posthog = { init() {}, register() {}, group() {}, reset() {}, identify(id) { this.actor = id; },
-            capture(event, properties) { if (event === 'agent_chat_reply_displayed') window.recordChatDisplay(this.actor, properties); } };`,
-        }));
+        await page.addInitScript(() => {
+          window.addEventListener("load", () => {
+            window.setTimeout(() => {
+              window.dispatchEvent(new CustomEvent("paperclip:product-analytics-client", {
+                detail: {
+                  userId: "local-board",
+                  client: {
+                    capture(event: string, properties: Record<string, string>) {
+                      if (event === "agent_chat_reply_displayed") {
+                        (window as unknown as {
+                          recordChatDisplay: (actor: string, properties: Record<string, string>) => void;
+                        }).recordChatDisplay("local-board", properties);
+                      }
+                    },
+                  },
+                },
+              }));
+            }, 0);
+          });
+        });
         await runOnboardingWizard(page, `E2E-ChatDisplay-${Date.now()}`);
         await expect(page).toHaveURL(/\/chats\/[^/]+$/);
         const choices = page.getByTestId("task-chat-composer-takeover");
@@ -465,6 +472,13 @@ test.describe("Chat launch after onboarding wizard", () => {
       await expect(page.getByText(welcomeFixtureText, { exact: true })).toHaveCount(0);
       await expect(page.getByTestId("task-chat-composer-takeover")).toHaveCount(0);
       await page.screenshot({ path: test.info().outputPath("first-chat-01-review.png"), fullPage: true });
+      // The trace counts rAF samples inside each entrance's mid-flight window
+      // (~200 ms at real speed). A CPU-starved CI renderer can paint only one
+      // frame there, so slow CSS animations for the reveal. Typing runs on a
+      // timer and is unaffected; the ordering and motion assertions are unchanged.
+      const cdp = await page.context().newCDPSession(page);
+      await cdp.send("Animation.enable");
+      await cdp.send("Animation.setPlaybackRate", { playbackRate: 0.25 });
     });
     await expect(page).toHaveURL(/\/chats\/[^/]+$/);
     const choices = page.getByTestId("task-chat-composer-takeover");

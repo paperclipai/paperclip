@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 import { recordSidecarShutdownThenQueue, sidecarShutdownSnapshot } from "./acpx-sidecar-shutdown.js";
 import { RUNNER_TOOL_BRIDGE_DIAGNOSTIC_CODE } from "../drivers/tool-input-coercion.js";
-import { classifyClaudeStatusBanner } from "../drivers/acpx/claude-status-banners.js";
+import {
+  classifyClaudeStatusBanner,
+  CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE,
+  createClaudeCompactionLoopGuard,
+  isClaudeContextWindowExhaustedText,
+} from "../drivers/acpx/claude-status-banners.js";
 import { resolveGrokDisableWebSearch } from "../drivers/acpx/grok-web-search.js";
 import { toolFileChangesFromAcpContent, workspaceRootsFor, type ToolFileChange } from "../tool-file-changes.js";
 import { redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
@@ -43,6 +48,7 @@ import { claudeHookCanonicalEvent } from "../governance-events.js";
 import { createPiMessageProjection, type PiProjectedMessageEvent } from "../drivers/acpx/pi-message-projection.js";
 import { createKimiMessageProjection, type KimiProjectedMessageEvent } from "../drivers/acpx/kimi-message-boundary.js";
 import { parseNativeRuntimeContext } from "../contracts/runtime-context.js";
+import { assertSemanticInputJsonBounds } from "../contracts/semantic-input-bounds.js";
 import {
   PRP_BLOCK_TOOL_NAME,
   PRP_COMPLETION_TOOL_NAME,
@@ -443,6 +449,17 @@ async function dispatch(
     if (bootstrapTiming) {
       diagnostic("acpx_bootstrap_timing", JSON.stringify(bootstrapTiming));
     }
+    let initialGoal: ReturnType<typeof observedGoalProjection> | undefined;
+    if (typeof openedHost.goalCapability === "function" && typeof openedHost.goalSnapshot === "function") {
+      try {
+        const candidate = observedGoalProjection(openedHost.goalCapability(), openedHost.goalSnapshot(), false);
+        if (Buffer.byteLength(JSON.stringify(candidate), "utf8") <= 64 * 1024) {
+          initialGoal = candidate;
+        }
+      } catch {
+        // Fall back to explicit session.goal.get when initial goal observation is unavailable.
+      }
+    }
     return {
       identity: acpxProviderSessionIdentity(
         openedHost.identity(),
@@ -451,6 +468,7 @@ async function dispatch(
       sidecarPid: process.pid,
       status: opened.status,
       turnControls: openedHost.steeringCapability() ?? { steering: false, queuedFollowUp: false },
+      ...(initialGoal === undefined ? {} : { goal: initialGoal }),
     };
   }
   if (request.command === "run.attach") {
@@ -938,6 +956,70 @@ function createRuntimeEventStep(
 /** Turns whose native plan approval was declined after capturing the proposal. */
 const planProposalTurns = new Set<string>();
 
+function observeSidecarCompactionEvent(
+  guard: ReturnType<typeof createClaudeCompactionLoopGuard> | null,
+  event: AcpRuntimeEvent,
+  cancelTurn: (reason: string) => void,
+  state: { interrupted: boolean },
+): void {
+  if (!guard) return;
+  if (event.type === "tool_call") {
+    guard.observeProgress();
+    return;
+  }
+  if (event.type === "text_delta" && event.stream !== "thought") {
+    const banner = classifyClaudeStatusBanner(
+      event.text,
+      typeof event.messageId === "string" && event.messageId ? event.messageId : null,
+    );
+    if (banner) {
+      const trip = guard.observeBanner(banner);
+      if (trip && !state.interrupted) {
+        state.interrupted = true;
+        cancelTurn(trip.code);
+      }
+    } else if (event.text.trim().length > 0) {
+      guard.observeProgress();
+    }
+  }
+}
+
+function applySidecarCompactionTerminal(
+  terminal: Record<string, unknown>,
+  guard: ReturnType<typeof createClaudeCompactionLoopGuard> | null,
+  agent: string | undefined,
+  sessionFailure?: AcpxTerminalSessionFailure,
+): Record<string, unknown> {
+  if (guard?.tripped) {
+    return {
+      status: "failed",
+      error: {
+        code: guard.tripped.code,
+        message: guard.tripped.message,
+        retryable: false,
+      },
+    };
+  }
+  if (agent === "claude" && terminal.status === "failed") {
+    const err = record(terminal.error);
+    const haystack = [
+      text(err.message),
+      text(record(err.providerFailure).message),
+      sessionFailure?.title,
+      sessionFailure?.details,
+    ]
+      .filter((part): part is string => typeof part === "string" && part.length > 0)
+      .join("\n");
+    if (haystack && isClaudeContextWindowExhaustedText(haystack)) {
+      return {
+        ...terminal,
+        error: { ...err, code: CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE, retryable: false },
+      };
+    }
+  }
+  return terminal;
+}
+
 async function pumpTurn(
   currentTurnId: string,
   runtimeTurn: AcpxRuntimeTurn,
@@ -949,9 +1031,19 @@ async function pumpTurn(
   sessionFailure: { value?: AcpxTerminalSessionFailure } = {},
 ): Promise<void> {
   let terminal: Record<string, unknown>;
+  const compactionGuard = openParams?.agent === "claude" ? createClaudeCompactionLoopGuard() : null;
+  const compactionState = { interrupted: false };
   try {
     const step = createRuntimeEventStep(currentTurnId, toolEvidence);
-    for await (const event of runtimeTurn.events) step.accept(event);
+    for await (const event of runtimeTurn.events) {
+      observeSidecarCompactionEvent(
+        compactionGuard,
+        event,
+        (reason) => { void activeHost.interruptActiveTurn(reason).catch(() => undefined); },
+        compactionState,
+      );
+      step.accept(event);
+    }
     const result = await runtimeTurn.result;
     if (result.status === "completed") step.settle();
     await drainExtensions();
@@ -984,6 +1076,7 @@ async function pumpTurn(
       diagnostic("acpx_terminal_usage_unavailable", safeMessage(error));
     }
     terminal = openParams ? acpxTerminalResult(result, openParams.agent, process.env, sessionFailure.value) : boundedSidecarValue(result);
+    terminal = applySidecarCompactionTerminal(terminal, compactionGuard, openParams?.agent, sessionFailure.value);
   } catch (error) {
     terminal = {
       status: "failed",
@@ -1112,10 +1205,23 @@ function disarmProviderTurn(): void {
 
 async function pumpProviderTurn(currentTurnId: string, cycles: AcpxProviderCycleStream, activeHost: AcpxRuntimeHost): Promise<void> {
   let terminal: Record<string, unknown>;
+  const compactionGuard = openParams?.agent === "claude" ? createClaudeCompactionLoopGuard() : null;
+  const compactionState = { interrupted: false };
   try {
     const step = createRuntimeEventStep(currentTurnId);
     let item = await cycles.next();
-    for (; item?.type === "event"; item = await cycles.next()) step.accept(item.event);
+    for (; item?.type === "event"; item = await cycles.next()) {
+      observeSidecarCompactionEvent(
+        compactionGuard,
+        item.event,
+        (reason) => {
+          providerCycles?.cancel();
+          void activeHost.close({ reason }).catch(() => undefined);
+        },
+        compactionState,
+      );
+      step.accept(item.event);
+    }
     const result = item?.type === "ended" ? item.result
       : { status: "failed" as const, error: { code: CLAUDE_PROVIDER_TURN_CLOSED, message: "Claude's own turn ended without its result.", retryable: false } };
     if (result.status === "completed") {
@@ -1127,6 +1233,7 @@ async function pumpProviderTurn(currentTurnId: string, cycles: AcpxProviderCycle
     } else {
       terminal = { status: "failed", error: result.error };
     }
+    terminal = applySidecarCompactionTerminal(terminal, compactionGuard, openParams?.agent);
   } catch (error) {
     terminal = { status: "failed", error: { message: safeMessage(error), retryable: false } };
   } finally {
@@ -1264,6 +1371,7 @@ async function waitForTool(call: RunnerToolCall, internal = false): Promise<unkn
   if (Buffer.byteLength(encodedToolCall) > MAX_EVENT_PAYLOAD_BYTES) {
     throw new Error(`ACPX tool arguments exceed the ${MAX_EVENT_PAYLOAD_BYTES / 1024} KiB tool-call limit`);
   }
+  assertSemanticInputJsonBounds(toolCall.input, "ACPX tool arguments");
   if (!emit("runtime.tool_called", toolCall, activeTurnId)) {
     throw new Error("ACPX tool call exceeds the sidecar frame limit");
   }

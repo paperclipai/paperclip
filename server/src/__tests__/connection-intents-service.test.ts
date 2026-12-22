@@ -521,6 +521,12 @@ describeEmbeddedPostgres("connectionIntentService", () => {
             auth: "api_key",
             purpose: "tool",
           }),
+          expect.objectContaining({
+            key: "github-app",
+            label: "GitHub App (Bot identity)",
+            auth: "api_key",
+            purpose: "tool",
+          }),
         ],
       }),
     );
@@ -550,6 +556,11 @@ describeEmbeddedPostgres("connectionIntentService", () => {
       expect.objectContaining({
         key: "mcp-key",
         label: "Personal access token (advanced)",
+        auth: "api_key",
+      }),
+      expect.objectContaining({
+        key: "github-app",
+        label: "GitHub App (Bot identity)",
         auth: "api_key",
       }),
     ]);
@@ -1812,6 +1823,48 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     expect(grantQueries).toHaveLength(1);
     expect(executedSql.some((q) => q.includes('"connection_grant_members"'))).toBe(false);
     expect(executedSql.some((q) => q.includes('"connection_grant_delegations"'))).toBe(false);
+  });
+
+  it("cancels a blocked connections_search query at the database deadline and releases the pool connection", async () => {
+    const f = await accessFixture();
+    const blockerDb = createDb(connectionString, { maxConnections: 1 });
+    const boundedDb = createDb(connectionString, { maxConnections: 1 });
+    let markLockAcquired!: () => void;
+    const lockAcquired = new Promise<void>((resolve) => { markLockAcquired = resolve; });
+    let releaseLock!: () => void;
+    const holdLock = new Promise<void>((resolve) => { releaseLock = resolve; });
+    const blockerTx = blockerDb.transaction(async (tx) => {
+      await tx.execute(sql`lock table tool_connections in access exclusive mode`);
+      markLockAcquired();
+      await holdLock;
+    });
+    try {
+      await lockAcquired;
+      await expect(
+        connectionIntentService(boundedDb).search(f.claims, "github", { timeoutMs: 150 }),
+      ).rejects.toMatchObject({
+        status: 504,
+        details: { code: "connections_search_timeout" },
+      });
+      // While the lock is still held on tool_connections, the 1-connection pool
+      // must already be free to serve unrelated queries.
+      const [unrelated] = await boundedDb.execute<{ ok: number }>(sql`select 1 as ok`);
+      expect(unrelated?.ok).toBe(1);
+    } finally {
+      releaseLock();
+      await blockerTx.catch(() => undefined);
+      await Promise.all([
+        boundedDb.$client.end({ timeout: 2 }),
+        blockerDb.$client.end({ timeout: 2 }),
+      ]);
+    }
+  });
+
+  it("aborts connections_search immediately when the caller signal is already aborted", async () => {
+    const service = connectionIntentService(db);
+    const controller = new AbortController();
+    controller.abort(new Error("caller_aborted"));
+    await expect(service.search(claims, "github", { signal: controller.signal })).rejects.toThrow("caller_aborted");
   });
 
 });

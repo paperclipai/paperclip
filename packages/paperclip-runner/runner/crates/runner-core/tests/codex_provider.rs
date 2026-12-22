@@ -5098,6 +5098,206 @@ fn restart_lost_turn_preserves_rejected_completion_without_changing_ordinary_rec
     }
 }
 
+/// Starts a turn, loses the runner and its Codex process while the turn is in
+/// flight, and restores the conversation in a new Codex process that still
+/// reports that turn as active.
+fn restore_with_carried_active_turn(
+    label: &str,
+    switches: &[&str],
+) -> (PathBuf, CodexCommandExecutor, Vec<PolledEvent>) {
+    restore_with_carried_active_turn_after(label, switches, false)
+}
+
+/// Like [`restore_with_carried_active_turn`]; with `interrupt_before_loss`
+/// the runner requests the interrupt (accepted without a terminal) before the
+/// runner and its Codex process are lost.
+fn restore_with_carried_active_turn_after(
+    label: &str,
+    switches: &[&str],
+    interrupt_before_loss: bool,
+) -> (PathBuf, CodexCommandExecutor, Vec<PolledEvent>) {
+    let directory = temporary_directory(label);
+    let mut args = vec!["--durable-turn-ids", "--linger-after-turn-start"];
+    args.extend_from_slice(switches);
+    let config = provider_config(&directory, &args);
+    let mut first = CodexCommandExecutor::new(&directory);
+    first
+        .execute(&command(
+            "prepare",
+            1,
+            "run.prepare",
+            json!({"provider": config,
+                "completionContract": {"revision": "restore-contract", "criterionIds": ["output"]}}),
+        ))
+        .unwrap();
+    first
+        .execute(&command("open", 2, "session.open", json!({})))
+        .unwrap();
+    first
+        .execute(&command(
+            "start",
+            3,
+            "turn.start",
+            json!({"text": "Review the latest pushed commit."}),
+        ))
+        .unwrap();
+    if interrupt_before_loss {
+        first
+            .execute(&command("interrupt", 4, "turn.interrupt", json!({})))
+            .unwrap();
+    }
+    drop(first);
+    let mut restored = CodexCommandExecutor::new(&directory);
+    restored
+        .execute(&command("snapshot", 4, "session.snapshot", json!({})))
+        .unwrap();
+    let mut events = Vec::new();
+    for _ in 0..50 {
+        events.extend(poll_and_ack(&mut restored).unwrap());
+        if events.iter().any(|event| {
+            matches!(
+                event.event_type.as_str(),
+                "turn.failed" | "turn.interrupted" | "turn.completed"
+            )
+        }) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    (directory, restored, events)
+}
+
+#[test]
+fn restored_codex_interrupting_the_carried_turn_is_a_continuable_restart_loss() {
+    // PAPERCLIP-BACKEND-90: after a runner restart the resumed Codex thread
+    // still listed the in-flight turn as active, then the new app-server
+    // reported it interrupted. The runner never asked for that interrupt, so
+    // the turn was lost to the restart. It must reach the controller as the
+    // same continuable restart loss as a turn missing from the resumed
+    // history, not as a cancelled run that needs human review.
+    let (directory, mut restored, events) = restore_with_carried_active_turn(
+        "restored-turn-interrupted",
+        &["--interrupt-restored-turn-after-history"],
+    );
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "session.resumed"));
+    let lost = events
+        .iter()
+        .find(|event| event.event_type == "turn.failed")
+        .unwrap_or_else(|| {
+            panic!(
+                "the carried turn settles as a restart loss, got {:?}",
+                events
+                    .iter()
+                    .map(|event| (event.event_type.as_str(), &event.payload))
+                    .filter(|(event_type, _)| event_type.starts_with("turn.")
+                        || event_type.starts_with("run."))
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(
+        lost.payload["error"]["code"],
+        "provider_turn_lost_on_restore"
+    );
+    assert_eq!(lost.payload["error"]["recoverable"], true);
+    assert_eq!(lost.payload["providerTurnId"], "provider-turn-1");
+    assert_eq!(lost.payload["providerReportedStatus"], "interrupted");
+    assert!(!events.iter().any(|event| matches!(
+        event.event_type.as_str(),
+        "turn.interrupted" | "run.result.proposed" | "run.terminal" | "session.failed"
+    )));
+    // The controller may continue the same conversation once.
+    let accepted = restored
+        .execute(&command(
+            "continue",
+            5,
+            "turn.start",
+            json!({"text": "Continue after the restart."}),
+        ))
+        .unwrap();
+    assert_eq!(accepted.result["status"], "accepted");
+    assert_eq!(call_count(&directory, "turn/interrupt"), 0);
+    restored.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn runner_requested_interrupt_of_a_restored_turn_still_cancels_the_run() {
+    let (directory, mut restored, events) =
+        restore_with_carried_active_turn("restored-turn-runner-interrupt", &[]);
+    assert!(!events.iter().any(|event| matches!(
+        event.event_type.as_str(),
+        "turn.failed" | "turn.interrupted" | "turn.completed"
+    )));
+    restored
+        .execute(&command("interrupt", 5, "turn.interrupt", json!({})))
+        .unwrap();
+    let mut events = Vec::new();
+    for _ in 0..50 {
+        events.extend(poll_and_ack(&mut restored).unwrap());
+        if events
+            .iter()
+            .any(|event| event.event_type == "run.terminal")
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "turn.interrupted"));
+    assert!(!events.iter().any(|event| event.event_type == "turn.failed"
+        && event.payload["error"]["code"] == "provider_turn_lost_on_restore"));
+    assert_eq!(
+        events
+            .iter()
+            .find(|event| event.event_type == "run.terminal")
+            .unwrap()
+            .payload["runTerminalState"],
+        "cancelled"
+    );
+    assert_eq!(call_count(&directory, "turn/interrupt"), 1);
+    restored.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn runner_requested_interrupt_before_restore_still_cancels_the_restored_turn() {
+    // The runner saved a turn.interrupt, then crashed before the provider
+    // reported the terminal. The resumed history still lists the turn active
+    // and the restored process reports it interrupted: that is the requested
+    // stop, not a turn lost to the restart, so the run must not continue.
+    let (directory, _restored, events) = restore_with_carried_active_turn_after(
+        "restored-turn-interrupt-before-loss",
+        &[
+            "--accept-interrupt-without-terminal",
+            "--interrupt-restored-turn-after-history",
+        ],
+        true,
+    );
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "session.resumed"));
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "turn.interrupted"),
+        "the requested stop settles as an interruption, got {:?}",
+        events
+            .iter()
+            .map(|event| (event.event_type.as_str(), &event.payload))
+            .filter(
+                |(event_type, _)| event_type.starts_with("turn.") || event_type.starts_with("run.")
+            )
+            .collect::<Vec<_>>()
+    );
+    assert!(!events.iter().any(|event| event.event_type == "turn.failed"
+        && event.payload["error"]["code"] == "provider_turn_lost_on_restore"));
+    drop(_restored);
+    fs::remove_dir_all(directory).unwrap();
+}
+
 #[test]
 fn restart_continuation_ignores_late_usage_for_the_turn_lost_on_restore() {
     // RC-20c: a resumed Codex thread reported the cumulative usage of the turn

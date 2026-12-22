@@ -22,7 +22,10 @@ import {
   freezeRawAssignedSchemaSync,
 } from "./assigned-mcp-schema-cache.js";
 import { installDrizzleTableSettlementHooks } from "../cache-invalidation-bus.js";
-import { isIgnoringAssignedMcpBackgroundRefreshInvalidation } from "../assigned-mcp-invalidation-guard.js";
+import {
+  isIgnoringAssignedMcpBackgroundRefreshInvalidation,
+  isIgnoringAssignedMcpNewUnboundProfileInsert,
+} from "../assigned-mcp-invalidation-guard.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { deduplicateToolDescriptors, ToolGatewayHttpError, toolResultErrorDetails, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
 import {
@@ -156,6 +159,13 @@ function shouldIgnoreAssignedMcpMutation(input: { method: "insert" | "update" | 
   if (input.method === "insert" && (input.table === toolMcpGatewayTokens || input.table === toolMcpGateways)) return true;
   if (
     input.method === "insert" &&
+    (input.table === toolProfiles || input.table === toolProfileEntries) &&
+    isIgnoringAssignedMcpNewUnboundProfileInsert()
+  ) {
+    return true;
+  }
+  if (
+    input.method === "insert" &&
     input.table === toolProfileBindings &&
     isIgnoringAssignedMcpBackgroundRefreshInvalidation() &&
     input.payload &&
@@ -216,13 +226,19 @@ export function getAssignedMcpGateway(db: Db): ToolGatewayService {
 }
 
 /** No configured gateway means no authorized connection tools or instructions. */
-export async function resolveAssignedConnectionInstructionsForRun(db: Db, binding: { companyId: string; agentId: string; runId: string }) {
+export async function resolveAssignedConnectionInstructionsForRun(
+  db: Db,
+  binding: { companyId: string; agentId: string; runId: string; prewarmContext?: { responsibleUserId: string | null } },
+) {
   const gateway = assignedMcpGateways.get(db);
   return gateway ? gateway.resolveConnectionInstructionsForRun(binding) : null;
 }
 
 /** MCP Skills: approved skills of the agent's usable connections; none without a configured gateway. */
-export async function resolveMcpConnectionSkillsForRun(db: Db, binding: { companyId: string; agentId: string; runId: string }) {
+export async function resolveMcpConnectionSkillsForRun(
+  db: Db,
+  binding: { companyId: string; agentId: string; runId: string; prewarmContext?: { responsibleUserId: string | null } },
+) {
   const gateway = assignedMcpGateways.get(db);
   return gateway ? gateway.resolveConnectionSkillsForRun(binding) : null;
 }
@@ -586,10 +602,12 @@ async function loadAssignedCatalog(input: {
 }
 
 export interface AssignedMcpTools {
+  readonly hasCustomByteBudget?: boolean;
   readonly directToolNames?: readonly string[];
   readonly catalogDigest?: string;
   readonly reservedDefinitions?: readonly ToolDefinition[];
   deferDirectTools?(): void;
+  discoverDirectTools?(): Promise<void>;
   prepareDirectTools?(reserved: readonly ToolDefinition[]): Promise<void>;
   isReadOnlyCall?(call: { tool: string; arguments: unknown }): Promise<boolean>;
   readonly cacheMeta?: {
@@ -688,12 +706,20 @@ export async function createAssignedMcpTools(input: {
       const limit = args.limit ?? 5;
       const schemaOffset = args.schemaOffset ?? 0;
       const hasSchemaTool = typeof args.schemaTool === "string" && args.schemaTool.trim().length > 0;
-      if (typeof args.query !== "string" || args.query.length > 200 ||
-        typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 ||
-        typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 20 ||
-        (args.schemaTool !== undefined && typeof args.schemaTool !== "string") ||
-        typeof schemaOffset !== "number" || !Number.isSafeInteger(schemaOffset) || schemaOffset < 0) {
-        throw new Error("assigned_mcp_tool_invalid_arguments");
+      if (typeof args.query !== "string" || args.query.length > 200) {
+        throw new Error("assigned_mcp_tool_invalid_arguments: query must be a string of at most 200 characters.");
+      }
+      if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
+        throw new Error("assigned_mcp_tool_invalid_arguments: offset must be a nonnegative safe integer.");
+      }
+      if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 20) {
+        throw new Error("assigned_mcp_tool_invalid_arguments: limit must be an integer from 1 to 20.");
+      }
+      if (args.schemaTool !== undefined && typeof args.schemaTool !== "string") {
+        throw new Error("assigned_mcp_tool_invalid_arguments: schemaTool must be a string.");
+      }
+      if (typeof schemaOffset !== "number" || !Number.isSafeInteger(schemaOffset) || schemaOffset < 0) {
+        throw new Error("assigned_mcp_tool_invalid_arguments: schemaOffset must be a nonnegative safe integer.");
       }
       if (schemaOffset > 0 && !hasSchemaTool) {
         throw new Error("assigned_mcp_tool_invalid_arguments: A positive schemaOffset requires an exact inputSchemaRef in schemaTool. Omit schemaTool and schemaOffset to search assigned tools.");

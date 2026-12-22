@@ -73,6 +73,7 @@ export function createClaudeStreamParser() {
   let model = "";
   let finalResult: Record<string, unknown> | null = null;
   let promptBlockedReason: string | null = null;
+  let sawToolUse = false;
   const assistantTexts: string[] = [];
   const messageUsage = new Map<string, UsageSummary>();
   let anonymousMessage = 0;
@@ -124,6 +125,8 @@ export function createClaudeStreamParser() {
           if (asString(block.type, "") === "text") {
             const text = asString(block.text, "");
             if (text) assistantTexts.push(text);
+          } else if (asString(block.type, "") === "tool_use") {
+            sawToolUse = true;
           }
         }
         continue;
@@ -145,6 +148,7 @@ export function createClaudeStreamParser() {
         summary: assistantTexts.join("\n\n").trim(),
         resultJson: null as Record<string, unknown> | null,
         promptBlockedReason,
+        sawToolUse,
       };
     }
 
@@ -170,6 +174,7 @@ export function createClaudeStreamParser() {
       summary,
       resultJson: finalResult,
       promptBlockedReason,
+      sawToolUse,
     };
   };
 }
@@ -394,6 +399,39 @@ export function isClaudeImageProcessingError(parsed: Record<string, unknown>): b
   );
 }
 
+const CLAUDE_CONTEXT_WINDOW_EXHAUSTED_RE =
+  /(?:\bprompt is too long\b|\binput is too long\b|\bcontext[_\s-]?length[_\s-]?exceeded\b|\bmaximum context length\b|\bcontext window(?: is)? (?:full|exceeded)\b|\bcompacting failed\b[^\n]*(?:too long|context|token|limit)|\bconversation(?: is)? too long\b)/i;
+
+export function isClaudeContextWindowExhaustedText(text: string | null | undefined): boolean {
+  return typeof text === "string" && CLAUDE_CONTEXT_WINDOW_EXHAUSTED_RE.test(text);
+}
+
+export function isClaudeContextWindowExhaustedError(parsed: Record<string, unknown>): boolean {
+  const resultText = asString(parsed.result, "").trim();
+  const allMessages = [resultText, ...extractClaudeErrorMessages(parsed)]
+    .map((msg) => msg.trim())
+    .filter(Boolean);
+
+  return allMessages.some((msg) => isClaudeContextWindowExhaustedText(msg));
+}
+
+export function claudeStreamHasToolUse(stdout: string): boolean {
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith("{")) continue;
+    const event = parseJson(line);
+    if (!event || asString(event.type, "") !== "assistant") continue;
+    const message = parseObject(event.message);
+    const content = Array.isArray(message.content) ? message.content : [];
+    for (const entry of content) {
+      if (typeof entry === "object" && entry !== null && !Array.isArray(entry) && asString((entry as Record<string, unknown>).type, "") === "tool_use") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function buildClaudeTransientHaystack(input: {
   parsed?: Record<string, unknown> | null;
   stdout?: string | null;
@@ -573,7 +611,7 @@ export function isClaudeTransientUpstreamError(input: {
 }): boolean {
   const parsed = input.parsed ?? null;
   // Deterministic failures are handled by their own classifiers.
-  if (parsed && (isClaudeMaxTurnsResult(parsed) || isClaudeUnknownSessionError(parsed) || isClaudePoisonedPreviousMessageIdError(parsed) || isClaudeImageProcessingError(parsed))) {
+  if (parsed && (isClaudeMaxTurnsResult(parsed) || isClaudeUnknownSessionError(parsed) || isClaudePoisonedPreviousMessageIdError(parsed) || isClaudeImageProcessingError(parsed) || isClaudeContextWindowExhaustedError(parsed))) {
     return false;
   }
   const loginMeta = detectClaudeLoginRequired({
@@ -596,7 +634,7 @@ export function isClaudeProviderQuotaError(input: {
   errorMessage?: string | null;
 }): boolean {
   const parsed = input.parsed ?? null;
-  if (parsed && (isClaudeMaxTurnsResult(parsed) || isClaudeUnknownSessionError(parsed) || isClaudePoisonedPreviousMessageIdError(parsed) || isClaudeImageProcessingError(parsed))) {
+  if (parsed && (isClaudeMaxTurnsResult(parsed) || isClaudeUnknownSessionError(parsed) || isClaudePoisonedPreviousMessageIdError(parsed) || isClaudeImageProcessingError(parsed) || isClaudeContextWindowExhaustedError(parsed))) {
     return false;
   }
   const loginMeta = detectClaudeLoginRequired({

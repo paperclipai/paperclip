@@ -3,7 +3,7 @@ import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { describeError } from "../api/errors";
 import { useSelectedHeartbeatRun } from "../hooks/useSelectedHeartbeatRun";
 import { grokBotApi } from "@/api/grokBot";
-import { GrokBotWorkSummary } from "@/components/GrokBotWorkSummary";
+import { GROK_BOT_APPROVAL_GUIDANCE } from "@/components/GrokBotWorkSummary";
 import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
 import { findManagedAiHarnessForAgent } from "@/components/ai-connections/managed-harness";
@@ -157,7 +157,6 @@ import {
 import { ResponsibleUserDenialNotice } from "../components/ResponsibleUserDenialNotice";
 import { RunWorkspaceRecoverySurface } from "../components/RunWorkspaceRecoverySurface";
 import { RunnerInspector } from "../components/RunnerInspector";
-import { HoneycombRunLink } from "../components/HoneycombRunLink";
 import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
 import {
   ProviderTraceStatusBadge,
@@ -3583,9 +3582,6 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
   const canUseProviderTrace =
     boardAccess?.source === "local_implicit" ||
     boardAccess?.isInstanceAdmin === true;
-  const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions());
-  const paperclipDeveloperMode =
-    experimentalSettings?.enablePaperclipDeveloperMode === true;
   const runToolbarSlotsResult = usePluginSlots({
     slotTypes: ["toolbarButton"],
     entityType: "run",
@@ -3595,7 +3591,6 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
   const runToolbarSlots = runToolbarSlotsResult?.errorMessage
     ? []
     : (runToolbarSlotsResult?.slots ?? []);
-  const hasPluginHoneycombRunLink = runToolbarSlots.some((slot) => slot.id === "honeycomb-run-link");
   const canRerunWithProviderTrace = canUseProviderTrace && supportsRawProviderTrace(adapterType, adapterConfig);
   const { data: providerTraceRows } = useQuery({
     queryKey: queryKeys.providerTraceMetadata(run.companyId, [run.id]),
@@ -3809,7 +3804,7 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
           break-glass handlers as the task detail page. */}
       <RunWorkspaceRecoverySurface run={run} />
       <AiConnectionPoolRunDetails context={run.contextSnapshot} />
-      {grokWork && <p className="text-sm text-muted-foreground">Runs in Grok Bot. Usage not reported. Stopping this session revokes Paperclip authority; remote execution may continue. Open the Grok Bot desktop app to inspect it. This view contains Paperclip-reported activity.</p>}
+      {grokWork && <p className="text-sm text-muted-foreground">Runs in Grok Bot. Usage not reported. Stopping this session revokes Paperclip authority; remote execution may continue. This view contains Paperclip-reported activity. {isRunning ? GROK_BOT_APPROVAL_GUIDANCE : "Open the Grok Bot desktop app to inspect it."}</p>}
       {/* Run summary card */}
       <div className="border border-border rounded-lg overflow-hidden">
         <div className="flex flex-col sm:flex-row">
@@ -3875,22 +3870,9 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
                     entityType: "run",
                     entityId: run.id,
                   }}
-                  fallback={
-                    slot.id === "honeycomb-run-link" ? (
-                      <HoneycombRunLink
-                        runId={run.id}
-                        enabled={paperclipDeveloperMode && canUseProviderTrace}
-                      />
-                    ) : null
-                  }
+                  fallback={null}
                 />
               ))}
-              {!hasPluginHoneycombRunLink ? (
-                <HoneycombRunLink
-                  runId={run.id}
-                  enabled={paperclipDeveloperMode && canUseProviderTrace}
-                />
-              ) : null}
               {canRerunWithProviderTrace && !["queued", "running"].includes(run.status) ? (
                 <Button
                   variant="ghost"

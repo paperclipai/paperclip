@@ -7,6 +7,7 @@ import { AiProviderSetup } from "./AiProviderSetup";
 
 const appLogoMock = vi.fn((_props: Record<string, unknown>) => null);
 const listAiConnectionsMock = vi.fn();
+const createAiConnectionMock = vi.fn();
 const listAgentsMock = vi.fn();
 
 vi.mock("@/pages/apps/AppLogo", () => ({
@@ -15,7 +16,7 @@ vi.mock("@/pages/apps/AppLogo", () => ({
 vi.mock("@/api/ai-connections", () => ({
   aiConnectionsApi: {
     list: (...args: unknown[]) => listAiConnectionsMock(...args),
-    create: vi.fn(),
+    create: (...args: unknown[]) => createAiConnectionMock(...args),
   },
 }));
 vi.mock("@/api/agents", () => ({
@@ -30,6 +31,7 @@ let container: HTMLDivElement;
 beforeEach(() => {
   appLogoMock.mockClear();
   listAiConnectionsMock.mockReset();
+  createAiConnectionMock.mockReset();
   listAgentsMock.mockReset();
   listAgentsMock.mockResolvedValue([]);
   container = document.createElement("div");
@@ -180,4 +182,84 @@ it("hides managed-harness plugins with hideFromPlugins from manual provider setu
     expect(container.textContent).toContain("Visible AI");
   });
   expect(container.textContent).not.toContain("Hidden Managed AI");
+});
+
+it.each([
+  { kind: "boundless", label: "Boundless", region: "us" },
+  { kind: "youcom-inference", label: "You.com Inference Router", region: undefined },
+] as const)("connects $label with fixed bearer API key routing", async ({ kind, label, region }) => {
+  listAiConnectionsMock.mockResolvedValue({
+    currentUserId: "user-1",
+    canManageConnections: true,
+    connections: [],
+    pluginProviders: [],
+  });
+  createAiConnectionMock.mockResolvedValue({
+    connectionId: "11111111-1111-4111-8111-111111111111",
+    grantId: "22222222-2222-4222-8222-222222222222",
+  });
+
+  const onComplete = vi.fn();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+  flushSync(() => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <AiProviderSetup
+          companyId="company-1"
+          initialProvider={kind}
+          onCancel={vi.fn()}
+          onComplete={onComplete}
+        />
+      </QueryClientProvider>,
+    );
+  });
+
+  await vi.waitFor(() => {
+    expect(container.textContent).toContain(`Connect ${label}`);
+  });
+  expect(Boolean(container.querySelector('[aria-label="Region"]'))).toBe(Boolean(region));
+  if (kind === "youcom-inference") {
+    expect(container.querySelector('[aria-label="Model IDs"]')).toBeNull();
+    expect(container.textContent).toContain("you.com/platform");
+  }
+  expect(container.querySelector('[aria-label="Authentication"]')).toBeNull();
+
+  const apiKeyInput = container.querySelector<HTMLInputElement>('input[aria-label="API key"]');
+  expect(apiKeyInput).not.toBeNull();
+  const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  flushSync(() => {
+    valueSetter.call(apiKeyInput, "fixture-provider-key");
+    apiKeyInput!.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+
+  const form = container.querySelector("form")!;
+  flushSync(() => {
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+
+  await vi.waitFor(() => {
+    expect(createAiConnectionMock).toHaveBeenCalledTimes(1);
+  });
+  expect(createAiConnectionMock).toHaveBeenCalledWith("company-1", expect.objectContaining({
+    provider: "openai",
+    method: "api_key",
+    name: `Company ${label}`,
+    ownership: "shared",
+    apiKey: "fixture-provider-key",
+    routing: {
+      kind,
+      protocol: "chat",
+      auth: "bearer",
+      ...(region ? { region } : {}),
+      models: [],
+    },
+  }));
+  expect(onComplete).toHaveBeenCalledWith(expect.objectContaining({
+    provider: "openai",
+    method: "api_key",
+    mode: "shared",
+    connectionId: "11111111-1111-4111-8111-111111111111",
+    grantId: "22222222-2222-4222-8222-222222222222",
+  }));
 });

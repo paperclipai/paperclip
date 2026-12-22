@@ -1,6 +1,11 @@
-import { pluginTaskResumeRefused, resolvePluginTaskResume } from "./plugin-task-resume.js";
+import {
+  pluginTaskResumeRefused,
+  propagatePredecessorPluginTaskRetention,
+  recordRetainedPluginTaskTransition,
+  resolvePluginTaskResume,
+} from "./plugin-task-resume.js";
 export { resolvePluginTaskResume } from "./plugin-task-resume.js";
-import { isRetryablePluginTaskCleanupReason, PluginRunnerTaskCleanupPendingError } from "./plugin-runner-task-cleanup-pending-error.js";
+import { pluginRunnerTaskCleanupError } from "./plugin-runner-task-cleanup-pending-error.js";
 import { attachSandboxCreation, environmentService } from "./environments.js";
 import { createOwnedSandbox, queueSandboxCreationCleanup, recordSandboxCreationResource } from "./sandbox-creation-operations.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
@@ -17,7 +22,7 @@ import {
 } from "./plugin-task-credential-writeback.js";
 import { logger } from "../middleware/logger.js";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
-import { retiredReusableLeasePredecessors } from "./environment-lease-handoff.js";
+import { resolveReusableLeaseChainLatest } from "./environment-lease-handoff.js";
 import { environmentLeases, executionWorkspaces, environments, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
 import { freshWorkspaceSchema, environmentTaskOperationSchema, parseEnvironmentTaskResult,
   environmentTaskErrorData, readEnvironmentTaskErrorDiagnostic, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES,
@@ -31,6 +36,7 @@ import { pluginRegistryService } from "./plugin-registry.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { NativeExecutionContext } from "./native-runtime/native-execution-context.js";
+import { defaultPluginTaskDescribeCache } from "./native-runtime/plugin-task-describe-cache.js";
 import { runnerStateRequestsFreshBootstrap } from "./native-runtime/remote-runner-recovery-diagnostics.js";
 import { pluginAgentRuntimeIdentity } from "./plugin-agent-runtime-state.js";
 import { runnerLaunchPreparationDigest, runnerLaunchRunDigest } from "../vendor/paperclip-runner/index.js";
@@ -128,68 +134,6 @@ export function isSettledReadyRunnerState(state: Record<string, unknown>): boole
     });
 }
 
-/** Resolve the latest retained owner along one verified reusable-lease chain on a physical task.
- * When `describe` replaces the newest successor lease in place, that successor leaves
- * `resumeFrom` and drops its handoff markers while earlier leases on `resumeFrom` keep theirs.
- */
-async function resolveReusableLeaseChainLatest<T extends { id: string }>(
-  db: Db,
-  input: { companyId: string; provider: string; resumeFrom: string },
-  owned: T[],
-): Promise<T[] | null> {
-  const history = await db.select().from(environmentLeases).where(and(
-    eq(environmentLeases.companyId, input.companyId),
-    eq(environmentLeases.provider, input.provider),
-    eq(environmentLeases.providerLeaseId, input.resumeFrom),
-  ));
-  const historyIds = new Set(history.map(row => row.id));
-  const terminalTips = history.filter(row => !Object.hasOwn(row.metadata ?? {}, "reusableLeaseSuccessor"));
-  let tip: typeof environmentLeases.$inferSelect | undefined;
-  let predecessors: typeof environmentLeases.$inferSelect[] | null = null;
-  if (terminalTips.length === 1) {
-    tip = terminalTips[0]!;
-    predecessors = retiredReusableLeasePredecessors(tip, history.filter(row => row.id !== tip!.id));
-  } else if (terminalTips.length === 0) {
-    const departed = history.filter(row => {
-      const outgoing = row.metadata?.reusableLeaseSuccessor as Record<string, unknown> | undefined;
-      return outgoing && typeof outgoing === "object" && !Array.isArray(outgoing)
-        && typeof outgoing.successorLeaseId === "string" && !historyIds.has(outgoing.successorLeaseId);
-    });
-    if (departed.length === 1) {
-      const candidate = departed[0]!;
-      const outgoing = candidate.metadata!.reusableLeaseSuccessor as Record<string, unknown>;
-      const [successor] = typeof outgoing.successorRunId === "string"
-        ? await db.select().from(environmentLeases).where(and(
-          eq(environmentLeases.companyId, input.companyId),
-          eq(environmentLeases.id, String(outgoing.successorLeaseId)),
-        )).limit(1)
-        : [];
-      const matchesDepartedSuccessor = successor && successor.provider === input.provider
-        && successor.providerLeaseId !== input.resumeFrom
-        && successor.heartbeatRunId === outgoing.successorRunId
-        && candidate.status === "expired" && candidate.cleanupStatus === "success"
-        && candidate.leasePolicy === "reuse_by_environment"
-        && outgoing.schema === "paperclip.reusable-lease-handoff.v1"
-        && outgoing.previousLeaseId === candidate.id
-        && outgoing.previousRunId === candidate.heartbeatRunId
-        && outgoing.companyId === input.companyId
-        && outgoing.provider === input.provider
-        && outgoing.providerLeaseId === input.resumeFrom
-        && candidate.releasedAt?.getTime() === successor.acquiredAt.getTime()
-        && candidate.acquiredAt.getTime() <= successor.acquiredAt.getTime();
-      if (matchesDepartedSuccessor) {
-        const { reusableLeaseSuccessor: _outgoing, ...rest } = candidate.metadata ?? {};
-        tip = { ...candidate, metadata: rest };
-        predecessors = retiredReusableLeasePredecessors(tip, history.filter(row => row.id !== tip!.id));
-      }
-    }
-  }
-  if (!tip || !predecessors) return null;
-  const byId = new Map(owned.map(row => [row.id, row]));
-  const latest = [tip, ...predecessors].map(row => byId.get(row.id)).find(Boolean);
-  return latest ? [latest] : null;
-}
-
 export async function pluginEnvironmentSupportsTasks(db: Db, workers: PluginWorkerManager, lease: { companyId: string; metadata: Record<string, unknown> | null }) {
   const metadata = lease.metadata ?? {};
   if (metadata.driver !== "plugin" || typeof metadata.pluginId !== "string" || typeof metadata.driverKey !== "string") return false;
@@ -216,6 +160,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
   expectedTaskId?: string;
 }): Promise<PluginEnvironmentTaskResult> {
   const operation = environmentTaskOperationSchema.parse(input.operation);
+  if (operation.kind === "prepare" && operation.assets) throw new Error("Only Core can offer task assets");
   if (operation.kind === "prepare" && (operation.preparationDigest !== undefined || operation.runDigest !== undefined)) {
     const preparationDigest = runnerLaunchPreparationDigest(operation.requirements as Parameters<typeof runnerLaunchPreparationDigest>[0]);
     if (operation.preparationDigest !== preparationDigest || operation.runDigest !== runnerLaunchRunDigest(preparationDigest, operation.requirements as Parameters<typeof runnerLaunchRunDigest>[1])) {
@@ -266,7 +211,8 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     && typeof probe.expiresAtMs === "number" && probe.expiresAtMs > Date.now();
   // write_file shares read_file's authority: the submitted Runner identity of the running task.
   const fileOperation = operation.kind === "read_file" || operation.kind === "write_file";
-  const checkpointIdentity = operation.kind === "read_state" || fileOperation ? operation.identity
+  const externalState = operation.kind === "read_external_provider_state";
+  const checkpointIdentity = operation.kind === "read_state" || externalState || fileOperation ? operation.identity
     : operation.kind === "archive_state" ? operation.priorIdentity : null;
   const runner = checkpointIdentity ? { runnerId: checkpointIdentity.runnerInstanceId, leaseId: checkpointIdentity.environmentLeaseId,
     runId: checkpointIdentity.runId, sessionId: checkpointIdentity.normalizedSessionId } : operation.kind === "submit" ? operation.runner : operation.kind === "prepare" ? {
@@ -297,6 +243,11 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
   const ownCheckpoint = checkpointIdentity && !resumeFrom &&
     (portableCheckpoint || matches(checkpointIdentity,savedIdentity) || !fileOperation && matches(checkpointIdentity,priorSaved));
   if (checkpointIdentity && !resumeFrom && !ownCheckpoint) throw new Error("Plugin Runner state identity mismatch");
+  if (externalState && (!matches(checkpointIdentity ?? undefined, savedIdentity) || activeProbe ||
+    checkpointIdentity?.runId !== run?.id || checkpointIdentity?.environmentLeaseId !== lease.id ||
+    metadata.runnerTaskDispatched !== true || metadata.runnerTaskExecutionStopped === true)) {
+    throw new Error("Plugin external Runner state identity mismatch");
+  }
   const retainedCheckpointRead = operation.kind === "read_state" && ownCheckpoint &&
     lease.leasePolicy === "reuse_by_environment" && ["retained", "expired"].includes(lease.status) &&
     run?.status === "succeeded" && metadata.runnerTaskDispatched === true &&
@@ -307,7 +258,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     metadata.runnerTaskDispatched === true && metadata.runnerTaskExecutionStopped !== true &&
     metadata.runnerTaskRetiring !== true && (!lease.expiresAt || lease.expiresAt.getTime() > Date.now()) &&
     (metadata.runnerTaskLifecyclePolicy as { mode?: unknown } | undefined)?.mode === "warm";
-  if ((fileOperation || operation.kind === "describe" || operation.kind === "prepare" || operation.kind === "submit" || (operation.kind === "connection" && !retainedConnection) || (operation.kind === "read_state" && metadata.runnerTaskExecutionStopped !== true && !retainedCheckpointRead) || operation.kind === "archive_state" || operation.kind === "check_project_auth" || operation.kind === "copilot_metadata") &&
+  if ((externalState || fileOperation || operation.kind === "describe" || operation.kind === "prepare" || operation.kind === "submit" || (operation.kind === "connection" && !retainedConnection) || (operation.kind === "read_state" && metadata.runnerTaskExecutionStopped !== true && !retainedCheckpointRead) || operation.kind === "archive_state" || operation.kind === "check_project_auth" || operation.kind === "copilot_metadata") &&
       (metadata.runnerTaskRetiring === true || !environment || (!activeProbe && run?.status !== "running") || lease.status !== "active" || (lease.expiresAt && lease.expiresAt.getTime() <= Date.now()))) throw new Error("Plugin-provided Runner execution lease is not active");
   if (operation.kind === "copilot_metadata" && !activeProbe) throw new Error("Copilot metadata requires a private setup lease");
   const portableAttachment = prior && metadata.runnerTaskReused !== true &&
@@ -392,7 +343,27 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
   if (metadata.driver !== "plugin" || typeof metadata.pluginId !== "string" || typeof metadata.driverKey !== "string") {
     throw new Error("Plugin-provided Runner execution lease has no pinned plugin driver");
   }
-  const plugin = await pluginRegistryService(db).getById(metadata.pluginId);
+  const workspaceBinding = readWorkspaceProviderBinding(lease.metadata);
+  const savedProjectIds = metadata.runnerTaskProjectIds ?? [];
+  const validSavedProjectIds = Array.isArray(savedProjectIds) && savedProjectIds.every(id => typeof id === "string");
+  const prefetchProjectIds: string[] = scopesProjects ? operation.projectIds : (retainedTask && validSavedProjectIds ? [...savedProjectIds as string[]] : []);
+  // Bind the declaration lookup and both preparation calls to one process.
+  const preparingProcess = operation.kind === "prepare" ? workers.getWorker(metadata.pluginId)?.processToken : null;
+  const [plugin, issue, prefetchedWorkspaceRows, prefetchedAuthorizedProjects] = await Promise.all([
+    pluginRegistryService(db).getById(metadata.pluginId),
+    scopesProjects && lease.issueId
+      ? db.select({ id: issues.id }).from(issues)
+          .where(and(eq(issues.id, lease.issueId), eq(issues.companyId, input.companyId))).limit(1).then(rows => rows[0])
+      : Promise.resolve(null),
+    workspaceBinding
+      ? db.select().from(executionWorkspaces).where(and(
+          eq(executionWorkspaces.id, workspaceBinding.executionWorkspaceId), eq(executionWorkspaces.companyId, input.companyId)))
+      : Promise.resolve(undefined),
+    prefetchProjectIds.length > 0 && !activeProbe
+      ? db.select({ id: projects.id }).from(projects)
+          .where(and(eq(projects.companyId, input.companyId), inArray(projects.id, prefetchProjectIds)))
+      : Promise.resolve(null),
+  ]);
   const driver = plugin?.manifestJson.environmentDrivers?.find(value => value.driverKey === metadata.driverKey);
   if (!plugin || plugin.status !== "ready" || !driver?.supportsTasks ||
       !plugin.manifestJson.capabilities.includes("environment.drivers.register")) {
@@ -426,14 +397,10 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     context.assertOpen();
     return result;
   };
-  const issue = scopesProjects && lease.issueId ? await db.select({ id: issues.id }).from(issues)
-    .where(and(eq(issues.id, lease.issueId), eq(issues.companyId, input.companyId))).limit(1).then(rows => rows[0]) : null;
   if (scopesProjects && lease.issueId && !issue) throw new Error("Plugin-provided Runner execution issue unavailable");
-  const workspaceBinding = readWorkspaceProviderBinding(lease.metadata);
   if (metadata.workspaceProvider !== undefined && !workspaceBinding) throw new Error("Invalid managed workspace binding");
   if (workspaceBinding) {
-    const [workspace] = await db.select().from(executionWorkspaces).where(and(
-      eq(executionWorkspaces.id, workspaceBinding.executionWorkspaceId), eq(executionWorkspaces.companyId, input.companyId)));
+    const [workspace] = prefetchedWorkspaceRows ?? [];
     const saved = readWorkspaceProviderBinding(workspace?.metadata);
     if (!workspace || workspace.id !== lease.executionWorkspaceId || workspace.providerType !== "plugin" || workspace.providerRef !== workspaceBinding.workspaceRef ||
         (scopesProjects && !["active", "idle", "in_review"].includes(workspace.status)) ||
@@ -449,16 +416,14 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     freshWorkspace = await stageProviderFreshWorkspace({ db, companyId: input.companyId,
       issueId: lease.issueId, ...freshWorkspace, existing: freshWorkspace });
   }
-  const savedProjectIds = metadata.runnerTaskProjectIds ?? [];
-  if (retainedTask && (!Array.isArray(savedProjectIds) || savedProjectIds.some(id => typeof id !== "string")))
+  if (retainedTask && !validSavedProjectIds)
     throw new Error("Plugin Runner project scope changed");
   const projectIds: string[] = scopesProjects ? operation.projectIds : retainedTask ? [...savedProjectIds as string[]] : [];
   if (scopesProjects && Array.isArray(metadata.runnerTaskProjectIds) &&
       JSON.stringify(projectIds) !== JSON.stringify(metadata.runnerTaskProjectIds)) throw new Error("Plugin Runner project scope changed");
   if (activeProbe && projectIds.length > 0) throw new Error("Plugin Runner probe cannot use project mounts");
   if (projectIds.length > 0) {
-    const authorizedProjects = await db.select({ id: projects.id }).from(projects)
-      .where(and(eq(projects.companyId, input.companyId), inArray(projects.id, projectIds)));
+    const authorizedProjects = prefetchedAuthorizedProjects ?? [];
     if (authorizedProjects.length !== projectIds.length) throw new Error("Plugin-provided Runner execution project unavailable");
   }
   // Provider identity comes from the lease. Editing the environment must never
@@ -477,7 +442,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     : operation.kind === "resume" ? [metadata.runnerTaskHarness, savedIdentity?.harness].find(value => typeof value === "string") as string | undefined
     : undefined;
   if (gatedHarness && driver.supportedAdapters) {
-    const adapter = agentHarnessName("paperclip_runner", ["codex", "opencode"].includes(gatedHarness)
+    const adapter = agentHarnessName("paperclip_runner", ["codex", "opencode", "openai_dot", "grok_bot", "muse"].includes(gatedHarness)
       ? { provider: gatedHarness } : { provider: "acpx", acpxAgent: gatedHarness });
     if (!pluginDriverSupportedAdapters(driver, worker.supportedMethods)?.includes(adapter)) {
       throw new Error("Plugin Runner harness is unavailable on this environment");
@@ -521,7 +486,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       } : {}),
     };
     const marked = await db.update(environmentLeases).set({
-      metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'runnerTaskAdmissionRejection' - 'remoteExecutionTermination') || ${JSON.stringify(dispatched)}::jsonb`,
+      metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'runnerTaskAdmissionRejection' - 'remoteExecutionTermination' - 'runnerTaskCompletedTaskId') || ${JSON.stringify(dispatched)}::jsonb`,
     }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, input.companyId),
       eq(environmentLeases.status, "active"), sql`coalesce(${environmentLeases.metadata}->>'runnerTaskRetiring', 'false') != 'true'`,
       requiredProjectAuthProof ? sql`${environmentLeases.metadata}->'runnerTaskProjectAuthValidation' = ${JSON.stringify(requiredProjectAuthProof)}::jsonb` : undefined,
@@ -532,7 +497,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
   if (warmAttachment && operation.kind === "prepare") {
     const i = operation.requirements.identity;
     const startup = context?.pluginSupported ? { contextId: context.id, deadlineAtMs: context.deadlineAtMs, runId: i.runId } : undefined;
-    const marked = await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
+    const marked = await db.update(environmentLeases).set({ metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'runnerTaskCompletedTaskId') || ${JSON.stringify({
       runnerTaskPriorIdentity: { runnerId: prior!.runnerInstanceId, leaseId: prior!.environmentLeaseId, runId: prior!.runId,
         sessionId: prior!.normalizedSessionId, turnId: prior!.turnId, itemId: prior!.itemId },
       runnerTaskIdentity: { runnerId: i.runnerInstanceId, leaseId: i.environmentLeaseId, runId: i.runId,
@@ -561,32 +526,41 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     const admissionRejection = metadata.runnerTaskAdmissionRejection as { taskId?: unknown } | undefined;
     const stoppedWithoutSession = !!run && metadata.runnerTaskExecutionStopped === true &&
       metadata.runnerTaskSessionRetained !== true && admissionRejection?.taskId !== taskId;
-    if (operation.kind === "describe" && (metadata.runnerTaskReused === true || stoppedWithoutSession)) {
-      const state = parseEnvironmentTaskResult({kind:"status"}, taskId, await callWorker("environmentTask", {
-        driverKey: metadata.driverKey, companyId: input.companyId, environmentId: environment?.id ?? null,
-        issueId: lease.issueId, config: driverConfig, taskId, runId: run?.id ?? null, agentId: run?.agentId ?? null,
-        projectIds, lease: {providerLeaseId: taskId, metadata}, operation:{kind:"status"},
-      }));
-      if (state.kind === "status" && state.executionStopped === true &&
-          (metadata.runnerTaskReused === true || state.sessionStateAvailable !== true)) {
-        await recordTaskStop(state);
-        await executeEnvironmentTask(db, workers, {...input, expectedTaskId:taskId, operation:{kind:"complete"}});
+    const stoppedPredecessorSession = !!run && metadata.runnerTaskExecutionStopped === true &&
+      typeof savedIdentity?.runId === "string" && savedIdentity.runId !== run.id &&
+      admissionRejection?.taskId !== taskId;
+    if (operation.kind === "describe" && (metadata.runnerTaskReused === true || stoppedWithoutSession || stoppedPredecessorSession)) {
+      const alreadyStoppedAndCompleted =
+        metadata.runnerTaskExecutionStopped === true &&
+        metadata.runnerTaskDispatched === false &&
+        metadata.runnerTaskCompletedTaskId === taskId &&
+        (metadata.runnerTaskReused === true || stoppedPredecessorSession || metadata.runnerTaskSessionRetained !== true);
+      const state = alreadyStoppedAndCompleted
+        ? null
+        : parseEnvironmentTaskResult({kind:"status"}, taskId, await callWorker("environmentTask", {
+            driverKey: metadata.driverKey, companyId: input.companyId, environmentId: environment?.id ?? null,
+            issueId: lease.issueId, config: driverConfig, taskId, runId: run?.id ?? null, agentId: run?.agentId ?? null,
+            projectIds, lease: {providerLeaseId: taskId, metadata}, operation:{kind:"status"},
+          }));
+      if (alreadyStoppedAndCompleted || (state?.kind === "status" && state.executionStopped === true &&
+          (metadata.runnerTaskReused === true || stoppedPredecessorSession || state.sessionStateAvailable !== true))) {
+        const sessionStateAvailable = alreadyStoppedAndCompleted
+          ? metadata.runnerTaskSessionRetained === true
+          : state!.kind === "status" && state!.sessionStateAvailable === true;
+        if (!alreadyStoppedAndCompleted && state?.kind === "status") {
+          await recordTaskStop(state);
+          await executeEnvironmentTask(db, workers, {...input, expectedTaskId:taskId, operation:{kind:"complete"}});
+        }
         // Preserve the predecessor's stop proof for checkpoint authorization.
-        if (typeof metadata.runnerTaskPreviousLeaseId === "string") await db.update(environmentLeases).set({
-          metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({runnerTaskExecutionStopped:true,
-            runnerTaskSessionRetained:state.sessionStateAvailable === true})}::jsonb`,
-        }).where(and(eq(environmentLeases.id, metadata.runnerTaskPreviousLeaseId), eq(environmentLeases.companyId, input.companyId)));
-        if (typeof savedIdentity?.runId === "string") await db.update(environmentLeases).set({
-          metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({runnerTaskExecutionStopped:true,
-            runnerTaskSessionRetained:state.sessionStateAvailable === true})}::jsonb`,
-        }).where(and(
-          eq(environmentLeases.companyId, input.companyId),
-          eq(environmentLeases.provider, lease.provider!),
-          eq(environmentLeases.providerLeaseId, taskId),
-          eq(environmentLeases.heartbeatRunId, savedIdentity.runId),
-          ne(environmentLeases.id, lease.id),
-          sql`${environmentLeases.metadata}->'runnerTaskIdentity'->>'runId' = ${savedIdentity.runId}`,
-        ));
+        await propagatePredecessorPluginTaskRetention(db, {
+          companyId: input.companyId,
+          leaseId: lease.id,
+          provider: lease.provider!,
+          taskId,
+          previousLeaseId: metadata.runnerTaskPreviousLeaseId,
+          savedIdentity,
+          sessionStateAvailable,
+        });
         const replacementDriverKey = metadata.driverKey;
         const creationWorker = context && driver.creationOperationVersion === 1
           ? workers.getWorker(plugin.id) : undefined;
@@ -636,7 +610,8 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
         });
         if (!fresh.providerLeaseId || fresh.providerLeaseId === taskId) throw new Error("Plugin replacement task identity unavailable");
         const {runnerTaskIdentity:_identity,runnerTaskPriorIdentity:_prior,runnerTaskCredentialHandoff:_handoff,
-          runnerTaskResumeFrom:_resume,runnerTaskPreviousLeaseId:_previous,remoteExecutionTermination:_stopped,...rest}=metadata;
+          runnerTaskResumeFrom:_resume,runnerTaskPreviousLeaseId:_previous,remoteExecutionTermination:_stopped,
+          runnerTaskCompletedTaskId:_completed,...rest}=metadata;
         const cleanRest = withoutReusableLeaseHandoff(withoutPortableTaskHandoff(rest)) ?? {};
         const replacementMetadata={...cleanRest,providerMetadata:fresh.metadata ?? {},runnerTaskReused:false,runnerTaskDispatched:false,
           runnerTaskExecutionStopped:false,runnerTaskSessionRetained:false};
@@ -675,6 +650,33 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
         return snapshot.credential;
       });
     }
+    if (operation.kind !== "describe") {
+      defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, taskId);
+    }
+    const describeCacheAgentId =
+      run?.agentId ?? (typeof metadata.agentId === "string" && metadata.agentId.length > 0 ? metadata.agentId : null);
+    const describeCacheKey =
+      operation.kind === "describe" &&
+      !freshWorkspace &&
+      metadata.portableTaskPredecessor === undefined &&
+      metadata.portableTaskPreviousLeaseId === undefined &&
+      metadata.portableTaskSuccessor === undefined &&
+      describeCacheAgentId &&
+      environment?.id
+        ? {
+            companyId: input.companyId,
+            agentId: describeCacheAgentId,
+            environmentId: environment.id,
+            providerLeaseId: taskId,
+            workerProcessToken: workers.getWorker(plugin.id)?.processToken ?? null,
+          }
+        : null;
+    if (describeCacheKey) {
+      const cachedDescribe = defaultPluginTaskDescribeCache.take(describeCacheKey);
+      if (cachedDescribe) {
+        return cachedDescribe;
+      }
+    }
     const executionContext = context?.pluginSupported && ["describe", "prepare", "check_project_auth", "connection"].includes(operation.kind) ? await context.projection({ pluginId: plugin.id,
       leaseId: lease.id, taskId, environmentId: environment!.id }, async () => {
       try {
@@ -700,7 +702,24 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       : executionContext ? Math.max(1, context!.deadlineAtMs - Date.now())
       : driver.sessionHandoffVersion === 1 && (ownership || operation.kind === "describe") ? 90_000
       : operation.kind === "prepare" ? 60_000 : 15_000;
-    const result = await callWorker("environmentTask", params, timeout).catch(error => {
+    const dispatch = async () => {
+      if (operation.kind === "prepare" && operation.requirements.runtimeContext && run
+          && (driver.runtimeSkillPackagesVersion || run.contextSnapshot?.deferredPluginSkills === true)) {
+        const deadline = Date.now() + timeout;
+        const { preparePluginAssets } = await import("./native-runtime/plugin-skill-delivery.js");
+        return preparePluginAssets(db, { companyId: input.companyId, runId: run.id, agentId: run.agentId },
+          taskId, operation, { version: driver.runtimeSkillPackagesVersion, deadline, cancellation: context?.signal },
+          (request, remaining) => {
+            context?.assertOpen();
+            if (!preparingProcess || workers.getWorker(plugin.id)?.processToken !== preparingProcess)
+              throw new Error("Plugin worker changed during task preparation");
+            return callWorker("environmentTask", { ...params, operation: request }, remaining);
+          });
+      }
+      return callWorker("environmentTask", params, timeout);
+    };
+    const result = await dispatch().catch(error => {
+      defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, taskId);
       // The plugin may have applied the saved claim before its reply was lost.
       // Keep the same operation ID; the RPC response below still needs validation.
       if (ownership && (!(error instanceof JsonRpcCallError) ||
@@ -773,6 +792,19 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     if ((parsed.kind === "status" || parsed.kind === "copilot_metadata") && parsed.executionStopped === true) {
       await recordTaskStop(parsed);
     }
+    if (operation.kind === "release" || operation.kind === "resume") {
+      await recordRetainedPluginTaskTransition(db, {
+        companyId: input.companyId,
+        lease,
+        runId: run?.id,
+        runStatus: run?.status,
+        taskId,
+        operationKind: operation.kind,
+        outcome: parsed.kind === "resume" ? parsed.outcome : undefined,
+        identity: operation.identity,
+        runner: operation.kind === "resume" ? operation.runner : undefined,
+      });
+    }
     if (operation.kind === "complete") {
       if (freshWorkspace && metadata.runnerTaskExecutionStopped === true)
         await releaseProviderRecoveryTransfers(input.companyId, freshWorkspace);
@@ -794,7 +826,10 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       await db.update(environmentLeases).set({
         metadata: sql`((case when ${environmentLeases.metadata}->>'runnerTaskPreparationStopped' = 'true'
           then coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'runnerTaskStartup'
-          else coalesce(${environmentLeases.metadata}, '{}'::jsonb) end) - 'runnerTaskCleanupDiagnostic') || '{"runnerTaskDispatched":false}'::jsonb`,
+          else coalesce(${environmentLeases.metadata}, '{}'::jsonb) end) - 'runnerTaskCleanupDiagnostic') || ${JSON.stringify({
+            runnerTaskDispatched: false,
+            runnerTaskCompletedTaskId: taskId,
+          })}::jsonb`,
       }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, input.companyId),
         eq(environmentLeases.providerLeaseId, taskId), sql`${environmentLeases.metadata}->>'runnerTaskExecutionStopped' = 'true'`));
     }
@@ -883,17 +918,11 @@ export async function settleDispatchedEnvironmentTask(db: Db, workers: PluginWor
       },
       "Plugin Runner task cleanup failed; retaining lease for cleanup",
     );
-    const message = "Plugin Runner termination is unconfirmed; the saved lease requires cleanup";
-    if (isRetryablePluginTaskCleanupReason(reason)) {
-      throw new PluginRunnerTaskCleanupPendingError({
-        message,
-        cleanupDiagnostic: cleanupDiagnostic as unknown as Record<string, unknown>,
-        ...(pluginTaskError ? { pluginTaskError: pluginTaskError as unknown as Record<string, unknown> } : {}),
-      });
-    }
-    throw Object.assign(new Error(message), {
-      cleanupDiagnostic,
-      ...(pluginTaskError ? { pluginTaskError } : {}),
+    throw pluginRunnerTaskCleanupError({
+      message: "Plugin Runner termination is unconfirmed; the saved lease requires cleanup",
+      reason,
+      cleanupDiagnostic: cleanupDiagnostic as unknown as Record<string, unknown>,
+      ...(pluginTaskError ? { pluginTaskError: pluginTaskError as unknown as Record<string, unknown> } : {}),
     });
   };
   if (current?.metadata?.runnerTaskDispatched !== true && !startup && !startupCleanup) {

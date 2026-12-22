@@ -1268,6 +1268,8 @@ type ReadAuthorizationSnapshot = {
   memo: Map<string, Promise<unknown>>;
   /** Whether a user row exists, read in the same request. */
   users?: Map<string, boolean>;
+  /** Active user membership in a company, read in the same request. */
+  responsibleUserMemberships?: Map<string, { companyId: string; membershipRole: string | null; status: string } | null>;
   /** A task privacy result evaluated in the caller's read; used only for the same task and privacy actor. */
   issuePrivacy?: { issueId: string; actorKey: string; readable: boolean };
 };
@@ -1322,13 +1324,19 @@ export type RetainedAuthorizationRows = {
   run?: { id: string; companyId: string; agentId: string; contextSnapshot: unknown };
   /** The responsible or authorizing user's id and whether its user row exists. */
   user?: { id: string; exists: boolean };
+  /** The responsible user's active membership row in the company, read in the same request. */
+  responsibleUserMembership?: {
+    companyId: string;
+    userId: string;
+    membership: { companyId: string; membershipRole: string | null; status: string } | null;
+  };
   /** The value of an `issueReadPrivacySelection` column read with `issue`. */
   issuePrivacy?: { selection: IssueReadPrivacySelection; readable: unknown };
 };
 
 /** An authorization service that uses rows the caller already read in this request. */
 export function authorizationServiceWithRetainedRows(db: Db | DbTransaction, retained: RetainedAuthorizationRows) {
-  const snapshot: ReadAuthorizationSnapshot = { issues: new Map(), projects: new Map(), agents: new Map(), runs: new Map(), memo: new Map(), users: new Map() };
+  const snapshot: ReadAuthorizationSnapshot = { issues: new Map(), projects: new Map(), agents: new Map(), runs: new Map(), memo: new Map(), users: new Map(), responsibleUserMemberships: new Map() };
   if (retained.agent) {
     const { id, companyId, role, status, reportsTo, permissions } = retained.agent;
     snapshot.agents.set(id, { id, companyId, role, status, reportsTo, permissions });
@@ -1351,6 +1359,12 @@ export function authorizationServiceWithRetainedRows(db: Db | DbTransaction, ret
       contextSnapshot: isPlainRecord(retained.run.contextSnapshot) ? retained.run.contextSnapshot : {} });
   }
   if (retained.user) snapshot.users!.set(retained.user.id, retained.user.exists);
+  if (retained.responsibleUserMembership) {
+    snapshot.responsibleUserMemberships!.set(
+      `${retained.responsibleUserMembership.companyId}:${retained.responsibleUserMembership.userId}`,
+      retained.responsibleUserMembership.membership,
+    );
+  }
   return createAuthorizationService(db, snapshot);
 }
 
@@ -1723,12 +1737,15 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
 
   async function loadResponsibleUserSnapshot(companyId: string, userId: string): Promise<ResponsibleUserSnapshot> {
     const retainedUser = readSnapshot?.users?.get(userId);
+    const membershipKey = `${companyId}:${userId}`;
+    const hasRetainedMembership = readSnapshot?.responsibleUserMemberships?.has(membershipKey) ?? false;
+    const retainedMembership = hasRetainedMembership ? readSnapshot!.responsibleUserMemberships!.get(membershipKey) ?? null : null;
     const [user, membershipRow] = await Promise.all([
       retainedUser !== undefined ? (retainedUser ? { id: userId } : null) : (supportsPreparedStatements(db)
         ? authorizationAuthUserStatement(db).execute({ userId })
         : db.select({ id: authUsers.id }).from(authUsers).where(eq(authUsers.id, userId))
       ).then((rows) => rows[0] ?? null),
-      getActiveMembership(companyId, "user", userId),
+      hasRetainedMembership ? retainedMembership : getActiveMembership(companyId, "user", userId),
     ]);
     const membership = membershipRow
       ? {
@@ -3987,8 +4004,12 @@ export async function executionWorkspaceReadSqlCondition(db: Db | DbTransaction,
 }
 
 /** An approval may contain task-derived payload; every linked task must be readable. */
-export async function approvalReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
-  const readable = await issueReadSqlCondition(db, actor);
+export async function approvalReadSqlCondition(
+  db: Db | DbTransaction,
+  actor: AuthorizationActor,
+  precomputedReadCondition?: SQL<boolean>,
+): Promise<SQL<boolean>> {
+  const readable = precomputedReadCondition ?? await issueReadSqlCondition(db, actor);
   return sql<boolean>`not exists (
     select 1 from (values (${approvals.payload}->>'issueId'), (${approvals.payload}->>'sourceIssueId')) claimed(id)
       where claimed.id is not null and not exists (

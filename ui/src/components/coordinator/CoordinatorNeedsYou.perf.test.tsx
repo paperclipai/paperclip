@@ -103,6 +103,7 @@ vi.mock("@/api/decisions", () => ({
   decisionsApi: { list: vi.fn(async () => []) },
 }));
 vi.mock("motion/react", () => ({
+  AnimatePresence: ({ children }: { children: ReactNode }) => children,
   LayoutGroup: ({ children }: { children: ReactNode }) => children,
   useReducedMotion: () => true,
   motion: {
@@ -466,7 +467,7 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
     const waitingTab = [...container.querySelectorAll<HTMLAnchorElement>('[aria-label="Inbox views"] a')].find((link) =>
       link.textContent?.startsWith("Waiting"),
     );
-    expect(waitingTab?.textContent).toBe("Waiting · 4");
+    expect(waitingTab?.querySelector('[data-slot="badge"]')?.textContent).toBe("4");
 
     now = 360;
     while (rafQueue.length > 0) {
@@ -506,7 +507,7 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
     const loadingWaitingTab = [...container.querySelectorAll<HTMLAnchorElement>('[aria-label="Inbox views"] a')].find((link) =>
       link.textContent?.startsWith("Waiting"),
     );
-    expect(loadingWaitingTab?.textContent).toBe("Waiting · 4");
+    expect(loadingWaitingTab?.querySelector('[data-slot="badge"]')?.textContent).toBe("4");
   });
 
   it("passes initialInteraction through ClassicWhatNeedsMe AttentionQueueRow with zero listInteractions calls and signals page content readiness", async () => {

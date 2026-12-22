@@ -67,32 +67,46 @@ export function useCoordinatorDecisionKeyboard({
   navigate,
 }: UseCoordinatorDecisionKeyboardOptions) {
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
-  const [lastArchivedItem, setLastArchivedItem] = useState<AttentionItem | null>(null);
+  const archivedUndoStackRef = useRef<AttentionItem[]>([]);
   const selectedIndexRef = useRef(-1);
   const scrollSelectionRef = useRef(false);
   const focusSelectionRef = useRef(false);
-  const undoInFlightRef = useRef(false);
   const resetGenerationRef = useRef(0);
+  const lastResetKeyRef = useRef(resetKey);
+  if (lastResetKeyRef.current !== resetKey) {
+    lastResetKeyRef.current = resetKey;
+    resetGenerationRef.current += 1;
+    archivedUndoStackRef.current = [];
+  }
 
   const isMac = useMemo(() => isMacPlatform(), []);
   const cmdHeld = useCommandKeyHeld(!historyOpen && selectedCardId !== null);
 
   useEffect(() => {
-    resetGenerationRef.current += 1;
     setSelectedCardId(null);
     selectedIndexRef.current = -1;
-    setLastArchivedItem(null);
-    undoInFlightRef.current = false;
   }, [resetKey]);
 
   const markCardArchived = useCallback((item: AttentionItem) => {
     if (!archivedView) {
-      setLastArchivedItem(item);
+      archivedUndoStackRef.current = [
+        ...archivedUndoStackRef.current.filter((entry) => entry.id !== item.id),
+        item,
+      ];
     }
   }, [archivedView]);
 
-  const markCardRestored = useCallback((item: AttentionItem) => {
-    setLastArchivedItem((current) => (current?.id === item.id ? null : current));
+  const markCardRestored = useCallback((item: AttentionItem): boolean => {
+    const current = archivedUndoStackRef.current;
+    if (!current.some((entry) => entry.id === item.id)) return false;
+    archivedUndoStackRef.current = current.filter((entry) => entry.id !== item.id);
+    return true;
+  }, []);
+
+  const selectRestoredCard = useCallback((cardId: string) => {
+    scrollSelectionRef.current = true;
+    focusSelectionRef.current = true;
+    setSelectedCardId(cardId);
   }, []);
 
   useEffect(() => {
@@ -141,7 +155,6 @@ export function useCoordinatorDecisionKeyboard({
     keyboardItems,
     selectedCardId,
     archivedView,
-    lastArchivedItem,
     closingItemId,
     reviewPanelOpen,
     panelVisible,
@@ -152,11 +165,12 @@ export function useCoordinatorDecisionKeyboard({
     showReview,
     closeReviewTab,
     navigate,
+    markCardArchived,
+    markCardRestored,
   });
   stateRef.current.keyboardItems = keyboardItems;
   stateRef.current.selectedCardId = selectedCardId;
   stateRef.current.archivedView = archivedView;
-  stateRef.current.lastArchivedItem = lastArchivedItem;
   stateRef.current.closingItemId = closingItemId;
   stateRef.current.reviewPanelOpen = reviewPanelOpen;
   stateRef.current.panelVisible = panelVisible;
@@ -167,6 +181,8 @@ export function useCoordinatorDecisionKeyboard({
   stateRef.current.showReview = showReview;
   stateRef.current.closeReviewTab = closeReviewTab;
   stateRef.current.navigate = navigate;
+  stateRef.current.markCardArchived = markCardArchived;
+  stateRef.current.markCardRestored = markCardRestored;
 
   useEffect(() => {
     if (historyOpen) return;
@@ -184,23 +200,21 @@ export function useCoordinatorDecisionKeyboard({
         hasOpenDialog: hasBlockingShortcutDialog(document),
         hasOpenPopoverOrMenu: hasOpenShortcutPopoverOrMenu(document),
         hasSelection: st.selectedCardId !== null,
-        hasUndoableArchive: st.lastArchivedItem !== null,
+        hasUndoableArchive: archivedUndoStackRef.current.length > 0,
       });
       if (action === "ignore") return;
 
       if (action === "undo_archive") {
-        if (!st.lastArchivedItem || undoInFlightRef.current) return;
+        const stack = archivedUndoStackRef.current;
+        const itemToRestore = stack[stack.length - 1];
+        if (!itemToRestore) return;
         event.preventDefault();
-        const itemToRestore = st.lastArchivedItem;
         const generation = resetGenerationRef.current;
-        undoInFlightRef.current = true;
-        void st.restoreCard(itemToRestore).then((restored) => {
-          if (restored && resetGenerationRef.current === generation) {
-            setLastArchivedItem((current) => (current?.id === itemToRestore.id ? null : current));
-          }
-        }).finally(() => {
-          if (resetGenerationRef.current === generation) {
-            undoInFlightRef.current = false;
+        const restorePromise = st.restoreCard(itemToRestore);
+        st.markCardRestored(itemToRestore);
+        void restorePromise.then((restored) => {
+          if (!restored && resetGenerationRef.current === generation) {
+            st.markCardArchived(itemToRestore);
           }
         });
         return;
@@ -344,5 +358,6 @@ export function useCoordinatorDecisionKeyboard({
     cmdHeld,
     markCardArchived,
     markCardRestored,
+    selectRestoredCard,
   };
 }

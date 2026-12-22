@@ -154,7 +154,6 @@ const MASKED_SURFACES: Array<{ file: string; content: string }> = [
   { file: "features/connections/ConnectionInstructions.tsx", content: "{connection.name}</Link>" },
   { file: "components/decision-models/DecisionHistory.tsx", content: "{row.connectionName ??" },
   { file: "components/IssueThreadInteractionCard.tsx", content: "<span className={ANALYTICS_MASK_CLASS}>{connectionName}</span>" },
-  { file: "components/ai-connections/AiConnectionField.tsx", content: "For you: ${pendingAccount" },
   { file: "components/ai-connections/AiConnectionField.tsx", content: "{compatiblePools.map(" },
   { file: "components/ai-connections/AiConnectionPoolConnector.tsx", content: "{account?.name ?? \"Connection unavailable\"}" },
   { file: "components/ai-connections/AiConnectionPoolConnector.tsx", content: "{account.name}</span>" },
