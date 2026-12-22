@@ -4666,7 +4666,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #attachmentOperation: Promise<void> | null = null;
   #earlyClaim: { runId: string; operation: Promise<void> } | null = null;
   #releaseEpisode: {
-    source: DurableRecoveryIdentity; confirmed: boolean; claimed?: boolean;
+    source: DurableRecoveryIdentity; confirmed: boolean; claimed?: boolean; adopted?: boolean;
     claimantRunId?: string; ticket?: string; ticketFlushed?: boolean; deadline?: number;
     parked?: { version: string; digest: string } | null;
   } | null = null;
@@ -6386,7 +6386,21 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       } finally { clearTimeout(timer); }
     }
     this.#turnStartAdmission?.resolve(false);
-    if (this.#releaseEpisode) {
+    const adoptedRunner = this.options.adoptExistingRunner;
+    // A release-parked runner that was claimed, authenticated, and completed
+    // adoption (e.g. remoteWarmRecovery with reuseProcess=false) is live and
+    // must suspend cleanly so checkpoint("settled") persists retained-session
+    // proof on the predecessor lease before fallback relaunch.
+    const claimedAdoptedRelease = Boolean(
+      this.#releaseEpisode?.adopted &&
+      this.#releaseEpisode.claimed &&
+      adoptedRunner !== undefined &&
+      this.#adoptedRunnerAuthenticated &&
+      this.#startupComplete &&
+      this.#failure === null &&
+      this.#core !== null,
+    );
+    if (this.#releaseEpisode && !claimedAdoptedRelease) {
       this.#quietReleasedRunner();
       try {
         if (!this.#controlPlaneCheckpoint) throw new Error("native_runner_released_cleanup_unavailable");
@@ -6397,7 +6411,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
       return;
     }
-    const adoptedRunner = this.options.adoptExistingRunner;
+    if (claimedAdoptedRelease) this.#releaseEpisode = null;
     // `settled` is a durable-state assertion, not merely the absence of a
     // process handle. Registration can install a remote checkpoint callback
     // before process launch; a synchronous launch failure must therefore stay
@@ -8386,7 +8400,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const source = this.options.releaseResume.releasedSource;
       if (!recoveryIdentityMatches(source, core.store.state.identity)) throw new Error("native_runner_released_source_mismatch");
       if (!this.#controlPlaneCheckpoint) throw new Error("native_runner_released_cleanup_unavailable");
-      this.#releaseEpisode = { source: structuredClone(source), confirmed: true,
+      this.#releaseEpisode = { source: structuredClone(source), confirmed: true, adopted: true,
         parked: this.options.releaseResume.releasedSourceRunner ? structuredClone(this.options.releaseResume.releasedSourceRunner) : null };
       await measureResumeStep("runner.resume.claim_released", () => this.#claimReleasedRunner(this.#authorityRunId() ?? ""));
       checkpointFlushedByClaim = true;
