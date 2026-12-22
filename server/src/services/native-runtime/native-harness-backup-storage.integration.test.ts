@@ -620,9 +620,6 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     } finally { unpack.mockRestore(); deadline.restore(); }
   });
 
-  // PAPERCLIP-BACKEND-65: an interrupted-start restore hit its 13-minute
-  // deadline while copying the unpacked tree into the backup root. The tree
-  // is unpacked beside `current` so publication is one rename, not a copy.
   it("unpacks a restored backup in the backup root and publishes it without copying the tree", async () => {
     const f = await fixture(); await persistNativeHarnessBackup(f);
     const replacement = join(environment.current.runtimeRoot, randomUUID(), "failover-backups");
