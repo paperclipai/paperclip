@@ -58,10 +58,15 @@ and review its documents and files in the task thread. The Bot can initiate a
 new task from its Grok conversation through the admitted work-session tools.
 The originating conversation checks the same request while admission is queued.
 Neither immediate nor delayed Bot-initiated admission sends that assignment back
-through the routine. Keep the request ID and arguments stable. When
-`paperclip_grok_request_turn` or `paperclip_grok_request_work` returns an
-assignment ID, read that assignment and accept it if offered. Retry the same
-request while its status is `requested` and the assignment is absent. A terminal
+through the routine. Keep the request ID and arguments stable. Set
+`includeAssignment: true` on `paperclip_grok_request_turn` or
+`paperclip_grok_request_work` to get the current `offer` with the admission
+receipt. Use that offer directly. If only an assignment ID is available,
+read it with `paperclip_grok_read`. Accept offered work separately with
+`paperclip_grok_accept`. Never accept the same work twice.
+
+If `offerAvailable` is false, stop and check the original run. Otherwise retry
+the same request while its status is `requested` and the assignment is absent. A terminal
 `admission_completed` or `admission_failed` receipt ends the wait. Human-assigned
 work and continuations after an answered question use their normal assignment
 wakes.
