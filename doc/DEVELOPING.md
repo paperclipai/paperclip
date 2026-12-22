@@ -197,6 +197,27 @@ or follow the link to inspect the commit on GitHub.
 Opening the menu refreshes `/api/health` so the label reflects recent deploys.
 The label is hidden on other hosts and when commit metadata is unavailable.
 
+## Install From a Git Ref
+
+Use the managed git installer to build and install a branch, tag, or commit:
+
+```sh
+pnpm paperclipai install --repo <owner>/<repo> --ref <ref> --yes
+```
+
+This requires the development prerequisites, including Corepack and the native
+build toolchain. `--yes` explicitly consents to executing the selected repository's
+dependency and build scripts. Use a full commit SHA to pin the installation.
+
+The git packaging path runs bundled packages' `prepack` hooks in the source
+checkout before staging their publish files, including the server's UI assets.
+It also stages the release runtime skills and the CLI's bundled dependencies,
+then packs the prepared files without rerunning source-only lifecycle scripts.
+Workspace references use each dependency's own version, including independently
+versioned packages such as the plugin SDK.
+Installer subprocesses also mask group/world write permissions so runtime binary
+verification remains safe even when the calling shell uses a permissive umask.
+
 ## One-Command Local Run
 
 For a first-time local install, you can bootstrap and run in one command:
