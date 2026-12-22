@@ -429,14 +429,31 @@ ARG USER_UID=1000
 ARG USER_GID=1000
 WORKDIR /app
 COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /app/node_modules /app/node_modules
-COPY --link --chown=${USER_UID}:${USER_GID} --from=build /app/server/provider-assets /app/server/provider-assets
-COPY --link --chown=${USER_UID}:${USER_GID} --exclude=node_modules --exclude=**/node_modules --exclude=server/provider-assets --from=build /app /app
 COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /package-modules/ /app/
+ARG PAPERCLIP_BUILD_COMMIT=""
+# Pre-materialize the cached ~900 MB prod-deps layers at T=0 in parallel with
+# the `build` stage (~96s) instead of waiting until `build` finishes and
+# stalling the post-build critical path by ~28s.
+RUN --mount=type=tmpfs,target=/tmp \
+  test -d /app/node_modules && printf '%s\n' "${PAPERCLIP_BUILD_COMMIT}" > /tmp/paperclip-verify-commit
+COPY --link --chown=${USER_UID}:${USER_GID} --exclude=node_modules --exclude=**/node_modules --exclude=server/provider-assets --from=build /app /app
 COPY --link --chown=${USER_UID}:${USER_GID} --from=build /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
-RUN node --input-type=module -e 'const { resolveBundledPluginRuntimeLoader } = await import("/app/server/dist/services/bundled-plugin-runtime.js"); resolveBundledPluginRuntimeLoader();'
-RUN cd /app && sh -c "$(node -p 'require("/app/package.json").scripts.paperclipai') --version"
-RUN dangling="$(find /app -xtype l -print | head -n 20)"; \
-  if [ -n "$dangling" ]; then echo "ERROR: dangling links in /app:" >&2; echo "$dangling" >&2; exit 1; fi
+# Managed plugin workers start with tsx's loader from server/node_modules
+# (server/src/services/bundled-plugin-runtime.ts), `pnpm paperclipai ...` runs
+# the CLI source through that same tsx, and dangling links break module
+# resolution and Cloud package qualification. Run all three checks in a single
+# container invocation before writing `/out/paperclip-runner-build-inputs.json`.
+RUN --mount=type=tmpfs,target=/tmp \
+  set -eu; \
+  ( \
+    find /app -xtype l -print > /tmp/paperclip-dangling-links; \
+    if [ -s /tmp/paperclip-dangling-links ]; then echo "ERROR: dangling links in /app:" >&2; head -n 20 /tmp/paperclip-dangling-links >&2; exit 1; fi \
+  ) & \
+  links_pid=$!; \
+  node --input-type=module -e 'const { createRequire } = await import("node:module"); const { spawnSync } = await import("node:child_process"); const { resolveBundledPluginRuntimeLoader } = await import("/app/server/dist/services/bundled-plugin-runtime.js"); resolveBundledPluginRuntimeLoader(); const require = createRequire(import.meta.url); const cmd = `${require("/app/package.json").scripts.paperclipai} --version`; const res = spawnSync("sh", ["-c", cmd], { cwd: "/app", stdio: "inherit" }); if (res.error) throw res.error; if (res.status !== 0) process.exit(res.status ?? 1);'; \
+  wait "$links_pid"; \
+  mkdir -p /out; \
+  cp -p /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json /out/paperclip-runner-build-inputs.json
 
 FROM base AS macos-runner-runtime-install
 WORKDIR /app
@@ -509,7 +526,7 @@ COPY --link --chown=0:0 --from=macos-runner-runtime-install /opt/paperclip-runne
 COPY --link --chown=${USER_UID}:${USER_GID} --from=build /app/server/provider-assets /app/server/provider-assets
 COPY --link --chown=${USER_UID}:${USER_GID} --exclude=node_modules --exclude=**/node_modules --exclude=server/provider-assets --from=build /app /app
 COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /package-modules/ /app/
-COPY --link --chown=${USER_UID}:${USER_GID} --from=production-app-verify /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
+COPY --link --chown=${USER_UID}:${USER_GID} --from=production-app-verify /out/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
 
 ARG PAPERCLIP_BUILD_COMMIT=""
 ARG PAPERCLIP_BUILD_VERSION=""
