@@ -457,7 +457,6 @@ for (const classic of [false, true]) {
     request,
   }) => {
     const fixture = await setup(page, request, classic);
-    // The temporary textarea has the same accessible name as the rich editor.
     await expect(fixture.editor).toHaveAttribute("contenteditable", "true");
     const draft = "One text-only save interrupted by reload.";
     await fixture.editor.fill(draft);

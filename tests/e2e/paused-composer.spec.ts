@@ -120,7 +120,6 @@ for (const classic of [false, true]) {
       } }));
       await page.goto(`/${company.issuePrefix}/issues/${task.identifier}`);
       const editor = (classic ? page.getByTestId("issue-chat-composer") : page).getByRole("textbox", { name: "editable markdown" });
-      // The temporary textarea has the same accessible name as the rich editor.
       await expect(editor).toHaveAttribute("contenteditable", "true");
       const draft = "Keep this draft until I resume.";
       await editor.fill(draft);

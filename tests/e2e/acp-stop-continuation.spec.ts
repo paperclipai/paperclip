@@ -43,7 +43,6 @@ for (const { unfinishedWrite, stopResponse, sendSavedQueue = false } of [
       expect(active).toBeTruthy();
       await page.goto(`/${company.issuePrefix}/issues/${issue.identifier}`);
       const editor = page.getByRole("textbox", { name: "editable markdown" });
-      // The temporary textarea has the same accessible name as the rich editor.
       await expect(editor).toHaveAttribute("contenteditable", "true");
       const draft = "List my recent Drive files.";
       await editor.fill(draft);
