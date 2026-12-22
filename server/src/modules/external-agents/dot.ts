@@ -467,9 +467,8 @@ function createBroker(db: Db) {
       const directChatReply = !fromBotConversation && await isDirectOperatorChatMessage(db, binding, issue, run);
       const wake = run?.contextSnapshot?.paperclipWake as { externalChatProvider?: string; fallbackFetchNeeded?: boolean } | undefined;
       const tools = assignment.projection.tools;
-      // The Runner catalog stays stable across turns. Hide the reader from Grok's
-      // view only when a prerequisite for a server-bound external wake is absent.
-      const grokTools = grok && Array.isArray(tools) && (!wake?.externalChatProvider || wake.fallbackFetchNeeded !== true)
+      const mayNeedWakeReader = Boolean(wake?.externalChatProvider) && wake?.fallbackFetchNeeded === true;
+      const grokTools = grok && Array.isArray(tools) && !mayNeedWakeReader
         ? { tools: tools.filter(tool => tool.operationId !== READ_CURRENT_WAKE_COMMENTS_TOOL_NAME) }
         : {};
       const ordinaryGrokTask = grok && issue?.workMode === "standard" && run?.invocationSource === "assignment" &&
