@@ -15,6 +15,7 @@ import {
   projects,
   userAttentionScores,
   userDecisionBehaviorEvents,
+  userDecisionProfileRuns,
   userDecisionProfiles,
   type Db,
 } from "@paperclipai/db";
@@ -27,6 +28,7 @@ import {
   type AttentionPrioritizationMeta,
   type AttentionPriorityScore,
   type AttentionSourceKind,
+  type DecisionPrioritizationRunEntry,
   type DecisionRequest,
 } from "@paperclipai/shared";
 import { withOperationAccountingTransaction } from "./accounting-transaction.js";
@@ -507,7 +509,9 @@ export function decisionPrioritizationService(
       meta: {
         ...state,
         profileSource:
-          profile?.profileSource === "llm" || profile?.profileSource === "fallback"
+          profile?.profileSource === "llm" ||
+          profile?.profileSource === "fallback" ||
+          profile?.profileSource === "manual"
             ? profile.profileSource
             : null,
         profileUpdatedAt: profile?.distilledAt ? profile.distilledAt.toISOString() : null,
@@ -1136,7 +1140,7 @@ export function decisionPrioritizationService(
     userId: string,
     prompt: string,
     signal?: AbortSignal,
-  ): Promise<string | null> {
+  ): Promise<{ text: string | null; invocationId: string | null; errorCode: string | null } | null> {
     const [[fastConfig], [dmConfig]] = await Promise.all([
       db
         .select()
@@ -1377,7 +1381,190 @@ export function decisionPrioritizationService(
       await queueBudgetEvaluation(tx, { companyId, agentId: null, projectId: null });
     });
 
-    return outcome.text ? outcome.text.trim() : null;
+    return {
+      text: outcome.text ? outcome.text.trim() : null,
+      invocationId,
+      errorCode: outcome.errorCode ?? null,
+    };
+  }
+
+  async function persistDistilledProfile(input: {
+    companyId: string;
+    userId: string;
+    existing: typeof userDecisionProfiles.$inferSelect | undefined;
+    profileText: string;
+    profileSource: "llm" | "fallback";
+    trigger: "scheduled" | "manual";
+    actionCount: number;
+    decisionInvocationId: string | null;
+    errorCode: string | null;
+    completedAt: Date;
+  }): Promise<{ runId: string; profileVersion: number }> {
+    const nextVersion = input.existing ? input.existing.profileVersion + 1 : 1;
+    if (input.existing) {
+      await db
+        .update(userDecisionProfiles)
+        .set({
+          profileText: input.profileText,
+          profileSource: input.profileSource,
+          profileVersion: nextVersion,
+          sourceActionCount: input.existing.sourceActionCount + input.actionCount,
+          distilledAt: input.completedAt,
+          updatedAt: input.completedAt,
+        })
+        .where(
+          and(
+            eq(userDecisionProfiles.id, input.existing.id),
+            eq(userDecisionProfiles.profileVersion, input.existing.profileVersion),
+          ),
+        );
+    } else {
+      await db
+        .insert(userDecisionProfiles)
+        .values({
+          companyId: input.companyId,
+          userId: input.userId,
+          profileText: input.profileText,
+          profileSource: input.profileSource,
+          profileVersion: nextVersion,
+          sourceActionCount: input.actionCount,
+          distilledAt: input.completedAt,
+        })
+        .onConflictDoNothing({
+          target: [userDecisionProfiles.companyId, userDecisionProfiles.userId],
+        });
+    }
+
+    const runId = randomUUID();
+    await db.insert(userDecisionProfileRuns).values({
+      id: runId,
+      companyId: input.companyId,
+      userId: input.userId,
+      profileVersion: nextVersion,
+      trigger: input.trigger,
+      status: input.profileSource === "llm" ? "succeeded" : "fallback",
+      source: input.profileSource,
+      previousProfileText: input.existing?.profileText ?? null,
+      profileText: input.profileText,
+      actionCount: input.actionCount,
+      decisionInvocationId: input.decisionInvocationId,
+      errorCode: input.errorCode,
+      createdAt: input.completedAt,
+    });
+    return { runId, profileVersion: nextVersion };
+  }
+
+  /**
+   * Manually trigger a profile distillation run for a single user from the
+   * /decisions prioritization modal. Respects company daily LLM caps and
+   * falls back to the deterministic SQL digest when the LLM is unavailable.
+   */
+  async function runUserProfileDistillationNow(
+    companyId: string,
+    userId: string,
+    signal?: AbortSignal,
+  ): Promise<DecisionPrioritizationRunEntry> {
+    const state = await status(companyId);
+    if (!state.experimentalEnabled || !state.decisionModelReady) {
+      throw Object.assign(
+        new Error(
+          !state.experimentalEnabled
+            ? "Decision prioritization is not enabled"
+            : "Decision Model background runs are not enabled",
+        ),
+        { status: 409 },
+      );
+    }
+
+    const now = nowFn();
+    const windowStart = new Date(now.getTime() - DISTILL_WINDOW_MS);
+    const [existing] = await db
+      .select()
+      .from(userDecisionProfiles)
+      .where(
+        and(
+          eq(userDecisionProfiles.companyId, companyId),
+          eq(userDecisionProfiles.userId, userId),
+        ),
+      );
+
+    const cutoff = existing?.resetAt && existing.resetAt > windowStart ? existing.resetAt : windowStart;
+    const events = await db
+      .select({
+        action: userDecisionBehaviorEvents.action,
+        cardType: userDecisionBehaviorEvents.cardType,
+        title: userDecisionBehaviorEvents.title,
+        projectName: userDecisionBehaviorEvents.projectName,
+        requesterLabel: userDecisionBehaviorEvents.requesterLabel,
+        skippedAboveCount: userDecisionBehaviorEvents.skippedAboveCount,
+        latencySeconds: userDecisionBehaviorEvents.latencySeconds,
+      })
+      .from(userDecisionBehaviorEvents)
+      .where(
+        and(
+          eq(userDecisionBehaviorEvents.companyId, companyId),
+          eq(userDecisionBehaviorEvents.userId, userId),
+          gte(userDecisionBehaviorEvents.createdAt, cutoff),
+        ),
+      )
+      .orderBy(desc(userDecisionBehaviorEvents.createdAt))
+      .limit(DISTILL_MAX_EVENTS);
+
+    const distillCooldownCutoff = new Date(now.getTime() - DISTILL_INTERVAL_MS);
+    const [{ count: companyDailyCount }] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(decisionInvocations)
+      .where(
+        and(
+          eq(decisionInvocations.companyId, companyId),
+          eq(decisionInvocations.feature, attentionProfileDistillationFeature.id),
+          gte(decisionInvocations.startedAt, distillCooldownCutoff),
+        ),
+      );
+
+    const llmAllowed = (companyDailyCount ?? 0) < MAX_COMPANY_DISTILLATIONS_PER_DAY && events.length > 0;
+    const prompt = formatEventsForDistillationPrompt(existing?.profileText?.trim() || null, events);
+    const llmResult = llmAllowed
+      ? await tryDistillWithSmallLlm(companyId, userId, prompt, signal)
+      : null;
+
+    const profileText =
+      llmResult?.text ??
+      (events.length > 0
+        ? buildDeterministicProfileDigest(events)
+        : existing?.profileText ?? "");
+    const profileSource: "llm" | "fallback" = llmResult?.text ? "llm" : "fallback";
+    const completedAt = nowFn();
+
+    const { runId, profileVersion } = await persistDistilledProfile({
+      companyId,
+      userId,
+      existing,
+      profileText,
+      profileSource,
+      trigger: "manual",
+      actionCount: events.length,
+      decisionInvocationId: llmResult?.invocationId ?? null,
+      errorCode: llmResult?.errorCode ?? null,
+      completedAt,
+    });
+
+    return {
+      id: runId,
+      kind: "mining",
+      status: profileSource === "llm" ? "succeeded" : "fallback",
+      title: `Profile mining · v${profileVersion}`,
+      createdAt: completedAt.toISOString(),
+      decisionInvocationId: llmResult?.invocationId ?? null,
+      profileVersion,
+      previousProfileText: existing?.profileText ?? null,
+      profileText,
+      issueId: null,
+      issueIdentifier: null,
+      priorityScore: null,
+      quickUnblockProb: null,
+      errorCode: llmResult?.errorCode ?? null,
+    };
   }
 
   /**
@@ -1548,49 +1735,28 @@ export function decisionPrioritizationService(
         existing?.profileText?.trim() || null,
         events,
       );
-      const llmText = llmAllowed
+      const llmResult = llmAllowed
         ? await tryDistillWithSmallLlm(pair.companyId, pair.userId, prompt, signal)
         : null;
       if (llmAllowed) {
         dailyDistillCountByCompany.set(pair.companyId, companyDailyCount + 1);
       }
-      const profileText = llmText ?? buildDeterministicProfileDigest(events);
-      const profileSource: "llm" | "fallback" = llmText ? "llm" : "fallback";
+      const profileText = llmResult?.text ?? buildDeterministicProfileDigest(events);
+      const profileSource: "llm" | "fallback" = llmResult?.text ? "llm" : "fallback";
       const completedAt = nowFn();
 
-      if (existing) {
-        await db
-          .update(userDecisionProfiles)
-          .set({
-            profileText,
-            profileSource,
-            profileVersion: existing.profileVersion + 1,
-            sourceActionCount: existing.sourceActionCount + (newActions ?? 0),
-            distilledAt: completedAt,
-            updatedAt: completedAt,
-          })
-          .where(
-            and(
-              eq(userDecisionProfiles.id, existing.id),
-              eq(userDecisionProfiles.profileVersion, existing.profileVersion),
-            ),
-          );
-      } else {
-        await db
-          .insert(userDecisionProfiles)
-          .values({
-            companyId: pair.companyId,
-            userId: pair.userId,
-            profileText,
-            profileSource,
-            profileVersion: 1,
-            sourceActionCount: newActions ?? 0,
-            distilledAt: completedAt,
-          })
-          .onConflictDoNothing({
-            target: [userDecisionProfiles.companyId, userDecisionProfiles.userId],
-          });
-      }
+      await persistDistilledProfile({
+        companyId: pair.companyId,
+        userId: pair.userId,
+        existing,
+        profileText,
+        profileSource,
+        trigger: "scheduled",
+        actionCount: newActions ?? 0,
+        decisionInvocationId: llmResult?.invocationId ?? null,
+        errorCode: llmResult?.errorCode ?? null,
+        completedAt,
+      });
 
       distilled += 1;
     }
@@ -1609,6 +1775,7 @@ export function decisionPrioritizationService(
     resetUserProfile,
     processPendingScores,
     distillDueProfiles,
+    runUserProfileDistillationNow,
   };
 }
 

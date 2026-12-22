@@ -1551,6 +1551,10 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/companies/{companyId}/attention/summary",
   "GET /api/companies/{companyId}/attention/tasks",
   "POST /api/companies/{companyId}/attention/prioritization/reset",
+  "GET /api/companies/{companyId}/attention/prioritization/guidance",
+  "PUT /api/companies/{companyId}/attention/prioritization/guidance",
+  "GET /api/companies/{companyId}/attention/prioritization/runs",
+  "POST /api/companies/{companyId}/attention/prioritization/runs",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/claim",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/close",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/transfer",
@@ -7117,6 +7121,75 @@ registry.registerPath({
     200: r.ok(z.object({ ok: z.literal(true) })),
     401: r.unauthorized,
     403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/attention/prioritization/guidance",
+  tags: ["inbox"],
+  summary: "Get the requesting user's learned /decisions prioritization guidance",
+  description:
+    "Requires a board user with company access. Returns prioritization availability status and the requesting user's current learned/edited guidance text.",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/attention/prioritization/guidance",
+  tags: ["inbox"],
+  summary: "Update the requesting user's /decisions prioritization guidance",
+  description:
+    "Requires a board user with company access. Saves edited prioritization guidance for the requesting user in this company and writes an activity log entry.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: { content: { "application/json": { schema: z.object({ profileText: z.string().max(16000) }) } } },
+  },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/attention/prioritization/runs",
+  tags: ["inbox"],
+  summary: "List the requesting user's /decisions profile mining and card scoring runs",
+  description:
+    "Requires a board user with company access. Returns merged profile mining and card scoring runs scoped to the requesting user in this company, newest first.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: z.object({ limit: z.coerce.number().int().min(1).max(100).optional() }),
+  },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/attention/prioritization/runs",
+  tags: ["inbox"],
+  summary: "Trigger an immediate /decisions profile mining run for the requesting user",
+  description:
+    "Requires a board user with company access. Runs profile distillation immediately for the requesting user, records the run history entry, and writes an activity log entry.",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: {
+    201: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    409: r.conflict,
   },
 });
 

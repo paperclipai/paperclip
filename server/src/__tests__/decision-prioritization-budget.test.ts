@@ -16,6 +16,7 @@ import {
   decisionInvocations,
   userAttentionScores,
   userDecisionBehaviorEvents,
+  userDecisionProfileRuns,
   userDecisionProfiles,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
@@ -26,6 +27,7 @@ import {
   attentionUserPriorityFeature,
   decisionPrioritizationService,
 } from "../services/decision-prioritization.js";
+import { decisionPrioritizationGuidanceService } from "../services/decision-prioritization-guidance.js";
 import {
   fastResponseReceipt,
   type FastResponseOutcome,
@@ -583,5 +585,104 @@ describe("decision-prioritization budget reservation & security", () => {
     } finally {
       unsubscribe();
     }
+  });
+
+  it("persists manual guidance edits, records profile mining run history with diffs, and lists merged user-scoped runs", async () => {
+    const { companyId } = await setupCompanyFixture();
+    const guidanceSvc = decisionPrioritizationGuidanceService(db);
+    const prioritizationSvc = decisionPrioritizationService(db, {
+      textProvider: vi.fn().mockResolvedValue({
+        text: "- Prioritize production deploys\n- Defer routine copy edits",
+        receipt: fastResponseReceipt({ inputTokens: 120, outputTokens: 28 }),
+      } as FastResponseOutcome),
+    });
+
+    // Manual guidance save creates v1 with profileSource = "manual"
+    const initial = await guidanceSvc.getGuidance(companyId, "alice");
+    expect(initial.profileText).toBe("");
+    expect(initial.profileVersion).toBe(0);
+
+    const saved = await guidanceSvc.updateGuidance(
+      companyId,
+      "alice",
+      "- Always surface billing blockers first",
+    );
+    expect(saved.profileText).toBe("- Always surface billing blockers first");
+    expect(saved.profileSource).toBe("manual");
+    expect(saved.profileVersion).toBe(1);
+
+    // Other users in the same company stay isolated
+    const bobGuidance = await guidanceSvc.getGuidance(companyId, "bob");
+    expect(bobGuidance.profileText).toBe("");
+    expect(bobGuidance.profileVersion).toBe(0);
+
+    // Seed a behavior event and trigger manual distillation
+    await db.insert(userDecisionBehaviorEvents).values({
+      companyId,
+      userId: "alice",
+      sourceKind: "approval",
+      sourceId: randomUUID(),
+      action: "resolve",
+      cardType: "approval",
+      title: "Approve production deploy",
+      projectName: "Cloud Infra",
+      requesterLabel: "InfraBot",
+      skippedAboveCount: 3,
+      latencySeconds: 15,
+    });
+
+    const miningRun = await prioritizationSvc.runUserProfileDistillationNow(companyId, "alice");
+    expect(miningRun.kind).toBe("mining");
+    expect(miningRun.profileVersion).toBe(2);
+    expect(miningRun.previousProfileText).toBe("- Always surface billing blockers first");
+    expect(miningRun.profileText).toContain("Prioritize production deploys");
+
+    // Verify row persisted in user_decision_profile_runs
+    const storedRuns = await db
+      .select()
+      .from(userDecisionProfileRuns)
+      .where(eq(userDecisionProfileRuns.companyId, companyId));
+    expect(storedRuns).toHaveLength(1);
+    expect(storedRuns[0]?.previousProfileText).toBe("- Always surface billing blockers first");
+
+    // Seed a scoring row and verify listRuns merges mining + scoring for alice only
+    await db.insert(userAttentionScores).values([
+      {
+        companyId,
+        userId: "alice",
+        sourceKind: "approval",
+        sourceId: randomUUID(),
+        changeFingerprint: "fp-alice-1",
+        status: "scored",
+        priorityScore: 92,
+        quickUnblockProb: 0.85,
+        profileVersion: 2,
+        cardSnapshot: { title: "Approve staging pool bump" },
+        scoredAt: new Date(Date.now() - 5_000),
+      },
+      {
+        companyId,
+        userId: "bob",
+        sourceKind: "approval",
+        sourceId: randomUUID(),
+        changeFingerprint: "fp-bob-1",
+        status: "scored",
+        priorityScore: 50,
+        quickUnblockProb: 0.5,
+        profileVersion: 1,
+        cardSnapshot: { title: "Bob private card" },
+        scoredAt: new Date(),
+      },
+    ]);
+
+    const aliceRuns = await guidanceSvc.listRuns(companyId, "alice");
+    expect(aliceRuns).toHaveLength(2);
+    expect(aliceRuns.map((r) => r.kind)).toEqual(["mining", "scoring"]);
+    expect(aliceRuns[1]?.title).toBe("Approve staging pool bump");
+    expect(aliceRuns[1]?.priorityScore).toBe(92);
+
+    const bobRuns = await guidanceSvc.listRuns(companyId, "bob");
+    expect(bobRuns).toHaveLength(1);
+    expect(bobRuns[0]?.title).toBe("Bob private card");
   });
 });

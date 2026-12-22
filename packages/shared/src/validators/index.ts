@@ -735,8 +735,10 @@ export {
 export {
   attentionCloseSchema,
   attentionTransferSchema,
+  updateDecisionPrioritizationGuidanceSchema,
   type AttentionClose,
   type AttentionTransfer,
+  type UpdateDecisionPrioritizationGuidance,
 } from "./attention.js";
 
 export {

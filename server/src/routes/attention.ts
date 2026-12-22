@@ -7,6 +7,7 @@ import {
   DECISION_HISTORY_SCOPES,
   attentionCloseSchema,
   attentionTransferSchema,
+  updateDecisionPrioritizationGuidanceSchema,
   type AttentionCloseResult,
   type AttentionFeedView,
   type AttentionSortMode,
@@ -24,6 +25,7 @@ import {
 } from "../services/attention-receipts.js";
 import { decisionHistoryService } from "../services/decision-history.js";
 import { decisionPrioritizationService } from "../services/decision-prioritization.js";
+import { decisionPrioritizationGuidanceService } from "../services/decision-prioritization-guidance.js";
 import { decisionService, type DecisionServiceOptions } from "../services/decisions.js";
 import { createDecisionWakeOriginAgent } from "../services/decision-wakeup.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -51,6 +53,7 @@ export function attentionRoutes(
   const router = Router();
   const svc = attentionService(db);
   const prioritization = decisionPrioritizationService(db);
+  const prioritizationGuidance = decisionPrioritizationGuidanceService(db);
   const recordBehaviorSafe = (input: Parameters<typeof prioritization.recordBehaviorForCard>[0]) => {
     void prioritization.recordBehaviorForCard(input).catch(() => {
       // Implicit learning signals must never break user decision actions.
@@ -238,6 +241,102 @@ export function attentionRoutes(
       details: { userId },
     });
     res.json({ ok: true });
+  });
+
+  router.get("/companies/:companyId/attention/prioritization/guidance", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    assertBoard(req);
+    const userId = req.actor.userId;
+    if (!userId) {
+      res.status(403).json({ error: "User context required" });
+      return;
+    }
+    res.json(await prioritizationGuidance.getGuidance(companyId, userId));
+  });
+
+  router.put(
+    "/companies/:companyId/attention/prioritization/guidance",
+    validate(updateDecisionPrioritizationGuidanceSchema),
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      assertCompanyAccess(req, companyId);
+      assertBoard(req);
+      const userId = req.actor.userId;
+      if (!userId) {
+        res.status(403).json({ error: "User context required" });
+        return;
+      }
+      const updated = await prioritizationGuidance.updateGuidance(
+        companyId,
+        userId,
+        req.body.profileText,
+      );
+      const actor = getActorInfo(req);
+      await logActivity(db, {
+        companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        action: "attention.prioritization_guidance_updated",
+        entityType: "company",
+        entityId: companyId,
+        details: { userId, profileVersion: updated.profileVersion },
+      });
+      res.json(updated);
+    },
+  );
+
+  router.get("/companies/:companyId/attention/prioritization/runs", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    assertBoard(req);
+    const userId = req.actor.userId;
+    if (!userId) {
+      res.status(403).json({ error: "User context required" });
+      return;
+    }
+    const parsed = z
+      .object({ limit: z.coerce.number().int().min(1).max(100).optional() })
+      .strict()
+      .safeParse(req.query);
+    if (!parsed.success) throw badRequest("Invalid runs query");
+    res.json(await prioritizationGuidance.listRuns(companyId, userId, parsed.data.limit));
+  });
+
+  router.post("/companies/:companyId/attention/prioritization/runs", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    assertBoard(req);
+    const userId = req.actor.userId;
+    if (!userId) {
+      res.status(403).json({ error: "User context required" });
+      return;
+    }
+    try {
+      const run = await prioritization.runUserProfileDistillationNow(companyId, userId);
+      const actor = getActorInfo(req);
+      await logActivity(db, {
+        companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        action: "attention.prioritization_run_triggered",
+        entityType: "company",
+        entityId: companyId,
+        details: { userId, runId: run.id, profileVersion: run.profileVersion },
+      });
+      res.status(201).json(run);
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status === 409) {
+        res.status(409).json({ error: (err as Error).message });
+        return;
+      }
+      throw err;
+    }
   });
 
   // Claim an Unassigned card (PAP-749 plan §1, Rule 3): the claimer becomes the
