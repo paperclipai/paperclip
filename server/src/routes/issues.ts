@@ -9303,17 +9303,69 @@ export function issueRoutes(
       }
       if (projectsNeedingRedactionCheck.size > 0) {
         const actorInfo = getActorInfo(req);
-        const entries = await Promise.all(
-          [...projectsNeedingRedactionCheck.entries()].map(async ([projectKey, projectId]) => {
-            const redact = await shouldRedactLowTrustForHeartbeatContext(
-              { id: readableIssues[0]!.id, companyId, projectId },
-              actorInfo,
-            );
-            return [projectKey, redact] as const;
-          }),
+        const actorAgentId = actorInfo.agentId;
+        const actorRunId = actorInfo.runId ?? null;
+        const distinctProjectIds = [...projectsNeedingRedactionCheck.values()].filter(
+          (projectId): projectId is string => typeof projectId === "string" && projectId.length > 0,
         );
-        for (const [projectKey, redact] of entries) {
-          redactLowTrustByProjectKey.set(projectKey, redact);
+        const [agentRow, runRow, projectRows] = await Promise.all([
+          actorAgentId
+            ? db
+                .select({ companyId: agents.companyId, permissions: agents.permissions })
+                .from(agents)
+                .where(and(eq(agents.id, actorAgentId), eq(agents.companyId, companyId)))
+                .then((rows) => rows[0] ?? null)
+            : Promise.resolve(null),
+          actorRunId
+            ? db
+                .select({
+                  companyId: heartbeatRuns.companyId,
+                  agentId: heartbeatRuns.agentId,
+                  contextSnapshot: heartbeatRuns.contextSnapshot,
+                })
+                .from(heartbeatRuns)
+                .where(and(eq(heartbeatRuns.id, actorRunId), eq(heartbeatRuns.companyId, companyId)))
+                .then((rows) => rows[0] ?? null)
+            : Promise.resolve(null),
+          distinctProjectIds.length > 0
+            ? db
+                .select({
+                  id: projects.id,
+                  companyId: projects.companyId,
+                  executionWorkspacePolicy: projects.executionWorkspacePolicy,
+                })
+                .from(projects)
+                .where(and(eq(projects.companyId, companyId), inArray(projects.id, distinctProjectIds)))
+            : Promise.resolve([]),
+        ]);
+        const runVerified = !actorRunId || (runRow !== null && runRow.agentId === actorAgentId);
+        const runSnapshot =
+          runRow?.contextSnapshot && typeof runRow.contextSnapshot === "object" && !Array.isArray(runRow.contextSnapshot)
+            ? (runRow.contextSnapshot as Record<string, unknown>)
+            : null;
+        const runExecutionPolicy =
+          runSnapshot?.executionPolicy &&
+          typeof runSnapshot.executionPolicy === "object" &&
+          !Array.isArray(runSnapshot.executionPolicy)
+            ? (runSnapshot.executionPolicy as Record<string, unknown>)
+            : null;
+        const projectsById = new Map(projectRows.map((project) => [project.id, project]));
+        for (const [projectKey, projectId] of projectsNeedingRedactionCheck.entries()) {
+          if (!actorAgentId || !runVerified) {
+            redactLowTrustByProjectKey.set(projectKey, true);
+            continue;
+          }
+          const projectRow = projectId ? (projectsById.get(projectId) ?? null) : null;
+          const resolution = resolveCoreTrustPreset({
+            companyId,
+            agent: agentRow,
+            project: projectRow,
+            run: runRow ? { companyId: runRow.companyId, executionPolicy: runExecutionPolicy } : null,
+          });
+          if (resolution.kind === "denied") {
+            throw forbidden(resolution.detail);
+          }
+          redactLowTrustByProjectKey.set(projectKey, resolution.kind !== "low_trust_review");
         }
       }
     }
@@ -13915,7 +13967,16 @@ export function issueRoutes(
           if (req.body.sourceArtifactKind === "issue") {
             const promotedRows = await tx
               .update(issueRows)
-              .set(markPromoted)
+              .set({
+                ...markPromoted,
+                // Clear low_trust_review from the promoted issue's executionPolicy so subsequent
+                // standard-trust runs on the promoted task do not inherit low-trust run context.
+                executionPolicy: sql`CASE
+                  WHEN ${issueRows.executionPolicy}->'authorizationPolicy'->>'trustPreset' = 'low_trust_review'
+                  THEN NULLIF(${issueRows.executionPolicy} - 'authorizationPolicy', '{}'::jsonb)
+                  ELSE ${issueRows.executionPolicy}
+                END`,
+              })
               .where(
                 and(
                   eq(issueRows.id, req.body.sourceArtifactId),

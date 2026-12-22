@@ -160,6 +160,9 @@ export function sanitizeQuarantinedRevisionForHigherTrust<
 
 export function sanitizeQuarantinedWorkProductForHigherTrust<
   T extends {
+    provider?: string | null;
+    externalId?: string | null;
+    url?: string | null;
     title?: string | null;
     summary?: string | null;
     metadata?: unknown;
@@ -169,6 +172,11 @@ export function sanitizeQuarantinedWorkProductForHigherTrust<
   if (!isLowTrustQuarantined(workProduct.sourceTrust)) return workProduct;
   return {
     ...workProduct,
+    ...("provider" in workProduct && workProduct.provider !== undefined
+      ? { provider: "quarantined" }
+      : {}),
+    ...("externalId" in workProduct ? { externalId: null } : {}),
+    ...("url" in workProduct ? { url: null } : {}),
     ...("title" in workProduct && workProduct.title !== undefined && workProduct.title !== null
       ? { title: LOW_TRUST_QUARANTINED_BODY }
       : {}),
