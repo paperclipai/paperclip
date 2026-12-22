@@ -379,7 +379,13 @@ RUN pnpm --filter @paperclipai/server build:runtime \
   && test -f server/dist-runtime/index.mjs || (echo "ERROR: server runtime bundle missing" && exit 1)
 # Drop non-runtime test suites, documentation, maps, and Rust sources so the
 # per-commit /app layer stays small and fast to pull on deploy.
-RUN rm -rf tests doc docs maps packages/paperclip-runner/runner
+RUN rm -rf tests doc docs maps packages/paperclip-runner/runner \
+    ui/src ui/storybook ui/public screenshots releases rules announcements evals \
+    .claude .devin .greptile packages/db/src/migrations/meta/*_snapshot.json \
+  && find . -name node_modules -prune -o -type d -name __tests__ -prune -exec rm -rf {} + \
+  && find . -name node_modules -prune -o -type f \( -name '*.test.ts' -o -name '*.test.tsx' -o -name '*.test.mts' -o -name '*.test.cts' -o -name '*.test.js' -o -name '*.test.jsx' -o -name '*.test.mjs' -o -name '*.test.cjs' -o -name '*.spec.ts' -o -name '*.spec.tsx' -o -name '*.tsbuildinfo' \) -exec rm -f {} + \
+  && mkdir -p /app/server/provider-assets \
+  && find /app/server/provider-assets -exec touch -h -d @0 {} +
 
 # Remote OpenCode and ACPX runs require a controller-owned provider pack to
 # verify the sandbox installation or stage matching assets. Ship it in the
@@ -404,6 +410,9 @@ RUN --mount=type=bind,from=runner-artifacts,target=/runner-artifacts \
   else \
     echo "Skipping remote provider pack: supply a full PAPERCLIP_BUILD_COMMIT to enable remote OpenCode/ACPX execution"; \
   fi \
+  && if [ -f /provider-pack/provider-pack.json ]; then \
+    gosu 65534:65534 node -e 'const fs = require("node:fs"); const path = require("node:path"); const root = "/provider-pack"; const stat = fs.lstatSync(path.join(root, "provider-pack.json")); if (stat.uid !== 0 || stat.gid !== 0) process.exit(1); const manifest = JSON.parse(fs.readFileSync(path.join(root, "provider-pack.json"), "utf8")); for (const artifact of Object.values(manifest.payload.artifacts)) fs.readFileSync(path.join(root, artifact.path)); fs.accessSync(path.join(root, manifest.payload.artifacts.nodeCommand.path), fs.constants.X_OK); if (fs.existsSync("/provider-pack-transport/provider-pack.archive.json")) { const receipt = JSON.parse(fs.readFileSync("/provider-pack-transport/provider-pack.archive.json", "utf8")); if (Array.isArray(receipt.files)) { fs.accessSync("/provider-pack-transport/provider-pack.archives/overlay.tar.zst", fs.constants.R_OK); for (let i = 0; i < receipt.files.length; i++) fs.accessSync(path.join("/provider-pack-transport/provider-pack.archives", `${i}.tar.zst`), fs.constants.R_OK); } }'; \
+  fi \
   && if [ -f /provider-pack-transport/provider-pack.archive.json ]; then \
     node -e 'for (const [index, file] of require("/provider-pack-transport/provider-pack.archive.json").files.entries()) if (!file.path.startsWith("dist/")) console.log(index)' > /tmp/stable-archives \
       && while read -r index; do mv "/provider-pack-transport/provider-pack.archives/$index.tar.zst" /provider-pack-archives-stable/provider-pack.archives/; done < /tmp/stable-archives \
@@ -412,14 +421,16 @@ RUN --mount=type=bind,from=runner-artifacts,target=/runner-artifacts \
   && cd /provider-pack \
   && find . -type f -size +1048575c -exec sh -c 'mkdir -p "/provider-pack-large/$(dirname "$1")" && mv "$1" "/provider-pack-large/$1"' _ {} \; \
   && find /provider-pack-large -exec touch -h -d @0 {} + \
-  && find /provider-pack-archives-stable -exec touch -h -d @0 {} +
+  && find /provider-pack-archives-stable -exec touch -h -d @0 {} + \
+  && find /provider-pack /provider-pack-transport -exec touch -h -d @0 {} +
 
 FROM base AS production-app-verify
 ARG USER_UID=1000
 ARG USER_GID=1000
 WORKDIR /app
 COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /app/node_modules /app/node_modules
-COPY --link --chown=${USER_UID}:${USER_GID} --exclude=node_modules --exclude=**/node_modules --from=build /app /app
+COPY --link --chown=${USER_UID}:${USER_GID} --from=build /app/server/provider-assets /app/server/provider-assets
+COPY --link --chown=${USER_UID}:${USER_GID} --exclude=node_modules --exclude=**/node_modules --exclude=server/provider-assets --from=build /app /app
 COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /package-modules/ /app/
 COPY --link --chown=${USER_UID}:${USER_GID} --from=build /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
 RUN node --input-type=module -e 'const { resolveBundledPluginRuntimeLoader } = await import("/app/server/dist/services/bundled-plugin-runtime.js"); resolveBundledPluginRuntimeLoader();'
@@ -454,6 +465,8 @@ WORKDIR /app
 # never hit the layer cache and rebuilds on every build.
 RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
   && npm install --global --omit=dev @anthropic-ai/claude-code@latest @openai/codex@latest opencode-ai @google/gemini-cli@latest @moonshot-ai/kimi-code@latest \
+  && npm cache clean --force \
+  && rm -rf /root/.npm /root/.cache \
   && apt-get update \
   && apt-get upgrade -y --no-install-recommends \
   && apt-get install -y --no-install-recommends openssh-client jq \
@@ -488,22 +501,15 @@ COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /app/node_modules /
 # every commit.
 COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-large/ /opt/paperclip-runner/provider-pack/
 COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-archives-stable/ /opt/paperclip-runner/
-COPY --chown=0:0 --from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack
-COPY --chown=0:0 --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/
-# Managed deployments can remap node's UID at startup. This immutable pack
-# contains public code and integrity metadata, never credentials; it must remain
-# readable afterward. The Runner build grants a+rX, and every copy up to this
-# COPY preserves modes.
-# Keep it root-owned and verify access as an unrelated unprivileged UID.
-RUN if [ -f /opt/paperclip-runner/provider-pack/provider-pack.json ]; then \
-    gosu 65534:65534 node -e 'const fs = require("node:fs"); const path = require("node:path"); const root = "/opt/paperclip-runner/provider-pack"; const manifest = JSON.parse(fs.readFileSync(path.join(root, "provider-pack.json"), "utf8")); for (const artifact of Object.values(manifest.payload.artifacts)) fs.readFileSync(path.join(root, artifact.path)); fs.accessSync(path.join(root, manifest.payload.artifacts.nodeCommand.path), fs.constants.X_OK);'; \
-  fi
+COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack
+COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/
 ENV PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH=/opt/paperclip-runner/provider-pack
 
-COPY --link --chown=${USER_UID}:${USER_GID} --exclude=node_modules --exclude=**/node_modules --from=build /app /app
+COPY --link --chown=0:0 --from=macos-runner-runtime-install /opt/paperclip-runner/remote-runtimes /opt/paperclip-runner/remote-runtimes
+COPY --link --chown=${USER_UID}:${USER_GID} --from=build /app/server/provider-assets /app/server/provider-assets
+COPY --link --chown=${USER_UID}:${USER_GID} --exclude=node_modules --exclude=**/node_modules --exclude=server/provider-assets --from=build /app /app
 COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /package-modules/ /app/
 COPY --link --chown=${USER_UID}:${USER_GID} --from=production-app-verify /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
-COPY --link --chown=0:0 --from=macos-runner-runtime-install /opt/paperclip-runner/remote-runtimes /opt/paperclip-runner/remote-runtimes
 
 ARG PAPERCLIP_BUILD_COMMIT=""
 ARG PAPERCLIP_BUILD_VERSION=""
