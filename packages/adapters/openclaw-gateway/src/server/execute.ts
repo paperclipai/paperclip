@@ -652,6 +652,45 @@ function isEventFrame(value: unknown): value is GatewayEventFrame {
   return Boolean(record && record.type === "event" && typeof record.event === "string");
 }
 
+// A gateway restart closes every open openclaw_gateway websocket at once
+// (code 1006). Rejecting every socket's pending requests in the same turn
+// starts every affected run's failure path (log writes, run completion) at
+// once, and that burst can stall the server event loop — which is also what
+// renews the legacy controller lease on a 60s deadline. Queue close-triggered
+// failures and drain them one per turn with a short yield between entries, so
+// a mass disconnect cannot monopolize the loop.
+export const GATEWAY_CLOSE_FAILURE_STAGGER_MS = 5;
+
+const gatewayCloseFailureQueue: Array<() => void> = [];
+let gatewayCloseFailureTimer: ReturnType<typeof setTimeout> | null = null;
+
+function pumpGatewayCloseFailureQueue(): void {
+  if (gatewayCloseFailureTimer !== null) return;
+  const next = gatewayCloseFailureQueue.shift();
+  if (!next) return;
+  gatewayCloseFailureTimer = setTimeout(() => {
+    gatewayCloseFailureTimer = null;
+    try {
+      next();
+    } catch {
+      // A failing close handler must not stall the rest of the queue.
+    }
+    pumpGatewayCloseFailureQueue();
+  }, GATEWAY_CLOSE_FAILURE_STAGGER_MS);
+  (gatewayCloseFailureTimer as { unref?: () => void }).unref?.();
+}
+
+function enqueueGatewayCloseFailure(task: () => void): void {
+  gatewayCloseFailureQueue.push(task);
+  pumpGatewayCloseFailureQueue();
+}
+
+export function resetGatewayCloseFailureQueueForTests(): void {
+  if (gatewayCloseFailureTimer !== null) clearTimeout(gatewayCloseFailureTimer);
+  gatewayCloseFailureTimer = null;
+  gatewayCloseFailureQueue.length = 0;
+}
+
 class GatewayWsClient {
   private ws: WebSocket | null = null;
   private pending = new Map<string, PendingRequest>();
@@ -686,8 +725,10 @@ class GatewayWsClient {
     ws.on("close", (code, reason) => {
       const reasonText = rawDataToString(reason);
       const err = new Error(`gateway closed (${code}): ${reasonText}`);
-      this.failPending(err);
-      this.rejectChallenge(err);
+      enqueueGatewayCloseFailure(() => {
+        this.failPending(err);
+        this.rejectChallenge(err);
+      });
     });
 
     ws.on("error", (err) => {
