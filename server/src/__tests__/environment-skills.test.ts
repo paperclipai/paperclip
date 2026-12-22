@@ -289,18 +289,56 @@ describeDatabase("environment managed skills", () => {
     app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: "owner", isInstanceAdmin: true, companyIds: [companyId] }; next(); });
     app.use("/api", agentRoutes(db)); app.use(errorHandler);
     const installed = () => db.select().from(companySkills).where(and(eq(companySkills.companyId, companyId), eq(companySkills.key, `plugin/fixture-${pluginId}/computer-use`)));
-    try {
-      // 1. Direct hire without a prior setup draft imports synchronously before 201.
-      const hireRes = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({
-        name: "Direct Hire",
-        adapterType: "process",
+    const expectRouteAwaitsSkillInstall = async (
+      targetCompanyId: string,
+      send: () => Promise<request.Response>,
+      expectedStatus: number,
+    ) => {
+      const held = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const lockKey = `environment-skill:${targetCompanyId}:${pluginId}:computer-use`;
+      const lock = db.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
+        held.resolve();
+        await release.promise;
       });
-      expect(hireRes.status).toBe(201);
+      let response: request.Response | undefined;
+      try {
+        await held.promise;
+        const pending = send().then(res => {
+          response = res;
+          return res;
+        });
+        await vi.waitFor(async () => {
+          const waiters = await db.execute(sql`select 1 from pg_locks where locktype = 'advisory' and granted = false`);
+          expect(waiters.length).toBeGreaterThan(0);
+        }, { timeout: 15_000, interval: 25 });
+        expect(response).toBeUndefined();
+        release.resolve();
+        await lock;
+        const res = await pending;
+        expect(res.status).toBe(expectedStatus);
+        return res;
+      } finally {
+        release.resolve();
+        await lock.catch(() => {});
+      }
+    };
+    try {
+      // 1. Direct hire without a prior setup draft awaits skill install before 201.
+      await expectRouteAwaitsSkillInstall(
+        companyId,
+        () => request(app).post(`/api/companies/${companyId}/agent-hires`).send({
+          name: "Direct Hire",
+          adapterType: "process",
+        }),
+        201,
+      );
       expect(await installed()).toHaveLength(1);
       const runtimeSelection = await environmentSkillConfig(db, companyId, environment, {}, false, true);
       expect(runtimeSelection.skillKeys).toEqual([`plugin/fixture-${pluginId}/computer-use`]);
 
-      // 2. Direct agent creation without setupId imports synchronously before 201,
+      // 2. Direct agent creation without setupId awaits skill install before 201,
       //    and still succeeds (201) if the provider plugin is temporarily disabled.
       const peerCompanyId = randomUUID();
       await db.insert(companies).values({ id: peerCompanyId, name: "Peer Direct", issuePrefix: `D${peerCompanyId.slice(0, 6)}` });
@@ -318,15 +356,18 @@ describeDatabase("environment managed skills", () => {
       expect(await peerInstalled()).toHaveLength(0);
 
       await db.update(plugins).set({ status: "ready" }).where(eq(plugins.id, pluginId));
-      const directCreateRes = await request(peerApp).post(`/api/companies/${peerCompanyId}/agents`).send({
-        name: "Direct Create",
-        adapterType: "process",
-      });
-      expect(directCreateRes.status).toBe(201);
+      await expectRouteAwaitsSkillInstall(
+        peerCompanyId,
+        () => request(peerApp).post(`/api/companies/${peerCompanyId}/agents`).send({
+          name: "Direct Create",
+          adapterType: "process",
+        }),
+        201,
+      );
       expect(await peerInstalled()).toHaveLength(1);
 
       // 3. PATCH /agents/:id changing defaultEnvironmentId to a plugin environment
-      //    (and clearing back to an instance default plugin environment) imports synchronously before 200.
+      //    (and clearing back to an instance default plugin environment) awaits skill install before 200.
       const patchCompanyId = randomUUID();
       await db.insert(companies).values({ id: patchCompanyId, name: "Patch Env", issuePrefix: `P${patchCompanyId.slice(0, 6)}` });
       const [localEnv] = await db.select().from(environments).where(eq(environments.driver, "local"));
@@ -345,13 +386,16 @@ describeDatabase("environment managed skills", () => {
       }).returning();
       expect(await patchInstalled()).toHaveLength(0);
 
-      const patchRes = await request(patchApp).patch(`/api/agents/${switchAgent.id}`).send({
-        defaultEnvironmentId: env.id,
-      });
-      expect(patchRes.status).toBe(200);
+      await expectRouteAwaitsSkillInstall(
+        patchCompanyId,
+        () => request(patchApp).patch(`/api/agents/${switchAgent.id}`).send({
+          defaultEnvironmentId: env.id,
+        }),
+        200,
+      );
       expect(await patchInstalled()).toHaveLength(1);
 
-      // Clearing defaultEnvironmentId back to null (inheriting instance default) also imports.
+      // Clearing defaultEnvironmentId back to null (inheriting instance default) also awaits install.
       const inheritCompanyId = randomUUID();
       await db.insert(companies).values({ id: inheritCompanyId, name: "Inherit Env", issuePrefix: `I${inheritCompanyId.slice(0, 6)}` });
       await instanceSettingsService(db).update({ defaultEnvironmentId: env.id });
@@ -368,10 +412,13 @@ describeDatabase("environment managed skills", () => {
       }).returning();
       expect(await inheritInstalled()).toHaveLength(0);
 
-      const clearRes = await request(inheritApp).patch(`/api/agents/${inheritAgent.id}`).send({
-        defaultEnvironmentId: null,
-      });
-      expect(clearRes.status).toBe(200);
+      await expectRouteAwaitsSkillInstall(
+        inheritCompanyId,
+        () => request(inheritApp).patch(`/api/agents/${inheritAgent.id}`).send({
+          defaultEnvironmentId: null,
+        }),
+        200,
+      );
       expect(await inheritInstalled()).toHaveLength(1);
     } finally { await instanceSettingsService(db).update({ defaultEnvironmentId: null }); }
   });
