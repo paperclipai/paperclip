@@ -109,6 +109,21 @@ GET /api/routines/{routineId}/revisions
 
 Returns append-only routine definition revisions newest first. Snapshots include routine fields and safe trigger metadata only; webhook secret values and `secretId` are never returned.
 
+## Get Revision Diff
+
+```
+GET /api/routines/{routineId}/revisions/{revisionId}/diff?baseRevisionId={baseRevisionId}
+```
+
+Returns a lightweight pair of sanitized routine revision snapshots (`baseRevision` and `targetRevision`), minimal routine metadata (`id`, `companyId`, `title`, `status`, `latestRevisionId`, `latestRevisionNumber`, `canRestore`), and display-name lookups (`lookups.agents`, `lookups.projects`, `lookups.secrets`).
+
+- **`baseRevisionId`** (optional query parameter):
+  - When omitted, defaults to the target revision's immediate predecessor (`revisionNumber < targetRevision.revisionNumber`), or `null` for revision 1.
+  - Pass a specific revision UUID to compare across multiple coalesced edits.
+  - Pass `baseRevisionId=none` to explicitly omit the base revision (`baseRevision: null`), useful for creation groups that include follow-up edits in the same turn.
+- **Security & redaction**: Plaintext `env` binding values are replaced with one-way `sha256:` digests so change detection works without returning raw values; `secret_ref` bindings include only secret IDs and resolved display names.
+- **Access errors**: Returns `404 Not Found` if the routine or revision does not exist or belongs to another company, `403 Forbidden` if an agent caller does not manage the routine, and `400 Bad Request` if `baseRevisionId` is neither a valid UUID nor `"none"`.
+
 ## Description Comment Reactions
 
 ```
@@ -124,7 +139,7 @@ Adds or removes a `done`, `check`, `thumbs_up` or `question` reaction on a routi
 POST /api/routines/{routineId}/revisions/{revisionId}/restore
 ```
 
-Restores a historical routine definition by creating a new latest revision copied from the selected revision. Historical revision rows, routine run history, and activity history are preserved. If restoring a deleted webhook trigger requires recreating it, the response can include one-time replacement secret material for that trigger.
+Restores a historical routine definition by creating a new latest revision copied from the selected revision. Historical revision rows, routine run history, and activity history are preserved. If restoring a deleted webhook trigger requires recreating it, the response can include one-time replacement secret material for that trigger. Optionally pass `{ "expectedLatestRevisionId": "{latestRevisionId}" }` in the JSON body to guard against restoring over newer concurrent edits (`409 Conflict` when stale).
 
 ## Add Trigger
 

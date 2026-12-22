@@ -12515,6 +12515,11 @@ registerCurrentRoute({
 for (const route of [
   ["get", "/api/routines/{id}/revisions", "List routine revisions"],
   [
+    "get",
+    "/api/routines/{id}/revisions/{revisionId}/diff",
+    "Get routine revision diff and lookups",
+  ],
+  [
     "post",
     "/api/routines/{id}/revisions/{revisionId}/restore",
     "Restore a routine revision",
