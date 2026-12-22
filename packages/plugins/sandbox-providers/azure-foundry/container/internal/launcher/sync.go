@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -149,6 +152,95 @@ func ConfinePath(allowedRoot, candidate string) (string, error) {
 	return clean, nil
 }
 
+// confineLeafEntryInRoot verifies that candidate is lexically a strict child
+// inside allowedRoot and that its parent directory (and all existing ancestors)
+// resolve strictly inside allowedRoot via ConfinePath, without following an
+// existing leaf symlink at candidate itself.
+func confineLeafEntryInRoot(allowedRoot, candidate string) (string, error) {
+	rootClean := filepath.Clean(allowedRoot)
+	if !filepath.IsAbs(rootClean) {
+		return "", fmt.Errorf("allowed root must be absolute: %s", allowedRoot)
+	}
+	if strings.ContainsRune(candidate, 0) {
+		return "", errors.New("path contains NUL byte")
+	}
+	clean := filepath.Clean(candidate)
+	if !filepath.IsAbs(clean) {
+		return "", fmt.Errorf("target path must be absolute: %s", candidate)
+	}
+	rel, err := filepath.Rel(rootClean, clean)
+	if err != nil || rel == "." || rel == "" || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("leaf path %q escapes allowed root %q", candidate, rootClean)
+	}
+	if _, err := ConfinePath(rootClean, filepath.Dir(clean)); err != nil {
+		return "", err
+	}
+	return clean, nil
+}
+
+// atomicWriteSyncFileNoFollow writes a synced regular file inside rootDir after
+// verifying every ancestor directory is a confined non-symlink directory via
+// mkdirAllOwnedInHome. Unlike startup managed-config writes, if the leaf entry
+// itself is an existing symlink, POSIX os.Rename atomically replaces the
+// symlink directory entry with the new regular file without ever following it.
+func atomicWriteSyncFileNoFollow(rootDir, filePath string, data []byte, perm os.FileMode) error {
+	cleanRoot := filepath.Clean(rootDir)
+	cleanFile, err := confineLeafEntryInRoot(cleanRoot, filePath)
+	if err != nil {
+		return err
+	}
+	parentDir := filepath.Dir(cleanFile)
+	if err := mkdirAllOwnedInHome(cleanRoot, parentDir, 0o755); err != nil {
+		return err
+	}
+
+	if st, statErr := os.Lstat(cleanFile); statErr == nil {
+		if st.IsDir() {
+			return fmt.Errorf("refusing to overwrite directory %q with file", cleanFile)
+		}
+	} else if !os.IsNotExist(statErr) {
+		return statErr
+	}
+
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmpPath := filepath.Join(parentDir, ".paperclip-sync-"+hex.EncodeToString(rnd[:]))
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, perm)
+	if err != nil {
+		return err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	chownConfinedEntryForWorkloadUser(cleanRoot, tmpPath)
+
+	if st, statErr := os.Lstat(cleanFile); statErr == nil && st.IsDir() {
+		return fmt.Errorf("refusing to overwrite directory %q with file", cleanFile)
+	}
+	if err := os.Rename(tmpPath, cleanFile); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 func runSyncPostUploadCommands(
 	ctx context.Context,
 	executor *Executor,
@@ -197,7 +289,13 @@ func HandleSyncIn(ctx context.Context, homeDir string, executor *Executor, req S
 	if _, err := ConfinePath(homeDir, allowedRoot); err != nil {
 		return SyncInResult{}, fmt.Errorf("invalid allowedRoot: %w", err)
 	}
-	targetPath, err := ConfinePath(allowedRoot, req.TargetPath)
+	var targetPath string
+	var err error
+	if req.Kind == "file" {
+		targetPath, err = confineLeafEntryInRoot(allowedRoot, req.TargetPath)
+	} else {
+		targetPath, err = ConfinePath(allowedRoot, req.TargetPath)
+	}
 	if err != nil {
 		return SyncInResult{}, err
 	}
@@ -265,7 +363,7 @@ func HandleSyncIn(ctx context.Context, homeDir string, executor *Executor, req S
 		if req.Mode > 0 {
 			mode = os.FileMode(req.Mode & 0o7777)
 		}
-		if err := writeManagedHomeFileNoFollow(allowedRoot, targetPath, raw, mode); err != nil {
+		if err := atomicWriteSyncFileNoFollow(allowedRoot, targetPath, raw, mode); err != nil {
 			return SyncInResult{}, err
 		}
 		chownConfinedEntryForWorkloadUser(allowedRoot, targetPath)
@@ -309,7 +407,7 @@ func HandleSyncIn(ctx context.Context, homeDir string, executor *Executor, req S
 
 	if req.Kind == "directory" && skillDigest != "" {
 		markerFile := filepath.Join(targetPath, publishedDigestMarker)
-		if err := writeManagedHomeFileNoFollow(allowedRoot, markerFile, []byte(skillDigest+"\n"), 0o644); err != nil {
+		if err := atomicWriteSyncFileNoFollow(allowedRoot, markerFile, []byte(skillDigest+"\n"), 0o644); err != nil {
 			return SyncInResult{}, err
 		}
 		chownConfinedEntryForWorkloadUser(allowedRoot, markerFile)
@@ -426,18 +524,22 @@ func extractGzipTarConfined(archive []byte, destDir string) (int, int64, error) 
 		if filepath.IsAbs(name) || name == ".." || strings.HasPrefix(name, ".."+string(os.PathSeparator)) {
 			return 0, 0, fmt.Errorf("tar entry escapes destination: %q", hdr.Name)
 		}
-		destPath, err := ConfinePath(destDir, filepath.Join(destDir, name))
-		if err != nil {
-			return 0, 0, fmt.Errorf("tar entry confinement violation: %w", err)
-		}
-
+		candidatePath := filepath.Join(destDir, name)
 		switch hdr.Typeflag {
 		case tar.TypeDir:
+			destPath, err := ConfinePath(destDir, candidatePath)
+			if err != nil {
+				return 0, 0, fmt.Errorf("tar entry confinement violation: %w", err)
+			}
 			if err := mkdirAllOwnedInHome(destDir, destPath, os.FileMode(hdr.Mode&0o777)|0o700); err != nil {
 				return 0, 0, err
 			}
 			chownConfinedEntryForWorkloadUser(destDir, destPath)
 		case tar.TypeReg, tar.TypeRegA:
+			destPath, err := confineLeafEntryInRoot(destDir, candidatePath)
+			if err != nil {
+				return 0, 0, fmt.Errorf("tar entry confinement violation: %w", err)
+			}
 			if err := mkdirAllOwnedInHome(destDir, filepath.Dir(destPath), 0o755); err != nil {
 				return 0, 0, err
 			}
@@ -452,13 +554,17 @@ func extractGzipTarConfined(archive []byte, destDir string) (int, int64, error) 
 			if _, err := io.ReadFull(tr, buf); err != nil {
 				return 0, 0, err
 			}
-			if err := writeManagedHomeFileNoFollow(destDir, destPath, buf, mode); err != nil {
+			if err := atomicWriteSyncFileNoFollow(destDir, destPath, buf, mode); err != nil {
 				return 0, 0, err
 			}
 			chownConfinedEntryForWorkloadUser(destDir, destPath)
 			files++
 			totalBytes += int64(len(buf))
 		case tar.TypeSymlink:
+			destPath, err := confineLeafEntryInRoot(destDir, candidatePath)
+			if err != nil {
+				return 0, 0, fmt.Errorf("tar entry confinement violation: %w", err)
+			}
 			linkTarget := hdr.Linkname
 			if filepath.IsAbs(linkTarget) {
 				return 0, 0, fmt.Errorf("tar symlink %q uses forbidden absolute target %q", hdr.Name, linkTarget)
@@ -469,6 +575,9 @@ func extractGzipTarConfined(archive []byte, destDir string) (int, int64, error) 
 			}
 			if err := mkdirAllOwnedInHome(destDir, filepath.Dir(destPath), 0o755); err != nil {
 				return 0, 0, err
+			}
+			if st, lerr := os.Lstat(destPath); lerr == nil && st.IsDir() {
+				return 0, 0, fmt.Errorf("refusing to overwrite directory %q with symlink", destPath)
 			}
 			_ = os.Remove(destPath)
 			if err := os.Symlink(linkTarget, destPath); err != nil {

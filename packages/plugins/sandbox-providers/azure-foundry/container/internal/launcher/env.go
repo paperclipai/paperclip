@@ -65,18 +65,24 @@ func lookupWorkloadUserCredential() (uid uint32, gid uint32, username string, ok
 }
 
 // chownConfinedEntryForWorkloadUser transfers ownership of a single newly
-// created/extracted entry strictly confined within homeDir. It never walks
-// subdirectories and never touches paths outside homeDir.
+// created/extracted entry strictly confined within homeDir via os.Lchown (which
+// never follows leaf symlinks). It never walks subdirectories or paths outside homeDir.
 func chownConfinedEntryForWorkloadUser(homeDir, targetPath string) {
 	uid, gid, _, ok := lookupWorkloadUserCredential()
 	if !ok {
 		return
 	}
-	confined, err := ConfinePath(homeDir, targetPath)
-	if err != nil {
+	cleanHome := filepath.Clean(homeDir)
+	cleanTarget := filepath.Clean(targetPath)
+	if cleanTarget == cleanHome {
+		if confined, err := ConfinePath(cleanHome, cleanHome); err == nil {
+			_ = os.Lchown(confined, int(uid), int(gid))
+		}
 		return
 	}
-	_ = os.Lchown(confined, int(uid), int(gid))
+	if confined, err := confineLeafEntryInRoot(cleanHome, cleanTarget); err == nil {
+		_ = os.Lchown(confined, int(uid), int(gid))
+	}
 }
 
 // mkdirAllOwnedInHome safely creates missing directories strictly inside homeDir

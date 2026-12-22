@@ -362,6 +362,103 @@ func TestSyncInEmbeddedPublishedMarkerRemovedWhenPostUploadFails(t *testing.T) {
 	}
 }
 
+func TestSyncInReplacesExistingLeafSymlinksAtomicallyWithoutFollowingTarget(t *testing.T) {
+	home := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideTarget := filepath.Join(outsideDir, "do-not-touch.txt")
+	if err := os.WriteFile(outsideTarget, []byte("original-outside"), 0o644); err != nil {
+		t.Fatalf("write outside target: %v", err)
+	}
+
+	targetDir := filepath.Join(home, "workspaces", "app")
+	if err := os.MkdirAll(filepath.Join(targetDir, "releases"), 0o755); err != nil {
+		t.Fatalf("mkdir releases: %v", err)
+	}
+	releaseTarget := filepath.Join(targetDir, "releases", "tool")
+	if err := os.WriteFile(releaseTarget, []byte("v1-release-binary"), 0o755); err != nil {
+		t.Fatalf("write release tool: %v", err)
+	}
+
+	// Pre-existing leaf symlinks inside workspace:
+	// 1. in-tree relative symlink: tool -> releases/tool
+	// 2. external leaf symlink: ext -> <outsideDir>/do-not-touch.txt
+	// 3. single-file leaf symlink: direct-link.txt -> <outsideDir>/do-not-touch.txt
+	if err := os.Symlink("releases/tool", filepath.Join(targetDir, "tool")); err != nil {
+		t.Fatalf("symlink tool: %v", err)
+	}
+	if err := os.Symlink(outsideTarget, filepath.Join(targetDir, "ext")); err != nil {
+		t.Fatalf("symlink ext: %v", err)
+	}
+	directLink := filepath.Join(targetDir, "direct-link.txt")
+	if err := os.Symlink(outsideTarget, directLink); err != nil {
+		t.Fatalf("symlink direct-link: %v", err)
+	}
+
+	exec := NewExecutor(home)
+
+	// Directory sync_in where `tool` and `ext` are now regular files!
+	updatedTar := makeTestTarGz(t, map[string]string{
+		"tool": "v2-regular-tool",
+		"ext":  "v2-regular-ext",
+	})
+	if _, err := HandleSyncIn(context.Background(), home, exec, SyncInRequest{
+		TargetPath:    targetDir,
+		Kind:          "directory",
+		ContentBase64: base64.StdEncoding.EncodeToString(updatedTar),
+		AllowedRoot:   home,
+	}); err != nil {
+		t.Fatalf("directory HandleSyncIn replacing leaf symlinks failed: %v", err)
+	}
+
+	// Single-file sync_in replacing `direct-link.txt` with a regular file!
+	if _, err := HandleSyncIn(context.Background(), home, exec, SyncInRequest{
+		TargetPath:    directLink,
+		Kind:          "file",
+		ContentBase64: base64.StdEncoding.EncodeToString([]byte("v2-direct-file")),
+		AllowedRoot:   home,
+	}); err != nil {
+		t.Fatalf("single-file HandleSyncIn replacing leaf symlink failed: %v", err)
+	}
+
+	// Verify all 3 leaf paths are now regular files (NOT symlinks!) with updated bytes,
+	// AND neither `releases/tool` nor `outsideTarget` was modified!
+	for pathToCheck, wantContent := range map[string]string{
+		filepath.Join(targetDir, "tool"): "v2-regular-tool",
+		filepath.Join(targetDir, "ext"):  "v2-regular-ext",
+		directLink:                       "v2-direct-file",
+	} {
+		st, err := os.Lstat(pathToCheck)
+		if err != nil {
+			t.Fatalf("lstat %s: %v", pathToCheck, err)
+		}
+		if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+			t.Fatalf("expected %s to be replaced by a regular file, mode=%v", pathToCheck, st.Mode())
+		}
+		got, err := os.ReadFile(pathToCheck)
+		if err != nil || string(got) != wantContent {
+			t.Fatalf("expected %s=%q, got %q (err=%v)", pathToCheck, wantContent, string(got), err)
+		}
+	}
+
+	if gotRelease, _ := os.ReadFile(releaseTarget); string(gotRelease) != "v1-release-binary" {
+		t.Fatalf("in-tree symlink target releases/tool was overwritten: %q", string(gotRelease))
+	}
+	if gotOutside, _ := os.ReadFile(outsideTarget); string(gotOutside) != "original-outside" {
+		t.Fatalf("external symlink target was overwritten: %q", string(gotOutside))
+	}
+
+	// Symlinked ANCESTOR directory (`evil_sub -> outsideDir`) MUST still be rejected!
+	_ = os.Symlink(outsideDir, filepath.Join(targetDir, "evil_sub"))
+	if _, err := HandleSyncIn(context.Background(), home, exec, SyncInRequest{
+		TargetPath:    filepath.Join(targetDir, "evil_sub", "pwn.txt"),
+		Kind:          "file",
+		ContentBase64: base64.StdEncoding.EncodeToString([]byte("nope")),
+		AllowedRoot:   home,
+	}); err == nil {
+		t.Fatalf("expected single-file sync_in through symlinked ancestor directory to fail!")
+	}
+}
+
 func TestSyncInDigestProbeCacheMissAndPostUploadCommands(t *testing.T) {
 	home := t.TempDir()
 	srv := NewServer(Config{HomeDir: home, LauncherSecret: testLauncherSecret})
