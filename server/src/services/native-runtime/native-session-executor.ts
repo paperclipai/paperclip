@@ -501,7 +501,6 @@ import {
   NativeRunnerOwnershipUnverifiedError,
   isNativeRunnerOwnershipHeld,
   nativeManualAdmissionHoldMatches,
-  nativeManualAdmissionOwnerColumns,
   NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE,
   NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT,
 } from "./native-runner-ownership.js";
@@ -4678,26 +4677,58 @@ function quarantinedOwnerStateRoot(scoped: string): string {
   return copies.length === 1 ? resolve(quarantine, copies[0]!) : scoped;
 }
 
-export async function verifyStoppedNativeSessionForContinuation(
+export function verifyStoppedNativeSessionForContinuation(
+  db: Db, run: Parameters<typeof verifyStoppedNativeSessionLineage>[1],
+) {
+  return verifyStoppedNativeSessionLineage(db, run);
+}
+
+/** Called under the run and NOWAIT coordinator locks. No legacy host fallback,
+ * prior-owner substitution, remote lease expiry, or operator attestation grants
+ * this exception. Absence is an observation, not a synthetic owner ACK. */
+export async function verifyStoppedNativeSessionForCancellation(
+  db: Db, run: typeof heartbeatRuns.$inferSelect,
+  coordinator: typeof nativeRunFinalizations.$inferSelect,
+) {
+  const now = new Date();
+  if (!isNativeRunnerOwnershipHeld(run) || run.status !== "running" ||
+      !run.processHostHash || run.processHostHash !== currentProcessSpaceHash() ||
+      run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > now ||
+      coordinator.runId !== run.id || coordinator.companyId !== run.companyId ||
+      coordinator.issueId !== run.nativeIssueId || coordinator.leaseOwner ||
+      coordinator.leaseExpiresAt && coordinator.leaseExpiresAt > now || coordinator.nextAttemptAt) return null;
+  // Require a server-authored local launch even when a stop receipt exists.
+  if (!await recordedLocalExecutionStopped(db, run)) return null;
+  const proof = await verifyStoppedNativeSessionLineage(db, run, "cancellation");
+  return proof ? { ...proof, evidence: { ...proof.evidence,
+    processHostHash: run.processHostHash, processStartedAt: run.processStartedAt?.toISOString(),
+    controllerLeaseExpiresAt: run.controllerLeaseExpiresAt?.toISOString() ?? null,
+    coordinatorLeaseExpiresAt: coordinator.leaseExpiresAt?.toISOString() ?? null,
+  } } : null;
+}
+
+async function verifyStoppedNativeSessionLineage(
   db: Db,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "runtimeMode" |
     "status" | "finishedAt" | "nativeIssueId" | "nativeSessionId" | "runnerInstanceId" | "runnerProfileJson" |
     "errorCode" | "createdAt" | "processPid" | "processGroupId" | "processStartedAt">,
-): Promise<{ evidence: Record<string, unknown>; retire: () => boolean } | null> {
+  purpose: "continuation" | "cancellation" = "continuation",
+): Promise<{ evidence: Record<string, unknown>; revalidate: () => boolean; retire: () => boolean } | null> {
   try {
-    if (run.runtimeMode !== "native" || !["failed", "cancelled", "interrupted", "timed_out"].includes(run.status) ||
-        !run.finishedAt || !run.nativeIssueId || !run.nativeSessionId || !run.runnerInstanceId) return null;
+    if (run.runtimeMode !== "native" || (purpose === "continuation" &&
+        (!["failed", "cancelled", "interrupted", "timed_out"].includes(run.status) || !run.finishedAt)) || !run.nativeIssueId || !run.nativeSessionId || !run.runnerInstanceId) return null;
     const execution = parseNativeExecutionInput(record(run.runnerProfileJson).nativeExecutionInput);
     if (!(["codex", "acpx"] as string[]).includes(execution.provider.kind) ||
         execution.binding.runId !== run.id || execution.binding.companyId !== run.companyId ||
         execution.binding.agentId !== run.agentId || execution.binding.issueId !== run.nativeIssueId ||
         nativeSessionKey(execution) !== run.nativeSessionId) return null;
     const scope = nativeSessionScopeKey(execution);
-    const idle = () => !activeNativeSessions.has(run.id) && !executingRunnerdSessionScopes.has(scope) &&
+    const idle = () => !activeNativeSessions.has(run.id) && !nativeSessionStartups.has(run.id) && !executingRunnerdSessionScopes.has(scope) &&
       !initializingSessionToolAuthorities.has(scope) && !warmNativeSessions.has(scope);
     if (!idle()) return null;
-    const leases = await db.select().from(environmentLeases).where(and(
+    const leaseQuery = db.select().from(environmentLeases).where(and(
       eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id)));
+    const leases = await (purpose === "cancellation" ? leaseQuery.for("update", { noWait: true }) : leaseQuery);
     if (leases.some(lease => lease.provider !== "local" || !lease.releasedAt ||
         lease.status === "pending_cleanup" || lease.cleanupStatus === "failed")) return null;
     // A run refused at the prior-owner fence moved the owner's state to
@@ -4706,9 +4737,11 @@ export async function verifyStoppedNativeSessionForContinuation(
     const providerFile = runnerProviderStateFilename(execution);
     const snapshot = cleanupStateSnapshot(root, providerFile);
     const identity = record(snapshot.control.identity);
+    if (purpose === "cancellation" && !leases.some(lease => lease.id === identity.environmentLeaseId)) return null;
     let owner = run;
     let ownerExecution = execution;
     if (identity.runId !== run.id) {
+      if (purpose === "cancellation") return null;
       // Only a run refused before launch can stand in for the saved state's
       // owner: the cleanup quarantine or the prior-owner runner-state fence.
       const [fenced] = run.errorCode === "native_session_cleanup_quarantined" ? [] : await db.select({ id: heartbeatRunEvents.id })
@@ -4841,7 +4874,13 @@ export async function verifyStoppedNativeSessionForContinuation(
         ownerRunId: owner.id,
         executionWorkspaceId: execution.binding.executionWorkspaceId, workspaceCwd: execution.workspace.cwd,
         nativeSessionId: run.nativeSessionId, runnerInstanceId: run.runnerInstanceId,
-        processPid: stopped.processPid, providerPids: [...providerPids], stateFingerprint: snapshot.fingerprint },
+        processPid: stopped.processPid, providerPids: [...providerPids], stateFingerprint: snapshot.fingerprint,
+        ...(purpose === "cancellation" ? { environmentLeases: leases.map(lease => ({
+          id: lease.id, provider: lease.provider, releasedAt: lease.releasedAt?.toISOString(),
+          status: lease.status, cleanupStatus: lease.cleanupStatus,
+        })).sort((a, b) => a.id.localeCompare(b.id)) } : {}),
+      },
+      revalidate: unchanged,
       retire: () => {
         try { return unchanged() && [owner.id, run.id].every(runId => completeTerminatedLocalNativeSessionCleanup({
           companyId: run.companyId, runId, runnerInstanceId: run.runnerInstanceId!,
@@ -13216,22 +13255,13 @@ async function performNativeCancellation(
   } | null = null;
   if (options) {
     const run = await options.db
-      .select({
-        agentId: heartbeatRuns.agentId,
-        companyId: heartbeatRuns.companyId,
-        nativeIssueId: heartbeatRuns.nativeIssueId,
-        runtimeMode: heartbeatRuns.runtimeMode,
-        status: heartbeatRuns.status,
-        nativePhase: heartbeatRuns.nativePhase,
-        errorCode: heartbeatRuns.errorCode,
-      })
+      .select()
       .from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, runId))
       .limit(1)
       .then((rows) => rows[0] ?? null);
     if (run?.runtimeMode === "native") {
-      if (isNativeRunnerOwnershipHeld(run))
-        throw new NativeRunnerOwnershipUnverifiedError();
+      // Ownership-held runs are evaluated under the intent transaction locks.
       const issueId = run.nativeIssueId;
       if (!issueId) throw new Error("native_cancellation_binding_missing");
       const issue = await options.db
@@ -13280,6 +13310,7 @@ async function performNativeCancellation(
       };
     }
   }
+  let stoppedOwnerEvidence: Record<string, unknown> | null = null;
   let decisionId: string | null = null;
   let auditId: string | null = null;
   let cancellationIntentId: string | null = null;
@@ -13293,16 +13324,7 @@ async function performNativeCancellation(
     const intent = await options.db.transaction(async (tx) => {
       await notifyNativeCancellation(tx);
       const lockedRun = await tx
-        .select({
-          agentId: heartbeatRuns.agentId,
-          companyId: heartbeatRuns.companyId,
-          nativeIssueId: heartbeatRuns.nativeIssueId,
-          resultJson: heartbeatRuns.resultJson,
-          runtimeMode: heartbeatRuns.runtimeMode,
-          status: heartbeatRuns.status,
-          nativePhase: heartbeatRuns.nativePhase,
-          errorCode: heartbeatRuns.errorCode,
-        })
+        .select()
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, runId))
         .for("update")
@@ -13317,12 +13339,11 @@ async function performNativeCancellation(
       ) {
         throw new Error("native_cancellation_binding_changed");
       }
-      if (isNativeRunnerOwnershipHeld(lockedRun))
-        throw new NativeRunnerOwnershipUnverifiedError();
+      const ownershipHeld = isNativeRunnerOwnershipHeld(lockedRun);
       const retryCancellation = lockedRun.status === "failed"
         || record(record(lockedRun.resultJson).startupCancellation).retryCancellation === true;
       const coordinatorQuery = tx
-        .select(nativeManualAdmissionOwnerColumns)
+        .select()
         .from(nativeRunFinalizations)
         .where(
           and(
@@ -13333,11 +13354,20 @@ async function performNativeCancellation(
         );
       // Recheck after reservation, at the same transaction that records intent
       // and disables the retry. NOWAIT avoids coordinator -> run lock inversion.
-      const coordinator = await (retryCancellation
+      const coordinator = await (retryCancellation || ownershipHeld
         ? coordinatorQuery.for("update", { noWait: true }) : coordinatorQuery)
         .limit(1).then((rows) => rows[0] ?? null);
       if (!coordinator)
         throw new Error("native_cancellation_coordinator_missing");
+
+      let stoppedOwnerProof: Awaited<ReturnType<typeof verifyStoppedNativeSessionForCancellation>> = null;
+      if (ownershipHeld) {
+        const proof = runStop && !options.replacementAccepted
+          ? await verifyStoppedNativeSessionForCancellation(tx as unknown as Db, lockedRun, coordinator) : null;
+        if (!proof || !proof.revalidate()) throw new NativeRunnerOwnershipUnverifiedError();
+        stoppedOwnerEvidence = proof.evidence;
+        stoppedOwnerProof = proof;
+      }
 
       const resultJson = record(lockedRun.resultJson);
       // A default Stop joins an already reserved caller intent; it cannot
@@ -13435,11 +13465,13 @@ async function performNativeCancellation(
           scope: options.scope ?? "run",
           reasonCode: cancellationDecision.reasonCode,
           effects,
+          ...(stoppedOwnerEvidence ? { stoppedOwnerEvidence } : {}),
         },
       });
       const intentAuditId = activity.activity?.id ?? null;
       if (!intentAuditId)
         throw new Error("native_cancellation_intent_audit_missing");
+      if (stoppedOwnerProof && !stoppedOwnerProof.revalidate()) throw new NativeRunnerOwnershipUnverifiedError();
       const written = await tx
         .update(heartbeatRuns)
         .set({
@@ -13460,6 +13492,7 @@ async function performNativeCancellation(
               decisionId: null,
               priorCoordinatorDecisionId:
                 cancellationContext.coordinatorDecisionId,
+              ...(stoppedOwnerEvidence ? { stoppedOwnerEvidence } : {}),
               recordedAt: new Date().toISOString(),
             },
           },
@@ -13503,6 +13536,7 @@ async function performNativeCancellation(
     // this process's executor whose startup the Stop aborted before any
     // provider turn, while the run's coordinator still names this process.
     if (!options.localExecutorExitedBeforeDispatch && !activeNativeSessions.has(runId) && !nativeSessionStartups.has(runId)
+      && !stoppedOwnerEvidence
       && await nativeCancellationHasUnsettledOwner(options.db, runId)
       && !(options.localExecutorExitedBeforeProviderTurn
         && await nativeRunCoordinatorIsThisProcess(options.db, { runId, companyId: cancellationContext.companyId }))) {
@@ -13619,13 +13653,7 @@ async function performNativeCancellation(
       const acknowledgement = await options.db.transaction(async (tx) => {
         await notifyNativeCancellation(tx);
         const lockedRun = await tx
-          .select({
-            agentId: heartbeatRuns.agentId,
-            companyId: heartbeatRuns.companyId,
-            nativeIssueId: heartbeatRuns.nativeIssueId,
-            resultJson: heartbeatRuns.resultJson,
-            runtimeMode: heartbeatRuns.runtimeMode,
-          })
+          .select()
           .from(heartbeatRuns)
           .where(eq(heartbeatRuns.id, runId))
           .for("update")
@@ -13641,7 +13669,7 @@ async function performNativeCancellation(
           throw new Error("native_cancellation_binding_changed");
         }
         const coordinator = await tx
-          .select({ runId: nativeRunFinalizations.runId })
+          .select()
           .from(nativeRunFinalizations)
           .where(
             and(
@@ -13650,11 +13678,20 @@ async function performNativeCancellation(
               eq(nativeRunFinalizations.issueId, cancellationContext.issueId),
             ),
           )
+          .for("update", { noWait: true })
           .limit(1)
           .then((rows) => rows[0] ?? null);
         if (!coordinator)
           throw new Error("native_cancellation_coordinator_missing");
 
+        let stoppedOwnerProof: Awaited<ReturnType<typeof verifyStoppedNativeSessionForCancellation>> = null;
+        if (stoppedOwnerEvidence || isNativeRunnerOwnershipHeld(lockedRun)) {
+          const proof = stoppedOwnerEvidence && runStop && !options.replacementAccepted
+            ? await verifyStoppedNativeSessionForCancellation(tx as unknown as Db, lockedRun, coordinator) : null;
+          if (!proof || !proof.revalidate() || nativeSha256(proof.evidence) !== nativeSha256(stoppedOwnerEvidence))
+            throw new NativeRunnerOwnershipUnverifiedError();
+          stoppedOwnerProof = proof;
+        }
         const resultJson = record(lockedRun.resultJson);
         const intent = record(resultJson.nativeCancellation);
         const matchingIntent =
@@ -13716,6 +13753,7 @@ async function performNativeCancellation(
             reasonCode: cancellationDecision.reasonCode,
             effects: cancellationDecision.effects.map((effect) => effect.kind),
             dispatched,
+            ...(stoppedOwnerEvidence ? { stoppedOwnerEvidence } : {}),
             decisionId,
           },
         });
@@ -13723,6 +13761,7 @@ async function performNativeCancellation(
         if (!acknowledgementAuditId)
           throw new Error("native_cancellation_ack_audit_missing");
         await notifyCancelledWorkspacePreservation(tx, { companyId: cancellationContext.companyId, runId });
+        if (stoppedOwnerProof && !stoppedOwnerProof.revalidate()) throw new NativeRunnerOwnershipUnverifiedError();
         const cancellationWrite = await tx
           .update(heartbeatRuns)
           .set({
