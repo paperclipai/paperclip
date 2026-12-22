@@ -369,7 +369,7 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
   async function oauthProviderEndpoints(
     app: AppDefinition,
     methodKey?: string | null,
-    connectionSettings?: Record<string, unknown>,
+    connectionSettings: Record<string, unknown>,
   ): Promise<OAuthProviderEndpoints> {
     const method = connectionMethodFor(app, methodKey);
     if (method.auth !== "oauth")
@@ -378,7 +378,7 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
     // this connection, never from the plugin's manifest: the client secret and
     // the refresh token go to the token endpoint. They pass the same gate below.
     const plugin = method.transport === "plugin";
-    const entered = plugin ? connectionSettings ?? {} : {};
+    const entered = plugin ? connectionSettings : {};
     const enteredText = (key: string) => typeof entered[key] === "string" && entered[key].trim() ? entered[key].trim() : null;
     let authorizationUrl = plugin ? enteredText("authorizationUrl") : method.defaults?.authorizationEndpoint ?? null;
     let tokenUrl = plugin ? enteredText("tokenUrl") : method.defaults?.tokenEndpoint ?? null;
@@ -445,15 +445,13 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
     // A disabled plugin provides no app until it is enabled again; the connection itself is fine.
     if (connection.transport === "plugin" && !galleryEntry)
       throw unprocessable("This connector is not available. Its plugin is disabled or no longer provides it.", { code: "connector_unavailable" });
-    // A connection keeps the transport it was saved with. A plugin connection
-    // takes endpoints only from its settings and every other transport may take
-    // them from the definition, so an upgraded plugin that moves the method
-    // across that line cannot bring its own endpoints to a saved connection.
-    // A plugin method that no longer signs in with OAuth has no endpoints either.
+    // A plugin connection takes endpoints only from its settings and every other transport may take
+    // them from the definition. Refuse when an upgraded plugin moved the method across that line, when
+    // the method no longer signs in with OAuth, or when the connection was saved for a non-OAuth
+    // version of it, whose settings the plugin may have fixed.
     const pluginMethod = galleryMethod?.transport === "plugin";
-    // A connection saved for a non-OAuth version of the method holds settings the plugin may have fixed.
     if (pluginMethod !== (connection.transport === "plugin")
-      || (pluginMethod && (galleryMethod?.auth !== "oauth" || connection.authKind !== "oauth")))
+      || (pluginMethod && (galleryMethod.auth !== "oauth" || connection.authKind !== "oauth")))
       throw unprocessable("This connector changed how it connects. Remove this connection and add it again.", { code: "connection_method_transport_changed" });
     // Pinned endpoints describe the provider's console-registered OAuth app.
     // A method that also offers dynamic registration registers against the MCP
