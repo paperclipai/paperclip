@@ -18102,6 +18102,145 @@ describe("native session bounded recovery", () => {
       }));
     } finally { service.mockRestore(); }
   });
+  it.each(["describe", "prepare", "check_project_auth"] as const)(
+    "schedules bootstrap_retry when pre-session plugin %s fails with retryable plugin_task_operation_unavailable",
+    async (operation) => {
+      const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+      const pluginTaskError = {
+        operation,
+        cause: "worker_exception",
+        retryable: true,
+        rpcErrorCode: "worker_error",
+      } as const;
+      const failure = Object.assign(
+        new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+        { pluginTaskError },
+      );
+      state.execute.mockReset().mockRejectedValueOnce(failure);
+      state.upsertRecoveryAction.mockReset().mockResolvedValue({});
+      const updateIssue = vi.fn(async () => ({ status: "blocked", statusVersion: 1 }));
+      const service = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({ update: updateIssue } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+      try {
+        await expect(executePaperclipNativeSession({
+          db: leaseDb(execution, {}, {}, updates),
+          execution,
+          runnerInstanceId: "runner",
+          runnerExecutionTarget: {
+            kind: "remote",
+            transport: "sandbox",
+            remoteCwd: "/workspace",
+            environmentId: "env-1",
+            leaseId: "lease-1",
+          },
+        })).rejects.toBe(failure);
+        const finalizationUpdate = updates.filter(
+          (update) => update.table === nativeRunFinalizations && update.values.phase !== undefined,
+        ).at(-1)?.values;
+        expect(finalizationUpdate).toMatchObject({
+          phase: "retryable_failure",
+          recoveryState: "resuming_session",
+          failureCode: "native_session_interrupted",
+          failureDetail: {
+            originalFailureCode: "plugin_task_operation_unavailable",
+            recoveryMode: "bootstrap_retry",
+            recoverable: true,
+            providerSessionEstablished: false,
+            providerEventsExist: false,
+            checkpointExists: false,
+            pluginTaskError,
+          },
+        });
+        expect(finalizationUpdate?.nextAttemptAt).toBeInstanceOf(Date);
+        const runUpdate = updates.find((update) => update.table === heartbeatRuns && update.values.status === "failed")?.values;
+        expect(runUpdate).toMatchObject({
+          status: "failed",
+          nativePhase: "retryable_failure",
+          errorCode: "plugin_task_operation_unavailable",
+        });
+        expect(updateIssue).not.toHaveBeenCalled();
+        expect(state.upsertRecoveryAction).toHaveBeenCalledWith(expect.objectContaining({
+          ownerType: "agent",
+          cause: "native_session_interrupted",
+        }));
+      } finally {
+        service.mockRestore();
+      }
+    },
+  );
+  it("fails closed without bootstrap_retry for non-retryable, post-submit, or checkpointed plugin_task_operation_unavailable errors", async () => {
+    const cases: Array<{
+      name: string;
+      pluginTaskError: Record<string, unknown>;
+      runnerProfileJson?: Record<string, unknown>;
+      expectedFailureCode: string;
+      expectedRecoveryMode: "ambiguous_state" | "bootstrap_retry";
+    }> = [
+      {
+        name: "non-retryable describe error",
+        pluginTaskError: { operation: "describe", cause: "worker_exception", retryable: false, rpcErrorCode: "worker_error" },
+        expectedFailureCode: "plugin_task_operation_failed",
+        expectedRecoveryMode: "ambiguous_state",
+      },
+      {
+        name: "post-submit connection error",
+        pluginTaskError: { operation: "connection", cause: "worker_exception", retryable: true, rpcErrorCode: "worker_error" },
+        expectedFailureCode: "plugin_task_operation_unavailable",
+        expectedRecoveryMode: "ambiguous_state",
+      },
+      {
+        name: "post-submit submit error",
+        pluginTaskError: { operation: "submit", cause: "worker_exception", retryable: true, rpcErrorCode: "worker_error" },
+        expectedFailureCode: "plugin_task_operation_unavailable",
+        expectedRecoveryMode: "ambiguous_state",
+      },
+      {
+        name: "existing unestablished checkpoint on describe",
+        pluginTaskError: { operation: "describe", cause: "worker_exception", retryable: true, rpcErrorCode: "worker_error" },
+        runnerProfileJson: { sessionCheckpoint: { activeTurnId: "turn-1" } },
+        expectedFailureCode: "plugin_task_operation_unavailable",
+        expectedRecoveryMode: "ambiguous_state",
+      },
+    ];
+    for (const testCase of cases) {
+      const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+      const failure = Object.assign(
+        new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+        { pluginTaskError: testCase.pluginTaskError },
+      );
+      state.execute.mockReset().mockRejectedValueOnce(failure);
+      state.upsertRecoveryAction.mockReset().mockResolvedValue({});
+      const updateIssue = vi.fn(async () => ({ status: "blocked", statusVersion: 1 }));
+      const service = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({ update: updateIssue } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+      try {
+        await expect(executePaperclipNativeSession({
+          db: leaseDb(execution, {}, {}, updates, testCase.runnerProfileJson ?? {}),
+          execution,
+          runnerInstanceId: "runner",
+          runnerExecutionTarget: {
+            kind: "remote",
+            transport: "sandbox",
+            remoteCwd: "/workspace",
+            environmentId: "env-1",
+            leaseId: "lease-1",
+          },
+        })).rejects.toBe(failure);
+        const finalizationUpdate = updates.filter(
+          (update) => update.table === nativeRunFinalizations && update.values.phase !== undefined,
+        ).at(-1)?.values;
+        expect(finalizationUpdate, testCase.name).toMatchObject({
+          phase: "terminal_failure",
+          failureCode: testCase.expectedFailureCode,
+          nextAttemptAt: null,
+          failureDetail: {
+            recoveryMode: testCase.expectedRecoveryMode,
+          },
+        });
+        expect(updateIssue, testCase.name).toHaveBeenCalledWith(execution.binding.issueId, { status: "blocked" }, expect.anything());
+      } finally {
+        service.mockRestore();
+      }
+    }
+  });
   it("blocks a denied Cursor task and gives recovery to the operator without another provider attempt", async () => {
     const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
     const failure = new NativePermissionDeclinedError();
@@ -32903,6 +33042,110 @@ it("classifies dot_remote_workspace_access_unavailable as permanent pre-session 
       providerEventsExist: false,
       checkpointExists: false,
     });
+  }
+});
+
+it("treats retryable pre-session plugin_task_operation_unavailable as bootstrap_retry only when pre-session and retryable without checkpoints or events", async () => {
+  const makeFakeDb = (options: {
+    resultJson?: Record<string, unknown>;
+    runnerProfileJson?: Record<string, unknown>;
+    durableEventTypes?: string[];
+  } = {}) => ({
+    select: () => ({
+      from: (table: unknown) => ({
+        where: () => ({
+          limit: async () =>
+            table === heartbeatRuns
+              ? [{
+                  id: "run-plugin-op",
+                  companyId: "company-1",
+                  nativeIssueId: "issue-1",
+                  nativeSessionId: "session-1",
+                  runnerInstanceId: "runner-1",
+                  createdAt: new Date(),
+                  runnerProfileJson: options.runnerProfileJson ?? {},
+                  resultJson: options.resultJson ?? {},
+                }]
+              : table === heartbeatRunEvents
+                ? (options.durableEventTypes ?? []).map((eventType) => ({ eventType }))
+                : [],
+        }),
+      }),
+    }),
+  });
+
+  await expect(
+    nativeProviderRecoveryEvidence({
+      db: makeFakeDb() as never,
+      runId: "run-plugin-op",
+      executionTargetKind: "remote",
+      sourceFailureCode: "plugin_task_operation_unavailable",
+      pluginTaskError: {
+        operation: "describe",
+        cause: "worker_exception",
+        retryable: true,
+        rpcErrorCode: "worker_error",
+      },
+    }),
+  ).resolves.toEqual({
+    recoveryMode: "bootstrap_retry",
+    providerSessionEstablished: false,
+    providerEventsExist: false,
+    checkpointExists: false,
+  });
+
+  // Also works when reading persisted pluginTaskError from run.resultJson (metadataOnly check)
+  await expect(
+    nativeProviderRecoveryEvidence({
+      db: makeFakeDb({
+        resultJson: {
+          pluginTaskError: {
+            operation: "prepare",
+            cause: "worker_timeout",
+            retryable: true,
+            rpcErrorCode: "worker_error",
+          },
+        },
+      }) as never,
+      runId: "run-plugin-op",
+      metadataOnly: true,
+      sourceFailureCode: "plugin_task_operation_unavailable",
+    }),
+  ).resolves.toEqual({
+    recoveryMode: "bootstrap_retry",
+    providerSessionEstablished: false,
+    providerEventsExist: false,
+    checkpointExists: false,
+  });
+
+  // Negative safety: non-retryable, post-submit operation, missing metadata, or existing provider events fail closed
+  for (const negative of [
+    {
+      label: "retryable: false",
+      pluginTaskError: { operation: "describe" as const, cause: "worker_exception" as const, retryable: false, rpcErrorCode: "worker_error" as const },
+    },
+    {
+      label: "post-submit operation",
+      pluginTaskError: { operation: "connection" as const, cause: "worker_exception" as const, retryable: true, rpcErrorCode: "worker_error" as const },
+    },
+    {
+      label: "missing pluginTaskError metadata",
+      pluginTaskError: null,
+    },
+    {
+      label: "provider events exist",
+      pluginTaskError: { operation: "describe" as const, cause: "worker_exception" as const, retryable: true, rpcErrorCode: "worker_error" as const },
+      durableEventTypes: ["turn.started"],
+    },
+  ]) {
+    const result = await nativeProviderRecoveryEvidence({
+      db: makeFakeDb({ durableEventTypes: negative.durableEventTypes }) as never,
+      runId: "run-plugin-op",
+      executionTargetKind: "remote",
+      sourceFailureCode: "plugin_task_operation_unavailable",
+      pluginTaskError: negative.pluginTaskError,
+    });
+    expect(result.recoveryMode, negative.label).toBe("ambiguous_state");
   }
 });
 
