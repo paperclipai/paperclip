@@ -49,17 +49,17 @@ const NO_RECENT_TASKS: never[] = [];
 const TASK_PIN_ID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 const moreDestinations = [
-  { label: "Search", to: "/search", icon: Search },
-  { label: "Dashboard", to: "/dashboard", icon: LayoutDashboard },
-  { label: "Projects", to: "/projects", icon: Folder },
-  { label: "Routines", to: "/routines", icon: Repeat },
-  { label: "Artifacts", to: "/artifacts", icon: Boxes },
-  { label: "Databases", to: "/records", icon: Database },
-  { label: "Agents", to: "/agents/all", icon: Network },
-  { label: "Skills", to: "/skills", icon: Boxes },
-  { label: "Plugins", to: "/apps", icon: Unplug },
-  { label: "Audit", to: "/activity", icon: History },
-  { label: "Settings", to: "/settings", icon: Settings },
+  { label: "Search", to: "/search", icon: Search, group: 0 },
+  { label: "Dashboard", to: "/dashboard", icon: LayoutDashboard, group: 0 },
+  { label: "Projects", to: "/projects", icon: Folder, group: 0 },
+  { label: "Routines", to: "/routines", icon: Repeat, group: 0 },
+  { label: "Artifacts", to: "/artifacts", icon: Boxes, group: 0 },
+  { label: "Databases", to: "/records", icon: Database, group: 0 },
+  { label: "Agents", to: "/agents/all", icon: Network, group: 1 },
+  { label: "Skills", to: "/skills", icon: Boxes, group: 1 },
+  { label: "Plugins", to: "/apps", icon: Unplug, group: 1 },
+  { label: "Audit", to: "/activity", icon: History, group: 2 },
+  { label: "Settings", to: "/settings", icon: Settings, group: 2 },
 ] as const;
 
 export function buildPinnedNavigationItems(
@@ -223,6 +223,13 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const orderedPins = useMemo(() => buildPinnedNavigationItems(pinnedNavigation.pins, agentList, destinations,
     pinnedTasks, session.isSuccess ? projectList : undefined), [pinnedNavigation.pins, agentList, destinations, pinnedTasks, projectList, session.isSuccess]);
   const pinnedKeys = useMemo(() => new Set(orderedPins.map(item => item.key)), [orderedPins]);
+  const unpinnedDestinations = useMemo(
+    () => destinations.filter((item) => !pinnedKeys.has(item.to)),
+    [destinations, pinnedKeys],
+  );
+  useEffect(() => {
+    if (unpinnedDestinations.length === 0) setMoreOpen(false);
+  }, [unpinnedDestinations.length]);
   // Only project IDs and activity timestamps are kept in memory. Labels and task lists
   // always come from the authorized API, scoped to the current person/company.
   const scope = `${companyId}:${userId}`;
@@ -265,11 +272,11 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
           <SidebarNavItem className="design-sidebar-item" to="/decisions" label="Inbox" icon={Inbox} badge={attentionCount} badgeLabel="decisions" />
           {orderedPins.length > 0 && <PinnedNavigationList key={`${companyId}:${userId}`} items={orderedPins} userId={userId} onReorder={pinnedNavigation.reorder} onUnpin={pinnedNavigation.toggle} />}
         </div>
-        <Flyout open={moreOpen} onOpenChange={setMoreOpen}>
+        {unpinnedDestinations.length > 0 && <Flyout open={moreOpen} onOpenChange={setMoreOpen}>
           <FlyoutTrigger asChild><button type="button" aria-label="More workspace pages" className="design-sidebar-item flex w-auto items-center gap-2.5 rounded-lg py-1.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring"><MoreHorizontal className="size-4 shrink-0" /><span>More</span></button></FlyoutTrigger>
           <FlyoutContent ref={moreContentRef} tabIndex={-1} onOpenAutoFocus={(event) => { event.preventDefault(); moreContentRef.current?.focus(); }} side={isMobile ? "bottom" : "right"} align="start" className="w-56 p-1" aria-label="More workspace pages">
-            {destinations.map(({ label, to, icon: Icon }) => <div key={to}>
-                {to === "/agents/all" || to === "/activity" ? <div role="separator" className="my-1 border-t border-border" /> : null}
+            {unpinnedDestinations.map(({ label, to, icon: Icon, group }, index) => <div key={to}>
+                {index > 0 && unpinnedDestinations[index - 1]!.group !== group ? <div role="separator" className="my-1 border-t border-border" /> : null}
                 <div className="group/navigation-pin relative flex items-center rounded-sm transition-colors hover:bg-accent">
                   <Link to={to} onClick={() => { setMoreOpen(false); if (isMobile) setSidebarOpen(false); }} className="flex min-w-0 flex-1 items-center gap-2 rounded-sm px-2 py-1.5 pr-10 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring">
                     <Icon className="size-4 shrink-0 text-muted-foreground" />{label}
@@ -278,7 +285,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
                 </div>
               </div>)}
           </FlyoutContent>
-        </Flyout>
+        </Flyout>}
       </div>
       {pinnedNavigation.error && <p role="alert" className="px-4 py-2 text-xs text-destructive">{pinnedNavigation.error}</p>}
       {session.isSuccess && recents.length > 0 && <div className="design-sidebar-recents"><SidebarSection label="Recents" collapsible={{ open: recentsOpen, onOpenChange: setRecentsOpen }}>

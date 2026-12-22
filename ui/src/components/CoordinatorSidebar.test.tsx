@@ -390,6 +390,94 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
 
     expect(container.querySelector('a[href="/PAP/records"]')).toBeTruthy();
     expect(container.querySelector('button[aria-label="Unpin Databases"]')).toBeTruthy();
+    const moreContent = document.body.querySelector<HTMLElement>('[aria-label="More workspace pages"][tabindex="-1"]');
+    expect(moreContent?.querySelector('a[href="/PAP/records"]')).toBeNull();
+  });
+
+  it("omits pinned destinations from More, collapses empty separator groups, and restores items when unpinned", () => {
+    localStorage.setItem(
+      PIN_STORAGE_KEY,
+      JSON.stringify(["/routines", "/artifacts", "/agents/all", "/skills", "/apps"]),
+    );
+
+    renderSidebar("/PAP/issues", { enableRecords: true });
+
+    const moreButton = container.querySelector<HTMLButtonElement>('button[aria-label="More workspace pages"]')!;
+    act(() => {
+      moreButton.click();
+    });
+
+    const moreContent = () =>
+      document.body.querySelector<HTMLElement>('[aria-label="More workspace pages"][tabindex="-1"]')!;
+
+    // Pinned destinations stay in the sidebar and do not appear in More.
+    expect(moreContent().querySelector('a[href="/PAP/routines"]')).toBeNull();
+    expect(moreContent().querySelector('a[href="/PAP/artifacts"]')).toBeNull();
+    expect(moreContent().querySelector('a[href="/PAP/agents/all"]')).toBeNull();
+    expect(moreContent().querySelector('a[href="/PAP/skills"]')).toBeNull();
+    expect(moreContent().querySelector('a[href="/PAP/apps"]')).toBeNull();
+
+    // Unpinned destinations remain in More.
+    expect(moreContent().querySelector('a[href="/PAP/search"]')).toBeTruthy();
+    expect(moreContent().querySelector('a[href="/PAP/dashboard"]')).toBeTruthy();
+    expect(moreContent().querySelector('a[href="/PAP/projects"]')).toBeTruthy();
+    expect(moreContent().querySelector('a[href="/PAP/records"]')).toBeTruthy();
+    expect(moreContent().querySelector('a[href="/PAP/activity"]')).toBeTruthy();
+    expect(moreContent().querySelector('a[href="/PAP/settings"]')).toBeTruthy();
+
+    // Middle group (Agents/Skills/Plugins) is completely pinned, so only one separator divides top and bottom groups.
+    expect(moreContent().querySelectorAll('[role="separator"]')).toHaveLength(1);
+
+    // Unpinning Skills restores it to More with separators on both sides even while Agents remains pinned.
+    const unpinSkills = container.querySelector<HTMLButtonElement>('button[aria-label="Unpin Skills"]')!;
+    act(() => {
+      unpinSkills.click();
+    });
+
+    expect(container.querySelector('a[href="/PAP/skills"]')).toBeNull();
+    expect(moreContent().querySelector('a[href="/PAP/skills"]')).toBeTruthy();
+    expect(moreContent().querySelectorAll('[role="separator"]')).toHaveLength(2);
+  });
+
+  it("hides the More trigger when every destination is pinned and restores it cleanly on unpin", () => {
+    localStorage.setItem(
+      PIN_STORAGE_KEY,
+      JSON.stringify([
+        "/search",
+        "/dashboard",
+        "/projects",
+        "/routines",
+        "/artifacts",
+        "/records",
+        "/agents/all",
+        "/skills",
+        "/apps",
+        "/activity",
+        "/settings",
+      ]),
+    );
+
+    renderSidebar("/PAP/issues", { enableRecords: true });
+
+    expect(container.querySelector('button[aria-label="More workspace pages"]')).toBeNull();
+
+    const unpinSettings = container.querySelector<HTMLButtonElement>('button[aria-label="Unpin Settings"]')!;
+    act(() => {
+      unpinSettings.click();
+    });
+
+    const moreButton = container.querySelector<HTMLButtonElement>('button[aria-label="More workspace pages"]');
+    expect(moreButton).toBeTruthy();
+    expect(document.body.querySelector('[aria-label="More workspace pages"][tabindex="-1"]')).toBeNull();
+
+    act(() => {
+      moreButton!.click();
+    });
+
+    const moreContent = document.body.querySelector<HTMLElement>('[aria-label="More workspace pages"][tabindex="-1"]')!;
+    expect(moreContent.querySelectorAll("a")).toHaveLength(1);
+    expect(moreContent.querySelector('a[href="/PAP/settings"]')).toBeTruthy();
+    expect(moreContent.querySelectorAll('[role="separator"]')).toHaveLength(0);
   });
 
   it("defers useRecentTasks until session settles to avoid duplicate __local_board__ fetches", () => {
