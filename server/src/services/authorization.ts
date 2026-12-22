@@ -380,6 +380,7 @@ type IssueAuthorizationRow = {
   parentId: string | null;
   assigneeAgentId: string | null;
   assigneeUserId: string | null;
+  createdByAgentId?: string | null;
   conversationAgentId: string | null;
   conversationUserId: string | null;
   checkoutRunId: string | null;
@@ -985,6 +986,7 @@ const authorizationLoadIssueStatement = preparedStatement((db: AuthorizationDb) 
       parentId: issues.parentId,
       assigneeAgentId: issues.assigneeAgentId,
       assigneeUserId: issues.assigneeUserId,
+      createdByAgentId: issues.createdByAgentId,
       conversationAgentId: issues.conversationAgentId,
       conversationUserId: issues.conversationUserId,
       checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId,
@@ -1110,7 +1112,7 @@ const authorizationDecideBypassIssuesStatement = preparedStatement((db: Authoriz
   db
     .select({
       id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
-      assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+      assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, createdByAgentId: issues.createdByAgentId,
       conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
       checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId,
       status: issues.status, executionPolicy: issues.executionPolicy, sourceTrust: issues.sourceTrust, originKind: issues.originKind, originId: issues.originId,
@@ -1127,7 +1129,7 @@ const authorizationDecideSingleActorIssuesStatement = preparedStatements(
     db
       .select({
         id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
-        assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+        assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, createdByAgentId: issues.createdByAgentId,
         conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
         checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId,
         status: issues.status, executionPolicy: issues.executionPolicy, sourceTrust: issues.sourceTrust, originKind: issues.originKind, originId: issues.originId,
@@ -1150,7 +1152,7 @@ const authorizationDecideSingleAgentIssuesStatement = preparedStatements(
     db
       .select({
         id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
-        assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+        assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, createdByAgentId: issues.createdByAgentId,
         conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
         checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId,
         status: issues.status, executionPolicy: issues.executionPolicy, sourceTrust: issues.sourceTrust, originKind: issues.originKind, originId: issues.originId,
@@ -1220,21 +1222,10 @@ export async function readInstanceAdmin(db: Db | DbTransaction, userId: string):
     ).then((rows) => rows.length > 0));
 }
 
-const issueNotQuarantinedCondition = sql<boolean>`(
-  not coalesce(
-    ${issues.sourceTrust}->>'preset' = ${LOW_TRUST_REVIEW_PRESET}
-    and ${issues.sourceTrust}->>'disposition' = 'quarantined',
-    false
-  )
-  or exists (
-    select 1 from ${projects} p
-    where p.id = ${issues.projectId}
-      and p.company_id = ${issues.companyId}
-      and (
-        p.execution_workspace_policy->>'trustPreset' = ${LOW_TRUST_REVIEW_PRESET}
-        or p.execution_workspace_policy->'authorizationPolicy'->>'trustPreset' = ${LOW_TRUST_REVIEW_PRESET}
-      )
-  )
+const issueNotQuarantinedCondition = sql<boolean>`not coalesce(
+  ${issues.sourceTrust}->>'preset' = ${LOW_TRUST_REVIEW_PRESET}
+  and ${issues.sourceTrust}->>'disposition' = 'quarantined',
+  false
 )`;
 
 function isActorLowTrustFromCoreResolution(resolution: TrustPresetResolution): boolean {
@@ -1346,11 +1337,13 @@ async function resolveQuarantineSqlFilterForActor(
 export async function issueReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
   const personal = dashboardConversationCondition(actor);
   const { hideQuarantined, allowedTaskScopedIssueId } = await resolveQuarantineSqlFilterForActor(db, actor);
-  const quarantineFilter = hideQuarantined
+  const quarantineFilter = hideQuarantined && actor.type === "agent" && actor.agentId
     ? allowedTaskScopedIssueId
-      ? sql<boolean>`(${issueNotQuarantinedCondition} or ${issues.id} = ${allowedTaskScopedIssueId})`
-      : issueNotQuarantinedCondition
-    : null;
+      ? sql<boolean>`(${issueNotQuarantinedCondition} or ${issues.createdByAgentId} = ${actor.agentId} or ${issues.id} = ${allowedTaskScopedIssueId})`
+      : sql<boolean>`(${issueNotQuarantinedCondition} or ${issues.createdByAgentId} = ${actor.agentId})`
+    : hideQuarantined
+      ? issueNotQuarantinedCondition
+      : null;
   const base = quarantineFilter ? sql<boolean>`(${personal} and ${quarantineFilter})` : personal;
   if (actor.authorizingUserId) return sql<boolean>`(${base} and ${issuePrivacyCondition(actor)})`;
   if (issuePrivacyMode() !== "enforce") return base;
@@ -1703,7 +1696,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           ? await authorizationDecideBypassIssuesStatement(db).execute({ ids: chunkIds })
           : await db.select({
             id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
-            assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+            assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, createdByAgentId: issues.createdByAgentId,
             conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
             checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId,
             status: issues.status, executionPolicy: issues.executionPolicy, sourceTrust: issues.sourceTrust, originKind: issues.originKind, originId: issues.originId,
@@ -1763,6 +1756,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
                   parentId: row.parentId,
                   assigneeAgentId: row.assigneeAgentId,
                   assigneeUserId: row.assigneeUserId,
+                  createdByAgentId: row.createdByAgentId,
                   conversationAgentId: row.conversationAgentId,
                   conversationUserId: row.conversationUserId,
                   checkoutRunId: row.checkoutRunId, executionRunId: row.executionRunId,
@@ -1803,6 +1797,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
                 parentId: row.parentId,
                 assigneeAgentId: row.assigneeAgentId,
                 assigneeUserId: row.assigneeUserId,
+                createdByAgentId: row.createdByAgentId,
                 conversationAgentId: row.conversationAgentId,
                 conversationUserId: row.conversationUserId,
                 checkoutRunId: row.checkoutRunId, executionRunId: row.executionRunId,
@@ -1835,7 +1830,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           }
           const rows = await db.select({
             id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
-            assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+            assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, createdByAgentId: issues.createdByAgentId,
             conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
             checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId,
             status: issues.status, executionPolicy: issues.executionPolicy, sourceTrust: issues.sourceTrust, originKind: issues.originKind, originId: issues.originId,
@@ -3392,20 +3387,16 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       const targetIssueId = input.resource.issueId ?? input.resource.parentIssueId ?? null;
       const targetIssue = targetIssueId ? await loadIssue(targetIssueId) : null;
       if (targetIssue && targetIssue.companyId === companyId && isLowTrustQuarantined(targetIssue.sourceTrust)) {
-        const [actorRun, targetProject] = await Promise.all([
-          loadRunPolicy(input.actor.runId, companyId, actorAgent.id, input.actor),
-          targetIssue.projectId ? loadProject(targetIssue.projectId) : Promise.resolve(null),
-        ]);
-        const actorContextTrust = resolveCoreTrustPreset({
+        const actorRun = await loadRunPolicy(input.actor.runId, companyId, actorAgent.id, input.actor);
+        const actorOnlyTrust = resolveCoreTrustPreset({
           companyId,
           agent: actorAgent,
-          project: targetProject,
           run: actorRun,
         });
-        const actorInLowTrustContext =
-          isActorLowTrustFromCoreResolution(actorContextTrust) ||
-          actorContextTrust.sourcePresets.project === LOW_TRUST_REVIEW_PRESET;
-        if (!actorInLowTrustContext) {
+        const authoredBySelf =
+          targetIssue.createdByAgentId === actorAgent.id ||
+          targetIssue.sourceTrust?.sourceAgentId === actorAgent.id;
+        if (!isActorLowTrustFromCoreResolution(actorOnlyTrust) && !authoredBySelf) {
           const boundRunIssueId = input.actor.runId
             ? await loadRunIssueId(input.actor.runId, companyId, actorAgent.id)
             : null;

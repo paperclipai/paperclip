@@ -4,6 +4,11 @@ import { issues, type Db } from "@paperclipai/db";
 import { issueDocumentBatchQuerySchema } from "@paperclipai/shared";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { documentService, ISSUE_DOCUMENT_BATCH_MAX_BYTES } from "../services/documents.js";
+import {
+  isLowTrustQuarantined,
+  isPositivelyLowTrustReaderForIssue,
+  sanitizeQuarantinedDocumentForHigherTrust,
+} from "../services/source-trust.js";
 import { assertCompanyAccess } from "./authz.js";
 
 type ReadableIssue = Pick<typeof issues.$inferSelect,
@@ -73,7 +78,28 @@ export function registerIssueDocumentBatchRoute(router: Router, db: Db, options:
       ));
       const readable = await options.filterReadable(req, candidates);
       const byId = new Map(readable.map(issue => [issue.id, issue]));
-      const docs = await documentService(db).getIssueDocumentsByKey(companyId, readable.map(issue => issue.id), key, includeBody);
+      const rawDocs = await documentService(db).getIssueDocumentsByKey(companyId, readable.map(issue => issue.id), key, includeBody);
+      const docs = req.actor.type === "agent" && req.actor.agentId && rawDocs.some(doc => isLowTrustQuarantined(doc.sourceTrust))
+        ? await Promise.all(
+            rawDocs.map(async (doc) => {
+              if (!isLowTrustQuarantined(doc.sourceTrust)) return doc;
+              const issue = byId.get(doc.issueId);
+              const lowTrustReader = issue
+                ? await isPositivelyLowTrustReaderForIssue({
+                    db,
+                    issue: { id: issue.id, companyId: issue.companyId, projectId: issue.projectId },
+                    actor: {
+                      actorType: "agent",
+                      actorId: req.actor.agentId!,
+                      agentId: req.actor.agentId!,
+                      runId: req.actor.runId ?? null,
+                    },
+                  })
+                : false;
+              return lowTrustReader ? doc : sanitizeQuarantinedDocumentForHigherTrust(doc);
+            }),
+          )
+        : rawDocs;
       const byIssueId = new Map(docs.map(doc => [doc.issueId, doc]));
       const items = issueIds.filter(id => byId.has(id)).map(issueId => ({ issueId, document: byIssueId.get(issueId) ?? null }));
       const parts = [`{"key":${JSON.stringify(key)},"items":[`];

@@ -6388,6 +6388,44 @@ export function issueThreadInteractionService(
           throw interactionAlreadyResolvedError();
         }
 
+        const lowTrustAssigneeIds = new Set<string>();
+        if (shouldQuarantineSuggestedTasks) {
+          const distinctAssigneeIds = [
+            ...new Set(
+              orderedTasks
+                .map((task) => resolveChatTaskAssignment(task, sourceConversation?.conversationAgentId).assigneeAgentId)
+                .filter((id): id is string => Boolean(id)),
+            ),
+          ];
+          if (distinctAssigneeIds.length > 0) {
+            const assigneeRows = await tx
+              .select({
+                id: agents.id,
+                companyId: agents.companyId,
+                permissions: agents.permissions,
+              })
+              .from(agents)
+              .where(
+                and(
+                  eq(agents.companyId, issue.companyId),
+                  inArray(agents.id, distinctAssigneeIds),
+                ),
+              );
+            for (const assigneeAgent of assigneeRows) {
+              const assigneeTrust = resolveCoreTrustPreset({
+                companyId: issue.companyId,
+                agent: assigneeAgent,
+              });
+              if (
+                assigneeTrust.kind === "low_trust_review" ||
+                assigneeTrust.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET
+              ) {
+                lowTrustAssigneeIds.add(assigneeAgent.id);
+              }
+            }
+          }
+        }
+
         for (const task of orderedTasks) {
           const proposedParentId = task.parentClientKey
             ? (createdByClientKey.get(task.parentClientKey)?.issueId ?? null)
@@ -6463,32 +6501,10 @@ export function issueThreadInteractionService(
             parentIssueId,
             parentIdentifier,
           });
-          let holdWakeUntilPromotion = false;
-          if (shouldQuarantineSuggestedTasks && createdIssue.assigneeAgentId) {
-            const [assigneeAgent] = await tx
-              .select({
-                companyId: agents.companyId,
-                permissions: agents.permissions,
-              })
-              .from(agents)
-              .where(
-                and(
-                  eq(agents.id, createdIssue.assigneeAgentId),
-                  eq(agents.companyId, issue.companyId),
-                ),
-              )
-              .limit(1);
-            const assigneeTrust = resolveCoreTrustPreset({
-              companyId: issue.companyId,
-              agent: assigneeAgent ?? null,
-            });
-            const assigneeIsLowTrust =
-              assigneeTrust.kind === "low_trust_review" ||
-              assigneeTrust.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET;
-            if (!assigneeIsLowTrust) {
-              holdWakeUntilPromotion = true;
-            }
-          }
+          const holdWakeUntilPromotion =
+            shouldQuarantineSuggestedTasks &&
+            Boolean(createdIssue.assigneeAgentId) &&
+            !lowTrustAssigneeIds.has(createdIssue.assigneeAgentId!);
           if (!holdWakeUntilPromotion) {
             createdWakeTargets.push({
               id: createdIssue.id,

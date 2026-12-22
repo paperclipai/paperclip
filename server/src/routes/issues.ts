@@ -13626,15 +13626,14 @@ export function issueRoutes(
         actor,
       });
       if (
-        req.body.sourceArtifactKind === "issue" &&
-        req.body.sourceArtifactId === issue.id &&
-        issue.assigneeAgentId &&
-        issue.status === "todo" &&
-        !issue.executionRunId
+        promotedIssueWakeTarget &&
+        promotedIssueWakeTarget.assigneeAgentId &&
+        promotedIssueWakeTarget.status === "todo" &&
+        !promotedIssueWakeTarget.executionRunId
       ) {
         void queueIssueAssignmentWakeup({
           heartbeat,
-          issue,
+          issue: promotedIssueWakeTarget,
           reason: "issue_assigned",
           mutation: "low_trust_promotion",
           contextSource: "issue.low_trust.promote",
@@ -13826,15 +13825,21 @@ export function issueRoutes(
         promotedByActorId: actor.actorId,
         promotedAt,
       });
-      const product = await db.transaction(async (tx) => {
+      const { product, promotedIssueWakeTarget } = await db.transaction(async (tx) => {
         await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId: issue.id });
         const markPromoted = {
           sourceTrust: promotionTrust,
           updatedAt: promotedAt,
         };
+        let promotedIssue: {
+          id: string;
+          assigneeAgentId: string | null;
+          status: string;
+          executionRunId: string | null;
+        } | null = null;
         const updatedSource = await (async () => {
           if (req.body.sourceArtifactKind === "issue") {
-            return tx
+            const promotedRows = await tx
               .update(issueRows)
               .set(markPromoted)
               .where(
@@ -13843,7 +13848,14 @@ export function issueRoutes(
                   eq(issueRows.sourceTrust, sourceTrust),
                 ),
               )
-              .returning({ id: issueRows.id });
+              .returning({
+                id: issueRows.id,
+                assigneeAgentId: issueRows.assigneeAgentId,
+                status: issueRows.status,
+                executionRunId: issueRows.executionRunId,
+              });
+            promotedIssue = promotedRows[0] ?? null;
+            return promotedRows;
           }
           if (req.body.sourceArtifactKind === "comment") {
             return tx
@@ -13882,9 +13894,9 @@ export function issueRoutes(
             )
             .returning({ id: issueWorkProducts.id });
         })();
-        if (!updatedSource[0]) return null;
+        if (!updatedSource[0]) return { product: null, promotedIssueWakeTarget: null };
 
-        return tx
+        const insertedProduct = await tx
           .insert(issueWorkProducts)
           .values({
             companyId: issue.companyId,
@@ -13910,6 +13922,7 @@ export function issueRoutes(
           })
           .returning()
           .then((rows) => rows[0] ?? null);
+        return { product: insertedProduct, promotedIssueWakeTarget: promotedIssue };
       });
       if (!product) {
         res.status(422).json({
@@ -13949,15 +13962,14 @@ export function issueRoutes(
       });
 
       if (
-        req.body.sourceArtifactKind === "issue" &&
-        req.body.sourceArtifactId === issue.id &&
-        issue.assigneeAgentId &&
-        issue.status === "todo" &&
-        !issue.executionRunId
+        promotedIssueWakeTarget &&
+        promotedIssueWakeTarget.assigneeAgentId &&
+        promotedIssueWakeTarget.status === "todo" &&
+        !promotedIssueWakeTarget.executionRunId
       ) {
         void queueIssueAssignmentWakeup({
           heartbeat,
-          issue,
+          issue: promotedIssueWakeTarget,
           reason: "issue_assigned",
           mutation: "low_trust_promotion",
           contextSource: "issue.low_trust.promote",
