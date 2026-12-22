@@ -48,6 +48,7 @@ import { claudeHookCanonicalEvent } from "../governance-events.js";
 import { createPiMessageProjection, type PiProjectedMessageEvent } from "../drivers/acpx/pi-message-projection.js";
 import { createKimiMessageProjection, type KimiProjectedMessageEvent } from "../drivers/acpx/kimi-message-boundary.js";
 import { parseNativeRuntimeContext } from "../contracts/runtime-context.js";
+import { assertSemanticInputJsonBounds } from "../contracts/semantic-input-bounds.js";
 import {
   PRP_BLOCK_TOOL_NAME,
   PRP_COMPLETION_TOOL_NAME,
@@ -448,6 +449,17 @@ async function dispatch(
     if (bootstrapTiming) {
       diagnostic("acpx_bootstrap_timing", JSON.stringify(bootstrapTiming));
     }
+    let initialGoal: ReturnType<typeof observedGoalProjection> | undefined;
+    if (typeof openedHost.goalCapability === "function" && typeof openedHost.goalSnapshot === "function") {
+      try {
+        const candidate = observedGoalProjection(openedHost.goalCapability(), openedHost.goalSnapshot(), false);
+        if (Buffer.byteLength(JSON.stringify(candidate), "utf8") <= 64 * 1024) {
+          initialGoal = candidate;
+        }
+      } catch {
+        // Fall back to explicit session.goal.get when initial goal observation is unavailable.
+      }
+    }
     return {
       identity: acpxProviderSessionIdentity(
         openedHost.identity(),
@@ -456,6 +468,7 @@ async function dispatch(
       sidecarPid: process.pid,
       status: opened.status,
       turnControls: openedHost.steeringCapability() ?? { steering: false, queuedFollowUp: false },
+      ...(initialGoal === undefined ? {} : { goal: initialGoal }),
     };
   }
   if (request.command === "run.attach") {
@@ -1358,6 +1371,7 @@ async function waitForTool(call: RunnerToolCall, internal = false): Promise<unkn
   if (Buffer.byteLength(encodedToolCall) > MAX_EVENT_PAYLOAD_BYTES) {
     throw new Error(`ACPX tool arguments exceed the ${MAX_EVENT_PAYLOAD_BYTES / 1024} KiB tool-call limit`);
   }
+  assertSemanticInputJsonBounds(toolCall.input, "ACPX tool arguments");
   if (!emit("runtime.tool_called", toolCall, activeTurnId)) {
     throw new Error("ACPX tool call exceeds the sidecar frame limit");
   }

@@ -227,6 +227,8 @@ export type {
   AttentionResolverAudience,
   AttentionSeverity,
   AttentionSortMode,
+  AttentionPriorityScore,
+  AttentionPrioritizationMeta,
   AttentionSourceKind,
   AttentionStale,
   AttentionStaleReason,
@@ -320,7 +322,9 @@ export {
   LOW_TRUST_REVIEW_PRESET,
   LOW_TRUST_REVIEW_PRESET_VERSION,
   LOW_TRUST_REVIEW_RAW_OUTPUT_DISPOSITION,
+  LOW_TRUST_PR_PROPOSE_TOOL_CLASS,
   LOW_TRUST_TOOL_CLASSES,
+  isLowTrustPullRequestProposalToolAllowed,
   type TrustPreset,
   type LowTrustToolClass,
   type LowTrustOutputPromotionTarget,
@@ -663,6 +667,7 @@ export {
   PLUGIN_STATUSES,
   PLUGIN_CATEGORIES,
   PLUGIN_CAPABILITIES,
+  WEBHOOK_BROKER_CHANNELS,
   PLUGIN_UI_SLOT_TYPES,
   PLUGIN_UI_SLOT_ENTITY_TYPES,
   PLUGIN_RESERVED_COMPANY_SETTINGS_ROUTE_SEGMENTS,
@@ -845,6 +850,7 @@ export {
   type PluginStatus,
   type PluginCategory,
   type PluginCapability,
+  type WebhookBrokerChannel,
   type PluginUiSlotType,
   type PluginUiSlotEntityType,
   type PluginReservedCompanySettingsRouteSegment,
@@ -1631,6 +1637,7 @@ export type {
   ToolAppMetadataPreflightAttempt,
   ToolAppMetadataPreflightResult,
   ToolOAuthClientRegistrationSource,
+  ToolOAuthHandoff,
   ToolOAuthStartResult,
   ToolActionRequest,
   ToolAccessDecision,
@@ -3184,6 +3191,7 @@ export * from "./types/skill-source.js";
 export * from "./validators/skill-source.js";
 export * from "./validators/agent-commentary.js";
 export * from "./github-skill-repository.js";
+export * from "./repository-identity.js";
 export * from "./public-mcp.js";
 export * from "./mcp-setup.js";
 

@@ -224,3 +224,16 @@ it("hides managed-harness connections with hideFromPlugins from manual connectio
   });
   expect(options.some((option) => option.textContent?.includes("Managed AI"))).toBe(false);
 });
+
+it.each([true, false])("applies You.com availability to saved and default accounts (available=%s)", async allowYouCom => {
+  const options = await openConnections({
+    adapterType: "codex_local", allowYouCom, requirement: { companyId: "company", provider: "openai" },
+    connections: [{
+      id: "you", grantId: "grant", companyId: "company", provider: "openai", method: "api_key",
+      routing: { kind: "youcom-inference", protocol: "chat", auth: "bearer", models: [] },
+      name: "Inference account", ownership: "personal", ownerUserId: "user", isDefault: true, status: "connected",
+    }],
+  });
+  expect(options.some(option => option.textContent?.includes("Inference account"))).toBe(allowYouCom);
+  expect(options.some(option => option.textContent?.includes("Responsible user"))).toBe(allowYouCom);
+});

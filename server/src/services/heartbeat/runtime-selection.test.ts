@@ -32,11 +32,13 @@ import { nativeControllerMigrationDescriptor } from "../native-runtime/native-se
 import { prepareAndSelectHeartbeatRuntime, selectHeartbeatRuntime, type HeartbeatRuntimeSelectionInput } from "./runtime-selection.js";
 import { ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { resolveRunnerEnvironmentForRun, resolveWarmRunnerIdleTimeoutMsForRun } from "../runner-environment-lifecycle.js";
+import { ensureNativeCompletionContract } from "../native-runtime/completion-contracts.js";
 import { reserveRunBudget } from "../budget-reservations.js";
 import { legacyControllerClaim } from "../legacy-controller-lease.js";
 import { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { createHeartbeatInstructionWorkingCopy } from "./instruction-working-copy.js";
 import { environmentService } from "../environments.js";
+import * as dotRunnerBrokerModule from "../dot-runner-broker.js";
 
 // Keep the real contract, session, and runtime-selection transactions. Replace only
 // filesystem materialization and sandbox synchronization at their external boundaries.
@@ -101,6 +103,51 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
   const read = (id: string) => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)).then(rows => rows[0]!);
   const coordinators = (id: string) => db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, id));
   const sandbox = { kind: "remote" as const, transport: "sandbox" as const, remoteCwd: "/workspace", reusableLeaseConfigured: false };
+
+  it("keeps a managed Grok task bound to its controller sandbox without workspace transfer", async () => {
+    const { input, issue, run, agent } = await fixture();
+    const externalBindingId = randomUUID();
+    agent.adapterConfig = { provider: "grok_bot", externalBindingId, allowUnmeteredProvider: true };
+    await db.update(agents).set({ adapterConfig: agent.adapterConfig }).where(eq(agents.id, agent.id));
+    const lease = input.workspace.activeEnvironmentLease!.lease;
+    lease.providerLeaseId = "grok-managed-sandbox";
+    const execute = vi.fn();
+    input.workspace.isDotRun = true;
+    input.workspace.executionTarget = { ...sandbox, leaseId: lease.id, runner: { execute } } as typeof input.workspace.executionTarget;
+    input.nativeRuntimeResolution = resolveHeartbeatNativeRuntimeMode({
+      persisted: run, enabled: true, grokEnabled: true, runtimeConfig: {}, adapterConfig: agent.adapterConfig,
+      agent, issue, target: input.workspace.executionTarget, workspaceId: null,
+    });
+    const snapshot = vi.fn(async () => ({
+      bindingId: externalBindingId, bindingGeneration: 1, companyId: agent.companyId, agentId: agent.id,
+      acceptByUnixMs: Date.now() + 60_000, expiresAtUnixMs: Date.now() + 120_000,
+    }));
+    const dotRunnerBroker = dotRunnerBrokerModule.dotRunnerBroker;
+    const broker = vi.spyOn(dotRunnerBrokerModule, "dotRunnerBroker")
+      .mockImplementation((db) => ({ ...dotRunnerBroker(db), snapshot }));
+    const tempHome = await mkdtemp(join(tmpdir(), "paperclip-selection-grok-"));
+    vi.stubEnv("PAPERCLIP_HOME", tempHome);
+    const realWorkspaceSync = await vi.importActual<typeof import("../native-runtime/native-workspace-sync.js")>(
+      "../native-runtime/native-workspace-sync.js",
+    );
+    vi.mocked(prepareNativeWorkspaceSync).mockImplementationOnce(realWorkspaceSync.prepareNativeWorkspaceSync);
+    try {
+      expect(await selectHeartbeatRuntime(db, input)).toMatchObject({
+        selected: true, nativeWorkspaceSync: null, nativeExecution: {
+          provider: { kind: "grok_bot" }, workspace: { access: "none", cwd: null },
+        },
+      });
+      expect(snapshot).toHaveBeenCalledWith(agent.companyId, agent.id, externalBindingId, "grok_bot");
+      expect((await read(run.id)).runnerProfileJson?.nativeWorkspaceSync).toMatchObject({
+        controllerOnly: true, workspaceId: run.id, leaseId: lease.id,
+        providerLeaseId: lease.providerLeaseId, remoteCwd: sandbox.remoteCwd,
+      });
+      expect(execute).not.toHaveBeenCalled();
+    } finally {
+      broker.mockRestore();
+      await rm(tempHome, { recursive: true, force: true });
+    }
+  });
 
   it.each(["uninspected", "confirmed", "replaced"])("selects an independent native session after %s disk-only recovery", async placement => {
     const { input, run, issue } = await fixture();
@@ -1577,6 +1624,32 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
       await db.execute(sql`DROP FUNCTION IF EXISTS test_runtime_selection_deadlock_once()`);
       await db.execute(sql`DROP SEQUENCE IF EXISTS test_runtime_selection_deadlock_seq`);
     }
+  });
+
+  it("serializes concurrent ensureNativeCompletionContract writes cleanly via pipelined advisory lock and reuses unchanged revisions", async () => {
+    const f = await fixture();
+    const issue = { id: f.issue.id, title: f.issue.title, description: f.issue.description, reviewPolicy: null };
+
+    const [first, second, third] = await Promise.all([
+      ensureNativeCompletionContract({ db, companyId: f.agent.companyId, issue, actorId: f.agent.id, immediateRequest: "Request A" }),
+      ensureNativeCompletionContract({ db, companyId: f.agent.companyId, issue, actorId: f.agent.id, immediateRequest: "Request B" }),
+      ensureNativeCompletionContract({ db, companyId: f.agent.companyId, issue, actorId: f.agent.id, immediateRequest: "Request C" }),
+    ]);
+    const revisions = [first.row.revision, second.row.revision, third.row.revision].sort((a, b) => a - b);
+    expect(revisions).toEqual([1, 2, 3]);
+
+    // Repeating the latest request reuses revision 3 without inserting a new row.
+    const latest = [first, second, third].find((entry) => entry.row.revision === 3)!;
+    const latestRequest = latest.contract.criteria[0]!.requirement;
+    const reused = await ensureNativeCompletionContract({
+      db,
+      companyId: f.agent.companyId,
+      issue,
+      actorId: f.agent.id,
+      immediateRequest: latestRequest,
+    });
+    expect(reused.row.id).toBe(latest.row.id);
+    expect(reused.row.revision).toBe(3);
   });
 
 });

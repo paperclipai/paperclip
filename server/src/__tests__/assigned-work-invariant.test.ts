@@ -309,6 +309,98 @@ describePostgres("assigned-work invariant sweep", () => {
     expect(queue.calls).toHaveLength(1);
   }, 60_000);
 
+  it("keeps board-held setup_failed tasks left_to_hold_owner when resultJson carries non-retryable workspaceProviderFailure or git auth failure", async () => {
+    const f = await seedCompany();
+    const cases = [
+      {
+        label: "storage_grant_unavailable",
+        error: "Project storage access is unavailable or out of date; reconcile the project's storage before retrying",
+        resultJson: {
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+          workspaceProviderFailure: { kind: "provider", reason: "storage_grant_unavailable", retryable: false },
+        },
+      },
+      {
+        label: "binding_mismatch",
+        error: "Saved workspace storage no longer matches this workspace; retrying the same workspace will not help",
+        resultJson: {
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+          workspaceProviderFailure: { kind: "provider", reason: "binding_mismatch", retryable: false },
+        },
+      },
+      {
+        label: "git_authentication_failed",
+        error: "No GitHub credential is configured",
+        resultJson: {
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+          connectionFailure: { schemaVersion: 1, provider: "git", operation: "clone", reason: "authentication_failed" },
+        },
+      },
+    ];
+
+    const created: Array<{ label: string; issueId: string; holdId: string }> = [];
+    for (const entry of cases) {
+      const blockedAt = new Date(Date.now() - 2 * HOUR);
+      const issueId = await f.issue({ status: "blocked", blockedTransitionAt: blockedAt, updatedAt: blockedAt });
+      const run = await f.run(issueId, {
+        status: "failed",
+        errorCode: "setup_failed",
+        livenessState: "failed",
+        error: entry.error,
+        resultJson: entry.resultJson,
+        startedAt: new Date(blockedAt.getTime() - 60_000),
+        finishedAt: new Date(blockedAt.getTime() - 1_000),
+        createdAt: new Date(blockedAt.getTime() - 60_000),
+      });
+      const [hold] = await db.insert(issueRecoveryActions).values({
+        companyId: f.companyId,
+        sourceIssueId: issueId,
+        kind: "stranded_assigned_issue",
+        status: "active",
+        ownerType: "board",
+        cause: "stranded_assigned_issue",
+        fingerprint: `source_scoped_recovery:${f.companyId}:${issueId}:stranded_assigned_issue`,
+        evidence: {
+          previousStatus: "in_progress",
+          latestRunId: run.id,
+          latestRunErrorCode: "setup_failed",
+          routingPolicy: "board_escalation_no_takeover_v1",
+        },
+        nextAction: "Board operator: inspect the evidence and repair before retrying.",
+        attemptCount: 1,
+        updatedAt: blockedAt,
+      }).returning();
+      await db.insert(activityLog).values({
+        companyId: f.companyId,
+        actorType: "system",
+        actorId: "system",
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: issueId,
+        details: {
+          status: "blocked",
+          previousStatus: "in_progress",
+          source: "recovery.reconcile_stranded_assigned_issue",
+        },
+        createdAt: blockedAt,
+      });
+      created.push({ label: entry.label, issueId, holdId: hold.id });
+    }
+
+    const queue = wakeQueue();
+    const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup });
+    for (const item of created) {
+      expect(
+        await recovery.assignedWork.checkIssue({ companyId: f.companyId, issueId: item.issueId }),
+        item.label,
+      ).toMatchObject({ outcome: "left_to_hold_owner" });
+      expect((await db.select().from(issues).where(eq(issues.id, item.issueId)))[0].status, item.label).toBe("blocked");
+      expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, item.holdId)))[0], item.label)
+        .toMatchObject({ status: "active", ownerType: "board" });
+    }
+    expect(queue.calls).toHaveLength(0);
+  }, 60_000);
+
   it("continues a chat-channel task blocked by a legacy setup failure before provider work, with or without a hold", async () => {
     const f = await seedCompany();
     const qualification = 'Failed to acquire lease for environment "Paperclip Sandbox" (sandbox): sandbox_snapshot_qualification_required: '

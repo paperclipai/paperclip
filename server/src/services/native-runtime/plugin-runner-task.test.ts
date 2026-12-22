@@ -1344,6 +1344,83 @@ it("prefetchEndpoint overlaps connection RPC with physical proof and falls back 
   await handle.completion;
 });
 
+it("prefetchEndpoint on a fresh launch waits for submit acceptance before calling connection and overlaps with status polling", async () => {
+  const { task } = provider();
+  ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+  const originalTask = task.getMockImplementation()!;
+  let releaseSubmit!: () => void;
+  let submitEntered!: () => void;
+  let releaseStatus!: () => void;
+  let statusEntered!: () => void;
+  const submitStarted = new Promise<void>((resolve) => { submitEntered = resolve; });
+  const submitGate = new Promise<void>((resolve) => { releaseSubmit = resolve; });
+  const statusStarted = new Promise<void>((resolve) => { statusEntered = resolve; });
+  const statusGate = new Promise<void>((resolve) => { releaseStatus = resolve; });
+  const events: string[] = [];
+  let connectionCalls = 0;
+
+  const gatedTask = vi.fn(async (rawOp: unknown) => {
+    const op = rawOp as { kind: string };
+    if (op.kind === "submit") {
+      events.push("submit:start");
+      submitEntered();
+      await submitGate;
+      events.push("submit:accepted");
+      return originalTask(op as never);
+    }
+    if (op.kind === "status" && !events.includes("status:running")) {
+      events.push("status:start");
+      statusEntered();
+      await statusGate;
+      events.push("status:running");
+      return originalTask(op as never);
+    }
+    if (op.kind === "connection") {
+      connectionCalls += 1;
+      events.push("connection");
+      return originalTask(op as never);
+    }
+    return originalTask(op as never);
+  });
+
+  const owner = createPluginRunnerTaskOwner({
+    taskId: "task",
+    task: gatedTask,
+    projectIds: [],
+    harness: "codex",
+    projectAuthCheckVersion: 1,
+    warmTaskVersion: 1,
+    accountIdentity: "account",
+    credentialIdentity: "revision",
+    pollMs: 1,
+  });
+  await prepare(owner, launchRequirements("codex"));
+  const registration = await owner.registration({} as never, "run");
+  const spec = launchSpec();
+  const handle = owner.launcher(spec);
+  registration.prefetchEndpoint?.();
+
+  await submitStarted;
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  // connection must NOT fire before submit is accepted
+  expect(connectionCalls).toBe(0);
+
+  releaseSubmit();
+  await statusStarted;
+  // connection fires immediately after submit acceptance, while status is still pending
+  await vi.waitFor(() => expect(connectionCalls).toBe(1));
+  expect(events.indexOf("submit:accepted")).toBeLessThan(events.indexOf("connection"));
+
+  releaseStatus();
+  registration.activate();
+  await registration.ready();
+  // activate() reused the prefetched endpoint without issuing a second connection RPC
+  expect(connectionCalls).toBe(1);
+  await registration.release();
+  await registration.checkpoint("settled");
+  await handle.completion;
+});
+
 it.each(["codex", "claude"])("adopts a verified retained %s task without submitting a replacement", async harness => {
   const {task}=provider();
   ingress.connect.mockReturnValue({ready:Promise.resolve(),close:async()=>{}});
@@ -1504,7 +1581,7 @@ describe("plugin task configured environment", () => {
 
   it("exposes releaseResume only for harnesses whose native Runner supports host parking", async () => {
     const task = vi.fn(async (_operation: any): Promise<unknown> => ({ kind: "released", taskId: "task" }));
-    for (const harness of ["codex", "claude", "opencode"]) {
+    for (const harness of ["codex", "claude", "antigravity", "opencode", "grok"]) {
       const owner = createPluginRunnerTaskOwner({
         taskId: "task",
         projectIds: [],
@@ -1517,6 +1594,40 @@ describe("plugin task configured environment", () => {
       });
       expect(owner.driver.releaseResume, harness).toBeDefined();
     }
+    const antigravityOwner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectIds: [],
+      harness: "antigravity",
+      acpxProfile: QUALIFIED_ACPX_PROFILES.antigravity,
+      task,
+      warmTaskVersion: 1,
+      releaseResumeVersion: 1,
+      accountIdentity: "selected-account",
+      adoptIdentity: requirements.identity,
+    });
+    expect(antigravityOwner.driver.releaseResume).toBeDefined();
+    await antigravityOwner.driver.releaseResume!.release(requirements.identity);
+    expect(task).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "release", identity: requirements.identity }),
+      expect.objectContaining({ expectedTaskId: "task" }),
+    );
+    task.mockClear();
+    const driftedAntigravityOwner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectIds: [],
+      harness: "antigravity",
+      acpxProfile: {
+        ...QUALIFIED_ACPX_PROFILES.antigravity,
+        commandDigest: `sha256:${"0".repeat(64)}`,
+      },
+      task,
+      warmTaskVersion: 1,
+      releaseResumeVersion: 1,
+      accountIdentity: "selected-account",
+      adoptIdentity: requirements.identity,
+    });
+    expect(driftedAntigravityOwner.driver.releaseResume).toBeUndefined();
+    await expect(driftedAntigravityOwner.release(requirements.identity)).rejects.toThrow("Plugin Runner release/resume unavailable");
     const driftedClaudeProfile = {
       ...QUALIFIED_ACPX_PROFILES.claude,
       commandDigest: `sha256:${"0".repeat(64)}`,
@@ -1534,7 +1645,7 @@ describe("plugin task configured environment", () => {
     });
     expect(driftedOwner.driver.releaseResume).toBeUndefined();
     await expect(driftedOwner.release(requirements.identity)).rejects.toThrow("Plugin Runner release/resume unavailable");
-    for (const harness of ["antigravity", "copilot", "grok", "cursor", "kimi", "pi"]) {
+    for (const harness of ["copilot", "cursor", "kimi", "pi"]) {
       const owner = createPluginRunnerTaskOwner({
         taskId: "task",
         projectIds: [],

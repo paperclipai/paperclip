@@ -1,13 +1,26 @@
 import type { Plugin } from "vite";
 import {
+  EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL,
   EARLY_CHAT_BOOTSTRAP_GLOBAL,
+  EARLY_HEALTH_BOOTSTRAP_GLOBAL,
   EARLY_MINE_BOOTSTRAP_GLOBAL,
+  EARLY_SESSION_BOOTSTRAP_GLOBAL,
   TASK_COLLECTION_PAINTED_EVENT,
 } from "./issue-detail-preload-events";
 import {
   MINE_ROUTE_EVALUATION_CONSTANTS,
   evaluateMineRouteDecision,
 } from "./task-views";
+
+const LAZY_EDITOR_CHUNK_FILE_RE =
+  /(?:^|\/)(?:MarkdownEditor|CodeMirror|Lexical)(?:[-.]|$)|(?:codemirror|lexical|mdxeditor)/i;
+const LAZY_EDITOR_MODULE_RE =
+  /(?:\/src\/components\/MarkdownEditor\.tsx$|\/node_modules\/(?:@mdxeditor|@codemirror|codemirror|@lexical|lexical)\/)/i;
+
+function isLazyEditorChunk(chunk: { fileName: string; moduleIds?: readonly string[] }): boolean {
+  if (LAZY_EDITOR_CHUNK_FILE_RE.test(chunk.fileName)) return true;
+  return Boolean(chunk.moduleIds?.some((id) => LAZY_EDITOR_MODULE_RE.test(id)));
+}
 
 export function preloadIssueDetail(): Plugin {
   return {
@@ -31,9 +44,11 @@ export function preloadIssueDetail(): Plugin {
       const collectDependencies = (rootFileName: string) => {
         const deps = new Set<string>();
         const visit = (fileName: string) => {
-          if (!chunks.has(fileName) || deps.has(fileName)) return;
+          const chunk = chunks.get(fileName);
+          if (!chunk || deps.has(fileName)) return;
+          if (fileName !== rootFileName && isLazyEditorChunk(chunk)) return;
           deps.add(fileName);
-          for (const imported of chunks.get(fileName)?.imports ?? []) visit(imported);
+          for (const imported of chunk.imports ?? []) visit(imported);
         };
         visit(rootFileName);
         return [...deps].map(fileName => `/${fileName}`);
@@ -87,9 +102,26 @@ export function preloadIssueDetail(): Plugin {
             }
             for (const href of kind === "chats" ? ${JSON.stringify(chatDependencies)} : ${JSON.stringify(issueDependencies)}) append(href);
           };
+          const startEarlyShellBootstrap = () => {
+            const startedAt = Date.now();
+            const opts = { credentials: "include", headers: { Accept: "application/json" }, cache: "no-store" };
+            window[${JSON.stringify(EARLY_HEALTH_BOOTSTRAP_GLOBAL)}] = {
+              startedAt,
+              promise: fetch("/api/health", opts)
+                .then(response => response.ok ? response.json() : null)
+                .catch(() => null),
+            };
+            window[${JSON.stringify(EARLY_SESSION_BOOTSTRAP_GLOBAL)}] = {
+              startedAt,
+              promise: fetch("/api/auth/get-session", opts)
+                .then(response => response.ok ? response.json() : null)
+                .catch(() => null),
+            };
+          };
           const currentRoute = detailRoute(location.pathname);
           if (currentRoute) {
             preload(false, currentRoute);
+            startEarlyShellBootstrap();
             // A hard load of a task starts the chat's first-frame data now, in
             // parallel with the app's JavaScript; the page adopts this answer.
             const parts = location.pathname.split("/").filter(Boolean);
@@ -102,9 +134,32 @@ export function preloadIssueDetail(): Plugin {
                   .then(response => response.ok ? response.json() : null)
                   .catch(() => null),
               };
+            } else if (parts.length === 3 && parts[1] === "chats" && parts[0] && parts[2]) {
+              try {
+                const decodedPrefix = decodeURIComponent(parts[0]);
+                const decodedAgentRef = decodeURIComponent(parts[2]);
+                if (decodedPrefix && !decodedPrefix.includes("/") && decodedAgentRef && !decodedAgentRef.includes("/")) {
+                  window[${JSON.stringify(EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL)}] = {
+                    prefix: decodedPrefix.toUpperCase(),
+                    agentRef: decodedAgentRef,
+                    startedAt: Date.now(),
+                    promise: fetch(
+                      "/api/companies/by-prefix/" + encodeURIComponent(decodedPrefix) + "/chats/" + encodeURIComponent(decodedAgentRef) + "/bootstrap",
+                      { credentials: "include", headers: { Accept: "application/json" } },
+                    )
+                      .then(response => response.ok
+                        ? response.json()
+                        : (response.status === 401 || response.status === 403 ? { __earlyBootstrapHttpStatus: response.status } : null))
+                      .catch(() => null),
+                  };
+                }
+              } catch {}
             }
           } else {
             const currentCollection = collectionRoute(location.pathname);
+            if (currentCollection) {
+              startEarlyShellBootstrap();
+            }
             if (currentCollection === "inbox") {
               for (const href of ${JSON.stringify(inboxCollectionDependencies)}) append(href);
             } else if (currentCollection === "issues_collection") {

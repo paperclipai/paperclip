@@ -6,7 +6,7 @@ import { persistActivity, publishActivity } from "../activity-log.js";
 import { issueService } from "../issues.js";
 import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "../remote-workspace-writer-hold.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
-import { deliverPendingRecoveryWakes, type PendingRecoveryWake, type RehomeWakeup } from "./legacy-workspace-rehome.js";
+import { deliverPendingRecoveryWakes, invalidatePendingRecoveryWakeCache, type PendingRecoveryWake, type RehomeWakeup } from "./legacy-workspace-rehome.js";
 
 export const RELEASED_WORKSPACE_WRITER_SCHEMA = "paperclip.released-workspace-writer.v1";
 export const RELEASED_WORKSPACE_WRITER_OUTCOME = "workspace_writer_released_continued";
@@ -51,7 +51,7 @@ export async function continueTasksAfterWorkspaceWriterReleased(db: Db, wake: Re
         scope.companyId ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
         scope.issueId ? eq(issueRecoveryActions.sourceIssueId, scope.issueId) : undefined,
         cursor ? gt(issueRecoveryActions.id, cursor) : undefined,
-        eq(issueRecoveryActions.kind, STRANDED_KIND), inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        eq(issueRecoveryActions.kind, STRANDED_KIND), sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
         sql`${issueRecoveryActions.evidence}->>'routingPolicy' = ${BOARD_ESCALATION_POLICY}`,
         sql`${issueRecoveryActions.evidence}->>'latestRunErrorCode' = 'setup_failed'`,
         eq(issues.status, "blocked"), isNull(issues.hiddenAt), isNull(issues.assigneeUserId),
@@ -128,6 +128,7 @@ async function continueOne(tx: Db, input: { actionId: string; companyId: string;
   }
   if (!authority || (await readRemoteWorkspaceWriterHold(tx, { companyId: input.companyId, authority })).kind !== "free") return null;
   const now = new Date();
+  invalidatePendingRecoveryWakeCache(input.companyId);
   await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: now, updatedAt: now,
     ownerType: "system", ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: issue.assigneeAgentId,
     resolutionNote: RELEASED_WORKSPACE_WRITER_OUTCOME, nextAction: RELEASED_WORKSPACE_WRITER_NOTE, wakePolicy: null, monitorPolicy: null,

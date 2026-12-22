@@ -10,6 +10,7 @@ import { isPluginAppSlug, isRetiredComposioConnection } from "@paperclipai/share
 import { findComposioCatalogApp } from "@paperclipai/shared/aggregator-app-catalog";
 import { toolsApi } from "@/api/tools";
 import { queryKeys } from "@/lib/queryKeys";
+import { toolConnectionsQuery } from "@/lib/tools-queries";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { ConnectionSetupFlow } from "@/features/connections/ConnectionSetupFlow";
@@ -55,8 +56,10 @@ export function AppsConnect({ byoOnly = false, credentialSource = "paperclip_vau
   const reuseComposio = source === "composio" && Boolean(toolkit && findComposioCatalogApp(toolkit))
     && searchParams.get("new") !== "1" && !searchParams.get("resume") && !searchParams.get("reconnect")
     && !byoOnly && credentialSource === "paperclip_vault";
-  const saved = useQuery({ queryKey: queryKeys.tools.connections(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listConnections(selectedCompanyId!), enabled: reuseComposio && Boolean(selectedCompanyId) });
+  const saved = useQuery({
+    ...toolConnectionsQuery(selectedCompanyId ?? "__none__"),
+    enabled: reuseComposio && Boolean(selectedCompanyId),
+  });
   const savedView = useQueryView(saved);
   const hasSavedComposio = reuseComposio && saved.data?.connections.some(connection =>
     connection.config?.sourceTemplateKey === "composio" && connection.transport === "mcp_remote"

@@ -268,7 +268,7 @@ export const createAiConnectionSchema = z
       (v.method !== "api_key" ||
         (v.routing.kind === "openrouter" && v.provider !== "openrouter") ||
         (v.routing.kind === "bedrock" && v.provider !== "anthropic") ||
-        (v.routing.kind === "boundless" && v.provider !== "openai"))
+        ((v.routing.kind === "boundless" || v.routing.kind === "youcom-inference") && v.provider !== "openai"))
     )
       ctx.addIssue({ code: "custom", message: "Routing requires the matching provider and API authentication." });
     if (v.routing && ["gateway", "local", "plugin"].includes(v.routing.kind) && v.provider !== (v.routing.protocol === "messages" ? "anthropic" : "openai"))

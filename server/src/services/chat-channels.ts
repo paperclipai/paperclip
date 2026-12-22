@@ -1,5 +1,5 @@
 import { registerPhotonRemovalOwner, createPhotonRemovalDelegate } from "./chat-channels/imessage-photon/company-retirement.js";
-import { preparedStatement } from "./prepared-statements.js";
+import { preparedStatement, preparedStatements, supportsPreparedStatements } from "./prepared-statements.js";
 import { createPhotonConnectorAccess, createPhotonExternalRuntimeOwner, stagePhotonExternalConfiguration } from "./chat-channels/imessage-photon/external-runtime.js";
 import { retrySlackFormAcknowledgement } from "./chat-channels/slack/form-retry.js";
 import { emitChatChannelMessageAfterCommit } from "./chat-channels/telemetry.js";
@@ -10,7 +10,8 @@ import { withSlackCloudAcceptedAt, SlackCloudReceiptError } from "./chat-channel
 import { currentSlackFormOwnerBinding, withSlackFormSubmissionEvidence } from "./chat-channels/slack/cloud-forms.js";
 import { githubReviewCheckService } from "./chat-github-checks.js";
 import { createSlackCloudEventIngress } from "./chat-channels/slack/cloud-ingress.js";
-import { createSlackCloudEnrollment, stageSlackCloudEnrollmentIntent, registerSlackCloudEnrollmentOwner } from "./chat-channels/slack/cloud-enrollment.js";
+import { createSlackCloudEnrollment, resolveSlackEventsConnectorIdentity, stageSlackCloudEnrollmentIntent, registerSlackCloudEnrollmentOwner } from "./chat-channels/slack/cloud-enrollment.js";
+import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { isLeasedChatEndpoint, leasedChatProvider, receiverEligibleWhere } from "./chat-channels/runtime/receiver-policy.js";
 import { chatReceiverSchedule } from "./chat-channels/runtime/receiver-schedule.js";
 import { registerChatReceiverWork } from "./chat-channels/runtime/receiver-work.js";
@@ -539,6 +540,32 @@ export function matchesExpectedRuntimeContext(
   return true;
 }
 
+export const runtimeCallbackEndpointLockStatements = preparedStatements<
+  "no key update" | "share",
+  any,
+  DbTransaction
+>((tx, lockMode) =>
+  tx
+    .select()
+    .from(chatEndpoints)
+    .where(eq(chatEndpoints.id, sql.placeholder("endpointId")))
+    .for(lockMode)
+    .prepare(`chat_runtime_callback_endpoint_${lockMode === "share" ? "share" : "no_key_update"}`),
+);
+
+export const runtimeCallbackConnectionStatement = preparedStatement<any, DbTransaction>((tx) =>
+  tx
+    .select({ refs: toolConnections.credentialSecretRefs, healthStatus: toolConnections.healthStatus })
+    .from(toolConnections)
+    .where(
+      and(
+        eq(toolConnections.companyId, sql.placeholder("companyId")),
+        eq(toolConnections.id, sql.placeholder("connectionId")),
+      ),
+    )
+    .prepare("chat_runtime_callback_connection"),
+);
+
 const endpointRecordStatement = preparedStatement((db) =>
   db
     .select({
@@ -838,37 +865,47 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     allowedStatuses: EndpointRow["status"][],
     lockOptions?: { lockMode?: "share" | "no key update"; lockedEndpoint?: EndpointRow },
   ): Promise<EndpointRow | null> {
+    const usePrepared = supportsPreparedStatements(tx);
+    const lockMode = lockOptions?.lockMode ?? "no key update";
     const endpoint =
       lockOptions?.lockedEndpoint && lockOptions.lockedEndpoint.id === endpointId
         ? lockOptions.lockedEndpoint
-        : await tx
-            .select()
-            .from(chatEndpoints)
-            .where(eq(chatEndpoints.id, endpointId))
-            // Serialize endpoint mutations without taking the stronger row lock
-            // that conflicts with the Chat SDK state table's endpoint foreign-key
-            // check. FOR UPDATE can self-deadlock an SDK-state write performed by a
-            // provider callback on another pooled connection. Read-only callback
-            // fences can pass lockMode: "share" so concurrent webhooks/wakeups on
-            // the same endpoint do not serialize behind each other.
-            .for(lockOptions?.lockMode ?? "no key update")
-            .then((rows) => rows[0] ?? null);
+        : usePrepared
+          ? await runtimeCallbackEndpointLockStatements(tx, lockMode)
+              .execute({ endpointId })
+              .then((rows: EndpointRow[]) => rows[0] ?? null)
+          : await tx
+              .select()
+              .from(chatEndpoints)
+              .where(eq(chatEndpoints.id, endpointId))
+              // Serialize endpoint mutations without taking the stronger row lock
+              // that conflicts with the Chat SDK state table's endpoint foreign-key
+              // check. FOR UPDATE can self-deadlock an SDK-state write performed by a
+              // provider callback on another pooled connection. Read-only callback
+              // fences can pass lockMode: "share" so concurrent webhooks/wakeups on
+              // the same endpoint do not serialize behind each other.
+              .for(lockMode)
+              .then((rows) => rows[0] ?? null);
     if (
       !endpoint ||
       !allowedStatuses.includes(endpoint.status) ||
       runtimeGeneration(endpoint.setup) !== context.generation
     )
       return null;
-    const connection = await tx
-      .select({ refs: toolConnections.credentialSecretRefs, healthStatus: toolConnections.healthStatus })
-      .from(toolConnections)
-      .where(
-        and(
-          eq(toolConnections.companyId, endpoint.companyId),
-          eq(toolConnections.id, endpoint.connectionId),
-        ),
-      )
-      .then((rows) => rows[0]);
+    const connection = usePrepared
+      ? await runtimeCallbackConnectionStatement(tx)
+          .execute({ companyId: endpoint.companyId, connectionId: endpoint.connectionId })
+          .then((rows: Array<{ refs: typeof toolConnections.$inferSelect["credentialSecretRefs"]; healthStatus: typeof toolConnections.$inferSelect["healthStatus"] }>) => rows[0])
+      : await tx
+          .select({ refs: toolConnections.credentialSecretRefs, healthStatus: toolConnections.healthStatus })
+          .from(toolConnections)
+          .where(
+            and(
+              eq(toolConnections.companyId, endpoint.companyId),
+              eq(toolConnections.id, endpoint.connectionId),
+            ),
+          )
+          .then((rows) => rows[0]);
     if (
       (isLeasedChatEndpoint(endpoint) && endpoint.status === "attention" && connection?.healthStatus === "failed") ||
       credentialFingerprint(connection?.refs ?? []) !== context.credentialFingerprint
@@ -915,29 +952,33 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   }
 
   const withCredentialMutationLease = chatCredentialMutationLease(db, options);
-  const slackForms = createSlackFormConnectorAccess();
+  const slackForms = createSlackFormConnectorAccess(db);
   const handleSlackFormReceipt = createSlackFormDeliveryOwner(db, {
     connector: slackForms.connector, protocol: slackForms.protocol, withCredentialMutationLease, resolveCredentials,
     webhookUrl: publicId => `${getWebhookPublicBaseUrl()}/api/chat-webhooks/${publicId}/slack`,
     handleWebhook: (publicId, request, generation, acceptedAt) => withSlackCloudAcceptedAt(request, acceptedAt,
       () => handleWebhook(publicId, "slack", request, { slackCloudGeneration: generation })),
   });
-  const unregisterSlackFormWork = registerSlackFormWorkOwner(db, now => reconcilePendingSlackFormWork(db, {
-    identity: slackForms.identity(), protocol: slackForms.protocol, connector: slackForms.connector,
-    resolveBotToken: async endpointId => {
-      const record = await endpointRecord(endpointId);
-      if (!record || record.endpoint.provider !== "slack") throw new SlackCloudReceiptError("form_endpoint_custody_missing", "attention");
-      return withCredentialMutationLease(record.endpoint, async lease => {
-        const credentials = await resolveCredentials(record.endpoint, db, ["botToken"]);
-        await lease.assertOwned();
-        if (!credentials.botToken) throw new SlackCloudReceiptError("form_bot_credential_unavailable", "attention");
-        return credentials.botToken;
-      });
-    },
-    report: (reason, actionId) => logger.warn({ reason, actionId }, "Slack form custody requires attention"),
-  }, now));
+  const unregisterSlackFormWork = registerSlackFormWorkOwner(db, async now => {
+    return reconcilePendingSlackFormWork(db, {
+      identity: companyId => slackForms.identity(companyId),
+      identitiesForCompanies: companyIds => slackForms.identitiesForCompanies(companyIds),
+      protocol: slackForms.protocol, connector: slackForms.connector,
+      resolveBotToken: async endpointId => {
+        const record = await endpointRecord(endpointId);
+        if (!record || record.endpoint.provider !== "slack") throw new SlackCloudReceiptError("form_endpoint_custody_missing", "attention");
+        return withCredentialMutationLease(record.endpoint, async lease => {
+          const credentials = await resolveCredentials(record.endpoint, db, ["botToken"]);
+          await lease.assertOwned();
+          if (!credentials.botToken) throw new SlackCloudReceiptError("form_bot_credential_unavailable", "attention");
+          return credentials.botToken;
+        });
+      },
+      report: (reason, actionId) => logger.warn({ reason, actionId }, "Slack form custody requires attention"),
+    }, now);
+  });
   const unregisterSlackCloudIngress = createSlackCloudEventIngress(db, {
-    connectorIdentity: () => slackForms.identity() ?? undefined,
+    connectorIdentity: async (companyId?: string) => (await resolveSlackEventsConnectorIdentity(db, companyId)) ?? undefined,
     handleFormReceipt: handleSlackFormReceipt,
     withCredentialMutationLease, resolveCredentials, runtimeGeneration: endpoint => runtimeGeneration(endpoint.setup),
     handleWebhook: (publicId, provider, request, generation) => handleWebhook(publicId, provider, request, { slackCloudGeneration: generation }),
@@ -970,7 +1011,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const { admitDiscordRootMention, discordRootThreadPending, reconcileDiscordRootThread, promoteDiscordRootReceipt } = createDiscordRootThreads(db, { ensureDiscordGatewayRuntimeIsCurrent, withCredentialMutationLease, runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization, processMessage, redactError, scheduleConversationDrain, lifecycleRuntimeFence, runtimeFor, DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS, discordRootThreadTransportBarrier: () => options.discordRootThreadTransportBarrier?.() ?? Promise.resolve() });
   const { handleDiscordGatewayEvent } = createDiscordGatewayEvents(db, { ensureDiscordGatewayRuntimeIsCurrent, discordGatewayRuntimeIsCurrent, runtimeCallbackRecord, runtimeCallbackEndpoint, applyProviderLifecycleEffect, runtimeGeneration, discordGatewayEventBarrier: (event) => options.discordGatewayEventBarrier?.(event) ?? Promise.resolve() });
   const { handlePhotonFailure, handlePhotonEvent, retiredLocalFailure } = createPhotonEvents(db, { runtimeCallbackRecord, runtimeCallbackEndpoint, invalidateRuntime, ownsRetiringRuntime: (id, context) => context.endpointRuntime !== undefined && runtimeContexts.get(context.endpointRuntime) === context && runtime.isRetiringEndpoint(id, context.endpointRuntime), ensurePrincipal, requireCurrentExternalActionAuthorization, isExternalActionAuthorizationChange, scheduleMessageProcessing, processPendingPublications, questionResponses, redactError, renewDiscordGatewayOwnershipForMessageAdmission, handleSdkMessage, handleReaction, get heartbeat() { return options.heartbeat; } });
-  const photonConnector = createPhotonConnectorAccess();
+  const photonConnector = createPhotonConnectorAccess(db);
   const photonExternalRuntimeOwner = createPhotonExternalRuntimeOwner(db, {
     broker: photonConnector,
     withReceiverLease: (record, work) => withReceiverLease(record.endpoint, runtimeContextForRecord(record), ownership => work({ token: ownership.token })),
@@ -1357,7 +1398,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       const record = await endpointRecord(id);
       if (!record) return "owned";
       try {
-        if (record.endpoint.provider === "imessage-photon" && photonConnector()) {
+        if (record.endpoint.provider === "imessage-photon" && await photonConnector(record.endpoint.companyId)) {
           await photonExternalRuntimeOwner.reconcile(id);
           // A retained inactive owner may have just finished retirement. It is
           // settled work, not authority to construct another receiver runtime.
@@ -3735,9 +3776,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   });
   const { configure, configureWithCredentialLease, runtimeConfig } = createChatConfiguration(db, {
     stageConfigurationEffects: async (tx, endpointId, actorUserId) => {
-      await stageSlackCloudEnrollmentIntent(tx, endpointId, actorUserId);
+      const workerManager = getRegisteredPluginWorkerManager(db);
+      await stageSlackCloudEnrollmentIntent(tx, endpointId, actorUserId, { workerManager });
       await stagePhotonExternalConfiguration(tx, endpointId, actorUserId);
-      const identity = slackForms.identity();
+      const [endpointRow] = await tx.select({ companyId: chatEndpoints.companyId }).from(chatEndpoints).where(eq(chatEndpoints.id, endpointId)).limit(1);
+      const identity = await slackForms.identity(endpointRow?.companyId);
       if (identity) await stageSlackFormOwnerConfiguration(tx, endpointId, false, actorUserId ?? "", identity);
     },
     endpointRecord, get, withCredentialMutationLease, getWebhookPublicBaseUrl, invalidateRuntime,

@@ -48,7 +48,7 @@ const mockEnvironmentRuntime = vi.hoisted(() => ({
 
 const mockResolveEnvironmentExecutionTarget = vi.hoisted(() => vi.fn());
 const mockPluginEnvironmentRequiresAgent = vi.hoisted(() => vi.fn(async () => false));
-const mockPluginRunnerTaskDriver = vi.hoisted(() => vi.fn(async (): Promise<{ driverKey: string } | undefined> => undefined));
+const mockPluginRunnerTaskDriver = vi.hoisted(() => vi.fn(async (): Promise<{ driverKey: string; supportedAdapters?: string[] } | undefined> => undefined));
 vi.mock("../services/plugin-runner-ai-connection.js", async importOriginal => ({
   ...await importOriginal<typeof import("../services/plugin-runner-ai-connection.js")>(),
   pluginEnvironmentRunnerTaskDriver: mockPluginRunnerTaskDriver,
@@ -63,6 +63,9 @@ const mockInstanceSettingsService = vi.hoisted(() => ({
   getExperimental: vi.fn(async (): Promise<{
     enableManagedSandboxOnly: boolean;
     enableOpenAiDot?: boolean;
+    enableNativeRunner?: boolean;
+    enableMuse?: boolean;
+    enableGrokBot?: boolean;
   }> => ({ enableManagedSandboxOnly: false })),
 }));
 
@@ -488,6 +491,50 @@ describe("agent test-environment route", () => {
     } finally { vi.unstubAllEnvs(); }
   });
 
+  it("accepts Dot on a compatible managed task driver and reports the workspace limit", async () => {
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://paperclip.example");
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-cloud");
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: false, enableOpenAiDot: true });
+    const id = "11111111-1111-4111-8111-111111111111";
+    mockEnvironmentService.getById.mockResolvedValue({
+      id, companyId: "company-1", name: "Managed sandbox", driver: "plugin",
+      config: { pluginKey: "test.plugin", driverKey: "tasks", driverConfig: {} },
+    });
+    mockPluginRunnerTaskDriver.mockResolvedValue({ driverKey: "tasks", supportedAdapters: ["openai_dot"] });
+    try {
+      const res = await request(await createApp()).post("/api/companies/company-1/adapters/paperclip_runner/test-environment")
+        .send({ environmentId: id, adapterConfig: { provider: "openai_dot", allowUnmeteredProvider: true, dotWorkspaceAccess: true } });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.checks).toContainEqual(expect.objectContaining({ code: "dot_controller", level: "info" }));
+      expect(res.body.checks).toContainEqual(expect.objectContaining({ code: "dot_workspace", level: "error" }));
+      expect(mockEnvironmentRuntime.acquireRunLease).not.toHaveBeenCalled();
+    } finally {
+      mockPluginRunnerTaskDriver.mockResolvedValue(undefined);
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(["muse", "grok_bot"])("checks the managed sandbox for %s without requiring an AI connection", async provider => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: false,
+      enableNativeRunner: true, enableMuse: true, enableGrokBot: true });
+    mockEnvironmentService.getById.mockResolvedValue({ id, companyId: "company-1", name: "Managed sandbox", driver: "plugin",
+      config: { pluginKey: "test.plugin", driverKey: "tasks", driverConfig: {} } });
+    mockPluginRunnerTaskDriver.mockResolvedValue({ driverKey: "tasks", supportedAdapters: [provider] });
+    try {
+      const res = await request(await createApp()).post("/api/companies/company-1/adapters/paperclip_runner/test-environment")
+        .send({ environmentId: id, adapterConfig: { provider, allowUnmeteredProvider: true } });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.checks).toContainEqual(expect.objectContaining({ code: "external_runner_environment", level: "info" }));
+      expect(res.body.checks).not.toContainEqual(expect.objectContaining({ code: "ai_connection_required" }));
+      const invalid = await request(await createApp()).post("/api/companies/company-1/adapters/paperclip_runner/test-environment")
+        .send({ environmentId: id, adapterConfig: { provider, allowUnmeteredProvider: true, lifecycleMode: "warm" } });
+      expect(invalid.status, JSON.stringify(invalid.body)).toBe(422);
+      expect(invalid.body.details?.code).toMatch(/_config_invalid$/);
+      expect(mockEnvironmentRuntime.acquireRunLease).not.toHaveBeenCalled();
+    } finally { mockPluginRunnerTaskDriver.mockResolvedValue(undefined); }
+  });
+
   it("fails the Cloud Dot check without a managed sandbox instead of probing the host", async () => {
     vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://paperclip.example");
     vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-cloud");
@@ -505,6 +552,67 @@ describe("agent test-environment route", () => {
       expect(mockEnvironmentRuntime.acquireRunLease).not.toHaveBeenCalled();
       expect(testEnvironmentSpy).not.toHaveBeenCalled();
     } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("reports a dot_workspace error when dotWorkspaceAccess is enabled on a managed or sandbox Dot environment", async () => {
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://paperclip.example");
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({
+      enableManagedSandboxOnly: true,
+      enableOpenAiDot: true,
+    });
+    const app = await createApp();
+    try {
+      const managedRes = await request(app).post("/api/companies/company-1/adapters/paperclip_runner/test-environment")
+        .send({ adapterConfig: { provider: "openai_dot", allowUnmeteredProvider: true, dotWorkspaceAccess: true } });
+      expect(managedRes.status, JSON.stringify(managedRes.body)).toBe(200);
+      expect(managedRes.body.status).toBe("fail");
+      expect(managedRes.body.checks).toContainEqual(expect.objectContaining({ code: "dot_workspace", level: "error" }));
+
+      mockInstanceSettingsService.getExperimental.mockResolvedValue({
+        enableManagedSandboxOnly: false,
+        enableOpenAiDot: true,
+      });
+      mockInstanceSettingsService.get.mockResolvedValue({ defaultEnvironmentId: "11111111-1111-4111-8111-111111111111" });
+      mockEnvironmentService.getById.mockResolvedValue({
+        id: "11111111-1111-4111-8111-111111111111",
+        companyId: "company-1",
+        driver: "local",
+        status: "active",
+        config: {},
+      });
+      const localRes = await request(app).post("/api/companies/company-1/adapters/paperclip_runner/test-environment")
+        .send({ adapterConfig: { provider: "openai_dot", allowUnmeteredProvider: true, dotWorkspaceAccess: true } });
+      expect(localRes.status, JSON.stringify(localRes.body)).toBe(200);
+      expect(localRes.body.checks.some((check: { code?: string }) => check.code === "dot_workspace")).toBe(false);
+
+      // Kubernetes-forced mode reports dot_workspace even with a local environment.
+      mockInstanceSettingsService.getGeneral.mockResolvedValue({ censorUsernameInLogs: false, executionMode: "kubernetes" });
+      const k8sRes = await request(app).post("/api/companies/company-1/adapters/paperclip_runner/test-environment")
+        .send({ adapterConfig: { provider: "openai_dot", allowUnmeteredProvider: true, dotWorkspaceAccess: true } });
+      expect(k8sRes.status, JSON.stringify(k8sRes.body)).toBe(200);
+      expect(k8sRes.body.status).toBe("fail");
+      expect(k8sRes.body.checks).toContainEqual(expect.objectContaining({ code: "dot_workspace", level: "error" }));
+
+      // Instance default sandbox reports dot_workspace when no explicit environment is supplied.
+      mockInstanceSettingsService.getGeneral.mockResolvedValue({ censorUsernameInLogs: false, executionMode: "local" });
+      mockInstanceSettingsService.get.mockResolvedValue({ defaultEnvironmentId: "22222222-2222-4222-8222-222222222222" });
+      mockEnvironmentService.getById.mockResolvedValue({
+        id: "22222222-2222-4222-8222-222222222222",
+        companyId: "company-1",
+        driver: "sandbox",
+        status: "active",
+        config: { provider: "daytona" },
+      });
+      const inheritedSandboxRes = await request(app).post("/api/companies/company-1/adapters/paperclip_runner/test-environment")
+        .send({ adapterConfig: { provider: "openai_dot", allowUnmeteredProvider: true, dotWorkspaceAccess: true } });
+      expect(inheritedSandboxRes.status, JSON.stringify(inheritedSandboxRes.body)).toBe(200);
+      expect(inheritedSandboxRes.body.status).toBe("fail");
+      expect(inheritedSandboxRes.body.checks).toContainEqual(expect.objectContaining({ code: "dot_workspace", level: "error" }));
+    } finally {
+      mockInstanceSettingsService.getGeneral.mockResolvedValue({ censorUsernameInLogs: false, executionMode: "local" });
+      mockInstanceSettingsService.get.mockResolvedValue({ defaultEnvironmentId: null });
+      vi.unstubAllEnvs();
+    }
   });
 
   it("lets an authorized agent editor discover Copilot models", async () => {

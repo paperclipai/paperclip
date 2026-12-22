@@ -4,7 +4,8 @@ import type { ComponentProps, ReactElement } from "react";
 import { act, forwardRef, useImperativeHandle, type ForwardedRef } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadMarkdownEditor } from "@/components/LazyMarkdownEditor";
 
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
   useCoordinatorWorkspaceEnabled: () => ({ enabled: false, loaded: true }),
@@ -13,9 +14,15 @@ import { ThemeProvider } from "@/context/ThemeContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ConnectivityProvider, createConnectivityStore } from "@/lib/connectivity";
-import { INITIAL_TRANSCRIPT_REVEAL_BUDGET_MS, TaskChatThread } from "./TaskChatThread";
+import {
+  INITIAL_TRANSCRIPT_REVEAL_BUDGET_MS,
+  loadTaskChatInteractionCard,
+  loadTaskChatQueuedMessages,
+  TaskChatThread,
+} from "./TaskChatThread";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import { STARTUP_LABEL_SHOW_DELAY_MS, startupLabelHoldMs } from "./task-chat/run-startup-stage";
+import { QUEUED_START_GRACE_MS } from "./task-chat/useWaitingToStart";
 import { IssueChatThread } from "./IssueChatThread";
 import { TaskChatAgentIdentity, TaskTranscriptAgents } from "./task-chat/TaskChatBubble";
 import type {
@@ -136,6 +143,14 @@ vi.mock("@/components/MarkdownEditor", () => ({
 let container: HTMLDivElement;
 let root: Root | null = null;
 let queryClient: QueryClient;
+
+beforeAll(async () => {
+  await Promise.all([
+    loadMarkdownEditor(),
+    loadTaskChatInteractionCard(),
+    loadTaskChatQueuedMessages(),
+  ]);
+});
 
 beforeEach(() => {
   localStorage.clear();
@@ -973,7 +988,15 @@ describe.each(["legacy", "native"] as const)("%s task history readiness", (runti
     startedAt: null,
   };
 
-  beforeEach(() => {
+  beforeAll(async () => {
+  await Promise.all([
+    loadMarkdownEditor(),
+    loadTaskChatInteractionCard(),
+    loadTaskChatQueuedMessages(),
+  ]);
+});
+
+beforeEach(() => {
     transcriptState.hydratedRunIds = new Set();
     nativeTranscriptState.hydratedRunIds = new Set();
   });
@@ -1983,6 +2006,150 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.textContent).not.toContain("Connecting tools");
   });
 
+  it("offers to check the Grok Bot connection after a personal chat waits to start", async () => {
+    const run = { ...nativeRunningRun(), status: "queued" as const, startedAt: null };
+    const grok: Agent = {
+      id: run.agentId, companyId: "company", name: "Grok Bot", urlKey: "my-grok",
+      role: "general", title: null, icon: null, status: "active", reportsTo: null, capabilities: null,
+      adapterType: "paperclip_runner", adapterConfig: { provider: "grok_bot" }, runtimeConfig: {},
+      budgetMonthlyCents: 0, spentMonthlyCents: 0, pauseReason: null, pausedAt: null,
+      permissions: { canCreateAgents: false }, lastHeartbeatAt: null, metadata: null,
+      createdAt: new Date(), updatedAt: new Date(),
+    };
+    const props = {
+      comments: [], onAdd: async () => {}, issueStatus: "in_progress", conversationMode: true,
+      agentMap: new Map([[grok.id, grok]]),
+    };
+    const connectionLink = () => container.querySelector('a[href="/agents/my-grok/runtime"]');
+    const status = () => container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent;
+    vi.useFakeTimers();
+    try {
+      renderThread({ ...props, activeRun: { ...run, createdAt: new Date(Date.now() - QUEUED_START_GRACE_MS + 1_000).toISOString() } });
+      expect(status()).toContain("Working");
+      expect(connectionLink()).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_100); });
+      expect(status()).toContain("Waiting to start");
+      expect(connectionLink()?.textContent).toBe("Check Grok Bot connection");
+    } finally {
+      vi.useRealTimers();
+    }
+
+    const waitingRun = { ...run, createdAt: new Date(Date.now() - 60_000).toISOString() };
+    renderThread({ ...props, activeRun: waitingRun });
+    expect(status()).toContain("Waiting to start");
+    expect(connectionLink()?.textContent).toBe("Check Grok Bot connection");
+
+    renderThread({ ...props, activeRun: { ...waitingRun, execution: {
+      phase: "waiting_for_provider", label: "Waiting for acknowledgement", cause: null,
+      lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null,
+      nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+    } } });
+    expect(status()).toContain("Waiting for acknowledgement");
+    expect(connectionLink()).toBeNull();
+
+    renderThread({ ...props, activeRun: { ...waitingRun, status: "running" } });
+    expect(connectionLink()).toBeNull();
+    renderThread({ ...props, conversationMode: false, activeRun: waitingRun });
+    expect(connectionLink()).toBeNull();
+    renderThread({
+      ...props, activeRun: waitingRun,
+      agentMap: new Map([[grok.id, { ...grok, adapterConfig: { provider: "codex" } }]]),
+    });
+    expect(connectionLink()).toBeNull();
+    renderThread({
+      ...props, activeRun: waitingRun,
+      agentMap: new Map([[grok.id, { ...grok, runtimeConfig: { aiConnection: {
+        mode: "router", connectionId: "00000000-0000-4000-8000-000000000001",
+      } } }]]),
+    });
+    expect(connectionLink()).toBeNull();
+  });
+
+  it.each(["echo", "different answer", "yielded wait"] as const)("keeps a saved Grok comment visible with %s", (mode) => {
+    const run = { ...nativeRunningRun(), agentName: "Grok Bot" };
+    const agent: Agent = {
+      id: run.agentId, companyId: "company", name: "Grok Bot", urlKey: "my-grok",
+      role: "general", title: null, icon: null, status: "active", reportsTo: null, capabilities: null,
+      adapterType: "paperclip_runner", adapterConfig: { provider: "grok_bot" }, runtimeConfig: {},
+      budgetMonthlyCents: 0, spentMonthlyCents: 0, pauseReason: null, pausedAt: null,
+      permissions: { canCreateAgents: false }, lastHeartbeatAt: null, metadata: null,
+      createdAt: new Date(), updatedAt: new Date(),
+    };
+    const body = mode === "yielded wait" ? "Waiting for the review." : "The checkpoint comment is saved.";
+    const reply = mode === "different answer" ? "The Grok task is done." : body;
+    const commentAt = "2026-08-25T18:00:02.000Z";
+    const finalAt = "2026-08-25T18:00:05.000Z";
+    const comment = {
+      id: "grok-saved-checkpoint", companyId: "company", issueId: "issue", createdByRunId: run.id, runId: run.id,
+      authorType: "agent" as const, authorAgentId: run.agentId, authorUserId: null,
+      body, presentation: null, metadata: null,
+      createdAt: new Date(commentAt), updatedAt: new Date(commentAt),
+    };
+    const props = { onAdd: async () => {}, agentMap: new Map([[agent.id, agent]]), issueStatus: "in_progress" };
+    const liveProps = { ...props, activeRun: run };
+    const occurrences = (text: string) => (container.textContent ?? "").split(text).length - 1;
+    const progress = assistantEntry("2026-08-25T18:00:01.000Z", "Working on the checkpoint.", "progress");
+    nativeTranscriptState.transcriptByRun.set(run.id, [progress]);
+    nativeTranscriptState.terminalHydratedRunIds = new Set();
+    renderThread({ ...liveProps, comments: [] });
+
+    renderThread({ ...liveProps, comments: [comment] });
+    expect(occurrences(body)).toBe(1);
+    expect(container.textContent).toContain("Working on the checkpoint.");
+
+    renderThread({ ...props, comments: [comment] });
+    expect(occurrences(body)).toBe(1);
+
+    if (mode === "yielded wait") {
+      nativeTranscriptState.transcriptByRun.set(run.id, [
+        progress, assistantEntry(finalAt, reply, "final"),
+        {
+          kind: "run_result", ts: "2026-08-25T18:00:06.000Z", disposition: "yielded",
+          summary: body, objectiveSatisfied: false, verification: [], remainingWork: [], blocker: null, artifacts: [],
+        },
+      ]);
+      renderThread({ ...props, comments: [comment] });
+      expect(occurrences(body)).toBe(1);
+      return;
+    }
+
+    nativeTranscriptState.transcriptByRun.set(run.id, [progress, assistantEntry(finalAt, reply, "final")]);
+    renderThread({ ...props, comments: [comment] });
+    expect(occurrences(body)).toBe(1);
+    expect(occurrences(reply)).toBe(1);
+
+    nativeTranscriptState.transcriptByRun.set(run.id, [progress]);
+    renderThread({ ...props, comments: [comment] });
+    expect(occurrences(body)).toBe(1);
+    expect(occurrences(reply)).toBe(1);
+
+    const finalComment = mode === "echo" ? comment : {
+      ...comment, id: "grok-saved-final", body: reply, createdAt: new Date(finalAt), updatedAt: new Date(finalAt),
+    };
+    const linkedRun = {
+      ...run, runId: run.id, status: "succeeded", finishedAt: finalAt,
+      resultJson: { presentationDecision: {
+        schema: "paperclip.run_presentation_decision.v1",
+        chosenSource: "final_agent_message",
+        commentId: finalComment.id,
+      } },
+    };
+    if (mode === "different answer") {
+      renderThread({ ...props, linkedRuns: [{ ...linkedRun, resultJson: null }], comments: [comment] });
+      expect(occurrences(body)).toBe(1);
+      expect(occurrences(reply)).toBe(1);
+    }
+    nativeTranscriptState.transcriptByRun.set(run.id, [progress, assistantEntry(finalAt, reply, "final")]);
+    nativeTranscriptState.terminalHydratedRunIds = new Set([run.id]);
+    renderThread({
+      ...props, issueStatus: "done", linkedRuns: [linkedRun],
+      comments: mode === "echo" ? [comment] : [comment, finalComment],
+    });
+    expect(occurrences(body)).toBe(1);
+    expect(occurrences(reply)).toBe(1);
+    expect(container.querySelector('[data-testid="task-chat-live-transcript"]')).toBeNull();
+  });
+
   it.each([false, true].flatMap(mobile => ["streamed", "late", "absent"].map(reply => ({ mobile, reply }))))(
     "keeps report fallbacks behind complete terminal history ($reply, mobile=$mobile)",
     ({ mobile, reply }) => {
@@ -2274,7 +2441,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.querySelector('[data-testid="mock-editor"]')).toBe(editor);
   });
 
-  it("projects the saved Plan inline at its native write_document boundary", () => {
+  it("projects the saved Plan inline at its native write_document boundary", async () => {
     planState.data = planDocument({
       updatedAt: new Date("2026-08-25T18:00:02.000Z"),
     });
@@ -2304,10 +2471,11 @@ describe("TaskChatThread runtime transcript selection", () => {
       activeRun: nativePlanRun("native-plan"),
     });
 
-    const preview = container.querySelector(
-      '[data-testid="task-chat-plan-preview"]',
-    );
-    expect(preview).not.toBeNull();
+    const preview = await vi.waitFor(() => {
+      const el = container.querySelector('[data-testid="task-chat-plan-preview"]');
+      expect(el).not.toBeNull();
+      return el;
+    });
     expect(preview?.textContent).toContain("Preview the Plan");
     expect(
       preview?.closest('[data-testid="task-chat-runner-turn"]'),
@@ -3435,8 +3603,11 @@ describe("TaskChatThread runtime transcript selection", () => {
         agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner",
       },
     });
-    const deny = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).filter(button => button.textContent === "Deny");
-    expect(deny).toHaveLength(1);
+    const deny = await vi.waitFor(() => {
+      const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).filter(button => button.textContent === "Deny");
+      expect(buttons).toHaveLength(1);
+      return buttons;
+    });
     expect(deny[0].disabled).toBe(false);
     expect(container.textContent).not.toContain("Cancelled");
     await act(async () => deny[0].click());
@@ -7690,4 +7861,125 @@ it("shows one disclosure for the two IDs of a recorded Antigravity call live and
   nativeTranscriptState.transcriptByRun.set(run.id, entries);
   reload();
   expect(container.querySelector("[data-work-disclosure]")!.textContent).toBe(liveDetails);
+});
+
+it("caps synchronous frame-0 work to the latest 16 viewport-tail items on a 200-message conversation and hydrates older messages after the next frame", async () => {
+  const TOTAL_MESSAGES = 200;
+  const comments = Array.from({ length: TOTAL_MESSAGES }, (_, idx) => {
+    const num = String(idx + 1).padStart(3, "0");
+    return {
+      ...createLongThreadComments()[0],
+      id: `conv-msg-${num}`,
+      body: `Conversation message #${num}`,
+      createdAt: new Date(Date.UTC(2026, 0, 1, 0, idx)),
+    };
+  });
+  const rafCallbacks: FrameRequestCallback[] = [];
+  const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+    rafCallbacks.push(cb);
+    return rafCallbacks.length;
+  });
+
+  try {
+    render(
+      <TaskChatThread
+        issueId="long-conv-200"
+        conversationMode
+        preferImmediateReveal
+        comments={comments}
+        onAdd={async () => {}}
+      />,
+    );
+
+    // Frame 0: deterministic render-work cap — strictly 16 tail rows mounted, not all 200.
+    const frame0Rows = container.querySelectorAll("[data-thread-anchor]");
+    expect(frame0Rows).toHaveLength(16);
+    expect(container.textContent).toContain("Conversation message #200");
+    expect(container.textContent).toContain("Conversation message #185");
+    expect(container.textContent).not.toContain("Conversation message #001");
+    expect(container.textContent).not.toContain("Conversation message #184");
+
+    // Flushing animation frames hydrates the remaining older rows once, reaching all 200.
+    await act(async () => {
+      while (rafCallbacks.length > 0) {
+        const next = rafCallbacks.shift()!;
+        next(performance.now());
+      }
+      await Promise.resolve();
+    });
+
+    const expandedRows = container.querySelectorAll("[data-thread-anchor]");
+    expect(expandedRows).toHaveLength(TOTAL_MESSAGES);
+    expect(container.textContent).toContain("Conversation message #001");
+    expect(container.textContent).toContain("Conversation message #184");
+    expect(container.textContent).toContain("Conversation message #200");
+  } finally {
+    rafSpy.mockRestore();
+  }
+});
+
+it("skips tail-only deferral only when restoring an actually saved reading position on browser Back, while keeping tail-first paint on direct POP loads", () => {
+  const TOTAL_MESSAGES = 200;
+  const comments = Array.from({ length: TOTAL_MESSAGES }, (_, idx) => {
+    const num = String(idx + 1).padStart(3, "0");
+    return {
+      ...createLongThreadComments()[0],
+      id: `back-msg-${num}`,
+      body: `Back-nav message #${num}`,
+      createdAt: new Date(Date.UTC(2026, 0, 1, 0, idx)),
+    };
+  });
+  const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 1);
+
+  try {
+    // 1. Direct POP open (restore=true, no saved reading position): MUST still cap frame 0 to 16 rows.
+    render(
+      <TaskChatScrollNavigation.Provider
+        value={{ key: "direct-pop-entry", restore: true, hash: "", pathname: "/ACME/chats/helper" }}
+      >
+        <TaskChatThread
+          issueId="long-conv-direct-pop"
+          conversationMode
+          preferImmediateReveal
+          comments={comments}
+          onAdd={async () => {}}
+        />
+      </TaskChatScrollNavigation.Provider>,
+    );
+    expect(container.querySelectorAll("[data-thread-anchor]")).toHaveLength(16);
+
+    // 2. Seed a saved reading position for "back-entry", then re-open with restore=true.
+    function SeedSavedPosition() {
+      const nav = useTaskChatScrollNavigation();
+      nav.remember(420, null, false);
+      return null;
+    }
+    render(
+      <TaskChatScrollNavigation.Provider
+        value={{ key: "back-entry", restore: true, hash: "", pathname: "/ACME/chats/helper" }}
+      >
+        <SeedSavedPosition />
+      </TaskChatScrollNavigation.Provider>,
+    );
+    render(
+      <TaskChatScrollNavigation.Provider
+        value={{ key: "back-entry", restore: true, hash: "", pathname: "/ACME/chats/helper" }}
+      >
+        <TaskChatThread
+          issueId="long-conv-back"
+          conversationMode
+          preferImmediateReveal
+          comments={comments}
+          onAdd={async () => {}}
+        />
+      </TaskChatScrollNavigation.Provider>,
+    );
+
+    // Every saved row must already be mounted on frame 0 so anchor restoration never loses the reader's place.
+    expect(container.querySelectorAll("[data-thread-anchor]")).toHaveLength(TOTAL_MESSAGES);
+    expect(container.textContent).toContain("Back-nav message #001");
+    expect(container.textContent).toContain("Back-nav message #200");
+  } finally {
+    rafSpy.mockRestore();
+  }
 });

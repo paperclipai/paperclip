@@ -104,7 +104,10 @@ vi.mock("@/hooks/useTailscaleConnections", () => ({
   useTailscaleConnections: () => ({ canManage: false, data: [] }),
 }));
 vi.mock("@/hooks/useInboxBadge", () => ({ useInboxDismissals: () => ({ dismiss: vi.fn(), snooze: vi.fn() }) }));
-vi.mock("@/api/companies-query", () => ({ useAccountIdentity: () => ({ userId: "user-1", settled: true }) }));
+vi.mock("@/api/companies-query", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/api/companies-query")>();
+  return { ...actual, useAccountIdentity: () => ({ userId: "user-1", settled: true }) };
+});
 vi.mock("@/pages/apps/AssistantConnection", () => ({
   AssistantConnectionTile: () => null,
   useAssistantConnections: () => ({ loaded: true, rows: [] }),

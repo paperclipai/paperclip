@@ -37,7 +37,7 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "workspace_project_repositories"
   | "workspace_recovery_root"
   | "github_access" | "wake_binding" | "backend_setup" | "connector_assignments"
-  | "assigned_mcp" | "tool_authority" | "companion_selection" | "runner_binary"
+  | "assigned_mcp" | "tool_authority" | "tool_selection" | "companion_selection" | "runner_binary"
   | "github_stop" | "coordinator_release" | "instruction_checkpoint"
   | "instruction_changes" | "warm_release" | "instruction_collection"
   | "attachment_staging" | "warm_restore" | "span_persistence" | "state_migration"
@@ -47,13 +47,13 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "instruction_copy_check" | "retire_released_controller" | "startup_context_fallback"
   | "usage_delivery" | "instruction_rehydrate" | "review_run" | "runner_env"
   | "plugin_task_owner" | "plugin_task_credentials" | "plugin_task_credential_handoff"
-  | "plugin_task_resume_lookup";
+  | "plugin_task_resume_lookup" | "plugin_task_resumed_reset"
+  | "warm_app_catalog" | "startup_reuse_emit";
 
 export type ExecutionPhase =
-  | "skills.inventory" | "skills.inventory.wait" | "skills.inventory.bundled" | "skills.inventory.releases"
-  | "skills.inventory.folders" | "skills.inventory.local_sources" | "skills.rows"
-  | "skills.cache.acquire" | "skills.version.read" | "skills.repository.read"
-  | "skills.version.verify" | "skills.version.materialize" | "skills.consume"
+  | "skills.rows"
+  | "skills.repository.read"
+  | "skills.version.materialize" | "skills.consume"
   | "workspace.transaction" | "workspace.transaction.entry" | "workspace.transaction.commit" | "workspace.transaction.rollback"
   | "workspace.identity_read" | "workspace.row_lock" | "workspace.provenance" | "workspace.notification" | "workspace.write"
   | "workspace.sources" | "workspace.sources.canonicalize" | "workspace.sources.inventory" | "workspace.sources.alias_scan"
