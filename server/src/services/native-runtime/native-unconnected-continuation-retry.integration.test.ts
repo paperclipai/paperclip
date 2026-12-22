@@ -29,6 +29,7 @@ import {
 import { registerLocalRuntimeApiServer } from "../../runtime-api.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { ensureNativeCompletionContract } from "./completion-contracts.js";
+import * as harnessStorage from "./native-harness-backup-storage.js";
 import * as nativeControllerRecovery from "./native-controller-recovery.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
@@ -1095,8 +1096,28 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
       insertMigratedNativeRunnerCheckpoint(tx, { companyId: f.companyId, issueId: f.issueId, runId: f.currentRunId }, ownCheckpoint),
     );
 
+    vi.spyOn(harnessStorage, "durableNativeHarnessStorage").mockReturnValue({ provider: "s3" } as never);
+    const harnessDownloadSpy = vi.spyOn(harnessStorage, "restoreDurableNativeHarnessBackup").mockResolvedValue(false);
+
     await expect(f.migrate()).resolves.toMatchObject({ priorOwnerRetired: true });
+    expect(harnessDownloadSpy).not.toHaveBeenCalled();
     expect(existsSync(join(f.root, "control-plane"))).toBe(false);
     expect(existsSync(join(f.root, "continuity-breaks"))).toBe(true);
+  });
+
+  it("preserves durable harness download for connected same-run warm retries", async () => {
+    const f = await setupContinuationRetry({
+      target: "remote_sandbox",
+      shape: "connected",
+      lifecycleMode: "warm",
+      withDiskEpoch: false,
+      withDbOwnCheckpoint: false,
+    });
+    await rm(join(f.root, "failover-backups"), { recursive: true, force: true });
+    vi.spyOn(harnessStorage, "durableNativeHarnessStorage").mockReturnValue({ provider: "s3" } as never);
+    const harnessDownloadSpy = vi.spyOn(harnessStorage, "restoreDurableNativeHarnessBackup").mockResolvedValue(false);
+
+    await expect(f.migrate()).rejects.toThrow();
+    expect(harnessDownloadSpy).toHaveBeenCalledOnce();
   });
 });

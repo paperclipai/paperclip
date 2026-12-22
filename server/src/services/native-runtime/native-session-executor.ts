@@ -7587,6 +7587,63 @@ function copySafeDirectoryFiles(sourceDir: string, targetDir: string): void {
   }
 }
 
+function readUnconnectedSameRunContinuationControl(
+  root: string,
+  execution: NativeExecutionInput,
+): {
+  expectedIdentity: {
+    runId: string;
+    normalizedSessionId: string;
+    runnerInstanceId: string;
+    environmentLeaseId: string;
+    turnId: string;
+    itemId: string;
+  };
+  replacementBootstrap: boolean;
+} | null {
+  try {
+    if (!existsSync(root) || !isSafeNativeStateDirectory(root)) return null;
+    if (existsSync(resolve(root, "runner", "runner-state.json"))) return null;
+    if (readPluginRunnerReceiptRunId(root) === execution.binding.runId) return null;
+    const control = readSafeRunnerdControlPlaneState(root);
+    if (!control) return null;
+    const identity = record(control.identity);
+    if (!durableIdentityMatchesExecution(identity, execution)) return null;
+    const requiredFields = ["runId", "normalizedSessionId", "runnerInstanceId", "environmentLeaseId", "turnId", "itemId"] as const;
+    if (requiredFields.some(key => typeof identity[key] !== "string" || !identity[key])) return null;
+    const expectedIdentity = {
+      runId: String(identity.runId),
+      normalizedSessionId: String(identity.normalizedSessionId),
+      runnerInstanceId: String(identity.runnerInstanceId),
+      environmentLeaseId: String(identity.environmentLeaseId),
+      turnId: String(identity.turnId),
+      itemId: String(identity.itemId),
+    };
+    if (!runnerdStateIsUnconnectedAuthority(control, expectedIdentity)) return null;
+    if (Object.keys(record(control.commandDeliveryCounts)).length !== 0
+      || control.replayDeliveries !== 0
+      || control.duplicateCommandResults !== 0) return null;
+    const commands = Array.isArray(control.commands) ? control.commands.map(record) : [];
+    const replacementBootstrap = commands.length === 2
+      && commands[0]?.type === "run.prepare"
+      && commands[1]?.type === "session.open";
+    const allowedCommands = commands.length === 0
+      || (commands.length === 1 && commands[0]?.type === "run.attach")
+      || replacementBootstrap;
+    if (!allowedCommands || commands.some(command => command.status !== "pending" || (command.result !== null && command.result !== undefined))) {
+      return null;
+    }
+    const runnerDir = resolve(root, "runner");
+    if (lstatSync(runnerDir, { throwIfNoEntry: false })) {
+      if (!isSafeNativeStateDirectory(runnerDir)) return null;
+      if (replacementBootstrap && readdirSync(runnerDir).length > 0) return null;
+    }
+    return { expectedIdentity, replacementBootstrap };
+  } catch {
+    return null;
+  }
+}
+
 async function rollBackUnconnectedContinuationRotation(input: {
   db: Db;
   root: string;
@@ -7603,46 +7660,13 @@ async function rollBackUnconnectedContinuationRotation(input: {
   let retiredPriorPluginReceipt = false;
   let recovered: Awaited<ReturnType<typeof resolveNativeControllerRecovery>> | null = null;
   try {
-    if (!existsSync(root) || !isSafeNativeStateDirectory(root)) return false;
-    if (existsSync(resolve(root, "runner", "runner-state.json"))) return false;
-    if (readPluginRunnerReceiptRunId(root) === execution.binding.runId) return false;
-    if (!existsSync(resolve(root, "control-plane", "control-plane-state.json"))) return false;
-    const control = readRunnerdControlPlaneState(root);
-    const identity = record(control.identity);
-    if (!durableIdentityMatchesExecution(identity, execution)) return false;
-    const requiredFields = ["runId", "normalizedSessionId", "runnerInstanceId", "environmentLeaseId", "turnId", "itemId"] as const;
-    if (requiredFields.some(key => typeof identity[key] !== "string" || !identity[key])) return false;
-    const expectedIdentity = {
-      runId: String(identity.runId),
-      normalizedSessionId: String(identity.normalizedSessionId),
-      runnerInstanceId: String(identity.runnerInstanceId),
-      environmentLeaseId: String(identity.environmentLeaseId),
-      turnId: String(identity.turnId),
-      itemId: String(identity.itemId),
-    };
-    if (!runnerdStateIsUnconnectedAuthority(control, expectedIdentity)) return false;
-    if (Object.keys(record(control.commandDeliveryCounts)).length !== 0
-      || control.replayDeliveries !== 0
-      || control.duplicateCommandResults !== 0) return false;
-    const commands = Array.isArray(control.commands) ? control.commands.map(record) : [];
-    const replacementBootstrap = commands.length === 2
-      && commands[0]?.type === "run.prepare"
-      && commands[1]?.type === "session.open";
-    const allowedCommands = commands.length === 0
-      || (commands.length === 1 && commands[0]?.type === "run.attach")
-      || replacementBootstrap;
-    if (!allowedCommands || commands.some(command => command.status !== "pending" || (command.result !== null && command.result !== undefined))) {
-      return false;
-    }
+    const unconnected = readUnconnectedSameRunContinuationControl(root, execution);
+    if (!unconnected) return false;
+    const { expectedIdentity, replacementBootstrap } = unconnected;
 
     localTarget = !input.runnerExecutionTarget || input.runnerExecutionTarget.kind === "local";
-    const runnerDir = resolve(root, "runner");
-    if (lstatSync(runnerDir, { throwIfNoEntry: false })) {
-      if (!isSafeNativeStateDirectory(runnerDir)) return false;
-      if (replacementBootstrap && readdirSync(runnerDir).length > 0) return false;
-    }
-    diskEpoch = latestArchivedEpoch(root, prior => prior.runId !== identity.runId
-      && ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId"].every(key => prior[key] === identity[key]),
+    diskEpoch = latestArchivedEpoch(root, prior => prior.runId !== expectedIdentity.runId
+      && ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId"].every(key => prior[key] === expectedIdentity[key as keyof typeof expectedIdentity]),
     { requireRunnerState: localTarget });
     const retiredPriorRunIds = !diskEpoch && replacementBootstrap
       ? retiredPriorArchiveRunIds(root, execution)
@@ -9840,7 +9864,10 @@ async function restoreWarmRunnerdController(input: {
   })) {
     return;
   }
-  if (readRunnerdDurableIdentity(root)?.runId === input.execution.binding.runId) {
+  // Preserve an unconnected same-run continuation or replacement-bootstrap root
+  // until rollBackUnconnectedContinuationRotation rolls it back; ordinary
+  // same-run retries must still proceed to restoreDurableHarnessForExecution.
+  if (readUnconnectedSameRunContinuationControl(root, input.execution)) {
     return;
   }
   if (!retiredContinuityBreak) {
