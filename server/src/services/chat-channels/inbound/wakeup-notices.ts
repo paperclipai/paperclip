@@ -1,7 +1,7 @@
 import type { DbOrTransaction } from "../runtime-types.js";
 import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
 import { and, asc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
+import { alias, union } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, chatMessageLinks, chatPublications, issueComments, issues } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -135,7 +135,106 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
     return Boolean(link);
   }
 
-  function noticeCandidateQuery(cursor: InboundWakeNoticeCursor | null, scope?: InboundWakeNoticeScope) {
+  function noticeCandidateSeedCte(cursor: InboundWakeNoticeCursor | null, scope?: InboundWakeNoticeScope) {
+    const deferredOwner = alias(agentWakeupRequests, "chat_notice_deferred_owner");
+    const coalescedReceipt = alias(agentWakeupRequests, "chat_notice_coalesced_receipt");
+    const cursorFilter = cursor
+      ? sql`(${chatActions.createdAt}, ${chatActions.id}) > (${cursor.createdAt}::timestamptz, ${cursor.id}::uuid)`
+      : undefined;
+    // Narrow global/company notice sweeps from the two tiny live candidate sets
+    // (active deferred_issue_execution owners, and published :queued: notices
+    // that still have a visible outbound link) before joining historical
+    // chat_actions / agent_wakeup_requests rows and lateral subqueries.
+    const uncoalescedDeferred = db
+      .select({ id: chatActions.id })
+      .from(deferredOwner)
+      .innerJoin(chatActions, eq(chatActions.id, deferredOwner.id))
+      .where(
+        and(
+          sql`${deferredOwner.status} = 'deferred_issue_execution'`,
+          isNull(deferredOwner.runId),
+          scope ? eq(deferredOwner.companyId, scope.companyId) : undefined,
+          eq(chatActions.companyId, deferredOwner.companyId),
+          sql`${chatActions.kind} = 'inbound_wakeup'`,
+          sql`${chatActions.status} in ('processed', 'failed')`,
+          cursorFilter,
+        ),
+      );
+    const coalescedDeferred = db
+      .select({ id: chatActions.id })
+      .from(deferredOwner)
+      .innerJoin(
+        chatActions,
+        and(
+          eq(chatActions.companyId, deferredOwner.companyId),
+          sql`${chatActions.payload}->>'issueId' = ${deferredOwner.payload}->>'issueId'`,
+          sql`${chatActions.kind} = 'inbound_wakeup'`,
+          sql`${chatActions.status} in ('processed', 'failed')`,
+        ),
+      )
+      .innerJoin(
+        coalescedReceipt,
+        and(
+          eq(coalescedReceipt.id, chatActions.id),
+          sql`${coalescedReceipt.payload}->>'coalescedIntoWakeupRequestId' = ${deferredOwner.id}::text`,
+        ),
+      )
+      .where(
+        and(
+          sql`${deferredOwner.status} = 'deferred_issue_execution'`,
+          isNull(deferredOwner.runId),
+          sql`${deferredOwner.payload}->>'issueId' is not null`,
+          scope ? eq(deferredOwner.companyId, scope.companyId) : undefined,
+          cursorFilter,
+        ),
+      );
+    const visibleQueuedNotices = db
+      .select({ id: chatActions.id })
+      .from(chatPublications)
+      .innerJoin(
+        chatMessageLinks,
+        and(
+          eq(chatMessageLinks.publicationId, chatPublications.id),
+          eq(chatMessageLinks.companyId, chatPublications.companyId),
+          eq(chatMessageLinks.endpointId, chatPublications.endpointId),
+          eq(chatMessageLinks.conversationId, chatPublications.conversationId),
+          eq(chatMessageLinks.providerMessageId, chatPublications.providerMessageId),
+          sql`${chatMessageLinks.direction} = 'outbound'`,
+          isNull(chatMessageLinks.commentId),
+        ),
+      )
+      .innerJoin(
+        chatActions,
+        and(
+          eq(chatActions.companyId, chatPublications.companyId),
+          sql`${chatActions.payload}->>'issueId' = ${chatPublications.issueId}::text`,
+          sql`${chatActions.kind} = 'inbound_wakeup'`,
+          sql`${chatActions.status} in ('processed', 'failed')`,
+          eq(chatActions.endpointId, chatPublications.endpointId),
+          eq(chatActions.conversationId, chatPublications.conversationId),
+          sql`${chatActions.payload}->>'commentId' = ${chatPublications.commentId}::text`,
+        ),
+      )
+      .where(
+        and(
+          sql`${chatPublications.state} = 'published'`,
+          sql`${chatPublications.commentId} is not null`,
+          sql`${chatPublications.idempotencyKey} like 'wake:%:queued:%'`,
+          scope ? eq(chatPublications.companyId, scope.companyId) : undefined,
+          cursorFilter,
+        ),
+      );
+    return db.$with("notice_candidate_ids").as(
+      union(uncoalescedDeferred, coalescedDeferred, visibleQueuedNotices).offset(0),
+    );
+  }
+
+  function noticeCandidateQuery(
+    cursor: InboundWakeNoticeCursor | null,
+    scope?: InboundWakeNoticeScope,
+    seedCte?: ReturnType<typeof noticeCandidateSeedCte>,
+    attachWith = false,
+  ) {
     const owner = alias(agentWakeupRequests, "chat_notice_owner");
     // Keep UUID columns indexable. Match only canonical lowercase UUID text,
     // preserving the old comparison while malformed payloads match nothing.
@@ -187,10 +286,15 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
     const noticeHasVisibleQueue = sql<boolean>`coalesce(${visibleQueueState.ok}, false)`;
     // A bounded keyset sweep, not an in-memory work queue. Advancing even past
     // revoked candidates prevents an inaccessible old message starving others.
-    return db
-      .select({ action: chatActions, cursorCreatedAt: sql<string>`${chatActions.createdAt}::text`,
-        issueId: payloadIssueId.as("notice_issue_id") })
-      .from(chatActions)
+    const baseSelect = (seedCte && attachWith ? db.with(seedCte) : db).select({
+      action: chatActions,
+      cursorCreatedAt: sql<string>`${chatActions.createdAt}::text`,
+      issueId: payloadIssueId.as("notice_issue_id"),
+    });
+    const seededFrom = seedCte
+      ? baseSelect.from(seedCte).innerJoin(chatActions, eq(chatActions.id, seedCte.id))
+      : baseSelect.from(chatActions);
+    return seededFrom
       .innerJoin(
         agentWakeupRequests,
         eq(agentWakeupRequests.id, chatActions.id),
@@ -286,9 +390,11 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
   }
 
   async function noticeCandidates(limit: number, cursor: InboundWakeNoticeCursor | null, scope?: InboundWakeNoticeScope): Promise<NoticeCandidate[]> {
-    return noticeCandidateQuery(cursor, scope)
+    const bounded = Math.max(1, Math.min(limit, 200));
+    const seedCte = scope?.issueId ? undefined : noticeCandidateSeedCte(cursor, scope);
+    return noticeCandidateQuery(cursor, scope, seedCte, Boolean(seedCte))
       .orderBy(asc(chatActions.createdAt), asc(chatActions.id))
-      .limit(Math.max(1, Math.min(limit, 200)));
+      .limit(bounded);
   }
 
   function continuation(candidates: NoticeCandidate[], limit: number): InboundWakeNoticeCursor | null {
@@ -405,8 +511,10 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
   async function loadInboundWakeNoticeScopes(scope?: InboundWakeNoticeScope, signal?: AbortSignal) {
     signal?.throwIfAborted();
     if (scope?.issueId) return [{ companyId: scope.companyId, issueId: scope.issueId }];
-    const candidates = noticeCandidateQuery(null, scope).as("inbound_notice_candidates");
-    return db.selectDistinct({ companyId: candidates.action.companyId, issueId: candidates.issueId })
+    const seedCte = noticeCandidateSeedCte(null, scope);
+    const candidates = noticeCandidateQuery(null, scope, seedCte).as("inbound_notice_candidates");
+    return db.with(seedCte)
+      .selectDistinct({ companyId: candidates.action.companyId, issueId: candidates.issueId })
       .from(candidates);
   }
 

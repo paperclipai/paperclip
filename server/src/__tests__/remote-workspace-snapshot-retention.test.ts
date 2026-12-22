@@ -1,18 +1,24 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  agents,
   companies,
   createDb,
   executionWorkspaces,
   executionWorkspaceSnapshots,
+  heartbeatRuns,
+  issues,
   workspaceOperations,
   type Db,
 } from "@paperclipai/db";
 import {
   REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS,
+  registerRemoteWorkspaceSnapshotRetentionWork,
   remoteWorkspaceSnapshotRetentionService,
 } from "../services/remote-workspace-snapshot-retention.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import type { StorageService } from "../storage/types.js";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
@@ -395,4 +401,157 @@ describeEmbeddedPostgres("remoteWorkspaceSnapshotRetentionService", () => {
     expect(deadlinePlan).toContain("execution_workspace_snapshots_cleanup_idx");
     expect(deadlinePlan).not.toContain("Seq Scan on execution_workspace_snapshots");
   }, 60_000);
+
+  it("skips orphaned_committed when includeOrphanedCommitted is false and scopes/throttles work in registerRemoteWorkspaceSnapshotRetentionWork", async () => {
+    const now = new Date();
+    const { storage } = createMemoryStorage();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const unrelatedIssueId = randomUUID();
+
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Snapshot Agent",
+      role: "engineer",
+      adapterType: "claude_local",
+    });
+    await db.insert(issues).values([
+      { id: issueId, companyId, title: "Workspace issue", status: "in_progress", assigneeAgentId: agentId },
+      { id: unrelatedIssueId, companyId, title: "No-workspace issue", status: "in_progress", assigneeAgentId: agentId },
+    ]);
+
+    const wsId = randomUUID();
+    const activeSnapId = randomUUID();
+    const orphanSnapId = randomUUID();
+    const dueSupersededId = randomUUID();
+    await db.insert(executionWorkspaces).values({
+      id: wsId,
+      companyId,
+      sourceIssueId: issueId,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      name: "hinted-ws",
+      status: "active",
+      metadata: { remoteWorkspace: { snapshotId: activeSnapId, epoch: 1, dirty: false } },
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      issueId,
+      invocationSource: "on_demand",
+      status: "succeeded",
+      runnerProfileJson: { remoteWorkspace: { workspaceId: wsId, snapshotId: activeSnapId } },
+    });
+    await db.insert(executionWorkspaceSnapshots).values([
+      {
+        id: activeSnapId,
+        companyId,
+        executionWorkspaceId: wsId,
+        sourceOperationId: randomUUID(),
+        generation: 1,
+        epoch: 1,
+        status: "committed",
+        deleteAfter: null,
+      },
+      {
+        id: orphanSnapId,
+        companyId,
+        executionWorkspaceId: wsId,
+        sourceOperationId: randomUUID(),
+        generation: 2,
+        epoch: 1,
+        status: "committed",
+        deleteAfter: null,
+      },
+      {
+        id: dueSupersededId,
+        companyId,
+        executionWorkspaceId: wsId,
+        sourceOperationId: randomUUID(),
+        generation: 3,
+        epoch: 1,
+        status: "superseded",
+        deleteAfter: new Date(now.getTime() - 1_000),
+      },
+    ]);
+
+    const service = remoteWorkspaceSnapshotRetentionService(db, { storage, now: () => now });
+    expect(await service.resolveHintedWorkspaceIds({
+      issueHints: [{ companyId, issueId }],
+      runHints: [],
+    })).toEqual([wsId]);
+    expect(await service.resolveHintedWorkspaceIds({
+      issueHints: [],
+      runHints: [{ companyId, runId }],
+    })).toEqual([wsId]);
+    expect(await service.resolveHintedWorkspaceIds({
+      issueHints: [{ companyId, issueId: unrelatedIssueId }],
+      runHints: [],
+    })).toEqual([]);
+
+    // Fast non-orphan pass deletes dueSupersededId without touching orphanSnapId.
+    const fastRes = await service.tick(undefined, { includeOrphanedCommitted: false });
+    expect(fastRes.deleted).toBe(1);
+    expect(fastRes.scheduled).toBe(0);
+    const [orphanAfterFast] = await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, orphanSnapId));
+    expect(orphanAfterFast?.status).toBe("committed");
+
+    // Coordinator integration: startup does 1 global orphan sweep, subsequent
+    // unscoped wakes within globalOrphanSweepIntervalMs skip orphaned_committed,
+    // and unrelated issue hints skip tick() completely.
+    const tickCalls: Array<{ workspaceIds?: readonly string[]; includeOrphanedCommitted?: boolean } | undefined> = [];
+    const trackedService: ReturnType<typeof remoteWorkspaceSnapshotRetentionService> = {
+      ...service,
+      tick: async (signal, scope) => {
+        tickCalls.push(scope);
+        return service.tick(signal, scope);
+      },
+    };
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: db,
+      canRun: () => true,
+      onError: (err) => { throw err; },
+    });
+    const worker = registerRemoteWorkspaceSnapshotRetentionWork(
+      coordinator,
+      trackedService,
+      () => {},
+      { globalOrphanSweepIntervalMs: 60 * 60_000, coalesceMs: 10 },
+    );
+    try {
+      await worker.ready;
+      expect(tickCalls).toHaveLength(1);
+      expect(tickCalls[0]).toEqual({ includeOrphanedCommitted: true });
+
+      // Unrelated issue hint resolves to 0 workspaces and skips tick() entirely.
+      await db.transaction(async (tx) => {
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.remoteWorkspaceSnapshots, `issue:${companyId}:${unrelatedIssueId}`);
+      });
+      await new Promise((r) => setTimeout(r, 100));
+      expect(tickCalls).toHaveLength(1);
+
+      // Related issue hint runs a scoped tick for [wsId].
+      await db.transaction(async (tx) => {
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.remoteWorkspaceSnapshots, `issue:${companyId}:${issueId}`);
+      });
+      await vi.waitFor(() => {
+        expect(tickCalls).toHaveLength(2);
+      });
+      expect(tickCalls[1]).toEqual({ workspaceIds: [wsId] });
+
+      // Unscoped wake within the 1h cooldown runs fast non-orphan pass only.
+      await db.transaction(async (tx) => {
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.remoteWorkspaceSnapshots);
+      });
+      await vi.waitFor(() => {
+        expect(tickCalls).toHaveLength(3);
+      });
+      expect(tickCalls[2]).toEqual({ includeOrphanedCommitted: false });
+    } finally {
+      await coordinator.stop();
+    }
+  });
 });

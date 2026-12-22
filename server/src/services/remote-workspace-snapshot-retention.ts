@@ -12,6 +12,7 @@ import { logger } from "../middleware/logger.js";
 export const REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS = 7 * 86400_000;
 export const REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS = 15 * 60_000;
 export const REMOTE_WORKSPACE_SNAPSHOT_COALESCE_MS = 1_000;
+export const REMOTE_WORKSPACE_SNAPSHOT_GLOBAL_ORPHAN_SWEEP_MS = 10 * 60_000;
 const SNAPSHOT_ABORT_CONCURRENCY = 8;
 type Snapshot = typeof executionWorkspaceSnapshots.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -188,7 +189,10 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: {
   let after: string | null = null;
   let scanning = false;
   let rescanRequested = false;
-  async function tick(signal?: AbortSignal, scope?: { workspaceIds?: readonly string[] }) {
+  async function tick(
+    signal?: AbortSignal,
+    scope?: { workspaceIds?: readonly string[]; includeOrphanedCommitted?: boolean },
+  ) {
     const requestedWorkspaceIds = scope?.workspaceIds?.length ? [...new Set(scope.workspaceIds)] : null;
     let workspaceScopeFilter: SQL | undefined;
     let isScoped = false;
@@ -209,10 +213,12 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: {
         isScoped = true;
       }
     }
-    if (!isScoped) scanning = true;
+    const includeOrphanedCommitted = isScoped || scope?.includeOrphanedCommitted !== false;
+    const trackGlobalCursor = !isScoped && includeOrphanedCommitted;
+    if (trackGlobalCursor) scanning = true;
     try {
     const at = now(), result = { checked: 0, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: false };
-    const afterFilter = !isScoped && after ? sql`${executionWorkspaceSnapshots.id} > ${after}::uuid` : undefined;
+    const afterFilter = trackGlobalCursor && after ? sql`${executionWorkspaceSnapshots.id} > ${after}::uuid` : undefined;
     const pinColumns = {
       id: executionWorkspaceSnapshots.id,
       companyId: executionWorkspaceSnapshots.companyId,
@@ -221,62 +227,89 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: {
       status: executionWorkspaceSnapshots.status,
       metadata: executionWorkspaceSnapshots.metadata,
     };
-    const orphanedCommitted = db.$with("orphaned_committed").as(
-      db.select(pinColumns).from(executionWorkspaceSnapshots).where(and(
-        workspaceScopeFilter,
-        eq(executionWorkspaceSnapshots.status, "committed"),
-        isNull(executionWorkspaceSnapshots.deleteAfter),
-        afterFilter,
-        sql`not exists (select 1 from ${executionWorkspaces} w
-          where w.company_id = ${executionWorkspaceSnapshots.companyId}
-            and w.id = ${executionWorkspaceSnapshots.executionWorkspaceId}
-            and w.metadata->'remoteWorkspace'->>'snapshotId' = ${executionWorkspaceSnapshots.id}::text)`,
-      )).offset(0),
-    );
-    const unscheduledCandidates = db.$with("unscheduled_candidates").as(
-      unionAll(
+    const nonCommittedUnscheduled = db.select(pinColumns).from(executionWorkspaceSnapshots).where(and(
+      workspaceScopeFilter,
+      inArray(executionWorkspaceSnapshots.status, [...NON_COMMITTED_ACTIVE_STATUSES]),
+      isNull(executionWorkspaceSnapshots.deleteAfter),
+      afterFilter,
+    ));
+    let rows: Array<{ id: string }>;
+    if (includeOrphanedCommitted) {
+      const orphanedCommitted = db.$with("orphaned_committed").as(
         db.select(pinColumns).from(executionWorkspaceSnapshots).where(and(
           workspaceScopeFilter,
-          inArray(executionWorkspaceSnapshots.status, [...NON_COMMITTED_ACTIVE_STATUSES]),
+          eq(executionWorkspaceSnapshots.status, "committed"),
           isNull(executionWorkspaceSnapshots.deleteAfter),
           afterFilter,
-        )),
-        db.select({
-          id: orphanedCommitted.id,
-          companyId: orphanedCommitted.companyId,
-          executionWorkspaceId: orphanedCommitted.executionWorkspaceId,
-          sourceOperationId: orphanedCommitted.sourceOperationId,
-          status: orphanedCommitted.status,
-          metadata: orphanedCommitted.metadata,
-        }).from(orphanedCommitted),
-      ),
-    );
-    const candidates = db.$with("candidates").as(
-      unionAll(
-        db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
-          workspaceScopeFilter,
-          inArray(executionWorkspaceSnapshots.status, [...NON_COMMITTED_ACTIVE_STATUSES]),
-          lte(executionWorkspaceSnapshots.deleteAfter, at),
-          afterFilter,
-        )),
-        db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
-          workspaceScopeFilter,
-          eq(executionWorkspaceSnapshots.status, "committed"),
-          isNotNull(executionWorkspaceSnapshots.deleteAfter),
-          afterFilter,
-        )),
-        db.select({ id: unscheduledCandidates.id }).from(unscheduledCandidates)
-          .where(sql`not ${recordedPinHolds(db, unscheduledCandidates)}`),
-      ),
-    );
-    const rows = await db.with(orphanedCommitted, unscheduledCandidates, candidates)
-      .select({ id: candidates.id })
-      .from(candidates)
-      .orderBy(asc(candidates.id))
-      .limit(batch + 1);
+          sql`not exists (select 1 from ${executionWorkspaces} w
+            where w.company_id = ${executionWorkspaceSnapshots.companyId}
+              and w.id = ${executionWorkspaceSnapshots.executionWorkspaceId}
+              and w.metadata->'remoteWorkspace'->>'snapshotId' = ${executionWorkspaceSnapshots.id}::text)`,
+        )).offset(0),
+      );
+      const unscheduledCandidates = db.$with("unscheduled_candidates").as(
+        unionAll(
+          nonCommittedUnscheduled,
+          db.select({
+            id: orphanedCommitted.id,
+            companyId: orphanedCommitted.companyId,
+            executionWorkspaceId: orphanedCommitted.executionWorkspaceId,
+            sourceOperationId: orphanedCommitted.sourceOperationId,
+            status: orphanedCommitted.status,
+            metadata: orphanedCommitted.metadata,
+          }).from(orphanedCommitted),
+        ),
+      );
+      const candidates = db.$with("candidates").as(
+        unionAll(
+          db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
+            workspaceScopeFilter,
+            inArray(executionWorkspaceSnapshots.status, [...NON_COMMITTED_ACTIVE_STATUSES]),
+            lte(executionWorkspaceSnapshots.deleteAfter, at),
+            afterFilter,
+          )),
+          db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
+            workspaceScopeFilter,
+            eq(executionWorkspaceSnapshots.status, "committed"),
+            isNotNull(executionWorkspaceSnapshots.deleteAfter),
+            afterFilter,
+          )),
+          db.select({ id: unscheduledCandidates.id }).from(unscheduledCandidates)
+            .where(sql`not ${recordedPinHolds(db, unscheduledCandidates)}`),
+        ),
+      );
+      rows = await db.with(orphanedCommitted, unscheduledCandidates, candidates)
+        .select({ id: candidates.id })
+        .from(candidates)
+        .orderBy(asc(candidates.id))
+        .limit(batch + 1);
+    } else {
+      const unscheduledCandidates = db.$with("unscheduled_candidates").as(nonCommittedUnscheduled);
+      const candidates = db.$with("candidates").as(
+        unionAll(
+          db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
+            workspaceScopeFilter,
+            inArray(executionWorkspaceSnapshots.status, [...NON_COMMITTED_ACTIVE_STATUSES]),
+            lte(executionWorkspaceSnapshots.deleteAfter, at),
+          )),
+          db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
+            workspaceScopeFilter,
+            eq(executionWorkspaceSnapshots.status, "committed"),
+            isNotNull(executionWorkspaceSnapshots.deleteAfter),
+          )),
+          db.select({ id: unscheduledCandidates.id }).from(unscheduledCandidates)
+            .where(sql`not ${recordedPinHolds(db, unscheduledCandidates)}`),
+        ),
+      );
+      rows = await db.with(unscheduledCandidates, candidates)
+        .select({ id: candidates.id })
+        .from(candidates)
+        .orderBy(asc(candidates.id))
+        .limit(batch + 1);
+    }
     result.truncated = rows.length > batch;
     for (const candidate of rows.slice(0, batch)) {
-      signal?.throwIfAborted(); result.checked++; if (!isScoped) after = candidate.id;
+      signal?.throwIfAborted(); result.checked++; if (trackGlobalCursor) after = candidate.id;
       try {
         const claimed = await db.transaction(async tx => {
           const [row] = await tx.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, candidate.id)).for("update");
@@ -346,7 +379,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: {
           deleteAfter: new Date(at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS) }).where(eq(executionWorkspaceSnapshots.id, candidate.id));
       }
     }
-    if (!isScoped) {
+    if (trackGlobalCursor) {
       if (!result.truncated) {
         after = null;
         // Finish the current ordered scan before revisiting a producer that may
@@ -358,7 +391,49 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: {
       result.truncated = true;
     }
     return result;
-    } finally { if (!isScoped) scanning = false; }
+    } finally { if (trackGlobalCursor) scanning = false; }
+  }
+  async function resolveHintedWorkspaceIds(input: {
+    issueHints: ReadonlyArray<{ companyId: string; issueId: string }>;
+    runHints: ReadonlyArray<{ companyId: string; runId: string }>;
+  }): Promise<string[]> {
+    const workspaceIds = new Set<string>();
+    const issueCompanyIds = [...new Set(input.issueHints.map(h => h.companyId))];
+    const issueIds = [...new Set(input.issueHints.map(h => h.issueId))];
+    if (issueIds.length > 0) {
+      const [wsRows, recoveryRows] = await Promise.all([
+        db.select({ id: executionWorkspaces.id })
+          .from(executionWorkspaces)
+          .where(and(
+            inArray(executionWorkspaces.companyId, issueCompanyIds),
+            inArray(executionWorkspaces.sourceIssueId, issueIds),
+          )),
+        db.select({ workspaceId: sql<string | null>`${issueRecoveryActions.evidence}->>'workspaceId'` })
+          .from(issueRecoveryActions)
+          .where(and(
+            inArray(issueRecoveryActions.companyId, issueCompanyIds),
+            inArray(issueRecoveryActions.sourceIssueId, issueIds),
+            sql`${issueRecoveryActions.evidence}->>'workspaceId' ~* ${UUID_PATTERN}`,
+          )),
+      ]);
+      for (const row of wsRows) workspaceIds.add(row.id);
+      for (const row of recoveryRows) if (row.workspaceId) workspaceIds.add(row.workspaceId);
+    }
+    const runCompanyIds = [...new Set(input.runHints.map(h => h.companyId))];
+    const runIds = [...new Set(input.runHints.map(h => h.runId))];
+    if (runIds.length > 0) {
+      const runRows = await db.select({
+        workspaceId: sql<string | null>`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'workspaceId'`,
+      })
+        .from(heartbeatRuns)
+        .where(and(
+          inArray(heartbeatRuns.companyId, runCompanyIds),
+          inArray(heartbeatRuns.id, runIds),
+          sql`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'workspaceId' ~* ${UUID_PATTERN}`,
+        ));
+      for (const row of runRows) if (row.workspaceId) workspaceIds.add(row.workspaceId);
+    }
+    return [...workspaceIds];
   }
   async function nextDeadlineAt() {
     const [firstStatus, secondStatus, ...restStatuses] = ACTIVE_SNAPSHOT_STATUSES;
@@ -376,22 +451,37 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: {
       .from(earliestDeadlines);
     return row?.at ? new Date(row.at).getTime() : null;
   }
-  return { tick, nextDeadlineAt, resetCursor: () => { if (scanning || after !== null) rescanRequested = true; } };
+  return {
+    tick,
+    nextDeadlineAt,
+    resolveHintedWorkspaceIds,
+    resetCursor: () => { if (scanning || after !== null) rescanRequested = true; },
+  };
 }
 
-const WORKSPACE_HINT_UUID_RE = /^workspace:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const UUID_CAPTURE = "([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})";
+const WORKSPACE_HINT_UUID_RE = new RegExp(`^workspace:${UUID_CAPTURE}$`, "i");
+const ISSUE_HINT_UUID_RE = new RegExp(`^issue:${UUID_CAPTURE}:${UUID_CAPTURE}$`, "i");
+const RUN_HINT_UUID_RE = new RegExp(`^run:${UUID_CAPTURE}:${UUID_CAPTURE}$`, "i");
 const MAX_SCOPED_WORKSPACE_HINTS = 50;
 
 export function registerRemoteWorkspaceSnapshotRetentionWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, service: ReturnType<typeof remoteWorkspaceSnapshotRetentionService>,
   onResult: (result: Awaited<ReturnType<typeof service.tick>>) => void,
+  options?: { globalOrphanSweepIntervalMs?: number; coalesceMs?: number },
 ) {
+  const globalOrphanSweepIntervalMs = options?.globalOrphanSweepIntervalMs ?? REMOTE_WORKSPACE_SNAPSHOT_GLOBAL_ORPHAN_SWEEP_MS;
+  const coalesceMs = options?.coalesceMs ?? REMOTE_WORKSPACE_SNAPSHOT_COALESCE_MS;
   let next: number | null = null;
   let deadlineTimerAt: number | null = null;
   let fullScanPending = true;
+  let lastGlobalOrphanSweepAt: number | null = null;
+  let orphanSweepInProgress = false;
   const pendingWorkspaceIds = new Set<string>();
+  const pendingIssueHints = new Map<string, { companyId: string; issueId: string }>();
+  const pendingRunHints = new Map<string, { companyId: string; runId: string }>();
   return coordinator.register(DELIVERY_QUEUES.remoteWorkspaceSnapshots, {
-    retryMs: REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS, coalesceMs: REMOTE_WORKSPACE_SNAPSHOT_COALESCE_MS, pausePassiveMaintenance: true,
+    retryMs: REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS, coalesceMs, pausePassiveMaintenance: true,
     onSettled: hints => {
       if (!hints || hints.size === 0) {
         fullScanPending = true;
@@ -399,17 +489,36 @@ export function registerRemoteWorkspaceSnapshotRetentionWork(
         return;
       }
       for (const hint of hints) {
-        const match = WORKSPACE_HINT_UUID_RE.exec(hint);
-        if (match) pendingWorkspaceIds.add(match[1]!);
-        else {
-          fullScanPending = true;
-          service.resetCursor();
-        }
+        const wsMatch = WORKSPACE_HINT_UUID_RE.exec(hint);
+        if (wsMatch) { pendingWorkspaceIds.add(wsMatch[1]!); continue; }
+        const issueMatch = ISSUE_HINT_UUID_RE.exec(hint);
+        if (issueMatch) { pendingIssueHints.set(`${issueMatch[1]}:${issueMatch[2]}`, { companyId: issueMatch[1]!, issueId: issueMatch[2]! }); continue; }
+        const runMatch = RUN_HINT_UUID_RE.exec(hint);
+        if (runMatch) { pendingRunHints.set(`${runMatch[1]}:${runMatch[2]}`, { companyId: runMatch[1]!, runId: runMatch[2]! }); continue; }
+        fullScanPending = true;
+        service.resetCursor();
       }
     },
     run: async signal => {
       next = null;
-      const timerDue = deadlineTimerAt !== null && Date.now() >= deadlineTimerAt;
+      const nowMs = Date.now();
+      const timerDue = deadlineTimerAt !== null && nowMs >= deadlineTimerAt;
+      if (!fullScanPending && !timerDue && (pendingIssueHints.size > 0 || pendingRunHints.size > 0)) {
+        const issueHints = [...pendingIssueHints.values()];
+        const runHints = [...pendingRunHints.values()];
+        pendingIssueHints.clear();
+        pendingRunHints.clear();
+        if (issueHints.length + runHints.length > MAX_SCOPED_WORKSPACE_HINTS) {
+          fullScanPending = true;
+        } else {
+          const resolvedIds = await service.resolveHintedWorkspaceIds({ issueHints, runHints });
+          for (const id of resolvedIds) pendingWorkspaceIds.add(id);
+          if (pendingWorkspaceIds.size === 0) {
+            next = deadlineTimerAt;
+            return;
+          }
+        }
+      }
       const runScoped = !fullScanPending && !timerDue
         && pendingWorkspaceIds.size > 0 && pendingWorkspaceIds.size <= MAX_SCOPED_WORKSPACE_HINTS;
       if (runScoped) {
@@ -428,17 +537,28 @@ export function registerRemoteWorkspaceSnapshotRetentionWork(
         }
         return;
       }
+      const wasFullScanPending = fullScanPending;
       fullScanPending = false;
+      pendingIssueHints.clear();
+      pendingRunHints.clear();
       if (pendingWorkspaceIds.size > 0) {
         service.resetCursor();
         pendingWorkspaceIds.clear();
       }
-      const result = await service.tick(signal);
+      const globalOrphanSweepDue = lastGlobalOrphanSweepAt === null
+        || (nowMs - lastGlobalOrphanSweepAt) >= globalOrphanSweepIntervalMs;
+      const includeOrphanedCommitted = orphanSweepInProgress || (wasFullScanPending && globalOrphanSweepDue);
+      const result = await service.tick(signal, { includeOrphanedCommitted });
       onResult(result);
       if (result.truncated) {
         fullScanPending = true;
+        if (includeOrphanedCommitted) orphanSweepInProgress = true;
         next = Date.now() + 1000;
       } else {
+        if (includeOrphanedCommitted) {
+          orphanSweepInProgress = false;
+          lastGlobalOrphanSweepAt = Date.now();
+        }
         deadlineTimerAt = await service.nextDeadlineAt();
         next = deadlineTimerAt;
       }
