@@ -153,6 +153,36 @@ describe("filesystem directory routes", () => {
     expect(through.body.entries.map((entry: { name: string }) => entry.name)).toEqual(["inner"]);
   });
 
+  it("opens a folder whose name ends in a space exactly as given", async () => {
+    await fs.mkdir(path.join(home, "work "));
+    await fs.mkdir(path.join(home, "work", "other"), { recursive: true });
+    const app = await createApp(admin);
+    const res = await request(app).get("/api/filesystem/directories").query({ path: path.join(home, "work ") });
+    expect(res.status).toBe(200);
+    expect(res.body.path).toBe(path.join(home, "work "));
+    expect(res.body.entries).toEqual([]);
+  });
+
+  it("bounds the number of concurrent symlink checks", async () => {
+    const many = path.join(root, "links");
+    await fs.mkdir(many);
+    await fs.mkdir(path.join(root, "dest"));
+    await Promise.all(Array.from({ length: 80 }, (_, index) => fs.symlink(path.join(root, "dest"), path.join(many, `l${index}`))));
+    let active = 0;
+    let peak = 0;
+    const realStat = fs.stat.bind(fs);
+    vi.spyOn(fs, "stat").mockImplementation(async (target, options) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      try { return await realStat(target, options as never); } finally { active -= 1; }
+    });
+    const app = await createApp(admin);
+    const res = await request(app).get("/api/filesystem/directories").query({ path: many });
+    expect(res.body.entries).toHaveLength(80);
+    expect(peak).toBeLessThanOrEqual(16);
+  });
+
   it("returns a null parent at the filesystem root", async () => {
     const app = await createApp(admin);
     const res = await request(app).get("/api/filesystem/directories").query({ path: path.parse(root).root });

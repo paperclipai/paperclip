@@ -24,7 +24,7 @@ async function settle() {
 }
 
 async function mount(node: React.ReactNode) {
-  const client = new QueryClient();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);

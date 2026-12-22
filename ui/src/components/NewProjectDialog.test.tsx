@@ -57,8 +57,8 @@ it.each([true, false])("asks for private repository access only when the provide
   } finally { await act(async () => root.unmount()); container.remove(); client.clear(); }
 });
 
-async function mountForm(close = vi.fn()) {
-  vi.mocked(projectsApi.environmentOptions).mockResolvedValue({ groups: [], defaultEnvironmentId: null, error: null } as never);
+async function mountForm(close = vi.fn(), environments: unknown = { groups: [], defaultEnvironmentId: null, error: null }) {
+  vi.mocked(projectsApi.environmentOptions).mockResolvedValue(environments as never);
   vi.mocked(projectsApi.create).mockResolvedValue({ id: "project" } as never);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const container = document.createElement("div"); document.body.appendChild(container); const root = createRoot(container);
@@ -97,6 +97,27 @@ it("fills the local folder from the folder browser", async () => {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     await act(async () => buttonByText("Select this folder").click());
     expect(document.querySelector<HTMLInputElement>("#project-local-folder")!.value).toBe("/home/me/site");
+  } finally { await unmount(); }
+});
+
+it("sends no storage environment for a local folder", async () => {
+  const unmount = await mountForm(vi.fn(), { groups: [{ storageProviderPluginId: "storage", requiresGitAuthorization: false, environments: [{ id: "environment", name: "Managed" }] }], defaultEnvironmentId: "environment", error: null });
+  try {
+    await typeInto(document.querySelector<HTMLInputElement>('input[aria-label="Project name"]')!, "Folder project");
+    await act(async () => buttonByText("Local folder").click());
+    await typeInto(document.querySelector<HTMLInputElement>("#project-local-folder")!, "/work/site");
+    await act(async () => buttonByText("Create project").click());
+    const body = vi.mocked(projectsApi.create).mock.calls[0]?.[1];
+    expect(body).not.toHaveProperty("environmentId");
+    expect(body).not.toHaveProperty("expectedStorageProviderPluginId");
+  } finally { await unmount(); }
+});
+
+it("hides the local folder source on a managed instance", async () => {
+  vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({ enableManagedSandboxOnly: false, managedKeys: {} } as never);
+  const unmount = await mountForm();
+  try {
+    expect(document.querySelector('[aria-label="Project source"]')).toBeNull();
   } finally { await unmount(); }
 });
 

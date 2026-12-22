@@ -28,7 +28,7 @@ async function settle() {
 }
 
 async function mount(props: { initialPath?: string; onSelect?: (path: string) => void; onUnavailable?: () => void; onOpenChange?: (open: boolean) => void }) {
-  const client = new QueryClient();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -143,5 +143,81 @@ it("closes and reports unavailable when the server refuses browsing", async () =
   try {
     expect(onUnavailable).toHaveBeenCalledOnce();
     expect(onOpenChange).toHaveBeenCalledWith(false);
+  } finally { await unmount(); }
+});
+
+it("does not submit a surrounding form when Enter opens a typed path", async () => {
+  vi.mocked(filesystemApi.listDirectories).mockResolvedValue(listing("/home/me", "/home", ["docs"]));
+  const onSubmit = vi.fn((event: { preventDefault: () => void }) => event.preventDefault());
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  await act(async () => root.render(
+    <QueryClientProvider client={client}>
+      <form onSubmit={onSubmit}>
+        <FolderPickerDialog open onOpenChange={vi.fn()} onSelect={vi.fn()} onUnavailable={vi.fn()} />
+      </form>
+    </QueryClientProvider>,
+  ));
+  await settle();
+  try {
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="Folder path"]')!;
+    await act(async () => { input.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    expect(onSubmit).not.toHaveBeenCalled();
+  } finally { await act(async () => root.unmount()); container.remove(); client.clear(); }
+});
+
+it("disables selection while the next folder is loading", async () => {
+  let release: (value: ReturnType<typeof listing>) => void = () => {};
+  vi.mocked(filesystemApi.listDirectories).mockImplementation((path) => path === "/home/me/docs"
+    ? new Promise((resolve) => { release = resolve as typeof release; })
+    : Promise.resolve(listing("/home/me", "/home", ["docs"])));
+  const onSelect = vi.fn();
+  const unmount = await mount({ onSelect });
+  try {
+    await act(async () => button("docs").click());
+    expect(button("Select this folder").disabled).toBe(true);
+    await act(async () => release(listing("/home/me/docs", "/home/me", [])));
+    await settle();
+    expect(button("Select this folder").disabled).toBe(false);
+  } finally { await unmount(); }
+});
+
+it("keeps the root of a Windows share in the breadcrumbs", async () => {
+  vi.mocked(filesystemApi.listDirectories).mockImplementation(async (path) =>
+    listing(path ?? "\\\\server\\share\\work", null, []));
+  const unmount = await mount({ initialPath: "\\\\server\\share\\work" });
+  try {
+    const crumbs = [...document.querySelectorAll('nav[aria-label="Current folder path"] button')].map((item) => item.textContent);
+    expect(crumbs).toEqual(["\\\\server\\share", "work"]);
+    await act(async () => (document.querySelector('nav[aria-label="Current folder path"] button') as HTMLButtonElement).click());
+    await settle();
+    expect(filesystemApi.listDirectories).toHaveBeenLastCalledWith("\\\\server\\share", false);
+  } finally { await unmount(); }
+});
+
+it("sends a folder name with a trailing space unchanged", async () => {
+  vi.mocked(filesystemApi.listDirectories).mockImplementation(async (path) =>
+    path === "/home/me/work " ? listing("/home/me/work ", "/home/me", []) : listing("/home/me", "/home", ["work "]));
+  const unmount = await mount({});
+  try {
+    await act(async () => button("work ").click());
+    await settle();
+    expect(filesystemApi.listDirectories).toHaveBeenLastCalledWith("/home/me/work ", false);
+  } finally { await unmount(); }
+});
+
+it("renders a full-size listing and keeps toggling hidden folders cheap", async () => {
+  const names = Array.from({ length: 1000 }, (_, index) => `folder-${index}`);
+  vi.mocked(filesystemApi.listDirectories).mockResolvedValue(listing("/big", "/", names, { truncated: true }));
+  const unmount = await mount({});
+  try {
+    expect(document.querySelectorAll('ul[aria-label="Subfolders"] li')).toHaveLength(1000);
+    expect(document.body.textContent).toContain("Only the first folders are shown");
+    await act(async () => document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    await settle();
+    expect(document.querySelectorAll('ul[aria-label="Subfolders"] li')).toHaveLength(1000);
+    expect(filesystemApi.listDirectories).toHaveBeenCalledTimes(2);
   } finally { await unmount(); }
 });

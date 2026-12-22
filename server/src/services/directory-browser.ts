@@ -3,8 +3,10 @@ import os from "node:os";
 import path from "node:path";
 import type { DirectoryListing } from "@paperclipai/shared";
 import { forbidden, notFound, unprocessable } from "../errors.js";
+import { mapWithConcurrency } from "../lib/map-with-concurrency.js";
 
 export const DIRECTORY_LISTING_LIMIT = 1000;
+const SYMLINK_CHECK_CONCURRENCY = 16;
 const MAX_PATH_LENGTH = 4096;
 
 async function resolveDirectory(requested: string): Promise<string> {
@@ -31,7 +33,7 @@ async function isDirectoryEntry(entry: import("node:fs").Dirent, fullPath: strin
 
 export async function listDirectories(input: { path?: string | null; showHidden?: boolean }): Promise<DirectoryListing> {
   const home = os.homedir();
-  const requested = input.path?.trim() ? input.path.trim() : home;
+  const requested = input.path && input.path.trim() ? input.path : home;
   if (requested.length > MAX_PATH_LENGTH || requested.includes("\0")) {
     throw unprocessable("Path is not valid", { code: "invalid_path" });
   }
@@ -50,7 +52,8 @@ export async function listDirectories(input: { path?: string | null; showHidden?
   }
 
   const candidates = dirents.filter((entry) => input.showHidden || !entry.name.startsWith("."));
-  const flags = await Promise.all(candidates.map((entry) => isDirectoryEntry(entry, path.join(resolved, entry.name))));
+  const flags = await mapWithConcurrency(candidates, SYMLINK_CHECK_CONCURRENCY, (entry) =>
+    isDirectoryEntry(entry, path.join(resolved, entry.name)));
   const names = candidates
     .filter((_, index) => flags[index])
     .map((entry) => entry.name)

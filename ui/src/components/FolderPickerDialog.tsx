@@ -34,19 +34,20 @@ function isPathProblem(error: unknown) {
 }
 
 function breadcrumbSegments(fullPath: string): { label: string; path: string }[] {
-  const windows = /^[A-Za-z]:[\\/]/.test(fullPath) || fullPath.startsWith("\\\\");
-  const separator = windows ? "\\" : "/";
-  const parts = fullPath.split(/[\\/]/).filter(Boolean);
-  if (!windows) {
+  const unc = /^\\\\[^\\]+\\[^\\]+/.exec(fullPath);
+  const drive = /^[A-Za-z]:\\/.exec(fullPath);
+  if (!unc && !drive) {
+    const parts = fullPath.split("/").filter(Boolean);
     return [
       { label: "/", path: "/" },
       ...parts.map((label, index) => ({ label, path: `/${parts.slice(0, index + 1).join("/")}` })),
     ];
   }
-  const [drive = "", ...rest] = parts;
+  const root = unc ? unc[0] : drive![0].slice(0, 2);
+  const rest = fullPath.slice(root.length).split("\\").filter(Boolean);
   return [
-    { label: drive, path: `${drive}${separator}` },
-    ...rest.map((label, index) => ({ label, path: `${drive}${separator}${rest.slice(0, index + 1).join(separator)}` })),
+    { label: root, path: unc ? root : `${root}\\` },
+    ...rest.map((label, index) => ({ label, path: `${root}\\${rest.slice(0, index + 1).join("\\")}` })),
   ];
 }
 
@@ -69,7 +70,6 @@ export function FolderPickerDialog({ open, onOpenChange, initialPath, onSelect, 
     queryKey: ["filesystem", "directories", requested, showHidden],
     queryFn: () => filesystemApi.listDirectories(requested, showHidden),
     enabled: open,
-    retry: false,
     gcTime: 0,
     placeholderData: keepPreviousData,
   });
@@ -103,8 +103,8 @@ export function FolderPickerDialog({ open, onOpenChange, initialPath, onSelect, 
 
   function submitTyped(event: FormEvent) {
     event.preventDefault();
-    const next = typed.trim();
-    if (next) setRequested(next);
+    event.stopPropagation();
+    if (typed.trim()) setRequested(typed);
   }
 
   const showError = pathProblem && !fallingBack;
@@ -217,7 +217,7 @@ export function FolderPickerDialog({ open, onOpenChange, initialPath, onSelect, 
           </Button>
           <Button
             type="button"
-            disabled={!data}
+            disabled={!data || listing.isPlaceholderData}
             onClick={() => {
               if (!data) return;
               onSelect(data.path);
