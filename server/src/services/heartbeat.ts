@@ -17,7 +17,8 @@ import { registerDeferredReceiptWork } from "./heartbeat/deferred-receipt-work.j
 import { registerProviderLimitResumeWork, type PrepareChatRetry } from "./native-runtime/provider-limit-resume.js";
 import { reconcileTaskChatRetryReceipts } from "./task-retry.js";
 import { registerIssueRecoveryWork } from "./recovery/work.js";
-import { registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
+import type { RunDispatchScope } from "./run-dispatch-notifications.js";
+import { registerQueuedRunDispatchWork, registerRunDispatchWork, registerScheduledRetryDispatchWork } from "./heartbeat/dispatch-work.js";
 import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-controller-recovery.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
@@ -5135,6 +5136,15 @@ export function heartbeatService(
     return (await agentInvocationStopBlocker(agentIds, reason, options)) === null;
   }
 
+  const runDispatchWorkOwner = {
+    promoteDueScheduledRetries,
+    nextScheduledRetryAt,
+    resumeQueuedRunsAfterDrain,
+    listUndispatchedQueuedRuns: async (scope?: RunDispatchScope) => listUndispatchedQueuedRuns(db,
+      { ...scope, createdAfter: await getWorktreeExecutionCutoff() }),
+    schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
+  };
+
   return {
     recoverLegacyAccountingReceipt,
     stopInvocationsForAgents,
@@ -5421,14 +5431,11 @@ export function heartbeatService(
         schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
       }, () => canRun() && readTaskDrain(new Date()) === null, options),
     registerRunDispatchWork: (coordinator: Parameters<typeof registerRunDispatchWork>[0], canRun: () => boolean) =>
-      registerRunDispatchWork(coordinator, {
-        promoteDueScheduledRetries,
-        nextScheduledRetryAt,
-        resumeQueuedRunsAfterDrain,
-        listUndispatchedQueuedRuns: async scope => listUndispatchedQueuedRuns(db,
-          { ...scope, createdAfter: await getWorktreeExecutionCutoff() }),
-        schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
-      }, () => canRun() && readTaskDrain(new Date()) === null),
+      registerRunDispatchWork(coordinator, runDispatchWorkOwner, () => canRun() && readTaskDrain(new Date()) === null),
+    registerQueuedRunDispatchWork: (coordinator: Parameters<typeof registerQueuedRunDispatchWork>[0], canRun: () => boolean) =>
+      registerQueuedRunDispatchWork(coordinator, runDispatchWorkOwner, () => canRun() && readTaskDrain(new Date()) === null),
+    registerScheduledRetryDispatchWork: (coordinator: Parameters<typeof registerScheduledRetryDispatchWork>[0], canRun: () => boolean) =>
+      registerScheduledRetryDispatchWork(coordinator, runDispatchWorkOwner, () => canRun() && readTaskDrain(new Date()) === null),
     promoteDueScheduledRetries,
     retryScheduledRetryNow,
 
