@@ -390,7 +390,21 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async cancelDeferredWake({ companyId, wakeId, agentId, reason, now }) {
+      const [existing] = await tx
+        .select({ payload: agentWakeupRequests.payload })
+        .from(agentWakeupRequests)
+        .where(
+          and(
+            eq(agentWakeupRequests.id, wakeId),
+            eq(agentWakeupRequests.agentId, agentId),
+            eq(agentWakeupRequests.companyId, companyId),
+            eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+          ),
+        )
+        .limit(1);
+      const issueId = existing ? readNonEmptyString(parseObject(existing.payload).issueId) : null;
       await notifyStrandedAgentStatus(tx, { companyId, agentId });
+      await notifyChatInboundWakeNotices(tx, { companyId, ...(issueId ? { issueId } : {}) });
       const rows = await tx
         .update(agentWakeupRequests)
         .set({ status: "cancelled", finishedAt: now, error: reason, updatedAt: now })
@@ -402,11 +416,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
           ),
         )
-        .returning({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload });
-      if (rows.length > 0) {
-        const issueId = readNonEmptyString(parseObject(rows[0]!.payload).issueId);
-        await notifyChatInboundWakeNotices(tx, { companyId, ...(issueId ? { issueId } : {}) });
-      }
+        .returning({ id: agentWakeupRequests.id });
       return rows.length > 0;
     },
 
@@ -427,7 +437,21 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async failDeferredWake({ companyId, wakeId, agentId, now }) {
+      const [existing] = await tx
+        .select({ payload: agentWakeupRequests.payload })
+        .from(agentWakeupRequests)
+        .where(
+          and(
+            eq(agentWakeupRequests.id, wakeId),
+            eq(agentWakeupRequests.agentId, agentId),
+            eq(agentWakeupRequests.companyId, companyId),
+            eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+          ),
+        )
+        .limit(1);
+      const issueId = existing ? readNonEmptyString(parseObject(existing.payload).issueId) : null;
       await notifyStrandedAgentStatus(tx, { companyId, agentId });
+      await notifyChatInboundWakeNotices(tx, { companyId, ...(issueId ? { issueId } : {}) });
       const rows = await tx
         .update(agentWakeupRequests)
         .set({
@@ -444,11 +468,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
           ),
         )
-        .returning({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload });
-      if (rows.length > 0) {
-        const issueId = readNonEmptyString(parseObject(rows[0]!.payload).issueId);
-        await notifyChatInboundWakeNotices(tx, { companyId, ...(issueId ? { issueId } : {}) });
-      }
+        .returning({ id: agentWakeupRequests.id });
       return rows.length > 0;
     },
 

@@ -2733,6 +2733,13 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         // without serializing concurrent steady-state inbound messages and
         // outbound publications on the same endpoint/channel.
         await options.reachAuthorizationBarrier?.();
+        // Acquire the shared principal identity lock before endpoint/resource
+        // row locks to match the canonical lock order used by identity-links,
+        // slash commands, and wake-notice reconciliation (chat-identity ->
+        // chat_endpoints -> chat_endpoint_resources).
+        await tx.execute(
+          sql`select pg_advisory_xact_lock_shared(hashtextextended(${`chat-identity:${endpoint.companyId}:${principalResolution.principal.id}`}, 0))`,
+        );
         const currentEndpoint = await tx
           .select()
           .from(chatEndpoints)

@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, gt, sql } from "drizzle-orm";
 import { chatActions, chatEndpointLeases, chatGitHubReviews, type Db } from "@paperclipai/db";
 import type { GitHubReviewEventContext } from "@paperclipai/shared";
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
@@ -90,7 +90,7 @@ export function registerGitHubReviewCheckWork(
       sql`(${chatActions.status} = 'received' or (${chatActions.status} = 'failed' and ${chatActions.result}->>'retryable' = 'true'))`,
       scope ? eq(chatActions.companyId, scope.companyId) : undefined,
       scope?.endpointId ? eq(chatActions.endpointId, scope.endpointId) : undefined,
-      issueReviewEndpoints ? inArray(chatActions.endpointId, issueReviewEndpoints) : undefined,
+      issueReviewEndpoints ? sql`${chatActions.endpointId} = any(${sql.param(issueReviewEndpoints)}::uuid[])` : undefined,
       scope?.repositoryId ? sql`${chatActions.payload}->'event'->>'repositoryId' = ${scope.repositoryId}` : undefined,
       issueReviewRepos ? sql`(${chatActions.payload}->'event'->>'repositoryId') = any(${sql.param(issueReviewRepos)}::text[])` : undefined,
       issueReviewShas ? sql`(${chatActions.payload}->'event'->>'headSha') = any(${sql.param(issueReviewShas)}::text[])` : undefined,

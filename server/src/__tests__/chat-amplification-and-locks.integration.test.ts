@@ -27,6 +27,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { createChatPublicationAuthorization } from "../services/chat-channels/publications/authorization.js";
 import { registerGitHubReviewCheckWork } from "../services/chat-channels/github/review-check-work.js";
 import { registerGitHubTerminalResponseWork } from "../services/chat-channels/github/terminal-response-work.js";
@@ -71,14 +72,16 @@ async function explainScans(db: Db, query: ReturnType<typeof sql>) {
   });
 }
 
-async function readTableScans(db: Db, tables: string[]) {
-  const rows = await db.$client.unsafe<Array<{ relname: string; scans: string }>>(
-    `SELECT relname, (coalesce(seq_scan, 0) + coalesce(idx_scan, 0))::text AS scans
-     FROM pg_stat_user_tables
-     WHERE relname = ANY($1::text[])`,
-    [tables],
-  );
-  return new Map(rows.map((r) => [r.relname, Number(r.scans)]));
+async function waitForReconciled(
+  workers: Array<{ reconciliationSnapshot(): { reconciled: boolean } }>,
+  timeoutMs = 5_000,
+) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (workers.every((w) => w.reconciliationSnapshot().reconciled)) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  throw new Error("Timed out waiting for workers to reconcile");
 }
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -87,6 +90,7 @@ const describeEmbeddedPostgres = support.supported ? describe : describe.skip;
 describeEmbeddedPostgres("upstream chat amplification and row-lock contention", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   let db!: Db;
+  let meter!: ReturnType<typeof meterDatabaseStatements>;
 
   let companyId!: string;
   let agentId!: string;
@@ -104,6 +108,7 @@ describeEmbeddedPostgres("upstream chat amplification and row-lock contention", 
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("chat-amplification-");
     db = createDb(temporary.connectionString);
+    meter = meterDatabaseStatements(db, temporary.connectionString);
 
     companyId = randomUUID();
     agentId = randomUUID();
@@ -275,6 +280,7 @@ describeEmbeddedPostgres("upstream chat amplification and row-lock contention", 
   }, 120_000);
 
   afterAll(async () => {
+    meter?.uninstall();
     await db.$client.end({ timeout: 5 }).catch(() => undefined);
     await temporary?.cleanup();
   });
@@ -451,6 +457,7 @@ describeEmbeddedPostgres("upstream chat amplification and row-lock contention", 
     const reviewCheckActionId = randomUUID();
     const terminalActionId = randomUUID();
     const ackActionId = randomUUID();
+    const futureRetryAt = new Date(Date.now() + 60_000).toISOString();
     await db.insert(chatActions).values([
       {
         id: reviewCheckActionId,
@@ -458,7 +465,7 @@ describeEmbeddedPostgres("upstream chat amplification and row-lock contention", 
         endpointId,
         kind: "github_review_check",
         providerActionId: `check-${randomUUID()}`,
-        status: "received",
+        status: "failed",
         payload: {
           runtimeGeneration: 1,
           admitted: true,
@@ -470,6 +477,7 @@ describeEmbeddedPostgres("upstream chat amplification and row-lock contention", 
             deliveryId: "gh-del-1",
           },
         },
+        result: { retryable: true, retryAt: futureRetryAt },
       },
       {
         id: terminalActionId,
@@ -491,9 +499,9 @@ describeEmbeddedPostgres("upstream chat amplification and row-lock contention", 
         deliveryId,
         kind: "github_response_comment",
         providerActionId: `ack-${randomUUID()}`,
-        status: "received",
+        status: "failed",
         payload: {},
-        result: { final: false },
+        result: { final: false, retryable: true, retryAt: futureRetryAt },
       },
     ]);
 
@@ -525,34 +533,43 @@ describeEmbeddedPostgres("upstream chat amplification and row-lock contention", 
     await Promise.all([reviewWork.ready, terminalWork.ready, ackWork.ready]);
 
     try {
-      // Wait for initial startup scans to settle, then snapshot table scan stats
-      await new Promise((r) => setTimeout(r, 150));
-      const before = await readTableScans(db, [
-        "chat_actions",
-        "chat_deliveries",
-        "chat_message_links",
-      ]);
+      const workers = [reviewWork, terminalWork, ackWork];
+      await waitForReconciled(workers);
 
-      // Invalidate all three workers 5 times with a non-GitHub issue scope
-      const hint = JSON.stringify({ companyId, issueId: nonGithubIssueId });
-      for (let i = 0; i < 5; i++) {
-        reviewWork.invalidate(hint);
-        terminalWork.invalidate(hint);
-        ackWork.invalidate(hint);
-        await new Promise((r) => setTimeout(r, 40));
-      }
-      await new Promise((r) => setTimeout(r, 150));
+      // Positive control: invalidating with the GitHub issue scope MUST
+      // actively query chat_actions (proving the statement meter is live).
+      meter.startLog();
+      const githubHint = JSON.stringify({ companyId, issueId: githubIssueId });
+      reviewWork.invalidate(githubHint);
+      terminalWork.invalidate(githubHint);
+      ackWork.invalidate(githubHint);
+      await waitForReconciled(workers);
+      const positiveStatements = meter.stopLog();
+      expect(
+        positiveStatements.some((s) => /"chat_actions"|\bchat_actions\b/.test(s.sql)),
+      ).toBe(true);
 
-      const after = await readTableScans(db, [
-        "chat_actions",
-        "chat_deliveries",
-        "chat_message_links",
-      ]);
-      // None of the three workers should have touched chat_actions, chat_deliveries,
-      // or chat_message_links for a non-GitHub issue!
-      expect((after.get("chat_actions") ?? 0) - (before.get("chat_actions") ?? 0)).toBe(0);
-      expect((after.get("chat_deliveries") ?? 0) - (before.get("chat_deliveries") ?? 0)).toBe(0);
-      expect((after.get("chat_message_links") ?? 0) - (before.get("chat_message_links") ?? 0)).toBe(0);
+      // Absence proof: invalidating with a non-GitHub issue scope must
+      // short-circuit without touching chat_actions, chat_deliveries, or
+      // chat_message_links, while still executing the lightweight probe.
+      meter.startLog();
+      const nonGithubHint = JSON.stringify({ companyId, issueId: nonGithubIssueId });
+      reviewWork.invalidate(nonGithubHint);
+      terminalWork.invalidate(nonGithubHint);
+      ackWork.invalidate(nonGithubHint);
+      await waitForReconciled(workers);
+      const nonGithubStatements = meter.stopLog();
+
+      expect(nonGithubStatements.length).toBeGreaterThan(0);
+      expect(
+        nonGithubStatements.filter((s) => /"chat_actions"|\bchat_actions\b/.test(s.sql)),
+      ).toHaveLength(0);
+      expect(
+        nonGithubStatements.filter((s) => /"chat_deliveries"|\bchat_deliveries\b/.test(s.sql)),
+      ).toHaveLength(0);
+      expect(
+        nonGithubStatements.filter((s) => /"chat_message_links"|\bchat_message_links\b/.test(s.sql)),
+      ).toHaveLength(0);
     } finally {
       await coordinator.stop();
     }
