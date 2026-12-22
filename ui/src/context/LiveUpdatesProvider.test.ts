@@ -2392,8 +2392,9 @@ describe("activity toast attribution", () => {
     expect(toast?.bodyFormat).toBe("markdown");
     expect(toast?.action).toEqual({ label: "View task", href: "/issues/PAP-1234" });
 
-    const cutoffToast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", notificationDetails: { commentId: "c2", bodySnippet: "See [the plan][p] and **bold" } }, viewer);
-    expect(cutoffToast?.body).toBe("See the plan and bold");
+    const prefix = "a".repeat(100) + " ";
+    const cutoffToast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", notificationDetails: { commentId: "c2", bodySnippet: `${prefix}See [the plan][p] and **bold` } }, viewer);
+    expect(cutoffToast?.body).toBe(`${prefix}See the plan and bold`);
     expect(cutoffToast?.bodyFormat).toBe("markdown");
 
     const fallbackToast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added" }, viewer);

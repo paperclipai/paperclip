@@ -1975,12 +1975,13 @@ function buildActivityToast(
 
   const commentId = readString(details?.commentId);
   const isFastResponse = readString(details?.origin) === "fast_response";
-  const rawSnippet = (readString(details?.bodySnippet) ?? "").trim();
+  const rawBodySnippet = readString(details?.bodySnippet) ?? "";
+  const rawSnippet = rawBodySnippet.trim();
   const change = changeDesc ? changeDesc.charAt(0).toUpperCase() + changeDesc.slice(1) : null;
   const taskTitle = issue.title?.trim() ? title : null;
   const fallback = change ?? (taskTitle ? `Commented on ${taskTitle}` : "Added a comment");
   const body = rawSnippet
-    ? prepareToastMarkdown(change ? `${change}: ${rawSnippet}` : rawSnippet, 240)
+    ? prepareToastMarkdown(change ? `${change}: ${rawBodySnippet.trimStart()}` : rawBodySnippet, 240)
     : truncate(fallback, 240);
   return {
     actor: toastActor,
