@@ -514,13 +514,26 @@ async function prepareHeartbeatExecutionConfigurationInner(
       if (cached.shadowedSkills.length > 0) {
         context.shadowedSkills = cached.shadowedSkills;
       }
+      const hasInheritedUserAuthorizedSkills =
+        Object.prototype.hasOwnProperty.call(context, "userAuthorizedSkillIds") ||
+        (run.contextSnapshot !== null &&
+          typeof run.contextSnapshot === "object" &&
+          Object.prototype.hasOwnProperty.call(run.contextSnapshot, "userAuthorizedSkillIds"));
+      if (hasInheritedUserAuthorizedSkills) {
+        delete context.userAuthorizedSkillIds;
+      }
       const mergedContextSnapshotPatch = {
         ...(aiConnectionSnapshotPatch ?? {}),
         ...(skillSnapshotPatchToApply ?? {}),
       };
-      if (Object.keys(mergedContextSnapshotPatch).length > 0) {
+      if (Object.keys(mergedContextSnapshotPatch).length > 0 || hasInheritedUserAuthorizedSkills) {
+        const baseSnapshot = hasInheritedUserAuthorizedSkills
+          ? sql`(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - 'userAuthorizedSkillIds')`
+          : sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb)`;
         await db.update(heartbeatRuns).set({
-          contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify(mergedContextSnapshotPatch)}::jsonb`,
+          contextSnapshot: Object.keys(mergedContextSnapshotPatch).length > 0
+            ? sql`${baseSnapshot} || ${JSON.stringify(mergedContextSnapshotPatch)}::jsonb`
+            : baseSnapshot,
         }).where(eq(heartbeatRuns.id, run.id));
       }
       return {
@@ -584,12 +597,26 @@ async function prepareHeartbeatExecutionConfigurationInner(
   if (mentionedSkills.status === "rejected") throw mentionedSkills.reason;
   if (githubIdentity.status === "rejected") throw githubIdentity.reason;
   const { skillKeys: runScopedMentionedSkillKeys, userAuthorizedSkillIds } = mentionedSkills.value;
+  const hasInheritedUserAuthorizedSkills =
+    Object.prototype.hasOwnProperty.call(context, "userAuthorizedSkillIds") ||
+    (run.contextSnapshot !== null &&
+      typeof run.contextSnapshot === "object" &&
+      Object.prototype.hasOwnProperty.call(run.contextSnapshot, "userAuthorizedSkillIds"));
   if (userAuthorizedSkillIds.length > 0) {
     context.userAuthorizedSkillIds = userAuthorizedSkillIds;
     await db
       .update(heartbeatRuns)
       .set({
         contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ userAuthorizedSkillIds })}::jsonb`,
+        updatedAt: new Date(),
+      })
+      .where(eq(heartbeatRuns.id, run.id));
+  } else if (hasInheritedUserAuthorizedSkills) {
+    delete context.userAuthorizedSkillIds;
+    await db
+      .update(heartbeatRuns)
+      .set({
+        contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - 'userAuthorizedSkillIds'`,
         updatedAt: new Date(),
       })
       .where(eq(heartbeatRuns.id, run.id));
@@ -1107,6 +1134,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
       const agentSnapshotEligible = Boolean(
         agentSnapshotKey &&
         runScopedMentionedSkillKeys.length === 0 &&
+        userAuthorizedSkillIds.length === 0 &&
         !fp.issueSnapshotOverrides.hasAny &&
         fp.fingerprint.mcpAppViewsRev === "0:" &&
         (!isSyntheticPrewarm || !needsManagedAgentIdentity || Boolean(agentIdentity)),
