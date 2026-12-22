@@ -113,7 +113,7 @@ describe("reused target ownership", () => {
     const scope = { companyId: 'company', agentId: 'agent', issueId: 'issue' };
     const get = vi.fn().mockResolvedValueOnce({ ...scope, id: 'run', status: 'running', runtimeMode: 'native' })
       .mockResolvedValue({ ...scope, id: 'run', status: 'cancelled', runtimeMode: 'native' });
-    await expect(stopOwnedGitHubReviewRun({ get, post: async () => ({}) } as unknown as ConnectionApi, 'run', scope, new AbortController().signal, 1))
+    await expect(stopOwnedGitHubReviewRun({ get, post: async () => ({}) } as unknown as ConnectionApi, 'run', scope, new AbortController().signal, 1_000))
       .rejects.toThrow('owned_run_cancellation_unconfirmed');
     expect(get.mock.calls.length).toBeGreaterThan(1);
   });
