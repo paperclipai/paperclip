@@ -91,6 +91,7 @@ describe("DotRunnerConnection", () => {
     expect(prompt).toContain("refreshBefore");
     expect(prompt).toContain("Subscribe again with the same arguments before then");
     expect(prompt).toContain("without a new pairing");
+    expect(prompt.indexOf("paperclip_dot_set_avatar")).toBeGreaterThan(prompt.lastIndexOf("paperclip_dot_confirm_event"));
     expect(prompt).toMatch(/I authorize you to reply to routine text-only requests I send directly in my Paperclip chat with you/);
     expect(prompt).toMatch(/reply in that same chat without asking me again in Dot/);
     expect(prompt).toContain("The directChatReply field from paperclip_dot_read verifies the sender and destination");
