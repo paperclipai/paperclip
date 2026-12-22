@@ -45,15 +45,20 @@ function runShard(args, ciPlan = "") {
   return result.stdout.trim().split(/\s+/).filter(Boolean);
 }
 
+function readWorkflowSource(file) {
+  // Git can check out the workflow with CRLF, while the step delimiters below use LF.
+  return readFileSync(file, "utf8").replaceAll("\r\n", "\n");
+}
+
 function readTrustedPrWorkflow() {
-  const caller = readFileSync(prCallerWorkflow, "utf8");
+  const caller = readWorkflowSource(prCallerWorkflow);
   assert.match(
     caller,
     /^\s+uses: paperclipai\/paperclip\/\.github\/workflows\/pr-trusted\.yml@master\s*$/m,
     "pr.yml must call the trusted workflow from CODEOWNERS-protected master",
   );
   // Validate proposed workflow changes locally; CI executes the merged master version.
-  return readFileSync(trustedPrWorkflow, "utf8");
+  return readWorkflowSource(trustedPrWorkflow);
 }
 
 function readWorkflowJobs(workflow) {
@@ -74,7 +79,7 @@ function readWorkflowJobs(workflow) {
 }
 
 function runStackScope(stack, prBaseRef) {
-  const workflow = readFileSync(routingWorkflow, "utf8");
+  const workflow = readWorkflowSource(routingWorkflow);
   const match = workflow.match(
     /      - name: Select PR CI scope[\s\S]*?        run: \|\n([\s\S]*?)(?=\n      - name:|$)/,
   );
@@ -464,7 +469,7 @@ test("the trusted PR workflow keeps a stable aggregate check named e2e over the 
 });
 
 test("runner authorization uses reserved capacity and executes metadata checks only", () => {
-  const workflow = readFileSync(routingWorkflow, "utf8");
+  const workflow = readWorkflowSource(routingWorkflow);
   const jobs = readWorkflowJobs(workflow.split(/^jobs:\n/m)[1]);
   assert.deepEqual([...jobs.keys()], ["gate"]);
   assert.match(jobs.get("gate"), /runs-on\/fleet=paperclip-ci-routing-x64\/env=public-ci/);
@@ -475,10 +480,10 @@ test("runner authorization uses reserved capacity and executes metadata checks o
 });
 
 test("the trusted PR workflow limits full CI to merge-relevant stack layers", () => {
-  const workflow = readFileSync(trustedPrWorkflow, "utf8");
+  const workflow = readWorkflowSource(trustedPrWorkflow);
   const jobs = readWorkflowJobs(workflow);
   assert.match(jobs.get("gate"), /uses: paperclipai\/paperclip\/\.github\/workflows\/ci-routing\.yml@master/);
-  const gate = readWorkflowJobs(readFileSync(routingWorkflow, "utf8")).get("gate");
+  const gate = readWorkflowJobs(readWorkflowSource(routingWorkflow)).get("gate");
 
   assert.match(gate, /^ {6}full_ci: \$\{\{ steps\.scope\.outputs\.full_ci \}\}$/m);
   assert.match(gate, /STACK_JSON: \$\{\{ toJSON\(github\.event\.pull_request\.stack\) \}\}/);
@@ -573,7 +578,7 @@ test("the trusted PR workflow passes the shard's spec filter to Playwright witho
 test("the trusted PR workflow regenerates stale stacked lockfiles", () => {
   // Validate the proposed workflow here. The caller executes the merged master
   // workflow; edits to this workflow take effect after code-owner review and merge.
-  const workflow = readFileSync(trustedPrWorkflow, "utf8");
+  const workflow = readWorkflowSource(trustedPrWorkflow);
   assert.match(
     workflow,
     /policy:\n    needs: \[gate\][\s\S]{0,160}timeout-minutes: 10/,
