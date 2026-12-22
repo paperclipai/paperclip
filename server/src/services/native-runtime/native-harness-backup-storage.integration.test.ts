@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, rename, stat, symlink, readlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { and, eq, inArray } from "drizzle-orm";
 import { activityLog, agentTaskSessions, environmentLeases, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults,
   nativeProviderArtifacts, nativeProviderArtifactReferences, nativeRunnerCheckpoints } from "@paperclipai/db";
@@ -617,6 +617,42 @@ describeEmbeddedPostgres("durable native provider backups", () => {
       const failure = restoreDurableNativeHarnessBackup({ ...f, backupRoot: replacement, downloadIdleTimeoutMs: 60_000, restoreMaxMs });
       await expect(failure).rejects.toThrow("native_harness_storage_restore_deadline_exceeded");
       await expect(failure).rejects.toMatchObject({ nativeHarnessRestore: { phase: "unpack" } });
+    } finally { unpack.mockRestore(); deadline.restore(); }
+  });
+
+  // PAPERCLIP-BACKEND-65: an interrupted-start restore hit its 13-minute
+  // deadline while copying the unpacked tree into the backup root. The tree
+  // is unpacked beside `current` so publication is one rename, not a copy.
+  it("unpacks a restored backup in the backup root and publishes it without copying the tree", async () => {
+    const f = await fixture(); await persistNativeHarnessBackup(f);
+    const replacement = join(environment.current.runtimeRoot, randomUUID(), "failover-backups");
+    ownedHomes.push(replacement);
+    const copy = vi.spyOn(fs, "cp");
+    const unpack = vi.spyOn(backupArchive, "restoreNativeHarnessArchive");
+    try {
+      expect(await restoreDurableNativeHarnessBackup({ ...f, backupRoot: replacement, downloadIdleTimeoutMs: 60_000 })).toBe(true);
+      expect(copy).not.toHaveBeenCalled();
+      expect(unpack).toHaveBeenCalledTimes(1);
+      expect(dirname(unpack.mock.calls[0][1])).toBe(replacement);
+      expect(JSON.parse(await readFile(join(replacement, "current", "codex", "sessions", "history.json"), "utf8")))
+        .toEqual(f.identity);
+      expect((await fs.readdir(replacement)).sort()).toEqual(["current"]);
+    } finally { copy.mockRestore(); unpack.mockRestore(); }
+  });
+
+  it("does not publish a restored backup when the deadline fires after the unpack", async () => {
+    const f = await fixture(); await persistNativeHarnessBackup(f);
+    const replacement = join(environment.current.runtimeRoot, randomUUID(), "failover-backups");
+    ownedHomes.push(replacement);
+    const restoreMaxMs = 987_652;
+    const deadline = holdRestoreDeadline(restoreMaxMs);
+    const realUnpack = backupArchive.restoreNativeHarnessArchive;
+    const unpack = vi.spyOn(backupArchive, "restoreNativeHarnessArchive").mockImplementation(
+      async (archive, target) => { await realUnpack(archive, target); deadline.fire(); });
+    try {
+      const failure = restoreDurableNativeHarnessBackup({ ...f, backupRoot: replacement, downloadIdleTimeoutMs: 60_000, restoreMaxMs });
+      await expect(failure).rejects.toThrow("native_harness_storage_restore_deadline_exceeded");
+      expect(await fs.readdir(replacement)).toEqual([]);
     } finally { unpack.mockRestore(); deadline.restore(); }
   });
 
