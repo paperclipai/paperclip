@@ -371,11 +371,13 @@ Returns the full organizational tree for the company.
 GET /api/companies/{companyId}/adapters/{adapterType}/models
 ```
 
-Returns selectable models for an adapter type.
+Returns selectable models (`{ id, label, access? }`) for an adapter type.
 
 - For `codex_local`, models are merged with OpenAI discovery when available.
 - For `opencode_local`, models are discovered from `opencode models` and returned in `provider/model` format.
 - `opencode_local` does not return static fallback models; if discovery is unavailable, this list can be empty.
+- For `paperclip_runner` and `opencode_local`, pass `?provider=boundless` or `?provider=openrouter` to fetch the public Boundless or OpenRouter catalog. Pass `&refresh=1` (or `true` / `yes`) to bypass the in-memory catalog cache.
+- Boundless catalog entries include optional `access` metadata (for example `"apply"` on models that require approval) when provided by the upstream catalog, and omit `access` otherwise.
 
 ## Config Revisions
 
