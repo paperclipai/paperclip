@@ -333,7 +333,10 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
     },
     async clearVerificationPauseNotice(agent, owner) {
       const rows = await db.update(agents).set({
-        lifecycleOperation: sql`${agents.lifecycleOperation} - 'verificationPauseNoticePending' - 'retryAt' - 'leaseOwner' - 'leaseUntil' - 'leaseHolder'`,
+        lifecycleError: sql`case when coalesce(${agents.lifecycleOperation}->>'recheckRequested', 'false') = 'true' then null else ${agents.lifecycleError} end`,
+        lifecycleOperation: sql`case when coalesce(${agents.lifecycleOperation}->>'recheckRequested', 'false') = 'true'
+          then ${agents.lifecycleOperation} - 'retryRequired' - 'verificationPauseNoticePending' - 'verificationFailures' - 'retryAt' - 'leaseOwner' - 'leaseUntil' - 'leaseHolder' - 'waitingForSignal' - 'recheckRequested'
+          else ${agents.lifecycleOperation} - 'verificationPauseNoticePending' - 'retryAt' - 'leaseOwner' - 'leaseUntil' - 'leaseHolder' end`,
         updatedAt: new Date(),
       }).where(and(
         eq(agents.id, agent.id),

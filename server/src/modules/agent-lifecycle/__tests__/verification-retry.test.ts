@@ -717,4 +717,42 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(settled.lifecycleOperation).not.toHaveProperty("verificationPauseNoticePending");
     expect(settled.lifecycleOperation).not.toHaveProperty("retryAt");
   });
+
+  it("honors recheckRequested when clearing a leased paused-verification notice", async () => {
+    const [agent] = await db.insert(agents).values({
+      companyId,
+      name: "Retry during notice",
+      status: "paused",
+      lifecycleState: "verifying",
+      lifecycleHolds: [],
+      lifecycleRequiredPluginIds: [],
+      lifecycleError: "Old paused verification error",
+      lifecycleOperation: {
+        id: randomUUID(),
+        hostComplete: false,
+        completedPluginIds: [],
+        attempts: 1,
+        retryRequired: true,
+        verificationPauseNoticePending: true,
+      },
+    }).returning();
+    const store = createLifecycleStore(db, createAgentLifecycleEffects());
+    const owner = "notice-retry-owner";
+    const claimed = await store.claim(agent!.id, owner, new Date());
+    expect(claimed).not.toBeNull();
+
+    // Retry Now arrives while the worker holds the lease to retry the notice.
+    await createAgentLifecycle(db).retry(agent!.id);
+    expect((await current(agent!.id)).lifecycleOperation?.recheckRequested).toBe(true);
+
+    // Clearing the notice honors recheckRequested and unparks the agent for immediate re-verification.
+    expect(await store.clearVerificationPauseNotice!(claimed!, owner)).toBe(true);
+    const unparked = await current(agent!.id);
+    expect(unparked.lifecycleError).toBeNull();
+    expect(unparked.lifecycleOperation).not.toHaveProperty("retryRequired");
+    expect(unparked.lifecycleOperation).not.toHaveProperty("verificationPauseNoticePending");
+    expect(unparked.lifecycleOperation).not.toHaveProperty("recheckRequested");
+    expect(unparked.lifecycleOperation).not.toHaveProperty("leaseOwner");
+    expect(await store.claim(agent!.id, "next-owner", new Date())).not.toBeNull();
+  });
 });
