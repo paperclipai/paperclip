@@ -68,12 +68,14 @@ export {
   type PluginTaskRpcErrorCodeName,
 } from "./plugin-task-error.js";
 
-export type PluginTaskDescription = Extract<PluginEnvironmentTaskResult, { kind: "description" }>;
+import { createUnconfirmedPluginCheckpointError } from "./plugin-task-checkpoint-status.js";
+export {
+  createUnconfirmedPluginCheckpointError,
+  isConfirmedStoppedUnavailablePluginCheckpoint,
+  type PluginTaskCheckpointStatusMetadata,
+} from "./plugin-task-checkpoint-status.js";
 
-export interface PluginTaskCheckpointStatusMetadata {
-  executionStopped: boolean;
-  sessionStateAvailable?: boolean;
-}
+export type PluginTaskDescription = Extract<PluginEnvironmentTaskResult, { kind: "description" }>;
 
 export type PluginTaskCleanupStage = "status" | "stop" | "drain_startup" | "complete";
 
@@ -90,34 +92,6 @@ export interface PluginTaskCleanupDiagnostic {
   pluginTaskError?: PluginTaskOperationErrorMetadata;
   credentialWritebackDiagnostic?: PluginTaskCredentialWritebackDiagnostic;
   recordedAt: string;
-}
-
-const unconfirmedPluginCheckpointStatuses = new WeakMap<Error, PluginTaskCheckpointStatusMetadata>();
-
-export function createUnconfirmedPluginCheckpointError(status: PluginTaskCheckpointStatusMetadata): Error {
-  const metadata: PluginTaskCheckpointStatusMetadata = {
-    executionStopped: status.executionStopped === true,
-    ...(typeof status.sessionStateAvailable === "boolean"
-      ? { sessionStateAvailable: status.sessionStateAvailable }
-      : {}),
-  };
-  const error = Object.assign(pluginTaskResumeRefused("checkpoint_status_unconfirmed"), {
-    pluginTaskCheckpointStatus: metadata,
-  });
-  unconfirmedPluginCheckpointStatuses.set(error, metadata);
-  return error;
-}
-
-/**
- * Returns true only when `executeEnvironmentTask` refused `checkpoint_status_unconfirmed`
- * after the provider explicitly attested both `executionStopped: true` and
- * `sessionStateAvailable: false`. An omitted `sessionStateAvailable` remains unknown
- * and fails closed.
- */
-export function isConfirmedStoppedUnavailablePluginCheckpoint(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  const status = unconfirmedPluginCheckpointStatuses.get(error);
-  return status?.executionStopped === true && status.sessionStateAvailable === false;
 }
 
 export function isSettledReadyRunnerState(state: Record<string, unknown>): boolean {
@@ -158,6 +132,8 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
   ownershipSignal?: AbortSignal;
   /** Physical task captured by an existing owner, independent of the mutable lease. */
   expectedTaskId?: string;
+  /** A recorded stop leaves a retained session marker unchanged when the provider omits its availability. */
+  keepRetainedSessionWhenUnknown?: boolean;
 }): Promise<PluginEnvironmentTaskResult> {
   const operation = environmentTaskOperationSchema.parse(input.operation);
   if (operation.kind === "prepare" && operation.assets) throw new Error("Only Core can offer task assets");
@@ -519,9 +495,11 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     const receipt = result.kind === "status" && result.executionStopped === true
       ? remoteTerminationReceipt(lease, { providerLeaseId: taskId, state: "stopped" })
       : undefined;
+    const availability = result.kind === "status" ? result.sessionStateAvailable : undefined;
     await db.update(environmentLeases).set({
       metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ runnerTaskExecutionStopped: true,
-        runnerTaskSessionRetained: result.kind === "status" && result.sessionStateAvailable === true,
+        ...(typeof availability !== "boolean" && input.keepRetainedSessionWhenUnknown ? {}
+          : { runnerTaskSessionRetained: availability === true }),
         ...(result.kind === "status" && result.preparationStopped === true ? { runnerTaskPreparationStopped: true } : {}),
         ...(receipt ? { remoteExecutionTermination: receipt } : {}) })}::jsonb`,
     }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, input.companyId),
@@ -892,7 +870,8 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
 async function confirmRetainedCheckpointUnavailable(db: Db, workers: Pick<PluginWorkerManager, "getWorker" | "call">,
   companyId: string, sourceLeaseId: string): Promise<Error | undefined> {
   try {
-    const status = await executeEnvironmentTask(db, workers, { companyId, leaseId: sourceLeaseId, operation: { kind: "status" } });
+    const status = await executeEnvironmentTask(db, workers, { companyId, leaseId: sourceLeaseId, operation: { kind: "status" },
+      keepRetainedSessionWhenUnknown: true });
     if (status.kind !== "status" || status.executionStopped !== true || status.sessionStateAvailable !== false) return undefined;
   } catch {
     return undefined;

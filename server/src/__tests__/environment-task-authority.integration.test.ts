@@ -498,6 +498,20 @@ databaseSuite("environment task lease authority", () => {
       expect(isConfirmedStoppedUnavailablePluginCheckpoint(kept)).toBe(false);
     }
 
+    // An answer that leaves availability unknown must not clear the retained marker: once the refusal clears,
+    // the retry reads the retained session directly instead of demanding a fresh availability attestation.
+    status = { phase: "completed", executionStopped: true };
+    expect(isConfirmedStoppedUnavailablePluginCheckpoint(await inspect())).toBe(false);
+    const [afterUnknown] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, oldLeaseId));
+    expect(afterUnknown.metadata).toMatchObject({ runnerTaskSessionRetained: true });
+    readState = "state";
+    operations.length = 0;
+    await expect(runtime.task({ companyId, leaseId: nextLeaseId, operation: {
+      kind: "read_state", identity: checkpointIdentity, resumeFrom: "old-task",
+    } })).resolves.toMatchObject({ kind: "state" });
+    expect(operations).toEqual(["read_state:new-task"]);
+    readState = "refuse";
+
     // A read whose outcome is unknown is not a refusal, so it never asks for an attestation.
     status = { phase: "cancelled", executionStopped: true, sessionStateAvailable: false };
     readState = "timeout";
