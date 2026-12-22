@@ -685,20 +685,20 @@ func extractHomeArchiveFile(ctx context.Context, archivePath, codec, homeDir str
 // attempt to download, verify, and extract the saved >30d snapshot.
 func (s *Snapshotter) EnsureHydrated(ctx context.Context, restoreReq *RestoreRequest) (HydrationResult, error) {
 	markerPath := filepath.Join(s.homeDir, hydratedMarkerFilename)
-	if _, err := os.Stat(markerPath); err == nil {
+	if st, err := os.Lstat(markerPath); err == nil && st.Mode().IsRegular() {
 		return HydrationResult{Hydrated: true, Source: "already_hydrated", DurationMs: 0}, nil
 	}
 
 	s.hydrateMu.Lock()
 	defer s.hydrateMu.Unlock()
 
-	if _, err := os.Stat(markerPath); err == nil {
+	if st, err := os.Lstat(markerPath); err == nil && st.Mode().IsRegular() {
 		return HydrationResult{Hydrated: true, Source: "already_hydrated", DurationMs: 0}, nil
 	}
 
 	started := time.Now()
 	if restoreReq == nil || strings.TrimSpace(restoreReq.BlobContainerURL) == "" || sanitizeSessionSegment(restoreReq.SessionID) == "" {
-		_ = writeHydratedMarker(markerPath, "fresh")
+		_ = writeHydratedMarker(s.homeDir, markerPath, "fresh")
 		return HydrationResult{
 			Hydrated:   true,
 			Source:     "skipped_no_blob",
@@ -712,7 +712,7 @@ func (s *Snapshotter) EnsureHydrated(ctx context.Context, restoreReq *RestoreReq
 		return HydrationResult{}, fmt.Errorf("fetch snapshot manifest: %w", err)
 	}
 	if status == http.StatusNotFound || manifest == nil {
-		_ = writeHydratedMarker(markerPath, "fresh")
+		_ = writeHydratedMarker(s.homeDir, markerPath, "fresh")
 		return HydrationResult{
 			Hydrated:   true,
 			Source:     "fresh",
@@ -759,7 +759,7 @@ func (s *Snapshotter) EnsureHydrated(ctx context.Context, restoreReq *RestoreReq
 	}
 
 	_ = EnsurePersistentHomeDirs(s.homeDir)
-	_ = writeHydratedMarker(markerPath, "restored:"+manifest.SHA256)
+	_ = writeHydratedMarker(s.homeDir, markerPath, "restored:"+manifest.SHA256)
 
 	return HydrationResult{
 		Hydrated:   true,
@@ -772,8 +772,8 @@ func (s *Snapshotter) EnsureHydrated(ctx context.Context, restoreReq *RestoreReq
 
 // IsHydrated checks whether the $HOME/.paperclip-hydrated marker exists.
 func (s *Snapshotter) IsHydrated() bool {
-	_, err := os.Stat(filepath.Join(s.homeDir, hydratedMarkerFilename))
-	return err == nil
+	st, err := os.Lstat(filepath.Join(s.homeDir, hydratedMarkerFilename))
+	return err == nil && st.Mode().IsRegular()
 }
 
 func sanitizeSessionSegment(raw string) string {
@@ -797,9 +797,9 @@ func sanitizeSessionSegment(raw string) string {
 	return out
 }
 
-func writeHydratedMarker(markerPath, value string) error {
+func writeHydratedMarker(homeDir, markerPath, value string) error {
 	payload := fmt.Sprintf("%s\n%s\n", value, time.Now().UTC().Format(time.RFC3339Nano))
-	return os.WriteFile(markerPath, []byte(payload), 0o644)
+	return writeManagedHomeFileNoFollow(homeDir, markerPath, []byte(payload), 0o644)
 }
 
 func sha256File(path string) (string, int64, error) {

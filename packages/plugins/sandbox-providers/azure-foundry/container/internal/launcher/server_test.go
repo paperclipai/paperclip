@@ -267,6 +267,41 @@ func TestExecWithCwdOutsideHomeSucceedsWithoutOwnershipScan(t *testing.T) {
 	}
 }
 
+func TestExecResolvesDirectCommandFromChildHomePathWhenLauncherPathIsSystemOnly(t *testing.T) {
+	home := t.TempDir()
+	if err := EnsurePersistentHomeDirs(home); err != nil {
+		t.Fatalf("EnsurePersistentHomeDirs: %v", err)
+	}
+	cowsayPath := filepath.Join(home, ".npm-global", "bin", "cowsay")
+	if err := os.WriteFile(cowsayPath, []byte("#!/bin/sh\necho \"moo:$1\"\n"), 0o755); err != nil {
+		t.Fatalf("write cowsay: %v", err)
+	}
+
+	// Restrict launcher process PATH strictly to system dirs (excluding homeDir!).
+	t.Setenv("PATH", "/usr/bin:/bin")
+	if strings.Contains(os.Getenv("PATH"), home) {
+		t.Fatalf("launcher PATH unexpectedly contained homeDir")
+	}
+
+	exec := NewExecutor(home)
+	res, err := exec.Run(context.Background(), ExecRequest{
+		Command: "cowsay",
+		Args:    []string{"hello"},
+	})
+	if err != nil {
+		t.Fatalf("Executor.Run direct command from child $HOME PATH failed: %v", err)
+	}
+	if res.ExitCode == nil || *res.ExitCode != 0 {
+		t.Fatalf("expected exitCode=0, got %+v", res)
+	}
+	if strings.TrimSpace(res.Stdout) != "moo:hello" {
+		t.Fatalf("expected stdout 'moo:hello', got %q", res.Stdout)
+	}
+	if strings.Contains(os.Getenv("PATH"), home) {
+		t.Fatalf("launcher process PATH must remain isolated from homeDir")
+	}
+}
+
 func TestSyncInEmbeddedPublishedMarkerRemovedWhenPostUploadFails(t *testing.T) {
 	home := t.TempDir()
 	srv := NewServer(Config{HomeDir: home, LauncherSecret: testLauncherSecret})
@@ -611,7 +646,7 @@ func TestWebSocketMultiplexerRequiresAuth(t *testing.T) {
 	}
 }
 
-func TestPersistentHomeWritesNpmrcPrefix(t *testing.T) {
+func TestPersistentHomeWritesNpmrcPrefixAndRefusesPrePlantedSymlinks(t *testing.T) {
 	home := t.TempDir()
 	if err := EnsurePersistentHomeDirs(home); err != nil {
 		t.Fatalf("EnsurePersistentHomeDirs: %v", err)
@@ -623,6 +658,31 @@ func TestPersistentHomeWritesNpmrcPrefix(t *testing.T) {
 	want := "prefix=" + filepath.Join(home, ".npm-global") + "\n"
 	if string(npmrcBytes) != want {
 		t.Fatalf("expected .npmrc %q, got %q", want, string(npmrcBytes))
+	}
+
+	// Pre-plant symlinks at $HOME/.npmrc -> <outside>/outside-target and $HOME/.config -> <outside>/outside-dir:
+	// EnsurePersistentHomeDirs MUST refuse to follow both symlinks and never touch <outside>!
+	poisonedHome := t.TempDir()
+	outsideSandbox := t.TempDir()
+	outsideFile := filepath.Join(outsideSandbox, "outside-target")
+	outsideDir := filepath.Join(outsideSandbox, "outside-dir")
+
+	if err := os.Symlink(outsideFile, filepath.Join(poisonedHome, ".npmrc")); err != nil {
+		t.Fatalf("plant .npmrc symlink: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(poisonedHome, ".config")); err != nil {
+		t.Fatalf("plant .config symlink: %v", err)
+	}
+
+	err = EnsurePersistentHomeDirs(poisonedHome)
+	if err == nil {
+		t.Fatalf("expected EnsurePersistentHomeDirs to reject pre-planted symlinks")
+	}
+	if _, statErr := os.Lstat(outsideFile); !os.IsNotExist(statErr) {
+		t.Fatalf("outside file target %q was created through .npmrc symlink!", outsideFile)
+	}
+	if _, statErr := os.Lstat(outsideDir); !os.IsNotExist(statErr) {
+		t.Fatalf("outside dir target %q was created through .config symlink!", outsideDir)
 	}
 }
 

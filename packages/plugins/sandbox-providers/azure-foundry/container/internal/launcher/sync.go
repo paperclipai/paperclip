@@ -65,7 +65,57 @@ type SyncOutResult struct {
 	BytesTransferred int64  `json:"bytesTransferred"`
 }
 
-// ConfinePath ensures candidate stays lexically and (for existing ancestors)
+func evalSymlinksWithMissingTail(targetPath string, depth int) (string, error) {
+	if depth > 40 {
+		return "", fmt.Errorf("too many levels of symbolic links while resolving %q", targetPath)
+	}
+	existing := filepath.Clean(targetPath)
+	var trailing []string
+	var existingStat os.FileInfo
+	for {
+		st, err := os.Lstat(existing)
+		if err == nil {
+			existingStat = st
+			break
+		}
+		parent := filepath.Dir(existing)
+		if parent == existing {
+			break
+		}
+		trailing = append([]string{filepath.Base(existing)}, trailing...)
+		existing = parent
+	}
+
+	realExisting, err := filepath.EvalSymlinks(existing)
+	if err != nil {
+		if existingStat != nil && existingStat.Mode()&os.ModeSymlink != 0 {
+			linkTarget, rlErr := os.Readlink(existing)
+			if rlErr != nil {
+				return "", rlErr
+			}
+			if !filepath.IsAbs(linkTarget) {
+				linkTarget = filepath.Join(filepath.Dir(existing), linkTarget)
+			}
+			resolvedLink, recErr := evalSymlinksWithMissingTail(linkTarget, depth+1)
+			if recErr != nil {
+				return "", recErr
+			}
+			for _, seg := range trailing {
+				resolvedLink = filepath.Join(resolvedLink, seg)
+			}
+			return resolvedLink, nil
+		}
+		return "", err
+	}
+
+	finalResolved := realExisting
+	for _, seg := range trailing {
+		finalResolved = filepath.Join(finalResolved, seg)
+	}
+	return finalResolved, nil
+}
+
+// ConfinePath ensures candidate stays lexically and (including dangling symlinks)
 // symlink-resolved strictly inside allowedRoot.
 func ConfinePath(allowedRoot, candidate string) (string, error) {
 	rootClean := filepath.Clean(allowedRoot)
@@ -84,34 +134,17 @@ func ConfinePath(allowedRoot, candidate string) (string, error) {
 		return "", fmt.Errorf("path %q escapes allowed root %q", candidate, rootClean)
 	}
 
-	// Resolve symlinks on the root and deepest existing ancestor of candidate.
-	realRoot := rootClean
-	if resolved, err := filepath.EvalSymlinks(rootClean); err == nil {
-		realRoot = resolved
+	realRoot, err := evalSymlinksWithMissingTail(rootClean, 0)
+	if err != nil {
+		realRoot = rootClean
 	}
-	existing := clean
-	var trailing []string
-	for {
-		if _, err := os.Lstat(existing); err == nil {
-			break
-		}
-		parent := filepath.Dir(existing)
-		if parent == existing {
-			break
-		}
-		trailing = append([]string{filepath.Base(existing)}, trailing...)
-		existing = parent
+	finalResolved, err := evalSymlinksWithMissingTail(clean, 0)
+	if err != nil {
+		return "", err
 	}
-	realExisting, err := filepath.EvalSymlinks(existing)
-	if err == nil {
-		finalResolved := realExisting
-		for _, seg := range trailing {
-			finalResolved = filepath.Join(finalResolved, seg)
-		}
-		realRel, relErr := filepath.Rel(realRoot, finalResolved)
-		if relErr != nil || realRel == ".." || strings.HasPrefix(realRel, ".."+string(os.PathSeparator)) || filepath.IsAbs(realRel) {
-			return "", fmt.Errorf("symlink path %q escapes allowed root %q", candidate, rootClean)
-		}
+	realRel, relErr := filepath.Rel(realRoot, finalResolved)
+	if relErr != nil || realRel == ".." || strings.HasPrefix(realRel, ".."+string(os.PathSeparator)) || filepath.IsAbs(realRel) {
+		return "", fmt.Errorf("symlink path %q escapes allowed root %q", candidate, rootClean)
 	}
 	return clean, nil
 }
@@ -232,7 +265,7 @@ func HandleSyncIn(ctx context.Context, homeDir string, executor *Executor, req S
 		if req.Mode > 0 {
 			mode = os.FileMode(req.Mode & 0o7777)
 		}
-		if err := atomicWriteFile(targetPath, raw, mode); err != nil {
+		if err := writeManagedHomeFileNoFollow(allowedRoot, targetPath, raw, mode); err != nil {
 			return SyncInResult{}, err
 		}
 		chownConfinedEntryForWorkloadUser(allowedRoot, targetPath)
@@ -276,7 +309,7 @@ func HandleSyncIn(ctx context.Context, homeDir string, executor *Executor, req S
 
 	if req.Kind == "directory" && skillDigest != "" {
 		markerFile := filepath.Join(targetPath, publishedDigestMarker)
-		if err := atomicWriteFile(markerFile, []byte(skillDigest+"\n"), 0o644); err != nil {
+		if err := writeManagedHomeFileNoFollow(allowedRoot, markerFile, []byte(skillDigest+"\n"), 0o644); err != nil {
 			return SyncInResult{}, err
 		}
 		chownConfinedEntryForWorkloadUser(allowedRoot, markerFile)
@@ -367,37 +400,6 @@ func HandleSyncOut(homeDir string, req SyncOutRequest) (SyncOutResult, error) {
 	}
 }
 
-func atomicWriteFile(dest string, data []byte, mode os.FileMode) error {
-	dir := filepath.Dir(dest)
-	tmp, err := os.CreateTemp(dir, ".paperclip-sync-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(mode); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, dest); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
-}
-
 func extractGzipTarConfined(archive []byte, destDir string) (int, int64, error) {
 	gzr, err := gzip.NewReader(bytes.NewReader(archive))
 	if err != nil {
@@ -450,7 +452,7 @@ func extractGzipTarConfined(archive []byte, destDir string) (int, int64, error) 
 			if _, err := io.ReadFull(tr, buf); err != nil {
 				return 0, 0, err
 			}
-			if err := atomicWriteFile(destPath, buf, mode); err != nil {
+			if err := writeManagedHomeFileNoFollow(destDir, destPath, buf, mode); err != nil {
 				return 0, 0, err
 			}
 			chownConfinedEntryForWorkloadUser(destDir, destPath)

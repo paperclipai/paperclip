@@ -1,11 +1,16 @@
 package launcher
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const trustedSystemPathEnv = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -74,36 +79,141 @@ func chownConfinedEntryForWorkloadUser(homeDir, targetPath string) {
 	_ = os.Lchown(confined, int(uid), int(gid))
 }
 
-// mkdirAllOwnedInHome creates missing directories along dirPath. For segments
-// confined inside homeDir, only newly created directories are Lchown'd to the
-// workload user; existing directories and paths outside homeDir (such as /tmp)
-// are never recursively scanned or re-owned.
+// mkdirAllOwnedInHome safely creates missing directories strictly inside homeDir
+// component-by-component using os.Lstat + single-level os.Mkdir (never os.MkdirAll).
+// Any symlink or non-directory ancestor inside homeDir is rejected fail-closed,
+// and paths outside homeDir are rejected with a confinement error.
 func mkdirAllOwnedInHome(homeDir, dirPath string, perm os.FileMode) error {
-	confined, err := ConfinePath(homeDir, dirPath)
-	if err != nil {
-		return os.MkdirAll(dirPath, perm)
-	}
 	cleanHome := filepath.Clean(homeDir)
-	if err := os.MkdirAll(cleanHome, perm); err != nil {
+	if !filepath.IsAbs(cleanHome) {
+		return fmt.Errorf("homeDir must be absolute: %s", homeDir)
+	}
+
+	homeSt, err := os.Lstat(cleanHome)
+	if os.IsNotExist(err) {
+		if parent := filepath.Dir(cleanHome); parent != cleanHome {
+			_ = os.MkdirAll(parent, 0o755)
+		}
+		if mkErr := os.Mkdir(cleanHome, perm); mkErr != nil && !os.IsExist(mkErr) {
+			return mkErr
+		}
+		homeSt, err = os.Lstat(cleanHome)
+	}
+	if err != nil {
 		return err
 	}
-	rel, relErr := filepath.Rel(cleanHome, confined)
+	if homeSt.Mode()&os.ModeSymlink != 0 || !homeSt.IsDir() {
+		return fmt.Errorf("refusing symlink or non-directory home root %q", cleanHome)
+	}
+
+	cleanTarget, err := ConfinePath(cleanHome, dirPath)
+	if err != nil {
+		return err
+	}
+	rel, relErr := filepath.Rel(cleanHome, cleanTarget)
 	if relErr != nil || rel == "." || rel == "" {
 		return nil
 	}
+
 	cur := cleanHome
 	for _, seg := range strings.Split(rel, string(os.PathSeparator)) {
 		if seg == "" || seg == "." {
 			continue
 		}
 		cur = filepath.Join(cur, seg)
-		if _, statErr := os.Lstat(cur); os.IsNotExist(statErr) {
-			if mkErr := os.Mkdir(cur, perm); mkErr != nil && !os.IsExist(mkErr) {
-				return mkErr
+		st, statErr := os.Lstat(cur)
+		if statErr == nil {
+			if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+				return fmt.Errorf("refusing to traverse symlink or non-directory in home path %q", cur)
 			}
-			chownConfinedEntryForWorkloadUser(cleanHome, cur)
+			continue
 		}
+		if !os.IsNotExist(statErr) {
+			return statErr
+		}
+		if mkErr := os.Mkdir(cur, perm); mkErr != nil {
+			if os.IsExist(mkErr) {
+				st2, err2 := os.Lstat(cur)
+				if err2 != nil {
+					return err2
+				}
+				if st2.Mode()&os.ModeSymlink != 0 || !st2.IsDir() {
+					return fmt.Errorf("refusing to traverse symlink or non-directory in home path %q", cur)
+				}
+				continue
+			}
+			return mkErr
+		}
+		chownConfinedEntryForWorkloadUser(cleanHome, cur)
 	}
+	return nil
+}
+
+// writeManagedHomeFileNoFollow atomically writes a regular file strictly inside
+// homeDir without ever following a symlinked ancestor or symlinked leaf target.
+func writeManagedHomeFileNoFollow(homeDir, filePath string, data []byte, perm os.FileMode) error {
+	cleanHome := filepath.Clean(homeDir)
+	cleanFile, err := ConfinePath(cleanHome, filePath)
+	if err != nil {
+		return err
+	}
+	if cleanFile == cleanHome {
+		return fmt.Errorf("refusing to overwrite home directory %q with file", cleanHome)
+	}
+	parentDir := filepath.Dir(cleanFile)
+	if err := mkdirAllOwnedInHome(cleanHome, parentDir, 0o755); err != nil {
+		return err
+	}
+
+	if st, statErr := os.Lstat(cleanFile); statErr == nil {
+		if st.Mode()&os.ModeSymlink != 0 || st.IsDir() {
+			return fmt.Errorf("refusing to overwrite symlink or directory at %q", cleanFile)
+		}
+	} else if !os.IsNotExist(statErr) {
+		return statErr
+	}
+
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmpPath := filepath.Join(parentDir, ".paperclip-tmp-"+hex.EncodeToString(rnd[:]))
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, perm)
+	if err != nil {
+		return err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	chownConfinedEntryForWorkloadUser(cleanHome, tmpPath)
+
+	if st, statErr := os.Lstat(cleanFile); statErr == nil {
+		if st.Mode()&os.ModeSymlink != 0 || st.IsDir() {
+			return fmt.Errorf("refusing to overwrite symlink or directory at %q", cleanFile)
+		}
+	} else if !os.IsNotExist(statErr) {
+		return statErr
+	}
+
+	if err := os.Rename(tmpPath, cleanFile); err != nil {
+		return err
+	}
+	cleanup = false
 	return nil
 }
 
@@ -172,16 +282,17 @@ func PersistentHomeEnv(homeDir string) map[string]string {
 	}
 }
 
-// EnsurePersistentHomeDirs creates the standard user-space directories under
-// $HOME so package managers and workspaces can write immediately without
-// failing on missing parent directories.
+// EnsurePersistentHomeDirs creates the standard user-space directories and
+// package-manager config files under $HOME using strict Lstat / O_NOFOLLOW
+// checks so pre-planted symlinks inside a persistent volume are never followed.
 func EnsurePersistentHomeDirs(homeDir string) error {
 	cleanHome := filepath.Clean(homeDir)
-	if err := os.MkdirAll(cleanHome, 0o755); err != nil {
+	if err := mkdirAllOwnedInHome(cleanHome, cleanHome, 0o755); err != nil {
 		return err
 	}
 	chownConfinedEntryForWorkloadUser(cleanHome, cleanHome)
 
+	var errs []error
 	dirs := []string{
 		filepath.Join(cleanHome, ".local", "bin"),
 		filepath.Join(cleanHome, ".local", "share", "uv", "tools"),
@@ -196,31 +307,41 @@ func EnsurePersistentHomeDirs(homeDir string) error {
 	}
 	for _, dir := range dirs {
 		if err := mkdirAllOwnedInHome(cleanHome, dir, 0o755); err != nil {
-			return err
-		}
-		chownConfinedEntryForWorkloadUser(cleanHome, dir)
-	}
-	// Ensure top-level persistent directories also belong to the workload user on fresh root volumes.
-	for _, topDir := range []string{
-		".local",
-		filepath.Join(".local", "share"),
-		".cache",
-		".config",
-		".npm-global",
-		".cargo",
-		".go",
-		"workspaces",
-		".paperclip",
-	} {
-		chownConfinedEntryForWorkloadUser(cleanHome, filepath.Join(cleanHome, topDir))
-	}
-	npmrcPath := filepath.Join(cleanHome, ".npmrc")
-	if _, err := os.Stat(npmrcPath); os.IsNotExist(err) {
-		if writeErr := os.WriteFile(npmrcPath, []byte("prefix="+filepath.Join(cleanHome, ".npm-global")+"\n"), 0o644); writeErr == nil {
-			chownConfinedEntryForWorkloadUser(cleanHome, npmrcPath)
+			errs = append(errs, err)
 		}
 	}
-	return nil
+
+	managedConfigs := []struct {
+		path    string
+		content string
+	}{
+		{
+			path:    filepath.Join(cleanHome, ".npmrc"),
+			content: "prefix=" + filepath.Join(cleanHome, ".npm-global") + "\n",
+		},
+		{
+			path:    filepath.Join(cleanHome, ".config", "pip", "pip.conf"),
+			content: "[global]\nuser = true\n",
+		},
+	}
+	for _, cfg := range managedConfigs {
+		st, statErr := os.Lstat(cfg.path)
+		if statErr == nil {
+			if st.Mode()&os.ModeSymlink != 0 || st.IsDir() {
+				errs = append(errs, fmt.Errorf("refusing symlink or directory at managed config %q", cfg.path))
+			}
+			continue
+		}
+		if !os.IsNotExist(statErr) {
+			errs = append(errs, statErr)
+			continue
+		}
+		if err := writeManagedHomeFileNoFollow(cleanHome, cfg.path, []byte(cfg.content), 0o644); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	return errors.Join(errs...)
 }
 
 // isLauncherControlEnvKey reports whether an environment variable belongs to

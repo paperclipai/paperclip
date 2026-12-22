@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -53,6 +54,51 @@ func NewExecutor(homeDir string) *Executor {
 	}
 }
 
+// resolveCommandInChildEnv resolves bare command names (such as `cowsay` or `node`)
+// against the child workload's merged PATH (which includes $HOME/.npm-global/bin
+// and $HOME/.local/bin) rather than the root launcher process's system-only PATH.
+func resolveCommandInChildEnv(command, cwd string, childEnv []string) (string, error) {
+	if command == "" || strings.ContainsRune(command, 0) {
+		return "", &exec.Error{Name: command, Err: exec.ErrNotFound}
+	}
+	if strings.ContainsRune(command, '/') {
+		candidate := command
+		if !filepath.IsAbs(candidate) && cwd != "" {
+			candidate = filepath.Join(cwd, candidate)
+		}
+		info, err := os.Stat(candidate)
+		if err != nil {
+			return "", &exec.Error{Name: command, Err: err}
+		}
+		if info.IsDir() || info.Mode()&0o111 == 0 {
+			return "", &exec.Error{Name: command, Err: exec.ErrNotFound}
+		}
+		return candidate, nil
+	}
+
+	var childPath string
+	for _, entry := range childEnv {
+		if strings.HasPrefix(entry, "PATH=") {
+			childPath = entry[len("PATH="):]
+			break
+		}
+	}
+	for _, dir := range filepath.SplitList(childPath) {
+		if dir == "" {
+			dir = "."
+		}
+		if !filepath.IsAbs(dir) && cwd != "" {
+			dir = filepath.Join(cwd, dir)
+		}
+		candidate := filepath.Join(dir, command)
+		info, err := os.Stat(candidate)
+		if err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return candidate, nil
+		}
+	}
+	return "", &exec.Error{Name: command, Err: exec.ErrNotFound}
+}
+
 func (e *Executor) Run(ctx context.Context, req ExecRequest) (ExecResult, error) {
 	started := time.Now()
 	timeoutMs := req.TimeoutMs
@@ -62,31 +108,49 @@ func (e *Executor) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
 
-	var cmd *exec.Cmd
-	if strings.TrimSpace(req.Script) != "" {
-		cmd = exec.CommandContext(runCtx, "/bin/sh", "-c", req.Script)
-	} else if strings.TrimSpace(req.Command) != "" {
-		cmd = exec.CommandContext(runCtx, req.Command, req.Args...)
-	} else {
-		return ExecResult{}, errors.New("either script or command is required")
-	}
-
 	cwd := strings.TrimSpace(req.Cwd)
 	if cwd == "" {
 		cwd = filepath.Join(e.homeDir, "workspaces")
 	}
-	if err := mkdirAllOwnedInHome(e.homeDir, cwd, 0o755); err != nil {
-		return ExecResult{}, fmt.Errorf("prepare cwd %q: %w", cwd, err)
+	if _, confineErr := ConfinePath(e.homeDir, cwd); confineErr == nil {
+		if err := mkdirAllOwnedInHome(e.homeDir, cwd, 0o755); err != nil {
+			return ExecResult{}, fmt.Errorf("prepare cwd %q: %w", cwd, err)
+		}
+	} else {
+		st, err := os.Stat(cwd)
+		if err != nil {
+			return ExecResult{}, fmt.Errorf("prepare cwd %q: %w", cwd, err)
+		}
+		if !st.IsDir() {
+			return ExecResult{}, fmt.Errorf("prepare cwd %q: not a directory", cwd)
+		}
 	}
+
+	childEnv := MergeChildEnv(e.homeDir, req.Env)
+
+	var cmd *exec.Cmd
+	if strings.TrimSpace(req.Script) != "" {
+		cmd = exec.CommandContext(runCtx, "/bin/sh", "-c", req.Script)
+	} else if rawCommand := strings.TrimSpace(req.Command); rawCommand != "" {
+		resolvedCommand, err := resolveCommandInChildEnv(rawCommand, cwd, childEnv)
+		if err != nil {
+			return ExecResult{}, fmt.Errorf("start command: %w", err)
+		}
+		cmd = exec.CommandContext(runCtx, resolvedCommand, req.Args...)
+		if len(cmd.Args) > 0 {
+			cmd.Args[0] = rawCommand
+		}
+	} else {
+		return ExecResult{}, errors.New("either script or command is required")
+	}
+
 	cmd.Dir = cwd
-	cmd.Env = MergeChildEnv(e.homeDir, req.Env)
+	cmd.Env = childEnv
 	sysAttr := &syscall.SysProcAttr{Setpgid: true}
 	if uid, gid, _, ok := lookupWorkloadUserCredential(); ok {
 		sysAttr.Credential = &syscall.Credential{Uid: uid, Gid: gid}
 	}
 	cmd.SysProcAttr = sysAttr
-	// Kill the entire process group immediately when runCtx times out or cancels
-	// BEFORE cmd.Wait() blocks on grandchildren holding stdout/stderr pipes open.
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
 			return nil
