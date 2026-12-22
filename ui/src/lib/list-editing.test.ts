@@ -370,11 +370,6 @@ describe("list editing plugin (real Lexical)", () => {
   });
 
   it("lifts the only item of a top-level list into a paragraph without corrupting the editor state", () => {
-    // Regression for PAPERCLIP-FRONTEND-2R/2S: removing the sole list item also
-    // removed the now-empty list, so replacing the detached list threw Lexical
-    // #66. MDXEditor rethrows update errors, which skips Lexical's rollback and
-    // leaves a pending state whose selection points at a removed node; every
-    // later keystroke then threw Lexical #20.
     const harness = createRichListEditor("enter");
     try {
       seedList(harness.editor, "bullet", ["only"], 0, 2);
@@ -391,12 +386,9 @@ describe("list editing plugin (real Lexical)", () => {
         }
       });
 
-      // The editor keeps accepting input after the lift.
       harness.typeText("!");
       expect(serializeTree(harness.editor)).toEqual([{ type: "paragraph", text: "on!ly" }]);
 
-      // Browser keydown dispatches outside an update. With the caret on the
-      // sole empty item, the old code threw and left a stale pending state.
       seedList(harness.editor, "number", [""], 0);
       const event = new KeyboardEvent("keydown", { cancelable: true, key: "Tab", shiftKey: true });
       expect(harness.editor.dispatchCommand(KEY_TAB_COMMAND, event)).toBe(true);

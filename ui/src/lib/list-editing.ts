@@ -184,11 +184,6 @@ function liftTopLevelListItemToParagraph(
   const nextSiblings = item.getNextSiblings();
 
   if (prevSiblings.length === 0 && nextSiblings.length === 0) {
-    // Replace the list while it is still attached. Removing its sole item
-    // first would also remove the now-empty list (ListNode cannot be empty),
-    // and replacing a detached node throws Lexical #66. MDXEditor rethrows
-    // update errors, which skips Lexical's rollback and leaves a pending state
-    // whose selection points at removed nodes (Lexical #20 on later input).
     listNode.replace(paragraph);
   } else if (prevSiblings.length === 0) {
     item.remove();
@@ -205,8 +200,6 @@ function liftTopLevelListItemToParagraph(
     }
   }
 
-  // Structural edits such as `replace` can swap the editor's selection object,
-  // so update the live selection rather than the one captured by the caller.
   const liveSelection = $getSelection();
   const targetSelection = $isRangeSelection(liveSelection) ? liveSelection : selection;
   if (targetSelection) {
