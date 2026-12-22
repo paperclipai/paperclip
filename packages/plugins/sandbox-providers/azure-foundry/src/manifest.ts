@@ -21,12 +21,14 @@ const manifest: PaperclipPluginManifestV1 = {
     {
       driverKey: "azure-foundry",
       defaultAcquireTimeoutMs: DEFAULT_AZURE_FOUNDRY_OPERATION_TIMEOUT_MS,
+      // Standard Paperclip sandbox_provider (`driver: "sandbox"`): Paperclip Core stages
+      // and executes `paperclip-runnerd` via `environmentSyncIn` + `environmentExecute`
+      // using outbound `dial_wss` (`runnerWebSocketIngress: false`).
       kind: "sandbox_provider",
       displayName: "Azure Foundry (Hosted Agents & BYO AKS)",
       description:
         "Run Paperclip agents on persistent 100 GiB Azure Foundry Computers or isolated per-task Azure Foundry Sandboxes with async Blob durability and optional BYO AKS (KataVmIsolation).",
       supportsReusableLeases: true,
-      creationOperationVersion: 1,
       sandboxCapabilities: {
         incrementalSessionOutput: false,
         concurrentSyncOperations: true,
@@ -107,7 +109,7 @@ const manifest: PaperclipPluginManifestV1 = {
             type: "string",
             title: "Custom Entra Token Endpoint",
             description:
-              "Optional OAuth2 v2.0 token endpoint override for Sovereign/Government Azure clouds.",
+              "Optional OAuth2 v2.0 token endpoint override for official Microsoft Sovereign/Government Entra clouds (login.microsoftonline.com, login.microsoftonline.us, login.chinacloudapi.cn, login.partner.microsoftonline.cn, login.microsoftonline.de).",
             "x-paperclip-advanced": true,
             "x-paperclip-group": "Authentication",
           },

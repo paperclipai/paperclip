@@ -280,11 +280,12 @@ const plugin = definePlugin({
 
   async onEnvironmentReleaseLease(
     params: PluginEnvironmentReleaseLeaseParams,
-  ): Promise<void> {
+  ): Promise<PluginEnvironmentTerminationReceipt | void> {
     if (!params.providerLeaseId) return;
     const { config, client } = clientFor(params.config);
     const sessionId = params.providerLeaseId;
     const shouldStop =
+      params.cancelActiveWork === true ||
       params.resourceDisposition === "stop_and_retain" ||
       !config.reuseLease ||
       config.mode === "sandbox" ||
@@ -297,24 +298,21 @@ const plugin = definePlugin({
     if (config.blobSnapshotEnabled && config.blobContainerUrl && !params.cancelActiveWork) {
       try {
         await client.triggerAsyncSnapshot(sessionId);
-        // If we are about to immediately power off the microVM via :stop, let
-        // the background Blob PUT finish first so hypervisor stop doesn't cut it off.
+        // If we are about to immediately power off the microVM via :stop, wait for
+        // the background Blob upload to finish. If it is still running past the wait
+        // budget, throw without calling stopSession so Paperclip Core moves the lease
+        // into `pending_cleanup` and retries release once the backup completes!
         if (shouldStop) {
           const waitRes = await client.waitForSnapshotBeforeStop(sessionId);
           if (waitRes.timedOut) {
             snapshotStillRunning = true;
-            if (params.resourceDisposition === "stop_and_retain") {
-              throw new Error(
-                `Timed out waiting for in-flight Azure Blob snapshot before stopping session ${sessionId}.`,
-              );
-            }
-            pluginLogger?.warn(
-              `Azure Foundry snapshot for session ${sessionId} is still uploading; deferring explicit :stop so the backup completes cleanly.`,
+            throw new Error(
+              `Timed out waiting for in-flight Azure Blob snapshot before stopping session ${sessionId}; deferring stop for cleanup retry.`,
             );
           }
         }
       } catch (error) {
-        if (params.resourceDisposition === "stop_and_retain" && snapshotStillRunning) {
+        if (snapshotStillRunning) {
           throw error;
         }
         pluginLogger?.warn(
@@ -323,10 +321,14 @@ const plugin = definePlugin({
       }
     }
 
-    // 2. For Sandbox burst mode (or explicit stopSessionOnTurnEnd / stop_and_retain / !reuseLease),
-    // call Foundry's explicit :stop session endpoint once any in-flight backup has finished.
-    if (shouldStop && !snapshotStillRunning) {
+    // 2. For Sandbox burst mode (or explicit stopSessionOnTurnEnd / stop_and_retain / !reuseLease / cancelActiveWork),
+    // call Foundry's explicit :stop session endpoint and return a confirmed termination receipt.
+    if (shouldStop) {
       await client.stopSession(sessionId);
+      return {
+        providerLeaseId: sessionId,
+        state: "stopped",
+      };
     }
   },
 
@@ -337,11 +339,24 @@ const plugin = definePlugin({
     if (sessionId) {
       const { config, client } = clientFor(params.config);
       if (config.blobSnapshotEnabled && config.blobContainerUrl && !params.cancelActiveWork) {
-        await client.triggerAsyncSnapshot(sessionId);
-        const waitRes = await client.waitForSnapshotBeforeStop(sessionId);
-        if (waitRes.timedOut) {
-          throw new Error(
-            `Timed out waiting for in-flight Azure Blob snapshot before stopping session ${sessionId}.`,
+        let snapshotTimedOut = false;
+        try {
+          await client.triggerAsyncSnapshot(sessionId);
+          const waitRes = await client.waitForSnapshotBeforeStop(sessionId);
+          if (waitRes.timedOut) {
+            snapshotTimedOut = true;
+            throw new Error(
+              `Timed out waiting for in-flight Azure Blob snapshot before stopping session ${sessionId}; deferring stop for cleanup retry.`,
+            );
+          }
+        } catch (error) {
+          if (snapshotTimedOut) {
+            throw error;
+          }
+          // If the session is already stopped/evicted (e.g. HTTP 404 on /invocations),
+          // log and proceed to stopSession so stop remains idempotent.
+          pluginLogger?.warn(
+            `Azure Foundry pre-stop snapshot skipped for session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
           );
         }
       }

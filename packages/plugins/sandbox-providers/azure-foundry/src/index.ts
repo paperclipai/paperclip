@@ -1,7 +1,9 @@
 export { default as manifest } from "./manifest.js";
 export { default } from "./plugin.js";
 export {
+  ALLOWED_ENTRA_TOKEN_HOSTS,
   describeComputeTopology,
+  isAllowedEntraTokenEndpoint,
   parseAzureFoundryDriverConfig,
   parseProjectEndpointUrl,
   validateAzureFoundryDriverConfig,
@@ -35,6 +37,7 @@ export {
 } from "./foundry-client.js";
 export {
   MAX_SYNC_ARCHIVE_BYTES,
+  MAX_SYNC_EXTRACT_BYTES,
   assertConfinedHostPath,
   assertConfinedSandboxPath,
   performFoundrySyncIn,

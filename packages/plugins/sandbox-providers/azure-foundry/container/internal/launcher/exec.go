@@ -143,7 +143,7 @@ func (e *Executor) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 		return ExecResult{}, runCtx.Err()
 	}
 
-	if waitErr == nil {
+	if waitErr == nil || (errors.Is(waitErr, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 0) {
 		zero := 0
 		return ExecResult{
 			ExitCode:   &zero,

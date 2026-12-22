@@ -46,6 +46,14 @@ const FOUNDRY_HOST_SUFFIXES = [
 ] as const;
 const BLOB_HOST_SUFFIX = ".blob.core.windows.net";
 
+export const ALLOWED_ENTRA_TOKEN_HOSTS = new Set([
+  "login.microsoftonline.com",
+  "login.microsoftonline.us",
+  "login.chinacloudapi.cn",
+  "login.partner.microsoftonline.cn",
+  "login.microsoftonline.de",
+]);
+
 function trimString(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
@@ -74,6 +82,33 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 export function isLoopbackHostname(hostname: string): boolean {
   const lower = hostname.toLowerCase();
   return lower === "localhost" || lower === "127.0.0.1" || lower === "[::1]";
+}
+
+/**
+ * Validates that a token endpoint strictly targets an official Microsoft Entra
+ * OAuth authority over HTTPS (preventing SSRF / client_secret exfiltration to
+ * arbitrary external hosts). Loopback HTTP/HTTPS is permitted strictly inside
+ * Vitest / NODE_ENV=test suites.
+ */
+export function isAllowedEntraTokenEndpoint(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.username || parsed.password || parsed.hash) return false;
+  const hostname = parsed.hostname.toLowerCase();
+  if (ALLOWED_ENTRA_TOKEN_HOSTS.has(hostname)) {
+    return parsed.protocol === "https:";
+  }
+  const inTestProcess = Boolean(process.env.VITEST || process.env.NODE_ENV === "test");
+  if (inTestProcess && isLoopbackHostname(hostname)) {
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  }
+  return false;
 }
 
 export function parseProjectEndpointUrl(
@@ -124,13 +159,13 @@ export function parseProjectEndpointUrl(
 
 export function parseAzureFoundryDriverConfig(raw: Record<string, unknown>): AzureFoundryDriverConfig {
   // Support optional host-expanded linked connection fields when supplied via
-  // `resolvedConnection` while requiring concrete resolved settings before execution.
+  // `resolvedConnection` while ensuring empty string "" form values never shadow `conn`.
   const conn = asRecord(raw.resolvedConnection);
 
   const rawMode = trimString(raw.mode);
   const mode: AzureFoundryMode = rawMode === "sandbox" ? "sandbox" : "computer";
 
-  const rawAuthMode = trimString(raw.authMode ?? conn?.authMode);
+  const rawAuthMode = trimString(raw.authMode) ?? trimString(conn?.authMode);
   const authMode: AzureFoundryAuthMode =
     rawAuthMode === "api_key" || rawAuthMode === "launcher_token"
       ? rawAuthMode
@@ -145,20 +180,21 @@ export function parseAzureFoundryDriverConfig(raw: Record<string, unknown>): Azu
   return {
     mode,
     connectionId: trimString(raw.connectionId),
-    projectEndpoint: trimString(raw.projectEndpoint ?? conn?.projectEndpoint) ?? "",
-    hostedAgentName: trimString(raw.hostedAgentName ?? conn?.hostedAgentName) ?? "paperclip-foundry-runner",
-    hostedAgentVersion: trimString(raw.hostedAgentVersion ?? conn?.hostedAgentVersion),
+    projectEndpoint: (trimString(raw.projectEndpoint) ?? trimString(conn?.projectEndpoint)) ?? "",
+    hostedAgentName:
+      (trimString(raw.hostedAgentName) ?? trimString(conn?.hostedAgentName)) ?? "paperclip-foundry-runner",
+    hostedAgentVersion: trimString(raw.hostedAgentVersion) ?? trimString(conn?.hostedAgentVersion),
     authMode,
-    tenantId: trimString(raw.tenantId ?? conn?.tenantId),
-    clientId: trimString(raw.clientId ?? conn?.clientId),
-    clientSecret: trimString(raw.clientSecret ?? conn?.clientSecret),
-    apiKey: trimString(raw.apiKey ?? conn?.apiKey),
-    launcherSecret: trimString(raw.launcherSecret ?? conn?.launcherSecret),
-    entraTokenEndpoint: trimString(raw.entraTokenEndpoint ?? conn?.entraTokenEndpoint),
-    aksResourceId: trimString(raw.aksResourceId ?? conn?.aksResourceId),
+    tenantId: trimString(raw.tenantId) ?? trimString(conn?.tenantId),
+    clientId: trimString(raw.clientId) ?? trimString(conn?.clientId),
+    clientSecret: trimString(raw.clientSecret) ?? trimString(conn?.clientSecret),
+    apiKey: trimString(raw.apiKey) ?? trimString(conn?.apiKey),
+    launcherSecret: trimString(raw.launcherSecret) ?? trimString(conn?.launcherSecret),
+    entraTokenEndpoint: trimString(raw.entraTokenEndpoint) ?? trimString(conn?.entraTokenEndpoint),
+    aksResourceId: trimString(raw.aksResourceId) ?? trimString(conn?.aksResourceId),
     blobSnapshotEnabled: readBoolean(raw.blobSnapshotEnabled, true),
-    blobContainerUrl: trimString(raw.blobContainerUrl ?? conn?.blobContainerUrl),
-    blobSasToken: trimString(raw.blobSasToken ?? conn?.blobSasToken),
+    blobContainerUrl: trimString(raw.blobContainerUrl) ?? trimString(conn?.blobContainerUrl),
+    blobSasToken: trimString(raw.blobSasToken) ?? trimString(conn?.blobSasToken),
     stopSessionOnTurnEnd: readBoolean(raw.stopSessionOnTurnEnd, mode === "sandbox"),
     reuseLease: readBoolean(raw.reuseLease, mode === "computer"),
     timeoutMs: readInt(raw.timeoutMs, DEFAULT_AZURE_FOUNDRY_OPERATION_TIMEOUT_MS),
@@ -205,24 +241,10 @@ export function validateAzureFoundryDriverConfig(config: AzureFoundryDriverConfi
     errors.push("clientId must be a valid Microsoft Entra client UUID.");
   }
 
-  if (config.entraTokenEndpoint) {
-    let validTokenUrl = false;
-    try {
-      const parsed = new URL(config.entraTokenEndpoint);
-      const loopback = isLoopbackHostname(parsed.hostname);
-      validTokenUrl =
-        !parsed.username &&
-        !parsed.password &&
-        (parsed.protocol === "https:" ||
-          (loopback && config.allowLoopbackHttpForTest && parsed.protocol === "http:"));
-    } catch {
-      validTokenUrl = false;
-    }
-    if (!validTokenUrl) {
-      errors.push(
-        "entraTokenEndpoint must be an https:// URL (or loopback HTTP when allowLoopbackHttpForTest is enabled).",
-      );
-    }
+  if (config.entraTokenEndpoint && !isAllowedEntraTokenEndpoint(config.entraTokenEndpoint)) {
+    errors.push(
+      `entraTokenEndpoint must be an https:// URL on an official Microsoft Entra login host (${[...ALLOWED_ENTRA_TOKEN_HOSTS].join(", ")}).`,
+    );
   }
 
   if (config.authMode === "entra_service_principal") {

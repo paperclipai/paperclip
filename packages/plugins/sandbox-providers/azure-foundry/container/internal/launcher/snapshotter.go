@@ -6,11 +6,13 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,13 +20,17 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
-	hydratedMarkerFilename = ".paperclip-hydrated"
-	maxSnapshotUploadTime  = 5 * time.Minute
-	maxRestoreDownloadTime = 3 * time.Minute
+	hydratedMarkerFilename       = ".paperclip-hydrated"
+	blobMetadataTimeout          = 60 * time.Second
+	blobBlockRequestTimeout      = 10 * time.Minute
+	defaultSinglePutBlobLimit    = 64 * 1024 * 1024
+	defaultBlockBlobChunkSize    = 32 * 1024 * 1024
+	responseHeaderReceiveTimeout = 60 * time.Second
 )
 
 // SnapshotManifest is stored alongside the compressed $HOME archive in Azure Blob Storage.
@@ -79,8 +85,10 @@ type HydrationResult struct {
 // Storage and handles cold-boot >30d eviction restoration.
 // It uses ZERO background polling loops or tickers.
 type Snapshotter struct {
-	homeDir    string
-	httpClient *http.Client
+	homeDir                 string
+	httpClient              *http.Client
+	singlePutBlobLimitBytes int64
+	blockBlobChunkBytes     int64
 
 	mu           sync.Mutex
 	hydrateMu    sync.Mutex
@@ -90,14 +98,24 @@ type Snapshotter struct {
 	lastJob      *SnapshotJobStatus
 	inFlightDone chan struct{}
 	jobSeq       int64
+	archiveSeq   int64
 }
 
 func NewSnapshotter(homeDir string) *Snapshotter {
 	return &Snapshotter{
 		homeDir: homeDir,
 		httpClient: &http.Client{
-			Timeout: maxSnapshotUploadTime,
+			// Do not set a fixed client-wide Timeout that aborts multi-GiB streaming
+			// transfers; bound response headers via Transport and per-chunk contexts.
+			Timeout: 0,
+			Transport: &http.Transport{
+				Proxy:                 http.ProxyFromEnvironment,
+				ResponseHeaderTimeout: responseHeaderReceiveTimeout,
+				IdleConnTimeout:       90 * time.Second,
+			},
 		},
+		singlePutBlobLimitBytes: defaultSinglePutBlobLimit,
+		blockBlobChunkBytes:     defaultBlockBlobChunkSize,
 	}
 }
 
@@ -246,6 +264,38 @@ func (s *Snapshotter) runSnapshotWorker(initialJob *SnapshotJobStatus, initialRe
 	}
 }
 
+func (s *Snapshotter) fetchManifest(
+	ctx context.Context,
+	blobContainerURL string,
+	sessionID string,
+	sasToken string,
+	bearerToken string,
+) (*SnapshotManifest, int, error) {
+	manifestKey := sessionID + "/manifest.json"
+	manifestURL, err := buildBlobObjectURL(blobContainerURL, manifestKey, sasToken)
+	if err != nil {
+		return nil, 0, err
+	}
+	metaCtx, cancel := context.WithTimeout(ctx, blobMetadataTimeout)
+	defer cancel()
+
+	manifestBytes, status, err := s.getBlobBytes(metaCtx, manifestURL, bearerToken)
+	if err != nil {
+		return nil, status, err
+	}
+	if status == http.StatusNotFound {
+		return nil, status, nil
+	}
+	if status < 200 || status >= 300 {
+		return nil, status, fmt.Errorf("snapshot manifest fetch returned HTTP %d", status)
+	}
+	var manifest SnapshotManifest
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		return nil, status, fmt.Errorf("parse snapshot manifest: %w", err)
+	}
+	return &manifest, status, nil
+}
+
 func (s *Snapshotter) executeSnapshot(ctx context.Context, sessionID string, req SnapshotRequest) (*SnapshotManifest, error) {
 	tmpDir, err := os.MkdirTemp("", "paperclip-home-snap-*")
 	if err != nil {
@@ -343,13 +393,23 @@ func (s *Snapshotter) executeSnapshot(ctx context.Context, sessionID string, req
 		return nil, fmt.Errorf("hash snapshot archive: %w", err)
 	}
 
+	// Check existing manifest to deduplicate unchanged $HOME snapshots and identify
+	// any superseded archive blob for post-commit cleanup.
+	prevManifest, _, _ := s.fetchManifest(ctx, req.BlobContainerURL, sessionID, req.BlobSASToken, req.BearerToken)
+	if prevManifest != nil &&
+		strings.EqualFold(prevManifest.SHA256, sumHex) &&
+		validateSnapshotArchiveKey(sessionID, prevManifest.ArchiveKey) == nil {
+		return prevManifest, nil
+	}
+
 	// Upload each archive under a unique immutable key so an interrupted or failed
 	// manifest PUT never corrupts the previous restorable backup.
 	shortHash := sumHex
 	if len(shortHash) > 12 {
 		shortHash = shortHash[:12]
 	}
-	archiveKey := fmt.Sprintf("%s/home-%d-%s.%s", sessionID, time.Now().UTC().UnixMilli(), shortHash, ext)
+	seq := atomic.AddInt64(&s.archiveSeq, 1)
+	archiveKey := fmt.Sprintf("%s/home-%d-%d-%s.%s", sessionID, time.Now().UTC().UnixMilli(), seq, shortHash, ext)
 	manifestKey := sessionID + "/manifest.json"
 
 	archiveURL, err := buildBlobObjectURL(req.BlobContainerURL, archiveKey, req.BlobSASToken)
@@ -361,7 +421,8 @@ func (s *Snapshotter) executeSnapshot(ctx context.Context, sessionID string, req
 		return nil, fmt.Errorf("build manifest blob URL: %w", err)
 	}
 
-	// Upload immutable archive first, then commit manifest atomically.
+	// Upload immutable archive first (single Put Blob <=64 MiB, or streamed 32 MiB
+	// Azure Block Blob blocks + Put Block List for multi-GiB homes), then commit manifest.
 	if err := s.putBlockBlobFile(ctx, archiveURL, archivePath, byteSize, "application/octet-stream", req.BearerToken); err != nil {
 		return nil, fmt.Errorf("upload home archive: %w", err)
 	}
@@ -379,9 +440,22 @@ func (s *Snapshotter) executeSnapshot(ctx context.Context, sessionID string, req
 	if err != nil {
 		return nil, err
 	}
-	if err := s.putBlockBlobBytes(ctx, manifestURL, manifestBytes, "application/json", req.BearerToken); err != nil {
+	metaCtx, metaCancel := context.WithTimeout(ctx, blobMetadataTimeout)
+	defer metaCancel()
+	if err := s.putBlockBlobBytes(metaCtx, manifestURL, manifestBytes, "application/json", req.BearerToken); err != nil {
 		return nil, fmt.Errorf("upload snapshot manifest: %w", err)
 	}
+
+	// Best-effort delete the superseded previous archive blob so old backups never accumulate.
+	if prevManifest != nil &&
+		prevManifest.ArchiveKey != "" &&
+		prevManifest.ArchiveKey != archiveKey &&
+		validateSnapshotArchiveKey(sessionID, prevManifest.ArchiveKey) == nil {
+		if delErr := s.deleteBlob(ctx, req.BlobContainerURL, prevManifest.ArchiveKey, req.BlobSASToken, req.BearerToken); delErr != nil {
+			log.Printf("[paperclip-foundry-runner] warning: failed to delete superseded snapshot blob %q: %v", prevManifest.ArchiveKey, delErr)
+		}
+	}
+
 	return manifest, nil
 }
 
@@ -403,7 +477,54 @@ func validateSnapshotArchiveKey(sessionID, archiveKey string) error {
 	return nil
 }
 
-func validateRestoreTarStream(r io.Reader, destDir string) error {
+// ensureSafeRestoreAncestors walks every directory component from cleanHome down
+// to parentDir using os.Lstat, creating missing directories and immediately
+// aborting if any existing ancestor is a symlink or non-directory.
+func ensureSafeRestoreAncestors(cleanHome, parentDir string) error {
+	relParent, err := filepath.Rel(cleanHome, parentDir)
+	if err != nil || relParent == ".." || strings.HasPrefix(relParent, ".."+string(os.PathSeparator)) || filepath.IsAbs(relParent) {
+		return fmt.Errorf("restore ancestor %q escapes $HOME %q", parentDir, cleanHome)
+	}
+	if relParent == "." || relParent == "" {
+		return nil
+	}
+	cur := cleanHome
+	for _, seg := range strings.Split(relParent, string(os.PathSeparator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		st, lerr := os.Lstat(cur)
+		if os.IsNotExist(lerr) {
+			if mkErr := os.Mkdir(cur, 0o755); mkErr != nil {
+				return mkErr
+			}
+			continue
+		}
+		if lerr != nil {
+			return lerr
+		}
+		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			return fmt.Errorf("refusing to extract through symlinked or non-directory ancestor %q", cur)
+		}
+	}
+	return nil
+}
+
+// extractHomeTar safely extracts a $HOME snapshot stream directly using Go's
+// archive/tar reader. It allows legitimate symlinks inside $HOME (such as Python
+// .venv/bin/python3 -> /usr/bin/python3) while verifying every ancestor via
+// os.Lstat and opening files with O_CREATE|O_EXCL so extraction can never write
+// through a symlinked directory or leaf symlink outside homeDir.
+func extractHomeTar(r io.Reader, homeDir string) error {
+	cleanHome := filepath.Clean(homeDir)
+	if !filepath.IsAbs(cleanHome) {
+		return fmt.Errorf("homeDir must be absolute: %s", homeDir)
+	}
+	if err := os.MkdirAll(cleanHome, 0o755); err != nil {
+		return err
+	}
+
 	tr := tar.NewReader(r)
 	for {
 		hdr, err := tr.Next()
@@ -413,53 +534,146 @@ func validateRestoreTarStream(r io.Reader, destDir string) error {
 		if err != nil {
 			return fmt.Errorf("read snapshot tar header: %w", err)
 		}
-		if strings.ContainsRune(hdr.Name, 0) {
+		if strings.ContainsRune(hdr.Name, 0) || strings.ContainsRune(hdr.Linkname, 0) {
 			return errors.New("snapshot tar entry contains NUL byte")
 		}
-		clean := filepath.Clean(hdr.Name)
-		if clean == "." || clean == "" {
+
+		cleanRel := filepath.Clean(hdr.Name)
+		if cleanRel == "." || cleanRel == "" {
 			continue
 		}
-		if filepath.IsAbs(hdr.Name) || filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
+		if filepath.IsAbs(hdr.Name) || filepath.IsAbs(cleanRel) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(os.PathSeparator)) {
 			return fmt.Errorf("snapshot tar entry escapes $HOME: %q", hdr.Name)
 		}
-		destPath, err := ConfinePath(destDir, filepath.Join(destDir, clean))
-		if err != nil {
-			return fmt.Errorf("snapshot tar confinement violation: %w", err)
+		target := filepath.Join(cleanHome, cleanRel)
+		relCheck, relErr := filepath.Rel(cleanHome, target)
+		if relErr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) || filepath.IsAbs(relCheck) {
+			return fmt.Errorf("snapshot tar entry escapes $HOME: %q", hdr.Name)
+		}
+
+		if err := ensureSafeRestoreAncestors(cleanHome, filepath.Dir(target)); err != nil {
+			return err
 		}
 
 		switch hdr.Typeflag {
-		case tar.TypeDir, tar.TypeReg, tar.TypeRegA:
-			// Safe regular entry.
-		case tar.TypeSymlink:
-			linkTarget := hdr.Linkname
-			if filepath.IsAbs(linkTarget) {
-				if _, err := ConfinePath(destDir, linkTarget); err != nil {
-					return fmt.Errorf("snapshot tar symlink %q targets outside $HOME (%q)", hdr.Name, linkTarget)
+		case tar.TypeDir:
+			dirMode := os.FileMode(hdr.Mode&0o777) | 0o700
+			st, lerr := os.Lstat(target)
+			if os.IsNotExist(lerr) {
+				if err := os.Mkdir(target, dirMode); err != nil {
+					return err
 				}
+			} else if lerr != nil {
+				return lerr
+			} else if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+				return fmt.Errorf("refusing to overwrite symlink or non-directory %q with directory", target)
 			} else {
-				resolved := filepath.Clean(filepath.Join(filepath.Dir(destPath), linkTarget))
-				if _, err := ConfinePath(destDir, resolved); err != nil {
-					return fmt.Errorf("snapshot tar symlink %q escapes $HOME: %w", hdr.Name, err)
-				}
+				_ = os.Chmod(target, dirMode)
 			}
+
+		case tar.TypeReg, tar.TypeRegA:
+			if hdr.Size < 0 {
+				return fmt.Errorf("negative tar entry size for %q", hdr.Name)
+			}
+			if st, lerr := os.Lstat(target); lerr == nil {
+				if st.IsDir() {
+					if err := os.RemoveAll(target); err != nil {
+						return err
+					}
+				} else if err := os.Remove(target); err != nil {
+					return err
+				}
+			} else if !os.IsNotExist(lerr) {
+				return lerr
+			}
+
+			fileMode := os.FileMode(hdr.Mode & 0o777)
+			if fileMode == 0 {
+				fileMode = 0o644
+			}
+			out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fileMode)
+			if err != nil {
+				return err
+			}
+			n, copyErr := io.Copy(out, io.LimitReader(tr, hdr.Size))
+			_ = out.Chmod(fileMode)
+			closeErr := out.Close()
+			if copyErr != nil {
+				_ = os.Remove(target)
+				return copyErr
+			}
+			if closeErr != nil {
+				_ = os.Remove(target)
+				return closeErr
+			}
+			if n != hdr.Size {
+				_ = os.Remove(target)
+				return fmt.Errorf("truncated tar entry %q (%d != %d)", hdr.Name, n, hdr.Size)
+			}
+			if !hdr.ModTime.IsZero() {
+				_ = os.Chtimes(target, hdr.ModTime, hdr.ModTime)
+			}
+
+		case tar.TypeSymlink:
+			if hdr.Linkname == "" {
+				return fmt.Errorf("empty symlink target for %q", hdr.Name)
+			}
+			if st, lerr := os.Lstat(target); lerr == nil {
+				if st.IsDir() {
+					if err := os.RemoveAll(target); err != nil {
+						return err
+					}
+				} else if err := os.Remove(target); err != nil {
+					return err
+				}
+			} else if !os.IsNotExist(lerr) {
+				return lerr
+			}
+			if err := os.Symlink(hdr.Linkname, target); err != nil {
+				return err
+			}
+
 		case tar.TypeLink:
-			linkTarget := filepath.Clean(hdr.Linkname)
-			if filepath.IsAbs(hdr.Linkname) || filepath.IsAbs(linkTarget) || linkTarget == ".." || strings.HasPrefix(linkTarget, ".."+string(os.PathSeparator)) {
+			linkRel := filepath.Clean(hdr.Linkname)
+			if filepath.IsAbs(hdr.Linkname) || filepath.IsAbs(linkRel) || linkRel == ".." || strings.HasPrefix(linkRel, ".."+string(os.PathSeparator)) {
 				return fmt.Errorf("snapshot tar hardlink %q escapes $HOME (%q)", hdr.Name, hdr.Linkname)
 			}
-			if _, err := ConfinePath(destDir, filepath.Join(destDir, linkTarget)); err != nil {
-				return fmt.Errorf("snapshot tar hardlink %q escapes $HOME: %w", hdr.Name, err)
+			linkSrc := filepath.Join(cleanHome, linkRel)
+			if err := ensureSafeRestoreAncestors(cleanHome, filepath.Dir(linkSrc)); err != nil {
+				return err
 			}
+			srcStat, srcErr := os.Lstat(linkSrc)
+			if srcErr != nil {
+				return fmt.Errorf("hardlink source %q missing: %w", hdr.Linkname, srcErr)
+			}
+			if !srcStat.Mode().IsRegular() {
+				return fmt.Errorf("hardlink source %q is not a regular file", hdr.Linkname)
+			}
+			if st, lerr := os.Lstat(target); lerr == nil {
+				if st.IsDir() {
+					if err := os.RemoveAll(target); err != nil {
+						return err
+					}
+				} else if err := os.Remove(target); err != nil {
+					return err
+				}
+			} else if !os.IsNotExist(lerr) {
+				return lerr
+			}
+			if err := os.Link(linkSrc, target); err != nil {
+				return err
+			}
+
 		case tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
 			return fmt.Errorf("snapshot tar contains forbidden device/FIFO entry %q", hdr.Name)
+
 		default:
-			// Ignore PAX/GNU extended headers.
+			// Ignore PAX/GNU metadata records already consumed by tar.Reader.
 		}
 	}
 }
 
-func validateRestoreArchiveFile(ctx context.Context, archivePath, codec, destDir string) error {
+func extractHomeArchiveFile(ctx context.Context, archivePath, codec, homeDir string) error {
 	if codec == "zstd" || strings.HasSuffix(archivePath, ".zst") {
 		zstdCmd := exec.CommandContext(ctx, "zstd", "-dc", archivePath)
 		stdout, err := zstdCmd.StdoutPipe()
@@ -469,17 +683,17 @@ func validateRestoreArchiveFile(ctx context.Context, archivePath, codec, destDir
 		var stderr bytes.Buffer
 		zstdCmd.Stderr = &stderr
 		if err := zstdCmd.Start(); err != nil {
-			return fmt.Errorf("start zstd for snapshot validation: %w", err)
+			return fmt.Errorf("start zstd decompress: %w", err)
 		}
-		valErr := validateRestoreTarStream(stdout, destDir)
-		if valErr != nil {
+		extractErr := extractHomeTar(stdout, homeDir)
+		if extractErr != nil {
 			_ = zstdCmd.Process.Kill()
 			_ = zstdCmd.Wait()
-			return valErr
+			return extractErr
 		}
 		_, _ = io.Copy(io.Discard, stdout)
 		if err := zstdCmd.Wait(); err != nil {
-			return fmt.Errorf("zstd validate snapshot failed: %w: %s", err, strings.TrimSpace(stderr.String()))
+			return fmt.Errorf("zstd decompress restored $HOME failed: %w: %s", err, strings.TrimSpace(stderr.String()))
 		}
 		return nil
 	}
@@ -494,7 +708,7 @@ func validateRestoreArchiveFile(ctx context.Context, archivePath, codec, destDir
 		return fmt.Errorf("open snapshot gzip archive: %w", err)
 	}
 	defer gzr.Close()
-	return validateRestoreTarStream(gzr, destDir)
+	return extractHomeTar(gzr, homeDir)
 }
 
 // EnsureHydrated checks $HOME/.paperclip-hydrated.
@@ -527,20 +741,11 @@ func (s *Snapshotter) EnsureHydrated(ctx context.Context, restoreReq *RestoreReq
 	}
 
 	sessionID := sanitizeSessionSegment(restoreReq.SessionID)
-	manifestKey := sessionID + "/manifest.json"
-	manifestURL, err := buildBlobObjectURL(restoreReq.BlobContainerURL, manifestKey, restoreReq.BlobSASToken)
-	if err != nil {
-		return HydrationResult{}, err
-	}
-
-	restoreCtx, cancel := context.WithTimeout(ctx, maxRestoreDownloadTime)
-	defer cancel()
-
-	manifestBytes, status, err := s.getBlobBytes(restoreCtx, manifestURL, restoreReq.BearerToken)
+	manifest, status, err := s.fetchManifest(ctx, restoreReq.BlobContainerURL, sessionID, restoreReq.BlobSASToken, restoreReq.BearerToken)
 	if err != nil {
 		return HydrationResult{}, fmt.Errorf("fetch snapshot manifest: %w", err)
 	}
-	if status == http.StatusNotFound {
+	if status == http.StatusNotFound || manifest == nil {
 		// Brand new session with no prior snapshot — mark hydrated so future turns pay 0ms.
 		_ = writeHydratedMarker(markerPath, "fresh")
 		return HydrationResult{
@@ -549,14 +754,7 @@ func (s *Snapshotter) EnsureHydrated(ctx context.Context, restoreReq *RestoreReq
 			DurationMs: time.Since(started).Milliseconds(),
 		}, nil
 	}
-	if status < 200 || status >= 300 {
-		return HydrationResult{}, fmt.Errorf("snapshot manifest fetch returned HTTP %d", status)
-	}
 
-	var manifest SnapshotManifest
-	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
-		return HydrationResult{}, fmt.Errorf("parse snapshot manifest: %w", err)
-	}
 	if err := validateSnapshotArchiveKey(sessionID, manifest.ArchiveKey); err != nil {
 		return HydrationResult{}, err
 	}
@@ -573,7 +771,7 @@ func (s *Snapshotter) EnsureHydrated(ctx context.Context, restoreReq *RestoreReq
 	defer os.RemoveAll(tmpDir)
 
 	archivePath := filepath.Join(tmpDir, filepath.Base(manifest.ArchiveKey))
-	archiveStatus, err := s.downloadBlobToFile(restoreCtx, archiveURL, archivePath, restoreReq.BearerToken)
+	archiveStatus, err := s.downloadBlobToFile(ctx, archiveURL, archivePath, restoreReq.BearerToken)
 	if err != nil {
 		return HydrationResult{}, fmt.Errorf("download snapshot archive: %w", err)
 	}
@@ -591,51 +789,8 @@ func (s *Snapshotter) EnsureHydrated(ctx context.Context, restoreReq *RestoreReq
 		}
 	}
 
-	if err := os.MkdirAll(s.homeDir, 0o755); err != nil {
+	if err := extractHomeArchiveFile(ctx, archivePath, manifest.Codec, s.homeDir); err != nil {
 		return HydrationResult{}, err
-	}
-	if err := validateRestoreArchiveFile(restoreCtx, archivePath, manifest.Codec, s.homeDir); err != nil {
-		return HydrationResult{}, err
-	}
-
-	if manifest.Codec == "zstd" || strings.HasSuffix(manifest.ArchiveKey, ".zst") {
-		zstdCmd := exec.CommandContext(restoreCtx, "zstd", "-dc", archivePath)
-		tarCmd := exec.CommandContext(restoreCtx, "tar", "--no-same-owner", "-xf", "-", "-C", s.homeDir)
-		pipeReader, pipeWriter := io.Pipe()
-		zstdCmd.Stdout = pipeWriter
-		tarCmd.Stdin = pipeReader
-		var zstdStderr, tarStderr bytes.Buffer
-		zstdCmd.Stderr = &zstdStderr
-		tarCmd.Stderr = &tarStderr
-		if err := zstdCmd.Start(); err != nil {
-			_ = pipeWriter.Close()
-			_ = pipeReader.Close()
-			return HydrationResult{}, fmt.Errorf("start zstd decompress: %w", err)
-		}
-		if err := tarCmd.Start(); err != nil {
-			_ = pipeWriter.Close()
-			_ = pipeReader.Close()
-			_ = zstdCmd.Process.Kill()
-			_ = zstdCmd.Wait()
-			return HydrationResult{}, fmt.Errorf("start tar extract: %w", err)
-		}
-		zstdErr := zstdCmd.Wait()
-		_ = pipeWriter.Close()
-		tarErr := tarCmd.Wait()
-		_ = pipeReader.Close()
-		if zstdErr != nil {
-			return HydrationResult{}, fmt.Errorf("zstd decompress restored $HOME failed: %w: %s", zstdErr, strings.TrimSpace(zstdStderr.String()))
-		}
-		if tarErr != nil {
-			return HydrationResult{}, fmt.Errorf("extract restored $HOME archive: %w: %s", tarErr, strings.TrimSpace(tarStderr.String()))
-		}
-	} else {
-		cmd := exec.CommandContext(restoreCtx, "tar", "--no-same-owner", "-xzf", archivePath, "-C", s.homeDir)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			return HydrationResult{}, fmt.Errorf("extract restored $HOME archive: %w: %s", err, strings.TrimSpace(stderr.String()))
-		}
 	}
 
 	_ = EnsurePersistentHomeDirs(s.homeDir)
@@ -656,6 +811,22 @@ func (s *Snapshotter) IsHydrated() bool {
 	return err == nil
 }
 
+func appendQueryParams(rawURL string, extra url.Values) (string, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "", err
+	}
+	encoded := extra.Encode()
+	if encoded != "" {
+		if parsed.RawQuery != "" {
+			parsed.RawQuery = parsed.RawQuery + "&" + encoded
+		} else {
+			parsed.RawQuery = encoded
+		}
+	}
+	return parsed.String(), nil
+}
+
 func (s *Snapshotter) putBlockBlobFile(ctx context.Context, targetURL, filePath string, size int64, contentType, bearerToken string) error {
 	f, err := os.Open(filePath)
 	if err != nil {
@@ -663,18 +834,121 @@ func (s *Snapshotter) putBlockBlobFile(ctx context.Context, targetURL, filePath 
 	}
 	defer f.Close()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, targetURL, f)
+	singleLimit := s.singlePutBlobLimitBytes
+	if singleLimit <= 0 {
+		singleLimit = defaultSinglePutBlobLimit
+	}
+	if size <= singleLimit {
+		putCtx, cancel := context.WithTimeout(ctx, blobBlockRequestTimeout)
+		defer cancel()
+
+		req, err := http.NewRequestWithContext(putCtx, http.MethodPut, targetURL, f)
+		if err != nil {
+			return err
+		}
+		req.ContentLength = size
+		req.Header.Set("x-ms-blob-type", "BlockBlob")
+		req.Header.Set("Content-Type", contentType)
+		if bearerToken != "" {
+			req.Header.Set("Authorization", "Bearer "+bearerToken)
+			req.Header.Set("x-ms-version", "2023-11-03")
+		}
+
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			return fmt.Errorf("PUT blob returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		return nil
+	}
+
+	// Multi-block streaming upload (`PUT ?comp=block&blockid=...` + `PUT ?comp=blocklist`)
+	// for archives > 64 MiB so multi-GiB homes stream with bounded memory and per-chunk timeouts.
+	chunkSize := s.blockBlobChunkBytes
+	if chunkSize <= 0 {
+		chunkSize = defaultBlockBlobChunkSize
+	}
+
+	var blockIDs []string
+	var offset int64
+	for blockIndex := 0; offset < size; blockIndex++ {
+		partLen := chunkSize
+		if offset+partLen > size {
+			partLen = size - offset
+		}
+		blockID := base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("pcblock-%08d", blockIndex)))
+		blockURL, err := appendQueryParams(targetURL, url.Values{
+			"comp":    {"block"},
+			"blockid": {blockID},
+		})
+		if err != nil {
+			return err
+		}
+
+		section := io.NewSectionReader(f, offset, partLen)
+		if err := func() error {
+			blockCtx, cancel := context.WithTimeout(ctx, blobBlockRequestTimeout)
+			defer cancel()
+
+			req, err := http.NewRequestWithContext(blockCtx, http.MethodPut, blockURL, section)
+			if err != nil {
+				return err
+			}
+			req.ContentLength = partLen
+			req.Header.Set("Content-Type", "application/octet-stream")
+			if bearerToken != "" {
+				req.Header.Set("Authorization", "Bearer "+bearerToken)
+				req.Header.Set("x-ms-version", "2023-11-03")
+			}
+			resp, err := s.httpClient.Do(req)
+			if err != nil {
+				return err
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+				return fmt.Errorf("PUT block %d returned HTTP %d: %s", blockIndex, resp.StatusCode, strings.TrimSpace(string(body)))
+			}
+			return nil
+		}(); err != nil {
+			return err
+		}
+
+		blockIDs = append(blockIDs, blockID)
+		offset += partLen
+	}
+
+	blockListURL, err := appendQueryParams(targetURL, url.Values{"comp": {"blocklist"}})
 	if err != nil {
 		return err
 	}
-	req.ContentLength = size
-	req.Header.Set("x-ms-blob-type", "BlockBlob")
-	req.Header.Set("Content-Type", contentType)
+	var xmlBuf strings.Builder
+	xmlBuf.WriteString(`<?xml version="1.0" encoding="utf-8"?><BlockList>`)
+	for _, id := range blockIDs {
+		xmlBuf.WriteString("<Latest>")
+		xmlBuf.WriteString(id)
+		xmlBuf.WriteString("</Latest>")
+	}
+	xmlBuf.WriteString(`</BlockList>`)
+	xmlBytes := []byte(xmlBuf.String())
+
+	commitCtx, cancel := context.WithTimeout(ctx, blobMetadataTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(commitCtx, http.MethodPut, blockListURL, bytes.NewReader(xmlBytes))
+	if err != nil {
+		return err
+	}
+	req.ContentLength = int64(len(xmlBytes))
+	req.Header.Set("Content-Type", "application/xml")
+	req.Header.Set("x-ms-blob-content-type", contentType)
 	if bearerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+bearerToken)
 		req.Header.Set("x-ms-version", "2023-11-03")
 	}
-
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return err
@@ -682,7 +956,7 @@ func (s *Snapshotter) putBlockBlobFile(ctx context.Context, targetURL, filePath 
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("PUT blob returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("PUT blocklist returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
 }
@@ -710,6 +984,34 @@ func (s *Snapshotter) putBlockBlobBytes(ctx context.Context, targetURL string, d
 		return fmt.Errorf("PUT blob returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
+}
+
+func (s *Snapshotter) deleteBlob(ctx context.Context, containerURL, objectKey, sasToken, bearerToken string) error {
+	targetURL, err := buildBlobObjectURL(containerURL, objectKey, sasToken)
+	if err != nil {
+		return err
+	}
+	delCtx, cancel := context.WithTimeout(ctx, blobMetadataTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(delCtx, http.MethodDelete, targetURL, nil)
+	if err != nil {
+		return err
+	}
+	if bearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+bearerToken)
+		req.Header.Set("x-ms-version", "2023-11-03")
+	}
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
+		return nil
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	return fmt.Errorf("DELETE blob returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 }
 
 func (s *Snapshotter) getBlobBytes(ctx context.Context, targetURL, bearerToken string) ([]byte, int, error) {

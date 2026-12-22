@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { createReadStream, promises as fs } from "node:fs";
+import { createReadStream, createWriteStream, promises as fs, type Stats } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -22,7 +22,8 @@ const PUBLISHED_DIGEST_FILE = ".paperclip-published";
  */
 export const MAX_SYNC_ARCHIVE_BYTES = 32 * 1024 * 1024;
 const MAX_SYNC_BASE64_CHARS = Math.ceil((MAX_SYNC_ARCHIVE_BYTES * 4) / 3) + 16;
-const MAX_SYNC_EXTRACT_BYTES = 256 * 1024 * 1024;
+export const MAX_SYNC_EXTRACT_BYTES = 64 * 1024 * 1024;
+const MAX_TAR_METADATA_HEADER_BYTES = 1024 * 1024;
 const MAX_TAR_ENTRIES = 100_000;
 const MAX_TAR_EXEC_BUFFER_BYTES = 32 * 1024 * 1024;
 
@@ -50,12 +51,16 @@ export function assertConfinedSandboxPath(allowedRoot: string, candidate: string
   }
 }
 
-async function canonicalizeWithMissingTail(targetPath: string): Promise<string> {
+async function canonicalizeWithMissingTail(targetPath: string, depth = 0): Promise<string> {
+  if (depth > 40) {
+    throw new Error(`Too many levels of symbolic links while resolving host path: ${targetPath}`);
+  }
   let probe = path.resolve(targetPath);
   const trailing: string[] = [];
+  let probeStat: Stats | null = null;
   while (true) {
     try {
-      await fs.lstat(probe);
+      probeStat = await fs.lstat(probe);
       break;
     } catch {
       const parent = path.dirname(probe);
@@ -64,8 +69,18 @@ async function canonicalizeWithMissingTail(targetPath: string): Promise<string> 
       probe = parent;
     }
   }
-  const realProbe = await fs.realpath(probe).catch(() => probe);
-  return path.join(realProbe, ...trailing);
+  try {
+    const realProbe = await fs.realpath(probe);
+    return path.join(realProbe, ...trailing);
+  } catch {
+    if (probeStat?.isSymbolicLink()) {
+      const linkTarget = await fs.readlink(probe);
+      const resolvedLink = path.resolve(path.dirname(probe), linkTarget);
+      const realLink = await canonicalizeWithMissingTail(resolvedLink, depth + 1);
+      return path.join(realLink, ...trailing);
+    }
+    return path.join(probe, ...trailing);
+  }
 }
 
 /**
@@ -96,11 +111,9 @@ export async function assertConfinedHostPath(rootDir: string, candidate: string,
 
 /**
  * Validates an orchestrator-supplied host destination path on `sync_out`.
- * On the plugin RPC path, the Paperclip host orchestrator confines workspace
- * and asset roots before invoking `environmentSyncOut`; here we additionally
- * reject NUL bytes, non-absolute paths, any `..` traversal segments, and any
- * pre-existing leaf symlink (plus enforce `allowedHostRoot` confinement when
- * supplied directly).
+ * Rejects NUL bytes, non-absolute paths, any `..` traversal segments, any
+ * pre-existing leaf symlink, and any symlinked ancestor directory inside the
+ * workspace/temp tree (plus enforces `allowedHostRoot` confinement when supplied).
  */
 async function validateSyncOutHostTarget(targetPath: string, allowedHostRoot?: string): Promise<string> {
   if (targetPath.includes("\0")) {
@@ -117,6 +130,23 @@ async function validateSyncOutHostTarget(targetPath: string, allowedHostRoot?: s
   if (existing?.isSymbolicLink()) {
     throw new Error(`Azure Foundry syncOut target host path cannot be a symbolic link: ${targetPath}`);
   }
+
+  // Reject symlinked ancestor directories even when called over plugin RPC without
+  // an explicit allowedHostRoot, stopping before top-level OS aliases (/tmp, /var, /private).
+  const rawTmpRoot = path.resolve(os.tmpdir());
+  const realTmpRoot = await fs.realpath(rawTmpRoot).catch(() => rawTmpRoot);
+  const systemRootAliases = new Set(["/", "/tmp", "/var", "/etc", "/private", rawTmpRoot, realTmpRoot]);
+  let dir = path.dirname(resolved);
+  while (true) {
+    const parent = path.dirname(dir);
+    if (parent === dir || systemRootAliases.has(dir)) break;
+    const dirStat = await fs.lstat(dir).catch(() => null);
+    if (dirStat?.isSymbolicLink()) {
+      throw new Error(`Azure Foundry syncOut target host ancestor cannot be a symbolic link: ${dir}`);
+    }
+    dir = parent;
+  }
+
   return resolved;
 }
 
@@ -141,7 +171,6 @@ function parseTarNumericField(field: Buffer): number | null {
   // Base-256 binary encoding (GNU/STAR extension when high bit 0x80 is set).
   if ((field[0]! & 0x80) !== 0) {
     if ((field[0]! & 0x40) !== 0) {
-      // Negative base-256 size/value is invalid for archive sizes/modes.
       return null;
     }
     let value = field[0]! & 0x3f;
@@ -212,7 +241,16 @@ function parsePaxRecords(payload: Buffer): Record<string, string> {
   return records;
 }
 
-async function readBoundedTarStreamFromDisk(archivePath: string, maxExtractedBytes: number): Promise<Buffer> {
+/**
+ * Stream-decompresses a gzipped archive to a temporary `.tar` file on disk while
+ * enforcing `maxExtractedBytes` chunk-by-chunk (`O(1)` memory, zero `Buffer.concat`).
+ * If the input file is already an uncompressed `.tar`, returns its path directly.
+ */
+async function materializeBoundedRawTarOnDisk(
+  archivePath: string,
+  scratchDir: string,
+  maxExtractedBytes: number,
+): Promise<{ rawTarPath: string; totalBytes: number }> {
   const stat = await fs.stat(archivePath);
   if (stat.size > maxExtractedBytes) {
     throw new Error(`Sandbox archive (${stat.size} bytes) exceeds maximum limit (${maxExtractedBytes} bytes).`);
@@ -227,15 +265,17 @@ async function readBoundedTarStreamFromDisk(archivePath: string, maxExtractedByt
   } finally {
     await headHandle.close();
   }
+
   const isGzip = bytesRead === 2 && magic[0] === 0x1f && magic[1] === 0x8b;
   if (!isGzip) {
-    return await fs.readFile(archivePath);
+    return { rawTarPath: archivePath, totalBytes: stat.size };
   }
 
-  return await new Promise<Buffer>((resolve, reject) => {
+  const rawTarPath = path.join(scratchDir, "decompressed.tar");
+  const totalBytes = await new Promise<number>((resolve, reject) => {
     const source = createReadStream(archivePath);
     const gunzip = zlib.createGunzip();
-    const chunks: Buffer[] = [];
+    const sink = createWriteStream(rawTarPath, { mode: 0o600, flags: "wx" });
     let total = 0;
     let settled = false;
 
@@ -244,27 +284,56 @@ async function readBoundedTarStreamFromDisk(archivePath: string, maxExtractedByt
       settled = true;
       source.destroy();
       gunzip.destroy();
+      sink.destroy();
       reject(err);
     };
 
     source.on("error", fail);
     gunzip.on("error", (err) => fail(new Error(`Invalid gzip tar archive: ${err.message}`)));
+    sink.on("error", fail);
+
     gunzip.on("data", (chunk: Buffer) => {
       total += chunk.byteLength;
       if (total > maxExtractedBytes) {
         fail(new Error(`Decompressed sandbox tar archive exceeds ${maxExtractedBytes}-byte limit.`));
         return;
       }
-      chunks.push(chunk);
+      if (!sink.write(chunk)) {
+        gunzip.pause();
+      }
+    });
+    sink.on("drain", () => {
+      gunzip.resume();
     });
     gunzip.on("end", () => {
+      sink.end();
+    });
+    sink.on("finish", () => {
       if (settled) return;
       settled = true;
-      resolve(Buffer.concat(chunks, total));
+      resolve(total);
     });
 
     source.pipe(gunzip);
   });
+
+  return { rawTarPath, totalBytes };
+}
+
+async function readExactFromFile(
+  handle: fs.FileHandle,
+  target: Buffer,
+  length: number,
+  position: number,
+): Promise<void> {
+  let readTotal = 0;
+  while (readTotal < length) {
+    const { bytesRead } = await handle.read(target, readTotal, length - readTotal, position + readTotal);
+    if (bytesRead === 0) {
+      throw new Error("Malformed sandbox tar archive: unexpected EOF.");
+    }
+    readTotal += bytesRead;
+  }
 }
 
 function verifyTransitiveArchiveSymlinks(
@@ -321,18 +390,12 @@ function verifyTransitiveArchiveSymlinks(
   }
 }
 
-/**
- * Validates every tar archive member header, PAX/GNU extended header, path, and
- * symlink target directly from the binary tar stream BEFORE extracting a
- * sandbox-produced archive on the host (SANDBOX-REQUIREMENTS.md Surface 1).
- *
- * Zero dependency on platform `tar -tv` human-readable column formatting, making
- * it 100% deterministic across Linux (GNU tar / busybox) and macOS (bsdtar) and
- * immune to ` -> ` delimiter spoofing in filenames.
- */
-export async function validateHostTarArchive(archivePath: string, destDir: string): Promise<void> {
-  const tarBytes = await readBoundedTarStreamFromDisk(archivePath, MAX_SYNC_EXTRACT_BYTES);
-  if (tarBytes.byteLength === 0 || tarBytes.byteLength % 512 !== 0) {
+async function validateRawTarFileOnDisk(
+  rawTarPath: string,
+  totalArchiveBytes: number,
+  destDir: string,
+): Promise<void> {
+  if (totalArchiveBytes === 0 || totalArchiveBytes % 512 !== 0) {
     throw new Error("Malformed sandbox tar archive: byte length is empty or not a 512-byte multiple.");
   }
 
@@ -344,186 +407,210 @@ export async function validateHostTarArchive(archivePath: string, destDir: strin
 
   const seenSymlinks = new Map<string, string>();
   const seenDirectories = new Set<string>();
+  const headerBuf = Buffer.alloc(512);
   let entryCount = 0;
   let totalPayloadBytes = 0;
   let offset = 0;
 
-  while (offset < tarBytes.byteLength) {
-    if (isZeroBlock(tarBytes, offset)) {
-      if (pendingPax !== null || pendingGnuPath !== null || pendingGnuLinkpath !== null) {
-        throw new Error("Malformed sandbox tar archive: dangling extended metadata header at EOF.");
-      }
-      break;
-    }
-
-    if (!verifyTarHeaderChecksum(tarBytes, offset)) {
-      throw new Error("Malformed sandbox tar archive: invalid USTAR header checksum.");
-    }
-
-    const rawName = readTarString(tarBytes, offset, 100);
-    const mode = parseTarNumericField(tarBytes.subarray(offset + 100, offset + 108));
-    const headerSize = parseTarNumericField(tarBytes.subarray(offset + 124, offset + 136));
-    if (mode === null || headerSize === null || headerSize < 0) {
-      throw new Error("Malformed sandbox tar archive: invalid numeric mode or size field.");
-    }
-
-    const typeByte = tarBytes[offset + 156]!;
-    const typeChar = typeByte === 0 ? "0" : String.fromCharCode(typeByte);
-    const rawLinkname = readTarString(tarBytes, offset + 157, 100);
-    const magic = readTarString(tarBytes, offset + 257, 6);
-    const rawPrefix = magic.startsWith("ustar") ? readTarString(tarBytes, offset + 345, 155) : "";
-
-    let effectiveSize = headerSize;
-    if (typeChar !== "x" && typeChar !== "g" && typeChar !== "L" && typeChar !== "K") {
-      const paxSizeStr = pendingPax?.size ?? globalPax.size;
-      if (paxSizeStr !== undefined) {
-        if (!/^\d+$/.test(paxSizeStr)) {
-          throw new Error("Malformed PAX size override in sandbox tar archive.");
+  const handle = await fs.open(rawTarPath, "r");
+  try {
+    while (offset < totalArchiveBytes) {
+      await readExactFromFile(handle, headerBuf, 512, offset);
+      if (isZeroBlock(headerBuf, 0)) {
+        if (pendingPax !== null || pendingGnuPath !== null || pendingGnuLinkpath !== null) {
+          throw new Error("Malformed sandbox tar archive: dangling extended metadata header at EOF.");
         }
-        const parsedPaxSize = Number.parseInt(paxSizeStr, 10);
-        if (!Number.isSafeInteger(parsedPaxSize) || parsedPaxSize < 0) {
-          throw new Error("Out-of-range PAX size override in sandbox tar archive.");
+        break;
+      }
+
+      if (!verifyTarHeaderChecksum(headerBuf, 0)) {
+        throw new Error("Malformed sandbox tar archive: invalid USTAR header checksum.");
+      }
+
+      const rawName = readTarString(headerBuf, 0, 100);
+      const mode = parseTarNumericField(headerBuf.subarray(100, 108));
+      const headerSize = parseTarNumericField(headerBuf.subarray(124, 136));
+      if (mode === null || headerSize === null || headerSize < 0) {
+        throw new Error("Malformed sandbox tar archive: invalid numeric mode or size field.");
+      }
+
+      const typeByte = headerBuf[156]!;
+      const typeChar = typeByte === 0 ? "0" : String.fromCharCode(typeByte);
+      const rawLinkname = readTarString(headerBuf, 157, 100);
+      const magic = readTarString(headerBuf, 257, 6);
+      const rawPrefix = magic.startsWith("ustar") ? readTarString(headerBuf, 345, 155) : "";
+
+      const isMetadataHeader =
+        typeChar === "x" || typeChar === "g" || typeChar === "L" || typeChar === "K";
+      let effectiveSize = headerSize;
+      if (!isMetadataHeader) {
+        const paxSizeStr = pendingPax?.size ?? globalPax.size;
+        if (paxSizeStr !== undefined) {
+          if (!/^\d+$/.test(paxSizeStr)) {
+            throw new Error("Malformed PAX size override in sandbox tar archive.");
+          }
+          const parsedPaxSize = Number.parseInt(paxSizeStr, 10);
+          if (!Number.isSafeInteger(parsedPaxSize) || parsedPaxSize < 0) {
+            throw new Error("Out-of-range PAX size override in sandbox tar archive.");
+          }
+          effectiveSize = parsedPaxSize;
         }
-        effectiveSize = parsedPaxSize;
       }
-    }
 
-    const dataStart = offset + 512;
-    const paddedSize = Math.ceil(effectiveSize / 512) * 512;
-    if (dataStart + paddedSize > tarBytes.byteLength) {
-      throw new Error("Malformed sandbox tar archive: member payload truncated.");
-    }
-    const payloadSlice = tarBytes.subarray(dataStart, dataStart + effectiveSize);
-    offset = dataStart + paddedSize;
-
-    // Extended metadata blocks
-    if (typeChar === "x") {
-      pendingPax = { ...(pendingPax ?? {}), ...parsePaxRecords(payloadSlice) };
-      continue;
-    }
-    if (typeChar === "g") {
-      Object.assign(globalPax, parsePaxRecords(payloadSlice));
-      continue;
-    }
-    if (typeChar === "L") {
-      const str = payloadSlice.toString("utf8").replace(/\0+$/, "");
-      if (str.includes("\0")) {
-        throw new Error("GNU LongName tar header contains embedded NUL byte.");
+      const dataStart = offset + 512;
+      const paddedSize = Math.ceil(effectiveSize / 512) * 512;
+      if (dataStart + paddedSize > totalArchiveBytes) {
+        throw new Error("Malformed sandbox tar archive: member payload truncated.");
       }
-      pendingGnuPath = str;
-      continue;
-    }
-    if (typeChar === "K") {
-      const str = payloadSlice.toString("utf8").replace(/\0+$/, "");
-      if (str.includes("\0")) {
-        throw new Error("GNU LongLink tar header contains embedded NUL byte.");
-      }
-      pendingGnuLinkpath = str;
-      continue;
-    }
+      offset = dataStart + paddedSize;
 
-    entryCount += 1;
-    if (entryCount > MAX_TAR_ENTRIES) {
-      throw new Error(`Sandbox tar archive exceeds maximum entry count (${MAX_TAR_ENTRIES}).`);
-    }
-
-    const ustarName = rawPrefix ? `${rawPrefix}/${rawName}` : rawName;
-    const entryPath = pendingPax?.path ?? pendingGnuPath ?? globalPax.path ?? ustarName;
-    const linkTarget = pendingPax?.linkpath ?? pendingGnuLinkpath ?? globalPax.linkpath ?? rawLinkname;
-
-    pendingPax = null;
-    pendingGnuPath = null;
-    pendingGnuLinkpath = null;
-
-    // Strict allowlist of entry types: regular file ('0'), directory ('5'), symlink ('2').
-    // Reject hardlinks ('1'), char/block devices ('3'/'4'), FIFOs ('6'), and unknown vendor types.
-    if (typeChar !== "0" && typeChar !== "5" && typeChar !== "2") {
-      throw new Error(`Refusing unsafe tar member type (${typeChar}) from sandbox archive.`);
-    }
-
-    // Reject setuid / setgid mode bits.
-    if ((mode & 0o6000) !== 0) {
-      throw new Error(`Refusing tar member with special setuid/setgid mode bits: ${entryPath}`);
-    }
-
-    totalPayloadBytes += effectiveSize;
-    if (totalPayloadBytes > MAX_SYNC_EXTRACT_BYTES) {
-      throw new Error(`Sandbox tar archive payload exceeds ${MAX_SYNC_EXTRACT_BYTES}-byte limit.`);
-    }
-
-    if (entryPath.includes("\0") || entryPath.includes("\\") || /^[A-Za-z]:/.test(entryPath)) {
-      throw new Error(`Sandbox archive member escapes destination: ${entryPath}`);
-    }
-
-    const trimmedSlashes = entryPath.replace(/\/+$/, "");
-    if (trimmedSlashes === "" || trimmedSlashes === "." || trimmedSlashes === "./") {
-      if (typeChar === "5") {
+      // Read small PAX/GNU extended metadata payloads; seek past regular file data in O(1) RAM!
+      if (isMetadataHeader) {
+        if (effectiveSize > MAX_TAR_METADATA_HEADER_BYTES) {
+          throw new Error(`Tar extended metadata header (${effectiveSize} bytes) exceeds 1 MiB limit.`);
+        }
+        const payloadBuf = Buffer.alloc(effectiveSize);
+        if (effectiveSize > 0) {
+          await readExactFromFile(handle, payloadBuf, effectiveSize, dataStart);
+        }
+        if (typeChar === "x") {
+          pendingPax = { ...(pendingPax ?? {}), ...parsePaxRecords(payloadBuf) };
+        } else if (typeChar === "g") {
+          Object.assign(globalPax, parsePaxRecords(payloadBuf));
+        } else if (typeChar === "L") {
+          const str = payloadBuf.toString("utf8").replace(/\0+$/, "");
+          if (str.includes("\0")) {
+            throw new Error("GNU LongName tar header contains embedded NUL byte.");
+          }
+          pendingGnuPath = str;
+        } else if (typeChar === "K") {
+          const str = payloadBuf.toString("utf8").replace(/\0+$/, "");
+          if (str.includes("\0")) {
+            throw new Error("GNU LongLink tar header contains embedded NUL byte.");
+          }
+          pendingGnuLinkpath = str;
+        }
         continue;
       }
-      throw new Error(`Sandbox archive non-directory member targets archive root: ${entryPath}`);
-    }
 
-    if (
-      entryPath.startsWith("/") ||
-      entryPath.split("/").includes("..")
-    ) {
-      throw new Error(`Sandbox archive member escapes destination: ${entryPath}`);
-    }
+      entryCount += 1;
+      if (entryCount > MAX_TAR_ENTRIES) {
+        throw new Error(`Sandbox tar archive exceeds maximum entry count (${MAX_TAR_ENTRIES}).`);
+      }
 
-    const cleanEntry = path.posix.normalize(trimmedSlashes);
-    if (
-      cleanEntry === "" ||
-      cleanEntry === "." ||
-      path.posix.isAbsolute(cleanEntry) ||
-      cleanEntry === ".." ||
-      cleanEntry.startsWith("../") ||
-      cleanEntry.includes("/../")
-    ) {
-      throw new Error(`Sandbox archive member escapes destination: ${entryPath}`);
-    }
+      const ustarName = rawPrefix ? `${rawPrefix}/${rawName}` : rawName;
+      const entryPath = pendingPax?.path ?? pendingGnuPath ?? globalPax.path ?? ustarName;
+      const linkTarget = pendingPax?.linkpath ?? pendingGnuLinkpath ?? globalPax.linkpath ?? rawLinkname;
 
-    const targetHostPath = path.resolve(resolvedDest, cleanEntry);
-    const rel = path.relative(resolvedDest, targetHostPath);
-    if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-      throw new Error(`Sandbox archive member escapes destination root: ${entryPath}`);
-    }
+      pendingPax = null;
+      pendingGnuPath = null;
+      pendingGnuLinkpath = null;
 
-    // Reject entries that traverse through a previously declared symlink directory in the archive.
-    const segments = cleanEntry.split("/");
-    let ancestor = "";
-    for (let i = 0; i < segments.length - 1; i += 1) {
-      ancestor = ancestor ? `${ancestor}/${segments[i]!}` : segments[i]!;
-      if (seenSymlinks.has(ancestor)) {
-        throw new Error(`Sandbox archive member traverses through symlink ${ancestor}: ${entryPath}`);
+      // Strict allowlist of entry types: regular file ('0'), directory ('5'), symlink ('2').
+      if (typeChar !== "0" && typeChar !== "5" && typeChar !== "2") {
+        throw new Error(`Refusing unsafe tar member type (${typeChar}) from sandbox archive.`);
       }
-      seenDirectories.add(ancestor);
-    }
 
-    if (typeChar === "5") {
-      if (seenSymlinks.has(cleanEntry)) {
-        throw new Error(`Sandbox archive directory collides with symlink: ${entryPath}`);
+      if ((mode & 0o6000) !== 0) {
+        throw new Error(`Refusing tar member with special setuid/setgid mode bits: ${entryPath}`);
       }
-      seenDirectories.add(cleanEntry);
-    } else if (typeChar === "2") {
-      if (seenDirectories.has(cleanEntry)) {
-        throw new Error(`Sandbox archive symlink collides with directory: ${entryPath}`);
+
+      totalPayloadBytes += effectiveSize;
+      if (totalPayloadBytes > MAX_SYNC_EXTRACT_BYTES) {
+        throw new Error(`Sandbox tar archive payload exceeds ${MAX_SYNC_EXTRACT_BYTES}-byte limit.`);
       }
-      if (!linkTarget || linkTarget.includes("\0") || linkTarget.includes("\\") || /^[A-Za-z]:/.test(linkTarget)) {
-        throw new Error(`Malformed or unsafe symlink tar member: ${entryPath} -> ${linkTarget}`);
+
+      if (entryPath.includes("\0") || entryPath.includes("\\") || /^[A-Za-z]:/.test(entryPath)) {
+        throw new Error(`Sandbox archive member escapes destination: ${entryPath}`);
       }
-      if (linkTarget.startsWith("/") || path.posix.isAbsolute(linkTarget) || path.isAbsolute(linkTarget)) {
-        throw new Error(`Sandbox archive symlink uses forbidden absolute target: ${entryPath} -> ${linkTarget}`);
+
+      const trimmedSlashes = entryPath.replace(/\/+$/, "");
+      if (trimmedSlashes === "" || trimmedSlashes === "." || trimmedSlashes === "./") {
+        if (typeChar === "5") {
+          continue;
+        }
+        throw new Error(`Sandbox archive non-directory member targets archive root: ${entryPath}`);
       }
-      const resolvedLinkTarget = path.resolve(path.dirname(targetHostPath), linkTarget);
-      const linkRel = path.relative(resolvedDest, resolvedLinkTarget);
-      if (linkRel === ".." || linkRel.startsWith(`..${path.sep}`) || path.isAbsolute(linkRel)) {
-        throw new Error(`Sandbox archive symlink escapes destination: ${entryPath} -> ${linkTarget}`);
+
+      if (entryPath.startsWith("/") || entryPath.split("/").includes("..")) {
+        throw new Error(`Sandbox archive member escapes destination: ${entryPath}`);
       }
-      seenSymlinks.set(cleanEntry, linkTarget);
+
+      const cleanEntry = path.posix.normalize(trimmedSlashes);
+      if (
+        cleanEntry === "" ||
+        cleanEntry === "." ||
+        path.posix.isAbsolute(cleanEntry) ||
+        cleanEntry === ".." ||
+        cleanEntry.startsWith("../") ||
+        cleanEntry.includes("/../")
+      ) {
+        throw new Error(`Sandbox archive member escapes destination: ${entryPath}`);
+      }
+
+      const targetHostPath = path.resolve(resolvedDest, cleanEntry);
+      const rel = path.relative(resolvedDest, targetHostPath);
+      if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+        throw new Error(`Sandbox archive member escapes destination root: ${entryPath}`);
+      }
+
+      const segments = cleanEntry.split("/");
+      let ancestor = "";
+      for (let i = 0; i < segments.length - 1; i += 1) {
+        ancestor = ancestor ? `${ancestor}/${segments[i]!}` : segments[i]!;
+        if (seenSymlinks.has(ancestor)) {
+          throw new Error(`Sandbox archive member traverses through symlink ${ancestor}: ${entryPath}`);
+        }
+        seenDirectories.add(ancestor);
+      }
+
+      if (typeChar === "5") {
+        if (seenSymlinks.has(cleanEntry)) {
+          throw new Error(`Sandbox archive directory collides with symlink: ${entryPath}`);
+        }
+        seenDirectories.add(cleanEntry);
+      } else if (typeChar === "2") {
+        if (seenDirectories.has(cleanEntry)) {
+          throw new Error(`Sandbox archive symlink collides with directory: ${entryPath}`);
+        }
+        if (!linkTarget || linkTarget.includes("\0") || linkTarget.includes("\\") || /^[A-Za-z]:/.test(linkTarget)) {
+          throw new Error(`Malformed or unsafe symlink tar member: ${entryPath} -> ${linkTarget}`);
+        }
+        if (linkTarget.startsWith("/") || path.posix.isAbsolute(linkTarget) || path.isAbsolute(linkTarget)) {
+          throw new Error(`Sandbox archive symlink uses forbidden absolute target: ${entryPath} -> ${linkTarget}`);
+        }
+        const resolvedLinkTarget = path.resolve(path.dirname(targetHostPath), linkTarget);
+        const linkRel = path.relative(resolvedDest, resolvedLinkTarget);
+        if (linkRel === ".." || linkRel.startsWith(`..${path.sep}`) || path.isAbsolute(linkRel)) {
+          throw new Error(`Sandbox archive symlink escapes destination: ${entryPath} -> ${linkTarget}`);
+        }
+        seenSymlinks.set(cleanEntry, linkTarget);
+      }
     }
+  } finally {
+    await handle.close();
   }
 
   verifyTransitiveArchiveSymlinks(seenSymlinks, resolvedDest);
+}
+
+/**
+ * Validates every tar archive member header, PAX/GNU extended header, path, and
+ * symlink target directly from the on-disk tar stream in O(1) (~4 KiB) memory
+ * BEFORE extracting a sandbox-produced archive on the host (SANDBOX-REQUIREMENTS.md Surface 1).
+ */
+export async function validateHostTarArchive(archivePath: string, destDir: string): Promise<void> {
+  const scratchDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-foundry-tarval-"));
+  try {
+    const { rawTarPath, totalBytes } = await materializeBoundedRawTarOnDisk(
+      archivePath,
+      scratchDir,
+      MAX_SYNC_EXTRACT_BYTES,
+    );
+    await validateRawTarFileOnDisk(rawTarPath, totalBytes, destDir);
+  } finally {
+    await fs.rm(scratchDir, { recursive: true, force: true }).catch(() => undefined);
+  }
 }
 
 async function promoteExtractedTreeToHost(srcDir: string, destDir: string, rootDestDir = destDir): Promise<void> {
@@ -576,7 +663,11 @@ async function promoteExtractedTreeToHost(srcDir: string, destDir: string, rootD
 }
 
 async function createHostTarballBuffer(mapping: PluginSyncFileMapping): Promise<Buffer> {
-  const entries = (await fs.readdir(mapping.sourcePath)).sort((a, b) => a.localeCompare(b));
+  // Never embed .paperclip-published inside the tarball itself; the Go launcher
+  // writes .paperclip-published only AFTER extraction and PostUploadCommands succeed.
+  const entries = (await fs.readdir(mapping.sourcePath))
+    .filter((entry) => entry !== PUBLISHED_DIGEST_FILE)
+    .sort((a, b) => a.localeCompare(b));
   if (entries.length === 0) {
     return await new Promise<Buffer>((resolve, reject) => {
       zlib.gzip(Buffer.alloc(1024), (err, out) => (err ? reject(err) : resolve(out)));
@@ -585,7 +676,10 @@ async function createHostTarballBuffer(mapping: PluginSyncFileMapping): Promise<
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-foundry-syncin-"));
   const archivePath = path.join(tmpDir, "bundle.tar.gz");
   try {
-    const excludeArgs = ["._*", ...(mapping.exclude ?? [])].flatMap((ex) => ["--exclude", ex]);
+    const excludeArgs = ["._*", PUBLISHED_DIGEST_FILE, ...(mapping.exclude ?? [])].flatMap((ex) => [
+      "--exclude",
+      ex,
+    ]);
     await execFileAsync(
       "tar",
       [
@@ -633,7 +727,6 @@ async function atomicWriteHostFile(destPath: string, data: Buffer, mode?: number
   const tmpPath = path.join(dir, `.paperclip-foundry-out-${randomUUID()}`);
   const fileMode = mode !== undefined ? mode & 0o777 : 0o600;
   try {
-    // Write with restrictive mode BEFORE bytes land (SANDBOX-REQUIREMENTS.md).
     const handle = await fs.open(tmpPath, "wx", fileMode);
     try {
       await handle.writeFile(data);
@@ -660,17 +753,19 @@ export async function performFoundrySyncIn(input: {
   for (const op of input.operations) {
     let filesTransferred = 0;
     let bytesTransferred = 0;
+    let commandsExecutedOnLastUpload = false;
+
+    for (const cmd of op.postUploadCommands ?? []) {
+      if (cmd.cwd) {
+        assertConfinedSandboxPath(input.sandboxRoot, cmd.cwd, "postUploadCommand cwd");
+      }
+    }
 
     for (let idx = 0; idx < op.files.length; idx += 1) {
       const mapping = op.files[idx]!;
       assertConfinedSandboxPath(input.sandboxRoot, mapping.targetPath, "syncIn target");
       const isLastMapping = idx === op.files.length - 1;
       const postUploadCommands = isLastMapping ? op.postUploadCommands : undefined;
-      for (const cmd of postUploadCommands ?? []) {
-        if (cmd.cwd) {
-          assertConfinedSandboxPath(input.sandboxRoot, cmd.cwd, "postUploadCommand cwd");
-        }
-      }
 
       if (mapping.kind === "file") {
         const stat = await fs.stat(mapping.sourcePath);
@@ -703,11 +798,15 @@ export async function performFoundrySyncIn(input: {
           },
           { timeoutMs: input.timeoutMs, includeRestoreHint: true },
         );
+        if (postUploadCommands?.length) {
+          commandsExecutedOnLastUpload = true;
+        }
         filesTransferred += resp.result?.filesTransferred ?? 1;
         bytesTransferred += resp.result?.bytesTransferred ?? data.byteLength;
       } else {
         // Check for .paperclip-published SHA-256 digest to enable 0ms skip on unchanged
-        // skill bundles, while still executing postUploadCommands on digest hits!
+        // skill bundles. Never attach postUploadCommands to the probe itself so multi-file
+        // operations always finish syncing every mapping before postUploadCommands run!
         const skillDigest = await readLocalSkillDigest(mapping.sourcePath);
         if (skillDigest) {
           const probeResp = await input.client.invoke<{
@@ -725,7 +824,6 @@ export async function performFoundrySyncIn(input: {
                 skillDigest,
                 digestProbe: true,
                 allowedRoot: input.sandboxRoot,
-                ...(postUploadCommands?.length ? { postUploadCommands } : {}),
               },
             },
             { timeoutMs: input.timeoutMs, includeRestoreHint: true },
@@ -755,21 +853,32 @@ export async function performFoundrySyncIn(input: {
           },
           { timeoutMs: input.timeoutMs, includeRestoreHint: true },
         );
+        if (postUploadCommands?.length) {
+          commandsExecutedOnLastUpload = true;
+        }
         filesTransferred += resp.result?.filesTransferred ?? 0;
         bytesTransferred += resp.result?.bytesTransferred ?? tarBuffer.byteLength;
       }
     }
 
-    // If an operation had postUploadCommands but zero files, run them explicitly.
-    if (op.files.length === 0 && op.postUploadCommands?.length) {
+    // Run postUploadCommands when op.files was empty OR when the final mapping skipped
+    // re-uploading via digest hit after all preceding mappings finished syncing.
+    if (!commandsExecutedOnLastUpload && op.postUploadCommands?.length) {
+      const lastMapping = op.files[op.files.length - 1];
+      const defaultCwd = lastMapping
+        ? lastMapping.kind === "directory"
+          ? lastMapping.targetPath
+          : path.posix.dirname(lastMapping.targetPath)
+        : input.sandboxRoot;
       for (const cmd of op.postUploadCommands) {
-        if (cmd.cwd) assertConfinedSandboxPath(input.sandboxRoot, cmd.cwd, "postUploadCommand cwd");
+        const cwd = cmd.cwd ?? defaultCwd;
+        assertConfinedSandboxPath(input.sandboxRoot, cwd, "postUploadCommand cwd");
         const execRes = await input.client.exec(
           input.sessionId,
           {
             command: "/bin/sh",
             args: ["-c", cmd.command],
-            cwd: cmd.cwd ?? input.sandboxRoot,
+            cwd,
             timeoutMs: cmd.timeoutMs ?? input.timeoutMs,
           },
           cmd.timeoutMs ?? input.timeoutMs,
@@ -856,12 +965,17 @@ export async function performFoundrySyncOut(input: {
         try {
           await fs.writeFile(archivePath, raw, { mode: 0o600 });
           await fs.mkdir(extractDir, { recursive: true });
-          // Boundary control: binary-parse and validate every archive member & symlink
-          // BEFORE extracting into a fresh empty directory, then promote with lstat checks!
-          await validateHostTarArchive(archivePath, extractDir);
+          // Stream-decompress once inside tmpDir, binary-validate every header in O(1) RAM,
+          // extract into fresh empty extractDir, and promote with lstat guards!
+          const { rawTarPath, totalBytes } = await materializeBoundedRawTarOnDisk(
+            archivePath,
+            tmpDir,
+            MAX_SYNC_EXTRACT_BYTES,
+          );
+          await validateRawTarFileOnDisk(rawTarPath, totalBytes, extractDir);
           await execFileAsync(
             "tar",
-            ["-xzf", archivePath, "-C", extractDir, "--no-same-owner", "--no-same-permissions"],
+            ["-xf", rawTarPath, "-C", extractDir, "--no-same-owner", "--no-same-permissions"],
             { maxBuffer: MAX_TAR_EXEC_BUFFER_BYTES },
           );
           await promoteExtractedTreeToHost(extractDir, hostTarget);

@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
-import type { AzureFoundryDriverConfig } from "./config.js";
+import {
+  ALLOWED_ENTRA_TOKEN_HOSTS,
+  isAllowedEntraTokenEndpoint,
+  type AzureFoundryDriverConfig,
+} from "./config.js";
 
 export const FOUNDRY_ENTRA_SCOPE = "https://ai.azure.com/.default";
 export const AZURE_STORAGE_ENTRA_SCOPE = "https://storage.azure.com/.default";
@@ -47,8 +51,15 @@ export class EntraTokenCache {
       );
     }
 
+    const customEndpoint = config.entraTokenEndpoint?.trim();
+    if (customEndpoint && !isAllowedEntraTokenEndpoint(customEndpoint)) {
+      throw new Error(
+        `Refusing non-Entra token endpoint "${customEndpoint}"; allowed hosts: ${[...ALLOWED_ENTRA_TOKEN_HOSTS].join(", ")}.`,
+      );
+    }
+
     const tokenUrl =
-      config.entraTokenEndpoint?.trim() ||
+      customEndpoint ||
       `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`;
 
     const key = createHash("sha256")

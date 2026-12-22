@@ -603,7 +603,7 @@ export function createFoundryClient(options: FoundryClientOptions) {
     },
     waitForSnapshotBeforeStop: async (
       sessionId: string,
-      maxWaitMs = Math.max(config.timeoutMs, 300_000),
+      maxWaitMs = config.timeoutMs,
     ): Promise<FoundrySnapshotWaitResult> => {
       const deadline = Date.now() + maxWaitMs;
       let lastState: string | undefined;
@@ -611,7 +611,7 @@ export function createFoundryClient(options: FoundryClientOptions) {
         const statusResp = await invoke<{ state?: string }>(
           sessionId,
           { op: "snapshot_status" },
-          { timeoutMs: 5_000 },
+          { timeoutMs: Math.min(5_000, Math.max(250, maxWaitMs)) },
         );
         const state = statusResp.result?.state;
         lastState = state;
@@ -623,7 +623,9 @@ export function createFoundryClient(options: FoundryClientOptions) {
             state,
           };
         }
-        await new Promise((resolve) => setTimeout(resolve, 250));
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(250, remaining)));
       }
       return {
         ok: false,

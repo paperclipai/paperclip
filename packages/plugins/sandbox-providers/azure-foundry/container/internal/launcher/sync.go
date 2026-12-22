@@ -254,6 +254,11 @@ func HandleSyncIn(ctx context.Context, homeDir string, executor *Executor, req S
 		if err != nil {
 			return SyncInResult{}, err
 		}
+		// Ensure an archive that embedded .paperclip-published never leaves the marker
+		// on disk before PostUploadCommands complete.
+		if skillDigest != "" || len(req.PostUploadCommands) > 0 {
+			_ = os.Remove(filepath.Join(targetPath, publishedDigestMarker))
+		}
 		filesTransferred = count
 		bytesTransferred = written
 

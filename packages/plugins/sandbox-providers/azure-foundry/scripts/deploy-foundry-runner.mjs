@@ -12,7 +12,7 @@
  *     [--build-mode acr|docker] \
  *     [--cpu 2] \
  *     [--memory 4Gi] \
- *     [--launcher-secret <secret>] \
+ *     [--launcher-secret <secret> | --launcher-secret-out <file>] \
  *     [--trust-foundry-headers false|true] \
  *     [--dry-run]
  *
@@ -24,6 +24,7 @@
 
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -40,6 +41,7 @@ export function parseDeployArgs(argv) {
     cpu: process.env.PAPERCLIP_FOUNDRY_CPU ?? "2",
     memory: process.env.PAPERCLIP_FOUNDRY_MEMORY ?? "4Gi",
     launcherSecret: process.env.PAPERCLIP_LAUNCHER_SECRET ?? "",
+    launcherSecretOut: "",
     generatedLauncherSecret: false,
     trustFoundryHeaders: process.env.PAPERCLIP_TRUST_FOUNDRY_HEADERS ?? "false",
     installAgentClis: process.env.INSTALL_AGENT_CLIS ?? "1",
@@ -82,6 +84,10 @@ export function parseDeployArgs(argv) {
         args.launcherSecret = next ?? "";
         i += 1;
         break;
+      case "--launcher-secret-out":
+        args.launcherSecretOut = next ?? "";
+        i += 1;
+        break;
       case "--trust-foundry-headers":
         args.trustFoundryHeaders = next ?? "false";
         i += 1;
@@ -112,11 +118,25 @@ export function parseDeployArgs(argv) {
     throw new Error(`Invalid --build-mode "${args.buildMode}"; expected "acr" or "docker".`);
   }
 
-  // Always provision a strong 256-bit launcher secret when omitted so deployed
-  // Hosted Agents never expose an unauthenticated :8088 endpoint by default.
+  // Ensure the deployed Hosted Agent and Paperclip environment always share a
+  // known launcher secret instead of generating an unrecoverable throwaway secret.
   if (!args.launcherSecret.trim()) {
-    args.launcherSecret = randomBytes(32).toString("hex");
-    args.generatedLauncherSecret = true;
+    if (args.dryRun) {
+      args.launcherSecret = "<REQUIRED_AT_DEPLOY>";
+    } else if (args.launcherSecretOut.trim()) {
+      const secret = randomBytes(32).toString("hex");
+      const outPath = path.resolve(args.launcherSecretOut.trim());
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, `${secret}\n`, { mode: 0o600, flag: "w" });
+      fs.chmodSync(outPath, 0o600);
+      args.launcherSecret = secret;
+      args.launcherSecretOut = outPath;
+      args.generatedLauncherSecret = true;
+    } else {
+      throw new Error(
+        "Missing launcher secret: pass --launcher-secret <secret> (or PAPERCLIP_LAUNCHER_SECRET), or pass --launcher-secret-out <file> to generate a 256-bit secret and save it for Paperclip's launcherSecret setting.",
+      );
+    }
   }
 
   return args;
@@ -206,7 +226,8 @@ Options:
   --build-mode acr|docker              Use 'az acr build' (remote linux/amd64, default) or local 'docker buildx'
   --cpu <cores>                        CPU allocation (default: 2)
   --memory <mem>                       Memory allocation (default: 4Gi)
-  --launcher-secret <secret>           PAPERCLIP_LAUNCHER_SECRET for /invocations verification (auto-generated if omitted)
+  --launcher-secret <secret>           PAPERCLIP_LAUNCHER_SECRET for /invocations verification
+  --launcher-secret-out <file>         Generate a 256-bit launcher secret and write it (mode 0600) to <file>
   --trust-foundry-headers true|false   Explicit opt-in for Foundry ingress header trust when no secret is used (default: false)
   --install-agent-clis 1|0             Bake Codex/Claude/ACPX/OpenCode CLIs into image (default: 1)
   --dry-run                            Print exact commands and redacted Foundry registration payload without executing`);
@@ -217,9 +238,9 @@ async function main() {
   const acrName = args.acr.replace(/\.azurecr\.io$/i, "");
   const { imageRef, definition } = buildHostedAgentVersionPayload(args);
 
-  if (args.generatedLauncherSecret && !args.dryRun) {
+  if (args.generatedLauncherSecret && args.launcherSecretOut && !args.dryRun) {
     console.log(
-      "[notice] Generated a fresh 256-bit PAPERCLIP_LAUNCHER_SECRET for this deployment (pass --launcher-secret or PAPERCLIP_LAUNCHER_SECRET to pin your own secret from a vault).",
+      `[notice] Generated a 256-bit PAPERCLIP_LAUNCHER_SECRET and saved it (mode 0600) to ${args.launcherSecretOut}. Paste its contents into Paperclip's Launcher Control Secret (launcherSecret) setting.`,
     );
   }
 

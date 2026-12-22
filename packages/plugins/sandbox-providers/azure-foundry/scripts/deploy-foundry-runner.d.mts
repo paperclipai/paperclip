@@ -7,6 +7,7 @@ export interface DeployFoundryRunnerArgs {
   cpu: string;
   memory: string;
   launcherSecret: string;
+  launcherSecretOut: string;
   generatedLauncherSecret: boolean;
   trustFoundryHeaders: string | boolean;
   installAgentClis: string;

@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"io"
 	"net"
 	"net/http"
@@ -198,6 +199,338 @@ func TestExecTimeoutKillsBackgroundProcessGroup(t *testing.T) {
 	}
 	if elapsed >= 1500*time.Millisecond {
 		t.Fatalf("expected process-group kill to return in <1.5s, took %v", elapsed)
+	}
+}
+
+func TestExecBackgroundChildHoldingStdoutReturnsCleanZero(t *testing.T) {
+	home := t.TempDir()
+	exec := NewExecutor(home)
+
+	start := time.Now()
+	res, err := exec.Run(context.Background(), ExecRequest{
+		Script:    "sleep 5 & echo started",
+		TimeoutMs: 10_000,
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("expected clean exit when background child holds stdout, got error: %v", err)
+	}
+	if res.TimedOut || res.ExitCode == nil || *res.ExitCode != 0 {
+		t.Fatalf("expected exitCode=0 timedOut=false, got %+v", res)
+	}
+	if res.Stdout != "started\n" {
+		t.Fatalf("expected stdout 'started\\n', got %q", res.Stdout)
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("expected WaitDelay to unblock within ~500ms, took %v", elapsed)
+	}
+}
+
+func TestSyncInEmbeddedPublishedMarkerRemovedWhenPostUploadFails(t *testing.T) {
+	home := t.TempDir()
+	srv := NewServer(Config{HomeDir: home, LauncherSecret: testLauncherSecret})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	digest := strings.Repeat("c", 64)
+	// Archive deliberately embeds .paperclip-published inside the tarball!
+	tarWithEmbeddedMarker := makeTestTarGz(t, map[string]string{
+		"SKILL.md":            "# Embedded Marker Test\n",
+		publishedDigestMarker: digest + "\n",
+	})
+
+	targetDir := filepath.Join(home, "workspaces", "skills", "embedded")
+	failBody, _ := json.Marshal(map[string]interface{}{
+		"op":            "sync_in",
+		"launcherToken": testLauncherSecret,
+		"payload": map[string]interface{}{
+			"targetPath":    targetDir,
+			"kind":          "directory",
+			"contentBase64": base64.StdEncoding.EncodeToString(tarWithEmbeddedMarker),
+			"skillDigest":   digest,
+			"postUploadCommands": []map[string]interface{}{
+				{"command": "exit 1"},
+			},
+		},
+	})
+	failResp, err := http.Post(ts.URL+"/invocations", "application/json", bytes.NewReader(failBody))
+	if err != nil {
+		t.Fatalf("post failing sync_in: %v", err)
+	}
+	failResp.Body.Close()
+	if failResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when postUploadCommand fails, got %d", failResp.StatusCode)
+	}
+	if _, statErr := os.Stat(filepath.Join(targetDir, publishedDigestMarker)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected embedded .paperclip-published to be removed when postUploadCommand fails")
+	}
+
+	// Retry must NOT skip extraction!
+	retryResp := postInvocation(t, ts.URL+"/invocations", map[string]interface{}{
+		"op":            "sync_in",
+		"launcherToken": testLauncherSecret,
+		"payload": map[string]interface{}{
+			"targetPath":    targetDir,
+			"kind":          "directory",
+			"contentBase64": base64.StdEncoding.EncodeToString(tarWithEmbeddedMarker),
+			"skillDigest":   digest,
+			"postUploadCommands": []map[string]interface{}{
+				{"command": "echo ok > ready.txt"},
+			},
+		},
+	})
+	retryRes := retryResp["result"].(map[string]interface{})
+	if retryRes["skipped"].(bool) {
+		t.Fatalf("expected retry after failed postUploadCommand NOT to skip, got %+v", retryRes)
+	}
+	if _, statErr := os.Stat(filepath.Join(targetDir, publishedDigestMarker)); statErr != nil {
+		t.Fatalf("expected .paperclip-published to exist after retry succeeded: %v", statErr)
+	}
+}
+
+func TestSnapshotRestoresExternalVenvSymlinkAndBlocksSymlinkedAncestorTraversal(t *testing.T) {
+	// (a) Legitimate $HOME/.venv/bin/python3 -> /usr/bin/python3 snapshots and restores cleanly.
+	var blobMu sync.Mutex
+	blobs := make(map[string][]byte)
+	blobServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		switch r.Method {
+		case http.MethodPut:
+			data, _ := io.ReadAll(r.Body)
+			blobMu.Lock()
+			blobs[key] = data
+			blobMu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			blobMu.Lock()
+			data, ok := blobs[key]
+			blobMu.Unlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		case http.MethodDelete:
+			blobMu.Lock()
+			delete(blobs, key)
+			blobMu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	}))
+	defer blobServer.Close()
+
+	homeSrc := t.TempDir()
+	venvBin := filepath.Join(homeSrc, ".venv", "bin")
+	if err := os.MkdirAll(venvBin, 0o755); err != nil {
+		t.Fatalf("mkdir venv: %v", err)
+	}
+	if err := os.Symlink("/usr/bin/python3", filepath.Join(venvBin, "python3")); err != nil {
+		t.Fatalf("symlink python3: %v", err)
+	}
+
+	snapSrc := NewSnapshotter(homeSrc)
+	if _, err := snapSrc.TriggerAsync(SnapshotRequest{
+		SessionID:        "pc-agent-venv",
+		BlobContainerURL: blobServer.URL + "/snapshots",
+	}); err != nil {
+		t.Fatalf("TriggerAsync: %v", err)
+	}
+	snapSrc.WaitInFlight(10 * time.Second)
+	if st := snapSrc.Status(); st == nil || st.State != "completed" {
+		t.Fatalf("expected completed snapshot, got %+v", st)
+	}
+
+	homeRestored := t.TempDir()
+	snapRestore := NewSnapshotter(homeRestored)
+	hydRes, err := snapRestore.EnsureHydrated(context.Background(), &RestoreRequest{
+		SessionID:        "pc-agent-venv",
+		BlobContainerURL: blobServer.URL + "/snapshots",
+	})
+	if err != nil {
+		t.Fatalf("EnsureHydrated failed on .venv symlink: %v", err)
+	}
+	if hydRes.Source != "blob_restored" {
+		t.Fatalf("expected blob_restored, got %+v", hydRes)
+	}
+	gotLink, err := os.Readlink(filepath.Join(homeRestored, ".venv", "bin", "python3"))
+	if err != nil || gotLink != "/usr/bin/python3" {
+		t.Fatalf("expected restored symlink -> /usr/bin/python3, got %q (err=%v)", gotLink, err)
+	}
+
+	// (b) Malicious archive containing evil_dir -> <outside> followed by evil_dir/pwn.txt
+	// MUST be rejected by ensureSafeRestoreAncestors without touching <outside>!
+	outsideDir := t.TempDir()
+	var evilTar bytes.Buffer
+	tw := tar.NewWriter(&evilTar)
+	_ = tw.WriteHeader(&tar.Header{
+		Name:     "evil_dir",
+		Typeflag: tar.TypeSymlink,
+		Linkname: outsideDir,
+		Mode:     0o777,
+	})
+	payload := []byte("pwned")
+	_ = tw.WriteHeader(&tar.Header{
+		Name:     "evil_dir/pwn.txt",
+		Typeflag: tar.TypeReg,
+		Mode:     0o644,
+		Size:     int64(len(payload)),
+	})
+	_, _ = tw.Write(payload)
+	_ = tw.Close()
+
+	victimHome := t.TempDir()
+	err = extractHomeTar(bytes.NewReader(evilTar.Bytes()), victimHome)
+	if err == nil || !strings.Contains(err.Error(), "symlinked or non-directory ancestor") {
+		t.Fatalf("expected symlinked ancestor rejection, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(outsideDir, "pwn.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("outside directory was touched by malicious tar restore!")
+	}
+}
+
+func TestSnapshotDeduplicatesUnchangedHomeDeletesSupersededArchiveAndStreamsBlockList(t *testing.T) {
+	var blobMu sync.Mutex
+	blobs := make(map[string][]byte)
+	stagedBlocks := make(map[string]map[string][]byte)
+	var archivePuts int
+	var deletedKeys []string
+	var blockListCommits int
+
+	type xmlBlockList struct {
+		Latest []string `xml:"Latest"`
+	}
+
+	blobServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		comp := r.URL.Query().Get("comp")
+		switch r.Method {
+		case http.MethodPut:
+			data, _ := io.ReadAll(r.Body)
+			blobMu.Lock()
+			switch comp {
+			case "block":
+				blockID := r.URL.Query().Get("blockid")
+				if stagedBlocks[key] == nil {
+					stagedBlocks[key] = make(map[string][]byte)
+				}
+				stagedBlocks[key][blockID] = data
+			case "blocklist":
+				var bl xmlBlockList
+				if err := xml.Unmarshal(data, &bl); err != nil {
+					blobMu.Unlock()
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				var assembled bytes.Buffer
+				for _, id := range bl.Latest {
+					assembled.Write(stagedBlocks[key][id])
+				}
+				blobs[key] = assembled.Bytes()
+				archivePuts++
+				blockListCommits++
+			default:
+				blobs[key] = data
+				if strings.Contains(key, "/home-") {
+					archivePuts++
+				}
+			}
+			blobMu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			blobMu.Lock()
+			data, ok := blobs[key]
+			blobMu.Unlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		case http.MethodDelete:
+			blobMu.Lock()
+			deletedKeys = append(deletedKeys, key)
+			delete(blobs, key)
+			blobMu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	}))
+	defer blobServer.Close()
+
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "state.txt"), []byte("v1"), 0o644); err != nil {
+		t.Fatalf("write state.txt: %v", err)
+	}
+
+	snap := NewSnapshotter(home)
+	// Force multi-block Put Block + Put Block List streaming for archives > 64 bytes!
+	snap.singlePutBlobLimitBytes = 64
+	snap.blockBlobChunkBytes = 48
+
+	req := SnapshotRequest{
+		SessionID:        "pc-agent-gc",
+		BlobContainerURL: blobServer.URL + "/snapshots",
+	}
+
+	// 1. First snapshot uploads archive 1 via chunked blocklist.
+	if _, err := snap.TriggerAsync(req); err != nil {
+		t.Fatalf("TriggerAsync 1: %v", err)
+	}
+	snap.WaitInFlight(10 * time.Second)
+	firstKey := snap.Status().Manifest.ArchiveKey
+
+	blobMu.Lock()
+	if archivePuts != 1 || blockListCommits != 1 {
+		blobMu.Unlock()
+		t.Fatalf("expected 1 blocklist archive upload, got archivePuts=%d blockListCommits=%d", archivePuts, blockListCommits)
+	}
+	blobMu.Unlock()
+
+	// 2. Second snapshot with UNCHANGED $HOME skips uploading a duplicate archive!
+	if _, err := snap.TriggerAsync(req); err != nil {
+		t.Fatalf("TriggerAsync 2: %v", err)
+	}
+	snap.WaitInFlight(10 * time.Second)
+	blobMu.Lock()
+	putsAfterUnchanged := archivePuts
+	blobMu.Unlock()
+	if putsAfterUnchanged != 1 {
+		t.Fatalf("expected unchanged $HOME snapshot to skip duplicate upload, got archivePuts=%d", putsAfterUnchanged)
+	}
+	if snap.Status().Manifest.ArchiveKey != firstKey {
+		t.Fatalf("expected unchanged manifest archiveKey %q, got %q", firstKey, snap.Status().Manifest.ArchiveKey)
+	}
+
+	// 3. Modify $HOME -> uploads new unique archiveKey 2, commits manifest, and DELETEs superseded archiveKey 1!
+	if err := os.WriteFile(filepath.Join(home, "state.txt"), []byte("v2-updated-content"), 0o644); err != nil {
+		t.Fatalf("update state.txt: %v", err)
+	}
+	if _, err := snap.TriggerAsync(req); err != nil {
+		t.Fatalf("TriggerAsync 3: %v", err)
+	}
+	snap.WaitInFlight(10 * time.Second)
+	secondKey := snap.Status().Manifest.ArchiveKey
+	if secondKey == firstKey {
+		t.Fatalf("expected distinct archive key after $HOME mutation, both were %q", secondKey)
+	}
+
+	blobMu.Lock()
+	defer blobMu.Unlock()
+	if archivePuts != 2 {
+		t.Fatalf("expected 2 total archive uploads, got %d", archivePuts)
+	}
+	if len(deletedKeys) != 1 || deletedKeys[0] != "snapshots/"+firstKey {
+		t.Fatalf("expected DELETE of superseded key %q, got %+v", "snapshots/"+firstKey, deletedKeys)
+	}
+	if _, stillThere := blobs["snapshots/"+firstKey]; stillThere {
+		t.Fatalf("expected superseded archive %q to be deleted from blob store", firstKey)
+	}
+	if _, currentThere := blobs["snapshots/"+secondKey]; !currentThere {
+		t.Fatalf("expected new archive %q to exist in blob store", secondKey)
 	}
 }
 
