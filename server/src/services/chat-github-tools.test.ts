@@ -54,6 +54,22 @@ describe("GitHub review tool contract", () => {
     expect(submit.description).toContain("complete: true");
     expect(submit.description).toContain("coverage.omittedPaths must be empty");
   });
+  it("accepts both 40-character SHA-1 and 64-character SHA-256 commit IDs", () => {
+    const sha1 = "a".repeat(40);
+    const sha256 = "b".repeat(64);
+    for (const toolName of ["begin_review", "submit_review", "publish_artifact", "formal_review"] as const) {
+      const tool = GITHUB_BOT_TOOLS.find(entry => entry.name === toolName)!;
+      const schema = tool.schema.properties!.reviewedCommit as { pattern: string };
+      const pattern = new RegExp(schema.pattern);
+      expect(pattern.test(sha1), `${toolName} should accept SHA-1`).toBe(true);
+      expect(pattern.test(sha256), `${toolName} should accept SHA-256`).toBe(true);
+      expect(pattern.test(sha256.toUpperCase()), `${toolName} should accept uppercase SHA-256`).toBe(true);
+      expect(pattern.test("c".repeat(39)), `${toolName} should reject 39 chars`).toBe(false);
+      expect(pattern.test("c".repeat(52)), `${toolName} should reject 52 chars`).toBe(false);
+      expect(pattern.test("c".repeat(65)), `${toolName} should reject 65 chars`).toBe(false);
+      expect(pattern.test("g".repeat(64)), `${toolName} should reject non-hex SHA-256`).toBe(false);
+    }
+  });
 });
 
 const support = await getEmbeddedPostgresTestSupport();

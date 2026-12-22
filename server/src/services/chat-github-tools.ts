@@ -86,7 +86,7 @@ export const GITHUB_BOT_TOOLS = [
       commitOid: {
         type: "string",
         description:
-          'Optional commit filter when listing artifacts: a 40-character commit SHA, "current", or "all".',
+          'Optional commit filter when listing artifacts: a 40- or 64-character commit SHA, "current", or "all".',
       },
       page: { type: "integer", minimum: 1, maximum: 100 },
     }),
@@ -114,7 +114,7 @@ export const GITHUB_BOT_TOOLS = [
           description:
             "UUID of a UTF-8 Markdown or HTML attachment uploaded to this Paperclip task. Mutually exclusive with body.",
         },
-        reviewedCommit: { type: "string", pattern: "^[a-fA-F0-9]{40}$" },
+        reviewedCommit: { type: "string", pattern: "^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$" },
         idempotencyKey: { ...text, maxLength: 160 },
       },
       ["name", "format", "reviewedCommit", "idempotencyKey"],
@@ -149,7 +149,7 @@ export const GITHUB_BOT_TOOLS = [
       "Start or resume this run's assessment of an exact PR head and mark its Paperclip Review check pending. Call only when the authorized request is to review/re-review the PR, before analysis. Do not call for ordinary discussion or a standalone permission check. Metadata/file reads never change the rating.",
     risk: "write",
     schema: objectSchema(
-      { reviewedCommit: { type: "string", pattern: "^[a-fA-F0-9]{40}$" } },
+      { reviewedCommit: { type: "string", pattern: "^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$" } },
       ["reviewedCommit"],
     ),
   },
@@ -175,7 +175,7 @@ export const GITHUB_BOT_TOOLS = [
     schema: objectSchema(
       {
         event: { enum: ["APPROVE", "REQUEST_CHANGES"] },
-        reviewedCommit: { type: "string", pattern: "^[a-fA-F0-9]{40}$" },
+        reviewedCommit: { type: "string", pattern: "^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$" },
         body: { ...text, maxLength: 24000 },
         idempotencyKey: { ...text, maxLength: 160 },
       },
