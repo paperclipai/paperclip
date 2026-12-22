@@ -9238,6 +9238,25 @@ export function issueRoutes(
             };
         recentCommentsByIssue.set(issue.id, redactForIssueInBatch(issue.id, payload));
       }
+      if (req.actor.type === "agent") {
+        const flatEntries: Array<{ issueId: string; count: number }> = [];
+        const flatFacts: Array<Awaited<ReturnType<typeof activitySvc.inputFactsForIssue>>[number]> = [];
+        for (const issue of readableIssues) {
+          const facts = inputFactsByIssue.get(issue.id) ?? [];
+          flatEntries.push({ issueId: issue.id, count: facts.length });
+          for (const fact of facts) flatFacts.push(fact);
+        }
+        if (flatFacts.length > 0) {
+          const redactedFacts = await redactQuarantinedActivityRowsForAgent(db, req.actor, companyId, flatFacts);
+          if (redactedFacts !== flatFacts) {
+            let offset = 0;
+            for (const { issueId, count } of flatEntries) {
+              inputFactsByIssue.set(issueId, redactedFacts.slice(offset, offset + count));
+              offset += count;
+            }
+          }
+        }
+      }
       return { recentCommentsByIssue, inputFactsByIssue };
     };
 
@@ -9512,9 +9531,14 @@ export function issueRoutes(
             latestCommentId: window.latestCommentId,
             hasMore: window.hasMore,
           };
+      const rawInputFacts = inputFactsByIssue.get(issue.id) ?? [];
+      const commentInputFacts =
+        req.actor.type === "agent"
+          ? await redactQuarantinedActivityRowsForAgent(db, req.actor, issue.companyId, rawInputFacts)
+          : rawInputFacts;
       return {
         recentComments: redactForIssue(issue.id, payload),
-        commentInputFacts: inputFactsByIssue.get(issue.id) ?? [],
+        commentInputFacts,
       };
     };
     const readSingleRecentActivity = async () => {
@@ -9590,16 +9614,10 @@ export function issueRoutes(
           comments: recentCommentsAndFacts.recentComments.comments.map(sanitizeQuarantinedCommentForHigherTrust),
         }
       : recentCommentsAndFacts.recentComments;
-    const visibleCommentInputFacts = await redactQuarantinedActivityRowsForAgent(
-      db,
-      req.actor,
-      issue.companyId,
-      recentCommentsAndFacts.commentInputFacts,
-    );
     return {
       issue: issueCore,
       recentComments: visibleRecentComments,
-      commentInputFacts: visibleCommentInputFacts,
+      commentInputFacts: recentCommentsAndFacts.commentInputFacts,
       recentActivity,
       recentRuns,
       interactions: interactions.map(presentReviewQuestion),

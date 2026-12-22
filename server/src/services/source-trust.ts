@@ -513,7 +513,7 @@ export async function redactQuarantinedActivityRowsForAgent<
   if (quarantinedCommentsById.size === 0 && quarantinedDocumentsById.size === 0) return rows;
 
   const actorAgentId = actor.agentId ?? null;
-  const actorRunId = actor.runId ?? null;
+  const runId = actor.runId ?? null;
   const allProjectIds = new Set<string | null>([
     ...quarantinedCommentsById.values(),
     ...quarantinedDocumentsById.values(),
@@ -529,7 +529,7 @@ export async function redactQuarantinedActivityRowsForAgent<
           .where(and(eq(agents.id, actorAgentId), eq(agents.companyId, companyId)))
           .then((result) => result[0] ?? null)
       : Promise.resolve(null),
-    actorRunId
+    runId
       ? db
           .select({
             companyId: heartbeatRuns.companyId,
@@ -537,7 +537,7 @@ export async function redactQuarantinedActivityRowsForAgent<
             contextSnapshot: heartbeatRuns.contextSnapshot,
           })
           .from(heartbeatRuns)
-          .where(and(eq(heartbeatRuns.id, actorRunId), eq(heartbeatRuns.companyId, companyId)))
+          .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)))
           .then((result) => result[0] ?? null)
       : Promise.resolve(null),
     distinctProjectIds.length > 0
@@ -551,7 +551,7 @@ export async function redactQuarantinedActivityRowsForAgent<
           .where(and(eq(projects.companyId, companyId), inUuidArray(projects.id, distinctProjectIds)))
       : Promise.resolve([]),
   ]);
-  const runVerified = !actorRunId || (runRow !== null && runRow.agentId === actorAgentId);
+  const runVerified = !runId || (runRow !== null && runRow.agentId === actorAgentId);
   const runSnapshot = readObject(runRow?.contextSnapshot);
   const runExecutionPolicy = readObject(runSnapshot?.executionPolicy);
   const projectsById = new Map(projectRows.map((project) => [project.id, project]));
