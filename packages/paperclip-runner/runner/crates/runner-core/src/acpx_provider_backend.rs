@@ -22,7 +22,7 @@ use crate::acpx_provider_session::{
     AcpxProviderSessionIdentity, AcpxSessionOpenFrameParams, AcpxTurnControlCapabilities,
     PiThinkingLevel,
 };
-use crate::acpx_sidecar_transport::AcpxSidecarTransportConfig;
+use crate::acpx_sidecar_transport::{AcpxSidecarTransport, AcpxSidecarTransportConfig};
 use crate::acpx_turn_dispatch::{read_turn_dispatch_journal, TurnDispatchEvidence};
 #[cfg(test)]
 use crate::durable::QualifiedLaunchArtifact;
@@ -1091,11 +1091,18 @@ fn attested_pending_runtime_requests(
         .collect()
 }
 
+struct PrefetchedSidecar {
+    agent: String,
+    launch_profile_digest: String,
+    transport: AcpxSidecarTransport,
+}
+
 pub struct AcpxCommandExecutor {
     state_dir: PathBuf,
     context: AcpxEventProjectionContext,
     state: Option<AcpxDurableState>,
     session: Option<AcpxProviderSession>,
+    prefetched_sidecar: Option<PrefetchedSidecar>,
     restore_checked: bool,
     restore_error: Option<DurableRunnerError>,
     persistence_error: Option<DurableRunnerError>,
@@ -1151,6 +1158,7 @@ impl AcpxCommandExecutor {
             },
             state: None,
             session: None,
+            prefetched_sidecar: None,
             restore_checked: false,
             recovery_pending_effects: None,
             parked_relaunch: false,
@@ -1665,26 +1673,75 @@ impl AcpxCommandExecutor {
         Ok(true)
     }
 
-    fn start_session(&self, recovering: bool) -> Result<AcpxProviderSession, DurableRunnerError> {
+    fn discard_prefetched_sidecar(&mut self) {
+        if let Some(mut prefetched) = self.prefetched_sidecar.take() {
+            let _ = prefetched.transport.shutdown();
+        }
+    }
+
+    fn take_prefetched_sidecar(
+        &mut self,
+        agent: &str,
+        launch_profile_digest: &str,
+        recovering: bool,
+    ) -> Option<AcpxSidecarTransport> {
+        let mut prefetched = self.prefetched_sidecar.take()?;
+        if !recovering
+            && prefetched.agent == agent
+            && prefetched.launch_profile_digest == launch_profile_digest
+        {
+            return Some(prefetched.transport);
+        }
+        let _ = prefetched.transport.shutdown();
+        None
+    }
+
+    fn start_session(
+        &mut self,
+        recovering: bool,
+    ) -> Result<AcpxProviderSession, DurableRunnerError> {
+        let (agent, launch_profile_digest) = {
+            let state = self.state.as_ref().ok_or_else(|| {
+                DurableRunnerError::invalid("ACPX provider has not been prepared")
+            })?;
+            (
+                state.descriptor.agent.clone(),
+                state.launch_profile_digest.clone(),
+            )
+        };
+        let prefetched = self.take_prefetched_sidecar(&agent, &launch_profile_digest, recovering);
         let state = self
             .state
             .as_ref()
             .ok_or_else(|| DurableRunnerError::invalid("ACPX provider has not been prepared"))?;
-        self.start_session_from(state, recovering)
+        self.start_session_from(state, recovering, prefetched)
     }
 
     fn start_session_from(
         &self,
         state: &AcpxDurableState,
         recovering: bool,
+        mut prefetched: Option<AcpxSidecarTransport>,
     ) -> Result<AcpxProviderSession, DurableRunnerError> {
         let expected = recovering.then(|| state.identity.clone()).flatten();
-        let config = state.descriptor.session_config(
+        let config = match state.descriptor.session_config(
             state.tool_set.clone(),
             expected,
             self.launch_profile.as_ref(),
-        )?;
-        let mut session = AcpxProviderSession::start(&config).map_err(|error| {
+        ) {
+            Ok(config) => config,
+            Err(error) => {
+                if let Some(mut transport) = prefetched.take() {
+                    let _ = transport.shutdown();
+                }
+                return Err(error);
+            }
+        };
+        let started = match prefetched {
+            Some(transport) => AcpxProviderSession::start_with_transport(&config, transport),
+            None => AcpxProviderSession::start(&config),
+        };
+        let mut session = started.map_err(|error| {
             let incompatible = recovering && saved_state_reload_refused(&error);
             let failure =
                 DurableRunnerError::invalid(format!("failed to start ACPX provider: {error}"))
@@ -1865,12 +1922,38 @@ impl AcpxCommandExecutor {
                 ));
             }
         } else {
+            let prefetch_agent = descriptor.agent.clone();
+            let prefetch_transport_config =
+                if self.session.is_none() && self.prefetched_sidecar.is_none() {
+                    descriptor
+                        .verified_transport(self.launch_profile.as_ref())
+                        .ok()
+                } else {
+                    None
+                };
             self.state = Some(AcpxDurableState::new(
                 descriptor,
                 tool_set,
-                launch_profile_digest,
+                launch_profile_digest.clone(),
             ));
-            self.save_state()?;
+            // Overlap non-blocking Node.js sidecar cold boot with durable state
+            // persistence and the run.prepare reply round-trip. Any prefetch
+            // failure stays silent so session.open surfaces canonical errors.
+            if let Some(transport_config) = prefetch_transport_config {
+                if let Ok(transport) =
+                    AcpxSidecarTransport::start_for_agent(&transport_config, &prefetch_agent)
+                {
+                    self.prefetched_sidecar = Some(PrefetchedSidecar {
+                        agent: prefetch_agent,
+                        launch_profile_digest,
+                        transport,
+                    });
+                }
+            }
+            if let Err(error) = self.save_state() {
+                self.discard_prefetched_sidecar();
+                return Err(error);
+            }
         }
         Ok(CommandExecution::result(json!({
             "status": "prepared",
@@ -1880,6 +1963,7 @@ impl AcpxCommandExecutor {
     }
 
     fn attach_run(&mut self, payload: &Value) -> Result<(), DurableRunnerError> {
+        self.discard_prefetched_sidecar();
         if self
             .candidate_admission()
             .is_some_and(|admission| admission.agent == "antigravity")
@@ -2109,7 +2193,7 @@ impl AcpxCommandExecutor {
             state.turn_end_restart_failed_run = None;
         }
         let saved = if self.parked_relaunch {
-            let session = self.start_session_from(&state, true)?;
+            let session = self.start_session_from(&state, true, None)?;
             self.commit_staged_state(state)?;
             self.session = Some(session);
             Ok(())
@@ -2979,6 +3063,7 @@ impl AcpxCommandExecutor {
     }
 
     fn close_session(&mut self, reason: &str) -> Result<CommandExecution, DurableRunnerError> {
+        self.discard_prefetched_sidecar();
         if let Some(session) = self.session.as_mut() {
             session.shutdown(reason).map_err(|error| {
                 DurableRunnerError::invalid(format!("failed to stop ACPX provider: {error}"))
@@ -3009,6 +3094,7 @@ impl AcpxCommandExecutor {
     }
 
     fn suspend(&mut self) -> Result<CommandExecution, DurableRunnerError> {
+        self.discard_prefetched_sidecar();
         if self
             .candidate_admission()
             .is_some_and(|admission| admission.agent == "antigravity")
@@ -3387,6 +3473,12 @@ fn goal_terminal_disposition<'a>(
         Some("paused" | "limited" | "usage_limited" | "budget_limited") => "yielded",
         Some("complete") => "done",
         _ => semantic_disposition.unwrap_or(if succeeded { "done" } else { "needs_review" }),
+    }
+}
+
+impl Drop for AcpxCommandExecutor {
+    fn drop(&mut self) {
+        self.discard_prefetched_sidecar();
     }
 }
 

@@ -911,3 +911,142 @@ fn a_lost_cancellation_reply_still_settles_the_turn_and_suspends_the_runner() {
     assert_eq!(suspended.result["status"], "completed");
     executor.shutdown().unwrap();
 }
+
+#[test]
+fn prepare_prespawns_sidecar_reused_by_cold_session_open_and_retires_on_close() {
+    let fixture =
+        Fixture(std::env::temp_dir().join(format!("acpx-prespawn-{}", uuid::Uuid::new_v4())));
+    fs::create_dir_all(&fixture.0).unwrap();
+    fs::set_permissions(&fixture.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let real_sidecar = fixture.0.join("fake-sidecar-bin");
+    fs::copy(env!("CARGO_BIN_EXE_fake-acpx-sidecar"), &real_sidecar).unwrap();
+    fs::set_permissions(&real_sidecar, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let spawn_log = fixture.0.join("spawns.log");
+    let wrapper = fixture.0.join("sidecar-wrapper");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho \"$$\" >> \"{}\"\nexec \"{}\" \"$@\"\n",
+            spawn_log.display(),
+            real_sidecar.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let wrapper_sha = format!("sha256:{:x}", Sha256::digest(fs::read(&wrapper).unwrap()));
+    let args = vec![
+        "--mode".to_owned(),
+        "suspend".to_owned(),
+        "--profile-digest".to_owned(),
+        PROFILE_DIGEST.to_owned(),
+    ];
+    let make_config = |state_dir: PathBuf, run_id: &str| DurableRunnerConfig {
+        connect_url: "ws://127.0.0.1/runner".to_owned(),
+        ca_bundle_path: None,
+        state_dir,
+        runner_instance_id: "runner-1".to_owned(),
+        environment_lease_id: "lease-1".to_owned(),
+        run_id: run_id.to_owned(),
+        normalized_session_id: "session-1".to_owned(),
+        turn_id: "turn-1".to_owned(),
+        item_id: "item-1".to_owned(),
+        runner_version: "0.0.0".to_owned(),
+        runner_digest: format!("sha256:{}", "a".repeat(64)),
+        acpx_launch_profile: Some(AcpxLaunchProfile {
+            command: wrapper.clone(),
+            args: args.clone(),
+            artifacts: vec![QualifiedLaunchArtifact {
+                path: wrapper.clone(),
+                sha256: wrapper_sha.clone(),
+            }],
+            authority_digest: format!("sha256:{}", "d".repeat(64)),
+            candidate_admission: None,
+        }),
+        opencode_launch_profile: None,
+        cursor_cloud_launch_profile: None,
+        max_outbox_bytes: 1024 * 1024,
+        p0_reserve_bytes: 64 * 1024,
+        max_frame_bytes: 1024 * 1024,
+        reconnect_delay: Duration::from_millis(1),
+        reconnect_grace: None,
+        max_runtime: Duration::from_secs(30),
+        turn_scoped: false,
+        controller_silence: paperclip_runner_core::durable::DEFAULT_CONTROLLER_SILENCE,
+    };
+    let make_descriptor = |runtime_dir: &PathBuf, run_id: &str| {
+        json!({
+            "kind": "acpx", "provider": "acpx", "driver": "acpx_runtime",
+            "providerVersion": "0.22.0", "agent": "codex", "model": "gpt-5.6-sol",
+            "acpxVersion": "0.22.0", "agentServerPackage": "@agentclientprotocol/codex-acp",
+            "agentServerVersion": "1.6.2", "agentRuntimePackage": "@openai/codex",
+            "agentRuntimeVersion": "0.177.4", "commandDigest": PROFILE_DIGEST,
+            "sidecarCommand": wrapper, "sidecarArgs": args, "runtimeDirectory": runtime_dir,
+            "normalizedSessionId": "session-1", "runId": run_id, "cwd": runtime_dir,
+            "instructions": "Complete the supplied work.",
+            "permissionMode": "approve-all", "permissionModePinned": true,
+        })
+    };
+
+    // 1. Cold run.prepare pre-spawns the sidecar and session.open reuses that exact PID.
+    let state_open = fixture.0.join("open");
+    fs::create_dir_all(&state_open).unwrap();
+    fs::set_permissions(&state_open, fs::Permissions::from_mode(0o700)).unwrap();
+    let config_open = make_config(state_open.clone(), "run-open");
+    let mut executor = AcpxCommandExecutor::with_runner_config(&state_open, &config_open);
+    executor
+        .execute(&command(
+            1,
+            "run.prepare",
+            json!({"provider": make_descriptor(&state_open, "run-open")}),
+        ))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let prefetched_pid: u64 = loop {
+        if let Ok(content) = fs::read_to_string(&spawn_log) {
+            if let Some(first_line) = content.lines().next() {
+                if let Ok(pid) = first_line.trim().parse::<u64>() {
+                    break pid;
+                }
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "run.prepare did not pre-spawn the sidecar"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let opened = executor
+        .execute(&command(2, "session.open", json!({})))
+        .unwrap();
+    assert_eq!(opened.result["processId"].as_u64(), Some(prefetched_pid));
+    let logged_after_open = fs::read_to_string(&spawn_log).unwrap();
+    assert_eq!(
+        logged_after_open.lines().count(),
+        1,
+        "session.open must reuse the pre-spawned sidecar without double-spawning"
+    );
+    executor
+        .execute(&command(3, "session.close", json!({})))
+        .unwrap();
+    executor.shutdown().unwrap();
+
+    // 2. If session.close arrives before session.open, the pre-spawned sidecar is retired.
+    let state_close = fixture.0.join("close");
+    fs::create_dir_all(&state_close).unwrap();
+    fs::set_permissions(&state_close, fs::Permissions::from_mode(0o700)).unwrap();
+    let config_close = make_config(state_close.clone(), "run-close");
+    let mut closer = AcpxCommandExecutor::with_runner_config(&state_close, &config_close);
+    closer
+        .execute(&command(
+            1,
+            "run.prepare",
+            json!({"provider": make_descriptor(&state_close, "run-close")}),
+        ))
+        .unwrap();
+    let close_result = closer
+        .execute(&command(2, "session.close", json!({})))
+        .unwrap();
+    assert_eq!(close_result.result["status"], "closed");
+    closer.shutdown().unwrap();
+}

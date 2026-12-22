@@ -7314,40 +7314,47 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     try {
       this.#assertStartupOpen();
       this.#startupSteps?.begin("runner.process.launch");
-      handle = spawnRunner({
-        connection: registration?.connection ?? {
-          mode: "connect",
-          connectUrl: registration?.connectUrl ?? core.connectUrl,
-        },
-        stateDirectory:
-          this.options.runnerStateDirectory ?? resolve(this.#root, "runner"),
-        identity,
-        ticket: bootstrapTicket,
-        maxOutboxBytes: RUNNERD_MAX_OUTBOX_BYTES,
-        p0ReserveBytes: RUNNERD_P0_RESERVE_BYTES,
-        maxRuntimeMs: 0,
-        ...(this.options.acpxCandidateAdmission ? { maxLifetimeMs: Math.max(1, this.options.acpxCandidateAdmission.expiresAt - Date.now()) } : {}),
-        reconnectGraceMs: runnerProcessReconnectGraceMs(this.options),
-        lifecyclePolicy: this.options.lifecyclePolicy,
-        runnerBinaryPath,
-        runnerVersion: runnerArtifact.version,
-        runnerDigest: runnerArtifact.digest,
-        acpxLaunchProfile: prepared.runnerAcpxLaunchProfile,
-        opencodeLaunchProfile: prepared.runnerOpenCodeLaunchProfile,
-        cursorCloudLaunchProfile: prepared.runnerCursorCloudLaunchProfile,
-        environment: prepared.environment,
-        diagnosticsDirectory: resolve(this.#root, "diagnostics"),
-        processLauncher: this.options.runnerProcessLauncher,
-        isRunnerConnected: () => core.activeRunnerConnectionCount() > 0,
-        refreshBootstrapTicket: () => this.#refreshBootstrapTicket(core),
-      });
-      this.#handle = handle;
-      this.#watchRunner(handle);
-      if (!this.options.runnerProcessLauncher) crashPoint("runner.process.after_spawn_before_identity");
-      await this.#publishSpawnedProcess(handle);
-      this.#assertStartupOpen();
-      registration?.prefetchEndpoint?.();
-      await registration?.activate?.();
+      const spawnAndActivate = async () => {
+        handle = spawnRunner({
+          connection: registration?.connection ?? {
+            mode: "connect",
+            connectUrl: registration?.connectUrl ?? core.connectUrl,
+          },
+          stateDirectory:
+            this.options.runnerStateDirectory ?? resolve(this.#root, "runner"),
+          identity,
+          ticket: bootstrapTicket,
+          maxOutboxBytes: RUNNERD_MAX_OUTBOX_BYTES,
+          p0ReserveBytes: RUNNERD_P0_RESERVE_BYTES,
+          maxRuntimeMs: 0,
+          ...(this.options.acpxCandidateAdmission ? { maxLifetimeMs: Math.max(1, this.options.acpxCandidateAdmission.expiresAt - Date.now()) } : {}),
+          reconnectGraceMs: runnerProcessReconnectGraceMs(this.options),
+          lifecyclePolicy: this.options.lifecyclePolicy,
+          runnerBinaryPath,
+          runnerVersion: runnerArtifact.version,
+          runnerDigest: runnerArtifact.digest,
+          acpxLaunchProfile: prepared.runnerAcpxLaunchProfile,
+          opencodeLaunchProfile: prepared.runnerOpenCodeLaunchProfile,
+          cursorCloudLaunchProfile: prepared.runnerCursorCloudLaunchProfile,
+          environment: prepared.environment,
+          diagnosticsDirectory: resolve(this.#root, "diagnostics"),
+          processLauncher: this.options.runnerProcessLauncher,
+          isRunnerConnected: () => core.activeRunnerConnectionCount() > 0,
+          refreshBootstrapTicket: () => this.#refreshBootstrapTicket(core),
+        });
+        this.#handle = handle;
+        this.#watchRunner(handle);
+        if (!this.options.runnerProcessLauncher) crashPoint("runner.process.after_spawn_before_identity");
+        await this.#publishSpawnedProcess(handle);
+        this.#assertStartupOpen();
+        registration?.prefetchEndpoint?.();
+        await registration?.activate?.();
+      };
+      if (this.options.measureOperation) {
+        await this.options.measureOperation("runner.transport.spawn_and_activate", spawnAndActivate);
+      } else {
+        await spawnAndActivate();
+      }
       this.#assertStartupOpen();
       if (registration?.failure) {
         void registration.failure.catch((error: unknown) => {
@@ -7371,12 +7378,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#evidence.runnerProcessGroupId = handle.processGroupId ?? null;
     this.#publish();
     this.#startPump();
-    await this.#waitCommand("run.prepare", undefined, undefined, true);
+    await this.#waitCommand("run.prepare", undefined, undefined, true, "runner.transport.run_prepare");
     this.#startupSteps?.advance("runner.process.launch", "provider.session.load");
     // Compute the cold admission deadline after registration and run.prepare so
     // remote runtime staging does not spend the session.open budget.
     const admissionDeadline = this.#coldAdmissionDeadline();
-    await this.#waitCommand("session.open", undefined, admissionDeadline, true);
+    await this.#waitCommand("session.open", undefined, admissionDeadline, true, "runner.transport.session_open");
     await this.#waitForProviderIdentity(undefined, admissionDeadline);
     this.#startupSteps?.end();
     this.#startupComplete = true;
@@ -9278,8 +9285,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     commandId?: string,
     deadline = this.#waitNow() + 30_000,
     abortOnClose = false,
+    measurePhase = "runner.transport.command_ack",
   ): Promise<void> {
-    return this.options.measureOperation ? this.options.measureOperation("runner.transport.command_ack", () => this.#waitCommandWork(type, commandId, deadline, abortOnClose)) : this.#waitCommandWork(type, commandId, deadline, abortOnClose);
+    return this.options.measureOperation ? this.options.measureOperation(measurePhase, () => this.#waitCommandWork(type, commandId, deadline, abortOnClose)) : this.#waitCommandWork(type, commandId, deadline, abortOnClose);
   }
 
   async #waitCommandWork(
