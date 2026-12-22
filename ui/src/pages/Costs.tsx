@@ -1004,7 +1004,7 @@ export function Costs({
         ) : null}
 
         {!hideFastResponsesTab ? <TabsContent value="fast-responses" className="mt-4 min-w-0 max-w-full">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <FastResponseHistory companyId={companyId} from={from} to={to} />}</TabsContent> : null}
-        <TabsContent value="decisions" className="mt-4 min-w-0 max-w-full">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <DecisionHistory companyId={companyId} from={from} to={to} />}</TabsContent>
+        <TabsContent value="decisions" className="mt-4 min-w-0 max-w-full">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <DecisionHistory companyId={companyId} from={from} to={to} highlightedInvocationId={searchParams.get("invocation")} />}</TabsContent>
         <TabsContent value="overview" className="mt-4 min-w-0 max-w-full space-y-4">
           {showCustomPrompt ? (
             <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p>

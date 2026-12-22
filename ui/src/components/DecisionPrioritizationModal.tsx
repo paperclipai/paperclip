@@ -11,45 +11,68 @@ import { Link } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
 
-interface DiffLine {
+export interface GuidanceDiffLine {
   kind: "added" | "removed" | "context";
   text: string;
 }
 
+function splitNonEmptyLines(value: string | null | undefined): string[] {
+  if (!value) return [];
+  return value.replace(/\r\n/g, "\n").split("\n").filter((line) => line.trim().length > 0);
+}
+
+/**
+ * Ordered LCS line diff that preserves exact whitespace, indentation,
+ * line order, and duplicate lines.
+ */
 export function computeGuidanceDiff(
   previousText: string | null | undefined,
   nextText: string | null | undefined,
-): DiffLine[] {
-  const prevLines = (previousText ?? "")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-  const nextLines = (nextText ?? "")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
+): GuidanceDiffLine[] {
+  const prev = splitNonEmptyLines(previousText);
+  const next = splitNonEmptyLines(nextText);
 
-  if (prevLines.length === 0 && nextLines.length === 0) return [];
-  if (prevLines.length === 0) {
-    return nextLines.map((text) => ({ kind: "added", text }));
-  }
+  if (prev.length === 0 && next.length === 0) return [];
+  if (prev.length === 0) return next.map((text) => ({ kind: "added", text }));
+  if (next.length === 0) return prev.map((text) => ({ kind: "removed", text }));
 
-  const prevSet = new Set(prevLines);
-  const nextSet = new Set(nextLines);
-  const lines: DiffLine[] = [];
-
-  for (const line of prevLines) {
-    if (!nextSet.has(line)) {
-      lines.push({ kind: "removed", text: line });
+  const m = prev.length;
+  const n = next.length;
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      dp[i]![j] =
+        prev[i] === next[j]
+          ? dp[i + 1]![j + 1]! + 1
+          : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
     }
   }
-  for (const line of nextLines) {
-    lines.push({
-      kind: prevSet.has(line) ? "context" : "added",
-      text: line,
-    });
+
+  const result: GuidanceDiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (prev[i] === next[j]) {
+      result.push({ kind: "context", text: prev[i]! });
+      i += 1;
+      j += 1;
+    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+      result.push({ kind: "removed", text: prev[i]! });
+      i += 1;
+    } else {
+      result.push({ kind: "added", text: next[j]! });
+      j += 1;
+    }
   }
-  return lines;
+  while (i < m) {
+    result.push({ kind: "removed", text: prev[i]! });
+    i += 1;
+  }
+  while (j < n) {
+    result.push({ kind: "added", text: next[j]! });
+    j += 1;
+  }
+  return result;
 }
 
 export function DecisionPrioritizationModal({
@@ -88,11 +111,14 @@ export function DecisionPrioritizationModal({
       setJustSaved(false);
       return;
     }
-    if (guidanceQuery.data && syncedText === null) {
-      setDraft(guidanceQuery.data.profileText);
-      setSyncedText(guidanceQuery.data.profileText);
+    if (!guidanceQuery.data) return;
+    const incoming = guidanceQuery.data.profileText;
+    // Adopt fresh server guidance on initial load and whenever the draft has no unsaved edits.
+    if (syncedText === null || draft === syncedText) {
+      setDraft(incoming);
+      setSyncedText(incoming);
     }
-  }, [open, guidanceQuery.data, syncedText]);
+  }, [open, guidanceQuery.data, syncedText, draft]);
 
   const isDirty = syncedText !== null && draft !== syncedText;
 
@@ -101,6 +127,7 @@ export function DecisionPrioritizationModal({
       attentionApi.updatePrioritizationGuidance(companyId, profileText),
     onSuccess: (updated) => {
       queryClient.setQueryData(queryKeys.attentionPrioritizationGuidance(companyId), updated);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) });
       setDraft(updated.profileText);
       setSyncedText(updated.profileText);
       setJustSaved(true);
@@ -138,7 +165,7 @@ export function DecisionPrioritizationModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="p-0 gap-0 sm:max-w-2xl h-[620px] max-h-[85vh] overflow-hidden flex flex-col">
+      <DialogContent className="p-0 gap-0 sm:max-w-2xl h-152 max-h-(--sz-85vh) overflow-hidden flex flex-col">
         <div className="flex shrink-0 items-center justify-between px-4 py-3 border-b border-border pr-10">
           <DialogTitle className="text-sm font-medium">Decision prioritization</DialogTitle>
         </div>
@@ -187,14 +214,14 @@ export function DecisionPrioritizationModal({
             ) : (
               <>
                 <div className="flex min-h-0 flex-1 flex-col p-4">
-                  <div className="resize-y overflow-y-auto min-h-[200px] h-full max-h-full rounded-md border border-border bg-background px-3 py-2">
+                  <div className="resize-y overflow-y-auto min-h-(--sz-200px) h-full max-h-full rounded-md border border-border bg-background px-3 py-2">
                     <MarkdownEditor
                       value={draft}
                       onChange={setDraft}
                       ariaLabel="Decision prioritization guidance"
                       placeholder="Write priority guidance for your decisions..."
                       bordered={false}
-                      contentClassName="text-sm min-h-[180px]"
+                      contentClassName="text-sm min-h-(--sz-180px)"
                       onSubmit={isDirty ? handleSave : undefined}
                     />
                   </div>
@@ -297,11 +324,11 @@ function PrioritizationRunRow({
     [run.kind, run.previousProfileText, run.profileText],
   );
 
-  const viewHref = run.decisionInvocationId
-    ? `/costs?tab=decisions`
+  const viewTarget = run.decisionInvocationId
+    ? { href: `/costs?tab=decisions&invocation=${encodeURIComponent(run.decisionInvocationId)}`, label: "View run" }
     : run.issueIdentifier
-      ? `/issues/${run.issueIdentifier}`
-      : `/costs?tab=decisions`;
+      ? { href: `/issues/${encodeURIComponent(run.issueIdentifier)}`, label: "View task" }
+      : null;
 
   return (
     <div>
@@ -344,14 +371,14 @@ function PrioritizationRunRow({
           ) : null}
 
           {diffLines.length > 0 ? (
-            <div className="space-y-0.5 rounded-md border border-border bg-background p-2.5 font-mono text-[11px] leading-relaxed">
+            <div className="space-y-0.5 rounded-md border border-border bg-background p-2.5 font-mono text-xs leading-relaxed">
               {diffLines.map((line, idx) => (
                 <div
                   key={idx}
                   className={cn(
-                    "rounded-xs px-1.5 py-0.5",
-                    line.kind === "added" && "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400",
-                    line.kind === "removed" && "bg-destructive/10 text-destructive line-through",
+                    "whitespace-pre-wrap rounded-xs px-1.5 py-0.5",
+                    line.kind === "added" && "bg-(--diff-add-bg) text-(--diff-add-fg)",
+                    line.kind === "removed" && "bg-(--diff-remove-bg) text-(--diff-remove-fg) line-through",
                     line.kind === "context" && "text-muted-foreground",
                   )}
                 >
@@ -364,16 +391,18 @@ function PrioritizationRunRow({
             </div>
           ) : null}
 
-          <div className="flex justify-end">
-            <Link
-              to={viewHref}
-              onClick={onCloseModal}
-              className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
-            >
-              View run
-              <ExternalLink className="h-3 w-3" />
-            </Link>
-          </div>
+          {viewTarget ? (
+            <div className="flex justify-end">
+              <Link
+                to={viewTarget.href}
+                onClick={onCloseModal}
+                className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
+              >
+                {viewTarget.label}
+                <ExternalLink className="h-3 w-3" />
+              </Link>
+            </div>
+          ) : null}
         </div>
       )}
     </div>

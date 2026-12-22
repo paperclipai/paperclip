@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import {
   budgetPolicies,
   budgetReservations,
@@ -14,6 +14,7 @@ import {
   costEvents,
   createDb,
   decisionInvocations,
+  issues,
   userAttentionScores,
   userDecisionBehaviorEvents,
   userDecisionProfileRuns,
@@ -645,7 +646,18 @@ describe("decision-prioritization budget reservation & security", () => {
     expect(storedRuns).toHaveLength(1);
     expect(storedRuns[0]?.previousProfileText).toBe("- Always surface billing blockers first");
 
-    // Seed a scoring row and verify listRuns merges mining + scoring for alice only
+    // Seed a scoring row (including one tied to a private issue alice cannot read)
+    const privateIssueId = randomUUID();
+    await db.insert(issues).values({
+      id: privateIssueId,
+      companyId,
+      title: "Private executive task",
+      identifier: `PRIV-${seq}`,
+      status: "todo",
+      visibility: "private",
+      createdByUserId: "bob",
+    });
+
     await db.insert(userAttentionScores).values([
       {
         companyId,
@@ -662,6 +674,20 @@ describe("decision-prioritization budget reservation & security", () => {
       },
       {
         companyId,
+        userId: "alice",
+        sourceKind: "approval",
+        sourceId: randomUUID(),
+        changeFingerprint: "fp-alice-private",
+        status: "scored",
+        priorityScore: 88,
+        quickUnblockProb: 0.7,
+        profileVersion: 2,
+        issueId: privateIssueId,
+        cardSnapshot: { title: "Private executive task" },
+        scoredAt: new Date(Date.now() - 2_000),
+      },
+      {
+        companyId,
         userId: "bob",
         sourceKind: "approval",
         sourceId: randomUUID(),
@@ -675,14 +701,37 @@ describe("decision-prioritization budget reservation & security", () => {
       },
     ]);
 
-    const aliceRuns = await guidanceSvc.listRuns(companyId, "alice");
+    const aliceActor = {
+      type: "board" as const,
+      userId: "alice",
+      source: "session" as const,
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+    };
+    const bobActor = {
+      type: "board" as const,
+      userId: "bob",
+      source: "session" as const,
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+    };
+
+    const aliceRuns = await guidanceSvc.listRuns(companyId, "alice", aliceActor);
     expect(aliceRuns).toHaveLength(2);
     expect(aliceRuns.map((r) => r.kind)).toEqual(["mining", "scoring"]);
     expect(aliceRuns[1]?.title).toBe("Approve staging pool bump");
     expect(aliceRuns[1]?.priorityScore).toBe(92);
 
-    const bobRuns = await guidanceSvc.listRuns(companyId, "bob");
+    const bobRuns = await guidanceSvc.listRuns(companyId, "bob", bobActor);
     expect(bobRuns).toHaveLength(1);
     expect(bobRuns[0]?.title).toBe("Bob private card");
+
+    // Updating guidance re-queues existing scored cards for alice so new guidance applies
+    await guidanceSvc.updateGuidance(companyId, "alice", "- Put security first");
+    const aliceScoresAfterEdit = await db
+      .select({ status: userAttentionScores.status, priorityScore: userAttentionScores.priorityScore })
+      .from(userAttentionScores)
+      .where(and(eq(userAttentionScores.companyId, companyId), eq(userAttentionScores.userId, "alice")));
+    expect(aliceScoresAfterEdit.every((row) => row.status === "pending" && row.priorityScore === null)).toBe(true);
   });
 });

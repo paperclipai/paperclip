@@ -302,7 +302,7 @@ export function attentionRoutes(
       .strict()
       .safeParse(req.query);
     if (!parsed.success) throw badRequest("Invalid runs query");
-    res.json(await prioritizationGuidance.listRuns(companyId, userId, parsed.data.limit));
+    res.json(await prioritizationGuidance.listRuns(companyId, userId, req.actor, parsed.data.limit));
   });
 
   router.post("/companies/:companyId/attention/prioritization/runs", async (req, res) => {

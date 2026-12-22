@@ -1242,8 +1242,26 @@ export function decisionPrioritizationService(
         }
       }
       if (signal?.aborted) return null;
-      const invocationId = randomUUID();
+      // Serialize daily distillation cap checks per company so overlapping
+      // manual and scheduled runs cannot exceed MAX_COMPANY_DISTILLATIONS_PER_DAY.
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext(${`decision_profile_distill:${companyId}`}))`,
+      );
       const startedAt = nowFn();
+      const distillCooldownCutoff = new Date(startedAt.getTime() - DISTILL_INTERVAL_MS);
+      const [{ count: dailyCount }] = await tx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(decisionInvocations)
+        .where(
+          and(
+            eq(decisionInvocations.companyId, companyId),
+            eq(decisionInvocations.feature, attentionProfileDistillationFeature.id),
+            gte(decisionInvocations.startedAt, distillCooldownCutoff),
+          ),
+        );
+      if ((dailyCount ?? 0) >= MAX_COMPANY_DISTILLATIONS_PER_DAY) return null;
+
+      const invocationId = randomUUID();
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
       await tx.insert(decisionInvocations).values({
         id: invocationId,
@@ -1399,59 +1417,65 @@ export function decisionPrioritizationService(
     decisionInvocationId: string | null;
     errorCode: string | null;
     completedAt: Date;
-  }): Promise<{ runId: string; profileVersion: number }> {
+  }): Promise<{ applied: true; runId: string; profileVersion: number } | { applied: false }> {
     const nextVersion = input.existing ? input.existing.profileVersion + 1 : 1;
-    if (input.existing) {
-      await db
-        .update(userDecisionProfiles)
-        .set({
-          profileText: input.profileText,
-          profileSource: input.profileSource,
-          profileVersion: nextVersion,
-          sourceActionCount: input.existing.sourceActionCount + input.actionCount,
-          distilledAt: input.completedAt,
-          updatedAt: input.completedAt,
-        })
-        .where(
-          and(
-            eq(userDecisionProfiles.id, input.existing.id),
-            eq(userDecisionProfiles.profileVersion, input.existing.profileVersion),
-          ),
-        );
-    } else {
-      await db
-        .insert(userDecisionProfiles)
-        .values({
-          companyId: input.companyId,
-          userId: input.userId,
-          profileText: input.profileText,
-          profileSource: input.profileSource,
-          profileVersion: nextVersion,
-          sourceActionCount: input.actionCount,
-          distilledAt: input.completedAt,
-        })
-        .onConflictDoNothing({
-          target: [userDecisionProfiles.companyId, userDecisionProfiles.userId],
-        });
-    }
+    return db.transaction(async (tx) => {
+      if (input.existing) {
+        const updated = await tx
+          .update(userDecisionProfiles)
+          .set({
+            profileText: input.profileText,
+            profileSource: input.profileSource,
+            profileVersion: nextVersion,
+            sourceActionCount: input.existing.sourceActionCount + input.actionCount,
+            distilledAt: input.completedAt,
+            updatedAt: input.completedAt,
+          })
+          .where(
+            and(
+              eq(userDecisionProfiles.id, input.existing.id),
+              eq(userDecisionProfiles.profileVersion, input.existing.profileVersion),
+            ),
+          )
+          .returning({ id: userDecisionProfiles.id });
+        if (updated.length === 0) return { applied: false as const };
+      } else {
+        const inserted = await tx
+          .insert(userDecisionProfiles)
+          .values({
+            companyId: input.companyId,
+            userId: input.userId,
+            profileText: input.profileText,
+            profileSource: input.profileSource,
+            profileVersion: nextVersion,
+            sourceActionCount: input.actionCount,
+            distilledAt: input.completedAt,
+          })
+          .onConflictDoNothing({
+            target: [userDecisionProfiles.companyId, userDecisionProfiles.userId],
+          })
+          .returning({ id: userDecisionProfiles.id });
+        if (inserted.length === 0) return { applied: false as const };
+      }
 
-    const runId = randomUUID();
-    await db.insert(userDecisionProfileRuns).values({
-      id: runId,
-      companyId: input.companyId,
-      userId: input.userId,
-      profileVersion: nextVersion,
-      trigger: input.trigger,
-      status: input.profileSource === "llm" ? "succeeded" : "fallback",
-      source: input.profileSource,
-      previousProfileText: input.existing?.profileText ?? null,
-      profileText: input.profileText,
-      actionCount: input.actionCount,
-      decisionInvocationId: input.decisionInvocationId,
-      errorCode: input.errorCode,
-      createdAt: input.completedAt,
+      const runId = randomUUID();
+      await tx.insert(userDecisionProfileRuns).values({
+        id: runId,
+        companyId: input.companyId,
+        userId: input.userId,
+        profileVersion: nextVersion,
+        trigger: input.trigger,
+        status: input.profileSource === "llm" ? "succeeded" : "fallback",
+        source: input.profileSource,
+        previousProfileText: input.existing?.profileText ?? null,
+        profileText: input.profileText,
+        actionCount: input.actionCount,
+        decisionInvocationId: input.decisionInvocationId,
+        errorCode: input.errorCode,
+        createdAt: input.completedAt,
+      });
+      return { applied: true as const, runId, profileVersion: nextVersion };
     });
-    return { runId, profileVersion: nextVersion };
   }
 
   /**
@@ -1536,7 +1560,7 @@ export function decisionPrioritizationService(
     const profileSource: "llm" | "fallback" = llmResult?.text ? "llm" : "fallback";
     const completedAt = nowFn();
 
-    const { runId, profileVersion } = await persistDistilledProfile({
+    const persisted = await persistDistilledProfile({
       companyId,
       userId,
       existing,
@@ -1548,15 +1572,21 @@ export function decisionPrioritizationService(
       errorCode: llmResult?.errorCode ?? null,
       completedAt,
     });
+    if (!persisted.applied) {
+      throw Object.assign(
+        new Error("Guidance was updated while this run was in progress; please try again."),
+        { status: 409 },
+      );
+    }
 
     return {
-      id: runId,
+      id: persisted.runId,
       kind: "mining",
       status: profileSource === "llm" ? "succeeded" : "fallback",
-      title: `Profile mining · v${profileVersion}`,
+      title: `Profile mining · v${persisted.profileVersion}`,
       createdAt: completedAt.toISOString(),
       decisionInvocationId: llmResult?.invocationId ?? null,
-      profileVersion,
+      profileVersion: persisted.profileVersion,
       previousProfileText: existing?.profileText ?? null,
       profileText,
       issueId: null,
@@ -1745,7 +1775,7 @@ export function decisionPrioritizationService(
       const profileSource: "llm" | "fallback" = llmResult?.text ? "llm" : "fallback";
       const completedAt = nowFn();
 
-      await persistDistilledProfile({
+      const persisted = await persistDistilledProfile({
         companyId: pair.companyId,
         userId: pair.userId,
         existing,
@@ -1758,7 +1788,9 @@ export function decisionPrioritizationService(
         completedAt,
       });
 
-      distilled += 1;
+      if (persisted.applied) {
+        distilled += 1;
+      }
     }
 
     return { distilled, nextWakeAt };

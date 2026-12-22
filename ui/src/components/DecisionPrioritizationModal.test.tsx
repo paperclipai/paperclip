@@ -11,15 +11,33 @@ describe("computeGuidanceDiff", () => {
     ]);
   });
 
-  it("reports removed, unchanged context, and added lines between versions", () => {
+  it("reports removed, unchanged context, and added lines in order", () => {
     const diff = computeGuidanceDiff(
       "- High urgency: infra\n- Medium: PR reviews",
       "- High urgency: infra\n- High leverage: agent unblocks",
     );
     expect(diff).toEqual([
-      { kind: "removed", text: "- Medium: PR reviews" },
       { kind: "context", text: "- High urgency: infra" },
+      { kind: "removed", text: "- Medium: PR reviews" },
       { kind: "added", text: "- High leverage: agent unblocks" },
+    ]);
+  });
+
+  it("detects reordered lines, duplicate deletions, and Markdown indentation changes", () => {
+    const reordered = computeGuidanceDiff("- First\n- Second", "- Second\n- First");
+    expect(reordered.some((l) => l.kind === "added")).toBe(true);
+    expect(reordered.some((l) => l.kind === "removed")).toBe(true);
+
+    const dupRemoved = computeGuidanceDiff("- Item\n- Item", "- Item");
+    expect(dupRemoved).toEqual([
+      { kind: "context", text: "- Item" },
+      { kind: "removed", text: "- Item" },
+    ]);
+
+    const indented = computeGuidanceDiff("- Child", "  - Child");
+    expect(indented).toEqual([
+      { kind: "removed", text: "- Child" },
+      { kind: "added", text: "  - Child" },
     ]);
   });
 
