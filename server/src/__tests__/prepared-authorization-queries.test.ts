@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import express from "express";
+import request from "supertest";
 import { and, eq, fillPlaceholders, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -14,12 +16,20 @@ import {
   principalPermissionGrants,
   projects,
 } from "@paperclipai/db";
+import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { createLocalAgentJwt } from "../agent-auth-jwt.js";
+import { actorMiddleware } from "../middleware/auth.js";
+import { errorHandler } from "../middleware/error-handler.js";
+import { agentInteractionDenial } from "../services/agent-interaction-policy.js";
+import { authorizationReadScope, withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import {
   authorizationPreparedStatements,
   authorizationService,
   readInstanceAdmin,
 } from "../services/authorization.js";
+import { resolveActorSourceTrustStateForIssue } from "../services/source-trust.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { captureClientQueries } from "./helpers/query-plan.js";
 
 const supported = (await getEmbeddedPostgresTestSupport()).supported;
 
@@ -133,6 +143,7 @@ describe.skipIf(!supported)("prepared authorization hot-loop queries", () => {
   }, 120_000);
 
   afterAll(async () => {
+    vi.unstubAllEnvs();
     await db?.$client.end({ timeout: 1 });
     await temporary?.cleanup();
   });
@@ -370,4 +381,357 @@ describe.skipIf(!supported)("prepared authorization hot-loop queries", () => {
       selectSpy.mockRestore();
     }
   });
+
+  it("deduplicates loader queries within one decide() call and avoids uncached select ASTs across privacy, interaction, and source-trust", async () => {
+    const [otherAgent] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "Peer Agent",
+        role: "engineer",
+        status: "running",
+        adapterType: "process",
+      })
+      .returning();
+    const [otherIssue] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        projectId,
+        title: "Peer Issue",
+        status: "todo",
+        priority: "medium",
+        assigneeAgentId: otherAgent!.id,
+      })
+      .returning();
+    const [privateProject] = await db
+      .insert(projects)
+      .values({
+        companyId,
+        name: "Single Decide Private Project",
+        status: "in_progress",
+        visibility: "private",
+      })
+      .returning();
+    const [privateIssue] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        projectId: privateProject!.id,
+        title: "Single Decide Private Issue",
+        status: "todo",
+        priority: "medium",
+        visibility: "private",
+      })
+      .returning();
+
+    const authz = authorizationService(db);
+    const agentActor = {
+      type: "agent" as const,
+      agentId,
+      companyId,
+      runId,
+    };
+
+    const countByTable = (queries: Array<{ query: string }>, table: string) =>
+      queries.filter((entry) => new RegExp(`from "${table}" where\\b`, "i").test(entry.query)).length;
+
+    const mutateCapture = await captureClientQueries(db, () =>
+      authz.decide({
+        actor: agentActor,
+        action: "issue:mutate",
+        resource: {
+          type: "issue",
+          companyId,
+          issueId: otherIssue!.id,
+          projectId,
+          assigneeAgentId: otherAgent!.id,
+          status: "todo",
+        },
+      }),
+    );
+    expect(mutateCapture.result.allowed).toBe(true);
+    expect(countByTable(mutateCapture.queries, "heartbeat_runs")).toBe(1);
+    expect(countByTable(mutateCapture.queries, "projects")).toBe(1);
+    expect(countByTable(mutateCapture.queries, "issues")).toBe(2);
+    expect(countByTable(mutateCapture.queries, "agents")).toBe(2);
+
+    const assignCapture = await captureClientQueries(db, () =>
+      authz.decide({
+        actor: agentActor,
+        action: "tasks:assign",
+        resource: {
+          type: "issue",
+          companyId,
+          issueId: otherIssue!.id,
+          projectId,
+          assigneeAgentId: otherAgent!.id,
+          status: "todo",
+        },
+        scope: { projectId, assigneeAgentId: otherAgent!.id },
+      }),
+    );
+    expect(assignCapture.result.allowed).toBe(true);
+    expect(countByTable(assignCapture.queries, "heartbeat_runs")).toBe(1);
+    expect(countByTable(assignCapture.queries, "projects")).toBe(1);
+    expect(countByTable(assignCapture.queries, "issues")).toBe(2);
+    expect(countByTable(assignCapture.queries, "agents")).toBe(3);
+
+    await authz.decide({
+      actor: agentActor,
+      action: "issue:read",
+      resource: { type: "issue", companyId, issueId: privateIssue!.id, projectId: privateProject!.id },
+    });
+    await authz.decide({
+      actor: agentActor,
+      action: "project:read",
+      resource: { type: "project", companyId, projectId: privateProject!.id },
+    });
+    await agentInteractionDenial(db, {
+      companyId,
+      actorAgentId: agentId,
+      operation: "edit",
+      issueId: otherIssue!.id,
+    });
+    await resolveActorSourceTrustStateForIssue({
+      db,
+      issue: { id: otherIssue!.id, companyId, projectId, executionPolicy: null },
+      actor: { actorType: "agent", actorId: agentId, agentId, runId },
+    });
+
+    const selectSpy = vi.spyOn(db, "select");
+    try {
+      const readIssueDecision = await authz.decide({
+        actor: agentActor,
+        action: "issue:read",
+        resource: { type: "issue", companyId, issueId: privateIssue!.id, projectId: privateProject!.id },
+      });
+      expect(readIssueDecision.allowed).toBe(false);
+      expect(readIssueDecision.reason).toBe("deny_issue_private");
+
+      const readProjectDecision = await authz.decide({
+        actor: agentActor,
+        action: "project:read",
+        resource: { type: "project", companyId, projectId: privateProject!.id },
+      });
+      expect(readProjectDecision.allowed).toBe(false);
+      expect(readProjectDecision.reason).toBe("deny_project_private");
+
+      const interaction = await agentInteractionDenial(db, {
+        companyId,
+        actorAgentId: agentId,
+        operation: "edit",
+        issueId: otherIssue!.id,
+      });
+      expect(interaction).toBeNull();
+
+      const sourceTrust = await resolveActorSourceTrustStateForIssue({
+        db,
+        issue: { id: otherIssue!.id, companyId, projectId, executionPolicy: null },
+        actor: { actorType: "agent", actorId: agentId, agentId, runId },
+      });
+      expect(sourceTrust).toEqual({ kind: "standard", sourceTrust: null });
+
+      expect(selectSpy).not.toHaveBeenCalled();
+    } finally {
+      selectSpy.mockRestore();
+    }
+  }, 60_000);
+
+  it("forwards request-verified agent and runPolicy into pre-mutation authorization while bypassing strictly inside withFreshAuthorizationReads and enforcing revocation", async () => {
+    vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "prepared-authz-forwarding-secret");
+    const scopedCompanyId = randomUUID();
+    const scopedAgentId = randomUUID();
+    const scopedProjectId = randomUUID();
+    const outsideProjectId = randomUUID();
+    const scopedIssueId = randomUUID();
+    const outsideIssueId = randomUUID();
+    const scopedRunId = randomUUID();
+
+    await db.insert(companies).values({
+      id: scopedCompanyId,
+      name: "Forwarded Authz Co",
+      issuePrefix: `FA${Math.floor(Math.random() * 900 + 100)}`,
+    });
+    await db.insert(agents).values({
+      id: scopedAgentId,
+      companyId: scopedCompanyId,
+      name: "Forwarded Agent",
+      role: "engineer",
+      status: "running",
+      adapterType: "process",
+      permissions: {},
+      lifecycleHolds: [],
+    });
+    await db.insert(companyMemberships).values({
+      companyId: scopedCompanyId,
+      principalType: "agent",
+      principalId: scopedAgentId,
+      status: "active",
+      membershipRole: "member",
+    });
+    await db.insert(projects).values([
+      { id: scopedProjectId, companyId: scopedCompanyId, name: "Scoped Project", status: "in_progress" },
+      { id: outsideProjectId, companyId: scopedCompanyId, name: "Outside Project", status: "in_progress" },
+    ]);
+    await db.insert(issues).values([
+      {
+        id: scopedIssueId,
+        companyId: scopedCompanyId,
+        projectId: scopedProjectId,
+        title: "Scoped Issue",
+        status: "in_progress",
+        assigneeAgentId: scopedAgentId,
+      },
+      {
+        id: outsideIssueId,
+        companyId: scopedCompanyId,
+        projectId: outsideProjectId,
+        title: "Outside Issue",
+        status: "in_progress",
+        assigneeAgentId: scopedAgentId,
+      },
+    ]);
+    await db.insert(heartbeatRuns).values({
+      id: scopedRunId,
+      companyId: scopedCompanyId,
+      agentId: scopedAgentId,
+      invocationSource: "assignment",
+      status: "running",
+      issueId: scopedIssueId,
+      contextSnapshot: { issueId: scopedIssueId, executionPolicy: null },
+    });
+
+    const app = express();
+    app.use(express.json());
+    app.use(actorMiddleware(db, { deploymentMode: "authenticated", resolveSession: async () => null }));
+    app.use(authorizationReadScope);
+    app.get("/check", async (req, res, next) => {
+      try {
+        const authz = authorizationService(db);
+        const first = await authz.decide({
+          actor: req.actor,
+          action: "issue:read",
+          resource: { type: "issue", companyId: scopedCompanyId, issueId: scopedIssueId, projectId: scopedProjectId },
+        });
+        const second = await authz.decide({
+          actor: req.actor,
+          action: "issue:read",
+          resource: { type: "issue", companyId: scopedCompanyId, issueId: scopedIssueId, projectId: scopedProjectId },
+        });
+        res.json({ first: first.allowed, second: second.allowed });
+      } catch (err) {
+        next(err);
+      }
+    });
+    app.post("/mutate", async (req, res, next) => {
+      try {
+        const targetIssueId = typeof req.body?.issueId === "string" ? req.body.issueId : scopedIssueId;
+        const targetProjectId = typeof req.body?.projectId === "string" ? req.body.projectId : scopedProjectId;
+        const decision = await authorizationService(db).decide({
+          actor: req.actor,
+          action: "issue:mutate",
+          resource: { type: "issue", companyId: scopedCompanyId, issueId: targetIssueId, projectId: targetProjectId },
+        });
+        res.json({ allowed: decision.allowed, reason: decision.reason });
+      } catch (err) {
+        next(err);
+      }
+    });
+    app.post("/reauthorize", async (req, res, next) => {
+      try {
+        const authz = authorizationService(db);
+        const before = await authz.decide({
+          actor: req.actor,
+          action: "issue:mutate",
+          resource: { type: "issue", companyId: scopedCompanyId, issueId: outsideIssueId, projectId: outsideProjectId },
+        });
+        await db
+          .update(agents)
+          .set({
+            permissions: {
+              trustPreset: LOW_TRUST_REVIEW_PRESET,
+              authorizationPolicy: {
+                trustBoundary: {
+                  mode: LOW_TRUST_REVIEW_PRESET,
+                  companyId: scopedCompanyId,
+                  projectIds: [scopedProjectId],
+                },
+              },
+            },
+          })
+          .where(eq(agents.id, scopedAgentId));
+        const after = await withFreshAuthorizationReads(() =>
+          authz.decide({
+            actor: req.actor,
+            action: "issue:mutate",
+            resource: { type: "issue", companyId: scopedCompanyId, issueId: outsideIssueId, projectId: outsideProjectId },
+          }),
+        );
+        res.json({ before: before.allowed, after: after.allowed, afterReason: after.reason });
+      } catch (err) {
+        next(err);
+      }
+    });
+    app.use(errorHandler);
+
+    const token = createLocalAgentJwt(scopedAgentId, scopedCompanyId, "process", scopedRunId)!;
+    const countByTable = (queries: Array<{ query: string }>, table: string) =>
+      queries.filter((entry) => new RegExp(`from "${table}" where\\b`, "i").test(entry.query)).length;
+
+    const getCapture = await captureClientQueries(db, () =>
+      request(app).get("/check").set("authorization", `Bearer ${token}`).expect(200),
+    );
+    expect(getCapture.result.body).toEqual({ first: true, second: true });
+    expect(countByTable(getCapture.queries, "heartbeat_runs")).toBe(1);
+    expect(countByTable(getCapture.queries, "agents")).toBe(1);
+    expect(countByTable(getCapture.queries, "issues")).toBe(2);
+    expect(countByTable(getCapture.queries, "projects")).toBe(1);
+
+    const postCapture = await captureClientQueries(db, () =>
+      request(app)
+        .post("/mutate")
+        .set("authorization", `Bearer ${token}`)
+        .send({ issueId: scopedIssueId, projectId: scopedProjectId })
+        .expect(200),
+    );
+    expect(postCapture.result.body).toMatchObject({ allowed: true });
+    expect(countByTable(postCapture.queries, "heartbeat_runs")).toBe(1);
+    expect(countByTable(postCapture.queries, "agents")).toBe(2);
+    expect(countByTable(postCapture.queries, "issues")).toBe(2);
+    expect(countByTable(postCapture.queries, "projects")).toBe(1);
+
+    const reauthRes = await request(app)
+      .post("/reauthorize")
+      .set("authorization", `Bearer ${token}`)
+      .expect(200);
+    expect(reauthRes.body).toEqual({
+      before: true,
+      after: false,
+      afterReason: "deny_low_trust_boundary",
+    });
+
+    const nextReqOutside = await request(app)
+      .post("/mutate")
+      .set("authorization", `Bearer ${token}`)
+      .send({ issueId: outsideIssueId, projectId: outsideProjectId })
+      .expect(200);
+    expect(nextReqOutside.body).toEqual({
+      allowed: false,
+      reason: "deny_low_trust_boundary",
+    });
+
+    const nextReqInside = await request(app)
+      .post("/mutate")
+      .set("authorization", `Bearer ${token}`)
+      .send({ issueId: scopedIssueId, projectId: scopedProjectId })
+      .expect(200);
+    expect(nextReqInside.body).toMatchObject({ allowed: true });
+
+    await db.update(agents).set({ lifecycleHolds: ["setup"] }).where(eq(agents.id, scopedAgentId));
+    await request(app).post("/mutate").set("authorization", `Bearer ${token}`).send({}).expect(401);
+
+    await db.update(agents).set({ lifecycleHolds: [], status: "terminated" }).where(eq(agents.id, scopedAgentId));
+    await request(app).post("/mutate").set("authorization", `Bearer ${token}`).send({}).expect(401);
+  }, 60_000);
 });

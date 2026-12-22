@@ -7,6 +7,88 @@ type ReadScope = { open: boolean; check?: boolean; entries: Map<string, { value:
 
 const reads = new AsyncLocalStorage<ReadScope>();
 
+type SeededActorAuthorizationContext = {
+  db: unknown;
+  readAt: number;
+  agent?: {
+    id: string;
+    companyId: string;
+    role: string;
+    status: string;
+    reportsTo: string | null;
+    permissions: Record<string, unknown> | null | undefined;
+  };
+  runPolicy?: {
+    runId: string;
+    companyId: string;
+    agentId: string;
+    executionPolicy: unknown;
+  };
+};
+
+const seededActorContexts = new WeakMap<object, SeededActorAuthorizationContext>();
+
+export function seedActorAuthorizationContext(
+  actor: object,
+  context: Omit<SeededActorAuthorizationContext, "readAt">,
+  res?: Response,
+) {
+  seededActorContexts.set(actor, { ...context, readAt: Date.now() });
+  if (res && typeof res.once === "function") {
+    const clear = () => {
+      seededActorContexts.delete(actor);
+    };
+    res.once("finish", clear);
+    res.once("close", clear);
+  }
+}
+
+export function readSeededActorAgent(actor: object | null | undefined, db: unknown, agentId: string) {
+  if (!actor || authorizationCheckScopeActive()) return undefined;
+  const entry = seededActorContexts.get(actor);
+  if (!entry || entry.db !== db || Date.now() - entry.readAt > AUTHORIZATION_READ_MAX_AGE_MS) return undefined;
+  const agent = entry.agent;
+  return agent && agent.id === agentId ? agent : undefined;
+}
+
+export function readSeededActorRunPolicy(
+  actor: object | null | undefined,
+  db: unknown,
+  runId: string,
+  companyId: string,
+  agentId: string,
+) {
+  if (!actor || authorizationCheckScopeActive()) return undefined;
+  const entry = seededActorContexts.get(actor);
+  if (!entry || entry.db !== db || Date.now() - entry.readAt > AUTHORIZATION_READ_MAX_AGE_MS) return undefined;
+  const run = entry.runPolicy;
+  if (!run || run.runId !== runId || run.companyId !== companyId || run.agentId !== agentId) return undefined;
+  return run.executionPolicy && typeof run.executionPolicy === "object" && !Array.isArray(run.executionPolicy)
+    ? { companyId: run.companyId, executionPolicy: run.executionPolicy as Record<string, unknown> }
+    : null;
+}
+
+export function readSeededActorRunRow(
+  actor: object | null | undefined,
+  db: unknown,
+  runId: string,
+  companyId: string,
+  agentId: string,
+) {
+  if (!actor || authorizationCheckScopeActive()) return undefined;
+  const entry = seededActorContexts.get(actor);
+  if (!entry || entry.db !== db || Date.now() - entry.readAt > AUTHORIZATION_READ_MAX_AGE_MS) return undefined;
+  const run = entry.runPolicy;
+  if (!run || run.runId !== runId || run.companyId !== companyId || run.agentId !== agentId) return undefined;
+  return {
+    companyId: run.companyId,
+    agentId: run.agentId,
+    contextSnapshot: run.executionPolicy && typeof run.executionPolicy === "object" && !Array.isArray(run.executionPolicy)
+      ? { executionPolicy: run.executionPolicy }
+      : {},
+  };
+}
+
 /** One authorization pass, never the mutation or a later reauthorization. */
 export function withFreshAuthorizationReads<T>(check: () => Promise<T>): Promise<T> {
   const scope: ReadScope = { open: true, check: true, entries: new Map() };
@@ -56,6 +138,9 @@ export const authorizationReadScope: RequestHandler = (req, res, next) => {
   closeWhenResponseStarts(res, () => {
     scope.open = false;
     scope.entries.clear();
+    if (actor && typeof actor === "object") {
+      seededActorContexts.delete(actor);
+    }
   });
   reads.run(scope, next);
 };

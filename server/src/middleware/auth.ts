@@ -35,6 +35,7 @@ import { localOperatorCredential, type LocalOperatorCredential } from "./local-o
 import { resolveRequestRunIdentity } from "../services/run-identity.js";
 import { boardAuthService, createDebouncedKeyToucher } from "../services/board-auth.js";
 import { preparedStatement } from "../services/prepared-statements.js";
+import { seedActorAuthorizationContext } from "../services/authorization-read-scope.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { beginIdleTrackedWork } from "../services/task-admission.js";
 import { notifyChatCompanyAuthorityChange } from "../services/chat-run-milestone-notifications.js";
@@ -91,8 +92,12 @@ function invalidAgentTokenMessage(token: string) {
 }
 
 const agentAuthenticationFields = {
+  id: agents.id,
   companyId: agents.companyId,
+  role: agents.role,
   status: agents.status,
+  reportsTo: agents.reportsTo,
+  permissions: agents.permissions,
   lifecycleHolds: agents.lifecycleHolds,
 };
 
@@ -607,6 +612,33 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         onBehalfOfMemberships,
         source: "agent_jwt",
       };
+      if (
+        typeof agentRecord.id === "string"
+        && typeof agentRecord.role === "string"
+        && "permissions" in agentRecord
+      ) {
+        seedActorAuthorizationContext(req.actor, {
+          db,
+          agent: {
+            id: agentRecord.id,
+            companyId: agentRecord.companyId,
+            role: agentRecord.role,
+            status: agentRecord.status,
+            reportsTo: agentRecord.reportsTo ?? null,
+            permissions: agentRecord.permissions,
+          },
+          ...(!runHeaderMismatch && (!identityRun || "executionPolicy" in identityRun)
+            ? {
+                runPolicy: {
+                  runId: claims.run_id,
+                  companyId: claims.company_id,
+                  agentId: claims.sub,
+                  executionPolicy: identityRun?.executionPolicy ?? null,
+                },
+              }
+            : {}),
+        }, _res);
+      }
       next();
       return;
     }
