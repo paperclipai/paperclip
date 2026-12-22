@@ -14,19 +14,19 @@ import {
   attachRemoteRunnerRecoveryDiagnostic,
   describeExitedRemoteRunner,
   describeExitedRemoteRunnerReason,
+  diagnosticMatchesSettledRunnerExit,
   readRemoteRunnerRecoveryError,
+  runnerStateMatchesSettledExitPolicy,
   type RemoteRunnerRecoveryDiagnostic,
+  type SettledRemoteRunnerExitPolicy,
 } from "./remote-runner-recovery-diagnostics.js";
 
-const RELAUNCH_TICKET_TTL_MS = 60_000;
+import {
+  pluginRunnerStateMatchesIdentity,
+  recordSettledPluginRunnerTaskExitState,
+} from "./predecessor-retirement.js";
 
-function pluginRunnerStateMatchesIdentity(
-  state: Record<string, unknown>,
-  identity: Record<string, unknown>,
-): boolean {
-  return state.schema === "paperclip.runner.durable.state.v1"
-    && Object.entries(identity).every(([key, value]) => state[key] === value);
-}
+const RELAUNCH_TICKET_TTL_MS = 60_000;
 
 type PluginRunnerExitedStateRead = "read" | "not_retained" | "not_state" | "identity_mismatch" | "read_failed";
 
@@ -48,10 +48,12 @@ async function createStoppedPluginRunnerTaskError(
   identity: unknown,
   status: Extract<PluginEnvironmentTaskResult, { kind: "status" }>,
   mapError?: (error: unknown) => unknown,
+  settledExitPolicy?: SettledRemoteRunnerExitPolicy,
 ): Promise<unknown> {
   const operation = environmentTaskOperationSchema.parse({ kind: "read_state", identity });
   let exitedDiagnostics: Partial<RemoteRunnerRecoveryDiagnostic> = {};
   let durableState: PluginRunnerExitedStateRead = "not_retained";
+  let readStateRecord: Record<string, unknown> | undefined;
   if (status.sessionStateAvailable === true && operation.kind === "read_state") {
     try {
       const result = environmentTaskResultSchema.parse(await task(operation));
@@ -61,6 +63,7 @@ async function createStoppedPluginRunnerTaskError(
         durableState = "identity_mismatch";
       } else {
         durableState = "read";
+        readStateRecord = result.state;
         exitedDiagnostics = {
           ...describeExitedRemoteRunner(result.state),
           ...describeExitedRemoteRunnerReason(result.state, redactSensitiveText),
@@ -77,11 +80,21 @@ async function createStoppedPluginRunnerTaskError(
     ...exitedDiagnostics,
     runnerExitEvidence: describeStoppedPluginRunnerTask(status, durableState),
   });
+  if (
+    settledExitPolicy &&
+    readStateRecord &&
+    diagnosticMatchesSettledRunnerExit(error.remoteRunnerRecovery, settledExitPolicy) &&
+    runnerStateMatchesSettledExitPolicy(readStateRecord, settledExitPolicy)
+  ) {
+    recordSettledPluginRunnerTaskExitState(error, readStateRecord);
+  }
   return mapError ? mapError(error) : error;
 }
 
 export async function verifyPluginRunnerTaskReattachment(
-  task: (operation: unknown) => Promise<unknown>, identity: unknown,
+  task: (operation: unknown) => Promise<unknown>,
+  identity: unknown,
+  settledExitPolicy?: SettledRemoteRunnerExitPolicy,
 ): Promise<void> {
   const operation = environmentTaskOperationSchema.parse({ kind: "read_state", identity });
   if (operation.kind !== "read_state") throw new Error("Plugin Runner recovery identity unavailable");
@@ -101,7 +114,7 @@ export async function verifyPluginRunnerTaskReattachment(
   }
   const status = parsedStatus.data;
   if (status.executionStopped === true) {
-    throw await createStoppedPluginRunnerTaskError(task, identity, status);
+    throw await createStoppedPluginRunnerTaskError(task, identity, status, undefined, settledExitPolicy);
   }
   if (status.phase !== "running") {
     throw new RemoteRunnerRecoveryError({ stage: "process_verification", reason: "probe_failed" });
@@ -185,6 +198,7 @@ export function createPluginRunnerTaskOwner(input: {
   configuredEnvironmentVersion?: 1;
   configuredEnvironment?: Readonly<Record<string, string>>;
   adoptIdentity?: DurableRecoveryIdentity;
+  settledExitPolicy?: SettledRemoteRunnerExitPolicy;
   mapReattachmentError?: (error: unknown) => unknown;
 }) {
   const taskId = input.taskId;
@@ -632,7 +646,7 @@ export function createPluginRunnerTaskOwner(input: {
                   );
                 }
                 try {
-                  await verifyPluginRunnerTaskReattachment(input.task, input.adoptIdentity);
+                  await verifyPluginRunnerTaskReattachment(input.task, input.adoptIdentity, input.settledExitPolicy);
                 } catch (error) {
                   const mapped = input.mapReattachmentError ? input.mapReattachmentError(error) : error;
                   if (generation === registrationGeneration) {
@@ -744,6 +758,7 @@ export function createPluginRunnerTaskOwner(input: {
       input.adoptIdentity!,
       status,
       input.mapReattachmentError,
+      input.settledExitPolicy,
     ).then(
       error => (error instanceof Error ? error : new Error(String(error))),
       () => null,

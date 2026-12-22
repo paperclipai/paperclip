@@ -99,3 +99,40 @@ export function readReplaceBeforeReuseMarker(metadata: Record<string, unknown> |
   return marker.schema === REPLACE_BEFORE_REUSE_SCHEMA && typeof marker.runId === "string"
     ? marker as ReplaceBeforeReuseMarker : null;
 }
+
+const settledAdoptedPluginRunnerExitStates = new WeakMap<object, Record<string, unknown>>();
+
+/** Checks that a plugin Runner state record matches the expected durable recovery identity. */
+export function pluginRunnerStateMatchesIdentity(
+  state: Record<string, unknown>,
+  identity: Record<string, unknown>,
+): boolean {
+  return state.schema === "paperclip.runner.durable.state.v1"
+    && Object.entries(identity).every(([key, value]) => state[key] === value);
+}
+
+/** Records a verified settled Runner state against an exited plugin-task error. */
+export function recordSettledPluginRunnerTaskExitState(
+  error: object,
+  state: Record<string, unknown>,
+): void {
+  settledAdoptedPluginRunnerExitStates.set(error, state);
+}
+
+/**
+ * Returns the verified settled durable Runner state recorded when an adopted
+ * plugin task exited cleanly under an authorized recovery policy.
+ */
+export function readSettledPluginRunnerTaskExitState(
+  error: unknown,
+): Record<string, unknown> | undefined {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current && typeof current === "object" && !seen.has(current)) {
+    seen.add(current);
+    const recorded = settledAdoptedPluginRunnerExitStates.get(current);
+    if (recorded !== undefined) return recorded;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
