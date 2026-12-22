@@ -43,7 +43,7 @@ import {
   type PrpStructuredRunResult,
 } from "./codex-app-server-driver.test-support.js";
 import { NativeProviderRecoveryDeadlineError, NativeSessionProtocolIntegrityError, nativeRestartInterruptedTurnId } from "../../contracts/native-session-backend.js";
-import { canonicalJson } from "./codex-driver-values.js";
+import { canonicalJson, parseProviderIdentity } from "./codex-driver-values.js";
 
 function cursorProviderIdentity(mode: unknown) {
   return {
@@ -478,6 +478,122 @@ describe("Codex app-server Codex driver", () => {
       recovered: false,
       reason: "provider resumed with a different tagged session identity",
     });
+  });
+
+  it.each([
+    { grokEffort: "minimal", grokDisableWebSearch: true },
+    { grokEffort: "low", grokDisableWebSearch: false },
+    { grokEffort: "medium", grokDisableWebSearch: undefined },
+    { grokEffort: "high", grokDisableWebSearch: true },
+    { grokEffort: "xhigh", grokDisableWebSearch: false },
+    { grokEffort: undefined, grokDisableWebSearch: true },
+    { grokEffort: undefined, grokDisableWebSearch: false },
+  ] as const)(
+    "persists and verifies Grok provider identity fields (%j) across checkpoint and recovery",
+    async ({ grokEffort, grokDisableWebSearch }) => {
+      const providerIdentity = {
+        kind: "acpx",
+        normalizedSessionId: "normalized-grok-recovery",
+        acpxRecordId: "acpx-record-grok-1",
+        backendSessionId: "backend-session-grok-1",
+        agentSessionId: "agent-session-grok-1",
+        profileDigest: `sha256:${"a".repeat(64)}`,
+        workspaceDigest: `sha256:${"b".repeat(64)}`,
+        requestedModel: "grok-4",
+        effectiveModel: "grok-4",
+        permissionMode: "approve-all",
+        ...(grokEffort === undefined ? {} : { grokEffort }),
+        ...(grokDisableWebSearch === undefined ? {} : { grokDisableWebSearch }),
+        providerLifetimeFenceCandidates: [60_001, 60_002, 60_003],
+      };
+      const mismatchedIdentity = {
+        ...providerIdentity,
+        ...(grokEffort !== undefined
+          ? { grokEffort: grokEffort === "high" ? "low" : "high" }
+          : { grokDisableWebSearch: !grokDisableWebSearch }),
+      };
+      const first = new FakeCodexTransport(
+        "thread-grok-1",
+        "provider-session-grok-1",
+        providerIdentity,
+      );
+      const matchingSecond = new FakeCodexTransport(
+        "thread-grok-1",
+        "provider-session-grok-1",
+        providerIdentity,
+      );
+      const mismatchedThird = new FakeCodexTransport(
+        "thread-grok-1",
+        "provider-session-grok-1",
+        mismatchedIdentity,
+      );
+      const driver = makeDriver([first, matchingSecond, mismatchedThird]);
+      const original = await driver.openSession({
+        runId: "run-grok-recovery",
+        normalizedSessionId: "normalized-grok-recovery",
+        workingDirectory: WORKSPACE,
+      });
+      const snapshot = await original.snapshot();
+      expect(snapshot.providerIdentity).toEqual(providerIdentity);
+      expect(canonicalJson(snapshot.providerIdentity)).toBe(
+        canonicalJson(providerIdentity),
+      );
+      await original.close({ reason: "transport lost" });
+
+      const recovered = await driver.recoverSession?.(snapshot, {
+        signal: new AbortController().signal,
+      });
+      expect(recovered?.recovered).toBe(true);
+      expect((await recovered!.session!.snapshot()).providerIdentity).toEqual(
+        providerIdentity,
+      );
+      await recovered!.session!.close({ reason: "transport lost again" });
+
+      await expect(
+        driver.recoverSession?.(snapshot, {
+          signal: new AbortController().signal,
+        }),
+      ).resolves.toEqual({
+        recovered: false,
+        reason: "provider resumed with a different tagged session identity",
+      });
+    },
+  );
+
+  it("rejects malformed Grok provider identity fields when parsing", () => {
+    const base = {
+      kind: "acpx",
+      normalizedSessionId: "normalized-grok-parse",
+      acpxRecordId: "acpx-record-grok-1",
+      backendSessionId: "backend-session-grok-1",
+      agentSessionId: "agent-session-grok-1",
+      profileDigest: `sha256:${"a".repeat(64)}`,
+      workspaceDigest: `sha256:${"b".repeat(64)}`,
+      requestedModel: "grok-4",
+      effectiveModel: "grok-4",
+      permissionMode: "approve-all",
+      providerLifetimeFenceCandidates: [60_001, 60_002, 60_003],
+    };
+    expect(
+      parseProviderIdentity({
+        ...base,
+        grokEffort: "high",
+        grokDisableWebSearch: false,
+      }),
+    ).toEqual({
+      ...base,
+      grokEffort: "high",
+      grokDisableWebSearch: false,
+    });
+    expect(() =>
+      parseProviderIdentity({ ...base, grokEffort: "ultra" }),
+    ).toThrow("Grok effort");
+    expect(() =>
+      parseProviderIdentity({ ...base, grokDisableWebSearch: "true" }),
+    ).toThrow("Grok web search policy");
+    expect(() =>
+      parseProviderIdentity({ ...base, grokDisableWebSearch: null }),
+    ).toThrow("Grok web search policy");
   });
 
   it("resumes and reconciles the exact provider thread after transport loss", async () => {
