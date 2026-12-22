@@ -1987,6 +1987,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
         paperclipSecretRedactions: [{ fingerprintSha256: "a".repeat(64), material: { scheme: "synthetic" } }],
         paperclipOutputSecretRedactions: [{ fingerprintSha256: "b".repeat(64), material: { scheme: "synthetic" } }],
         aiConnection: { connectionId: "connection-1", grantId: "grant-1", identity: "identity-1" },
+        aiCredentialHolder: "grant-1",
         aiRouterTaskKey: "router-task-1",
         aiRouterSelection: { poolId: "pool-1", memberId: "member-1" },
       };

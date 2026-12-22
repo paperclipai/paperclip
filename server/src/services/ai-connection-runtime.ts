@@ -33,6 +33,8 @@ import { prepareAntigravityCredentialWriteback } from "./native-runtime/antigrav
 import { quotaCredentialHash, quotaCredentialRecovery, RetiredCredentialRecoveryError } from "./quota-credential-recovery.js";
 import { bindRetainedAiCredentialHome, reconcileRetainedAiCleanup, retainAiCredentialCleanup } from "./retained-ai-credential-cleanup.js";
 import { ManagedProjectAuthCheckUnavailableError } from "./managed-project-auth-check-unavailable-error.js";
+import { markRunAsAiCredentialHolder } from "./run-prepared-context.js";
+import { trackIdleWork } from "./task-admission.js";
 
 export function isAiConnectionBusy(error: unknown): error is HttpError {
   return error instanceof HttpError && error.status === 422 &&
@@ -269,6 +271,7 @@ export async function prepareManagedAiRuntime(
     allowLegacyValidation?: boolean;
     pluginWorkerManager?: PluginWorkerManager;
     config: Record<string, unknown>;
+    currentRunId?: string;
   },
 ) {
   const configuredEnv =
@@ -456,12 +459,16 @@ export async function prepareManagedAiRuntime(
         }
         return { value: "", freshness: undefined };
       }
+      // Only renew-on-use credentials read the holder mark.
+      if (input.currentRunId && service.renewsOnUse(selection) && !await markRunAsAiCredentialHolder(db, { companyId: input.companyId, runId: input.currentRunId, grantId: selection.grant.id })) {
+        throw unprocessable("The run that requested this AI credential no longer exists. Retry shortly.", { code: "ai_connection_busy" });
+      }
       // Recovering a rotated quota token can advance the secret version during
       // the first read. Re-read the saved credential, retaining the epoch guard
       // against a concurrent reconnect or explicit rotation.
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const before = await readFreshness();
-        const value = await service.runtimeCredential(selection);
+        const value = await service.runtimeCredential(selection, { currentRunId: input.currentRunId });
         const after = await readFreshness();
         if (before && after && before.version === after.version && before.epoch === after.epoch) {
           return { value, freshness: after };
@@ -733,6 +740,7 @@ export async function prepareManagedAiRuntime(
           // recovery handoff must own the refresh before deleting its home.
           removalOnly = true;
           await removeHome();
+          if (!routing) void trackIdleWork(service.runtimeCredentialReleased(selection));
         } catch (error) {
           if (!durableGoogleRefresh && !removalOnly) throw error;
           // Once native retirement and encrypted fsync transfer ownership, the
@@ -782,6 +790,8 @@ export async function prepareManagedAiRuntime(
       identity,
       home,
       cleanup: cleanupRuntime,
+      // Renews once the run is final; a cleanup that precedes that is still a holder.
+      ...(!routing ? { renewReleasedCredential: () => service.runtimeCredentialReleased(selection) } : {}),
     };
   } catch (error) {
     await releasePluginAi?.();
