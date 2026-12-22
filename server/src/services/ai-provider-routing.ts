@@ -53,11 +53,29 @@ export function managedProviderRouting(
     env.OPENROUTER_API_KEY = credential;
     config.model = aiRoutingModel(route, harness, model);
   } else if (harness === "pi_local" && route.kind === "microsoft-foundry") {
-    env.OPENAI_BASE_URL = baseUrl;
-    env.OPENAI_API_KEY = credential;
-    if (model) {
-      config.model = model.startsWith("openai/") ? model : `openai/${model}`;
+    const provider = "paperclip";
+    const id = model.startsWith(`${provider}/`)
+      ? model.slice(provider.length + 1)
+      : model;
+    const models = (route.models ?? []).map((entry) => {
+      const cleanId = entry.id.startsWith(`${provider}/`)
+        ? entry.id.slice(provider.length + 1)
+        : entry.id;
+      return { id: cleanId, name: entry.label ?? cleanId };
+    });
+    if (id && !models.some((entry) => entry.id === id)) {
+      models.unshift({ id, name: id });
     }
+    env.AZURE_OPENAI_API_KEY = credential;
+    env.PAPERCLIP_PI_PROVIDERS = JSON.stringify({
+      [provider]: {
+        baseUrl,
+        api: route.protocol === "chat" ? "openai-completions" : "openai-responses",
+        apiKey: "AZURE_OPENAI_API_KEY",
+        models,
+      },
+    });
+    config.model = aiRoutingModel(route, harness, model);
   } else if (harness === "opencode_local") {
     const provider = route.kind === "openrouter" ? "openrouter" : "paperclip";
     if (route.kind === "openrouter") env.OPENROUTER_API_KEY = credential;

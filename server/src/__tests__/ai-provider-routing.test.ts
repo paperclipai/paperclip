@@ -514,14 +514,26 @@ describe("Microsoft Foundry routing", () => {
       OPENAI_BASE_URL: "https://contoso-ai.services.ai.azure.com/openai/v1",
       OPENAI_API_KEY: token,
     });
-    expect(
-      managedProviderRouting(routing, "pi_local", token, "gpt-5.4"),
-    ).toMatchObject({
-      config: { model: "openai/gpt-5.4" },
+    const piRouted = managedProviderRouting(routing, "pi_local", token, "gpt-5.4");
+    expect(piRouted).toMatchObject({
+      config: { model: "paperclip/gpt-5.4" },
       env: {
-        OPENAI_BASE_URL: "https://contoso-ai.services.ai.azure.com/openai/v1",
-        OPENAI_API_KEY: token,
+        AZURE_OPENAI_API_KEY: token,
       },
     });
+    expect(JSON.parse(piRouted.env.PAPERCLIP_PI_PROVIDERS!)).toEqual({
+      paperclip: {
+        baseUrl: "https://contoso-ai.services.ai.azure.com/openai/v1",
+        api: "openai-responses",
+        apiKey: "AZURE_OPENAI_API_KEY",
+        models: [{ id: "gpt-5.4", name: "gpt-5.4" }],
+      },
+    });
+    expect(aiRoutingModel(routing, "pi_local", "custom-deployment")).toBe(
+      "paperclip/custom-deployment",
+    );
+    expect(
+      aiRoutingModel(routing, "pi_local", "paperclip/custom-deployment"),
+    ).toBe("paperclip/custom-deployment");
   });
 });

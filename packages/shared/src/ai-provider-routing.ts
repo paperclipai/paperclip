@@ -284,7 +284,16 @@ export function aiRoutingModel(
   harness: string,
   model: string,
 ): string {
-  if (!model || (harness !== "opencode_local" && !(harness === "pi_local" && route.kind === "openrouter"))) return model;
+  if (
+    !model ||
+    (harness !== "opencode_local" &&
+      !(
+        harness === "pi_local" &&
+        (route.kind === "openrouter" || route.kind === "microsoft-foundry")
+      ))
+  ) {
+    return model;
+  }
   const prefix = route.kind === "openrouter" ? "openrouter" : "paperclip";
   return model.startsWith(`${prefix}/`) ? model : `${prefix}/${model}`;
 }
