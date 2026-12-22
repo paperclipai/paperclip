@@ -12454,12 +12454,15 @@ export function issueRoutes(
   router.get("/issues/:id/documents", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
     if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
-    const docs = await documentsSvc.listIssueDocuments(issue.id, {
-      companyId: issue.companyId,
-      includeSystem: req.query.includeSystem === "true",
-    });
+    const [docs, redactLowTrust] = await Promise.all([
+      documentsSvc.listIssueDocuments(issue.id, {
+        companyId: issue.companyId,
+        includeSystem: req.query.includeSystem === "true",
+      }),
+      shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req)),
+    ]);
     await recordAgentChildTaskRead(db, req, issue);
-    res.json(docs);
+    res.json(redactLowTrust ? docs.map(redactQuarantinedBodyForHigherTrust) : docs);
   });
 
   router.get("/issues/:id/documents/:key", async (req, res) => {
@@ -12470,11 +12473,15 @@ export function issueRoutes(
       res.status(400).json({ error: "Invalid document key", details: keyParsed.error.issues });
       return;
     }
-    const doc = await documentsSvc.getIssueDocumentByKey(issue.id, keyParsed.data);
-    if (!doc) {
+    const [rawDoc, redactLowTrust] = await Promise.all([
+      documentsSvc.getIssueDocumentByKey(issue.id, keyParsed.data),
+      shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req)),
+    ]);
+    if (!rawDoc) {
       res.status(404).json({ error: "Document not found" });
       return;
     }
+    const doc = redactLowTrust ? redactQuarantinedBodyForHigherTrust(rawDoc) : rawDoc;
     if (!shouldIncludeDocumentAnnotations(req)) {
       await recordAgentChildTaskRead(db, req, issue);
       res.json(doc);
@@ -19385,7 +19392,7 @@ export function issueRoutes(
       limitRaw && Number.isFinite(limitRaw) && limitRaw > 0
         ? Math.min(Math.floor(limitRaw), MAX_ISSUE_COMMENT_LIMIT)
         : null;
-    const [comments, swarmMarkers] = await Promise.all([
+    const [rawComments, swarmMarkers, redactLowTrust] = await Promise.all([
       svc.listComments(issue.id, {
         companyId: issue.companyId,
         afterCommentId,
@@ -19393,7 +19400,11 @@ export function issueRoutes(
         limit,
       }),
       loadAntigravitySwarmCommentMarkers(db, issue.companyId, issue.id),
+      shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req)),
     ]);
+    const comments = redactLowTrust
+      ? rawComments.map(sanitizeQuarantinedCommentForHigherTrust)
+      : rawComments;
     res.json(
       await runRedactions.redactForIssue(
         issue.companyId,

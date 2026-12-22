@@ -50,7 +50,9 @@ import {
   lowTrustBoundarySchema,
   lowTrustReviewPresetPolicySchema,
   type LowTrustBoundary,
+  type SourceTrustMetadata,
 } from "@paperclipai/shared";
+import { isLowTrustQuarantined } from "./source-trust.js";
 import {
   LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH,
   isIssueWithinLowTrustBoundary,
@@ -185,6 +187,7 @@ export type AuthorizationDecision = {
     | "deny_policy_restricted"
     | "deny_agent_interaction"
     | "deny_low_trust_boundary"
+    | "deny_low_trust_quarantined"
     | "deny_issue_private"
     | "deny_dashboard_conversation_private"
     | "deny_project_private"
@@ -239,6 +242,7 @@ const PLAIN_DELEGATED_USER_DENIALS: Record<AuthorizationDenialReason, (subject: 
   deny_missing_consent: (subject) => `${subject} can propose this change, but it needs approval before it is applied.`,
   deny_policy_restricted: (subject, action) => `This company's access policy does not let ${lowerFirst(subject)} ${action}.`,
   deny_low_trust_boundary: (subject, action) => `This company's limits for this agent do not let ${lowerFirst(subject)} ${action}.`,
+  deny_low_trust_quarantined: (subject) => `${subject} cannot see this quarantined low-trust task until a human promotes it.`,
   deny_agent_interaction: (_subject, action) => `Agents are not allowed to ${action} in this company; a person who manages permissions can change this.`,
   deny_issue_private: (subject) => `${subject} cannot see this private task.`,
   deny_dashboard_conversation_private: (subject) => `${subject} cannot see this personal dashboard conversation.`,
@@ -375,6 +379,7 @@ type IssueAuthorizationRow = {
   checkoutRunId: string | null;
   status: string;
   executionPolicy: unknown;
+  sourceTrust?: SourceTrustMetadata | null;
   originKind: string | null;
   originId: string | null;
 };
@@ -978,6 +983,7 @@ const authorizationLoadIssueStatement = preparedStatement((db: AuthorizationDb) 
       checkoutRunId: issues.checkoutRunId,
       status: issues.status,
       executionPolicy: issues.executionPolicy,
+      sourceTrust: issues.sourceTrust,
       originKind: issues.originKind,
       originId: issues.originId,
     })
@@ -1067,7 +1073,7 @@ const authorizationDecideBypassIssuesStatement = preparedStatement((db: Authoriz
       assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
       conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
       checkoutRunId: issues.checkoutRunId,
-      status: issues.status, executionPolicy: issues.executionPolicy, originKind: issues.originKind, originId: issues.originId,
+      status: issues.status, executionPolicy: issues.executionPolicy, sourceTrust: issues.sourceTrust, originKind: issues.originKind, originId: issues.originId,
       visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
       responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
     })
@@ -1084,7 +1090,7 @@ const authorizationDecideSingleActorIssuesStatement = preparedStatements(
         assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
         conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
         checkoutRunId: issues.checkoutRunId,
-        status: issues.status, executionPolicy: issues.executionPolicy, originKind: issues.originKind, originId: issues.originId,
+        status: issues.status, executionPolicy: issues.executionPolicy, sourceTrust: issues.sourceTrust, originKind: issues.originKind, originId: issues.originId,
         visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
         responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
         readable: issuePrivacyConditionForShape(shape),
@@ -1107,7 +1113,7 @@ const authorizationDecideSingleAgentIssuesStatement = preparedStatements(
         assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
         conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
         checkoutRunId: issues.checkoutRunId,
-        status: issues.status, executionPolicy: issues.executionPolicy, originKind: issues.originKind, originId: issues.originId,
+        status: issues.status, executionPolicy: issues.executionPolicy, sourceTrust: issues.sourceTrust, originKind: issues.originKind, originId: issues.originId,
         visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
         responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
         readable: issuePrivacyConditionForShape(shape),
@@ -1172,14 +1178,77 @@ export async function readInstanceAdmin(db: Db | DbTransaction, userId: string):
     ).then((rows) => rows.length > 0));
 }
 
+const issueNotQuarantinedCondition = sql<boolean>`not coalesce(
+  ${issues.sourceTrust}->>'preset' = ${LOW_TRUST_REVIEW_PRESET}
+  and ${issues.sourceTrust}->>'disposition' = 'quarantined',
+  false
+)`;
+
+function isActorLowTrustFromCoreResolution(resolution: TrustPresetResolution): boolean {
+  return (
+    resolution.kind === "low_trust_review" ||
+    resolution.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET ||
+    resolution.sourcePresets.run === LOW_TRUST_REVIEW_PRESET
+  );
+}
+
+async function isHigherTrustAgentActor(db: Db | DbTransaction, actor: AuthorizationActor): Promise<boolean> {
+  if (actor.type !== "agent" || !actor.agentId) return false;
+  const agentId = actor.agentId;
+  const runId = actor.runId ?? null;
+  return readOncePerRequest(`quarantine_higher_trust:${agentId}:${runId ?? ""}`, async () => {
+    const [agent] = await (supportsPreparedStatements(db)
+      ? authorizationLoadAgentStatement(db).execute({ agentId })
+      : db
+          .select({
+            id: agents.id,
+            companyId: agents.companyId,
+            role: agents.role,
+            status: agents.status,
+            reportsTo: agents.reportsTo,
+            permissions: agents.permissions,
+          })
+          .from(agents)
+          .where(eq(agents.id, agentId)));
+    if (!agent) return true;
+    const companyId = actor.companyId ?? agent.companyId;
+    let run: { companyId: string; executionPolicy: unknown } | null = null;
+    if (runId) {
+      const [runRow] = await (supportsPreparedStatements(db)
+        ? authorizationLoadRunPolicyStatement(db).execute({ runId })
+        : db
+            .select({
+              id: heartbeatRuns.id,
+              companyId: heartbeatRuns.companyId,
+              agentId: heartbeatRuns.agentId,
+              contextSnapshot: heartbeatRuns.contextSnapshot,
+            })
+            .from(heartbeatRuns)
+            .where(eq(heartbeatRuns.id, runId)));
+      if (runRow && runRow.companyId === companyId && runRow.agentId === agent.id) {
+        const snapshot = runRow.contextSnapshot as Record<string, unknown> | null;
+        run = { companyId: runRow.companyId, executionPolicy: snapshot?.executionPolicy ?? null };
+      }
+    }
+    const resolution = resolveCoreTrustPreset({
+      companyId,
+      agent,
+      run,
+    });
+    return !isActorLowTrustFromCoreResolution(resolution);
+  });
+}
+
 export async function issueReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
   const personal = dashboardConversationCondition(actor);
-  if (actor.authorizingUserId) return sql<boolean>`(${personal} and ${issuePrivacyCondition(actor)})`;
-  if (issuePrivacyMode() !== "enforce") return personal;
-  if (actor.source === "local_implicit" || actor.isInstanceAdmin) return personal;
+  const hideQuarantined = await isHigherTrustAgentActor(db, actor);
+  const base = hideQuarantined ? sql<boolean>`(${personal} and ${issueNotQuarantinedCondition})` : personal;
+  if (actor.authorizingUserId) return sql<boolean>`(${base} and ${issuePrivacyCondition(actor)})`;
+  if (issuePrivacyMode() !== "enforce") return base;
+  if (actor.source === "local_implicit" || actor.isInstanceAdmin) return base;
   if (actor.type === "board" && !actor.ignoreInstanceAdmin && actor.source !== "cloud_tenant"
-    && await readOncePerRequest(`admin:${actor.userId ?? ""}`, () => readInstanceAdmin(db, actor.userId ?? ""))) return personal;
-  return sql<boolean>`(${personal} and ${issuePrivacyCondition(actor)})`;
+    && await readOncePerRequest(`admin:${actor.userId ?? ""}`, () => readInstanceAdmin(db, actor.userId ?? ""))) return base;
+  return sql<boolean>`(${base} and ${issuePrivacyCondition(actor)})`;
 }
 
 /** SQL equivalent used for project list/search pushdown. */
@@ -1518,7 +1587,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
             assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
             conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
             checkoutRunId: issues.checkoutRunId,
-            status: issues.status, executionPolicy: issues.executionPolicy, originKind: issues.originKind, originId: issues.originId,
+            status: issues.status, executionPolicy: issues.executionPolicy, sourceTrust: issues.sourceTrust, originKind: issues.originKind, originId: issues.originId,
             visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
             responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
           }).from(issues).where(inArray(issues.id, chunkIds));
@@ -1580,6 +1649,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
                   checkoutRunId: row.checkoutRunId,
                   status: row.status,
                   executionPolicy: row.executionPolicy,
+                  sourceTrust: row.sourceTrust,
                   originKind: row.originKind,
                   originId: row.originId,
                   visibility: row.visibility,
@@ -1619,6 +1689,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
                 checkoutRunId: row.checkoutRunId,
                 status: row.status,
                 executionPolicy: row.executionPolicy,
+                sourceTrust: row.sourceTrust,
                 originKind: row.originKind,
                 originId: row.originId,
                 visibility: row.visibility,
@@ -1648,7 +1719,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
             assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
             conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
             checkoutRunId: issues.checkoutRunId,
-            status: issues.status, executionPolicy: issues.executionPolicy, originKind: issues.originKind, originId: issues.originId,
+            status: issues.status, executionPolicy: issues.executionPolicy, sourceTrust: issues.sourceTrust, originKind: issues.originKind, originId: issues.originId,
             visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
             responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
             readable: sql<boolean[]>`ARRAY[${sql.join(privacyActors.map(actor => issuePrivacyCondition(actor)), sql`, `)}]`,
@@ -1944,6 +2015,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           checkoutRunId: issues.checkoutRunId,
           status: issues.status,
           executionPolicy: issues.executionPolicy,
+          sourceTrust: issues.sourceTrust,
           originKind: issues.originKind,
           originId: issues.originId,
         })
@@ -3218,6 +3290,33 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         keyId,
       });
       if (taskBridgeDecision) return taskBridgeDecision;
+    }
+
+    if (
+      input.resource.type === "issue" &&
+      (input.action === "issue:read" ||
+        input.action === "issue:comment" ||
+        input.action === "issue:mutate" ||
+        input.action === "tasks:assign")
+    ) {
+      const targetIssueId = input.resource.issueId ?? input.resource.parentIssueId ?? null;
+      const targetIssue = targetIssueId ? await loadIssue(targetIssueId) : null;
+      if (targetIssue && targetIssue.companyId === companyId && isLowTrustQuarantined(targetIssue.sourceTrust)) {
+        const actorRun = await loadRunPolicy(input.actor.runId, companyId, actorAgent.id);
+        const actorOnlyTrust = resolveCoreTrustPreset({
+          companyId,
+          agent: actorAgent,
+          run: actorRun,
+        });
+        if (!isActorLowTrustFromCoreResolution(actorOnlyTrust)) {
+          return deny({
+            action: input.action,
+            reason: "deny_low_trust_quarantined",
+            explanation:
+              "This task is quarantined low-trust output and is hidden from standard agents until a human promotes it.",
+          });
+        }
+      }
     }
 
     const trustResolution = await resolveActorTrust({
