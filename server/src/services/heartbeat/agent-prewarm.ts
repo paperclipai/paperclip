@@ -22,6 +22,7 @@ import { abandonedWorkspaceFilesParked } from "../remote-workspace-abandoned-fil
 import { secretService } from "../secrets.js";
 import { isIdleTaskDrainActive, trackIdleWork } from "../task-admission.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
+import { resolveRunnerEnvironmentForRun } from "../runner-environment-lifecycle.js";
 import {
   defaultPluginTaskDescribeCache,
   type PluginTaskDescribeCache,
@@ -841,6 +842,12 @@ export async function runAgentPrewarmWork(
 
         if (input.signal.aborted) return;
         const standbyRegistry = deps.standbyLeaseRegistry ?? defaultPrewarmStandbyLeaseRegistry;
+        const resolvedEnvForStandby = resolveRunnerEnvironmentForRun(
+          selectedEnvironmentForConfig,
+          agent.adapterType,
+          parseObject(agent.adapterConfig),
+        );
+        const standbyEnvConfig = resolvedEnvForStandby.config as unknown as PluginEnvironmentConfig;
         const acquireStandby = async () => {
           if (input.signal.aborted || agent.adapterType !== "paperclip_runner") return null;
           const useRealStandby = !deps.acquireStandbyPluginEnvironmentLease;
@@ -852,7 +859,7 @@ export async function runAgentPrewarmWork(
           const settled = await Promise.allSettled([
             acquireFn({
               db, workerManager, companyId: agent.companyId, userId: input.userId,
-              agentId: agent.id, environmentId: envId, config: envConfig,
+              agentId: agent.id, environmentId: envId, config: standbyEnvConfig,
               ttlMs: PREWARM_IDLE_TTL_MS, timeoutMs, signal: input.signal,
               onWorkerSettled: resolveStandbySettled, standbyRegistry,
             }),
@@ -864,7 +871,7 @@ export async function runAgentPrewarmWork(
             await describeTask({
               db, workerManager, companyId: agent.companyId, agentId: agent.id,
               environmentId: envId, projectId: resolvedProject?.id ?? null,
-              config: envConfig, providerLeaseId: acquired.providerLease.providerLeaseId,
+              config: standbyEnvConfig, providerLeaseId: acquired.providerLease.providerLeaseId,
               leaseMetadata: parseObject(acquired.providerLease.metadata), timeoutMs,
               describeCache: deps.pluginTaskDescribeCache ?? defaultPluginTaskDescribeCache,
             }).catch(() => undefined);

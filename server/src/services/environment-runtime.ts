@@ -4192,6 +4192,7 @@ function createPluginEnvironmentDriver(
                 configDigest: computePluginStandbyConfigDigest({
                   driverConfig: parsed.config.driverConfig,
                   runnerIdleTimeoutMs: parsed.config.runnerIdleTimeoutMs,
+                  lifecycleMode: lifecyclePolicy.mode === "warm" ? "warm" : "per_turn",
                 }),
                 lifecycleMode: lifecyclePolicy.mode === "warm" ? "warm" : "per_turn",
                 workerProcessToken: workerManager.getWorker(plugin.id)?.processToken ?? null,

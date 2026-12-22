@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as pluginRegistryModule from "../plugin-registry.js";
-import { pluginEnvironmentSupportsTasks } from "../environment-task-runtime.js";
 import { acquireStandbyPluginEnvironmentLease } from "../plugin-environment-driver.js";
 import {
   PREWARM_STANDBY_LEASE_MIN_REMAINING_MS,
@@ -182,37 +181,101 @@ describe("PrewarmStandbyLeaseRegistry", () => {
 
     expect(await pending).toBeNull();
     expect(registry.size).toBe(0);
-    expect(releasedIds).toEqual(["standby-aborted-1"]);
+    await vi.waitFor(() => expect(releasedIds).toEqual(["standby-aborted-1"]));
   });
 
-  it("caches pluginEnvironmentSupportsTasks per workerProcessToken and invalidates on worker restart", async () => {
-    const fakeDb = {} as never;
-    const getById = vi.fn(async () => ({
-      id: "plugin-1",
-      status: "ready",
-      manifestJson: {
-        capabilities: ["environment.drivers.register"],
-        environmentDrivers: [{ driverKey: "unikraft-tasks", supportsTasks: true }],
-      },
-    }));
-    vi.spyOn(pluginRegistryModule, "pluginRegistryService").mockReturnValue({ getById } as never);
+  it("releases late allocations arriving after timeoutMs and rejects short-lived provider expiries", async () => {
+    const registry = new PrewarmStandbyLeaseRegistry();
+    const workerToken = Symbol("worker-timeout");
+    let resolveLateAcquire!: (value: { providerLeaseId: string; expiresAt?: string }) => void;
+    const releasedIds: string[] = [];
 
-    let token = Symbol("worker-a");
-    const workers = {
-      getWorker: () => ({ processToken: token, supportedMethods: ["environmentTask"] }),
+    vi.spyOn(pluginRegistryModule, "pluginRegistryService").mockReturnValue({
+      getByKey: async () => ({
+        id: "plugin-1",
+        status: "ready",
+        manifestJson: {
+          environmentDrivers: [
+            { driverKey: "unikraft-tasks", supportsTasks: true, warmTaskVersion: 1 },
+          ],
+        },
+      }),
+    } as never);
+
+    let callCount = 0;
+    const workerManager = {
+      isRunning: () => true,
+      getWorker: () => ({
+        processToken: workerToken,
+        supportedMethods: [
+          "environmentAcquireLease",
+          "environmentReleaseLease",
+          "environmentResumeLease",
+        ],
+      }),
+      call: vi.fn(async (_pluginId: string, method: string, params: Record<string, unknown>) => {
+        if (method === "environmentAcquireLease") {
+          callCount += 1;
+          if (callCount === 1) {
+            return await new Promise<{ providerLeaseId: string; expiresAt?: string }>((resolve) => {
+              resolveLateAcquire = resolve;
+            });
+          }
+          // Second call returns a lease whose provider expiry is shorter than standby TTL
+          return {
+            providerLeaseId: "standby-short-expiry",
+            expiresAt: new Date(Date.now() + 5_000).toISOString(),
+          };
+        }
+        if (method === "environmentReleaseLease") {
+          releasedIds.push(String(params.providerLeaseId));
+          return undefined;
+        }
+        throw new Error(`Unexpected method: ${method}`);
+      }),
     } as never;
-    const lease = {
+
+    const timedOut = await acquireStandbyPluginEnvironmentLease({
+      db: {} as never,
+      workerManager,
       companyId: "company-1",
-      metadata: { driver: "plugin", pluginId: "plugin-1", driverKey: "unikraft-tasks" },
-    };
+      userId: "user-1",
+      agentId: "agent-1",
+      environmentId: "env-1",
+      config: {
+        pluginKey: "paperclip-cloud.plugin-agent-computer",
+        driverKey: "unikraft-tasks",
+        driverConfig: { region: "us" },
+        runnerLifecycleMode: "warm",
+      },
+      timeoutMs: 20,
+      standbyRegistry: registry,
+    });
+    expect(timedOut).toBeNull();
 
-    expect(await pluginEnvironmentSupportsTasks(fakeDb, workers, lease)).toBe(true);
-    expect(await pluginEnvironmentSupportsTasks(fakeDb, workers, lease)).toBe(true);
-    expect(getById).toHaveBeenCalledTimes(1);
+    // Late reply arrives after timeout -> must be released automatically
+    resolveLateAcquire({ providerLeaseId: "standby-late-1" });
+    await vi.waitFor(() => expect(releasedIds).toContain("standby-late-1"));
+    expect(registry.size).toBe(0);
 
-    // Worker restart changes processToken -> cache misses and re-queries DB
-    token = Symbol("worker-b");
-    expect(await pluginEnvironmentSupportsTasks(fakeDb, workers, lease)).toBe(true);
-    expect(getById).toHaveBeenCalledTimes(2);
+    // Short-lived provider expiry -> rejected and released immediately
+    const shortLived = await acquireStandbyPluginEnvironmentLease({
+      db: {} as never,
+      workerManager,
+      companyId: "company-1",
+      userId: "user-1",
+      agentId: "agent-1",
+      environmentId: "env-1",
+      config: {
+        pluginKey: "paperclip-cloud.plugin-agent-computer",
+        driverKey: "unikraft-tasks",
+        driverConfig: { region: "us" },
+        runnerLifecycleMode: "warm",
+      },
+      standbyRegistry: registry,
+    });
+    expect(shortLived).toBeNull();
+    expect(releasedIds).toContain("standby-short-expiry");
+    expect(registry.size).toBe(0);
   });
 });

@@ -983,6 +983,7 @@ export async function acquireStandbyPluginEnvironmentLease(input: {
       configDigest: computePluginStandbyConfigDigest({
         driverConfig: input.config.driverConfig,
         runnerIdleTimeoutMs: input.config.runnerIdleTimeoutMs,
+        lifecycleMode: lifecyclePolicy.mode,
       }),
       lifecycleMode: lifecyclePolicy.mode,
       workerProcessToken: worker.processToken ?? null,
@@ -992,7 +993,7 @@ export async function acquireStandbyPluginEnvironmentLease(input: {
     const ttlMs = input.ttlMs ?? PREWARM_STANDBY_LEASE_TTL_MS;
     const standbyRunId = randomUUID();
     forwardedToWorker = true;
-    const providerLease = await input.workerManager.call(
+    const workerAcquirePromise = input.workerManager.call(
       plugin.id,
       "environmentAcquireLease",
       {
@@ -1005,27 +1006,82 @@ export async function acquireStandbyPluginEnvironmentLease(input: {
         agentId: input.agentId,
         adapterType: "paperclip_runner",
         ...(lifecyclePolicy.mode === "warm" ? { runnerLifecyclePolicy: lifecyclePolicy } : {}),
-        requestedExpiresAt: new Date(Date.now() + ttlMs).toISOString(),
       },
-      input.timeoutMs,
+      // Do not pass the short prewarm timeout to workerManager.call: workerManager
+      // discards late replies on timeout, which would strand a late allocation.
+      // Instead bound the wait locally and release any late reply below.
+      undefined,
       undefined,
       input.onWorkerSettled,
     );
-    if (!providerLease?.providerLeaseId) return null;
 
-    const releaseNow = () =>
-      releaseStandbyPluginEnvironmentLease({
+    const releaseLease = (lease: PluginEnvironmentLease) => {
+      if (!lease.providerLeaseId) return Promise.resolve();
+      return releaseStandbyPluginEnvironmentLease({
         workerManager: input.workerManager,
         pluginId: plugin.id,
         companyId: input.companyId,
         environmentId: input.environmentId,
         config: input.config,
-        providerLeaseId: providerLease.providerLeaseId!,
-        leaseMetadata: providerLease.metadata,
+        providerLeaseId: lease.providerLeaseId,
+        leaseMetadata: lease.metadata,
       });
+    };
+
+    let callerAbortedOrTimedOut = false;
+    const settledAcquire = workerAcquirePromise.then(
+      async (lease) => {
+        if (callerAbortedOrTimedOut || input.signal?.aborted) {
+          if (lease?.providerLeaseId) await releaseLease(lease);
+          return null;
+        }
+        return lease ?? null;
+      },
+      () => null,
+    );
+
+    let waitTimer: ReturnType<typeof setTimeout> | null = null;
+    let removeAbort: (() => void) | null = null;
+    const providerLease = await new Promise<PluginEnvironmentLease | null>((resolve) => {
+      let finished = false;
+      const done = (value: PluginEnvironmentLease | null, timedOutOrAborted: boolean) => {
+        if (finished) return;
+        finished = true;
+        if (timedOutOrAborted) callerAbortedOrTimedOut = true;
+        if (waitTimer) clearTimeout(waitTimer);
+        removeAbort?.();
+        resolve(value);
+      };
+      if (input.signal?.aborted) {
+        done(null, true);
+        return;
+      }
+      if (input.signal) {
+        const onAbort = () => done(null, true);
+        input.signal.addEventListener("abort", onAbort, { once: true });
+        removeAbort = () => input.signal?.removeEventListener("abort", onAbort);
+      }
+      if (input.timeoutMs !== undefined && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0) {
+        waitTimer = setTimeout(() => done(null, true), input.timeoutMs);
+        waitTimer.unref?.();
+      }
+      void settledAcquire.then((lease) => done(lease, false));
+    });
+
+    if (!providerLease?.providerLeaseId) return null;
+
+    // Verify provider-attested expiry when present: reject invalid or short-lived
+    // leases so a claimed first turn never inherits an imminent deadline.
+    if (providerLease.expiresAt !== undefined && providerLease.expiresAt !== null) {
+      const parsedExpiryMs = Date.parse(providerLease.expiresAt);
+      if (!Number.isFinite(parsedExpiryMs) || parsedExpiryMs - Date.now() < ttlMs) {
+        await releaseLease(providerLease);
+        return null;
+      }
+    }
 
     if (input.signal?.aborted) {
-      await releaseNow();
+      await releaseLease(providerLease);
       return null;
     }
 
@@ -1035,7 +1091,7 @@ export async function acquireStandbyPluginEnvironmentLease(input: {
       standbyRunId,
       providerLease,
       ttlMs,
-      onRelease: () => releaseNow(),
+      onRelease: () => releaseLease(providerLease),
     });
     return { providerLease, key, standbyRunId };
   } finally {

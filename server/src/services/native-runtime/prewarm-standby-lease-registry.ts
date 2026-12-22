@@ -51,10 +51,15 @@ function stableJson(value: unknown): string {
 export function computePluginStandbyConfigDigest(input: {
   driverConfig: Record<string, unknown>;
   runnerIdleTimeoutMs?: number | null;
+  lifecycleMode?: "warm" | "per_turn";
 }): string {
+  const normalizedIdleTimeoutMs =
+    input.lifecycleMode === "per_turn"
+      ? null
+      : (input.runnerIdleTimeoutMs ?? 300_000);
   const canonical = stableJson({
     driverConfig: input.driverConfig,
-    runnerIdleTimeoutMs: input.runnerIdleTimeoutMs ?? null,
+    runnerIdleTimeoutMs: normalizedIdleTimeoutMs,
   });
   return `sha256:${createHash("sha256").update(canonical, "utf8").digest("hex")}`;
 }
