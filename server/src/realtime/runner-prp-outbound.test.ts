@@ -879,6 +879,7 @@ describe("runner provider-ingress WebSocket wire", () => {
       endpoint,
       startupDeadlineMs: 5_000,
       recoveryGraceMs: 5_000,
+      random: () => 0.5,
     });
     try {
       // First dial fails immediately; fast startup backoff retries at 40ms, then 80ms (120ms total < 250ms).

@@ -75,6 +75,10 @@ function preparedResult() {
 describe("plugin native Runner startup overlap", () => {
   it("overlaps PRP ingress dial with status polling on fresh launch and stops polling once authenticated", async () => {
     let statusCalls = 0;
+    let markFirstStatusObserved!: () => void;
+    const firstStatusObserved = new Promise<void>(resolve => {
+      markFirstStatusObserved = resolve;
+    });
     let releaseFirstStatus!: () => void;
     const firstStatusGate = new Promise<void>(resolve => {
       releaseFirstStatus = resolve;
@@ -90,6 +94,7 @@ describe("plugin native Runner startup overlap", () => {
       if (operation.kind === "connection") return connectionResult();
       if (operation.kind === "status") {
         statusCalls += 1;
+        markFirstStatusObserved();
         await firstStatusGate;
         return { kind: "status", taskId: "task", phase: "preparing", executionStopped: false, sessionStateAvailable: false };
       }
@@ -120,10 +125,12 @@ describe("plugin native Runner startup overlap", () => {
     await registration.ready();
     expect(ingress.connect).toHaveBeenCalledTimes(1);
 
-    // Unblock the in-flight status call and verify no further status polls occur.
+    // Prove the counter observes the in-flight status poll, then verify no further polls occur after releasing it.
+    await firstStatusObserved;
+    expect(statusCalls).toBe(1);
     releaseFirstStatus();
     await new Promise(resolve => setTimeout(resolve, 25));
-    expect(statusCalls).toBeLessThanOrEqual(1);
+    expect(statusCalls).toBe(1);
 
     await registration.release("detach");
   });
