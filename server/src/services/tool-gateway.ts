@@ -12,6 +12,12 @@ import {
   sharedAwsMcpCredentialMinter,
   type AwsMcpClients,
 } from "./connectors/aws/mcp-credentials.js";
+import {
+  GitHubAppCredentialError,
+  isGitHubAppConnection,
+  resolveGitHubAppAuthorization,
+  sharedGitHubAppCredentialMinter,
+} from "./connectors/github/app-credentials.js";
 import { workloadIdentityService } from "./workload-identity.js";
 import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { isNewHumanIntentAfterToolRejection } from "./tool-action-replay-intent.js";
@@ -6390,6 +6396,9 @@ export function createToolGatewayService(
     if (isAwsMcpConnection(connection)) {
       return resolveAwsMcpHeaders(session, connection, grant, resolveOptions);
     }
+    if (isGitHubAppConnection(connection)) {
+      return resolveGitHubAppHeaders(session, connection, grant, resolveOptions);
+    }
     const oauth = asRecord(asRecord(connection.config)?.oauth);
     if (
       isPaperclipCloudConnectorStrategy(oauth?.strategy) &&
@@ -6505,6 +6514,50 @@ export function createToolGatewayService(
   }
 
   /** AWS's Authorization header is minted per connection at call time and never stored. */
+  async function resolveGitHubAppHeaders(
+    session: ToolGatewaySession,
+    connection: typeof toolConnections.$inferSelect,
+    grant: typeof connectionGrants.$inferSelect,
+    resolveOptions: { forceRefresh?: boolean },
+  ): Promise<Record<string, string>> {
+    try {
+      const authorized = await resolveGitHubAppAuthorization({
+        minter: sharedGitHubAppCredentialMinter,
+        connection: {
+          id: connection.id,
+          companyId: connection.companyId,
+          transport: connection.transport,
+          config: (connection.config ?? {}) as Record<string, unknown>,
+          credentialSecretRefs: connection.credentialSecretRefs,
+        },
+        grant: {
+          id: grant.id,
+          credentialSecretRefs: grant.credentialSecretRefs,
+        },
+        forceRefresh: resolveOptions.forceRefresh,
+        readRef: (ref) => resolveGrantSecretValue(session, connection, grant, ref),
+      });
+      return authorized.headers;
+    } catch (error) {
+      if (error instanceof ToolGatewayHttpError) {
+        await markRemoteConnectionHealth(connection, "missing_secret", "A configured credential secret could not be resolved.");
+        throw error;
+      }
+      const known = error instanceof GitHubAppCredentialError
+        ? error
+        : new GitHubAppCredentialError("github_app_unavailable", 503, "GitHub App credentials could not be prepared. Try again.");
+      await markRemoteConnectionHealth(
+        connection,
+        known.code === "github_app_unavailable" ? "degraded" : "error",
+        known.message,
+      );
+      throw new ToolGatewayHttpError(known.status, known.message, known.code, {
+        connectionId: connection.id,
+        grantId: grant.id,
+      });
+    }
+  }
+
   async function resolveAwsMcpHeaders(
     session: ToolGatewaySession,
     connection: typeof toolConnections.$inferSelect,
@@ -10065,8 +10118,8 @@ export function createToolGatewayService(
             refreshedResponse.headers.get("x-request-id") ??
             refreshedResponse.headers.get("traceparent"),
         };
-        // AWS credentials are minted, not OAuth tokens: say what actually happened.
-        const minted = isAwsMcpConnection(connection);
+        // Minted credentials are not OAuth tokens: say what actually happened.
+        const minted = isAwsMcpConnection(connection) || isGitHubAppConnection(connection);
         throw new ToolGatewayHttpError(
           409,
           minted
@@ -10196,7 +10249,7 @@ export function createToolGatewayService(
         try {
           requestHeaders = await openSession();
         } catch (error) {
-          if (!(error instanceof McpHttpInitializationError && error.status === 401 && isAwsMcpConnection(connection))) throw error;
+          if (!(error instanceof McpHttpInitializationError && error.status === 401 && (isAwsMcpConnection(connection) || isGitHubAppConnection(connection)))) throw error;
           // AWS refused the cached token while opening the session. No tool ran,
           // so mint a fresh token and open the session once more.
           await remintAwsCredentials();
@@ -10470,7 +10523,7 @@ export function createToolGatewayService(
         headerSummary = builtHeaders.summary;
         await requireExplicitRetryAfterOAuthRefresh(response);
       }
-      if (response.status === 401 && isAwsMcpConnection(connection)) {
+      if (response.status === 401 && (isAwsMcpConnection(connection) || isGitHubAppConnection(connection))) {
         // The cached AWS token was refused: mint a fresh one, never replay the call.
         await remintAwsCredentials();
         await requireExplicitRetryAfterOAuthRefresh(response);
