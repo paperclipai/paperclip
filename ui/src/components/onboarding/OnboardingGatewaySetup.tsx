@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { AiConnectionBinding } from "@paperclipai/shared";
+import { useAzureFoundryEnabled } from "@/hooks/useAzureFoundryEnabled";
 import { AiProviderSetup } from "../ai-connections/AiProviderSetup";
 import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "../ui/dialog";
@@ -22,9 +23,10 @@ export function OnboardingGatewaySetup({
   onComplete: (binding: Exclude<AiConnectionBinding, { mode: "responsible_user" }>) => void;
 }) {
   const [openMode, setOpenMode] = useState<"gateway" | "microsoft-foundry" | null>(null);
+  const { enabled: azureFoundryEnabled } = useAzureFoundryEnabled();
   return <>
     <div className="flex flex-wrap items-center gap-1">
-      {adapterType === "codex_local" && (
+      {adapterType === "codex_local" && azureFoundryEnabled && (
         <Button
           type="button"
           variant="ghost"
@@ -82,6 +84,7 @@ export function OnboardingCloudProviderSetup({
   onComplete: (binding: Exclude<AiConnectionBinding, { mode: "responsible_user" }>) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const { enabled: azureFoundryEnabled } = useAzureFoundryEnabled();
   return <>
     <Button
       type="button"
@@ -91,14 +94,18 @@ export function OnboardingCloudProviderSetup({
       disabled={disabled}
       onClick={() => setOpen(true)}
     >
-      Use Microsoft Foundry, Bedrock, or another model gateway
+      {azureFoundryEnabled
+        ? "Use Microsoft Foundry, Bedrock, or another model gateway"
+        : "Use Bedrock or another model gateway"}
     </Button>
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent className="max-h-(--sz-85vh) overflow-y-auto sm:max-w-2xl" onKeyDown={event => event.stopPropagation()}>
         <DialogHeader>
           <DialogTitle>Connect a cloud or gateway model provider</DialogTitle>
           <DialogDescription>
-            Connect Microsoft Foundry, Amazon Bedrock, OpenRouter, or a custom OpenAI/Anthropic gateway for your agent.
+            {azureFoundryEnabled
+              ? "Connect Microsoft Foundry, Amazon Bedrock, OpenRouter, or a custom OpenAI/Anthropic gateway for your agent."
+              : "Connect Amazon Bedrock, OpenRouter, or a custom OpenAI/Anthropic gateway for your agent."}
           </DialogDescription>
         </DialogHeader>
         <AiProviderSetup
