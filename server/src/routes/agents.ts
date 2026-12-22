@@ -7203,9 +7203,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     res.set("Cache-Control", "no-cache, no-store");
+    const includeProcessActiveCount = Boolean(req.actor.type === "board" && req.actor.isInstanceAdmin);
     const stats = options.agentPrewarmCoordinator
-      ? options.agentPrewarmCoordinator.getStandbyLeaseStats(companyId)
-      : defaultPrewarmStandbyLeaseRegistry.getStatsForCompany(companyId);
+      ? options.agentPrewarmCoordinator.getStandbyLeaseStats(companyId, { includeProcessActiveCount })
+      : defaultPrewarmStandbyLeaseRegistry.getStatsForCompany(companyId, { includeProcessActiveCount });
     res.json(stats);
   });
 

@@ -25,7 +25,7 @@ export type PrewarmStandbyLeaseReleaseReason =
 export interface PrewarmStandbyLeaseStats {
   companyId: string;
   activeStandbyCount: number;
-  processActiveStandbyCount: number;
+  processActiveStandbyCount?: number;
   standbyAcquired: number;
   standbyClaimed: number;
   standbyExpired: number;
@@ -507,7 +507,10 @@ export class PrewarmStandbyLeaseRegistry {
     });
   }
 
-  getStatsForCompany(companyId: string): PrewarmStandbyLeaseStats {
+  getStatsForCompany(
+    companyId: string,
+    options?: { includeProcessActiveCount?: boolean },
+  ): PrewarmStandbyLeaseStats {
     this.pruneExpired(this.now());
     let activeStandbyCount = 0;
     for (const entry of this.entries.values()) {
@@ -535,7 +538,7 @@ export class PrewarmStandbyLeaseRegistry {
     return {
       companyId,
       activeStandbyCount,
-      processActiveStandbyCount: this.entries.size,
+      ...(options?.includeProcessActiveCount ? { processActiveStandbyCount: this.entries.size } : {}),
       standbyAcquired,
       standbyClaimed,
       standbyExpired,

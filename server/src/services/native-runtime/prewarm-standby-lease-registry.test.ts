@@ -585,7 +585,7 @@ describe("PrewarmStandbyLeaseRegistry", () => {
       const statsA = registry.getStatsForCompany("co-a");
       expect(statsA.companyId).toBe("co-a");
       expect(statsA.activeStandbyCount).toBe(0);
-      expect(statsA.processActiveStandbyCount).toBe(1);
+      expect(statsA.processActiveStandbyCount).toBeUndefined();
       expect(statsA.standbyAcquired).toBe(3);
       expect(statsA.standbyClaimed).toBe(1);
       expect(statsA.standbyCancelled).toBe(1);
@@ -594,6 +594,9 @@ describe("PrewarmStandbyLeaseRegistry", () => {
       expect(statsA.claimedStandbySeconds).toBe(4);
       expect(statsA.wastedStandbySeconds).toBe(6);
       expect(statsA.totalStandbySeconds).toBe(10);
+
+      const adminStatsA = registry.getStatsForCompany("co-a", { includeProcessActiveCount: true });
+      expect(adminStatsA.processActiveStandbyCount).toBe(1);
 
       const statsB = registry.getStatsForCompany("co-b");
       expect(statsB.activeStandbyCount).toBe(1);

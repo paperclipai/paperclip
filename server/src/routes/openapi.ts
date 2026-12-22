@@ -4477,6 +4477,7 @@ registry.registerPath({
       z
         .object({
           source: z.enum(["composer", "onboarding"]).optional(),
+          mode: z.enum(["memory_only", "full"]).optional(),
           previousAgentId: z.string().uuid().optional(),
           projectId: z.string().uuid().nullable().optional(),
           mentionedSkillKeys: z
@@ -4493,6 +4494,23 @@ registry.registerPath({
     401: r.unauthorized,
     403: r.forbidden,
     404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/prewarm-stats",
+  tags: ["agents"],
+  summary: "Get process-local prewarm standby lease stats for a company",
+  description:
+    "Returns company-scoped standby lease counters, active count, hit rate, claimed and wasted standby seconds, and active standby guardrail configuration for the serving server process.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+  },
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
   },
 });
 

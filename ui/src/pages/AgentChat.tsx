@@ -342,21 +342,22 @@ export function AgentChat() {
     });
     return () => { cancelled = true; cancelPaint(); };
   }, [enabled, agent?.id, selectedCompanyId, userId, session.isSuccess, readyIssueId, chat.data?.id, chat.data?.originKind, greetingAttempt, client]);
-  const [composerEngaged, setComposerEngaged] = useState(false);
-  useEffect(() => {
-    setComposerEngaged(false);
-  }, [effectiveCompanyId, effectiveUserId, effectiveAgent?.id]);
+  const chatTargetKey = effectiveAgent?.id
+    ? `${effectiveCompanyId ?? ""}:${effectiveUserId ?? ""}:${effectiveAgent.id}`
+    : null;
+  const [engagedChatKey, setEngagedChatKey] = useState<string | null>(null);
+  const composerEngaged = chatTargetKey !== null && engagedChatKey === chatTargetKey;
   const handleComposerEngage = useCallback((event: SyntheticEvent) => {
-    if (composerEngaged) return;
+    if (!chatTargetKey || engagedChatKey === chatTargetKey) return;
     const target = event.target;
     if (!(target instanceof HTMLElement)) return;
     if (
       target.matches("textarea, [contenteditable='true'], [role='textbox']") ||
       Boolean(target.closest("[contenteditable='true'], [role='textbox']"))
     ) {
-      setComposerEngaged(true);
+      setEngagedChatKey(chatTargetKey);
     }
-  }, [composerEngaged]);
+  }, [chatTargetKey, engagedChatKey]);
   useAgentPrewarm({
     agentId: effectiveAgent?.id,
     companyId: effectiveCompanyId,
