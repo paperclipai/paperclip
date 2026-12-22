@@ -37,7 +37,7 @@ export interface OpenCodeMcpBridgeOptions {
   /** False when `tools` is the complete catalog and a missing completion tool must not be added. Defaults to true. */
   addCompletionTools?: boolean;
   /** OpenCode prefixes each advertised MCP name with the server name. */
-  advertiseAssignedSearchAlias?: boolean;
+  advertiseAssignedToolAliases?: boolean;
   /** Runner-owned operations callable only by a trusted harness extension and never advertised to the model. */
   privateTools?: readonly Readonly<Record<string, unknown>>[];
   handler: (call: OpenCodeMcpCall) => Promise<unknown>;
@@ -83,6 +83,10 @@ type ToolDelivery = {
 type ToolDeliveryOutcome = "result" | "error" | "unanswered";
 type ToolDeliveryInput = { argumentNames: string[] | null; argumentNamesTruncated: boolean; undeclaredArgumentCount: number };
 
+function openCodeRegistryName(name: string): string {
+  return name.replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+
 export function canonicalOpenCodeMcpToolName(name: string): string {
   const trimmed = name.trim();
   if (trimmed === PRP_COMPLETION_TOOL_NAME || trimmed === PRP_BLOCK_TOOL_NAME) return trimmed;
@@ -106,13 +110,14 @@ export async function startOpenCodeMcpBridge(
   });
   // OpenCode resolves model calls before HTTP dispatch. Keep the original
   // spelling for resumed sessions and expose the name used in tool guidance.
-  const search = servedTools.find(tool => tool.name === "paperclip_search_assigned_tools");
-  const alias = "search_assigned_tools";
   const aliases = new Map<string, string>();
-  if (options.advertiseAssignedSearchAlias && search &&
-    !admittedTools.some(tool => tool.name.replace(/[^a-zA-Z0-9_-]/g, "_") === alias)) {
-    aliases.set(alias, search.name);
-    servedTools.push({ ...search, name: alias });
+  if (options.advertiseAssignedToolAliases) {
+    for (const alias of ["search_assigned_tools", "call_assigned_tool"]) {
+      const target = servedTools.find(tool => tool.name === `paperclip_${alias}`);
+      if (!target || admittedTools.some(tool => openCodeRegistryName(tool.name) === alias)) continue;
+      aliases.set(alias, target.name);
+      servedTools.push({ ...target, name: alias });
+    }
   }
   const rejections = new RepeatedToolInputRejectionGuard();
   const finishSchema = servedTools.find(tool => tool.name === PRP_COMPLETION_TOOL_NAME)?.inputSchema;
@@ -392,11 +397,11 @@ async function handleRequest(
   const rawName = typeof params.name === "string" ? params.name : "";
   // A declared operation may itself start with paperclip_. Preserve that
   // authority identity before accepting an OpenCode transport prefix alias.
-  const requested = rawName.trim();
-  const exactName = context.aliases.get(requested) ?? requested;
-  const tool = context.admittedTools.some(entry => entry.name === exactName)
+  const exactName = rawName.trim();
+  const normalized = context.admittedTools.some(entry => entry.name === exactName)
     ? exactName
     : canonicalOpenCodeMcpToolName(exactName);
+  const tool = context.aliases.get(normalized) ?? normalized;
   if (!context.admittedTools.some((entry) => entry.name === tool)) {
     outcome = "error";
     writeRpc(response, id, { isError: true, content: [{ type: "text", text: "Unsupported tool." }] });

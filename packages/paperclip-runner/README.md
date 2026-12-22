@@ -484,8 +484,9 @@ New native sessions that support apps expose `paperclip_search_assigned_tools`
 and `paperclip_call_assigned_tool`, even before the first grant. The model
 can use a direct action immediately. Search covers direct actions, inherited
 access and overflow. Restricted runs keep their existing limits.
-OpenCode also lists `search_assigned_tools` when the name is free and search is public.
-OpenCode adds the server prefix, so both spellings reach the same authorized search.
+OpenCode also lists `search_assigned_tools` and `call_assigned_tool` when each
+name is free and its operation is public. OpenCode adds the server prefix,
+so both spellings reach the same authorized operation.
 
 Core reserves space for required tools and the execution context. It then
 selects authorized actions that fit the harness and Runner limits. Individual
