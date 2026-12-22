@@ -1809,6 +1809,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const failureOutcome = stoppedDuringFailure ? "cancelled" : "failed";
     // A Runner host that is still updating is reported only when no runner_revision_wait owns it.
     const deferRunnerRevisionReport = !stoppedDuringFailure && failureErrorCode === RUNNER_REVISION_MISMATCH_CODE;
+    // An unretired predecessor is reported only when no fresh-sandbox retry owns it.
+    const deferPredecessorRetirementReport = !stoppedDuringFailure && Boolean(predecessorRetirementFallback)
+      && failureErrorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
     const pluginTaskError = !stoppedDuringFailure ? readPluginTaskError(err) : null;
     const workspaceProviderFailure = !stoppedDuringFailure ? findWorkspaceProviderFailureSummary(err) : null;
     const nativePreDispatchFailure = !stoppedDuringFailure && nativeTerminalFailureCode === null
@@ -1861,6 +1864,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       phase: "execute" as const,
       secretValues: readFailureReportSecrets(),
       ...(deferRunnerRevisionReport ? { runnerRevisionRetry: "pending" as const } : {}),
+      ...(deferPredecessorRetirementReport ? { predecessorRetirementRetry: "pending" as const } : {}),
     };
     const failedRunWrite = await measureRunPhase("completion.terminal_write", () =>
       deferFailedStatusBroadcast
@@ -1932,6 +1936,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       void reportRunFailure(db, runnerRevisionReportRun, { error: err, phase: "execute",
         secretValues: readFailureReportSecrets(), runnerRevisionRetry: decision });
       runnerRevisionReportRun = null;
+    };
+    let predecessorRetirementReportRun = deferPredecessorRetirementReport && failedRunWrite.updated ? failedRun : null;
+    const reportPredecessorRetirementDecision = (decision: "scheduled" | "not_scheduled") => {
+      if (!predecessorRetirementReportRun) return;
+      void reportRunFailure(db, predecessorRetirementReportRun, { error: err, phase: "execute",
+        secretValues: readFailureReportSecrets(), predecessorRetirementRetry: decision });
+      predecessorRetirementReportRun = null;
     };
     const settleAgent = () => finalizeAgentStatus(agent.id, "failed", message, {
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
@@ -2013,6 +2024,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           : !stoppedDuringFailure && predecessorRetirementFallback
             ? await schedulePredecessorRetirementFallbackRetry(livenessRun, agent, predecessorRetirementFallback)
             : await scheduleNativePreDispatchRetry(livenessRun, agent);
+        reportPredecessorRetirementDecision(nativePreDispatchRetry?.outcome === "scheduled" ? "scheduled" : "not_scheduled");
         // The workspace may hold this run's setup files: the caller preserves it as today.
         preserveFailedWorkspace = nativePreDispatchRetry?.outcome === "workspace_preservation_required";
         let fallbackRetry: { outcome: string } | null | undefined = nativePreDispatchRetry;
@@ -2094,6 +2106,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       }
     } finally {
       reportRunnerRevisionDecision("not_scheduled");
+      reportPredecessorRetirementDecision("not_scheduled");
       if (broadcastFailedRun) {
         await publishDeferredRunStatus(broadcastFailedRun, autoRetryScheduled);
       }

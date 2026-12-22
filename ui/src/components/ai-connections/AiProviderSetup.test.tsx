@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ApiError } from "@/api/client";
 import { AiProviderSetup } from "./AiProviderSetup";
 
 const appLogoMock = vi.fn((_props: Record<string, unknown>) => null);
@@ -402,4 +403,112 @@ it("tests and saves a Microsoft Foundry connection with Entra Service Principal 
     }),
   );
   expect(onComplete).toHaveBeenCalled();
+});
+
+it("shows non-destructive Boundless budget guidance with Team vs Member key instructions", async () => {
+  listAiConnectionsMock.mockResolvedValue({
+    currentUserId: "user-1",
+    canManageConnections: true,
+    connections: [],
+    pluginProviders: [],
+  });
+  createAiConnectionMock.mockRejectedValueOnce(
+    new ApiError("This Boundless API key has no available budget. Team keys only spend Team credits and won't use a personal seat plan. Add Team credits in Boundless Billing, or create a Member key in Boundless API keys to use your seat plan.", 422, {
+      error: "This Boundless API key has no available budget. Team keys only spend Team credits and won't use a personal seat plan. Add Team credits in Boundless Billing, or create a Member key in Boundless API keys to use your seat plan.",
+      code: "ai_connection_billing_required",
+      details: { code: "ai_connection_billing_required", reason: "boundless_team_credits_empty" },
+    }),
+  );
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  flushSync(() => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <AiProviderSetup
+          companyId="company-1"
+          initialProvider="boundless"
+          onCancel={vi.fn()}
+          onComplete={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+  });
+
+  await vi.waitFor(() => {
+    expect(container.querySelector('input[aria-label="API key"]')).not.toBeNull();
+  });
+
+  const apiKeyInput = container.querySelector<HTMLInputElement>('input[aria-label="API key"]')!;
+  const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  flushSync(() => {
+    valueSetter.call(apiKeyInput, "sk-boundless-team-key");
+    apiKeyInput.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  flushSync(() => {
+    container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+
+  await vi.waitFor(() => {
+    expect(container.textContent).toContain("This Boundless key has no available budget");
+  });
+  const alert = container.querySelector('[role="alert"]');
+  expect(alert).not.toBeNull();
+  expect(alert!.className).not.toContain("text-destructive");
+  expect(alert!.textContent).toContain("Team keys only spend Team credits");
+  expect(alert!.textContent).toContain("Member key");
+  const links = [...alert!.querySelectorAll("a")].map((a) => a.getAttribute("href"));
+  expect(links).toContain("https://inference.boundless.network/settings/api-keys");
+  expect(links).toContain("https://inference.boundless.network/billing");
+});
+
+it("keeps a rejected Boundless key as a destructive error with separate Team key guidance", async () => {
+  listAiConnectionsMock.mockResolvedValue({
+    currentUserId: "user-1",
+    canManageConnections: true,
+    connections: [],
+    pluginProviders: [],
+  });
+  createAiConnectionMock.mockRejectedValueOnce(
+    new ApiError("The provider rejected this API key.", 422, {
+      error: "The provider rejected this API key.",
+      code: "ai_connection_api_key_rejected",
+      details: { code: "ai_connection_api_key_rejected" },
+    }),
+  );
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  flushSync(() => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <AiProviderSetup
+          companyId="company-1"
+          initialProvider="boundless"
+          onCancel={vi.fn()}
+          onComplete={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+  });
+
+  await vi.waitFor(() => {
+    expect(container.querySelector('input[aria-label="API key"]')).not.toBeNull();
+  });
+
+  const apiKeyInput = container.querySelector<HTMLInputElement>('input[aria-label="API key"]')!;
+  const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  flushSync(() => {
+    valueSetter.call(apiKeyInput, "sk-boundless-bad-key");
+    apiKeyInput.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  flushSync(() => {
+    container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+
+  await vi.waitFor(() => {
+    expect(container.textContent).toContain("The provider rejected this API key.");
+  });
+  const alert = container.querySelector('[role="alert"]');
+  expect(alert?.className).toContain("text-destructive");
+  expect(container.textContent).toContain("Using a Boundless Team key?");
+  expect(container.querySelector('a[href="https://inference.boundless.network/settings/api-keys"]')).not.toBeNull();
 });

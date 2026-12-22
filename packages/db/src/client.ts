@@ -445,12 +445,35 @@ function bufferSavepointCallbacks(tx: unknown) {
   };
 }
 
+const TRANSACTION_START_REPLAY_CODES = new Set(["EPIPE", "ECONNRESET", "CONNECTION_CLOSED"]);
+const TRANSACTION_START_ATTEMPTS = 3;
+
+function isLostConnectionBeforeTransactionStart(error: unknown): boolean {
+  for (let current: unknown = error; current instanceof Error; current = current.cause) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && TRANSACTION_START_REPLAY_CODES.has(code)) return true;
+  }
+  return false;
+}
+
 function markOpenTransactions(db: Db) {
   const transaction = db.transaction.bind(db) as (...args: unknown[]) => Promise<unknown>;
-  db.transaction = ((fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) =>
-    runInOpenTransaction(transaction, fn, rest, (open) => {
-      for (const callback of open.afterCommit) runAfterCommitCallback(callback);
-    })) as Db["transaction"];
+  db.transaction = (async (fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) => {
+    for (let attempt = 1; ; attempt += 1) {
+      let started = false;
+      try {
+        return await runInOpenTransaction(transaction, (tx) => {
+          started = true;
+          return fn(tx);
+        }, rest, (open) => {
+          for (const callback of open.afterCommit) runAfterCommitCallback(callback);
+        });
+      } catch (error) {
+        if (started || attempt >= TRANSACTION_START_ATTEMPTS || !isLostConnectionBeforeTransactionStart(error)) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
+      }
+    }
+  }) as Db["transaction"];
 }
 
 export const DRIVER_DEFAULT_POOL_MAX_CONNECTIONS = 10;
