@@ -116,7 +116,7 @@ function isAlive(pid: number) {
     const cleanup = () => { for (const pid of pids) try { process.kill(pid, "SIGKILL"); } catch { continue; } };
     const finished = async () =>
       (await db.select().from(environmentLeases).where(eq(environmentLeases.id, finishedLease!.id)))[0]!;
-    return { runId, pids, lease, finished, pause, cleanup };
+    return { agentId, runId, pids, lease, finished, pause, cleanup };
   }
 
   it("finishes the pause once the SSH host confirms nothing from the run is left", async () => {
@@ -141,7 +141,7 @@ function isAlive(pid: number) {
     const statePath = await fixtureStatePath(`direct-${status}`);
     const f = await seed(statePath, status);
     try {
-      expect(await environmentRuntimeService(db).confirmReleasedSshRunStops([f.runId])).toBe(1);
+      expect(await environmentRuntimeService(db).confirmReleasedSshRunStops([f.agentId])).toBe(1);
       await vi.waitFor(() => expect(f.pids.filter(isAlive)).toEqual([]), { timeout: 5_000 });
       const lease = await f.lease();
       expect(lease).toMatchObject({ status, cleanupStatus: "success" });
