@@ -26,6 +26,7 @@ export function claudeSandboxRequired(agent: string, environment: NodeJS.Process
 }
 
 const FORWARDED_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"] as const;
+const SANDBOX_FORWARDED_SIGNALS = new Set<number>(FORWARDED_SIGNALS.map((signal) => osConstants.signals[signal]));
 
 // Reopens inherited host directory descriptors inside the sandbox, so /proc/<pid>/fd
 // cannot reach host directories, then starts Claude.
@@ -71,7 +72,7 @@ function nestedBindArgs(read: readonly unknown[], write: readonly unknown[]): st
   const modes = new Map<string, "--ro-bind" | "--bind">();
   for (const path of absoluteRoots(read)) modes.set(path, "--ro-bind");
   for (const path of absoluteRoots(write)) modes.set(path, "--bind");
-  const writable = [...modes].filter(([, flag]) => flag === "--bind").map(([path]) => [path, realOrSelf(path)] as const);
+  const writable = absoluteRoots(write).map((path) => [path, realOrSelf(path)] as const);
   for (const [path, flag] of [...modes]) {
     if (flag !== "--ro-bind") continue;
     const real = realOrSelf(path);
@@ -236,7 +237,6 @@ function sandboxBridgePid(pid: number): number | null {
   return null;
 }
 
-const SANDBOX_FORWARDED_SIGNALS = new Set<number>(FORWARDED_SIGNALS.map((signal) => osConstants.signals[signal]));
 
 /**
  * Bubblewrap forwards no signals. Stop signals go to the sandbox bridge, which
