@@ -1908,7 +1908,7 @@ describe("durable Dot Runner integration", () => {
     const acceptId = randomUUID();
     const held = holdGrokOperation(acceptId);
     try {
-      const [chat] = await Promise.all([
+      const [started, waiter] = await Promise.allSettled([
         startGrokChatAssignment("What is 31 plus 14?", "paperclip", acceptId),
         (async () => {
           try {
@@ -1919,7 +1919,10 @@ describe("durable Dot Runner integration", () => {
           }
         })(),
       ]);
+      if (started.status === "rejected") throw started.reason;
+      const chat = started.value;
       try {
+        if (waiter.status === "rejected") throw waiter.reason;
         expect(chat.acceptance).toMatchObject({ status: "accepted" });
         expect(await db.select({ pending: dotRunnerOperations.pendingReturnedAt })
           .from(dotRunnerOperations).where(and(eq(dotRunnerOperations.assignmentId, chat.assignmentId),
