@@ -158,6 +158,27 @@ export function sanitizeQuarantinedRevisionForHigherTrust<
   } as T;
 }
 
+export function sanitizeQuarantinedWorkProductForHigherTrust<
+  T extends {
+    title?: string | null;
+    summary?: string | null;
+    metadata?: unknown;
+    sourceTrust?: SourceTrustMetadata | null;
+  },
+>(workProduct: T): T {
+  if (!isLowTrustQuarantined(workProduct.sourceTrust)) return workProduct;
+  return {
+    ...workProduct,
+    ...("title" in workProduct && workProduct.title !== undefined && workProduct.title !== null
+      ? { title: LOW_TRUST_QUARANTINED_BODY }
+      : {}),
+    ...("summary" in workProduct && workProduct.summary !== undefined && workProduct.summary !== null
+      ? { summary: LOW_TRUST_QUARANTINED_BODY }
+      : {}),
+    ...("metadata" in workProduct ? { metadata: null } : {}),
+  } as T;
+}
+
 export function sanitizeQuarantinedCommentForHigherTrust<
   T extends {
     body: string;

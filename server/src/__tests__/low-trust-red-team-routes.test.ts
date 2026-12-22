@@ -2785,6 +2785,74 @@ describeEmbeddedPostgres(
       expect(standardDocRevisionById.body.changeSummary).toBeNull();
       expectNoCanary(standardDocRevisionById.body, canary);
 
+      // Even when an issue retains low_trust_review executionPolicy (such as a promoted
+      // low-trust issue), standard-trust agents must still receive redacted quarantined
+      // artifacts across core, chat-bootstrap, and direct comment/document/work-product routes.
+      await db
+        .update(issues)
+        .set({
+          executionPolicy: {
+            authorizationPolicy: {
+              trustPreset: LOW_TRUST_REVIEW_PRESET,
+              trustBoundary: {
+                mode: LOW_TRUST_REVIEW_PRESET,
+                companyId: fixture.company.id,
+                projectIds: [fixture.projects.allowed.id],
+              },
+            },
+          },
+        })
+        .where(eq(issues.id, fixture.issues.reviewRoot.id));
+      await db.insert(issueWorkProducts).values({
+        companyId: fixture.company.id,
+        issueId: fixture.issues.reviewRoot.id,
+        projectId: fixture.projects.allowed.id,
+        type: "artifact",
+        provider: "paperclip",
+        title: `Untrusted work product ${canary}`,
+        summary: `Untrusted work product summary ${canary}`,
+        status: "draft",
+        reviewState: "needs_review",
+        metadata: { secret: canary },
+        sourceTrust: {
+          preset: LOW_TRUST_REVIEW_PRESET,
+          disposition: "quarantined",
+          sourceIssueId: fixture.issues.reviewRoot.id,
+          sourceRunId: fixture.runs.lowTrust.id,
+          sourceAgentId: fixture.agents.lowTrust.id,
+        },
+      });
+
+      const standardCore = await request(standardApp).get(
+        `/api/issues/${fixture.issues.reviewRoot.id}?view=core`,
+      );
+      expect(standardCore.status).toBe(200);
+      expectNoCanary(standardCore.body, canary);
+
+      const standardSingleBootstrap = await request(standardApp).get(
+        `/api/issues/${fixture.issues.reviewRoot.id}/chat-bootstrap`,
+      );
+      expect(standardSingleBootstrap.status).toBe(200);
+      expectNoCanary(standardSingleBootstrap.body, canary);
+
+      const standardBatchBootstrap = await request(standardApp).get(
+        `/api/companies/${fixture.company.id}/issues/chat-bootstrap?ids=${fixture.issues.reviewRoot.id}`,
+      );
+      expect(standardBatchBootstrap.status).toBe(200);
+      expectNoCanary(standardBatchBootstrap.body, canary);
+
+      const standardWorkProducts = await request(standardApp).get(
+        `/api/issues/${fixture.issues.reviewRoot.id}/work-products`,
+      );
+      expect(standardWorkProducts.status).toBe(200);
+      expectNoCanary(standardWorkProducts.body, canary);
+
+      const standardCommentsAfterPolicy = await request(standardApp).get(
+        `/api/issues/${fixture.issues.reviewRoot.id}/comments`,
+      );
+      expect(standardCommentsAfterPolicy.status).toBe(200);
+      expectNoCanary(standardCommentsAfterPolicy.body, canary);
+
       const boardComments = await request(boardApp).get(
         `/api/issues/${fixture.issues.reviewRoot.id}/comments`,
       );
