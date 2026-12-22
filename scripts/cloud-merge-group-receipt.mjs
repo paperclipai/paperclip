@@ -125,7 +125,10 @@ export const RELEASE_VERIFY_GENERAL_GROUP_TASKS = Object.freeze({
 
 export const RELEASE_VERIFY_RUNNER_CATEGORY_TASKS = Object.freeze({
   "protocol-static": Object.freeze(["ci:runner-static"]),
-  protocol: Object.freeze(["ci:runner-package"]),
+  // Runner package Vitest suites read cross-workspace contract files in server/**
+  // and packages/** (e.g. server/src/onboarding-assets/default/AGENTS.md), which
+  // ci:runner-static tracks while ci:runner-rust stays scoped to packages/paperclip-runner/**.
+  protocol: Object.freeze(["ci:runner-package", "ci:runner-static"]),
   rust: Object.freeze(["ci:runner-rust"]),
   "api-authority": Object.freeze(["ci:runner-static"]),
   "server-integration": Object.freeze(["ci:runner-vitest"]),
@@ -135,7 +138,7 @@ export const RELEASE_VERIFY_JOB_TASKS = Object.freeze({
   typecheck: null, // always runs as anchor, cache keeper, and skip-token verifier
   general_tests: Object.freeze([...new Set(Object.values(RELEASE_VERIFY_GENERAL_GROUP_TASKS).flat())]),
   serialized_tests: Object.freeze(["ci:serialized"]),
-  runner_workflow_evals: Object.freeze(["ci:runner-package", "ci:runner-e2e-support"]),
+  runner_workflow_evals: Object.freeze(["ci:runner-package", "ci:runner-e2e-support", "ci:runner-static"]),
   verify_paperclip_runner: Object.freeze([...new Set(Object.values(RELEASE_VERIFY_RUNNER_CATEGORY_TASKS).flat())]),
   build: Object.freeze(["ci:build"]),
 });
@@ -719,10 +722,19 @@ export async function planIncrementalReleaseVerify({
     const affected = task => Array.isArray(taskPlan.reasons?.[task]) && taskPlan.reasons[task].length > 0;
     const anyAffected = tasks => tasks === null ? true : tasks.some(affected);
     const nonDocProductChanges = planner.productInputs(changedPaths).filter(file => !releaseNotePath.test(file));
-    // Any product path outside ci:typecheck (e.g. announcements/examples/animated/**)
-    // fails closed to full release-verify so repository-wide CLI guidance checks run.
-    if (nonDocProductChanges.length > 0 && !affected("ci:typecheck")) {
-      return undefined;
+    // Every non-doc product path must individually lie inside ci:typecheck's
+    // modeled workspace inputs; unmapped paths (e.g. announcements/examples/animated/**,
+    // evals/**, Dockerfile) fail closed to full release-verify even in mixed commits.
+    for (const productPath of nonDocProductChanges) {
+      const singlePlan = planner.planTasks({
+        config: planner.config,
+        lanes: planner.lanes,
+        paths: [productPath],
+        mode: "enabled",
+      });
+      if (singlePlan.forceReason !== null || !(singlePlan.reasons?.["ci:typecheck"]?.length > 0)) {
+        return undefined;
+      }
     }
 
     const generalGroups = Object.entries(RELEASE_VERIFY_GENERAL_GROUP_TASKS)

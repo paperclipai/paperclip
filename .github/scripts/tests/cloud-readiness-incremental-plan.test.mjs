@@ -15,13 +15,13 @@ import {
   planIncrementalReleaseVerify,
   validateIncrementalReleaseVerifyPlan,
   verifyIncrementalWorkflowInputs,
-} from "./cloud-merge-group-receipt.mjs";
+} from "../../../scripts/cloud-merge-group-receipt.mjs";
 
 const sha = "a".repeat(40);
 const repository = { id: 1170821064, full_name: "paperclipai/paperclip" };
 
 describe("planIncrementalReleaseVerify", () => {
-  const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+  const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
   const turboConfig = JSON.parse(readFileSync(join(repoRoot, "turbo.json"), "utf8"));
   const ciTaskMatrix = JSON.parse(readFileSync(join(repoRoot, ".github/ci-task-matrix.json"), "utf8"));
 
@@ -184,12 +184,35 @@ describe("planIncrementalReleaseVerify", () => {
         assert.equal(plan.baseSha, c0);
         assert.equal(plan.headSha, head);
         assert.equal(plan.serialized_tests, true, "server diff from c2 must be included");
-        assert.equal(plan.verify_paperclip_runner, true, "server integration must be included");
+        assert.equal(plan.verify_paperclip_runner, true, "server integration and cross-workspace runner contracts must be included");
         assert.equal(plan.runner_rust, false, "packages/paperclip-runner untouched across c0..head");
-        assert.equal(plan.runner_package, false, "runner package untouched across c0..head");
-        assert.equal(plan.runner_workflow_evals, false);
+        assert.equal(plan.runner_package, true, "server/** changes must run Runner package contract tests");
+        assert.equal(plan.runner_workflow_evals, true);
         assert.ok(plan.general_groups.includes("|general-workspaces-a|"));
         assert.ok(plan.general_groups.includes("|general-server-without-chat-or-native-runner|"));
+      },
+    );
+  });
+
+  test("reruns Runner package Vitest lanes when server onboarding assets read by Runner tests change while still skipping Rust", async () => {
+    await withGitCommits(
+      [
+        { "server/src/onboarding-assets/default/AGENTS.md": "# v1\n" },
+        { "server/src/onboarding-assets/default/AGENTS.md": "# v2\n" },
+      ],
+      async ({ dir, shas }) => {
+        const [base, head] = shas;
+        const plan = await planIncrementalReleaseVerify({
+          sha: head,
+          api: readinessApiForStatuses({ [base]: "verified" }),
+          cwd: dir,
+          config: turboConfig,
+          lanes: ciTaskMatrix,
+        });
+        assert.ok(plan);
+        assert.equal(plan.verify_paperclip_runner, true);
+        assert.equal(plan.runner_package, true, "Runner package Vitest lanes must run when server onboarding assets change");
+        assert.equal(plan.runner_rust, false, "Runner Rust lane remains skipped when packages/paperclip-runner is untouched");
       },
     );
   });
@@ -307,11 +330,18 @@ describe("planIncrementalReleaseVerify", () => {
       },
     );
 
-    // 3. Product path outside ci:typecheck (announcements/examples/animated/**) fails closed
+    // 3. Product path outside ci:typecheck (announcements/examples/animated/**) fails closed even in a mixed commit
     await withGitCommits(
       [
-        { ...trustedPlannerFiles, "announcements/examples/animated/current.json": "{\"v\":1}\n" },
-        { "announcements/examples/animated/current.json": "{\"v\":2}\n" },
+        {
+          ...trustedPlannerFiles,
+          "ui/src/components/Toast.tsx": "export const v = 1;\n",
+          "announcements/examples/animated/current.json": "{\"v\":1}\n",
+        },
+        {
+          "ui/src/components/Toast.tsx": "export const v = 2;\n",
+          "announcements/examples/animated/current.json": "{\"v\":2}\n",
+        },
       ],
       async ({ dir, shas }) => {
         const [base, head] = shas;

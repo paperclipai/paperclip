@@ -173,7 +173,7 @@ jobs:
           GITHUB_REPO_READ_TOKEN: ${{ github.token }}
         run: node scripts/cloud-merge-group-receipt.mjs --require
       - name: Check the source verification consumer and release-only evalbook contract
-        run: node --test scripts/cloud-source-verification.test.mjs scripts/cloud-merge-group-receipt.test.mjs scripts/cloud-readiness-incremental-plan.test.mjs scripts/github-actions-rate-limit.test.mjs scripts/docker-image-metadata.test.mjs packages/paperclip-runner/scripts/render-runner-workflow-evalbook.test.mjs
+        run: node --test scripts/cloud-source-verification.test.mjs scripts/cloud-merge-group-receipt.test.mjs scripts/github-actions-rate-limit.test.mjs scripts/docker-image-metadata.test.mjs packages/paperclip-runner/scripts/render-runner-workflow-evalbook.test.mjs
       - name: Record source verification
         env:
           SOURCE_SHA: ${{ github.sha }}

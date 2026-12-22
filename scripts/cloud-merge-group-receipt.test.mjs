@@ -736,3 +736,5 @@ describe("readTrustedPullRequestVerification and readPreMergeVerification", () =
     }
   });
 });
+
+import "../.github/scripts/tests/cloud-readiness-incremental-plan.test.mjs";
