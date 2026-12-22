@@ -840,4 +840,62 @@ describe("runner provider-ingress WebSocket wire", () => {
       vi.useRealTimers();
     }
   });
+
+  it("uses fast initial startup backoff before authentication and slower backoff on post-auth reconnect", async () => {
+    vi.useFakeTimers();
+    const create = sockets.create;
+    let opens = 0;
+    let liveSocket: FakeSocket | null = null;
+    sockets.create = () => {
+      opens += 1;
+      if (opens <= 2 || opens === 4) {
+        const refused = new FakeSocket();
+        refused.readyState = WebSocket.CONNECTING;
+        queueMicrotask(() => {
+          refused.readyState = WebSocket.CLOSED;
+          refused.emit("error", Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }));
+        });
+        return refused;
+      }
+      if (opens === 3) {
+        liveSocket = new FakeSocket();
+        return openingSocket(liveSocket);
+      }
+      return openingSocket();
+    };
+    const endpoint = {
+      kind: "authenticated_websocket" as const,
+      websocketUrl: "wss://preview.invalid/api/runner/v1/connect/run-fast-startup",
+      secretHeaders: [],
+      generation: "generation-fast-startup",
+      refresh: vi.fn(async () => endpoint),
+      close: vi.fn(async () => undefined),
+    };
+    const handle = connectRunnerPrpIngress({
+      authority: {
+        attachWireConnection: vi.fn(() => ({ isAuthenticated: () => true })),
+        activeRunnerConnectionCount: () => 1,
+      } as unknown as DurablePrpControlPlane,
+      endpoint,
+      startupDeadlineMs: 5_000,
+      recoveryGraceMs: 5_000,
+    });
+    try {
+      // First dial fails immediately; fast startup backoff retries at 40ms, then 80ms (120ms total < 250ms).
+      await vi.advanceTimersByTimeAsync(150);
+      await handle.ready;
+      expect(opens).toBe(3);
+
+      // Post-auth drop retries once immediately (opens=4, fails), then uses the slower 250ms reconnect backoff (not 40ms).
+      liveSocket!.close(1006);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(opens).toBe(4);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(opens).toBe(5);
+    } finally {
+      await handle.close();
+      sockets.create = create;
+      vi.useRealTimers();
+    }
+  });
 });
