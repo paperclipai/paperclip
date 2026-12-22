@@ -11081,7 +11081,8 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === PLUGIN_TASK_OPERATION_FAILED_CODE ||
     sourceFailureCode === PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX ||
     sourceFailureCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED ||
-    sourceFailureCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED;
+    sourceFailureCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED ||
+    sourceFailureCode === "dot_remote_workspace_access_unavailable";
   const permissionDeclined = sourceFailureCode === "native_permission_declined";
   const exhausted = permanentFailure || permissionDeclined || attempt >= 3;
   return {
@@ -11391,6 +11392,7 @@ function classifyNativeSessionFailure(
   | "runner_ingress_acquisition_failed"
   | "runner_ingress_startup_failed"
   | "local_runtime_api_listener_unavailable"
+  | "dot_remote_workspace_access_unavailable"
   | typeof NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE
   | typeof NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE
   | typeof RUNNER_REVISION_MISMATCH_CODE
@@ -11400,6 +11402,7 @@ function classifyNativeSessionFailure(
   | typeof PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE
   | typeof PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX
   | NativeAttachmentStagingRefusalCode
+  | "configuration_incomplete"
   | "native_session_interrupted" {
   if (findNativePredecessorRetirementUnproven(error)) return NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
   if (findNativeFailedBeforeProviderTurn(error)) return NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE;
@@ -11615,6 +11618,9 @@ function classifyNativeSessionFailure(
     return "local_runtime_api_listener_unavailable";
   }
   if (runnerIngressConnectionFailure(error)) return "runner_ingress_startup_failed";
+  if (/\bdot_remote_workspace_access_unavailable\b/.test(message)) {
+    return "dot_remote_workspace_access_unavailable";
+  }
   if (sandboxProviderFailureLabel(error).label === "sandbox_not_running") {
     return "provider_transport_failed";
   }
@@ -11763,6 +11769,7 @@ export async function nativeProviderRecoveryEvidence(input: {
     NATIVE_PROVIDER_STARTUP_REJECTED,
     "provider_session_open_timeout",
     "local_runtime_api_listener_unavailable",
+    "dot_remote_workspace_access_unavailable",
   ]).has(input.sourceFailureCode)
     || input.sourceFailureCode === "runner_remote_provider_verification_unavailable" && !!input.bootstrap
     || (input.sourceFailureCode === "runner_ingress_startup_failed"
@@ -16924,6 +16931,8 @@ async function executePaperclipNativeSessionAttempt(
                     ? RUNNER_TASK_ADMISSION_REJECTED_ACTION
                   : sourceFailureCode === "runner_ingress_access_rejected"
                     ? "The computer provider rejected access. Restore the environment's credentials or permissions before retrying. Automatic retries are stopped."
+                  : sourceFailureCode === "dot_remote_workspace_access_unavailable"
+                    ? "OpenAI Dot workspace access is unsupported on remote or sandbox environments. Disable \"Workspace files and commands\" in the agent's settings or assign a local environment before retrying. Automatic retries are stopped."
                   : sourceFailureCode === NATIVE_SANDBOX_DISK_FULL
                     ? NATIVE_SANDBOX_DISK_FULL_ACTION
                   : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE

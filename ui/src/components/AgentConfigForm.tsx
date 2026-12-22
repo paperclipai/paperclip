@@ -124,7 +124,7 @@ import { useProposalReview } from "../pages/secrets/proposal-review";
 import { AGENT_ACCESS_CONFIG_PATH_PREFIX } from "../lib/secret-delivery";
 import { shouldShowLegacyWorkingDirectoryField } from "../lib/legacy-agent-config";
 import { listAdapterOptions, listVisibleAdapterTypes } from "../adapters/metadata";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { useCloudInstance, useCloudInstanceStatus } from "@/hooks/useCloudInstance";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { getAdapterDisplay, getAdapterLabel } from "../adapters/adapter-display-registry";
 import { useDisabledAdaptersSync } from "../adapters/use-disabled-adapters";
@@ -453,10 +453,11 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     [pendingProposals, editAgentId],
   );
   const proposalReview = useProposalReview(selectedCompanyId, []);
-  const { data: experimentalSettings } = useQuery({
+  const experimentalSettingsQuery = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
   });
+  const experimentalSettings = experimentalSettingsQuery.data;
   const adapterPickerDisabledTypes = useMemo(() => {
     const raw = new Set(disabledTypes);
     const next = new Set(raw);
@@ -491,21 +492,28 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // "kubernetes" the instance FORCES all execution onto the managed Kubernetes
   // sandbox; "any"/absent leaves the full environment/adapter choice intact.
   // Reuses the same general-settings query the rest of the UI uses.
-  const { data: generalSettings } = useQuery({
+  const generalSettingsQuery = useQuery({
     queryKey: queryKeys.instance.generalSettings,
     queryFn: () => instanceSettingsApi.getGeneral(),
   });
-  const { data: instanceSettings } = useQuery({
+  const generalSettings = generalSettingsQuery.data;
+  const instanceSettingsQuery = useQuery({
     queryKey: queryKeys.instance.settings,
     queryFn: () => instanceSettingsApi.get(),
   });
+  const instanceSettings = instanceSettingsQuery.data;
+  const isDotCreateSelected = isCreate && (
+    props.values.adapterType === "openai_dot" ||
+    (props.values.adapterType === "paperclip_runner" && props.values.adapterSchemaValues?.provider === "openai_dot")
+  );
 
-  const { data: environments = [] } = useQuery(companyEnvironmentsQuery(selectedCompanyId, {
+  const environmentsQuery = useQuery(companyEnvironmentsQuery(selectedCompanyId, {
     // Load environments when the picker is enabled OR when execution is forced
     // onto Kubernetes (so we can resolve and default to the managed K8s env even
     // when the experimental environments picker is otherwise hidden).
-    enabled: environmentsEnabled || !isCreate || generalSettings?.executionMode === "kubernetes",
+    enabled: environmentsEnabled || !isCreate || generalSettings?.executionMode === "kubernetes" || isDotCreateSelected,
   }));
+  const environments = environmentsQuery.data ?? [];
 
   // Setting-driven: resolve whether the instance forces Kubernetes execution and
   // which loaded environment is the managed Kubernetes sandbox.
@@ -1202,7 +1210,30 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const modelProvider = adapterType === "opencode_local" && aiConnectionBindingSchema.safeParse(currentAiConnection).data?.provider === "openrouter" ? "openrouter" : runnerProvider;
   const runnerAcpxAgent = adapterType === "paperclip_runner" && runnerProvider === "acpx"
     ? String(isCreate ? props.values.adapterSchemaValues?.acpxAgent ?? "claude" : eff("adapterConfig", "acpxAgent", config.acpxAgent ?? "claude")) : undefined;
-  const cloud = Boolean(useCloudInstance());
+  const cloudStatus = useCloudInstanceStatus();
+  const cloud = Boolean(cloudStatus.cloud);
+  const effectiveDotEnvironmentId =
+    (rawCurrentDefaultEnvironmentId || null) ?? instanceSettings?.defaultEnvironmentId ?? null;
+  const effectiveDotEnvironment = effectiveDotEnvironmentId
+    ? environments.find((environment) => environment.id === effectiveDotEnvironmentId) ?? null
+    : null;
+  const dotWorkspaceAccessUnsupported =
+    experimentalSettings === undefined ||
+    experimentalSettingsQuery.isError ||
+    managedSandboxOnly ||
+    generalSettings === undefined ||
+    generalSettingsQuery.isError ||
+    forcedKubernetes ||
+    instanceSettings === undefined ||
+    instanceSettingsQuery.isError ||
+    !cloudStatus.isReady ||
+    cloud ||
+    (Boolean(effectiveDotEnvironmentId) && (
+      environmentsQuery.data === undefined ||
+      environmentsQuery.isError ||
+      effectiveDotEnvironment === null ||
+      effectiveDotEnvironment.driver !== "local"
+    ));
   const harnessPolicy = useCloudHarnessPolicy();
   const cloudHarnessAllowed = !cloud || harnessPolicy.isCloudHarnessAllowed(adapterType, { provider: runnerProvider, acpxAgent: runnerAcpxAgent });
   const modelAiBinding = aiConnectionBindingSchema.safeParse(currentAiConnection).data;
@@ -1390,6 +1421,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     availableHarnesses: cloud ? harnessPolicy.availableHarnesses : undefined,
     openAiDotEnabled: experimentalSettings?.enableOpenAiDot === true,
     museEnabled: experimentalSettings?.enableMuse === true && experimentalSettings?.enableNativeRunner === true,
+    dotWorkspaceAccessUnsupported,
   };
 
   // Section toggle state — advanced always starts collapsed

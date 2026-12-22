@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
-import { hostCommandsRestricted, hostWorkspaceCommandUnavailable, managedSandboxFloorActive, permittedWorkingFolderConfig } from "../services/managed-sandbox-host-floor.js";
+import { assertDotWorkspaceAccessAllowed, DOT_WORKSPACE_UNSUPPORTED_MESSAGE, hostCommandsRestricted, hostWorkspaceCommandUnavailable, isDotWorkspaceAccessUnsupportedForTarget, managedSandboxFloorActive, permittedWorkingFolderConfig } from "../services/managed-sandbox-host-floor.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
 import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, supportSessionGoogleDataRestricted, operationsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutGoogleOperationsForSupportSession, withoutSavedRunTextForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
@@ -2083,6 +2083,20 @@ function inlineAgentFileMimeType(filename: string): string | null {
     );
   }
 
+  async function assertDotWorkspaceAccessAllowedForAgent(
+    adapterType: string,
+    adapterConfig: Record<string, unknown>,
+    defaultEnvironmentId: string | null | undefined,
+  ): Promise<void> {
+    return assertDotWorkspaceAccessAllowed({
+      adapterType,
+      adapterConfig,
+      instanceSettings,
+      environments: environmentsSvc,
+      defaultEnvironmentId,
+    });
+  }
+
   async function assertFreshPaperclipRunnerProvider(
     companyId: string,
     adapterType: string,
@@ -3659,6 +3673,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
           environment = await environmentsSvc.findManagedSandboxEnvironment(companyId);
         }
         const controllerAvailable = !managedOnly || environment?.driver === "sandbox";
+        const workspaceUnsupported = inputAdapterConfig.dotWorkspaceAccess === true
+          ? await isDotWorkspaceAccessUnsupportedForTarget({
+              instanceSettings,
+              environments: environmentsSvc,
+              defaultEnvironmentId: requestedEnvironmentId,
+            })
+          : false;
         const checks: AdapterEnvironmentCheck[] = [
           { code: "dot_enabled", level: dotEnabled ? "info" : "error", message: dotEnabled ? "Dot is enabled." : "Enable OpenAI Dot in experimental settings." },
           { code: "dot_public_endpoint", level: resource?.origin.startsWith("https://") ? "info" : "error", message: resource?.origin.startsWith("https://") ? "Public HTTPS MCP origin is configured." : "Configure a stable public HTTPS PAPERCLIP_PUBLIC_URL." },
@@ -3667,8 +3688,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
           { code: "dot_controller", level: controllerAvailable ? "info" : "error", message: controllerAvailable
             ? environment?.driver === "sandbox" ? "Dot assignments use the selected managed sandbox Runner." : "Dot assignments use the selected Runner environment."
             : "Restore the managed sandbox before assigning Dot work. Dot cannot run on the Cloud control-plane host." },
-          ...(environment?.driver === "sandbox" && inputAdapterConfig.dotWorkspaceAccess === true
-            ? [{ code: "dot_workspace", level: "error" as const, message: "Managed Dot runners do not expose workspace access. Turn off workspace access before assigning work." }] : []),
+          ...(workspaceUnsupported && inputAdapterConfig.dotWorkspaceAccess === true
+            ? [{ code: "dot_workspace", level: "error" as const, message: DOT_WORKSPACE_UNSUPPORTED_MESSAGE }] : []),
         ];
         res.json({ adapterType: type, status: checks.some(c => c.level === "error") ? "fail" : checks.some(c => c.level === "warn") ? "warn" : "pass", testedAt: new Date().toISOString(), checks });
         return;
@@ -4831,6 +4852,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       adapterType: rollbackAdapterType, adapterConfig: rollbackAdapterConfig,
       defaultEnvironmentId: rollbackEnvironmentId, pluginWorkers: options.pluginWorkerManager,
     });
+    await assertDotWorkspaceAccessAllowedForAgent(rollbackAdapterType, rollbackAdapterConfig, rollbackEnvironmentId);
     const rollbackWarnings = await checkAgentProtectedEnvironmentKeys(db, rollbackAdapterConfig, rollbackEnvironmentId);
 
     const actor = getActorInfo(req);
@@ -5096,6 +5118,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
       allowedDrivers: allowedEnvironmentDriversForAgent(hireInput.adapterType),
       allowedSandboxProviders: allowedSandboxProvidersForAgent(hireInput.adapterType),
     });
+    await assertDotWorkspaceAccessAllowedForAgent(
+      hireInput.adapterType,
+      normalizedAdapterConfig,
+      hireInput.defaultEnvironmentId,
+    );
     configurationWarnings.push(...await checkAgentProtectedEnvironmentKeys(db, normalizedAdapterConfig, hireInput.defaultEnvironmentId));
 
     // Idempotency within a run: if this run already created a hire from this
@@ -5435,6 +5462,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
       allowedDrivers: allowedEnvironmentDriversForAgent(createInput.adapterType),
       allowedSandboxProviders: allowedSandboxProvidersForAgent(createInput.adapterType),
     });
+    await assertDotWorkspaceAccessAllowedForAgent(
+      createInput.adapterType,
+      normalizedAdapterConfig,
+      createInput.defaultEnvironmentId,
+    );
     configurationWarnings.push(...await checkAgentProtectedEnvironmentKeys(db, normalizedAdapterConfig, createInput.defaultEnvironmentId));
 
     const managedBinding = normalizedRuntimeConfig.aiConnection ? aiRuntimeConnectionBindingSchema.parse(normalizedRuntimeConfig.aiConnection) : undefined;
@@ -6391,6 +6423,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
         defaultEnvironmentId: nextDefaultEnvironmentId,
         pluginWorkers: options.pluginWorkerManager,
       });
+      await assertDotWorkspaceAccessAllowedForAgent(
+        requestedAdapterType,
+        asRecord(patchData.adapterConfig ?? existing.adapterConfig) ?? {},
+        nextDefaultEnvironmentId,
+      );
       const protectedKeyWarnings = await checkAgentProtectedEnvironmentKeys(db, patchData.adapterConfig ?? existing.adapterConfig, nextDefaultEnvironmentId);
       configurationWarnings.push(...protectedKeyWarnings.filter(warning => !configurationWarnings.some(existing => existing.field === warning.field)));
     }
