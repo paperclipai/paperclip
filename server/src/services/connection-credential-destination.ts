@@ -4,6 +4,7 @@ import {
   getConnectableAppDefinition,
   GOOGLE_WORKSPACE_CONNECTOR_PROFILES,
   isGoogleWorkspaceConnectorProfileId,
+  isPluginAppSlug,
   isRemoteMcpConnectorMethod,
   resolveConnectionMethodServerUrl,
   type AppDefinition,
@@ -65,10 +66,13 @@ function hostSettings(config: Record<string, unknown>): Record<string, string> {
   }));
 }
 
-/** The origins that receive a credential under these settings. */
+/** The origins that receive a credential under these settings; a plugin connection's whole token address. */
 export function credentialDestinations(config: Record<string, unknown>): ConnectionCredentialDestinations {
   const endpoint = originOf(config.url ?? config.endpoint ?? config.remoteUrl);
-  const tokenEndpoint = originOf(asRecord(config.oauth).tokenUrl);
+  // A plugin connection signs in only at the token address the person entered.
+  const tokenEndpoint = isPluginAppSlug(config.sourceTemplateKey)
+    ? wholeAddress(asRecord(config.settings).tokenUrl) ?? wholeAddress(asRecord(config.oauth).tokenUrl)
+    : originOf(asRecord(config.oauth).tokenUrl);
   const broker = [...new Set(configuredTokenBrokerExchangeUrls(config).map((url) => originOf(url)!))].sort();
   const settings = hostSettings(config);
   return {
@@ -405,7 +409,7 @@ export async function destinationsAfterReconnect(
  * tokens keep refreshing there and no other server receives them.
  */
 export async function assertSignInServer(db: DestinationDb, connection: Connection, tokenUrl: string): Promise<void> {
-  const saved = (connection.transport === "plugin" ? undefined : connection.credentialDestinations?.tokenEndpoint)
+  const saved = connection.credentialDestinations?.tokenEndpoint
     ?? signInServer(connection.transport, asRecord(connection.config.oauth).tokenUrl);
   const found = signInServer(connection.transport, tokenUrl);
   if (!saved || saved === found || !await holdsSecret(db, connection)) return;
@@ -420,8 +424,12 @@ export async function assertSignInServer(db: DestinationDb, connection: Connecti
  * tenants by path, so its whole address is the sign-in server, not only its origin.
  */
 function signInServer(transport: string, tokenUrl: unknown): string | undefined {
-  if (transport !== "plugin") return originOf(tokenUrl);
-  return typeof tokenUrl === "string" && tokenUrl ? tokenUrl : undefined;
+  return transport === "plugin" ? wholeAddress(tokenUrl) : originOf(tokenUrl);
+}
+
+function wholeAddress(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  try { return new URL(value.trim()).toString(); } catch { return value.trim(); }
 }
 
 /** A sign-in that started before the sign-in server changed must not store its token. */

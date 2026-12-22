@@ -336,6 +336,11 @@ const support = await getEmbeddedPostgresTestSupport();
         settings: { authorizationUrl: "https://8.8.8.8/authorize", tokenUrl: "https://8.8.8.8/other-tenant/token", scopes: "read write" },
         oauthClient: { clientId: "my-client" } }, actor))
         .rejects.toMatchObject({ status: 422, details: { code: "plugin_oauth_client_secret_required" } });
+      // Nor with a new client: the signed-in connection keeps the token address its tokens were issued at.
+      await expect(f.service.connectGalleryApp(f.company.id, { galleryKey: OAUTH_SLUG, connectionMethodKey: "oauth", reconnectConnectionId: connected.connectionId,
+        settings: { authorizationUrl: "https://8.8.8.8/authorize", tokenUrl: "https://8.8.8.8/other-tenant/token", scopes: "read write" },
+        oauthClient: { clientId: "other-client", clientSecret: "other-secret" } }, actor))
+        .rejects.toMatchObject({ details: { code: "credential_destination_changed" } });
 
       // A disabled plugin is reported as unavailable, not as a connection to remove.
       await db.update(plugins).set({ status: "disabled" }).where(eq(plugins.pluginKey, PLUGIN_KEY));
