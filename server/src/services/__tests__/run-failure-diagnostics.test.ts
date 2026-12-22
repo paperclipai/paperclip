@@ -5,6 +5,7 @@ import type { heartbeatRuns } from "@paperclipai/db";
 import { UNCONNECTED_AUTHORITY_RELAUNCH_REFUSALS } from "../native-runtime/native-bootstrap-proof.js";
 import { attachRemoteRunnerRecoveryDiagnostic, RemoteRunnerRecoveryError } from "../native-runtime/remote-runner-recovery-diagnostics.js";
 import { nativeSupervisorBusyError } from "../native-runtime/native-supervisor-busy-diagnostics.js";
+import { createUnconfirmedPluginCheckpointError } from "../environment-task-runtime.js";
 import { attachNativeHarnessRestoreProgress } from "../native-runtime/native-harness-restore-diagnostics.js";
 import { NATIVE_STAGED_ATTACHMENT_REFUSALS, nativeStagedAttachmentRefusal } from "../native-runtime/native-staged-attachment-diagnostics.js";
 import { collectRunFailureDiagnostics, collectRunFailureHostTokenSecrets, collectRunFailureSecretValues, redactRunFailureSecretValues, sanitizeRunFailureDiagnostics, sanitizeRunFailureText } from "../run-failure-diagnostics.js";
@@ -327,6 +328,36 @@ describe("run failure diagnostics", () => {
       .execution.nativeSupervisorBusyOwner).toBeUndefined();
   });
 
+  it("exports which part of the predecessor status left an exact resume checkpoint unconfirmed", () => {
+    // PAPERCLIP-BACKEND-C7: the refusal alone cannot say whether the retained
+    // task was still running or stopped without reporting its session state.
+    const running = createUnconfirmedPluginCheckpointError({ executionStopped: false, phase: "running" });
+    expect(collect(Object.assign(new Error("exact resume failed"), { cause: running })).execution).toMatchObject({
+      pluginCheckpointExecutionStopped: false, pluginCheckpointSessionStateAvailable: "unreported", pluginCheckpointPhase: "running",
+    });
+    const stoppedUnreported = createUnconfirmedPluginCheckpointError({ executionStopped: true, phase: "completed" });
+    expect(collect(stoppedUnreported).execution).toMatchObject({
+      pluginCheckpointExecutionStopped: true, pluginCheckpointSessionStateAvailable: "unreported", pluginCheckpointPhase: "completed",
+    });
+    const notStatus = createUnconfirmedPluginCheckpointError({ executionStopped: false });
+    expect(collect(notStatus).execution).toMatchObject({ pluginCheckpointExecutionStopped: false, pluginCheckpointPhase: "not_status" });
+    // The run result keeps the same closed values when the error is gone.
+    expect(collectRunFailureDiagnostics(run({ resultJson: { pluginTaskCheckpointStatus: {
+      executionStopped: true, sessionStateAvailable: true, phase: "failed",
+    } } }), {}).execution).toMatchObject({
+      pluginCheckpointExecutionStopped: true, pluginCheckpointSessionStateAvailable: true, pluginCheckpointPhase: "failed",
+    });
+    // Forged or unknown values are dropped rather than exported.
+    const forged = Object.assign(new Error("refused"), { pluginTaskCheckpointStatus: {
+      executionStopped: "yes", sessionStateAvailable: true, phase: "running" } });
+    expect(collect(forged).execution.pluginCheckpointExecutionStopped).toBeUndefined();
+    const unknownPhase = Object.assign(new Error("refused"), { pluginTaskCheckpointStatus: {
+      executionStopped: true, phase: "Bearer private-token" } });
+    expect(collect(unknownPhase).execution).toMatchObject({ pluginCheckpointPhase: "not_status" });
+    expect(JSON.stringify(collect(unknownPhase))).not.toContain("private-token");
+    expect(collect(new Error("Plugin Runner retained session is not authorized (reason: checkpoint_status_unconfirmed)"))
+      .execution.pluginCheckpointExecutionStopped).toBeUndefined();
+  });
   it("exports which staged attachment restart check refused and why", () => {
     const thrown = nativeStagedAttachmentRefusal({ check: "restart_proof", refusedBy: ["sandbox_replaced", "provider_lease_changed"] });
     expect(sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: thrown })).execution)
