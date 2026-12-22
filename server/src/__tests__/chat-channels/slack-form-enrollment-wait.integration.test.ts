@@ -638,4 +638,203 @@ describeEmbeddedPostgres("chat channels: slack form enrollment wait backoff", ()
       await retirePublicationFixture(seeded.service, seeded.endpoint.id);
     }
   });
+
+  it("does not block later agent replies in the same Slack thread while a form publication waits on enrollment", async () => {
+    const seeded = await seedPendingSlackFormPublication("non-blocking-reply");
+    try {
+      await db.update(chatEndpoints).set({
+        setup: {
+          ...seeded.currentSetup,
+          slackCloudInstanceId: seeded.instanceId,
+          slackCloudSubject: "owner-user",
+          slackCloudEvents: {
+            version: 1,
+            bindingId: seeded.enrollment.bindingId,
+            runtimeGeneration: seeded.runtimeGeneration,
+            teamId: seeded.binding.teamId,
+            appId: seeded.binding.appId,
+          },
+        } as InternalSetupState,
+      }).where(eq(chatEndpoints.id, seeded.endpoint.id));
+      const ownerId = await db.transaction((tx) => stageSlackFormEnrollment(tx, {
+        enrollment: seeded.enrollment,
+        subject: "owner-user",
+        environment: "test",
+      }));
+      const fiveMinutesLater = Date.now() + 300_000;
+      await db.update(chatActions).set({
+        result: { phase: "staged", desiredActive: true, nextAttemptAt: new Date(fiveMinutesLater).toISOString() },
+      }).where(eq(chatActions.id, ownerId));
+
+      // First pass defers the Slack form publication waiting on enrollment.
+      expect(await seeded.service.processPendingPublications()).toBe(1);
+      const [deferredForm] = await db
+        .select()
+        .from(chatPublications)
+        .where(eq(chatPublications.id, seeded.publication.id));
+      expect(deferredForm?.state).toBe("retry");
+      expect(deferredForm?.redactedError).toBe("form_publication_enrollment_pending");
+      expect(deferredForm?.nextAttemptAt?.getTime()).toBeGreaterThanOrEqual(fiveMinutesLater - 1_000);
+
+      // A later ordinary agent reply in the same conversation must be immediately eligible and delivered.
+      const [laterReply] = await db
+        .insert(chatPublications)
+        .values({
+          companyId: seeded.fixture.companyId,
+          endpointId: seeded.endpoint.id,
+          conversationId: seeded.conversation.id,
+          issueId: seeded.conversation.issueId,
+          idempotencyKey: `later-reply:${seeded.endpoint.id}`,
+          payload: { text: "Agent reply while decision form is pending enrollment" },
+          state: "pending",
+          createdAt: new Date(seeded.publication.createdAt.getTime() + 1_000),
+        })
+        .returning();
+
+      // A later publication for the SAME interaction must remain ordered behind the form.
+      const [sameInteractionFollowUp] = await db
+        .insert(chatPublications)
+        .values({
+          companyId: seeded.fixture.companyId,
+          endpointId: seeded.endpoint.id,
+          conversationId: seeded.conversation.id,
+          issueId: seeded.conversation.issueId,
+          idempotencyKey: `same-interaction-followup:${seeded.endpoint.id}`,
+          payload: {
+            text: "Same interaction follow-up",
+            interactionId: seeded.interaction.id,
+          },
+          state: "pending",
+          createdAt: new Date(seeded.publication.createdAt.getTime() + 2_000),
+        })
+        .returning();
+
+      const nextAtBeforeReply = await seeded.service.nextPublicationAt();
+      expect(nextAtBeforeReply).not.toBeNull();
+      expect(nextAtBeforeReply!).toBeLessThan(fiveMinutesLater - 60_000);
+
+      seeded.runtime.endpoints.get(seeded.endpoint.id)!.postResultIds.push("1788.910");
+      expect(await seeded.service.processPendingPublications()).toBe(1);
+
+      const [publishedReply] = await db
+        .select()
+        .from(chatPublications)
+        .where(eq(chatPublications.id, laterReply!.id));
+      expect(publishedReply?.state).toBe("published");
+      expect(publishedReply?.providerMessageId).toBe("1788.910");
+
+      const [stillPendingSameInteraction] = await db
+        .select()
+        .from(chatPublications)
+        .where(eq(chatPublications.id, sameInteractionFollowUp!.id));
+      expect(stillPendingSameInteraction?.state).toBe("pending");
+
+      const [stillDeferredForm] = await db
+        .select()
+        .from(chatPublications)
+        .where(eq(chatPublications.id, seeded.publication.id));
+      expect(stillDeferredForm?.state).toBe("retry");
+      expect(stillDeferredForm?.nextAttemptAt?.getTime()).toBeGreaterThanOrEqual(fiveMinutesLater - 1_000);
+
+      // Once enrollment commits, the form wakes and delivers, followed by the same-interaction follow-up.
+      seeded.runtime.endpoints.get(seeded.endpoint.id)!.postResultIds.push("1788.911", "1788.912");
+      await reconcileSlackFormEnrollment(db, {
+        actionId: ownerId,
+        identity: { instanceId: seeded.instanceId, environment: "test" },
+        resolveBotToken: async () => "xoxb-test",
+        protocol: async () => ({ binding: seeded.binding }),
+      });
+
+      expect(await seeded.service.processPendingPublications()).toBe(2);
+      const [publishedForm] = await db
+        .select()
+        .from(chatPublications)
+        .where(eq(chatPublications.id, seeded.publication.id));
+      const [publishedFollowUp] = await db
+        .select()
+        .from(chatPublications)
+        .where(eq(chatPublications.id, sameInteractionFollowUp!.id));
+      expect(publishedForm?.state).toBe("published");
+      expect(publishedForm?.providerMessageId).toBe("1788.911");
+      expect(publishedFollowUp?.state).toBe("published");
+      expect(publishedFollowUp?.providerMessageId).toBe("1788.912");
+
+      // Normal non-form retries still preserve strict FIFO ordering in the conversation,
+      // including operator retries with an interactionId and redactedError = null.
+      const operatorRetryAt = new Date(Date.now() + 180_000);
+      const [operatorRetryHead] = await db.insert(chatPublications).values({
+        companyId: seeded.fixture.companyId,
+        endpointId: seeded.endpoint.id,
+        conversationId: seeded.conversation.id,
+        issueId: seeded.conversation.issueId,
+        idempotencyKey: `operator-retry-head:${seeded.endpoint.id}`,
+        payload: {
+          text: "Earlier operator retry for interaction",
+          interactionId: seeded.interaction.id,
+        },
+        state: "retry",
+        attempts: 1,
+        redactedError: null,
+        nextAttemptAt: operatorRetryAt,
+        createdAt: new Date(seeded.publication.createdAt.getTime() + 3_000),
+      }).returning();
+      const [blockedAfterOperatorRetry] = await db.insert(chatPublications).values({
+        companyId: seeded.fixture.companyId,
+        endpointId: seeded.endpoint.id,
+        conversationId: seeded.conversation.id,
+        issueId: seeded.conversation.issueId,
+        idempotencyKey: `after-operator-retry:${seeded.endpoint.id}`,
+        payload: { text: "Later unrelated reply blocked by operator retry" },
+        state: "pending",
+        createdAt: new Date(seeded.publication.createdAt.getTime() + 4_000),
+      }).returning();
+
+      expect(await seeded.service.processPendingPublications()).toBe(0);
+      const [stillBlockedAfterOperatorRetry] = await db
+        .select()
+        .from(chatPublications)
+        .where(eq(chatPublications.id, blockedAfterOperatorRetry!.id));
+      expect(stillBlockedAfterOperatorRetry?.state).toBe("pending");
+
+      // Mark the operator retry published so we can also verify rate-limited retries block.
+      await db.update(chatPublications).set({ state: "published" })
+        .where(eq(chatPublications.id, operatorRetryHead!.id));
+      await db.update(chatPublications).set({ state: "published" })
+        .where(eq(chatPublications.id, blockedAfterOperatorRetry!.id));
+
+      const rateLimitRetryAt = new Date(Date.now() + 180_000);
+      await db.insert(chatPublications).values({
+        companyId: seeded.fixture.companyId,
+        endpointId: seeded.endpoint.id,
+        conversationId: seeded.conversation.id,
+        issueId: seeded.conversation.issueId,
+        idempotencyKey: `rate-limited-head:${seeded.endpoint.id}`,
+        payload: { text: "Earlier rate-limited reply" },
+        state: "retry",
+        attempts: 1,
+        redactedError: "rate_limited",
+        nextAttemptAt: rateLimitRetryAt,
+        createdAt: new Date(seeded.publication.createdAt.getTime() + 5_000),
+      });
+      const [blockedAfterRateLimit] = await db.insert(chatPublications).values({
+        companyId: seeded.fixture.companyId,
+        endpointId: seeded.endpoint.id,
+        conversationId: seeded.conversation.id,
+        issueId: seeded.conversation.issueId,
+        idempotencyKey: `after-rate-limit:${seeded.endpoint.id}`,
+        payload: { text: "Later reply blocked by rate-limited head" },
+        state: "pending",
+        createdAt: new Date(seeded.publication.createdAt.getTime() + 6_000),
+      }).returning();
+
+      expect(await seeded.service.processPendingPublications()).toBe(0);
+      const [stillBlocked] = await db
+        .select()
+        .from(chatPublications)
+        .where(eq(chatPublications.id, blockedAfterRateLimit!.id));
+      expect(stillBlocked?.state).toBe("pending");
+    } finally {
+      await retirePublicationFixture(seeded.service, seeded.endpoint.id);
+    }
+  });
 });
