@@ -204,7 +204,9 @@ describe("durable Grok routine qualification", () => {
     await f.service.send(f.company.id, f.agent.id, row.id);
     const app = express(); app.use(express.json());
     const dispatch = async () => { throw new Error("Personal dispatch forbidden"); };
-    app.use(publicMcpIngressRoutes(f.oauth, createPublicMcpExecutor(db, f.oauth, dispatch), undefined, createDotRunnerMcpTools(db)));
+    const extension = createDotRunnerMcpTools(db);
+    const listTools = vi.spyOn(extension, "listTools");
+    app.use(publicMcpIngressRoutes(f.oauth, createPublicMcpExecutor(db, f.oauth, dispatch), undefined, extension));
     const invoke = (method: string, params: unknown) => request(app).post("/mcp/runner")
       .set("Authorization", `Bearer ${f.tokens.access_token}`).set("Accept", "application/json, text/event-stream")
       .send({ jsonrpc: "2.0", id: 1, method, params });
@@ -214,11 +216,17 @@ describe("durable Grok routine qualification", () => {
     expect(names).toContain("paperclip_grok_ack_wake");
     expect(names).not.toContain("paperclip_dot_confirm_event");
     expect(names).not.toContain("paperclip_call_api");
+    expect(listTools).toHaveBeenCalledTimes(1);
+    for (const name of ["paperclip_dot_confirm_event", "paperclip_call_api", "unlisted_tool"]) {
+      const denied = await invoke("tools/call", { name, arguments: {} });
+      expect(denied.body.result).toMatchObject({ isError: true, content: [{ text: "This tool is unavailable on the agent connection." }] });
+    }
     const reply = await invoke("tools/call", { name: "paperclip_grok_ack_wake", arguments: { ...acknowledgement(row), includeAssignment: true } });
     expect(reply.status).toBe(200);
     expect(reply.body.result.structuredContent).toMatchObject({ outcome: "completed", result: { status: "acknowledged" } });
     expect(reply.body.result.structuredContent.result).not.toHaveProperty("assignmentId");
     expect(reply.body.result.structuredContent.result).not.toHaveProperty("assignment");
+    expect(listTools).toHaveBeenCalledTimes(1);
     expect(await f.service.state(f.company.id, f.agent.id, row.bindingId)).toMatchObject({ verified: true });
 
     const { work } = await admittedWork(f, "offered");
