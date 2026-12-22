@@ -354,7 +354,7 @@ export function GitHubAppAgentSetup({
                 </div>
               </div>
               {privateKey.trim() && !showPrivateKey && !editingPrivateKey ? (
-                <div className="mt-1.5 flex items-center gap-2 rounded-md border border-input bg-muted/40 px-3 py-2.5 text-xs">
+                <div className="mt-1.5 flex h-24 items-center gap-2 rounded-md border border-input bg-muted/40 px-3 text-xs">
                   <KeyRound className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                   <input
                     id="github-app-private-key"
@@ -383,7 +383,7 @@ export function GitHubAppAgentSetup({
                       ? undefined
                       : ({ WebkitTextSecurity: "disc" } as CSSProperties)
                   }
-                  className="mt-1.5 min-h-24 font-mono text-xs"
+                  className="mt-1.5 h-24 resize-none font-mono text-xs"
                 />
               )}
               <p className="mt-1.5 text-xs text-muted-foreground">

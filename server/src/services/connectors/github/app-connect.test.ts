@@ -81,9 +81,6 @@ describeEmbeddedPostgres("connectApp GitHub App under existing GitHub applicatio
       status: "active",
       metadata: { sourceTemplateKey: "github" },
     });
-    // Seed an archived personal OAuth connection on the same applicationId
-    // (the exact staging condition that previously caused connectApp to revive
-    // the archived per_user row and fail with "supports only agent or organization credentials").
     await db.insert(toolConnections).values({
       id: archivedOAuthConnectionId,
       companyId,

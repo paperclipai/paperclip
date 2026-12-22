@@ -427,7 +427,6 @@ describe("AppsConnect Antigravity routing and branding", () => {
       setInputValue(privateKeyInput!, "-----BEGIN PRIVATE KEY-----\n");
     });
 
-    // While focused, multi-step entry stays editable in the textarea
     const activeTextarea = host.querySelector<HTMLTextAreaElement>("#github-app-private-key");
     expect(activeTextarea?.tagName).toBe("TEXTAREA");
 
@@ -436,7 +435,6 @@ describe("AppsConnect Antigravity routing and branding", () => {
       activeTextarea!.blur();
     });
 
-    // Once blurred, the private key is masked like a password field and exposes no plaintext in the DOM
     const maskedKeyInput = host.querySelector<HTMLInputElement>('input[type="password"][aria-label="GitHub App Private Key (PEM)"]');
     expect(maskedKeyInput).not.toBeNull();
     expect(host.textContent).not.toContain("-----BEGIN PRIVATE KEY-----");
