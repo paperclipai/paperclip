@@ -21,7 +21,6 @@ export const WORKSPACES_B_PROJECT_DURATIONS_MS = Object.freeze({
   "@paperclipai/adapter-cursor-local": 4_000,
   "@paperclipai/adapter-pi-local": 2_300,
   "@paperclipai/adapter-cursor-cloud": 2_300,
-  "@paperclipai/adapter-openhands": 2_300,
   "@paperclipai/skills-catalog": 1_600,
   "@paperclipai/create-paperclip-plugin": 700,
 });

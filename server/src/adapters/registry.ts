@@ -73,8 +73,8 @@ import {
   sessionCodec as openHandsSessionCodec,
   startsNoHostProcess as openHandsStartsNoHostProcess,
   testEnvironment as openHandsTestEnvironment,
-} from "@paperclipai/adapter-openhands/server";
-import { agentConfigurationDoc as openHandsAgentConfigurationDoc } from "@paperclipai/adapter-openhands";
+} from "./openhands/index.js";
+import { agentConfigurationDoc as openHandsAgentConfigurationDoc } from "./openhands/doc.js";
 import {
   execute as geminiExecute,
   listGeminiSkills,
