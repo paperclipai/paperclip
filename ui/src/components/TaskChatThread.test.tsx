@@ -5206,7 +5206,11 @@ describe("TaskChatThread pending card takeover state", () => {
   function tickedLabels() {
     return Array.from(
       takeover().querySelectorAll('[role="checkbox"][aria-checked="true"]'),
-    ).map((checkbox) => checkbox.closest("label")?.textContent);
+    ).map(
+      (checkbox) =>
+        checkbox.closest("label")?.textContent ??
+        checkbox.getAttribute("aria-label")?.replace(/^Include /, ""),
+    );
   }
 
   async function click(element: Element | null | undefined) {
@@ -5223,9 +5227,12 @@ describe("TaskChatThread pending card takeover state", () => {
   }
 
   function checkbox(label: string) {
-    return Array.from(takeover().querySelectorAll("label"))
-      .find((candidate) => candidate.textContent === label)
-      ?.querySelector('[role="checkbox"]');
+    return (
+      Array.from(takeover().querySelectorAll("label"))
+        .find((candidate) => candidate.textContent === label)
+        ?.querySelector('[role="checkbox"]') ??
+      takeover().querySelector(`[role="checkbox"][aria-label="Include ${label}"]`)
+    );
   }
 
   it("gives the next pending checkbox card its own ticks, submission and draft", async () => {
@@ -7373,6 +7380,25 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
       const text = container.textContent!;
       expect(text.indexOf(answer.body)).toBeLessThan(text.indexOf(progress.text));
     }
+  });
+
+  it("aligns the runner status header with the fast-reply text when the agent identity is omitted", () => {
+    const { run, prompt, receipt, props } = exchange();
+    render(<TaskChatThread {...props} comments={[prompt, receipt]} activeRun={run} />);
+    const identityRow = container.querySelector('[data-testid="task-chat-runner-identity-row"]');
+    const statusHeader = container.querySelector('[data-testid="task-chat-turn-status-header"]');
+    const receiptBody = container.querySelector('#comment-receipt [data-testid="task-chat-agent-bubble"]');
+    const activityTail = container.querySelector('[data-testid="task-chat-current-activity"]');
+
+    expect(statusHeader?.textContent).toContain("Working");
+    expect(receiptBody?.className).toContain("px-1");
+    expect(activityTail?.className).toContain("px-1");
+    expect(identityRow?.className).toContain("px-1");
+
+    render(<TaskChatThread {...props} comments={[prompt]} activeRun={run} />);
+    const identityRowWithAgent = container.querySelector('[data-testid="task-chat-runner-identity-row"]');
+    expect(identityRowWithAgent?.querySelector('[data-testid="task-chat-agent-identity"]')?.className).toContain("px-1");
+    expect(identityRowWithAgent?.className).not.toContain("px-1");
   });
 
   it("keeps progress and final comments together with the work below the last answer", async () => {

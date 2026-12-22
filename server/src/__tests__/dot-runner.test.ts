@@ -55,6 +55,7 @@ import { createReleaseIssueExecution } from "../modules/wake-queue/application/u
 import { classifyAdapterFailureForRecovery, classifyContinuationFailure } from "../services/recovery/service.js";
 import { continuesAutomatically } from "../services/continuation-cause.js";
 import { assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
+import { meterDatabaseStatements, type MeteredStatement } from "./helpers/database-statement-meter.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_DOT_RUNNER_TEST_DATABASE_URL");
 
@@ -250,6 +251,45 @@ describe("durable Dot Runner integration", () => {
       await expect(f.broker.read(f.principal, assignment.id)).rejects.toThrow("execution authority");
     } finally { if (provider === "openai_dot") await f.events.unsubscribe(f.principal, f.subscription); await f.events.stop(); }
   }, 30000);
+
+  it("retains the projected Grok wake reader when an external chat needs fallback", async () => {
+    const f = await fixture({ provider: "grok_bot" }), { run, assignment } = await offeredWork(f);
+    try {
+      const [task] = await db.insert(issues).values({
+        companyId: f.company.id, title: "External chat task", status: "in_progress",
+        assigneeAgentId: f.agent.id, executionRunId: run.id,
+      }).returning();
+      const [comment] = await db.insert(issueComments).values({
+        companyId: f.company.id, issueId: task!.id, authorType: "user", authorUserId: f.userId,
+        body: "Read this complete external chat message.",
+      }).returning();
+      await db.update(heartbeatRuns).set({
+        status: "running", runtimeMode: "native", nativeIssueId: task!.id, nativeSessionId: assignment.normalizedSessionId,
+      }).where(eq(heartbeatRuns.id, run.id));
+      await db.insert(nativeRunFinalizations).values({
+        runId: run.id, companyId: f.company.id, issueId: task!.id, phase: "observed",
+        controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000),
+      });
+      const finish = { operationId: "paperclip_finish" };
+      const reader = { operationId: "read_current_wake_comments" };
+      await db.update(dotRunnerAssignments).set({ projection: { tools: [finish, reader] } })
+        .where(eq(dotRunnerAssignments.id, assignment.id));
+
+      for (const fallbackFetchNeeded of [false, true]) {
+        await db.update(heartbeatRuns).set({
+          contextSnapshot: { paperclipWake: {
+            externalChatProvider: "slack", checkedOutByHarness: true, fallbackFetchNeeded,
+            commentIds: [comment!.id], latestCommentId: comment!.id, commentWindow: { requestedCount: 1 },
+          } },
+        }).where(eq(heartbeatRuns.id, run.id));
+        expect(await f.broker.read(f.principal, assignment.id)).toMatchObject({
+          tools: fallbackFetchNeeded ? [finish, reader] : [finish],
+        });
+      }
+    } finally {
+      await f.events.stop();
+    }
+  }, 30_000);
 
   it.each(["openai_dot", "grok_bot"] as const)("verifies %s same-chat reply authority only for the pairing operator's direct message", async provider => {
     const f = await fixture({ provider }), { run, assignment } = await offeredWork(f);
@@ -739,6 +779,11 @@ describe("durable Dot Runner integration", () => {
     try {
       const definitions = await tools.listTools(f.principal);
       const requestTool = definitions.find(tool => tool.name === `${toolPrefix}_request_turn`);
+      const workTool = definitions.find(tool => tool.name === `${toolPrefix}_request_work`);
+      for (const tool of [requestTool, workTool]) {
+        expect(tool).toBeDefined();
+        expect(Object.hasOwn(tool?.inputSchema.properties ?? {}, "includeAssignment")).toBe(provider === "grok_bot");
+      }
       const finishTool = definitions.find(tool => tool.name === `${toolPrefix}_finish`);
       const capabilities = await f.broker.capabilities(f.principal);
       if (provider === "grok_bot") {
@@ -815,6 +860,17 @@ describe("durable Dot Runner integration", () => {
       await expect(requestWork()).resolves.toMatchObject({ result: { runId: initial.runId,
         assignment: { id: assignment!.id, status: "offered" },
       } });
+      const readWork = () => tools.callTool(f.principal, "paperclip_grok_request_work", {
+        requestId: input.requestId, issueId: initial.issueId, includeAssignment: true,
+      });
+      expect((await readWork()).result).toMatchObject({
+        assignment: { id: assignment!.id, status: "offered" },
+        offer: await f.broker.read(f.principal, assignment!.id),
+      });
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, initial.issueId));
+      const released = (await readWork()).result;
+      expect(released).toMatchObject({ assignment: null, offerAvailable: false });
+      expect(released).not.toHaveProperty("offer");
       await db.update(dotRunnerAssignments).set({ status: "settled" }).where(eq(dotRunnerAssignments.id, assignment!.id));
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, initial.runId));
       await expect(requestTurn()).resolves.toMatchObject({ result: { runId: initial.runId,
@@ -1360,7 +1416,24 @@ describe("durable Dot Runner integration", () => {
     await db.update(issues).set({ lastStatusDecisionId: decision!.id, executionRunId: run.id, checkoutRunId: source!.id }).where(eq(issues.id, issueId));
     await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId, issueId, phase: "observed", controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000) });
     await expect(f.broker.read(f.principal, assignment.id)).resolves.toMatchObject({ assignmentId: assignment.id });
-    await expect(f.broker.operation(f.principal, assignment.id, randomUUID(), "accept", {})).resolves.toMatchObject({ status: "pending" });
+    const databaseUrl = externalUrl ?? temporary.connectionString;
+    const meteredDb = createDb(databaseUrl);
+    const meter = meterDatabaseStatements(meteredDb, databaseUrl);
+    let statements: MeteredStatement[];
+    meter.startLog();
+    try {
+      await expect(dotRunnerBroker(meteredDb).operation(f.principal, assignment.id, randomUUID(), "accept", {})).resolves.toMatchObject({ status: "pending" });
+    } finally {
+      statements = meter.stopLog();
+      meter.uninstall();
+      await meteredDb.$client.end({ timeout: 1 });
+    }
+    const admissionStatements = statements.filter(statement => statement.inTransaction);
+    const grantRead = admissionStatements.findIndex(statement => statement.sql.includes('from "mcp_oauth_grants"'));
+    expect(grantRead).toBeGreaterThan(0);
+    const authorityReads = admissionStatements.slice(0, grantRead).filter(statement =>
+      /\bfrom "(?:agents|companies|user|company_memberships)"/.test(statement.sql));
+    expect(authorityReads).toHaveLength(1);
     await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
     await expect(f.broker.read(f.principal, assignment.id)).rejects.toThrow("execution authority");
     await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, issueId));
@@ -1794,9 +1867,9 @@ describe("durable Dot Runner integration", () => {
     try {
       expect(work.assignmentInstructions).toMatch(/supplied current message/i);
       expect(work.assignmentInstructions).not.toMatch(/one exact task comment/i);
-      expect(work.assignmentInstructions).toMatch(/never use read_current_wake_comments/i);
-      expect(work.assignmentInstructions).toMatch(/get_task_history directly/i);
-      expect(work.assignmentInstructions).toMatch(/before finishing, drain paperclip_grok_inbox.*queued feedback/i);
+      expect(work.tools).not.toContainEqual(expect.objectContaining({ operationId: "read_current_wake_comments" }));
+      const inbox = await call("paperclip_grok_inbox", {});
+      expect(inbox.items).not.toContainEqual(expect.objectContaining({ assignmentId, kind: "follow_up" }));
       const report = {
         reportedWorkDisposition: "completed", summary: answer,
         completionClaim: {
@@ -2092,7 +2165,7 @@ describe("durable Dot Runner integration", () => {
       const description = provider === "grok_bot" ? "Save 17 + 25 = 42 as a task document and attach report.txt." : "Save 17 + 25 = 42 as a task document.";
       const call = grokTestClient(f);
       const intake = { prompt: description, requestId: randomUUID() };
-      const requestTurn = () => call("paperclip_grok_request_turn", intake);
+      const requestTurn = () => call("paperclip_grok_request_turn", { ...intake, includeAssignment: true });
       const { issue, run } = await (async () => {
         if (proactive) {
           // Hold admission while the originating conversation loses its response.
@@ -2101,6 +2174,7 @@ describe("durable Dot Runner integration", () => {
           await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, holding.run.id));
           const receipt = await requestTurn();
           expect(receipt).toMatchObject({ status: "requested", assignment: null });
+          expect(receipt).not.toHaveProperty("offer");
           await db.update(dotRunnerAssignments).set({ status: "settled" }).where(eq(dotRunnerAssignments.id, holding.assignment.id));
           await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, holding.run.id));
           // Simulate the scheduler claim. Run that exact queued intake through the real daemon.
@@ -2173,12 +2247,16 @@ describe("durable Dot Runner integration", () => {
         if (provider === "openai_dot") await f.events.tick();
         expect(JSON.stringify(f.received)).not.toContain("17 + 25");
         const grok = provider === "grok_bot" && !proactive ? await receiveGrokOffer(f, assignment!.id, call) : null;
+        const pickup = proactive ? await requestTurn() : null;
         if (proactive) {
-          expect(await requestTurn()).toMatchObject({ runId: run!.id, issueId: issue!.id,
-            assignment: { id: assignment!.id, status: "offered" } });
+          expect(pickup).toMatchObject({ runId: run!.id, issueId: issue!.id,
+            assignment: { id: assignment!.id, status: "offered" },
+            offer: { assignmentId: assignment!.id, status: "offered" } });
+          expect((await requestTurn()).offer).toEqual(pickup.offer);
+          expect(await call("paperclip_grok_request_turn", intake)).not.toHaveProperty("offer");
           expect(await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.assignmentId, assignment!.id))).toHaveLength(0);
         }
-        const work = (proactive ? await call("paperclip_grok_read", { assignmentId: assignment!.id })
+        const work = (proactive ? pickup.offer
           : grok ? grok.work : await f.broker.read(f.principal, assignment!.id)) as Awaited<ReturnType<typeof f.broker.read>> & { tools: unknown };
         expect(work.accounting).toEqual({ usage: null, cost: null });
         expect(work).toMatchObject({
@@ -2193,11 +2271,14 @@ describe("durable Dot Runner integration", () => {
         expect(observed.filter(event => event.eventType === "turn.started")).toHaveLength(0);
         expect(JSON.stringify(work)).not.toContain(root);
         expect((work.tools as Array<{ operationId: string }>).some(tool => tool.operationId === "register_deliverable")).toBe(provider === "openai_dot");
+        expect((work.tools as Array<{ operationId: string }>).some(tool => tool.operationId === "read_current_wake_comments")).toBe(provider === "openai_dot");
+        expect(assignment!.projection.tools).toContainEqual(expect.objectContaining({ operationId: "read_current_wake_comments" }));
         expect(await f.broker.operation(f.principal, assignment!.id, randomUUID(), "tool", { name: "write_document", arguments: {} })).toMatchObject({ status: "rejected" });
         if (provider === "grok_bot") {
           const args = { assignmentId: assignment!.id, requestId: randomUUID() };
           await call("paperclip_grok_accept", args);
           await call("paperclip_grok_accept", args);
+          if (proactive) expect(await requestTurn()).not.toHaveProperty("offer");
           if (grok) expect(await grok.acknowledge()).toMatchObject({ offerAvailable: false });
           const progress = { assignmentId: assignment!.id, requestId: randomUUID(), text: "Checking the arithmetic." };
           await call("paperclip_grok_progress", progress);
