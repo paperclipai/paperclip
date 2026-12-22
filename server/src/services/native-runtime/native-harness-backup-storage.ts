@@ -484,25 +484,22 @@ async function restoreCurrentNativeHarnessBackup(input: {
     const actual = await digest(archive, input.signal);
     if (actual.sha256 !== wrapped.plaintext?.sha256 || actual.byteSize !== wrapped.plaintext?.byteSize) fail("plaintext_mismatch");
     const checkMs = lap();
-    const restored = join(scratch, "restored");
-    progress.phase = "unpack";
-    await restoreNativeHarnessArchive(archive, restored, input.signal);
-    const manifest = await readFile(join(restored, "manifest.json"));
-    if (`sha256:${createHash("sha256").update(manifest).digest("hex")}` !== ref.manifestSha256) fail("manifest_mismatch");
-    const restoredManifest = JSON.parse(manifest.toString("utf8"));
-    if (canonicalProviderPackJson(restoredManifest.providerArtifacts) !== canonicalProviderPackJson(ref.providerArtifacts)) fail("provider_artifacts_mismatch");
-    const unpackMs = lap();
-    progress.phase = "provider_artifacts";
-    if (ref.providerArtifacts) await restoreNativeProviderArtifacts({ ...input, receipt: ref.providerArtifacts,
-      targetRoot: join(restored, "provider-artifacts") });
-    const providerArtifactsMs = lap();
-    const { mkdir, cp } = await import("node:fs/promises");
+    const { mkdir } = await import("node:fs/promises");
     await mkdir(input.backupRoot, { recursive: true, mode: 0o700 });
     const pending = join(input.backupRoot, `.durable-${randomUUID()}`);
+    let unpackMs = 0, providerArtifactsMs = 0;
     try {
-      progress.phase = "copy";
-      await cp(restored, pending, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false });
-      // A deadline or Stop that fired during the local copy must not publish.
+      progress.phase = "unpack";
+      await restoreNativeHarnessArchive(archive, pending, input.signal);
+      const manifest = await readFile(join(pending, "manifest.json"));
+      if (`sha256:${createHash("sha256").update(manifest).digest("hex")}` !== ref.manifestSha256) fail("manifest_mismatch");
+      const restoredManifest = JSON.parse(manifest.toString("utf8"));
+      if (canonicalProviderPackJson(restoredManifest.providerArtifacts) !== canonicalProviderPackJson(ref.providerArtifacts)) fail("provider_artifacts_mismatch");
+      unpackMs = lap();
+      progress.phase = "provider_artifacts";
+      if (ref.providerArtifacts) await restoreNativeProviderArtifacts({ ...input, receipt: ref.providerArtifacts,
+        targetRoot: join(pending, "provider-artifacts") });
+      providerArtifactsMs = lap();
       input.signal?.throwIfAborted();
       progress.phase = "publish";
       await publishNativeHarnessBackup({ db: input.db, companyId: input.companyId, scopeDigest: input.scopeDigest,
