@@ -20710,10 +20710,10 @@ async function createRunnerdBackendWithinSessionClaim(
       return environmentTaskResultSchema.parse(await pluginTask!({ kind: "describe" }));
     });
   const pluginTaskDescriptionPromise = shouldPrefetchPluginTaskDescription
-    ? needsResumedStopBeforeDescribe
-      ? toSettled(reviewRunPromise.then(async (reviewRow) => {
-          if (pluginTaskPrefetchCancelled || readNativeReviewAssignmentContext(reviewRow?.contextSnapshot)) return undefined;
-          input.executionContext?.signal.throwIfAborted();
+    ? toSettled(reviewRunPromise.then(async (reviewRow) => {
+        if (pluginTaskPrefetchCancelled || readNativeReviewAssignmentContext(reviewRow?.contextSnapshot)) return undefined;
+        input.executionContext?.signal.throwIfAborted();
+        if (needsResumedStopBeforeDescribe) {
           let stoppedCleanly = false;
           await timeController("plugin_task_resumed_reset", async () => {
             if (pluginTaskPrefetchCancelled) return;
@@ -20728,22 +20728,10 @@ async function createRunnerdBackendWithinSessionClaim(
             stoppedCleanly = true;
           });
           if (pluginTaskPrefetchCancelled || !stoppedCleanly) return undefined;
-          return runReadOnlyPluginTaskDescribe();
-        }))
-      : toSettled((async () => {
-          input.executionContext?.signal.throwIfAborted();
-          // describe is strictly read-only; overlap it with reviewRunPromise instead of
-          // blocking the plugin RPC behind the DB round-trip, then discard if this is a review run.
-          const describeAttempt = toSettled(runReadOnlyPluginTaskDescribe());
-          const reviewRow = await reviewRunPromise;
-          if (pluginTaskPrefetchCancelled || readNativeReviewAssignmentContext(reviewRow?.contextSnapshot)) {
-            await describeAttempt;
-            return undefined;
-          }
-          const settled = await describeAttempt;
-          if (settled.status === "rejected") throw settled.reason;
-          return settled.value;
-        })())
+        }
+        if (pluginTaskPrefetchCancelled) return undefined;
+        return runReadOnlyPluginTaskDescribe();
+      }))
     : undefined;
   const pluginTaskResumeFromPromise = canPrefetchPluginResume && prefetchedPluginPrior && remoteTarget?.leaseId
     ? {

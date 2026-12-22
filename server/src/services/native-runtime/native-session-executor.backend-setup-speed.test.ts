@@ -710,7 +710,7 @@ describe("backend setup speed optimizations", () => {
     }
   });
 
-  it("overlaps read-only plugin_task_describe with review_run DB query on fresh sandbox tasks", async () => {
+  it("overlaps plugin_task_credentials with plugin_task_describe inside preparePluginTaskOwner", async () => {
     const env = await withTempStateAndWorkspace();
     try {
       vi.spyOn(nativeControllerRecoveryModule, "resolveNativeControllerRecovery").mockResolvedValue({
@@ -723,18 +723,21 @@ describe("backend setup speed optimizations", () => {
         close: async () => undefined,
       } as never);
 
-      let describeEntered!: () => void;
-      let releaseReview!: () => void;
-      const describeStarted = new Promise<void>((resolve) => { describeEntered = resolve; });
-      const reviewGate = new Promise<void>((resolve) => { releaseReview = resolve; });
-      let describeStartedBeforeReviewResolved = false;
+      let credentialsEntered!: () => void;
+      let releaseDescribe!: () => void;
+      const credentialsStarted = new Promise<void>((resolve) => { credentialsEntered = resolve; });
+      const describeGate = new Promise<void>((resolve) => { releaseDescribe = resolve; });
+      let credentialsOverlappedDescribe = false;
 
       const runnerTask = vi.fn(async (op: { kind?: string }) => {
         if (op.kind === "describe") {
-          describeEntered();
+          await credentialsStarted;
+          credentialsOverlappedDescribe = true;
+          releaseDescribe();
+          await describeGate;
           return {
             kind: "description",
-            taskId: "task-overlap-review",
+            taskId: "task-overlap-creds",
             runner: { version: "0.4.0", digest: `sha256:${"a".repeat(64)}` },
             launchPreparationVersion: 1,
             projectAuthCheckVersion: 1,
@@ -748,35 +751,32 @@ describe("backend setup speed optimizations", () => {
       await createRunnerdBackend({
         db: makeFakeDb(),
         execution: makeExecution(env.workspace, "10000000-0000-4000-8000-000000000013"),
-        runnerInstanceId: "runner-overlap-review",
+        runnerInstanceId: "runner-overlap-creds",
         runnerIngressAuthorized: true,
-        managedAiAccountIdentity: "acct-overlap-review",
+        managedAiAccountIdentity: "acct-overlap-creds",
         preResolvedWakeComments: { value: null },
         runnerEnvironment: { OPENAI_API_KEY: "sk-test-not-a-real-key" },
         runnerExecutionTarget: {
           kind: "remote",
           transport: "sandbox",
           providerKey: "plugin:paperclip-cloud.plugin-agent-computer:tasks",
-          environmentId: "env-overlap-review",
-          leaseId: "lease-overlap-review",
+          environmentId: "env-overlap-creds",
+          leaseId: "lease-overlap-creds",
           remoteCwd: ".",
           runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 },
           reusableLeaseConfigured: true,
-          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "task-overlap-review" },
+          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "task-overlap-creds" },
           runnerTask,
         } as never,
         timeController: async (phase, fn) => {
-          if (phase === "review_run") {
-            await describeStarted;
-            describeStartedBeforeReviewResolved = true;
-            releaseReview();
-            await reviewGate;
+          if (phase === "plugin_task_credentials") {
+            credentialsEntered();
           }
           return await fn();
         },
       });
 
-      expect(describeStartedBeforeReviewResolved).toBe(true);
+      expect(credentialsOverlappedDescribe).toBe(true);
       expect(runnerTask).toHaveBeenCalledTimes(1);
     } finally {
       env.restore();
