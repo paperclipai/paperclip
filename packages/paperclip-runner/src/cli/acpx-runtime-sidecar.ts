@@ -377,13 +377,6 @@ async function dispatch(
     ) {
       throw new Error("ACPX session profile differs from its initialization");
     }
-    const sessionEnvironment: NodeJS.ProcessEnv = params.agent === "claude" ? {
-      ...createAcpxSidecarHostEnvironment(process.env, params.agent, params.normalizedSessionId),
-      // Claude's HTTP MCP client otherwise aborts at 60s, before the
-      // native Runner connection lease. Cancellation and Runner shutdown
-      // still revoke the pending call; this is not a new authority lease.
-      MCP_TOOL_TIMEOUT: String(60 * 60 * 1_000),
-    } : createAcpxSidecarHostEnvironment(process.env, params.agent, params.normalizedSessionId);
     const openedHost = await AcpxRuntimeHost.open(
       {
         candidateAdmission: params.candidateAdmission,
@@ -402,7 +395,13 @@ async function dispatch(
         providerPolicy: params.providerPolicy,
         systemInstructions: params.systemInstructions,
         runtimeContext: params.runtimeContext,
-        environment: sessionEnvironment,
+        environment: params.agent === "claude" ? {
+          ...createAcpxSidecarHostEnvironment(process.env, params.agent, params.normalizedSessionId),
+          // Claude's HTTP MCP client otherwise aborts at 60s, before the
+          // native Runner connection lease. Cancellation and Runner shutdown
+          // still revoke the pending call; this is not a new authority lease.
+          MCP_TOOL_TIMEOUT: String(60 * 60 * 1_000),
+        } : createAcpxSidecarHostEnvironment(process.env, params.agent, params.normalizedSessionId),
         expectedIdentity: params.expectedIdentity,
         managedCredentialSourcePath: acpxCredentialFileSourcePath(process.env),
         assignedMcpTransport: "prp",
@@ -440,7 +439,9 @@ async function dispatch(
     );
     host = openedHost;
     openParams = params;
-    openEnvironment = sessionEnvironment;
+    openEnvironment = params.agent === "claude"
+      ? { ...createAcpxSidecarHostEnvironment(process.env, params.agent, params.normalizedSessionId), MCP_TOOL_TIMEOUT: String(60 * 60 * 1_000) }
+      : createAcpxSidecarHostEnvironment(process.env, params.agent, params.normalizedSessionId);
     if (params.agent === "claude") {
       const cycles = openedHost.providerCycles?.() ?? null;
       providerCycles = cycles;
