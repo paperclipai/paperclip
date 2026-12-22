@@ -968,8 +968,8 @@ describe("ACPX installation integrity", () => {
         const directoryFd = directory === undefined ? undefined : openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY);
         const stdio = ["ignore", "pipe", "ignore", ...(directoryFd === undefined ? [] : [directoryFd])] as const;
         const launch = sandbox.launch();
-        const child = spawn(launch.command, [...launch.args(stdio.length, directory ? [directory] : [], process.execPath),
-          realpathSync(process.execPath), "-e", script], { env: { PATH: "/usr/bin:/bin" }, stdio: [...stdio] });
+        const child = spawn(launch.command, [...launch.args(stdio.length, directory ? [directory] : [], realpathSync(process.execPath)),
+          "-e", script], { env: { PATH: "/usr/bin:/bin" }, stdio: [...stdio] });
         if (directoryFd !== undefined) closeSync(directoryFd);
         let stdout = "";
         child.stdout?.on("data", (chunk) => (stdout += chunk));

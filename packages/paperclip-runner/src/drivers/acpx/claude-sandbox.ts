@@ -168,16 +168,15 @@ export async function openClaudeSandbox(input: {
   if (unavailable !== null) throw new Error(`claude_sandbox_unavailable: ${unavailable}`);
   const readOnly = input.readOnly ?? false;
   const roots = claudeSandboxEnvironmentRoots(input.environment, readOnly);
-  const workspace = input.workspacePath === undefined ? [] : [input.workspacePath];
-  const read = [...roots.read, ...(input.readablePaths ?? []), ...(readOnly ? workspace : [])];
-  const write = [...input.writablePaths, ...roots.write, ...(readOnly ? [] : workspace)];
+  const read = [...roots.read, ...(input.readablePaths ?? []), readOnly ? input.workspacePath : undefined];
+  const write = [...input.writablePaths, ...roots.write, readOnly ? undefined : input.workspacePath];
   const base = baseArgs();
   const directory = await mkdtemp(join(os.tmpdir(), "paperclip-claude-sandbox-"));
   const runtimeDirectory = join(directory, "runtime");
   let launches = 0;
   const args = (fdCount: number, readablePaths: readonly string[], runtimeExecutable: string) => [
     ...base, ...nestedBindArgs([...read, ...readablePaths, dirname(runtimeExecutable)], write),
-    "--", runtimeExecutable, "-e", BRIDGE_SOURCE, String(fdCount),
+    "--", runtimeExecutable, "-e", BRIDGE_SOURCE, String(fdCount), runtimeExecutable,
   ];
   return {
     launch() {

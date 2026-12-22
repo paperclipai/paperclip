@@ -564,6 +564,7 @@ export interface VerifiedAcpxSandboxLaunch {
   command: string;
   /** The runtime to start inside the sandbox; sourceFd is set when the verified runtime is a descriptor. */
   runtime(executable: string, sourceFd: number | null): string;
+  /** The sandbox command line up to the runtime, which the launch arguments follow. */
   args(fdCount: number, readablePaths: readonly string[], runtimeExecutable: string): string[];
   /** Replaces the launched child's kill, since the sandbox forwards no signals itself. */
   kill(child: ChildProcess): ChildProcess["kill"];
@@ -1782,7 +1783,7 @@ function commandLease(
               .map((handle) => readlinkSync(`/proc/self/fd/${handle.fd}`)),
           ];
           launchCommand = sandbox.command;
-          launchArgv = [...sandbox.args(stdio.length, verifiedLaunchPaths, sandboxRuntime), sandboxRuntime, ...launchArgs];
+          launchArgv = [...sandbox.args(stdio.length, verifiedLaunchPaths, sandboxRuntime), ...launchArgs];
           if (environment[VERIFIED_RUNTIME_EXECUTABLE_ENV] !== undefined) environment[VERIFIED_RUNTIME_EXECUTABLE_ENV] = sandboxRuntime;
         }
         child = spawnedChild = spawnChildProcess(
