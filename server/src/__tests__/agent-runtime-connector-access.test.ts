@@ -605,9 +605,6 @@ describeDatabase("connector access runtime synchronization", () => {
     let locked!: () => void; let resume!: () => void;
     const held = new Promise<void>(resolve => { locked = resolve; });
     const mayFinish = new Promise<void>(resolve => { resume = resolve; });
-    // Another transaction owns an unrelated agent's runtime lock, as a concurrent
-    // connector or agent write would. Waiting on it while this transaction already
-    // holds the requesting agent's lock is the PAPERCLIP-BACKEND-C2 deadlock.
     const blocker = db.transaction(async tx => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + peerId}, 0))`);
       locked(); await mayFinish;

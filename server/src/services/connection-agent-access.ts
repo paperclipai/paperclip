@@ -55,10 +55,6 @@ export async function grantConnectionAgentTools(db: Db, input: {
     }
     if (tool.permission === "ask_first") {
       const name = `connection-intent:${agentId}:${tool.catalogEntryId}`;
-      // selectors.agentId is the scope the runtime-revision trigger reads. Without
-      // it the trigger treats this agent's rule as company-wide and takes every
-      // other agent's runtime lock while this transaction already holds the
-      // requesting agent's lock, which can deadlock with concurrent agent writes.
       await db.insert(toolPolicies).values({ companyId: connection.companyId, name, policyType: "require_approval", priority: 0,
         selectors: { agentId, connectionId: connection.id, catalogEntryId: tool.catalogEntryId },
         conditions: { actor: { agentId: agentId } },
