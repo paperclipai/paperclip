@@ -4,14 +4,16 @@ import { AgentAvatar } from "./AgentAvatar";
 import { deriveInitials } from "./Identity";
 import { Avatar, AvatarFallback, AvatarImage } from "./ui/avatar";
 import { useEffect, useState } from "react";
-import { Link } from "@/lib/router";
+import { Link, useInRouterContext, useLocation } from "@/lib/router";
 import { X } from "lucide-react";
+import { useOptionalOnboardingDialogState } from "../context/DialogContext";
 import {
   useToastActions,
   useToastState,
   type ToastItem,
   type ToastTone,
 } from "../context/ToastContext";
+import { isOnboardingOverlayVisible } from "@/lib/onboarding-route";
 import { cn } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
@@ -128,7 +130,7 @@ function AnimatedToast({
   );
 }
 
-export function ToastViewport() {
+function ToastViewportList() {
   const toasts = useToastState();
   const { dismissToast } = useToastActions();
 
@@ -151,4 +153,27 @@ export function ToastViewport() {
       </ol>
     </aside>
   );
+}
+
+function OnboardingAwareToastViewport() {
+  const onboardingDialog = useOptionalOnboardingDialogState();
+  const { pathname } = useLocation();
+
+  if (
+    onboardingDialog &&
+    isOnboardingOverlayVisible({
+      onboardingOpen: onboardingDialog.onboardingOpen,
+      onboardingRouteDismissed: onboardingDialog.onboardingRouteDismissed,
+      pathname,
+    })
+  ) {
+    return null;
+  }
+
+  return <ToastViewportList />;
+}
+
+export function ToastViewport() {
+  const inRouter = useInRouterContext();
+  return inRouter ? <OnboardingAwareToastViewport /> : <ToastViewportList />;
 }
