@@ -164,10 +164,6 @@ export function convexClient(
     try {
       value = await runFunction("/api/query", "_system/frontend/deploymentState:deploymentState", {}, true);
     } catch (error) {
-      // Convex answers 404 with an empty body when no deployment has this
-      // name. The probe calls a built-in function, so the name is the
-      // customer's to fix: report it as a setup failure (422), the same as
-      // a refused Deploy Key, rather than as a Paperclip fault (502).
       if (error instanceof HttpError && error.status === 404) {
         throw new HttpError(
           404,
