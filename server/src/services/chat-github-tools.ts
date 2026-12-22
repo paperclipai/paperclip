@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { githubReviewAssessmentSchema } from "@paperclipai/shared";
-import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   chatDeliveries,
   chatMessageLinks,
@@ -292,39 +292,33 @@ export async function syncGitHubBotTools(
 export async function refreshGitHubBotToolSchemas(
   db: Db,
 ): Promise<{ updatedEntries: number }> {
-  const githubConnectionIds = db
-    .select({ id: chatEndpoints.connectionId })
-    .from(chatEndpoints)
-    .where(eq(chatEndpoints.provider, "github"));
-  let updatedEntries = 0;
-  for (const tool of GITHUB_BOT_TOOLS) {
+  const rows = GITHUB_BOT_TOOLS.map((tool) => {
     const hash = createHash("sha256")
       .update(JSON.stringify(tool))
       .digest("hex");
-    const updated = await db
-      .update(toolCatalogEntries)
-      .set({
-        title: tool.title,
-        description: tool.description,
-        inputSchema: tool.schema,
-        versionHash: hash,
-        schemaHash: hash,
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          inArray(toolCatalogEntries.connectionId, githubConnectionIds),
-          eq(toolCatalogEntries.name, `github_bot:${tool.name}`),
-          or(
-            isNull(toolCatalogEntries.schemaHash),
-            ne(toolCatalogEntries.schemaHash, hash),
-          ),
-        ),
+    return sql`(${`github_bot:${tool.name}`}, ${tool.title}, ${tool.description}, ${JSON.stringify(tool.schema)}::jsonb, ${hash})`;
+  });
+  const now = new Date();
+  const updated = await db.execute(sql`
+    UPDATE ${toolCatalogEntries} AS tce
+    SET
+      title = v.title,
+      description = v.description,
+      input_schema = v.input_schema,
+      version_hash = v.hash,
+      schema_hash = v.hash,
+      updated_at = ${now}
+    FROM (VALUES ${sql.join(rows, sql`, `)}) AS v(name, title, description, input_schema, hash)
+    WHERE tce.name = v.name
+      AND tce.connection_id IN (
+        SELECT ce.connection_id
+        FROM ${chatEndpoints} AS ce
+        WHERE ce.provider = 'github'
       )
-      .returning({ id: toolCatalogEntries.id });
-    updatedEntries += updated.length;
-  }
-  return { updatedEntries };
+      AND (tce.schema_hash IS NULL OR tce.schema_hash <> v.hash)
+    RETURNING tce.id
+  `);
+  return { updatedEntries: Array.isArray(updated) ? updated.length : 0 };
 }
 
 export async function githubBotToolsForSession(
