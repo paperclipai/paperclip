@@ -372,7 +372,7 @@ export function attentionRetentionService(db: Db) {
       const retention = decisionRetentionService(database);
       const item = { sourceKind: current.sourceKind, subject: { id: current.sourceId }, activityAt: current.activityAt };
       const state = (await retention.syncItems(current.companyId, [item], { notify: false })).get(`${current.sourceKind}:${current.sourceId}`)!;
-      await retention.autoArchive({ companyId: current.companyId, now, notify: false, items: [{ ...item,
+      await retention.autoArchive({ companyId: current.companyId, now, items: [{ ...item,
         keep: state.keep, archivedAt: state.archivedAt?.toISOString() ?? null, retentionVersion: state.version }] });
       return null;
     });

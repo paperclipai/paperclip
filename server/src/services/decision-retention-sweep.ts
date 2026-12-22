@@ -34,7 +34,7 @@ export function createDecisionRetentionSweep(db: Db, options: {
           const source = { sourceKind: options.sourceKind, subject: { id: current.id }, activityAt: current.at.toISOString() };
           const states = await retention.syncItems(current.companyId, [source], { notify: false });
           const state = states.get(`${options.sourceKind}:${current.id}`)!;
-          return retention.autoArchive({ companyId: current.companyId, now, notify: false, items: [{ ...source,
+          return retention.autoArchive({ companyId: current.companyId, now, items: [{ ...source,
             keep: state.keep, archivedAt: state.archivedAt?.toISOString() ?? null, retentionVersion: state.version,
           }] });
         });

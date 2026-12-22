@@ -566,6 +566,7 @@ describe("upstream zero-write retention, recovery, projects, and capture scan st
       await expect.poll(() => idleWorkSnapshot().active, { timeout: 2_000 }).toBe(0);
       expect(settledEvents).toEqual(["settled"]);
       expect(loadCalls).toBe(1);
+      expect(worker.reconciliationSnapshot().reconciled).toBe(false);
       expect(coordinator.nextWakeAt()).toBeGreaterThan(Date.now());
     } finally {
       unsubscribe();

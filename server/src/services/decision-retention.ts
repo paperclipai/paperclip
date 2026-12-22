@@ -573,16 +573,14 @@ export function decisionRetentionService(
     });
   }
 
-  async function autoArchive(input: { companyId: string; items: readonly ArchiveSource[]; now?: Date; notify?: boolean }) {
+  async function autoArchive(input: { companyId: string; items: readonly ArchiveSource[]; now?: Date }) {
     const now = input.now ?? new Date();
-    const shouldNotify = input.notify !== false;
     const cutoff = new Date(now.getTime() - DEFAULT_DECISION_ARCHIVE_DAYS * DAY_MS);
     const candidates = input.items.filter((item) => new Date(item.activityAt) <= cutoff && !item.keep && !item.archivedAt);
     let archived = 0;
     await db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
       for (const item of candidates) {
-        if (shouldNotify) await notifyRetentionWork(txDb, item.sourceKind, { companyId: input.companyId, sourceId: item.subject.id });
         const updated = await txDb.update(decisionRetention).set({
           archivedAt: now,
           archivedReason: "idle_ttl",
