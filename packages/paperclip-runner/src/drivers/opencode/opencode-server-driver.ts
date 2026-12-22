@@ -3178,6 +3178,7 @@ async function startRuntime(input: {
       realpath(input.cwd),
       startOpenCodeMcpBridge({
         tools: input.options.dynamicTools,
+        advertiseAssignedToolAliases: true,
         addCompletionTools: input.options.addCompletionTools,
         handler: input.dispatch,
         onRejectedCall: input.onRejectedCall,

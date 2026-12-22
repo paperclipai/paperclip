@@ -3665,7 +3665,7 @@ describe("OpenCodeServerDriver", () => {
     });
     const session = await driver.openSession({ runId: "assigned-name", normalizedSessionId: "assigned-name", workingDirectory: workspace });
     try {
-      await session.startTurn({ message: { role: "user", text: "Discover assigned tools." } });
+      await session.startTurn({ message: { role: "user", text: "Discover assigned tools via model registry." } });
       const events = await collectTurnEvents(session.events());
       expect(calls).toEqual([operation]);
       expect(events.some(event => event.eventType === "item.completed" && (event.payload as { item?: { is_error?: boolean } }).item?.is_error)).toBe(false);
