@@ -4,7 +4,7 @@ import { withAgentMcpSpan } from "./agent-mcp-timing.js";
 
 const start = vi.hoisted(() => vi.fn());
 vi.mock("@opentelemetry/api", () => ({
-  trace: { getTracer: () => ({ startActiveSpan: start }) },
+  trace: { getTracer: () => ({ startActiveSpan: start }), getActiveSpan: () => undefined },
   SpanStatusCode: { ERROR: 2 },
 }));
 

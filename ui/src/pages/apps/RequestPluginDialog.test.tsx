@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { expect, it, vi } from "vitest";
-import { resetProductAnalyticsForTest, startProductAnalytics } from "@/lib/analytics/product-analytics";
+import { registerExternalProductAnalyticsClient, resetProductAnalyticsForTest } from "@/lib/analytics/product-analytics";
 import { RequestPluginDialog } from "./RequestPluginDialog";
 
 const createIssue = vi.hoisted(() => vi.fn());
@@ -13,10 +13,7 @@ vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompan
 it("captures one plugin request after the issue is saved, with the submitted flags", async () => {
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   const capture = vi.fn();
-  startProductAnalytics({ token: "local", apiHost: "/_ph", uiHost: null, environment: "test", stackId: "local", replayEnabled: false }, {
-    load: async () => ({ init: vi.fn(), register: vi.fn(), identify: vi.fn(), reset: vi.fn(), group: vi.fn(), capture }),
-    schedule: (start) => { start(); return () => {}; },
-  });
+  registerExternalProductAnalyticsClient({ client: { capture } });
   let finishSave!: (issue: { identifier: string; pluginAvailabilitySubscription: "subscribed" }) => void;
   createIssue.mockReturnValue(new Promise(resolve => { finishSave = resolve; }));
   const client = new QueryClient();

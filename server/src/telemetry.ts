@@ -673,6 +673,41 @@ export function resolveTelemetryRequestContextMiddleware(
   });
 }
 
+export function emitServerTelemetryPluginEvent(
+  event: string,
+  properties?: Record<string, unknown>,
+  contextOverride?: {
+    userId?: string | null;
+    companyId?: string | null;
+    sessionId?: string | null;
+    windowId?: string | null;
+  },
+  options?: {
+    occurredAt?: string;
+  },
+): Promise<ServerTelemetryPluginDispatchOutcome> {
+  if (isTelemetryDisallowed()) return Promise.resolve("refused");
+  const sink = pluginSink;
+  if (!sink) return Promise.resolve("refused");
+
+  const explicitNullCompany = hasExplicitNullCompanyOverride(contextOverride);
+  const capturedContext = captureMergedEventContext(contextOverride);
+  const eventProperties = ensureInsertId(properties);
+  const pluginEvent = buildTelemetryPluginEvent(
+    event,
+    eventProperties,
+    capturedContext,
+    options?.occurredAt,
+    explicitNullCompany,
+  );
+  const dispatched = dispatchTelemetryEventToPlugins(pluginEvent, sink);
+  if (typeof dispatched === "string") {
+    return Promise.resolve(dispatched);
+  }
+  trackInFlightDispatch(dispatched);
+  return dispatched;
+}
+
 /**
  * Emits a Cloud-only direct PostHog event (never sent through the self-hosted
  * collector). Resolves to `true` when delivered to a server-side sender (either

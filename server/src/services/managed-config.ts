@@ -75,6 +75,8 @@ export interface ManagedInstanceConfig {
   environments: readonly ManagedEnvironmentSpec[];
   /** The `driver: "plugin"` entries of the `environments` section (empty when none are declared). */
   pluginEnvironments: readonly ManagedPluginEnvironmentSpec[];
+  /** Optional operator-configured list of experimental feature keys exposed in the UI. */
+  visibleExperimentalSettings?: readonly string[];
 }
 
 /**
@@ -100,6 +102,7 @@ export const MANAGED_CONFIG_CAPABILITIES = [
   "pluginEnvironments",
   "pluginEnvironmentRunnerLifecycleMode",
   "pluginUninstall",
+  "visibleExperimentalSettings",
 ] as const;
 export type ManagedConfigCapability = (typeof MANAGED_CONFIG_CAPABILITIES)[number];
 
@@ -431,10 +434,18 @@ export function parseManagedConfigEnv(env: ManagedConfigEnv): ManagedInstanceCon
     fail(`must be a JSON object (got ${describeJsonValue(doc)})`);
   }
 
-  const allowedTopLevelKeys = new Set(["v", "mode", "catalogVersion", "features", "plugins", "environments"]);
+  const allowedTopLevelKeys = new Set([
+    "v",
+    "mode",
+    "catalogVersion",
+    "features",
+    "plugins",
+    "environments",
+    ...(supportsCapability("visibleExperimentalSettings") ? ["visibleExperimentalSettings"] : []),
+  ]);
   for (const key of Object.keys(doc)) {
     if (!allowedTopLevelKeys.has(key)) {
-      fail(`has unknown top-level key "${key}" (allowed: v, mode, catalogVersion, features, plugins, environments)`);
+      fail(`has unknown top-level key "${key}" (allowed: ${[...allowedTopLevelKeys].join(", ")})`);
     }
   }
 
@@ -610,6 +621,23 @@ export function parseManagedConfigEnv(env: ManagedConfigEnv): ManagedInstanceCon
     autoInstall,
   );
 
+  let visibleExperimentalSettings: string[] | undefined;
+  if (doc.visibleExperimentalSettings !== undefined) {
+    if (!Array.isArray(doc.visibleExperimentalSettings)) {
+      fail(`"visibleExperimentalSettings" must be an array of feature keys (got ${describeJsonValue(doc.visibleExperimentalSettings)})`);
+    }
+    visibleExperimentalSettings = [];
+    for (const entry of doc.visibleExperimentalSettings) {
+      if (typeof entry !== "string" || entry.length === 0 || entry.trim() !== entry) {
+        fail(`"visibleExperimentalSettings" entries must be non-empty strings without surrounding whitespace (got ${describeJsonValue(entry)})`);
+      }
+      if (visibleExperimentalSettings.includes(entry)) {
+        fail(`"visibleExperimentalSettings" has duplicate entry "${entry}"`);
+      }
+      visibleExperimentalSettings.push(entry);
+    }
+  }
+
   return Object.freeze({
     v: SUPPORTED_MANAGED_CONFIG_VERSION,
     mode: "cloud",
@@ -623,6 +651,9 @@ export function parseManagedConfigEnv(env: ManagedConfigEnv): ManagedInstanceCon
     }),
     environments: Object.freeze(environmentSpecs),
     pluginEnvironments: Object.freeze(pluginEnvironmentSpecs),
+    ...(visibleExperimentalSettings !== undefined
+      ? { visibleExperimentalSettings: Object.freeze(visibleExperimentalSettings) }
+      : {}),
   }) as ManagedInstanceConfig;
 }
 

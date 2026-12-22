@@ -5,7 +5,7 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
-  '@daytonaio/sdk>tar': 8.1.7
+  '@daytonaio/sdk>tar': 8.1.10
 
 importers:
 
@@ -1052,8 +1052,8 @@ packages:
     resolution: {integrity: sha512-Y38VPSHcqkFrCpFnQ9vuSXmquuv5oXOKpGeT6aGrr3o3Gc9AlVa6JBfUSOCnbxGGZF+/0ooI7KrPuUSztUdU5A==}
     engines: {node: '>=8'}
 
-  tar@8.1.7:
-    resolution: {integrity: sha512-3UV/00hTZUoslA2syKZQlFlQwxNwy40Qcy3YCKBV3dOCkhbseSsF3GtTRXoFAoJXFtfm7QrBM0nkfj0CQED+AQ==}
+  tar@8.1.10:
+    resolution: {integrity: sha512-2IlAw0dLp0+kNuJYBrd8mqvIWu7TBJUY3+C0iJW2FvjIKGlzxwVVGN37xrdjvMzCmwxBgDSSYUjJa5LvAvw5Cg==}
     engines: {node: '>=22'}
 
   tinybench@6.2.5:
@@ -1434,7 +1434,7 @@ snapshots:
       pathe: 2.0.3
       shell-quote: 1.12.0
       socket.io-client: 4.8.4
-      tar: 8.1.7
+      tar: 8.1.10
       tinyglobby: 0.2.17
       tslib: 2.8.1
       ws: 8.23.1
@@ -2311,7 +2311,7 @@ snapshots:
     dependencies:
       ansi-regex: 5.0.1
 
-  tar@8.1.7: {}
+  tar@8.1.10: {}
 
   tinybench@6.2.5: {}
 

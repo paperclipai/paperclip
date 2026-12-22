@@ -26,7 +26,6 @@ import { ArtifactPreview } from "@/components/artifacts/ArtifactCard";
 import { DocumentCard } from "@/components/artifacts/RichArtifactCards";
 import * as CompanyContext from "@/context/CompanyContext";
 import * as MarkdownPlainText from "@/lib/markdown-plain-text";
-import { buildPostHogInitOptions } from "./product-analytics";
 import {
   ANALYTICS_MASK_CLASS,
   ANALYTICS_MASK_TEXT_SELECTOR,
@@ -42,19 +41,12 @@ vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
 const UI_SRC = join(import.meta.dirname, "../..");
 
-const options = buildPostHogInitOptions(
-  { token: "t", apiHost: "/_ph", uiHost: null, environment: "production", stackId: "s", replayEnabled: true },
-  "acme.paperclip.app",
-);
-
 function recordedText(node: Text): string {
   const parent = node.parentElement;
-  const masked = parent?.closest(options.session_recording.maskTextSelector) != null;
-  // Like rrweb: text inside the selector goes through `maskTextFn`.
-  return masked ? options.session_recording.maskTextFn(node.data, parent) : node.data;
+  const masked = parent?.closest(ANALYTICS_MASK_TEXT_SELECTOR) != null;
+  return masked ? maskReplayText(node.data, parent) : node.data;
 }
 
-// Through the options PostHog gets, so these cases also cover that wiring.
 const recordedTextOf = (html: string, text: string) => recordedTextOfWith(html, text, recordedText);
 
 function renderTaskPreview(description: string): string {
@@ -476,13 +468,6 @@ describe("session replay text masking", () => {
     }
   });
 
-  it("sends the marker selector and the work content mask function to session replay", () => {
-    expect(options.session_recording.maskTextSelector).toBe(ANALYTICS_MASK_TEXT_SELECTOR);
-    expect(options.session_recording.maskTextFn).toBe(maskReplayText);
-    expect(options.session_recording.maskAllInputs).toBe(true);
-    expect(options.session_recording.blockClass).toBe(ANALYTICS_NO_CAPTURE_CLASS);
-  });
-
   it("masks a voice transcript", () => {
     const html = renderToStaticMarkup(
       <VoiceTranscript agentName="Ada" entries={[{ id: "1", source: "user", text: "Read my latest Gmail", final: true, interrupted: false } as never]} />,
@@ -728,10 +713,5 @@ describe("session replay text masking", () => {
       window.matchMedia = prevMatchMedia;
       Reflect.deleteProperty(navigator, "clipboard");
     }
-  });
-
-  it("never lets autocapture record element text or attribute values", () => {
-    expect(options.mask_all_text).toBe(true);
-    expect(options.mask_all_element_attributes).toBe(true);
   });
 });

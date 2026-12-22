@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { IssueChatUxLab } from "@/pages/IssueChatUxLab";
-import { InviteUxLab } from "@/pages/InviteUxLab";
+import { InviteUxLab } from "../../support/InviteUxLab";
 import { RunTranscriptUxLab } from "@/pages/RunTranscriptUxLab";
 import { SystemNoticeUxLab } from "@/pages/SystemNoticeUxLab";
 

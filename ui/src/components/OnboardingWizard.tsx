@@ -125,6 +125,7 @@ import {
 import { AgentPreview } from "./onboarding/AgentPreview";
 import { ModelSourceTiles, type CredentialMode } from "./onboarding/ModelSourceTiles";
 import { MobileDesktopNudge, useMobileOnboardingViewport } from "./onboarding/MobileDesktopNudge";
+import { OnboardingStepBannerSlot } from "./onboarding/OnboardingStepBannerSlot";
 import { cloudDesktopOnboardingUrl } from "../lib/cloud-onboarding-handoff";
 import { FooterNav } from "./onboarding/FooterNav";
 import { OnboardingHeading } from "./onboarding/OnboardingPrimitives";
@@ -2901,17 +2902,33 @@ function OnboardingWizardInner({
                       </div>
                     </div>
                   )}
-                  {mobileDesktopHandoffAvailable && createdCompanyId && desktopOnboardingDestination && (
-                    <MobileDesktopNudge
-                      key={createdCompanyId}
-                      destination={desktopOnboardingDestination}
-                      companyId={createdCompanyId}
-                      onDismiss={() => {
-                        setDesktopNudgeDismissedFor(createdCompanyId);
-                        modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();
-                      }}
-                    />
-                  )}
+                  <OnboardingStepBannerSlot
+                    step={step}
+                    companyId={createdCompanyId}
+                    companyPrefix={createdCompanyPrefix}
+                    isMobile={mobileOnboardingViewport}
+                    hasSelectedSource={sourcePicked}
+                    hasSetupAgent={Boolean(setupAgentId)}
+                    hasCreatedAgent={Boolean(createdAgentId)}
+                    dismissed={Boolean(createdCompanyId && desktopNudgeDismissedFor === createdCompanyId)}
+                    onDismiss={() => {
+                      if (createdCompanyId) setDesktopNudgeDismissedFor(createdCompanyId);
+                      modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();
+                    }}
+                    fallback={
+                      mobileDesktopHandoffAvailable && createdCompanyId && desktopOnboardingDestination ? (
+                        <MobileDesktopNudge
+                          key={createdCompanyId}
+                          destination={desktopOnboardingDestination}
+                          companyId={createdCompanyId}
+                          onDismiss={() => {
+                            setDesktopNudgeDismissedFor(createdCompanyId);
+                            modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();
+                          }}
+                        />
+                      ) : null
+                    }
+                  />
                   <div ref={modelSourceContainer}>
                     <ModelSourceTiles
                       label="Model source"

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { SpanStatusCode, trace, type Span } from "@opentelemetry/api";
+import { performance } from "node:perf_hooks";
+import { isSpanContextValid, ROOT_CONTEXT, SpanStatusCode, trace, TraceFlags, type Span } from "@opentelemetry/api";
 
 type Phase = "authenticate" | "resolve" | "call";
 const toolFamilies = new Set([
@@ -7,12 +8,9 @@ const toolFamilies = new Set([
   "request_turn", "request_work", "progress", "control_ack", "capabilities",
 ]);
 
-function attributes(agentId?: string | null, tool?: string) {
+function knownToolName(tool: string | undefined) {
   const match = /^paperclip_(grok|dot)_([a-z_]+)$/.exec(tool ?? "");
-  return {
-    ...(agentId ? { "paperclip.mcp.agent_hash": createHash("sha256").update(agentId).digest("hex").slice(0, 12) } : {}),
-    ...(match && toolFamilies.has(match[2]!) ? { "paperclip.mcp.tool": match[0] } : {}),
-  };
+  return match && toolFamilies.has(match[2]!) ? match[0] : undefined;
 }
 
 export function withAgentMcpSpan<T>(phase: Phase, work: () => Promise<T>, agentId?: string | null, tool?: string): Promise<T> {
@@ -29,9 +27,29 @@ export function withAgentMcpSpan<T>(phase: Phase, work: () => Promise<T>, agentI
     }
   });
   try {
-    const traced = trace.getTracer("paperclip.agent-mcp").startActiveSpan(
-      `mcp.agent.${phase}`, { attributes: attributes(agentId, tool) }, span => run(span),
-    );
+    const tracer = trace.getTracer("paperclip.agent-mcp");
+    const toolName = knownToolName(tool);
+    const name = `mcp.agent.${phase}`;
+    if (phase === "call" && agentId && toolName?.startsWith("paperclip_grok_")) {
+      const parent = trace.getActiveSpan()?.spanContext();
+      if (parent && isSpanContextValid(parent) && !(parent.traceFlags & TraceFlags.SAMPLED)) {
+        const startTime = performance.timeOrigin + performance.now();
+        return run().then(value => {
+          const endTime = performance.timeOrigin + performance.now();
+          try {
+            tracer.startSpan(name, {
+              startTime,
+              attributes: { "paperclip.mcp.tool": toolName },
+            }, ROOT_CONTEXT).end(endTime);
+          } catch {}
+          return value;
+        });
+      }
+    }
+    const traced = tracer.startActiveSpan(name, { attributes: {
+      ...(agentId ? { "paperclip.mcp.agent_hash": createHash("sha256").update(agentId).digest("hex").slice(0, 12) } : {}),
+      ...(toolName ? { "paperclip.mcp.tool": toolName } : {}),
+    } }, span => run(span));
     void Promise.resolve(traced).catch(() => undefined);
   } catch {}
   return operation ?? run();

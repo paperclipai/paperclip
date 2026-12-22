@@ -25,10 +25,20 @@ vi.mock("@/lib/router", () => ({ useLocation: () => ({ pathname: mocks.pathname 
 vi.mock("@/api/auth", () => ({ authApi: { getSession: async () => mocks.session } }));
 vi.mock("@/api/tools", () => ({ toolsApi: { listConnections: (id: string) => mocks.connections(id) } }));
 vi.mock("@/api/chatEndpoints", () => ({ chatEndpointsApi: { list: (id: string) => mocks.chatEndpoints(id) } }));
-vi.mock("./product-analytics", () => ({ refreshSessionReplay: () => mocks.refresh() }));
+vi.mock("./product-analytics", async () => {
+  const actual = await vi.importActual<typeof import("./product-analytics")>("./product-analytics");
+  return {
+    ...actual,
+    refreshSessionReplay: () => mocks.refresh(),
+  };
+});
 
 import { AGGREGATOR_PRIORITY, aiProviderPluginSlug } from "@paperclipai/shared";
 import { REPLAY_WORK_CONTENT_ATTRIBUTE } from "./privacy";
+import {
+  registerExternalProductAnalyticsClient,
+  resetProductAnalyticsForTest,
+} from "./product-analytics";
 import { queryKeys } from "@/lib/queryKeys";
 import {
   PLUGIN_REPLAY_GATEWAY_HOSTS_ATTRIBUTE,
@@ -439,6 +449,7 @@ describe("ReplayWorkContentVisibility", () => {
   afterEach(() => {
     act(() => root.unmount());
     host.remove();
+    resetProductAnalyticsForTest();
     document.documentElement.removeAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE);
     document.documentElement.removeAttribute(PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE);
   });
@@ -734,5 +745,43 @@ describe("ReplayWorkContentVisibility", () => {
     } finally {
       _setReplayUrlMatcherProbeForTests(null);
     }
+  });
+
+  it("yields work-content sync to an external analytics plugin when managesReplayWorkContent is true and resumes Core sync on detach", async () => {
+    document.documentElement.setAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE, "visible");
+    registerExternalProductAnalyticsClient({
+      client: { reset: vi.fn(), managesReplayWorkContent: true },
+      userId: "user-1",
+    });
+
+    await render();
+    expect(mocks.connections).not.toHaveBeenCalled();
+    expect(mocks.chatEndpoints).not.toHaveBeenCalled();
+    expect(mocks.refresh).not.toHaveBeenCalled();
+    expect(visible()).toBe("visible");
+
+    act(() => {
+      registerExternalProductAnalyticsClient(null);
+    });
+    await settle();
+    expect(mocks.connections).toHaveBeenCalledWith("co-1");
+    expect(mocks.chatEndpoints).toHaveBeenCalledWith("co-1");
+    expect(visible()).toBe("visible");
+    expect(mocks.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves Core work-content sync when an external analytics plugin leaves managesReplayWorkContent unset or false", async () => {
+    registerExternalProductAnalyticsClient({
+      client: { reset: vi.fn(), managesReplayWorkContent: false },
+      userId: "user-1",
+    });
+    mocks.connections.mockResolvedValue(
+      connectionList([connection({ config: { sourceTemplateKey: "slack" } })]),
+    );
+
+    await render();
+    expect(mocks.connections).toHaveBeenCalledWith("co-1");
+    expect(mocks.chatEndpoints).toHaveBeenCalledWith("co-1");
+    expect(visible()).toBeNull();
   });
 });

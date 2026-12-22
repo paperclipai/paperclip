@@ -6,17 +6,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ADAPTER_AUTH_MISSING_CHECK_CODE,
   onboardingTelemetryEventSchema,
-  type BrowserAnalyticsConfig,
   type OnboardingTelemetryEventInput,
 } from "@paperclipai/shared";
 import { blocksAgentCreate } from "@/lib/onboarding-connection-test";
 import { isReportableAdapterLoginFailure } from "@/components/AgentConfigForm";
 import {
   captureProductAnalyticsEvent,
+  registerExternalProductAnalyticsClient,
   resetProductAnalyticsForTest,
-  setProductAnalyticsUser,
-  startProductAnalytics,
-  type ProductAnalyticsClient,
+  resetProductAnalyticsIdentity,
 } from "./product-analytics";
 import {
   captureAgentChatMessageSent,
@@ -65,42 +63,16 @@ function renderHook<R, P>(callback: (props: P) => R, options: { initialProps: P 
   return { result, rerender };
 }
 
-const config: BrowserAnalyticsConfig = {
-  token: "phc_test",
-  apiHost: "/_ph",
-  uiHost: "https://us.posthog.com",
-  environment: "staging",
-  stackId: "stack-1",
-  replayEnabled: false,
-};
-
 function mockClient() {
   return {
-    init: vi.fn(),
-    register: vi.fn(),
-    identify: vi.fn(),
-    group: vi.fn(),
     reset: vi.fn(),
     capture: vi.fn(),
-    opt_out_capturing: vi.fn(),
-    opt_in_capturing: vi.fn(),
   };
 }
 
-async function flush() {
-  await Promise.resolve();
-  await Promise.resolve();
-}
-
 let client: ReturnType<typeof mockClient>;
-let scheduled: (() => void) | null;
 let rawServerEvents: OnboardingTelemetryEventInput[];
 let sentServerEvents: Array<Omit<OnboardingTelemetryEventInput, "occurredAt">>;
-const load = () => Promise.resolve(client as unknown as ProductAnalyticsClient);
-const schedule = (start: () => void) => {
-  scheduled = start;
-  return () => { scheduled = null; };
-};
 
 function capturedBrowser() {
   return client.capture.mock.calls.map(([event, properties]) => [event, properties]);
@@ -108,11 +80,9 @@ function capturedBrowser() {
 
 beforeEach(() => {
   client = mockClient();
-  scheduled = null;
   rawServerEvents = [];
   sentServerEvents = [];
   setOnboardingTelemetrySenderForTest((payload) => {
-    // Every payload emitted by the UI must pass the server's strict Zod contract.
     const parsed = onboardingTelemetryEventSchema.parse(payload);
     rawServerEvents.push(parsed);
     const { occurredAt: _occurredAt, ...withoutTimestamp } = parsed;
@@ -127,18 +97,15 @@ afterEach(() => {
 });
 
 describe("browser product events", () => {
-  it("captures nothing when browser analytics is off", async () => {
+  it("captures nothing when no external analytics client is registered", () => {
     captureProductAnalyticsEvent("ui_interaction", { surface: "test" });
-    await flush();
     expect(client.capture).not.toHaveBeenCalled();
   });
 
-  it("holds events captured before startProductAnalytics and flushes them once posthog-js loads", async () => {
+  it("holds events captured before client registration and flushes them with their own timestamp", () => {
     captureProductAnalyticsEvent("early_event", { step: "create_agent" });
-    startProductAnalytics(config, { load, schedule });
     expect(client.capture).not.toHaveBeenCalled();
-    scheduled!();
-    await flush();
+    registerExternalProductAnalyticsClient({ client });
     expect(client.capture).toHaveBeenCalledTimes(1);
     expect(client.capture).toHaveBeenCalledWith(
       "early_event",
@@ -147,53 +114,22 @@ describe("browser product events", () => {
     );
   });
 
-  it("holds events from before posthog-js loads and sends them with their own time", async () => {
-    startProductAnalytics(config, { load, schedule });
-    captureProductAnalyticsEvent("onboarding_opened", { step: "create_agent" });
-    expect(client.capture).not.toHaveBeenCalled();
-    scheduled!();
-    await flush();
-    expect(client.capture).toHaveBeenCalledTimes(1);
-    expect(client.capture).toHaveBeenCalledWith(
-      "onboarding_opened",
-      { step: "create_agent" },
-      { timestamp: expect.any(Date) },
-    );
-  });
-
-  it("bounds the pre-load queue to 50 events", async () => {
-    startProductAnalytics(config, { load, schedule });
+  it("bounds the pre-registration queue to 50 events", () => {
     for (let index = 0; index < 50; index++) {
       captureProductAnalyticsEvent("onboarding_step_viewed", { step: "create_agent" });
     }
     captureProductAnalyticsEvent("onboarding_step_viewed", { step: "review" });
-    scheduled!();
-    await flush();
+    registerExternalProductAnalyticsClient({ client });
     expect(client.capture).toHaveBeenCalledTimes(50);
     expect(capturedBrowser()).not.toContainEqual(["onboarding_step_viewed", { step: "review" }]);
   });
 
-  it("drops held events on a person change before posthog-js loads", async () => {
-    setProductAnalyticsUser({ id: "user-1", email: null, name: null });
-    startProductAnalytics(config, { load, schedule });
+  it("drops held events on identity reset before client registration", () => {
     captureProductAnalyticsEvent("onboarding_opened", { step: "create_agent" });
-    setProductAnalyticsUser(null);
-    setProductAnalyticsUser({ id: "user-2", email: null, name: null });
+    resetProductAnalyticsIdentity();
     captureProductAnalyticsEvent("onboarding_opened", { step: "connect_model" });
-    scheduled!();
-    await flush();
+    registerExternalProductAnalyticsClient({ client, userId: "user-2" });
     expect(capturedBrowser()).toEqual([["onboarding_opened", { step: "connect_model" }]]);
-    expect(client.identify).toHaveBeenCalledWith("user-2", {});
-  });
-
-  it("keeps held events when the same person is set again before posthog-js loads", async () => {
-    setProductAnalyticsUser({ id: "user-1", email: null, name: null });
-    startProductAnalytics(config, { load, schedule });
-    captureProductAnalyticsEvent("onboarding_opened", { step: "create_agent" });
-    setProductAnalyticsUser({ id: "user-1", email: "jane@example.com", name: null });
-    scheduled!();
-    await flush();
-    expect(capturedBrowser()).toEqual([["onboarding_opened", { step: "create_agent" }]]);
   });
 });
 

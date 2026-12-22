@@ -677,7 +677,7 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
     if (!queryEnabled) return [];
     const allowedTypes = new Set(slotTypesKey.split("|").filter(Boolean) as PluginUiSlotType[]);
     const rows: ResolvedPluginSlot[] = [];
-    for (const contribution of data ?? []) {
+    for (const contribution of Array.isArray(data) ? data : []) {
       if (
         filters.pluginRef
         && contribution.pluginId !== filters.pluginRef
@@ -717,7 +717,7 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
   const contributions = useMemo(() => {
     if (!queryEnabled) return undefined;
     const pluginIds = new Set(slots.map(slot => slot.pluginId));
-    return data?.filter(contribution => pluginIds.has(contribution.pluginId));
+    return Array.isArray(data) ? data.filter(contribution => pluginIds.has(contribution.pluginId)) : undefined;
   }, [data, queryEnabled, slots]);
   usePluginModuleLoader(contributions);
   const modulesLoaded = contributions ? aggregateLoadState(contributions) === "loaded" : true;

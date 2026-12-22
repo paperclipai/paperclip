@@ -5,12 +5,11 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { BrowserAnalyticsConfig } from "@paperclipai/shared";
 import {
+  registerExternalProductAnalyticsClient,
   resetProductAnalyticsForTest,
-  startProductAnalytics,
+  type ExternalProductAnalyticsClient,
   type FeatureFlagValue,
-  type ProductAnalyticsClient,
 } from "../lib/analytics/product-analytics";
 import {
   ONBOARDING_CONNECT_MODEL_HEADING_FLAG,
@@ -128,24 +127,11 @@ vi.mock("./onboarding/OnboardingCharacter", () => ({
   OnboardingCharacter: () => <div data-testid="onboarding-character" />,
 }));
 
-const analyticsConfig: BrowserAnalyticsConfig = {
-  token: "phc_test",
-  apiHost: "/_ph",
-  uiHost: "https://us.posthog.com",
-  environment: "staging",
-  stackId: "stack-1",
-  replayEnabled: false,
-};
-
 function createFlagClient() {
   let flags: Record<string, FeatureFlagValue> = {};
   let callback: ((flagKeys: string[], variants: Record<string, FeatureFlagValue>) => void) | null = null;
   const getFeatureFlag = vi.fn((key: string, _options?: { send_event?: boolean }) => flags[key]);
-  const client: ProductAnalyticsClient = {
-    init: vi.fn(),
-    register: vi.fn(),
-    identify: vi.fn(),
-    group: vi.fn(),
+  const client: ExternalProductAnalyticsClient = {
     reset: vi.fn(),
     getFeatureFlag,
     onFeatureFlags: vi.fn((cb) => {
@@ -224,16 +210,8 @@ describe("OnboardingWizard step 2 heading experiment", () => {
     expect(document.body.querySelector("h1")?.textContent).toBe("Connect a model");
     expect(document.body.querySelector('button[aria-label="Connect a model"]')).not.toBeNull();
 
-    startProductAnalytics(analyticsConfig, {
-      load: async () => fake.client,
-      schedule: (start) => {
-        start();
-        return () => {};
-      },
-    });
-    await flushQueries();
-
     act(() => {
+      registerExternalProductAnalyticsClient({ client: fake.client });
       fake.emitFlags({ [ONBOARDING_CONNECT_MODEL_HEADING_FLAG]: "test" });
     });
 
@@ -245,15 +223,8 @@ describe("OnboardingWizard step 2 heading experiment", () => {
   it("does not emit exposure on step 1 and emits once the user reaches step 2", async () => {
     initialStep = 3;
     const fake = createFlagClient();
-    startProductAnalytics(analyticsConfig, {
-      load: async () => fake.client,
-      schedule: (start) => {
-        start();
-        return () => {};
-      },
-    });
-    await flushQueries();
     act(() => {
+      registerExternalProductAnalyticsClient({ client: fake.client });
       fake.emitFlags({ [ONBOARDING_CONNECT_MODEL_HEADING_FLAG]: "test" });
     });
 

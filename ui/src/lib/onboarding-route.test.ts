@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   companyPrefixFromOnboardingPath,
+  isOnboardingOverlayVisible,
   isOnboardingPath,
   isOnboardingWizardActive,
   onboardingStepForCompany,
@@ -101,6 +102,29 @@ describe("isOnboardingWizardActive", () => {
     expect(
       isOnboardingWizardActive({ onboardingOpen: true, routeDismissed: true }),
     ).toBe(true);
+  });
+});
+
+describe("isOnboardingOverlayVisible", () => {
+  it("is true on onboarding routes until dismissed", () => {
+    expect(
+      isOnboardingOverlayVisible({ onboardingOpen: false, onboardingRouteDismissed: false, pathname: "/onboarding" }),
+    ).toBe(true);
+    expect(
+      isOnboardingOverlayVisible({ onboardingOpen: false, onboardingRouteDismissed: false, pathname: "/PAP/onboarding" }),
+    ).toBe(true);
+    expect(
+      isOnboardingOverlayVisible({ onboardingOpen: false, onboardingRouteDismissed: true, pathname: "/PAP/onboarding" }),
+    ).toBe(false);
+  });
+
+  it("is true when opened as a modal on any route and false otherwise", () => {
+    expect(
+      isOnboardingOverlayVisible({ onboardingOpen: true, onboardingRouteDismissed: false, pathname: "/PAP/dashboard" }),
+    ).toBe(true);
+    expect(
+      isOnboardingOverlayVisible({ onboardingOpen: false, onboardingRouteDismissed: false, pathname: "/PAP/dashboard" }),
+    ).toBe(false);
   });
 });
 
