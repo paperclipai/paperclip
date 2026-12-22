@@ -139,6 +139,7 @@ import { serverRestartBudgetSpent } from "../execution-recovery-attempt.js";
 import type { CancelRunOptions } from "./run-control.js";
 import { requestRestartInterruptedTurnRetry } from "./restart-interrupted-turn.js";
 import { isYieldingRunStarts, RUN_START_YIELD_RECHECK_MS } from "../run-start-handover.js";
+import { tagAgentRunWork, tagRunWork } from "../task-admission.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type HeartbeatRetries = ReturnType<typeof createHeartbeatRetries>;
@@ -1154,6 +1155,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         // The executor releases preparation only after acquiring its own renewal.
         // The finalizer above also covers exits before execution can acquire it.
         preparationRenewals.delete(claim.runId);
+        tagRunWork(execution, claim.runId);
         activeRunExecutionPromises.add(execution);
         void execution.finally(() =>
           activeRunExecutionPromises.delete(execution),
@@ -1499,6 +1501,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       const tracked = settlement.catch(() => {
         logger.warn({ runId: run.id, errorKind: "shutdown_settlement_failed" }, "Shutdown workspace settlement failed; durable cleanup protection remains in place");
       });
+      tagAgentRunWork(tracked, run.agentId);
       activeRunExecutionPromises.add(tracked);
       void tracked.finally(() => activeRunExecutionPromises.delete(tracked));
       try {
@@ -2448,6 +2451,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
                   "persisted native session resume failed",
                 );
               }).finally(() => settleUnstartedNativeSessionResume(db, claim));
+              tagRunWork(execution, claim.runId);
               activeRunExecutionPromises.add(execution);
               void execution.finally(() =>
                 activeRunExecutionPromises.delete(execution),
@@ -2891,6 +2895,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         const execution = executeRun(run.id, { portablePreparationLeaseId: revokedState.portablePreparationLeaseId }).catch(error => {
           logger.error({ err: error, runId: run.id }, "portable task preparation recovery failed");
         });
+        tagRunWork(execution, run.id);
         activeRunExecutionPromises.add(execution);
         void execution.finally(() => activeRunExecutionPromises.delete(execution));
         continue;

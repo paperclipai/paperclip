@@ -700,12 +700,14 @@ export function createPostgresRunDispatchAdapter(
     return decideScheduledRetryGate(factsResult.facts, input.now);
   }
 
-  async function nextScheduledRetryAt(input: { cutoff: Date | null }): Promise<number | null> {
+  async function nextScheduledRetryAt(input: { cutoff: Date | null; agentIds?: string[] }): Promise<number | null> {
+    if (input.agentIds?.length === 0) return null;
     const [row] = await db.select({ at: heartbeatRuns.scheduledRetryAt }).from(heartbeatRuns)
       .where(and(
         sql`${heartbeatRuns.status} = 'scheduled_retry'`,
         sql`jsonb_typeof(${heartbeatRuns.resultJson}->'startupCancellation') is distinct from 'object'`,
-        input.cutoff ? gte(heartbeatRuns.createdAt, input.cutoff) : undefined))
+        input.cutoff ? gte(heartbeatRuns.createdAt, input.cutoff) : undefined,
+        input.agentIds ? inArray(heartbeatRuns.agentId, input.agentIds) : undefined))
       .orderBy(asc(heartbeatRuns.scheduledRetryAt)).limit(1);
     return row?.at?.getTime() ?? null;
   }
@@ -723,6 +725,7 @@ export function createPostgresRunDispatchAdapter(
           sql`jsonb_typeof(${heartbeatRuns.resultJson}->'startupCancellation') is distinct from 'object'`,
           lte(heartbeatRuns.scheduledRetryAt, input.now),
           input.cutoff ? gte(heartbeatRuns.createdAt, input.cutoff) : undefined,
+          input.agentIds ? inArray(heartbeatRuns.agentId, input.agentIds) : undefined,
         ),
       )
       .orderBy(

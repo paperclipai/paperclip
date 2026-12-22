@@ -87,7 +87,13 @@ export function registerRunDispatchWork(
     },
   });
   const refresh = () => {
-    if (canRun() && !queue.reconciliationSnapshot().reconciled) queue.wake();
+    if (!canRun()) return;
+    // A drain change can change which agents may run. A pass during a drain
+    // that exempts agents leaves held agents' runs queued and still counts as
+    // reconciled, so scan every company again for retries and queued runs.
+    scopes.add("*");
+    retries.wake();
+    queue.wake();
   };
   const unsubscribe = [subscribeTaskDrainChanges(refresh), subscribeTaskDrainExpiry(refresh)];
   unsubscribeRefresh = () => { for (const stop of unsubscribe) stop(); };

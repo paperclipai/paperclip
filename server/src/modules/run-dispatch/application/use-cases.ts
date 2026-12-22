@@ -29,10 +29,12 @@ export function createPromoteDueScheduledRetries(deps: {
   reader: ScheduledRetryReader;
   promoteScheduledRetry: ReturnType<typeof createPromoteScheduledRetry>;
 }) {
-  return async function promoteDueScheduledRetries(input: { now?: Date; cutoff: Date | null }) {
+  return async function promoteDueScheduledRetries(input: { now?: Date; cutoff: Date | null; agentIds?: string[] }) {
     const now = input.now ?? new Date();
+    if (input.agentIds?.length === 0) return { promoted: 0, runIds: [] as string[], postCommitEffects: [] as PostCommitEffect[] };
     const dueRuns = (
-      await deps.reader.listDueRetries({ now, cutoff: input.cutoff, limit: MAX_DUE_RETRIES_PER_SWEEP })
+      await deps.reader.listDueRetries({ now, cutoff: input.cutoff, limit: MAX_DUE_RETRIES_PER_SWEEP,
+        ...(input.agentIds ? { agentIds: input.agentIds } : {}) })
     ).slice(0, MAX_DUE_RETRIES_PER_SWEEP);
     const runIds: string[] = [];
     const postCommitEffects: PostCommitEffect[] = [];

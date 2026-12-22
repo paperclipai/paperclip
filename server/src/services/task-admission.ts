@@ -2,7 +2,11 @@ import { randomUUID } from "node:crypto";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 
-export type TaskDrainState = { startedAt: Date; expiresAt: Date | null; ownerId?: string };
+// exemptAgentIds names agents whose wakes and runs dispatch as usual while the
+// drain holds every other agent (an operator keeps one agent at work during
+// maintenance). An idle drain never has exemptions.
+export type TaskDrainState = { startedAt: Date; expiresAt: Date | null; ownerId?: string; exemptAgentIds?: string[] };
+type TaskDrainOptions = { ttlMs?: number | null; purpose?: "idle"; exemptAgentIds?: string[] };
 let taskDrainState: TaskDrainState | null = null;
 const expiryListeners = new Set<() => void>();
 const changeListeners = new Set<() => void>();
@@ -65,17 +69,71 @@ export function readTaskDrain(now: Date): TaskDrainState | null {
   return taskDrainState ?? controllerLeaseQuiesce;
 }
 
-export function computeTaskDrain(opts: { ttlMs?: number | null; purpose?: "idle" } = {}): TaskDrainState {
+export function computeTaskDrain(opts: TaskDrainOptions = {}): TaskDrainState {
   const startedAt = new Date();
+  // Database UUIDs come back in lowercase, so store the names the same way.
+  const exemptAgentIds = opts.purpose === "idle" ? []
+    : [...new Set((opts.exemptAgentIds ?? []).map(id => id.toLowerCase()))];
   return { startedAt, expiresAt: opts.ttlMs == null ? null : new Date(startedAt.getTime() + opts.ttlMs),
-    ...(opts.purpose === "idle" ? { ownerId: randomUUID() } : {}) };
+    ...(opts.purpose === "idle" ? { ownerId: randomUUID() } : {}),
+    ...(exemptAgentIds.length > 0 ? { exemptAgentIds } : {}) };
+}
+
+/** Agents the current drain lets run. Empty when no drain is on, and while
+ * the controller lease hold is on: that safety hold exempts no agent. */
+export function readTaskDrainExemptAgentIds(now: Date): string[] {
+  const drain = readTaskDrain(now);
+  if (!drain || controllerLeaseQuiesce) return [];
+  return drain.exemptAgentIds ?? [];
+}
+// Run work in the heartbeat's tracked set, tagged with its agent (or with its
+// run, when only the run is known), so the drain status can leave out the work
+// of agents the drain exempts.
+const runWorkTags = new WeakMap<object, { agentId: string } | { runId: string }>();
+// Counted per run: a second execution of the same run may start and stop
+// while the first still runs.
+const executingRunAgents = new Map<string, { agentId: string; count: number }>();
+export function tagAgentRunWork(work: object, agentId: string): void { runWorkTags.set(work, { agentId }); }
+export function tagRunWork(work: object, runId: string): void { runWorkTags.set(work, { runId }); }
+/** Record the agent of a run while it executes, for work tagged with that run.
+ * Each call needs one matching `forgetExecutingRunAgent`. */
+export function noteExecutingRunAgent(runId: string, agentId: string): void {
+  const entry = executingRunAgents.get(runId);
+  executingRunAgents.set(runId, { agentId, count: (entry?.count ?? 0) + 1 });
+}
+export function forgetExecutingRunAgent(runId: string): void {
+  const entry = executingRunAgents.get(runId);
+  if (!entry) return;
+  if (entry.count <= 1) executingRunAgents.delete(runId);
+  else entry.count--;
+}
+export function countExemptAgentRunWork(work: Iterable<object>, now: Date): number {
+  const exempt = readTaskDrainExemptAgentIds(now);
+  if (exempt.length === 0) return 0;
+  let count = 0;
+  for (const item of work) {
+    const tag = runWorkTags.get(item);
+    const agentId = !tag ? undefined : "agentId" in tag ? tag.agentId : executingRunAgents.get(tag.runId)?.agentId;
+    if (agentId && exempt.includes(agentId.toLowerCase())) count++;
+  }
+  return count;
+}
+
+/** True when a drain is on and exempts no agent, so no agent work may start. */
+export function isTaskDrainHoldingEveryAgent(now: Date): boolean {
+  return readTaskDrain(now) !== null && readTaskDrainExemptAgentIds(now).length === 0;
+}
+/** True when a drain is on and does not exempt this agent. */
+export function isAgentHeldByTaskDrain(agentId: string | null | undefined, now: Date): boolean {
+  if (!readTaskDrain(now)) return false;
+  return !(agentId && readTaskDrainExemptAgentIds(now).includes(agentId.toLowerCase()));
 }
 
 export function applyTaskDrain(drain: TaskDrainState): void {
   taskDrainState = drain;
   notifyDrainChanged();
 }
-export function startTaskDrain(opts: { ttlMs?: number | null; purpose?: "idle" } = {}): TaskDrainState {
+export function startTaskDrain(opts: TaskDrainOptions = {}): TaskDrainState {
   const drain = computeTaskDrain(opts);
   applyTaskDrain(drain);
   return drain;

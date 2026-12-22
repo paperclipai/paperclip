@@ -377,7 +377,8 @@ export function instanceSettingsRoutes(
           throw conflict("Another task drain is already active");
         }
         const computed = heartbeat.computeTaskDrain({ ttlMs,
-          ...(req.body.purpose === "idle" ? { purpose: "idle" as const } : {}) });
+          ...(req.body.purpose === "idle" ? { purpose: "idle" as const } : {}),
+          ...(req.body.exemptAgentIds?.length ? { exemptAgentIds: req.body.exemptAgentIds } : {}) });
         // One transaction for every company's audit row, so a write that
         // succeeds for one company and fails for another never leaves a
         // partial activity history behind — either every company gets the
@@ -402,6 +403,7 @@ export function instanceSettingsRoutes(
                   startedAt: computed.startedAt,
                   expiresAt: computed.expiresAt,
                   ...(computed.ownerId ? { purpose: "idle", ownerId: computed.ownerId } : {}),
+                  ...(computed.exemptAgentIds ? { exemptAgentIds: computed.exemptAgentIds } : {}),
                 },
               }, postCommitActivityPublications),
             ),

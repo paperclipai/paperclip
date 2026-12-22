@@ -1984,15 +1984,17 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     });
   }
 
-  async function nextScheduledRetryAt() {
-    return runDispatch.nextScheduledRetryAt({ cutoff: await getWorktreeExecutionCutoff() });
+  // agentIds limits the work to those agents (a task drain that exempts them).
+  async function nextScheduledRetryAt(agentIds?: string[]) {
+    return runDispatch.nextScheduledRetryAt({ cutoff: await getWorktreeExecutionCutoff(), ...(agentIds ? { agentIds } : {}) });
   }
 
-  async function promoteDueScheduledRetries(now = new Date()) {
+  async function promoteDueScheduledRetries(now = new Date(), agentIds?: string[]) {
     const cutoff = await getWorktreeExecutionCutoff();
     const result = await runDispatch.promoteDueScheduledRetries({
       now,
       cutoff,
+      ...(agentIds ? { agentIds } : {}),
     });
     applyRunDispatchPostCommitEffects(result.postCommitEffects);
     return { promoted: result.promoted, runIds: result.runIds };

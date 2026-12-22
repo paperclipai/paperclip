@@ -66,6 +66,7 @@ import type { createHeartbeatQueue } from "./queue.js";
 import type { createHeartbeatRetries, HeartbeatRetryDependencies } from "./retries.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { NativeSessionGoalControl } from "../../vendor/paperclip-runner/index.js";
+import { readTaskDrainExemptAgentIds } from "../task-admission.js";
 import {
   eligibleDeferredMonitorCondition,
   nextIssueMonitorAtSelectSql,
@@ -82,7 +83,7 @@ export interface HeartbeatSchedulingDependencies
     Pick<RunPreparation, "toAgentOrgRow" | "groupAgentOrgRowsByCompany"> {
   issuesSvc: Pick<ReturnType<typeof issueService>, "listReviewAttention" | "create">;
   scheduleBoundedRetryForRun: ReturnType<typeof createHeartbeatRetries>["scheduleBoundedRetryForRun"];
-  getSchedulingSuppression: (fresh?: boolean) => Promise<{ suppressed: boolean }>;
+  getSchedulingSuppression: (fresh?: boolean) => Promise<{ suppressed: boolean; reason?: string | null }>;
 }
 
 function readNonEmptyString(value: unknown): string | null {
@@ -1087,7 +1088,7 @@ export function createHeartbeatScheduling(
     });
   }
 
-  async function tickDueIssueMonitors(now: Date, canContinue: () => boolean) {
+  async function tickDueIssueMonitors(now: Date, canContinue: () => boolean, agentIds: string[] | null) {
     const staleClaimThreshold = new Date(now.getTime() - 5 * 60 * 1000);
     const dueMonitors = await db
       .select(issueMonitorDispatchColumns)
@@ -1102,6 +1103,7 @@ export function createHeartbeatScheduling(
           eligibleDeferredMonitorCondition(now),
           isNull(issues.assigneeUserId),
           sql`${issues.assigneeAgentId} is not null`,
+          agentIds ? inArray(issues.assigneeAgentId, agentIds) : undefined,
           inArray(issues.status, ["in_progress", "in_review"]),
           or(
             isNull(issues.monitorWakeRequestedAt),
@@ -1175,20 +1177,33 @@ export function createHeartbeatScheduling(
     };
   }
 
+  // The agents whose timers and monitors may fire now: null for every agent,
+  // the exempt agents under a drain that names some, or no scope at all
+  // when scheduling is held for everyone.
+  async function timerScope(): Promise<{ agentIds: string[] | null } | null> {
+    const suppression = await getSchedulingSuppression(true);
+    if (!suppression.suppressed) return { agentIds: null };
+    const exempt = suppression.reason === "task_drain" ? readTaskDrainExemptAgentIds(new Date()) : [];
+    return exempt.length > 0 ? { agentIds: exempt } : null;
+  }
+
   async function tickIssueMonitors(now = new Date(), canContinue: () => boolean = () => true) {
-    if (!canContinue() || (await getSchedulingSuppression(true)).suppressed) {
+    const scope = canContinue() ? await timerScope() : null;
+    if (!scope) {
       return { checked: 0, triggered: 0, skipped: 0 };
     }
-    return tickDueIssueMonitors(now, canContinue);
+    return tickDueIssueMonitors(now, canContinue, scope.agentIds);
   }
 
   async function nextIssueMonitorAt(): Promise<number | null> {
-    if ((await getSchedulingSuppression(true)).suppressed) return null;
+    const scope = await timerScope();
+    if (!scope) return null;
     const [row] = await db.select({ at: nextIssueMonitorAtSelectSql() })
       .from(issues).innerJoin(companies, eq(companies.id, issues.companyId))
       .where(and(eq(companies.status, "active"), noActiveNativeMonitorRun(),
         sql`${issues.monitorNextCheckAt} is not null`, nextIssueMonitorWhereCondition(),
         isNull(issues.assigneeUserId),
+        scope.agentIds ? inArray(issues.assigneeAgentId, scope.agentIds) : undefined,
         sql`${issues.assigneeAgentId} is not null`, inArray(issues.status, ["in_progress", "in_review"])));
 
     return row?.at == null ? null : new Date(row.at).getTime();
@@ -1355,7 +1370,7 @@ export function createHeartbeatScheduling(
     return { scanned: pending.length, enqueued, alreadyQueued, invalid };
   }
 
-  async function eligibleTimerAgents() {
+  async function eligibleTimerAgents(agentIds: string[] | null) {
     const cutoff = await getWorktreeExecutionCutoff();
 
     const allAgents = await db
@@ -1369,6 +1384,7 @@ export function createHeartbeatScheduling(
     const eligible: Array<{ agent: typeof agents.$inferSelect; intervalSec: number }> = [];
 
     for (const agent of allAgents) {
+      if (agentIds && !agentIds.includes(agent.id)) continue;
       const invokability = evaluateAgentInvokability(
         toAgentOrgRow(agent),
         agentsByCompany.get(agent.companyId) ?? [],
@@ -1401,9 +1417,10 @@ export function createHeartbeatScheduling(
   }
 
   async function nextAgentTimerAt(now = new Date()): Promise<number | null> {
-    if ((await getSchedulingSuppression(true)).suppressed) return null;
+    const scope = await timerScope();
+    if (!scope) return null;
     let next: number | null = null;
-    for (const { agent } of await eligibleTimerAgents()) {
+    for (const { agent } of await eligibleTimerAgents(scope.agentIds)) {
       const deadline = await nextTimerHeartbeatAt(agent, now);
       if (deadline !== null) next = next === null ? deadline : Math.min(next, deadline);
     }
@@ -1411,9 +1428,10 @@ export function createHeartbeatScheduling(
   }
 
   async function tickAgentTimers(now = new Date(), canContinue: () => boolean = () => true) {
-    if (!canContinue() || (await getSchedulingSuppression(true)).suppressed) return { checked: 0, enqueued: 0, skipped: 0 };
+    const scope = canContinue() ? await timerScope() : null;
+    if (!scope) return { checked: 0, enqueued: 0, skipped: 0 };
     let checked = 0, enqueued = 0, skipped = 0;
-    for (const { agent, intervalSec } of await eligibleTimerAgents()) {
+    for (const { agent, intervalSec } of await eligibleTimerAgents(scope.agentIds)) {
       if (!canContinue()) break;
       checked++;
       const deadline = await nextTimerHeartbeatAt(agent, now);

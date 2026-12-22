@@ -1086,6 +1086,24 @@ describe("instance settings routes", () => {
       expect(mockReadIdleSleepSafety).toHaveBeenLastCalledWith(mockDb, expect.any(Function), Date.now, ownerId, expect.any(Function), undefined, undefined, false, false, { incomingWake: undefined, deadlineCapability: undefined, prepareLocalWork: expect.any(Function) });
     });
 
+    it("starts a drain that exempts the named agents", async () => {
+      const exemptAgentId = "5a1d2c9e-7f3b-4c1e-9d2a-0b8e6f4a3c21";
+      mockHeartbeatService.getTaskDrainStatus.mockReturnValue(idleStatus);
+      mockHeartbeatService.computeTaskDrain.mockReturnValue({ startedAt: new Date(), expiresAt: null, exemptAgentIds: [exemptAgentId] });
+      const res = await request(createApp(adminActor)).post("/api/instance/task-drain")
+        .send({ exemptAgentIds: [exemptAgentId] }).expect(200);
+      expect(mockHeartbeatService.computeTaskDrain).toHaveBeenCalledWith({ ttlMs: null, exemptAgentIds: [exemptAgentId] });
+      expect(res.body.exemptAgentIds).toEqual([exemptAgentId]);
+    });
+
+    it.each([
+      { exemptAgentIds: ["not-an-agent-id"] },
+      { purpose: "idle", ttlMs: 60_000, exemptAgentIds: ["5a1d2c9e-7f3b-4c1e-9d2a-0b8e6f4a3c21"] },
+    ])("rejects an invalid exemption: %j", async body => {
+      await request(createApp(adminActor)).post("/api/instance/task-drain").send(body).expect(400);
+      expect(mockHeartbeatService.applyTaskDrain).not.toHaveBeenCalled();
+    });
+
     it.each([{}, { ttlMs: null }, { ttlMs: 1 }, { ttlMs: 300_001 }])("rejects an unbounded or invalid idle TTL: %j", async body => {
       await request(createApp(adminActor)).post("/api/instance/task-drain").send({ ...body, purpose: "idle" }).expect(400);
       expect(mockHeartbeatService.applyTaskDrain).not.toHaveBeenCalled();
