@@ -2,6 +2,7 @@ import { and, eq, not, or, sql, type SQL } from "drizzle-orm";
 import { heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { preparedStatements } from "./prepared-statements.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
+import { queuedReassignmentHoldPredicate } from "./pre-dispatch-execution-evidence.js";
 import { neverStartedDispatchCancellationPredicate } from "./pre-dispatch-review-wait.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
 import { effectiveReconciliationHoldPredicate } from "./pre-dispatch-execution-evidence.js";
@@ -48,7 +49,7 @@ export function neverStartedDispatchCancellationExclusionSql() {
       and ${heartbeatRuns.id} = ${canonicalExecutionUuid(sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`)}
       and ${issueRecoveryActions.sourceIssueId} = ${canonicalExecutionUuid(sql`${heartbeatRuns.contextSnapshot}->>'issueId'`)}
       and (${heartbeatRuns.issueId} is null or ${heartbeatRuns.issueId} = ${issueRecoveryActions.sourceIssueId})
-      and ${neverStartedDispatchCancellationPredicate()}
+      and (${neverStartedDispatchCancellationPredicate()} or ${queuedReassignmentHoldPredicate()})
       and ${heartbeatRuns.errorCode} <> 'issue_continuation_waiting_on_review'
       and coalesce(${issueRecoveryActions.evidence}->>'workspaceRestoreFailure', '') <> 'restore_unsafe_archive'
       and coalesce(${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema', '') <> ${legacyWorkspaceRecoverySchemaSql}

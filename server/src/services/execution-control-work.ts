@@ -4,7 +4,7 @@ import { adapterAuthSessions, heartbeatRuns, issueRecoveryActions, nativeRunFina
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { type DeliveryQueue } from "./delivery-work-notifications.js";
 import { EXECUTION_RECONCILIATION_INTERVAL_MS } from "./execution-control-deadline.js";
-import { obsoleteExecutionConversationHold, unresolvedExecutionDispositions } from "./execution-recovery-resolution.js";
+import { obsoleteExecutionConversationHold, resolvedQueuedReassignmentDispositions, unresolvedExecutionDispositions } from "./execution-recovery-resolution.js";
 import { heldExecutionsAwaitingFreshContinuation, nextFreshContinuationCheckAt } from "./fresh-continuation-fallback.js";
 import { hasPendingNativeReplacements, nextNativeOwnershipProofDeadlineAt } from "./native-runtime/native-safe-replacement.js";
 import { nextAbandonedNativeOwnerReleaseAt } from "./native-runtime/native-failed-run-owner-release.js";
@@ -119,14 +119,15 @@ export function executionControlSchedule(db: Db) {
     },
     async disposition() {
       const now = new Date();
-      const [conversation, execution, held, nextCheck, nextInterruptionCheck] = await Promise.all([
+      const [conversation, execution, reassigned, held, nextCheck, nextInterruptionCheck] = await Promise.all([
         db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(obsoleteExecutionConversationHold()).limit(1),
         unresolvedExecutionDispositions(db, 1),
+        resolvedQueuedReassignmentDispositions(db, 1),
         heldExecutionsAwaitingFreshContinuation(db, now, 1),
         nextFreshContinuationCheckAt(db),
         nextNativeInterruptionCheckAt(db),
       ]);
-      return conversation.length || execution.length || held.length ? retry()
+      return conversation.length || execution.length || reassigned.length || held.length ? retry()
         : deadline([nextCheck ? new Date(nextCheck) : null, nextInterruptionCheck ? new Date(nextInterruptionCheck) : null]);
     },
     async localLogin() {

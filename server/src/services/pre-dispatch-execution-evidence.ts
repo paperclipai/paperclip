@@ -4,6 +4,7 @@ import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-loc
 import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
+import { canonicalExecutionUuid } from "./execution-identity.js";
 
 export type HeartbeatRunSqlAlias = "newer" | "held" | "heartbeat_runs" | "lr" | "r";
 
@@ -143,4 +144,84 @@ export function noRetainedExecutionPredicate() {
       where ${and(eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
         eq(heartbeatRunEvents.runId, heartbeatRuns.id), executionStartedEventPredicate())})`,
   );
+}
+
+export const QUEUED_REASSIGNMENT_OUTCOME = { kind: "queued_reassignment", actionOutcome: "not_performed" } as const;
+
+export function queuedReassignmentNeverStartedPredicate(requireReceipt = true) {
+  const result = heartbeatRuns.resultJson;
+  const issueId = canonicalExecutionUuid(sql`${heartbeatRuns.contextSnapshot}->>'issueId'`);
+  return sql`coalesce((
+    ${heartbeatRuns.runtimeMode} = 'legacy' AND ${heartbeatRuns.status} = 'cancelled'
+    AND ${heartbeatRuns.finishedAt} IS NOT NULL AND ${heartbeatRuns.errorCode} = 'issue_reassigned'
+    AND ${heartbeatRuns.error} = 'Cancelled before issue reassignment'
+    AND ${issueId} IS NOT NULL AND (${heartbeatRuns.issueId} IS NULL OR ${heartbeatRuns.issueId} = ${issueId})
+    AND ${result}->'reassignmentStopRequested' = 'true'::jsonb
+    AND ${result}->'reassignmentStopConfirmed' = 'true'::jsonb
+    AND ${canonicalExecutionUuid(sql`${result}->>'issueMutationStopId'`)} IS NOT NULL
+    AND ${result}#>>'{startupCancellation,errorCode}' = 'issue_reassigned'
+    AND ${result}#>'{startupCancellation,beforeNativeSelection}' = 'false'::jsonb
+    AND (
+      coalesce(${result}#>>'{executionCancellation,state}', 'requested') = 'requested'
+      OR (${result}#>>'{executionCancellation,state}' = 'acknowledged'
+        AND ${result}#>>'{executionCancellation,proof}' = 'cancelled_before_start'
+        AND ${result}->'executionRecovery' = '{"kind":"bootstrap","providerWorkStarted":false}'::jsonb)
+    )
+    AND (NOT (${result} ? 'executionRecovery')
+      OR ${result}->'executionRecovery' = '{"kind":"bootstrap","providerWorkStarted":false}'::jsonb)
+    AND ${result}#>>'{cancellation,source}' = 'control_plane'
+    AND ${result}#>'{cancellation,expected}' = 'true'::jsonb
+    AND ${result}#>>'{cancellation,initiator,type}' = 'system'
+    AND ${result}#>>'{cancellation,reason}' = ${heartbeatRuns.error}
+    AND coalesce(${result}->>'stopReason', 'cancelled') IN ('cancelled', 'issue_reassigned')
+    AND coalesce(${result}->>'timeoutSource', 'default') IN ('default', 'config')
+    AND coalesce(jsonb_typeof(${result}->'effectiveTimeoutSec'), 'number') = 'number'
+    AND coalesce(jsonb_typeof(${result}->'effectiveTimeoutMs'), 'number') = 'number'
+    AND coalesce(jsonb_typeof(${result}->'timeoutConfigured'), 'boolean') = 'boolean'
+    AND coalesce(${result}->>'timeoutFired', 'false') = 'false'
+    AND ${heartbeatRuns.lastOutputSeq} = 0 AND ${heartbeatRuns.usageJson} IS NULL
+    AND ${heartbeatRuns.logBytes} IS NULL AND ${heartbeatRuns.externalRunId} IS NULL
+    AND ${heartbeatRuns.stdoutExcerpt} IS NULL AND ${heartbeatRuns.stderrExcerpt} IS NULL
+    AND ${heartbeatRuns.lastOutputAt} IS NULL AND ${heartbeatRuns.logRef} IS NULL
+    AND (${result} - ARRAY['reassignmentStopRequested', 'reassignmentStopConfirmed',
+      'issueMutationStopId', 'startupCancellation', 'executionCancellation', 'executionRecovery', 'cancellation',
+      'stopReason', 'timeoutSource', 'effectiveTimeoutSec', 'effectiveTimeoutMs', 'timeoutConfigured', 'timeoutFired',
+      'preDispatchReassignment']) = '{}'::jsonb
+    AND ${noRetainedExecutionPredicate()}
+    AND ${heartbeatRuns.sessionIdBefore} IS NULL AND ${heartbeatRuns.controllerProcess} IS NULL
+    AND ${heartbeatRuns.processHostHash} IS NULL AND ${heartbeatRuns.legacyProcessSettlement} IS NULL
+    AND ${settledRetryPredecessorPredicate()}
+    AND (${heartbeatRuns.retryOfRunId} IS NULL OR EXISTS (SELECT 1 FROM heartbeat_runs predecessor
+      WHERE predecessor.company_id = ${heartbeatRuns.companyId} AND predecessor.id = ${heartbeatRuns.retryOfRunId}
+        AND predecessor.context_snapshot->>'issueId' = ${issueId}::text))
+    ${requireReceipt ? sql`AND (
+      ${result}->'preDispatchReassignment' = ${JSON.stringify(QUEUED_REASSIGNMENT_OUTCOME)}::jsonb
+      OR EXISTS (SELECT 1 FROM ${heartbeatRunEvents}
+        WHERE ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId}
+          AND ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
+          AND ${heartbeatRunEvents.agentId} = ${heartbeatRuns.agentId}
+          AND ${heartbeatRunEvents.eventType} = 'lifecycle' AND ${heartbeatRunEvents.stream} = 'system'
+          AND ${heartbeatRunEvents.level} = 'info'
+          AND ${heartbeatRunEvents.sourceEventId} IS NULL AND ${heartbeatRunEvents.sourceInstanceId} IS NULL
+          AND ${heartbeatRunEvents.sourceSeq} IS NULL AND ${heartbeatRunEvents.sourcePayloadSha256} IS NULL
+          AND ${heartbeatRunEvents.message} = 'run cancelled before issue reassignment'
+          AND ${heartbeatRunEvents.payload} = jsonb_build_object('issueId', ${issueId}::text,
+            'cancellation', ${result}->'cancellation'))
+    )` : sql``}
+  ), false)`;
+}
+
+export function queuedReassignmentHoldPredicate() {
+  return sql`(${issueRecoveryActions.kind} = 'active_run_watchdog'
+    AND ${issueRecoveryActions.cause} = 'legacy_execution_requires_reconciliation'
+    AND ${issueRecoveryActions.fingerprint} = 'legacy-execution:' || ${heartbeatRuns.id}::text
+    AND ${issueRecoveryActions.evidence}->>'runId' = ${heartbeatRuns.id}::text
+    AND coalesce(${issueRecoveryActions.evidence}->>'sourceRunId', ${heartbeatRuns.id}::text) = ${heartbeatRuns.id}::text
+    AND coalesce(${issueRecoveryActions.evidence}#>>'{automaticRecovery,runId}', ${heartbeatRuns.id}::text) = ${heartbeatRuns.id}::text
+    AND ${issueRecoveryActions.evidence}->'executionReconciliation' IS NULL
+    AND ${issueRecoveryActions.evidence}->'systemRecovery' IS NULL
+    AND ${issueRecoveryActions.evidence}->'workspaceRestoreRecovery' IS NULL
+    AND ${issueRecoveryActions.evidence}->'workspaceRestoreFailure' IS NULL
+    AND coalesce(${issueRecoveryActions.evidence}->>'continuationDelivery', '') IN ('', 'invalidated')
+    AND ${queuedReassignmentNeverStartedPredicate()})`;
 }
