@@ -1,5 +1,5 @@
 import { execFile as execFileCallback } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -80,5 +80,26 @@ describe("materializeFreshWorkspaceSeed", () => {
     });
 
     expect(await readdir(destination)).toEqual([]);
+  });
+
+  it("rejects a committed symlink in the seeded subdirectory path without touching its target", async () => {
+    scratch = await mkdtemp(path.join(os.tmpdir(), "fresh-seed-"));
+    vi.stubEnv("PAPERCLIP_HOME", path.join(scratch, "home"));
+    const outside = path.join(scratch, "outside");
+    const repo = path.join(scratch, "repo");
+    const subdirectory = path.join(repo, "org", "output");
+    await mkdir(outside);
+    await execFile("git", ["init", "--initial-branch=main", repo]);
+    await symlink(outside, path.join(repo, "org"));
+    await git(repo, "add", "org");
+    await git(repo, "commit", "-m", "symlink");
+    const symlinkCommit = await git(repo, "rev-parse", "HEAD");
+    await rm(path.join(repo, "org"));
+    await mkdir(subdirectory, { recursive: true });
+
+    await expect(materializeFreshWorkspaceSeed({
+      companyId: "company-1", issueId: "issue-1", runId: "run-1", sourceCwd: subdirectory, baseRef: symlinkCommit,
+    })).rejects.toThrow("Fresh workspace subdirectory is not a directory");
+    expect(await readdir(outside)).toEqual([]);
   });
 });
