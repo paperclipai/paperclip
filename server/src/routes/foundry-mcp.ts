@@ -11,10 +11,13 @@ import {
 } from "@paperclipai/db";
 import {
   aiConnectionMetadataSchema,
-  azureFoundryRunnerAgentConfigSchema,
   parseMicrosoftFoundryProjectEndpoint,
 } from "@paperclipai/shared";
 import { aiConnectionService } from "../services/ai-connections.js";
+import {
+  parseAzureFoundryProviderProfile,
+  type AzureFoundryRunnerProviderProfile,
+} from "../services/native-runtime/azure-foundry-profile.js";
 import {
   DEFAULT_ENTRA_LAUNCH_MIN_REMAINING_MS,
   defaultEntraTokenCache,
@@ -336,10 +339,27 @@ export function foundryMcpRoutes(
             ),
           )
           .limit(1);
-        const parsedProfile = azureFoundryRunnerAgentConfigSchema.safeParse(
-          agentRow?.adapterConfig,
-        );
-        if (!parsedProfile.success) {
+        const rawConfig =
+          agentRow?.adapterConfig &&
+          typeof agentRow.adapterConfig === "object" &&
+          !Array.isArray(agentRow.adapterConfig)
+            ? (agentRow.adapterConfig as Record<string, unknown>)
+            : null;
+        if (!rawConfig || rawConfig.provider !== "azure_foundry") {
+          res.status(422).json({
+            error: "Agent does not have a valid Microsoft Foundry profile",
+          });
+          return;
+        }
+        let parsedProfile: AzureFoundryRunnerProviderProfile;
+        try {
+          parsedProfile = parseAzureFoundryProviderProfile(
+            rawConfig,
+            (_code, message) => {
+              throw new Error(message);
+            },
+          );
+        } catch {
           res.status(422).json({
             error: "Agent does not have a valid Microsoft Foundry profile",
           });
@@ -347,7 +367,7 @@ export function foundryMcpRoutes(
         }
         const resolved = await resolveCompanyMicrosoftFoundryConnection(db, {
           companyId: grant.companyId,
-          connectionId: parsedProfile.data.connectionId,
+          connectionId: parsedProfile.connectionId,
           userId: grant.responsibleUserId,
           agentId: grant.agentId,
           allowSystemSharedWithoutUser: !grant.responsibleUserId,

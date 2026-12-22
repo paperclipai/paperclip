@@ -15,6 +15,7 @@ import {
   isValidMicrosoftFoundryPortalUrl,
   sanitizeMicrosoftFoundryPortalUrl,
 } from "@paperclipai/shared";
+import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
 import { stripSecretBearingUrlParts } from "../credential-names.js";
 import { foundryMcpRoutes } from "../routes/foundry-mcp.js";
 import { prepareAzureFoundryRuntime } from "../services/native-runtime/azure-foundry-runtime.js";
@@ -1998,13 +1999,16 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
               return {
                 limit: async () => [
                   {
-                    adapterConfig: {
-                      provider: "azure_foundry",
-                      connectionId,
-                      foundryAgentName: "triage-bot",
-                      foundryProtocol: "a2a",
-                      enablePaperclipMcp: false,
-                    },
+                    adapterConfig: normalizePaperclipRunnerAdapterConfig(
+                      "paperclip_runner",
+                      {
+                        provider: "azure_foundry",
+                        connectionId,
+                        foundryAgentName: "triage-bot",
+                        foundryProtocol: "a2a",
+                        enablePaperclipMcp: false,
+                      },
+                    ),
                   },
                 ],
               };

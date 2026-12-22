@@ -41,10 +41,10 @@ import {
   EntraTokenError,
   FOUNDRY_INFERENCE_TOKEN_SCOPE,
   hashSecretForTokenCache,
+  resolvePublicPaperclipBaseUrl,
   startFoundryEntraInferenceProxy,
   type EntraTokenCache,
-} from "./microsoft-foundry/entra-token-cache.js";
-import { resolvePublicPaperclipBaseUrl } from "./native-runtime/azure-foundry-runtime.js";
+} from "./microsoft-foundry/index.js";
 
 export function isAiConnectionBusy(error: unknown): error is HttpError {
   return error instanceof HttpError && error.status === 422 &&
