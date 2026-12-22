@@ -12682,6 +12682,7 @@ export function createToolGatewayService(
   async function executeApprovedAgentInvocation(input: {
     actionRequest: typeof toolActionRequests.$inferSelect;
     invocation: typeof toolInvocations.$inferSelect;
+    outcome?: { waited: boolean };
   }) {
     const { actionRequest, invocation } = input;
     if (
@@ -12707,6 +12708,7 @@ export function createToolGatewayService(
       )
       .returning());
     if (!claimed) {
+      if (input.outcome) input.outcome.waited = true;
       const settled = await waitForActionRequestExecution(actionRequest.id);
       const [settledInvocation] = await db
         .select()
@@ -13296,7 +13298,21 @@ export function createToolGatewayService(
       );
     }
     if (actionRequest.status === "approved" && actionRequest.decidedAt) {
-      const result = await executeApprovedAgentInvocation({ actionRequest, invocation });
+      const outcome = { waited: false };
+      const result = await executeApprovedAgentInvocation({ actionRequest, invocation, outcome });
+      if (outcome.waited) {
+        // Another caller won the execution claim; return the saved full result
+        // instead of the cut summary.
+        return {
+          matched: true as const,
+          loadResult: async () => {
+            // The pre-race invocation row has no stored result; reload it.
+            const [settledInvocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, invocation.id)).limit(1);
+            return replayedInvocationResult(settledInvocation ?? invocation);
+          },
+          invocationId: invocation.id,
+        };
+      }
       // The caller's access check runs before loadResult, so the saved full
       // result is consumed only once access is confirmed.
       return {
