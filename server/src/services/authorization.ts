@@ -383,6 +383,7 @@ type IssueAuthorizationRow = {
   conversationAgentId: string | null;
   conversationUserId: string | null;
   checkoutRunId: string | null;
+  executionRunId?: string | null;
   status: string;
   executionPolicy: unknown;
   sourceTrust?: SourceTrustMetadata | null;
@@ -986,7 +987,7 @@ const authorizationLoadIssueStatement = preparedStatement((db: AuthorizationDb) 
       assigneeUserId: issues.assigneeUserId,
       conversationAgentId: issues.conversationAgentId,
       conversationUserId: issues.conversationUserId,
-      checkoutRunId: issues.checkoutRunId,
+      checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId,
       status: issues.status,
       executionPolicy: issues.executionPolicy,
       sourceTrust: issues.sourceTrust,
@@ -1111,7 +1112,7 @@ const authorizationDecideBypassIssuesStatement = preparedStatement((db: Authoriz
       id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
       assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
       conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
-      checkoutRunId: issues.checkoutRunId,
+      checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId,
       status: issues.status, executionPolicy: issues.executionPolicy, sourceTrust: issues.sourceTrust, originKind: issues.originKind, originId: issues.originId,
       visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
       responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
@@ -1128,7 +1129,7 @@ const authorizationDecideSingleActorIssuesStatement = preparedStatements(
         id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
         assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
         conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
-        checkoutRunId: issues.checkoutRunId,
+        checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId,
         status: issues.status, executionPolicy: issues.executionPolicy, sourceTrust: issues.sourceTrust, originKind: issues.originKind, originId: issues.originId,
         visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
         responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
@@ -1151,7 +1152,7 @@ const authorizationDecideSingleAgentIssuesStatement = preparedStatements(
         id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
         assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
         conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
-        checkoutRunId: issues.checkoutRunId,
+        checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId,
         status: issues.status, executionPolicy: issues.executionPolicy, sourceTrust: issues.sourceTrust, originKind: issues.originKind, originId: issues.originId,
         visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
         responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
@@ -1219,10 +1220,21 @@ export async function readInstanceAdmin(db: Db | DbTransaction, userId: string):
     ).then((rows) => rows.length > 0));
 }
 
-const issueNotQuarantinedCondition = sql<boolean>`not coalesce(
-  ${issues.sourceTrust}->>'preset' = ${LOW_TRUST_REVIEW_PRESET}
-  and ${issues.sourceTrust}->>'disposition' = 'quarantined',
-  false
+const issueNotQuarantinedCondition = sql<boolean>`(
+  not coalesce(
+    ${issues.sourceTrust}->>'preset' = ${LOW_TRUST_REVIEW_PRESET}
+    and ${issues.sourceTrust}->>'disposition' = 'quarantined',
+    false
+  )
+  or exists (
+    select 1 from ${projects} p
+    where p.id = ${issues.projectId}
+      and p.company_id = ${issues.companyId}
+      and (
+        p.execution_workspace_policy->>'trustPreset' = ${LOW_TRUST_REVIEW_PRESET}
+        or p.execution_workspace_policy->'authorizationPolicy'->>'trustPreset' = ${LOW_TRUST_REVIEW_PRESET}
+      )
+  )
 )`;
 
 function isActorLowTrustFromCoreResolution(resolution: TrustPresetResolution): boolean {
@@ -1693,7 +1705,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
             id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
             assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
             conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
-            checkoutRunId: issues.checkoutRunId,
+            checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId,
             status: issues.status, executionPolicy: issues.executionPolicy, sourceTrust: issues.sourceTrust, originKind: issues.originKind, originId: issues.originId,
             visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
             responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
@@ -1753,7 +1765,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
                   assigneeUserId: row.assigneeUserId,
                   conversationAgentId: row.conversationAgentId,
                   conversationUserId: row.conversationUserId,
-                  checkoutRunId: row.checkoutRunId,
+                  checkoutRunId: row.checkoutRunId, executionRunId: row.executionRunId,
                   status: row.status,
                   executionPolicy: row.executionPolicy,
                   sourceTrust: row.sourceTrust,
@@ -1793,7 +1805,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
                 assigneeUserId: row.assigneeUserId,
                 conversationAgentId: row.conversationAgentId,
                 conversationUserId: row.conversationUserId,
-                checkoutRunId: row.checkoutRunId,
+                checkoutRunId: row.checkoutRunId, executionRunId: row.executionRunId,
                 status: row.status,
                 executionPolicy: row.executionPolicy,
                 sourceTrust: row.sourceTrust,
@@ -1825,7 +1837,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
             id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
             assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
             conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
-            checkoutRunId: issues.checkoutRunId,
+            checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId,
             status: issues.status, executionPolicy: issues.executionPolicy, sourceTrust: issues.sourceTrust, originKind: issues.originKind, originId: issues.originId,
             visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
             responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
@@ -2125,7 +2137,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
               assigneeUserId: issues.assigneeUserId,
               conversationAgentId: issues.conversationAgentId,
               conversationUserId: issues.conversationUserId,
-              checkoutRunId: issues.checkoutRunId,
+              checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId,
               status: issues.status,
               executionPolicy: issues.executionPolicy,
               sourceTrust: issues.sourceTrust,
@@ -3380,24 +3392,34 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       const targetIssueId = input.resource.issueId ?? input.resource.parentIssueId ?? null;
       const targetIssue = targetIssueId ? await loadIssue(targetIssueId) : null;
       if (targetIssue && targetIssue.companyId === companyId && isLowTrustQuarantined(targetIssue.sourceTrust)) {
-        const actorRun = await loadRunPolicy(input.actor.runId, companyId, actorAgent.id, input.actor);
-        const actorOnlyTrust = resolveCoreTrustPreset({
+        const [actorRun, targetProject] = await Promise.all([
+          loadRunPolicy(input.actor.runId, companyId, actorAgent.id, input.actor),
+          targetIssue.projectId ? loadProject(targetIssue.projectId) : Promise.resolve(null),
+        ]);
+        const actorContextTrust = resolveCoreTrustPreset({
           companyId,
           agent: actorAgent,
+          project: targetProject,
           run: actorRun,
         });
-        if (!isActorLowTrustFromCoreResolution(actorOnlyTrust)) {
+        const actorInLowTrustContext =
+          isActorLowTrustFromCoreResolution(actorContextTrust) ||
+          actorContextTrust.sourcePresets.project === LOW_TRUST_REVIEW_PRESET;
+        if (!actorInLowTrustContext) {
           const boundRunIssueId = input.actor.runId
             ? await loadRunIssueId(input.actor.runId, companyId, actorAgent.id)
             : null;
-          const isBoundTaskScopedLowTrustRun =
-            boundRunIssueId === targetIssue.id &&
+          const isBoundActiveRun =
+            Boolean(input.actor.runId) &&
             targetIssue.assigneeAgentId === actorAgent.id &&
-            resolveCoreTrustPreset({
-              companyId,
-              issue: { companyId: targetIssue.companyId, executionPolicy: targetIssue.executionPolicy },
-            }).kind === "low_trust_review";
-          if (!isBoundTaskScopedLowTrustRun) {
+            (targetIssue.executionRunId === input.actor.runId ||
+              targetIssue.checkoutRunId === input.actor.runId ||
+              (boundRunIssueId === targetIssue.id &&
+                resolveCoreTrustPreset({
+                  companyId,
+                  issue: { companyId: targetIssue.companyId, executionPolicy: targetIssue.executionPolicy },
+                }).kind === "low_trust_review"));
+          if (!isBoundActiveRun) {
             return deny({
               action: input.action,
               reason: "deny_low_trust_quarantined",
