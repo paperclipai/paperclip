@@ -112,18 +112,6 @@ export function toolActionDeliveryService(
         ["paused", "terminated", "pending_approval"].includes(agent.status)
       )
         return false;
-      const [pending] = await tx
-        .select({ id: issueThreadInteractions.id })
-        .from(issueThreadInteractions)
-        .where(
-          and(
-            eq(issueThreadInteractions.companyId, source.companyId),
-            eq(issueThreadInteractions.issueId, issue.id),
-            eq(issueThreadInteractions.status, "pending"),
-          ),
-        )
-        .limit(1);
-      if (pending) return false;
       const readyOutcomes = await tx
         .select({
           receipt: toolActionDeliveries,
@@ -188,6 +176,50 @@ export function toolActionDeliveryService(
       // combine their results into a wake that would publish to only one origin.
       const sourceOutcome = readyOutcomes.find((row) => row.request.id === source.actionRequestId);
       if (!sourceOutcome) return false;
+      // Hold the post-batch wakeup only while sibling tool-action reviews from
+      // the same issue/agent/run remain pending or non-terminal. Unrelated
+      // interactions (such as an old unanswered ask_user_questions card) must
+      // never stall tool-action delivery.
+      const pendingSiblingWhere = [
+        eq(toolActionRequests.companyId, source.companyId),
+        eq(toolActionRequests.issueId, issue.id),
+        eq(toolActionRequests.requestedByAgentId, agent.id),
+        eq(issueThreadInteractions.companyId, source.companyId),
+        eq(issueThreadInteractions.issueId, issue.id),
+        eq(issueThreadInteractions.kind, "request_confirmation"),
+        or(
+          eq(issueThreadInteractions.status, "pending"),
+          notInArray(toolActionRequests.status, terminalStatuses),
+        ),
+      ];
+      if (sourceOutcome.invocation.runId) {
+        pendingSiblingWhere.push(eq(toolInvocations.runId, sourceOutcome.invocation.runId));
+      } else {
+        pendingSiblingWhere.push(isNull(toolInvocations.runId));
+      }
+      const [pendingToolAction] = await tx
+        .select({ id: toolActionRequests.id })
+        .from(toolActionRequests)
+        .innerJoin(
+          toolInvocations,
+          and(
+            eq(toolInvocations.id, toolActionRequests.invocationId),
+            eq(toolInvocations.companyId, source.companyId),
+            eq(toolInvocations.issueId, issue.id),
+            eq(toolInvocations.agentId, agent.id),
+          ),
+        )
+        .innerJoin(
+          issueThreadInteractions,
+          and(
+            eq(issueThreadInteractions.id, toolActionRequests.interactionId),
+            eq(issueThreadInteractions.companyId, source.companyId),
+            eq(issueThreadInteractions.issueId, issue.id),
+          ),
+        )
+        .where(and(...pendingSiblingWhere))
+        .limit(1);
+      if (pendingToolAction) return false;
       const outcomes = readyOutcomes.filter(
         (row) => row.invocation.runId === sourceOutcome.invocation.runId,
       );

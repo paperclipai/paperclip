@@ -538,7 +538,7 @@ function durableInputLabel(
     return interaction.title ?? "Review plan";
   }
   if (interaction.payload.toolAction)
-    return interaction.title ?? "Approve tool action";
+    return interaction.title ?? interaction.payload.toolAction.toolDisplayName ?? "Approve tool action";
   if (interaction.payload.secretProposal)
     return interaction.title ?? "Review secret proposal";
   return interaction.title ?? "Confirmation";
@@ -3085,6 +3085,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     setTakeoverMode("open");
   }, [pendingReminderInputs, selectedPendingInput]);
+  const selectedPendingReminderIndex = selectedPendingInput
+    ? pendingReminderInputs.findIndex((input) => input.key === selectedPendingInput.key)
+    : -1;
+  const showPreviousPendingInput = useCallback(() => {
+    if (pendingReminderInputs.length < 2) return;
+    inputSelectionVersionRef.current += 1;
+    const currentIndex = pendingReminderInputs.findIndex(
+      (input) => input.key === selectedPendingInput?.key,
+    );
+    const prevIndex = currentIndex <= 0 ? pendingReminderInputs.length - 1 : currentIndex - 1;
+    setSelectedPendingKey(pendingReminderInputs[prevIndex]?.key ?? null);
+  }, [pendingReminderInputs, selectedPendingInput?.key]);
   const showNextPendingInput = useCallback(() => {
     if (pendingReminderInputs.length < 2) return;
     inputSelectionVersionRef.current += 1;
@@ -3096,6 +3108,37 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         ?.key ?? null,
     );
   }, [pendingReminderInputs, selectedPendingInput?.key]);
+  const selectPendingInput = useCallback((key: string) => {
+    if (!pendingReminderInputs.some((input) => input.key === key)) return;
+    inputSelectionVersionRef.current += 1;
+    setSelectedPendingKey(key);
+    setTakeoverMode("open");
+  }, [pendingReminderInputs]);
+  const advanceAfterPendingResolution = useCallback((resolvedInteractionId: string) => {
+    const resolvedKey = `interaction:${resolvedInteractionId}`;
+    const currentIndex = pendingReminderInputs.findIndex((input) => input.key === resolvedKey);
+    if (currentIndex === -1) return;
+    const remaining = pendingReminderInputs.filter((input) => input.key !== resolvedKey);
+    if (remaining.length === 0) return;
+    const nextInput = remaining[Math.min(currentIndex, remaining.length - 1)]!;
+    inputSelectionVersionRef.current += 1;
+    setSelectedPendingKey(nextInput.key);
+    setTakeoverMode("open");
+  }, [pendingReminderInputs]);
+  const handleTakeoverAcceptInteraction = useMemo(() => {
+    if (!onAcceptInteraction) return undefined;
+    return async (...args: Parameters<NonNullable<typeof onAcceptInteraction>>) => {
+      await onAcceptInteraction(...args);
+      advanceAfterPendingResolution(args[0].id);
+    };
+  }, [onAcceptInteraction, advanceAfterPendingResolution]);
+  const handleTakeoverRejectInteraction = useMemo(() => {
+    if (!onRejectInteraction) return undefined;
+    return async (...args: Parameters<NonNullable<typeof onRejectInteraction>>) => {
+      await onRejectInteraction(...args);
+      advanceAfterPendingResolution(args[0].id);
+    };
+  }, [onRejectInteraction, advanceAfterPendingResolution]);
   const skipPendingInput = useCallback(
     async (input: PendingComposerInput) => {
       inputSelectionVersionRef.current += 1;
@@ -3362,8 +3405,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           agentMap={agentMap}
           currentUserId={currentUserId}
           userLabelMap={userLabelMap}
-          onAcceptInteraction={onAcceptInteraction}
-          onRejectInteraction={onRejectInteraction}
+          onAcceptInteraction={handleTakeoverAcceptInteraction}
+          onRejectInteraction={handleTakeoverRejectInteraction}
           onSubmitInteractionAnswers={onSubmitInteractionAnswers}
           onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
           onSubmitInteractionDecision={onSubmitInteractionDecision}
@@ -3388,6 +3431,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             selectedPendingInput.interaction.kind === "request_confirmation" &&
             Boolean(selectedPendingInput.interaction.payload.toolAction),
           pendingCount: Math.max(1, pendingReminderInputs.length),
+          pendingIndex: selectedPendingReminderIndex >= 0 ? selectedPendingReminderIndex : undefined,
+          pendingItems:
+            pendingReminderInputs.length > 1 && selectedPendingReminderIndex >= 0
+              ? pendingReminderInputs.map((input) => ({
+                  id: input.key,
+                  label: input.label,
+                  active: input.key === selectedPendingInput.key,
+                }))
+              : undefined,
           content: takeoverContent,
           onDismiss: () => {
             inputSelectionVersionRef.current += 1;
@@ -3411,7 +3463,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             })();
           },
           onSkip: () => skipPendingInput(selectedPendingInput),
+          onShowPrevious: showPreviousPendingInput,
           onShowNext: showNextPendingInput,
+          onSelectPending: selectPendingInput,
           inlineSkip: isQuestion || (
             selectedPendingInput.kind === "durable" &&
             selectedPendingInput.interaction.kind === "request_item_verdicts"
