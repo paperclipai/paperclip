@@ -597,6 +597,10 @@ const heartbeatRunIssueControlColumns = {
   status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode,
   runtimeModeResolvedAt: heartbeatRuns.runtimeModeResolvedAt,
   startedAt: heartbeatRuns.startedAt, createdAt: heartbeatRuns.createdAt,
+  // Issue bindings, so issue-control readers can tell a run that works the
+  // issue from a create-latch holder bound to a different issue (THI-5037).
+  issueId: heartbeatRuns.issueId,
+  nativeIssueId: heartbeatRuns.nativeIssueId,
   contextSnapshot: sql<Record<string, unknown> | null>`case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
     then jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId')
       || case when ${heartbeatRuns.contextSnapshot} ? 'firstTurnQueuedInput'
