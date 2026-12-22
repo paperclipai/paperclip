@@ -23,6 +23,7 @@ import { redactSensitiveText, REDACTED_EVENT_VALUE } from "../redaction.js";
 import { readNativeModelRejectionDiagnostic, readNativeTurnFailureDiagnostic } from "./native-runtime/native-provider-failure.js";
 import { readRemoteRunnerRecoveryDiagnostic, readRemoteRunnerRecoveryError } from "./native-runtime/remote-runner-recovery-diagnostics.js";
 import { readNativeSupervisorBusyError } from "./native-runtime/native-supervisor-busy-diagnostics.js";
+import { readPluginTaskCheckpointStatus, readUnconfirmedPluginCheckpointStatus } from "./plugin-checkpoint-status-diagnostics.js";
 import { readNativeStagedAttachmentError } from "./native-runtime/native-staged-attachment-diagnostics.js";
 import { readNativeHarnessRestoreError } from "./native-runtime/native-harness-restore-diagnostics.js";
 import { MANAGED_GIT_WORKTREE_REASON_CODES, PERSISTED_WORKSPACE_SOURCE_REASON_CODES, readManagedGitInspectionDiagnostic } from "./workspace-validation-diagnostics.js";
@@ -290,6 +291,15 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     if (remoteRunnerRecovery.runnerSettled !== undefined) execution.remoteRunnerSettled = remoteRunnerRecovery.runnerSettled;
     const relaunchRefusals = readRemoteRunnerRecoveryDiagnostic(remoteRunnerRecovery)?.freshRelaunchRefusedBy;
     if (relaunchRefusals) execution.remoteRunnerFreshRelaunchRefusedBy = relaunchRefusals.join(",");
+  }
+  // An exact resume refused as checkpoint_status_unconfirmed: which part of
+  // the predecessor's status attestation was missing.
+  const checkpointStatus = readUnconfirmedPluginCheckpointStatus(options.error) ??
+    readPluginTaskCheckpointStatus(read(result, "pluginTaskCheckpointStatus"));
+  if (checkpointStatus) {
+    execution.pluginCheckpointExecutionStopped = checkpointStatus.executionStopped;
+    execution.pluginCheckpointSessionStateAvailable = checkpointStatus.sessionStateAvailable ?? "unreported";
+    execution.pluginCheckpointPhase = checkpointStatus.phase ?? "not_status";
   }
   const supervisorBusy = readNativeSupervisorBusyError(options.error);
   if (supervisorBusy) {
