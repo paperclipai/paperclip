@@ -5258,6 +5258,69 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
     expect(body()).not.toContain("Second action body");
   });
 
+  it("disambiguates pending batch queue pills and timeline rows when multiple tool-action approvals share the same tool name", async () => {
+    const { pendingToolActionWriteInteraction } = await import("@/fixtures/issueThreadInteractionFixtures");
+    const makePlainReply = (id: string, previewMarkdown: string, createdAt: string): IssueThreadInteraction => ({
+      ...pendingToolActionWriteInteraction,
+      id,
+      title: "Approve tool action",
+      createdAt: new Date(createdAt),
+      updatedAt: new Date(createdAt),
+      payload: {
+        ...pendingToolActionWriteInteraction.payload,
+        toolAction: {
+          ...pendingToolActionWriteInteraction.payload.toolAction!,
+          actionRequestId: `req-${id}`,
+          invocationId: `inv-${id}`,
+          appDisplayName: "Plain",
+          toolDisplayName: "replyToThread",
+          risk: "destructive",
+          previewMarkdown,
+        },
+      },
+    });
+    const joshua = makePlainReply(
+      "plain-1",
+      "replyToThread. This can permanently change or remove data.\n\n**Markdown Content:**\n\nHi Joshua,\n\nSorry you ran into this bug — we merged #26155.",
+      "2026-08-23T10:03:00Z",
+    );
+    const michael = makePlainReply(
+      "plain-2",
+      "replyToThread. This can permanently change or remove data.\n\n**Markdown Content:**\n\nHi Michael,\n\nWe fixed the Agent API Keys UI in #26261.",
+      "2026-08-23T10:02:00Z",
+    );
+    const kareem = makePlainReply(
+      "plain-3",
+      "replyToThread. This can permanently change or remove data. · **Subject:** Re: Hermes Gateway\n\n**Markdown Content:**\n\nHi Kareem,\n\nThanks for reporting this.",
+      "2026-08-23T10:01:00Z",
+    );
+
+    render(
+      <TaskChatThread
+        {...props}
+        comments={[]}
+        interactions={[joshua, michael, kareem]}
+        onAcceptInteraction={vi.fn()}
+        onRejectInteraction={vi.fn()}
+      />,
+    );
+
+    const queue = takeover()?.querySelector('[data-testid="task-chat-composer-pending-queue"]');
+    expect(queue).not.toBeNull();
+    const queueButtons = Array.from(queue!.querySelectorAll("button")).map((btn) => btn.textContent ?? "");
+    expect(queueButtons).toHaveLength(3);
+    expect(new Set(queueButtons).size).toBe(3);
+    expect(queueButtons[0]).toContain("Hi Joshua");
+    expect(queueButtons[1]).toContain("Hi Michael");
+    expect(queueButtons[2]).toContain("Re: Hermes Gateway");
+
+    const timelineRows = Array.from(container.querySelectorAll('[data-testid="task-chat-tool-review"]')).map(
+      (el) => el.textContent ?? "",
+    );
+    expect(timelineRows.some((text) => text.includes("Hi Joshua"))).toBe(true);
+    expect(timelineRows.some((text) => text.includes("Hi Michael"))).toBe(true);
+  });
+
   it.each(["request_confirmation", "request_checkbox_confirmation", "request_item_verdicts", "suggest_tasks"] as const)("keeps dismissed %s in the feed through reload", async kind => {
     const fixtures = await import("@/fixtures/issueThreadInteractionFixtures");
     const source = {

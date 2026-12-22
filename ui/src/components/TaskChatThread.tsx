@@ -153,6 +153,7 @@ import {
   shouldHideInteractionCard,
 } from "@/lib/issue-thread-interactions";
 import { isOnboardingWelcomeChoice, isOverviewVerificationPlaceholder } from "@/lib/onboarding-chat";
+import { markdownToPlainText } from "@/lib/markdown-plain-text";
 import { TaskChatBubbleActions } from "@/components/task-chat/TaskChatBubbleActions";
 import type {
   FeedbackVoteValue,
@@ -545,7 +546,38 @@ function durableInputLabel(
   return interaction.title ?? "Confirmation";
 }
 
-function pendingQueueItemLabel(input: PendingComposerInput): string {
+export function extractToolActionPreviewSnippet(previewMarkdown: string, toolDisplayName: string): string | null {
+  const paragraphs = previewMarkdown
+    .split(/\n\s*\n/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (paragraphs.length === 0) return null;
+  const first = paragraphs[0]!;
+  const metaIndex = first.indexOf(" · ");
+  if (metaIndex >= 0) {
+    const metaPlain = markdownToPlainText(first.slice(metaIndex + 3)).replace(/\s+/g, " ").trim();
+    if (metaPlain) return metaPlain.length > 44 ? `${metaPlain.slice(0, 43).trimEnd()}…` : metaPlain;
+  }
+  const bodyParts = paragraphs
+    .slice(1)
+    .filter((part) => !/^\*\*[^*\n]+:\*\*$/.test(part));
+  if (bodyParts.length > 0) {
+    const bodyPlain = markdownToPlainText(bodyParts.join(" ")).replace(/\s+/g, " ").trim();
+    if (bodyPlain) return bodyPlain.length > 44 ? `${bodyPlain.slice(0, 43).trimEnd()}…` : bodyPlain;
+  }
+  const firstPlain = markdownToPlainText(first).replace(/\s+/g, " ").trim();
+  const normalizedName = toolDisplayName.trim();
+  if (
+    firstPlain &&
+    firstPlain !== normalizedName &&
+    firstPlain !== `${normalizedName}. This can permanently change or remove data.`
+  ) {
+    return firstPlain.length > 44 ? `${firstPlain.slice(0, 43).trimEnd()}…` : firstPlain;
+  }
+  return null;
+}
+
+function pendingQueueItemBaseLabel(input: PendingComposerInput): string {
   if (
     input.kind === "durable" &&
     input.interaction.kind === "request_confirmation" &&
@@ -561,6 +593,28 @@ function pendingQueueItemLabel(input: PendingComposerInput): string {
     return toolDisplayName || appDisplayName || "Approve tool action";
   }
   return input.label;
+}
+
+function buildPendingQueueItemLabels(inputs: readonly PendingComposerInput[]): string[] {
+  const baseLabels = inputs.map(pendingQueueItemBaseLabel);
+  const counts = new Map<string, number>();
+  for (const label of baseLabels) {
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  return inputs.map((input, index) => {
+    const base = baseLabels[index]!;
+    if ((counts.get(base) ?? 0) <= 1) return base;
+    if (
+      input.kind === "durable" &&
+      input.interaction.kind === "request_confirmation" &&
+      input.interaction.payload.toolAction
+    ) {
+      const { previewMarkdown, toolDisplayName } = input.interaction.payload.toolAction;
+      const snippet = extractToolActionPreviewSnippet(previewMarkdown, toolDisplayName);
+      if (snippet) return `${base} — ${snippet}`;
+    }
+    return base;
+  });
 }
 
 /**
@@ -3461,11 +3515,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           pendingIndex: selectedPendingReminderIndex >= 0 ? selectedPendingReminderIndex : undefined,
           pendingItems:
             pendingReminderInputs.length > 1 && selectedPendingReminderIndex >= 0
-              ? pendingReminderInputs.map((input) => ({
-                  id: input.key,
-                  label: pendingQueueItemLabel(input),
-                  active: input.key === selectedPendingInput.key,
-                }))
+              ? (() => {
+                  const labels = buildPendingQueueItemLabels(pendingReminderInputs);
+                  return pendingReminderInputs.map((input, idx) => ({
+                    id: input.key,
+                    label: labels[idx]!,
+                    active: input.key === selectedPendingInput.key,
+                  }));
+                })()
               : undefined,
           content: takeoverContent,
           onDismiss: () => {
