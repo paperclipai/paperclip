@@ -7668,10 +7668,10 @@ async function rollBackUnconnectedContinuationRotation(input: {
     diskEpoch = latestArchivedEpoch(root, prior => prior.runId !== expectedIdentity.runId
       && ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId"].every(key => prior[key] === expectedIdentity[key as keyof typeof expectedIdentity]),
     { requireRunnerState: localTarget });
-    const retiredPriorRunIds = !diskEpoch && replacementBootstrap
-      ? retiredPriorArchiveRunIds(root, execution)
-      : new Set<string>();
-    retiredPriorArchive = retiredPriorRunIds.size > 0;
+    const retiredPriorIdentities = !diskEpoch && replacementBootstrap
+      ? retiredPriorArchiveIdentities(root, execution)
+      : new Map<string, RunnerdDurableIdentity[]>();
+    retiredPriorArchive = retiredPriorIdentities.size > 0;
     if (retiredPriorArchive) {
       const pluginReceiptPath = resolve(root, "plugin-runner-state.json");
       const pluginReceiptStats = lstatSync(pluginReceiptPath, { throwIfNoEntry: false });
@@ -7680,11 +7680,14 @@ async function rollBackUnconnectedContinuationRotation(input: {
         const pluginState = record(JSON.parse(
           readBoundedNativeFile(pluginReceiptPath, NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8"),
         ));
+        const matchingArchived = typeof pluginState.runId === "string"
+          ? retiredPriorIdentities.get(pluginState.runId) ?? []
+          : [];
         if (pluginState.schema !== RUNNERD_STATE_SCHEMA
           || pluginState.lifecycle !== "suspended"
           || !durableIdentityMatchesSession(pluginState, execution)
-          || typeof pluginState.runId !== "string"
-          || !retiredPriorRunIds.has(pluginState.runId)) {
+          || !matchingArchived.some(archived =>
+            ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId"].every(key => pluginState[key] === archived[key]))) {
           return false;
         }
         retiredPriorPluginReceipt = true;
@@ -9718,31 +9721,33 @@ function hasRetiredSessionContinuityBreak(
   return hasRetiredPriorRunArchive(root, execution);
 }
 
-/** Returns archived prior run ids in `continuity-breaks/` for this session. */
-function retiredPriorArchiveRunIds(root: string, execution: NativeExecutionInput): Set<string> {
-  const runIds = new Set<string>();
+/** Returns archived prior identities in `continuity-breaks/` for this session, keyed by runId. */
+function retiredPriorArchiveIdentities(root: string, execution: NativeExecutionInput): Map<string, RunnerdDurableIdentity[]> {
+  const byRunId = new Map<string, RunnerdDurableIdentity[]>();
   const archiveRoot = resolve(root, "continuity-breaks");
-  if (!isSafeNativeStateDirectory(archiveRoot)) return runIds;
+  if (!isSafeNativeStateDirectory(archiveRoot)) return byRunId;
   let archiveEntries: string[];
   try {
     archiveEntries = readdirSync(archiveRoot);
   } catch {
-    return runIds;
+    return byRunId;
   }
   for (const entry of archiveEntries) {
     const archiveDir = resolve(archiveRoot, entry);
     if (!isSafeNativeStateDirectory(archiveDir)) continue;
     const identity = readRunnerdDurableIdentity(archiveDir) ?? readRunnerdDurableIdentity(archiveDir, true);
     if (identity && durableIdentityMatchesSession(identity, execution) && identity.runId !== execution.binding.runId) {
-      runIds.add(identity.runId);
+      const list = byRunId.get(identity.runId);
+      if (list) list.push(identity);
+      else byRunId.set(identity.runId, [identity]);
     }
   }
-  return runIds;
+  return byRunId;
 }
 
 /** True when `continuity-breaks/` archives a retired prior run of this session. */
 function hasRetiredPriorRunArchive(root: string, execution: NativeExecutionInput): boolean {
-  return retiredPriorArchiveRunIds(root, execution).size > 0;
+  return retiredPriorArchiveIdentities(root, execution).size > 0;
 }
 
 /**
@@ -9865,16 +9870,17 @@ async function restoreWarmRunnerdController(input: {
     return;
   }
   // Preserve an unconnected same-run continuation or replacement-bootstrap root
-  // until rollBackUnconnectedContinuationRotation rolls it back; ordinary
-  // same-run retries must still proceed to restoreDurableHarnessForExecution.
-  if (readUnconnectedSameRunContinuationControl(root, input.execution)) {
-    return;
-  }
-  if (!retiredContinuityBreak) {
+  // until rollBackUnconnectedContinuationRotation rolls it back. Only skip the
+  // harness download when retiring an unconnected replacement bootstrap; for
+  // [] / [run.attach] continuation rollbacks and connected same-run warm
+  // retries, download the durable harness backup first and then return before
+  // predecessor controller projections can overwrite current-run state.
+  const unconnected = readUnconnectedSameRunContinuationControl(root, input.execution);
+  if (!retiredContinuityBreak && !unconnected?.replacementBootstrap) {
     await restoreDurableHarnessForExecution(input.db, input.execution, root);
   }
   const identity = readRunnerdDurableIdentity(root);
-  if (identity?.runId === input.execution.binding.runId) {
+  if (unconnected || identity?.runId === input.execution.binding.runId) {
     return;
   }
   const reference = identity ?? readRunnerdDurableIdentity(root, true);

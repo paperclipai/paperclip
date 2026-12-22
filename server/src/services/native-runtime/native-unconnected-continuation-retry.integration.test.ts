@@ -928,6 +928,7 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
         }),
       ).resolves.toMatchObject({ priorOwnerRetired: true });
       expect(existsSync(join(f.root, "control-plane"))).toBe(false);
+      expect(existsSync(join(f.root, "plugin-runner-state.json"))).toBe(false);
       expect(existsSync(join(f.root, "continuity-breaks"))).toBe(true);
       const quarantines = await readdir(join(f.root, ".."));
       expect(quarantines.some((name) => name.startsWith("quarantine"))).toBe(false);
@@ -978,6 +979,7 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
     "execution_input_mismatch",
     "plugin_receipt_active",
     "plugin_receipt_unknown_run",
+    "plugin_receipt_identity_mismatch",
   ] as const)(
     "fails closed with authority_indeterminate on replacement-bootstrap retry when safety invariant fails (%s)",
     async (mode) => {
@@ -1023,12 +1025,20 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
         );
       }
 
-      if (mode === "plugin_receipt_active" || mode === "plugin_receipt_unknown_run") {
+      if (
+        mode === "plugin_receipt_active"
+        || mode === "plugin_receipt_unknown_run"
+        || mode === "plugin_receipt_identity_mismatch"
+      ) {
+        const receiptIdentity = f.identityFor(mode === "plugin_receipt_unknown_run" ? randomUUID() : f.priorRunId);
+        if (mode === "plugin_receipt_identity_mismatch") {
+          receiptIdentity.environmentLeaseId = `foreign-lease-${randomUUID()}`;
+        }
         await writeFile(
           join(f.root, "plugin-runner-state.json"),
           JSON.stringify({
             schema: "paperclip.runner.durable.state.v1",
-            ...f.identityFor(mode === "plugin_receipt_unknown_run" ? randomUUID() : f.priorRunId),
+            ...receiptIdentity,
             lifecycle: mode === "plugin_receipt_active" ? "ready" : "suspended",
           }),
           { mode: 0o600 },
@@ -1121,5 +1131,63 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
     expect(harnessDownloadSpy).toHaveBeenCalledOnce();
     const quarantines = await readdir(join(f.root, ".."));
     expect(quarantines.some((name) => name.startsWith("quarantine"))).toBe(true);
+  });
+
+  it("downloads durable harness backup during warm pending_run_attach continuation retry before rollback", async () => {
+    const f = await setupContinuationRetry({
+      target: "remote_sandbox",
+      shape: "pending_run_attach",
+      lifecycleMode: "warm",
+    });
+    const backupDir = join(f.root, "failover-backups");
+    await rm(backupDir, { recursive: true, force: true });
+    vi.spyOn(harnessStorage, "durableNativeHarnessStorage").mockReturnValue({ provider: "s3" } as never);
+    const harnessDownloadSpy = vi
+      .spyOn(harnessStorage, "restoreDurableNativeHarnessBackup")
+      .mockImplementation(async (request) => {
+        const currentDir = join(request.backupRoot, "current");
+        for (const directory of resolveNativeHarnessPersistenceProfile(f.currentExec).directories) {
+          await mkdir(join(currentDir, directory.name), { recursive: true, mode: 0o700 });
+        }
+        await writeFile(
+          join(currentDir, "runner/runner-state.json"),
+          JSON.stringify({ schema: "paperclip.runner.durable.state.v1", ...f.identityFor(f.priorRunId), lifecycle: "suspended" }),
+          { mode: 0o600 },
+        );
+        await writeFile(
+          join(currentDir, "runner/codex-provider-state.json"),
+          JSON.stringify({
+            schema: "paperclip.runner.codex-provider-state.v1",
+            lifecycle: "prepared",
+            threadId: "provider-thread",
+            providerSessionId: "provider-thread",
+            activeProviderTurnId: null,
+            config: { provider: "codex", driver: "codex_app_server" },
+          }),
+          { mode: 0o600 },
+        );
+        await writeFile(
+          join(currentDir, "manifest.json"),
+          JSON.stringify(
+            buildNativeHarnessBackupManifest({
+              backupRoot: currentDir,
+              execution: f.currentExec,
+              runnerInstanceId: f.runnerInstanceId,
+              sourceProviderLeaseId: `sandbox-${f.leaseId}`,
+              providerSessionIdentity: {
+                providerSessionId: "provider-thread",
+                providerBackendSessionId: null,
+                providerSessionIdentity: null,
+              },
+            }),
+          ),
+          { mode: 0o600 },
+        );
+        return true;
+      });
+
+    await expect(f.migrate()).resolves.toMatchObject({ priorOwnerRetired: false });
+    expect(harnessDownloadSpy).toHaveBeenCalledOnce();
+    expect(await f.ownerOnDisk()).toBe(f.priorRunId);
   });
 });
