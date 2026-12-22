@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, plugins, projects, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -706,52 +706,62 @@ suite("retiredSourceAuthorizesNativeBackupRestore (embedded postgres)", () => {
       },
     }).where(eq(environmentLeases.id, seeded.leaseId));
 
-    let injectedSettlement = false;
-    const racingDb = new Proxy(db, {
-      get(target, prop, receiver) {
-        if (prop !== "update") return Reflect.get(target, prop, receiver);
-        return (table: unknown) => {
-          const builder = target.update(table as Parameters<typeof db.update>[0]);
-          if (table !== environmentLeases || injectedSettlement) return builder;
-          return {
-            set: (values: Parameters<typeof builder.set>[0]) => {
-              const setBuilder = builder.set(values);
-              return {
-                where: (condition: Parameters<typeof setBuilder.where>[0]) => {
-                  const whereBuilder = setBuilder.where(condition);
-                  return {
-                    returning: async (...args: Parameters<typeof whereBuilder.returning>) => {
-                      if (!injectedSettlement) {
-                        injectedSettlement = true;
-                        await environmentService(db).releaseLease(seeded.leaseId, "expired", {
-                          expectedPendingCleanupAttemptId: attemptId,
-                          cleanupStatus: "success",
-                          failureReason: "pending_cleanup_retry",
-                          remoteExecutionTermination: {
-                            schema: "paperclip.remote-termination.v1",
-                            companyId,
-                            runId: seeded.sourceRunId,
-                            leaseId: seeded.leaseId,
-                            provider: "daytona",
-                            providerLeaseId: seeded.sourceProviderLeaseId,
-                            state: "destroyed",
-                            confirmedAt: new Date().toISOString(),
-                          },
-                        });
-                      }
-                      return whereBuilder.returning(...args);
-                    },
-                  };
-                },
-              };
-            },
-          };
-        };
-      },
+    let locked!: () => void;
+    let release!: () => void;
+    const isLocked = new Promise<void>(resolve => { locked = resolve; });
+    const released = new Promise<void>(resolve => { release = resolve; });
+
+    // Hold the lease row uncommitted with the settled `expired` state so `authorize`'s
+    // initial SELECT still reads `pending_cleanup` under READ COMMITTED, then blocks
+    // at `supersedeIdleWarmSource`'s UPDATE until this transaction commits.
+    const setter = db.transaction(async tx => {
+      await tx.update(environmentLeases).set({
+        status: "expired",
+        cleanupStatus: "success",
+        failureReason: "pending_cleanup_retry",
+        releasedAt: new Date(),
+        lastUsedAt: new Date(),
+        updatedAt: new Date(),
+        metadata: {
+          ...base!.metadata,
+          pendingCleanupAttemptId: attemptId,
+          pendingCleanupInFlight: false,
+          pendingCleanupLeaseExpiresAtMs: 0,
+          remoteExecutionTermination: {
+            schema: "paperclip.remote-termination.v1",
+            companyId,
+            runId: seeded.sourceRunId,
+            leaseId: seeded.leaseId,
+            provider: "daytona",
+            providerLeaseId: seeded.sourceProviderLeaseId,
+            state: "destroyed",
+            confirmedAt: new Date().toISOString(),
+          },
+        },
+      }).where(eq(environmentLeases.id, seeded.leaseId));
+      locked();
+      await released;
     });
 
-    await expect(authorize(seeded, racingDb)).resolves.toBe(true);
-    expect(injectedSettlement).toBe(true);
+    await isLocked;
+    const authorizePromise = authorize(seeded);
+    try {
+      await expect.poll(async () => {
+        const [row] = await db.execute<{ waiting: number }>(sql`
+          select count(*)::int as waiting
+          from pg_stat_activity
+          where state = 'active'
+            and wait_event_type = 'Lock'
+            and query like '%environment_leases%'
+        `);
+        return Number(row?.waiting ?? 0) > 0;
+      }, { interval: 10, timeout: 5_000 }).toBe(true);
+    } finally {
+      release();
+    }
+
+    await setter;
+    await expect(authorizePromise).resolves.toBe(true);
   });
 
   it("refuses pending_cleanup backup restore when safety guards fail (non-reusable policy, active source run, pending export, restore hold, shutdown fence, malformed stop intent)", async () => {
