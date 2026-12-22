@@ -359,7 +359,9 @@ async function prepareHeartbeatExecutionConfigurationInner(
       changedFields: lookup.hit ? undefined : lookup.changedFields,
       detail: lookup.hit ? undefined : lookup.detail,
     }));
-    if (lookup.hit && lookup.snapshot.runScopedMentionedSkillKeys.length === 0) {
+    if (lookup.hit && lookup.snapshot.runScopedMentionedSkillKeys.length > 0) {
+      await speculation.dispose();
+    } else if (lookup.hit) {
       const cached = lookup.snapshot;
       const identityRedactor = createAgentIdentityRedactor();
       identityRedactor.values.push(...cached.identityRedactorValues);

@@ -228,11 +228,11 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
       ...(authorizedSkillIds.length ? [inUuidArray(companySkills.id, authorizedSkillIds)] : []),
     )!;
   }
-  async function condition(companyId: string) {
+  async function condition(companyId: string, options?: { includeRunGrants?: boolean }) {
     if (!canReadCompany(companyId)) return sql`false`;
     const [ids, authorizedSkillIds] = await Promise.all([
       visibleSourceIds(companyId),
-      runAuthorizedSkillIds(companyId),
+      options?.includeRunGrants === false ? Promise.resolve([] as string[]) : runAuthorizedSkillIds(companyId),
     ]);
     return skillConditionFromSourceIds(ids, authorizedSkillIds);
   }
