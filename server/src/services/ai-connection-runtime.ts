@@ -904,12 +904,13 @@ export async function prepareManagedAiRuntime(
         return await (antigravitySubscription
           ? withAccountHomeSecretMutationLock(undefined, input.companyId, cleanup) : cleanup());
       } catch (error) {
-        if (retainedCleanupScope && !homeRemoved) retainAiCredentialCleanup({ scope: retainedCleanupScope, home: providerHome, cleanup: () => cleanupRuntime(options) });
+        if (retainedCleanupScope && !homeRemoved) retainAiCredentialCleanup({ scope: retainedCleanupScope, home: providerHome, cleanup: options?.preservePluginLease ? cleanupPreservingPluginLease : cleanupRuntime });
         throw error;
       }
       })().finally(() => { cleanupRunning = undefined; });
       return cleanupRunning;
     };
+    const cleanupPreservingPluginLease = () => cleanupRuntime({ preservePluginLease: true });
     return {
       sessionIdentity,
       ...(retainedCleanupScope ? { retainedCleanupScope } : {}),
