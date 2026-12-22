@@ -9874,6 +9874,9 @@ async function restoreWarmRunnerdController(input: {
     await restoreDurableHarnessForExecution(input.db, input.execution, root);
   }
   const identity = readRunnerdDurableIdentity(root);
+  if (identity?.runId === input.execution.binding.runId) {
+    return;
+  }
   const reference = identity ?? readRunnerdDurableIdentity(root, true);
   if (!idleWarmNativeSessionOwnerRunId(input) && (!reference || !existsSync(nativeSessionCheckpointPath(input.execution)))) {
     if (await restoreNativeControllerProjections(input.db, input.execution, root, {

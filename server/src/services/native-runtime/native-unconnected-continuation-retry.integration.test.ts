@@ -1117,7 +1117,9 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
     vi.spyOn(harnessStorage, "durableNativeHarnessStorage").mockReturnValue({ provider: "s3" } as never);
     const harnessDownloadSpy = vi.spyOn(harnessStorage, "restoreDurableNativeHarnessBackup").mockResolvedValue(false);
 
-    await expect(f.migrate()).rejects.toThrow();
+    await expect(f.migrate()).rejects.toThrow(/runner_state_identity_mismatch: authority_indeterminate/);
     expect(harnessDownloadSpy).toHaveBeenCalledOnce();
+    const quarantines = await readdir(join(f.root, ".."));
+    expect(quarantines.some((name) => name.startsWith("quarantine"))).toBe(true);
   });
 });
