@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { assertPublicRemoteHttpEndpoint } from "../services/remote-http-endpoint-guard.js";
+import {
+  assertPublicRemoteHttpEndpoint,
+  guardOptionsForEndpoint,
+  parsePrivateNetworkAllowlist,
+  privateNetworkAllowlistFromEnv,
+} from "../services/remote-http-endpoint-guard.js";
 import { readRemoteConnectionFailure } from "../services/remote-connection-failure.js";
 
 function guardError(message: string, code: string) {
@@ -94,5 +99,50 @@ describe("remote HTTP endpoint guard", () => {
       {},
       guardError,
     )).rejects.toMatchObject({ code: "remote_http_private_endpoint" });
+  });
+
+  it("allows only the listed private host and port", async () => {
+    const options = { privateNetworkAllowlist: ["127.0.0.1:8000"] };
+    await expect(assertPublicRemoteHttpEndpoint(new URL("http://127.0.0.1:8000/mcp/"), options, guardError))
+      .resolves.toBeUndefined();
+    await expect(assertPublicRemoteHttpEndpoint(new URL("http://127.0.0.1:8001/mcp/"), options, guardError))
+      .rejects.toMatchObject({ code: "remote_http_private_endpoint" });
+    await expect(assertPublicRemoteHttpEndpoint(new URL("http://10.0.0.5:8000/mcp/"), options, guardError))
+      .rejects.toMatchObject({ code: "remote_http_private_endpoint" });
+  });
+
+  it("matches default ports, IPv6 literals and listed hostnames", async () => {
+    await expect(assertPublicRemoteHttpEndpoint(new URL("http://10.0.0.5/mcp"), {
+      privateNetworkAllowlist: ["10.0.0.5:80"],
+    }, guardError)).resolves.toBeUndefined();
+    await expect(assertPublicRemoteHttpEndpoint(new URL("http://[::1]:8000/mcp"), {
+      privateNetworkAllowlist: ["[::1]:8000"],
+    }, guardError)).resolves.toBeUndefined();
+    await expect(assertPublicRemoteHttpEndpoint(new URL("http://memory.internal:8000/mcp"), {
+      privateNetworkAllowlist: ["memory.internal:8000"],
+      lookup: async () => [{ address: "10.1.2.3", family: 4 }],
+    }, guardError)).resolves.toBeUndefined();
+    await expect(assertPublicRemoteHttpEndpoint(new URL("http://localhost:8000/mcp"), {
+      privateNetworkAllowlist: ["127.0.0.1:8000"],
+    }, guardError)).rejects.toMatchObject({ code: "remote_http_private_endpoint" });
+  });
+
+  it("keeps link-local addresses denied even when listed", async () => {
+    await expect(assertPublicRemoteHttpEndpoint(new URL("http://169.254.169.254/latest"), {
+      privateNetworkAllowlist: ["169.254.169.254:80"],
+    }, guardError)).rejects.toMatchObject({ code: "remote_http_private_endpoint" });
+  });
+
+  it("widens guard options only for a listed endpoint", () => {
+    const options = { privateNetworkAllowlist: ["127.0.0.1:8000"] };
+    expect(guardOptionsForEndpoint(new URL("http://127.0.0.1:8000/mcp"), options).allowPrivateNetwork).toBe(true);
+    expect(guardOptionsForEndpoint(new URL("http://127.0.0.1:9000/mcp"), options)).toBe(options);
+  });
+
+  it("parses the allowlist from the environment", () => {
+    expect(parsePrivateNetworkAllowlist(" 127.0.0.1:8000, ,Memory.Internal:443 ")).toEqual(["127.0.0.1:8000", "memory.internal:443"]);
+    expect(parsePrivateNetworkAllowlist(undefined)).toEqual([]);
+    expect(privateNetworkAllowlistFromEnv({ PAPERCLIP_PRIVATE_MCP_ALLOWED_HOSTS: "127.0.0.1:8000" })).toEqual(["127.0.0.1:8000"]);
+    expect(privateNetworkAllowlistFromEnv({})).toEqual([]);
   });
 });

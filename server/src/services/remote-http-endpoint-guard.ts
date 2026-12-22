@@ -10,9 +10,42 @@ export type RemoteHttpEndpointLookup = (hostname: string) => Promise<LookupResul
 
 export type RemoteHttpEndpointGuardOptions = {
   allowPrivateNetwork?: boolean;
+  privateNetworkAllowlist?: readonly string[];
   dnsTimeoutMs?: number;
   lookup?: RemoteHttpEndpointLookup;
 };
+
+export const PRIVATE_MCP_ALLOWED_HOSTS_ENV = "PAPERCLIP_PRIVATE_MCP_ALLOWED_HOSTS";
+
+export function parsePrivateNetworkAllowlist(value: string | null | undefined): string[] {
+  if (!value) return [];
+  return value
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter((entry) => entry.length > 0);
+}
+
+export function privateNetworkAllowlistFromEnv(env: NodeJS.ProcessEnv = process.env): string[] {
+  return parsePrivateNetworkAllowlist(env[PRIVATE_MCP_ALLOWED_HOSTS_ENV]);
+}
+
+function endpointAllowlistKey(endpoint: URL): string {
+  const hostname = endpoint.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const port = endpoint.port || (endpoint.protocol === "https:" ? "443" : "80");
+  return isIP(hostname) === 6 ? `[${hostname}]:${port}` : `${hostname}:${port}`;
+}
+
+export function privateNetworkAllowedFor(endpoint: URL, options: RemoteHttpEndpointGuardOptions): boolean {
+  if (options.allowPrivateNetwork) return true;
+  const allowlist = options.privateNetworkAllowlist;
+  if (!allowlist || allowlist.length === 0) return false;
+  return allowlist.includes(endpointAllowlistKey(endpoint));
+}
+
+export function guardOptionsForEndpoint<T extends RemoteHttpEndpointGuardOptions>(endpoint: URL, options: T): T {
+  if (options.allowPrivateNetwork || !privateNetworkAllowedFor(endpoint, options)) return options;
+  return { ...options, allowPrivateNetwork: true };
+}
 
 export type RemoteHttpEndpointErrorFactory = (message: string, code: string) => Error;
 
@@ -64,14 +97,15 @@ export async function resolveApprovedRemoteHttpAddresses(
   options: RemoteHttpEndpointGuardOptions,
   error: RemoteHttpEndpointErrorFactory,
 ): Promise<string[]> {
+  const allowPrivateNetwork = privateNetworkAllowedFor(endpoint, options);
   const hostname = endpoint.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (!options.allowPrivateNetwork && (hostname === "localhost" || hostname.endsWith(".localhost"))) {
+  if (!allowPrivateNetwork && (hostname === "localhost" || hostname.endsWith(".localhost"))) {
     throw error("Remote MCP connection URL cannot target private or reserved network addresses", "remote_http_private_endpoint");
   }
 
   const literalVersion = isIP(hostname);
   if (literalVersion !== 0) {
-    if (isAlwaysDeniedLinkLocalIp(hostname) || (!options.allowPrivateNetwork && isPrivateOrReservedIp(hostname))) {
+    if (isAlwaysDeniedLinkLocalIp(hostname) || (!allowPrivateNetwork && isPrivateOrReservedIp(hostname))) {
       throw error("Remote MCP connection URL cannot target private or reserved network addresses", "remote_http_private_endpoint");
     }
     return [hostname];
@@ -95,7 +129,7 @@ export async function resolveApprovedRemoteHttpAddresses(
   }
   if (results.some((result) =>
     isAlwaysDeniedLinkLocalIp(result.address)
-    || (!options.allowPrivateNetwork && isPrivateOrReservedIp(result.address)))) {
+    || (!allowPrivateNetwork && isPrivateOrReservedIp(result.address)))) {
     throw error("Remote MCP connection URL cannot resolve to private or reserved network addresses", "remote_http_private_endpoint");
   }
   return results.map((result) => result.address);
