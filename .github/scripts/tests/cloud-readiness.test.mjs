@@ -149,6 +149,41 @@ test("Cloud readiness wires verified-parent incremental scope only on master pus
     assert.equal(evalIf({}, { incremental_skip_tokens: encodeIncrementalSkipTokens({ ...planObj, headSha: "c".repeat(40) }, "c".repeat(40)) }), true, `${jobName} mismatched plan headSha fails closed`);
     assert.equal(evalIf({}, { runner_binaries_only: true }), false, `${jobName} runner_binaries_only skips`);
   }
+
+  // Cone-mode sparse-checkout in admission must accept only directory paths so git
+  // sparse-checkout set succeeds and still materializes root files (e.g. turbo.json).
+  const { execFileSync } = await import("node:child_process");
+  const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const sparseMatch = jobs.admission.match(/sparse-checkout: \|\n((?: {12}[^\n]+\n)+)/);
+  assert.ok(sparseMatch, "admission checkout must configure sparse-checkout");
+  const sparsePaths = sparseMatch[1].trim().split("\n").map(line => line.trim());
+  assert.deepEqual(sparsePaths, ["scripts", ".github"]);
+  const tempRepo = mkdtempSync(join(tmpdir(), "cloud-readiness-sparse-"));
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: tempRepo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: tempRepo });
+    execFileSync("git", ["config", "user.email", "test@paperclip.local"], { cwd: tempRepo });
+    execFileSync("git", ["config", "commit.gpgsign", "false"], { cwd: tempRepo });
+    mkdirSync(join(tempRepo, "scripts"), { recursive: true });
+    mkdirSync(join(tempRepo, ".github"), { recursive: true });
+    mkdirSync(join(tempRepo, "ui"), { recursive: true });
+    writeFileSync(join(tempRepo, "turbo.json"), "{}\n");
+    writeFileSync(join(tempRepo, "scripts/a.mjs"), "\n");
+    writeFileSync(join(tempRepo, ".github/a.yml"), "\n");
+    writeFileSync(join(tempRepo, "ui/App.tsx"), "\n");
+    execFileSync("git", ["add", "."], { cwd: tempRepo });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: tempRepo });
+    execFileSync("git", ["sparse-checkout", "init", "--cone"], { cwd: tempRepo });
+    execFileSync("git", ["sparse-checkout", "set", ...sparsePaths], { cwd: tempRepo });
+    assert.equal(existsSync(join(tempRepo, "turbo.json")), true, "cone mode must keep root turbo.json");
+    assert.equal(existsSync(join(tempRepo, "scripts/a.mjs")), true);
+    assert.equal(existsSync(join(tempRepo, ".github/a.yml")), true);
+    assert.equal(existsSync(join(tempRepo, "ui/App.tsx")), false);
+  } finally {
+    rmSync(tempRepo, { recursive: true, force: true });
+  }
 });
 
 test("standard image provenance and independent exact-source migrators remain available", () => {

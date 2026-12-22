@@ -28,7 +28,7 @@ test("the shared cache restores dependencies for candidates and saves only the e
   assert.match(runner, /cache-workspace-crates: false/);
   assert.match(runner, /cache-bin: false/);
   const saveIf = runner.match(/^\s*save-if: (.+)$/m)?.[1];
-  assert.equal(saveIf, "${{ matrix.lane == 'rust' && steps.lane_scope.outputs.run == 'true' && github.repository == 'paperclipai/paperclip' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha }}");
+  assert.equal(saveIf, "${{ matrix.lane == 'rust' && github.repository == 'paperclipai/paperclip' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha && steps.lane_scope.outputs.run == 'true' }}");
   const cacheStep = runner.split("      - name: Cache Runner Rust dependencies")[1].split("\n      - name:")[0];
   assert.equal(cacheStep.match(/^\s*if: (.+)$/m)?.[1], "${{ steps.lane_scope.outputs.run == 'true' }}");
   assert.doesNotMatch(runner, /cache-on-failure: true|cache-all-crates: true/);
