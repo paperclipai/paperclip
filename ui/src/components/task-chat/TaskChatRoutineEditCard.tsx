@@ -132,6 +132,7 @@ export function RoutineEditDiffCard({
     RestoredWebhookSecretMaterial[]
   >([]);
   const [copiedCredentialKey, setCopiedCredentialKey] = useState<string | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
   const [restoreError, setRestoreError] = useState<string | null>(null);
 
@@ -178,6 +179,7 @@ export function RoutineEditDiffCard({
   }, [isSuperseded, confirmingUndo]);
 
   const handleCopyCredential = async (key: string, value: string) => {
+    setCopyError(null);
     try {
       await copyTextToClipboard(value);
       setCopiedCredentialKey(key);
@@ -185,7 +187,7 @@ export function RoutineEditDiffCard({
         setCopiedCredentialKey((prev) => (prev === key ? null : prev));
       }, 2000);
     } catch (error) {
-      setRestoreError(describeError(error, { action: "copy the webhook credential" }).body);
+      setCopyError(describeError(error, { action: "copy the webhook credential" }).body);
     }
   };
 
@@ -465,11 +467,19 @@ export function RoutineEditDiffCard({
               size="sm"
               className="h-6 px-1.5 text-xs text-muted-foreground hover:text-foreground"
               aria-label="Dismiss webhook credentials"
-              onClick={() => setRestoredSecretMaterials([])}
+              onClick={() => {
+                setRestoredSecretMaterials([]);
+                setCopyError(null);
+              }}
             >
               <X className="size-3.5" aria-hidden="true" />
             </Button>
           </div>
+          {copyError ? (
+            <p className="text-destructive" role="alert">
+              {copyError}
+            </p>
+          ) : null}
           <div className="space-y-2">
             {restoredSecretMaterials.map((material) => {
               const urlKey = `url:${material.triggerId}`;

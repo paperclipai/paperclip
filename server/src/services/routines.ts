@@ -3060,7 +3060,13 @@ export function routineService(
         const fieldsMatch = routineCurrentFieldsMatch(locked, candidate);
         const folderChanged = patch.folderId !== undefined && locked.folderId !== candidate.folderId;
         if (locked.latestRevisionId && fieldsMatch && !scheduleChanged) {
-          if (!folderChanged) return locked;
+          if (!folderChanged) {
+            return {
+              ...locked,
+              previousRevisionId: locked.latestRevisionId,
+              previousRevisionNumber: locked.latestRevisionNumber,
+            };
+          }
           const [updated] = await txDb
             .update(routines)
             .set({
@@ -3071,7 +3077,11 @@ export function routineService(
             })
             .where(eq(routines.id, id))
             .returning();
-          return updated ?? locked;
+          return {
+            ...(updated ?? locked),
+            previousRevisionId: locked.latestRevisionId,
+            previousRevisionNumber: locked.latestRevisionNumber,
+          };
         }
 
         const nextSnapshot = await buildRoutineRevisionSnapshot(txDb, candidate);
