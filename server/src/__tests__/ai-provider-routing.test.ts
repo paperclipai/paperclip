@@ -316,14 +316,24 @@ describe("provider routing", () => {
     expect(hermes.hermesConfig).not.toContain("fixture-boundless-key");
 
     // Fixed-origin key verification on US and EU endpoints with redirects disabled.
-    const request = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ data: [] }), { status: 200 }));
+    const request = vi.fn<typeof fetch>().mockImplementation(() =>
+      Promise.resolve(new Response(JSON.stringify({ data: [] }), { status: 200 })),
+    );
     await validateAiApiKey("boundless", "sk-boundless-us", request, { region: "us" });
     await validateAiApiKey("boundless", "sk-boundless-eu", request, { region: "eu" });
     expect(request).toHaveBeenNthCalledWith(1, "https://api.inference.boundless.network/v1/models", expect.objectContaining({
       redirect: "error",
       headers: { Authorization: "Bearer sk-boundless-us" },
     }));
-    expect(request).toHaveBeenNthCalledWith(2, "https://api.eu.inference.boundless.network/v1/models", expect.objectContaining({
+    expect(request).toHaveBeenNthCalledWith(2, "https://api.inference.boundless.network/v1/credits", expect.objectContaining({
+      redirect: "error",
+      headers: { Authorization: "Bearer sk-boundless-us" },
+    }));
+    expect(request).toHaveBeenNthCalledWith(3, "https://api.eu.inference.boundless.network/v1/models", expect.objectContaining({
+      redirect: "error",
+      headers: { Authorization: "Bearer sk-boundless-eu" },
+    }));
+    expect(request).toHaveBeenNthCalledWith(4, "https://api.eu.inference.boundless.network/v1/credits", expect.objectContaining({
       redirect: "error",
       headers: { Authorization: "Bearer sk-boundless-eu" },
     }));
