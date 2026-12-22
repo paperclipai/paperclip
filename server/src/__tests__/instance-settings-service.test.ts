@@ -182,6 +182,7 @@ describe("instance settings service", () => {
       enableWorktreeRunExecution: false,
       enableInteractiveDecisionViews: false,
       enableCodeMode: false,
+      enableCreateLatchOwnership: true,
       worktreeRunExecutionActivatedAt: null,
       worktreeRunExecutionActivationInstanceId: null,
     });

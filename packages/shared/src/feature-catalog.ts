@@ -456,6 +456,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableCreateLatchOwnership: {
+    title: "Creator-latch ownership",
+    description:
+      "An agent run that creates a task holds the checkout lock from creation; the run's wake claim adopts the latch instead of failing with a checkout conflict. Stale-latch recovery still runs when the creating run is gone.",
+    tier: "managed",
+    cloudDefault: true,
+    selfHostedDefault: true,
+  },
   enableRunnerPreviewIngress: {
     title: "Runner Preview Ingress (Deprecated)",
     description:

@@ -309,6 +309,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableWorktreeRunExecution: parsed.data.enableWorktreeRunExecution ?? false,
       enableInteractiveDecisionViews: parsed.data.enableInteractiveDecisionViews ?? false,
       enableCodeMode: parsed.data.enableCodeMode ?? false,
+      enableCreateLatchOwnership: parsed.data.enableCreateLatchOwnership ?? true,
       worktreeRunExecutionActivatedAt: parsed.data.worktreeRunExecutionActivatedAt ?? null,
       worktreeRunExecutionActivationInstanceId:
         parsed.data.worktreeRunExecutionActivationInstanceId ?? null,
@@ -375,6 +376,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableMcpTasks: false,
     enableInteractiveDecisionViews: false,
     enableCodeMode: false,
+    enableCreateLatchOwnership: true,
     enableAntigravitySwarm: false,
     enableRunnerPreviewIngress: false,
     enableWorktreeRunExecution: false,
