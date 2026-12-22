@@ -49,14 +49,14 @@ For a routine text reply in the pairing operator's personal chat, Paperclip can
 verify the sender and the destination. The Bot puts the answer in the completion
 summary. Posting a separate comment can duplicate the reply. Other senders,
 attachments and externally directed actions retain their normal permission checks.
-In personal chat, **Check Grok Bot connection** can appear when a turn is still
-queued without a specific reason. A busy agent has its own queue status.
-In task or personal chat, **Waiting for Grok Bot** means Paperclip offered the
-assignment and Grok has yet to accept it. A prolonged pickup wait adds
-**View Grok Bot connection**, which opens Runtime. Refreshing the chat restores
-the wait from the saved offer. The status and link clear when Grok accepts it.
-**Stop** remains available during the wait. Check for an existing run before
-sending the same request again.
+In personal chat, **Check Grok Bot connection** opens Runtime when a turn stays
+queued without a specific reason. A queue behind other work shows a place in line.
+In task or personal chat, **Waiting for Grok Bot** without a place in line means
+Paperclip offered the assignment and Grok has yet to accept it. A prolonged
+pickup wait adds **View Grok Bot connection**, which also opens Runtime.
+Refreshing the chat restores the wait from the saved offer. The status and link
+clear when Grok accepts it. **Stop** remains available during the wait. Check for
+an existing run before sending the same request again.
 
 Assign ordinary tasks to the agent. Read its progress, answer its question cards,
 and review its documents and files in the task thread. The Bot can initiate a
