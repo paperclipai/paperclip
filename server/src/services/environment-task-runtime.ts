@@ -281,6 +281,9 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     throw new Error("Plugin-provided Runner execution identity mismatch");
   }
   let stoppedSourceCheckpoint = false;
+  // A retained predecessor session is read without a prior status round trip. Kept so a refused read can still
+  // ask the provider whether that session is gone (see the catch below).
+  let retainedSourceCheckpointLeaseId: string | undefined;
   if (runner && resumeFrom) {
     const inspectCheckpoint = operation.kind === "read_state";
     const candidates = await db.select({ id: environmentLeases.id, runId: environmentLeases.heartbeatRunId, metadata: environmentLeases.metadata }).from(environmentLeases).where(and(
@@ -337,6 +340,8 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
           runId: priorRunId, normalizedSessionId: runner.sessionId } })) {
         throw pluginTaskResumeRefused("resume_task_mismatch");
       }
+    } else if (inspectCheckpoint) {
+      retainedSourceCheckpointLeaseId = sources[0]!.id;
     }
     stoppedSourceCheckpoint = true;
   }
@@ -836,6 +841,13 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     return parsed;
   } catch (error) {
     if (error instanceof PluginTaskOwnershipPendingError) throw error;
+    // The provider refused to read a retained predecessor session, for example because the agent's computer moved
+    // and the session's records stayed with the old one. Only the provider's own status for that task can say the
+    // session is gone; a refusal alone never does. A timeout or lost worker leaves the read's outcome unknown.
+    if (retainedSourceCheckpointLeaseId && readPluginRpcErrorCodeName(error) === "worker_error") {
+      const unavailable = await confirmRetainedCheckpointUnavailable(db, workers, input.companyId, retainedSourceCheckpointLeaseId);
+      if (unavailable) throw unavailable;
+    }
     const diagnostic = operation.kind === "submit" && operation.resumeFrom ? readEnvironmentTaskErrorDiagnostic(error) : null;
     if (diagnostic) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
       message: "Plugin Runner source state unavailable",
@@ -870,6 +882,23 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
         ...(credentialWritebackDiagnostic ? { credentialWritebackDiagnostic } : {}),
       });
   }
+}
+
+/**
+ * Returns the confirmed-unavailable checkpoint refusal when the retained source task's provider status attests both
+ * `executionStopped: true` and `sessionStateAvailable: false`. Any other answer, or a failed status read, returns
+ * undefined so the caller keeps its original error and recovery stays fail-closed.
+ */
+async function confirmRetainedCheckpointUnavailable(db: Db, workers: Pick<PluginWorkerManager, "getWorker" | "call">,
+  companyId: string, sourceLeaseId: string): Promise<Error | undefined> {
+  try {
+    const status = await executeEnvironmentTask(db, workers, { companyId, leaseId: sourceLeaseId, operation: { kind: "status" } });
+    if (status.kind !== "status" || status.executionStopped !== true || status.sessionStateAvailable !== false) return undefined;
+  } catch {
+    return undefined;
+  }
+  logger.info({ companyId, sourceLeaseId }, "Plugin Runner retained checkpoint confirmed unavailable after a refused read");
+  return createUnconfirmedPluginCheckpointError({ executionStopped: true, sessionStateAvailable: false });
 }
 
 /** Failure leaves the dispatch marker and provider handle available to cleanup retries. */
