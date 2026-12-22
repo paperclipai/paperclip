@@ -913,6 +913,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   NATIVE_SANDBOX_DISK_FULL,
   "adapter_engine_unavailable",
   CLAUDE_CODE_VERSION_FAILURE,
+  "dot_remote_workspace_access_unavailable",
   "agent_not_invokable",
   "agent_not_found",
   "budget_blocked",
@@ -1000,7 +1001,8 @@ export function classifyAdapterFailureForRecovery(
   // An engine prerequisite cannot be repaired by asking the same unavailable
   // engine to retry. Use the existing configuration-blocker path.
   if (latestRun.errorCode === "adapter_engine_unavailable" || latestRun.errorCode === "provider_tool_definition_invalid"
-      || latestRun.errorCode === "native_provider_model_rejected" || latestRun.errorCode === CLAUDE_CODE_VERSION_FAILURE) {
+      || latestRun.errorCode === "native_provider_model_rejected" || latestRun.errorCode === CLAUDE_CODE_VERSION_FAILURE
+      || latestRun.errorCode === "dot_remote_workspace_access_unavailable") {
     return { kind: "configuration_incomplete" };
   }
   if (

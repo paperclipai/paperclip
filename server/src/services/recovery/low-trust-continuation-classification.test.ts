@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { continuesAutomatically } from "../continuation-cause.js";
+import { continuesAutomatically, isPersonOwnedFailureCode } from "../continuation-cause.js";
+import { isConfigurationIncompleteFailedRun } from "../../modules/wake-queue/domain/values.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../heartbeat/run-lifecycle.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
-import { classifyContinuationFailure } from "./service.js";
+import { classifyAdapterFailureForRecovery, classifyContinuationFailure } from "./service.js";
 import { buildStrandedRecoveryEscalationNotice } from "./stranded-notice.js";
 
 // Low-trust preflight denials are owner policy decisions: the same agent,
@@ -71,4 +72,19 @@ describe("low-trust preflight denial continuation", () => {
       });
     },
   );
+
+  it("treats dot_remote_workspace_access_unavailable as person-owned, configuration-incomplete, and non-retryable", () => {
+    const code = "dot_remote_workspace_access_unavailable";
+    expect(isPersonOwnedFailureCode(code)).toBe(true);
+    expect(continuesAutomatically(failedSetupRun(code) as never)).toBe(false);
+    expect(classifyContinuationFailure(failedSetupRun(code) as never)).toMatchObject({
+      kind: "non_retryable",
+      maxAttempts: 0,
+      errorCode: code,
+    });
+    expect(classifyAdapterFailureForRecovery({ errorCode: code, error: code, resultJson: null })).toEqual({
+      kind: "configuration_incomplete",
+    });
+    expect(isConfigurationIncompleteFailedRun({ errorCode: code })).toBe(true);
+  });
 });
