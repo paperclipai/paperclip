@@ -453,6 +453,7 @@ import {
 import {
   authorizationDeniedDetails,
   issueReadSqlCondition,
+  resolveBoardIssueReadShape,
   projectReadSqlCondition,
 } from "../services/authorization.js";
 import { stalledReviewDecisionService } from "../services/stalled-review-decisions.js";
@@ -3310,11 +3311,24 @@ function toCompactIssue(
   } as CompactIssue;
 }
 
-function compactIssueListEtag(issues: CompactIssue[]): string {
+function compactIssueListEtagFromJson(serializedJson: string): string {
   const hash = createHash("sha256")
-    .update(JSON.stringify(issues))
+    .update(serializedJson)
     .digest("base64url");
   return `"compact-issues:${hash}"`;
+}
+
+function serializeCompactIssueList(issues: CompactIssue[]): {
+  etag: string;
+  serializedBody: string;
+  bodyBytes: number;
+} {
+  const serializedBody = JSON.stringify(issues);
+  return {
+    etag: compactIssueListEtagFromJson(serializedBody),
+    serializedBody,
+    bodyBytes: Buffer.byteLength(serializedBody, "utf8"),
+  };
 }
 
 function requestMatchesEtag(
@@ -3354,6 +3368,8 @@ type IssueListPreparedResponse =
       kind: "compact";
       body: CompactIssue[];
       etag: string;
+      serializedBody?: string;
+      bodyBytes?: number;
       cacheControl: string;
       pagination?: IssueListPagination;
       serverTimingPhases?: IssueListPhaseDurations;
@@ -6043,19 +6059,20 @@ export function issueRoutes(
   async function readableIssueIds(req: Request, companyId: string, ids: string[]) {
     const uniqueIds = [...new Set(ids)];
     if (uniqueIds.length === 0) return new Set<string>();
-    const rows = await db
-      .select({
-        id: issueRows.id,
-        companyId: issueRows.companyId,
-        projectId: issueRows.projectId,
-        parentId: issueRows.parentId,
-        assigneeAgentId: issueRows.assigneeAgentId,
-        assigneeUserId: issueRows.assigneeUserId,
-        status: issueRows.status,
-      })
-      .from(issueRows)
-      .where(and(eq(issueRows.companyId, companyId), inArray(issueRows.id, uniqueIds)));
-    return new Set((await filterIssuesForActor(req, rows)).map((row) => row.id));
+    const decisions = await access.decideReads(
+      req.actor,
+      uniqueIds.map((issueId) => ({
+        type: "issue" as const,
+        companyId,
+        issueId,
+      })),
+      { requireExistingIssues: true },
+    );
+    const allowed = new Set<string>();
+    for (let index = 0; index < uniqueIds.length; index += 1) {
+      if (decisions[index]?.allowed) allowed.add(uniqueIds[index]!);
+    }
+    return allowed;
   }
 
   function lockedIssueStub(issue: Pick<IssueRelationIssueSummary, "id" | "identifier">): IssueLockedStub {
@@ -6119,9 +6136,14 @@ export function issueRoutes(
     blockedBy?: IssueRelationIssueSummary[];
     blocks?: IssueRelationIssueSummary[];
   }>(req: Request, companyId: string, rows: T[]): Promise<T[]> {
-    return redactIssueRelationEdgesRows(rows, (edgeIds) =>
-      readableIssueIds(req, companyId, edgeIds),
-    );
+    const knownReadableIds = new Set(rows.map((row) => row.id));
+    return redactIssueRelationEdgesRows(rows, async (edgeIds) => {
+      const unknownEdgeIds = edgeIds.filter((id) => !knownReadableIds.has(id));
+      if (unknownEdgeIds.length === 0) return knownReadableIds;
+      const resolved = await readableIssueIds(req, companyId, unknownEdgeIds);
+      for (const id of knownReadableIds) resolved.add(id);
+      return resolved;
+    });
   }
 
   async function assertIssueWriteInfluenceAllowed(
@@ -8840,12 +8862,16 @@ export function issueRoutes(
       navigation: Boolean(parsed.data.navigation),
       idCount: parsed.data.ids.length,
     });
-    const [readCondition, canReadCompanyScope] = await timing.time("access", () => Promise.all([
+    const [readCondition, boardShape, canReadCompanyScope] = await timing.time("access", () => Promise.all([
       issueReadSqlCondition(db, req.actor),
+      resolveBoardIssueReadShape(db, req.actor),
       actorCanReadCompanyScope(req, companyId),
     ]));
+    const readShape = boardShape && req.actor.type === "board" && req.actor.userId
+      ? { boardShape, userId: req.actor.userId }
+      : null;
     const rows = await timing.time("summaries", () =>
-      listIssueSummaries(db, companyId, parsed.data.ids, readCondition),
+      listIssueSummaries(db, companyId, parsed.data.ids, readCondition, readShape),
     );
     const visible = canReadCompanyScope
       ? rows
@@ -8862,6 +8888,7 @@ export function issueRoutes(
               visible.map((row) => row.id),
               readCondition,
               getActorInfo(req).actorId,
+              readShape,
             ),
           )
         : Promise.resolve(null),
@@ -8874,7 +8901,7 @@ export function issueRoutes(
             else remaining.push(id);
           }
           if (remaining.length > 0) {
-            const authzRows = await listIssueReadAuthzRows(db, companyId, remaining, readCondition);
+            const authzRows = await listIssueReadAuthzRows(db, companyId, remaining, readCondition, readShape);
             const allowedRows = canReadCompanyScope
               ? authzRows
               : await filterIssuesForActor(req, authzRows);
@@ -9596,10 +9623,12 @@ export function issueRoutes(
       const body = result.map((issue) =>
         toCompactIssue(issue, { listProjection: "index" }),
       );
+      const serialized = options.skipEtag ? null : serializeCompactIssueList(body);
       return {
         kind: "compact",
         body,
-        etag: options.skipEtag ? "" : compactIssueListEtag(body),
+        etag: serialized?.etag ?? "",
+        ...(serialized ? { serializedBody: serialized.serializedBody, bodyBytes: serialized.bodyBytes } : {}),
         cacheControl: "private, must-revalidate",
         pagination,
         serverTimingPhases: timing?.phases(),
@@ -9640,10 +9669,12 @@ export function issueRoutes(
           ...(view === "rows" ? { listProjection: "rows" as const } : {}),
         }),
       );
+      const serialized = options.skipEtag ? null : serializeCompactIssueList(compactResult);
       return {
         kind: "compact",
         body: compactResult,
-        etag: options.skipEtag ? "" : compactIssueListEtag(compactResult),
+        etag: serialized?.etag ?? "",
+        ...(serialized ? { serializedBody: serialized.serializedBody, bodyBytes: serialized.bodyBytes } : {}),
         cacheControl: "private, must-revalidate",
         pagination,
         serverTimingPhases: timing?.phases(),
@@ -10210,7 +10241,7 @@ export function issueRoutes(
         cacheStatus: coordinated.cacheStatus,
         bodyBytes: etagMatched
           ? 0
-          : estimatedJsonBytes(coordinated.response.body),
+          : (coordinated.response.bodyBytes ?? estimatedJsonBytes(coordinated.response.body)),
         etagOutcome: etagMatched ? "not_modified" : "fresh",
         identicalInFlightCount: coordinated.identicalInFlightCount,
       });
@@ -10218,7 +10249,11 @@ export function issueRoutes(
         res.status(304).end();
         return;
       }
-      res.json(coordinated.response.body);
+      if (coordinated.response.serializedBody !== undefined) {
+        res.type("application/json").send(coordinated.response.serializedBody);
+      } else {
+        res.json(coordinated.response.body);
+      }
       return;
     }
 
