@@ -272,7 +272,7 @@ export type AcpxSemanticToolSession = Omit<RunnerToolBridgeOptions, "secret" | "
 
 export interface AcpxRetainedCleanupFailure {
   resource:
-    "credential" | "provider_lifetime" | "command" | "runtime" | "tool_bridge" | "skills";
+    "credential" | "provider_lifetime" | "command" | "runtime" | "tool_bridge" | "skills" | "sandbox";
   attempt: number;
   error: unknown;
 }
@@ -881,7 +881,7 @@ export class AcpxRuntimeHost {
       if (claudeSandboxRequired(options.agent, options.environment)) {
         admissionStage = "sandbox";
         const environment = options.environment ?? process.env;
-        command = withClaudeSandbox(command, await (dependencies.openClaudeSandbox ?? openClaudeSandbox)({
+        const openSandbox = () => (dependencies.openClaudeSandbox ?? openClaudeSandbox)({
           environment,
           readOnly: options.providerPolicy?.readOnly === true,
           workspacePath: binding.workspacePath,
@@ -898,6 +898,12 @@ export class AcpxRuntimeHost {
             options.runtimeContext?.instructions?.bundle?.rootPath,
             ...(options.runtimeContext?.skills ?? []).map((skill) => skill.bundle.rootPath),
           ],
+        });
+        // Cancelled startup does not wait for the sandbox check; a sandbox that opens late is closed.
+        command = withClaudeSandbox(command, await acquireAbortableAdmissionResource({
+          signal: options.signal, acquire: openSandbox,
+          resource: "sandbox", releaseLate: (late) => late.close(),
+          reportFailure: dependencies.reportRetainedCleanupFailure,
         }));
       }
       const admittedLifetime = credential;

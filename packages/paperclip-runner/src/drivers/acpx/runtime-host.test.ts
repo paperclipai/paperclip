@@ -2275,15 +2275,23 @@ describe("ACPX runtime host", () => {
     expect(host.isClosed()).toBe(true);
   });
 
-  it("closes a command lease that resolves after admission is aborted", async () => {
+  // The Claude sandbox case runs only where Claude is sandboxed.
+  it.each(["command", ...(process.platform === "linux" ? ["sandbox"] : [])])("closes a %s that resolves after admission is aborted", async (late) => {
     const fixture = await hostFixture();
-    const commandAdmission = deferred<VerifiedAcpxCommandLease>();
-    const commandAdmissionStarted = deferred<void>();
-    const lateCommandClose = vi.fn(async () => undefined);
-    const openCommand = vi.fn(() => {
-      commandAdmissionStarted.resolve(undefined);
-      return commandAdmission.promise;
-    });
+    const lateClose = vi.fn(async () => undefined);
+    // Stands in for the late command lease or the late sandbox.
+    const lateResource = {
+      spawn: (): never => { throw new Error("late command must not spawn"); },
+      launch: (): never => { throw new Error("late sandbox must not launch"); },
+      close: lateClose,
+    };
+    const lateAdmission = deferred<typeof lateResource>();
+    const admissionStarted = deferred<void>();
+    const openLate = () => {
+      admissionStarted.resolve(undefined);
+      return lateAdmission.promise;
+    };
+    const openCommand = vi.fn(() => late === "command" ? openLate() : Promise.resolve({ spawn: fixture.commandSpawn, close: fixture.commandClose }));
     const openRuntime = vi.fn(async () => runtimePort());
     const controller = trackedAdmissionController();
     const cancellation = new Error("command admission cancelled");
@@ -2315,23 +2323,19 @@ describe("ACPX runtime host", () => {
             return sandbox;
           },
           openRuntime,
+          openClaudeSandbox: openLate,
           retainAdmissionCleanup: trackAdmissionCleanup,
           reportRetainedCleanupFailure: vi.fn(),
         },
       ),
     );
-    await commandAdmissionStarted.promise;
+    await admissionStarted.promise;
 
     controller.abort(cancellation);
     await expect(opening).rejects.toBe(cancellation);
-    commandAdmission.resolve({
-      spawn: () => {
-        throw new Error("late command must not spawn");
-      },
-      close: lateCommandClose,
-    });
+    lateAdmission.resolve(lateResource);
 
-    await waitForAcpxOperation(() => expect(lateCommandClose).toHaveBeenCalledOnce());
+    await waitForAcpxOperation(() => expect(lateClose).toHaveBeenCalledOnce());
     expect(openRuntime).not.toHaveBeenCalled();
   }, ACPX_LONG_WAIT_TEST_TIMEOUT_MS);
 
