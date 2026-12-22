@@ -20613,8 +20613,6 @@ export async function createRunnerdBackend(input: {
   execution: NativeExecutionInput;
   preparedExecutionAdmission?: NativePreparedExecutionAdmission;
   runnerInstanceId: string;
-  /** True when runtime selection minted a brand-new native session with no prior run. */
-  brandNewNativeSession?: boolean;
   chatAttachmentReadScope?: NativeChatAttachmentReadScope;
   restartRecovery?: NativeRestartRecoveryClaim;
   recoveryPurpose?: "execution" | "stop_cleanup";

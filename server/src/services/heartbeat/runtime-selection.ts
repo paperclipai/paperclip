@@ -1176,17 +1176,10 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             ? "destroy"
             : undefined;
     onProviderResourceDisposition(providerResourceDispositionForRun);
-    // Overlap read-only skill staging with the commit barrier while preserving
-    // commit-barrier error precedence if both reject.
-    const [commitBarrierSettled, stagedSkillsSettled] = await Promise.allSettled([
-      awaitRuntimeSelectionCommitBarrier(),
-      measureRunPhase("runtime_selection.skill_assets", () => stageNativeRuntimeSkillAssets(db, {
-        companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: issueRef.id, execution: nativeExecution!,
-      })),
-    ]);
-    if (commitBarrierSettled.status === "rejected") throw commitBarrierSettled.reason;
-    if (stagedSkillsSettled.status === "rejected") throw stagedSkillsSettled.reason;
-    const stagedRuntimeSkills = stagedSkillsSettled.value;
+    await awaitRuntimeSelectionCommitBarrier();
+    const stagedRuntimeSkills = await measureRunPhase("runtime_selection.skill_assets", () => stageNativeRuntimeSkillAssets(db, {
+      companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: issueRef.id, execution: nativeExecution!,
+    }));
     await beforeNativeRuntimeSelection?.(run.id);
     let ownershipHeld = false;
     const nativeSelected = await retryTransientLockContention(() =>

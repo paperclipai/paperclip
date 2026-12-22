@@ -426,11 +426,15 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
     const contentKey = `${current.revision.id}:${entryPath}:${sha256(contentBuffer)}`;
     const cached = cachedInstructionBundles.get(cacheKey);
     const files = [{ path: entryPath, content: contentBuffer, mode: 0o444 }];
-    if (cached && cached.contentKey === contentKey && await localRuntimeAssetPresent(cached.bundle, entryPath)) {
-      await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, cached.bundle, files, {
-        maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
-      }).catch(() => undefined);
-      return { entryPath, bundle: cached.bundle };
+    if (cached && cached.contentKey === contentKey) {
+      const verified = await verifyCachedPublishedAsset(cached.bundle.digest, cached.bundle.manifestDigest);
+      if (verified) {
+        await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, verified.bundle, files, {
+          maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
+        }).catch(() => undefined);
+        return { entryPath, bundle: verified.bundle };
+      }
+      cachedInstructionBundles.delete(cacheKey);
     }
     const bundle = await materializeAsset(files);
     rememberInstructionBundle(cacheKey, { contentKey, entryPath, bundle });
@@ -458,11 +462,15 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
   const files = Object.entries(exported.files).map(([relativePath, content]) => ({ path: safeRelativePath(relativePath, "instruction path"), content: Buffer.from(content, "utf8"), mode: 0o444 }));
   const contentKey = `${entryPath}:${manifestFilesDigest(files.map((file) => ({ path: file.path, sha256: sha256(file.content), size: file.content.byteLength })))}`;
   const cached = cachedInstructionBundles.get(cacheKey);
-  if (cached && cached.contentKey === contentKey && await localRuntimeAssetPresent(cached.bundle, entryPath)) {
-    await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, cached.bundle, files, {
-      maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
-    }).catch(() => undefined);
-    return { entryPath, bundle: cached.bundle };
+  if (cached && cached.contentKey === contentKey) {
+    const verified = await verifyCachedPublishedAsset(cached.bundle.digest, cached.bundle.manifestDigest);
+    if (verified) {
+      await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, verified.bundle, files, {
+        maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
+      }).catch(() => undefined);
+      return { entryPath, bundle: verified.bundle };
+    }
+    cachedInstructionBundles.delete(cacheKey);
   }
   const bundle = await materializeAsset(files);
   rememberInstructionBundle(cacheKey, { contentKey, entryPath, bundle });

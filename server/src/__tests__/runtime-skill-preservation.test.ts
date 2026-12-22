@@ -636,6 +636,25 @@ describe("admitted unversioned runtime skill preservation", () => {
       expect(warmStaged!.receipt.assets[0]!.packageSnapshotId).toBe(firstStaged!.receipt.assets[0]!.packageSnapshotId);
       expect(warmGetSpy).not.toHaveBeenCalled();
       expect(after.waits - before.waits).toBe(1);
+
+      // Retried/recovered run with a saved receipt: reuses the preloaded package row instead of issuing a 3rd query.
+      await db.update(heartbeatRuns).set({
+        runnerProfileJson: { nativeRuntimeSkillPreservation: warmStaged!.receipt },
+      }).where(eq(heartbeatRuns.id, secondRunId));
+      const beforeRetry = meter.read();
+      const retryStaged = await stageNativeRuntimeSkillAssets(db, {
+        companyId: first.companyId,
+        agentId: first.agentId,
+        runId: secondRunId,
+        issueId: first.issueId,
+        execution: secondExecution,
+      }, storage);
+      const afterRetry = meter.read();
+      expect(retryStaged).not.toBeNull();
+      expect(retryStaged!.receipt.assets[0]!.packageSnapshotId).toBe(firstStaged!.receipt.assets[0]!.packageSnapshotId);
+      expect(afterRetry.waits - beforeRetry.waits).toBe(1);
+      expect(afterRetry.statements - beforeRetry.statements).toBe(2);
+      await db.update(heartbeatRuns).set({ runnerProfileJson: {} }).where(eq(heartbeatRuns.id, secondRunId));
     } finally {
       meter.uninstall();
       warmGetSpy.mockRestore();

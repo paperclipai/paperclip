@@ -295,12 +295,17 @@ export async function stageNativeRuntimeSkillAssets(db: Db, input: Admission & {
     runnerProfileJson: { ...source.runnerProfileJson, [RUNTIME_SKILL_PRESERVATION_KEY]: previous } });
   if (previous != null && !receipt) throw new Error("runtime_skill_preservation_receipt_invalid");
   if (receipt) {
-    const rowsById = await loadPreservedAssetPackageRows(
-      db,
-      input.companyId,
-      receipt.assets.map((asset) => asset.packageSnapshotId),
-    ).catch(() => new Map<string, NonNullable<PackageRow>>());
-    if (receipt.assets.some((asset) => !preservedAssetRowDurable(asset, rowsById.get(asset.packageSnapshotId)))) {
+    const missingIds = receipt.assets
+      .map((asset) => asset.packageSnapshotId)
+      .filter((id) => !preloadedCachedRows.has(id));
+    const missingRows = missingIds.length > 0
+      ? await loadPreservedAssetPackageRows(db, input.companyId, missingIds)
+          .catch(() => new Map<string, NonNullable<PackageRow>>())
+      : new Map<string, NonNullable<PackageRow>>();
+    if (receipt.assets.some((asset) => !preservedAssetRowDurable(
+      asset,
+      preloadedCachedRows.get(asset.packageSnapshotId) ?? missingRows.get(asset.packageSnapshotId),
+    ))) {
       throw new Error("runtime_skill_package_not_durable");
     }
   } else receipt = { schema: RUNTIME_SKILL_PRESERVATION_SCHEMA, inputDigest: admitted.inputDigest,
