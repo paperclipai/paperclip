@@ -443,17 +443,19 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
     const galleryMethod = galleryEntry
       ? connectionMethodForConnection(galleryEntry, connection)
       : null;
-    // A disabled plugin provides no app until it is enabled again; the connection itself is fine.
-    if (connection.transport === "plugin" && !galleryEntry)
-      throw unprocessable("This connector is not available. Its plugin is disabled or no longer provides it.", { code: "connector_unavailable" });
     // A plugin connection takes endpoints only from its settings and every other transport may take
     // them from the definition. Refuse when an upgraded plugin moved the method across that line, when
     // the method no longer signs in with OAuth, or when the connection was saved for a non-OAuth
     // version of it, whose settings the plugin may have fixed.
-    const pluginMethod = galleryMethod?.transport === "plugin";
-    if (pluginMethod !== (connection.transport === "plugin")
-      || (pluginMethod && (galleryMethod.auth !== "oauth" || connection.authKind !== "oauth")))
+    if (connection.transport === "plugin") {
+      // A disabled plugin provides no app until it is enabled again; the connection itself is fine.
+      if (!galleryEntry)
+        throw unprocessable("This connector is not available. Its plugin is disabled or no longer provides it.", { code: "connector_unavailable" });
+      if (galleryMethod?.transport !== "plugin" || galleryMethod.auth !== "oauth" || connection.authKind !== "oauth")
+        throw unprocessable("This connector changed how it connects. Remove this connection and add it again.", { code: "connection_method_transport_changed" });
+    } else if (galleryMethod?.transport === "plugin") {
       throw unprocessable("This connector changed how it connects. Remove this connection and add it again.", { code: "connection_method_transport_changed" });
+    }
     // Pinned endpoints describe the provider's console-registered OAuth app.
     // A method that also offers dynamic registration registers against the MCP
     // server's own authorization server (Linear: mcp.linear.app, not

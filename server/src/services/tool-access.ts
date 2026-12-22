@@ -2642,7 +2642,7 @@ export function toolAccessService(
       // Compared as the endpoint gate normalises them.
       const address = (value: unknown) => {
         const checked = checkOAuthEndpointUrl(value);
-        return checked.ok ? checked.url : typeof value === "string" ? value.trim() : value;
+        return checked.ok ? checked.url : value;
       };
       if (!input.settings || ["authorizationUrl", "tokenUrl"].some((key) => saved[key] !== undefined && address(input.settings![key]) === address(saved[key]))) {
         throw unprocessable("This connector now signs in with OAuth. Remove this connection and add it again to enter its sign-in addresses.",
