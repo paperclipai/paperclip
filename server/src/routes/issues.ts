@@ -37,7 +37,7 @@ import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryR
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { parseObject } from "../adapters/utils.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
-import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
+import { ISSUE_SUMMARIES_MAX_IDS, extractIssueReferenceMatches, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
 import {
   createChatBootstrapConcurrencyLimiter,
   readIssueChatBootstrapItems,
@@ -4165,14 +4165,17 @@ export function issueRoutes(
   >({
     shouldCache: (issue) => issue !== null,
   });
-  const memoizeIssueReadDecision = createRequestPromiseMemo<
-    Request,
-    Awaited<ReturnType<typeof decideIssueAccess>>
-  >();
 
   function getIssueById(req: Request, id: string) {
     if (req.method !== "GET") return svc.getById(id);
     return memoizeIssueRead(req, id, () => svc.getById(id));
+  }
+
+  async function getBaseIssueById(id: string) {
+    if (typeof svc.getBaseById === "function") {
+      return svc.getBaseById(id);
+    }
+    return svc.getById(id);
   }
 
   function getIssueReadAccessContext(req: Request, id: string) {
@@ -6355,7 +6358,7 @@ export function issueRoutes(
       );
     }
     if (issue.assigneeAgentId === null) {
-      return true;
+      return boundaryDecision;
     }
     if (issue.assigneeAgentId !== actorAgentId) {
       if (
@@ -6365,7 +6368,7 @@ export function issueRoutes(
           issue.assigneeAgentId,
         )
       ) {
-        return true;
+        return boundaryDecision;
       }
       if (issue.status === "in_progress") {
         // Run/checkout ownership stays assignee-scoped even though writes are
@@ -6401,10 +6404,10 @@ export function issueRoutes(
         });
         return false;
       }
-      return true;
+      return boundaryDecision;
     }
     if (issue.status !== "in_progress") {
-      return true;
+      return boundaryDecision;
     }
     const runId = requireAgentRunId(req, res);
     if (!runId) return false;
@@ -6432,7 +6435,7 @@ export function issueRoutes(
         },
       });
     }
-    return true;
+    return boundaryDecision;
   }
 
   async function assertFreshTaskWatchdogSourceMutation(
@@ -16138,7 +16141,7 @@ export function issueRoutes(
       const existing = await getAccessibleResource(
         req,
         res,
-        svc.getById(id),
+        getBaseIssueById(id),
         "Issue not found",
       );
       if (!existing) return;
@@ -16152,7 +16155,7 @@ export function issueRoutes(
         });
       }
       if (req.body.parentId) {
-        const parent = await svc.getById(req.body.parentId);
+        const parent = await getBaseIssueById(req.body.parentId);
         if (!parent || parent.companyId !== existing.companyId || !(await assertIssueReadAllowed(req, res, parent))) {
           if (!res.headersSent) res.status(404).json({ error: "Parent issue not found" });
           return;
@@ -16198,13 +16201,10 @@ export function issueRoutes(
       );
       if (!issueMutationAccess) return;
       if ((req.body.comment || req.body.summary) && !(await assertBoardCommentNotPaused(req, res, existing))) return;
-      const issueMutationAuthorizationReason =
-        req.actor.type === "agent"
-          ? issueWriteAuthorizationReason(
-              req,
-              await decideIssueAccess(req, existing, commentOnlyUpdate ? "issue:comment" : "issue:mutate"),
-            )
-          : issueWriteAuthorizationReason(req, true);
+      const issueMutationAuthorizationReason = issueWriteAuthorizationReason(
+        req,
+        issueMutationAccess,
+      );
 
       const actor = getActorInfo(req);
       const isClosed = isClosedIssueStatus(existing.status);
@@ -16391,7 +16391,7 @@ export function issueRoutes(
           .from(issueRows)
           .where(and(eq(issueRows.companyId, existing.companyId), eq(issueRows.parentId, existing.id)))
           .limit(1);
-        const currentParent = existingChild && existing.parentId ? await svc.getById(existing.parentId) : null;
+        const currentParent = existingChild && existing.parentId ? await getBaseIssueById(existing.parentId) : null;
         const parentPlan = planParentChange(
           existing,
           await loadRouteParentChain(existing.companyId, requestedParentId),
@@ -16408,7 +16408,7 @@ export function issueRoutes(
           parentPlan.parentId &&
           parentPlan.parentId !== requestedParentId
         ) {
-          const placedParent = await svc.getById(parentPlan.parentId);
+          const placedParent = await getBaseIssueById(parentPlan.parentId);
           if (!placedParent || !(await assertIssueWriteInfluenceAllowed(req, res, placedParent))) {
             if (!res.headersSent) res.status(404).json({ error: "Parent issue not found" });
             return;
@@ -17502,8 +17502,22 @@ export function issueRoutes(
         updateFields.status === "done";
       const shouldCollectTerminalIssueActions =
         updateFields.status === "done" || updateFields.status === "cancelled";
+      const minimalIssueUpdateResponse = prefersMinimalIssueUpdateResponse(req);
       const updateIssue = (tx?: Parameters<typeof svc.update>[2]) => {
         resolvedLockedOutputBlock = null;
+        const publications = shouldCollectCompletionPublication
+          ? postCommitActivityPublications
+          : undefined;
+        const actions = shouldCollectTerminalIssueActions
+          ? postCommitIssueActions
+          : undefined;
+        if (minimalIssueUpdateResponse && typeof svc.updateBase === "function") {
+          return svc.updateBase(id, issueUpdateData, {
+            dbOrTx: tx ?? db,
+            postCommitActivityPublications: publications,
+            postCommitActions: actions,
+          });
+        }
         if (tx) {
           if (shouldCollectCompletionPublication) {
             return svc.update(
@@ -17559,7 +17573,7 @@ export function issueRoutes(
       };
       const persistReviewTransitionActivity = async (
         tx: Parameters<typeof svc.update>[2],
-        updated: NonNullable<Awaited<ReturnType<typeof svc.update>>>,
+        updated: NonNullable<Awaited<ReturnType<typeof updateIssue>>>,
       ) => {
         if (!persistReviewActivityTransactionally) return;
         const changes = updated.changes ?? {};
@@ -17623,7 +17637,7 @@ export function issueRoutes(
           reopenedGeneration = reopenOutcome.generation;
         }
       }
-      let issue: Awaited<ReturnType<typeof svc.update>>;
+      let issue: Awaited<ReturnType<typeof updateIssue>>;
       // Clear the reopen-pending flag if this update leaves the issue terminal, so
       // the rebuilt worktree does not leak. The guard reads `issue` when the
       // response ends, so it also covers a null return and a thrown error. It clears
@@ -18333,9 +18347,14 @@ export function issueRoutes(
       let goalCommentSteered = false;
       let lostReviewPathRef: string | null = null;
       if (commentBody) {
+        const hasPatchCommentReferences = extractIssueReferenceMatches(commentBody).length > 0;
+        const shouldLoadPatchReferenceSummary =
+          hasPatchCommentReferences || !minimalIssueUpdateResponse;
         const commentReferenceSummaryBefore =
           updateReferenceSummaryAfter ??
-          (await issueReferencesSvc.listIssueReferenceSummary(issue.id));
+          (shouldLoadPatchReferenceSummary
+            ? await issueReferencesSvc.listIssueReferenceSummary(issue.id)
+            : { outbound: [], inbound: [] });
         const addCommentAndReceipt = async (tx: Db) => {
           const commentSchemaBlocksForCommit = resolveCommentSchemaBlocksForCommit();
           const saved = await svc.addComment(
@@ -18371,28 +18390,34 @@ export function issueRoutes(
         comment ??= actor.actorType === "user" && issue.assigneeAgentId && !["backlog", "done", "cancelled"].includes(issue.status)
           ? await db.transaction(tx => addCommentAndReceipt(tx as unknown as Db))
           : await addCommentAndReceipt(db);
+        if (!hasPatchCommentReferences) {
+          issueReferencesSvc.noteNewPlainComment?.(comment.id);
+        }
         await issueReferencesSvc.syncComment(comment.id);
         await externalObjectsSvc.syncCommentSafely(comment.id);
         goalCommentSteered = await steerAutomaticGoalComment(issue, actor, comment);
-        const commentReferenceSummaryAfter =
-          await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+        const commentReferenceSummaryAfter = hasPatchCommentReferences
+          ? await issueReferencesSvc.listIssueReferenceSummary(issue.id)
+          : commentReferenceSummaryBefore;
         const commentReferenceDiff =
           issueReferencesSvc.diffIssueReferenceSummary(
             commentReferenceSummaryBefore,
             commentReferenceSummaryAfter,
           );
-      const visibleCommentReferenceSummary = await redactIssueReferenceEdges(
-        req,
-        issue.companyId,
-        commentReferenceSummaryAfter,
-      );
-        issueResponse = {
-          ...issueResponse,
-        relatedWork: visibleCommentReferenceSummary,
-        referencedIssueIdentifiers: visibleCommentReferenceSummary.outbound.map(
-            (item) => item.issue.identifier ?? item.issue.id,
-          ),
-        };
+        if (shouldLoadPatchReferenceSummary) {
+          const visibleCommentReferenceSummary = await redactIssueReferenceEdges(
+            req,
+            issue.companyId,
+            commentReferenceSummaryAfter,
+          );
+          issueResponse = {
+            ...issueResponse,
+            relatedWork: visibleCommentReferenceSummary,
+            referencedIssueIdentifiers: visibleCommentReferenceSummary.outbound.map(
+              (item) => item.issue.identifier ?? item.issue.id,
+            ),
+          };
+        }
 
         await logActivity(db, {
           companyId: issue.companyId,
@@ -18542,7 +18567,7 @@ export function issueRoutes(
               : issue.id;
           // Provider turns use the task identifier as their session key. Board
           // messages must resume that same session instead of creating a UUID-keyed fork.
-          if (wakeIssueId === issue.id && issue.externalConversationState && issue.identifier) {
+          if (wakeIssueId === issue.id && (issue as { externalConversationState?: unknown }).externalConversationState && issue.identifier) {
             wakeup.contextSnapshot = { ...wakeup.contextSnapshot, taskKey: issue.identifier };
           }
           wakeups.set(`${agentId}:${wakeIssueId}`, { agentId, wakeup });
@@ -21638,7 +21663,7 @@ export function issueRoutes(
       const issue = await getAccessibleResource(
         req,
         res,
-        svc.getById(id),
+        getBaseIssueById(id),
         "Issue not found",
       );
       if (!issue) return;
@@ -21713,6 +21738,10 @@ export function issueRoutes(
           return saved;
         });
         for (const publication of publications) publishActivity(publication);
+        const hasChatBodyIssueReferences = extractIssueReferenceMatches(req.body.body).length > 0;
+        if (!hasChatBodyIssueReferences) {
+          issueReferencesSvc.noteNewPlainComment?.(comment.id);
+        }
         const chatPostCommitResults = await Promise.allSettled([
           issueReferencesSvc.syncComment(comment.id),
           deliverConversationComments(db, issue, heartbeat.wakeup),
@@ -21795,6 +21824,8 @@ export function issueRoutes(
       }
       if (!(await assertBoardCommentNotPaused(req, res, issue))) return;
       const actor = getActorInfo(req);
+      const keyedComment = req.actor.type === "board" && Boolean(req.actor.userId && req.body.clientRequestId);
+      const hasBodyIssueReferences = extractIssueReferenceMatches(req.body.body).length > 0;
       const [closedExecutionWorkspace, commentPresentation, commentReferenceSummaryBefore] = await Promise.all([
         getClosedIssueExecutionWorkspace(issue),
         req.body.presentation !== undefined
@@ -21804,7 +21835,9 @@ export function issueRoutes(
               issue.companyId,
               req.body.body,
             ),
-        issueReferencesSvc.listIssueReferenceSummary(issue.id),
+        hasBodyIssueReferences || keyedComment
+          ? issueReferencesSvc.listIssueReferenceSummary(issue.id)
+          : Promise.resolve({ outbound: [], inbound: [] }),
       ]);
       const reopenRequested = req.body.reopen === true && !isConversation(issue);
       const resumeRequested = req.body.resume === true && !isConversation(issue);
@@ -21998,7 +22031,10 @@ export function issueRoutes(
         scheduledRetrySupersededByComment =
           shouldResumeInProgressScheduledRetry &&
           issue.status === "in_progress";
-        const reopenedIssue = await svc.update(id, { status: "todo" });
+        const reopenedIssue =
+          typeof svc.updateBase === "function"
+            ? await svc.updateBase(id, { status: "todo" })
+            : await svc.update(id, { status: "todo" });
         if (!reopenedIssue) {
           res.status(404).json({ error: "Issue not found" });
           return;
@@ -22323,7 +22359,6 @@ export function issueRoutes(
           .catch(() => logger.warn({ issueId: currentIssue.id }, "fast response admission unavailable"));
       }
 
-      const keyedComment = req.actor.type === "board" && Boolean(req.actor.userId && req.body.clientRequestId);
       const buildCommentActivity = (commentReferenceDiff: ReturnType<typeof issueReferencesSvc.diffIssueReferenceSummary>) => ({
         companyId: currentIssue.companyId,
         actorType: actor.actorType,
@@ -22381,9 +22416,6 @@ export function issueRoutes(
           }),
         },
       });
-      // Start non-wake durable post-commit fan-out concurrently with wake-critical checks
-      // so heartbeat.wakeup() is not stalled behind reference sync, activity logging, or
-      // external object sync; every durable promise is still awaited before HTTP 201 returns.
       const referenceAndActivityPromise = keyedComment
         ? completeIssueCommentReceipt(db, issueReferencesSvc, {
             companyId: currentIssue.companyId,
@@ -22392,16 +22424,32 @@ export function issueRoutes(
             referenceSummaryBefore: commentReferenceSummaryBefore,
             activity: buildCommentActivity,
           })
-        : issueReferencesSvc
-            .syncComment(comment.id)
-            .then(() => issueReferencesSvc.listIssueReferenceSummary(currentIssue.id))
-            .then((commentReferenceSummaryAfter) => {
-              const commentReferenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
-                commentReferenceSummaryBefore,
-                commentReferenceSummaryAfter,
-              );
-              return logActivity(db, buildCommentActivity(commentReferenceDiff));
-            });
+        : hasBodyIssueReferences
+          ? issueReferencesSvc
+              .syncComment(comment.id)
+              .then(() => issueReferencesSvc.listIssueReferenceSummary(currentIssue.id))
+              .then((commentReferenceSummaryAfter) => {
+                const commentReferenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
+                  commentReferenceSummaryBefore,
+                  commentReferenceSummaryAfter,
+                );
+                return logActivity(db, buildCommentActivity(commentReferenceDiff));
+              })
+          : (() => {
+              issueReferencesSvc.noteNewPlainComment?.(comment.id);
+              return issueReferencesSvc
+                .syncComment(comment.id)
+                .then(() =>
+                  logActivity(
+                    db,
+                    buildCommentActivity({
+                      addedReferencedIssues: [],
+                      removedReferencedIssues: [],
+                      currentReferencedIssues: [],
+                    }),
+                  ),
+                );
+            })();
       const externalSyncPromise = externalObjectsSvc.syncCommentSafely(comment.id);
       const runActivityPromise = actor.runId
         ? heartbeat
@@ -22448,6 +22496,24 @@ export function issueRoutes(
               return undefined;
             })
           : Promise.resolve(undefined);
+      const canAttemptGoalSteering =
+        Boolean(currentIssue.assigneeAgentId) &&
+        !(actor.actorType === "agent" && actor.actorId === currentIssue.assigneeAgentId);
+      const knownExternalConversationState =
+        (currentIssue as { externalConversationState?: "active" | "waiting" | null }).externalConversationState !== undefined
+          ? (currentIssue as { externalConversationState?: "active" | "waiting" | null }).externalConversationState ?? null
+          : currentIssue === issue &&
+              (issue as { externalConversationState?: "active" | "waiting" | null }).externalConversationState !== undefined
+            ? (issue as { externalConversationState?: "active" | "waiting" | null }).externalConversationState ?? null
+            : typeof svc.getExternalConversationStateById !== "function"
+              ? ((issue as { externalConversationState?: "active" | "waiting" | null }).externalConversationState ?? null)
+              : undefined;
+      const externalConversationStatePromise =
+        knownExternalConversationState !== undefined
+          ? Promise.resolve(knownExternalConversationState)
+          : canAttemptGoalSteering && typeof svc.getExternalConversationStateById === "function"
+            ? svc.getExternalConversationStateById(currentIssue.id)
+            : Promise.resolve(undefined);
       try {
         const [
           goalSteeredResult,
@@ -22455,7 +22521,15 @@ export function issueRoutes(
           assigneeRunResult,
           revalidateRecoveryResult,
         ] = await Promise.allSettled([
-          steerAutomaticGoalComment(currentIssue, actor, comment),
+          externalConversationStatePromise.then((externalConversationState) =>
+            steerAutomaticGoalComment(
+              externalConversationState !== undefined
+                ? { ...currentIssue, externalConversationState }
+                : currentIssue,
+              actor,
+              comment,
+            ),
+          ),
           issueThreadInteractionService(
             db,
           ).expireRequestConfirmationsSupersededByComment(currentIssue, comment, {
@@ -22537,9 +22611,6 @@ export function issueRoutes(
               : currentIssue.id;
           const key = `${agentId}:${wakeIssueId}`;
           if (wakeups.has(key)) return;
-          if (wakeIssueId === currentIssue.id && issue.externalConversationState && currentIssue.identifier) {
-            wakeup.contextSnapshot = { ...wakeup.contextSnapshot, taskKey: currentIssue.identifier };
-          }
           wakeups.set(key, { agentId, wakeup });
         };
         const addDependencyResolvedWakeup = async (input: {
@@ -22609,7 +22680,7 @@ export function issueRoutes(
         // the in-hand snapshot rather than aborting this best-effort wake block.
         const inHandAssigneeId = currentIssue.assigneeAgentId;
         const [refetchedWakeIssue, prefetchedWakeHeldByWorkspace] = await Promise.all([
-          svc.getById(currentIssue.id).catch((err) => {
+          getBaseIssueById(currentIssue.id).catch((err) => {
             logger.warn(
               { err, issueId: currentIssue.id },
               "failed to re-fetch issue for comment wake decision; falling back to in-hand snapshot",
@@ -22821,7 +22892,59 @@ export function issueRoutes(
           }
         }
 
+        let hasExternalConversationState: boolean | null =
+          await externalConversationStatePromise.then((state) =>
+            state !== undefined ? Boolean(state) : null,
+          );
+        if (
+          hasExternalConversationState === null &&
+          currentIssue.identifier &&
+          wakeups.size > 0 &&
+          typeof svc.getExternalConversationStateById === "function"
+        ) {
+          const hasCurrentIssueWakeup = [...wakeups.values()].some(({ wakeup }) => {
+            const wakeIssueId =
+              wakeup.payload &&
+              typeof wakeup.payload === "object" &&
+              typeof wakeup.payload.issueId === "string"
+                ? wakeup.payload.issueId
+                : currentIssue.id;
+            return wakeIssueId === currentIssue.id;
+          });
+          if (hasCurrentIssueWakeup) {
+            try {
+              hasExternalConversationState = Boolean(
+                await svc.getExternalConversationStateById(currentIssue.id),
+              );
+            } catch (err) {
+              logger.warn(
+                { err, issueId: currentIssue.id },
+                "failed to resolve external conversation state before issue comment wake",
+              );
+              for (const [wakeKey, entry] of wakeups.entries()) {
+                const wakeIssueId =
+                  entry.wakeup.payload &&
+                  typeof entry.wakeup.payload === "object" &&
+                  typeof entry.wakeup.payload.issueId === "string"
+                    ? entry.wakeup.payload.issueId
+                    : currentIssue.id;
+                if (wakeIssueId === currentIssue.id) {
+                  wakeups.delete(wakeKey);
+                }
+              }
+            }
+          }
+        }
         for (const { agentId, wakeup } of wakeups.values()) {
+          const wakeIssueId =
+            wakeup.payload &&
+            typeof wakeup.payload === "object" &&
+            typeof wakeup.payload.issueId === "string"
+              ? wakeup.payload.issueId
+              : currentIssue.id;
+          if (wakeIssueId === currentIssue.id && hasExternalConversationState && currentIssue.identifier) {
+            wakeup.contextSnapshot = { ...wakeup.contextSnapshot, taskKey: currentIssue.identifier };
+          }
           heartbeat
             .wakeup(agentId, wakeup)
             .then((wakeRun) => {
