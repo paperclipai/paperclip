@@ -63,15 +63,6 @@ jobs:
           node-version-file: .nvmrc
           package-manager-cache: false
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
-        with:
-          driver-opts: |
-            image=mirror.gcr.io/moby/buildkit:buildx-stable-1
-          buildkitd-config-inline: |
-            [registry."docker.io"]
-              mirrors = ["mirror.gcr.io"]
-
       - name: Compute the Runner inputs of this commit
         timeout-minutes: 5
         run: node scripts/runner-image-resolve.mjs inputs --dir "$RUNNER_TEMP/runner-image-resolve"
@@ -129,6 +120,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+      actions: read
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -143,6 +135,8 @@ jobs:
         with:
           name: ${{ needs.macos_runner_runtime.outputs.artifact_name }}
           path: docker/remote-runtimes/
+          run-id: ${{ needs.macos_runner_runtime.outputs.run_id || github.run_id }}
+          github-token: ${{ needs.macos_runner_runtime.outputs.run_id != '' && github.token || '' }}
 
       # The merge queue fast-forwards master to this exact commit, so these
       # stamps match what a master build of the same commit would carry.

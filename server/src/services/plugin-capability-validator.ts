@@ -174,6 +174,7 @@ const UI_SLOT_CAPABILITIES: Record<PluginUiSlotType, PluginCapability> = {
   sidebarAccountMenuAction: "ui.action.register",
   sidebarAccountMenuHeaderMeta: "ui.action.register",
   chatSetupMethod: "ui.action.register",
+  onboardingStepBanner: "ui.action.register",
   toolbarButton: "ui.action.register",
   contextMenuItem: "ui.action.register",
   commentAnnotation: "ui.commentAnnotation.register",

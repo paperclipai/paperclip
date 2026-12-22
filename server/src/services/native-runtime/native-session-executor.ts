@@ -19125,23 +19125,32 @@ export async function stageRemoteRunnerDirectory(input: {
 }): Promise<void> {
   const excludeArgs = archiveExcludeArgs(input.excludeEntries ?? []);
   if (input.runner.syncIn) {
-    let stagingRoot: string | null = null;
+    let stagingParent: string | null = null;
     let sourcePath = input.sourcePath;
     try {
       if (excludeArgs.length > 0) {
-        stagingRoot = mkdtempSync(join(tmpdir(), "paperclip-runner-restore-"));
-        const archive = await execFileBuffered(
-          "tar",
-          [...excludeArgs, "--no-xattrs", "-czf", "-", "-C", input.sourcePath, "."],
-          {
-            maxBuffer: 64 * 1024 * 1024,
-            env: { ...process.env, COPYFILE_DISABLE: "1" },
-          },
-        );
-        await execFileBuffered("tar", ["-xzf", "-", "-C", stagingRoot], {
-          input: archive,
-          maxBuffer: 64 * 1024 * 1024,
-        });
+        stagingParent = mkdtempSync(join(tmpdir(), "paperclip-runner-restore-"));
+        const stagingRoot = join(stagingParent, "content");
+        const archivePath = join(stagingParent, "stage.tar");
+        mkdirSync(stagingRoot, { mode: 0o700 });
+        const tarEnv = process.platform === "darwin" && process.env.COPYFILE_DISABLE !== "1"
+          ? { ...process.env, COPYFILE_DISABLE: "1" }
+          : process.env;
+        try {
+          await execFileBuffered(
+            "tar",
+            [...excludeArgs, "--no-xattrs", "-cf", archivePath, "-C", input.sourcePath, "."],
+            {
+              maxBuffer: 16 * 1024 * 1024,
+              env: tarEnv,
+            },
+          );
+          await execFileBuffered("tar", ["-xf", archivePath, "-C", stagingRoot], {
+            maxBuffer: 16 * 1024 * 1024,
+          });
+        } finally {
+          rmSync(archivePath, { force: true });
+        }
         sourcePath = stagingRoot;
       }
       const syncOptions = resolveSandboxSyncOptions(
@@ -19166,7 +19175,7 @@ export async function stageRemoteRunnerDirectory(input: {
         syncOptions,
       );
     } finally {
-      if (stagingRoot) rmSync(stagingRoot, { recursive: true, force: true });
+      if (stagingParent) rmSync(stagingParent, { recursive: true, force: true });
     }
     return;
   }

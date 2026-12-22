@@ -46,6 +46,28 @@ export type {
   OAuthBrokerErrorData,
 } from "./oauth-broker.js";
 export { oauthBrokerErrorData } from "./oauth-broker.js";
+import type {
+  McpBrokerIdentityParams,
+  McpBrokerIdentityResult,
+  McpBrokerSyncClientMirrorParams,
+  McpBrokerSyncClientMirrorResult,
+  McpBrokerSyncRevocationIndexParams,
+  McpBrokerSyncRevocationIndexResult,
+  McpBrokerVerifySubscriptionAuthorityParams,
+  McpBrokerVerifySubscriptionAuthorityResult,
+} from "./mcp-broker.js";
+export type {
+  McpBrokerIdentityParams,
+  McpBrokerIdentityResult,
+  McpBrokerSyncClientMirrorParams,
+  McpBrokerSyncClientMirrorResult,
+  McpBrokerSyncRevocationIndexParams,
+  McpBrokerSyncRevocationIndexResult,
+  McpBrokerVerifySubscriptionAuthorityParams,
+  McpBrokerVerifySubscriptionAuthorityResult,
+  McpBrokerErrorData,
+} from "./mcp-broker.js";
+export { mcpBrokerErrorData } from "./mcp-broker.js";
 /**
  * JSON-RPC 2.0 message types and protocol helpers for the host ↔ worker IPC
  * channel.
@@ -1859,6 +1881,26 @@ export interface HostToWorkerMethods {
     params: PluginChannelBrokerOperationParams,
     result: unknown,
   ];
+  /** Read MCP broker instance identity and credential generation via an operator-trusted `mcp.broker.provide` plugin. */
+  getMcpBrokerIdentity: [
+    params: McpBrokerIdentityParams,
+    result: McpBrokerIdentityResult,
+  ];
+  /** Publish an MCP client mirror page via an operator-trusted `mcp.broker.provide` plugin. Sensitive: never log. */
+  syncMcpClientMirror: [
+    params: McpBrokerSyncClientMirrorParams,
+    result: McpBrokerSyncClientMirrorResult,
+  ];
+  /** Publish an MCP revocation index page via an operator-trusted `mcp.broker.provide` plugin. Sensitive: never log. */
+  syncMcpRevocationIndex: [
+    params: McpBrokerSyncRevocationIndexParams,
+    result: McpBrokerSyncRevocationIndexResult,
+  ];
+  /** Verify a hosted MCP subscription authority proof via an operator-trusted `mcp.broker.provide` plugin. Sensitive: never log. */
+  verifyMcpSubscriptionAuthority: [
+    params: McpBrokerVerifySubscriptionAuthorityParams,
+    result: McpBrokerVerifySubscriptionAuthorityResult,
+  ];
 }
 
 /** Union of all host→worker method names. */
@@ -1935,6 +1977,10 @@ const optionalWorkerMethods = [
   "leaseBrokerEvents",
   "acknowledgeBrokerEvents",
   "runChannelBrokerOperation",
+  "getMcpBrokerIdentity",
+  "syncMcpClientMirror",
+  "syncMcpRevocationIndex",
+  "verifyMcpSubscriptionAuthority",
 ] as const;
 
 // Classify every RPC exactly once while keeping the public arrays usable with any method name.

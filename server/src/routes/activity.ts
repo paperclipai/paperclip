@@ -11,6 +11,7 @@ import {
   issueService,
 } from "../services/index.js";
 import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
+import { redactQuarantinedActivityRowsForAgent } from "../services/source-trust.js";
 import { sanitizeRecord } from "../redaction.js";
 import { badRequest, forbidden } from "../errors.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
@@ -158,7 +159,8 @@ export function activityRoutes(db: Db) {
   async function listAudit(req: import("express").Request, query: Omit<Parameters<typeof agentAudit.list>[0], "dashboardUserId">) {
     const page = await agentAudit.list({ ...query, dashboardUserId: req.actor.type === "board" ? req.actor.userId : null });
     const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, query.companyId, page.items);
-    const items = await redactUnauthorizedRecordActivityRows(db, req.actor, query.companyId, withoutGoogle);
+    const recordRedacted = await redactUnauthorizedRecordActivityRows(db, req.actor, query.companyId, withoutGoogle);
+    const items = await redactQuarantinedActivityRowsForAgent(db, req.actor, query.companyId, recordRedacted);
     return { ...page, items };
   }
 
@@ -289,7 +291,8 @@ export function activityRoutes(db: Db) {
       return;
     }
     const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed);
-    const sanitized = await redactUnauthorizedRecordActivityRows(db, req.actor, companyId, withoutGoogle);
+    const recordRedacted = await redactUnauthorizedRecordActivityRows(db, req.actor, companyId, withoutGoogle);
+    const sanitized = await redactQuarantinedActivityRowsForAgent(db, req.actor, companyId, recordRedacted);
     res.json(sanitized);
   });
 
@@ -423,7 +426,8 @@ export function activityRoutes(db: Db) {
         typeof req.query.commentIds === "string" && req.query.commentIds ? req.query.commentIds.split(",") : [],
       );
       if (!parsed.success) throw badRequest("commentIds must contain at most 100 UUIDs");
-      res.json(await svc.inputFactsForIssue(issue.companyId, issue.id, parsed.data));
+      const inputFacts = await svc.inputFactsForIssue(issue.companyId, issue.id, parsed.data);
+      res.json(await redactQuarantinedActivityRowsForAgent(db, req.actor, issue.companyId, inputFacts));
       return;
     }
     const rows = await (req.query.view === "recent" ? svc.forIssue(issue.id, 50, issue.companyId) : svc.forIssue(issue.id, undefined, issue.companyId));
@@ -432,9 +436,13 @@ export function activityRoutes(db: Db) {
       return;
     }
     const [redacted, named] = await Promise.all([
-      withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows).then((withoutGoogle) =>
-        redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, withoutGoogle),
-      ),
+      withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows)
+        .then((withoutGoogle) =>
+          redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, withoutGoogle),
+        )
+        .then((recordRedacted) =>
+          redactQuarantinedActivityRowsForAgent(db, req.actor, issue.companyId, recordRedacted),
+        ),
       svc.withActorNames(rows),
     ]);
     res.json(

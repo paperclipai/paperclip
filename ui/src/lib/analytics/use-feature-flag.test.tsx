@@ -3,26 +3,16 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BrowserAnalyticsConfig } from "@paperclipai/shared";
 import {
+  registerExternalProductAnalyticsClient,
   resetProductAnalyticsForTest,
-  setProductAnalyticsUser,
-  startProductAnalytics,
+  resetProductAnalyticsIdentity,
+  type ExternalProductAnalyticsClient,
   type FeatureFlagValue,
-  type ProductAnalyticsClient,
 } from "./product-analytics";
 import { useFeatureFlag, useFeatureFlagPayload } from "./use-feature-flag";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
-const config: BrowserAnalyticsConfig = {
-  token: "phc_test",
-  apiHost: "/_ph",
-  uiHost: "https://us.posthog.com",
-  environment: "staging",
-  stackId: "stack-1",
-  replayEnabled: false,
-};
 
 function createFlagClient() {
   let flags: Record<string, FeatureFlagValue> = {};
@@ -31,14 +21,9 @@ function createFlagClient() {
   let callback: ((flagKeys: string[], variants: Record<string, FeatureFlagValue>) => void) | null = null;
   const getFeatureFlag = vi.fn((key: string, _options?: { send_event?: boolean }) => flags[key]);
   const getFeatureFlagPayload = vi.fn((key: string) =>
-    // Return a fresh clone each call to verify useSyncExternalStore never loops.
     payloads[key] !== undefined ? structuredClone(payloads[key]) : undefined,
   );
-  const client: ProductAnalyticsClient = {
-    init: vi.fn(),
-    register: vi.fn(),
-    identify: vi.fn(),
-    group: vi.fn(),
+  const client: ExternalProductAnalyticsClient = {
     reset: vi.fn(),
     has_opted_out_capturing: vi.fn(() => optedOut),
     getFeatureFlag,
@@ -96,11 +81,6 @@ function mount<P extends Record<string, unknown>>(Component: (props: P) => Retur
   };
 }
 
-async function flush() {
-  await Promise.resolve();
-  await Promise.resolve();
-}
-
 afterEach(() => {
   while (unmounts.length > 0) unmounts.pop()?.();
   resetProductAnalyticsForTest();
@@ -118,9 +98,8 @@ describe("useFeatureFlag", () => {
     expect(host.textContent).toBe("false:control");
   });
 
-  it("updates reactively when posthog-js loads flags after page settle and emits one exposure", async () => {
+  it("updates reactively when an external client loads flags and emits one exposure", () => {
     const fake = createFlagClient();
-    let triggerLoad: (() => void) | null = null;
 
     function Demo({ tick }: { tick: number }) {
       const enabled = useFeatureFlag("new-board-ui");
@@ -131,19 +110,10 @@ describe("useFeatureFlag", () => {
     const view = mount(Demo, { tick: 1 });
     expect(view.host.textContent).toBe("1:false:control");
 
-    startProductAnalytics(config, {
-      load: async () => fake.client,
-      schedule: (start) => {
-        triggerLoad = start;
-        return () => {};
-      },
-    });
-    await act(async () => {
-      triggerLoad!();
-      await flush();
+    act(() => {
+      registerExternalProductAnalyticsClient({ client: fake.client });
     });
 
-    // Still fallback until onFeatureFlags fires; no premature exposure sent.
     expect(view.host.textContent).toBe("1:false:control");
     expect(exposureCalls(fake.getFeatureFlag, "onboarding-copy")).toHaveLength(0);
 
@@ -155,13 +125,12 @@ describe("useFeatureFlag", () => {
     expect(exposureCalls(fake.getFeatureFlag, "new-board-ui")).toHaveLength(1);
     expect(exposureCalls(fake.getFeatureFlag, "onboarding-copy")).toHaveLength(1);
 
-    // Re-renders do not emit duplicate exposures.
     view.rerender({ tick: 2 });
     view.rerender({ tick: 3 });
     expect(exposureCalls(fake.getFeatureFlag, "onboarding-copy")).toHaveLength(1);
   });
 
-  it("never coerces or records exposure for mismatched flag types", async () => {
+  it("never coerces or records exposure for mismatched flag types", () => {
     const fake = createFlagClient();
 
     function Demo() {
@@ -171,18 +140,8 @@ describe("useFeatureFlag", () => {
     }
 
     const view = mount(Demo, {});
-    startProductAnalytics(config, {
-      load: async () => fake.client,
-      schedule: (start) => {
-        start();
-        return () => {};
-      },
-    });
-    await act(async () => {
-      await flush();
-    });
-
     act(() => {
+      registerExternalProductAnalyticsClient({ client: fake.client });
       fake.emitFlags({ "onboarding-copy": "control", "excluded-exp": false });
     });
 
@@ -191,7 +150,7 @@ describe("useFeatureFlag", () => {
     expect(exposureCalls(fake.getFeatureFlag, "excluded-exp")).toHaveLength(0);
   });
 
-  it("defers re-exposure on identify until the user's flags load and clears on sign-out", async () => {
+  it("defers re-exposure on identity change until the user's flags load and clears on sign-out", () => {
     const fake = createFlagClient();
 
     function Demo() {
@@ -200,28 +159,17 @@ describe("useFeatureFlag", () => {
     }
 
     const view = mount(Demo, {});
-    startProductAnalytics(config, {
-      load: async () => fake.client,
-      schedule: (start) => {
-        start();
-        return () => {};
-      },
-    });
-    await act(async () => {
-      await flush();
-    });
-
     act(() => {
+      registerExternalProductAnalyticsClient({ client: fake.client });
       fake.emitFlags({ "onboarding-copy": "anon_variant" });
     });
     expect(view.host.textContent).toBe("anon_variant");
     expect(exposureCalls(fake.getFeatureFlag, "onboarding-copy")).toHaveLength(1);
 
-    // Identify: avoids stale exposure before PostHog reloads flags for user-1.
     act(() => {
-      setProductAnalyticsUser({ id: "paperclip-id:user-1", email: null, name: null });
+      registerExternalProductAnalyticsClient({ client: fake.client, userId: "paperclip-id:user-1" });
     });
-    expect(view.host.textContent).toBe("anon_variant");
+    expect(view.host.textContent).toBe("control");
     expect(exposureCalls(fake.getFeatureFlag, "onboarding-copy")).toHaveLength(1);
 
     act(() => {
@@ -230,15 +178,14 @@ describe("useFeatureFlag", () => {
     expect(view.host.textContent).toBe("user_variant");
     expect(exposureCalls(fake.getFeatureFlag, "onboarding-copy")).toHaveLength(2);
 
-    // Sign out: immediately reverts to fallback.
     act(() => {
-      setProductAnalyticsUser(null);
+      resetProductAnalyticsIdentity();
     });
     expect(view.host.textContent).toBe("control");
     expect(exposureCalls(fake.getFeatureFlag, "onboarding-copy")).toHaveLength(2);
   });
 
-  it("returns JSON payloads safely via useFeatureFlagPayload", async () => {
+  it("returns JSON payloads safely via useFeatureFlagPayload", () => {
     const fake = createFlagClient();
 
     function Demo() {
@@ -249,18 +196,8 @@ describe("useFeatureFlag", () => {
     const view = mount(Demo, {});
     expect(view.host.textContent).toBe("none");
 
-    startProductAnalytics(config, {
-      load: async () => fake.client,
-      schedule: (start) => {
-        start();
-        return () => {};
-      },
-    });
-    await act(async () => {
-      await flush();
-    });
-
     act(() => {
+      registerExternalProductAnalyticsClient({ client: fake.client });
       fake.emitFlags(
         { "onboarding-copy": "test" },
         { "onboarding-copy": { bannerText: "Welcome!" } },
@@ -269,7 +206,7 @@ describe("useFeatureFlag", () => {
     expect(view.host.textContent).toBe("Welcome!");
   });
 
-  it("defers exposure emission while trackExposure is false and emits once it becomes true", async () => {
+  it("defers exposure emission while trackExposure is false and emits once it becomes true", () => {
     const fake = createFlagClient();
 
     function Demo({ visible }: { visible: boolean }) {
@@ -278,18 +215,8 @@ describe("useFeatureFlag", () => {
     }
 
     const view = mount(Demo, { visible: false });
-    startProductAnalytics(config, {
-      load: async () => fake.client,
-      schedule: (start) => {
-        start();
-        return () => {};
-      },
-    });
-    await act(async () => {
-      await flush();
-    });
-
     act(() => {
+      registerExternalProductAnalyticsClient({ client: fake.client });
       fake.emitFlags({ "onboarding-copy": "test" });
     });
     expect(view.host.textContent).toBe("test");
