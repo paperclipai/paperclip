@@ -1765,6 +1765,7 @@ export const PLUGIN_UI_SLOT_TYPES = [
   "sidebarAccountMenuAction",
   "sidebarAccountMenuHeaderMeta",
   "chatSetupMethod",
+  "onboardingStepBanner",
   "toolbarButton",
   "contextMenuItem",
   "commentAnnotation",

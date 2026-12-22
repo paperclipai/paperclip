@@ -246,6 +246,7 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
   const worker = coordinator.register(DELIVERY_QUEUES.controllerInstanceLease, {
     retryMs: effectiveRetryMs(),
     runDuringDrain: true,
+    bypassConcurrencyLimit: true,
     run: async () => {
       current.coordinatorRunActive = true;
       try { await tickControllerInstanceLease(); }

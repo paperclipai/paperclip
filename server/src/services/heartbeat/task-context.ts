@@ -13,6 +13,7 @@ import { buildExecutionContinuation } from "../execution-continuation.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
 import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "../run-secret-redaction.js";
+import { forbidden } from "../../errors.js";
 import { isLowTrustQuarantined, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getTaskPlanContext } from "../task-plan-context.js";
 import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js";
@@ -84,6 +85,11 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   const isSkillTest = parseObject(context.paperclipAgentJwtScope).kind === "skill_test";
   const exposeLowTrustRaw = trustPreset.kind === "low_trust_review";
+  if (!exposeLowTrustRaw && isLowTrustQuarantined(issueContext?.sourceTrust)) {
+    throw forbidden(
+      "This task is quarantined low-trust output and requires human promotion before a standard agent can run it.",
+    );
+  }
   const wakeCommentId = deriveCommentId(context, null);
   const commentIds = [...new Set([...extractWakeCommentIds(context), ...(wakeCommentId ? [wakeCommentId] : [])])];
   const onboardingChat = issueContext?.originKind === ONBOARDING_CHAT_ORIGIN_KIND;

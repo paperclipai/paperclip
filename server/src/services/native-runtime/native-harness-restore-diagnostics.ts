@@ -1,5 +1,5 @@
 export const NATIVE_HARNESS_RESTORE_PHASES = [
-  "lookup", "download", "decrypt", "unpack", "provider_artifacts", "copy", "publish",
+  "lookup", "download", "decrypt", "unpack", "provider_artifacts", "publish",
 ] as const;
 export const NATIVE_HARNESS_RESTORE_LIMIT_CODES = [
   "native_harness_storage_restore_deadline_exceeded", "native_harness_storage_download_stalled",

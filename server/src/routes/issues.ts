@@ -486,7 +486,13 @@ import {
   isLowTrustQuarantined,
   redactQuarantinedBodyForHigherTrust,
   resolveActorSourceTrustForIssue,
+  LOW_TRUST_QUARANTINED_BODY,
+  redactQuarantinedActivityRowsForAgent,
   sanitizeQuarantinedCommentForHigherTrust,
+  sanitizeQuarantinedDocumentForHigherTrust,
+  sanitizeQuarantinedRevisionForHigherTrust,
+  sanitizeQuarantinedWorkProductForHigherTrust,
+  stripLowTrustExecutionPolicyForPromotion,
 } from "../services/source-trust.js";
 import {
   LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH,
@@ -4721,13 +4727,19 @@ export function issueRoutes(
   ) {
     // Board users are trusted reviewers and intentionally receive raw quarantined output for promotion decisions.
     if (actor.actorType !== "agent") return false;
+    // Derive reader trust strictly from the reading agent, active run, and project — never from
+    // the target issue's retained executionPolicy (a promoted low-trust issue retains its
+    // low_trust_review executionPolicy, which must not exempt standard agents from redaction).
     const resolution = await resolveAgentTrustForIssue(
       {
         agentId: actor.agentId,
         runId: actor.runId,
       },
       issue.companyId,
-      issue,
+      {
+        companyId: issue.companyId,
+        projectId: issue.projectId ?? null,
+      },
     );
     if (resolution?.kind === "denied") {
       throw forbidden(resolution.detail);
@@ -9017,6 +9029,7 @@ export function issueRoutes(
     T extends Parameters<typeof documentsSvc.getIssueDocumentPayload>[0] & {
       id: string;
       companyId: string;
+      projectId?: string | null;
       channelId?: string | null;
     },
   >(
@@ -9027,6 +9040,7 @@ export function issueRoutes(
       documentPayload?: Awaited<ReturnType<typeof documentsSvc.getIssueDocumentPayload>>;
       workProducts?: Awaited<ReturnType<typeof workProductsSvc.listForIssue>>;
       channelPath?: string | null;
+      redactLowTrust?: boolean;
     },
   ) {
     const [documentPayload, workProducts, channelPath] = await Promise.all([
@@ -9040,10 +9054,30 @@ export function issueRoutes(
         ? Promise.resolve(preloaded.channelPath ?? null)
         : resolveVisibleChannelPathForIssue(req, issue),
     ]);
+    const hasQuarantinedArtifact =
+      isLowTrustQuarantined(documentPayload?.planDocument?.sourceTrust) ||
+      (documentPayload?.documentSummaries ?? []).some((summary) => isLowTrustQuarantined(summary.sourceTrust)) ||
+      (workProducts ?? []).some((wp) => isLowTrustQuarantined(wp.sourceTrust));
+    const redactLowTrust =
+      hasQuarantinedArtifact && req.actor.type === "agent"
+        ? preloaded?.redactLowTrust ?? (await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req)))
+        : false;
+    const visibleDocumentPayload = redactLowTrust
+      ? {
+          ...documentPayload,
+          planDocument: documentPayload?.planDocument
+            ? sanitizeQuarantinedDocumentForHigherTrust(documentPayload.planDocument)
+            : null,
+          documentSummaries: (documentPayload?.documentSummaries ?? []).map(sanitizeQuarantinedDocumentForHigherTrust),
+        }
+      : documentPayload;
+    const visibleWorkProducts = redactLowTrust
+      ? (workProducts ?? []).map(sanitizeQuarantinedWorkProductForHigherTrust)
+      : workProducts;
     return {
       ...stripIssueClaimTokenHash(issue),
-      ...documentPayload,
-      workProducts,
+      ...visibleDocumentPayload,
+      workProducts: visibleWorkProducts,
       channelPath,
     };
   }
@@ -9135,6 +9169,7 @@ export function issueRoutes(
     commentInputFacts?: Awaited<ReturnType<typeof activitySvc.inputFactsForIssue>>;
     recentActivity?: Awaited<ReturnType<typeof activitySvc.withActorNames<Awaited<ReturnType<typeof activitySvc.forIssue>>[number]>>>;
     recentRuns?: Awaited<ReturnType<typeof activitySvc.runsForIssue>>;
+    redactLowTrust?: boolean;
   };
 
   /**
@@ -9203,6 +9238,25 @@ export function issueRoutes(
             };
         recentCommentsByIssue.set(issue.id, redactForIssueInBatch(issue.id, payload));
       }
+      if (req.actor.type === "agent") {
+        const flatEntries: Array<{ issueId: string; count: number }> = [];
+        const flatFacts: Array<Awaited<ReturnType<typeof activitySvc.inputFactsForIssue>>[number]> = [];
+        for (const issue of readableIssues) {
+          const facts = inputFactsByIssue.get(issue.id) ?? [];
+          flatEntries.push({ issueId: issue.id, count: facts.length });
+          for (const fact of facts) flatFacts.push(fact);
+        }
+        if (flatFacts.length > 0) {
+          const redactedFacts = await redactQuarantinedActivityRowsForAgent(db, req.actor, companyId, flatFacts);
+          if (redactedFacts !== flatFacts) {
+            let offset = 0;
+            for (const { issueId, count } of flatEntries) {
+              inputFactsByIssue.set(issueId, redactedFacts.slice(offset, offset + count));
+              offset += count;
+            }
+          }
+        }
+      }
       return { recentCommentsByIssue, inputFactsByIssue };
     };
 
@@ -9217,11 +9271,16 @@ export function issueRoutes(
       }
       const namedFlat = flatRows.length > 0
         ? await activitySvc.withActorNames(
-            await redactUnauthorizedRecordActivityRows(
+            await redactQuarantinedActivityRowsForAgent(
               db,
               req.actor,
               companyId,
-              await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, flatRows),
+              await redactUnauthorizedRecordActivityRows(
+                db,
+                req.actor,
+                companyId,
+                await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, flatRows),
+              ),
             ),
           )
         : [];
@@ -9286,6 +9345,90 @@ export function issueRoutes(
         ? await interactionsCarryingGoogleWorkspaceAction(db, companyId, allInteractionIds)
         : new Set<string>();
     }
+    const redactLowTrustByProjectKey = new Map<string, boolean>();
+    if (req.actor.type === "agent") {
+      const projectsNeedingRedactionCheck = new Map<string, string | null>();
+      for (const issue of readableIssues) {
+        const docPayload = documentPayloadsByIssue.get(issue.id);
+        const wps = workProductsByIssue.get(issue.id) ?? [];
+        const comments = recentCommentsByIssue.get(issue.id)?.comments ?? [];
+        const hasQuarantined =
+          isLowTrustQuarantined(docPayload?.planDocument?.sourceTrust) ||
+          (docPayload?.documentSummaries ?? []).some((summary) => isLowTrustQuarantined(summary.sourceTrust)) ||
+          wps.some((wp) => isLowTrustQuarantined(wp.sourceTrust)) ||
+          comments.some((comment) => isLowTrustQuarantined(comment.sourceTrust));
+        if (hasQuarantined) {
+          projectsNeedingRedactionCheck.set(issue.projectId ?? "", issue.projectId ?? null);
+        }
+      }
+      if (projectsNeedingRedactionCheck.size > 0) {
+        const actorInfo = getActorInfo(req);
+        const actorAgentId = actorInfo.agentId;
+        const actorRunId = actorInfo.runId ?? null;
+        const distinctProjectIds = [...projectsNeedingRedactionCheck.values()].filter(
+          (projectId): projectId is string => typeof projectId === "string" && projectId.length > 0,
+        );
+        const [agentRow, runRow, projectRows] = await Promise.all([
+          actorAgentId
+            ? db
+                .select({ companyId: agents.companyId, permissions: agents.permissions })
+                .from(agents)
+                .where(and(eq(agents.id, actorAgentId), eq(agents.companyId, companyId)))
+                .then((rows) => rows[0] ?? null)
+            : Promise.resolve(null),
+          actorRunId
+            ? db
+                .select({
+                  companyId: heartbeatRuns.companyId,
+                  agentId: heartbeatRuns.agentId,
+                  contextSnapshot: heartbeatRuns.contextSnapshot,
+                })
+                .from(heartbeatRuns)
+                .where(and(eq(heartbeatRuns.id, actorRunId), eq(heartbeatRuns.companyId, companyId)))
+                .then((rows) => rows[0] ?? null)
+            : Promise.resolve(null),
+          distinctProjectIds.length > 0
+            ? db
+                .select({
+                  id: projects.id,
+                  companyId: projects.companyId,
+                  executionWorkspacePolicy: projects.executionWorkspacePolicy,
+                })
+                .from(projects)
+                .where(and(eq(projects.companyId, companyId), inArray(projects.id, distinctProjectIds)))
+            : Promise.resolve([]),
+        ]);
+        const runVerified = !actorRunId || (runRow !== null && runRow.agentId === actorAgentId);
+        const runSnapshot =
+          runRow?.contextSnapshot && typeof runRow.contextSnapshot === "object" && !Array.isArray(runRow.contextSnapshot)
+            ? (runRow.contextSnapshot as Record<string, unknown>)
+            : null;
+        const runExecutionPolicy =
+          runSnapshot?.executionPolicy &&
+          typeof runSnapshot.executionPolicy === "object" &&
+          !Array.isArray(runSnapshot.executionPolicy)
+            ? (runSnapshot.executionPolicy as Record<string, unknown>)
+            : null;
+        const projectsById = new Map(projectRows.map((project) => [project.id, project]));
+        for (const [projectKey, projectId] of projectsNeedingRedactionCheck.entries()) {
+          if (!actorAgentId || !runVerified) {
+            redactLowTrustByProjectKey.set(projectKey, true);
+            continue;
+          }
+          const projectRow = projectId ? (projectsById.get(projectId) ?? null) : null;
+          const resolution = resolveCoreTrustPreset({
+            companyId,
+            agent: agentRow,
+            project: projectRow,
+            run: runRow ? { companyId: runRow.companyId, executionPolicy: runExecutionPolicy } : null,
+          });
+          if (resolution.kind === "denied") {
+            throw forbidden(resolution.detail);
+          }
+          redactLowTrustByProjectKey.set(projectKey, resolution.kind !== "low_trust_review");
+        }
+      }
+    }
     const payloadEntries = await Promise.all(
       readableIssues.map(async (issue) => {
         const rawInteractions = rawInteractionsByIssue.get(issue.id) ?? [];
@@ -9303,6 +9446,9 @@ export function issueRoutes(
           commentInputFacts: inputFactsByIssue.get(issue.id) ?? [],
           recentActivity: recentActivityByIssue.get(issue.id) ?? [],
           recentRuns: recentRunsByIssue.get(issue.id) ?? [],
+          ...(redactLowTrustByProjectKey.has(issue.projectId ?? "")
+            ? { redactLowTrust: redactLowTrustByProjectKey.get(issue.projectId ?? "") }
+            : {}),
         });
         return [issue.id, payload] as const;
       }),
@@ -9319,6 +9465,7 @@ export function issueRoutes(
     TIssue extends {
       id: string;
       companyId: string;
+      projectId?: string | null;
       status: string;
       description: string | null;
       channelId?: string | null;
@@ -9384,20 +9531,27 @@ export function issueRoutes(
             latestCommentId: window.latestCommentId,
             hasMore: window.hasMore,
           };
+      const rawInputFacts = inputFactsByIssue.get(issue.id) ?? [];
+      const commentInputFacts =
+        req.actor.type === "agent"
+          ? await redactQuarantinedActivityRowsForAgent(db, req.actor, issue.companyId, rawInputFacts)
+          : rawInputFacts;
       return {
         recentComments: redactForIssue(issue.id, payload),
-        commentInputFacts: inputFactsByIssue.get(issue.id) ?? [],
+        commentInputFacts,
       };
     };
     const readSingleRecentActivity = async () => {
       if (typeof activitySvc.forIssueWithActorNames === "function") {
         const rows = await activitySvc.forIssueWithActorNames(issue.companyId, issue.id, 50);
         const filtered = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows);
-        return redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, filtered);
+        const recordRedacted = await redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, filtered);
+        return redactQuarantinedActivityRowsForAgent(db, req.actor, issue.companyId, recordRedacted);
       }
       const rows = await activitySvc.forIssue(issue.id, 50, issue.companyId);
       const filtered = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows);
-      const redacted = await redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, filtered);
+      const recordRedacted = await redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, filtered);
+      const redacted = await redactQuarantinedActivityRowsForAgent(db, req.actor, issue.companyId, recordRedacted);
       return activitySvc.withActorNames(redacted);
     };
     const conversationIssueIds = issue.conversationAgentId ? new Set([issue.id]) : new Set<string>();
@@ -9447,9 +9601,23 @@ export function issueRoutes(
         activeRun: result.activeRun && (await withoutGoogleRuns([result.activeRun], (run) => run.id))[0]!,
       })),
     ]);
+    const hasQuarantinedComments = recentCommentsAndFacts.recentComments.comments.some((comment) =>
+      isLowTrustQuarantined(comment.sourceTrust),
+    );
+    const redactComments =
+      hasQuarantinedComments && req.actor.type === "agent"
+        ? preloaded?.redactLowTrust ?? (await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req)))
+        : false;
+    const visibleRecentComments = redactComments
+      ? {
+          ...recentCommentsAndFacts.recentComments,
+          comments: recentCommentsAndFacts.recentComments.comments.map(sanitizeQuarantinedCommentForHigherTrust),
+        }
+      : recentCommentsAndFacts.recentComments;
     return {
       issue: issueCore,
-      ...recentCommentsAndFacts,
+      recentComments: visibleRecentComments,
+      commentInputFacts: recentCommentsAndFacts.commentInputFacts,
       recentActivity,
       recentRuns,
       interactions: interactions.map(presentReviewQuestion),
@@ -11258,6 +11426,26 @@ export function issueRoutes(
       readableProjectIdSet.has(mentionedProject.id),
     );
     res.setHeader("Server-Timing", timing.header());
+    const hasQuarantinedArtifactInPayload =
+      isLowTrustQuarantined(documentPayload?.planDocument?.sourceTrust) ||
+      (documentPayload?.documentSummaries ?? []).some((summary) => isLowTrustQuarantined(summary.sourceTrust)) ||
+      (workProducts ?? []).some((wp) => isLowTrustQuarantined(wp.sourceTrust));
+    const redactDocumentPayload =
+      hasQuarantinedArtifactInPayload && req.actor.type === "agent"
+        ? await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
+        : false;
+    const visibleDocumentPayload = redactDocumentPayload
+      ? {
+          ...documentPayload,
+          planDocument: documentPayload?.planDocument
+            ? sanitizeQuarantinedDocumentForHigherTrust(documentPayload.planDocument)
+            : null,
+          documentSummaries: (documentPayload?.documentSummaries ?? []).map(sanitizeQuarantinedDocumentForHigherTrust),
+        }
+      : documentPayload;
+    const visibleWorkProducts = redactDocumentPayload
+      ? (workProducts ?? []).map(sanitizeQuarantinedWorkProductForHigherTrust)
+      : workProducts;
     res.json({
       ...stripIssueClaimTokenHash(issue),
       ...inboxArchiveFields,
@@ -11275,12 +11463,12 @@ export function issueRoutes(
       blocks: visibleRelations.blocks,
       relatedWork: visibleReferenceSummary,
       referencedIssueIdentifiers: visibleReferenceSummary.outbound.map((item) => item.issue.identifier ?? item.issue.id),
-      ...documentPayload,
+      ...visibleDocumentPayload,
       project: compactIssueProject(visibleProject),
       goal: goal ?? null,
       mentionedProjects: visibleMentionedProjects,
       currentExecutionWorkspace: compactIssueExecutionWorkspace(currentExecutionWorkspace),
-      workProducts,
+      workProducts: visibleWorkProducts,
       externalChannelBinding,
       channelPath,
       createdFrom,
@@ -12403,7 +12591,11 @@ export function issueRoutes(
       companyId: issue.companyId,
       refreshPullRequests: req.query.refreshPullRequests === "true",
     });
-    res.json(workProducts);
+    const redactWorkProducts =
+      req.actor.type === "agent" && workProducts.some((wp) => isLowTrustQuarantined(wp.sourceTrust))
+        ? await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
+        : false;
+    res.json(redactWorkProducts ? workProducts.map(sanitizeQuarantinedWorkProductForHigherTrust) : workProducts);
   });
 
   router.get("/companies/:companyId/issues/pull-request-work-products", async (req, res) => {
@@ -12421,6 +12613,94 @@ export function issueRoutes(
     const issueIds = query.data.issueIds.toLowerCase().split(",");
     const readableIds = await readableIssueIds(req, companyId, issueIds);
     const workProducts = await workProductsSvc.listPullRequestsForIssues(companyId, [...readableIds]);
+    if (req.actor.type === "agent") {
+      const quarantinedProjectKeys = new Map<string, string | null>();
+      for (const list of workProducts.values()) {
+        for (const wp of list) {
+          if (isLowTrustQuarantined(wp.sourceTrust)) {
+            quarantinedProjectKeys.set(wp.projectId ?? "", wp.projectId ?? null);
+          }
+        }
+      }
+      if (quarantinedProjectKeys.size > 0) {
+        const actorInfo = getActorInfo(req);
+        const actorAgentId = actorInfo.agentId;
+        const actorRunId = actorInfo.runId ?? null;
+        const distinctProjectIds = [...quarantinedProjectKeys.values()].filter(
+          (projectId): projectId is string => typeof projectId === "string" && projectId.length > 0,
+        );
+        const [agentRow, runRow, projectRows] = await Promise.all([
+          actorAgentId
+            ? db
+                .select({ companyId: agents.companyId, permissions: agents.permissions })
+                .from(agents)
+                .where(and(eq(agents.id, actorAgentId), eq(agents.companyId, companyId)))
+                .then((rows) => rows[0] ?? null)
+            : Promise.resolve(null),
+          actorRunId
+            ? db
+                .select({
+                  companyId: heartbeatRuns.companyId,
+                  agentId: heartbeatRuns.agentId,
+                  contextSnapshot: heartbeatRuns.contextSnapshot,
+                })
+                .from(heartbeatRuns)
+                .where(and(eq(heartbeatRuns.id, actorRunId), eq(heartbeatRuns.companyId, companyId)))
+                .then((rows) => rows[0] ?? null)
+            : Promise.resolve(null),
+          distinctProjectIds.length > 0
+            ? db
+                .select({
+                  id: projects.id,
+                  companyId: projects.companyId,
+                  executionWorkspacePolicy: projects.executionWorkspacePolicy,
+                })
+                .from(projects)
+                .where(and(eq(projects.companyId, companyId), inArray(projects.id, distinctProjectIds)))
+            : Promise.resolve([]),
+        ]);
+        const runVerified = !actorRunId || (runRow !== null && runRow.agentId === actorAgentId);
+        const runSnapshot =
+          runRow?.contextSnapshot && typeof runRow.contextSnapshot === "object" && !Array.isArray(runRow.contextSnapshot)
+            ? (runRow.contextSnapshot as Record<string, unknown>)
+            : null;
+        const runExecutionPolicy =
+          runSnapshot?.executionPolicy &&
+          typeof runSnapshot.executionPolicy === "object" &&
+          !Array.isArray(runSnapshot.executionPolicy)
+            ? (runSnapshot.executionPolicy as Record<string, unknown>)
+            : null;
+        const projectsById = new Map(projectRows.map((project) => [project.id, project]));
+        const redactByProjectKey = new Map<string, boolean>();
+        for (const [projectKey, projectId] of quarantinedProjectKeys.entries()) {
+          if (!actorAgentId || !runVerified) {
+            redactByProjectKey.set(projectKey, true);
+            continue;
+          }
+          const projectRow = projectId ? (projectsById.get(projectId) ?? null) : null;
+          const resolution = resolveCoreTrustPreset({
+            companyId,
+            agent: agentRow,
+            project: projectRow,
+            run: runRow ? { companyId: runRow.companyId, executionPolicy: runExecutionPolicy } : null,
+          });
+          if (resolution.kind === "denied") {
+            throw forbidden(resolution.detail);
+          }
+          redactByProjectKey.set(projectKey, resolution.kind !== "low_trust_review");
+        }
+        for (const [issueId, list] of workProducts.entries()) {
+          workProducts.set(
+            issueId,
+            list.map((wp) =>
+              isLowTrustQuarantined(wp.sourceTrust) && (redactByProjectKey.get(wp.projectId ?? "") ?? true)
+                ? sanitizeQuarantinedWorkProductForHigherTrust(wp)
+                : wp,
+            ),
+          );
+        }
+      }
+    }
     res.set("Cache-Control", "private, no-store");
     res.json({ workProductsByIssueId: Object.fromEntries(workProducts) });
   });
@@ -12509,8 +12789,12 @@ export function issueRoutes(
       companyId: issue.companyId,
       includeSystem: req.query.includeSystem === "true",
     });
+    const redactLowTrust =
+      req.actor.type === "agent" && docs.some((doc) => isLowTrustQuarantined(doc.sourceTrust))
+        ? await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
+        : false;
     await recordAgentChildTaskRead(db, req, issue);
-    res.json(docs);
+    res.json(redactLowTrust ? docs.map(sanitizeQuarantinedDocumentForHigherTrust) : docs);
   });
 
   router.get("/issues/:id/documents/:key", async (req, res) => {
@@ -12521,11 +12805,16 @@ export function issueRoutes(
       res.status(400).json({ error: "Invalid document key", details: keyParsed.error.issues });
       return;
     }
-    const doc = await documentsSvc.getIssueDocumentByKey(issue.id, keyParsed.data);
-    if (!doc) {
+    const rawDoc = await documentsSvc.getIssueDocumentByKey(issue.id, keyParsed.data);
+    if (!rawDoc) {
       res.status(404).json({ error: "Document not found" });
       return;
     }
+    const redactLowTrust =
+      req.actor.type === "agent" && isLowTrustQuarantined(rawDoc.sourceTrust)
+        ? await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
+        : false;
+    const doc = redactLowTrust ? sanitizeQuarantinedDocumentForHigherTrust(rawDoc) : rawDoc;
     if (!shouldIncludeDocumentAnnotations(req)) {
       await recordAgentChildTaskRead(db, req, issue);
       res.json(doc);
@@ -13235,7 +13524,11 @@ export function issueRoutes(
     if (!key.success || !revisionId.success) throw badRequest("Invalid document revision reference");
     const revision = await documentsSvc.getIssueDocumentRevision(issue.id, key.data, revisionId.data);
     if (!revision) throw notFound("Document revision not found");
-    res.json(revision);
+    const redactLowTrust =
+      req.actor.type === "agent" && isLowTrustQuarantined(revision.sourceTrust)
+        ? await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
+        : false;
+    res.json(redactLowTrust ? sanitizeQuarantinedRevisionForHigherTrust(revision) : revision);
   });
 
   router.get("/issues/:id/documents/:key/revisions", async (req, res) => {
@@ -13246,7 +13539,12 @@ export function issueRoutes(
       res.status(400).json({ error: "Invalid document key", details: keyParsed.error.issues });
       return;
     }
-    res.json(await documentsSvc.listIssueDocumentRevisions(issue.id, keyParsed.data));
+    const revisions = await documentsSvc.listIssueDocumentRevisions(issue.id, keyParsed.data);
+    const redactLowTrust =
+      req.actor.type === "agent" && revisions.some((rev) => isLowTrustQuarantined(rev.sourceTrust))
+        ? await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
+        : false;
+    res.json(redactLowTrust ? revisions.map(sanitizeQuarantinedRevisionForHigherTrust) : revisions);
   });
 
   router.post(
@@ -13630,6 +13928,7 @@ export function issueRoutes(
         workProduct: product,
         actor,
       });
+
       res.status(201).json(product);
     },
   );
@@ -13754,6 +14053,16 @@ export function issueRoutes(
         return;
       }
       const actor = getActorInfo(req);
+      if (
+        isLowTrustQuarantined(workProduct.sourceTrust) &&
+        req.actor.type === "agent" &&
+        (await shouldRedactLowTrustForHeartbeatContext(issue, actor))
+      ) {
+        res.status(403).json({
+          error: "Quarantined low-trust work products cannot be materialized by standard agents",
+        });
+        return;
+      }
       const result = await ensureArtifactReviewDocumentForWorkProduct({
         issue,
         workProduct,
@@ -13813,27 +14122,62 @@ export function issueRoutes(
         promotedByActorId: actor.actorId,
         promotedAt,
       });
-      const product = await db.transaction(async (tx) => {
+      const { product, promotedIssueWakeTarget } = await db.transaction(async (tx) => {
         await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId: issue.id });
         const markPromoted = {
           sourceTrust: promotionTrust,
           updatedAt: promotedAt,
         };
-        const updatedSource = await (async () => {
+        const { updatedSource, promotedIssue } = await (async (): Promise<{
+          updatedSource: Array<{ id: string }>;
+          promotedIssue: {
+            id: string;
+            assigneeAgentId: string | null;
+            status: string;
+            executionRunId: string | null;
+          } | null;
+        }> => {
           if (req.body.sourceArtifactKind === "issue") {
-            return tx
-              .update(issueRows)
-              .set(markPromoted)
+            const [targetIssueRow] = await tx
+              .select({ executionPolicy: issueRows.executionPolicy })
+              .from(issueRows)
               .where(
                 and(
                   eq(issueRows.id, req.body.sourceArtifactId),
                   eq(issueRows.sourceTrust, sourceTrust),
                 ),
               )
-              .returning({ id: issueRows.id });
+              .for("update");
+            if (!targetIssueRow) {
+              return { updatedSource: [], promotedIssue: null };
+            }
+            const nextExecutionPolicy = stripLowTrustExecutionPolicyForPromotion(
+              targetIssueRow.executionPolicy,
+            );
+            const promotedRows = await tx
+              .update(issueRows)
+              .set({
+                ...markPromoted,
+                // Strip only low_trust_review fields (reviewPreset, trustPreset, trustBoundary)
+                // while preserving unrelated executionPolicy and authorizationPolicy controls.
+                executionPolicy: nextExecutionPolicy,
+              })
+              .where(
+                and(
+                  eq(issueRows.id, req.body.sourceArtifactId),
+                  eq(issueRows.sourceTrust, sourceTrust),
+                ),
+              )
+              .returning({
+                id: issueRows.id,
+                assigneeAgentId: issueRows.assigneeAgentId,
+                status: issueRows.status,
+                executionRunId: issueRows.executionRunId,
+              });
+            return { updatedSource: promotedRows, promotedIssue: promotedRows[0] ?? null };
           }
           if (req.body.sourceArtifactKind === "comment") {
-            return tx
+            const rows = await tx
               .update(issueComments)
               .set(markPromoted)
               .where(
@@ -13844,9 +14188,10 @@ export function issueRoutes(
                 ),
               )
               .returning({ id: issueComments.id });
+            return { updatedSource: rows, promotedIssue: null };
           }
           if (req.body.sourceArtifactKind === "document") {
-            return tx
+            const rows = await tx
               .update(documents)
               .set(markPromoted)
               .where(
@@ -13856,8 +14201,9 @@ export function issueRoutes(
                 ),
               )
               .returning({ id: documents.id });
+            return { updatedSource: rows, promotedIssue: null };
           }
-          return tx
+          const rows = await tx
             .update(issueWorkProducts)
             .set(markPromoted)
             .where(
@@ -13868,10 +14214,11 @@ export function issueRoutes(
               ),
             )
             .returning({ id: issueWorkProducts.id });
+          return { updatedSource: rows, promotedIssue: null };
         })();
-        if (!updatedSource[0]) return null;
+        if (!updatedSource[0]) return { product: null, promotedIssueWakeTarget: null };
 
-        return tx
+        const insertedProduct = await tx
           .insert(issueWorkProducts)
           .values({
             companyId: issue.companyId,
@@ -13897,6 +14244,7 @@ export function issueRoutes(
           })
           .returning()
           .then((rows) => rows[0] ?? null);
+        return { product: insertedProduct, promotedIssueWakeTarget: promotedIssue };
       });
       if (!product) {
         res.status(422).json({
@@ -13934,6 +14282,23 @@ export function issueRoutes(
           decision: "promoted",
         },
       });
+
+      if (
+        promotedIssueWakeTarget &&
+        promotedIssueWakeTarget.assigneeAgentId &&
+        promotedIssueWakeTarget.status === "todo" &&
+        !promotedIssueWakeTarget.executionRunId
+      ) {
+        void queueIssueAssignmentWakeup({
+          heartbeat,
+          issue: promotedIssueWakeTarget,
+          reason: "issue_assigned",
+          mutation: "low_trust_promotion",
+          contextSource: "issue.low_trust.promote",
+          requestedByActorType: actor.actorType,
+          requestedByActorId: actor.actorId,
+        });
+      }
 
       res.status(201).json(product);
     },
@@ -18467,7 +18832,9 @@ export function issueRoutes(
           entityId: issue.id,
           details: {
             commentId: comment.id,
-            bodySnippet: comment.body.slice(0, 120),
+            bodySnippet: isLowTrustQuarantined(comment.sourceTrust)
+              ? LOW_TRUST_QUARANTINED_BODY
+              : comment.body.slice(0, 120),
             identifier: issue.identifier,
             issueTitle: issue.title,
             authorizationReason: issueMutationAuthorizationReason,
@@ -19387,17 +19754,24 @@ export function issueRoutes(
   });
 
   /** `GET /issues/:id/recent-comments`, shared with the chat bootstrap. */
-  async function readRecentComments(issue: {
-    id: string;
-    companyId: string;
-    description?: string | null;
-    conversationAgentId?: string | null;
-  }) {
+  async function readRecentComments(
+    issue: {
+      id: string;
+      companyId: string;
+      projectId?: string | null;
+      executionPolicy?: unknown;
+      description?: string | null;
+      conversationAgentId?: string | null;
+    },
+    req?: Request,
+  ) {
     const window = await svc.listRecentCommentWindow(issue);
     const hasSwarmCandidate = window.comments.some((comment) => Boolean(comment.authorUserId && !comment.authorAgentId));
+    const hasQuarantinedComment =
+      req?.actor.type === "agent" && window.comments.some((comment) => isLowTrustQuarantined(comment.sourceTrust));
     // Keep secret redaction lookup after the comment window read so a secret
     // registered before a newly written comment is always seen and masked.
-    const [swarmMarkers, redactForIssue] = await Promise.all([
+    const [swarmMarkers, redactForIssue, redactLowTrust] = await Promise.all([
       hasSwarmCandidate
         ? loadAntigravitySwarmCommentMarkers(db, issue.companyId, issue.id)
         : Promise.resolve(new Set<string>() as ReadonlySet<string>),
@@ -19405,8 +19779,14 @@ export function issueRoutes(
         issue.companyId,
         window.comments.length > 0 ? [issue.id] : [],
       ),
+      hasQuarantinedComment && req
+        ? shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
+        : Promise.resolve(false),
     ]);
-    const comments = applyAntigravitySwarmMarkers(window.comments, swarmMarkers);
+    const visibleComments = redactLowTrust
+      ? window.comments.map(sanitizeQuarantinedCommentForHigherTrust)
+      : window.comments;
+    const comments = applyAntigravitySwarmMarkers(visibleComments, swarmMarkers);
     const payload = window.conversation
       ? {
           comments,
@@ -19425,7 +19805,7 @@ export function issueRoutes(
   router.get("/issues/:id/recent-comments", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
     if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
-    res.json(await readRecentComments(issue));
+    res.json(await readRecentComments(issue, req));
   });
 
   router.get("/issues/:id/comments", async (req, res) => {
@@ -19458,7 +19838,7 @@ export function issueRoutes(
       limitRaw && Number.isFinite(limitRaw) && limitRaw > 0
         ? Math.min(Math.floor(limitRaw), MAX_ISSUE_COMMENT_LIMIT)
         : null;
-    const [comments, swarmMarkers] = await Promise.all([
+    const [rawComments, swarmMarkers] = await Promise.all([
       svc.listComments(issue.id, {
         companyId: issue.companyId,
         afterCommentId,
@@ -19467,6 +19847,13 @@ export function issueRoutes(
       }),
       loadAntigravitySwarmCommentMarkers(db, issue.companyId, issue.id),
     ]);
+    const redactLowTrust =
+      req.actor.type === "agent" && rawComments.some((comment) => isLowTrustQuarantined(comment.sourceTrust))
+        ? await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
+        : false;
+    const comments = redactLowTrust
+      ? rawComments.map(sanitizeQuarantinedCommentForHigherTrust)
+      : rawComments;
     res.json(
       await runRedactions.redactForIssue(
         issue.companyId,
@@ -21160,7 +21547,12 @@ export function issueRoutes(
       res.status(404).json({ error: "Comment not found" });
       return;
     }
-    const [marked] = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [comment]);
+    const redactLowTrust =
+      req.actor.type === "agent" && isLowTrustQuarantined(comment.sourceTrust)
+        ? await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
+        : false;
+    const visibleComment = redactLowTrust ? sanitizeQuarantinedCommentForHigherTrust(comment) : comment;
+    const [marked] = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [visibleComment]);
     res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, marked));
   });
 
@@ -22407,7 +22799,9 @@ export function issueRoutes(
         entityId: currentIssue.id,
         details: {
           commentId: comment.id,
-          bodySnippet: comment.body.slice(0, 120),
+          bodySnippet: isLowTrustQuarantined(comment.sourceTrust)
+            ? LOW_TRUST_QUARANTINED_BODY
+            : comment.body.slice(0, 120),
           identifier: currentIssue.identifier,
           issueTitle: currentIssue.title,
           authorizationReason: commentAuthorizationReason,

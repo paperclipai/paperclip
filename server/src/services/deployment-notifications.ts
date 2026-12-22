@@ -65,7 +65,7 @@ export function deploymentNotifications(db: Db, coordinator: ReturnType<typeof c
     await previous?.end({ timeout: 1 });
   }
   const listener = coordinator.register(DELIVERY_QUEUES.deploymentNotifications, {
-    retryMs: 1000, runDuringDrain: true,
+    retryMs: 1000, runDuringDrain: true, bypassConcurrencyLimit: true,
     async run(signal) {
       if (!wanted()) { await close(); return; }
       if (client) return;
