@@ -70,11 +70,14 @@ Plugin environment drivers can declare `skillKeys` that reference their own
 manifest-managed skills. Selecting that environment adds those skills to the
 normal authorized skill selection, including an explicitly empty optional
 selection. Core installs a missing managed skill in the current company's
-library during lifecycle reconciliation or new-run admission and preserves existing
-skill edits and explicit version pins. When a person creates a setup draft, Core
-also starts this installation once in the background. The draft does not wait for
-it. A failure is logged, and the next run installs the missing skills. One
-installation checks Core's bundled skills once, for all missing keys. New managed skills use
+library during lifecycle reconciliation and during agent creation, direct hire,
+or environment updates, preserving existing skill edits and explicit version
+pins. When a person creates or updates a setup draft, Core starts this
+installation in the background so draft creation stays fast. Direct agent
+creation, agent hire (`POST /api/companies/:companyId/agent-hires`), and
+non-draft environment updates await the best-effort installation before
+returning so the first run does not fail with a missing environment skill. New
+managed skills use
 `plugin-<short-plugin-id>-<skill-slug>` for both the library slug and SKILL.md name.
 The short ID is the final dot-separated plugin ID component, without a leading
 `plugin-`. An unrelated skill can keep the same slug in a separate canonical

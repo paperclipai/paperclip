@@ -237,7 +237,7 @@ import {
   normalizeLabelNameToKvKey,
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
-import { isForeignKeyViolation } from "../db-errors.js";
+import { isForeignKeyViolation, isUniqueViolation } from "../db-errors.js";
 import { logger } from "../middleware/logger.js";
 import { parseObject } from "../adapters/utils.js";
 import {
@@ -8396,6 +8396,28 @@ export function issueService(db: Db) {
     return enriched;
   }
 
+  async function getBaseIssueByUuid(id: string) {
+    return retryIdempotentDatabaseOperation(() => db
+      .select({
+        ...publicIssueColumns,
+        claimTokenHash: sql<string | null>`null`,
+      })
+      .from(issues)
+      .where(eq(issues.id, id))
+      .then((rows) => rows[0] ?? null));
+  }
+
+  async function getBaseIssueByIdentifier(identifier: string) {
+    return retryIdempotentDatabaseOperation(() => db
+      .select({
+        ...publicIssueColumns,
+        claimTokenHash: sql<string | null>`null`,
+      })
+      .from(issues)
+      .where(eq(issues.identifier, identifier.toUpperCase()))
+      .then((rows) => rows[0] ?? null));
+  }
+
   const issueReadAccessContextColumns = {
     id: issues.id,
     companyId: issues.companyId,
@@ -9140,6 +9162,18 @@ export function issueService(db: Db) {
     return heartbeatRunIsTerminalOrMissing(dbOrTx, runId);
   }
 
+  // Adopting a checkout also binds the execution run, which puts a routine
+  // execution task into issues_open_routine_execution_uq. When a sibling task of
+  // the same routine already holds that slot, the write is an ordinary conflict
+  // (the same one the run-claim paths raise), not a server error. Throwing
+  // rolls back the adoption transaction.
+  function rethrowRoutineExecutionSlotConflict(error: unknown): never {
+    if (isUniqueViolation(error, "issues_open_routine_execution_uq")) {
+      throw conflict("Another execution for this routine is already in progress");
+    }
+    throw error;
+  }
+
   async function adoptStaleCheckoutRun(input: {
     issueId: string;
     actorAgentId: string;
@@ -9238,7 +9272,8 @@ export function issueService(db: Db) {
           checkoutRunId: issues.checkoutRunId,
           executionRunId: issues.executionRunId,
         })
-        .then((rows) => rows[0] ?? null);
+        .then((rows) => rows[0] ?? null)
+        .catch(rethrowRoutineExecutionSlotConflict);
       if (adopted) {
         return { adopted, latest: adopted };
       }
@@ -9314,7 +9349,8 @@ export function issueService(db: Db) {
           checkoutRunId: issues.checkoutRunId,
           executionRunId: issues.executionRunId,
         })
-        .then((rows) => rows[0] ?? null);
+        .then((rows) => rows[0] ?? null)
+        .catch(rethrowRoutineExecutionSlotConflict);
 
       return adopted;
     });
@@ -9857,6 +9893,8 @@ export function issueService(db: Db) {
     };
     return dbOrTx === db ? db.transaction(runArchive) : runArchive(dbOrTx);
   }
+
+  const baseIssueUpdateOptions = new WeakSet<object>();
 
   const service = {
     clearExecutionRunIfTerminal,
@@ -10815,6 +10853,27 @@ export function issueService(db: Db) {
       }
       return getIssueByUuid(id);
     },
+
+    getBaseById: async (raw: string) => {
+      const id = raw.trim();
+      const identifier = normalizeIssueReferenceIdentifier(id);
+      if (identifier) {
+        return getBaseIssueByIdentifier(identifier);
+      }
+      if (!isUuidLike(id)) {
+        return null;
+      }
+      return getBaseIssueByUuid(id);
+    },
+
+    getExternalConversationStateById: async (id: string) =>
+      retryIdempotentDatabaseOperation(() => db
+        .select({
+          externalConversationState: externalConversationStateSql(),
+        })
+        .from(issues)
+        .where(eq(issues.id, id))
+        .then((rows) => rows[0]?.externalConversationState ?? null)),
 
     getReadAccessContextById: async (raw: string) => {
       const id = raw.trim();
@@ -13515,6 +13574,7 @@ export function issueService(db: Db) {
       postCommitActions?: IssuePostCommitAction[],
       options: { bindRuntimeSharedWorkspace?: boolean } = {},
     ) => {
+      const omitLabelsAndWatchdog = baseIssueUpdateOptions.has(options);
       const ownedActivityPublications: ActivityPublication[] = [];
       const activityPublications =
         postCommitActivityPublications ?? ownedActivityPublications;
@@ -14579,7 +14639,17 @@ export function issueService(db: Db) {
               .where(eq(executionWorkspaces.id, workspace.id));
           }
         }
-        const [enriched] = await withIssueLabels(tx, [updated]);
+        const [enriched] =
+          omitLabelsAndWatchdog && nextLabelIds === undefined
+            ? [
+                (({ claimTokenHash: _omittedClaimTokenHash, ...rest }) => ({
+                  ...rest,
+                  kvLabels: updated.kvLabels ?? {},
+                }))(updated) as unknown as IssueWithLabels,
+              ]
+            : await withIssueLabels(tx, [updated], {
+                omitWatchdog: omitLabelsAndWatchdog,
+              });
         if (
           !updated.conversationAgentId &&
           (receiptExisting.status !== updated.status ||
@@ -14690,8 +14760,11 @@ export function issueService(db: Db) {
           });
           activityPublications.push(publication);
         }
+        const responseBase = omitLabelsAndWatchdog
+          ? (({ labels: _labels, labelIds: _labelIds, watchdog: _watchdog, ...rest }) => rest)(enriched)
+          : enriched;
         return {
-          ...enriched,
+          ...responseBase,
           ...(nextBlockedByIssueIds !== undefined
             ? { blockedByIssueIds: nextBlockedByIssueIds }
             : {}),
@@ -18072,7 +18145,20 @@ export function issueService(db: Db) {
     ) => assertTaskReassignmentStorageCompatible(db, input),
   };
 
+  type IssueUpdateResult = NonNullable<Awaited<ReturnType<typeof service.update>>>;
+  type IssueBaseUpdateResult = Omit<IssueUpdateResult, "labels" | "labelIds" | "watchdog">;
+
   type IssueServiceApi = typeof service & {
+    updateBase: (
+      id: string,
+      data: Parameters<typeof service.update>[1],
+      options?: {
+        dbOrTx?: any;
+        postCommitActivityPublications?: ActivityPublication[];
+        postCommitActions?: IssuePostCommitAction[];
+        bindRuntimeSharedWorkspace?: boolean;
+      },
+    ) => Promise<IssueBaseUpdateResult | null>;
     updateForCompany: (
       id: string,
       companyId: string,
@@ -18083,6 +18169,21 @@ export function issueService(db: Db) {
     ) => ReturnType<typeof service.update>;
   };
   const serviceApi = service as IssueServiceApi;
+
+  serviceApi.updateBase = async (id, data, updateOptions = {}) => {
+    const internalOptions = {
+      bindRuntimeSharedWorkspace: updateOptions.bindRuntimeSharedWorkspace,
+    };
+    baseIssueUpdateOptions.add(internalOptions);
+    return (await service.update(
+      id,
+      data,
+      updateOptions.dbOrTx ?? db,
+      updateOptions.postCommitActivityPublications,
+      updateOptions.postCommitActions,
+      internalOptions,
+    )) as unknown as IssueBaseUpdateResult | null;
+  };
 
   // A company-scoped wrapper around `update`. It passes the company as a
   // guard on every read, lock, and write predicate, so a caller with only

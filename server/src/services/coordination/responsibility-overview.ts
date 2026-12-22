@@ -56,6 +56,8 @@ import {
   type RecordServiceActor,
 } from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
+import { shouldRedactQuarantinedRecordForActor } from "../records/trust-policy.js";
+import { LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 import { listRoutineEventTriggersForRoutinesInTx } from "./event-triggers.js";
 import { inspectWorkFrontier } from "./frontier.js";
 import { hydrateRequirementDtosInTx } from "./requirements.js";
@@ -603,6 +605,7 @@ export async function getResponsibilityCoordinationOverview(
       const progressByRecord = new Map(reqProgressRows.map((p) => [p.recordId, p]));
 
       const rows: ResponsibilityCoordinationDatabaseRowPreview[] = previewRecords.map((rec) => {
+        const redactRecord = shouldRedactQuarantinedRecordForActor(rec.sourceTrust, actor);
         let statusKey: string | null = null;
         let statusLabel: string | null = null;
         let statusGroup: RecordStatusGroup | null = null;
@@ -627,6 +630,8 @@ export async function getResponsibilityCoordinationOverview(
                 (o) => o.id === rawSec || o.key === rawSec,
               );
               secondaryLabel = matched?.label ?? rawSec;
+            } else if (redactRecord && secondaryCol.kind === "text") {
+              secondaryLabel = LOW_TRUST_QUARANTINED_BODY;
             } else {
               secondaryLabel = rawSec.slice(0, 60);
             }
@@ -636,8 +641,8 @@ export async function getResponsibilityCoordinationOverview(
         const prog = progressByRecord.get(rec.id);
         return {
           id: rec.id,
-          recordKey: rec.recordKey ?? null,
-          title: rec.title,
+          recordKey: redactRecord ? null : (rec.recordKey ?? null),
+          title: redactRecord ? LOW_TRUST_QUARANTINED_BODY : rec.title,
           statusKey,
           statusLabel,
           statusGroup,

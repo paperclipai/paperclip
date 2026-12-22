@@ -2,6 +2,7 @@ import { uiStyle } from "@/lib/ui-refresh";
 import { useDesignSandbox } from "@/context/DesignSandboxContext";
 import { BoardDialogs } from "./BoardDialogs";
 import { CloudTrialGate } from "./CloudTrialGate";
+import { AiProviderConnectHostDialog } from "./ai-connections/AiProviderConnectHostDialog";
 import { ChatSetupSidebarProvider } from "@/context/ChatSetupSidebarContext";
 import { PluginAppShellOverlays } from "./PluginAppShellOverlays";
 import {
@@ -628,6 +629,7 @@ export function Layout() {
         <DeferredCommandPalette />
         <BoardDialogs />
         <CloudTrialGate />
+        <AiProviderConnectHostDialog />
         {shortcutsOpen ? (
           <Suspense fallback={null}>
             <KeyboardShortcutsCheatsheet

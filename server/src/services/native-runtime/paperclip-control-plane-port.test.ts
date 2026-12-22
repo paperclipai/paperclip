@@ -25,6 +25,7 @@ import {
   createDb,
   heartbeatRunEvents,
   heartbeatRuns,
+  runEventsDb,
   issueComments,
   issueRecoveryActions,
   issueRelations,
@@ -1091,7 +1092,7 @@ describe("PaperclipControlPlanePort conformance", () => {
       payload: { kind: "agentMessage", text: `chunk ${sourceSeq}` },
     });
     // Every statement the driver sends, transaction control included.
-    const options = db.$client.options as { debug?: unknown };
+    const options = runEventsDb(db).$client.options as { debug?: unknown };
     const statements: string[] = [];
     options.debug = (_connection: number, text: string) => { statements.push(text.trim().replace(/\s+/g, " ")); };
     try {
@@ -1189,7 +1190,7 @@ describe("PaperclipControlPlanePort conformance", () => {
     // next other event may commit the queued deltas.
     const f = await streamingFixture({ streamingBatchMs: 600_000, onCommittedEvent: async (event) => { committed.push(event.sourceSeq); } });
     await expect(f.port.appendEvent(f.event(1), f.streamed)).resolves.toEqual({ cursor: 1, highestContiguousSourceSeq: 1, disposition: "committed" });
-    const options = db.$client.options as { debug?: unknown };
+    const options = runEventsDb(db).$client.options as { debug?: unknown };
     const statements: string[] = [];
     options.debug = (_connection: number, text: string) => { statements.push(text.trim().replace(/\s+/g, " ")); };
     try {
@@ -1230,7 +1231,7 @@ describe("PaperclipControlPlanePort conformance", () => {
     } });
     const first = f.port.appendEvent(f.event(1, "tool.execution.progressed"), f.streamed);
     await vi.waitFor(async () => expect(await f.stored()).toHaveLength(1));
-    const options = db.$client.options as { debug?: unknown };
+    const options = runEventsDb(db).$client.options as { debug?: unknown };
     const statements: string[] = [];
     options.debug = (_connection: number, text: string) => { statements.push(text.trim().replace(/\s+/g, " ")); };
     try {
@@ -1275,7 +1276,7 @@ describe("PaperclipControlPlanePort conformance", () => {
       await released;
     });
     await lockedRun;
-    const options = db.$client.options as { debug?: unknown };
+    const options = runEventsDb(db).$client.options as { debug?: unknown };
     const statements: string[] = [];
     options.debug = (_connection: number, text: string) => { statements.push(text.trim().replace(/\s+/g, " ")); };
     const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
