@@ -1,10 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { agents, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, plugins, projects, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { environmentRuntimeService } from "../environment-runtime.js";
+import { environmentService } from "../environments.js";
+import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { prepareSupersededWarmSandboxStop, settleStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { stopWarmSandboxesPastWindow, warmSandboxWindowMetadata } from "../warm-sandbox-expiry.js";
+import { LEGACY_WORKSPACE_RECOVERY_KEY } from "../workspace-restore-recovery-state.js";
 import { nativeHarnessBackupManifestSha256, retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -454,5 +458,378 @@ suite("retiredSourceAuthorizesNativeBackupRestore (embedded postgres)", () => {
       currentRunId: thirdRunId,
       targetProviderLeaseId: `sandbox-third-${randomUUID()}`,
     })).resolves.toBe(false);
+  });
+
+  it("authorizes backup restore when obsolete-lease cleanup fails environmentDestroyLease and leaves pending_cleanup", async () => {
+    const pluginId = randomUUID();
+    const envId = randomUUID();
+    const projectId = randomUUID();
+    const executionWorkspaceId = randomUUID();
+    const normalizedSessionId = randomUUID();
+    const run1Id = await insertRun("running", normalizedSessionId);
+    const run2Id = await insertRun("running", normalizedSessionId);
+    const runnerInstanceId = `runner-${randomUUID()}`;
+    const sourceProviderLeaseId = `sandbox://daytona/obsolete-${randomUUID()}`;
+    const targetProviderLeaseId = `sandbox://daytona/fresh-${randomUUID()}`;
+
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey: `acme.obsolete-lease-test-${pluginId.slice(0, 8)}`,
+      packageName: `@acme/obsolete-lease-test-${pluginId.slice(0, 8)}`,
+      version: "1.0.0",
+      apiVersion: 1,
+      categories: ["automation"],
+      manifestJson: {
+        id: `acme.obsolete-lease-test-${pluginId.slice(0, 8)}`,
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "Test Sandbox Provider",
+        description: "Test reusable sandbox provider",
+        author: "Paperclip",
+        categories: ["automation"],
+        capabilities: ["environment.drivers.register"],
+        entrypoints: { worker: "dist/worker.js" },
+        environmentDrivers: [{
+          driverKey: "daytona",
+          kind: "sandbox_provider",
+          displayName: "Daytona",
+          supportsReusableLeases: true,
+          configSchema: {
+            type: "object",
+            properties: {
+              image: { type: "string" },
+              reuseLease: { type: "boolean" },
+            },
+          },
+        }],
+      },
+      status: "ready",
+      installOrder: 1,
+      updatedAt: new Date(),
+    } as never);
+    await db.insert(environments).values({
+      id: envId,
+      name: "Daytona Drift",
+      driver: "sandbox",
+      status: "active",
+      config: { provider: "daytona", image: "ubuntu:24.04", reuseLease: true },
+    });
+    await db.insert(projects).values({
+      id: projectId,
+      companyId,
+      name: "Obsolete lease test project",
+      status: "active",
+    });
+    await db.insert(executionWorkspaces).values({
+      id: executionWorkspaceId,
+      companyId,
+      projectId,
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      name: "Obsolete lease workspace",
+      status: "active",
+      providerType: "local_fs",
+    });
+
+    try {
+      let acquireCount = 0;
+      const workerManager = {
+        isRunning: vi.fn((id: string) => id === pluginId),
+        getWorker: vi.fn(() => ({
+          supportedMethods: ["environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease"],
+        })),
+        call: vi.fn(async (_id: string, method: string) => {
+          if (method === "environmentAcquireLease") {
+            acquireCount += 1;
+            return {
+              providerLeaseId: acquireCount === 1 ? sourceProviderLeaseId : targetProviderLeaseId,
+              metadata: { provider: "daytona", image: acquireCount === 1 ? "ubuntu:24.04" : "ubuntu:24.04-v2", reuseLease: true, remoteCwd: "/workspace" },
+            };
+          }
+          if (method === "environmentDestroyLease") {
+            throw new Error("provider destroy rpc failed");
+          }
+          throw new Error(`Unexpected plugin method: ${method}`);
+        }),
+      } as unknown as PluginWorkerManager;
+
+      const runtime = environmentRuntimeService(db, { pluginWorkerManager: workerManager });
+      const envSvc = environmentService(db);
+      const initialEnv = (await envSvc.getById(envId))!;
+
+      // Run 1 acquires a warm reusable lease, finishes cleanly, and stamps nativeHarnessBackup.
+      const first = await runtime.acquireRunLease({
+        companyId,
+        environment: initialEnv,
+        issueId,
+        agentId,
+        adapterType: "paperclip_runner",
+        heartbeatRunId: run1Id,
+        persistedExecutionWorkspace: { id: executionWorkspaceId, mode: "shared_workspace" },
+      });
+      expect(first.lease.providerLeaseId).toBe(sourceProviderLeaseId);
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run1Id));
+      await runtime.releaseRunLeases(run1Id, "released", undefined, "keep_running");
+
+      const completedAt = new Date(Date.now() - MINUTE).toISOString();
+      const manifestSha256 = nativeHarnessBackupManifestSha256(JSON.stringify({
+        schema: "paperclip.native-harness-backup.v1",
+        sourceProviderLeaseId,
+        runnerInstanceId,
+        normalizedSessionId,
+        completedAt,
+      }));
+      const [retained] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, first.lease.id));
+      await envSvc.updateLeaseMetadata(first.lease.id, {
+        ...(retained!.metadata ?? {}),
+        nativeHarnessBackup: {
+          schema: "paperclip.native-harness-backup-stamp.v2",
+          normalizedSessionId,
+          runnerInstanceId,
+          sessionScopeSha256: createHash("sha256").update(normalizedSessionId).digest("hex"),
+          sourceProviderLeaseId,
+          authorizedProviderLeaseId: sourceProviderLeaseId,
+          manifestSha256,
+          completedAt,
+        },
+      });
+
+      // Environment image drifts so Run 2 treats Run 1's lease as obsolete, fails environmentDestroyLease,
+      // leaves Run 1's lease in pending_cleanup (`lease_fingerprint_mismatch`), and creates a fresh sandbox.
+      const updatedEnv = (await envSvc.update(envId, {
+        config: { provider: "daytona", image: "ubuntu:24.04-v2", reuseLease: true },
+      }))!;
+      const second = await runtime.acquireRunLease({
+        companyId,
+        environment: updatedEnv,
+        issueId,
+        agentId,
+        adapterType: "paperclip_runner",
+        heartbeatRunId: run2Id,
+        persistedExecutionWorkspace: { id: executionWorkspaceId, mode: "shared_workspace" },
+      });
+      expect(second.lease.providerLeaseId).toBe(targetProviderLeaseId);
+      expect(second.lease.metadata?.sandboxLeaseAcquisition).toEqual({ outcome: "created" });
+
+      const obsolete = await envSvc.getLeaseById(first.lease.id);
+      expect(obsolete).toMatchObject({
+        status: "pending_cleanup",
+        cleanupStatus: "failed",
+        failureReason: "lease_fingerprint_mismatch",
+        leasePolicy: "reuse_by_environment",
+      });
+      expect(obsolete?.metadata?.sandboxStopAndRetain).toBeUndefined();
+      expect(obsolete?.metadata?.workspaceRecoveryCleanup).toBeUndefined();
+
+      await expect(retiredSourceAuthorizesNativeBackupRestore(db, {
+        companyId,
+        currentRunId: run2Id,
+        normalizedSessionId,
+        manifest: { sourceProviderLeaseId, runnerInstanceId, normalizedSessionId },
+        manifestSha256,
+        targetProviderLeaseId,
+      })).resolves.toBe(true);
+
+      const superseded = await envSvc.getLeaseById(first.lease.id);
+      expect(superseded?.metadata?.reusableSandboxLease).toBeUndefined();
+      expect(superseded?.metadata?.reusableSandboxLeaseSuperseded).toMatchObject({
+        reason: "harness_backup_restored_elsewhere",
+        supersededByRunId: run2Id,
+        supersededByProviderLeaseId: targetProviderLeaseId,
+      });
+    } finally {
+      await db.delete(environmentLeases);
+      await db.delete(executionWorkspaces).where(eq(executionWorkspaces.id, executionWorkspaceId));
+      await db.delete(projects).where(eq(projects.id, projectId));
+      await db.delete(environments).where(eq(environments.id, envId));
+      await db.delete(plugins).where(eq(plugins.id, pluginId));
+    }
+  });
+
+  it("authorizes an obsolete pending_cleanup lease while sweep destroy is in flight and preserves superseded state after destroy settles", async () => {
+    const seeded = await seedWarmRetainedLease();
+    const attemptId = randomUUID();
+    const [base] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, seeded.leaseId));
+    await db.update(environmentLeases).set({
+      status: "pending_cleanup",
+      cleanupStatus: "failed",
+      failureReason: "lease_fingerprint_mismatch",
+      releasedAt: new Date(),
+      metadata: {
+        ...base!.metadata,
+        pendingCleanupAttemptId: attemptId,
+        pendingCleanupInFlight: true,
+        pendingCleanupLeaseExpiresAtMs: Date.now() + 60_000,
+      },
+    }).where(eq(environmentLeases.id, seeded.leaseId));
+
+    await expect(authorize(seeded)).resolves.toBe(true);
+
+    const settled = await environmentService(db).releaseLease(seeded.leaseId, "expired", {
+      expectedPendingCleanupAttemptId: attemptId,
+      cleanupStatus: "success",
+      failureReason: "pending_cleanup_retry",
+      remoteExecutionTermination: {
+        schema: "paperclip.remote-termination.v1",
+        companyId,
+        runId: seeded.sourceRunId,
+        leaseId: seeded.leaseId,
+        provider: "daytona",
+        providerLeaseId: seeded.sourceProviderLeaseId,
+        state: "destroyed",
+        confirmedAt: new Date().toISOString(),
+      },
+    });
+    expect(settled).toMatchObject({ status: "expired", cleanupStatus: "success" });
+    expect(settled?.metadata?.reusableSandboxLease).toBeUndefined();
+    expect(settled?.metadata?.reusableSandboxLeaseSuperseded).toMatchObject({
+      reason: "harness_backup_restored_elsewhere",
+      supersededByRunId: seeded.currentRunId,
+      supersededByProviderLeaseId: seeded.targetProviderLeaseId,
+    });
+  });
+
+  it("retries once and succeeds when background destroy settles pending_cleanup -> expired between the source read and supersede CAS", async () => {
+    const seeded = await seedWarmRetainedLease();
+    const attemptId = randomUUID();
+    const [base] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, seeded.leaseId));
+    await db.update(environmentLeases).set({
+      status: "pending_cleanup",
+      cleanupStatus: "failed",
+      failureReason: "lease_fingerprint_mismatch",
+      releasedAt: new Date(),
+      metadata: {
+        ...base!.metadata,
+        pendingCleanupAttemptId: attemptId,
+        pendingCleanupInFlight: true,
+        pendingCleanupLeaseExpiresAtMs: Date.now() + 60_000,
+      },
+    }).where(eq(environmentLeases.id, seeded.leaseId));
+
+    let injectedSettlement = false;
+    const racingDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop !== "update") return Reflect.get(target, prop, receiver);
+        return (table: unknown) => {
+          const builder = target.update(table as Parameters<typeof db.update>[0]);
+          if (table !== environmentLeases || injectedSettlement) return builder;
+          return {
+            set: (values: Parameters<typeof builder.set>[0]) => {
+              const setBuilder = builder.set(values);
+              return {
+                where: (condition: Parameters<typeof setBuilder.where>[0]) => {
+                  const whereBuilder = setBuilder.where(condition);
+                  return {
+                    returning: async (...args: Parameters<typeof whereBuilder.returning>) => {
+                      if (!injectedSettlement) {
+                        injectedSettlement = true;
+                        await environmentService(db).releaseLease(seeded.leaseId, "expired", {
+                          expectedPendingCleanupAttemptId: attemptId,
+                          cleanupStatus: "success",
+                          failureReason: "pending_cleanup_retry",
+                          remoteExecutionTermination: {
+                            schema: "paperclip.remote-termination.v1",
+                            companyId,
+                            runId: seeded.sourceRunId,
+                            leaseId: seeded.leaseId,
+                            provider: "daytona",
+                            providerLeaseId: seeded.sourceProviderLeaseId,
+                            state: "destroyed",
+                            confirmedAt: new Date().toISOString(),
+                          },
+                        });
+                      }
+                      return whereBuilder.returning(...args);
+                    },
+                  };
+                },
+              };
+            },
+          };
+        };
+      },
+    });
+
+    await expect(authorize(seeded, racingDb)).resolves.toBe(true);
+    expect(injectedSettlement).toBe(true);
+  });
+
+  it("refuses pending_cleanup backup restore when safety guards fail (non-reusable policy, active source run, pending export, restore hold, shutdown fence, malformed stop intent)", async () => {
+    const nonReusable = await seedWarmRetainedLease();
+    await db.update(environmentLeases).set({
+      leasePolicy: "retain_on_failure",
+      status: "pending_cleanup",
+      cleanupStatus: "failed",
+      failureReason: "lease_fingerprint_mismatch",
+    }).where(eq(environmentLeases.id, nonReusable.leaseId));
+    await expect(authorize(nonReusable)).resolves.toBe(false);
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, nonReusable.currentRunId));
+
+    const activeSource = await seedWarmRetainedLease({ runStatus: "running" });
+    await db.update(environmentLeases).set({
+      status: "pending_cleanup",
+      cleanupStatus: "failed",
+      failureReason: "lease_fingerprint_mismatch",
+    }).where(eq(environmentLeases.id, activeSource.leaseId));
+    await expect(authorize(activeSource)).resolves.toBe(false);
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, activeSource.currentRunId));
+
+    const legacyHold = await seedWarmRetainedLease({
+      extraMetadata: { [LEGACY_WORKSPACE_RECOVERY_KEY]: { schema: "paperclip.workspace-restore-recovery.v1" } },
+    });
+    await db.update(environmentLeases).set({
+      status: "pending_cleanup",
+      cleanupStatus: "failed",
+      failureReason: "lease_fingerprint_mismatch",
+    }).where(eq(environmentLeases.id, legacyHold.leaseId));
+    await expect(authorize(legacyHold)).resolves.toBe(false);
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, legacyHold.currentRunId));
+
+    const shutdownPending = await seedWarmRetainedLease({
+      extraMetadata: { legacyShutdownWorkspaceSettlement: { state: "pending" } },
+    });
+    await db.update(environmentLeases).set({
+      status: "pending_cleanup",
+      cleanupStatus: "failed",
+      failureReason: "lease_fingerprint_mismatch",
+    }).where(eq(environmentLeases.id, shutdownPending.leaseId));
+    await expect(authorize(shutdownPending)).resolves.toBe(false);
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, shutdownPending.currentRunId));
+
+    const malformedStopIntent = await seedWarmRetainedLease({
+      extraMetadata: { sandboxStopAndRetain: { schema: "invalid" } },
+    });
+    await db.update(environmentLeases).set({
+      status: "pending_cleanup",
+      cleanupStatus: "failed",
+      failureReason: "sandbox_stop_pending",
+    }).where(eq(environmentLeases.id, malformedStopIntent.leaseId));
+    await expect(authorize(malformedStopIntent)).resolves.toBe(false);
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, malformedStopIntent.currentRunId));
+
+    const resourceExportPending = await seedWarmRetainedLease();
+    await db.update(environmentLeases).set({
+      status: "pending_cleanup",
+      cleanupStatus: "failed",
+      failureReason: "lease_fingerprint_mismatch",
+    }).where(eq(environmentLeases.id, resourceExportPending.leaseId));
+    await db.update(heartbeatRuns).set({
+      runtimeMode: "native",
+      nativeIssueId: issueId,
+      runnerProfileJson: {
+        nativeWorkspaceSync: {
+          schema: "paperclip.native-workspace-sync/v3",
+          state: "prepared",
+          leaseId: resourceExportPending.leaseId,
+          providerLeaseId: resourceExportPending.sourceProviderLeaseId,
+          descriptorSha256: "a".repeat(64),
+          baselineSha256: "b".repeat(64),
+          workspaceId: randomUUID(),
+          remoteCwd: "/workspace",
+          resourceDisposition: "keep_running",
+        },
+      },
+    }).where(eq(heartbeatRuns.id, resourceExportPending.sourceRunId));
+    await expect(authorize(resourceExportPending)).resolves.toBe(false);
   });
 });

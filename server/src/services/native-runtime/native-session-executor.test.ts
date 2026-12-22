@@ -31672,14 +31672,20 @@ describe("runnerd provider runtime wiring", () => {
     // with sandboxStopAndRetain (e.g. sitting in retry backoff), so the next run
     // got a created lease and failed backup_without_reusable_lease.
     ["a warm-window-expired source is in pending_cleanup with sandboxStopAndRetain", "none", "matching", false, true, "warm_window_expired"],
+    // Regression: obsolete-lease cleanup failed environmentDestroyLease and moved
+    // the reusable lease to pending_cleanup without sandboxStopAndRetain or
+    // workspaceRecoveryCleanup, so the next run failed backup_without_reusable_lease.
+    ["an obsolete warm source is in pending_cleanup after failed destroy", "none", "matching", false, true, "obsolete_destroy_failed"],
     // Old-saved/new-resumed: the next run resumes the created lease that the failed
     // run left without any harness state. It takes the backup under the same proof.
     ["a resumed lease never held the session and the warm source is idle", "none", "matching", false, true, "resumed_idle_warm"],
     ["a resumed lease lost the state the backup came from", "none", "matching", false, false, "resumed_own_source"],
     ["a resumed lease still holds an old Runner folder and the copy is cut off", "none", "matching", false, true, "resumed_cut_off_over_old_runner"],
-  ] as const)("restores a warm backup into a created lease only when %s", async (_label, terminationState, stampKind, laterProviderWork, restores, hold?: "settled_hold" | "unconfirmed_hold" | "idle_warm" | "idle_warm_export_pending" | "idle_warm_run_active" | "idle_warm_claim_lost" | "warm_window_expired" | "resumed_idle_warm" | "resumed_own_source" | "resumed_cut_off_over_old_runner") => {
+  ] as const)("restores a warm backup into a created lease only when %s", async (_label, terminationState, stampKind, laterProviderWork, restores, hold?: "settled_hold" | "unconfirmed_hold" | "idle_warm" | "idle_warm_export_pending" | "idle_warm_run_active" | "idle_warm_claim_lost" | "warm_window_expired" | "obsolete_destroy_failed" | "resumed_idle_warm" | "resumed_own_source" | "resumed_cut_off_over_old_runner") => {
     const restoreHold = hold === "settled_hold" || hold === "unconfirmed_hold";
     const warmWindowExpired = hold === "warm_window_expired";
+    const obsoleteDestroyFailed = hold === "obsolete_destroy_failed";
+    const pendingCleanupSource = warmWindowExpired || obsoleteDestroyFailed;
     const idleWarm = !!hold && !restoreHold;
     const cutOffOverOldRunner = hold === "resumed_cut_off_over_old_runner";
     const resumed = hold === "resumed_idle_warm" || hold === "resumed_own_source" || cutOffOverOldRunner;
@@ -31698,9 +31704,10 @@ describe("runnerd provider runtime wiring", () => {
     const confirmedAt = new Date().toISOString();
     const sourceLease = (manifestSha256: string) => ({
       id: "source-lease", companyId: current.binding.companyId, heartbeatRunId: "source-run", provider: "daytona",
-      providerLeaseId: "prior-sandbox", status: warmWindowExpired ? "pending_cleanup" : idleWarm ? "retained" : restoreHold ? "released" : "expired", cleanupStatus: warmWindowExpired ? "failed" : "success",
+      providerLeaseId: "prior-sandbox", status: pendingCleanupSource ? "pending_cleanup" : idleWarm ? "retained" : restoreHold ? "released" : "expired", cleanupStatus: pendingCleanupSource ? "failed" : "success",
+      failureReason: obsoleteDestroyFailed ? "lease_fingerprint_mismatch" : undefined,
       leasePolicy: restoreHold ? "retain_on_failure" : "reuse_by_environment",
-      acquiredAt: new Date(Date.now() - 60_000), releasedAt: idleWarm && !warmWindowExpired ? null : new Date(Date.now() + 1_000), expiresAt: null,
+      acquiredAt: new Date(Date.now() - 60_000), releasedAt: idleWarm && !pendingCleanupSource ? null : new Date(Date.now() + 1_000), expiresAt: null,
       metadata: {
         nativeHarnessBackup: { schema: "paperclip.native-harness-backup-stamp.v2", normalizedSessionId: current.session.normalizedSessionId,
           runnerInstanceId, sessionScopeSha256: "a".repeat(64), sourceProviderLeaseId: "prior-sandbox",
