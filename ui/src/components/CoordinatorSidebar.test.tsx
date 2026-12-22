@@ -392,6 +392,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     expect(container.querySelector('button[aria-label="Unpin Databases"]')).toBeTruthy();
     const moreContent = document.body.querySelector<HTMLElement>('[aria-label="More workspace pages"][tabindex="-1"]');
     expect(moreContent?.querySelector('a[href="/PAP/records"]')).toBeNull();
+    expect(document.activeElement).toBe(moreContent?.querySelector('a[href="/PAP/agents/all"]'));
   });
 
   it("omits pinned destinations from More, collapses empty separator groups, and restores items when unpinned", () => {
@@ -410,14 +411,12 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     const moreContent = () =>
       document.body.querySelector<HTMLElement>('[aria-label="More workspace pages"][tabindex="-1"]')!;
 
-    // Pinned destinations stay in the sidebar and do not appear in More.
     expect(moreContent().querySelector('a[href="/PAP/routines"]')).toBeNull();
     expect(moreContent().querySelector('a[href="/PAP/artifacts"]')).toBeNull();
     expect(moreContent().querySelector('a[href="/PAP/agents/all"]')).toBeNull();
     expect(moreContent().querySelector('a[href="/PAP/skills"]')).toBeNull();
     expect(moreContent().querySelector('a[href="/PAP/apps"]')).toBeNull();
 
-    // Unpinned destinations remain in More.
     expect(moreContent().querySelector('a[href="/PAP/search"]')).toBeTruthy();
     expect(moreContent().querySelector('a[href="/PAP/dashboard"]')).toBeTruthy();
     expect(moreContent().querySelector('a[href="/PAP/projects"]')).toBeTruthy();
@@ -425,10 +424,8 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     expect(moreContent().querySelector('a[href="/PAP/activity"]')).toBeTruthy();
     expect(moreContent().querySelector('a[href="/PAP/settings"]')).toBeTruthy();
 
-    // Middle group (Agents/Skills/Plugins) is completely pinned, so only one separator divides top and bottom groups.
     expect(moreContent().querySelectorAll('[role="separator"]')).toHaveLength(1);
 
-    // Unpinning Skills restores it to More with separators on both sides even while Agents remains pinned.
     const unpinSkills = container.querySelector<HTMLButtonElement>('button[aria-label="Unpin Skills"]')!;
     act(() => {
       unpinSkills.click();
@@ -439,7 +436,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     expect(moreContent().querySelectorAll('[role="separator"]')).toHaveLength(2);
   });
 
-  it("hides the More trigger when every destination is pinned and restores it cleanly on unpin", () => {
+  it("closes and hides More when pinning the last destination from an open menu, moves focus to the pinned link, and restores More closed on unpin", () => {
     localStorage.setItem(
       PIN_STORAGE_KEY,
       JSON.stringify([
@@ -453,13 +450,24 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
         "/skills",
         "/apps",
         "/activity",
-        "/settings",
       ]),
     );
 
     renderSidebar("/PAP/issues", { enableRecords: true });
 
+    const initialMoreButton = container.querySelector<HTMLButtonElement>('button[aria-label="More workspace pages"]')!;
+    act(() => {
+      initialMoreButton.click();
+    });
+
+    const pinSettings = document.body.querySelector<HTMLButtonElement>('button[aria-label="Pin Settings"]')!;
+    act(() => {
+      pinSettings.focus();
+      pinSettings.click();
+    });
+
     expect(container.querySelector('button[aria-label="More workspace pages"]')).toBeNull();
+    expect(document.activeElement).toBe(container.querySelector('a[href="/PAP/settings"]'));
 
     const unpinSettings = container.querySelector<HTMLButtonElement>('button[aria-label="Unpin Settings"]')!;
     act(() => {
