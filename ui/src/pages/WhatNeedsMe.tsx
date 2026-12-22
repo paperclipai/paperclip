@@ -5,7 +5,7 @@ import { useAttentionPrioritization } from "../hooks/useAttentionPrioritization"
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
 import { usePageContentReady } from "../hooks/usePageContentReady";
 import { CoordinatorNeedsYou } from "../components/coordinator/CoordinatorNeedsYou";
-import { CheckCircle2, History, Inbox } from "lucide-react";
+import { CheckCircle2, History, Inbox, Settings } from "lucide-react";
 import type { Agent, AttentionItem, AttentionPersonalView, AttentionSubject } from "@paperclipai/shared";
 import { useNavigate, useSearchParams } from "@/lib/router";
 import { accessApi } from "../api/access";
@@ -20,6 +20,7 @@ import { buildCompanyUserLabelMap, buildCompanyUserProfileMap } from "../lib/com
 import { AttentionReceiptList, AttentionUnassignedBanner, AttentionViewSwitch } from "../components/AttentionViews";
 import { AttentionSnoozedGroup, AttentionStaleGroup } from "../components/AttentionCloseMenu";
 import { DecisionHistoryPanel } from "../components/DecisionHistoryPanel";
+import { DecisionPrioritizationModal } from "../components/DecisionPrioritizationModal";
 import { Button } from "../components/ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "../components/ui/sheet";
 import { splitArchivedAttentionItems } from "../lib/attention-close";
@@ -125,6 +126,7 @@ function ClassicWhatNeedsMe() {
   const [snoozedOpen, setSnoozedOpen] = useState(true);
   const [agingOpen, setAgingOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [prioritizationModalOpen, setPrioritizationModalOpen] = useState(false);
   // The Stale (N) group starts collapsed (PAP-749 plan §3).
   const [staleOpen, setStaleOpen] = useState(false);
   const [decidedOpen, setDecidedOpen] = useState(false);
@@ -631,11 +633,32 @@ function ClassicWhatNeedsMe() {
       <div className="space-y-4">
         <div className="flex items-center justify-between gap-3">
           <h1 className="text-xl font-bold">Decisions</h1>
-          <Button variant="ghost" size="sm" onClick={() => setHistoryOpen(true)}>
-            <History className="h-4 w-4" />
-            Decision history
-          </Button>
+          <div className="flex items-center gap-1">
+            <Button variant="ghost" size="sm" onClick={() => setHistoryOpen(true)}>
+              <History className="h-4 w-4" />
+              Decision history
+            </Button>
+            {feed?.prioritization?.experimentalEnabled ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                onClick={() => setPrioritizationModalOpen(true)}
+                aria-label="Decision prioritization settings"
+                title="Decision prioritization"
+              >
+                <Settings className="h-4 w-4" />
+              </Button>
+            ) : null}
+          </div>
         </div>
+        {feed?.prioritization?.experimentalEnabled ? (
+          <DecisionPrioritizationModal
+            companyId={selectedCompanyId}
+            open={prioritizationModalOpen}
+            onOpenChange={setPrioritizationModalOpen}
+          />
+        ) : null}
         <AttentionViewSwitch value={view} counts={viewCounts} onChange={setView} everyone={everyone} />
         {view === "mine" ? <AttentionUnassignedBanner count={viewCounts.unassigned} onOpen={() => setView("unassigned")} /> : null}
         <DecisionsToolbar

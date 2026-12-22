@@ -349,6 +349,7 @@ export {
 } from "./records.js";
 export {
   userDecisionProfiles,
+  userDecisionProfileRuns,
   userAttentionScores,
   userDecisionBehaviorEvents,
 } from "./decision_prioritization.js";

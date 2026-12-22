@@ -1,6 +1,6 @@
 {
-  "id": "cb4c7227-083b-4665-90b5-12d4a7eb63cc",
-  "prevId": "09e6dcd8-1c89-4796-977f-b7d2f07133b8",
+  "id": "0e19cde0-cc80-4e24-91af-4d5ffd21ac90",
+  "prevId": "25ede9c0-e821-42dc-b8f3-2df6950d0a5a",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -11785,6 +11785,28 @@
           "method": "btree",
           "with": {}
         },
+        "chat_actions_github_check_company_work_idx": {
+          "name": "chat_actions_github_check_company_work_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_actions\".\"kind\" = 'github_review_check' and (\"chat_actions\".\"status\" = 'received' or (\"chat_actions\".\"status\" = 'failed' and \"chat_actions\".\"result\"->>'retryable' = 'true'))",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "chat_actions_github_task_publications_idx": {
           "name": "chat_actions_github_task_publications_idx",
           "columns": [
@@ -11897,6 +11919,34 @@
           "method": "btree",
           "with": {}
         },
+        "chat_actions_github_terminal_company_work_idx": {
+          "name": "chat_actions_github_terminal_company_work_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "conversation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_actions\".\"kind\" = 'github_response_comment' and \"chat_actions\".\"status\" = 'processed' and \"chat_actions\".\"delivery_id\" is not null and coalesce(\"chat_actions\".\"result\"->>'final', 'false') <> 'true'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "chat_actions_github_ack_work_idx": {
           "name": "chat_actions_github_ack_work_idx",
           "columns": [
@@ -11910,6 +11960,34 @@
           "isUnique": false,
           "where": "\"chat_actions\".\"kind\" = 'github_response_comment'\n      and \"chat_actions\".\"delivery_id\" is not null and coalesce(\"chat_actions\".\"result\"->>'final', 'false') <> 'true'\n      and (\"chat_actions\".\"status\" = 'received' or (\"chat_actions\".\"status\" = 'failed' and \"chat_actions\".\"result\"->>'retryable' = 'true'))",
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_actions_github_ack_company_work_idx": {
+          "name": "chat_actions_github_ack_company_work_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "conversation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_actions\".\"kind\" = 'github_response_comment' and \"chat_actions\".\"delivery_id\" is not null and coalesce(\"chat_actions\".\"result\"->>'final', 'false') <> 'true' and (\"chat_actions\".\"status\" = 'received' or (\"chat_actions\".\"status\" = 'failed' and \"chat_actions\".\"result\"->>'retryable' = 'true'))",
+          "concurrently": true,
           "method": "btree",
           "with": {}
         }
@@ -12677,6 +12755,40 @@
           ],
           "isUnique": false,
           "where": "\"chat_deliveries\".\"event_kind\" in ('message_updated', 'message_deleted', 'message_restored')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_deliveries_lifecycle_provider_message_idx": {
+          "name": "chat_deliveries_lifecycle_provider_message_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "endpoint_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "conversation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"normalized_event\"->'message'->>'providerMessageId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_deliveries\".\"state\" = 'processed' and \"chat_deliveries\".\"event_kind\" in ('message_updated', 'message_deleted', 'message_restored')",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -22878,6 +22990,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "runtime_receipt": {
+          "name": "runtime_receipt",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "package_snapshot_id": {
           "name": "package_snapshot_id",
           "type": "uuid",
@@ -28155,6 +28273,145 @@
         "user_decision_behavior_events_company_id_companies_id_fk": {
           "name": "user_decision_behavior_events_company_id_companies_id_fk",
           "tableFrom": "user_decision_behavior_events",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.user_decision_profile_runs": {
+      "name": "user_decision_profile_runs",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "user_id": {
+          "name": "user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "profile_version": {
+          "name": "profile_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "trigger": {
+          "name": "trigger",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'scheduled'"
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'succeeded'"
+        },
+        "source": {
+          "name": "source",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'fallback'"
+        },
+        "previous_profile_text": {
+          "name": "previous_profile_text",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "profile_text": {
+          "name": "profile_text",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "action_count": {
+          "name": "action_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "decision_invocation_id": {
+          "name": "decision_invocation_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "error_code": {
+          "name": "error_code",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "user_decision_profile_runs_company_user_created_idx": {
+          "name": "user_decision_profile_runs_company_user_created_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "user_decision_profile_runs_company_id_companies_id_fk": {
+          "name": "user_decision_profile_runs_company_id_companies_id_fk",
+          "tableFrom": "user_decision_profile_runs",
           "tableTo": "companies",
           "columnsFrom": [
             "company_id"
@@ -37495,7 +37752,7 @@
       "checkConstraints": {
         "company_fast_responses_configured": {
           "name": "company_fast_responses_configured",
-          "value": "(\"company_fast_responses\".\"connection_id\" is null) = (\"company_fast_responses\".\"grant_id\" is null) and (not \"company_fast_responses\".\"enabled\" or (\"company_fast_responses\".\"connection_id\" is not null and \"company_fast_responses\".\"model\" is not null))"
+          "value": "(\"company_fast_responses\".\"connection_id\" is null) = (\"company_fast_responses\".\"grant_id\" is null) and (not \"company_fast_responses\".\"enabled\" or (\"company_fast_responses\".\"connection_id\" is not null and \"company_fast_responses\".\"model\" is not null) or (\"company_fast_responses\".\"connection_id\" is null and \"company_fast_responses\".\"model\" is null))"
         }
       },
       "isRLSEnabled": false
@@ -61682,6 +61939,12 @@
         "archived_at": {
           "name": "archived_at",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "source_trust": {
+          "name": "source_trust",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },
