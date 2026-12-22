@@ -68,7 +68,7 @@ afterEach(async () => {
   );
 });
 
-const claudeSandboxReady = process.platform === "linux" && await claudeSandboxAvailable();
+const claudeSandboxReady = process.platform === "linux" && await claudeSandboxAvailable(false) && await claudeSandboxAvailable(true);
 
 describe("ACPX installation integrity", () => {
   it.each([["linux", "x64"], ["linux", "arm64"], ["darwin", "arm64"], ["darwin", "x64"]] as const)(
@@ -946,7 +946,7 @@ describe("ACPX installation integrity", () => {
   });
 
   it.runIf(claudeSandboxReady)(
-    "launches verified and guarded bytes inside the Claude sandbox, which hides host files but opens assigned MCP and CA paths",
+    "launches verified and guarded bytes inside the Claude sandbox, which hides host files, opens assigned MCP and CA paths, and follows Runner network access",
     async () => {
       const fixture = await installationFixture();
       const installation = await verifyQualifiedAcpxInstallation(fixture.profile, fixture.resolve);
@@ -957,17 +957,33 @@ describe("ACPX installation integrity", () => {
       const mcpState = join(hostDirectory, "state");
       await Promise.all([mkdir(dirname(ca)), mkdir(dirname(mcpCommand)), mkdir(mcpState, { mode: 0o700 })]);
       await Promise.all([writeFile(secret, "secret"), writeFile(ca, "ca"), writeFile(mcpCommand, "#!/bin/sh\n", { mode: 0o755 })]);
+      const server = await listenOnLoopback();
+      const port = (server.address() as AddressInfo).port;
       const sandbox = await openClaudeSandbox({ writablePaths: [], environment: {
+        PAPERCLIP_RUNNER_NETWORK_ACCESS: "enabled",
         NODE_EXTRA_CA_CERTS: ca, TMPDIR: hostDirectory, TMP: mcpState,
         PAPERCLIP_NATIVE_MCP_STDIO: JSON.stringify([{ name: "local_tools", command: mcpCommand, args: [], env: {},
           sha256: `sha256:${createHash("sha256").update("#!/bin/sh\n").digest("hex")}`, serialResource: join(mcpState, "service.sock") }]),
       } });
-      const server = await listenOnLoopback();
-      const port = (server.address() as AddressInfo).port;
-      const inside = async (script: string, directory?: string) => {
+      // The host's own proxy, which the allowlist proxy uses for allowed hosts beyond loopback.
+      const tunnelled: string[] = [];
+      const hostProxy = (await listenOnLoopback()).on("connection", (socket) => socket.once("data", (request) => {
+        tunnelled.push(String(request).split("\r\n")[0]!);
+        socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      }));
+      const hostProxyUrl = `http://127.0.0.1:${(hostProxy.address() as AddressInfo).port}`;
+      // Without Runner network access only the allowed endpoints are reachable, through the proxy.
+      const offline = await openClaudeSandbox({ writablePaths: [], toolBridgeUrl: `http://127.0.0.1:${port}`,
+        // A NO_PROXY entry for another port of the same host leaves the host proxy in use.
+        environment: { HTTPS_PROXY: hostProxyUrl, NO_PROXY: "models.example.test:8443", ANTHROPIC_BASE_URL: "https://models.example.test" } });
+      await expect(openClaudeSandbox({ writablePaths: [], environment: { ANTHROPIC_BASE_URL: "models.example.test:8443" } }))
+        .rejects.toThrow("claude_sandbox_invalid_url: ANTHROPIC_BASE_URL is not an http or https URL");
+      await expect(openClaudeSandbox({ writablePaths: [], environment: { HTTPS_PROXY: "http://user:pass%word@127.0.0.1:1" } }))
+        .rejects.toThrow("claude_sandbox_invalid_url: HTTPS_PROXY has malformed credentials");
+      const inside = async (script: string, directory?: string, target = sandbox) => {
         const directoryFd = directory === undefined ? undefined : openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY);
         const stdio = ["ignore", "pipe", "ignore", ...(directoryFd === undefined ? [] : [directoryFd])] as const;
-        const launch = sandbox.launch();
+        const launch = target.launch();
         const child = spawn(launch.command, [...launch.args(stdio.length, directory ? [directory] : [], realpathSync(process.execPath)),
           "-e", script], { env: { PATH: "/usr/bin:/bin", TMPDIR: hostDirectory, TMP: mcpState }, stdio: [...stdio] });
         if (directoryFd !== undefined) closeSync(directoryFd);
@@ -1012,6 +1028,16 @@ describe("ACPX installation integrity", () => {
         expect(await inside(`require("node:fs").writeFileSync(${JSON.stringify(join(mcpState, ".lock"))}, ""); console.log("locked");`)).toBe("locked");
         // Claude shares the host network, as Codex commands with Runner network access do.
         expect(await inside(`require("node:net").connect(${port}, "127.0.0.1").on("connect", () => { console.log("connected"); process.exit(0); });`)).toBe("connected");
+        const tunnel = (target: string) => `const url = new URL(process.env.HTTPS_PROXY);
+          const socket = require("node:net").connect(Number(url.port), url.hostname, () => socket.write("CONNECT ${target} HTTP/1.1\\r\\nHost: ${target}\\r\\n\\r\\n"));
+          socket.once("data", (reply) => { console.log(String(reply).split(" ")[1]); process.exit(0); });`;
+        const insideOffline = (script: string) => inside(script, undefined, offline);
+        expect(await insideOffline(tunnel(`127.0.0.1:${port}`))).toBe("200");
+        expect(await insideOffline(tunnel("example.com:443"))).toBe("403");
+        expect(await insideOffline(tunnel("models.example.test:443"))).toBe("200");
+        expect(tunnelled).toEqual(["CONNECT models.example.test:443 HTTP/1.1"]);
+        expect(await insideOffline(`require("node:dns").lookup("localhost", (error, address) => console.log(error ? error.code : address));`)).toBe("127.0.0.1");
+        expect(await insideOffline(`require("node:net").connect(${port}, "127.0.0.1").on("connect", () => console.log("connected")).on("error", (error) => console.log(error.code));`)).toBe("ECONNREFUSED");
         const visible = join(hostDirectory, "visible");
         await mkdir(visible);
         expect(await inside(`const fs = require("node:fs");
@@ -1020,7 +1046,8 @@ describe("ACPX installation integrity", () => {
           }).filter((path) => { try { fs.readFileSync(path); return true; } catch { return false; } });
           console.log(fs.readdirSync("/proc/self/fd/3").length + " " + escapes.length);`, visible)).toBe("0 0");
       } finally {
-        await sandbox.close();
+        await Promise.all([sandbox.close(), offline.close()]);
+        await closeServer(hostProxy);
         await closeServer(server);
         await rm(hostDirectory, { recursive: true, force: true });
       }

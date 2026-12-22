@@ -898,6 +898,7 @@ export class AcpxRuntimeHost {
             options.runtimeContext?.instructions?.bundle?.rootPath,
             ...(options.runtimeContext?.skills ?? []).map((skill) => skill.bundle.rootPath),
           ],
+          toolBridgeUrl: (toolBridge as RunnerToolBridge | null)?.url ?? null,
         });
         // Cancelled startup does not wait for the sandbox check; a sandbox that opens late is closed.
         command = withClaudeSandbox(command, await acquireAbortableAdmissionResource({

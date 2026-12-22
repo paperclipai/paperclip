@@ -1340,8 +1340,20 @@ Claude's Read, Write and Edit tools are confined as well as Bash.
   MCP proxy and servers, and configured CA files. The rest of the host is hidden.
 - **Read-only tasks:** the workspace and Git metadata are read-only, and no stdio
   MCP servers start.
-- **Network:** the sandbox shares the host network. Runner's network setting does
-  not apply to Claude.
+- **Network:** follows Runner's network setting, as Codex does. With
+  `PAPERCLIP_RUNNER_NETWORK_ACCESS=enabled` the sandbox shares the host network.
+  Otherwise it has its own empty network, and an allowlist proxy outside the
+  sandbox lets it reach only `api.anthropic.com`, the `ANTHROPIC_BASE_URL` and
+  the Runner tool bridge. The proxy goes through the host's `HTTPS_PROXY`
+  (HTTPS) or `HTTP_PROXY` (plain HTTP) when set, except for loopback and
+  `NO_PROXY` hosts; a non-HTTP host proxy such as `socks5://` is ignored.
+  `localhost` still resolves. Unlike Codex, the sandbox applies to everything
+  Claude starts: its commands can also reach these endpoints, and assigned stdio
+  MCP servers have no other network, so one that calls a remote API fails while
+  one that uses its `serialResource` socket works. Git and `gh` cannot reach
+  GitHub, as for Codex commands. Claude on Bedrock (`CLAUDE_CODE_USE_BEDROCK`
+  set to `1`, `true`, `yes` or `on`) needs network access and fails with
+  `claude_sandbox_network_required` without it.
 - **Local MCP servers:** assigned stdio MCP servers start inside the sandbox, so
   a server that reads files outside these folders fails.
 
