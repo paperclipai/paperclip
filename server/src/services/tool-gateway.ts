@@ -13276,7 +13276,7 @@ export function createToolGatewayService(
     if (actionRequest.status === "executed") {
       return {
         matched: true as const,
-        result: await replayedInvocationResult(invocation),
+        loadResult: () => replayedInvocationResult(invocation),
         invocationId: invocation.id,
       };
     }
@@ -13290,7 +13290,7 @@ export function createToolGatewayService(
       if (settled?.status === "executed" && settledInvocation) {
         return {
           matched: true as const,
-          result: await replayedInvocationResult(settledInvocation),
+          loadResult: () => replayedInvocationResult(settledInvocation),
           invocationId: invocation.id,
         };
       }
@@ -13306,7 +13306,7 @@ export function createToolGatewayService(
         invocation,
         consumeResultArtifact: true,
       });
-      return { matched: true as const, result, invocationId: invocation.id };
+      return { matched: true as const, loadResult: async () => result, invocationId: invocation.id };
     }
     return null;
   }
@@ -15810,13 +15810,15 @@ export function createToolGatewayService(
           parameters: requestedParameters,
         });
         if (replay?.matched) {
-          let replayResult: unknown = replay.result;
           const publication = tool.providerType === "paperclip_github_chat" && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "");
           if (input.runTarget || publication) {
             await assertReviewedToolAccess(session, tool, effectiveParameters, {
               sharedRateDecision: completedRead?.id === replay.invocationId ? completedRead : undefined,
             });
           }
+          // Consume the saved full result only after access is confirmed, so a
+          // denied replay leaves it available for the next retry.
+          let replayResult: unknown = await replay.loadResult();
           if (publication) {
             const receipt = await githubChatReviewService(db).readPublicationReceipt(session, tool.upstreamToolName ?? "", effectiveParameters, replay.invocationId);
             if (receipt) {
