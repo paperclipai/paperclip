@@ -11024,6 +11024,7 @@ function loadWarmNativeCheckpoint(
   options: {
     executionTargetKind: NativeToolExecutionTargetKind;
     codeModeEnabled: boolean;
+    requireSettledPredecessor?: boolean;
   },
 ): PersistedNativeSession | null {
   const scopedPath = nativeSessionCheckpointPath(execution);
@@ -11079,6 +11080,16 @@ function loadWarmNativeCheckpoint(
   const sameRunRecovery =
     persistedIdentity.runId === execution.binding.runId &&
     persistedIdentity.issueId === execution.binding.issueId;
+  // Check original predecessor state before rebinding clears turn and pending-request fields.
+  if (
+    options.requireSettledPredecessor &&
+    !sameRunRecovery &&
+    (envelope.snapshot.activeTurnId !== null ||
+      !Array.isArray(envelope.snapshot.pendingRuntimeRequests) ||
+      envelope.snapshot.pendingRuntimeRequests.length !== 0)
+  ) {
+    throw new Error("runner_state_identity_mismatch: plugin_checkpoint_recovery_unproven: checkpoint_unsettled");
+  }
   const resumed = sameRunRecovery
     ? structuredClone(envelope.snapshot)
     : rebindWarmNativeCheckpointForExecution(envelope.snapshot, execution);
@@ -11088,6 +11099,117 @@ function loadWarmNativeCheckpoint(
     persistWarmNativeCheckpoint(execution, configDigest, resumed);
   }
   return resumed;
+}
+
+/**
+ * Resolves and validates a settled predecessor's warm checkpoint when a stopped
+ * remote plugin task was replaced before checkpoint loading (such as tool refresh).
+ */
+async function resolveReplacementWarmCheckpoint(input: {
+  db: Db;
+  execution: NativeExecutionInput;
+  toolRefreshOnResume?: boolean;
+  codeModeEnabled: boolean;
+}): Promise<{ checkpoint: PersistedNativeSession | null; refusal: string | null }> {
+  const replacementRoot = scopedRunnerdStateRoot(input.execution);
+  const priorIdentity = readRunnerdDurableIdentity(replacementRoot);
+  if (
+    !durableIdentityMatchesSession(priorIdentity, input.execution) ||
+    priorIdentity.runId === input.execution.binding.runId
+  ) {
+    return { checkpoint: null, refusal: null };
+  }
+  const [prior] = await input.db
+    .select({
+      run: {
+        status: heartbeatRuns.status,
+        runnerProfileJson: heartbeatRuns.runnerProfileJson,
+      },
+      owner: {
+        phase: nativeRunFinalizations.phase,
+        resultId: nativeRunFinalizations.resultId,
+        leaseOwner: nativeRunFinalizations.leaseOwner,
+        controllerPid: nativeRunFinalizations.controllerPid,
+        controllerProcessStartedAt: nativeRunFinalizations.controllerProcessStartedAt,
+        controllerBootId: nativeRunFinalizations.controllerBootId,
+      },
+    })
+    .from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
+    .where(and(
+      eq(heartbeatRuns.id, priorIdentity.runId),
+      eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+      eq(heartbeatRuns.agentId, input.execution.binding.agentId),
+      eq(heartbeatRuns.nativeIssueId, input.execution.binding.issueId),
+    ))
+    .limit(1);
+  let controlSettled = false;
+  try {
+    const control = record(JSON.parse(readBoundedNativeFile(
+      resolve(replacementRoot, "control-plane", "control-plane-state.json"),
+      NATIVE_CONTROL_PLANE_STATE_MAX_BYTES,
+      "runner_durable_identity_too_large",
+    ).toString("utf8")));
+    controlSettled = isSettledRemoteWarmControlState(control, priorIdentity);
+  } catch {
+    controlSettled = false;
+  }
+  if (!controlSettled) return { checkpoint: null, refusal: "journal_not_settled" };
+  if (
+    prior?.run.status !== "succeeded" ||
+    prior.owner.phase !== "committed" ||
+    prior.owner.leaseOwner ||
+    !prior.owner.resultId ||
+    !prior.owner.controllerPid ||
+    !prior.owner.controllerProcessStartedAt ||
+    !prior.owner.controllerBootId
+  ) {
+    return { checkpoint: null, refusal: "owner_unsettled" };
+  }
+  const previousProfile = prior.run.runnerProfileJson ?? undefined;
+  const previous = parseNativeExecutionInput(previousProfile?.nativeExecutionInput);
+  const recordedFingerprint = recordedToolContractFingerprintFromProfile(previousProfile);
+  if (
+    previous.binding.runId !== priorIdentity.runId ||
+    !matchesRemoteWarmExecution(previous, input.execution, {
+      toolRefreshOnResume: input.toolRefreshOnResume,
+      codeModeEnabled: input.codeModeEnabled,
+      recordedPreviousToolContractFingerprint: recordedFingerprint,
+    })
+  ) {
+    return { checkpoint: null, refusal: null };
+  }
+  const previousCheckpoint = loadWarmNativeCheckpoint(
+    previous,
+    nativeSessionConfigDigest(previous, {
+      executionTargetKind: "remote",
+      codeModeEnabled: input.codeModeEnabled,
+      recordedToolContractFingerprint: recordedFingerprint,
+    }),
+    {
+      executionTargetKind: "remote",
+      codeModeEnabled: input.codeModeEnabled,
+    },
+  );
+  if (!previousCheckpoint) return { checkpoint: null, refusal: null };
+  if (
+    previousCheckpoint.identity.runId !== priorIdentity.runId ||
+    previousCheckpoint.identity.companyId !== input.execution.binding.companyId ||
+    previousCheckpoint.identity.issueId !== input.execution.binding.issueId ||
+    previousCheckpoint.identity.agentId !== input.execution.binding.agentId ||
+    previousCheckpoint.identity.sessionId !== priorIdentity.normalizedSessionId ||
+    previousCheckpoint.driverKind !== previous.session.driverKind ||
+    !previousCheckpoint.providerSessionId ||
+    previousCheckpoint.activeTurnId !== null ||
+    !Array.isArray(previousCheckpoint.pendingRuntimeRequests) ||
+    previousCheckpoint.pendingRuntimeRequests.length !== 0
+  ) {
+    return { checkpoint: null, refusal: "checkpoint_unsettled" };
+  }
+  return {
+    checkpoint: rebindWarmNativeCheckpointForExecution(previousCheckpoint, input.execution),
+    refusal: null,
+  };
 }
 
 export function providerSessionReplaceableAfterStateLoss(
@@ -15510,14 +15632,6 @@ async function executePaperclipNativeSessionAttempt(
         githubAccess = entry.githubAccess;
       }
     } else {
-      persistedWarmSession = loadWarmNativeCheckpoint(
-        input.execution,
-        warmConfigDigest,
-        {
-          executionTargetKind: input.runnerExecutionTarget?.kind ?? "local",
-          codeModeEnabled: input.codeModeEnabled === true,
-        },
-      );
       if (
         replacedPluginTaskPriorId &&
         !pluginCheckpointUnavailableConfirmed &&
@@ -15528,16 +15642,15 @@ async function executePaperclipNativeSessionAttempt(
         persistedWarmSession = null;
         throw new Error("runner_state_identity_mismatch: plugin_checkpoint_recovery_unproven: settlement_unverified");
       }
-      if (
-        replacedPluginTaskPriorId &&
-        persistedWarmSession &&
-        (persistedWarmSession.activeTurnId !== null ||
-          !Array.isArray(persistedWarmSession.pendingRuntimeRequests) ||
-          persistedWarmSession.pendingRuntimeRequests.length !== 0)
-      ) {
-        persistedWarmSession = null;
-        throw new Error("runner_state_identity_mismatch: plugin_checkpoint_recovery_unproven: checkpoint_unsettled");
-      }
+      persistedWarmSession = loadWarmNativeCheckpoint(
+        input.execution,
+        warmConfigDigest,
+        {
+          executionTargetKind: input.runnerExecutionTarget?.kind ?? "local",
+          codeModeEnabled: input.codeModeEnabled === true,
+          requireSettledPredecessor: Boolean(replacedPluginTaskPriorId),
+        },
+      );
       let replacementCheckpointRefusal: string | null = null;
       if (
         persistedWarmSession === null &&
@@ -15549,106 +15662,14 @@ async function executePaperclipNativeSessionAttempt(
         Boolean(input.runnerExecutionTarget.runnerTask) &&
         input.runnerExecutionTarget.sandboxLeaseAcquisition?.outcome === "replacement"
       ) {
-        const replacementRoot = scopedRunnerdStateRoot(input.execution);
-        const priorIdentity = readRunnerdDurableIdentity(replacementRoot);
-        if (
-          durableIdentityMatchesSession(priorIdentity, input.execution) &&
-          priorIdentity.runId !== input.execution.binding.runId
-        ) {
-          const [prior] = await input.db
-            .select({
-              run: {
-                status: heartbeatRuns.status,
-                runnerProfileJson: heartbeatRuns.runnerProfileJson,
-              },
-              owner: {
-                phase: nativeRunFinalizations.phase,
-                resultId: nativeRunFinalizations.resultId,
-                leaseOwner: nativeRunFinalizations.leaseOwner,
-                controllerPid: nativeRunFinalizations.controllerPid,
-                controllerProcessStartedAt: nativeRunFinalizations.controllerProcessStartedAt,
-                controllerBootId: nativeRunFinalizations.controllerBootId,
-              },
-            })
-            .from(heartbeatRuns)
-            .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
-            .where(and(
-              eq(heartbeatRuns.id, priorIdentity.runId),
-              eq(heartbeatRuns.companyId, input.execution.binding.companyId),
-              eq(heartbeatRuns.agentId, input.execution.binding.agentId),
-              eq(heartbeatRuns.nativeIssueId, input.execution.binding.issueId),
-            ))
-            .limit(1);
-          let controlSettled = false;
-          try {
-            const control = record(JSON.parse(readBoundedNativeFile(
-              resolve(replacementRoot, "control-plane", "control-plane-state.json"),
-              NATIVE_CONTROL_PLANE_STATE_MAX_BYTES,
-              "runner_durable_identity_too_large",
-            ).toString("utf8")));
-            controlSettled = isSettledRemoteWarmControlState(control, priorIdentity);
-          } catch {
-            controlSettled = false;
-          }
-          if (!controlSettled) {
-            replacementCheckpointRefusal = "journal_not_settled";
-          } else if (
-            prior?.run.status === "succeeded" &&
-            prior.owner.phase === "committed" &&
-            !prior.owner.leaseOwner &&
-            prior.owner.resultId &&
-            prior.owner.controllerPid &&
-            prior.owner.controllerProcessStartedAt &&
-            prior.owner.controllerBootId
-          ) {
-            const previousProfile = prior.run.runnerProfileJson ?? undefined;
-            const previous = parseNativeExecutionInput(previousProfile?.nativeExecutionInput);
-            const recordedFingerprint = recordedToolContractFingerprintFromProfile(previousProfile);
-            if (
-              previous.binding.runId === priorIdentity.runId &&
-              matchesRemoteWarmExecution(previous, input.execution, {
-                toolRefreshOnResume: input.toolRefreshOnResume,
-                codeModeEnabled: input.codeModeEnabled === true,
-                recordedPreviousToolContractFingerprint: recordedFingerprint,
-              })
-            ) {
-              const previousCheckpoint = loadWarmNativeCheckpoint(
-                previous,
-                nativeSessionConfigDigest(previous, {
-                  executionTargetKind: "remote",
-                  codeModeEnabled: input.codeModeEnabled === true,
-                  recordedToolContractFingerprint: recordedFingerprint,
-                }),
-                {
-                  executionTargetKind: "remote",
-                  codeModeEnabled: input.codeModeEnabled === true,
-                },
-              );
-              if (
-                previousCheckpoint &&
-                previousCheckpoint.identity.runId === priorIdentity.runId &&
-                previousCheckpoint.identity.companyId === input.execution.binding.companyId &&
-                previousCheckpoint.identity.issueId === input.execution.binding.issueId &&
-                previousCheckpoint.identity.agentId === input.execution.binding.agentId &&
-                previousCheckpoint.identity.sessionId === priorIdentity.normalizedSessionId &&
-                previousCheckpoint.driverKind === previous.session.driverKind &&
-                Boolean(previousCheckpoint.providerSessionId) &&
-                previousCheckpoint.activeTurnId === null &&
-                Array.isArray(previousCheckpoint.pendingRuntimeRequests) &&
-                previousCheckpoint.pendingRuntimeRequests.length === 0
-              ) {
-                persistedWarmSession = rebindWarmNativeCheckpointForExecution(
-                  previousCheckpoint,
-                  input.execution,
-                );
-              } else if (previousCheckpoint) {
-                replacementCheckpointRefusal = "checkpoint_unsettled";
-              }
-            }
-          } else {
-            replacementCheckpointRefusal = "owner_unsettled";
-          }
-        }
+        const replacement = await resolveReplacementWarmCheckpoint({
+          db: input.db,
+          execution: input.execution,
+          toolRefreshOnResume: input.toolRefreshOnResume,
+          codeModeEnabled: input.codeModeEnabled === true,
+        });
+        persistedWarmSession = replacement.checkpoint;
+        replacementCheckpointRefusal = replacement.refusal;
       }
       if (
         replacedPluginTaskPriorId &&

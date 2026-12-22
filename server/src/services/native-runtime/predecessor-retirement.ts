@@ -1,10 +1,7 @@
-import { environmentTaskOperationSchema, environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
 import { redactSensitiveText } from "../../redaction.js";
 import {
   formatRemoteRunnerRecoveryLabel,
   readRemoteRunnerRecoveryError,
-  runnerStateMatchesSettledExitPolicy,
-  type SettledRemoteRunnerExitPolicy,
 } from "./remote-runner-recovery-diagnostics.js";
 
 /**
@@ -138,34 +135,4 @@ export function readSettledPluginRunnerTaskExitState(
     current = (current as { cause?: unknown }).cause;
   }
   return undefined;
-}
-
-/**
- * Reads a stopped plugin task's durable state via `resumeFrom` and verifies
- * both its recovery identity and its settled exit policy before reuse.
- */
-export async function readSettledPluginRunnerTaskResumeState(input: {
-  task: (operation: unknown) => Promise<unknown>;
-  identity: unknown;
-  resumeFrom: string;
-  policy: SettledRemoteRunnerExitPolicy;
-}): Promise<Record<string, unknown> | null> {
-  const operation = environmentTaskOperationSchema.parse({
-    kind: "read_state",
-    identity: input.identity,
-    resumeFrom: input.resumeFrom,
-  });
-  if (operation.kind !== "read_state") return null;
-  let raw: unknown;
-  try {
-    raw = await input.task(operation);
-  } catch {
-    return null;
-  }
-  const parsed = environmentTaskResultSchema.safeParse(raw);
-  if (!parsed.success || parsed.data.kind !== "state") return null;
-  if (!pluginRunnerStateMatchesIdentity(parsed.data.state, operation.identity)) return null;
-  return runnerStateMatchesSettledExitPolicy(parsed.data.state, input.policy)
-    ? parsed.data.state
-    : null;
 }

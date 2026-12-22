@@ -36312,7 +36312,9 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
 
     it.each([
       "unsettled_outbox",
+      "unsettled_runner_outbox",
       "pending_runtime_request",
+      "pending_runtime_request_same_config",
       "direct_authority_present_tool_refresh",
       "direct_authority_present_same_config",
     ] as const)(
@@ -36350,7 +36352,7 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
                   state: {
                     ...durableRunnerState(id as never, "ready"),
                     ...id,
-                    outbox: [],
+                    outbox: mode === "unsettled_runner_outbox" ? [{ seq: 1 }] : [],
                     nextSourceSeq: 2,
                     ackedSourceSeq: 1,
                     processedCommands: {
@@ -36389,7 +36391,7 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
           turnId: "turn-1",
           itemId: "item-1",
         };
-        const useToolRefresh = mode !== "direct_authority_present_same_config";
+        const useToolRefresh = mode !== "direct_authority_present_same_config" && mode !== "pending_runtime_request_same_config";
         const nextExec = structuredClone(fixture.next);
         if (useToolRefresh && "runtimeContext" in nextExec) {
           nextExec.runtimeContext.mcp = {
@@ -36429,9 +36431,10 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
             driverKind: fixture.first.session.driverKind,
             providerSessionId: "provider-1",
             activeTurnId: null,
-            pendingRuntimeRequests: mode === "pending_runtime_request"
-              ? [{ requestId: "req-1", type: "permission", status: "pending" }]
-              : [],
+            pendingRuntimeRequests:
+              mode === "pending_runtime_request" || mode === "pending_runtime_request_same_config"
+                ? [{ requestId: "req-1", type: "permission", status: "pending" }]
+                : [],
             semanticResult: { summary: "prior" },
             terminal: { runTerminalState: "succeeded" as const },
           };
@@ -36564,9 +36567,11 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
           const expectedPattern =
             mode === "unsettled_outbox"
               ? /runner_state_identity_mismatch: plugin_checkpoint_recovery_unproven: journal_not_settled/
-              : mode === "pending_runtime_request"
-                ? /runner_state_identity_mismatch: plugin_checkpoint_recovery_unproven: checkpoint_unsettled/
-                : /runner_state_identity_mismatch: plugin_checkpoint_recovery_unproven: settlement_unverified/;
+              : mode === "unsettled_runner_outbox"
+                ? /runner_state_identity_mismatch: plugin_checkpoint_recovery_unproven: checkpoint_not_settled/
+                : mode === "pending_runtime_request" || mode === "pending_runtime_request_same_config"
+                  ? /runner_state_identity_mismatch: plugin_checkpoint_recovery_unproven: checkpoint_unsettled/
+                  : /runner_state_identity_mismatch: plugin_checkpoint_recovery_unproven: settlement_unverified/;
           await expect(executePaperclipNativeSession({
             db: fixture.pgDb,
             execution: nextExec,

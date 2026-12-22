@@ -8,10 +8,7 @@ import {
   createPluginRunnerTaskOwner,
   verifyPluginRunnerTaskReattachment,
 } from "./plugin-runner-task.js";
-import {
-  readSettledPluginRunnerTaskExitState,
-  readSettledPluginRunnerTaskResumeState,
-} from "./predecessor-retirement.js";
+import { readSettledPluginRunnerTaskExitState } from "./predecessor-retirement.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
 import { RemoteRunnerRecoveryError, readRemoteRunnerRecoveryError } from "./remote-runner-recovery-diagnostics.js";
 
@@ -2208,44 +2205,4 @@ describe("verifyPluginRunnerTaskReattachment", () => {
       expect(readSettledPluginRunnerTaskExitState(exitError)).toBeUndefined();
     },
   );
-
-  it("verifies settled state through readSettledPluginRunnerTaskResumeState and rejects unsettled states", async () => {
-    const task = vi.fn(async (operation: any): Promise<unknown> => {
-      expect(operation.kind).toBe("read_state");
-      expect(operation.resumeFrom).toBe("task-1");
-      return {
-        kind: "state",
-        taskId: "task-2",
-        state: {
-          schema: "paperclip.runner.durable.state.v1",
-          ...requirements.identity,
-          lifecycle: "suspended",
-          outbox: [],
-        },
-      };
-    });
-    await expect(readSettledPluginRunnerTaskResumeState({
-      task,
-      identity: requirements.identity,
-      resumeFrom: "task-1",
-      policy: "warm_settled",
-    })).resolves.toMatchObject({ lifecycle: "suspended" });
-
-    const unsettledTask = vi.fn(async () => ({
-      kind: "state",
-      taskId: "task-2",
-      state: {
-        schema: "paperclip.runner.durable.state.v1",
-        ...requirements.identity,
-        lifecycle: "ready",
-        outbox: [{ seq: 1 }],
-      },
-    }));
-    await expect(readSettledPluginRunnerTaskResumeState({
-      task: unsettledTask,
-      identity: requirements.identity,
-      resumeFrom: "task-1",
-      policy: "warm_settled",
-    })).resolves.toBeNull();
-  });
 });
