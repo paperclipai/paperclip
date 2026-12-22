@@ -777,7 +777,14 @@ function PluginLocalFolderRow({ pluginId, companyId, declaration, status }: Plug
             }}
             placeholder="/absolute/path/to/folder"
           />
-          <ChoosePathButton className="h-8" />
+          <ChoosePathButton
+            className="h-8"
+            value={pathValue}
+            onChange={(next) => {
+              setPathValue(next);
+              setMessage(null);
+            }}
+          />
           <Button
             size="sm"
             onClick={handleSave}

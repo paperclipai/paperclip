@@ -1,0 +1,233 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { ArrowUp, ChevronRight, Folder, Home } from "lucide-react";
+import { ApiError } from "@/api/client";
+import { filesystemApi } from "@/api/filesystem";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+
+const PATH_PROBLEM_CODES = new Set([
+  "folder_not_found",
+  "not_a_directory",
+  "path_not_absolute",
+  "invalid_path",
+  "folder_permission_denied",
+]);
+
+function errorCode(error: unknown): string | null {
+  if (!(error instanceof ApiError) || !error.body || typeof error.body !== "object") return null;
+  const details = (error.body as { details?: unknown }).details;
+  const code = details && typeof details === "object" ? (details as { code?: unknown }).code : null;
+  return typeof code === "string" ? code : null;
+}
+
+function isPathProblem(error: unknown) {
+  const code = errorCode(error);
+  return code !== null && PATH_PROBLEM_CODES.has(code);
+}
+
+function breadcrumbSegments(fullPath: string): { label: string; path: string }[] {
+  const windows = /^[A-Za-z]:[\\/]/.test(fullPath) || fullPath.startsWith("\\\\");
+  const separator = windows ? "\\" : "/";
+  const parts = fullPath.split(/[\\/]/).filter(Boolean);
+  if (!windows) {
+    return [
+      { label: "/", path: "/" },
+      ...parts.map((label, index) => ({ label, path: `/${parts.slice(0, index + 1).join("/")}` })),
+    ];
+  }
+  const [drive = "", ...rest] = parts;
+  return [
+    { label: drive, path: `${drive}${separator}` },
+    ...rest.map((label, index) => ({ label, path: `${drive}${separator}${rest.slice(0, index + 1).join(separator)}` })),
+  ];
+}
+
+interface FolderPickerDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  initialPath?: string;
+  onSelect: (path: string) => void;
+  onUnavailable: () => void;
+}
+
+export function FolderPickerDialog({ open, onOpenChange, initialPath, onSelect, onUnavailable }: FolderPickerDialogProps) {
+  const initial = initialPath?.trim() || null;
+  const [requested, setRequested] = useState<string | null>(initial);
+  const [fallbackArmed, setFallbackArmed] = useState(initial !== null);
+  const [showHidden, setShowHidden] = useState(false);
+  const [typed, setTyped] = useState("");
+
+  const listing = useQuery({
+    queryKey: ["filesystem", "directories", requested, showHidden],
+    queryFn: () => filesystemApi.listDirectories(requested, showHidden),
+    enabled: open,
+    retry: false,
+    gcTime: 0,
+    placeholderData: keepPreviousData,
+  });
+
+  const data = listing.data;
+  const error = listing.error;
+  const unavailable = Boolean(error) && !isPathProblem(error);
+
+  useEffect(() => {
+    if (data) setTyped(data.path);
+  }, [data]);
+
+  useEffect(() => {
+    if (!open || !unavailable) return;
+    onOpenChange(false);
+    onUnavailable();
+  }, [open, unavailable, onOpenChange, onUnavailable]);
+
+  const pathProblem = Boolean(error) && !unavailable;
+  const fallingBack = pathProblem && fallbackArmed && requested === initial;
+
+  useEffect(() => {
+    if (data) setFallbackArmed(false);
+  }, [data]);
+
+  useEffect(() => {
+    if (!fallingBack) return;
+    setFallbackArmed(false);
+    setRequested(null);
+  }, [fallingBack]);
+
+  function submitTyped(event: FormEvent) {
+    event.preventDefault();
+    const next = typed.trim();
+    if (next) setRequested(next);
+  }
+
+  const showError = pathProblem && !fallingBack;
+
+  return (
+    <Dialog open={open && !unavailable} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-lg" aria-describedby="folder-picker-description">
+        <DialogHeader>
+          <DialogTitle className="text-base">Choose a folder</DialogTitle>
+          <DialogDescription id="folder-picker-description">
+            Browse folders on the computer that runs Paperclip, or type a full path.
+          </DialogDescription>
+        </DialogHeader>
+
+        <form className="flex items-center gap-2" onSubmit={submitTyped}>
+          <Button
+            type="button"
+            variant="outline"
+            size="icon-sm"
+            aria-label="Go to the parent folder"
+            disabled={!data?.parent}
+            onClick={() => data?.parent && setRequested(data.parent)}
+          >
+            <ArrowUp className="size-4" />
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="icon-sm"
+            aria-label="Go to the home folder"
+            onClick={() => setRequested(null)}
+          >
+            <Home className="size-4" />
+          </Button>
+          <input
+            aria-label="Folder path"
+            className="h-8 min-w-0 flex-1 rounded-md border border-input bg-transparent px-2 font-mono text-xs outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            value={typed}
+            spellCheck={false}
+            onChange={(event) => setTyped(event.target.value)}
+          />
+        </form>
+
+        {data && (
+          <nav aria-label="Current folder path" className="min-w-0">
+            <ol className="flex flex-wrap items-center gap-0.5 text-xs text-muted-foreground">
+              {breadcrumbSegments(data.path).map((segment, index, all) => {
+                const last = index === all.length - 1;
+                return (
+                  <li key={segment.path} className="flex items-center gap-0.5">
+                    {index > 0 && <ChevronRight className="size-3" aria-hidden="true" />}
+                    <button
+                      type="button"
+                      aria-current={last ? "page" : undefined}
+                      className="rounded px-1 py-0.5 hover:bg-accent/50 aria-[current=page]:font-medium aria-[current=page]:text-foreground"
+                      onClick={() => setRequested(segment.path)}
+                    >
+                      {segment.label}
+                    </button>
+                  </li>
+                );
+              })}
+            </ol>
+          </nav>
+        )}
+
+        <label className="flex items-center gap-2 text-xs text-muted-foreground">
+          <input type="checkbox" checked={showHidden} onChange={(event) => setShowHidden(event.target.checked)} />
+          Show hidden folders
+        </label>
+
+        <div className="h-64 overflow-y-auto rounded-md border border-border">
+          {(listing.isPending || fallingBack) && (
+            <p role="status" className="p-3 text-sm text-muted-foreground">Loading folders…</p>
+          )}
+          {showError && (
+            <p role="alert" className="p-3 text-sm text-destructive">
+              {error instanceof Error ? error.message : "This folder cannot be opened."}
+            </p>
+          )}
+          {data && data.entries.length === 0 && (
+            <p className="p-3 text-sm text-muted-foreground">This folder has no subfolders.</p>
+          )}
+          {data && data.entries.length > 0 && (
+            <ul aria-label="Subfolders">
+              {data.entries.map((entry) => (
+                <li key={entry.path}>
+                  <button
+                    type="button"
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm hover:bg-muted focus-visible:bg-muted focus-visible:outline-none"
+                    onClick={() => setRequested(entry.path)}
+                  >
+                    <Folder className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                    <span className="truncate">{entry.name}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {data?.truncated && (
+            <p className="border-t border-border p-3 text-xs text-muted-foreground">
+              Only the first folders are shown. Type a path to go deeper.
+            </p>
+          )}
+        </div>
+
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            disabled={!data}
+            onClick={() => {
+              if (!data) return;
+              onSelect(data.path);
+              onOpenChange(false);
+            }}
+          >
+            Select this folder
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

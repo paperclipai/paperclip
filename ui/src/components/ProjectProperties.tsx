@@ -733,7 +733,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
                   onChange={(e) => setWorkspaceCwd(e.target.value)}
                   placeholder="/absolute/path/to/workspace"
                 />
-                <ChoosePathButton />
+                <ChoosePathButton value={workspaceCwd} onChange={setWorkspaceCwd} />
               </div>
               <div className="flex items-center gap-2">
                 <Button

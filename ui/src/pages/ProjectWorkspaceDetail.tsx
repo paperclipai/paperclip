@@ -564,7 +564,10 @@ export function ProjectWorkspaceDetail() {
                     />
                   </Field>
                   <div className="flex items-end">
-                    <ChoosePathButton />
+                    <ChoosePathButton
+                      value={form.cwd}
+                      onChange={(cwd) => setForm((current) => current ? { ...current, cwd } : current)}
+                    />
                   </div>
                 </div>
               )}

@@ -5,6 +5,7 @@ import { X } from "lucide-react";
 import { useDialog } from "../context/DialogContext";
 import { useCompany } from "../context/CompanyContext";
 import { projectsApi } from "../api/projects";
+import { instanceSettingsApi } from "../api/instanceSettings";
 import { describeError } from "../api/errors";
 import { queryKeys } from "../lib/queryKeys";
 import { trackRecentProject } from "../lib/recent-projects";
@@ -13,6 +14,7 @@ import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { QueryErrorState, useQueryView } from "./QueryView";
 import { NativeSelect } from "./ui/select";
 import { Button } from "./ui/button";
+import { ChoosePathButton } from "./PathInstructionsModal";
 import { ProjectRepositoryInput, repositoryOptionsKey } from "./ProjectRepositoryInput";
 import { ProjectGitConnectionChoice } from "./ProjectGitConnectionChoice";
 import { ConnectionSetupFlow } from "@/features/connections/ConnectionSetupFlow";
@@ -30,6 +32,8 @@ export function NewProjectForm({ companyId, onClose, onCreated }: { companyId: s
   const [name, setName] = useState("");
   const [color] = useState(() => PROJECT_COLORS[Math.floor(Math.random() * PROJECT_COLORS.length)]!);
   const [repos, setRepos] = useState<ProjectRepository[]>([]);
+  const [source, setSource] = useState<"github" | "folder">("github");
+  const [folder, setFolder] = useState("");
   const [gitGrantId, setGitGrantId] = useState("");
   const [connecting, setConnecting] = useState(false);
   const input = useRef<HTMLInputElement>(null);
@@ -43,10 +47,13 @@ export function NewProjectForm({ companyId, onClose, onCreated }: { companyId: s
   const selectedGroup = groupOf(environmentId);
   const environmentReady = Boolean(environmentView.kind !== "error" && options && (!options.error || selectedGroup) && (!options.groups.length || selectedGroup));
 
-  const needsGitConsent = selectedGroup?.requiresGitAuthorization === true && repos.some(repo => repo.private);
-  const ready = environmentReady && (!needsGitConsent || Boolean(gitGrantId));
+  const experimental = useQuery({ queryKey: queryKeys.instance.experimentalSettings, queryFn: () => instanceSettingsApi.getExperimental() });
+  const folderAllowed = experimental.data !== undefined && experimental.data.enableManagedSandboxOnly !== true;
+  const useFolder = folderAllowed && source === "folder";
+  const needsGitConsent = !useFolder && selectedGroup?.requiresGitAuthorization === true && repos.some(repo => repo.private);
+  const ready = environmentReady && (!needsGitConsent || Boolean(gitGrantId)) && (!useFolder || Boolean(folder.trim()));
   const create = useMutation({
-    mutationFn: () => projectsApi.create(companyId, { name: name.trim(), color, status: "planned", repositoryIds: repos.map((repo) => repo.id), ...(needsGitConsent ? { gitAuthorizationGrantId: gitGrantId } : {}), ...(selectedGroup ? { environmentId, expectedStorageProviderPluginId: selectedGroup.storageProviderPluginId } : {}) }),
+    mutationFn: () => projectsApi.create(companyId, { name: name.trim(), color, status: "planned", ...(useFolder ? { workspace: { cwd: folder.trim() } } : { repositoryIds: repos.map((repo) => repo.id) }), ...(needsGitConsent ? { gitAuthorizationGrantId: gitGrantId } : {}), ...(selectedGroup ? { environmentId, expectedStorageProviderPluginId: selectedGroup.storageProviderPluginId } : {}) }),
     onSuccess: async (project) => {
       trackRecentProject(project.id, companyId);
       void client.invalidateQueries({ queryKey: queryKeys.projects.all(companyId) });
@@ -93,7 +100,21 @@ export function NewProjectForm({ companyId, onClose, onCreated }: { companyId: s
           {environmentView.kind === "error" && <QueryErrorState error={environmentView.error} size="inline" action="load project environments"
             className="mb-3" onRetry={environmentView.retry} retrying={environmentView.isFetching} />}
           {options?.error && !selectedGroup && <p role="alert" className="mb-3 text-sm text-destructive">{options.error}</p>}
-          <ProjectRepositoryInput companyId={companyId} selected={repos} onChange={repos => { setRepos(repos); setGitGrantId(""); }} onConnect={() => setConnecting(true)} disabled={create.isPending} />
+          {folderAllowed && <div role="group" aria-label="Project source" className="mb-3 flex gap-2">
+            <Button type="button" size="sm" variant={useFolder ? "outline" : "secondary"} aria-pressed={!useFolder} disabled={create.isPending} onClick={() => setSource("github")}>GitHub repository</Button>
+            <Button type="button" size="sm" variant={useFolder ? "secondary" : "outline"} aria-pressed={useFolder} disabled={create.isPending} onClick={() => setSource("folder")}>Local folder</Button>
+          </div>}
+          {useFolder ? <div className="space-y-2 pb-3">
+            <label htmlFor="project-local-folder" className="text-sm font-medium">Local folder</label>
+            <div className="flex items-center gap-2">
+              <input id="project-local-folder" value={folder} disabled={create.isPending} spellCheck={false} placeholder="/absolute/path/to/folder"
+                onChange={event => setFolder(event.target.value)}
+                className="h-9 min-w-0 flex-1 rounded-md border border-input bg-transparent px-2.5 font-mono text-sm outline-none focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring" />
+              <ChoosePathButton className="h-9" value={folder} onChange={setFolder} />
+            </div>
+            <p className="text-xs text-muted-foreground">Agents work in this folder on the computer that runs Paperclip.</p>
+          </div>
+          : <ProjectRepositoryInput companyId={companyId} selected={repos} onChange={repos => { setRepos(repos); setGitGrantId(""); }} onConnect={() => setConnecting(true)} disabled={create.isPending} />}
           {needsGitConsent && <div className="py-4"><ProjectGitConnectionChoice companyId={companyId} value={gitGrantId} onChange={setGitGrantId} onConnect={() => setConnecting(true)}
             repositoryIds={repos.filter(repo => repo.private).map(repo => repo.id)} disabled={create.isPending} /></div>}
         </div>
