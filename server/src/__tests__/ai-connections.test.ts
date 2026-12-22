@@ -786,6 +786,45 @@ describe("managed AI connections", () => {
     }
   });
 
+  it("cleans up a Google Antigravity managed runtime home cleanly when acp_token.json is already missing (ENOENT) without poisoning retained cleanup", async () => {
+    const owner = "google-enoent-owner";
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+    const googleCred = JSON.stringify({
+      client_id: "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
+      client_secret: "fixture-client-secret",
+      refresh_token: "fixture-refresh-token",
+      token_uri: "https://oauth2.googleapis.com/token",
+      scopes: [
+        "https://www.googleapis.com/auth/cloud-platform",
+        "https://www.googleapis.com/auth/userinfo.email",
+        "https://www.googleapis.com/auth/aicode",
+      ],
+    });
+    await service.save(companyId, owner, {
+      provider: "google",
+      method: "subscription",
+      ownership: "personal",
+      name: owner,
+      loginSessionId: "fixture-google",
+      agentIds: [],
+      allAgents: true,
+    }, googleCred);
+    const [row] = await service.quotaAccounts(companyId, owner);
+    const runtime = await prepareManagedAiRuntime(db, {
+      companyId,
+      agentId,
+      responsibleUserId: owner,
+      adapterType: "paperclip_runner",
+      binding: { provider: "google", method: "subscription", mode: "responsible_user" },
+      config: { provider: "acpx", acpxAgent: "antigravity" },
+    });
+    // Simulate the temporary auth file disappearing before cleanup runs.
+    await rm(path.join(runtime.home!, "provider", "antigravity-acp", "acp_token.json"), { force: true });
+    await expect(runtime.cleanup()).resolves.toBeUndefined();
+    await expect(access(runtime.home!)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(reconcileRetainedAiCleanup(runtime.retainedCleanupScope!)).resolves.toBeUndefined();
+  });
+
   it("rejects preparation when reconnect replaces the selected credential reference", async () => {
     const owner = "replaced-ref-owner";
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });

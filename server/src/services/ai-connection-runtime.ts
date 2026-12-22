@@ -760,7 +760,9 @@ export async function prepareManagedAiRuntime(
         try {
           if (subscriptionFile) {
             const incoming = antigravitySubscription
-              ? sanitizeAntigravityCredential(await readLocalAiCredentialFile(authFile)) : undefined;
+              ? await readLocalAiCredentialFile(authFile).then(sanitizeAntigravityCredential)
+                  .catch((error: NodeJS.ErrnoException) => (error?.code === "ENOENT" ? originalCredential : Promise.reject(error)))
+              : undefined;
             if (antigravitySubscription && incoming !== originalCredential) {
               const accountEmail = selection.grant.providerTenant?.name;
               if (!credentialRef || !freshness || !accountEmail) throw new Error("The selected Google credential recovery authority is unavailable");
@@ -789,7 +791,8 @@ export async function prepareManagedAiRuntime(
                   refreshedCredential: incoming!, managedHome: providerHome,
                   accountEmail: selection.grant.providerTenant?.name,
                 })
-              : await readFile(authFile, "utf8");
+              : await readFile(authFile, "utf8")
+                  .catch((error: NodeJS.ErrnoException) => (error?.code === "ENOENT" ? originalCredential : Promise.reject(error)));
             if (googleRecovery) {
               const pending = await googleRecovery.read();
               if (!pending?.google) throw new Error("The Google credential recovery journal is unavailable");

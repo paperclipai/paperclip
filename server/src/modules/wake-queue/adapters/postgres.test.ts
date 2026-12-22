@@ -1278,6 +1278,75 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     }
   });
 
+  it.each(["issue_waiting_for_response", "issue_paused", "issue_dependencies_blocked", "issue_continuation_waiting_on_review"] as const)(
+    "preserves task status and skips reconciliation hold when a zero-provider-work failure is suppressed by %s",
+    async (gateErrorCode) => {
+      const companyId = await seedCompany();
+      const agentId = await seedAgent({ companyId });
+      const issueId = await seedIssue({ companyId, assigneeAgentId: agentId, status: "in_review" });
+      const runId = await seedRun({ companyId, agentId, status: "failed", contextSnapshot: { issueId } });
+      await db.update(heartbeatRuns).set({
+        runtimeMode: "native",
+        errorCode: "native_predecessor_retirement_unproven",
+        resultJson: {
+          predecessorRetirementFallback: { version: 1, providerWorkStarted: false, predecessorRunId: randomUUID(), replacedProviderLeaseIds: ["sandbox-1"] },
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+          continuationScheduling: "refused",
+          preDispatchTaskWait: { version: 1, providerWorkStarted: false, errorCode: gateErrorCode },
+        },
+      }).where(eq(heartbeatRuns.id, runId));
+      await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+
+      const adapter = createPostgresWakeQueueAdapter(db, stubDeps);
+      await adapter.withIssueExecutionLock({ companyId, runId, now: new Date() }, async () => undefined as never);
+
+      const issue = (await db.select().from(issues).where(eq(issues.id, issueId)))[0];
+      const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      expect(issue.status).toBe("in_review");
+      expect(actions).toHaveLength(0);
+    },
+  );
+
+  it("still blocks and records a reconciliation hold when preDispatchTaskWait lacks zero-provider-work proof or is absent", async () => {
+    const companyId = await seedCompany();
+    const agentId = await seedAgent({ companyId });
+
+    // Case 1: preDispatchTaskWait without a verified zero-provider-work receipt must fail closed.
+    const issueUnproven = await seedIssue({ companyId, assigneeAgentId: agentId, status: "in_review" });
+    const runUnproven = await seedRun({ companyId, agentId, status: "failed", contextSnapshot: { issueId: issueUnproven } });
+    await db.update(heartbeatRuns).set({
+      runtimeMode: "native",
+      errorCode: "native_session_interrupted",
+      resultJson: {
+        preDispatchTaskWait: { version: 1, providerWorkStarted: false, errorCode: "issue_waiting_for_response" },
+      },
+    }).where(eq(heartbeatRuns.id, runUnproven));
+    await db.update(issues).set({ executionRunId: runUnproven }).where(eq(issues.id, issueUnproven));
+
+    const adapter = createPostgresWakeQueueAdapter(db, stubDeps);
+    await adapter.withIssueExecutionLock({ companyId, runId: runUnproven, now: new Date() }, async () => undefined as never);
+    expect((await db.select().from(issues).where(eq(issues.id, issueUnproven)))[0].status).toBe("blocked");
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueUnproven))).toHaveLength(1);
+
+    // Case 2: predecessorRetirementFallback refused without a task-owned wait gate must still hold.
+    const issueRefused = await seedIssue({ companyId, assigneeAgentId: agentId, status: "in_progress" });
+    const runRefused = await seedRun({ companyId, agentId, status: "failed", contextSnapshot: { issueId: issueRefused } });
+    await db.update(heartbeatRuns).set({
+      runtimeMode: "native",
+      errorCode: "native_predecessor_retirement_unproven",
+      resultJson: {
+        predecessorRetirementFallback: { version: 1, providerWorkStarted: false, predecessorRunId: randomUUID(), replacedProviderLeaseIds: ["sandbox-1"] },
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        continuationScheduling: "refused",
+      },
+    }).where(eq(heartbeatRuns.id, runRefused));
+    await db.update(issues).set({ executionRunId: runRefused }).where(eq(issues.id, issueRefused));
+
+    await adapter.withIssueExecutionLock({ companyId, runId: runRefused, now: new Date() }, async () => undefined as never);
+    expect((await db.select().from(issues).where(eq(issues.id, issueRefused)))[0].status).toBe("blocked");
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueRefused))).toHaveLength(1);
+  });
+
   it.each(["retryable_failure", "terminal_failure"] as const)(
     "preserves task claim when a failed native run already accepted a succeeded result in %s",
     async (coordinatorPhase) => {
