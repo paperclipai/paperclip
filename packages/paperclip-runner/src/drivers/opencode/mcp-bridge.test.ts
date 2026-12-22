@@ -329,7 +329,7 @@ describe("OpenCode MCP bridge", () => {
   it("preserves declared prefixed operation IDs through HTTP MCP and rejects undeclared aliases", async () => {
     const names = ["paperclip_search_assigned_tools", "paperclip_call_assigned_tool", "search_assigned_tools"];
     const handler = vi.fn(async call => ({ operation: call.tool }));
-    const bridge = await startOpenCodeMcpBridge({ tools: names.map(name => ({ name, inputSchema: { type: "object" } })), handler });
+    const bridge = await startOpenCodeMcpBridge({ advertiseAssignedSearchAlias: true, tools: names.map(name => ({ name, inputSchema: { type: "object" } })), handler });
     bridges.push(bridge);
     const listed = await (await rpc(bridge, { id: "list", method: "tools/list" })).json() as { result: { tools: Array<{ name: string }> } };
     expect(listed.result.tools.map(tool => tool.name)).toEqual([...names, "paperclip_finish", "paperclip_block"]);
@@ -343,6 +343,44 @@ describe("OpenCode MCP bridge", () => {
     const before = handler.mock.calls.length;
     expect(await (await rpc(bridge, { id: "unknown", method: "tools/call", params: { name: "paperclip_unassigned_tool", arguments: {} } })).json()).toMatchObject({ result: { isError: true } });
     expect(handler).toHaveBeenCalledTimes(before);
+  });
+
+  it("lists a single-prefix OpenCode search across catalog reads and dispatches its admitted identity", async () => {
+    const name = "paperclip_search_assigned_tools";
+    const handler = vi.fn(async (call: { tool: string }) => ({ operation: call.tool }));
+    const bridge = await startOpenCodeMcpBridge({
+      advertiseAssignedSearchAlias: true,
+      tools: [{ name, inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } }],
+      handler,
+    });
+    bridges.push(bridge);
+    for (const id of [1, 2]) {
+      const list = await (await rpc(bridge, { id, method: "tools/list" })).json() as { result: { tools: { name: string }[] } };
+      const registry = new Map(list.result.tools.map(tool => [`paperclip_${tool.name}`, tool.name]));
+      expect(registry.get(name)).toBe("search_assigned_tools");
+      expect(registry.get(`paperclip_${name}`)).toBe(name);
+      const params = { name: registry.get(name), arguments: id === 1 ? {} : { query: "sample" } };
+      const reply = await (await rpc(bridge, { id: id + 2, method: "tools/call", params })).json();
+      if (id === 1) expect(reply).toMatchObject({ result: { isError: true } });
+      else expect(reply).toMatchObject({ result: { content: [{ text: JSON.stringify({ operation: name }) }] } });
+    }
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(handler).toHaveBeenCalledWith(expect.objectContaining({ tool: name, arguments: { query: "sample" } }));
+  });
+
+  it("keeps private discovery out of the OpenCode catalog", async () => {
+    const handler = vi.fn(async () => ({}));
+    const bridge = await startOpenCodeMcpBridge({
+      advertiseAssignedSearchAlias: true,
+      addCompletionTools: false,
+      privateTools: [{ name: "paperclip_search_assigned_tools", inputSchema: { type: "object" } }],
+      handler,
+    });
+    bridges.push(bridge);
+    expect(await (await rpc(bridge, { id: 1, method: "tools/list" })).json()).toMatchObject({ result: { tools: [] } });
+    const params = { name: "search_assigned_tools", arguments: {} };
+    expect(await (await rpc(bridge, { id: 2, method: "tools/call", params })).json()).toMatchObject({ result: { isError: true } });
+    expect(handler).not.toHaveBeenCalled();
   });
 
   it("does not authorize a shortened operation when only its prefixed name is declared", async () => {
