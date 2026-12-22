@@ -7024,7 +7024,7 @@ export async function recoverPluginRunnerCheckpoint(input: {
   pluginTaskDescribed?: boolean;
   onPluginTaskDescribed?: (description: PluginTaskDescription) => void;
   loadPriorRun?: TerminalPriorRunLoader;
-}, scoped: string): Promise<{ checkpointUnavailable?: true; quarantinedOwnerRetired?: true } | void> {
+}, scoped: string): Promise<{ checkpointUnavailable?: true; quarantinedOwnerRetired?: true; checkpointVerified?: true } | void> {
   const target = input.runnerExecutionTarget;
   if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runnerTask || !target.leaseId ||
       target.sandboxLeaseAcquisition?.outcome === "resumed") return;
@@ -7112,6 +7112,7 @@ export async function recoverPluginRunnerCheckpoint(input: {
     if (existsSync(scoped)) return deny("quarantine_destination_exists");
     renameSync(root, scoped);
   }
+  return { checkpointVerified: true };
 }
 
 function moveNativeContinuityState(root: string, archiveRoot: string, extraEntries: readonly string[] = []): void {
@@ -13999,6 +14000,7 @@ async function executePaperclipNativeSessionAttempt(
   }
   let pluginCheckpointUnavailableConfirmed = false;
   let pluginCheckpointRecoveryAttempted = false;
+  let pluginCheckpointSettlementVerified = false;
   let priorOwnerRetired = false;
   let replacedPluginTaskPriorId: string | undefined;
   if (input.useRunnerd && canRecoverWarmOwner && !input.backend &&
@@ -14031,6 +14033,7 @@ async function executePaperclipNativeSessionAttempt(
         const recovered = await recoverPluginRunnerCheckpoint({ ...input, pluginTaskDescribed: true }, root);
         if (recovered?.checkpointUnavailable) pluginCheckpointUnavailableConfirmed = true;
         if (recovered?.quarantinedOwnerRetired) priorOwnerRetired = true;
+        if (recovered?.checkpointVerified) pluginCheckpointSettlementVerified = true;
       }
     }
     if (durableIdentityMatchesSession(identity, input.execution) && identity.runId !== input.execution.binding.runId) {
@@ -15516,8 +15519,30 @@ async function executePaperclipNativeSessionAttempt(
         },
       );
       if (
+        replacedPluginTaskPriorId &&
+        !pluginCheckpointUnavailableConfirmed &&
+        !retainedTransition &&
+        !priorOwnerRetired &&
+        !pluginCheckpointSettlementVerified
+      ) {
+        persistedWarmSession = null;
+        throw new Error("runner_state_identity_mismatch: plugin_checkpoint_recovery_unproven: settlement_unverified");
+      }
+      if (
+        replacedPluginTaskPriorId &&
+        persistedWarmSession &&
+        (persistedWarmSession.activeTurnId !== null ||
+          !Array.isArray(persistedWarmSession.pendingRuntimeRequests) ||
+          persistedWarmSession.pendingRuntimeRequests.length !== 0)
+      ) {
+        persistedWarmSession = null;
+        throw new Error("runner_state_identity_mismatch: plugin_checkpoint_recovery_unproven: checkpoint_unsettled");
+      }
+      let replacementCheckpointRefusal: string | null = null;
+      if (
         persistedWarmSession === null &&
         !pluginCheckpointUnavailableConfirmed &&
+        pluginCheckpointSettlementVerified &&
         !portableSource &&
         input.runnerExecutionTarget?.kind === "remote" &&
         input.runnerExecutionTarget.transport === "sandbox" &&
@@ -15530,12 +15555,23 @@ async function executePaperclipNativeSessionAttempt(
           durableIdentityMatchesSession(priorIdentity, input.execution) &&
           priorIdentity.runId !== input.execution.binding.runId
         ) {
-          const [priorRun] = await input.db
+          const [prior] = await input.db
             .select({
-              status: heartbeatRuns.status,
-              runnerProfileJson: heartbeatRuns.runnerProfileJson,
+              run: {
+                status: heartbeatRuns.status,
+                runnerProfileJson: heartbeatRuns.runnerProfileJson,
+              },
+              owner: {
+                phase: nativeRunFinalizations.phase,
+                resultId: nativeRunFinalizations.resultId,
+                leaseOwner: nativeRunFinalizations.leaseOwner,
+                controllerPid: nativeRunFinalizations.controllerPid,
+                controllerProcessStartedAt: nativeRunFinalizations.controllerProcessStartedAt,
+                controllerBootId: nativeRunFinalizations.controllerBootId,
+              },
             })
             .from(heartbeatRuns)
+            .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
             .where(and(
               eq(heartbeatRuns.id, priorIdentity.runId),
               eq(heartbeatRuns.companyId, input.execution.binding.companyId),
@@ -15543,8 +15579,29 @@ async function executePaperclipNativeSessionAttempt(
               eq(heartbeatRuns.nativeIssueId, input.execution.binding.issueId),
             ))
             .limit(1);
-          if (priorRun?.status === "succeeded") {
-            const previousProfile = priorRun.runnerProfileJson ?? undefined;
+          let controlSettled = false;
+          try {
+            const control = record(JSON.parse(readBoundedNativeFile(
+              resolve(replacementRoot, "control-plane", "control-plane-state.json"),
+              NATIVE_CONTROL_PLANE_STATE_MAX_BYTES,
+              "runner_durable_identity_too_large",
+            ).toString("utf8")));
+            controlSettled = isSettledRemoteWarmControlState(control, priorIdentity);
+          } catch {
+            controlSettled = false;
+          }
+          if (!controlSettled) {
+            replacementCheckpointRefusal = "journal_not_settled";
+          } else if (
+            prior?.run.status === "succeeded" &&
+            prior.owner.phase === "committed" &&
+            !prior.owner.leaseOwner &&
+            prior.owner.resultId &&
+            prior.owner.controllerPid &&
+            prior.owner.controllerProcessStartedAt &&
+            prior.owner.controllerBootId
+          ) {
+            const previousProfile = prior.run.runnerProfileJson ?? undefined;
             const previous = parseNativeExecutionInput(previousProfile?.nativeExecutionInput);
             const recordedFingerprint = recordedToolContractFingerprintFromProfile(previousProfile);
             if (
@@ -15569,17 +15626,39 @@ async function executePaperclipNativeSessionAttempt(
               );
               if (
                 previousCheckpoint &&
-                previousCheckpoint.providerSessionId &&
-                previousCheckpoint.activeTurnId === null
+                previousCheckpoint.identity.runId === priorIdentity.runId &&
+                previousCheckpoint.identity.companyId === input.execution.binding.companyId &&
+                previousCheckpoint.identity.issueId === input.execution.binding.issueId &&
+                previousCheckpoint.identity.agentId === input.execution.binding.agentId &&
+                previousCheckpoint.identity.sessionId === priorIdentity.normalizedSessionId &&
+                previousCheckpoint.driverKind === previous.session.driverKind &&
+                Boolean(previousCheckpoint.providerSessionId) &&
+                previousCheckpoint.activeTurnId === null &&
+                Array.isArray(previousCheckpoint.pendingRuntimeRequests) &&
+                previousCheckpoint.pendingRuntimeRequests.length === 0
               ) {
                 persistedWarmSession = rebindWarmNativeCheckpointForExecution(
                   previousCheckpoint,
                   input.execution,
                 );
+              } else if (previousCheckpoint) {
+                replacementCheckpointRefusal = "checkpoint_unsettled";
               }
             }
+          } else {
+            replacementCheckpointRefusal = "owner_unsettled";
           }
         }
+      }
+      if (
+        replacedPluginTaskPriorId &&
+        !pluginCheckpointUnavailableConfirmed &&
+        !retainedTransition &&
+        !priorOwnerRetired &&
+        !persistedWarmSession &&
+        replacementCheckpointRefusal
+      ) {
+        throw new Error(`runner_state_identity_mismatch: plugin_checkpoint_recovery_unproven: ${replacementCheckpointRefusal}`);
       }
       if (replacedPluginTaskPriorId && persistedWarmSession) {
         await emitStartupReuse(input.onEvent, "runner", { state: "fresh", reason: "replacement" });
@@ -15726,7 +15805,8 @@ async function executePaperclipNativeSessionAttempt(
       producerUsage = usageResult.value;
     }
     let remoteWarmRecoveryPending = remoteWarmRecovery !== undefined;
-    let settledWarmPluginTaskResumeFrom: string | undefined = replacedPluginTaskPriorId;
+    let settledWarmPluginTaskResumeFrom: string | undefined =
+      replacedPluginTaskPriorId && persistedWarmSession ? replacedPluginTaskPriorId : undefined;
     const beginRetainedRunAttachment = (session: NativeSession) => () => {
       session.beginRunAttachment?.({ identity: { runId: input.execution.binding.runId, sessionId: session.identity().sessionId,
         companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId, agentId: input.execution.binding.agentId } });
@@ -16253,16 +16333,16 @@ async function executePaperclipNativeSessionAttempt(
       usesPluginTask && remoteWarmRecovery && !remoteWarmRecovery.portableSourceTaskId
         ? resolve(scopedRunnerdStateRoot(input.execution), "control-plane", "control-plane-state.json")
         : null;
-    const preRecoveryControlPlaneStateBytes =
-      controlPlaneStatePath && existsSync(controlPlaneStatePath)
-        ? readFileSync(controlPlaneStatePath)
-        : null;
     let releasedRecoveryUnavailable: Error | undefined;
     let recovered: Awaited<ReturnType<NonNullable<NonNullable<typeof runnerdBackend>["recoverSession"]>>> | undefined;
     if (remoteWarmRecovery) {
       const recovery = remoteWarmRecovery;
       if (executionContext) await executionContext.wait(() => recovery.revalidate(leaseOwner));
       else await recovery.revalidate(leaseOwner);
+      const preRecoveryControlPlaneStateBytes =
+        controlPlaneStatePath && existsSync(controlPlaneStatePath)
+          ? readFileSync(controlPlaneStatePath)
+          : null;
       let recoverThrown: unknown;
       try {
         recovered = await runnerdBackend?.recoverSession?.(remoteWarmRecovery.checkpoint, {
@@ -16289,7 +16369,10 @@ async function executePaperclipNativeSessionAttempt(
           if (description.kind === "description" && retainedTaskId && description.taskId !== retainedTaskId) {
             if (controlPlaneStatePath) {
               if (preRecoveryControlPlaneStateBytes) {
-                writeFileSync(controlPlaneStatePath, preRecoveryControlPlaneStateBytes, { mode: 0o600 });
+                mkdirSync(dirname(controlPlaneStatePath), { recursive: true, mode: 0o700 });
+                const temporary = `${controlPlaneStatePath}.${randomUUID()}.tmp`;
+                writeFileSync(temporary, preRecoveryControlPlaneStateBytes, { flag: "wx", mode: 0o600 });
+                renameSync(temporary, controlPlaneStatePath);
               } else {
                 rmSync(controlPlaneStatePath, { force: true });
               }
