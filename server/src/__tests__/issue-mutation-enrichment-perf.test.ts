@@ -493,6 +493,42 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
         .expect(201);
       const intLog = meter.stopLog();
       expect(intLog.some((s) => s.sql.includes('left join "agents"'))).toBe(true);
+
+      const runsBeforeFault = await freshDb
+        .select({ id: heartbeatRuns.id })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
+      const session = (freshDb as unknown as { session: { prepareQuery: (...args: unknown[]) => { execute: (...args: unknown[]) => Promise<unknown> } } }).session;
+      const origPrepare = session.prepareQuery;
+      session.prepareQuery = (query: unknown, ...rest: unknown[]) => {
+        const prepared = origPrepare.call(session, query, ...rest);
+        const sqlText = (query as { sql?: string })?.sql ?? "";
+        if (sqlText.includes("chat_conversations")) {
+          const origExec = prepared.execute.bind(prepared);
+          void origExec;
+          prepared.execute = async () => {
+            throw new Error("simulated chat_conversations lookup failure");
+          };
+        }
+        return prepared;
+      };
+      meter.startLog();
+      try {
+        const faultRes = await request(boardApp)
+          .post(`/api/issues/${externalIssueId}/comments`)
+          .send({ body: "Do not steer or fork session on lookup failure" });
+        expect(faultRes.status).toBeGreaterThanOrEqual(500);
+      } finally {
+        session.prepareQuery = origPrepare;
+      }
+      const faultLog = meter.stopLog();
+      expect(faultLog.some((s) => s.sql.includes('left join "agents"'))).toBe(false);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const runsAfterFault = await freshDb
+        .select({ id: heartbeatRuns.id })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
+      expect(runsAfterFault).toHaveLength(runsBeforeFault.length);
     } finally {
       meter.uninstall();
       await freshDb.$client.end({ timeout: 1 });

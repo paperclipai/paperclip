@@ -22512,7 +22512,7 @@ export function issueRoutes(
         knownExternalConversationState !== undefined
           ? Promise.resolve(knownExternalConversationState)
           : canAttemptGoalSteering && typeof svc.getExternalConversationStateById === "function"
-            ? svc.getExternalConversationStateById(currentIssue.id).catch(() => null)
+            ? svc.getExternalConversationStateById(currentIssue.id)
             : Promise.resolve(undefined);
       try {
         const [
@@ -22912,9 +22912,27 @@ export function issueRoutes(
             return wakeIssueId === currentIssue.id;
           });
           if (hasCurrentIssueWakeup) {
-            hasExternalConversationState = Boolean(
-              await svc.getExternalConversationStateById(currentIssue.id).catch(() => null),
-            );
+            try {
+              hasExternalConversationState = Boolean(
+                await svc.getExternalConversationStateById(currentIssue.id),
+              );
+            } catch (err) {
+              logger.warn(
+                { err, issueId: currentIssue.id },
+                "failed to resolve external conversation state before issue comment wake",
+              );
+              for (const [wakeKey, entry] of wakeups.entries()) {
+                const wakeIssueId =
+                  entry.wakeup.payload &&
+                  typeof entry.wakeup.payload === "object" &&
+                  typeof entry.wakeup.payload.issueId === "string"
+                    ? entry.wakeup.payload.issueId
+                    : currentIssue.id;
+                if (wakeIssueId === currentIssue.id) {
+                  wakeups.delete(wakeKey);
+                }
+              }
+            }
           }
         }
         for (const { agentId, wakeup } of wakeups.values()) {
