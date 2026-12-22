@@ -1897,12 +1897,21 @@ describeEmbeddedPostgres("chat channels: discord setup and commands", () => {
         }
       });
 
-      async function relinkFixture() {
+      const dmStatusOptions = (dmId: string) => ({
+        context: 1,
+        guildId: null,
+        channelId: dmId,
+        channel: { id: dmId, type: 1 },
+        authorizingIntegrationOwners: { guildId: "0", userId: null },
+      });
+
+      async function relinkFixture(beforeRelink?: (f: Awaited<ReturnType<typeof dmFixture>>, dmId: string) => Promise<void>) {
         const f = await dmFixture();
         await f.service.update(f.endpoint.id, { routeDirectMessagesToChat: true }, "owner-user");
         const dmId = "666666666666666637";
         const [first] = await f.receive(dmId, "555555555555555637", "Private plan for the owner");
         const ownerChat = await f.issueOf(first!.issueId);
+        await beforeRelink?.(f, dmId);
         const now = new Date();
         await db.insert(authUsers).values({
           id: "relinked-user", name: "Relinked User", email: "relinked-user@example.com",
@@ -1959,17 +1968,32 @@ describeEmbeddedPostgres("chat channels: discord setup and commands", () => {
       it("does not show the previous owner's chat to a relinked person's native status", async () => {
         const f = await relinkFixture();
         try {
-          const status = f.interaction("status", {
-            context: 1,
-            guildId: null,
-            channelId: f.dmId,
-            channel: { id: f.dmId, type: 1 },
-            authorizingIntegrationOwners: { guildId: "0", userId: null },
-          });
+          const status = f.interaction("status", dmStatusOptions(f.dmId));
           await f.adapter.handleGatewayInteraction(status);
           expect(status.editReply).toHaveBeenCalledWith(expect.objectContaining({
             content: "No task is active in this conversation.",
           }));
+        } finally {
+          await f.close();
+        }
+      });
+
+      it("does not replay the previous owner's saved native status to a relinked person", async () => {
+        let ownerStatusId = "";
+        const f = await relinkFixture(async (owner, dmId) => {
+          const status = owner.interaction("status", dmStatusOptions(dmId));
+          await owner.adapter.handleGatewayInteraction(status);
+          ownerStatusId = status.id;
+        });
+        try {
+          const ownerReply = JSON.stringify(
+            (await f.actions()).find((action) => action.providerActionId === `discord-native-command:${ownerStatusId}`),
+          );
+          expect(ownerReply).toContain(f.ownerChat.title);
+          const replay = f.interaction("status", { ...dmStatusOptions(f.dmId), id: ownerStatusId });
+          await (await f.parser()).handleGatewayInteraction(replay);
+          const replayed = JSON.stringify(replay.editReply.mock.calls);
+          expect(replayed).not.toContain(f.ownerChat.title);
         } finally {
           await f.close();
         }

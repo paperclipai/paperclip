@@ -496,7 +496,10 @@ export function createDiscordCommands(db: Db, options: DiscordCommandsOptions) {
           )
             return denied;
           if (receipt)
-            return { kind: "accepted", content: receipt.result.content };
+            // A saved reply can describe the previous owner's chat after a relink.
+            return boundIssue && !issue
+              ? denied
+              : { kind: "accepted", content: receipt.result.content };
           const target: DiscordNativeCommandTarget | null = conversation && issue
             ? {
                 conversationId: conversation.id,
