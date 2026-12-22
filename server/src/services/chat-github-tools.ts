@@ -298,7 +298,6 @@ export async function refreshGitHubBotToolSchemas(
       .digest("hex");
     return sql`(${`github_bot:${tool.name}`}, ${tool.title}, ${tool.description}, ${JSON.stringify(tool.schema)}::jsonb, ${hash})`;
   });
-  const now = new Date();
   const updated = await db.execute(sql`
     UPDATE ${toolCatalogEntries} AS tce
     SET
@@ -307,7 +306,7 @@ export async function refreshGitHubBotToolSchemas(
       input_schema = v.input_schema,
       version_hash = v.hash,
       schema_hash = v.hash,
-      updated_at = ${now}
+      updated_at = now()
     FROM (VALUES ${sql.join(rows, sql`, `)}) AS v(name, title, description, input_schema, hash)
     WHERE tce.name = v.name
       AND tce.connection_id IN (
