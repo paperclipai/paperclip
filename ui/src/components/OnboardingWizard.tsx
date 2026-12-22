@@ -33,7 +33,7 @@ import {
   useManagedAiHarnessChoices,
   useOnboardingAutoAssignManagedHarness,
 } from "./new-agent/ManagedAiHarnessTiles";
-import { OnboardingGatewaySetup } from "./onboarding/OnboardingGatewaySetup";
+import { OnboardingCloudProviderSetup, OnboardingGatewaySetup } from "./onboarding/OnboardingGatewaySetup";
 import { OnboardingManagedHarnessStep } from "./onboarding/OnboardingManagedHarnessStep";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { randomAgentAppearance, resolveAgentAppearance, agentAppearanceSchema } from "@paperclipai/shared";
@@ -2990,6 +2990,34 @@ function OnboardingWizardInner({
                         or exit setup and choose New Agent on the Agents page to use another provider.
                       </p>
                     )}
+
+                    {!sourceSelected && createdCompanyId && (
+                      <OnboardingCloudProviderSetup
+                        companyId={createdCompanyId}
+                        agentId={setupAgentId ?? undefined}
+                        environmentId={resolvedLoginEnvironmentId ?? undefined}
+                        disabled={loading || adapterEnvLoading}
+                        onComplete={(binding) => {
+                          const targetAdapter: ProviderAuthAdapterType =
+                            binding.provider === "anthropic" ? "claude_local" : "codex_local";
+                          setSelectedManagedHarnessKey(null);
+                          setAdapterType(targetAdapter);
+                          setRunner("auto");
+                          setCredentialMode("api");
+                          setSourcePicked(true);
+                          setConnectPhase("ready");
+                          setGatewayConnection({
+                            companyId: createdCompanyId,
+                            adapterType: targetAdapter,
+                            binding,
+                          });
+                          setModel("");
+                          setError(null);
+                          setAdapterEnvResult(null);
+                          setAdapterEnvError(null);
+                        }}
+                      />
+                    )}
                   </div>
 
                   {sourceSelected && createdCompanyId && activeManagedHarness && (
@@ -3162,7 +3190,7 @@ function OnboardingWizardInner({
                                 allowDefault={false}
                                 required
                                 groupByProvider={false}
-                                creatable={connectionModels.models.length === 0}
+                                creatable
                                 presentation="native"
                               />
                             )}

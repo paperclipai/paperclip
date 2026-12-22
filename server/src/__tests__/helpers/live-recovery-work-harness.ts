@@ -3,17 +3,20 @@ import { setImmediate as immediate, setTimeout as realDelay } from "node:timers/
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, vi } from "vitest";
 import {
+  PRIVATE_POOL_MAX_CONNECTIONS,
   agents,
   applyPendingMigrations,
   authUsers,
   closeCheckpointDb,
   closeLivenessDb,
+  closeRunEventsDb,
   companies,
   companyMemberships,
   createDb,
   environmentLeases,
   heartbeatRuns,
   issues,
+  runEventsDb,
 } from "@paperclipai/db";
 import { resolveExternalTestDatabaseUrl } from "./external-test-database.js";
 import { startEmbeddedPostgresTestDatabase } from "./embedded-postgres.js";
@@ -57,6 +60,10 @@ export function useLiveRecoveryWorkHarness() {
       maxLifetimeSeconds: 0,
     });
     await Promise.all(Array.from({ length: 6 }, () => db.execute(sql`select pg_sleep(0.01)`)));
+    const eventsDb = runEventsDb(db);
+    await Promise.all(
+      Array.from({ length: PRIVATE_POOL_MAX_CONNECTIONS.runEvents }, () => eventsDb.execute(sql`select pg_sleep(0.01)`)),
+    );
   });
 
   beforeEach(async () => {
@@ -112,6 +119,7 @@ export function useLiveRecoveryWorkHarness() {
     if (db) {
       await closeLivenessDb(db, 1);
       await closeCheckpointDb(db, 1);
+      await closeRunEventsDb(db, 1);
     }
     await db?.$client.end({ timeout: 1 });
     await temporary?.cleanup();
@@ -230,10 +238,14 @@ export async function quiet() {
     expect(idleWorkSnapshot().active).toBe(0);
   });
   const queries: string[] = [];
+  const eventsClient = runEventsDb(db).$client;
   const prior = db.$client.options.debug;
-  db.$client.options.debug = (_connection, query) => {
+  const priorEvents = eventsClient.options.debug;
+  const recordQuery: NonNullable<typeof db.$client.options.debug> = (_connection, query) => {
     queries.push(query);
   };
+  db.$client.options.debug = recordQuery;
+  if (eventsClient !== db.$client) eventsClient.options.debug = recordQuery;
   try {
     if (!vi.isFakeTimers()) {
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
@@ -243,6 +255,7 @@ export async function quiet() {
     expect(queries).toEqual([]);
   } finally {
     db.$client.options.debug = prior;
+    if (eventsClient !== db.$client) eventsClient.options.debug = priorEvents;
   }
 }
 

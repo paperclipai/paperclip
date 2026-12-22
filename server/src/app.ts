@@ -57,6 +57,7 @@ import { decisionModelRoutes } from "./routes/decision-models.js";
 import { agentObservabilityRoutes } from "./routes/agent-observability.js";
 import { toolTimingRoutes } from "./routes/tool-timings.js";
 import { aiConnectionRoutes } from "./routes/ai-connections.js";
+import { microsoftFoundryRoutes } from "./routes/microsoft-foundry.js";
 import { taskWorkspaceRoutes } from "./routes/task-workspaces.js";
 import { projectToolRoutes } from "./routes/project-tools.js";
 import { emailChannelService } from "./services/email-channels.js";
@@ -228,6 +229,7 @@ import {
   mcpGatewayProtocolRoutes,
   toolGatewayRoutes,
 } from "./routes/tool-gateway.js";
+import { foundryMcpRoutes } from "./routes/foundry-mcp.js";
 import {
   connectionIntentBoardRoutes,
   runtimeConnectionIntentRoutes,
@@ -694,6 +696,7 @@ export async function createApp(
   // agent API key. Every request revalidates the active heartbeat row.
   app.use(runtimeConnectionIntentRoutes(db));
   app.use(nativeRunMcpRoutes());
+  app.use(foundryMcpRoutes(db));
   const computerFileUploadService = createComputerFileUploadService({
     db,
     storageService: opts.storageService,
@@ -1115,6 +1118,7 @@ export async function createApp(
   api.use(linkPreviewRoutes(db));
   api.use(promptInjectionPreventionRoutes(db));
   api.use(aiConnectionRoutes(db, { deploymentMode: opts.deploymentMode, deploymentExposure: opts.deploymentExposure, trustedLocalStdioRuntimeHost, pluginWorkerManager: workerManager }));
+  api.use(microsoftFoundryRoutes(db));
   api.use(
     toolAccessRoutes(db, {
       deploymentMode: opts.deploymentMode,
