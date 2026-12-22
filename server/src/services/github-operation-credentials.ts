@@ -18,6 +18,12 @@ import {
 } from "@paperclipai/db";
 import { forbidden } from "../errors.js";
 import { connectionGrantCredentialRef } from "./connection-credentials.js";
+import {
+  GitHubAppCredentialError,
+  isGitHubAppConnection,
+  resolveGitHubAppAuthorization,
+  type GitHubAppCredentialMinter,
+} from "./connectors/github/app-credentials.js";
 import { isGitHubDotCom } from "./github-fetch.js";
 import { captureRunCompletionIdentity, captureRunIdentityWithRetry, type RunIdentityContext } from "./run-identity.js";
 import {
@@ -234,6 +240,29 @@ export async function resolveGitHubWorkspacePrepareCredentials(
       env: {} as Record<string, string>,
     };
   }
+  const appCred = await resolveAuthorizedGitHubAppCredentials(db, run, context, input.remoteUrl);
+  if (appCred) {
+    if (appCred.status === "unavailable") {
+      return {
+        identityContextId: context.id,
+        revision: context.revision,
+        status: "unavailable" as const,
+        source: appCred.source,
+        reason: appCred.reason,
+        env: {} as Record<string, string>,
+      };
+    }
+    return {
+      identityContextId: context.id,
+      revision: context.revision,
+      status: "available" as const,
+      source: appCred.source,
+      connectionId: appCred.connectionId,
+      grantId: appCred.grantId,
+      authenticationMode: "managed" as const,
+      env: buildGitAuthInvocation({ token: appCred.token, source: "managed_connection", secretName: null }).env,
+    };
+  }
   const pat = await resolveAuthorizedGitHubPat(db, run, context);
   if (pat) {
     if (pat.status === "unavailable") {
@@ -396,6 +425,20 @@ export async function resolveGitHubPullRequestProposalCredentials(
   }
 
   const trustKind = trustContext.trust.kind;
+  const appCred = await resolveAuthorizedGitHubAppCredentials(db, run, context, input.remoteUrl);
+  if (appCred) {
+    if (appCred.status === "unavailable") {
+      return { status: "unavailable", reason: appCred.reason };
+    }
+    return {
+      status: "available",
+      token: appCred.token,
+      trustKind,
+      source: appCred.source,
+      connectionId: appCred.connectionId,
+      grantId: appCred.grantId,
+    };
+  }
   const pat = await resolveAuthorizedGitHubPat(db, run, context);
   if (pat) {
     if (pat.status === "unavailable") {
@@ -469,6 +512,210 @@ type AuthorizedGitHubPatResult =
       source: "dedicated" | "personal";
       reason: string;
     };
+
+function extractGitHubRepoFullName(remoteUrl: string | null | undefined): string | null {
+  if (!remoteUrl) return null;
+  const normalized = normalizeGitHubRepositoryIdentity(remoteUrl);
+  if (!normalized) return null;
+  try {
+    const parsed = new URL(normalized);
+    const parts = parsed.pathname.replace(/^\/+|\/+$/g, "").split("/").filter(Boolean);
+    if (parts.length !== 2) return null;
+    return `${parts[0]}/${parts[1]!.replace(/\.git$/i, "")}`;
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveAuthorizedGitHubAppCredentials(
+  db: Db,
+  run: GitHubCredentialRun,
+  context: RunIdentityContext,
+  remoteUrl?: string | null,
+  options?: { minter?: GitHubAppCredentialMinter },
+): Promise<AuthorizedGitHubPatResult | null> {
+  const connections = await db
+    .select({
+      id: toolConnections.id,
+      companyId: toolConnections.companyId,
+      transport: toolConnections.transport,
+      config: toolConnections.config,
+      credentialPolicy: toolConnections.credentialPolicy,
+      credentialSecretRefs: toolConnections.credentialSecretRefs,
+    })
+    .from(toolConnections)
+    .where(
+      and(
+        eq(toolConnections.companyId, run.companyId),
+        eq(toolConnections.authKind, "api_key"),
+        eq(toolConnections.enabled, true),
+        eq(toolConnections.status, "active"),
+        or(
+          sql`${toolConnections.config}->'sourceTemplateKey' = '"github"'::jsonb`,
+          sql`${toolConnections.transportConfig}->'sourceTemplateKey' = '"github"'::jsonb`,
+        ),
+      ),
+    );
+  const appConnections = connections.filter((connection) =>
+    isGitHubAppConnection({
+      id: connection.id,
+      companyId: connection.companyId,
+      transport: connection.transport,
+      config: (connection.config ?? {}) as Record<string, unknown>,
+      credentialSecretRefs: connection.credentialSecretRefs,
+    }),
+  );
+  if (appConnections.length === 0) return null;
+  const appConnectionIds = appConnections.map((connection) => connection.id);
+  const installs = await db
+    .select({
+      connectionId: toolConnectionInstalls.connectionId,
+      targetType: toolConnectionInstalls.targetType,
+      targetId: toolConnectionInstalls.targetId,
+    })
+    .from(toolConnectionInstalls)
+    .where(
+      and(
+        eq(toolConnectionInstalls.companyId, run.companyId),
+        inArray(toolConnectionInstalls.connectionId, appConnectionIds),
+      ),
+    );
+  const sharedGrants = await sharedAgentGrantIds(
+    db,
+    run.companyId,
+    run.agentId,
+    appConnections
+      .filter((connection) => connection.credentialPolicy === "per_agent")
+      .map((connection) => connection.id),
+  );
+  const sharedConnectionIds = new Set(sharedGrants.values());
+  const eligibleConnections = appConnections.filter(
+    (connection) =>
+      sharedConnectionIds.has(connection.id) ||
+      installs.some(
+        (install) =>
+          install.connectionId === connection.id &&
+          ((install.targetType === "company" && install.targetId === run.companyId) ||
+            (install.targetType === "agent" && install.targetId === run.agentId)),
+      ),
+  );
+  if (eligibleConnections.length === 0) return null;
+
+  const grants = await db
+    .select()
+    .from(connectionGrants)
+    .where(
+      and(
+        eq(connectionGrants.companyId, run.companyId),
+        inArray(
+          connectionGrants.connectionId,
+          eligibleConnections.map((connection) => connection.id),
+        ),
+        or(
+          eq(connectionGrants.kind, "agent"),
+          eq(connectionGrants.kind, "organization"),
+        ),
+      ),
+    );
+  const ownDedicated = grants.filter(
+    (grant) => grant.kind === "agent" && grant.subjectAgentId === run.agentId,
+  );
+  const sharedDedicated =
+    ownDedicated.length > 0
+      ? []
+      : grants.filter((grant) => grant.kind === "agent" && sharedGrants.has(grant.id));
+  const liveSharedDedicated = sharedDedicated.filter((grant) => grant.status === "active");
+  const dedicated =
+    ownDedicated.length > 0
+      ? ownDedicated
+      : liveSharedDedicated.length > 0
+        ? liveSharedDedicated
+        : sharedDedicated;
+  const sharedPolicyConnectionIds = new Set(
+    eligibleConnections
+      .filter((connection) => connection.credentialPolicy === "shared")
+      .map((connection) => connection.id),
+  );
+  const organization = grants.filter(
+    (grant) =>
+      grant.kind === "organization" &&
+      grant.isDefault === true &&
+      sharedPolicyConnectionIds.has(grant.connectionId),
+  );
+  const candidates = dedicated.length > 0 ? dedicated : organization;
+  if (candidates.length === 0) return null;
+  if (candidates.length !== 1) {
+    return {
+      status: "unavailable",
+      source: "dedicated",
+      reason: "More than one GitHub App bot authorization matches this run",
+    };
+  }
+  const grant = candidates[0]!;
+  if (grant.status !== "active") {
+    return {
+      status: "unavailable",
+      source: "dedicated",
+      reason: "The configured GitHub App bot authorization must be reconnected",
+    };
+  }
+  const connection = eligibleConnections.find((item) => item.id === grant.connectionId);
+  if (!connection) {
+    return {
+      status: "unavailable",
+      source: "dedicated",
+      reason: "The configured GitHub App bot connection is unavailable",
+    };
+  }
+  const responsibleUserId =
+    context.cause === "company_default" ? null : (context.responsibleUserId ?? null);
+  const secrets = secretService(db);
+  try {
+    const authorized = await resolveGitHubAppAuthorization({
+      minter: options?.minter,
+      connection: {
+        id: connection.id,
+        companyId: connection.companyId,
+        transport: connection.transport,
+        config: (connection.config ?? {}) as Record<string, unknown>,
+        credentialSecretRefs: connection.credentialSecretRefs,
+      },
+      grant: {
+        id: grant.id,
+        credentialSecretRefs: grant.credentialSecretRefs,
+      },
+      repoFullName: extractGitHubRepoFullName(remoteUrl),
+      readRef: (ref) =>
+        secrets.resolveSecretValue(run.companyId, ref.secretId, ref.versionSelector ?? "latest", {
+          accessContext: {
+            consumerType: "system",
+            consumerId: "workspace-git-credential",
+            actorType: "system",
+            actorId: run.agentId,
+            issueId: typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null,
+            heartbeatRunId: run.id,
+            responsibleUserId,
+          },
+        }),
+    });
+    return {
+      status: "available",
+      connectionId: connection.id,
+      grantId: grant.id,
+      source: "dedicated",
+      token: authorized.token,
+    };
+  } catch (error) {
+    return {
+      status: "unavailable",
+      source: "dedicated",
+      reason:
+        error instanceof GitHubAppCredentialError
+          ? error.message
+          : "GitHub App installation token could not be minted for this run.",
+    };
+  }
+}
 
 async function resolveAuthorizedGitHubPat(
   db: Db,

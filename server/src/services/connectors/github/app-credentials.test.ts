@@ -1,0 +1,190 @@
+import { generateKeyPairSync } from "node:crypto";
+import { describe, expect, it, vi } from "vitest";
+import {
+  createGitHubAppCredentialMinter,
+  gitHubAppSettings,
+  isGitHubAppConnection,
+  normalizeGitHubAppPrivateKey,
+  resolveGitHubAppAuthorization,
+} from "./app-credentials.js";
+
+const { privateKey: TEST_PEM } = generateKeyPairSync("rsa", {
+  modulusLength: 2048,
+  privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  publicKeyEncoding: { type: "spki", format: "pem" },
+});
+
+function connection(overrides: Partial<{
+  id: string;
+  companyId: string;
+  transport: string;
+  sourceTemplateKey: string;
+  connectionMethodKey: string;
+  methodConfig: Record<string, unknown>;
+}> = {}) {
+  return {
+    id: overrides.id ?? "conn-gh-app-1",
+    companyId: overrides.companyId ?? "company-1",
+    transport: overrides.transport ?? "mcp_remote",
+    config: {
+      sourceTemplateKey: overrides.sourceTemplateKey ?? "github",
+      connectionMethodKey: overrides.connectionMethodKey ?? "github-app",
+      methodConfig: overrides.methodConfig ?? { appId: "123456" },
+    },
+  };
+}
+
+function jsonResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+describe("GitHub App bot credential minter", () => {
+  it("detects only github-app mcp_remote connections via the app definition credentialMinter", () => {
+    expect(isGitHubAppConnection(connection())).toBe(true);
+    expect(isGitHubAppConnection(connection({ connectionMethodKey: "mcp-key" }))).toBe(false);
+    expect(isGitHubAppConnection(connection({ connectionMethodKey: "managed" }))).toBe(false);
+    expect(isGitHubAppConnection(connection({ sourceTemplateKey: "aws", connectionMethodKey: "aws-role" }))).toBe(false);
+    expect(isGitHubAppConnection(connection({ transport: "local_stdio" }))).toBe(false);
+  });
+
+  it("validates numeric App ID and optional Installation ID", () => {
+    expect(gitHubAppSettings(connection({ methodConfig: { appId: "98765" } }))).toEqual({
+      appId: "98765",
+      installationId: null,
+    });
+    expect(gitHubAppSettings(connection({ methodConfig: { appId: "98765", installationId: "54321" } }))).toEqual({
+      appId: "98765",
+      installationId: "54321",
+    });
+    expect(() => gitHubAppSettings(connection({ methodConfig: { appId: "not-a-number" } }))).toThrowError(
+      /valid numeric App ID/,
+    );
+    expect(() => gitHubAppSettings(connection({ methodConfig: { appId: "98765", installationId: "abc" } }))).toThrowError(
+      /invalid Installation ID/,
+    );
+  });
+
+  it("normalizes escaped-newline PEM keys and rejects non-PEM strings", () => {
+    const escaped = TEST_PEM.replace(/\n/g, "\\n");
+    expect(normalizeGitHubAppPrivateKey(escaped)).toBe(TEST_PEM.trim());
+    expect(() => normalizeGitHubAppPrivateKey("ghp_not_a_pem")).toThrowError(/valid PEM private key/);
+  });
+
+  it("auto-discovers repo installation, mints a single-repo token, caches it, and force-refreshes", async () => {
+    let nowMs = Date.parse("2026-12-21T12:00:00.000Z");
+    let tokenSeq = 0;
+    const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const target = String(url);
+      const auth = (init?.headers as Record<string, string>)?.authorization ?? "";
+      expect(auth.startsWith("Bearer ")).toBe(true);
+      const jwtParts = auth.slice(7).split(".");
+      expect(jwtParts).toHaveLength(3);
+      const claims = JSON.parse(Buffer.from(jwtParts[1]!, "base64url").toString("utf8")) as { iss: string };
+      expect(claims.iss).toBe("123456");
+
+      if (target === "https://api.github.com/repos/paperclipai/paperclip/installation") {
+        return jsonResponse(200, { id: 777888 });
+      }
+      if (target === "https://api.github.com/app/installations/777888/access_tokens") {
+        expect(init?.method).toBe("POST");
+        expect(JSON.parse(String(init?.body))).toEqual({ repositories: ["paperclip"] });
+        tokenSeq += 1;
+        return jsonResponse(201, {
+          token: `ghs_minted_${tokenSeq}`,
+          expires_at: new Date(nowMs + 60 * 60_000).toISOString(),
+        });
+      }
+      throw new Error(`Unexpected fetch: ${target}`);
+    });
+
+    const minter = createGitHubAppCredentialMinter({
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      now: () => nowMs,
+    });
+
+    const first = await minter.mintInstallationToken({
+      cacheKey: "c1:conn1:g1",
+      appId: "123456",
+      privateKey: TEST_PEM,
+      repoFullName: "paperclipai/paperclip",
+    });
+    expect(first).toMatchObject({ token: "ghs_minted_1", installationId: "777888" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Cached hit within TTL
+    const second = await minter.mintInstallationToken({
+      cacheKey: "c1:conn1:g1",
+      appId: "123456",
+      privateKey: TEST_PEM,
+      repoFullName: "paperclipai/paperclip",
+    });
+    expect(second.token).toBe("ghs_minted_1");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Force refresh bypasses cache
+    const refreshed = await minter.mintInstallationToken({
+      cacheKey: "c1:conn1:g1",
+      appId: "123456",
+      privateKey: TEST_PEM,
+      repoFullName: "paperclipai/paperclip",
+      forceRefresh: true,
+    });
+    expect(refreshed.token).toBe("ghs_minted_2");
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+
+    // Expiry within refresh buffer re-mints automatically
+    nowMs += 56 * 60_000;
+    const expired = await minter.mintInstallationToken({
+      cacheKey: "c1:conn1:g1",
+      appId: "123456",
+      privateKey: TEST_PEM,
+      repoFullName: "paperclipai/paperclip",
+    });
+    expect(expired.token).toBe("ghs_minted_3");
+  });
+
+  it("handles missing or ambiguous installations cleanly when no installationId is pinned", async () => {
+    const emptyFetch = vi.fn(async () => jsonResponse(200, []));
+    const emptyMinter = createGitHubAppCredentialMinter({ fetchImpl: emptyFetch as unknown as typeof fetch });
+    await expect(
+      emptyMinter.mintInstallationToken({ cacheKey: "k1", appId: "123", privateKey: TEST_PEM }),
+    ).rejects.toMatchObject({ code: "github_app_not_installed", status: 422 });
+
+    const multiFetch = vi.fn(async () => jsonResponse(200, [{ id: 1 }, { id: 2 }]));
+    const multiMinter = createGitHubAppCredentialMinter({ fetchImpl: multiFetch as unknown as typeof fetch });
+    await expect(
+      multiMinter.mintInstallationToken({ cacheKey: "k2", appId: "123", privateKey: TEST_PEM }),
+    ).rejects.toMatchObject({ code: "github_app_installation_ambiguous", status: 422 });
+  });
+
+  it("resolves grant privateKey secret ref and returns Bearer header", async () => {
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      if (String(url) === "https://api.github.com/app/installations/999/access_tokens") {
+        return jsonResponse(201, { token: "ghs_bot_header_token", expires_at: "2099-01-01T00:00:00.000Z" });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    const minter = createGitHubAppCredentialMinter({ fetchImpl: fetchMock as unknown as typeof fetch });
+
+    const auth = await resolveGitHubAppAuthorization({
+      minter,
+      connection: connection({ methodConfig: { appId: "123456", installationId: "999" } }),
+      grant: {
+        id: "grant-1",
+        credentialSecretRefs: [
+          { secretId: "sec-1", configPath: "credentials.privateKey", versionSelector: "latest" },
+        ],
+      },
+      readRef: async (ref) => {
+        expect(ref.secretId).toBe("sec-1");
+        return TEST_PEM;
+      },
+    });
+    expect(auth.token).toBe("ghs_bot_header_token");
+    expect(auth.headers).toEqual({ Authorization: "Bearer ghs_bot_header_token" });
+    expect(auth.installationId).toBe("999");
+  });
+});
