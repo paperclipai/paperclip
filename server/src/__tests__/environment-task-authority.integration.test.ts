@@ -236,10 +236,8 @@ databaseSuite("environment task lease authority", () => {
     }
     await expect(resolvePluginTaskResume(db, { companyId, leaseId: nextLeaseId,
       priorIdentity: { ...priorIdentity, runId: randomUUID() } })).rejects.toThrow(refused("predecessor_candidate_missing_no_prior_lease"));
-    // A saved identity that names the asking run, with no other lease of that run, has nothing to hand over.
     await expect(resolvePluginTaskResume(db, { companyId, leaseId: nextLeaseId,
       priorIdentity: { ...priorIdentity, runId: nextRunId } })).rejects.toThrow(refused("predecessor_candidate_missing_prior_run_is_next"));
-    // Another lease of the prior run that already resumed from its task consumes the handover.
     const resumingLeaseId = randomUUID();
     await db.insert(environmentLeases).values({ id: resumingLeaseId, companyId, environmentId, heartbeatRunId: oldRunId,
       provider: prior.provider, providerLeaseId: "resuming-task", status: "released", leasePolicy: "ephemeral",

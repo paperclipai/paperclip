@@ -21,23 +21,12 @@ export type PluginTaskResumeRefusal =
   | "checkpoint_status_unconfirmed"
   | "resume_task_mismatch";
 
-/**
- * Names the lease state behind a missing resume predecessor. Each value keeps
- * the `predecessor_candidate_missing` prefix so substring matchers still apply.
- * The values are fixed strings and carry no IDs.
- */
 export type PredecessorCandidateMissingRefusal =
-  /** The saved identity names the run that is asking, and that run has no other lease. */
   | "predecessor_candidate_missing_prior_run_is_next"
-  /** The saved identity names another run that has no lease in this company. */
   | "predecessor_candidate_missing_no_prior_lease"
-  /** The prior run has leases, but none records the saved runner identity. */
   | "predecessor_candidate_missing_identity_mismatch"
-  /** Every lease that records the identity has a portable successor. */
   | "predecessor_candidate_missing_portable_successor"
-  /** Every lease that records the identity has no retained session. */
   | "predecessor_candidate_missing_session_not_retained"
-  /** Another lease of the prior run already resumed from every matching task. */
   | "predecessor_candidate_missing_resumed_by_successor";
 
 /** Keeps the original message as a prefix so existing matchers still apply. */
@@ -114,12 +103,6 @@ const TERMINAL_RUN_STATUSES = ["succeeded", "interrupted", "failed", "cancelled"
 
 type PredecessorSelection = { candidates: ResumeRow[] } | { missing: PredecessorCandidateMissingRefusal };
 
-/**
- * Selects the prior run's leases that may hand over a retained session. A
- * retained PRP lease is logical; later provider tasks have different physical
- * lease IDs. When nothing qualifies, names the furthest check that every
- * prior-run lease failed, so a refusal shows which lease state was missing.
- */
 function selectPredecessorCandidates(rows: ResumeRow[], input: {
   leaseId: string; priorIdentity: PriorIdentity; inspectCheckpoint?: boolean;
 }): PredecessorSelection {
