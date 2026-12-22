@@ -380,6 +380,121 @@ describeEmbeddedPostgres("issueService creator latch ownership", () => {
     expect(checkedOut.status).toBe("in_progress");
   });
 
+  it("T1: a create assigned to another agent is not latched so delegation is unaffected", async () => {
+    const { companyId, agentId } = await seedCompanyAgent();
+    const delegateAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: delegateAgentId,
+      companyId,
+      name: "Delegate",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const creatorRunId = await seedRun({ companyId, agentId });
+    const issue = await svc.create(companyId, {
+      title: "Delegated to another agent",
+      status: "todo",
+      assigneeAgentId: delegateAgentId,
+      actorRunId: creatorRunId,
+      latchCreatorRun: true,
+    });
+
+    expect(issue.checkoutRunId).toBeNull();
+    expect(issue.executionRunId).toBeNull();
+    const delegateRunId = await seedRun({ companyId, agentId: delegateAgentId, issueId: issue.id });
+    const checkedOut = await svc.checkout(issue.id, delegateAgentId, ["todo"], delegateRunId);
+    expect(checkedOut.checkoutRunId).toBe(delegateRunId);
+    expect(checkedOut.status).toBe("in_progress");
+    const [activity] = await db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, companyId),
+      eq(activityLog.action, "issue.checkout_lock_adopted"),
+      eq(activityLog.entityId, issue.id),
+    ));
+    expect(activity).toBeFalsy();
+  });
+
+  it("T3: an explicit continuation retry claim on the holder blocks the adoption", async () => {
+    const { companyId, agentId } = await seedCompanyAgent();
+    const creatorRunId = await seedRun({ companyId, agentId });
+    const issue = await svc.create(companyId, {
+      title: "Latched, holder pending explicit continuation",
+      status: "todo",
+      assigneeAgentId: agentId,
+      actorRunId: creatorRunId,
+      latchCreatorRun: true,
+    });
+    await db.update(issues).set({ executionRunId: creatorRunId }).where(eq(issues.id, issue.id));
+    await db.update(heartbeatRuns).set({
+      status: "failed",
+      runtimeMode: "legacy",
+      finishedAt: new Date(),
+      contextSnapshot: { issueId: issue.id, explicitUserContinuation: true },
+    }).where(eq(heartbeatRuns.id, creatorRunId));
+    const wakeRunId = await seedRun({ companyId, agentId, issueId: issue.id });
+
+    await expect(svc.checkout(issue.id, agentId, ["todo"], wakeRunId))
+      .rejects.toMatchObject({ status: 409 });
+    const after = await svc.getById(issue.id);
+    expect(after?.checkoutRunId).toBe(creatorRunId);
+    expect(after?.executionRunId).toBe(creatorRunId);
+  });
+
+  it("T3: an explicit continuation retry claim on a distinct execution run blocks the adoption", async () => {
+    const { companyId, agentId } = await seedCompanyAgent();
+    const creatorRunId = await seedRun({ companyId, agentId });
+    const issue = await svc.create(companyId, {
+      title: "Latched, execution run pending explicit continuation",
+      status: "todo",
+      assigneeAgentId: agentId,
+      actorRunId: creatorRunId,
+      latchCreatorRun: true,
+    });
+    const priorRunId = await seedRun({ companyId, agentId, issueId: issue.id });
+    await db.update(issues).set({ executionRunId: priorRunId }).where(eq(issues.id, issue.id));
+    await db.update(heartbeatRuns).set({
+      status: "failed",
+      runtimeMode: "legacy",
+      finishedAt: new Date(),
+      contextSnapshot: { issueId: issue.id, explicitUserContinuation: true },
+    }).where(eq(heartbeatRuns.id, priorRunId));
+    const wakeRunId = await seedRun({ companyId, agentId, issueId: issue.id });
+
+    await expect(svc.checkout(issue.id, agentId, ["todo"], wakeRunId))
+      .rejects.toMatchObject({ status: 409 });
+    const after = await svc.getById(issue.id);
+    expect(after?.checkoutRunId).toBe(creatorRunId);
+    expect(after?.executionRunId).toBe(priorRunId);
+  });
+
+  it("T3: a failed holder without a protected claim is still adopted", async () => {
+    const { companyId, agentId } = await seedCompanyAgent();
+    const creatorRunId = await seedRun({ companyId, agentId });
+    const issue = await svc.create(companyId, {
+      title: "Latched, plain failed holder",
+      status: "todo",
+      assigneeAgentId: agentId,
+      actorRunId: creatorRunId,
+      latchCreatorRun: true,
+    });
+    await db.update(heartbeatRuns).set({
+      status: "failed",
+      runtimeMode: "legacy",
+      finishedAt: new Date(),
+      contextSnapshot: { issueId: issue.id },
+    }).where(eq(heartbeatRuns.id, creatorRunId));
+    const wakeRunId = await seedRun({ companyId, agentId, issueId: issue.id });
+
+    const checkedOut = await svc.checkout(issue.id, agentId, ["todo"], wakeRunId);
+
+    expect(checkedOut.checkoutRunId).toBe(wakeRunId);
+    expect(checkedOut.executionRunId).toBe(wakeRunId);
+    expect(checkedOut.status).toBe("in_progress");
+  });
+
   it("T3 C1: a foreign agent's latch is never adopted while it is live", async () => {
     const { companyId, agentId } = await seedCompanyAgent();
     const foreignAgentId = randomUUID();
@@ -398,7 +513,7 @@ describeEmbeddedPostgres("issueService creator latch ownership", () => {
     const issue = await svc.create(companyId, {
       title: "Foreign latch",
       status: "todo",
-      assigneeAgentId: agentId,
+      assigneeAgentId: foreignAgentId,
       actorRunId: foreignRunId,
       latchCreatorRun: true,
     });
@@ -406,6 +521,9 @@ describeEmbeddedPostgres("issueService creator latch ownership", () => {
 
     await expect(svc.checkout(issue.id, agentId, ["todo"], wakeRunId))
       .rejects.toMatchObject({ status: 409 });
+    const after = await svc.getById(issue.id);
+    expect(after?.checkoutRunId).toBe(foreignRunId);
+    expect(after?.assigneeAgentId).toBe(foreignAgentId);
   });
 
   it("T3 C2: a run bound to another issue can never claim the latch by knowing its id", async () => {
