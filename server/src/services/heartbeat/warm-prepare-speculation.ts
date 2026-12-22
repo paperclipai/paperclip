@@ -64,6 +64,7 @@ export function startWarmPrepareSpeculation(params: {
   responsibleUserId: string | null;
   adapterType: string;
   aiBinding: AiConnectionBinding | undefined;
+  currentRunId?: string;
   pluginWorkerManager: PluginWorkerManager | undefined;
   unsupportedObservability: "unsupported_harness" | "unsupported_home_mode" | undefined;
   time: <T>(phase: "configuration_ai_runtime", work: () => Promise<T>) => Promise<T>;
@@ -108,6 +109,7 @@ export function startWarmPrepareSpeculation(params: {
         binding: aiBinding,
         pluginWorkerManager: params.pluginWorkerManager,
         config: { ...peeked.resolvedConfig },
+        currentRunId: params.currentRunId,
       }),
     );
     aiRuntimeSettledPromise = rawAiPromise.then(
@@ -331,6 +333,7 @@ export function prefetchHeartbeatWarmExecutionConfiguration(
     taskProjectContext: Pick<typeof projects.$inferSelect, "id" | "env"> | null;
     routineEnvContext: { routineId: string | null; env: unknown };
     adoptingLiveRunner?: boolean;
+    reattachingLiveRunner?: boolean;
     sourceWorkspaceConfig: Record<string, unknown>;
     aiBinding: AiConnectionBinding | undefined;
     policy: Pick<
@@ -435,6 +438,7 @@ export function prefetchHeartbeatWarmExecutionConfiguration(
     responsibleUserId,
     adapterType: agent.adapterType,
     aiBinding,
+    currentRunId: input.reattachingLiveRunner ? undefined : run.id,
     pluginWorkerManager: input.pluginWorkerManager,
     unsupportedObservability,
     time: createHeartbeatPreparationTiming(run.id),

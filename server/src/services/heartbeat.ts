@@ -614,7 +614,7 @@ import { effectiveProjectWorkspacePolicy, sourcelessProjectWorkspacePolicy } fro
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 import { computeTaskDrain, applyTaskDrain, startTaskDrain, stopTaskDrain, readTaskDrain, subscribeTaskDrainChanges,
-  subscribeTaskDrainExpiry } from "./task-admission.js";
+  subscribeTaskDrainExpiry, trackIdleWork } from "./task-admission.js";
 
 const execFile = promisify(execFileCallback);
 const UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES = [
@@ -3281,6 +3281,8 @@ export function heartbeatService(
         restartRecovery: runOptions.nativeRestartRecovery,
         leaseOwner: runOptions.nativeLeaseOwner,
       });
+      const reattachingLiveRunner = runOptions.nativeRestartRecovery?.kind === "reattach_existing_runner"
+        || runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner";
       let prefetchedWarm: WarmPrepareSpeculation | null = null;
       const selectWorkspaceWithWarmPrefetch = async () => {
         const selection = await selectWorkspace();
@@ -3298,6 +3300,7 @@ export function heartbeatService(
             taskProjectContext,
             routineEnvContext,
             adoptingLiveRunner,
+            reattachingLiveRunner,
             sourceWorkspaceConfig: selection.sourceWorkspaceConfig,
             aiBinding,
             policy: {
@@ -3339,7 +3342,7 @@ export function heartbeatService(
         executionConfiguration = await timePreparation("execution_configuration", () => prepareHeartbeatExecutionConfiguration(db, {
           run, agent,
           task: { issueId, context, responsibleUserId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision, taskProjectContext, routineEnvContext, pinnedSkillTest: preparedTaskAndEnvironment.taskContext.pinnedSkillTest,
-            adoptingLiveRunner },
+            adoptingLiveRunner, reattachingLiveRunner },
           config: { sourceWorkspaceConfig: workspaceSelection.sourceWorkspaceConfig, aiBinding },
           policy: { trustPreset, useIsolatedTaskDirectory: workspaceSelection.useIsolatedTaskDirectory,
             explicitTaskDirectory: workspaceSelection.explicitTaskDirectory, requestedExecutionWorkspaceMode },
@@ -4835,6 +4838,11 @@ export function heartbeatService(
           }
           crashPoint("environment.lease.after_release_before_runtime_services");
           await releaseRuntimeServicesForRun(run.id).catch(() => undefined);
+          // The lease release has stopped the runner; a surviving local process group still uses the token.
+          if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status) && managedAiRuntime?.renewReleasedCredential
+            && !isProcessGroupAlive(latestRun.processGroupId)) {
+            void trackIdleWork(managedAiRuntime.renewReleasedCredential());
+          }
           legacyCleanupSettled = true;
         }
         if (
