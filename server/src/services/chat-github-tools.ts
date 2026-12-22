@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { githubReviewAssessmentSchema } from "@paperclipai/shared";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import {
   chatDeliveries,
   chatMessageLinks,
@@ -287,6 +287,44 @@ export async function syncGitHubBotTools(
       metadata: { githubChatEndpointId: endpoint.id },
     })
     .onConflictDoNothing();
+}
+
+export async function refreshGitHubBotToolSchemas(
+  db: Db,
+): Promise<{ updatedEntries: number }> {
+  const githubConnectionIds = db
+    .select({ id: chatEndpoints.connectionId })
+    .from(chatEndpoints)
+    .where(eq(chatEndpoints.provider, "github"));
+  let updatedEntries = 0;
+  for (const tool of GITHUB_BOT_TOOLS) {
+    const hash = createHash("sha256")
+      .update(JSON.stringify(tool))
+      .digest("hex");
+    const updated = await db
+      .update(toolCatalogEntries)
+      .set({
+        title: tool.title,
+        description: tool.description,
+        inputSchema: tool.schema,
+        versionHash: hash,
+        schemaHash: hash,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          inArray(toolCatalogEntries.connectionId, githubConnectionIds),
+          eq(toolCatalogEntries.name, `github_bot:${tool.name}`),
+          or(
+            isNull(toolCatalogEntries.schemaHash),
+            ne(toolCatalogEntries.schemaHash, hash),
+          ),
+        ),
+      )
+      .returning({ id: toolCatalogEntries.id });
+    updatedEntries += updated.length;
+  }
+  return { updatedEntries };
 }
 
 export async function githubBotToolsForSession(

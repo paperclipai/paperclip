@@ -233,6 +233,7 @@ import { isLoopbackHost, rewriteLoopbackUrlPort } from "./url-utils.js";
 import { createPluginWorkerManager } from "./services/plugin-worker-manager.js";
 import { createStorageServiceFromConfig } from "./storage/index.js";
 import { abortInFlightMultipartUploads } from "./storage/s3-multipart.js";
+import { refreshGitHubBotToolSchemas } from "./services/chat-github-tools.js";
 import { printStartupBanner } from "./startup-banner.js";
 import { getBoardClaimWarningUrl, initializeBoardClaimChallenge } from "./board-claim.js";
 import { maybePersistWorktreeRuntimePorts } from "./worktree-config.js";
@@ -893,6 +894,10 @@ async function startServerWithDatabaseTeardown(
   const toolOAuthBackfill = await backfillLegacyToolOAuthTokens(db as any);
   if (toolOAuthBackfill.sanitizedConnections > 0 || toolOAuthBackfill.migratedConnections > 0) {
     logger.info(toolOAuthBackfill, "Backfilled legacy tool OAuth credentials into company secrets");
+  }
+  const githubBotSchemaRefresh = await refreshGitHubBotToolSchemas(db as any);
+  if (githubBotSchemaRefresh.updatedEntries > 0) {
+    logger.info(githubBotSchemaRefresh, "Refreshed GitHub bot tool schemas");
   }
   const recordedDestinations = await recordExistingCredentialDestinations(db as any);
   logger.info(recordedDestinations, "Recorded the addresses saved connection credentials belong to");

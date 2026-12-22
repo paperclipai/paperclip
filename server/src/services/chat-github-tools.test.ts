@@ -14,10 +14,16 @@ import {
   issues,
   runIdentityContexts,
   toolApplications,
+  toolCatalogEntries,
   toolConnections,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
-import { GITHUB_BOT_TOOLS, githubGuestBotConnectionForSession } from "./chat-github-tools.js";
+import {
+  GITHUB_BOT_TOOLS,
+  githubGuestBotConnectionForSession,
+  refreshGitHubBotToolSchemas,
+  syncGitHubBotTools,
+} from "./chat-github-tools.js";
 
 describe("GitHub review tool contract", () => {
   it("discovers the repository-specific finding category constraint", () => {
@@ -146,5 +152,41 @@ const support = await getEmbeddedPostgresTestSupport();
     const source = await guestSource(f, guest);
     const session = await sponsoredRun(f, source.commentId);
     expect(await githubGuestBotConnectionForSession(db, session)).toBe(guest ? source.connectionId : null);
+  });
+
+  it("refreshes stale GitHub bot tool schemas without resetting status, review, or quarantine", async () => {
+    const f = await fixture();
+    const endpointId = randomUUID();
+    const [application] = await db.insert(toolApplications).values({ companyId: f.company.id, applicationKey: `chat:github:${endpointId}`, name: `GitHub ${endpointId}`, type: "chat", status: "active" }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId: f.company.id, applicationId: application.id, name: "GitHub", uid: `chat-github-${endpointId}`, connectionPurpose: "channel", transport: "chat_sdk", status: "active", enabled: true }).returning();
+    const [endpoint] = await db.insert(chatEndpoints).values({ id: endpointId, companyId: f.company.id, connectionId: connection.id, provider: "github", publicId: randomUUID(), assignedAgentId: f.second.id, status: "active" }).returning();
+    await db.transaction((tx) => syncGitHubBotTools(tx, endpoint!, "owner-user", true));
+
+    const legacySchema = { type: "object", properties: { reviewedCommit: { type: "string", pattern: "^[a-fA-F0-9]{40}$" } }, required: ["reviewedCommit"], additionalProperties: false };
+    const quarantinedAt = new Date("2026-12-01T00:00:00.000Z");
+    const entries = await db.select().from(toolCatalogEntries).where(eq(toolCatalogEntries.connectionId, connection.id));
+    const beginEntry = entries.find((entry) => entry.name === "github_bot:begin_review")!;
+    const formalEntry = entries.find((entry) => entry.name === "github_bot:formal_review")!;
+
+    await db.update(toolCatalogEntries).set({ inputSchema: legacySchema, versionHash: "legacy-hash", schemaHash: "legacy-hash" }).where(eq(toolCatalogEntries.id, beginEntry.id));
+    await db.update(toolCatalogEntries).set({ inputSchema: legacySchema, versionHash: "legacy-hash", schemaHash: "legacy-hash", status: "disabled", quarantinedAt }).where(eq(toolCatalogEntries.id, formalEntry.id));
+
+    const first = await refreshGitHubBotToolSchemas(db);
+    expect(first.updatedEntries).toBe(2);
+
+    const refreshed = await db.select().from(toolCatalogEntries).where(eq(toolCatalogEntries.connectionId, connection.id));
+    const refreshedBegin = refreshed.find((entry) => entry.id === beginEntry.id)!;
+    const refreshedFormal = refreshed.find((entry) => entry.id === formalEntry.id)!;
+    const beginTool = GITHUB_BOT_TOOLS.find((tool) => tool.name === "begin_review")!;
+    expect(refreshedBegin.inputSchema).toEqual(beginTool.schema);
+    expect(refreshedBegin.schemaHash).not.toBe("legacy-hash");
+    expect(refreshedBegin.status).toBe("active");
+    expect(refreshedBegin.reviewedByUserId).toBe("owner-user");
+    expect(refreshedBegin.quarantinedAt).toBeNull();
+    expect(refreshedFormal.status).toBe("disabled");
+    expect(refreshedFormal.quarantinedAt?.toISOString()).toBe(quarantinedAt.toISOString());
+
+    const second = await refreshGitHubBotToolSchemas(db);
+    expect(second.updatedEntries).toBe(0);
   });
 });
