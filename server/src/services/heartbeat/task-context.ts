@@ -13,6 +13,7 @@ import { buildExecutionContinuation } from "../execution-continuation.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
 import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "../run-secret-redaction.js";
+import { forbidden } from "../../errors.js";
 import { isLowTrustQuarantined, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getTaskPlanContext } from "../task-plan-context.js";
 import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js";
@@ -49,7 +50,7 @@ export interface HeartbeatTaskContextInput {
   policy: {
     recovering?: boolean;
     trustPreset: Pick<TrustPresetResolution, "kind">;
-    experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableConferenceRoomChat?: boolean; enableStatusCards?: boolean; enableResponsibilities?: boolean; enableCodeMode?: boolean };
+    experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableConferenceRoomChat?: boolean; enableStatusCards?: boolean; enableResponsibilities?: boolean; enableCodeMode?: boolean; enableInteractiveDecisionViews?: boolean };
   };
   services: {
     issuesSvc: Pick<ReturnType<typeof issueService>, "getAncestors">;
@@ -84,6 +85,11 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   const isSkillTest = parseObject(context.paperclipAgentJwtScope).kind === "skill_test";
   const exposeLowTrustRaw = trustPreset.kind === "low_trust_review";
+  if (!exposeLowTrustRaw && isLowTrustQuarantined(issueContext?.sourceTrust)) {
+    throw forbidden(
+      "This task is quarantined low-trust output and requires human promotion before a standard agent can run it.",
+    );
+  }
   const wakeCommentId = deriveCommentId(context, null);
   const commentIds = [...new Set([...extractWakeCommentIds(context), ...(wakeCommentId ? [wakeCommentId] : [])])];
   const onboardingChat = issueContext?.originKind === ONBOARDING_CHAT_ORIGIN_KIND;
@@ -605,6 +611,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const liveVoiceTaskPrefix = liveVoiceGuidance ? `${liveVoiceGuidance}\n\n` : "";
   context.paperclipResponsibilitiesEnabled = experimentalInstanceSettings.enableResponsibilities === true;
   context.paperclipCodeModeEnabled = experimentalInstanceSettings.enableCodeMode === true;
+  context.paperclipInteractiveDecisionViewsEnabled = experimentalInstanceSettings.enableInteractiveDecisionViews === true;
   const assignmentPrefix = liveVoiceTaskPrefix;
   // Experimental standing checks (enableResponsibilities): a timer wake with
   // no task carries the agent's active standing checks, rebuilt each wake.

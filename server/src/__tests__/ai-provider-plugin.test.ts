@@ -52,6 +52,7 @@ import { aiConnectionService } from "../services/ai-connections.js";
 import { fastResponseService } from "../services/fast-responses.js";
 import { fastResponseModel } from "../services/fast-response-provider.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
+import { shouldPreserveLivePluginAiLease } from "../services/plugin-ai-lease-handover.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { aiConnectionRoutes } from "../routes/ai-connections.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
@@ -764,6 +765,99 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
       agentId,
       leaseId: "lease-raced-1",
     });
+
+    // 6. Live-run shutdown handover preserves the plugin AI lease during cleanup,
+    //    while normal cleanup (or a subsequent non-preserving cleanup) revokes it once.
+    await db.update(toolConnections).set({ enabled: true }).where(eq(toolConnections.id, connectionId));
+    revokeHandler.mockClear();
+    prepareHandler.mockImplementationOnce(async () => ({
+      baseUrl: "https://gateway.example.test/v1",
+      apiKey: "handover-lease-key",
+      model: "resolved-codex-model",
+      leaseId: "lease-handover-1",
+    }));
+    const handoverRuntime = await prepareManagedAiRuntime(db, {
+      companyId,
+      agentId,
+      responsibleUserId: userId,
+      adapterType: "codex_local",
+      binding: { mode: "shared", provider: "openai", method: "api_key", connectionId, grantId },
+      pluginWorkerManager: workerManager,
+      config: { model: "default" },
+    });
+    await handoverRuntime.cleanup({ preservePluginLease: true });
+    expect(revokeHandler).not.toHaveBeenCalled();
+
+    // A later non-preserving cleanup revokes the lease once.
+    await handoverRuntime.cleanup();
+    expect(revokeHandler).toHaveBeenCalledTimes(1);
+    expect(revokeHandler).toHaveBeenCalledWith({
+      companyId,
+      connectionId,
+      grantId,
+      agentId,
+      leaseId: "lease-handover-1",
+    });
+    await handoverRuntime.cleanup();
+    expect(revokeHandler).toHaveBeenCalledTimes(1);
+
+    expect(
+      shouldPreserveLivePluginAiLease({
+        currentAttemptDispatched: true,
+        nativeSessionResumeScheduled: true,
+        nativeOwnershipHeld: false,
+        shutdownHandedOff: false,
+        latestRunTerminal: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldPreserveLivePluginAiLease({
+        currentAttemptDispatched: true,
+        nativeSessionResumeScheduled: false,
+        nativeOwnershipHeld: true,
+        shutdownHandedOff: false,
+        latestRunTerminal: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldPreserveLivePluginAiLease({
+        currentAttemptDispatched: true,
+        nativeSessionResumeScheduled: false,
+        nativeOwnershipHeld: false,
+        shutdownHandedOff: true,
+        latestRunTerminal: false,
+      }),
+    ).toBe(true);
+    // Pre-dispatch handoff never gave the lease to a runner: revoke immediately.
+    expect(
+      shouldPreserveLivePluginAiLease({
+        currentAttemptDispatched: false,
+        nativeSessionResumeScheduled: true,
+        nativeOwnershipHeld: true,
+        shutdownHandedOff: true,
+        latestRunTerminal: false,
+      }),
+    ).toBe(false);
+    // Terminal runs (completed, failed, cancelled) always revoke immediately.
+    expect(
+      shouldPreserveLivePluginAiLease({
+        currentAttemptDispatched: true,
+        nativeSessionResumeScheduled: true,
+        nativeOwnershipHeld: true,
+        shutdownHandedOff: true,
+        latestRunTerminal: true,
+      }),
+    ).toBe(false);
+    // Unexpected teardown without handover/ownership revokes before forced terminalization.
+    expect(
+      shouldPreserveLivePluginAiLease({
+        currentAttemptDispatched: true,
+        nativeSessionResumeScheduled: false,
+        nativeOwnershipHeld: false,
+        shutdownHandedOff: false,
+        latestRunTerminal: false,
+      }),
+    ).toBe(false);
   });
 
   it("validates managedHarness manifest rules and auto-enables, hides from plugins, and resolves defaultModel at runtime", async () => {

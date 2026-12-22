@@ -2412,11 +2412,16 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         return;
       }
 
+      const endpointNeedsTaskMutationWrite = (candidate: EndpointRow) =>
+        candidate.status !== "active" ||
+        candidate.healthMessage !== "Connected" ||
+        candidate.activatedAt === null;
       const inboundActivityPublications: ActivityPublication[] = [];
       const persistTaskMutation = async (
         taskTx: DbOrTransaction,
         taskEndpoint: EndpointRow,
         taskUserId: string | null,
+        writeEndpointRow: boolean,
       ) => {
         let conversation = existingConversation;
         if (conversation) {
@@ -2544,24 +2549,26 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               ? "Started a conversation by mentioning the agent."
               : "Sent an empty message.");
         let comment!: Awaited<ReturnType<typeof issuesSvc.addComment>>;
-        await notifyChatEndpointConfiguration(taskTx, taskEndpoint);
-        await taskTx
-          .update(chatEndpoints)
-          .set({
-            status: taskEndpoint.status,
-            setup: taskEndpoint.setup,
-            healthMessage:
-              taskEndpoint.status === "verifying"
-                ? "Test conversation received"
-                : "Connected",
-            lastEventAt: new Date(),
-            activatedAt:
-              taskEndpoint.status === "active"
-                ? taskEndpoint.activatedAt
-                : null,
-            updatedAt: new Date(),
-          })
-          .where(eq(chatEndpoints.id, taskEndpoint.id));
+        if (writeEndpointRow) {
+          await notifyChatEndpointConfiguration(taskTx, taskEndpoint);
+          await taskTx
+            .update(chatEndpoints)
+            .set({
+              status: taskEndpoint.status,
+              setup: taskEndpoint.setup,
+              healthMessage:
+                taskEndpoint.status === "verifying"
+                  ? "Test conversation received"
+                  : "Connected",
+              lastEventAt: new Date(),
+              activatedAt:
+                taskEndpoint.status === "active"
+                  ? taskEndpoint.activatedAt
+                  : null,
+              updatedAt: new Date(),
+            })
+            .where(eq(chatEndpoints.id, taskEndpoint.id));
+        }
         comment = await issuesSvc.addComment(
           conversation!.issueId,
           body.slice(0, MAX_INBOUND_TEXT),
@@ -2712,21 +2719,40 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         }
         return { actorUserId: taskUserId, comment, conversation, issue, receiptActionId };
       };
-      const taskMutation = await db.transaction(async (tx) => {
+      const runTaskMutation = async (
+        endpointLockMode: "share" | "no key update",
+      ) => db.transaction(async (tx) => {
         // Admission and durable task mutation are separate so the provider
         // webhook can return inside its response budget. Take the endpoint and
         // destination locks again at the authoritative mutation boundary for
         // every provider: either a reach revocation commits first and this
         // event is redacted, or this task/comment commits first and the
         // revocation waits. There is no stale-snapshot middle.
+        // FOR SHARE serializes against reach revocation, pause, archive, and
+        // close completion (which update chat_endpoints / chat_endpoint_resources)
+        // without serializing concurrent steady-state inbound messages and
+        // outbound publications on the same endpoint/channel.
         await options.reachAuthorizationBarrier?.();
+        // Acquire the shared principal identity lock before endpoint/resource
+        // row locks to match the canonical lock order used by identity-links,
+        // slash commands, and wake-notice reconciliation (chat-identity ->
+        // chat_endpoints -> chat_endpoint_resources).
+        await tx.execute(
+          sql`select pg_advisory_xact_lock_shared(hashtextextended(${`chat-identity:${endpoint.companyId}:${principalResolution.principal.id}`}, 0))`,
+        );
         const currentEndpoint = await tx
           .select()
           .from(chatEndpoints)
           .where(eq(chatEndpoints.id, endpoint.id))
-          .for("update")
+          .for(endpointLockMode)
           .then((rows) => rows[0] ?? null);
         if (!currentEndpoint) throw notFound("Chat endpoint not found");
+        if (
+          endpointLockMode === "share" &&
+          endpointNeedsTaskMutationWrite(currentEndpoint)
+        ) {
+          return { retryWithWriteLock: true as const };
+        }
         const currentResource = thread.isDM
           ? resource
           : await tx
@@ -2738,7 +2764,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                   eq(chatEndpointResources.endpointId, endpoint.id),
                 ),
               )
-              .for("update")
+              .for("share")
               .then((rows) => rows[0] ?? null);
         const currentPrincipalAuthorization =
           await lockCurrentPrincipalAuthorization(
@@ -2843,13 +2869,55 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         // Recheck after the lock: an old input held between precheck and task
         // mutation must not create work after that control commits.
         if (await filterPreControlSource(tx)) return null;
-        return persistTaskMutation(
+        const result = await persistTaskMutation(
           tx,
           currentPrincipalAuthorization.sponsorUserId ? { ...currentEndpoint, sponsorUserId: currentPrincipalAuthorization.sponsorUserId } : currentEndpoint,
           currentPrincipalAuthorization.userId,
+          endpointLockMode !== "share",
         );
+        return {
+          ...result,
+          touchEndpointLastEventAt: endpointLockMode === "share",
+        };
       });
-      if (!taskMutation) return;
+      const initialLockMode = endpointNeedsTaskMutationWrite(endpoint)
+        ? "no key update"
+        : "share";
+      const rawTaskMutation = await runTaskMutation(initialLockMode);
+      const taskMutation =
+        rawTaskMutation && "retryWithWriteLock" in rawTaskMutation
+          ? await runTaskMutation("no key update")
+          : rawTaskMutation;
+      if (!taskMutation || "retryWithWriteLock" in taskMutation) return;
+      if (taskMutation.touchEndpointLastEventAt) {
+        // Touch lastEventAt outside the FOR SHARE transaction when stale,
+        // avoiding FOR SHARE -> FOR NO KEY UPDATE lock upgrades and redundant
+        // chat_endpoints writes on every steady-state inbound message.
+        const touchedAt = new Date();
+        const touchedAtIso = touchedAt.toISOString();
+        const staleBefore = new Date(touchedAt.getTime() - 30_000);
+        await db
+          .update(chatEndpoints)
+          .set({
+            lastEventAt: sql`greatest(coalesce(${chatEndpoints.lastEventAt}, ${touchedAtIso}::timestamptz), ${touchedAtIso}::timestamptz)`,
+            updatedAt: touchedAt,
+          })
+          .where(
+            and(
+              eq(chatEndpoints.id, endpoint.id),
+              or(
+                isNull(chatEndpoints.lastEventAt),
+                lte(chatEndpoints.lastEventAt, staleBefore),
+              ),
+            ),
+          )
+          .catch((error) => {
+            logger.warn(
+              { endpointId: endpoint.id, error: redactError(error) },
+              "chat endpoint lastEventAt touch failed",
+            );
+          });
+      }
       // Slack's eyes mean the authorized message has been durably received.
       // Dispatch immediately after commit, independently of file downloads,
       // subscriptions and scheduler admission. The durable action owns retry;

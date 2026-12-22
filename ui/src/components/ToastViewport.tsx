@@ -3,9 +3,10 @@ import { brandChipBadge } from "../lib/status-colors";
 import { AgentAvatar } from "./AgentAvatar";
 import { deriveInitials } from "./Identity";
 import { Avatar, AvatarFallback, AvatarImage } from "./ui/avatar";
-import { useEffect, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import { Link, useInRouterContext, useLocation } from "@/lib/router";
 import { X } from "lucide-react";
+import { useOptionalCompany } from "../context/CompanyContext";
 import { useOptionalOnboardingDialogState } from "../context/DialogContext";
 import {
   useToastActions,
@@ -16,6 +17,135 @@ import {
 import { isOnboardingOverlayVisible } from "@/lib/onboarding-route";
 import { cn } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import Markdown, { type Components, type Options } from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { remarkSoftBreaks } from "../lib/remark-soft-breaks";
+import { safeNavigableUrl } from "../lib/safe-url";
+
+const TOAST_REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [
+  remarkGfm,
+  remarkSoftBreaks,
+];
+
+const ToastNavigateContext = createContext<(() => void) | undefined>(undefined);
+
+function isExternalHttpUrl(href: string): boolean {
+  try {
+    const url = new URL(href);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    return typeof window === "undefined" || url.origin !== window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
+function isAppPagePath(path: string): boolean {
+  if (!path.startsWith("/") || path.startsWith("//")) return false;
+  // Keep API and attachment file endpoints on native anchors so clicks fetch the resource.
+  const pathname = path.split(/[?#]/, 1)[0] ?? path;
+  if (pathname === "/api" || pathname.startsWith("/api/")) return false;
+  return true;
+}
+
+function toInternalAppRoute(href: string): string | null {
+  if (href.startsWith("/")) return isAppPagePath(href) ? href : null;
+  try {
+    const url = new URL(href);
+    if (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      typeof window !== "undefined" &&
+      url.origin === window.location.origin
+    ) {
+      const relative = `${url.pathname}${url.search}${url.hash}`;
+      return isAppPagePath(relative) ? relative : null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function ToastMarkdownLink({
+  href,
+  title,
+  children,
+}: {
+  href?: string;
+  title?: string;
+  children?: ReactNode;
+}) {
+  const inRouter = useInRouterContext();
+  const companyContext = useOptionalCompany();
+  const onNavigate = useContext(ToastNavigateContext);
+  const safeHref = safeNavigableUrl(href);
+  if (!safeHref) return <span>{children}</span>;
+  if (isExternalHttpUrl(safeHref)) {
+    return (
+      <a href={safeHref} title={title} target="_blank" rel="noopener noreferrer">
+        {children}
+      </a>
+    );
+  }
+  const internalTo = toInternalAppRoute(safeHref);
+  if (internalTo && inRouter && companyContext) {
+    return (
+      <Link to={internalTo} title={title} disableIssueQuicklook onClick={onNavigate}>
+        {children}
+      </Link>
+    );
+  }
+  return (
+    <a href={safeHref} title={title} rel="noreferrer" onClick={internalTo ? onNavigate : undefined}>
+      {children}
+    </a>
+  );
+}
+
+const TOAST_MARKDOWN_COMPONENTS: Components = {
+  a: ({ node: _node, href, children: linkChildren, title }) => (
+    <ToastMarkdownLink href={href} title={title}>
+      {linkChildren}
+    </ToastMarkdownLink>
+  ),
+  table: ({ node: _node, children: tableChildren, ...tableProps }) => (
+    <div
+      className="paperclip-markdown-table-scroll max-w-full overflow-x-auto"
+      role="region"
+      aria-label="Scrollable table"
+      tabIndex={0}
+    >
+      <table {...tableProps}>{tableChildren}</table>
+    </div>
+  ),
+  img: ({ src, alt, title }) => (
+    <span data-markdown-image-reference title={title}>
+      Image: {alt || "Untitled image"}
+      {src ? ` (${src})` : ""}
+    </span>
+  ),
+};
+
+function ToastMarkdown({
+  children,
+  onNavigate,
+}: {
+  children: string;
+  onNavigate?: () => void;
+}) {
+  return (
+    <ToastNavigateContext.Provider value={onNavigate}>
+      <div className="paperclip-toast-markdown min-w-0 max-w-full break-words overflow-hidden">
+        <Markdown
+          remarkPlugins={TOAST_REMARK_PLUGINS}
+          components={TOAST_MARKDOWN_COMPONENTS}
+          urlTransform={(url) => safeNavigableUrl(url) ?? ""}
+        >
+          {children}
+        </Markdown>
+      </div>
+    </ToastNavigateContext.Provider>
+  );
+}
 
 const toneClasses: Record<ToastTone, string> = {
   info: uiStyle("border-sky-300 bg-sky-50 text-sky-900 dark:border-sky-500/25 dark:bg-sky-950/60 dark:text-sky-100", brandChipBadge.blue),
@@ -39,6 +169,8 @@ function AnimatedToast({
   onDismiss: (id: string) => void;
 }) {
   const [visible, setVisible] = useState(false);
+
+  const handleNavigate = useCallback(() => onDismiss(toast.id), [onDismiss, toast.id]);
 
   useEffect(() => {
     const frame = requestAnimationFrame(() => setVisible(true));
@@ -77,9 +209,15 @@ function AnimatedToast({
         <div className={cn("min-w-0 flex-1 wrap-anywhere", ANALYTICS_MASK_CLASS)}>
           <p className="text-sm font-semibold leading-5">{toast.title}</p>
           {toast.body && (
-            <p className={uiStyle("mt-1 text-xs leading-4 opacity-70", "mt-1 text-xs leading-4")}>
-              {toast.body}
-            </p>
+            toast.bodyFormat === "markdown" ? (
+              <div className={uiStyle("mt-1 text-xs leading-4 opacity-70", "mt-1 text-xs leading-4")}>
+                <ToastMarkdown onNavigate={handleNavigate}>{toast.body}</ToastMarkdown>
+              </div>
+            ) : (
+              <p className={uiStyle("mt-1 text-xs leading-4 opacity-70", "mt-1 text-xs leading-4")}>
+                {toast.body}
+              </p>
+            )
           )}
           {toast.action &&
             (toast.action.onClick ? (
