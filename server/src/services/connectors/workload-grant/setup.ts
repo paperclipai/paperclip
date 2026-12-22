@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, ne } from "drizzle-orm";
+import { isDeepStrictEqual } from "node:util";
+import { and, eq } from "drizzle-orm";
 import { toolApplications, toolConnections, type Db } from "@paperclipai/db";
 import type {
   ConnectToolAppResult,
@@ -63,6 +64,16 @@ type Dependencies = OAuthTransport & {
 type AuthorizationServer = { issuer: string; tokenEndpoint: string; grantAdvertised: boolean };
 
 const NOT_CONFIGURED = { code: "workload_grant_not_configured" };
+
+function testedState(connection: typeof toolConnections.$inferSelect) {
+  return {
+    status: connection.status,
+    enabled: connection.enabled,
+    credentialPolicy: connection.credentialPolicy,
+    url: connection.config.url,
+    workloadGrant: connection.config[WORKLOAD_GRANT_CONFIG_KEY],
+  };
+}
 
 export function createWorkloadGrantSetup(db: Db, deps: Dependencies) {
   const { now, fetchRemoteHttpUrl, assertOAuthEndpointUrl } = deps;
@@ -282,17 +293,19 @@ export function createWorkloadGrantSetup(db: Db, deps: Dependencies) {
     const before = connection;
     connection = await db.transaction(async (tx) => {
       await notifyToolConnectionHealth(tx, before);
+      const connectionScope = and(eq(toolConnections.id, before.id), eq(toolConnections.companyId, companyId));
+      const [current] = await tx.select().from(toolConnections).where(connectionScope).for("update");
+      if (!current || !isDeepStrictEqual(testedState(current), testedState(before))) {
+        throw conflict("This connection changed while the test ran. Reload it and try again.", { code: "workload_grant_changed" });
+      }
       const [active] = await tx.update(toolConnections)
         .set({ status: "active", enabled: true, updatedAt: now() })
-        .where(and(eq(toolConnections.id, before.id), eq(toolConnections.companyId, companyId), ne(toolConnections.status, "archived")))
+        .where(connectionScope)
         .returning();
-      if (!active) {
-        throw conflict("This connection was removed while the test ran. Reload it and try again.", { code: "workload_grant_changed" });
-      }
       await tx.update(toolApplications)
         .set({ status: "active", updatedAt: now() })
         .where(and(eq(toolApplications.id, before.applicationId), eq(toolApplications.companyId, companyId)));
-      return active;
+      return active!;
     });
     emitConnectionUpdated(connection, before, "gallery");
     const refresh = await deps.refreshCatalog(connection.id, actor, { enableAllByDefault: false });

@@ -94,8 +94,9 @@ subject, audience and expiry. The grant itself is never stored or logged.
   - `unsupported_grant_type` becomes `workload_grant_unsupported`.
   - Other failures become `workload_grant_unavailable`.
 - A refusal of one agent, by either server, does not change the connection's
-  health, so other agents keep their tools. The health check signs in as the
-  connection and reports a refusal of the whole connection.
+  health, so other agents keep their tools. Health checks and tool discovery
+  always sign in as the connection, whoever starts them, and report a refusal
+  of the whole connection.
 - If the instance's public address changes after setup, signing stops with
   `workload_identity_issuer_changed`. Set the connection up again so the
   authorization server trusts the new issuer.

@@ -1,11 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
-import { instanceSettingsApi } from "@/api/instanceSettings";
-import { queryKeys } from "@/lib/queryKeys";
+import { experimentalSettingsQueryOptions } from "@/api/companies-query";
 
 export function useWorkloadGrantEnabled() {
-  const query = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-  });
+  const query = useQuery(experimentalSettingsQueryOptions);
   return query.data?.enableWorkloadAuthorizationGrant === true;
 }

@@ -8,6 +8,11 @@ const MAX_CACHED_TOKENS = 1000;
 const MAX_REFRESH_MARGIN_MS = 60_000;
 const TOKEN_REQUEST_TIMEOUT_MS = 10_000;
 
+const KNOWN_OAUTH_ERRORS = new Set([
+  "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type",
+  "invalid_scope", "invalid_target", "server_error", "temporarily_unavailable",
+]);
+
 export type WorkloadGrantErrorCode =
   | "workload_grant_settings_invalid"
   | "workload_grant_not_trusted"
@@ -137,7 +142,7 @@ function errorForOAuthResponse(status: number, oauthError: string | undefined): 
 async function readTokenResponse(response: Response): Promise<{ accessToken: string; expiresInSeconds: number }> {
   const body = asRecord(await response.json().catch(() => null));
   if (!response.ok) {
-    throw errorForOAuthResponse(response.status, typeof body.error === "string" ? body.error : undefined);
+    throw errorForOAuthResponse(response.status, typeof body.error === "string" && KNOWN_OAUTH_ERRORS.has(body.error) ? body.error : undefined);
   }
   const accessToken = body.access_token;
   const tokenType = body.token_type;

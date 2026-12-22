@@ -86,6 +86,12 @@ describe("workload grant minter", () => {
     await expect(refusal("server_error", 500).mint("agent-1")).rejects.toMatchObject({ code: "workload_grant_unavailable", status: 503 });
   });
 
+  it("keeps only known OAuth error codes from the server", async () => {
+    const failure = (error: string) => harness(() => Response.json({ error }, { status: 400 })).mint("agent-1").catch((caught) => caught);
+    expect(await failure("invalid_client")).toMatchObject({ code: "workload_grant_unavailable", oauthError: "invalid_client" });
+    expect((await failure("bad assertion eyJhbGciOi.secret")).oauthError).toBeUndefined();
+  });
+
   it("rejects a response that is not a bearer token, and keeps no refresh token", async () => {
     await expect(harness(() => Response.json({ access_token: "t", token_type: "DPoP" })).mint("agent-1"))
       .rejects.toMatchObject({ code: "workload_grant_unavailable" });

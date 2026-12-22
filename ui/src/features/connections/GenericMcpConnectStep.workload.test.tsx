@@ -7,7 +7,8 @@ import { newCustomHeaderRow } from "@/pages/apps/generic-mcp-connect";
 import { GenericMcpConnectStep } from "./GenericMcpConnectStep";
 import { WorkloadGrantSetup, type WorkloadGrantClient } from "./WorkloadGrantSetup";
 
-vi.mock("@/api/tools", () => ({ toolsApi: {} }));
+const toolsApi = vi.hoisted(() => ({ createWorkloadGrant: vi.fn() }));
+vi.mock("@/api/tools", () => ({ toolsApi }));
 vi.mock("@/pages/apps/AppLogo", () => ({ AppLogo: () => null }));
 
 const status: WorkloadGrantStatus = {
@@ -125,5 +126,20 @@ describe("Workload identity in the custom server step", () => {
     await act(async () => { button("Continue")!.click(); });
     expect(sessionStorage.getItem(draftKey)).toBe("connection-2");
     expect(button("Test connection")!.disabled).toBe(false);
+  });
+
+  it("keeps the sign-in choice fixed while a workload identity request runs", async () => {
+    let finish: (error: Error) => void = () => undefined;
+    toolsApi.createWorkloadGrant.mockReturnValue(new Promise((_resolve, reject) => { finish = reject; }));
+    await renderStep({ companyId: "company-1", onConnected: () => undefined });
+    await act(async () => { radio("Workload identity")!.click(); });
+    await act(async () => { button("Continue")!.click(); });
+    expect((radio("Machine sign-in") as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => {
+      radio("Workload identity")!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+    });
+    expect(container.querySelector('[data-testid="workload-grant-setup"]')).not.toBeNull();
+    await act(async () => { finish(new Error("Not found")); });
+    expect((radio("Machine sign-in") as HTMLButtonElement).disabled).toBe(false);
   });
 });

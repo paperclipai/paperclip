@@ -51,7 +51,7 @@ describe("workload identity sign-in for remote MCP servers", () => {
     return { org: row!, agent: agent! };
   }
 
-  function harness(options: { asMetadata?: Record<string, unknown>; trusted?: () => string | null; refusedSubject?: () => string | null } = {}) {
+  function harness(options: { asMetadata?: Record<string, unknown>; trusted?: () => string | null; refusedSubject?: () => string | null; onListTools?: () => Promise<void> } = {}) {
     const issued: Array<{ subject: string; claims: Record<string, unknown> }> = [];
     const usedJti = new Set<string>();
     const rejected = new Set<string>();
@@ -108,6 +108,7 @@ describe("workload identity sign-in for remote MCP servers", () => {
       if (forbidden.has(authorization)) return new Response(null, { status: 403 });
       if (body.method === "initialize") return Response.json({ id: body.id, jsonrpc: "2.0", result: { protocolVersion: "2025-06-18", capabilities: {} } });
       if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (body.method === "tools/list") await options.onListTools?.();
       if (body.method === "tools/list") return Response.json({ id: body.id, jsonrpc: "2.0", result: { tools: [tool("search_docs")] } });
       return Response.json({ id: body.id, jsonrpc: "2.0", result: { content: [{ type: "text", text: "found" }] } });
     };
@@ -280,6 +281,40 @@ describe("workload identity sign-in for remote MCP servers", () => {
     forbidden.add(mcpRequests.at(-1)!.authorization!);
     expect(await call(revokedAgent.id)).toHaveProperty("error");
     await expectOtherAgentWorks();
+  });
+
+  it("checks shared health and tools as the connection when a refused agent asks", async () => {
+    await instanceSettingsService(db).updateExperimental({ enableWorkloadAuthorizationGrant: true });
+    const { org, agent } = await company();
+    const { app, service, issued } = harness({ refusedSubject: () => `agent:${agent.id}` });
+    const created = await request(app).post(`/api/companies/${org.id}/tools/workload-grant`).send({ link: MCP_URL }).expect(201);
+    const connectionId = created.body.connectionId as string;
+    await request(app).post(`/api/tool-connections/${connectionId}/workload-grant/test`).send({}).expect(200);
+    const agentActor = { actorType: "agent" as const, actorId: agent.id };
+    await service.checkHealth(connectionId, agentActor);
+    await service.refreshCatalog(connectionId, agentActor);
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    expect(connection!.healthStatus).toBe("ok");
+    expect(new Set(issued.map((grant) => grant.subject))).toEqual(new Set([`connection:${connectionId}`]));
+  });
+
+  it("keeps a connection off when an admin disables it during a test", async () => {
+    await instanceSettingsService(db).updateExperimental({ enableWorkloadAuthorizationGrant: true });
+    const { org } = await company();
+    let onListTools = async () => {};
+    const { app } = harness({ onListTools: () => onListTools() });
+    const created = await request(app).post(`/api/companies/${org.id}/tools/workload-grant`).send({ link: MCP_URL }).expect(201);
+    const connectionId = created.body.connectionId as string;
+    const test = () => request(app).post(`/api/tool-connections/${connectionId}/workload-grant/test`).send({});
+    await test().expect(200);
+    await test().expect(200);
+    onListTools = async () => {
+      await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, connectionId));
+    };
+    const response = await test();
+    expect(response.status, JSON.stringify(response.body)).toBe(409);
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    expect(connection!.enabled).toBe(false);
   });
 
   it("never signs for another company's agent", async () => {

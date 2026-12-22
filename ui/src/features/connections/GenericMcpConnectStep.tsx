@@ -182,6 +182,8 @@ export function GenericMcpConnectStep({
 }) {
   const [clientFieldsOpen, setClientFieldsOpen] = useState(false);
   const [ownSetupChoice, setOwnSetupChoice] = useState<"machine" | "workload" | null>(null);
+  const [ownSetupBusy, setOwnSetupBusy] = useState(false);
+  const choicesDisabled = submitting || ownSetupBusy;
   const { copied: callbackCopied, failed: callbackCopyFailed, copy: copyCallbackUrl } = useCopyAction();
   const machine = ownSetupChoice === "machine" && Boolean(machineSignIn);
   const workload = ownSetupChoice === "workload" && Boolean(workloadGrant);
@@ -215,6 +217,7 @@ export function GenericMcpConnectStep({
   };
 
   const moveSelection = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (choicesDisabled) return;
     // Arrow keys inside an option's own fields belong to that field.
     if ((event.target as HTMLElement).getAttribute("role") !== "radio") return;
     // Only this group's own options: a nested choice (machine sign-in's) handles its own keys.
@@ -486,7 +489,7 @@ export function GenericMcpConnectStep({
                     title={option.title}
                     description={option.description}
                     tabIndex={selected ? 0 : -1}
-                    disabled={submitting}
+                    disabled={choicesDisabled}
                     className="bg-background"
                     onClick={() => {
                       setOwnSetupChoice(null);
@@ -504,7 +507,7 @@ export function GenericMcpConnectStep({
                   title="Machine sign-in"
                   description="Your organization’s automation signs in as its own registered client. No person signs in."
                   tabIndex={machine ? 0 : -1}
-                  disabled={submitting}
+                  disabled={choicesDisabled}
                   className="bg-background"
                   onClick={() => setOwnSetupChoice("machine")}
                 />
@@ -530,7 +533,7 @@ export function GenericMcpConnectStep({
                   title="Workload identity"
                   description="Each agent signs in as itself with a short-lived token. No keys are stored; the server’s authorization server trusts this Paperclip once."
                   tabIndex={workload ? 0 : -1}
-                  disabled={submitting}
+                  disabled={choicesDisabled}
                   className="bg-background"
                   onClick={() => setOwnSetupChoice("workload")}
                 />
@@ -543,6 +546,7 @@ export function GenericMcpConnectStep({
                       name={name}
                       onBack={onBack}
                       onConnected={workloadGrant.onConnected}
+                      onBusyChange={setOwnSetupBusy}
                       beforeFooter={defaults}
                     />
                   </div>

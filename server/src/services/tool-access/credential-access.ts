@@ -236,9 +236,8 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     }
   }
 
-  async function resolveWorkloadGrantHeaders(
+  async function resolveSharedWorkloadGrantHeaders(
     connection: typeof toolConnections.$inferSelect,
-    actor: ActorInfo | undefined,
     options: { forceRefresh?: boolean },
   ): Promise<Record<string, string>> {
     if (!fetchRemoteHttpUrl) throw new HttpError(503, "Workload tokens are not available here.", { code: "workload_grant_unavailable" });
@@ -246,7 +245,7 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
       return await workloadGrantMinter.authorization({
         companyId: connection.companyId,
         connectionId: connection.id,
-        agentId: actor?.actorType === "agent" ? actor.actorId ?? null : null,
+        agentId: null,
         settings: workloadGrantSettings(connection),
         postTokenRequest: workloadGrantTokenRequest(fetchRemoteHttpUrl),
         forceRefresh: options.forceRefresh,
@@ -272,7 +271,7 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     }
     if (isAwsMcpConnection(connection)) return resolveAwsMcpHeaders(connection, actor, options);
     if (isGitHubAppConnection(connection)) return resolveGitHubAppHeaders(connection, actor, options);
-    if (isWorkloadGrantConnection(connection)) return resolveWorkloadGrantHeaders(connection, actor, options);
+    if (isWorkloadGrantConnection(connection)) return resolveSharedWorkloadGrantHeaders(connection, options);
     let grant: typeof connectionGrants.$inferSelect | null = null;
     try {
       if (
