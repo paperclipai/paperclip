@@ -1332,8 +1332,9 @@ Claude's Read, Write and Edit tools are confined as well as Bash.
   There is no unconfined fallback.
 - **Writable:** the workspace, the run's own directories, a preconfigured or
   prepared home, the instructions working copy, Git metadata roots, the brokered
-  `GH_CONFIG_DIR`, and the folder of each assigned stdio MCP server's
-  `serialResource`.
+  `GH_CONFIG_DIR`, the folder of each assigned stdio MCP server's
+  `serialResource`, and a private, empty `/tmp`. `TMPDIR`, `TMP` and `TEMP`
+  point there unless they name a writable folder.
 - **Read-only:** system folders, skill and instruction bundles, package-manager
   trees on `PATH`, host-mode Git and GitHub files, the GitHub launcher, the stdio
   MCP proxy and servers, and configured CA files. The rest of the host is hidden.

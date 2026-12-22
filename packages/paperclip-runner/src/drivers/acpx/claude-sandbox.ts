@@ -59,6 +59,11 @@ child.on("exit", (code, signal) => {
   if (signal) process.kill(process.pid, signal); else process.exit(code ?? 1);
 });`;
 
+/** The absolute paths among these, each followed by its resolved target. */
+function withRealPaths(paths: readonly unknown[]): string[] {
+  return absoluteRoots(paths).flatMap((path) => [path, realOrSelf(path)]);
+}
+
 function realOrSelf(path: string): string {
   try { return realpathSync(path); } catch { return path; }
 }
@@ -94,13 +99,13 @@ function claudeSandboxEnvironmentRoots(environment: NodeJS.ProcessEnv, readOnly:
   // A read-only task starts no stdio MCP servers, and reads Git metadata without changing it.
   const mcp = readOnly ? [] : stdioMcpLaunchBindings(environment);
   return {
-    read: absoluteRoots([
+    read: withRealPaths([
       ...git.read, ...(readOnly ? git.write : []), environment.PAPERCLIP_GITHUB_LAUNCHER_DIR,
       ...CERTIFICATE_ENVIRONMENT_KEYS.map((key) => environment[key]),
       environment.PAPERCLIP_NATIVE_MCP_PROXY ? dirname(environment.PAPERCLIP_NATIVE_MCP_PROXY) : undefined,
       // Claude starts the assigned stdio MCP servers through the proxy, inside the sandbox.
       ...mcp.map((binding) => dirname(binding.command)),
-    ]).flatMap((path) => [path, realOrSelf(path)]),
+    ]),
     write: [
       ...(readOnly ? [] : git.write),
       environment.PAPERCLIP_GITHUB_BROKER_TOKEN ? environment.GH_CONFIG_DIR : undefined,
@@ -172,7 +177,12 @@ export async function openClaudeSandbox(input: {
   const roots = claudeSandboxEnvironmentRoots(input.environment, readOnly);
   const read = [...roots.read, ...(input.readablePaths ?? []), readOnly ? input.workspacePath : undefined];
   const write = [...input.writablePaths, ...roots.write, readOnly ? undefined : input.workspacePath];
-  const base = baseArgs();
+  const writeRoots = withRealPaths(write);
+  const writable = (value: string | undefined) =>
+    withRealPaths([value]).some((path) => writeRoots.some((root) => path === root || path.startsWith(`${root}/`)));
+  // A temporary folder the sandbox hides is replaced by its private /tmp; a writable one is kept.
+  const base = [...baseArgs(), ...["TMPDIR", "TMP", "TEMP"].filter((name) => !writable(input.environment[name]))
+    .flatMap((name) => ["--setenv", name, "/tmp"])];
   const directory = await mkdtemp(join(os.tmpdir(), "paperclip-claude-sandbox-"));
   let launches = 0;
   const args = (fdCount: number, readablePaths: readonly string[], runtimeExecutable: string) => [

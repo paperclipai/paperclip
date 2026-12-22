@@ -958,7 +958,7 @@ describe("ACPX installation integrity", () => {
       await Promise.all([mkdir(dirname(ca)), mkdir(dirname(mcpCommand)), mkdir(mcpState, { mode: 0o700 })]);
       await Promise.all([writeFile(secret, "secret"), writeFile(ca, "ca"), writeFile(mcpCommand, "#!/bin/sh\n", { mode: 0o755 })]);
       const sandbox = await openClaudeSandbox({ writablePaths: [], environment: {
-        NODE_EXTRA_CA_CERTS: ca,
+        NODE_EXTRA_CA_CERTS: ca, TMPDIR: hostDirectory, TMP: mcpState,
         PAPERCLIP_NATIVE_MCP_STDIO: JSON.stringify([{ name: "local_tools", command: mcpCommand, args: [], env: {},
           sha256: `sha256:${createHash("sha256").update("#!/bin/sh\n").digest("hex")}`, serialResource: join(mcpState, "service.sock") }]),
       } });
@@ -969,7 +969,7 @@ describe("ACPX installation integrity", () => {
         const stdio = ["ignore", "pipe", "ignore", ...(directoryFd === undefined ? [] : [directoryFd])] as const;
         const launch = sandbox.launch();
         const child = spawn(launch.command, [...launch.args(stdio.length, directory ? [directory] : [], realpathSync(process.execPath)),
-          "-e", script], { env: { PATH: "/usr/bin:/bin" }, stdio: [...stdio] });
+          "-e", script], { env: { PATH: "/usr/bin:/bin", TMPDIR: hostDirectory, TMP: mcpState }, stdio: [...stdio] });
         if (directoryFd !== undefined) closeSync(directoryFd);
         let stdout = "";
         child.stdout?.on("data", (chunk) => (stdout += chunk));
@@ -1006,6 +1006,8 @@ describe("ACPX installation integrity", () => {
         await expectPinnedOutput(withClaudeSandbox(await installation.openCommand(), sandbox).spawn(), "verified");
         await expectGuardedInsideSandbox();
         expect(await inside(read(secret))).toBe("ENOENT");
+        // The hidden host TMPDIR is replaced by the sandbox's own /tmp; the writable TMP is kept.
+        expect(await inside(`const os = require("node:os"); require("node:fs").mkdtempSync(os.tmpdir() + "/x-"); console.log(os.tmpdir(), process.env.TMP);`)).toBe(`/tmp ${mcpState}`);
         expect(await inside(read(ca))).toBe("ca");
         expect(await inside(`require("node:fs").writeFileSync(${JSON.stringify(join(mcpState, ".lock"))}, ""); console.log("locked");`)).toBe("locked");
         // Claude shares the host network, as Codex commands with Runner network access do.
