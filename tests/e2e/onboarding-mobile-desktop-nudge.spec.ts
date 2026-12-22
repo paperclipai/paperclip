@@ -37,7 +37,7 @@ test("a Cloud mobile visitor copies the canonical tenant, can sign in there on d
     }));
     await context.route("**/api/auth/get-session", async (route) => {
       if (needsDesktopSignIn && !desktopSignedIn) {
-        return route.fulfill({ status: 401, json: { error: "Board authentication required" } });
+        return route.fulfill({ status: 401, json: { error: "User authentication required" } });
       }
       const response = await route.fetch();
       const session = await response.json();

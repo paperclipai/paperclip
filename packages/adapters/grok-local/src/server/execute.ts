@@ -15,6 +15,7 @@ import {
   adapterExecutionTargetSessionIdentity,
   adapterExecutionTargetSessionMatches,
   describeAdapterExecutionTarget,
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetLocalWorkspace,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
@@ -35,9 +36,9 @@ import {
   buildRuntimeToolsEnv,
   ensurePathInEnv,
   joinPromptSections,
-  materializePaperclipSkillCopy,
   parseObject,
   readPaperclipIssueWorkModeFromContext,
+  isPaperclipSkillSourceMissing,
   readPaperclipRuntimeSkillEntries,
   renderTemplate,
   hydrateFreshSessionHandoff,
@@ -49,6 +50,9 @@ import {
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
 } from "@paperclipai/adapter-utils/server-utils";
+import {
+  copyFolderWithinFolder, createFolderWithinFolder, findWithinFolder, isOutsideFolderError, readFileWithinFolder, readInstructionsFile, removeWithinFolder, writeFileWithinFolder,
+} from "@paperclipai/adapter-utils/folder-files";
 import { DEFAULT_GROK_LOCAL_MODEL } from "../index.js";
 import { copyBackGrokAuth } from "./grok-auth-copyback.js";
 import { grokHomeHasSession, grokHomeHasUsableAuth, resolveManagedGrokHomeDir, stageGrokHomeForSync } from "./grok-home.js";
@@ -95,11 +99,6 @@ function renderApiAccessNote(env: Record<string, string>): string {
   ].join("\n");
 }
 
-type StageCleanup = {
-  kind: "file" | "dir";
-  path: string;
-};
-
 type StagedGrokAssets = {
   cleanup: () => Promise<void>;
   stagedSkillsCount: number;
@@ -107,94 +106,91 @@ type StagedGrokAssets = {
   rulesFilePath: string | null;
 };
 
-async function pathExists(candidate: string): Promise<boolean> {
-  return fs.access(candidate).then(() => true).catch(() => false);
-}
-
 async function stageGrokProjectAssets(input: {
   cwd: string;
   instructionsFilePath: string;
+  readInstructions: () => Promise<string>;
   skillEntries: Array<{ key: string; runtimeName: string; source: string }>;
   desiredSkillNames: string[];
   onLog: AdapterExecutionContext["onLog"];
 }): Promise<StagedGrokAssets> {
-  const cleanup: StageCleanup[] = [];
-  const ensureCleanupDir = (candidate: string) => {
-    cleanup.push({ kind: "dir", path: candidate });
+  const { cwd, onLog } = input;
+  const created: string[] = [];
+  const log = (line: string) => onLog("stdout", `[paperclip] ${line}\n`);
+  const find = (name: string): Promise<string | false | null> => findWithinFolder(cwd, name, "inside").then(
+    ({ relative }) => relative,
+    (error) => {
+      if (isOutsideFolderError(error)) return false;
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+      throw error;
+    });
+  const stageInstructions = async (bytes: Uint8Array) => {
+    created.push("Agents.md");
+    await writeFileWithinFolder(cwd, "Agents.md", bytes, 0o644);
+    return path.join(cwd, "Agents.md");
   };
-  const ensureCleanupFile = (candidate: string) => {
-    cleanup.push({ kind: "file", path: candidate });
+  const cleanup = async () => {
+    for (const entry of created.reverse()) {
+      await removeWithinFolder(cwd, entry, { recursive: true, force: true }).catch((error) =>
+        isOutsideFolderError(error) ? log(`${entry} is now a link, so Paperclip does not remove it.`) : undefined);
+    }
   };
 
-  let stagedInstructionsPath: string | null = null;
-  let rulesFilePath: string | null = null;
-  let stagedSkillsCount = 0;
-
-  const instructionsTarget = path.join(input.cwd, "Agents.md");
-  if (input.instructionsFilePath) {
-    if (!await pathExists(instructionsTarget)) {
-      await fs.copyFile(input.instructionsFilePath, instructionsTarget);
-      ensureCleanupFile(instructionsTarget);
-      stagedInstructionsPath = instructionsTarget;
-    } else if (path.resolve(instructionsTarget) !== path.resolve(input.instructionsFilePath)) {
-      rulesFilePath = input.instructionsFilePath;
-      await input.onLog(
-        "stdout",
-        `[paperclip] Grok workspace already contains ${instructionsTarget}; using --rules @${input.instructionsFilePath} instead of overwriting it.\n`,
-      );
-    }
-  } else {
-    const canonicalAgents = path.join(input.cwd, "AGENTS.md");
-    if (!await pathExists(instructionsTarget) && await pathExists(canonicalAgents)) {
-      await fs.copyFile(canonicalAgents, instructionsTarget);
-      ensureCleanupFile(instructionsTarget);
-      stagedInstructionsPath = instructionsTarget;
-    }
-  }
-
-  const desiredSet = new Set(input.desiredSkillNames);
-  const selectedSkills = input.skillEntries.filter((entry) => desiredSet.has(entry.key));
-  if (selectedSkills.length > 0) {
-    const claudeDir = path.join(input.cwd, ".claude");
-    const skillsRoot = path.join(claudeDir, "skills");
-    if (!await pathExists(claudeDir)) {
-      await fs.mkdir(claudeDir, { recursive: true });
-      ensureCleanupDir(claudeDir);
-    }
-    if (!await pathExists(skillsRoot)) {
-      await fs.mkdir(skillsRoot, { recursive: true });
-      ensureCleanupDir(skillsRoot);
+  try {
+    let stagedInstructionsPath: string | null = null;
+    let rulesFilePath: string | null = null;
+    const existing = await find("Agents.md");
+    const { instructionsFilePath } = input;
+    const instructions = instructionsFilePath ? await input.readInstructions().catch(async (error) => {
+      if (!isOutsideFolderError(error)) throw error;
+      await log(`Warning: could not read agent instructions file "${instructionsFilePath}": ${error.message}`);
+      return null;
+    }) : null;
+    if (instructionsFilePath) {
+      if (instructions !== null && existing === null) stagedInstructionsPath = await stageInstructions(Buffer.from(instructions));
+      else if (instructions !== null && path.resolve(cwd, "Agents.md") !== path.resolve(instructionsFilePath)) {
+        rulesFilePath = instructionsFilePath;
+        await log(`Grok workspace already contains ${path.join(cwd, "Agents.md")}; using --rules @${instructionsFilePath} instead of overwriting it.`);
+      }
+    } else {
+      const agents = existing ?? await find("AGENTS.md");
+      if (agents === false) await log("AGENTS.md points outside the workspace, so this run does not copy it. Replace the link with a real file to use it.");
+      else if (existing === null && agents) stagedInstructionsPath = await stageInstructions((await readFileWithinFolder(cwd, agents)).bytes);
     }
 
-    for (const skill of selectedSkills) {
-      const target = path.join(skillsRoot, skill.runtimeName);
-      if (await pathExists(target)) {
-        await input.onLog(
-          "stdout",
-          `[paperclip] Grok skill target already exists at ${target}; leaving it unchanged.\n`,
-        );
+    const desired = new Set(input.desiredSkillNames);
+    const skills = input.skillEntries.filter((entry) => desired.has(entry.key));
+    let stagedSkillsCount = 0;
+    let skillsRoot: string | null = "";
+    for (const name of skills.length > 0 ? [".claude", "skills"] : []) {
+      const target: string = path.posix.join(skillsRoot, name);
+      const found = await find(target);
+      if (found === false) {
+        await log(`${target} is a link that points outside the workspace, so this run does not use these skills: ${skills.map((skill) => skill.runtimeName).join(", ")}. Replace the link with a real folder to use them.`);
+        skillsRoot = null;
+        break;
+      }
+      if (found === null) {
+        created.push(target);
+        await createFolderWithinFolder(cwd, target);
+      }
+      skillsRoot = found ?? target;
+    }
+    for (const skill of skillsRoot === null ? [] : skills) {
+      const target = path.posix.join(skillsRoot!, skill.runtimeName);
+      if (await find(target) !== null) {
+        await log(`Grok skill target already exists at ${path.join(cwd, target)}; leaving it unchanged.`);
         continue;
       }
-      await materializePaperclipSkillCopy(skill.source, target);
-      ensureCleanupDir(target);
+      created.push(target);
+      await copyFolderWithinFolder(skill.source, cwd, target);
       stagedSkillsCount += 1;
     }
+    return { stagedSkillsCount, stagedInstructionsPath, rulesFilePath, cleanup };
+  } catch (error) {
+    await cleanup();
+    throw error;
   }
-
-  return {
-    stagedSkillsCount,
-    stagedInstructionsPath,
-    rulesFilePath,
-    cleanup: async () => {
-      for (const entry of [...cleanup].reverse()) {
-        if (entry.kind === "file") {
-          await fs.rm(entry.path, { force: true }).catch(() => undefined);
-          continue;
-        }
-        await fs.rm(entry.path, { recursive: true, force: true }).catch(() => undefined);
-      }
-    },
-  };
 }
 
 function resolveBillingType(env: Record<string, string>): "api" | "subscription" {
@@ -305,7 +301,8 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
   const stagedAssets = await stageGrokProjectAssets({
     cwd: projectAssetsDir ?? cwd,
     instructionsFilePath,
-    skillEntries: grokSkillEntries,
+    readInstructions: () => readInstructionsFile(ctx, instructionsFilePath),
+    skillEntries: grokSkillEntries.filter((entry) => !isPaperclipSkillSourceMissing(entry)),
     desiredSkillNames: desiredGrokSkillNames,
     onLog,
   }).catch(async error => { if (projectAssetsDir) await fs.rm(projectAssetsDir, { recursive: true, force: true }); throw error; });
@@ -315,6 +312,8 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
   // every exit path (teardown and setup failure alike), mirroring the Codex
   // adapter's `stagedCodexHomeDir` handling.
   let stagedGrokHomeDir: string | null = null;
+  let rulesDir: string | null = null;
+  let remoteRulesFilePath: string | null = null;
 
   const executeTurn = async (): Promise<AdapterExecutionResult> => {
     const envConfig = parseObject(config.env);
@@ -424,6 +423,10 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       if (isGrokSubscriptionMode && !useSshHostAuth) {
         stagedGrokHomeDir = await stageGrokHomeForSync(hostGrokHome, { runId });
       }
+      if (stagedAssets.rulesFilePath && !projectAssetsDir) {
+        rulesDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-grok-rules-"));
+        await fs.writeFile(path.join(rulesDir, "Agents.md"), await readInstructionsFile(ctx, stagedAssets.rulesFilePath));
+      }
       const preparedExecutionTargetRuntime = await prepareAdapterExecutionTargetRuntime({
         privateRuntime: Boolean(config.managedAiConnection),
         runId,
@@ -435,7 +438,8 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         detectCommand: ctx.runtimeCommandSpec?.detectCommand ?? command,
         onProgress: (line) => onLog("stdout", line),
         onRuntimeProgress: ctx.onRuntimeProgress,
-        assets: projectAssetsDir || stagedGrokHomeDir ? [
+        assets: projectAssetsDir || stagedGrokHomeDir || rulesDir ? [
+          ...(rulesDir ? [{ key: "rules", localDir: rulesDir, followSymlinks: false }] : []),
           ...(projectAssetsDir ? [{ key: "project", localDir: projectAssetsDir, followSymlinks: false }] : []),
           ...(stagedGrokHomeDir
           ? [
@@ -471,6 +475,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       if (projectAssetsDir) remoteProjectAssets = await prepareGrokRemoteProjectAssets({ runId, target: executionTarget!,
         cwd: preparedExecutionTargetRuntime.workspaceRemoteDir ?? effectiveExecutionCwd, assets: preparedExecutionTargetRuntime.assetDirs.project! });
       effectiveExecutionCwd = preparedExecutionTargetRuntime.workspaceRemoteDir ?? effectiveExecutionCwd;
+      if (rulesDir && preparedExecutionTargetRuntime.assetDirs.rules) remoteRulesFilePath = path.posix.join(preparedExecutionTargetRuntime.assetDirs.rules, "Agents.md");
       refreshPaperclipWorkspaceEnvForExecution({
         env,
         envConfig,
@@ -502,7 +507,8 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       ),
     );
     const runtimeEnv = ensurePathInEnv(effectiveEnv);
-    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, runtimeEnv, {
+    const setupEnv = await adapterExecutionTargetSetupEnv(executionTarget, env, runtimeEnv);
+    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, setupEnv, {
       installCommand: ctx.runtimeCommandSpec?.installCommand ?? null,
       timeoutSec,
     });
@@ -577,7 +583,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       if (permissionMode) args.push("--permission-mode", permissionMode);
       if (alwaysApprove) args.push("--always-approve");
       if (disableWebSearch) args.push("--disable-web-search");
-      const rulesFilePath = remoteProjectAssets?.rulesFilePath ?? stagedAssets.rulesFilePath;
+      const rulesFilePath = remoteProjectAssets?.rulesFilePath ?? remoteRulesFilePath ?? stagedAssets.rulesFilePath;
       if (rulesFilePath) args.push("--rules", `@${rulesFilePath}`);
       const extraArgs = (() => {
         const fromExtraArgs = asStringArray(config.extraArgs);
@@ -789,6 +795,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       });
     }
     await stagedAssets.cleanup();
+    if (rulesDir) await fs.rm(rulesDir, { recursive: true, force: true });
     if (projectAssetsDir) await fs.rm(projectAssetsDir, { recursive: true, force: true });
   }
 }

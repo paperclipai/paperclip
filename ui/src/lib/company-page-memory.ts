@@ -67,3 +67,26 @@ export function sanitizeRememberedPathForCompany(params: {
 
   return relativePath;
 }
+
+const COMPANY_PATHS_STORAGE_KEY = "paperclip.companyPaths";
+
+export function readRememberedCompanyPaths(): Record<string, string> {
+  try {
+    const raw = localStorage?.getItem(COMPANY_PATHS_STORAGE_KEY);
+    if (raw) return JSON.parse(raw);
+  } catch {
+    return {};
+  }
+  return {};
+}
+
+export function rememberCompanyPath(companyId: string, path: string): void {
+  try {
+    if (!localStorage) return;
+    const paths = readRememberedCompanyPaths();
+    paths[companyId] = path;
+    localStorage.setItem(COMPANY_PATHS_STORAGE_KEY, JSON.stringify(paths));
+  } catch {
+    return;
+  }
+}

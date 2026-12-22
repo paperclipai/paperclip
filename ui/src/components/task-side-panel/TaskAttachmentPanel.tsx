@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download } from "lucide-react";
 import { issuesApi } from "@/api/issues";
 import { Button } from "@/components/ui/button";
@@ -13,6 +13,7 @@ import { HtmlArtifactPreview } from "@/components/HtmlArtifactPreview";
 import { FilePreviewModeToggle, type FilePreviewMode } from "@/components/FilePreviewModeToggle";
 import { isHtmlPreview } from "@/lib/html-preview";
 import { attachmentDownloadPath, isMarkdownAttachment, isTextAttachment } from "@/lib/issue-attachments";
+import { resolveCanonicalIssueId } from "@/lib/issue-alias-cache";
 import { queryKeys } from "@/lib/queryKeys";
 
 import { readTextPreview, TEXT_PREVIEW_MAX_BYTES } from "@/lib/text-preview";
@@ -55,15 +56,17 @@ export function TextAttachmentPreview({ title, text, markdown, html = false, csv
 }
 
 export function TaskAttachmentPanel({ issueId, attachmentId }: { issueId: string; attachmentId: string }) {
+  const queryClient = useQueryClient();
+  const canonicalIssueId = resolveCanonicalIssueId(queryClient, issueId) ?? issueId;
   const attachments = useQuery({
-    queryKey: queryKeys.issues.attachments(issueId),
-    queryFn: () => issuesApi.listAttachments(issueId),
+    queryKey: queryKeys.issues.attachments(canonicalIssueId),
+    queryFn: () => issuesApi.listAttachments(canonicalIssueId),
   });
   // Re-resolve against this task's authorized attachment list; never trust persisted URLs.
   const attachment = attachments.data?.find((item) => item.id === attachmentId);
   const eligible = attachment && isTextAttachment(attachment) && attachment.byteSize <= TEXT_PREVIEW_MAX_BYTES;
   const content = useQuery({
-    queryKey: ["task-text-attachment", issueId, attachmentId],
+    queryKey: ["task-text-attachment", canonicalIssueId, attachmentId],
     queryFn: async ({ signal }) => readTextPreview(await fetch(
       `/api/attachments/${encodeURIComponent(attachmentId)}/content`,
       { signal, credentials: "same-origin" },

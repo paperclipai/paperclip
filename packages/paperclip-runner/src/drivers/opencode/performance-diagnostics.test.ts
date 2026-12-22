@@ -61,5 +61,11 @@ describe("OpenCode content-free performance sink",()=>{
     ]},now);
     expect(parsed).toEqual([{name:safe.name,startedAtMs:now-20,endedAtMs:now,outcome:"ok"}]);
     expect(parseProviderPerformanceSpans({code:"other",spans:[safe]},now)).toEqual([]);
+    const startupPhases=["opencode.prepare_state","opencode.prepare_runtime","opencode.spawn_and_health","opencode.mcp_and_session"] as const;
+    const startupParsed=parseProviderPerformanceSpans({
+      code:PROVIDER_PERFORMANCE_DIAGNOSTIC,
+      spans:startupPhases.map((name,index)=>({name,startedAtMs:now-40+index*10,endedAtMs:now-30+index*10,outcome:"ok"})),
+    },now);
+    expect(startupParsed.map(s=>s.name)).toEqual([...startupPhases]);
   });
 });

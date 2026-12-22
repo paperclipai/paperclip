@@ -1,4 +1,5 @@
 import {
+  boundlessApiOrigin,
   supportsAiConnectionUsage,
   type AiConnectionMetadata,
   type AiConnectionUsage,
@@ -315,6 +316,83 @@ async function openrouter(credential: string, request: typeof fetch): Promise<Ob
   return { source: "openrouter_key", planType: null, limits, overage: null };
 }
 
+async function boundless(credential: string, region: string | undefined, request: typeof fetch): Promise<Observation> {
+  const body = await readUsage(`${boundlessApiOrigin(region)}/v1/credits`, {
+    Authorization: `Bearer ${requireToken(credential)}`,
+  }, request);
+  const unit = (string(body.currency) ?? "USD").toUpperCase();
+  const availableBalance = signedNumber(body.balance);
+  const totalCredits = number(body.total_credits);
+  const totalSpent = number(body.total_spent);
+  const key = object(body.key);
+  const keySpent = number(key.spent);
+  const keyLimit = number(key.limit);
+  const plan = object(body.plan);
+  const planAllowance = number(plan.allowance);
+  const planUsed = number(plan.used);
+  const planLeft = number(plan.left);
+  const planPercent = number(plan.percent);
+  const planTeamCredits = number(plan.team_credits);
+  const planOverage = bool(plan.overage);
+  const hasSeatPlan = planAllowance != null || planUsed != null || planLeft != null || planPercent != null;
+  const limits: AiConnectionUsageLimit[] = [];
+  if (hasSeatPlan) {
+    limits.push(limit({
+      id: "seat_plan",
+      label: string(plan.name) ? `${string(plan.name)} plan` : "Seat plan",
+      scope: "seat_plan",
+      used: planUsed,
+      limit: planAllowance,
+      remaining: planLeft,
+      usedPercent: planPercent,
+      unit,
+      resetsAt: timestamp(plan.period_end),
+      limitReached: planLeft != null ? planLeft <= 0 : null,
+    }));
+  }
+  if (keySpent != null || keyLimit != null) {
+    const remaining = keyLimit != null && keySpent != null ? Math.max(0, keyLimit - keySpent) : null;
+    limits.push(limit({
+      id: "key_credits",
+      label: "API key credit cap",
+      scope: "api_key",
+      used: keySpent,
+      limit: keyLimit,
+      remaining,
+      unit,
+      limitReached: keyLimit != null && keySpent != null ? keySpent >= keyLimit : null,
+    }));
+  }
+  if (totalCredits != null || totalSpent != null || planTeamCredits != null || (!hasSeatPlan && availableBalance != null)) {
+    // Boundless's top-level `balance` combines seat plan left + Team credits when a seat plan is active,
+    // while `total_credits - total_spent` (and `plan.team_credits`) report Team credits specifically.
+    const remaining = totalCredits != null && totalSpent != null
+      ? Math.max(0, totalCredits - totalSpent)
+      : planTeamCredits ?? (!hasSeatPlan ? availableBalance : null);
+    limits.push(limit({
+      id: "team_credits",
+      label: "Team credits",
+      scope: null,
+      used: totalSpent,
+      limit: totalCredits,
+      remaining,
+      unit,
+      limitReached: remaining != null ? remaining <= 0 : null,
+    }));
+  }
+  return {
+    source: "boundless_credits",
+    planType: string(plan.name) ?? string(plan.tier),
+    limits,
+    overage: availableBalance == null && planOverage == null ? null : overage({
+      enabled: planOverage,
+      available: availableBalance == null ? null : availableBalance > 0,
+      balance: availableBalance,
+      unit: availableBalance == null ? null : unit,
+    }),
+  };
+}
+
 const probes = { openai: codex, anthropic: claude, xai: grok, openrouter };
 const messages: Record<NonNullable<AiConnectionUsage["errorCode"]>, string> = {
   unsupported: "This provider does not expose usage limits through this sign-in method.",
@@ -332,11 +410,16 @@ export async function probeAiConnectionUsage(
   options: { request?: typeof fetch } = {},
 ): Promise<Omit<AiConnectionUsage, "connectionId" | "grantId">> {
   const base = { ...metadata, checkedAt: new Date().toISOString(), source: null, planType: null, limits: [], overage: null };
-  if (metadata.provider === "google" || metadata.provider === "github" || !supportsAiConnectionUsage(metadata.provider, metadata.method)) {
+  if (!supportsAiConnectionUsage(metadata.provider, metadata.method, metadata.routing)) {
     return { ...base, status: "unsupported", errorCode: "unsupported", message: messages.unsupported };
   }
   try {
-    const observation = await probes[metadata.provider](credential, options.request ?? fetch);
+    const request = options.request ?? fetch;
+    const observation = metadata.routing?.kind === "boundless"
+      ? await boundless(credential, metadata.routing.region, request)
+      : metadata.provider === "google" || metadata.provider === "github"
+        ? (() => { throw new ProbeFailure("unsupported"); })()
+        : await probes[metadata.provider](credential, request);
     if (!observation.limits.some((entry) => entry.usedPercent != null || entry.used != null || entry.limit != null || entry.limitReached != null || entry.allowed != null)
       && !Object.values(observation.overage ?? {}).some((value) => typeof value === "number" || typeof value === "boolean")) throw new ProbeFailure("invalid_response");
     return { ...base, ...observation, status: "ok", checkedAt: new Date().toISOString() };

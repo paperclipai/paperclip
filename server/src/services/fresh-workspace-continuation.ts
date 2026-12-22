@@ -1,3 +1,4 @@
+import { throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
@@ -89,7 +90,8 @@ export async function readableOwnGitRoot(workspace: typeof executionWorkspaces.$
     if (!root || await realpath(root).catch(() => null) !== real) return false;
     await scan(["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=no"], "retry.retained_workspace_status");
     return true;
-  } catch {
+  } catch (error) {
+    throwIfRepositoryUnavailable(error);
     return false;
   }
 }

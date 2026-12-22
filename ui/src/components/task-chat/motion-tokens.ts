@@ -25,6 +25,7 @@ export interface MotionTokenDef {
 export const MOTION_TOKENS: MotionTokenDef[] = [
   // Easing primitives
   { name: "--motion-ease-out-expo", group: "Easing", kind: "easing" },
+  { name: "--motion-ease-question-fold", group: "Easing", kind: "easing" },
   { name: "--motion-ease-standard", group: "Easing", kind: "easing" },
   { name: "--motion-ease-out", group: "Easing", kind: "easing" },
   { name: "--motion-ease-scroll-pill-in", group: "Easing", kind: "easing" },
@@ -60,6 +61,8 @@ export const MOTION_TOKENS: MotionTokenDef[] = [
   { name: "--motion-approval-pulse", group: "States", kind: "time", min: 0, max: 3000, step: 20 },
   { name: "--motion-plan-entry-stagger", group: "States", kind: "time", min: 0, max: 300, step: 5 },
   { name: "--motion-plan-check", group: "States", kind: "time", min: 0, max: 1500, step: 10 },
+  { name: "--motion-question-fold", group: "States", kind: "time", min: 0, max: 1000, step: 10 },
+  { name: "--motion-question-fold-delay", group: "States", kind: "time", min: 0, max: 350, step: 5 },
   { name: "--motion-question-page-enter", group: "States", kind: "time", min: 0, max: 1000, step: 10 },
   { name: "--motion-count-tween", group: "States", kind: "time", min: 0, max: 1500, step: 10 },
   { name: "--motion-streaming-cursor-blink", group: "States", kind: "time", min: 0, max: 3000, step: 20 },
@@ -67,6 +70,7 @@ export const MOTION_TOKENS: MotionTokenDef[] = [
   { name: "--motion-conversation-handoff-fade", group: "States", kind: "time", min: 0, max: 1500, step: 10 },
   { name: "--motion-conversation-handoff-fold", group: "States", kind: "time", min: 0, max: 1500, step: 10 },
   { name: "--motion-conversation-word-fade", group: "States", kind: "time", min: 0, max: 1500, step: 10 },
+  { name: "--motion-conversation-word-stagger", group: "States", kind: "time", min: 0, max: 150, step: 5 },
   { name: "--motion-conversation-tool-shimmer", group: "States", kind: "time", min: 0, max: 5000, step: 50 },
   { name: "--motion-sandbox-playback-step", group: "Preview", kind: "time", min: 0, max: 10000, step: 100 },
   { name: "--motion-sandbox-stream-tick", group: "Preview", kind: "time", min: 0, max: 1000, step: 10 },

@@ -1,5 +1,6 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   channels,
   companies,
@@ -7,13 +8,14 @@ import {
   primeDatabaseWorkTransactionId,
   projects,
 } from "@paperclipai/db";
-import type {
-  BoardEventView,
-  HeadlessIssueView,
-  IssuePriority,
-  IssueScope,
-  IssueStatus,
-  SchemaBlock,
+import {
+  extractTagLabelsFromKvLabels,
+  type BoardEventView,
+  type HeadlessIssueView,
+  type IssuePriority,
+  type IssueScope,
+  type IssueStatus,
+  type SchemaBlock,
 } from "@paperclipai/shared";
 import { conflict, notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
@@ -397,7 +399,7 @@ async function runCoalescedChannelPostsBatch(
             channelId: pi.channel.id,
             visibility: pi.issueVisibility,
             privacyRootIssueId: pi.privacyRootIssueId,
-            title: item.resolvedTitle,
+            title: credentialSafeTaskTitle(item.resolvedTitle),
             description: item.resolvedDescription,
             status: item.requestedStatus,
             scope: pi.scope,
@@ -472,7 +474,10 @@ async function runCoalescedChannelPostsBatch(
 
       for (const pi of preparedIssues) {
         const { item } = pi.entry;
-        const attachedTagNames = attachedTagsByIssueId.get(pi.newIssueId) ?? [];
+        const attachedTagNames = extractTagLabelsFromKvLabels(
+          item.mergedKvLabels,
+          attachedTagsByIssueId.get(pi.newIssueId) ?? [],
+        );
         const isReadyTask =
           item.requestedStatus === "todo" && pi.assigneeAgentId === null;
 
@@ -485,7 +490,7 @@ async function runCoalescedChannelPostsBatch(
           identifier: pi.identifier,
           actor: item.actor,
           payload: {
-            title: item.resolvedTitle,
+            title: credentialSafeTaskTitle(item.resolvedTitle),
             ...(item.resolvedDescription
               ? { description: item.resolvedDescription.slice(0, 4000) }
               : {}),
@@ -520,13 +525,16 @@ async function runCoalescedChannelPostsBatch(
 
       return preparedIssues.map((pi, idx) => {
         const { item } = pi.entry;
-        const attachedTagNames = attachedTagsByIssueId.get(pi.newIssueId) ?? [];
+        const attachedTagNames = extractTagLabelsFromKvLabels(
+          item.mergedKvLabels,
+          attachedTagsByIssueId.get(pi.newIssueId) ?? [],
+        );
         const lastCursor = appendedEvents[lastEventIndexByItem[idx]!]!.cursor;
         const view = serializeCreatedHeadlessIssueView({
           id: pi.newIssueId,
           companyId,
           identifier: pi.identifier,
-          title: item.resolvedTitle,
+          title: credentialSafeTaskTitle(item.resolvedTitle),
           description: item.resolvedDescription,
           status: item.requestedStatus,
           scope: pi.scope,

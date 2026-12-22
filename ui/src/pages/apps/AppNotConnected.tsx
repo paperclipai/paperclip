@@ -6,6 +6,7 @@ import { Navigate, useNavigate, useParams } from "@/lib/router";
 import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { queryKeys } from "@/lib/queryKeys";
+import { toolApplicationsQuery, toolConnectionsQuery } from "@/lib/tools-queries";
 import { toolsApi } from "@/api/tools";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
@@ -22,6 +23,7 @@ import {
 import { connectionAddress } from "./AppDetail";
 import { ReviewPanel } from "./app-detail/ReviewPanel";
 import { appApplicationTabHref, appTabHref, appTabLabel, isAppTabKey, type AppTabKey } from "./app-tabs";
+import { appGalleryPluginKey, appPluginHref } from "./app-plugin-routes";
 
 export function AppNotConnected() {
   const { applicationId = "", tab } = useParams<{ applicationId: string; tab?: string }>();
@@ -31,13 +33,11 @@ export function AppNotConnected() {
   const activeTab: AppTabKey | null = isAppTabKey(tab) ? tab : null;
 
   const applicationsQuery = useQuery({
-    queryKey: queryKeys.tools.applications(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listApplications(selectedCompanyId!),
+    ...toolApplicationsQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId && !!activeTab,
   });
   const connectionsQuery = useQuery({
-    queryKey: queryKeys.tools.connections(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listConnections(selectedCompanyId!),
+    ...toolConnectionsQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId && !!activeTab,
   });
   const galleryQuery = useQuery({
@@ -79,16 +79,28 @@ export function AppNotConnected() {
   const connectionsView = useQueryView(connectionsQuery);
   const grantsView = useQueryView(grantsQuery);
 
-  const appName = application?.name ?? "App";
+  const logoEntry = useMemo(() => {
+    const gallery = (galleryQuery.data?.apps ?? []) as AppGalleryDisplayEntry[];
+    const name = application?.name.toLowerCase();
+    return (appSourceSlug
+      ? gallery.find((entry) => appDefinitionSlug(entry) === appSourceSlug)
+      : undefined) ?? gallery.find((entry) => appDefinitionName(entry).toLowerCase() === name);
+  }, [appSourceSlug, application?.name, galleryQuery.data]);
+  const pluginName = logoEntry ? appDefinitionName(logoEntry) : application?.name;
+  const pluginKey = logoEntry
+    ? appGalleryPluginKey(appDefinitionSlug(logoEntry))
+    : application?.status === "archived" ? null : `application:${applicationId}`;
   useEffect(() => {
-    if (!activeTab) return;
+    if (!activeTab || !pluginName) return;
+    const tabLabel = appTabLabel(activeTab);
     setBreadcrumbs([
       { label: "Plugins", href: "/apps" },
-      { label: appName, href: appApplicationTabHref(applicationId, "permissions") },
-      { label: appTabLabel(activeTab) },
+      ...(pluginKey
+        ? [{ label: pluginName, href: appPluginHref(pluginKey) }, { label: tabLabel }]
+        : [{ label: `${pluginName} ${tabLabel}` }]),
     ]);
     return () => setBreadcrumbs([]);
-  }, [setBreadcrumbs, appName, applicationId, activeTab]);
+  }, [setBreadcrumbs, pluginName, pluginKey, activeTab]);
 
   if (tab === "activity") {
     return <Navigate to="/activity?action=tool_" replace />;
@@ -137,12 +149,6 @@ export function AppNotConnected() {
     return <Navigate to={appTabHref(activeConnection.id, activeTab)} replace />;
   }
 
-  const gallery = (galleryQuery.data?.apps ?? []) as AppGalleryDisplayEntry[];
-  const logoEntry = (appSourceSlug
-    ? gallery.find((entry) => appDefinitionSlug(entry) === appSourceSlug)
-    : undefined) ?? gallery.find(
-      (entry) => appDefinitionName(entry).toLowerCase() === application.name.toLowerCase(),
-    );
   const logoUrl = appDefinitionLogoUrl(logoEntry);
   const darkLogoUrl = appDefinitionDarkLogoUrl(logoEntry);
 

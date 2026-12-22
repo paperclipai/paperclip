@@ -61,13 +61,6 @@ Environment overrides:
   conversion runs automatically in bounded batches, outside turn preparation.
   Existing external packages remain readable with the override. See
   [package storage and acquisition](skill-package-storage.md).
-- `PAPERCLIP_SKILL_VERSION_RETENTION_KEEP=<count>` sets how many of the newest
-  materialized versions of each skill stay on disk (see
-  [Skill Version Snapshot Retention](skills-and-teams-catalog.md#skill-version-snapshot-retention)). The default is `0`. A negative, empty, or non-numeric value
-  falls back to the default.
-- `PAPERCLIP_SKILL_VERSION_RETENTION_GRACE_MINUTES=<minutes>` sets how long a
-  materialized skill version stays after its last use. The default is `60`. A
-  negative, empty, or non-numeric value falls back to the default.
 - `PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_DAYS=<days>` sets how long an issue
   stays closed before the failover backups of its native sessions expire (see
   `doc/recoverable-disk-cleanup.md`). The default is `7` and the minimum is `1`. A

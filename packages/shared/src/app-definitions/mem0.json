@@ -26,7 +26,7 @@
       "defaults": {
         "serverUrl": "https://mcp.mem0.ai/mcp/"
       },
-      "guidanceMd": "Open the Mem0 dashboard, create an API key for the account agents should use, and paste it below.",
+      "guidanceMd": "Open the Mem0 dashboard, create an API key for the account agents should use, and paste it below. All discovered tools start Allowed and can be narrowed anytime on Permissions.",
       "riskTier": "S3",
       "label": "Use an API key",
       "credentialFields": [
@@ -51,9 +51,35 @@
       },
       "warnings": [
         "A Mem0 API key; the live server currently requires the slash-normalized endpoint."
-      ]
+      ],
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Search, inspect, add, update, and delete memories and entities in Mem0."
+      }
     }
   ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-12",
+    "read": [
+      "get_event_status",
+      "get_memories",
+      "get_memory",
+      "list_entities",
+      "list_events",
+      "search_memories"
+    ],
+    "write": [],
+    "destructive": [
+      "add_memory",
+      "delete_all_memories",
+      "delete_entities",
+      "delete_memory",
+      "update_memory"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
   "agentInstructions": {
     "id": "mem0.usage",
     "version": 1,

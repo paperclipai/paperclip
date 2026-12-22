@@ -36,7 +36,7 @@ use crate::managed_provider::{
 };
 use crate::provider_bridge::{AuthorizedTool, ToolResult};
 
-const MAX_AGENTCORE_TOOLS: usize = 64;
+pub(crate) const MAX_AGENTCORE_TOOLS: usize = 64;
 // Harness invocations can spend substantial time starting a new runtime before
 // response headers (and therefore the event stream) are available. Allow a
 // bounded cold start, but leave enough of the eval's outer deadline for the
@@ -2311,6 +2311,15 @@ mod tests {
 
     fn invocation_event(kind: NetworkEventKind) -> NetworkEvent {
         NetworkEvent::new("invocation-1", kind)
+    }
+
+    #[test]
+    fn tool_catalog_matches_driver_limit() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../src/drivers/aws-agentcore/tool-catalog.json");
+        let catalog: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        assert_eq!(catalog["maxOperations"], MAX_AGENTCORE_TOOLS);
     }
 
     #[test]

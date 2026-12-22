@@ -220,7 +220,7 @@ function formKind(
 ): "single_select" | "text" | null {
   const source = questionSetQuestion(interaction, question.id);
   if (source) {
-    if (nativeProvider === "slack" && source.answerMode === "single_select" && source.customAnswer && interaction.payload.questions.length === 1) {
+    if (nativeProvider === "slack" && source.answerMode === "single_select" && source.customAnswer?.enabled && interaction.payload.questions.length === 1) {
       // The text modal is the Other action beside native choices. Without all
       // listed choices, keep the complete response path in Paperclip.
       const choiceCount = question.options.filter(option => !option.freeText).length;
@@ -232,7 +232,7 @@ function formKind(
       // synchronously on the webhook event loop.
       return source.textValidation?.pattern && nativeProvider !== "slack" ? null : "text";
     }
-    return source.answerMode === "single_select" && !source.customAnswer
+    return source.answerMode === "single_select" && !source.customAnswer?.enabled
       ? "single_select"
       : null;
   }

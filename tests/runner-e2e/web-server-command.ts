@@ -25,10 +25,15 @@ function shellQuote(value: string) {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
+// Run server.ts directly under Node with tsx's --import loader (and exec on POSIX)
+// so Playwright's gracefulShutdown SIGTERM reaches the server PID without tsx CLI's
+// 30ms signal-relay SIGKILL race or an intermediate shell wrapper.
 export function runnerE2EWebServerCommand(repositoryRoot: string) {
-  const tsx = path.join(repositoryRoot, "cli/node_modules/tsx/dist/cli.mjs");
-  const server = path.join(repositoryRoot, "tests/runner-e2e/server.ts");
-  return `node ${shellQuote(tsx)} ${shellQuote(server)}`;
+  const args = runnerE2ETypeScriptProcessArgs(
+    repositoryRoot,
+    path.join(repositoryRoot, "tests/runner-e2e/server.ts"),
+  ).map(shellQuote).join(" ");
+  return process.platform === "win32" ? `node ${args}` : `exec node ${args}`;
 }
 
 // Keep the supervisor's child PID equal to the actual TypeScript process.

@@ -183,7 +183,7 @@ function makeIssue() {
 }
 
 const finalDenial = "Only the author of a queued comment can discard it, from that queued message's menu on [PAP-1353](/PAP/issues/PAP-1353). "
-  + "This denial is final: no board, admin or agent override exists, so do not try other routes. Tell the author to discard it there.";
+  + "This denial is final: no user, admin or agent override exists, so do not try other routes. Tell the author to discard it there.";
 
 function makeComment(overrides: Record<string, unknown> = {}) {
   return {
@@ -388,7 +388,7 @@ describe("issue comment cancel routes", () => {
 
     expect(res.status).toBe(403);
     expect(res.body.error).toBe(finalDenial);
-    expect(res.body.error).not.toBe("Board access required");
+    expect(res.body.error).not.toBe("User access required");
     expect(mockIssueService.removeComment).not.toHaveBeenCalled();
   });
 

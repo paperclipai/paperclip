@@ -48,7 +48,13 @@ type PublicationAuthorizationOptions = {
   lockCurrentPrincipalAuthorization: (tx: DbOrTransaction, endpoint: EndpointRow, principalId: string) => Promise<{ allowed: boolean; userId?: string | null }>;
   nonDirectDestinationAllowed: (endpoint: EndpointRow, resource: typeof chatEndpointResources.$inferSelect | null | undefined) => boolean;
   resolveCredentials: (endpoint: EndpointRow, tx?: DbOrTransaction) => Promise<Record<string, string>>;
-  runtimeCallbackEndpoint: (tx: DbTransaction, endpointId: string, context: LifecycleRuntimeFence, statuses: EndpointRow["status"][]) => Promise<EndpointRow | null>;
+  runtimeCallbackEndpoint: (
+    tx: DbTransaction,
+    endpointId: string,
+    context: LifecycleRuntimeFence,
+    statuses: EndpointRow["status"][],
+    lockOptions?: { lockMode?: "share" | "no key update"; lockedEndpoint?: EndpointRow },
+  ) => Promise<EndpointRow | null>;
   FailedChatRetryPublicationReadError: ReturnType<typeof createChatFailedRunRetry>["FailedChatRetryPublicationReadError"];
 };
 export function createChatPublicationAuthorization(db: Db, options: PublicationAuthorizationOptions) {
@@ -108,6 +114,7 @@ export function createChatPublicationAuthorization(db: Db, options: PublicationA
         input.publication.endpointId,
         input.runtimeContext,
         ["verifying", "active"],
+        { lockMode: "share" },
       );
       const conversation = endpoint
         ? await tx

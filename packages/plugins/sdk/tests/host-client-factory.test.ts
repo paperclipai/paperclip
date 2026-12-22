@@ -4,9 +4,28 @@ import type { HostServices } from "../src/host-client-factory.js";
 import {
   CapabilityDeniedError,
   createHostClientHandlers,
+  getRequiredCapability,
   InvocationScopeDeniedError,
 } from "../src/host-client-factory.js";
 import { PLUGIN_RPC_ERROR_CODES } from "../src/protocol.js";
+
+it("enforces the declared capability before any host service can run", async () => {
+  const pluginId = "paperclip.test";
+  const handlers = createHostClientHandlers({ pluginId, capabilities: [], services: {} as HostServices });
+  const ungated = [];
+  for (const method of Object.keys(handlers) as (keyof typeof handlers)[]) {
+    const capability = getRequiredCapability(method);
+    if (capability === null) {
+      ungated.push(method);
+      continue;
+    }
+    // No payload or service should be needed to refuse an unauthorized call.
+    await expect(handlers[method]({} as never), method).rejects.toThrow(
+      new CapabilityDeniedError(pluginId, method, capability),
+    );
+  }
+  expect(ungated.sort()).toEqual(["config.get", "entities.list", "entities.upsert", "localFolders.declarations", "log"]);
+});
 
 describe("createHostClientHandlers invocation company scope", () => {
   it("rejects worker-selected config and secret company ids without a host invocation scope", async () => {

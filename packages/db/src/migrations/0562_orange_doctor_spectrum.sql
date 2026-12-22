@@ -1,0 +1,1 @@
+ALTER TABLE "company_skill_versions" ADD COLUMN "repository_wrapper" text;

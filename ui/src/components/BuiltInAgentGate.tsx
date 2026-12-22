@@ -91,7 +91,7 @@ export function BuiltInAgentGate({ agentKey, companyId, featureLabel, children }
       <EmptyState
         icon={Clock3}
         title={`${state.definition.displayName} is pending approval`}
-        message={`${label} will be available after the board approves this built-in agent hire.`}
+        message={`${label} will be available after a user approves this hire.`}
       />
     );
   }

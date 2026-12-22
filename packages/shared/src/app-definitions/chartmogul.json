@@ -1,0 +1,81 @@
+{
+  "schemaVersion": 1,
+  "slug": "chartmogul",
+  "name": "ChartMogul",
+  "description": "Track SaaS revenue metrics (MRR, ARR, churn, LTV), inspect customers, plans, and data sources, and manage customer records and tags in ChartMogul from your Paperclip agents.",
+  "categories": [
+    "analytics",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/chartmogul.png"
+  },
+  "urlPatterns": [
+    "https://app.chartmogul.com/*",
+    "https://api.chartmogul.com/*"
+  ],
+  "docsUrl": "https://dev.chartmogul.com/reference/introduction",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "chartmogul_get_all_metrics",
+      "chartmogul_get_customer",
+      "chartmogul_list_customers",
+      "chartmogul_list_data_sources",
+      "chartmogul_list_plans",
+      "chartmogul_search_customers"
+    ],
+    "write": [
+      "chartmogul_add_customer_tags",
+      "chartmogul_create_customer"
+    ]
+  },
+  "agentInstructions": {
+    "id": "chartmogul-default-v1",
+    "version": 1,
+    "text": "When working with ChartMogul:\n- Inspect data sources and search existing customers by email before creating new customer records to avoid duplicates.\n- Remember ChartMogul monetary values (MRR, ARR, LTV, ARPA, ASP) are returned in cents — convert cleanly when summarizing revenue.\n- Never create customer records or add tags unless the user explicitly asks to update ChartMogul."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect ChartMogul",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect ChartMogul REST API v1 with an API key from ChartMogul Settings -> API Keys.",
+      "defaults": {
+        "serverUrl": "https://api.chartmogul.com/v1"
+      },
+      "guidanceMd": "Create an API key in [ChartMogul Settings -> API Keys](https://app.chartmogul.com/#/admin/api) (Read-Only for analytics, or Read & Write to also create customers and tags). Paperclip stores the key in its encrypted vault and authenticates via HTTP Basic against `https://api.chartmogul.com/v1`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "ChartMogul API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Your ChartMogul API key",
+          "secret": true,
+          "helperMd": "Create an API key in ChartMogul Settings -> API Keys."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://app.chartmogul.com/#/admin/api",
+        "docs": "https://dev.chartmogul.com/reference/introduction"
+      }
+    }
+  ]
+}

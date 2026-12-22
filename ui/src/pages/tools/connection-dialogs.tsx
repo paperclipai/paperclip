@@ -412,7 +412,7 @@ export function AddConnectionDialog({
                     </SelectContent>
                   </Select>
                   <p className="text-xs text-muted-foreground">
-                    Only board-approved command templates can run. Arbitrary commands are never accepted.
+                    Select an approved command template to run.
                   </p>
                 </div>
               )}

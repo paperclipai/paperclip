@@ -134,4 +134,33 @@ describe("board CLI polling backoff", () => {
     try { expect(await f.outcome).toHaveProperty("error.message", "Unavailable"); expect(f.counts()).toEqual({ creates: 1, polls: 1 }); }
     finally { f.cleanup(); }
   });
+
+  it.each(["tenant_session_required", "tenant_session_invalid"])(
+    "throws an actionable error when challenge creation returns 401 %s",
+    async (errorCode) => {
+      const authPath = createTempAuthPath();
+      const apiBase = "https://tenant.example.invalid";
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => new Response(JSON.stringify({ error: errorCode, message: "Tenant stack session is required" }), { status: 401 })),
+      );
+      try {
+        await expect(
+          loginBoardCli({
+            apiBase,
+            requestedAccess: "board",
+            storePath: authPath,
+            openBrowser: false,
+            print: false,
+          }),
+        ).rejects.toThrow(
+          `The server at ${apiBase} rejected anonymous CLI login (${errorCode}). ` +
+            "The hosted instance may be asleep, mid-deploy, or behind an older gateway that does not allow CLI browser login yet. " +
+            `Open ${apiBase} in your browser to wake it and retry, or pass --api-key directly to CLI commands instead of interactive browser login.`,
+        );
+      } finally {
+        fs.rmSync(path.dirname(authPath), { recursive: true, force: true });
+      }
+    },
+  );
 });

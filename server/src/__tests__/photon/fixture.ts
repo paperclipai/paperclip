@@ -155,6 +155,7 @@ export function photonFixture() {
     },
     messages: {
       sendText,
+      setReaction: vi.fn(async () => {}),
       sendAttachment: vi.fn(
         async (
           chatGuid: string,

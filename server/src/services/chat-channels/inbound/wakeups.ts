@@ -2,6 +2,7 @@ import { EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON 
 import { notifyChatInboundWakeNotices } from "../../chat-inbound-wake-notice-notifications.js";
 import { DELIVERY_PROCESSING_STALE_MS } from "./delivery-ledger.js";
 import type { EndpointRow, DbOrTransaction } from "../runtime-types.js";
+import type { ChatConversationWithoutGuidance } from "../conversation-columns.js";
 import { notifyChatRunMilestones } from "../../chat-run-milestone-notifications.js";
 import { notifyChatDeliveryWork } from "../../chat-work-notifications.js";
 import { enqueueFastResponse } from "../../fast-responses.js";
@@ -34,7 +35,7 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
     input: {
       endpoint: EndpointRow;
       deliveryId: string;
-      conversation: typeof chatConversations.$inferSelect;
+      conversation: ChatConversationWithoutGuidance;
       commentId: string;
       principalId: string;
       actorUserId: string | null;

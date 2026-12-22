@@ -151,7 +151,6 @@ const REVIEWED_AGGREGATOR_SUPPORT = [
     name: "Slack",
     aliases: [],
     providers: {
-      composio: "2026-09-23",
       arcade: "2026-09-23",
       zapier: "2026-09-23",
     },

@@ -1,4 +1,5 @@
-import type { ServerInfoSnapshot } from "@paperclipai/shared";
+import type { NativeConnectorYieldOverride, ServerInfoSnapshot } from "@paperclipai/shared";
+import { consumeEarlyHealthBootstrap } from "@/lib/early-shell-bootstrap";
 import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
 import { apiErrorFromResponse, apiFetch } from "./client";
 import { ApiUnavailableError, readApiJson } from "./response";
@@ -20,6 +21,8 @@ export type DevServerHealthStatus = {
 export type CloudInstanceHealthStatus = {
   /** Operator-supplied harness IDs. Absent means unrestricted; [] allows none. */
   availableHarnesses?: string[];
+  /** Operator-supplied per-connector overrides for Cloud aggregator yielding. */
+  nativeConnectorYieldOverrides?: Record<string, NativeConnectorYieldOverride>;
   managed: true;
   managedBy: "paperclip-cloud";
   stackSlug: string | null;
@@ -30,12 +33,15 @@ export type CloudInstanceHealthStatus = {
 
 export type HealthStatus = {
   status: "ok" | "starting";
+  onboardingModels?: Record<string, string[]>;
   version?: string;
   /** Commit of the running server; null when build metadata is unavailable. */
   commit?: string | null;
   deploymentMode?: "local_trusted" | "authenticated";
   deploymentExposure?: "private" | "public";
   localAiLoginSupported?: boolean;
+  /** This local board opens only through a sign-in link from `paperclipai open`. */
+  localOperatorSignInRequired?: boolean;
   hostedGoogleAiLoginSupported?: boolean;
   authReady?: boolean;
   bootstrapStatus?: "ready" | "bootstrap_pending";
@@ -57,6 +63,17 @@ export type HealthStatus = {
 
 export const healthApi = {
   get: async (): Promise<HealthStatus> => {
+    const earlyHealth = consumeEarlyHealthBootstrap();
+    if (earlyHealth) {
+      const earlyPayload = (await earlyHealth) as (HealthStatus & { error?: string }) | null;
+      if (
+        earlyPayload &&
+        (earlyPayload.status === "ok" || earlyPayload.status === "starting") &&
+        !earlyPayload.localOperatorSignInRequired
+      ) {
+        return earlyPayload;
+      }
+    }
     const res = await apiFetch("/api/health", {
       credentials: "include",
       headers: { Accept: "application/json" },

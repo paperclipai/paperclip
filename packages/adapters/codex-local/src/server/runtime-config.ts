@@ -1,3 +1,4 @@
+import { readProviderSetting } from "@paperclipai/adapter-utils/provider-setting";
 import { isOpenRouterUrl, openRouterAttributionHeaders, OPENROUTER_ATTRIBUTION_HEADERS } from "@paperclipai/shared/openrouter-attribution";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -346,10 +347,10 @@ export async function prepareCodexRuntimeConfig(input: {
   env: Record<string, string>;
   codexHome: string | null;
 }): Promise<PreparedCodexRuntimeConfig> {
-  const resolveEnv = (name: string): string | undefined => input.env[name] ?? process.env[name];
+  const { text: providerText, resolveEnv } = await readProviderSetting(input.env, "PAPERCLIP_CODEX_PROVIDERS");
   const notes: string[] = [];
   const parsed = parseCodexProvidersConfig(
-    input.env.PAPERCLIP_CODEX_PROVIDERS ?? process.env.PAPERCLIP_CODEX_PROVIDERS,
+    providerText,
     resolveEnv,
     notes,
   );

@@ -16,7 +16,6 @@ import {
 } from "../services/cloud-trial-inference.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { cloudInferenceInternalProxyRoutes } from "../routes/cloud-inference.js";
-import { resolveBrowserAnalyticsConfig } from "../services/cloud-posthog-browser.js";
 import {
   resetResolvedCloudTrialInferenceEnabledForTests,
   setResolvedCloudTrialInferenceEnabled,
@@ -380,20 +379,6 @@ describe("cloud-trial-inference", () => {
     await transport.captureCloudEvent({ event: "cloud_trial.started", properties: { source: "test" } });
     expect(captured[0]?.properties?.cloud_trial_inference_enabled).toBe(true);
     expect(captured[0]?.properties?.["$feature/cloud-trial-inference"]).toBe("treatment");
-
-    const browserCfg = resolveBrowserAnalyticsConfig(
-      {
-        PAPERCLIP_CLOUD_STACK_ID: "stack-staging-1",
-        PAPERCLIP_CLOUD_HOSTED: "1",
-        PAPERCLIP_POSTHOG_PROJECT_TOKEN: "phc_test",
-        PAPERCLIP_POSTHOG_BROWSER_ENABLED: "1",
-        PAPERCLIP_MANAGED_CONFIG: JSON.stringify({ features: { enableCloudTrialInference: false } }),
-      },
-      {},
-      { cloudTrialInferenceEnabled: true, onboardingVariant: "free_inference_1" },
-    );
-    expect(browserCfg?.cloudTrialInferenceEnabled).toBe(true);
-    expect(browserCfg?.onboardingVariant).toBe("free_inference_1");
   });
 
   it("resolves multi-variant onboarding config from Cloud control plane with Ed25519 signing and safe fallbacks", async () => {
@@ -447,6 +432,67 @@ describe("cloud-trial-inference", () => {
       onboardingVariant: "free_inference_1",
       trialInferenceEnabled: true,
     });
+  });
+
+  it("serves cached onboarding config stale-while-revalidate after TTL without blocking warm session reads", async () => {
+    const keypair = generateTestEd25519Pair();
+    let currentTimeMs = 1_000_000;
+    let calls = 0;
+    let releaseSecondFetch!: () => void;
+    const secondFetchBlocked = new Promise<void>((resolve) => {
+      releaseSecondFetch = resolve;
+    });
+
+    const controller = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_CLOUD_STACK_ID: "stack-swr-1",
+        PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
+        PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-unused-for-ed25519",
+        PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: keypair.privateKeyBase64Url,
+      },
+      now: () => currentTimeMs,
+      fetchImpl: (async () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Response(
+            JSON.stringify({ onboardingVariant: "free_inference_1", trialInferenceEnabled: true }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        await secondFetchBlocked;
+        return new Response(
+          JSON.stringify({ onboardingVariant: "baseline", trialInferenceEnabled: false }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch,
+    });
+
+    const db = fakeDbWithFlag(false);
+    // Cold call awaits the control-plane fetch.
+    expect(await controller.resolveOnboardingConfig(db)).toEqual({
+      onboardingVariant: "free_inference_1",
+      trialInferenceEnabled: true,
+    });
+    expect(calls).toBe(1);
+
+    // Advance past the 60s TTL: non-forced call must return cached value immediately
+    // while triggering a background refresh.
+    currentTimeMs += 120_000;
+    const staleResult = await controller.resolveOnboardingConfig(db);
+    expect(staleResult).toEqual({
+      onboardingVariant: "free_inference_1",
+      trialInferenceEnabled: true,
+    });
+    expect(calls).toBe(2);
+
+    // Once the background refresh settles, subsequent calls see the updated value.
+    releaseSecondFetch();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(await controller.resolveOnboardingConfig(db)).toEqual({
+      onboardingVariant: "baseline",
+      trialInferenceEnabled: false,
+    });
+    expect(calls).toBe(2);
   });
 
   it("holds subtasks on trial-only inference, flips work_requires_model gate, broadcasts live event, and refuses LLM runs until connected", async () => {
@@ -707,5 +753,133 @@ describe("cloud-trial-inference", () => {
         runId: "run-after-wake",
       }),
     ).rejects.toBeInstanceOf(CloudTrialWorkRequiresModelError);
+  });
+
+  it("keeps signed starter proxy tokens valid across warm session reuse and restarts, while failing closed on tampering or revocation", async () => {
+    const db = fakeDbWithFlag(true);
+    const sharedEnv = {
+      PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "stable-tenant-secret-across-restarts",
+      PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-warm-session-secret",
+    };
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/key")) {
+        return new Response(JSON.stringify({ data: { usage: 0.02, limit: 1.0 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          id: "chatcmpl-warm",
+          choices: [{ message: { role: "assistant", content: "Warm turn reply!" } }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const controller1 = createCloudTrialInferenceController({ env: sharedEnv, fetchImpl: mockFetch });
+    const app1 = express();
+    app1.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(controller1));
+    const proxy1 = await listenExpress(app1);
+    const controller2 = createCloudTrialInferenceController({ env: sharedEnv, fetchImpl: mockFetch });
+    const app2 = express();
+    app2.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(controller2));
+    const proxy2 = await listenExpress(app2);
+    try {
+      // Run 1 prepares runtime and completes cleanup()
+      const run1 = await controller1.prepareCloudTrialRuntime(db, {
+        companyId: "comp-warm",
+        agentId: "agent-warm",
+        runId: "run-1",
+        model: "openrouter/openai/gpt-6-luna",
+      });
+      const token1 = run1.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!;
+      expect(token1.startsWith("pctrial_v1.")).toBe(true);
+      await run1.cleanup();
+
+      // Warm session turn 2 reuses run 1's token AFTER run 1 cleanup() -> succeeds on attempt #1
+      const warmTurnRes = await fetch(`${proxy1.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token1}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [{ role: "user", content: "2+2?" }] }),
+      });
+      expect(warmTurnRes.status).toBe(200);
+
+      // Consecutive prepareCloudTrialRuntime for the same agent yields the exact same stable token
+      const run2 = await controller1.prepareCloudTrialRuntime(db, {
+        companyId: "comp-warm",
+        agentId: "agent-warm",
+        runId: "run-2",
+        model: "openrouter/openai/gpt-6-luna",
+      });
+      expect(run2.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toBe(token1);
+      await run2.cleanup();
+
+      // Fresh controller (simulating server restart / sleep-wake) still accepts the signed warm token
+      const afterRestartRes = await fetch(`${proxy2.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token1}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [{ role: "user", content: "still warm?" }] }),
+      });
+      expect(afterRestartRes.status).toBe(200);
+
+      // Tampered token fails closed with 401
+      const tamperedRes = await fetch(`${proxy2.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token1}x`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),
+      });
+      expect(tamperedRes.status).toBe(401);
+
+      // Partial migration revokes ONLY the migrated agent, leaving sibling trial agents working
+      const siblingRun = await controller2.prepareCloudTrialRuntime(db, {
+        companyId: "comp-warm",
+        agentId: "agent-sibling",
+        runId: "run-sibling",
+        model: "openrouter/openai/gpt-6-luna",
+      });
+      const siblingToken = siblingRun.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!;
+      controller2.revokeAgentTokens("comp-warm", ["agent-warm"]);
+      const revokedRes = await fetch(`${proxy2.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token1}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),
+      });
+      expect(revokedRes.status).toBe(401);
+      const siblingRes = await fetch(`${proxy2.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${siblingToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [{ role: "user", content: "sibling ok?" }] }),
+      });
+      expect(siblingRes.status).toBe(200);
+      await siblingRun.cleanup();
+
+      // Changing PAPERCLIP_CLOUD_TRIAL_MODEL invalidates tokens signed for the old model (403)
+      const rotatedController = createCloudTrialInferenceController({
+        env: { ...sharedEnv, PAPERCLIP_CLOUD_TRIAL_MODEL: "openrouter/openai/gpt-6-new" },
+        fetchImpl: mockFetch,
+      });
+      const rotatedApp = express();
+      rotatedApp.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(rotatedController));
+      const rotatedProxy = await listenExpress(rotatedApp);
+      try {
+        const staleModelRes = await fetch(
+          `${rotatedProxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`,
+          {
+            method: "POST",
+            headers: { authorization: `Bearer ${siblingToken}`, "content-type": "application/json" },
+            body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),
+          },
+        );
+        expect(staleModelRes.status).toBe(403);
+      } finally {
+        await rotatedProxy.close();
+      }
+    } finally {
+      await proxy1.close();
+      await proxy2.close();
+    }
   });
 });

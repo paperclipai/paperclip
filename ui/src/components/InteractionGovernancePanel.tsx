@@ -22,6 +22,7 @@ const INTERACTION_KIND_LABELS: Record<IssueThreadInteractionKind, string> = {
   request_confirmation: "Confirmations",
   request_checkbox_confirmation: "Checkbox confirmations",
   request_item_verdicts: "Item verdicts",
+  request_decision_view: "Interactive reviews",
   connection_intent: "Connection requests",
   suggest_routine: "Routine offers",
   propose_responsibility_bar: "Proposed bars",
@@ -57,14 +58,14 @@ const UNSET_LABELS: Record<GovernanceField, string> = {
 };
 
 const UNSET_EFFECTS: Record<GovernanceField, string> = {
-  defaultPolicy: "New cards are open — the board or any agent can respond, including the one that asked.",
+  defaultPolicy: "New cards are open — users and agents can respond, including the agent that asked.",
   cap: "A request keeps whatever audience it asks for.",
 };
 
 const DEFAULT_POLICY_EFFECTS: Record<IssueThreadInteractionCanonicalResolverPolicy, string> = {
   anyone: UNSET_EFFECTS.defaultPolicy,
   not_creator: "New cards exclude the agent that created them, so the answer comes from someone else.",
-  human_only: "New cards wait for a person on the board. Agents are turned away.",
+  human_only: "New cards wait for a user in the organization. Agents are turned away.",
 };
 
 const CAP_EFFECTS: Record<IssueThreadInteractionCanonicalResolverPolicy, string> = {
@@ -247,8 +248,7 @@ export function InteractionGovernancePanel({
       <div className="space-y-4">
         <p className="text-sm text-muted-foreground">
           Thread interactions are open by default:{" "}
-          <span className="font-medium text-foreground">Anyone</span> in the organization — the
-          board or any agent, including the one that asked — can respond. Narrow a kind
+          <span className="font-medium text-foreground">Anyone</span> in the organization can respond, including the agent that asked. Narrow a kind
           only when you need to.{" "}
           <span className="font-medium text-foreground">Default policy</span> is the
           audience new cards get when the requester does not ask for one;{" "}

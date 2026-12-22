@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, chatMessageLinks, createDb, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agents, chatActions, chatGitHubReviews, chatMessageLinks, createDb, heartbeatRuns, type Db } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { captureReviewWaitQueries, seedGitHubReviewCheck, seedGitHubReviewWait,
   type CapturedReviewWaitQuery } from "./helpers/github-review-wait.js";
@@ -55,10 +56,13 @@ describe("GitHub review lookups by source comment and delivery", () => {
       run: { id: newest!.id, status: "succeeded" }, state: "incomplete", status: "completed",
     });
 
-    // Another delivery id on the same endpoint selects no run.
+    // Another delivery id on the same endpoint selects no run; queued reviews
+    // still report GitHub status `in_progress` so they appear in "In progress checks".
     const unmatched = { ...f.action, payload: { ...f.action.payload,
       event: { ...f.event, deliveryId: randomUUID() } } };
-    expect(await githubReviewCheckState(db, unmatched)).toMatchObject({ run: undefined, state: "queued" });
+    expect(await githubReviewCheckState(db, unmatched)).toMatchObject({
+      run: undefined, state: "queued", status: "in_progress",
+    });
   });
 
   it("reads source comments, deliveries and wake runs through their indexes", async () => {
@@ -89,5 +93,120 @@ describe("GitHub review lookups by source comment and delivery", () => {
     expect(commentsPlan).toContain("chat_message_links_delivery_idx");
     expect(wakeRunPlan).toContain("heartbeat_runs_company_wake_comment_idx");
     expect(inheritedPlan).toContain("chat_message_links_company_comment_idx");
+  });
+
+  it("preserves a published score for discussion corrections but lets fresh automatic reviews publish their own check state", async () => {
+    const f = await seedGitHubReviewCheck(db);
+    const at = (seconds: number) => new Date(Date.now() + seconds * 1_000);
+    const [priorReview] = await db
+      .update(chatGitHubReviews)
+      .set({
+        runId: f.reviewRunId,
+        state: "completed",
+        checkId: "419",
+        assessment: {
+          reviewedCommit: f.headSha,
+          score: 5,
+          complete: true,
+          summary: "Reviewed",
+          rationale: "Reviewed",
+          coverage: { reviewedPaths: [], omittedPaths: [], limitations: [] },
+          findings: [],
+        },
+      })
+      .where(eq(chatGitHubReviews.id, f.reviewId))
+      .returning();
+
+    const correctionRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: correctionRunId,
+      companyId: f.companyId,
+      agentId: f.agentId,
+      nativeIssueId: f.issueId,
+      status: "running",
+    });
+    await db.insert(chatGitHubReviews).values({
+      companyId: f.companyId,
+      endpointId: f.endpointId,
+      issueId: f.issueId,
+      runId: correctionRunId,
+      repositoryId: priorReview!.repositoryId,
+      repository: priorReview!.repository,
+      pullNumber: priorReview!.pullNumber,
+      headSha: f.headSha,
+      deliveryId: `run:${correctionRunId}:${f.headSha}`,
+      configurationRevision: priorReview!.configurationRevision,
+      policySnapshot: priorReview!.policySnapshot,
+      event: { ...priorReview!.event, event: "comment", deliveryId: randomUUID() },
+      state: "running",
+      assessment: null,
+      createdAt: at(10),
+    });
+
+    expect(await githubReviewCheckState(db, f.action)).toEqual({
+      disposition: "assessment_owns_check",
+      reviewId: f.reviewId,
+    });
+
+    const reopenedDeliveryId = randomUUID();
+    const reopenedEvent = { ...priorReview!.event, event: "reopened" as const, deliveryId: reopenedDeliveryId };
+    const [reopenedReview] = await db
+      .insert(chatGitHubReviews)
+      .values({
+        companyId: f.companyId,
+        endpointId: f.endpointId,
+        issueId: f.issueId,
+        runId: null,
+        repositoryId: priorReview!.repositoryId,
+        repository: priorReview!.repository,
+        pullNumber: priorReview!.pullNumber,
+        headSha: f.headSha,
+        deliveryId: reopenedDeliveryId,
+        configurationRevision: priorReview!.configurationRevision,
+        policySnapshot: priorReview!.policySnapshot,
+        event: reopenedEvent,
+        state: "queued",
+        assessment: null,
+        createdAt: at(20),
+      })
+      .returning();
+    const [reopenedAction] = await db
+      .insert(chatActions)
+      .values({
+        companyId: f.companyId,
+        endpointId: f.endpointId,
+        kind: "github_review_check",
+        providerActionId: `github_review_check:${reopenedDeliveryId}`,
+        payload: { event: reopenedEvent, admitted: true, runtimeGeneration: 0 },
+      })
+      .returning();
+
+    expect(await githubReviewCheckState(db, reopenedAction!)).toMatchObject({
+      disposition: "publish",
+      review: { id: reopenedReview!.id },
+      state: "queued",
+      status: "in_progress",
+    });
+
+    const failedReopenedRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: failedReopenedRunId,
+      companyId: f.companyId,
+      agentId: f.agentId,
+      nativeIssueId: f.issueId,
+      status: "failed",
+    });
+    await db
+      .update(chatGitHubReviews)
+      .set({ runId: failedReopenedRunId, state: "running" })
+      .where(eq(chatGitHubReviews.id, reopenedReview!.id));
+
+    expect(await githubReviewCheckState(db, reopenedAction!)).toMatchObject({
+      disposition: "publish",
+      review: { id: reopenedReview!.id },
+      run: { id: failedReopenedRunId, status: "failed" },
+      state: "error",
+      status: "completed",
+    });
   });
 });

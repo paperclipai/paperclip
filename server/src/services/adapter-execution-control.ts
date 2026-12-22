@@ -17,6 +17,28 @@ export const adapterExecutionControls = new Map<
   ReturnType<typeof createAdapterExecutionControl>
 >();
 
+/** Preparation-phase abort handles, kept separate from adapter stop ownership. */
+const preparationAbortControllers = new Map<string, AbortController>();
+
+export function registerPreparationAbortController(
+  runId: string,
+  controller: AbortController,
+): () => void {
+  preparationAbortControllers.set(runId, controller);
+  return () => {
+    if (preparationAbortControllers.get(runId) === controller) {
+      preparationAbortControllers.delete(runId);
+    }
+  };
+}
+
+export function abortRunPreparation(runId: string, reason: string): boolean {
+  const controller = preparationAbortControllers.get(runId);
+  if (!controller || controller.signal.aborted) return false;
+  controller.abort(new Error(reason));
+  return true;
+}
+
 // A Stop with no opted-in adapter may still be awaiting its terminal write.
 // Readiness must not pass that write using an earlier "running" snapshot.
 // These are in-process ordering barriers, never cancellation acknowledgments.

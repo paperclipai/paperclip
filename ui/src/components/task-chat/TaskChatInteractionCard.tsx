@@ -98,7 +98,7 @@ export function TaskChatInteractionCard({
         onClick={() => onReviewRequest?.(interaction.id)}
         className="group flex w-full items-center gap-2 rounded-sm px-1 py-1.5 text-left text-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
-        <CircleHelp aria-hidden className="h-3.5 w-3.5 shrink-0" />
+        <CircleHelp aria-hidden className="tc-question-icon h-3.5 w-3.5 shrink-0" />
         <span className="min-w-0 flex-1"><span className="block text-xs">Unanswered question</span><span className="block truncate">{markdownToPlainText(prompt)}</span></span>
         <ChevronRight aria-hidden className="h-3 w-3 shrink-0" />
       </button>
@@ -143,7 +143,7 @@ export function TaskChatInteractionCard({
           aria-label={`Open request: ${label}`} disabled={!onReviewRequest}
           onClick={() => onReviewRequest?.(interaction.id)}
           className="group flex w-full items-center gap-2 rounded-sm px-1 py-1.5 text-left text-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-          <CircleHelp aria-hidden className="h-3.5 w-3.5 shrink-0" />
+          <CircleHelp aria-hidden className="tc-question-icon h-3.5 w-3.5 shrink-0" />
           <span className="min-w-0 flex-1"><span className="block text-xs">{label}</span><span className="block truncate">{previewText}</span></span>
           <ChevronRight aria-hidden className="h-3 w-3 shrink-0" />
         </button>

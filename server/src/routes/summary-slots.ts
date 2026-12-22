@@ -41,7 +41,7 @@ export function summarySlotRoutes(db: Db) {
   async function assertCanGenerateSummary(req: Request, companyId: string) {
     assertCompanyAccess(req, companyId);
     if (req.actor.type !== "board") {
-      throw forbidden("Only board operators can generate summaries.");
+      throw forbidden("Only users can generate summaries.");
     }
     if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
     const allowed = await access.canUser(companyId, req.actor.userId, "tasks:assign");

@@ -57,7 +57,7 @@ listing. See [CONNECTION-SEARCH.md](./CONNECTION-SEARCH.md).
 
 | Layer | What happens | Code |
 | --- | --- | --- |
-| Client capability | Paperclip advertises `extensions["io.modelcontextprotocol/ui"]` when it initializes an MCP session. | `server/src/services/mcp-http.ts` |
+| Client capability | Paperclip advertises `extensions["io.modelcontextprotocol/ui"]` for catalog discovery, resource reads, and read-risk tool calls. It omits the capability for mutating (`write`/`destructive`) tool calls so servers execute approved writes directly instead of returning an interactive form stub. | `server/src/services/mcp-http.ts`, `server/src/services/tool-gateway.ts` |
 | Catalog | Each tool's normalized `_meta.ui` is kept in `tool_catalog_entries.ui_meta`. It is not part of the version hash, so adding a view never quarantines a reviewed tool. | `server/src/services/tool-access/catalog/` |
 | Agent tool list | Tools whose visibility omits `"model"` are not listed to agents and cannot be called by them. | `isModelVisibleTool` in `server/src/services/tool-gateway.ts` |
 | Recording | Each successful call to a tool with a view stores one `tool_mcp_app_views` row: issue, run, agent, connection, the redacted arguments and the redacted `CallToolResult`. The tool result `_meta` is kept here and never sent to the agent. Recording is best effort and never fails the agent's call. | `server/src/services/mcp-app-views.ts` |

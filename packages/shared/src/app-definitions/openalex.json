@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "slug": "openalex",
+  "name": "OpenAlex",
+  "description": "Search scholarly papers, academic authors, research institutions, and scientific topics through OpenAlex's open bibliographic graph.",
+  "categories": [
+    "data",
+    "content"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/openalex.svg"
+  },
+  "urlPatterns": [
+    "https://openalex.org/*",
+    "https://api.openalex.org/*"
+  ],
+  "docsUrl": "https://docs.openalex.org/",
+  "methods": [
+    {
+      "key": "rest-public",
+      "label": "Connect OpenAlex",
+      "transport": "rest_api",
+      "auth": "none",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect OpenAlex's public read-only scholarly graph API with no API key required.",
+      "defaults": {
+        "serverUrl": "https://api.openalex.org"
+      },
+      "guidanceMd": "Click Connect to enable read-only access to OpenAlex's public bibliographic API (works, authors, institutions, and topics). No account or API key is required.",
+      "riskTier": "S1",
+      "consoleLinks": {
+        "docs": "https://docs.openalex.org/"
+      }
+    }
+  ],
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "openalex_search_works",
+      "openalex_get_work",
+      "openalex_search_authors",
+      "openalex_search_institutions",
+      "openalex_search_topics"
+    ]
+  },
+  "agentInstructions": {
+    "id": "openalex-default-v1",
+    "version": 1,
+    "text": "Use OpenAlex to search scholarly papers, authors, research institutions, and topics with citation metrics and open-access links. Include exact OpenAlex IDs, DOIs, publication years, and citation counts when citing literature, and if a lookup fails or returns no matches, report that honestly without fabricating citations."
+  }
+}

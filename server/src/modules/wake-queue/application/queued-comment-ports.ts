@@ -79,6 +79,7 @@ export type LockedQueuedCommentState = {
   queueRun: QueuedCommentRunRow | null;
   activeRun: QueuedCommentRunRow | null;
   queue: QueuedCommentQueueSnapshot;
+  savedResponse?: boolean;
 };
 
 /**
@@ -117,6 +118,7 @@ export interface QueuedCommentQueueTransaction {
     commentId: string;
   }): Promise<IssueComment | null>;
   cancelWake(input: { wakeId: string; reason: string; now: Date }): Promise<void>;
+  settleSavedResponseDelivery(input: { interactionId: string; now: Date }): Promise<void>;
   /**
    * Guarded on the run's current `queued` status. Returns `null` when a
    * concurrent writer already moved the run off `queued`; returns just the

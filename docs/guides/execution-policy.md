@@ -40,7 +40,7 @@ interface IssueExecutionStageParticipant {
 }
 ```
 
-Participants can be either agents or board users. Each stage can have multiple participants; the runtime selects the first eligible participant, preferring any explicitly requested assignee while excluding the original executor.
+Participants can be either agents or users. Each stage can have multiple participants; the runtime selects the first eligible participant, preferring any explicitly requested assignee while excluding the original executor.
 
 ### Execution State (issue field: `executionState`)
 
@@ -269,7 +269,7 @@ The runtime reassigns to the original executor automatically.
 When creating a new issue, **Reviewer** and **Approver** buttons appear alongside the assignee selector. Clicking either opens a participant picker with:
 - "No reviewer" / "No approver" (to clear)
 - "Me" (current user)
-- Full list of agents and board users
+- Full list of agents and users
 
 Selections build the `executionPolicy.stages` array automatically.
 

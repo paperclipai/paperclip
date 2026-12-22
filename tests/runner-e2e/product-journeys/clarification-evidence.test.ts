@@ -20,7 +20,10 @@ describe("portable clarification journey admission", () => {
 });
 
 import { clarificationQuestionFailure, gradeClarificationEvidence } from "./clarification-evidence.js";
+import { createIssueThreadInteractionSchema } from "../../../packages/shared/src/validators/issue.js";
+import { presentReviewQuestion } from "../../../server/src/services/question-interaction-answers.js";
 import { continuationScenario } from "../continuation-cases.js";
+import { questionPath } from "../question-resume-scoring.js";
 import { validateRetainedRunnerResult } from "../result-validation.js";
 import { journeyRequiredChecks } from "./success-contract.js";
 import type { JourneyContext } from "./types.js";
@@ -67,6 +70,43 @@ function recording(paths: Array<"provider" | "semantic" | "api">, writtenReferen
 const failures = (f: ReturnType<typeof recording>) => gradeClarificationEvidence(context, "task", "AMBERnonce", f.checkpoints, f.readback).filter(c => !c.passed);
 
 describe("attached clarification evidence", () => {
+  it.each(["semantic", "api"] as const)("authenticates the board's projected choice against its %s creation receipt", path => {
+    const f = recording([path, "semantic"]);
+    const initial = f.checkpoints[0], question = initial.interactions[0];
+    const receiptFor = (run: Row) => {
+      if (path === "semantic") return run.resultJson.semanticToolReceipts[question.idempotencyKey].result.interaction;
+      const receipt = Object.values<Row>(run.resultJson.apiToolReceipts)
+        .find(candidate => candidate.result.data.id === question.id);
+      if (!receipt) throw new Error("Expected the API creation receipt");
+      return receipt.result.data;
+    };
+    const receipt = receiptFor(initial.runs[0]);
+    const parsed = createIssueThreadInteractionSchema.parse({ kind: "ask_user_questions", payload: {
+      version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: [{
+        ...question.payload.questionSet.questions[0], prompt: "Choose your meetup time.", required: true,
+      }] },
+    } });
+    receipt.payload = parsed.payload;
+    const displayed = presentReviewQuestion(receipt);
+    if (displayed.kind !== "ask_user_questions") throw new Error("Expected a review question");
+    expect(displayed.payload.questionSet?.questions[0].customAnswer).toEqual({ enabled: true });
+    for (const point of f.checkpoints) {
+      receiptFor(point.runs[0]).payload = structuredClone(receipt.payload);
+      point.interactions[0].payload = structuredClone(displayed.payload);
+    }
+
+    expect(clarificationQuestionFailure(initial, question, true)).toBeUndefined();
+    expect(failures(f)).toEqual([]);
+
+    receipt.payload.questionSet.questions[0].options[1].label = "Evening";
+    receipt.payload.questions[0].options[1].label = "Evening";
+    expect(questionPath(initial, question)).toBeNull();
+    expect(failures(f).map(check => check.id)).toContain("question-resume.choice.path");
+
+    delete receipt.payload.questions;
+    expect(questionPath(initial, question)).toBeNull();
+  });
+
   it("accepts an explicit provider written reference with both exact board answers and saved native work", () => {
     const f = recording(["provider", "provider"], true), point = f.checkpoints[1];
     expect(clarificationQuestionFailure(point, point.interactions[1], false)).toBeUndefined();

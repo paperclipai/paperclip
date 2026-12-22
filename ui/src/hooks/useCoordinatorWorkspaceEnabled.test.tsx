@@ -152,4 +152,33 @@ describe("useCoordinatorWorkspaceEnabled", () => {
     await client.invalidateQueries({ queryKey: queryKeys.workspacePreferences.mine("local-board") }); await flush();
     expect(current).toMatchObject({ enabled: true, loaded: true });
   });
+  it("adopts boardBootstrap.workspacePreference without calling /workspace-preferences/me and ignores mismatched userIds", async () => {
+    mocks.session.mockResolvedValue({
+      user: { id: "a" },
+      boardBootstrap: {
+        userId: "a",
+        companies: [],
+        boardAccess: { userId: "a", isInstanceAdmin: false, companyIds: [] },
+        workspacePreference: preference("a", false),
+      },
+    });
+    await mount();
+    expect(current).toMatchObject({ userId: "a", enabled: false, loaded: true });
+    expect(mocks.get).not.toHaveBeenCalled();
+    expect(client.getQueryData(queryKeys.workspacePreferences.mine("a"))).toEqual(preference("a", false));
+
+    mocks.get.mockResolvedValue(preference("b", true));
+    client.setQueryData(queryKeys.auth.session, {
+      user: { id: "b" },
+      boardBootstrap: {
+        userId: "b",
+        companies: [],
+        boardAccess: { userId: "b", isInstanceAdmin: false, companyIds: [] },
+        workspacePreference: preference("wrong-user", false),
+      },
+    });
+    await flush();
+    expect(mocks.get).toHaveBeenCalledTimes(1);
+    expect(current).toMatchObject({ userId: "b", enabled: true, loaded: true });
+  });
 });

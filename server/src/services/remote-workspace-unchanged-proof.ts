@@ -1,9 +1,10 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
-  executionWorkspaceRepositories, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, nativeRunnerCheckpoints,
-  nativeRunResults, workspaceOperations, type Db,
+  executionWorkspaceRepositories, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations,
+  nativeRunnerCheckpoints, nativeRunResults, workspaceOperations, type Db,
 } from "@paperclipai/db";
-import { remoteWorkspaceRunReferenceSchema, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { hasWorkspaceRestoreFailure, remoteWorkspaceRunReferenceSchema, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 import { runOwnerFenceHeldSql } from "./remote-workspace-writer-hold.js";
 import { carriesInheritedRunnerIdentity } from "./native-runtime/native-inherited-runner-retry.js";
@@ -31,9 +32,27 @@ const FILE_NEUTRAL_OPERATION_PHASES = ["remote_workspace_restore", "workspace_fi
 const ENDED_WITHOUT_RESULT = ["failed", "cancelled", "interrupted", "timed_out"];
 
 export type UnchangedProofRefusal =
-  | "baseline_missing" | "authority_mismatch" | "writer_not_ended" | "writer_owner_live" | "process_recorded"
-  | "reference_mismatch" | "provider_session_started" | "execution_recorded" | "result_recorded"
+  | "baseline_missing" | "authority_mismatch" | "writer_not_ended" | "writer_owner_live" | "workspace_recovery_required"
+  | "process_recorded" | "reference_mismatch" | "provider_session_started" | "execution_recorded" | "result_recorded"
   | "runner_commanded" | "workspace_operation_recorded" | "repository_unsaved" | "predecessor_save_unsettled";
+
+/**
+ * The executor's own durable record that this run's controller never acquired
+ * its runner's connection endpoint, and that the run has no provider session,
+ * provider event or checkpoint. The runner was launched but received no
+ * command, which is narrower than the runner ledger's no-provider-turn proof.
+ * A deploy that then ended the run must not hold the task for files nothing
+ * could have written. Any other startup failure keeps today's save.
+ */
+async function runnerEndpointNeverAcquired(tx: Pick<Db, "select">, run: { id: string; companyId: string }) {
+  const [coordinator] = await tx.select({ failureDetail: nativeRunFinalizations.failureDetail }).from(nativeRunFinalizations)
+    .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id))).limit(1);
+  const detail = object(coordinator?.failureDetail);
+  return detail.originalFailureCode === "runner_ingress_acquisition_failed"
+    && Object.keys(object(detail.runnerIngressFailure)).length > 0 && detail.recoveryMode === "bootstrap_retry"
+    && detail.providerSessionEstablished === false && detail.providerEventsExist === false
+    && detail.checkpointExists === false;
+}
 
 /**
  * Whether the ended writer of `authority` provably left its files exactly as
@@ -45,6 +64,8 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   workspace: Workspace; authority: RemoteWorkspaceAuthority;
   /** The caller owns the writer's finalization, so its own fence is expected. */
   callerOwnsWriter?: boolean;
+  /** The caller is the recovery/save path itself and will settle any restore hold. */
+  allowWithRequiredWorkspaceRecovery?: boolean;
   isSavedRepository: (repository: Repository) => boolean;
 }): Promise<{ proven: true; baseline: UnchangedBaseline } | { proven: false; reason: UnchangedProofRefusal }> {
   const { workspace, authority } = input;
@@ -58,12 +79,22 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     nativeSessionId: heartbeatRuns.nativeSessionId, createdAt: heartbeatRuns.createdAt,
     status: heartbeatRuns.status, processPid: heartbeatRuns.processPid,
     processGroupId: heartbeatRuns.processGroupId, processStartedAt: heartbeatRuns.processStartedAt,
-    sessionIdAfter: heartbeatRuns.sessionIdAfter, runnerProfileJson: heartbeatRuns.runnerProfileJson,
+    sessionIdAfter: heartbeatRuns.sessionIdAfter, resultJson: heartbeatRuns.resultJson,
+    runnerProfileJson: heartbeatRuns.runnerProfileJson,
     ownerFenceHeld: runOwnerFenceHeldSql() }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, workspace.companyId), eq(heartbeatRuns.id, runId)));
   if (!run || !ENDED_WITHOUT_RESULT.includes(run.status)) return { proven: false, reason: "writer_not_ended" };
   if (!input.callerOwnsWriter && run.ownerFenceHeld) return { proven: false, reason: "writer_owner_live" };
-  const beforeProviderTurn = readFailedBeforeProviderTurnRecord(run.runnerProfileJson) !== null;
+  // Never steal an epoch out from under an existing workspace restore hold:
+  // advancing the workspace to a newer epoch breaks the hold's source binding
+  // with workspace_reference_mismatch. Only the save/recovery path itself may
+  // fast-path an unchanged writer that already carries a restore hold.
+  if (!input.allowWithRequiredWorkspaceRecovery
+    && (hasRequiredWorkspaceRecovery(run.resultJson) || hasWorkspaceRestoreFailure(run.resultJson))) {
+    return { proven: false, reason: "workspace_recovery_required" };
+  }
+  const beforeProviderTurn = readFailedBeforeProviderTurnRecord(run.runnerProfileJson) !== null
+    || await runnerEndpointNeverAcquired(tx, run);
   if (run.sessionIdAfter !== null) return { proven: false, reason: "process_recorded" };
   if (!beforeProviderTurn && (run.processPid !== null || run.processGroupId !== null || run.processStartedAt !== null)
     && !await carriesInheritedRunnerIdentity(tx, run)) return { proven: false, reason: "process_recorded" };

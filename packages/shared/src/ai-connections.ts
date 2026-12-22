@@ -67,7 +67,7 @@ export const aiConnectionBindingSchema = z.discriminatedUnion("mode", [
     .strict(),
 ]);
 export type AiConnectionBinding = z.infer<typeof aiConnectionBindingSchema>;
-export const aiConnectionMetadataSchema = z.object({ ...requirement, routing: aiProviderRoutingSchema.optional() }).strict();
+export const aiConnectionMetadataSchema = z.object({ ...requirement, routing: aiProviderRoutingSchema.optional(), usePaidCredits: z.boolean().optional() }).strict();
 export type AiConnectionMetadata = z.infer<typeof aiConnectionMetadataSchema>;
 
 /**
@@ -81,6 +81,23 @@ export function aiConnectionSourceSlug(
   const metadata = aiConnectionMetadataSchema.safeParse(connection.config?.ai);
   return metadata.success ? aiConnectionCatalogSlug(metadata.data.provider, metadata.data.routing) : null;
 }
+
+/** OpenCode provider -> environment variable keys (ordered by precedence). */
+export const OPENCODE_PROVIDER_CREDENTIAL_ENV_KEYS = {
+  openrouter: ["OPENROUTER_API_KEY"],
+  google: ["GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"],
+  anthropic: ["ANTHROPIC_API_KEY"],
+  openai: ["OPENAI_API_KEY"],
+  xai: ["XAI_API_KEY"],
+  groq: ["GROQ_API_KEY"],
+  opencode: ["OPENCODE_API_KEY"],
+} as const satisfies Readonly<Record<string, readonly string[]>>;
+
+export type OpenCodeCredentialProvider = keyof typeof OPENCODE_PROVIDER_CREDENTIAL_ENV_KEYS;
+
+export const OPENCODE_CREDENTIAL_ENV_KEYS: readonly string[] = Object.values(
+  OPENCODE_PROVIDER_CREDENTIAL_ENV_KEYS,
+).flat();
 
 /** Existing integrations only. This table describes compatibility, never routing. */
 export const AI_CONNECTION_CAPABILITIES: Record<
@@ -97,7 +114,7 @@ export const AI_CONNECTION_CAPABILITIES: Record<
     methods: { api_key: { adapters: ["copilot_runtime"], envKey: "COPILOT_GITHUB_TOKEN" } },
   },
   google: { name: "Google", methods: {
-    api_key: { adapters: ["gemini_local", "pi_local", "antigravity_runtime"], envKey: "GEMINI_API_KEY" },
+    api_key: { adapters: ["gemini_local", "pi_local", "opencode_local", "antigravity_runtime"], envKey: "GEMINI_API_KEY" },
     subscription: { adapters: ["antigravity_runtime"], envKey: "GEMINI_HOME" },
   } },
   anthropic: {
@@ -107,14 +124,14 @@ export const AI_CONNECTION_CAPABILITIES: Record<
         adapters: ["claude_local"],
         envKey: "CLAUDE_CODE_OAUTH_TOKEN",
       },
-      api_key: { adapters: ["claude_local", "pi_local"], envKey: "ANTHROPIC_API_KEY" },
+      api_key: { adapters: ["claude_local", "pi_local", "opencode_local"], envKey: "ANTHROPIC_API_KEY" },
     },
   },
   openai: {
     name: "OpenAI",
     methods: {
       subscription: { adapters: ["codex_local"], envKey: "CODEX_HOME" },
-      api_key: { adapters: ["codex_local", "pi_local"], envKey: "OPENAI_API_KEY" },
+      api_key: { adapters: ["codex_local", "pi_local", "opencode_local"], envKey: "OPENAI_API_KEY" },
     },
   },
   openrouter: {
@@ -127,7 +144,7 @@ export const AI_CONNECTION_CAPABILITIES: Record<
     name: "Grok",
     methods: {
       subscription: { adapters: ["grok_local"], envKey: "GROK_HOME" },
-      api_key: { adapters: ["grok_local"], envKey: "XAI_API_KEY" },
+      api_key: { adapters: ["grok_local", "opencode_local"], envKey: "XAI_API_KEY" },
     },
   },
 };
@@ -158,8 +175,8 @@ export function isAiConnectionCompatible(
     : requirement.method ? [methods[requirement.method]] : [];
   return (
     candidates.some((method) => method?.adapters.includes(adapterType)) &&
-    (requirement.provider !== "openrouter" ||
-      (typeof model === "string" && model.startsWith("openrouter/")))
+    ((adapterType !== "opencode_local" && requirement.provider !== "openrouter") ||
+      (typeof model === "string" && model.startsWith(`${requirement.provider}/`)))
   );
 }
 export type AiConnectionUnavailableReason =
@@ -202,6 +219,7 @@ export interface AiManagedConnectionSummary {
   status: "connected" | "needs_attention" | "expired" | "revoked";
   unavailableReason?: string;
   usageProbeSupported?: boolean;
+  usePaidCredits?: boolean;
 }
 /** Safe provider account details for one authorized saved credential. */
 export interface AiConnectionAccountIdentity {
@@ -217,9 +235,17 @@ export interface AiConnectionAccountIdentity {
 export interface AiConnectionList {
   currentUserId: string;
   pools?: import("./ai-connection-router.js").AiConnectionPool[];
+  pluginProviders?: import("./ai-provider-plugin.js").AiProviderPluginSummary[];
   canManageConnections: boolean;
   connections: AiManagedConnectionSummary[];
 }
+export const updateAiConnectionSettingsSchema = z
+  .object({
+    usePaidCredits: z.boolean(),
+  })
+  .strict();
+export type UpdateAiConnectionSettings = z.infer<typeof updateAiConnectionSettingsSchema>;
+
 export const createAiConnectionSchema = z
   .object({
     ...requirement,
@@ -237,11 +263,17 @@ export const createAiConnectionSchema = z
   .superRefine((v, ctx) => {
     if (!AI_CONNECTION_CAPABILITIES[v.provider].methods[v.method])
       ctx.addIssue({ code: "custom", message: "Unsupported sign-in method" });
-    if (v.routing && (v.method !== "api_key" || (v.routing.kind === "openrouter" && v.provider !== "openrouter") || (v.routing.kind === "bedrock" && v.provider !== "anthropic")))
+    if (
+      v.routing &&
+      (v.method !== "api_key" ||
+        (v.routing.kind === "openrouter" && v.provider !== "openrouter") ||
+        (v.routing.kind === "bedrock" && v.provider !== "anthropic") ||
+        ((v.routing.kind === "boundless" || v.routing.kind === "youcom-inference") && v.provider !== "openai"))
+    )
       ctx.addIssue({ code: "custom", message: "Routing requires the matching provider and API authentication." });
-    if (v.routing && ["gateway", "local"].includes(v.routing.kind) && v.provider !== (v.routing.protocol === "messages" ? "anthropic" : "openai"))
+    if (v.routing && ["gateway", "local", "plugin"].includes(v.routing.kind) && v.provider !== (v.routing.protocol === "messages" ? "anthropic" : "openai"))
       ctx.addIssue({ code: "custom", message: "The provider must match the endpoint’s API format." });
-    if (v.routing?.auth === "none") {
+    if (v.routing?.auth === "none" || v.routing?.kind === "plugin") {
       if (v.apiKey || v.loginSessionId) ctx.addIssue({ code: "custom", message: "Provide only the selected authentication method." });
       return;
     }
@@ -300,8 +332,6 @@ export interface LocalAiLoginStatus {
 }
 export interface LocalAiLoginAttempt {
   sessionId: string;
-  /** Grok still uses terminal sign-in until it has an in-app login runner. */
-  command?: string;
   expiresAt: string;
 }
 

@@ -20,6 +20,7 @@ export function activityToastDetails(action: unknown, value: unknown): Record<st
   if (action === "issue.comment_added") {
     if (typeof details.commentId === "string") result.commentId = details.commentId.slice(0, 64);
     if (typeof details.bodySnippet === "string") result.bodySnippet = Array.from(details.bodySnippet).slice(0, 240).join("");
+    if (details.origin === "fast_response") result.origin = "fast_response";
   }
   if (action !== "issue.updated" && action !== "issue.comment_added") return result;
   const changes = record(details.changes);
@@ -36,7 +37,6 @@ export function activityToastDetails(action: unknown, value: unknown): Record<st
     const assigned = ["assigneeAgentId", "assigneeUserId"].some(key => typeof next(key) === "string");
     result.assignment = assigned ? "reassigned" : "unassigned";
   }
-  if (changed("title")) result.titleChanged = true;
   if (changed("description")) result.descriptionChanged = true;
   return result;
 }

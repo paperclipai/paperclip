@@ -111,22 +111,60 @@ it("leaves no unchanged OAuth handoff after failed admission or an API-key sessi
 });
 
 it("keeps the selected key while removing conflicting explicitly projected Google auth and runtime controls", () => {
-  const source = configuredEnvironmentProjection({
+  const projected = configuredEnvironmentProjection({
     GEMINI_API_KEY: "selected-key", GOOGLE_API_KEY: "other-key", GOOGLE_APPLICATION_CREDENTIALS: "/foreign/adc.json",
     GOOGLE_GENAI_USE_VERTEXAI: "true", GOOGLE_CLOUD_PROJECT: "foreign-project", GEMINI_HOME: "/foreign/home",
     AGY_LLM_GATEWAY_URL: "https://foreign.invalid", ANTIGRAVITY_HARNESS_PATH: "/foreign/helper",
     CLOUDSDK_CONFIG: "/foreign/cloud", AGY_ACP_FORCE_FILE_STORAGE: "0", TASK_INPUT: "retained",
   });
+  expect(projected.GEMINI_API_KEY).toBeUndefined();
+  expect(projected.GOOGLE_API_KEY).toBeUndefined();
+  const source = { ...projected, GEMINI_API_KEY: "selected-key" };
   const env = createSanitizedAcpxSpawnInput(source, "antigravity").env;
   expect(env.GEMINI_API_KEY).toBe("selected-key");
   expect(env.TASK_INPUT).toBe("retained");
   for (const name of Object.keys(source)) {
     if (/^(?:GOOGLE_|GEMINI_|AGY_|ANTIGRAVITY_|CLOUDSDK_)/.test(name) && name !== "GEMINI_API_KEY") expect(env[name]).toBeUndefined();
   }
-  expect(JSON.parse(env.PAPERCLIP_CONFIGURED_ENV_KEYS!)).toEqual(["GEMINI_API_KEY", "TASK_INPUT"]);
+  expect(JSON.parse(env.PAPERCLIP_CONFIGURED_ENV_KEYS!)).toEqual(["TASK_INPUT"]);
 });
 
 it("does not borrow an ambient Gemini key", () => {
   vi.stubEnv("GEMINI_API_KEY", "ambient-key");
   expect(createSanitizedAcpxSpawnInput(undefined, "antigravity").env.GEMINI_API_KEY).toBeUndefined();
+});
+
+it("refreshes the fenced native home on re-attach after OAuth rotation or switching to an API key", async () => {
+  const root = await home();
+  const acpDir = join(root, "antigravity-acp");
+  const cliToken = join(root, "antigravity-cli", "antigravity-oauth-token");
+
+  // Initial warm owner with OAuth token v1.
+  const first = await stageManagedAntigravityCredential({
+    agentHomeDirectory: root,
+    environment: { [ANTIGRAVITY_AUTH_ENV]: credential },
+  });
+  expect(await readFile(cliToken, "utf8")).toContain("fixture-refresh");
+  await first.close();
+  expect(await readFile(join(acpDir, "auth-refresh.json"), "utf8")).toBe(credential);
+  await expect(stat(cliToken)).rejects.toMatchObject({ code: "ENOENT" });
+
+  // Re-attach after credential rotation with OAuth token v2 refreshes the native home and clears stale refresh handoff.
+  const rotatedCredential = credential.replace("fixture-refresh", "rotated-refresh-v2");
+  const second = await stageManagedAntigravityCredential({
+    agentHomeDirectory: root,
+    environment: { [ANTIGRAVITY_AUTH_ENV]: rotatedCredential },
+  });
+  expect(await readFile(cliToken, "utf8")).toContain("rotated-refresh-v2");
+  await expect(stat(join(acpDir, "auth-refresh.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  await second.close();
+
+  // Re-attach after switching from OAuth to a Gemini API key removes all OAuth token files from the native home.
+  const third = await stageManagedAntigravityCredential({
+    agentHomeDirectory: root,
+    environment: { GEMINI_API_KEY: "rotated-gemini-key" },
+  });
+  await expect(stat(cliToken)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(stat(join(acpDir, "auth-refresh.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  await third.close();
 });

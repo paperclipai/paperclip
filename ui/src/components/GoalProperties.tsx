@@ -3,10 +3,9 @@ import { Link } from "@/lib/router";
 import { useQuery } from "@tanstack/react-query";
 import type { Goal } from "@paperclipai/shared";
 import { GOAL_STATUSES, GOAL_LEVELS } from "@paperclipai/shared";
-import { agentsApi } from "../api/agents";
-import { goalsApi } from "../api/goals";
 import { useCompany } from "../context/CompanyContext";
-import { queryKeys } from "../lib/queryKeys";
+import { companyAgentsQuery } from "../lib/company-agents-query";
+import { companyGoalsQuery } from "../lib/company-goals-query";
 import { StatusBadge } from "./StatusBadge";
 import { formatDate, cn, agentUrl } from "../lib/utils";
 import { Separator } from "@/components/ui/separator";
@@ -72,17 +71,16 @@ function PickerButton({
 
 export function GoalProperties({ goal, onUpdate }: GoalPropertiesProps) {
   const { selectedCompanyId } = useCompany();
+  const companyId = goal.companyId || selectedCompanyId;
 
   const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
+    ...companyAgentsQuery(companyId!),
+    enabled: !!companyId,
   });
 
   const { data: allGoals } = useQuery({
-    queryKey: queryKeys.goals.list(selectedCompanyId!),
-    queryFn: () => goalsApi.list(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
+    ...companyGoalsQuery(companyId!),
+    enabled: !!companyId,
   });
 
   const ownerAgent = goal.ownerAgentId

@@ -56,6 +56,15 @@ test('allows the refresh workflow to change the lockfile and its proof', () => {
   assert.equal(result.writer, 'refresh-bot');
 });
 
+test('admits the dedicated refresh app only on its same-repository branch', () => {
+  const input = { ...base, author: 'paperclip-lockfile-bot[bot]', headRef: 'chore/refresh-lockfile',
+    changedPaths: [...LOCKFILES, 'tests/runner-e2e/report-lock.json'] };
+  assert.equal(classifyPullRequest(input).writer, 'refresh-bot');
+  assert.equal(classifyPullRequest({ ...input, headRepo: 'someone/paperclip' }).allowed, false);
+  assert.equal(classifyPullRequest({ ...input, headRef: 'fix/other' }).allowed, false);
+  assert.equal(classifyPullRequest({ ...input, author: 'another-app[bot]' }).allowed, false);
+});
+
 test('allows a Dependabot lockfile that matches a verified Dependabot commit', () => {
   const result = classifyPullRequest({ ...base, author: 'dependabot[bot]', headRef: 'dependabot/npm_and_yarn/zod-4.6.6',
     changedPaths: ['package.json', 'pnpm-lock.yaml'], dependabotLockCommits: { 'pnpm-lock.yaml': 'abc123' } });

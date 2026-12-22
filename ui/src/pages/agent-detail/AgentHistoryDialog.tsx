@@ -21,6 +21,7 @@ import { useNavigate } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
 import { formatDate } from "@/lib/utils";
 import { syncAgentRouteAfterRename } from "./agent-route";
+import { agentDetailCompanyAgentsQueryOptions } from "./overview-queries";
 
 const KEY_LABELS: Record<string, string> = {
   name: "name",
@@ -44,24 +45,34 @@ export function revisionSummary(revision: Pick<AgentConfigRevision, "changedKeys
   return `Changed ${sentence}`;
 }
 
-function useRevisionAuthor(agent: AgentDetailRecord, companyId: string | undefined) {
-  const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(companyId ?? agent.companyId),
-    queryFn: () => agentsApi.list(companyId ?? agent.companyId),
-  });
-  const { data: directory } = useQuery({
+function useRevisionAuthor(agent: AgentDetailRecord, companyId: string | undefined, enabled: boolean) {
+  const agentsQuery = useQuery(
+    agentDetailCompanyAgentsQueryOptions({
+      companyId: companyId ?? agent.companyId,
+      enabled,
+    }),
+  );
+  const directoryQuery = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(agent.companyId),
     queryFn: () => accessApi.listUserDirectory(agent.companyId),
+    enabled,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   return (revision: AgentConfigRevision) => {
     if (revision.createdByAgentId) {
-      return agents?.find((candidate) => candidate.id === revision.createdByAgentId)?.name ?? "An agent";
+      const matchedAgent = agentsQuery.data?.find((candidate) => candidate.id === revision.createdByAgentId);
+      if (matchedAgent) return matchedAgent.name;
+      return agentsQuery.isPending ? "Loading…" : "An agent";
     }
-    if (revision.createdByUserId && revision.createdByUserId !== "local-board") {
-      const entry = directory?.users.find((candidate) => candidate.principalId === revision.createdByUserId);
-      return entry?.user?.name?.trim() || entry?.user?.email || "Former member";
+    if (revision.createdByUserId) {
+      const entry = directoryQuery.data?.users.find((candidate) => candidate.principalId === revision.createdByUserId);
+      const label = entry?.user?.name?.trim() || entry?.user?.email;
+      if (label) return label;
+      if (revision.createdByUserId === "local-board") return "Local user";
+      return directoryQuery.isPending ? "Loading…" : "Former member";
     }
-    return "Board";
+    return "Unknown";
   };
 }
 
@@ -79,7 +90,7 @@ export function AgentHistoryDialog({
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [pending, setPending] = useState<AgentConfigRevision | null>(null);
-  const authorOf = useRevisionAuthor(agent, companyId);
+  const authorOf = useRevisionAuthor(agent, companyId, open);
   const { data: revisions, isLoading, error } = useQuery({
     queryKey: queryKeys.agents.configRevisions(agent.id),
     queryFn: () => agentsApi.listConfigRevisions(agent.id, companyId),

@@ -1,6 +1,6 @@
-import { addCents, normalizeCents, usdToUnits, unitsToCents } from "@paperclipai/shared";
-import { and, eq, gte, inArray, lt, or, sql, type SQL } from "drizzle-orm";
-import { budgetPolicies, budgetReservations, browserUseRuns, browserUseSessions, costEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { addCents, normalizeCents, usdToUnits, unitsToCents, type BudgetAttemptBreakdown } from "@paperclipai/shared";
+import { and, eq, gte, inArray, lt, ne, or, sql, type SQL } from "drizzle-orm";
+import { budgetPolicies, budgetReservations, budgetRunAttempts, browserUseRuns, browserUseSessions, costEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { withBudgetSpan } from "./budget-tracing.js";
 
 export interface BudgetExposure {
@@ -11,6 +11,8 @@ export interface BudgetExposure {
   unpricedEventCount: number;
   /** Unconfirmed POSTs or unfinished uncapped browser work, separate from ledger data quality. */
   unknownBrowserRunCount: number;
+  attemptBreakdown?: BudgetAttemptBreakdown;
+  oldestAttemptExpiresAt?: Date | null;
 }
 
 export type SpendPolicy = Pick<typeof budgetPolicies.$inferSelect, "companyId" | "scopeType" | "scopeId" | "windowKind" | "metric">;
@@ -21,7 +23,24 @@ export type ObservedSpend = BudgetExposure & {
   pendingRunCount: number;
 };
 
+const ROLLING_WINDOW_MS: Record<string, number> = {
+  rolling_24h: 24 * 60 * 60 * 1000,
+  rolling_72h: 72 * 60 * 60 * 1000,
+  rolling_7d: 7 * 24 * 60 * 60 * 1000,
+};
+
+export function rollingWindowDurationMs(kind: string): number | null {
+  return ROLLING_WINDOW_MS[kind] ?? null;
+}
+
 export function budgetWindow(kind: string, now = new Date()) {
+  const rollingMs = rollingWindowDurationMs(kind);
+  if (rollingMs !== null) {
+    return {
+      start: new Date(now.getTime() - rollingMs),
+      end: new Date(now.getTime()),
+    };
+  }
   return kind === "lifetime" ? { start: new Date(0), end: new Date(Date.UTC(9999, 0, 1)) }
     : { start: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)), end: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)) };
 }
@@ -72,18 +91,25 @@ const liveCost = sql`case when ${heartbeatRuns.costAccountedAt} is null and ${he
 
 /** Batched ledger, held-operation and unfinished-run aggregates. Never scans
  * agents or receipt history; each policy retains its own scope and window. */
-async function readObservedSpends(db: Db, policies: SpendPolicy[], now: Date): Promise<ObservedSpend[]> {
+async function readObservedSpends(
+  db: Db,
+  policies: SpendPolicy[],
+  now: Date,
+  options: { excludeRunId?: string | null } = {},
+): Promise<ObservedSpend[]> {
   const windows = policies.map(policy => budgetWindow(policy.windowKind, now));
   const billable = policies.map((policy, index) => ({ policy, index })).filter(({ policy }) => policy.metric === "billed_cents");
+  const runCapPolicies = policies.map((policy, index) => ({ policy, index })).filter(({ policy }) => policy.metric === "attempted_runs");
   const ledgerColumns: Record<string, SQL> = {}, heldColumns: Record<string, SQL> = {}, runColumns: Record<string, SQL> = {}, browserColumns: Record<string, SQL> = {};
   const ledgerPredicates: SQL[] = [], heldPredicates: SQL[] = [], runPredicates: SQL[] = [], browserPredicates: SQL[] = [];
   for (const { policy, index } of billable) {
     const { start, end } = windows[index];
+    const hasTimeBounds = policy.windowKind !== "lifetime";
     const ledger = and(eq(costEvents.companyId, policy.companyId),
       policy.scopeType === "agent" ? eq(costEvents.agentId, policy.scopeId) : undefined,
       policy.scopeType === "project" ? eq(costEvents.projectId, policy.scopeId) : undefined,
-      policy.windowKind === "calendar_month_utc" ? and(gte(costEvents.occurredAt, start), lt(costEvents.occurredAt, end)) : undefined)!;
-    const held = and(eq(budgetReservations.companyId, policy.companyId), eq(budgetReservations.state, "held"),
+      hasTimeBounds ? and(gte(costEvents.occurredAt, start), lt(costEvents.occurredAt, end)) : undefined)!;
+    const held = and(eq(budgetReservations.companyId, policy.companyId), sql`${budgetReservations.state} = 'held'`,
       policy.scopeType === "agent" ? eq(budgetReservations.agentId, policy.scopeId) : undefined,
       policy.scopeType === "project" ? eq(budgetReservations.projectId, policy.scopeId) : undefined)!;
     // Hosted browser work is a separate paid operation from its parent run.
@@ -95,7 +121,9 @@ async function readObservedSpends(db: Db, policies: SpendPolicy[], now: Date): P
     // unfinished work remains unknown until a terminal receipt is accounted.
     const legacyBrowserPending = sql`not ${hasBrowserHold} and ${browserUseRuns.eventsDrained} = 0
       and (${browserUseRuns.providerRunId} is not null or ${browserUseRuns.status} in ('creating', 'unknown', 'queued', 'dispatching', 'running'))`;
+    const browserIndexPredicate = sql`((coalesce(jsonb_typeof(${browserUseRuns.result}->'paperclipBudgetHold') = 'object', false) AND (${browserUseRuns.result}->'paperclipBudgetHold'->>'state') = 'held') OR (${browserUseRuns.eventsDrained} = 0 AND (${browserUseRuns.providerRunId} IS NOT NULL OR ${browserUseRuns.status} IN ('creating', 'unknown', 'queued', 'dispatching', 'running'))))`;
     const browser = and(eq(browserUseRuns.companyId, policy.companyId), eq(browserUseSessions.companyId, policy.companyId),
+      browserIndexPredicate,
       sql`((${hasBrowserHold} and ${browserHold}->>'state' = 'held') or (${legacyBrowserPending}))`,
       policy.scopeType === "agent" ? eq(browserUseSessions.agentId, policy.scopeId) : undefined,
       policy.scopeType === "project" ? sql`case when ${hasBrowserHold} then ${browserHold}->>'projectId'
@@ -115,8 +143,8 @@ async function readObservedSpends(db: Db, policies: SpendPolicy[], now: Date): P
     const inWindow = policy.windowKind === "calendar_month_utc"
       ? sql`coalesce(${heartbeatRuns.finishedAt}, ${now.toISOString()}::timestamptz) >= ${start.toISOString()}::timestamptz
         and coalesce(${heartbeatRuns.finishedAt}, ${now.toISOString()}::timestamptz) < ${end.toISOString()}::timestamptz` : sql`true`;
-    const lateReceiptDebt = sql`coalesce(${usage}->>'accountingLateReceiptPending', 'false') = 'true'`;
-    const run = and(eq(heartbeatRuns.companyId, policy.companyId), or(eq(heartbeatRuns.costAccountingPending, true), lateReceiptDebt),
+    const lateReceiptDebt = sql`(${usage}->>'accountingLateReceiptPending') = 'true'`;
+    const run = and(eq(heartbeatRuns.companyId, policy.companyId), or(sql`${heartbeatRuns.costAccountingPending} = true`, lateReceiptDebt),
       policy.scopeType === "agent" ? eq(heartbeatRuns.agentId, policy.scopeId) : undefined,
       policy.scopeType === "project" ? sql`${usage}->'ledgerScope'->>'projectId' = ${policy.scopeId}` : undefined)!;
     const terminal = and(run, inArray(heartbeatRuns.status, ["succeeded", "failed", "timed_out", "cancelled", "interrupted"]), or(inWindow, lateReceiptDebt))!;
@@ -186,7 +214,71 @@ async function readObservedSpends(db: Db, policies: SpendPolicy[], now: Date): P
         cross join (${runsQuery}) runs cross join (${browserQuery}) browser`);
     ({ ledger, held, runs, browser } = row);
   }
-  return policies.map((_, index) => {
+  let attempts: Record<string, string | null> = {};
+  if (runCapPolicies.length) {
+    const attemptColumns: Record<string, SQL> = {};
+    const attemptPredicates: SQL[] = [];
+    for (const { policy, index } of runCapPolicies) {
+      const { start, end } = windows[index];
+      const hasTimeBounds = policy.windowKind !== "lifetime";
+      const predicate = and(
+        eq(budgetRunAttempts.companyId, policy.companyId),
+        ne(budgetRunAttempts.outcome, "blocked"),
+        options.excludeRunId
+          ? sql`(${budgetRunAttempts.heartbeatRunId} is null or ${budgetRunAttempts.heartbeatRunId} <> ${options.excludeRunId}::uuid)`
+          : undefined,
+        policy.scopeType === "agent" ? eq(budgetRunAttempts.agentId, policy.scopeId) : undefined,
+        policy.scopeType === "project" ? eq(budgetRunAttempts.projectId, policy.scopeId) : undefined,
+        hasTimeBounds
+          ? and(gte(budgetRunAttempts.attemptedAt, start), sql`${budgetRunAttempts.attemptedAt} <= ${end.toISOString()}::timestamptz`)
+          : undefined,
+      )!;
+      attemptPredicates.push(predicate);
+      attemptColumns[`count${index}`] = sql`count(*) filter (where ${predicate})::int`;
+      attemptColumns[`manual${index}`] = sql`count(*) filter (where ${predicate} and ${budgetRunAttempts.outcome} <> 'pre_lease_failed' and ${budgetRunAttempts.triggerKind} = 'manual')::int`;
+      attemptColumns[`scheduled${index}`] = sql`count(*) filter (where ${predicate} and ${budgetRunAttempts.outcome} <> 'pre_lease_failed' and ${budgetRunAttempts.triggerKind} = 'scheduled')::int`;
+      attemptColumns[`delegated${index}`] = sql`count(*) filter (where ${predicate} and ${budgetRunAttempts.outcome} <> 'pre_lease_failed' and ${budgetRunAttempts.triggerKind} = 'delegated')::int`;
+      attemptColumns[`webhook${index}`] = sql`count(*) filter (where ${predicate} and ${budgetRunAttempts.outcome} <> 'pre_lease_failed' and ${budgetRunAttempts.triggerKind} = 'webhook')::int`;
+      attemptColumns[`retried${index}`] = sql`count(*) filter (where ${predicate} and ${budgetRunAttempts.outcome} <> 'pre_lease_failed' and ${budgetRunAttempts.triggerKind} = 'retried')::int`;
+      attemptColumns[`preLeaseFailed${index}`] = sql`count(*) filter (where ${predicate} and (${budgetRunAttempts.outcome} = 'pre_lease_failed' or ${budgetRunAttempts.triggerKind} = 'pre_lease_failed'))::int`;
+      attemptColumns[`oldest${index}`] = sql`min(${budgetRunAttempts.attemptedAt}) filter (where ${predicate})`;
+    }
+    const attemptQuery = db.select(columns(attemptColumns)).from(budgetRunAttempts).where(or(...attemptPredicates));
+    const [attemptRow] = await db.execute<{ attempts: Record<string, string | null> }>(sql`
+      select row_to_json(attempts) as attempts from (${attemptQuery}) attempts`);
+    attempts = attemptRow?.attempts ?? {};
+  }
+  return policies.map((policy, index) => {
+    if (policy.metric === "attempted_runs") {
+      const count = Number(attempts[`count${index}`] ?? 0);
+      const totalExact = normalizeCents(String(count));
+      const oldestRaw = attempts[`oldest${index}`];
+      const rollingMs = rollingWindowDurationMs(policy.windowKind);
+      const oldestAttemptExpiresAt =
+        oldestRaw && rollingMs !== null ? new Date(new Date(oldestRaw).getTime() + rollingMs) : null;
+      return {
+        windowStart: windows[index].start,
+        windowEnd: windows[index].end,
+        ledgerCents: totalExact,
+        liveObservedCents: "0.0000000",
+        effectiveHeldCents: "0.0000000",
+        total: count,
+        totalExact,
+        pendingRunCount: 0,
+        pendingTerminalRunCount: 0,
+        unpricedEventCount: 0,
+        unknownBrowserRunCount: 0,
+        attemptBreakdown: {
+          manual: Number(attempts[`manual${index}`] ?? 0),
+          scheduled: Number(attempts[`scheduled${index}`] ?? 0),
+          delegated: Number(attempts[`delegated${index}`] ?? 0),
+          webhook: Number(attempts[`webhook${index}`] ?? 0),
+          retried: Number(attempts[`retried${index}`] ?? 0),
+          preLeaseFailed: Number(attempts[`preLeaseFailed${index}`] ?? 0),
+        },
+        oldestAttemptExpiresAt,
+      };
+    }
     const ledgerCents = normalizeCents(String(ledger[`total${index}`] ?? 0));
     const liveObservedCents = normalizeCents(String(runs[`live${index}`] ?? 0));
     const totalExact = addCents(ledgerCents, liveObservedCents);
@@ -202,14 +294,21 @@ export async function computeObservedSpend(db: Db, policy: SpendPolicy, now = ne
   return (await computeObservedSpends(db, [policy], now))[0];
 }
 
-export function computeObservedSpends(db: Db, policies: SpendPolicy[], now = new Date()): Promise<ObservedSpend[]> {
+export function computeObservedSpends(
+  db: Db,
+  policies: SpendPolicy[],
+  now = new Date(),
+  maxPoliciesPerStatement = 128,
+  options: { excludeRunId?: string | null } = {},
+): Promise<ObservedSpend[]> {
   return withBudgetSpan("budget.exposure.evaluate", async () => {
     // Each policy contributes several aggregate columns. Bound statement width
     // below PostgreSQL's target-list limit. Multi-scope evaluators/reports own
     // a repeatable-read transaction; individual admission batches fit one SQL.
+    const batchSize = Math.min(128, Math.max(1, Math.floor(maxPoliciesPerStatement) || 1));
     const result: ObservedSpend[] = [];
-    for (let offset = 0; offset < policies.length; offset += 128)
-      result.push(...await readObservedSpends(db, policies.slice(offset, offset + 128), now));
+    for (let offset = 0; offset < policies.length; offset += batchSize)
+      result.push(...await readObservedSpends(db, policies.slice(offset, offset + batchSize), now, options));
     return result;
   }, { "budget.policy_count": policies.length });
 }

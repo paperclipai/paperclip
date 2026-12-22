@@ -83,3 +83,19 @@ it("can follow the whole page while measuring gaze from the character and cleani
   player.destroy();
   expect(remove.mock.calls.some(([event]) => event === "pointermove")).toBe(true);
 });
+
+it("blends from the displayed pose and can reverse a sleep transition mid-frame", () => {
+  const player = create();
+  intersect([{ isIntersecting: true }]);
+  const pose = () => renderer.render.mock.calls.at(-1)![1].pose;
+  const awake = pose();
+  player.setAnimation("sleepy", 0.16);
+  expect(pose()).toEqual(awake);
+  const [id, frame] = [...frames][0];
+  frames.delete(id);
+  frame(performance.now() + 80);
+  const midway = pose();
+  expect(midway).not.toEqual(awake);
+  player.setAnimation("idle", 0.16);
+  expect(pose()).toEqual(midway);
+});

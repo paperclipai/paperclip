@@ -1,20 +1,23 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, Loader2 } from "lucide-react";
 import type { Agent, AttentionItem } from "@paperclipai/shared";
 import { approvalsApi } from "@/api/approvals";
 import { issuesApi } from "@/api/issues";
 import { buildDocumentAnnotationHash, parseDocumentAnnotationHash, type DocumentAnnotationHashTarget } from "@/lib/document-annotation-hash";
+import { interactionReadinessRefetchInterval, isInteractionPreparingApproval, isIssueThreadInteraction } from "@/lib/issue-thread-interactions";
 import { AttentionForOtherGate } from "@/components/AttentionCloseMenu";
 import { queryKeys } from "@/lib/queryKeys";
 import { attentionDetailImages, attentionImageUrl, isInlineResolvable } from "@/lib/attention";
-import { AttentionInteractionResolver } from "@/components/AttentionInteractionResolver";
+import { AttentionInteractionResolver, pickFreshestInteraction } from "@/components/AttentionInteractionResolver";
 import { ApprovalPayloadRenderer } from "@/components/ApprovalPayload";
 import { ApprovalResolver } from "@/components/AttentionQueueRow";
 import { Button } from "@/components/ui/button";
 import { useQueryView } from "@/components/QueryView";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { isImageFilename } from "@/components/task-chat/task-chat-attachments";
+import { NeedsYouAnchor } from "./NeedsYouCardKit";
 
 /** The document a card asks you to review, when it has one (a plan approval today). */
 export function attentionReviewDocumentKey(item: AttentionItem): string | null {
@@ -37,7 +40,32 @@ export type NeedsYouArtifact =
 export function needsYouArtifact(item: AttentionItem): NeedsYouArtifact | null {
   const issueId = item.relatedIssue?.id ?? (typeof item.subject.metadata?.issueId === "string" ? item.subject.metadata.issueId : null);
   const key = attentionReviewDocumentKey(item);
-  if (key && issueId) return { kind: "document", key, issueId, requestIssueId: issueId };
+  if (key && issueId) {
+    const interaction = item.interaction && item.interaction.id === item.subject.id && isIssueThreadInteraction(item.interaction)
+      ? item.interaction
+      : null;
+    const target = interaction?.kind === "request_confirmation" && interaction.payload.target?.type === "issue_document"
+      ? interaction.payload.target
+      : null;
+    if (target) {
+      return {
+        kind: "document",
+        key: target.key,
+        issueId: target.issueId ?? issueId,
+        requestIssueId: issueId,
+        documentTarget: {
+          documentKey: target.key,
+          revisionId: target.revisionId,
+          interactionId: interaction!.id,
+          documentIssueId: target.issueId ?? issueId,
+          threadId: null,
+          commentId: null,
+          viewer: null,
+        },
+      };
+    }
+    return { kind: "document", key, issueId, requestIssueId: issueId };
+  }
   if (item.sourceKind === "approval") return { kind: "approval" };
   if (attentionDetailImages(item).length > 0) return { kind: "images" };
   return null;
@@ -90,7 +118,7 @@ export interface CoordinatorReviewPanelProps {
   agentMap: Map<string, Agent>;
   currentUserId: string | null | undefined;
   userLabelMap?: ReadonlyMap<string, string>;
-  onOpenTask: (href: string) => void;
+  onOpenTask?: (href: string) => void;
   onResolved: () => void;
 }
 
@@ -103,19 +131,34 @@ export interface CoordinatorReviewPanelProps {
 export function CoordinatorReviewPanel(props: CoordinatorReviewPanelProps) {
   const { artifact, item } = props;
   const requestIssueId = artifact.kind === "document" ? artifact.requestIssueId : undefined;
+  const hydratedInteraction = item.interaction && item.interaction.id === item.subject.id && isIssueThreadInteraction(item.interaction)
+    ? item.interaction
+    : null;
+  const hydratedReceivedAt = useMemo(
+    () => (hydratedInteraction ? Date.now() : 0),
+    [hydratedInteraction],
+  );
   const request = useQuery({
     queryKey: queryKeys.issues.interactions(requestIssueId ?? ""),
     queryFn: () => issuesApi.listInteractions(requestIssueId!),
-    enabled: Boolean(requestIssueId),
+    enabled: Boolean(requestIssueId) && (!hydratedInteraction || isInteractionPreparingApproval(hydratedInteraction)),
+    refetchInterval: (query) =>
+      interactionReadinessRefetchInterval(
+        query.state.data ?? (hydratedInteraction ? [hydratedInteraction] : undefined),
+      ),
   });
   const requestView = useQueryView(request);
   if (!requestIssueId) return <CoordinatorReviewPanelContent {...props} />;
-  if (requestView.kind === "loading" || requestView.kind === "reconnecting") {
+  const interaction = pickFreshestInteraction(
+    request.data?.find(entry => entry.id === item.subject.id),
+    hydratedInteraction,
+    { cachedUpdatedAt: request.dataUpdatedAt, hydratedReceivedAt },
+  );
+  if (!interaction && (requestView.kind === "loading" || requestView.kind === "reconnecting")) {
     return <p role="status" className="text-sm text-muted-foreground">Loading the requested document…</p>;
   }
-  const interaction = request.data?.find(entry => entry.id === item.subject.id);
   const target = interaction?.kind === "request_confirmation" ? interaction.payload.target : null;
-  if (requestView.kind === "error" || !target || target.type !== "issue_document") {
+  if ((!interaction && requestView.kind === "error") || !target || target.type !== "issue_document") {
     return <div role="alert" className="space-y-2 text-sm"><p>The requested document could not be loaded.</p><Button variant="outline" onClick={() => void request.refetch()}>Retry</Button></div>;
   }
   const resolved: NeedsYouArtifact = { kind: "document", key: target.key, issueId: target.issueId ?? requestIssueId, requestIssueId,
@@ -152,14 +195,14 @@ function CoordinatorReviewPanelContent({ companyId, item, artifact, agentMap, cu
     </div>
     {exactHref ? artifact.kind === "attachment" ? <a href={exactHref} target="_blank" rel="noreferrer" className="flex max-w-full items-center gap-2 text-left text-sm text-muted-foreground hover:text-foreground">
       <span className="shrink-0">Open file</span><ArrowUpRight className="size-4 shrink-0" />
-    </a> : <button type="button" onClick={() => onOpenTask(exactHref)} className="flex max-w-full items-center gap-2 text-left text-sm text-muted-foreground hover:text-foreground">
+    </a> : <NeedsYouAnchor href={exactHref} onPlainClick={onOpenTask ? (event) => { event.preventDefault(); onOpenTask(exactHref); } : undefined} className="flex max-w-full items-center gap-2 text-left text-sm text-muted-foreground hover:text-foreground">
       <span className="shrink-0">{`Open in ${artifact.kind === "approval" && !task ? "approvals" : artifact.kind === "document" && !ownDocument ? artifact.issueId : task?.identifier ?? "task"}`}</span><ArrowUpRight className="size-4 shrink-0" />
-    </button> : null}
+    </NeedsYouAnchor> : null}
     {/* The card's own actions, pinned to the bottom of the artifact. */}
     {/* Only the buttons the card itself offers (UX1). */}
     {sharedInteractionActions || (item.sourceKind === "approval" && isInlineResolvable(item)) ? <div className="coordinator-review-actions sticky bottom-0 -mx-4 border-t border-border bg-card px-4 py-3">
       <AttentionForOtherGate key={`${item.id}:${item.audience?.userId}`} item={item} currentUserId={currentUserId} userLabelMap={userLabelMap}>
-      {sharedInteractionActions ? <AttentionInteractionResolver presentation="coordinator-decision" companyId={companyId} issueId={interactionIssueId!} interactionId={item.subject.id} shareReviseDraft
+      {sharedInteractionActions ? <AttentionInteractionResolver presentation="coordinator-decision" companyId={companyId} issueId={interactionIssueId!} interactionId={item.subject.id} initialInteraction={item.interaction} shareReviseDraft
         agentMap={agentMap} currentUserId={currentUserId} userLabelMap={userLabelMap}
         onResolved={resolved => { if (resolved && resolved.status !== "pending") onResolved(); }} />
         : <ApprovalResolver item={item} companyId={companyId} toggle={null} presentation="panel" shareDraft onResolved={onResolved} />}
@@ -196,10 +239,11 @@ const attachmentUrl = (assetId: string) => `/api/attachments/${encodeURIComponen
 
 function AttachmentArtifact({ assetId, name }: { assetId: string; name: string }) {
   const [previewFailed, setPreviewFailed] = useState(false);
+  const rawUrl = attachmentUrl(assetId);
   return <>
     <h2 className="mb-4 text-lg font-medium">{name}</h2>
     {previewFailed ? <p className="text-sm text-muted-foreground">This file cannot be previewed. Open the original file below.</p>
-      : <img src={attachmentUrl(assetId)} alt={name} onError={() => setPreviewFailed(true)} className="w-full rounded-md border border-border bg-muted object-contain" />}
+      : <img src={withArtifactThumbnailSize(rawUrl, 512) ?? rawUrl} alt={name} loading="lazy" decoding="async" onError={() => setPreviewFailed(true)} className="w-full rounded-md border border-border bg-muted object-contain" />}
   </>;
 }
 
@@ -208,8 +252,11 @@ function ImagesArtifact({ item }: { item: AttentionItem }) {
   return <>
     <h2 className="mb-4 text-lg font-medium">Attachments</h2>
     <div className="space-y-3">
-      {images.map((image, index) => <img key={`${image.assetId}-${index}`} src={attentionImageUrl(image.assetId)} alt={image.alt ?? ""} loading="lazy"
-        className="w-full rounded-md border border-border bg-muted object-contain" />)}
+      {images.map((image, index) => {
+        const rawUrl = attentionImageUrl(image.assetId);
+        return <img key={`${image.assetId}-${index}`} src={withArtifactThumbnailSize(rawUrl, 512) ?? rawUrl} alt={image.alt ?? ""} loading="lazy" decoding="async"
+          className="w-full rounded-md border border-border bg-muted object-contain" />;
+      })}
     </div>
   </>;
 }

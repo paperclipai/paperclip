@@ -1,4 +1,7 @@
 import { looksLikeCredentialToken } from "@paperclipai/shared";
+import { stripSecretBearingUrlParts } from "../credential-names.js";
+
+export { stripSecretBearingUrlParts };
 
 // Redaction for HTTP log payloads.
 //
@@ -52,6 +55,11 @@ const SENSITIVE_KEYS = new Set<string>([
   "secret",
   "client_secret",
   "clientsecret",
+  "oauthclientsecret",
+  "oauth_client_secret",
+  "x-api-key",
+  "x-auth-token",
+  "x-access-token",
   "access_token",
   "accesstoken",
   "refresh_token",
@@ -133,32 +141,16 @@ const URLISH_KEYS = new Set<string>([
 ]);
 
 function isSensitiveKey(key: string): boolean {
-  return SENSITIVE_KEYS.has(key.toLowerCase());
+  const lowered = key.toLowerCase();
+  if (SENSITIVE_KEYS.has(lowered)) return true;
+  if (!lowered.includes(".")) return false;
+  const segments = lowered.split(".");
+  if (segments[0] === "headers" && segments.length > 1) return true;
+  return segments.some((segment) => SENSITIVE_KEYS.has(segment));
 }
 
 function isUrlishKey(key: string): boolean {
   return URLISH_KEYS.has(key.toLowerCase());
-}
-
-export function stripSecretBearingUrlParts(value: string): string {
-  const suffixStart = value.search(/[?#]/);
-  const withoutQueryOrFragment =
-    (suffixStart === -1 ? value : value.slice(0, suffixStart)).replace(
-      /(^|^[a-z][a-z\d+.-]*:\/\/[^/]*)(\/(?:(?:api\/)?invites\/(?![^/]+\/revoke(?:\/|$))|invite\/))[^/]+/i,
-      "$1$2[REDACTED]",
-    );
-
-  try {
-    const url = new URL(withoutQueryOrFragment);
-    if (!url.username && !url.password) return withoutQueryOrFragment;
-    url.username = "";
-    url.password = "";
-    return url.toString();
-  } catch {
-    // Request URLs are normally origin-form paths rather than absolute URLs.
-    // They still need the same query/fragment policy as URL-valued payloads.
-    return withoutQueryOrFragment;
-  }
 }
 
 function isCredentialShapedKey(key: string): boolean {

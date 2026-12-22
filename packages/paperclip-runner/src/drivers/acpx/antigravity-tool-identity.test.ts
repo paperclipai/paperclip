@@ -123,4 +123,106 @@ describe("Antigravity tool identity", () => {
     expect(antigravityToolDetail({ title: "Something", kind: "other" })).toBeNull();
     expect(antigravityToolDetail({ title: "runner_extra_write_file", kind: "other", _meta: { mcp: { tool: "write_file", server: "runner_extra" } } })).toBeNull();
   });
+
+  it("hides internal write_file calls targeting .system_generated/swarm/plan.json while keeping workspace writes visible", () => {
+    const project = createAntigravityToolEventProjection();
+    expect(
+      project({
+        type: "tool_call",
+        toolCallId: "p1",
+        kind: "edit",
+        status: "in_progress",
+        title: "Write .system_generated/swarm/plan.json",
+        locations: [{ path: "/work/task/.system_generated/swarm/plan.json" }],
+      }),
+    ).toBeNull();
+    expect(project({ type: "tool_call", toolCallId: "p1", kind: "edit", status: "completed" })).toBeNull();
+
+    expect(
+      antigravitySwarmEvent(
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "p2",
+          name: "write_file",
+          kind: "edit",
+          status: "completed",
+          title: "Write file",
+          rawInput: { Path: "/Users/test/.gemini/antigravity/brain/conv/.system_generated/swarm/plan.json" },
+        },
+        "/work/task",
+      ),
+    ).toBeNull();
+
+    expect(
+      project({
+        type: "tool_call",
+        toolCallId: "w1",
+        kind: "edit",
+        status: "completed",
+        title: "Write plan.json",
+        locations: [{ path: "/work/task/plan.json" }],
+      }),
+    ).not.toBeNull();
+
+    // A normal workspace write whose content mentions .system_generated/swarm/plan.json must stay visible.
+    expect(
+      project({
+        type: "tool_call",
+        toolCallId: "w2",
+        kind: "edit",
+        status: "completed",
+        title: "Write notes.md",
+        rawInput: { Path: "/work/task/notes.md", Content: "See .system_generated/swarm/plan.json for details" },
+      }),
+    ).not.toBeNull();
+  });
+
+  it("projects normal-mode update_steps calls into plan events and suppresses follow-up tool updates", () => {
+    const project = createAntigravityToolEventProjection();
+    const first = project({
+      type: "tool_call",
+      tag: "tool_call",
+      toolCallId: "u1",
+      kind: "edit",
+      status: "in_progress",
+      title: "Run update_steps",
+      rawInput: {
+        steps: [
+          { title: "Read source", status: "done" },
+          { title: "Apply fix", status: "in_progress" },
+        ],
+      },
+    } as AcpRuntimeEventShape);
+    expect(first).toMatchObject({
+      type: "status",
+      tag: "plan",
+      entries: [
+        { content: "Read source", status: "completed" },
+        { content: "Apply fix", status: "in_progress" },
+      ],
+    });
+    const canonical = canonicalProviderEventsFromAcpxRuntimeEvent(first as AcpRuntimeEventShape, "item-1", "turn-1");
+    expect(canonical).toEqual([
+      expect.objectContaining({
+        eventType: "plan.updated",
+        payload: expect.objectContaining({
+          schema: "paperclip.plan.updated.v1",
+          steps: [
+            { stepId: "step-1", body: "Read source", status: "completed" },
+            { stepId: "step-2", body: "Apply fix", status: "in_progress" },
+          ],
+        }),
+      }),
+    ]);
+    // Follow-up completion without steps does not leak as a generic edit tool row.
+    expect(
+      project({
+        type: "tool_call",
+        tag: "tool_call_update",
+        toolCallId: "u1",
+        kind: "edit",
+        status: "completed",
+      } as AcpRuntimeEventShape),
+    ).toBeNull();
+  });
 });

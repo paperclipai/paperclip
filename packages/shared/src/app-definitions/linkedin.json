@@ -1,0 +1,92 @@
+{
+  "schemaVersion": 1,
+  "slug": "linkedin",
+  "name": "LinkedIn",
+  "description": "Verify your LinkedIn profile and publish or delete personal LinkedIn posts with explicit governance.",
+  "categories": [
+    "communication"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/linkedin.svg"
+  },
+  "urlPatterns": [
+    "https://www.linkedin.com/*",
+    "https://api.linkedin.com/*"
+  ],
+  "docsUrl": "https://learn.microsoft.com/en-us/linkedin/consumer/integrations/self-serve/share-on-linkedin",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "managed",
+      "label": "Sign in with LinkedIn",
+      "transport": "rest_api",
+      "auth": "oauth",
+      "ownershipModes": [
+        "platform_shared"
+      ],
+      "oauthStrategy": "paperclip_cloud_connector",
+      "connectorProfile": "linkedin.share",
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Connect your personal LinkedIn account with Paperclip's managed LinkedIn app.",
+      "defaults": {
+        "serverUrl": "https://api.linkedin.com",
+        "scopesHint": [
+          "openid",
+          "profile",
+          "email",
+          "w_member_social"
+        ]
+      },
+      "guidanceMd": "Sign in to LinkedIn to verify your profile and allow agents to publish or delete personal posts under your account. Standard self-serve LinkedIn tokens expire every 60 days and require reconnecting. Company Page management, post reading, and DMs are not included in v1.",
+      "warnings": [
+        "LinkedIn posts are public external broadcasts under your personal profile. Keep publish and delete actions governed.",
+        "Standard self-serve LinkedIn OAuth access tokens expire after 60 days without a refresh token; reconnect when expired."
+      ],
+      "consoleLinks": {
+        "docs": "https://learn.microsoft.com/en-us/linkedin/consumer/integrations/self-serve/share-on-linkedin"
+      },
+      "riskTier": "S4"
+    },
+    {
+      "key": "oauth-own-app",
+      "label": "Use your own OAuth app",
+      "transport": "rest_api",
+      "auth": "oauth",
+      "ownershipModes": [
+        "customer"
+      ],
+      "oauthClientSecretRequired": true,
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Register your own LinkedIn Developer App with Sign In with LinkedIn (OIDC) and Share on LinkedIn enabled, then enter its client ID and secret.",
+      "defaults": {
+        "serverUrl": "https://api.linkedin.com",
+        "authorizationEndpoint": "https://www.linkedin.com/oauth/v2/authorization",
+        "tokenEndpoint": "https://www.linkedin.com/oauth/v2/accessToken",
+        "scopesHint": [
+          "openid",
+          "profile",
+          "email",
+          "w_member_social"
+        ]
+      },
+      "guidanceMd": "Create an app in the LinkedIn Developer Portal, enable the 'Sign In with LinkedIn using OpenID Connect' and 'Share on LinkedIn' products, and register Paperclip's exact callback URL under Auth → OAuth 2.0 settings.",
+      "warnings": [
+        "LinkedIn posts are public external broadcasts under your personal profile. Keep publish and delete actions governed.",
+        "Standard self-serve LinkedIn OAuth access tokens expire after 60 days without a refresh token; reconnect when expired."
+      ],
+      "consoleLinks": {
+        "register": "https://www.linkedin.com/developers/apps",
+        "docs": "https://learn.microsoft.com/en-us/linkedin/consumer/integrations/self-serve/share-on-linkedin"
+      },
+      "riskTier": "S4"
+    }
+  ]
+}

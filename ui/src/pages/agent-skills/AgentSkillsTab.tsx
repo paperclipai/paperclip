@@ -1,13 +1,16 @@
+import { ToolbarSearch } from "@/components/ToolbarSearch";
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, CheckCircle2, ChevronDown, Loader2, Search, Store, X } from "lucide-react";
 import type { Agent, AgentDesiredSkillEntry } from "@paperclipai/shared";
 import { agentsApi } from "../../api/agents";
-import { describeError } from "../../api/errors";
-import { companySkillsApi } from "../../api/companySkills";
-import { instanceSettingsApi } from "../../api/instanceSettings";
+import { describeError, errorCodes } from "../../api/errors";
+import { experimentalSettingsQueryOptions } from "../records/records-queries";
 import { queryKeys } from "../../lib/queryKeys";
+import { usePageContentReady } from "../../hooks/usePageContentReady";
+import { resolveSkillsTabPageContentReady } from "../agent-detail/agent-detail-readiness";
 import { resolveSkillSummaryText } from "../../lib/company-skill-summary";
 import { adapterLabels } from "../../components/agent-config-primitives";
 import { cn } from "../../lib/utils";
@@ -17,6 +20,8 @@ import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { PageSkeleton } from "../../components/PageSkeleton";
+import { InlineBanner } from "../../components/InlineBanner";
+import { QueryErrorState, useQueryView } from "../../components/QueryView";
 import {
   applyAgentSkillSnapshot,
   isReadOnlyUnmanagedSkillEntry,
@@ -27,9 +32,28 @@ import { AgentSkillRow, type AgentSkillRowData } from "./AgentSkillRow";
 import { filterAgentSkills } from "./agent-skill-filter";
 import { buildAgentSkillSourceMeta } from "./agent-skill-source";
 import { AgentSkillReleasePicker, releaseShortLabel } from "./AgentSkillReleasePicker";
+import {
+  agentCompanySkillsListQueryOptions,
+  agentCompanySkillsSearchQueryOptions,
+  agentOverviewSkillsSnapshotQueryOptions,
+  agentSkillVersionsQueryOptions,
+} from "../agent-detail/overview-queries";
 
 const MATERIALIZATION_NOTE =
   "Enabled skills are materialized into the stable Paperclip-managed prompt bundle on the agent's next run.";
+
+export const RECOMMENDED_MAX_PINNED_SKILLS = 10;
+
+export function supportsOnDemandSkillDiscovery(
+  agent: Pick<Agent, "adapterType" | "adapterConfig">,
+): boolean {
+  if (agent.adapterType !== "paperclip_runner") return false;
+  const provider =
+    typeof agent.adapterConfig?.provider === "string"
+      ? agent.adapterConfig.provider.trim().toLowerCase()
+      : null;
+  return provider !== "muse";
+}
 
 /** Company skill key of the Paperclip core skill that carries beta releases. */
 const PAPERCLIP_CORE_SKILL_KEY = "paperclipai/paperclip/paperclip";
@@ -67,6 +91,16 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   const [versionPins, setVersionPins] = useState<Record<string, string>>({});
   const versionPinsRef = useRef<Record<string, string>>({});
   const [search, setSearch] = useState("");
+  const trimmedSearch = search.trim();
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  useEffect(() => {
+    if (!trimmedSearch) {
+      setDebouncedSearch("");
+      return;
+    }
+    const timeout = window.setTimeout(() => setDebouncedSearch(trimmedSearch), 150);
+    return () => window.clearTimeout(timeout);
+  }, [trimmedSearch]);
   const [detectedOpen, setDetectedOpen] = useState(false);
   const lastSavedSkillsRef = useRef<string[]>([]);
   const hasHydratedSkillSnapshotRef = useRef(false);
@@ -75,37 +109,67 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   // payload on every `isPending` flip (that was an infinite 422 retry storm).
   const failedSkillDraftRef = useRef<string[] | null>(null);
 
-  const { data: skillSnapshot, isLoading } = useQuery({
-    queryKey: queryKeys.agents.skills(agent.id),
-    queryFn: () => agentsApi.skills(agent.id, companyId),
-    enabled: Boolean(companyId),
-  });
+  const skillSnapshotQuery = useQuery(
+    agentOverviewSkillsSnapshotQueryOptions({
+      companyId,
+      agentId: agent.id,
+      enabled: Boolean(companyId),
+    }),
+  );
+  const { data: skillSnapshot } = skillSnapshotQuery;
+  const skillSnapshotView = useQueryView(skillSnapshotQuery);
 
-  const { data: companySkills } = useQuery({
-    queryKey: queryKeys.companySkills.list(companyId ?? ""),
-    queryFn: () => companySkillsApi.list(companyId!),
-    enabled: Boolean(companyId),
-  });
+  const companySkillsQuery = useQuery(
+    agentCompanySkillsListQueryOptions({
+      companyId,
+    }),
+  );
+  const { data: companySkills } = companySkillsQuery;
+  const companySkillsView = useQueryView(companySkillsQuery);
 
-  // Beta skills experimental flag — gates the per-agent release picker entirely.
-  const { data: experimentalSettings } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-  });
+  const isLoading = Boolean(companyId) && (
+    skillSnapshotView.kind === "loading"
+    || skillSnapshotView.kind === "reconnecting"
+    || companySkillsView.kind === "loading"
+    || companySkillsView.kind === "reconnecting"
+  );
+
+  usePageContentReady(
+    resolveSkillsTabPageContentReady({
+      hasCompanyId: Boolean(companyId),
+      snapshotViewKind: skillSnapshotView.kind,
+      companySkillsViewKind: companySkillsView.kind,
+    }),
+  );
+
+  const serverSearchQuery = useQuery(
+    agentCompanySkillsSearchQueryOptions({
+      companyId,
+      query: debouncedSearch,
+    }),
+  );
+  const serverSearchView = useQueryView(serverSearchQuery);
+
+  const serverMatchedSkillKeys = useMemo(
+    () => new Set((serverSearchQuery.data ?? []).map((skill) => skill.key)),
+    [serverSearchQuery.data],
+  );
+
+  const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions());
   const betaSkillsEnabled = experimentalSettings?.enableBetaSkills === true;
 
   const paperclipCoreSkill = useMemo(
     () => (companySkills ?? []).find((skill) => skill.key === PAPERCLIP_CORE_SKILL_KEY) ?? null,
-    [companySkills, skillSnapshot],
+    [companySkills],
   );
 
-  // Seeded releases (release_id IS NOT NULL) for the paperclip core skill. Only
-  // fetched when the flag is on and the skill is present in the library.
-  const { data: paperclipVersions } = useQuery({
-    queryKey: queryKeys.companySkills.versions(companyId ?? "", paperclipCoreSkill?.id ?? ""),
-    queryFn: () => companySkillsApi.versions(companyId!, paperclipCoreSkill!.id),
-    enabled: Boolean(companyId && betaSkillsEnabled && paperclipCoreSkill?.id),
-  });
+  const { data: paperclipVersions } = useQuery(
+    agentSkillVersionsQueryOptions({
+      companyId,
+      skillId: paperclipCoreSkill?.id,
+      enabled: Boolean(betaSkillsEnabled),
+    }),
+  );
   const paperclipReleases = useMemo(
     () => (paperclipVersions ?? []).filter((version) => version.releaseId != null),
     [paperclipVersions],
@@ -227,6 +291,7 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   );
 
   const unsupported = skillSnapshot?.mode === "unsupported";
+  const supportsOnDemandLibrary = supportsOnDemandSkillDiscovery(agent);
 
   // Library skills → row models (the store's visual language, tuned for rows).
   const libraryRows = useMemo<AgentSkillRowData[]>(
@@ -288,8 +353,24 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
     [companySkillByKey, skillDraft],
   );
 
-  const filteredEnabled = useMemo(() => filterAgentSkills(enabledRows, search), [enabledRows, search]);
-  const filteredAvailable = useMemo(() => filterAgentSkills(availableRows, search), [availableRows, search]);
+  const filteredEnabled = useMemo(() => {
+    const localMatches = filterAgentSkills(enabledRows, search);
+    if (!debouncedSearch || serverMatchedSkillKeys.size === 0) return localMatches;
+    const seen = new Set(localMatches.map((row) => row.key));
+    return [
+      ...localMatches,
+      ...enabledRows.filter((row) => !seen.has(row.key) && serverMatchedSkillKeys.has(row.key)),
+    ];
+  }, [debouncedSearch, enabledRows, search, serverMatchedSkillKeys]);
+  const filteredAvailable = useMemo(() => {
+    const localMatches = filterAgentSkills(availableRows, search);
+    if (!debouncedSearch || serverMatchedSkillKeys.size === 0) return localMatches;
+    const seen = new Set(localMatches.map((row) => row.key));
+    return [
+      ...localMatches,
+      ...availableRows.filter((row) => !seen.has(row.key) && serverMatchedSkillKeys.has(row.key)),
+    ];
+  }, [availableRows, debouncedSearch, search, serverMatchedSkillKeys]);
   const filteredDetected = useMemo(() => filterAgentSkills(detectedRows, search), [detectedRows, search]);
 
   const applicationLabel = useMemo(() => {
@@ -328,6 +409,11 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
         ? Array.from(new Set([...current, key]))
         : current.filter((value) => value !== key),
     );
+  };
+
+  const handleUnpinAllToLibrary = () => {
+    const enabledKeys = new Set(enabledRows.map((row) => row.key));
+    setSkillDraft((current) => current.filter((value) => !enabledKeys.has(value)));
   };
 
   // Explicit release selection saves immediately (no autosave debounce), carrying
@@ -394,6 +480,8 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   };
 
   const libraryEmpty = libraryRows.length === 0;
+  const syncLimitExceeded =
+    Boolean(syncSkills.error) && errorCodes(syncSkills.error).includes("agent_skill_limit_exceeded");
 
   return (
     <div className="max-w-4xl space-y-4">
@@ -401,7 +489,9 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
       <div className="flex flex-col gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-sm font-medium text-foreground">
-            {enabledRows.length} of {libraryRows.length} enabled
+            {supportsOnDemandLibrary
+              ? `${enabledRows.length} pinned · ${libraryRows.length} in library`
+              : `${enabledRows.length} of ${libraryRows.length} enabled`}
           </span>
           {applicationLabel ? (
             <Tooltip>
@@ -421,16 +511,20 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
             error={syncSkills.isError && hasUnsavedChanges} // query-error-ok: syncSkills is a save mutation result, not a query read
           />
           <div data-canonical-toolbar="agent-skills" role="toolbar" aria-label="Agent skills controls" className="ml-auto flex w-full flex-col items-stretch gap-2 sm:w-auto sm:flex-row sm:items-center">
-            <div className="relative w-full sm:w-auto">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                placeholder="Search skills"
-                className="h-8 w-full pl-8 sm:w-56"
-                aria-label="Search skills"
-              />
-            </div>
+            {uiRefresh ? (
+              <ToolbarSearch query={search} onQueryChange={setSearch} label="Search skills" placeholder="Search skills" />
+            ) : (
+              <div className="relative w-full sm:w-auto">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                  placeholder="Search skills"
+                  className="h-8 w-full pl-8 sm:w-56"
+                  aria-label="Search skills"
+                />
+              </div>
+            )}
             <Button asChild variant="outline" size="sm" className="shrink-0">
               <Link to="/skills" className="no-underline">
                 <Store className="h-3.5 w-3.5" />
@@ -440,12 +534,58 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
           </div>
         </div>
 
+        {debouncedSearch && trimmedSearch === debouncedSearch && serverSearchView.kind === "error" ? (
+          <QueryErrorState
+            size="inline"
+            error={serverSearchQuery.error}
+            action="search full skill descriptions"
+            onRetry={serverSearchView.retry}
+            retrying={serverSearchView.isFetching}
+          />
+        ) : null}
+
         {syncSkills.isError ? ( // query-error-ok: syncSkills is a save mutation result; copy rendered from the mutation error below
-          <p className="text-xs text-destructive">
-            {describeError(syncSkills.error).body}
-          </p>
+          syncLimitExceeded ? (
+            <InlineBanner tone="danger" compact title="Skill limit exceeded">
+              {describeError(syncSkills.error).body}
+            </InlineBanner>
+          ) : (
+            <p className="text-xs text-destructive">
+              {describeError(syncSkills.error).body}
+            </p>
+          )
         ) : null}
       </div>
+
+      {/* Over-budget soft warning when >10 skills are pinned/enabled */}
+      {enabledRows.length > RECOMMENDED_MAX_PINNED_SKILLS ? (
+        <InlineBanner
+          tone="warning"
+          compact
+          title={
+            supportsOnDemandLibrary
+              ? `${enabledRows.length} skills pinned (recommended ≤ ${RECOMMENDED_MAX_PINNED_SKILLS})`
+              : `${enabledRows.length} skills enabled (recommended ≤ ${RECOMMENDED_MAX_PINNED_SKILLS})`
+          }
+          actions={
+            !unsupported && supportsOnDemandLibrary ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleUnpinAllToLibrary}
+                disabled={syncSkills.isPending}
+              >
+                Unpin all to library
+              </Button>
+            ) : undefined
+          }
+        >
+          {supportsOnDemandLibrary
+            ? "Pinning many always-on skills slows startup and crowds the prompt. Unpinned library skills remain discoverable on demand via search_skills."
+            : "Enabling many skills at once slows startup and can crowd or truncate the agent's prompt."}
+        </InlineBanner>
+      ) : null}
 
       {/* Unsupported adapter banner */}
       {unsupportedMessage ? (
@@ -456,11 +596,11 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
 
       {/* Stale desired-skill warnings — one compact, removable row per key */}
       {staleDesiredKeys.length > 0 ? (
-        <div className="overflow-hidden rounded-lg border border-amber-300/60 dark:border-amber-500/30">
+        <div className={`overflow-hidden rounded-lg border ${uiStyle("border-amber-300/60 dark:border-amber-500/30", "border-warning/30")}`}>
           {staleDesiredKeys.map((key) => (
             <div
               key={key}
-              className="flex items-center justify-between gap-3 border-b border-amber-300/40 bg-amber-50/60 px-3 py-2 text-xs text-amber-800 last:border-b-0 dark:border-amber-500/20 dark:bg-amber-950/20 dark:text-amber-200"
+              className={`flex items-center justify-between gap-3 border-b ${uiStyle("border-amber-300/40 bg-amber-50/60 px-3 py-2 text-xs text-amber-800 last:border-b-0 dark:border-amber-500/20 dark:bg-amber-950/20 dark:text-amber-200", "border-warning/30 bg-warning-surface px-3 py-2 text-xs text-warning last:border-b-0")}`}
             >
               <span className="min-w-0 truncate">
                 <span className="font-medium">{key}</span> is enabled but missing from the organization library.
@@ -468,7 +608,7 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
               <button
                 type="button"
                 onClick={() => toggleSkill(key, false)}
-                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-400/50 px-2 py-0.5 font-medium transition-colors hover:bg-amber-100/60 dark:hover:bg-amber-900/30"
+                className={`inline-flex shrink-0 items-center gap-1 rounded-md border ${uiStyle("border-amber-400/50 px-2 py-0.5 font-medium transition-colors hover:bg-amber-100/60 dark:hover:bg-amber-900/30", "border-warning/30 px-2 py-0.5 font-medium transition-colors hover:bg-warning/15")}`}
               >
                 <X className="h-3 w-3" />
                 Remove
@@ -480,30 +620,72 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
 
       {isLoading ? (
         <PageSkeleton variant="list" />
+      ) : skillSnapshotView.kind === "error" ? (
+        <QueryErrorState
+          size="inline"
+          error={skillSnapshotQuery.error}
+          action="load agent skills"
+          onRetry={skillSnapshotView.retry}
+          retrying={skillSnapshotView.isFetching}
+        />
+      ) : companySkillsView.kind === "error" ? (
+        <QueryErrorState
+          size="inline"
+          error={companySkillsQuery.error}
+          action="load organization skills"
+          onRetry={companySkillsView.retry}
+          retrying={companySkillsView.isFetching}
+        />
       ) : libraryEmpty && detectedRows.length === 0 ? (
         <EmptyLibraryCard />
       ) : (
         <div className="space-y-4">
-          <SkillSection title="Enabled on this agent" count={filteredEnabled.length}>
+          <SkillSection
+            title={supportsOnDemandLibrary ? "Pinned (always-on)" : "Enabled on this agent"}
+            description={
+              supportsOnDemandLibrary
+                ? "Loaded into every run's prompt. Keep this small (≤10) for fast startup and sharp context."
+                : undefined
+            }
+            count={filteredEnabled.length}
+          >
             {filteredEnabled.length > 0 ? (
               filteredEnabled.map((row) => renderRow(row, "enabled"))
             ) : (
               <SectionEmpty>
-                {search ? "No enabled skills match your search." : "No skills enabled on this agent yet."}
+                {search
+                  ? supportsOnDemandLibrary
+                    ? "No pinned skills match your search."
+                    : "No enabled skills match your search."
+                  : supportsOnDemandLibrary
+                    ? "No skills pinned yet. This agent can still discover library skills on demand."
+                    : "No skills enabled on this agent yet."}
               </SectionEmpty>
             )}
           </SkillSection>
 
-          <SkillSection title="Available from the library" count={filteredAvailable.length}>
+          <SkillSection
+            title={supportsOnDemandLibrary ? "Library (on-demand)" : "Available from the library"}
+            description={
+              supportsOnDemandLibrary
+                ? "Already discoverable on demand via search_skills — pin only what this agent needs on every run."
+                : undefined
+            }
+            count={filteredAvailable.length}
+          >
             {filteredAvailable.length > 0 ? (
               filteredAvailable.map((row) => renderRow(row, "available"))
             ) : (
               <SectionEmpty>
                 {search
-                  ? "No available skills match your search."
+                  ? supportsOnDemandLibrary
+                    ? "No library skills match your search."
+                    : "No available skills match your search."
                   : libraryEmpty
                     ? "Import skills into the organization library to enable them here."
-                    : "Every library skill is enabled on this agent."}
+                    : supportsOnDemandLibrary
+                      ? "Every library skill is pinned on this agent."
+                      : "Every library skill is enabled on this agent."}
               </SectionEmpty>
             )}
           </SkillSection>
@@ -521,7 +703,7 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
                   <span className="text-xs font-medium text-muted-foreground">
                     Automatic and detected skills (read-only)
                   </span>
-                  <span className="text-xs text-muted-foreground/70">{filteredDetected.length}</span>
+                  <span className={uiStyle("text-xs text-muted-foreground/70", "text-xs text-muted-foreground")}>{filteredDetected.length}</span>
                 </CollapsibleTrigger>
                 <CollapsibleContent>
                   {filteredDetected.length > 0 ? (
@@ -579,7 +761,7 @@ function SaveStatusChip({
     );
   }
   return (
-    <span className="inline-flex items-center gap-1.5 text-xs text-(--status-task-done)">
+    <span className={`inline-flex items-center gap-1.5 text-xs ${uiStyle("text-(--status-task-done)", "text-(--status-task-label-done)")}`}>
       <CheckCircle2 className="h-3.5 w-3.5" />
       Saved
     </span>
@@ -589,17 +771,24 @@ function SaveStatusChip({
 function SkillSection({
   title,
   count,
+  description,
   children,
 }: {
   title: string;
   count: number;
+  description?: string;
   children: React.ReactNode;
 }) {
   return (
     <section className="overflow-hidden rounded-lg border border-border">
-      <div className="flex items-center gap-2 bg-muted/50 px-3 py-2">
-        <span className="text-xs font-medium text-muted-foreground">{title}</span>
-        <span className="text-xs text-muted-foreground/70">{count}</span>
+      <div className="bg-muted/50 px-3 py-2">
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-medium text-muted-foreground">{title}</span>
+          <span className={uiStyle("text-xs text-muted-foreground/70", "count-badge")}>{count}</span>
+        </div>
+        {description ? (
+          <p className={uiStyle("mt-0.5 text-xs text-muted-foreground/80", "mt-0.5 text-xs text-muted-foreground")}>{description}</p>
+        ) : null}
       </div>
       <div>{children}</div>
     </section>

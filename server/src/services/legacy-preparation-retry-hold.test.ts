@@ -82,6 +82,28 @@ describe("Retry of a legacy preparation that automatic recovery stopped", () => 
     return { companyId, issueId, agentId, actorId, source, actionId, leaseId };
   }
 
+  it("starts the person's Retry after the automatic retries found the task's Git repository in use each time", async () => {
+    const f = await seed();
+    await db.update(heartbeatRuns).set({ errorCode: "workspace_repository_busy", resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } })
+      .where(eq(heartbeatRuns.id, f.source.id));
+    await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      Object.assign(req, { actor: { type: "board", userId: f.actorId, companyIds: [f.companyId], source: "local_implicit", isInstanceAdmin: true } });
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as never));
+    app.use(errorHandler);
+    const answer = await request(app).post(`/api/issues/${f.issueId}/retry`).send({ observedRunId: f.source.id, idempotencyKey: randomUUID() });
+    expect([200, 202]).toContain(answer.status);
+    expect(answer.body).toMatchObject({ accepted: true });
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, answer.body.requestId));
+    expect(wake).toMatchObject({ status: "coalesced", runId: expect.any(String) });
+    const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake!.runId!));
+    expect(successor).toMatchObject({ status: "queued", contextSnapshot: { previousRunId: f.source.id } });
+  });
+
   it("starts the person's Retry once the stopped preparation's sandbox is destroyed", async () => {
     const f = await seed();
     const blocker = await getExecutionBlocker(db, f.companyId, f.issueId);

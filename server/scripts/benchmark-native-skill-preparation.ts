@@ -53,7 +53,7 @@ const sourceRevision = execFileSync("git", ["rev-parse", "HEAD"], {
 }).trim();
 const sourceHash = createHash("sha256");
 for (const file of [import.meta.url, new URL("../src/services/company-skills.ts", import.meta.url),
-  new URL("../src/services/skill-version-cache.ts", import.meta.url), new URL("../src/services/execution-preparation-timing.ts", import.meta.url),
+  new URL("../src/services/skill-version-pins.ts", import.meta.url), new URL("../src/services/execution-preparation-timing.ts", import.meta.url),
   ...["skill-package-store", "skill-package-runtime", "skill-package-files", "skill-package-cache", "file-manifest-cache",
     "skill-package-recovery", "skill-package-work", "native-runtime/runtime-context", "native-runtime/skill-asset-cache", "native-runtime/runtime-asset-retention"].map(name => new URL(`../src/services/${name}.ts`, import.meta.url))]) {
   sourceHash.update(await fs.readFile(new URL(file)));
@@ -246,7 +246,7 @@ try {
     const cpuStarted = process.cpuUsage();
     const measuredStarted = performance.now();
     const resolve = () => selected.withRuntimeSkillEntries(companyId, {
-      onlyKeys: new Set(selections.keys()), versionSelections: selections, snapshotLatest: true,
+      onlyKeys: new Set(selections.keys()), versionSelections: selections,
     }, async entries => {
       if (authenticated) await benchmarkDb.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ skillVersions: Object.fromEntries(selections), skillSelectionSnapshot: true })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
       if (nativeAssets) {
@@ -276,7 +276,8 @@ try {
     await provider.forceFlush();
     if (exportOtlp) assert.ok(exportResults.length > 0 && exportResults.every(code => code === 0), "OTLP export failed");
     const spans = exporter.getFinishedSpans();
-    assert.ok(spans.some(span => span.name === "skills.version.verify" && span.attributes["paperclip.execution.fileCount"] === projected.length));
+    assert.ok(spans.some(span => span.name === "skills.version.materialize"));
+    assert.ok(spans.some(span => span.name === "runtime_context.asset_manifest"));
     assert.equal(new Set(spans.map(span => span.spanContext().traceId)).size, 1);
     assert.ok(spans.every(span => Object.keys(span.attributes).every(key => ["paperclip.task.run.run_id", "paperclip.execution.fileCount", "paperclip.execution.bytes"].includes(key))));
     samples.push({ label, elapsedMs, ...measuredIo, rootPoolQueries: queryCount, traceId: spans[0]!.spanContext().traceId,

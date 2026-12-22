@@ -1,5 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { withServerGit } from "./server-git.js";
 import { WORKSPACE_STREAM_CHUNK_BYTES } from "./workspace-manifest.js";
+
+const SCAN_LOCK_WAIT_MS = 5_000;
 
 export interface WorkspaceGitProcessInput {
   cwd: string;
@@ -13,6 +16,7 @@ export interface WorkspaceGitProcessInput {
   onStdout?: (chunk: Buffer) => Promise<void> | void;
   gitBinary?: string;
   gitArgsPrefix?: readonly string[];
+  onSpawn?: (pid: number) => void;
 }
 
 function failure(code: string, message: string, details: Record<string, unknown> = {}): Error {
@@ -27,15 +31,22 @@ function signalProcess(child: ChildProcess, signal: NodeJS.Signals): void {
   try { child.kill(signal); } catch { /* close owns settlement */ }
 }
 
-/** Completion is a barrier for the process, its pipes, and the awaited sink. */
 export async function runWorkspaceGitProcess(input: WorkspaceGitProcessInput): Promise<{ stdout: string; stderr: string }> {
+  return await withServerGit({ args: ["-C", input.cwd, ...input.args], cwd: input.cwd, env: input.env }, (args, env) => startWorkspaceGitProcess({ ...input, env }, args), { waitMs: SCAN_LOCK_WAIT_MS });
+}
+
+/** Completion is a barrier for the process, its pipes, and the awaited sink. */
+async function startWorkspaceGitProcess(input: WorkspaceGitProcessInput, args: readonly string[]): Promise<{ stdout: string; stderr: string }> {
   if (input.signal?.aborted) throw failure("workspace_git_scan_cancelled", "Workspace Git scan was cancelled");
-  const child = spawn(input.gitBinary ?? "git", [...(input.gitArgsPrefix ?? []), "-C", input.cwd, ...input.args], {
+  const child = spawn(input.gitBinary ?? "git", [...(input.gitArgsPrefix ?? []), ...args], {
     // Background scans must not compete with real writers by refreshing the
     // index as a side effect. Mandatory locks for writes remain enforced by Git.
     cwd: input.cwd, env: { ...(input.env ?? process.env), GIT_OPTIONAL_LOCKS: "0" },
     stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32", windowsHide: true,
   });
+  if (child.pid) {
+    try { input.onSpawn?.(child.pid); } catch { /* observer error must not interrupt child tracking */ }
+  }
   let error: Error | null = null;
   let killTimer: NodeJS.Timeout | undefined;
   const terminate = (reason: Error) => {

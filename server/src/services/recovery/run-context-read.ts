@@ -10,6 +10,7 @@ const recoveryContextKeys = [
   "reviewPathRecoveryAttempt", "reviewPathConsumedRef", "interactionId", "approvalId",
   "clearReason", "monitorAttemptCount", "wakeCommentIds", "wakeCommentId", "commentId",
   "externalChatContinuation", "paperclipWake", "paperclipWorkspace",
+  "strandedSucceededAttempt", "strandedSucceededMaxAttempts", "strandedSucceededSourceRunId",
 ] as const;
 
 export const recoveryRunContextColumn = sql<Record<string, unknown> | null>`

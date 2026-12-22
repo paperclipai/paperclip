@@ -11,6 +11,7 @@ import type {
   AdapterEnvironmentCheck,
 } from "@paperclipai/adapter-utils";
 
+import { HOST_PROCESS_RESTRICTED_CODE, hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { promisify } from "node:util";
@@ -132,6 +133,23 @@ function checkModel(
   };
 }
 
+function isLoopbackBaseUrl(baseUrl: string): boolean {
+  if (!baseUrl) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const hostname = parsed.hostname;
+  return (
+    hostname === "localhost" ||
+    hostname === "127.0.0.1" ||
+    hostname === "[::1]"
+  );
+}
+
 async function checkApiKeys(
   config: Record<string, unknown>,
   detectedConfig: Awaited<ReturnType<typeof detectModel>> | null,
@@ -234,6 +252,15 @@ async function checkApiKeys(
     };
   }
 
+  if (modelMatchesRequested && detectedConfig?.baseUrl && isLoopbackBaseUrl(detectedConfig.baseUrl)) {
+    return {
+      level: "info",
+      message: `Hermes config points the requested model at a local inference endpoint (${detectedConfig.baseUrl})`,
+      hint: "Skipping the missing API-key warning for a configured loopback inference endpoint.",
+      code: "hermes_local_endpoint_no_api_key",
+    };
+  }
+
   return {
     level: "warn",
     message: "No LLM API keys found in environment",
@@ -331,6 +358,11 @@ export async function testEnvironment(
   const config = (ctx.config ?? {}) as Record<string, unknown>;
   const command = resolveHermesCommand(config);
   const checks: AdapterEnvironmentCheck[] = [];
+
+  if (await hostProcessesRestricted()) {
+    checks.push({ level: "error", code: HOST_PROCESS_RESTRICTED_CODE, message: "This instance runs agents only in the managed sandbox, which Hermes does not support." });
+    return { adapterType: ADAPTER_TYPE, status: "fail", checks, testedAt: new Date().toISOString() };
+  }
 
   // Managed connections must prove the selected destination with the isolated
   // runtime environment. Host credentials and ~/.hermes are not evidence.

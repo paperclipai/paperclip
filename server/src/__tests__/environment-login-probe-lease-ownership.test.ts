@@ -58,7 +58,7 @@ suite("environment_login_probe_lease on the shared ownership path", () => {
   async function deadHolder() {
     return { bootId: "earlier-boot", pid: await exitedPid(), hostHash: currentProcessSpaceHash(), processStartedAt: null };
   }
-  const pass = (record = true) => runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), record });
+  const pass = () => runOwnershipReconciliationPass(db, { state: createOwnershipReportState() });
 
   it("moves a dead holder's lease to cleanup on the next pass, due at once", async () => {
     const leaseId = await lease(await deadHolder());
@@ -80,13 +80,6 @@ suite("environment_login_probe_lease on the shared ownership path", () => {
     expect(report.kinds.find(kind => kind.kind === KIND)).toMatchObject({ settled: 0 });
     expect(await heartbeatService(db).sweepOrphanedActiveLeases({ backoffMs: 0 })).toEqual({ recovered: 0 });
     for (const id of [alive, mine, foreign]) expect((await row(id)).status).toBe("active");
-  });
-
-  it("never settles on a read-only pass", async () => {
-    const leaseId = await lease(await deadHolder());
-    const report = await pass(false);
-    expect(report.kinds.find(kind => kind.kind === KIND)).toMatchObject({ settled: 0, verdicts: { gone: 1 } });
-    expect((await row(leaseId)).status).toBe("active");
   });
 
   it("does not settle a lease re-stamped by a new holder after the proof", async () => {

@@ -1,0 +1,86 @@
+{
+  "schemaVersion": 1,
+  "slug": "ipgeolocation",
+  "name": "IPGeolocation",
+  "description": "Look up IPv4/IPv6 geolocation, timezones, sunrise/sunset astronomy data, and parsed User-Agent metadata via IPGeolocation API.",
+  "categories": [
+    "data",
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/ipgeolocation.png"
+  },
+  "urlPatterns": [
+    "https://ipgeolocation.io/*",
+    "https://app.ipgeolocation.io/*",
+    "https://api.ipgeolocation.io/*"
+  ],
+  "docsUrl": "https://ipgeolocation.io/documentation.html",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://ipgeolocation.io/documentation.html",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "ipgeolocation_lookup_ip",
+      "ipgeolocation_get_timezone",
+      "ipgeolocation_get_astronomy",
+      "ipgeolocation_parse_user_agent"
+    ],
+    "write": [],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "ipgeolocation-default-v1",
+    "version": 1,
+    "title": "Tell agents to use IPGeolocation",
+    "text": "Use IPGeolocation to look up IPv4/IPv6 location and ISP metadata, resolve current local time and DST offsets by IANA timezone or location, retrieve sunrise/sunset and moonrise astronomy data, and parse HTTP User-Agent strings. Choose ipgeolocation_lookup_ip for IP metadata, ipgeolocation_get_timezone for time conversions, ipgeolocation_get_astronomy for solar/lunar schedules, and ipgeolocation_parse_user_agent for browser/device classification. This connector is strictly read-only; share only the non-secret IP addresses, locations, timezones, or User-Agent strings required for the user's request, and report any 401/429 or invalid-argument errors cleanly without retrying blindly."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect IPGeolocation with your API key from the IPGeolocation dashboard.",
+      "defaults": {
+        "serverUrl": "https://api.ipgeolocation.io"
+      },
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "IPGeolocation API key",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Paste your IPGeolocation API key",
+          "helperMd": "Copy your API key from https://app.ipgeolocation.io/dashboard."
+        }
+      ],
+      "guidanceMd": "Copy your API key from the **IPGeolocation dashboard** (`app.ipgeolocation.io/dashboard`) and paste it here. Paperclip stores the key in the vault, sends it as the `apiKey` query parameter to `https://api.ipgeolocation.io` without forwarding `Authorization`, and exposes 4 read-only tools defaulted to Allowed.",
+      "consoleLinks": {
+        "console": "https://app.ipgeolocation.io/dashboard",
+        "docs": "https://ipgeolocation.io/documentation.html"
+      },
+      "riskTier": "S2",
+      "recommendedDefaults": {
+        "access": "all_agents",
+        "askFirstRiskLevels": []
+      },
+      "capabilityProfile": {
+        "key": "read",
+        "label": "Read only",
+        "description": "Look up IP geolocation, timezone, astronomy, and User-Agent metadata via IPGeolocation."
+      }
+    }
+  ]
+}

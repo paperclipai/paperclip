@@ -448,7 +448,7 @@ describe("the wait for the Runner image of a master push", () => {
       return waitForRunnerImage({ ...options, now: () => time, sleep: async (ms: number) => { time += ms; } });
     };
     const actions = (pages: Run[][], seen: Array<{ url: string, authorization: string }> = []): Fetch => async (url, init) => {
-      seen.push({ url, authorization: init.headers.authorization });
+      seen.push({ url, authorization: new Headers(init.headers).get("authorization") ?? "" });
       return new Response(JSON.stringify({ workflow_runs: pages[Math.min(seen.length - 1, pages.length - 1)] }));
     };
 

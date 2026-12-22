@@ -7,7 +7,7 @@ import { describeError } from "@/api/errors";
 import { responsibilitiesApi } from "@/api/responsibilities";
 import { FilterGroup, FilterRow, ToolbarFilterPopover } from "@/components/CollectionFilterOptions";
 import { PageSkeleton } from "@/components/PageSkeleton";
-import { QueryErrorState, QueryView, useQueryView } from "@/components/QueryView";
+import { QueryErrorState, QueryView, isQueryViewSettled, useQueryView } from "@/components/QueryView";
 import { ToolbarSearch } from "@/components/ToolbarSearch";
 import { AddResponsibilityDialog } from "@/components/responsibilities/AddResponsibilityDialog";
 import { DashboardAgentStatus } from "@/components/responsibilities/DashboardAgentStatus";
@@ -39,6 +39,7 @@ import { Button } from "@/components/ui/button";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useAgentlessOnboardingAutoOpen } from "@/hooks/useAgentlessOnboardingAutoOpen";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { queryKeys } from "@/lib/queryKeys";
 import {
   delegationPrefillForReason,
@@ -89,8 +90,14 @@ function ProvenanceLine({
  * hands the loaded data to `ResponsibilitiesHomeLayout`.
  */
 export function Responsibilities() {
-  const { selectedCompanyId } = useCompany();
+  const { selectedCompanyId, loading: companiesLoading } = useCompany();
   const viewer = useResolvedViewerId();
+  const mountsOwnerDashboard = !viewer.error && Boolean(selectedCompanyId && viewer.userId);
+  const parentReady =
+    Boolean(viewer.error) ||
+    (!companiesLoading && !selectedCompanyId) ||
+    (viewer.loaded && !viewer.userId);
+  usePageContentReady(parentReady, null, { enabled: !mountsOwnerDashboard });
   if (viewer.error) return <QueryErrorState error={viewer.error} action="load your dashboard" onRetry={() => { void viewer.retry(); }} />;
   if (!selectedCompanyId || !viewer.userId) return <PageSkeleton variant="dashboard" />;
   return <OwnerDashboard key={JSON.stringify([selectedCompanyId, viewer.userId])} selectedCompanyId={selectedCompanyId} ownerUserId={viewer.userId} />;
@@ -128,6 +135,8 @@ function OwnerDashboard({ selectedCompanyId, ownerUserId }: { selectedCompanyId:
     queryFn: () => responsibilitiesApi.overview(selectedCompanyId!, { includeLetGo, ownerUserId }),
     enabled: !!selectedCompanyId,
   });
+  const overviewView = useQueryView(overviewQuery);
+  usePageContentReady(isQueryViewSettled(overviewView.kind));
   const overview = overviewQuery.data;
   const areasForNew = useMemo(
     () => overview?.areas.filter((area) => area.status !== "archived") ?? EMPTY_AREAS,

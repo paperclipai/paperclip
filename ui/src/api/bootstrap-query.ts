@@ -7,12 +7,13 @@ const appliedSnapshots = new WeakMap<QueryClient, Map<string, object>>();
 export function useBootstrapQuery<TData>(
   options: UseQueryOptions<TData>,
   snapshot: { identity: object; data: TData; updatedAt: number } | undefined,
+  explicitClient?: QueryClient,
 ) {
-  const client = useQueryClient();
+  const client = useQueryClient(explicitClient);
   const key = hashKey(options.queryKey);
   const pending = !!snapshot && (appliedSnapshots.get(client)?.get(key) !== snapshot.identity
     || client.getQueryState(options.queryKey)?.data === undefined);
-  const query = useQuery({ ...options, enabled: pending ? false : options.enabled });
+  const query = useQuery({ ...options, enabled: pending ? false : options.enabled }, explicitClient);
 
   useLayoutEffect(() => {
     if (!snapshot || (appliedSnapshots.get(client)?.get(key) === snapshot.identity

@@ -11,6 +11,32 @@ export { PAPERCLIP_EXECUTION_PROMPT, PAPERCLIP_EXECUTION_PROMPT_REVISION } from 
 
 export const NATIVE_RUNTIME_ASSET_SCHEMA = "paperclip.runtime-asset.v1" as const;
 
+/** Launch-only companion to a pinned v1 context. No storage locator or credential crosses the transport. */
+export interface RuntimeSkillPackage {
+  index: number;
+  versionId: string;
+  digest: string;
+  fileCount: number;
+  totalBytes: number;
+  archiveSha256: string;
+  archiveBytes: number;
+  wrapper?: string;
+  policy?: string;
+}
+
+export interface RuntimeSkillDelivery {
+  schema: "paperclip.runtime-skill-packages.v1";
+  workspace: string;
+  filesystemRoot: string;
+  packages: RuntimeSkillPackage[];
+  /** Present only for requested archives. IDs are chosen by the sender. */
+  uploads?: Array<{
+    archiveSha256: string;
+    id: string;
+  }>;
+  discard?: string[];
+}
+
 export interface NativeRuntimeAssetReference {
   schema: typeof NATIVE_RUNTIME_ASSET_SCHEMA;
   digest: string;

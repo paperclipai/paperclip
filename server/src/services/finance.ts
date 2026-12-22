@@ -86,22 +86,42 @@ export function financeService(db: Db) {
 
     summary: async (companyId: string, range?: FinanceDateRange) => {
       const conditions = rangeConditions(companyId, range);
-      const rows = await db
+      const scopedEvents = db
         .select({
           currency: financeEvents.currency,
-          providerReportedCentsExact: sql<string>`coalesce(sum(case when ${financeEvents.metadataJson}->>'source' = 'provider_cost_report' then case when ${financeEvents.direction} = 'credit' then -${financeEvents.amountCents} else ${financeEvents.amountCents} end else 0 end), 0)::text`,
-          debitCents: sql<number>`${debitExpr}::double precision`,
-          debitCentsExact: sql<string>`${debitExpr}::text`,
-          creditCents: sql<number>`${creditExpr}::double precision`,
-          creditCentsExact: sql<string>`${creditExpr}::text`,
-          estimatedDebitCents: sql<number>`${estimatedDebitExpr}::double precision`,
-          estimatedDebitCentsExact: sql<string>`${estimatedDebitExpr}::text`,
-          eventCount: sql<number>`count(*)::int`,
+          direction: financeEvents.direction,
+          amountCents: financeEvents.amountCents,
+          estimated: financeEvents.estimated,
+          isProviderReport: sql<boolean>`coalesce(${financeEvents.metadataJson}->>'source' = 'provider_cost_report', false)`.as("is_provider_report"),
         })
         .from(financeEvents)
         .where(and(...conditions))
-        .groupBy(financeEvents.currency)
-        .orderBy(financeEvents.currency);
+        .as("scoped_finance_events");
+
+      const rawRows = await db
+        .select({
+          currency: scopedEvents.currency,
+          providerReportedCentsExact: sql<string>`coalesce(sum(case when ${scopedEvents.isProviderReport} then case when ${scopedEvents.direction} = 'credit' then -${scopedEvents.amountCents} else ${scopedEvents.amountCents} end else 0 end), 0)::text`,
+          debitCentsExact: sql<string>`coalesce(sum(case when ${scopedEvents.direction} = 'debit' and not ${scopedEvents.isProviderReport} then ${scopedEvents.amountCents} else 0 end), 0)::text`,
+          creditCentsExact: sql<string>`coalesce(sum(case when ${scopedEvents.direction} = 'credit' and not ${scopedEvents.isProviderReport} then ${scopedEvents.amountCents} else 0 end), 0)::text`,
+          estimatedDebitCentsExact: sql<string>`coalesce(sum(case when ${scopedEvents.direction} = 'debit' and ${scopedEvents.estimated} = true and not ${scopedEvents.isProviderReport} then ${scopedEvents.amountCents} else 0 end), 0)::text`,
+          eventCount: sql<number>`count(*)::int`,
+        })
+        .from(scopedEvents)
+        .groupBy(scopedEvents.currency)
+        .orderBy(scopedEvents.currency);
+
+      const rows = rawRows.map((row) => ({
+        currency: row.currency,
+        providerReportedCentsExact: row.providerReportedCentsExact,
+        debitCents: Number(row.debitCentsExact),
+        debitCentsExact: row.debitCentsExact,
+        creditCents: Number(row.creditCentsExact),
+        creditCentsExact: row.creditCentsExact,
+        estimatedDebitCents: Number(row.estimatedDebitCentsExact),
+        estimatedDebitCentsExact: row.estimatedDebitCentsExact,
+        eventCount: Number(row.eventCount),
+      }));
       const row = rows.find((row) => row.currency === "USD");
 
       return {

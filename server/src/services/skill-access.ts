@@ -1,19 +1,104 @@
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { RequestHandler } from 'express';
-import { and, eq, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { activityLog, companySkills, companySkillSources, projectSkillSources, projects, type Db } from '@paperclipai/db';
+import type { CompanySkill } from '@paperclipai/shared';
+import { textAsUuid } from '../database-id-filter.js';
 import { authorizationService, projectReadSqlCondition, type AuthorizationActor } from './authorization.js';
 import { notFound } from '../errors.js';
 
 // Carries the authenticated identity through shared services, including native API dispatch.
 // Background operations must install their stored, revalidated setup identity explicitly.
-const actors = new AsyncLocalStorage<AuthorizationActor>();
-export const currentSkillActor = () => actors.getStore();
+type SkillRequestReadCache = {
+  visibleSourceIds: WeakMap<object, Map<string, Promise<string[] | null>>>;
+  skillsById: WeakMap<object, Map<string, CompanySkill>>;
+  skillsByRouteRef: WeakMap<object, Map<string, CompanySkill>>;
+};
+
+type SkillAccessContext = {
+  actor: AuthorizationActor;
+  readCache?: SkillRequestReadCache;
+};
+
+export type SkillRequestLookupCache = {
+  getById(companyId: string, id: string): CompanySkill | undefined;
+  setById(companyId: string, id: string, value: CompanySkill): void;
+  getByRouteRef(companyId: string, ref: string): CompanySkill | undefined;
+  setByRouteRef(companyId: string, ref: string, value: CompanySkill): void;
+};
+
+const contexts = new AsyncLocalStorage<SkillAccessContext>();
+export const currentSkillActor = () => contexts.getStore()?.actor;
 export function withSkillActor<T>(actor: AuthorizationActor, operation: () => T): T {
-  return actors.run(actor, operation);
+  return contexts.run({ actor }, operation);
 }
-export const skillAccessRequestContext: RequestHandler = (req, _res, next) => withSkillActor(req.actor, next);
+export const skillAccessRequestContext: RequestHandler = (req, _res, next) => {
+  const existing = contexts.getStore();
+  if (existing && existing.actor === req.actor) {
+    next();
+    return;
+  }
+  const readCache: SkillRequestReadCache | undefined =
+    req.method === 'GET' || req.method === 'HEAD'
+      ? {
+          visibleSourceIds: new WeakMap(),
+          skillsById: new WeakMap(),
+          skillsByRouteRef: new WeakMap(),
+        }
+      : undefined;
+  contexts.run({ actor: req.actor, readCache }, next);
+};
+
+export function currentSkillRequestLookupCache(
+  db: object,
+  actor?: AuthorizationActor,
+): SkillRequestLookupCache | null {
+  const store = contexts.getStore();
+  if (!store?.readCache) return null;
+  if (actor !== undefined && actor !== store.actor) return null;
+  const readCache = store.readCache;
+  const byId = () => {
+    let map = readCache.skillsById.get(db);
+    if (!map) {
+      map = new Map();
+      readCache.skillsById.set(db, map);
+    }
+    return map;
+  };
+  const byRouteRef = () => {
+    let map = readCache.skillsByRouteRef.get(db);
+    if (!map) {
+      map = new Map();
+      readCache.skillsByRouteRef.set(db, map);
+    }
+    return map;
+  };
+  return {
+    getById: (companyId, id) => byId().get(`${companyId}:${id}`),
+    setById: (companyId, id, value) => { byId().set(`${companyId}:${id}`, value); },
+    getByRouteRef: (companyId, ref) => byRouteRef().get(`${companyId}:${ref}`),
+    setByRouteRef: (companyId, ref, value) => { byRouteRef().set(`${companyId}:${ref}`, value); },
+  };
+}
+
+export function invalidateSkillRequestCache(db: object, companyId: string): void {
+  const readCache = contexts.getStore()?.readCache;
+  if (!readCache) return;
+  const prefix = `${companyId}:`;
+  readCache.visibleSourceIds.get(db)?.delete(companyId);
+  for (const cache of [readCache.skillsById.get(db), readCache.skillsByRouteRef.get(db)]) {
+    if (!cache) continue;
+    for (const key of cache.keys()) {
+      if (key.startsWith(prefix)) cache.delete(key);
+    }
+  }
+}
+
+/** The project bindings that grant access to a company's project-scoped skill source. */
+function sourceBindingRule(companyId: string) {
+  return and(eq(projectSkillSources.companyId, companyId), isNotNull(projectSkillSources.sourceId))!;
+}
 
 export function skillAccessService(db: Db, actor = currentSkillActor()) {
   function canReadCompany(companyId: string) {
@@ -23,7 +108,7 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
   }
   async function projectIds(companyId: string, sourceId?: string) {
     const bindings = await db.select({ sourceId: projectSkillSources.sourceId, projectId: projectSkillSources.projectId })
-      .from(projectSkillSources).where(and(eq(projectSkillSources.companyId, companyId), isNotNull(projectSkillSources.sourceId),
+      .from(projectSkillSources).where(and(sourceBindingRule(companyId),
         ...(sourceId ? [eq(projectSkillSources.sourceId, sourceId)] : [])));
     if (!actor) return bindings;
     const access = authorizationService(db);
@@ -32,19 +117,55 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
     const allowed = new Set(ids.filter((_, index) => decisions[index]?.allowed));
     return bindings.filter(binding => allowed.has(binding.projectId));
   }
-  async function visibleSourceIds(companyId: string) {
+  async function loadVisibleSourceIds(companyId: string) {
     if (!canReadCompany(companyId)) return [];
     if (!actor) return null;
-    const sources = await db.select({ id: companySkillSources.id, scope: companySkillSources.accessScope })
-      .from(companySkillSources).where(eq(companySkillSources.companyId, companyId));
-    const permitted = new Set((await projectIds(companyId)).map(binding => binding.sourceId));
-    return sources.filter(source => source.scope === 'company' || permitted.has(source.id)).map(source => source.id);
+    // One read returns every source with the projects bound to it, so a library
+    // with project-scoped sources needs no separate binding query.
+    const sources = await db.select({
+      id: companySkillSources.id,
+      scope: companySkillSources.accessScope,
+      // The outer column is qualified explicitly: a single-table select renders it unqualified.
+      projectIds: sql<string[] | null>`case when ${companySkillSources.accessScope} = 'company' then null else (
+        select json_agg(distinct ${projectSkillSources.projectId}) from ${projectSkillSources}
+        where ${sourceBindingRule(companyId)} and ${projectSkillSources.sourceId} = "company_skill_sources"."id") end`,
+    }).from(companySkillSources).where(eq(companySkillSources.companyId, companyId));
+    const boundProjectIds = [...new Set(sources.flatMap(source => source.scope === 'company' ? [] : source.projectIds ?? []))];
+    if (!boundProjectIds.length) {
+      return sources.filter(source => source.scope === 'company').map(source => source.id);
+    }
+    const decisions = await authorizationService(db).decideReads(actor,
+      boundProjectIds.map(projectId => ({ type: 'project', companyId, projectId })));
+    const readable = new Set(boundProjectIds.filter((_, index) => decisions[index]?.allowed));
+    return sources.filter(source => source.scope === 'company'
+      || (source.projectIds ?? []).some(projectId => readable.has(projectId))).map(source => source.id);
+  }
+  async function visibleSourceIds(companyId: string) {
+    const store = contexts.getStore();
+    if (!store?.readCache || actor !== store.actor) {
+      return loadVisibleSourceIds(companyId);
+    }
+    let byCompany = store.readCache.visibleSourceIds.get(db);
+    if (!byCompany) {
+      byCompany = new Map();
+      store.readCache.visibleSourceIds.set(db, byCompany);
+    }
+    const existing = byCompany.get(companyId);
+    if (existing) return existing;
+    const pending = loadVisibleSourceIds(companyId).catch((error) => {
+      if (byCompany.get(companyId) === pending) byCompany.delete(companyId);
+      throw error;
+    });
+    byCompany.set(companyId, pending);
+    return pending;
+  }
+  function skillConditionFromSourceIds(ids: string[] | null) {
+    if (ids === null) return sql`true`;
+    return or(isNull(companySkills.accessSourceId), ids.length ? inArray(companySkills.accessSourceId, ids) : sql`false`)!;
   }
   async function condition(companyId: string) {
     if (!canReadCompany(companyId)) return sql`false`;
-    const ids = await visibleSourceIds(companyId);
-    if (ids === null) return sql`true`;
-    return or(isNull(companySkills.accessSourceId), ids.length ? inArray(companySkills.accessSourceId, ids) : sql`false`)!;
+    return skillConditionFromSourceIds(await visibleSourceIds(companyId));
   }
   async function assertSkill(companyId: string, skillId: string) {
     const [row] = await db.select({ id: companySkills.id }).from(companySkills)
@@ -55,19 +176,34 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
     const ids = await visibleSourceIds(companyId);
     if (ids !== null && !ids.includes(sourceId)) throw notFound('Skill source not found');
   }
-  async function activityCondition(companyId: string) {
+  async function activityCondition(companyId: string, entityType?: string) {
     if (!actor) return sql<boolean>`true`;
-    const ids = await visibleSourceIds(companyId);
-    const skillCondition = await condition(companyId);
-    const projectCondition = await projectReadSqlCondition(db, actor);
-    return sql<boolean>`(
-      (${activityLog.entityType} != 'company_skill' or exists (
-        select 1 from ${companySkills} where ${companySkills.companyId} = ${companyId}
-          and ${companySkills.id}::text = ${activityLog.entityId} and ${skillCondition}))
-      and (${activityLog.entityType} != 'company_skill_source' or ${ids?.length ? inArray(activityLog.entityId, ids) : sql`false`})
-      and (${activityLog.entityType} != 'project' or exists (
+    const needsSkillAccess = !entityType || entityType === 'company_skill' || entityType === 'company_skill_source';
+    const needsProjectAccess = !entityType || entityType === 'project';
+    if (!needsSkillAccess && !needsProjectAccess) return sql<boolean>`true`;
+    const [ids, projectCondition] = await Promise.all([
+      needsSkillAccess ? visibleSourceIds(companyId) : Promise.resolve<string[] | null>(null),
+      needsProjectAccess ? projectReadSqlCondition(db, actor) : Promise.resolve<SQL<boolean> | null>(null),
+    ]);
+    const entityUuid = textAsUuid(activityLog.entityId);
+    const clauses: SQL<boolean>[] = [];
+    if (needsSkillAccess) {
+      const skillCondition = canReadCompany(companyId) ? skillConditionFromSourceIds(ids) : sql`false`;
+      if (!entityType || entityType === 'company_skill') {
+        clauses.push(sql<boolean>`(${activityLog.entityType} != 'company_skill' or exists (
+          select 1 from ${companySkills} where ${companySkills.companyId} = ${companyId}
+            and ${companySkills.id} = ${entityUuid} and ${skillCondition}))`);
+      }
+      if (!entityType || entityType === 'company_skill_source') {
+        clauses.push(sql<boolean>`(${activityLog.entityType} != 'company_skill_source' or ${ids?.length ? inArray(activityLog.entityId, ids) : sql`false`})`);
+      }
+    }
+    if (needsProjectAccess && projectCondition) {
+      clauses.push(sql<boolean>`(${activityLog.entityType} != 'project' or exists (
         select 1 from ${projects} where ${projects.companyId} = ${companyId}
-          and ${projects.id}::text = ${activityLog.entityId} and ${projectCondition})))`;
+          and ${projects.id} = ${entityUuid} and ${projectCondition}))`);
+    }
+    return clauses.length ? and(...clauses)! : sql<boolean>`true`;
   }
   return { canReadCompany, condition, projectIds, visibleSourceIds, assertSkill, assertSource, activityCondition };
 }
