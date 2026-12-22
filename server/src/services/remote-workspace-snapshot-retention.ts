@@ -523,14 +523,21 @@ export function registerRemoteWorkspaceSnapshotRetentionWork(
         if (issueEntries.length + runEntries.length > MAX_SCOPED_WORKSPACE_HINTS) {
           fullScanPending = true;
         } else {
-          // Preserve hints until resolution succeeds so a transient DB error
-          // cannot drop cleanup wakes on coordinator retry.
-          const resolvedIds = await service.resolveHintedWorkspaceIds({
-            issueHints: issueEntries.map(([, hint]) => hint),
-            runHints: runEntries.map(([, hint]) => hint),
-          });
-          for (const [key] of issueEntries) pendingIssueHints.delete(key);
-          for (const [key] of runEntries) pendingRunHints.delete(key);
+          // Separate in-flight hints from newly arriving hints, and restore
+          // in-flight hints on failure so neither concurrent wakes nor retries are lost.
+          pendingIssueHints.clear();
+          pendingRunHints.clear();
+          let resolvedIds: string[];
+          try {
+            resolvedIds = await service.resolveHintedWorkspaceIds({
+              issueHints: issueEntries.map(([, hint]) => hint),
+              runHints: runEntries.map(([, hint]) => hint),
+            });
+          } catch (error) {
+            for (const [key, hint] of issueEntries) pendingIssueHints.set(key, hint);
+            for (const [key, hint] of runEntries) pendingRunHints.set(key, hint);
+            throw error;
+          }
           for (const id of resolvedIds) pendingWorkspaceIds.add(id);
           if (pendingWorkspaceIds.size === 0) {
             next = nextScheduledAt(Date.now());
@@ -542,8 +549,14 @@ export function registerRemoteWorkspaceSnapshotRetentionWork(
         && pendingWorkspaceIds.size > 0 && pendingWorkspaceIds.size <= MAX_SCOPED_WORKSPACE_HINTS;
       if (runScoped) {
         const workspaceIds = [...pendingWorkspaceIds];
-        const result = await service.tick(signal, { workspaceIds });
-        for (const id of workspaceIds) pendingWorkspaceIds.delete(id);
+        pendingWorkspaceIds.clear();
+        let result: Awaited<ReturnType<typeof service.tick>>;
+        try {
+          result = await service.tick(signal, { workspaceIds });
+        } catch (error) {
+          for (const id of workspaceIds) pendingWorkspaceIds.add(id);
+          throw error;
+        }
         onResult(result);
         if (result.truncated) {
           fullScanPending = true;

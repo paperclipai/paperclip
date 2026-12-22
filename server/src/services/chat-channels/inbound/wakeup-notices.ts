@@ -232,22 +232,23 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
           sql`${chatPublications.idempotencyKey} like 'wake:%:queued:%'`,
           scope ? eq(chatPublications.companyId, scope.companyId) : undefined,
           cursorFilter,
-          // Skip queued notices that were already retired by a terminal notice.
-          sql`not exists (select 1 from ${chatPublications} retired
-            where retired.company_id = ${chatPublications.companyId}
-              and retired.idempotency_key in (
-                replace(${chatPublications.idempotencyKey}, ':queued:', ':removed:'),
-                replace(${chatPublications.idempotencyKey}, ':queued:', ':not_started:')
-              ))`,
-          // Skip completed/promoted runs unless the source comment was soft-deleted.
-          sql`((${visibleQueuedOwner.runId} is null
-              and (${visibleQueuedOwner.status} in ('cancelled', 'failed', 'skipped')
-                or ${visibleQueuedReceipt.status} in ('cancelled', 'failed', 'skipped')))
-            or exists (select 1 from ${issueComments} removed_comment
+          // Match only unretired terminal states for the current comment state:
+          // soft-deleted comments require ':removed:' even if a ':not_started:' row
+          // was already queued; non-deleted declined wakes require ':not_started:'.
+          sql`((exists (select 1 from ${issueComments} removed_comment
               where removed_comment.company_id = ${chatPublications.companyId}
                 and removed_comment.issue_id = ${chatPublications.issueId}
                 and removed_comment.id = ${chatPublications.commentId}
-                and removed_comment.deleted_at is not null))`,
+                and removed_comment.deleted_at is not null)
+              and not exists (select 1 from ${chatPublications} retired
+                where retired.company_id = ${chatPublications.companyId}
+                  and retired.idempotency_key = replace(${chatPublications.idempotencyKey}, ':queued:', ':removed:')))
+            or (${visibleQueuedOwner.runId} is null
+              and (${visibleQueuedOwner.status} in ('cancelled', 'failed', 'skipped')
+                or ${visibleQueuedReceipt.status} in ('cancelled', 'failed', 'skipped'))
+              and not exists (select 1 from ${chatPublications} retired
+                where retired.company_id = ${chatPublications.companyId}
+                  and retired.idempotency_key = replace(${chatPublications.idempotencyKey}, ':queued:', ':not_started:'))))`,
         ),
       );
     return db.$with("notice_candidate_ids").as(
