@@ -92,7 +92,20 @@ function failBoundlessBilling(reason: BoundlessBillingReason): never {
 
 function boundlessBillingReasonFromErrorTypes(errorTypes: string[]): BoundlessBillingReason {
   if (errorTypes.includes("key_budget_exhausted")) return "boundless_key_budget_exhausted";
+  if (errorTypes.includes("development_credits_exhausted")) return "boundless_credits_exhausted";
+  // Boundless docs (/docs/team-keys) specify that exhausted Team keys return HTTP 402 with
+  // code `member_credits_exhausted` (as well as `credits_exhausted`), so surface Team-vs-Member
+  // key guidance alongside the add-credits action.
   return "boundless_team_credits_empty";
+}
+
+function finiteNumber(value: unknown): number | null {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
 }
 
 async function verifyBoundlessCredits(
@@ -119,7 +132,7 @@ async function verifyBoundlessCredits(
         "AI provider did not verify an API key");
       failBoundlessBilling(reason);
     }
-    await response.body?.cancel();
+    await response.body?.cancel().catch(() => {});
     return;
   }
   let parsed: unknown;
@@ -129,25 +142,49 @@ async function verifyBoundlessCredits(
     return;
   }
   if (!parsed || typeof parsed !== "object") return;
-  const body = parsed as { balance?: unknown; key?: unknown; plan?: unknown };
+  const body = parsed as {
+    balance?: unknown;
+    total_credits?: unknown;
+    total_spent?: unknown;
+    key?: unknown;
+    plan?: unknown;
+  };
   const keyInfo = body.key && typeof body.key === "object"
     ? body.key as { limit?: unknown; spent?: unknown }
     : null;
-  if (
-    typeof keyInfo?.limit === "number" && Number.isFinite(keyInfo.limit) &&
-    (keyInfo.limit <= 0 || (typeof keyInfo.spent === "number" && Number.isFinite(keyInfo.spent) && keyInfo.spent >= keyInfo.limit))
-  ) {
+  const keyLimit = finiteNumber(keyInfo?.limit);
+  const keySpent = finiteNumber(keyInfo?.spent);
+  if (keyLimit != null && (keyLimit <= 0 || (keySpent != null && keySpent >= keyLimit))) {
     logger.warn({ provider: "boundless", status: 200, providerErrorType: "key_budget_exhausted", failure: AI_KEY_VERIFICATION_FAILURES.billing.code },
       "AI provider did not verify an API key");
     failBoundlessBilling("boundless_key_budget_exhausted");
   }
   const plan = body.plan && typeof body.plan === "object"
-    ? body.plan as { name?: unknown }
+    ? body.plan as { name?: unknown; tier?: unknown; allowance?: unknown; used?: unknown; left?: unknown; percent?: unknown }
     : null;
-  const unlimitedPlan = typeof plan?.name === "string" && /\bunlimited\b/i.test(plan.name);
-  if (!unlimitedPlan && typeof body.balance === "number" && Number.isFinite(body.balance) && body.balance <= 0) {
-    const reason: BoundlessBillingReason = plan ? "boundless_credits_exhausted" : "boundless_team_credits_empty";
-    const providerErrorType = plan ? "member_credits_exhausted" : "credits_exhausted";
+  const hasSeatPlan = plan != null && (
+    finiteNumber(plan.allowance) != null ||
+    finiteNumber(plan.used) != null ||
+    finiteNumber(plan.left) != null ||
+    finiteNumber(plan.percent) != null
+  );
+  const unlimitedPlan = (typeof plan?.name === "string" && /\bunlimited\b/i.test(plan.name)) ||
+    (typeof plan?.tier === "string" && /\bunlimited\b/i.test(plan.tier));
+  if (unlimitedPlan) return;
+
+  const balance = finiteNumber(body.balance);
+  const totalCredits = finiteNumber(body.total_credits);
+  const totalSpent = finiteNumber(body.total_spent);
+  const teamCreditsRemaining = totalCredits != null && totalSpent != null ? totalCredits - totalSpent : null;
+
+  if (!hasSeatPlan && teamCreditsRemaining != null && teamCreditsRemaining <= 0) {
+    logger.warn({ provider: "boundless", status: 200, providerErrorType: "credits_exhausted", failure: AI_KEY_VERIFICATION_FAILURES.billing.code },
+      "AI provider did not verify an API key");
+    failBoundlessBilling("boundless_team_credits_empty");
+  }
+  if (balance != null && balance <= 0) {
+    const reason: BoundlessBillingReason = hasSeatPlan ? "boundless_credits_exhausted" : "boundless_team_credits_empty";
+    const providerErrorType = hasSeatPlan ? "member_credits_exhausted" : "credits_exhausted";
     logger.warn({ provider: "boundless", status: 200, providerErrorType, failure: AI_KEY_VERIFICATION_FAILURES.billing.code },
       "AI provider did not verify an API key");
     failBoundlessBilling(reason);

@@ -14,7 +14,7 @@ import { aiConnectionsApi } from "@/api/ai-connections";
 import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { agentsApi } from "@/api/agents";
-import { describeError, errorCodes } from "@/api/errors";
+import { describeError, errorCodes, errorDetail } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ConnectionChoiceList } from "@/features/connections/ConnectionChoiceList";
 import { ConnectionAccessDefaults, connectionDefaultSummarySentence } from "@/features/connections/ConnectionSetupFlow";
@@ -38,15 +38,11 @@ import { cn } from "@/lib/utils";
 const BOUNDLESS_API_KEYS_URL = "https://inference.boundless.network/settings/api-keys";
 const BOUNDLESS_BILLING_URL = "https://inference.boundless.network/billing";
 
-function errorReason(error: unknown): string | null {
-  if (!error || typeof error !== "object") return null;
-  const body = (error as { body?: unknown }).body;
-  if (!body || typeof body !== "object") return null;
-  const details = (body as { details?: unknown }).details;
-  if (!details || typeof details !== "object") return null;
-  const reason = (details as { reason?: unknown }).reason;
-  return typeof reason === "string" && reason.trim() ? reason.trim() : null;
-}
+const BOUNDLESS_BILLING_HEADINGS: Record<string, string> = {
+  boundless_key_budget_exhausted: "This Boundless key has reached its spending limit",
+  boundless_credits_exhausted: "This Boundless key has no remaining credit",
+  boundless_team_credits_empty: "This Boundless key has no available budget",
+};
 
 function BoundlessGuidanceLinks() {
   return (
@@ -87,27 +83,19 @@ function AiProviderSaveFeedback({
   }
 
   const codes = errorCodes(error);
-  const reason = errorReason(error);
+  const reason = errorDetail(error, "reason");
   const isBoundless = provider === "boundless";
+  const body = describeError(error).body;
 
   if (codes.includes("ai_connection_billing_required")) {
     if (isBoundless) {
       const heading =
-        reason === "boundless_key_budget_exhausted"
-          ? "This Boundless key has reached its spending limit"
-          : reason === "boundless_credits_exhausted"
-            ? "This Boundless key has no remaining credit"
-            : "This Boundless key has no available budget";
-      const guidance =
-        reason === "boundless_key_budget_exhausted"
-          ? "Paperclip couldn’t connect this key because its per-key spending limit is used up. Raise the key’s limit or create a new key in Boundless, then paste it here."
-          : reason === "boundless_credits_exhausted"
-            ? "Paperclip couldn’t connect this key because its seat allowance and credits are used up. Add credits in Boundless Billing or check your plan allowance, then try again."
-            : "Paperclip couldn’t connect this key because it has no spendable credits. On Boundless, Team keys only spend Team credits and won’t use a personal seat plan — add Team credits in Billing, or create a Member key to use your seat plan.";
+        (reason && BOUNDLESS_BILLING_HEADINGS[reason]) ??
+        BOUNDLESS_BILLING_HEADINGS.boundless_team_credits_empty;
       return (
         <div role="alert" className="rounded-lg border border-border bg-muted/40 p-3 space-y-2">
           <p className="text-sm font-medium text-foreground">{heading}</p>
-          <p className="text-xs text-muted-foreground">{guidance}</p>
+          <p className="text-xs text-muted-foreground">{body}</p>
           <BoundlessGuidanceLinks />
         </div>
       );
@@ -116,7 +104,7 @@ function AiProviderSaveFeedback({
     return (
       <div role="alert" className="rounded-lg border border-border bg-muted/40 p-3 space-y-1.5">
         <p className="text-sm font-medium text-foreground">This API key has no available credit</p>
-        <p className="text-xs text-muted-foreground">{describeError(error).body}</p>
+        <p className="text-xs text-muted-foreground">{body}</p>
       </div>
     );
   }
@@ -125,7 +113,7 @@ function AiProviderSaveFeedback({
     return (
       <div className="space-y-2">
         <p role="alert" className="text-sm text-destructive">
-          {describeError(error).body}
+          {body}
         </p>
         <div className="rounded-lg border border-border bg-muted/40 p-3 space-y-2">
           <p className="text-xs font-medium text-foreground">Using a Boundless Team key?</p>
@@ -141,7 +129,7 @@ function AiProviderSaveFeedback({
 
   return (
     <p role="alert" className="text-sm text-destructive">
-      {describeError(error).body}
+      {body}
     </p>
   );
 }

@@ -128,6 +128,15 @@ describe("validateAiApiKey", () => {
       reason: "boundless_key_budget_exhausted",
     });
     expect(keyCap.message).toMatch(/spending limit/i);
+    const devEmpty = await failure(
+      respond(402, { error: { type: "budget_exceeded", code: "development_credits_exhausted", message: "Dev credits empty" } }),
+      "boundless",
+    );
+    expect(devEmpty).toMatchObject({
+      status: 422,
+      code: "ai_connection_billing_required",
+      reason: "boundless_credits_exhausted",
+    });
   });
 
   it("rejects a Boundless key with $0 balance on /v1/credits and distinguishes Team keys, key caps, and seat plans", async () => {
@@ -147,6 +156,16 @@ describe("validateAiApiKey", () => {
       reason: "boundless_team_credits_empty",
     });
 
+    const teamKeyWithNonSeatPlanAndPositiveBalance = await failure(
+      mockBoundless(200, { object: "credits", currency: "usd", balance: "25", total_credits: "0", total_spent: "0", key: { spent: 0, limit: null }, plan: { name: "Starter" } }),
+      "boundless",
+    );
+    expect(teamKeyWithNonSeatPlanAndPositiveBalance).toMatchObject({
+      status: 422,
+      code: "ai_connection_billing_required",
+      reason: "boundless_team_credits_empty",
+    });
+
     const cappedKey = await failure(
       mockBoundless(200, { object: "credits", currency: "usd", balance: 25, total_credits: 25, total_spent: 0, key: { spent: 5, limit: 5 }, plan: { name: "Starter", left: 25 } }),
       "boundless",
@@ -158,7 +177,7 @@ describe("validateAiApiKey", () => {
     });
 
     const emptySeat = await failure(
-      mockBoundless(200, { object: "credits", currency: "usd", balance: 0, total_credits: 0, total_spent: 0, key: { spent: 25, limit: null }, plan: { name: "Starter", left: 0 } }),
+      mockBoundless(200, { object: "credits", currency: "usd", balance: "0", total_credits: 0, total_spent: 0, key: { spent: 25, limit: null }, plan: { name: "Starter", left: 0 } }),
       "boundless",
     );
     expect(emptySeat).toMatchObject({
@@ -169,6 +188,14 @@ describe("validateAiApiKey", () => {
   });
 
   it("accepts Boundless keys with available balance, unlimited plans, null balance, or non-402 /v1/credits errors", async () => {
+    const erroredCreditsResponse = () => {
+      const body = new ReadableStream({
+        start(controller) {
+          controller.error(new Error("stream reset"));
+        },
+      });
+      return new Response(body, { status: 500 });
+    };
     const cases: Array<() => typeof fetch> = [
       () => vi.fn<typeof fetch>()
         .mockResolvedValueOnce(new Response(JSON.stringify({ data: [] }), { status: 200 }))
@@ -178,10 +205,16 @@ describe("validateAiApiKey", () => {
         .mockResolvedValueOnce(new Response(JSON.stringify({ balance: 0, key: { spent: 0, limit: null }, plan: { name: "Unlimited", left: 0 } }), { status: 200 })),
       () => vi.fn<typeof fetch>()
         .mockResolvedValueOnce(new Response(JSON.stringify({ data: [] }), { status: 200 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify({ balance: 0, key: { spent: 0, limit: null }, plan: { tier: "unlimited" } }), { status: 200 })),
+      () => vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response(JSON.stringify({ data: [] }), { status: 200 }))
         .mockResolvedValueOnce(new Response(JSON.stringify({ balance: null, key: { spent: 0, limit: null }, plan: null }), { status: 200 })),
       () => vi.fn<typeof fetch>()
         .mockResolvedValueOnce(new Response(JSON.stringify({ data: [] }), { status: 200 }))
         .mockResolvedValueOnce(new Response("forbidden", { status: 403 })),
+      () => vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response(JSON.stringify({ data: [] }), { status: 200 }))
+        .mockResolvedValueOnce(erroredCreditsResponse()),
       () => vi.fn<typeof fetch>()
         .mockResolvedValueOnce(new Response(JSON.stringify({ data: [] }), { status: 200 }))
         .mockRejectedValueOnce(new TypeError("fetch failed")),

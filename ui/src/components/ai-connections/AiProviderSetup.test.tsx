@@ -273,8 +273,8 @@ it("shows non-destructive Boundless budget guidance with Team vs Member key inst
     pluginProviders: [],
   });
   createAiConnectionMock.mockRejectedValueOnce(
-    new ApiError("This Boundless API key has no available budget.", 422, {
-      error: "This Boundless API key has no available budget.",
+    new ApiError("This Boundless API key has no available budget. Team keys only spend Team credits and won't use a personal seat plan. Add Team credits in Boundless Billing, or create a Member key in Boundless API keys to use your seat plan.", 422, {
+      error: "This Boundless API key has no available budget. Team keys only spend Team credits and won't use a personal seat plan. Add Team credits in Boundless Billing, or create a Member key in Boundless API keys to use your seat plan.",
       code: "ai_connection_billing_required",
       details: { code: "ai_connection_billing_required", reason: "boundless_team_credits_empty" },
     }),
