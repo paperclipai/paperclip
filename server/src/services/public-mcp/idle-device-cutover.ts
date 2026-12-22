@@ -9,7 +9,7 @@ import type { IdleDeadlineSnapshot } from "../idle-deadline-types.js";
 export function pendingLegacyMcpDevicePredicate(tx:Pick<Db,"select">,now:number){
   const scope=managedMcpDeviceScope();if(!scope)return;
   const origin = scope.resource.slice(0, -"/mcp/paperclip".length);
-  const instanceId = getCachedMcpBrokerIdentity(tx as Db)?.instanceId ?? cloudStackAuthConfigFromEnv()?.instanceId;
+  const instanceId = getCachedMcpBrokerIdentity(tx as Db, { method: "syncMcpClientMirror" })?.instanceId ?? cloudStackAuthConfigFromEnv()?.instanceId;
   const personal = and(eq(devices.resource,scope.resource),exists(tx.select({id:state.id}).from(state).where(and(eq(state.id,"public"),isNotNull(state.deviceCutoverStackId),isNotNull(state.deviceCutoverAt)))));
   const dot = instanceId ? and(eq(devices.resource,origin+"/mcp/runner"),exists(tx.select({id:state.id}).from(state).where(and(eq(state.id,"public"),
     sql`${state.dotDeviceCutover}->>'version' = '1' AND ${state.dotDeviceCutover}->>'profile' = 'hosted-dot-v1'

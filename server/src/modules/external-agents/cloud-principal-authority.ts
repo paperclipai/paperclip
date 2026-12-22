@@ -112,7 +112,10 @@ export async function resolveDotPrincipalControlAuthority(
   const identity = getCloudRuntimeIdentity();
   if (!identity) return null;
   if (db && hasRegisteredMcpBrokerManager(db)) {
-    const resolution = await resolveMcpBrokerIdentity(db, { bypassCache: true });
+    const resolution = await resolveMcpBrokerIdentity(db, {
+      bypassCache: true,
+      method: "syncMcpClientMirror",
+    });
     if (resolution.identity) {
       return {
         stackId: identity.stackId,

@@ -57,7 +57,13 @@ type GrantPublisher =
     };
 
 type GrantPublisherResolution =
-  | { status: "ready"; publisher: GrantPublisher }
+  | {
+      status: "ready";
+      publisher: GrantPublisher;
+      preferredPluginTransientFailure?: boolean;
+      preferredPluginRetryAtMs?: number;
+      preferredPluginError?: unknown;
+    }
   | { status: "deferred" }
   | { status: "transient_error"; error: unknown; retryAtMs?: number };
 
@@ -121,7 +127,10 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
   let continuationPending = false;
   let sweepHadDeferred = false;
   let sweepSeenCompanies = new Set<string>();
-  const companyRetryState = new Map<string, { consecutiveFailures: number; retryAt: number }>();
+  const companyRetryState = new Map<
+    string,
+    { consecutiveFailures: number; retryAt: number; fallbackReady: boolean }
+  >();
   let unsubscribeBrokerReady: (() => void) | undefined;
   const earliestCompanyRetryAt = (): number | null => {
     let earliest: number | null = null;
@@ -248,6 +257,7 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
           }
 
           if (!brokerPass.hasCandidatePlugins && legacyPublisher) {
+            companyRetryState.clear();
             uniformKeyId = legacyPublisher.keyId;
             resolvePublisherForCompany = async () => ({ status: "ready", publisher: legacyPublisher });
           } else {
@@ -271,7 +281,12 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
                   pluginResolution = await brokerPass.resolveClientForCompany(companyId);
                 } catch (error) {
                   if (legacyPublisher) {
-                    return { status: "ready", publisher: legacyPublisher };
+                    return {
+                      status: "ready",
+                      publisher: legacyPublisher,
+                      preferredPluginTransientFailure: true,
+                      preferredPluginError: error,
+                    };
                   }
                   return { status: "transient_error", error };
                 }
@@ -295,7 +310,21 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
                   };
                 }
                 if (legacyPublisher) {
-                  return { status: "ready", publisher: legacyPublisher };
+                  return {
+                    status: "ready",
+                    publisher: legacyPublisher,
+                    ...(pluginResolution.transientFailure
+                      ? {
+                          preferredPluginTransientFailure: true,
+                          ...(pluginResolution.retryAtMs !== undefined
+                            ? { preferredPluginRetryAtMs: pluginResolution.retryAtMs }
+                            : {}),
+                          ...(pluginResolution.error !== undefined
+                            ? { preferredPluginError: pluginResolution.error }
+                            : {}),
+                        }
+                      : {}),
+                  };
                 }
                 if (pluginResolution.transientFailure) {
                   return {
@@ -388,7 +417,7 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
 
             const existingCompanyRetry = companyRetryState.get(grant.companyId);
             const nowMs = Date.now();
-            if (existingCompanyRetry && nowMs < existingCompanyRetry.retryAt) {
+            if (existingCompanyRetry && !existingCompanyRetry.fallbackReady && nowMs < existingCompanyRetry.retryAt) {
               cursorId = grant.id;
               continue;
             }
@@ -412,13 +441,31 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
                 companyRetryState.set(grant.companyId, {
                   consecutiveFailures: nextFailures,
                   retryAt: effectiveRetryAt,
+                  fallbackReady: false,
                 });
               }
               cursorId = grant.id;
               continue;
             }
 
-            if (!resolvedCompaniesThisPass.has(grant.companyId)) {
+            if (resolved.preferredPluginTransientFailure) {
+              if (!failedCompaniesThisPass.has(grant.companyId)) {
+                failedCompaniesThisPass.add(grant.companyId);
+                if (!(existingCompanyRetry && existingCompanyRetry.fallbackReady && nowMs < existingCompanyRetry.retryAt)) {
+                  const nextFailures = Math.min((existingCompanyRetry?.consecutiveFailures ?? 0) + 1, 9);
+                  const backoffAt = nextRevocationIndexRetryAt(nextFailures, resolved.preferredPluginError, nowMs);
+                  const effectiveRetryAt =
+                    resolved.preferredPluginRetryAtMs !== undefined && Number.isFinite(resolved.preferredPluginRetryAtMs)
+                      ? Math.min(nowMs + MAX_TRANSIENT_RETRY_MS, Math.max(backoffAt, resolved.preferredPluginRetryAtMs))
+                      : backoffAt;
+                  companyRetryState.set(grant.companyId, {
+                    consecutiveFailures: nextFailures,
+                    retryAt: effectiveRetryAt,
+                    fallbackReady: true,
+                  });
+                }
+              }
+            } else if (!resolvedCompaniesThisPass.has(grant.companyId)) {
               resolvedCompaniesThisPass.add(grant.companyId);
               companyRetryState.delete(grant.companyId);
             }

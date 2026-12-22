@@ -78,10 +78,10 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
   originSource: LiveOrigin<string | undefined>, input: {authorizationOrigin?:string;instanceId?:string;publish?:(request:McpClientMirrorRequest)=>Promise<unknown>;workerManager?:PluginWorkerManager|null} = {}) {
   const startupConfig = cloudStackAuthConfigFromEnv();
   const startupStackClient = startupConfig ? createCloudStackJwsClient({ config: startupConfig }) : undefined;
-  let activeInstanceId: string | undefined = input.instanceId ?? getCachedMcpBrokerIdentity(db, { workerManager: input.workerManager })?.instanceId ?? startupConfig?.instanceId;
+  let activeInstanceId: string | undefined = input.instanceId ?? getCachedMcpBrokerIdentity(db, { workerManager: input.workerManager, method: "syncMcpClientMirror" })?.instanceId ?? startupConfig?.instanceId;
   const getInstanceId = () => {
     if (input.instanceId) return input.instanceId;
-    const cachedPlugin = getCachedMcpBrokerIdentity(db, { workerManager: input.workerManager });
+    const cachedPlugin = getCachedMcpBrokerIdentity(db, { workerManager: input.workerManager, method: "syncMcpClientMirror" });
     if (cachedPlugin) return cachedPlugin.instanceId;
     if (activeInstanceId) return activeInstanceId;
     try {
@@ -92,10 +92,11 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
   };
   let pending = true,deferredUntilBrokerReady=false,refreshPublished=true,fullRecovery=false,reserveFullRevision=false;
   let consecutiveFailures=0,retryAt:number|null=null;
+  let preferredPluginRecoveryFailures=0,preferredPluginRetryAt:number|null=null;
   let boundStackId=getCloudRuntimeIdentity()?.stackId;
   let unsubscribeIdentityChange: (() => void) | undefined;
   let unsubscribeBrokerReady: (() => void) | undefined;
-  const nextRunAt=()=>retryAt!==null?retryAt:pending?Date.now()+BASE_RETRY_MS:null;
+  const nextRunAt=()=>retryAt!==null?retryAt:pending?Date.now()+BASE_RETRY_MS:preferredPluginRetryAt;
   const registered=coordinator.register(DELIVERY_QUEUES.mcpClientMirror, {
     retryMs:BASE_RETRY_MS,pausePassiveMaintenance:true,onSettled:()=>{pending=true;},
     onStop:()=>{unsubscribeIdentityChange?.();unsubscribeIdentityChange=undefined;unsubscribeBrokerReady?.();unsubscribeBrokerReady=undefined;},
@@ -103,7 +104,7 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
       const origin = resolveLiveOrigin(originSource);
       const managedIdentity=getCloudRuntimeIdentity();
       if(!managedIdentity||!origin){
-        pending=false;deferredUntilBrokerReady=false;consecutiveFailures=0;retryAt=null;return;
+        pending=false;deferredUntilBrokerReady=false;consecutiveFailures=0;retryAt=null;preferredPluginRecoveryFailures=0;preferredPluginRetryAt=null;return;
       }
       if(retryAt!==null&&Date.now()<retryAt)return;
       retryAt=null;
@@ -115,11 +116,19 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
         let runConfig = startupConfig;
         let instanceId: string | undefined = input.instanceId;
         let publish: ((request: McpClientMirrorRequest) => Promise<unknown>) | undefined = input.publish;
+        let preferredPluginTransientFailure = false;
+        let preferredPluginFailureRetryAtMs: number | undefined;
+        let preferredPluginFailureError: unknown;
         if (!publish) {
-          const pluginResolution = await resolveMcpBrokerClient(db, {
-            method: "syncMcpClientMirror",
-            workerManager: input.workerManager,
-          });
+          let pluginResolution: Awaited<ReturnType<typeof resolveMcpBrokerClient>>;
+          try {
+            pluginResolution = await resolveMcpBrokerClient(db, {
+              method: "syncMcpClientMirror",
+              workerManager: input.workerManager,
+            });
+          } catch (error) {
+            pluginResolution = { client: null, transientFailure: true, error };
+          }
           if (pluginResolution.client) {
             runPluginClient = pluginResolution.client;
             runConfig = null;
@@ -146,6 +155,11 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
                   ? startupStackClient
                   : createCloudStackJwsClient({ config: currentEnvConfig });
               publish = (request: McpClientMirrorRequest) => stackClient.syncMcpClientMirror(JSON.stringify(request));
+              if (pluginResolution.transientFailure) {
+                preferredPluginTransientFailure = true;
+                preferredPluginFailureRetryAtMs = pluginResolution.retryAtMs;
+                preferredPluginFailureError = pluginResolution.error;
+              }
             } else if (pluginResolution.transientFailure) {
               throw pluginResolution.error instanceof Error
                 ? pluginResolution.error
@@ -155,9 +169,26 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
         } else {
           instanceId = input.instanceId ?? startupConfig?.instanceId;
         }
+        const updatePreferredPluginRecoveryRetry = () => {
+          if (!preferredPluginTransientFailure) {
+            preferredPluginRecoveryFailures = 0;
+            preferredPluginRetryAt = null;
+            return;
+          }
+          const nowMs = Date.now();
+          if (preferredPluginRetryAt !== null && nowMs < preferredPluginRetryAt) {
+            return;
+          }
+          preferredPluginRecoveryFailures = Math.min(preferredPluginRecoveryFailures + 1, 9);
+          const backoffAt = nextClientMirrorRetryAt(preferredPluginRecoveryFailures, preferredPluginFailureError, nowMs);
+          preferredPluginRetryAt =
+            preferredPluginFailureRetryAtMs !== undefined && Number.isFinite(preferredPluginFailureRetryAtMs)
+              ? Math.min(nowMs + MAX_TRANSIENT_RETRY_MS, Math.max(backoffAt, preferredPluginFailureRetryAtMs))
+              : backoffAt;
+        };
         if (!instanceId || !publish) {
           if (hadPendingWork && !pending) deferredUntilBrokerReady = true;
-          consecutiveFailures=0;retryAt=null;return;
+          consecutiveFailures=0;retryAt=null;preferredPluginRecoveryFailures=0;preferredPluginRetryAt=null;return;
         }
         deferredUntilBrokerReady = false;
         activeInstanceId = instanceId;
@@ -186,7 +217,11 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
           const [row]=await tx.select().from(state).where(eq(state.id,"public")).for("update");
           if(!row)return;
           if(row.enabled===enabled){
-            if(!enabled||!reserveFullRevision&&(!refreshPublished||row.receipt===null))return row;
+            const priorReceipt = mcpClientMirrorReceiptSchema.safeParse(row.receipt);
+            const authorityChanged = priorReceipt.success
+              && priorReceipt.data.revision === row.revision
+              && (priorReceipt.data.instanceId !== instanceId || priorReceipt.data.origin !== origin);
+            if(!enabled||(!reserveFullRevision&&!authorityChanged&&(!refreshPublished||row.receipt===null)))return row;
             await prepareMcpClientMutation(tx as unknown as Db);
             return(await tx.select().from(state).where(eq(state.id,"public")))[0];
           }
@@ -195,19 +230,19 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
         });
         refreshPublished=false;
         if(enabled&&captured&&fullRecovery)reserveFullRevision=false;
-        if(!captured&&!enabled){consecutiveFailures=0;retryAt=null;return;}
+        if(!captured&&!enabled){consecutiveFailures=0;retryAt=null;updatePreferredPluginRecoveryRetry();return;}
         if (!captured || !Number.isSafeInteger(captured.revision) || captured.revision < 0) throw new Error("Invalid MCP client mirror state");
         const old = mcpClientMirrorReceiptSchema.safeParse(captured.receipt);
         const generation = mcpClientMirrorGeneration({instanceId,origin,revision:captured.revision,enabled});
         const baseRevision = !fullRecovery && old.success && old.data.instanceId===instanceId && old.data.origin===origin && old.data.revision<=captured.revision
           && old.data.generation===mcpClientMirrorGeneration(old.data) ? old.data.revision : null;
-        if (!enabled&&baseRevision===captured.revision&&old.success&&old.data.enabled===false){consecutiveFailures=0;retryAt=null;return;}
+        if (!enabled&&baseRevision===captured.revision&&old.success&&old.data.enabled===false){consecutiveFailures=0;retryAt=null;updatePreferredPluginRecoveryRetry();return;}
         if(!enabled){
-          if(!captured.remoteResponsibility){consecutiveFailures=0;retryAt=null;return;}
+          if(!captured.remoteResponsibility){consecutiveFailures=0;retryAt=null;updatePreferredPluginRecoveryRetry();return;}
           const result=mcpClientMirrorResponseSchema.parse(await publish({version:1,instanceId,origin,revision:captured.revision,baseRevision:null,expectedRecords:0,operation:"disable"}));
           if(!result.complete||result.receipt.enabled||result.receipt.instanceId!==instanceId||result.receipt.origin!==origin||result.receipt.revision!==captured.revision||result.receipt.generation!==generation)throw new Error("MCP client mirror disable was not acknowledged");
           const [ack]=await db.update(state).set({receipt:result.receipt,remoteResponsibility:false}).where(and(eq(state.id,"public"),eq(state.revision,captured.revision))).returning({id:state.id});
-          consecutiveFailures=0;retryAt=null;
+          consecutiveFailures=0;retryAt=null;updatePreferredPluginRecoveryRetry();
           if(!ack)pending=true;
           return;
         }
@@ -217,7 +252,7 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
         const entries=deviceRows.map(row=>mcpDeviceStatusEntrySchema.parse({requestId:row.requestId,clientId:row.clientId,resource:row.resource,ingressOwner:row.ingressOwner,status:row.status,expiresAt:row.expiresAt.getTime(),fingerprint:mcpDeviceStatusFingerprint(deviceKey,row.deviceCodeHash,row.clientId,row.resource)}));
         const deviceStatus={keyId,generation:mcpDeviceStatusGeneration({instanceId,origin,revision:captured.revision,keyId},entries),count:entries.length};
         if(baseRevision===captured.revision&&old.success){
-          if(old.data.dotProfile===dotProfile&&JSON.stringify(old.data.deviceStatus)===JSON.stringify(deviceStatus)&&(old.data.authorizationOrigin??origin)===(input.authorizationOrigin??origin)){consecutiveFailures=0;retryAt=null;return;}
+          if(old.data.dotProfile===dotProfile&&JSON.stringify(old.data.deviceStatus)===JSON.stringify(deviceStatus)&&(old.data.authorizationOrigin??origin)===(input.authorizationOrigin??origin)){consecutiveFailures=0;retryAt=null;updatePreferredPluginRecoveryRetry();return;}
           await db.transaction(async tx=>{
             await tx.execute(sql`SELECT pg_advisory_xact_lock(736721042)`);
             const [current]=await tx.select({revision:state.revision}).from(state).where(eq(state.id,"public")).for("update");
@@ -296,6 +331,7 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
           await tx.delete(changes).where(lte(changes.revision,receipt.revision));
         });
         consecutiveFailures=0;retryAt=null;
+        updatePreferredPluginRecoveryRetry();
         if(retained){fullRecovery=false;reserveFullRevision=false;}
       } catch(error){
         if(enabled&&publicationAttempted&&!fullRecovery&&(beginAccepted||!isUnsupportedBrokerEndpointError(error))){
@@ -314,6 +350,8 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
       deferredUntilBrokerReady = false;
       refreshPublished = true;
       retryAt = null;
+      preferredPluginRecoveryFailures = 0;
+      preferredPluginRetryAt = null;
       registered.wake();
     });
     if (!input.publish) {
@@ -323,12 +361,14 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
           pending = true;
           deferredUntilBrokerReady = false;
           retryAt = null;
+          preferredPluginRecoveryFailures = 0;
+          preferredPluginRetryAt = null;
           registered.wake();
         },
         { workerManager: input.workerManager, method: "syncMcpClientMirror" },
       );
     }
   }
-  const worker=registered?{...registered,wake(){if(deferredUntilBrokerReady){pending=true;deferredUntilBrokerReady=false;}retryAt=null;registered.wake();}}:registered;
+  const worker=registered?{...registered,wake(){if(deferredUntilBrokerReady){pending=true;deferredUntilBrokerReady=false;}retryAt=null;preferredPluginRecoveryFailures=0;preferredPluginRetryAt=null;registered.wake();}}:registered;
   return {worker,get instanceId(){return getInstanceId();},getInstanceId};
 }

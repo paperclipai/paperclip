@@ -148,7 +148,7 @@ const inFlightIdentityProbes = new WeakMap<PluginWorkerManager, Map<string, InFl
 const managerCacheEpochs = new WeakMap<PluginWorkerManager, number>();
 const latestVerifiedIdentity = new WeakMap<
   PluginWorkerManager,
-  { pluginId: string; processToken: symbol | null; identity: McpBrokerIdentity }
+  Map<string, { pluginId: string; pluginKey: string; processToken: symbol | null; identity: McpBrokerIdentity }>
 >();
 
 function normalizeIdentityCompanyId(companyId?: string | null): string | null {
@@ -208,10 +208,7 @@ export function invalidateMcpBrokerIdentityCache(
       if (entry.pluginId === pluginId) inFlight.delete(key);
     }
   }
-  const latest = latestVerifiedIdentity.get(workerManager);
-  if (latest?.pluginId === pluginId) {
-    latestVerifiedIdentity.delete(workerManager);
-  }
+  latestVerifiedIdentity.get(workerManager)?.delete(pluginId);
 }
 
 export function isMcpBrokerWorker(
@@ -308,18 +305,31 @@ export function sameMcpBrokerIdentity(
 
 export function getCachedMcpBrokerIdentity(
   db: Db | undefined,
-  options: { workerManager?: PluginWorkerManager | null } = {},
+  options: { workerManager?: PluginWorkerManager | null; method?: McpBrokerMethodName } = {},
 ): McpBrokerIdentity | null {
   const workerManager = options.workerManager !== undefined
     ? options.workerManager
     : (db ? getRegisteredPluginWorkerManager(db) : undefined);
   if (!workerManager) return null;
-  const latest = latestVerifiedIdentity.get(workerManager);
-  if (!latest) return null;
-  if (!workerManager.isRunning(latest.pluginId)) return null;
-  const currentToken = workerManager.getWorker?.(latest.pluginId)?.processToken ?? null;
-  if (currentToken !== latest.processToken) return null;
-  return latest.identity;
+  const latestMap = latestVerifiedIdentity.get(workerManager);
+  if (!latestMap || latestMap.size === 0) return null;
+  const requiredMethod = options.method ?? "syncMcpClientMirror";
+  let selected: { pluginId: string; pluginKey: string; identity: McpBrokerIdentity } | null = null;
+  for (const entry of latestMap.values()) {
+    if (!workerManager.isRunning(entry.pluginId)) continue;
+    const currentToken = workerManager.getWorker?.(entry.pluginId)?.processToken ?? null;
+    if (currentToken !== entry.processToken) continue;
+    if (!mcpBrokerWorkerSupportsMethod(workerManager, entry.pluginId, requiredMethod)) continue;
+    if (!mcpBrokerWorkerSupportsMethod(workerManager, entry.pluginId, "getMcpBrokerIdentity")) continue;
+    if (
+      !selected
+      || entry.pluginKey < selected.pluginKey
+      || (entry.pluginKey === selected.pluginKey && entry.pluginId < selected.pluginId)
+    ) {
+      selected = entry;
+    }
+  }
+  return selected?.identity ?? null;
 }
 
 async function callMcpBrokerWithTimeout<M extends HostToWorkerMethodName & McpBrokerMethodName>(
@@ -520,16 +530,14 @@ async function probePluginMcpBrokerIdentity(
     });
     if (normalizedCompanyId === null) {
       if (identity) {
-        latestVerifiedIdentity.set(plugin.workerManager, {
+        getCacheMap(latestVerifiedIdentity, plugin.workerManager).set(plugin.pluginId, {
           pluginId: plugin.pluginId,
+          pluginKey: plugin.pluginKey,
           processToken: plugin.processToken,
           identity,
         });
       } else if (!transientFailure) {
-        const latest = latestVerifiedIdentity.get(plugin.workerManager);
-        if (latest?.pluginId === plugin.pluginId) {
-          latestVerifiedIdentity.delete(plugin.workerManager);
-        }
+        latestVerifiedIdentity.get(plugin.workerManager)?.delete(plugin.pluginId);
       }
     }
     return {
@@ -810,16 +818,20 @@ export async function createMcpBrokerScopedResolver(
 }
 
 /**
- * Resolve the active MCP broker instance ID for this deployment:
- * prefers an active operator-trusted `mcp.broker.provide` plugin identity and
- * falls back cleanly to `cloudStackAuthConfigFromEnv()`.
+ * Resolve the active MCP front-door / client-mirror broker instance ID for this
+ * deployment: selects an operator-trusted `mcp.broker.provide` plugin using the
+ * same provider choice as mirror publication (`method: "syncMcpClientMirror"` by
+ * default) and falls back cleanly to `cloudStackAuthConfigFromEnv()`.
  */
 export async function resolveMcpBrokerInstanceId(
   db: Db | undefined,
   options: ResolveMcpBrokerOptions = {},
 ): Promise<string | null> {
   if (db && hasRegisteredMcpBrokerManager(db, options.workerManager)) {
-    const resolution = await resolveMcpBrokerIdentity(db, options);
+    const resolution = await resolveMcpBrokerIdentity(db, {
+      ...options,
+      method: options.method ?? "syncMcpClientMirror",
+    });
     if (resolution.identity) return resolution.identity.instanceId;
   }
   return cloudStackAuthConfigFromEnv(options.env)?.instanceId ?? null;
