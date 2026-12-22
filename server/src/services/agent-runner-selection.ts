@@ -559,19 +559,23 @@ async function resolveManagedRunnerDefaultForNewAgent(db: Db, companyId: string,
 }
 
 async function findQualifiedManagedPluginEnvironment(db: Db, companyId: string, harness: string,
-  specs: readonly ManagedPluginEnvironmentSpec[], workers?: PluginRunnerTaskWorkers) {
+  specs: readonly ManagedPluginEnvironmentSpec[], workers?: PluginRunnerTaskWorkers, savedDefaultId?: string | null) {
   if (!specs.length) return;
   const markers = specs.map(managedPluginEnvironmentMarker);
-  const candidates = await listManagedPluginEnvironmentRunnerCandidates(db, companyId, markers);
+  const candidates = await listManagedPluginEnvironmentRunnerCandidates(db, companyId, markers, savedDefaultId);
   const byMarker = new Map(candidates.map(candidate => [candidate.marker, candidate]));
-  for (const spec of specs) {
+  const savedDefault = candidates.find(candidate => candidate.id === savedDefaultId);
+  const declared = specs.flatMap(spec => {
     const candidate = byMarker.get(managedPluginEnvironmentMarker(spec));
-    if (!candidate) continue;
+    return candidate && candidate.config.pluginKey === spec.pluginKey && candidate.config.driverKey === spec.driverKey
+      ? [candidate] : [];
+  });
+  for (const candidate of savedDefault ? [savedDefault, ...declared] : declared) {
     let config;
     try { config = parseEnvironmentDriverConfig({ driver: "plugin", config: candidate.config }); }
     catch { continue; }
-    if (config.driver !== "plugin" || config.config.pluginKey !== spec.pluginKey || config.config.driverKey !== spec.driverKey) continue;
-    const driver = declaredPluginRunnerTaskDriver(candidate.plugin, spec.driverKey, workers);
+    if (config.driver !== "plugin") continue;
+    const driver = declaredPluginRunnerTaskDriver(candidate.plugin, config.config.driverKey, workers);
     if (driver?.supportedAdapters?.includes(harness)) return candidate.id;
   }
 }
@@ -585,7 +589,7 @@ export async function resolveExternalRunnerEnvironmentId(db: Db, companyId: stri
     const preferred = await findQualifiedManagedPluginEnvironment(db, companyId, provider, [
       ...specs.filter(spec => spec.instanceDefault),
       ...specs.filter(spec => !spec.instanceDefault),
-    ], workers);
+    ], workers, settings.defaultEnvironmentId);
     if (preferred) return preferred === settings.defaultEnvironmentId ? undefined : preferred;
   }
   const defaultDriver = await resolveAgentRunnerTaskDriverForCompany(db, companyId);

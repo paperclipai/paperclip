@@ -344,6 +344,7 @@ import {
   resolvePaperclipRunnerProviderProfile,
   validatePaperclipRunnerDotConfig,
   validatePaperclipRunnerGrokConfig,
+  validatePaperclipRunnerMuseConfig,
 } from "../services/native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "../services/managed-agent-profiles.js";
 import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
@@ -3699,6 +3700,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const externalProvider = adapterConfigForTest.provider;
       if (type === "paperclip_runner" && requestedEnvironment?.driver === "plugin"
         && (externalProvider === "grok_bot" || externalProvider === "muse")) {
+        if (retainsSavedExecution) await assertSelectableAdapterType(type, adapterConfigForTest, companyId);
+        try {
+          const validate = externalProvider === "muse" ? validatePaperclipRunnerMuseConfig : validatePaperclipRunnerGrokConfig;
+          validate(adapterConfigForTest, false);
+        } catch (error) {
+          if (error instanceof PaperclipRunnerProviderProfileError) throw unprocessable(error.message, { code: error.code });
+          throw error;
+        }
         const driver = await pluginEnvironmentRunnerTaskDriver(db, requestedEnvironment, options.pluginWorkerManager);
         const supported = driver?.supportedAdapters?.includes(externalProvider) === true;
         const checks: AdapterEnvironmentCheck[] = [supported

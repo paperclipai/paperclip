@@ -523,10 +523,14 @@ describe("agent test-environment route", () => {
     mockPluginRunnerTaskDriver.mockResolvedValue({ driverKey: "tasks", supportedAdapters: [provider] });
     try {
       const res = await request(await createApp()).post("/api/companies/company-1/adapters/paperclip_runner/test-environment")
-        .send({ environmentId: id, adapterConfig: { provider } });
+        .send({ environmentId: id, adapterConfig: { provider, allowUnmeteredProvider: true } });
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(res.body.checks).toContainEqual(expect.objectContaining({ code: "external_runner_environment", level: "info" }));
       expect(res.body.checks).not.toContainEqual(expect.objectContaining({ code: "ai_connection_required" }));
+      const invalid = await request(await createApp()).post("/api/companies/company-1/adapters/paperclip_runner/test-environment")
+        .send({ environmentId: id, adapterConfig: { provider, allowUnmeteredProvider: true, lifecycleMode: "warm" } });
+      expect(invalid.status, JSON.stringify(invalid.body)).toBe(422);
+      expect(invalid.body.details?.code).toMatch(/_config_invalid$/);
       expect(mockEnvironmentRuntime.acquireRunLease).not.toHaveBeenCalled();
     } finally { mockPluginRunnerTaskDriver.mockResolvedValue(undefined); }
   });

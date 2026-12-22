@@ -94,6 +94,8 @@ it("prefers the configured managed plugin over an inherited fleet sandbox for su
     metadata: { managedByPaperclip: true, managedPluginEnvironment: `${pluginKey}:${driverKey}` } }).returning();
   const [legacy] = await db.insert(environments).values({ name: "Existing fleet sandbox", driver: "sandbox", status: "active",
     metadata: { managedByPaperclip: true } }).returning();
+  const [explicitComputer] = await db.insert(environments).values({ name: "Explicit invitation computer", driver: "plugin", status: "active",
+    config: { pluginKey, driverKey, driverConfig: {} } }).returning();
   const settings = instanceSettingsService(db);
   const previousDefault = (await settings.get()).defaultEnvironmentId;
   const previousManagedConfig = process.env.PAPERCLIP_MANAGED_CONFIG;
@@ -117,11 +119,15 @@ it("prefers the configured managed plugin over an inherited fleet sandbox for su
     expect((await settings.get()).defaultEnvironmentId).toBe(legacy!.id);
     await db.update(environments).set({ status: "archived" }).where(eq(environments.id, preferred!.id));
     expect(await resolveExternalRunnerEnvironmentId(db, companyId, "openai_dot")).toBeUndefined();
+    await db.update(environments).set({ status: "active" }).where(eq(environments.id, preferred!.id));
+    await settings.update({ defaultEnvironmentId: explicitComputer!.id });
+    expect(await resolveExternalRunnerEnvironmentId(db, companyId, "openai_dot")).toBeUndefined();
   } finally {
     vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", previousManagedConfig);
     await settings.update({ defaultEnvironmentId: previousDefault });
     await db.delete(environments).where(eq(environments.id, preferred!.id));
     await db.delete(environments).where(eq(environments.id, legacy!.id));
+    await db.delete(environments).where(eq(environments.id, explicitComputer!.id));
     await db.delete(plugins).where(eq(plugins.pluginKey, pluginKey));
   }
 });

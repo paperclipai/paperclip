@@ -276,18 +276,19 @@ export async function archiveManagedPluginEnvironment(
   return archived;
 }
 
-/** Active entries available to this company, with their declared plugin capabilities. */
-export function listManagedPluginEnvironmentRunnerCandidates(db: Db, companyId: string, markers: readonly string[]) {
+/** Active managed entries and any saved plugin default available to this company. */
+export function listManagedPluginEnvironmentRunnerCandidates(db: Db, companyId: string, markers: readonly string[], savedDefaultId?: string | null) {
   const bindings = and(eq(builtInManagedResources.resourceKind, "environment"), eq(builtInManagedResources.resourceId, environments.id));
   const bindingQuery = () => db.select({ id: builtInManagedResources.id }).from(builtInManagedResources);
-  const marker = sql<string>`${environments.metadata} ->> 'managedPluginEnvironment'`;
+  const marker = sql<string | null>`${environments.metadata} ->> 'managedPluginEnvironment'`;
+  const declared = and(sql`${environments.metadata} -> 'managedByPaperclip' = 'true'::jsonb`,
+    sql`jsonb_typeof(${environments.metadata} -> 'managedPluginEnvironment') = 'string'`,
+    sql`(${marker}) = any(${sql.param(markers)}::text[])`);
   return db.select({ id: environments.id, config: environments.config, marker,
     plugin: { id: plugins.id, manifestJson: plugins.manifestJson },
   }).from(environments).innerJoin(plugins, eq(plugins.pluginKey, sql`${environments.config} ->> 'pluginKey'`)).where(and(
     eq(environments.driver, "plugin"), eq(environments.status, "active"),
-    sql`${environments.metadata} -> 'managedByPaperclip' = 'true'::jsonb`,
-    sql`jsonb_typeof(${environments.metadata} -> 'managedPluginEnvironment') = 'string'`,
-    sql`(${marker}) = any(${sql.param(markers)}::text[])`,
+    savedDefaultId ? or(eq(environments.id, savedDefaultId), declared) : declared,
     or(notExists(bindingQuery().where(bindings)), exists(bindingQuery().where(and(bindings, eq(builtInManagedResources.companyId, companyId))))),
   ));
 }
