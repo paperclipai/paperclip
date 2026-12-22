@@ -140,6 +140,17 @@ import {
   listPiModels,
 } from "@paperclipai/adapter-pi-local/server";
 import { agentConfigurationDoc as piAgentConfigurationDoc } from "@paperclipai/adapter-pi-local";
+import {
+  execute as vibeExecute,
+  testEnvironment as vibeTestEnvironment,
+  sessionCodec as vibeSessionCodec,
+  listVibeSkills as vibeListSkills,
+  syncVibeSkills as vibeSyncSkills,
+} from "@paperclipai/adapter-vibe-local/server";
+import {
+  agentConfigurationDoc as vibeAgentConfigurationDoc,
+  models as vibeModels,
+} from "@paperclipai/adapter-vibe-local";
 import { BUILTIN_ADAPTER_TYPES } from "./builtin-adapter-types.js";
 import { buildExternalAdapters } from "./plugin-loader.js";
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
@@ -1019,6 +1030,25 @@ const piLocalAdapter: ServerAdapterModule = {
   agentConfigurationDoc: piAgentConfigurationDoc,
 };
 
+const vibeLocalAdapter: ServerAdapterModule = {
+  type: "vibe_local",
+  runtimeToolDelivery: "environment",
+  execute: vibeExecute,
+  testEnvironment: vibeTestEnvironment,
+  listSkills: vibeListSkills,
+  skillListingEnvKeys: [],
+  syncSkills: vibeSyncSkills,
+  sessionCodec: vibeSessionCodec,
+  sessionManagement: getAdapterSessionManagement("vibe_local") ?? undefined,
+  supportsToolRefreshOnResume: true,
+  models: vibeModels,
+  supportsLocalAgentJwt: true,
+  supportsInstructionsBundle: true,
+  instructionsPathKey: "instructionsFilePath",
+  requiresMaterializedRuntimeSkills: true,
+  agentConfigurationDoc: vibeAgentConfigurationDoc,
+};
+
 const headlessAdapter: ServerAdapterModule = {
   type: "headless",
   startsNoHostProcess: true,
@@ -1065,6 +1095,7 @@ function registerBuiltInAdapters() {
     paperclipRunnerAdapter,
     openCodeLocalAdapter,
     piLocalAdapter,
+    vibeLocalAdapter,
     cursorCloudAdapter,
     cursorLocalAdapter,
     geminiLocalAdapter,

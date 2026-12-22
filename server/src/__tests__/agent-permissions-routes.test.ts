@@ -1081,6 +1081,7 @@ describe("agent permission routes", () => {
     ["hermes_local", { hermesCommand: "/tmp/untrusted" }],
     ["gemini_local", { cwd: "/tmp" }],
     ["opencode_local", { filesystemSandboxCommand: "/tmp/untrusted" }],
+    ["vibe_local", { vibeHome: "/tmp/untrusted" }],
   ])("blocks agent-authenticated host settings for %s", async (adapterType, adapterConfig) => {
     mockAgentService.getById.mockResolvedValue({ ...baseAgent, adapterType });
     const app = await createApp({

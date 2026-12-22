@@ -127,6 +127,11 @@ const adapterDisplayMap: Record<string, AdapterDisplayInfo> = {
     description: "Pi harness",
     icon: Terminal,
   },
+  vibe_local: {
+    label: "Vibe",
+    description: "Vibe CLI harness",
+    icon: Terminal,
+  },
   cursor: {
     label: "Cursor",
     description: "Cursor CLI harness",

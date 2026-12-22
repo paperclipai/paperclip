@@ -354,8 +354,12 @@ test("general-workspaces-b 2-shard split partitions projects cleanly without Vit
 
   assert.equal(shard0.workspacesVitestShard, null);
   assert.equal(shard1.workspacesVitestShard, null);
-  assert.deepEqual(shard0.workspaceProjects, ["@paperclipai/adapter-utils"]);
-  assert.ok(shard1.workspaceProjects.length === unsharded.workspaceProjects.length - 1);
+  assert.deepEqual(shard0.workspaceProjects, [
+    "@paperclipai/skills-catalog",
+    "@paperclipai/adapter-utils",
+    "@paperclipai/adapter-cursor-cloud",
+  ]);
+  assert.ok(shard1.workspaceProjects.length === unsharded.workspaceProjects.length - 3);
 
   const combined = [...shard0.workspaceProjects, ...shard1.workspaceProjects].sort();
   assert.deepEqual(combined, [...unsharded.workspaceProjects].sort(), "2-shard partition must cover every project exactly once");

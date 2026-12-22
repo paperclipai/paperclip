@@ -1108,6 +1108,12 @@ describe("requiresPushCapabilityPreflight", () => {
     })).toBe(true);
 
     expect(requiresPushCapabilityPreflight({
+      adapterType: "vibe_local",
+      issueId: "issue-1",
+      explicitRunScopedSkillKeys: ["paperclipai/bundled/software-development/github-pr-workflow"],
+    })).toBe(true);
+
+    expect(requiresPushCapabilityPreflight({
       adapterType: "codex_local",
       issueId: "issue-1",
       explicitRunScopedSkillKeys: [],

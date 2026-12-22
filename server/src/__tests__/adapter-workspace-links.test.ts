@@ -9,7 +9,7 @@ const ADAPTERS = [
   ["claude_local", "cli"], ["claude_local", "acp"], ["codex_local", "cli"], ["codex_local", "acp"],
   ["cursor", "cli"], ["gemini_local", "cli"], ["gemini_local", "acp"], ["grok_local", "cli"],
   ["kimi_local", "cli"], ["kimi_local", "acp"], ["opencode_local", "cli"], ["pi_local", "cli"],
-  ["hermes_local", "cli"],
+  ["hermes_local", "cli"], ["vibe_local", "cli"],
 ] as const;
 const NOT_TRIED: Record<string, string> = {
   acpx_local: "It is retired and starts nothing.",
@@ -56,10 +56,23 @@ describe("a workspace full of links to a folder outside it", () => {
       .toEqual([...new Set(ADAPTERS.map(([type]) => type))].sort());
   });
 
-  it.each(ADAPTERS.flatMap(([type, engine]) => (type === "hermes_local" ? ["local"] as const : ["sandbox", "ssh", "local"] as const).map((place) => [type, engine, place] as const)))(
+  it.each(ADAPTERS.flatMap(([type, engine]) => (type === "hermes_local" || type === "vibe_local" ? ["local"] as const : ["sandbox", "ssh", "local"] as const).map((place) => [type, engine, place] as const)))(
     "%s (%s) on %s uses nothing from there and changes nothing there", async (type, engine, place) => {
       await fixture.preinstall();
       await fs.writeFile(path.join(fixture.root, "sandbox-bin/hermes"), "#!/bin/sh\necho hello\n", { mode: 0o755 });
+      if (type === "vibe_local") {
+        await fs.writeFile(path.join(fixture.root, "sandbox-bin/vibe"), `#!${process.execPath}
+import fs from "node:fs";
+import path from "node:path";
+const args = process.argv.slice(2);
+const get = (flag) => { const index = args.indexOf(flag); return index >= 0 ? args[index + 1] : undefined; };
+const sessionId = get("--resume") ?? get("--session-id") ?? "s1";
+const outputDir = get("--output-dir");
+fs.mkdirSync(outputDir, { recursive: true });
+fs.writeFileSync(path.join(outputDir, "export.json"), JSON.stringify({ schema_version: 1, exit_code: 0, session_id: sessionId, usage: { input_tokens: 1, output_tokens: 1, cached_input_tokens: 0 }, cost_usd: 0, outcome: "finished" }));
+process.stdout.write(JSON.stringify({ type: "message", role: "assistant", sessionId, content: [{ type: "text", text: "hello" }] }) + "\\n");
+`, { mode: 0o755 });
+      }
       const before = await contentsOf(outside);
       const skill = path.join(fixture.root, "skill");
       await fs.mkdir(skill, { recursive: true });

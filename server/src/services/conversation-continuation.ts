@@ -12,7 +12,7 @@ import { preparedStatement, preparedStatements } from "./prepared-statements.js"
 
 const LOCAL_CONVERSATION_ADAPTER_TYPES = [
   "claude_local", "codex_local", "cursor", "gemini_local", "opencode_local",
-  "pi_local", "grok_local", "kimi_local", "hermes_local",
+  "pi_local", "vibe_local", "grok_local", "kimi_local", "hermes_local",
 ] as const;
 
 // These adapters accept a conversation turn. Retrying a process or webhook can

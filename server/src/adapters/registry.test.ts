@@ -86,6 +86,7 @@ describe("built-in runtime connection tool delivery", () => {
     ["opencode_local", "environment"],
     ["paperclip_runner", "environment"],
     ["pi_local", "environment"],
+    ["vibe_local", "environment"],
     ["process", "environment"],
     ["http", "invocation_context"],
   ] as const);

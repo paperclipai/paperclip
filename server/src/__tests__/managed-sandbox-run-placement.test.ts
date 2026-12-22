@@ -23,7 +23,7 @@ import { permittedWorkingFolderConfig, setManagedSandboxFloorSettings } from "..
 import { resolveDefaultAgentWorkspaceDir } from "../home-paths.js";
 
 const OUTBOUND = ["http", "openclaw_gateway", "hermes_gateway", "cursor_cloud", "headless"];
-const HOST = ["process", "acpx_local", "hermes_local", "unknown_adapter"];
+const HOST = ["process", "acpx_local", "hermes_local", "vibe_local", "unknown_adapter"];
 const REFUSED = { status: 422, details: { code: "managed_sandbox_requires_remote_execution_target" } };
 
 const ENVIRONMENTS = {
@@ -437,7 +437,29 @@ describe("saved working folder of a managed sandbox run", () => {
       const source = await readFile(path.join(adapters, name, "src/server/execute.ts"), "utf8").catch(() => "");
       if (source.includes("useConfiguredInsteadOfAgentHome")) found.push(name);
     }
-    expect(found.sort()).toEqual(["claude-local", "codex-local", "cursor-local", "gemini-local", "grok-local", "kimi-local", "opencode-local", "pi-local"]);
+    expect(found.sort()).toEqual(["claude-local", "codex-local", "cursor-local", "gemini-local", "grok-local", "kimi-local", "opencode-local", "pi-local", "vibe-local"]);
+  });
+
+  it("rejects Vibe remote execution before workspace placement", async () => {
+    const { root, agent, own } = await setup();
+    const saved = path.join(root, "saved");
+    const remote = path.join(root, "remote-vibe");
+    await mkdir(saved);
+    await mkdir(remote);
+    await writeFile(path.join(own, "core-folder.txt"), "x");
+    await writeFile(path.join(saved, "saved-folder.txt"), "x");
+    const result = await findServerAdapter("vibe_local")!.execute({
+      runId: randomUUID(),
+      agent: { ...agent, adapterType: "vibe_local" },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: { command: path.join(root, "must-not-run"), cwd: saved },
+      onLog: async () => {},
+      context: { paperclipWorkspace: { cwd: own, source: "agent_home", agentHome: own } },
+      executionTarget: { kind: "remote", transport: "sandbox", providerKey: "example", remoteCwd: remote,
+        runner: uploadOnlySandbox(remote) } as never,
+    });
+    expect(result).toMatchObject({ exitCode: 1, errorCode: "remote_target_unsupported", usageComplete: false });
+    expect(await readdir(remote)).toEqual([]);
   });
 
   it("keeps a permitted folder, hands on only the checked path, and drops the rest", async () => {
