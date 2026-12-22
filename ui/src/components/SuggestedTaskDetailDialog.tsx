@@ -1,6 +1,9 @@
 import type { Agent } from "@paperclipai/shared";
 import { ChevronRight } from "lucide-react";
-import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import {
+  ANALYTICS_MASK_CLASS,
+  ANALYTICS_WORK_CONTENT_CLASS,
+} from "@/lib/analytics/privacy";
 import { formatAssigneeUserLabel } from "@/lib/assignees";
 import type { SuggestedTaskTreeNode } from "@/lib/issue-thread-interactions";
 import { SHOW_TASK_PRIORITY_UI } from "@/lib/ui-flags";
@@ -112,7 +115,12 @@ export function SuggestedTaskDetailDialog({
 
   return (
     <Dialog open={node !== null} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-(--sz-85dvh) flex-col overflow-hidden sm:max-w-2xl">
+      <DialogContent
+        className={cn(
+          "flex max-h-(--sz-85dvh) flex-col overflow-hidden sm:max-w-2xl",
+          ANALYTICS_MASK_CLASS,
+        )}
+      >
         {node && task ? (
           <>
             <DialogHeader className="shrink-0 text-left">

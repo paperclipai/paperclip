@@ -5206,7 +5206,11 @@ describe("TaskChatThread pending card takeover state", () => {
   function tickedLabels() {
     return Array.from(
       takeover().querySelectorAll('[role="checkbox"][aria-checked="true"]'),
-    ).map((checkbox) => checkbox.closest("label")?.textContent);
+    ).map(
+      (checkbox) =>
+        checkbox.closest("label")?.textContent ??
+        checkbox.getAttribute("aria-label")?.replace(/^Include /, ""),
+    );
   }
 
   async function click(element: Element | null | undefined) {
@@ -5223,9 +5227,12 @@ describe("TaskChatThread pending card takeover state", () => {
   }
 
   function checkbox(label: string) {
-    return Array.from(takeover().querySelectorAll("label"))
-      .find((candidate) => candidate.textContent === label)
-      ?.querySelector('[role="checkbox"]');
+    return (
+      Array.from(takeover().querySelectorAll("label"))
+        .find((candidate) => candidate.textContent === label)
+        ?.querySelector('[role="checkbox"]') ??
+      takeover().querySelector(`[role="checkbox"][aria-label="Include ${label}"]`)
+    );
   }
 
   it("gives the next pending checkbox card its own ticks, submission and draft", async () => {

@@ -139,8 +139,9 @@ describe("Suggested task row detail modal", () => {
     expect(dialog?.textContent).toContain("Add deterministic lock test");
     expect(dialog?.textContent).toContain("Codex Engineer");
     expect(dialog?.textContent).toContain("ui-research");
+    expect(dialog?.classList.contains("ph-mask")).toBe(true);
+    expect(dialog?.classList.contains("ph-sensitive")).toBe(true);
 
-    // Selection count should remain unchanged (all 4 selected)
     expect(host.textContent).toContain("4 of 4 selected");
   });
 
@@ -242,7 +243,6 @@ describe("Suggested task row detail modal", () => {
     expect(dialog).not.toBeNull();
     expect(dialog?.textContent).toContain("Child tasks (2)");
 
-    // Click a child task inside the modal to inspect it
     const childButton = Array.from(dialog!.querySelectorAll("button")).find((button) =>
       button.textContent?.includes("Add Storybook coverage for acceptance and rejection states"),
     );
@@ -257,7 +257,6 @@ describe("Suggested task row detail modal", () => {
     );
     expect(dialog?.textContent).toContain("QA Verifier");
 
-    // Toggle "Include this task" checkbox inside the modal
     const includeCheckbox = dialog!.querySelector<HTMLButtonElement>('button[role="checkbox"]');
     expect(includeCheckbox).not.toBeNull();
     await act(async () => {
