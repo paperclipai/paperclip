@@ -1,6 +1,10 @@
+import { drizzle } from "drizzle-orm/postgres-js";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  closeHealthDb,
   closeLivenessDb,
+  closeRegisteredClients,
+  closeRunEventsDb,
   createDb,
   DEFAULT_DATABASE_APPLICATION_NAME,
   DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
@@ -12,6 +16,8 @@ import {
   PRIVATE_POOL_MAX_CONNECTIONS,
   postgresJsOptions,
   resolveDatabaseClientOptions,
+  runEventsDb,
+  type Db,
 } from "./client.js";
 
 describe("databaseClientOptionsFromEnv", () => {
@@ -231,9 +237,43 @@ describe("createDb container pool wiring", () => {
       expect(liveness.$client.options.max).toBe(PRIVATE_POOL_MAX_CONNECTIONS.liveness);
       const health = healthDb(db);
       expect(health.$client.options.max).toBe(PRIVATE_POOL_MAX_CONNECTIONS.health);
+      const runEvents = runEventsDb(db);
+      expect(runEvents.$client.options.max).toBe(PRIVATE_POOL_MAX_CONNECTIONS.runEvents);
+      expect(runEvents.$client.options.connection?.application_name).toBe("paperclip-run-events");
     } finally {
       await closeLivenessDb(db, 1);
+      await closeHealthDb(db, 1);
+      await closeRunEventsDb(db, 1);
       await db.$client.end();
+    }
+  });
+
+  it("isolates runEventsDb lifecycle, guards post-close creation, and preserves non-owner clients", async () => {
+    const url = "postgres://fixture:fixture@127.0.0.1:1/run_events_pool_lifetime";
+    try {
+      const closedOwner = createDb(url);
+      await closeRunEventsDb(closedOwner, 1);
+      expect(() => runEventsDb(closedOwner)).toThrow("run_events_pool_closed");
+
+      const openOwner = createDb(url);
+      const pool = runEventsDb(openOwner);
+      expect(pool).not.toBe(openOwner);
+      expect(runEventsDb(openOwner)).toBe(pool);
+      expect(runEventsDb(pool)).toBe(pool);
+      expect(pool.$client.options.max).toBe(PRIVATE_POOL_MAX_CONNECTIONS.runEvents);
+      expect(pool.$client.options.connection?.application_name).toBe("paperclip-run-events");
+
+      const wrapper = drizzle(openOwner.$client) as unknown as Db;
+      expect(runEventsDb(wrapper)).toBe(wrapper);
+      const testDouble = {} as Db;
+      await closeRunEventsDb(testDouble, 1);
+      expect(runEventsDb(testDouble)).toBe(testDouble);
+
+      await openOwner.$client.end({ timeout: 1 });
+      expect(runEventsDb(openOwner)).toBe(pool);
+      await expect(pool.$client`select 1`).rejects.toMatchObject({ code: "CONNECTION_ENDED" });
+    } finally {
+      await closeRegisteredClients(url, { scope: "database" });
     }
   });
 
