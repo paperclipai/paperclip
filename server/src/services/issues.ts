@@ -9192,6 +9192,7 @@ export function issueService(db: Db) {
 
       if (
         ISSUE_TERMINAL_STATUSES.has(lockedIssue.status) ||
+        lockedIssue.status === "blocked" ||
         lockedIssue.assigneeAgentId !== input.actorAgentId ||
         lockedIssue.checkoutRunId !== input.expectedCheckoutRunId
       ) {
@@ -9250,9 +9251,6 @@ export function issueService(db: Db) {
           status: "in_progress",
           updatedAt: now,
           ...(lockedIssue.status !== "in_progress" ? { startedAt: now } : {}),
-          unblockDescriptor: sql`case when ${issues.status} = 'blocked' then null else ${issues.unblockDescriptor} end`,
-          blockedTransitionAt: sql`case when ${issues.status} = 'blocked' then null else ${issues.blockedTransitionAt} end`,
-          blockedOwnerNotifiedAt: sql`case when ${issues.status} = 'blocked' then null else ${issues.blockedOwnerNotifiedAt} end`,
         })
         .where(
           and(
@@ -9260,6 +9258,10 @@ export function issueService(db: Db) {
             input.expectedStatuses
               ? inArray(issues.status, input.expectedStatuses)
               : notInArray(issues.status, [...ISSUE_TERMINAL_STATUSES]),
+            // A blocked issue keeps its recovery hold: adoption never moves it
+            // out of blocked, that transition stays owned by the guarded
+            // leave-blocked flow.
+            ne(issues.status, "blocked"),
             eq(issues.assigneeAgentId, input.actorAgentId),
             eq(issues.checkoutRunId, input.expectedCheckoutRunId),
           ),
@@ -9325,9 +9327,15 @@ export function issueService(db: Db) {
       ]);
       if (!actorRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(actorRun.status))
         return null;
-      // Stale-holder recovery applies at every non-terminal status (T4); a
-      // terminal issue keeps its assignment history untouched.
-      if (lockedIssue && ISSUE_TERMINAL_STATUSES.has(lockedIssue.status))
+      // Stale-holder recovery applies at every non-terminal status except
+      // blocked: a blocked issue keeps its recovery hold and is never moved
+      // out of blocked as a side effect of adoption; a terminal issue keeps
+      // its assignment history untouched.
+      if (
+        lockedIssue &&
+        (ISSUE_TERMINAL_STATUSES.has(lockedIssue.status) ||
+          lockedIssue.status === "blocked")
+      )
         return null;
 
       await notifyStatusCardIssueChange(tx, actorRun.companyId);
@@ -9341,14 +9349,12 @@ export function issueService(db: Db) {
           status: "in_progress",
           updatedAt: now,
           ...(!lockedIssue || lockedIssue.status !== "in_progress" ? { startedAt: now } : {}),
-          unblockDescriptor: sql`case when ${issues.status} = 'blocked' then null else ${issues.unblockDescriptor} end`,
-          blockedTransitionAt: sql`case when ${issues.status} = 'blocked' then null else ${issues.blockedTransitionAt} end`,
-          blockedOwnerNotifiedAt: sql`case when ${issues.status} = 'blocked' then null else ${issues.blockedOwnerNotifiedAt} end`,
         })
         .where(
           and(
             eq(issues.id, input.issueId),
             notInArray(issues.status, [...ISSUE_TERMINAL_STATUSES]),
+            ne(issues.status, "blocked"),
             eq(issues.assigneeAgentId, input.actorAgentId),
             isNull(issues.checkoutRunId),
             or(
@@ -15383,6 +15389,7 @@ export function issueService(db: Db) {
       }) =>
         actorRunId &&
         !ISSUE_TERMINAL_STATUSES.has(candidate.status) &&
+        candidate.status !== "blocked" &&
         candidate.assigneeAgentId === actorAgentId &&
         candidate.checkoutRunId == null &&
         (candidate.executionRunId == null ||
@@ -15420,6 +15427,7 @@ export function issueService(db: Db) {
         if (
           actorRunId &&
           !ISSUE_TERMINAL_STATUSES.has(candidate.status) &&
+          candidate.status !== "blocked" &&
           candidate.assigneeAgentId === actorAgentId &&
           candidate.checkoutRunId &&
           candidate.checkoutRunId !== actorRunId

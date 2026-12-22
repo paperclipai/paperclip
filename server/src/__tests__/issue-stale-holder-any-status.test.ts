@@ -25,10 +25,12 @@ import {
 } from "./helpers/embedded-postgres.js";
 
 /**
- * Stale-holder recovery at every status (issue-ownership spec rev 2, T4):
+ * Stale-holder recovery at every status (issue-ownership spec rev 3, T4):
  * adoption of a terminal/missing foreign holder works at any non-terminal
- * issue status, and a LIVE foreign holder 409s checkout and release at every
- * status — a live holder is never silently cleared.
+ * issue status except blocked — a blocked issue keeps its recovery hold and
+ * is never moved out of blocked as a side effect of adoption — and a LIVE
+ * foreign holder 409s checkout and release at every status: a live holder is
+ * never silently cleared.
  */
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -146,7 +148,7 @@ describeEmbeddedPostgres("issueService stale-holder recovery at every status (T4
     return { companyId, holderAgentId, actorAgentId, holderRunId, actorRunId, issueId };
   }
 
-  it.each(["todo", "blocked", "in_review", "backlog"] as const)(
+  it.each(["todo", "in_review", "backlog"] as const)(
     "adopts a terminal foreign holder at %s and moves the issue to in_progress",
     async (issueStatus) => {
       const seeded = await seedLatchedIssue({ holderStatus: "failed", issueStatus });
@@ -164,6 +166,22 @@ describeEmbeddedPostgres("issueService stale-holder recovery at every status (T4
       expect(after?.checkoutRunId).toBe(seeded.actorRunId);
     },
   );
+
+  it("declines adoption from blocked: the recovery hold survives", async () => {
+    const seeded = await seedLatchedIssue({ holderStatus: "failed", issueStatus: "blocked" });
+
+    await expect(svc.assertCheckoutOwner(seeded.issueId, seeded.actorAgentId, seeded.actorRunId))
+      .rejects.toMatchObject({ status: 409 });
+
+    // The terminal holder's latch is still swept (pre-existing behavior), but
+    // the issue itself stays blocked with its recovery-hold bookkeeping.
+    const after = await svc.getById(seeded.issueId);
+    expect(after?.status).toBe("blocked");
+    expect(after?.unblockDescriptor).not.toBeNull();
+    expect(after?.blockedTransitionAt).not.toBeNull();
+    expect(after?.checkoutRunId).toBeNull();
+    expect(after?.executionRunId).toBeNull();
+  });
 
   it.each(["todo", "blocked", "in_progress"] as const)(
     "refuses to adopt a LIVE foreign holder at %s: checkout 409s and the latch is untouched",
@@ -263,7 +281,7 @@ describeEmbeddedPostgres("issueService stale-holder recovery at every status (T4
     expect(checkedOut.status).toBe("in_progress");
   });
 
-  it("clears stale blocked bookkeeping when adopting from blocked", async () => {
+  it("checkout with an explicit blocked expected-status clears stale blocked bookkeeping (route-guarded path)", async () => {
     const seeded = await seedLatchedIssue({ holderStatus: "failed", issueStatus: "blocked" });
 
     const checkedOut = await svc.checkout(seeded.issueId, seeded.actorAgentId, ["blocked"], seeded.actorRunId);
