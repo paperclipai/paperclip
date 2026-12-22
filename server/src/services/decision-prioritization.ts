@@ -422,6 +422,7 @@ export function decisionPrioritizationService(
     meta: AttentionPrioritizationMeta;
     needsEnqueueKeys: Set<string>;
     rearmRowIdsByKey: Map<string, string>;
+    currentProfileVersion: number;
   }> {
     const state = await status(companyId);
     if (!state.active) {
@@ -435,6 +436,7 @@ export function decisionPrioritizationService(
         },
         needsEnqueueKeys: new Set(),
         rearmRowIdsByKey: new Map(),
+        currentProfileVersion: 0,
       };
     }
 
@@ -443,6 +445,7 @@ export function decisionPrioritizationService(
       db
         .select({
           profileSource: userDecisionProfiles.profileSource,
+          profileVersion: userDecisionProfiles.profileVersion,
           distilledAt: userDecisionProfiles.distilledAt,
         })
         .from(userDecisionProfiles)
