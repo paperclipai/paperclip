@@ -131,6 +131,7 @@ describe("execute with a fake vibe CLI", () => {
     variantCounter = 0;
     previousPaperclipHome = process.env.PAPERCLIP_HOME;
     process.env.PAPERCLIP_HOME = path.join(root, "paperclip-home");
+    vi.stubEnv("PAPERCLIP_INSTANCE_ID", "default");
   });
 
   afterEach(async () => {
@@ -139,6 +140,7 @@ describe("execute with a fake vibe CLI", () => {
     } else {
       process.env.PAPERCLIP_HOME = previousPaperclipHome;
     }
+    vi.unstubAllEnvs();
     await fs.rm(root, { recursive: true, force: true });
   });
 
