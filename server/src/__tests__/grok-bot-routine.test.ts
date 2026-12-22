@@ -122,7 +122,7 @@ describe("durable Grok routine qualification", () => {
     await expect(authorize()).rejects.toMatchObject({ status: 403 });
     await accessService(db).setPrincipalPermission(companyId, "user", userId, "agents:create", true, userId, { projectId: randomUUID() });
     await expect(authorize()).rejects.toMatchObject({ status: 403 });
-    await accessService(db).setPrincipalPermission(companyId, "user", userId, "agents:create", true, userId);
+    await accessService(db).setPrincipalPermission(companyId, "user", userId, "agents:create", true, userId, null);
     await expect(authorize()).resolves.toMatchObject({ operatorId: userId });
     await db.update(companyMemberships).set({ membershipRole: "viewer" }).where(and(
       eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, f.config.operatorId)));
