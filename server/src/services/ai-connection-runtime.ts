@@ -750,143 +750,128 @@ export async function prepareManagedAiRuntime(
         let durableGoogleRefresh = false;
         try {
           if (subscriptionFile) {
-            let authFileMissing = false;
             const incoming = antigravitySubscription
-              ? await readLocalAiCredentialFile(authFile).then(sanitizeAntigravityCredential).catch((error: NodeJS.ErrnoException) => {
-                  if (error?.code === "ENOENT") {
-                    authFileMissing = true;
-                    return undefined;
-                  }
-                  throw error;
-                })
+              ? await readLocalAiCredentialFile(authFile).then(sanitizeAntigravityCredential)
+                  .catch((error: NodeJS.ErrnoException) => (error?.code === "ENOENT" ? originalCredential : Promise.reject(error)))
               : undefined;
-            if (!authFileMissing) {
-              if (antigravitySubscription && incoming !== originalCredential) {
-                const accountEmail = selection.grant.providerTenant?.name;
-                if (!credentialRef || !freshness || !accountEmail) throw new Error("The selected Google credential recovery authority is unavailable");
-                googleRecovery = quotaCredentialRecovery(input.companyId, selection.grant.id);
-                const prior = await googleRecovery.read();
-                if (prior && prior.value !== incoming && !ownsGoogleRecovery) {
-                  // A previous retired owner keeps its first recoverable refresh.
-                  // Settle it before this owner can stage another generation.
-                  await aiConnectionService(db).runtimeCredential(selection);
-                }
-                // Physical retirement is the caller's cleanup precondition. Save
-                // before network verification or a database write can fail; only
-                // this exact grant generation may later consume the encrypted copy.
-                await googleRecovery.write({ companyId: input.companyId, grantId: selection.grant.id,
-                  connectionId: selection.connection.id, secretId: credentialRef.secretId,
-                  baseHash: quotaCredentialHash(value), value: incoming!, provider: "google",
-                  google: { sessionEpoch: freshness.epoch, baseVersion: freshness.version,
-                    versionSelector: credentialRef.versionSelector ?? "latest", accountEmail, verified: false } });
-                ownsGoogleRecovery = true;
+            if (antigravitySubscription && incoming !== originalCredential) {
+              const accountEmail = selection.grant.providerTenant?.name;
+              if (!credentialRef || !freshness || !accountEmail) throw new Error("The selected Google credential recovery authority is unavailable");
+              googleRecovery = quotaCredentialRecovery(input.companyId, selection.grant.id);
+              const prior = await googleRecovery.read();
+              if (prior && prior.value !== incoming && !ownsGoogleRecovery) {
+                // A previous retired owner keeps its first recoverable refresh.
+                // Settle it before this owner can stage another generation.
+                await aiConnectionService(db).runtimeCredential(selection);
               }
-              // Verification itself can consume a rotating refresh. Until its
-              // newest result is durably journaled, the private home owns it.
-              durableGoogleRefresh = false;
-              const refreshed = antigravitySubscription
-                ? await prepareAntigravityCredentialWriteback({ originalCredential,
-                    refreshedCredential: incoming!, managedHome: providerHome,
-                    accountEmail: selection.grant.providerTenant?.name,
-                  })
-                : await readFile(authFile, "utf8").catch((error: NodeJS.ErrnoException) => {
-                    if (error?.code === "ENOENT") {
-                      authFileMissing = true;
-                      return originalCredential;
-                    }
-                    throw error;
-                  });
-              if (!authFileMissing) {
-                if (googleRecovery) {
-                  const pending = await googleRecovery.read();
-                  if (!pending?.google) throw new Error("The Google credential recovery journal is unavailable");
-                  await googleRecovery.write({ ...pending, value: refreshed, google: { ...pending.google, verified: true } });
-                  durableGoogleRefresh = true;
+              // Physical retirement is the caller's cleanup precondition. Save
+              // before network verification or a database write can fail; only
+              // this exact grant generation may later consume the encrypted copy.
+              await googleRecovery.write({ companyId: input.companyId, grantId: selection.grant.id,
+                connectionId: selection.connection.id, secretId: credentialRef.secretId,
+                baseHash: quotaCredentialHash(value), value: incoming!, provider: "google",
+                google: { sessionEpoch: freshness.epoch, baseVersion: freshness.version,
+                  versionSelector: credentialRef.versionSelector ?? "latest", accountEmail, verified: false } });
+              ownsGoogleRecovery = true;
+            }
+            // Verification itself can consume a rotating refresh. Until its
+            // newest result is durably journaled, the private home owns it.
+            durableGoogleRefresh = false;
+            const refreshed = antigravitySubscription
+              ? await prepareAntigravityCredentialWriteback({ originalCredential,
+                  refreshedCredential: incoming!, managedHome: providerHome,
+                  accountEmail: selection.grant.providerTenant?.name,
+                })
+              : await readFile(authFile, "utf8")
+                  .catch((error: NodeJS.ErrnoException) => (error?.code === "ENOENT" ? originalCredential : Promise.reject(error)));
+            if (googleRecovery) {
+              const pending = await googleRecovery.read();
+              if (!pending?.google) throw new Error("The Google credential recovery journal is unavailable");
+              await googleRecovery.write({ ...pending, value: refreshed, google: { ...pending.google, verified: true } });
+              durableGoogleRefresh = true;
+            }
+            if (refreshed !== originalCredential) {
+              // A quota exchange can hold this company lock for 60 seconds.
+              // Retry its 30-second acquisition timeout without discarding the
+              // provider's only copy of a rotated, single-use refresh token.
+              const writeBack = () => withAccountHomeSecretMutationLock(undefined, input.companyId, () => db.transaction(async (tx) => {
+                const [grant] = await tx
+                  .select()
+                  .from(connectionGrants)
+                  .where(
+                    and(
+                      eq(connectionGrants.id, selection.grant.id),
+                      eq(connectionGrants.companyId, input.companyId),
+                    ),
+                  )
+                  .for("update");
+                // A missing or revoked grant blocks the write-back. Among
+                // active copies, the merge decision below keeps the
+                // credential with the newest provider freshness field.
+                if (!grant || grant.status !== "active") return;
+                const ref = grant.credentialSecretRefs.find(
+                  (r) => r.configPath === "ai.credential",
+                );
+                if (!ref) return;
+                if (antigravitySubscription && (!credentialRef || ref.secretId !== credentialRef.secretId
+                  || ref.versionSelector !== credentialRef.versionSelector
+                  || grant.providerTenant?.name?.toLowerCase() !== selection.grant.providerTenant?.name?.toLowerCase())) return;
+                // Lock the referenced secret row for the rest of this
+                // transaction. The grant-row lock above does not cover it,
+                // so an authorized rotation of this secret could otherwise
+                // land between the read and the write below and be
+                // overwritten by this stale write-back.
+                const [currentSecret] = await tx
+                  .select({ id: companySecrets.id, epoch: companySecrets.aiSessionEpoch, version: companySecrets.latestVersion })
+                  .from(companySecrets)
+                  .where(
+                    and(
+                      eq(companySecrets.id, ref.secretId),
+                      eq(companySecrets.companyId, input.companyId),
+                    ),
+                  )
+                  .for("update");
+                if (antigravitySubscription && (!freshness || !currentSecret || currentSecret.epoch !== freshness.epoch
+                  || currentSecret.version !== freshness.version)) return;
+                const current = await aiConnectionService(
+                  tx as unknown as Db,
+                ).credential({ ...selection, grant });
+                if (antigravitySubscription) {
+                  // Google refresh tokens have no provider freshness counter. Only
+                  // the exact selected generation may replace itself; a reconnect,
+                  // rotation, grant remap or concurrent refresh wins over this run.
+                  if (sanitizeAntigravityCredential(current) !== originalCredential) return;
+                  await secretService(tx).rotate(ref.secretId,
+                    { value: refreshed, preserveAiSessionEpoch: true }, { userId: grant.subjectUserId });
+                  return;
                 }
-                if (refreshed !== originalCredential) {
-                  // A quota exchange can hold this company lock for 60 seconds.
-                  // Retry its 30-second acquisition timeout without discarding the
-                  // provider's only copy of a rotated, single-use refresh token.
-                  const writeBack = () => withAccountHomeSecretMutationLock(undefined, input.companyId, () => db.transaction(async (tx) => {
-                    const [grant] = await tx
-                      .select()
-                      .from(connectionGrants)
-                      .where(
-                        and(
-                          eq(connectionGrants.id, selection.grant.id),
-                          eq(connectionGrants.companyId, input.companyId),
-                        ),
-                      )
-                      .for("update");
-                    // A missing or revoked grant blocks the write-back. Among
-                    // active copies, the merge decision below keeps the
-                    // credential with the newest provider freshness field.
-                    if (!grant || grant.status !== "active") return;
-                    const ref = grant.credentialSecretRefs.find(
-                      (r) => r.configPath === "ai.credential",
-                    );
-                    if (!ref) return;
-                    if (antigravitySubscription && (!credentialRef || ref.secretId !== credentialRef.secretId
-                      || ref.versionSelector !== credentialRef.versionSelector
-                      || grant.providerTenant?.name?.toLowerCase() !== selection.grant.providerTenant?.name?.toLowerCase())) return;
-                    // Lock the referenced secret row for the rest of this
-                    // transaction. The grant-row lock above does not cover it,
-                    // so an authorized rotation of this secret could otherwise
-                    // land between the read and the write below and be
-                    // overwritten by this stale write-back.
-                    const [currentSecret] = await tx
-                      .select({ id: companySecrets.id, epoch: companySecrets.aiSessionEpoch, version: companySecrets.latestVersion })
-                      .from(companySecrets)
-                      .where(
-                        and(
-                          eq(companySecrets.id, ref.secretId),
-                          eq(companySecrets.companyId, input.companyId),
-                        ),
-                      )
-                      .for("update");
-                    if (antigravitySubscription && (!freshness || !currentSecret || currentSecret.epoch !== freshness.epoch
-                      || currentSecret.version !== freshness.version)) return;
-                    const current = await aiConnectionService(
-                      tx as unknown as Db,
-                    ).credential({ ...selection, grant });
-                    if (antigravitySubscription) {
-                      // Google refresh tokens have no provider freshness counter. Only
-                      // the exact selected generation may replace itself; a reconnect,
-                      // rotation, grant remap or concurrent refresh wins over this run.
-                      if (sanitizeAntigravityCredential(current) !== originalCredential) return;
-                      await secretService(tx).rotate(ref.secretId,
-                        { value: refreshed, preserveAiSessionEpoch: true }, { userId: grant.subjectUserId });
-                      return;
-                    }
-                    const destination = path.join(
-                      providerHome,
-                      "current-auth.json",
-                    );
-                    await writeFile(destination, current, { mode: 0o600 });
-                    const decision =
-                      input.binding.provider === "openai"
-                        ? await decideCodexAuthMerge(authFile, destination, {
-                            errorLabel: "AI account refresh",
-                          })
-                        : await decideGrokAuthMerge(authFile, destination, {
-                            errorLabel: "AI account refresh",
-                          });
-                    if (decision !== 10) return;
-                    await secretService(tx).rotate(
-                      ref.secretId,
-                      { value: refreshed, preserveAiSessionEpoch: true },
-                      { userId: grant.subjectUserId },
-                    );
-                    // Keep grant.updatedAt for explicit account/access changes.
-                    // The rotated secret revision invalidates quota caches without
-                    // rejecting an otherwise valid in-flight reconnect.
-                  }));
-                  for (let attempt = 0; ; attempt++) {
-                    try { await writeBack(); break; }
-                    catch (error) {
-                      if (attempt >= 2 || (error as NodeJS.ErrnoException)?.code !== WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE) throw error;
-                    }
-                  }
+                const destination = path.join(
+                  providerHome,
+                  "current-auth.json",
+                );
+                await writeFile(destination, current, { mode: 0o600 });
+                const decision =
+                  input.binding.provider === "openai"
+                    ? await decideCodexAuthMerge(authFile, destination, {
+                        errorLabel: "AI account refresh",
+                      })
+                    : await decideGrokAuthMerge(authFile, destination, {
+                        errorLabel: "AI account refresh",
+                      });
+                if (decision !== 10) return;
+                await secretService(tx).rotate(
+                  ref.secretId,
+                  { value: refreshed, preserveAiSessionEpoch: true },
+                  { userId: grant.subjectUserId },
+                );
+                // Keep grant.updatedAt for explicit account/access changes.
+                // The rotated secret revision invalidates quota caches without
+                // rejecting an otherwise valid in-flight reconnect.
+              }));
+              for (let attempt = 0; ; attempt++) {
+                try { await writeBack(); break; }
+                catch (error) {
+                  if (attempt >= 2 || (error as NodeJS.ErrnoException)?.code !== WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE) throw error;
                 }
               }
             }
