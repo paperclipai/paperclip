@@ -463,21 +463,28 @@ func TestAsyncBlobSnapshotCoalescingUniqueKeysAndPrefixCheck(t *testing.T) {
 	ts2 := httptest.NewServer(srv2.Handler())
 	defer ts2.Close()
 
-	restoredResp := postInvocation(t, ts2.URL+"/invocations?agent_session_id=pc-agent-snap1", map[string]interface{}{
-		"op":            "exec",
+	// Cold-boot hydration runs during acquire/resume `describe` (carrying `restore` hint),
+	// so subsequent `exec` workload calls carry ZERO storage credentials!
+	describeResp := postInvocation(t, ts2.URL+"/invocations?agent_session_id=pc-agent-snap1", map[string]interface{}{
+		"op":            "describe",
 		"launcherToken": testLauncherSecret,
 		"restore": map[string]interface{}{
 			"sessionId":        "pc-agent-snap1",
 			"blobContainerUrl": blobServer.URL + "/snapshots",
 		},
+	})
+	hyd := describeResp["hydration"].(map[string]interface{})
+	if hyd["source"] != "blob_restored" {
+		t.Fatalf("expected blob_restored hydration on describe, got %+v", hyd)
+	}
+
+	restoredResp := postInvocation(t, ts2.URL+"/invocations?agent_session_id=pc-agent-snap1", map[string]interface{}{
+		"op":            "exec",
+		"launcherToken": testLauncherSecret,
 		"payload": map[string]interface{}{
 			"script": "cat \"$HOME/workspaces/app/note.txt\" && cat \"$HOME/workspaces/app/turn-b.txt\" && mytool",
 		},
 	})
-	hyd := restoredResp["hydration"].(map[string]interface{})
-	if hyd["source"] != "blob_restored" {
-		t.Fatalf("expected blob_restored hydration, got %+v", hyd)
-	}
 	restoredOut := restoredResp["result"].(map[string]interface{})["stdout"].(string)
 	if !strings.Contains(restoredOut, "hello-foundry") ||
 		!strings.Contains(restoredOut, "turn-b-captured") ||

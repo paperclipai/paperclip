@@ -158,6 +158,33 @@ describe("@paperclipai/plugin-azure-foundry file-sync & O(1) disk tar validation
       /Refusing unsafe tar member type \(6\)/,
     );
 
+    const gnuSparseTypeArchive = path.join(tmp, "gnu-sparse-type.tar.gz");
+    await fs.writeFile(
+      gnuSparseTypeArchive,
+      buildRawTarGz([{ name: "sparse.bin", typeFlag: "S", content: Buffer.from("data") }]),
+    );
+    await expect(validateHostTarArchive(gnuSparseTypeArchive, destDir)).rejects.toThrow(
+      /GNU sparse tar entries are not permitted/,
+    );
+
+    const paxSparseField = "24 GNU.sparse.size=9999999\n";
+    const gnuSparsePaxArchive = path.join(tmp, "gnu-sparse-pax.tar.gz");
+    await fs.writeFile(
+      gnuSparsePaxArchive,
+      buildRawTarGz([
+        {
+          name: "PaxHeader/sparse.bin",
+          typeFlag: "x",
+          content: Buffer.from(`${Buffer.byteLength(" GNU.sparse.size=9999999\n") + 2} GNU.sparse.size=9999999\n`),
+        },
+        { name: "sparse.bin", typeFlag: "0", content: Buffer.from("x") },
+      ]),
+    );
+    await expect(validateHostTarArchive(gnuSparsePaxArchive, destDir)).rejects.toThrow(
+      /GNU sparse PAX tar archives are not permitted/,
+    );
+    void paxSparseField;
+
     const chainedArchive = path.join(tmp, "chained.tar.gz");
     await fs.writeFile(
       chainedArchive,
@@ -193,15 +220,16 @@ describe("@paperclipai/plugin-azure-foundry file-sync & O(1) disk tar validation
     await fs.writeFile(extraFile, "extra-config\n");
 
     let remoteCached = false;
-    const invokedOps: Array<{ op: string; payload: Record<string, unknown> }> = [];
+    const invokedOps: Array<{ op: string; payload: Record<string, unknown>; restore?: unknown }> = [];
     const mockFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
       const parsed = JSON.parse(String(init?.body ?? "{}")) as {
         op?: string;
         payload?: Record<string, unknown>;
+        restore?: unknown;
       };
       const op = parsed.op ?? "";
       const payload = parsed.payload ?? {};
-      invokedOps.push({ op, payload });
+      invokedOps.push({ op, payload, restore: parsed.restore });
 
       if (op === "exec") {
         return new Response(
@@ -296,6 +324,7 @@ describe("@paperclipai/plugin-azure-foundry file-sync & O(1) disk tar validation
     });
     expect(firstResult.operations[0]?.filesTransferred).toBe(1);
     expect(invokedOps).toHaveLength(2);
+    expect(invokedOps.every((entry) => entry.restore === undefined)).toBe(true);
     expect(invokedOps[0]?.payload.digestProbe).toBe(true);
     expect(invokedOps[0]?.payload.contentBase64).toBeUndefined();
     const uploadedB64 = String(invokedOps[1]?.payload.contentBase64 ?? "");

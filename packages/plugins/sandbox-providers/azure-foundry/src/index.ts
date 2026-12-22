@@ -32,6 +32,7 @@ export {
   buildFoundrySessionId,
   buildFoundryStopSessionUrl,
   createFoundryClient,
+  signLauncherRequest,
   type FoundryClient,
   type FoundryDescribeResult,
   type FoundryExecPayload,

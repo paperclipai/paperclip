@@ -57,13 +57,19 @@ RUN mkdir -p /usr/local/etc /etc \
     && printf 'prefix=/home/session/.npm-global\n' > /usr/local/etc/npmrc \
     && printf '[global]\nuser = true\n' > /etc/pip.conf
 
-# Azure Foundry Hosted Agents mounts the persistent session volume at
-# /home/session owned by root:root (mode 0755) inside the hardware-isolated
-# microVM (and KataVmIsolation on BYO-AKS) while resetting /usr, /etc, and /var
-# on idle scale-to-zero shutdowns. Running as root inside the isolated microVM
-# guarantees immediate zero-overhead write access to /home/session; the Go
-# Launcher dynamically computes all user-space package manager paths from
-# runtime $HOME so installs persist across rootfs resets.
+# Create non-root workload user `session` (UID 1000 / GID 1000) owning /home/session.
+# Base image node:24-bookworm-slim pre-creates `node` at UID/GID 1000; rename or
+# create `session` deterministically so Executor drops untrusted child workloads
+# from PID-1 root down to UID/GID 1000.
+RUN if getent passwd 1000 >/dev/null 2>&1; then \
+      existing_user="$(getent passwd 1000 | cut -d: -f1)"; \
+      existing_group="$(getent group 1000 | cut -d: -f1 || true)"; \
+      if [ -n "$existing_group" ] && [ "$existing_group" != "session" ]; then groupmod -n session "$existing_group"; fi; \
+      if [ "$existing_user" != "session" ]; then usermod -l session -d /home/session -s /bin/bash "$existing_user"; fi; \
+    else \
+      groupadd -g 1000 session && useradd -m -d /home/session -u 1000 -g 1000 -s /bin/bash session; \
+    fi
+
 COPY --from=launcher-build /out/paperclip-foundry-launcher /usr/local/bin/paperclip-foundry-launcher
 RUN chmod 0755 /usr/local/bin/paperclip-foundry-launcher
 
@@ -97,7 +103,8 @@ RUN mkdir -p \
       /home/session/.cargo/bin \
       /home/session/.go/bin \
       /home/session/workspaces \
-      /home/session/.paperclip
+      /home/session/.paperclip \
+    && chown -R 1000:1000 /home/session
 
 EXPOSE 8088
 

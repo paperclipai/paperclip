@@ -41,7 +41,7 @@ export interface FoundryInvocationRequest<TPayload = unknown> {
     | "snapshot_status"
     | "hydrate";
   payload?: TPayload;
-  launcherToken?: string;
+  launcherSignature?: string;
   restore?: FoundryRestoreHint;
 }
 
@@ -114,8 +114,26 @@ export interface FoundrySessionObservation {
 export interface FoundrySnapshotWaitResult {
   ok: boolean;
   completed: boolean;
+  failed?: boolean;
   timedOut: boolean;
   state?: string;
+}
+
+/**
+ * Computes a short-lived HMAC-SHA256 request signature (`t=<ts>,v1=<hex>`) over
+ * `<timestampSec>\n<sessionId>\n<op>` so Paperclip authenticates `/invocations`
+ * and `/invocations_ws` without ever transmitting the plaintext `launcherSecret`.
+ */
+export function signLauncherRequest(
+  secret: string,
+  timestampSec: number,
+  sessionId: string,
+  op: string,
+): string {
+  const digest = createHmac("sha256", secret)
+    .update(`${timestampSec}\n${sessionId}\n${op}`)
+    .digest("hex");
+  return `t=${timestampSec},v1=${digest}`;
 }
 
 export interface FoundryClientOptions {
@@ -313,7 +331,11 @@ export function createFoundryClient(options: FoundryClientOptions) {
   const fetchFn = options.fetchFn ?? fetch;
   const maxResponseBytes = options.maxResponseBytes ?? MAX_INVOCATION_RESPONSE_BYTES;
 
-  async function buildAuthHeaders(rawBody: string): Promise<Record<string, string>> {
+  async function buildAuthHeaders(
+    sessionId: string,
+    op: string,
+    precomputedLauncherSignature?: string,
+  ): Promise<Record<string, string>> {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       Accept: "application/json",
@@ -324,18 +346,13 @@ export function createFoundryClient(options: FoundryClientOptions) {
       headers.Authorization = `Bearer ${token}`;
     } else if (config.authMode === "api_key" && config.apiKey) {
       headers["api-key"] = config.apiKey;
-    } else if (config.authMode === "launcher_token" && config.launcherSecret) {
-      headers.Authorization = `Bearer ${config.launcherSecret}`;
     }
 
     if (config.launcherSecret) {
-      const ts = String(Math.floor(Date.now() / 1000));
-      const sig = createHmac("sha256", config.launcherSecret)
-        .update(`${ts}.${rawBody}`)
-        .digest("hex");
-      headers["X-Paperclip-Launcher-Token"] = config.launcherSecret;
-      headers["X-Paperclip-Timestamp"] = ts;
-      headers["X-Paperclip-Signature"] = sig;
+      const sig =
+        precomputedLauncherSignature ??
+        signLauncherRequest(config.launcherSecret, Math.floor(Date.now() / 1000), sessionId, op);
+      headers["X-Paperclip-Launcher-Signature"] = sig;
     }
 
     if (config.hostedAgentVersion) {
@@ -375,13 +392,16 @@ export function createFoundryClient(options: FoundryClientOptions) {
     const url = buildFoundryInvocationsUrl(config, sessionId);
     const restoreHint =
       opts?.includeRestoreHint && !request.restore ? await restoreHintFor(sessionId) : undefined;
+    const launcherSignature = config.launcherSecret
+      ? signLauncherRequest(config.launcherSecret, Math.floor(Date.now() / 1000), sessionId, request.op)
+      : undefined;
     const bodyObj: FoundryInvocationRequest<TPayload> = {
       ...request,
-      ...(config.launcherSecret ? { launcherToken: config.launcherSecret } : {}),
+      ...(launcherSignature ? { launcherSignature } : {}),
       ...(restoreHint ? { restore: restoreHint } : {}),
     };
     const rawBody = JSON.stringify(bodyObj);
-    const headers = await buildAuthHeaders(rawBody);
+    const headers = await buildAuthHeaders(sessionId, request.op, launcherSignature);
 
     const controller = new AbortController();
     const timeoutMs = opts?.timeoutMs ?? config.timeoutMs;
@@ -428,7 +448,7 @@ export function createFoundryClient(options: FoundryClientOptions) {
     opts?: { timeoutMs?: number },
   ): Promise<FoundrySessionObservation> {
     const url = buildFoundryGetSessionUrl(config, sessionId);
-    const headers = await buildAuthHeaders("");
+    const headers = await buildAuthHeaders(sessionId, "session");
     delete headers["Content-Type"];
     const controller = new AbortController();
     const timeoutMs = opts?.timeoutMs ?? Math.min(config.timeoutMs, 15_000);
@@ -475,7 +495,7 @@ export function createFoundryClient(options: FoundryClientOptions) {
 
   async function stopSession(sessionId: string, opts?: { timeoutMs?: number }): Promise<{ stopped: boolean; status: number }> {
     const url = buildFoundryStopSessionUrl(config, sessionId);
-    const headers = await buildAuthHeaders("");
+    const headers = await buildAuthHeaders(sessionId, "session");
     const controller = new AbortController();
     const timeoutMs = opts?.timeoutMs ?? Math.min(config.timeoutMs, 30_000);
     const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
@@ -512,7 +532,7 @@ export function createFoundryClient(options: FoundryClientOptions) {
 
   async function deleteSession(sessionId: string, opts?: { timeoutMs?: number }): Promise<{ deleted: boolean; status: number }> {
     const url = buildFoundryDeleteSessionUrl(config, sessionId);
-    const headers = await buildAuthHeaders("");
+    const headers = await buildAuthHeaders(sessionId, "session");
     const controller = new AbortController();
     const timeoutMs = opts?.timeoutMs ?? Math.min(config.timeoutMs, 30_000);
     const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
@@ -546,18 +566,21 @@ export function createFoundryClient(options: FoundryClientOptions) {
     }
   }
 
-  async function getWebSocketSecretHeaders(): Promise<Array<{ name: string; value: string }>> {
+  async function getWebSocketSecretHeaders(
+    sessionId = "",
+  ): Promise<Array<{ name: string; value: string }>> {
     const headers: Array<{ name: string; value: string }> = [];
     if (config.authMode === "entra_service_principal") {
       const token = await tokenCache.getAccessToken(config, FOUNDRY_ENTRA_SCOPE);
       headers.push({ name: "Authorization", value: `Bearer ${token}` });
     } else if (config.authMode === "api_key" && config.apiKey) {
       headers.push({ name: "api-key", value: config.apiKey });
-    } else if (config.authMode === "launcher_token" && config.launcherSecret) {
-      headers.push({ name: "Authorization", value: `Bearer ${config.launcherSecret}` });
     }
     if (config.launcherSecret) {
-      headers.push({ name: "X-Paperclip-Launcher-Token", value: config.launcherSecret });
+      headers.push({
+        name: "X-Paperclip-Launcher-Signature",
+        value: signLauncherRequest(config.launcherSecret, Math.floor(Date.now() / 1000), sessionId, "ws"),
+      });
     }
     if (config.hostedAgentVersion) {
       headers.push({ name: "x-ms-foundry-agent-version", value: config.hostedAgentVersion });
@@ -574,13 +597,21 @@ export function createFoundryClient(options: FoundryClientOptions) {
     restoreHintFor,
     ping: (sessionId: string, timeoutMs?: number) =>
       invoke(sessionId, { op: "ping" }, { timeoutMs }),
-    describe: (sessionId: string, timeoutMs?: number) =>
-      invoke<FoundryDescribeResult>(sessionId, { op: "describe" }, { timeoutMs }),
+    describe: (
+      sessionId: string,
+      timeoutMs?: number,
+      opts?: { includeRestoreHint?: boolean },
+    ) =>
+      invoke<FoundryDescribeResult>(
+        sessionId,
+        { op: "describe" },
+        { timeoutMs, includeRestoreHint: opts?.includeRestoreHint },
+      ),
     exec: (sessionId: string, payload: FoundryExecPayload, timeoutMs?: number) =>
       invoke<FoundryExecResult, FoundryExecPayload>(
         sessionId,
         { op: "exec", payload },
-        { timeoutMs: timeoutMs ?? payload.timeoutMs, includeRestoreHint: true },
+        { timeoutMs: timeoutMs ?? payload.timeoutMs },
       ),
     getSnapshotStatus: async (sessionId: string, timeoutMs = 5_000) =>
       await invoke<{ state?: string }>(
@@ -614,6 +645,7 @@ export function createFoundryClient(options: FoundryClientOptions) {
     ): Promise<FoundrySnapshotWaitResult> => {
       const deadline = Date.now() + maxWaitMs;
       let lastState: string | undefined;
+      let delayMs = 250;
       while (Date.now() < deadline) {
         if (signal?.aborted) {
           return {
@@ -638,6 +670,15 @@ export function createFoundryClient(options: FoundryClientOptions) {
         }
         const state = statusResp.result?.state;
         lastState = state;
+        if (state === "failed") {
+          return {
+            ok: false,
+            completed: false,
+            failed: true,
+            timedOut: false,
+            state,
+          };
+        }
         if (!state || (state !== "queued" && state !== "running")) {
           return {
             ok: true,
@@ -648,11 +689,13 @@ export function createFoundryClient(options: FoundryClientOptions) {
         }
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
+        const sleepMs = Math.min(delayMs, remaining);
+        delayMs = Math.min(2_000, Math.round(delayMs * 1.5));
         await new Promise<void>((resolve) => {
           const timer = setTimeout(() => {
             signal?.removeEventListener("abort", onAbort);
             resolve();
-          }, Math.min(250, remaining));
+          }, sleepMs);
           const onAbort = () => {
             clearTimeout(timer);
             resolve();

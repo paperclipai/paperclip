@@ -266,6 +266,8 @@ func HandleSyncIn(ctx context.Context, homeDir string, executor *Executor, req S
 		return SyncInResult{}, fmt.Errorf("unsupported sync_in kind %q", req.Kind)
 	}
 
+	chownTreeForWorkloadUser(allowedRoot, targetPath)
+
 	// Execute postUploadCommands verbatim, in order, fail-fast BEFORE writing the
 	// .paperclip-published digest marker.
 	if err := runSyncPostUploadCommands(ctx, executor, allowedRoot, targetPath, req.Kind, req.PostUploadCommands); err != nil {
@@ -276,6 +278,7 @@ func HandleSyncIn(ctx context.Context, homeDir string, executor *Executor, req S
 		if err := atomicWriteFile(filepath.Join(targetPath, publishedDigestMarker), []byte(skillDigest+"\n"), 0o644); err != nil {
 			return SyncInResult{}, err
 		}
+		chownTreeForWorkloadUser(allowedRoot, filepath.Join(targetPath, publishedDigestMarker))
 	}
 
 	return SyncInResult{

@@ -25,6 +25,7 @@ import {
   describeComputeTopology,
   parseAzureFoundryDriverConfig,
   validateAzureFoundryDriverConfig,
+  type AzureFoundryDriverConfig,
 } from "./config.js";
 import { performFoundrySyncIn, performFoundrySyncOut } from "./file-sync.js";
 import {
@@ -42,16 +43,27 @@ const MAX_DEFERRED_SNAPSHOT_STOP_WAIT_MS = 30 * 60_000;
 let pluginLogger: PluginLogger | null = null;
 
 /**
- * Tracks deferred post-snapshot `:stop` tasks keyed by Foundry `sessionId`.
+ * Scopes in-memory session tracking by `(projectEndpoint, hostedAgentName, sessionId)`
+ * so deterministic `pc-agent-<agentId>` IDs across distinct Foundry projects or Hosted
+ * Agents never collide or cancel each other's deferred stops.
+ */
+export function buildSessionTrackingKey(
+  config: Pick<AzureFoundryDriverConfig, "projectEndpoint" | "hostedAgentName">,
+  sessionId: string,
+): string {
+  return `${config.projectEndpoint.replace(/\/+$/, "").toLowerCase()}|${config.hostedAgentName}|${sessionId}`;
+}
+
+/**
+ * Tracks deferred post-snapshot `:stop` tasks keyed by `(projectEndpoint, hostedAgentName, sessionId)`.
  *
- * Why this exists:
  * For a `sandbox_provider` plugin (`driver: "sandbox"`), throwing from
  * `onEnvironmentReleaseLease` causes Paperclip Core's `retryPendingSandboxTeardown`
  * to call `environmentDestroyLease` (permanently deleting the `/home/session` volume!)
  * rather than retrying `environmentReleaseLease`. When a large `$HOME` Blob backup is
  * still uploading past the inline release wait window, we defer `:stop` to a tracked
- * background waiter (and cancel it immediately if the session is re-acquired/resumed
- * or destroyed first) so the active upload finishes cleanly before compute stops.
+ * background waiter and await any in-flight `stopSession` call before re-acquiring or
+ * resuming that session.
  */
 const pendingSnapshotStops = new Map<
   string,
@@ -63,29 +75,32 @@ const pendingSnapshotStops = new Map<
 
 /**
  * Tracks sessions that already initiated or observed an in-flight pre-stop snapshot
- * since their last acquire/resume/exec/syncIn mutation, so `stopLease` / `stop_and_retain`
- * retries reuse the newly `"completed"` backup instead of re-archiving an idle `$HOME`.
+ * during `onEnvironmentStopLease` since their last acquire/resume/exec/syncIn mutation,
+ * so repeated `stopLease` retries reuse the newly `"completed"` backup instead of
+ * re-archiving an idle `$HOME`.
  */
 const stopSnapshotTriggeredSessions = new Set<string>();
 
-function markSessionMutatedOrActive(sessionId: string): void {
-  stopSnapshotTriggeredSessions.delete(sessionId);
-  cancelPendingSnapshotStop(sessionId);
+async function cancelPendingSnapshotStop(trackingKey: string): Promise<void> {
+  const existing = pendingSnapshotStops.get(trackingKey);
+  if (!existing) return;
+  pendingSnapshotStops.delete(trackingKey);
+  existing.abort.abort();
+  await existing.promise.catch(() => undefined);
 }
 
-function cancelPendingSnapshotStop(sessionId: string): void {
-  const existing = pendingSnapshotStops.get(sessionId);
-  if (!existing) return;
-  pendingSnapshotStops.delete(sessionId);
-  existing.abort.abort();
+async function markSessionMutatedOrActive(trackingKey: string): Promise<void> {
+  stopSnapshotTriggeredSessions.delete(trackingKey);
+  await cancelPendingSnapshotStop(trackingKey);
 }
 
 function scheduleDeferredStopAfterSnapshot(
+  trackingKey: string,
   sessionId: string,
   client: FoundryClient,
   maxBackgroundWaitMs = MAX_DEFERRED_SNAPSHOT_STOP_WAIT_MS,
 ): void {
-  if (pendingSnapshotStops.has(sessionId)) {
+  if (pendingSnapshotStops.has(trackingKey)) {
     return;
   }
   const abort = new AbortController();
@@ -97,10 +112,16 @@ function scheduleDeferredStopAfterSnapshot(
         abort.signal,
       );
       if (abort.signal.aborted) return;
-      if (waitRes.completed) {
+      if (waitRes.failed) {
+        pluginLogger?.warn(
+          `Azure Foundry background Blob snapshot failed for session ${sessionId}; proceeding to stop session compute.`,
+        );
+      }
+      if (waitRes.completed || waitRes.failed) {
+        if (abort.signal.aborted) return;
         await client.stopSession(sessionId);
-        stopSnapshotTriggeredSessions.delete(sessionId);
-      } else {
+        stopSnapshotTriggeredSessions.delete(trackingKey);
+      } else if (waitRes.timedOut) {
         pluginLogger?.warn(
           `Azure Foundry deferred snapshot wait timed out after ${maxBackgroundWaitMs}ms for session ${sessionId}; leaving session intact to protect active backup.`,
         );
@@ -112,41 +133,37 @@ function scheduleDeferredStopAfterSnapshot(
         );
       }
     } finally {
-      const current = pendingSnapshotStops.get(sessionId);
+      const current = pendingSnapshotStops.get(trackingKey);
       if (current?.abort === abort) {
-        pendingSnapshotStops.delete(sessionId);
+        pendingSnapshotStops.delete(trackingKey);
       }
     }
   })();
-  pendingSnapshotStops.set(sessionId, { abort, promise });
+  pendingSnapshotStops.set(trackingKey, { abort, promise });
 }
 
 /**
- * Checks whether a Blob snapshot is already `queued` or `running` before calling
- * `triggerAsyncSnapshot`, preventing retry callers from coalescing duplicate
- * follow-up snapshot jobs while an existing backup is still uploading.
+ * Used ONLY by `onEnvironmentStopLease` (stop-only retries where no new turn ran):
+ * avoids queuing duplicate snapshots when one is already `queued`/`running` or has
+ * already `"completed"` for the current stop attempt.
  */
-async function ensureSnapshotStarted(
+async function ensureStopSnapshotStarted(
   client: FoundryClient,
+  trackingKey: string,
   sessionId: string,
-  opts?: { forStop?: boolean },
 ): Promise<void> {
-  const allowCompletedReuse = Boolean(opts?.forStop && stopSnapshotTriggeredSessions.has(sessionId));
+  const allowCompletedReuse = stopSnapshotTriggeredSessions.has(trackingKey);
   const statusResp = await client.getSnapshotStatus(sessionId);
   const state = statusResp.result?.state;
   if (state === "queued" || state === "running") {
-    if (opts?.forStop) {
-      stopSnapshotTriggeredSessions.add(sessionId);
-    }
+    stopSnapshotTriggeredSessions.add(trackingKey);
     return;
   }
   if (allowCompletedReuse && state === "completed") {
     return;
   }
   await client.triggerAsyncSnapshot(sessionId);
-  if (opts?.forStop) {
-    stopSnapshotTriggeredSessions.add(sessionId);
-  }
+  stopSnapshotTriggeredSessions.add(trackingKey);
 }
 
 export async function flushPendingSnapshotStopsForTest(): Promise<void> {
@@ -299,7 +316,6 @@ const plugin = definePlugin({
         },
       };
     } finally {
-      // Best-effort stop the probe session so operator probes do not leave idle compute running.
       await client.stopSession(probeSessionId).catch(() => undefined);
     }
   },
@@ -316,11 +332,16 @@ const plugin = definePlugin({
       runId: params.runId,
       environmentId: params.environmentId,
     });
+    const trackingKey = buildSessionTrackingKey(config, sessionId);
 
-    // Cancel any deferred post-snapshot stop from a previous turn before waking/using this session.
-    markSessionMutatedOrActive(sessionId);
+    // Abort any deferred post-snapshot stop AND await any in-flight `stopSession`
+    // before waking/describing this session so an older stop never races a new turn.
+    await markSessionMutatedOrActive(trackingKey);
 
-    const described = await client.describe(sessionId, Math.min(config.timeoutMs, 60_000));
+    // Hydrate >30d evicted Blob snapshots during acquire `describe` before workloads run.
+    const described = await client.describe(sessionId, Math.min(config.timeoutMs, 60_000), {
+      includeRestoreHint: true,
+    });
     const homeDir = described.result?.homeDir || DEFAULT_HOME_DIR;
     const remoteCwd = resolveRequestedCwd(params.requestedCwd, homeDir);
 
@@ -349,10 +370,13 @@ const plugin = definePlugin({
   ): Promise<PluginEnvironmentLease> {
     const { config, client } = clientFor(params.config);
     const sessionId = params.providerLeaseId;
-    markSessionMutatedOrActive(sessionId);
+    const trackingKey = buildSessionTrackingKey(config, sessionId);
+    await markSessionMutatedOrActive(trackingKey);
 
     try {
-      const described = await client.describe(sessionId, Math.min(config.timeoutMs, 60_000));
+      const described = await client.describe(sessionId, Math.min(config.timeoutMs, 60_000), {
+        includeRestoreHint: true,
+      });
       const homeDir = described.result?.homeDir || readLeaseHomeDir({ metadata: params.leaseMetadata });
       const remoteCwd =
         params.requestedCwd?.trim() ||
@@ -419,6 +443,7 @@ const plugin = definePlugin({
     if (!params.providerLeaseId) return;
     const { config, client } = clientFor(params.config);
     const sessionId = params.providerLeaseId;
+    const trackingKey = buildSessionTrackingKey(config, sessionId);
     const shouldStop =
       params.cancelActiveWork === true ||
       params.resourceDisposition === "stop_and_retain" ||
@@ -430,22 +455,26 @@ const plugin = definePlugin({
 
     if (config.blobSnapshotEnabled && config.blobContainerUrl && !params.cancelActiveWork) {
       try {
-        await ensureSnapshotStarted(client, sessionId, { forStop: shouldStop });
+        // Always trigger a snapshot on turn release so mutations made during a
+        // subsequent turn while an earlier upload is still in flight are coalesced
+        // by Go's `Snapshotter.TriggerAsync` (`pendingReq`) and never lost!
+        await client.triggerAsyncSnapshot(sessionId);
         if (shouldStop) {
+          stopSnapshotTriggeredSessions.add(trackingKey);
           const inlineWaitMs = Math.min(config.timeoutMs, MAX_INLINE_SNAPSHOT_STOP_WAIT_MS);
           const waitRes = await client.waitForSnapshotBeforeStop(sessionId, inlineWaitMs);
-          if (waitRes.timedOut) {
+          if (waitRes.failed) {
+            pluginLogger?.warn(
+              `Azure Foundry Blob snapshot failed for session ${sessionId} on release; proceeding to stop session.`,
+            );
+          } else if (waitRes.timedOut) {
             if (params.resourceDisposition === "stop_and_retain") {
               stopRetainTimedOut = true;
               throw new Error(
                 `Timed out waiting for in-flight Azure Blob snapshot before stopping retained session ${sessionId}.`,
               );
             }
-            // Do NOT throw into Core's sandbox `pending_cleanup` reaper (which calls
-            // `environmentDestroyLease` and deletes `/home/session`!) and do NOT cut off
-            // the active upload — schedule a tracked background waiter that invokes
-            // `stopSession` as soon as `snapshot_status` finishes!
-            scheduleDeferredStopAfterSnapshot(sessionId, client);
+            scheduleDeferredStopAfterSnapshot(trackingKey, sessionId, client);
             return;
           }
         }
@@ -460,9 +489,9 @@ const plugin = definePlugin({
     }
 
     if (shouldStop) {
-      cancelPendingSnapshotStop(sessionId);
+      await cancelPendingSnapshotStop(trackingKey);
       await client.stopSession(sessionId);
-      stopSnapshotTriggeredSessions.delete(sessionId);
+      stopSnapshotTriggeredSessions.delete(trackingKey);
       return {
         providerLeaseId: sessionId,
         state: "stopped",
@@ -476,12 +505,17 @@ const plugin = definePlugin({
     const sessionId = params.providerLeaseId ?? "";
     if (sessionId) {
       const { config, client } = clientFor(params.config);
+      const trackingKey = buildSessionTrackingKey(config, sessionId);
       if (config.blobSnapshotEnabled && config.blobContainerUrl && !params.cancelActiveWork) {
         let snapshotTimedOut = false;
         try {
-          await ensureSnapshotStarted(client, sessionId, { forStop: true });
+          await ensureStopSnapshotStarted(client, trackingKey, sessionId);
           const waitRes = await client.waitForSnapshotBeforeStop(sessionId, config.timeoutMs);
-          if (waitRes.timedOut) {
+          if (waitRes.failed) {
+            pluginLogger?.warn(
+              `Azure Foundry pre-stop Blob snapshot failed for session ${sessionId}; proceeding to stop session.`,
+            );
+          } else if (waitRes.timedOut) {
             snapshotTimedOut = true;
             throw new Error(
               `Timed out waiting for in-flight Azure Blob snapshot before stopping session ${sessionId}; deferring stop for retry.`,
@@ -491,16 +525,14 @@ const plugin = definePlugin({
           if (snapshotTimedOut) {
             throw error;
           }
-          // If the session is already stopped/evicted (e.g. HTTP 404 on /invocations),
-          // log and proceed to stopSession so stop remains idempotent.
           pluginLogger?.warn(
             `Azure Foundry pre-stop snapshot skipped for session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
           );
         }
       }
-      cancelPendingSnapshotStop(sessionId);
+      await cancelPendingSnapshotStop(trackingKey);
       await client.stopSession(sessionId);
-      stopSnapshotTriggeredSessions.delete(sessionId);
+      stopSnapshotTriggeredSessions.delete(trackingKey);
     }
     return {
       providerLeaseId: sessionId,
@@ -512,8 +544,8 @@ const plugin = definePlugin({
     params: PluginEnvironmentDestroyLeaseParams,
   ): Promise<void> {
     if (!params.providerLeaseId) return;
-    markSessionMutatedOrActive(params.providerLeaseId);
-    const { client } = clientFor(params.config);
+    const { config, client } = clientFor(params.config);
+    await markSessionMutatedOrActive(buildSessionTrackingKey(config, params.providerLeaseId));
     await client.deleteSession(params.providerLeaseId);
   },
 
@@ -528,7 +560,7 @@ const plugin = definePlugin({
       `${homeDir}/workspaces/${params.issueId ?? "default"}`;
 
     if (params.lease.providerLeaseId) {
-      markSessionMutatedOrActive(params.lease.providerLeaseId);
+      await markSessionMutatedOrActive(buildSessionTrackingKey(config, params.lease.providerLeaseId));
       const execResp = await client.exec(
         params.lease.providerLeaseId,
         {
@@ -569,9 +601,8 @@ const plugin = definePlugin({
         stderr: "No Azure Foundry session ID available for execution.\n",
       };
     }
-    markSessionMutatedOrActive(sessionId);
-
     const { config, client } = clientFor(params.config);
+    await markSessionMutatedOrActive(buildSessionTrackingKey(config, sessionId));
     const timeoutMs = params.commandTimeoutMs ?? params.timeoutMs ?? config.timeoutMs;
     const cwd = params.cwd || readLeaseRemoteCwd(params.lease) || DEFAULT_WORKSPACES_DIR;
 
@@ -623,8 +654,8 @@ const plugin = definePlugin({
     if (!sessionId) {
       throw new Error("Azure Foundry syncIn requires an active provider lease ID.");
     }
-    markSessionMutatedOrActive(sessionId);
     const { config, client } = clientFor(params.config);
+    await markSessionMutatedOrActive(buildSessionTrackingKey(config, sessionId));
     const sandboxRoot = readLeaseHomeDir(params.lease);
     return await performFoundrySyncIn({
       client,

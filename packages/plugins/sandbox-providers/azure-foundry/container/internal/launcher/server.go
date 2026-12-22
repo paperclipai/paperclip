@@ -99,10 +99,11 @@ func (s *Server) handleReadiness(w http.ResponseWriter, r *http.Request) {
 
 // InvocationEnvelope is the universal :8088 /invocations JSON RPC envelope.
 type InvocationEnvelope struct {
-	Op            string          `json:"op"` // ping, describe, exec, sync_in, sync_out, trigger_async_snapshot, snapshot_status, hydrate
-	LauncherToken string          `json:"launcherToken,omitempty"`
-	Restore       *RestoreRequest `json:"restore,omitempty"`
-	Payload       json.RawMessage `json:"payload,omitempty"`
+	Op                string          `json:"op"` // ping, describe, exec, sync_in, sync_out, trigger_async_snapshot, snapshot_status, hydrate
+	LauncherSignature string          `json:"launcherSignature,omitempty"`
+	LauncherToken     string          `json:"launcherToken,omitempty"`
+	Restore           *RestoreRequest `json:"restore,omitempty"`
+	Payload           json.RawMessage `json:"payload,omitempty"`
 }
 
 func (s *Server) handleInvocations(w http.ResponseWriter, r *http.Request) {
@@ -128,10 +129,19 @@ func (s *Server) handleInvocations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	sessionID := extractRequestSessionID(r)
 	var env InvocationEnvelope
 	parseErr := json.Unmarshal(body, &env)
 
-	if !s.auth.VerifyHTTP(r, body) && (parseErr != nil || !s.auth.VerifyToken(env.LauncherToken)) {
+	authed := false
+	if parseErr == nil {
+		authed = s.auth.VerifyHTTPWithOp(r, body, sessionID, env.Op) ||
+			s.auth.VerifyRequestSignature(env.LauncherSignature, sessionID, env.Op) ||
+			s.auth.VerifyToken(env.LauncherToken)
+	} else {
+		authed = s.auth.VerifyHTTP(r, body)
+	}
+	if !authed {
 		writeJSON(w, http.StatusUnauthorized, map[string]interface{}{"ok": false, "error": "unauthorized"})
 		return
 	}
@@ -140,18 +150,11 @@ func (s *Server) handleInvocations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sessionID := strings.TrimSpace(r.URL.Query().Get("agent_session_id"))
-	if sessionID == "" {
-		sessionID = strings.TrimSpace(r.Header.Get("x-agent-session-id"))
-	}
-	if sessionID == "" {
-		sessionID = strings.TrimSpace(r.Header.Get("x-ms-agent-session-id"))
-	}
-
-	// Ensure cold-boot >30d Blob hydration before stateful workspace operations.
+	// Ensure cold-boot >30d Blob hydration on acquire/resume `describe` (when a
+	// restore hint is supplied) and before stateful workspace operations.
 	// On warm turns or <30d volume resumes, EnsureHydrated is a ~0.01ms stat() with ZERO network work.
 	var hydration *HydrationResult
-	if needsHydration(env.Op) {
+	if (env.Op == "describe" && env.Restore != nil) || needsHydration(env.Op) {
 		restoreReq := env.Restore
 		if restoreReq != nil && strings.TrimSpace(restoreReq.SessionID) == "" && sessionID != "" {
 			cp := *restoreReq
@@ -183,9 +186,10 @@ func (s *Server) handleInvocations(w http.ResponseWriter, r *http.Request) {
 
 	case "describe":
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"ok":     true,
-			"op":     "describe",
-			"result": s.buildDescribeResult(sessionID),
+			"ok":        true,
+			"op":        "describe",
+			"hydration": hydration,
+			"result":    s.buildDescribeResult(sessionID),
 		})
 
 	case "hydrate":

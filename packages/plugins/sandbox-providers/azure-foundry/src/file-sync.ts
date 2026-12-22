@@ -146,7 +146,7 @@ export async function performFoundrySyncIn(input: {
               ...(postUploadCommands?.length ? { postUploadCommands } : {}),
             },
           },
-          { timeoutMs: input.timeoutMs, includeRestoreHint: true },
+          { timeoutMs: input.timeoutMs },
         );
         if (postUploadCommands?.length) {
           commandsExecutedOnLastUpload = true;
@@ -176,7 +176,7 @@ export async function performFoundrySyncIn(input: {
                 allowedRoot: input.sandboxRoot,
               },
             },
-            { timeoutMs: input.timeoutMs, includeRestoreHint: true },
+            { timeoutMs: input.timeoutMs },
           );
           if (probeResp.result?.skipped) {
             continue;
@@ -201,7 +201,7 @@ export async function performFoundrySyncIn(input: {
               ...(postUploadCommands?.length ? { postUploadCommands } : {}),
             },
           },
-          { timeoutMs: input.timeoutMs, includeRestoreHint: true },
+          { timeoutMs: input.timeoutMs },
         );
         if (postUploadCommands?.length) {
           commandsExecutedOnLastUpload = true;

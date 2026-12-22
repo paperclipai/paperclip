@@ -12,25 +12,21 @@ import (
 )
 
 const (
-	// HeaderLauncherToken carries a direct shared secret bearer/token.
+	// HeaderLauncherSignature carries "t=<unixSec>,v1=<hex(HMAC-SHA256(secret, ts\nsessionId\nop))>"
+	// so Paperclip authenticates requests without sending the plaintext secret.
+	HeaderLauncherSignature = "X-Paperclip-Launcher-Signature"
+	// HeaderLauncherToken carries a direct shared secret token (accepted for manual curl diagnostics).
 	HeaderLauncherToken = "X-Paperclip-Launcher-Token"
 	// HeaderSignature carries hex(HMAC-SHA256(secret, timestamp + "." + body)).
 	HeaderSignature = "X-Paperclip-Signature"
-	// HeaderTimestamp carries unix seconds for replay protection on signed requests.
+	// HeaderTimestamp carries unix seconds for replay protection on body-signed requests.
 	HeaderTimestamp = "X-Paperclip-Timestamp"
-	// maxSignatureSkew bounds replay window for HMAC-signed requests.
+	// maxSignatureSkew bounds replay window (±300s) for HMAC-signed requests.
 	maxSignatureSkew = 5 * time.Minute
 )
 
 // Authenticator enforces fail-closed control-plane authentication on /invocations
 // and WebSocket upgrades.
-//
-// When secret is configured, ONLY cryptographic/secret credentials (header token,
-// Authorization bearer, HMAC signature, or in-body LauncherToken via VerifyToken)
-// are accepted — platform headers never bypass a configured secret.
-// When secret is empty, requests fail closed unless AllowUnauthenticatedLocal
-// (explicit local test mode) or TrustFoundryPlatform (explicit operator opt-in
-// for network-isolated Foundry ingress without a secret) is enabled.
 type Authenticator struct {
 	secret                    string
 	trustFoundryPlatform      bool
@@ -45,7 +41,21 @@ func NewAuthenticator(secret string, trustFoundryPlatform bool, allowUnauthentic
 	}
 }
 
+func extractRequestSessionID(r *http.Request) string {
+	if sid := strings.TrimSpace(r.URL.Query().Get("agent_session_id")); sid != "" {
+		return sid
+	}
+	if sid := strings.TrimSpace(r.Header.Get("x-agent-session-id")); sid != "" {
+		return sid
+	}
+	return strings.TrimSpace(r.Header.Get("x-ms-agent-session-id"))
+}
+
 func (a *Authenticator) VerifyHTTP(r *http.Request, body []byte) bool {
+	return a.VerifyHTTPWithOp(r, body, extractRequestSessionID(r), "ws")
+}
+
+func (a *Authenticator) VerifyHTTPWithOp(r *http.Request, body []byte, sessionID, op string) bool {
 	if a.secret == "" {
 		if a.allowUnauthenticatedLocal {
 			return true
@@ -56,14 +66,25 @@ func (a *Authenticator) VerifyHTTP(r *http.Request, body []byte) bool {
 		return false
 	}
 
-	// 1. Direct token in dedicated header (when upstream preserves custom headers).
+	// 1. Short-lived HMAC-SHA256 request signature ("t=<ts>,v1=<hex>").
+	if sigHeader := strings.TrimSpace(r.Header.Get(HeaderLauncherSignature)); sigHeader != "" {
+		if a.VerifyRequestSignature(sigHeader, sessionID, op) {
+			return true
+		}
+		// WebSocket secret headers may be generated without session binding (`sessionId=""`).
+		if op == "ws" && sessionID != "" && a.VerifyRequestSignature(sigHeader, "", "ws") {
+			return true
+		}
+	}
+
+	// 2. Direct token in dedicated header (manual operator curl tests).
 	if token := strings.TrimSpace(r.Header.Get(HeaderLauncherToken)); token != "" {
 		if constantTimeEqual(token, a.secret) {
 			return true
 		}
 	}
 
-	// 2. Bearer token in Authorization header (direct local / BYO-AKS calls).
+	// 3. Bearer token in Authorization header (direct local / BYO-AKS curl calls).
 	if auth := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(auth), "bearer ") {
 		token := strings.TrimSpace(auth[7:])
 		if constantTimeEqual(token, a.secret) {
@@ -71,7 +92,7 @@ func (a *Authenticator) VerifyHTTP(r *http.Request, body []byte) bool {
 		}
 	}
 
-	// 3. Timestamped HMAC-SHA256 signature over request body.
+	// 4. Timestamped HMAC-SHA256 signature over request body.
 	sigHex := strings.TrimSpace(r.Header.Get(HeaderSignature))
 	tsRaw := strings.TrimSpace(r.Header.Get(HeaderTimestamp))
 	if sigHex != "" && tsRaw != "" {
@@ -85,8 +106,7 @@ func (a *Authenticator) VerifyHTTP(r *http.Request, body []byte) bool {
 				mac.Write([]byte(tsRaw))
 				mac.Write([]byte("."))
 				mac.Write(body)
-				expected := hex.EncodeToString(mac.Sum(nil))
-				if constantTimeEqual(strings.ToLower(sigHex), expected) {
+				if gotBytes, decErr := hex.DecodeString(sigHex); decErr == nil && hmac.Equal(gotBytes, mac.Sum(nil)) {
 					return true
 				}
 			}
@@ -96,9 +116,60 @@ func (a *Authenticator) VerifyHTTP(r *http.Request, body []byte) bool {
 	return false
 }
 
+// VerifyRequestSignature verifies "t=<unixSec>,v1=<hex>" computed as
+// HMAC-SHA256(secret, "<unixSec>\n<sessionId>\n<op>") within a ±300s window.
+func (a *Authenticator) VerifyRequestSignature(rawSig, sessionID, op string) bool {
+	if a.secret == "" {
+		return a.allowUnauthenticatedLocal
+	}
+	trimmed := strings.TrimSpace(rawSig)
+	if trimmed == "" {
+		return false
+	}
+
+	var tsStr, v1Hex string
+	for _, part := range strings.Split(trimmed, ",") {
+		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		switch kv[0] {
+		case "t":
+			tsStr = strings.TrimSpace(kv[1])
+		case "v1":
+			v1Hex = strings.TrimSpace(kv[1])
+		}
+	}
+	if tsStr == "" || v1Hex == "" {
+		return false
+	}
+	ts, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil {
+		return false
+	}
+	skew := time.Since(time.Unix(ts, 0))
+	if skew < 0 {
+		skew = -skew
+	}
+	if skew > maxSignatureSkew {
+		return false
+	}
+
+	gotBytes, err := hex.DecodeString(v1Hex)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(a.secret))
+	mac.Write([]byte(tsStr))
+	mac.Write([]byte("\n"))
+	mac.Write([]byte(sessionID))
+	mac.Write([]byte("\n"))
+	mac.Write([]byte(op))
+	return hmac.Equal(gotBytes, mac.Sum(nil))
+}
+
 // VerifyToken checks a direct shared secret token carried inside the JSON
-// InvocationEnvelope (used when Azure Foundry's /invocations proxy strips custom
-// HTTP headers).
+// InvocationEnvelope (retained for manual curl diagnostics).
 func (a *Authenticator) VerifyToken(token string) bool {
 	if a.secret == "" {
 		return a.allowUnauthenticatedLocal

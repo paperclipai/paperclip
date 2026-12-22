@@ -2,9 +2,48 @@ package launcher
 
 import (
 	"os"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
+
+// lookupWorkloadUserCredential resolves the unprivileged `session` user when
+// the launcher is running as root (UID 0) without PAPERCLIP_RUN_WORKLOAD_AS_ROOT=1.
+func lookupWorkloadUserCredential() (uid uint32, gid uint32, username string, ok bool) {
+	if os.Geteuid() != 0 || strings.TrimSpace(os.Getenv("PAPERCLIP_RUN_WORKLOAD_AS_ROOT")) == "1" {
+		return 0, 0, "", false
+	}
+	u, err := user.Lookup("session")
+	if err != nil {
+		return 0, 0, "", false
+	}
+	parsedUID, err1 := strconv.ParseUint(u.Uid, 10, 32)
+	parsedGID, err2 := strconv.ParseUint(u.Gid, 10, 32)
+	if err1 != nil || err2 != nil {
+		return 0, 0, "", false
+	}
+	return uint32(parsedUID), uint32(parsedGID), u.Username, true
+}
+
+func chownTreeForWorkloadUser(rootDir, targetPath string) {
+	uid, gid, _, ok := lookupWorkloadUserCredential()
+	if !ok {
+		return
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	cleanTarget := filepath.Clean(targetPath)
+	_ = os.Lchown(cleanRoot, int(uid), int(gid))
+	for cur := cleanTarget; strings.HasPrefix(cur, cleanRoot) && cur != cleanRoot; cur = filepath.Dir(cur) {
+		_ = os.Lchown(cur, int(uid), int(gid))
+	}
+	_ = filepath.WalkDir(cleanTarget, func(p string, _ os.DirEntry, walkErr error) error {
+		if walkErr == nil {
+			_ = os.Lchown(p, int(uid), int(gid))
+		}
+		return nil
+	})
+}
 
 // PersistentHomeEnv returns environment variables that redirect user-space
 // package managers (npm, uv, pip, cargo, go, mise) into $HOME so every tool
@@ -96,6 +135,7 @@ func EnsurePersistentHomeDirs(homeDir string) error {
 	if _, err := os.Stat(npmrcPath); os.IsNotExist(err) {
 		_ = os.WriteFile(npmrcPath, []byte("prefix="+filepath.Join(homeDir, ".npm-global")+"\n"), 0o644)
 	}
+	chownTreeForWorkloadUser(homeDir, homeDir)
 	return nil
 }
 
@@ -109,7 +149,8 @@ func isLauncherControlEnvKey(key string) bool {
 	}
 	switch upper {
 	case "PAPERCLIP_TRUST_FOUNDRY_HEADERS",
-		"PAPERCLIP_ALLOW_UNAUTHENTICATED_LOCAL":
+		"PAPERCLIP_ALLOW_UNAUTHENTICATED_LOCAL",
+		"PAPERCLIP_RUN_WORKLOAD_AS_ROOT":
 		return true
 	default:
 		return false
@@ -134,6 +175,10 @@ func MergeChildEnv(homeDir string, overrides map[string]string) []string {
 	persistent := PersistentHomeEnv(homeDir)
 	for k, v := range persistent {
 		merged[k] = v
+	}
+	if _, _, uname, ok := lookupWorkloadUserCredential(); ok {
+		merged["USER"] = uname
+		merged["LOGNAME"] = uname
 	}
 	for k, v := range overrides {
 		if k == "" || strings.ContainsRune(k, 0) || strings.ContainsRune(v, 0) {

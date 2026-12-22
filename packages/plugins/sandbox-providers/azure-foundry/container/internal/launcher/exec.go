@@ -79,9 +79,14 @@ func (e *Executor) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 	if err := os.MkdirAll(cwd, 0o755); err != nil {
 		return ExecResult{}, fmt.Errorf("prepare cwd %q: %w", cwd, err)
 	}
+	chownTreeForWorkloadUser(e.homeDir, cwd)
 	cmd.Dir = cwd
 	cmd.Env = MergeChildEnv(e.homeDir, req.Env)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	sysAttr := &syscall.SysProcAttr{Setpgid: true}
+	if uid, gid, _, ok := lookupWorkloadUserCredential(); ok {
+		sysAttr.Credential = &syscall.Credential{Uid: uid, Gid: gid}
+	}
+	cmd.SysProcAttr = sysAttr
 	// Kill the entire process group immediately when runCtx times out or cancels
 	// BEFORE cmd.Wait() blocks on grandchildren holding stdout/stderr pipes open.
 	cmd.Cancel = func() error {

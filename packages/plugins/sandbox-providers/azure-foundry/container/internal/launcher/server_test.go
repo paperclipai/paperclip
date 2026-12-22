@@ -117,15 +117,30 @@ func TestAuthenticationModesFailClosedAndRejectHeaderSpoofing(t *testing.T) {
 		t.Fatalf("expected 200 for valid HMAC, got %d", respHMAC.StatusCode)
 	}
 
-	// 4. In-body launcherToken (when Azure Foundry proxy strips custom headers) -> 200
-	bodyTokenPayload := []byte(`{"op":"ping","launcherToken":"` + testLauncherSecret + `"}`)
-	respBodyTok, err := http.Post(ts.URL+"/invocations?agent_session_id=pc-agent-1", "application/json", bytes.NewReader(bodyTokenPayload))
+	// 4. Short-lived HMAC-SHA256 request signature (X-Paperclip-Launcher-Signature & in-body launcherSignature) -> 200
+	nowSec := strconv.FormatInt(time.Now().Unix(), 10)
+	sigMac := hmac.New(sha256.New, []byte(testLauncherSecret))
+	sigMac.Write([]byte(nowSec + "\npc-agent-1\nping"))
+	reqSig := "t=" + nowSec + ",v1=" + hex.EncodeToString(sigMac.Sum(nil))
+
+	bodySigPayload := []byte(`{"op":"ping","launcherSignature":"` + reqSig + `"}`)
+	respBodySig, err := http.Post(ts.URL+"/invocations?agent_session_id=pc-agent-1", "application/json", bytes.NewReader(bodySigPayload))
 	if err != nil {
-		t.Fatalf("body token post: %v", err)
+		t.Fatalf("body signature post: %v", err)
 	}
-	respBodyTok.Body.Close()
-	if respBodyTok.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 for valid in-body launcherToken, got %d", respBodyTok.StatusCode)
+	respBodySig.Body.Close()
+	if respBodySig.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for valid in-body launcherSignature, got %d", respBodySig.StatusCode)
+	}
+
+	// Wrong session binding or expired timestamp on launcherSignature -> 401
+	respWrongSession, err := http.Post(ts.URL+"/invocations?agent_session_id=pc-agent-other", "application/json", bytes.NewReader(bodySigPayload))
+	if err != nil {
+		t.Fatalf("wrong session signature post: %v", err)
+	}
+	respWrongSession.Body.Close()
+	if respWrongSession.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when launcherSignature sessionId does not match request, got %d", respWrongSession.StatusCode)
 	}
 
 	// 5. Removed runner_task op returns 400 unsupported op

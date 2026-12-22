@@ -31,9 +31,14 @@ func main() {
 		homeDir = "/home/paperclip"
 	}
 
+	launcherSecret := os.Getenv("PAPERCLIP_LAUNCHER_SECRET")
+	// Immediately scrub PAPERCLIP_LAUNCHER_SECRET from PID 1's environment block so
+	// /proc/1/environ and os.Environ() never retain the control-plane secret.
+	_ = os.Unsetenv("PAPERCLIP_LAUNCHER_SECRET")
+
 	srv := launcher.NewServer(launcher.Config{
 		HomeDir:                   homeDir,
-		LauncherSecret:            os.Getenv("PAPERCLIP_LAUNCHER_SECRET"),
+		LauncherSecret:            launcherSecret,
 		TrustFoundryPlatform:      parseBoolEnv("PAPERCLIP_TRUST_FOUNDRY_HEADERS"),
 		AllowUnauthenticatedLocal: parseBoolEnv("PAPERCLIP_ALLOW_UNAUTHENTICATED_LOCAL"),
 	})

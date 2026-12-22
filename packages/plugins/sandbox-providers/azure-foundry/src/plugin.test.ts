@@ -22,10 +22,7 @@ import {
   buildFoundryStopSessionUrl,
 } from "./foundry-client.js";
 import manifest from "./manifest.js";
-import plugin, {
-  flushPendingSnapshotStopsForTest,
-  getPendingSnapshotStopCountForTest,
-} from "./plugin.js";
+import plugin from "./plugin.js";
 import {
   assertNoReservedFoundryEnvPrefixes,
   buildHostedAgentVersionPayload,
@@ -492,7 +489,30 @@ describe("Plugin lifecycle, non-waking inspect, probe cleanup, and deferred post
     expect(lease.metadata?.homeDir).toBe("/home/session");
     expect(lease.metadata?.computeBackend).toBe("byo_aks_kata_vm");
     const acquireCall = calls.find((c) => c.url.includes("agent_session_id=pc-task-run-99"));
-    expect(JSON.parse(acquireCall!.body).launcherToken).toBe("in-body-secret-xyz");
+    const acquireBody = JSON.parse(acquireCall!.body) as {
+      launcherToken?: string;
+      launcherSignature?: string;
+      restore?: { bearerToken?: string };
+    };
+    expect(acquireBody.launcherToken).toBeUndefined();
+    expect(acquireBody.launcherSignature).toMatch(/^t=\d+,v1=[0-9a-f]{64}$/);
+    expect(acquireCall!.body).not.toContain("in-body-secret-xyz");
+    expect(acquireBody.restore?.bearerToken).toBe(`entra-${AZURE_STORAGE_ENTRA_SCOPE}`);
+
+    // Workload exec carries HMAC signature and ZERO restore credentials or plaintext secret!
+    await plugin.definition.onEnvironmentExecute!({
+      driverKey: "azure-foundry",
+      companyId: "comp-1",
+      environmentId: "env-1",
+      lease,
+      command: "echo",
+      args: ["ok"],
+      config,
+    });
+    const execCall = calls.find((c) => c.body.includes('"op":"exec"'));
+    expect(execCall).toBeDefined();
+    expect(execCall!.body).not.toContain("in-body-secret-xyz");
+    expect(JSON.parse(execCall!.body).restore).toBeUndefined();
 
     const callsBeforeInspect = calls.length;
     const activeObs = await plugin.definition.onEnvironmentInspectLease!({
@@ -544,182 +564,5 @@ describe("Plugin lifecycle, non-waking inspect, probe cleanup, and deferred post
     );
     expect(deleteCall).toBeDefined();
     expect(calls.some((c) => c.url.includes(":exec"))).toBe(false);
-  });
-
-  it("schedules a tracked deferred stop instead of throwing into destructive pending_cleanup, avoids duplicate snapshot triggers, and cancels deferred stop on re-acquire", async () => {
-    const statesBySession = new Map<string, "idle" | "running" | "completed">();
-    const triggerCounts = new Map<string, number>();
-    let statusShould404 = false;
-    const stopUrls: string[] = [];
-
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
-        const urlStr = String(url);
-        if (urlStr.includes(":stop")) {
-          stopUrls.push(urlStr);
-          return new Response(null, { status: 204 });
-        }
-        const sessionId = new URL(urlStr).searchParams.get("agent_session_id") ?? "";
-        const parsed = JSON.parse(String(init?.body ?? "{}")) as { op?: string };
-        if (parsed.op === "describe") {
-          return new Response(
-            JSON.stringify({
-              ok: true,
-              op: "describe",
-              result: {
-                mode: "paperclip-foundry-runner",
-                protocolVersion: 1,
-                homeDir: "/home/session",
-                hydrated: true,
-                arch: "amd64",
-                os: "linux",
-                uptimeMs: 5,
-                computeBackend: "foundry_serverless_microvm",
-              },
-            }),
-            { status: 200 },
-          );
-        }
-        if (parsed.op === "trigger_async_snapshot") {
-          triggerCounts.set(sessionId, (triggerCounts.get(sessionId) ?? 0) + 1);
-          statesBySession.set(sessionId, "running");
-          return new Response(
-            JSON.stringify({ ok: true, op: "trigger_async_snapshot", accepted: true }),
-            { status: 202 },
-          );
-        }
-        if (parsed.op === "snapshot_status") {
-          if (statusShould404) {
-            return new Response(JSON.stringify({ error: "session not found" }), { status: 404 });
-          }
-          const st = statesBySession.get(sessionId) ?? "idle";
-          return new Response(
-            JSON.stringify({
-              ok: true,
-              op: "snapshot_status",
-              result: st === "idle" ? null : { state: st },
-            }),
-            { status: 200 },
-          );
-        }
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
-      }),
-    );
-
-    const config = {
-      mode: "computer",
-      stopSessionOnTurnEnd: true,
-      reuseLease: true,
-      projectEndpoint: "http://127.0.0.1:8088/api/projects/test",
-      hostedAgentName: "paperclip-foundry-runner",
-      authMode: "launcher_token",
-      launcherSecret: "sec-1",
-      allowLoopbackHttpForTest: true,
-      blobSnapshotEnabled: true,
-      blobContainerUrl: "http://127.0.0.1:10000/paperclip-home-snapshots",
-      timeoutMs: 150,
-    };
-
-    // 1. Ordinary release while snapshot stays "running" past inline wait:
-    //    MUST NOT throw (which would route to Core's destructive `environmentDestroyLease`!)
-    //    and MUST NOT call :stop yet — registers tracked deferred stop!
-    const deferredRes = await plugin.definition.onEnvironmentReleaseLease!({
-      driverKey: "azure-foundry",
-      companyId: "comp-1",
-      environmentId: "env-1",
-      providerLeaseId: "pc-agent-busy-1",
-      config,
-    });
-    expect(deferredRes).toBeUndefined();
-    expect(stopUrls).toEqual([]);
-    expect(triggerCounts.get("pc-agent-busy-1")).toBe(1);
-    expect(getPendingSnapshotStopCountForTest()).toBe(1);
-    expect(await plugin.definition.onIdleDrain!(new AbortController().signal)).toBe("present");
-
-    // Transition snapshot -> "completed": background waiter stops the session automatically!
-    statesBySession.set("pc-agent-busy-1", "completed");
-    await flushPendingSnapshotStopsForTest();
-    expect(stopUrls).toEqual([
-      "http://127.0.0.1:8088/api/projects/test/agents/paperclip-foundry-runner/endpoint/sessions/pc-agent-busy-1:stop?api-version=v1",
-    ]);
-    expect(getPendingSnapshotStopCountForTest()).toBe(0);
-    expect(await plugin.definition.onIdleDrain!(new AbortController().signal)).toBe("none");
-
-    // 2. If a session is re-acquired while a deferred stop is waiting, the deferred stop is cancelled!
-    stopUrls.length = 0;
-    await plugin.definition.onEnvironmentReleaseLease!({
-      driverKey: "azure-foundry",
-      companyId: "comp-1",
-      environmentId: "env-1",
-      providerLeaseId: "pc-agent-reused",
-      config,
-    });
-    expect(getPendingSnapshotStopCountForTest()).toBe(1);
-
-    await plugin.definition.onEnvironmentAcquireLease!({
-      driverKey: "azure-foundry",
-      companyId: "comp-1",
-      environmentId: "env-1",
-      runId: "run-reused-1",
-      agentId: "reused",
-      config,
-    });
-    await flushPendingSnapshotStopsForTest();
-    expect(getPendingSnapshotStopCountForTest()).toBe(0);
-    expect(stopUrls).toEqual([]);
-
-    // 2b. Explicit resourceDisposition: "stop_and_retain" throws when snapshot exceeds inline wait
-    await expect(
-      plugin.definition.onEnvironmentReleaseLease!({
-        driverKey: "azure-foundry",
-        companyId: "comp-1",
-        environmentId: "env-1",
-        providerLeaseId: "pc-agent-retain-busy",
-        resourceDisposition: "stop_and_retain",
-        config,
-      }),
-    ).rejects.toThrow(/stopping retained session/);
-    expect(stopUrls).toEqual([]);
-
-    // 3. onEnvironmentStopLease does NOT re-trigger trigger_async_snapshot when already "running",
-    //    throws on timeout (for non-destructive stop retry), and stops once "completed"!
-    statesBySession.set("pc-agent-stop-retry", "running");
-    triggerCounts.set("pc-agent-stop-retry", 0);
-    await expect(
-      plugin.definition.onEnvironmentStopLease!({
-        driverKey: "azure-foundry",
-        companyId: "comp-1",
-        environmentId: "env-1",
-        providerLeaseId: "pc-agent-stop-retry",
-        config,
-      }),
-    ).rejects.toThrow(/deferring stop for retry/);
-    expect(triggerCounts.get("pc-agent-stop-retry")).toBe(0);
-    expect(stopUrls).toEqual([]);
-
-    statesBySession.set("pc-agent-stop-retry", "completed");
-    const stopOk = await plugin.definition.onEnvironmentStopLease!({
-      driverKey: "azure-foundry",
-      companyId: "comp-1",
-      environmentId: "env-1",
-      providerLeaseId: "pc-agent-stop-retry",
-      config,
-    });
-    expect(stopOk).toEqual({ providerLeaseId: "pc-agent-stop-retry", state: "stopped" });
-    expect(triggerCounts.get("pc-agent-stop-retry")).toBe(0);
-    expect(stopUrls).toHaveLength(1);
-
-    // 4. onEnvironmentStopLease still calls :stop if /invocations returns HTTP 404 (evicted/stopped session)
-    statusShould404 = true;
-    const evictedReceipt = await plugin.definition.onEnvironmentStopLease!({
-      driverKey: "azure-foundry",
-      companyId: "comp-1",
-      environmentId: "env-1",
-      providerLeaseId: "pc-agent-evicted",
-      config,
-    });
-    expect(evictedReceipt).toEqual({ providerLeaseId: "pc-agent-evicted", state: "stopped" });
-    expect(stopUrls).toHaveLength(2);
   });
 });

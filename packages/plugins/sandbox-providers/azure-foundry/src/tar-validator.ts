@@ -226,7 +226,11 @@ function parsePaxRecords(payload: Buffer): Record<string, string> {
     if (eqIdx <= 0) {
       throw new Error("PAX extended header record missing key=value separator in sandbox tar archive.");
     }
-    records[body.slice(0, eqIdx)] = body.slice(eqIdx + 1);
+    const key = body.slice(0, eqIdx);
+    if (key.startsWith("GNU.sparse.")) {
+      throw new Error("GNU sparse PAX tar archives are not permitted in sandbox sync.");
+    }
+    records[key] = body.slice(eqIdx + 1);
     pos = recordEnd;
   }
   return records;
@@ -495,6 +499,9 @@ export async function validateRawTarFileOnDisk(
       pendingGnuPath = null;
       pendingGnuLinkpath = null;
 
+      if (typeChar === "S") {
+        throw new Error("GNU sparse tar entries are not permitted in sandbox sync.");
+      }
       if (typeChar !== "0" && typeChar !== "5" && typeChar !== "2") {
         throw new Error(`Refusing unsafe tar member type (${typeChar}) from sandbox archive.`);
       }
@@ -625,7 +632,15 @@ export async function atomicWriteHostFile(destPath: string, data: Buffer, mode?:
   }
 }
 
-export async function promoteExtractedTreeToHost(srcDir: string, destDir: string, rootDestDir = destDir): Promise<void> {
+export async function promoteExtractedTreeToHost(
+  srcDir: string,
+  destDir: string,
+  rootDestDir = destDir,
+  budget: { promotedBytes: number; maxExtractedBytes: number } = {
+    promotedBytes: 0,
+    maxExtractedBytes: MAX_SYNC_EXTRACT_BYTES,
+  },
+): Promise<void> {
   const destStat = await fs.lstat(destDir).catch(() => null);
   if (destStat) {
     if (destStat.isSymbolicLink() || !destStat.isDirectory()) {
@@ -646,7 +661,7 @@ export async function promoteExtractedTreeToHost(srcDir: string, destDir: string
 
     const srcStat = await fs.lstat(srcPath);
     if (srcStat.isDirectory()) {
-      await promoteExtractedTreeToHost(srcPath, destPath, rootDestDir);
+      await promoteExtractedTreeToHost(srcPath, destPath, rootDestDir, budget);
     } else if (srcStat.isSymbolicLink()) {
       if (existing?.isDirectory()) {
         throw new Error(`Refusing to replace host directory with symlink during syncOut: ${destPath}`);
@@ -668,6 +683,12 @@ export async function promoteExtractedTreeToHost(srcDir: string, destDir: string
       if (existing?.isDirectory()) {
         throw new Error(`Refusing to replace host directory with file during syncOut: ${destPath}`);
       }
+      if (srcStat.size > budget.maxExtractedBytes || budget.promotedBytes + srcStat.size > budget.maxExtractedBytes) {
+        throw new Error(
+          `Extracted sandbox archive files exceed ${budget.maxExtractedBytes}-byte host promotion limit.`,
+        );
+      }
+      budget.promotedBytes += srcStat.size;
       const data = await fs.readFile(srcPath);
       await atomicWriteHostFile(destPath, data, srcStat.mode & 0o777);
     }
