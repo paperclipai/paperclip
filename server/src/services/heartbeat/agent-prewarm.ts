@@ -863,22 +863,13 @@ export async function runAgentPrewarmWork(
         const standbyEnvConfig = resolvedEnvForStandby.config as unknown as PluginEnvironmentConfig;
         const acquireStandby = async () => {
           if (input.signal.aborted || agent.adapterType !== "paperclip_runner") return null;
-          const useRealStandby = !deps.acquireStandbyPluginEnvironmentLease;
           const acquireFn = deps.acquireStandbyPluginEnvironmentLease ?? acquireStandbyPluginEnvironmentLease;
-          let resolveStandbySettled: (() => void) | undefined;
-          const standbySettled = useRealStandby
-            ? new Promise<void>((resolve) => { resolveStandbySettled = resolve; })
-            : Promise.resolve();
-          const settled = await Promise.allSettled([
-            acquireFn({
-              db, workerManager, companyId: agent.companyId, userId: input.userId,
-              agentId: agent.id, environmentId: envId, config: standbyEnvConfig,
-              ttlMs: PREWARM_IDLE_TTL_MS, timeoutMs, signal: input.signal,
-              onWorkerSettled: resolveStandbySettled, standbyRegistry,
-            }),
-            standbySettled,
-          ]);
-          const result = settled[0]?.status === "fulfilled" ? settled[0].value : null;
+          const result = await acquireFn({
+            db, workerManager, companyId: agent.companyId, userId: input.userId,
+            agentId: agent.id, environmentId: envId, config: standbyEnvConfig,
+            ttlMs: PREWARM_IDLE_TTL_MS, timeoutMs, signal: input.signal,
+            standbyRegistry,
+          }).catch(() => null);
           if (!input.signal.aborted && result?.status === "acquired" && result.providerLease.providerLeaseId) {
             const describeTask = deps.describePluginEnvironmentTaskForPrewarm ?? describePluginEnvironmentTaskForPrewarm;
             await describeTask({

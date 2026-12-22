@@ -935,8 +935,9 @@ export async function releaseStandbyPluginEnvironmentLease(input: {
 /**
  * Pre-acquires a strictly isolated, user+agent-scoped standby plugin environment
  * lease during POST /api/agents/:id/prewarm so Turn 1 skips the cold
- * environmentAcquireLease RPC. Performs zero DB writes, enforces provider-side
- * expiry <= ttlMs, and immediately releases the lease if aborted while in flight.
+ * environmentAcquireLease RPC. Performs zero DB writes, enforces a short local
+ * idle TTL (ttlMs) while preserving normal provider execution lifetime for
+ * claimed leases, and immediately releases any late or aborted allocation.
  */
 export async function acquireStandbyPluginEnvironmentLease(input: {
   db: Db;
