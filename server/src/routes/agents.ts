@@ -177,7 +177,7 @@ import {
   collectAgentAdapterWorkspaceCommandPaths,
 } from "./workspace-command-authz.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
-import { importAgentEnvironmentSkillsInBackground } from "../services/environment-skills.js";
+import { importAgentEnvironmentSkillsBestEffort, importAgentEnvironmentSkillsInBackground } from "../services/environment-skills.js";
 import { environmentService } from "../services/environments.js";
 
 import { environmentRuntimeService } from "../services/environment-runtime.js";
@@ -5359,6 +5359,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
         });
       }
 
+      await importAgentEnvironmentSkillsBestEffort(db, agent, "agent hire");
+
       return { status: 201, body: { agent: { ...agent, ...(configurationWarnings.length ? { configurationWarnings } : {}) }, approval } };
     };
 
@@ -5575,6 +5577,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       req.actor.type === "board" ? (req.actor.userId ?? null) : null,
     );
     await builtInAgentService(db).ensureCompanyDefaultAgentGrants(companyId);
+    await importAgentEnvironmentSkillsBestEffort(db, agent, "agent creation");
 
     res.status(201).json({ ...redactAgentRowForResponse(agent), ...(configurationWarnings.length ? { configurationWarnings } : {}) });
   });
@@ -6509,6 +6512,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
       entityId: agent.id,
       details: summarizeAgentUpdateDetails(patchData),
     });
+
+    if (hasOwn(patchData, "defaultEnvironmentId") && agent.defaultEnvironmentId !== existing.defaultEnvironmentId) {
+      if (isAgentSetupDraft(agent)) {
+        importAgentEnvironmentSkillsInBackground(db, agent);
+      } else {
+        await importAgentEnvironmentSkillsBestEffort(db, agent, "agent environment update");
+      }
+    }
 
     res.json({ ...redactAgentRowForResponse(agent), ...redactAgentConfiguration(agent), ...(configurationWarnings.length ? { configurationWarnings } : {}) });
   });
