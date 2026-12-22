@@ -284,5 +284,6 @@ describe("ComposerRunSettingsPicker assignee harness labels", () => {
     ).map((el) => el.textContent);
     expect(matchedNames.some((t) => t?.includes("Mayer"))).toBe(true);
     expect(matchedNames.some((t) => t?.includes("Pending AG"))).toBe(true);
+    expect(matchedNames).toHaveLength(2);
   });
 });
