@@ -142,11 +142,11 @@ See [Supabase pricing](https://supabase.com/pricing) for current details.
 
 ## Client tuning (optional)
 
-All of these are optional; when unset, the driver defaults apply and behavior is unchanged — typical self-hosted setups need none of them:
+All of these are optional; when unset, Paperclip's defaults (`DATABASE_POOL_MAX=25` for single-process `createDb`, `DATABASE_IDLE_TIMEOUT_SECONDS=60`, `DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS=2000`) and driver defaults for the rest apply — typical self-hosted setups need none of them:
 
 ```sh
 DATABASE_PREPARED_STATEMENTS=false   # use false when the pooler does not support named prepared statements
-DATABASE_POOL_MAX=25                 # connection pool size; default: 10
+DATABASE_POOL_MAX=25                 # connection pool size; default: 25 (single-process createDb; 10 driver default for standalone connectPostgres)
 DATABASE_IDLE_TIMEOUT_SECONDS=60     # close idle pooled connections; default: 60 (0 = keep open)
 DATABASE_CONNECT_TIMEOUT_SECONDS=10  # default: 30
 DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS=2000  # time for each address of the host before the next; default: 2000
@@ -199,11 +199,11 @@ pool settings):
 
 | Source | Connections |
 | --- | --- |
-| Main pool | `DATABASE_POOL_MAX` (driver default 10) |
-| Private pools: controller lease 2, legacy controller lease 1, controller-instance lease 1, runner checkpoint 3, file storage 2 | 9 |
+| Main pool | `DATABASE_POOL_MAX` (default 25 for single-process `createDb`) |
+| Private pools: controller lease 2, legacy controller lease 1, controller-instance lease 1, runner checkpoint 3, file storage 2, health probes 2, run events 4 | 15 |
 | Notification listeners: plugin lifecycle 1, deployment notifications 1 | 2 |
 | Dedicated clients: 2 x `DATABASE_DEDICATED_CONNECTION_MAX` in use (one nested client per holder) + 4 idle | 52 with the default limit |
-| Total with defaults | 73 |
+| Total with defaults | 94 |
 
 A separate `DATABASE_MIGRATION_URL` adds a second owner with its own pools.
 Admission over the limit after the wait bound can exceed this total.

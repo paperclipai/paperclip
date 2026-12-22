@@ -138,6 +138,9 @@ export function applyMentionChipDecoration(element: HTMLElement, mention: Parsed
   element.classList.add("paperclip-mention-chip", `paperclip-mention-chip--${mention.kind}`);
   if (mention.kind === "project") {
     element.classList.add("paperclip-project-mention-chip");
+    // In the composer the project color belongs only to the dot.
+    if (mention.color) element.style.setProperty("--paperclip-mention-project-color", mention.color);
+    return;
   }
 
   if (!style) return;

@@ -42,6 +42,8 @@ The frontmatter and `.impeccable/design.json` describe the light defaults for de
 
 ## Colors
 
+The account menu’s **Appearance** submenu offers Light mode, Dark mode and System. Check the saved preference even when System resolves to the same colors as a manual choice. System follows device changes and clears the browser’s theme override.
+
 Use `--background` for the work area, `--sidebar` for the rail and `--border` for shared edges. In dark mode the rail is deeper than the work area. Keep the current sidebar destination on a neutral `--sidebar-accent`.
 
 **Interaction highlights.** In both themes, use `--selected` with `--foreground` for the highlighted command, menu option, picker item, tab or row. This token follows the warm gray `--muted-highlight`. When hover and selection can coexist, use `--muted` for hover or keep a distinct selection marker. The current checklist step uses a stronger gray. Use `--selection` for text ranges and search matches so they remain visible inside highlighted rows. Reserve `--info-surface` for informational content.

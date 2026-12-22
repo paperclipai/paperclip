@@ -46,6 +46,7 @@ import { collectRunFailureSecretValues } from "../run-failure-diagnostics.js";
 import { skillVersionSelectionMap } from "../runtime-skill-selections.js";
 import { environmentSkillConfig } from "../environment-skills.js";
 import type { selectHeartbeatEnvironment } from "./environment-selection.js";
+import { heartbeatExternalProvider } from "./external-provider.js";
 import type { createHeartbeatRetries } from "./retries.js";
 import type { createHeartbeatLifecycle } from "./run-lifecycle.js";
 import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
@@ -72,6 +73,7 @@ import {
   resolveWarmPrepareCacheStoreSkipReason,
   type WarmTurnObservabilityCacheMode,
   type WarmTurnPrepareCache,
+  type WarmTurnEarlyFingerprintPrefetch,
   type WarmTurnPrepareCacheKey,
 } from "./warm-turn-prepare-cache.js";
 
@@ -135,6 +137,7 @@ export interface HeartbeatExecutionConfigurationInput {
   onCloudTrialRuntimeCleanup?: (cleanup: () => Promise<void>) => void;
   onIdentityRedactorPrepared: (redactor: ReturnType<typeof createAgentIdentityRedactor>) => void;
   prefetchedWarm?: WarmPrepareSpeculation | null;
+  earlyFingerprintPrefetch?: WarmTurnEarlyFingerprintPrefetch | null;
 }
 
 export function buildHeartbeatWorkspaceConfiguration(
@@ -205,13 +208,12 @@ async function prepareHeartbeatExecutionConfigurationInner(
   // A plugin Runner-task environment runs only managed AI connections or Cloud
   // starter-trial inference. Refuse a new admission before secrets, leases, or
   // provider calls. Resumed native input keeps the contract it was admitted under.
-  if (requiresPluginRunnerAiConnection({
+  if (!persistedNativeExecutionInput && heartbeatExternalProvider({ run, agent }) === null && requiresPluginRunnerAiConnection({
     adapterType: agent.adapterType,
     preconfiguredHome,
     hasAiBinding: Boolean(input.config.aiBinding),
     runtimeConfig: agent.runtimeConfig,
-  }) && !persistedNativeExecutionInput
-    && selectedEnvironmentForConfig && await pluginEnvironmentRunnerTaskDriver(db, selectedEnvironmentForConfig)) {
+  }) && selectedEnvironmentForConfig && await pluginEnvironmentRunnerTaskDriver(db, selectedEnvironmentForConfig)) {
     throw new ConfigurationIncompleteFailure(pluginRunnerAiConnectionRequiredMessage(preconfiguredHome), {
       configurationIncomplete: { reason: PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, actionUrl: `/agents/${agent.id}/runtime`,
         ...(preconfiguredHome ? { homeMode: "preconfigured" } : {}) },
@@ -332,6 +334,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
       pluginWorkerManager: input.services.pluginWorkerManager,
       unsupportedObservability,
       time,
+      earlyFingerprintPrefetch: input.earlyFingerprintPrefetch,
     })!;
     setActiveSpeculation(speculation);
     const {
@@ -364,17 +367,53 @@ async function prepareHeartbeatExecutionConfigurationInner(
         : Promise.resolve(null));
       if (aiBinding) {
         try {
-          managedAiRuntime = await (prefetchedAiPromise ?? time("configuration_ai_runtime", () => prepareManagedAiRuntime(db, {
-            companyId: agent.companyId,
-            agentId: agent.id,
-            responsibleUserId,
-            adapterType: agent.adapterType,
-            binding: aiBinding,
-            pluginWorkerManager: input.services.pluginWorkerManager,
-            config: { ...cached.resolvedConfig },
-          })));
-          onManagedAiRuntimeAcquired(managedAiRuntime);
-          speculation.transferAiRuntimeOwnership();
+          const isRemoteTarget = Boolean(
+            selectedEnvironmentForConfig && selectedEnvironmentForConfig.driver !== "local",
+          );
+          if (prefetchedAiPromise) {
+            const prefetchedAi = await prefetchedAiPromise;
+            if (
+              Boolean(prefetchedAi.preparedForRemoteTarget) !== isRemoteTarget ||
+              (isRemoteTarget && prefetchedAi.boundRunId !== run.id)
+            ) {
+              speculation.transferAiRuntimeOwnership();
+              await prefetchedAi.cleanup();
+              managedAiRuntime = await time("configuration_ai_runtime", () =>
+                prepareManagedAiRuntime(db, {
+                  companyId: agent.companyId,
+                  agentId: agent.id,
+                  responsibleUserId,
+                  adapterType: agent.adapterType,
+                  binding: aiBinding,
+                  pluginWorkerManager: input.services.pluginWorkerManager,
+                  runId: run.id,
+                  isRemoteTarget,
+                  config: { ...cached.resolvedConfig },
+                }),
+              );
+              onManagedAiRuntimeAcquired(managedAiRuntime);
+            } else {
+              managedAiRuntime = prefetchedAi;
+              onManagedAiRuntimeAcquired(managedAiRuntime);
+              speculation.transferAiRuntimeOwnership();
+            }
+          } else {
+            managedAiRuntime = await time("configuration_ai_runtime", () =>
+              prepareManagedAiRuntime(db, {
+                companyId: agent.companyId,
+                agentId: agent.id,
+                responsibleUserId,
+                adapterType: agent.adapterType,
+                binding: aiBinding,
+                pluginWorkerManager: input.services.pluginWorkerManager,
+                runId: run.id,
+                isRemoteTarget,
+                config: { ...cached.resolvedConfig },
+              }),
+            );
+            onManagedAiRuntimeAcquired(managedAiRuntime);
+            speculation.transferAiRuntimeOwnership();
+          }
         } catch (error) {
           if (isAiConnectionBusy(error) && !persistedNativeExecutionInput) {
             const authorizedNonAssigneeWake =
@@ -706,6 +745,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
           adapterType: agent.adapterType,
           binding: aiBinding,
           pluginWorkerManager: input.services.pluginWorkerManager,
+          runId: run.id,
+          isRemoteTarget: Boolean(selectedEnvironmentForConfig && selectedEnvironmentForConfig.driver !== "local"),
           config: { ...resolvedConfig },
         })).then(runtime => {
           onManagedAiRuntimeAcquired(runtime);

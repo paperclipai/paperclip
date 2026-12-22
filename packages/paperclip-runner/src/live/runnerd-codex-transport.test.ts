@@ -6127,6 +6127,56 @@ it("surfaces a runner exit while provider-ingress readiness is still pending", a
   }
 });
 
+it("confirms runner exit and closes cleanly when pre-dispatch staging rejects before launch", async () => {
+  const neverReady = new Promise<void>(() => undefined);
+  const stagingTimeout = new DOMException("The operation was aborted due to timeout", "TimeoutError");
+  const bundle = createCapabilityRunnerdCodexTransport({
+    runnerBinary: resolve(import.meta.dirname, "../../package.json"),
+    runnerProcessLauncher: () => ({
+      child: {
+        pid: undefined,
+        exitCode: null,
+        signalCode: null,
+        kill: () => true,
+      },
+      completion: Promise.reject(stagingTimeout),
+      isExitConfirmed: () => true,
+    }),
+    controlPlaneRegistration: async () => ({
+      connection: {
+        mode: "listen",
+        listenAddress: "0.0.0.0",
+        listenPort: 43_128,
+        listenPath: "/api/runner/v1/connect/run-ingress-pre-dispatch-timeout",
+      },
+      ready: () => neverReady,
+      startupFailureCode: "runner_ingress_unavailable",
+      release: () => undefined,
+    }),
+  });
+  bundle.transport.setServerRequestHandler(async () => ({
+    success: true,
+    contentItems: [],
+  }));
+  let closedCleanly = false;
+  try {
+    await expect(
+      bundle.transport.request("thread/start", {
+        cwd: tmpdir(),
+        dynamicTools: [],
+      }),
+    ).rejects.toThrow(
+      "runner_ingress_unavailable: runnerd process failed: The operation was aborted due to timeout",
+    );
+  } finally {
+    await bundle.transport.close();
+    closedCleanly = true;
+  }
+  expect(closedCleanly).toBe(true);
+  expect(bundle.evidence().runnerExited).toBe(true);
+  expect(bundle.transport.runnerExitConfirmed?.()).toBe(true);
+});
+
 function processAlive(pid: number | null | undefined): boolean {
   if (!pid) return false;
   try {

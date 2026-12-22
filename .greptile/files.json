@@ -210,6 +210,16 @@
         "ui/src/**",
         "server/src/**"
       ]
+    },
+    {
+      "path": "rules/connector-authoring.mdc",
+      "description": "Connector authoring standards: zero new npm dependencies, truthful separation of authenticated live proof from unauthenticated OAuth probes, MCP auth-code and dual-transport judgment, REST adapter sanitization/risk/sub-registry rules, and aggregator deduplication.",
+      "scope": [
+        "packages/shared/src/app-definitions/**",
+        "scripts/app-definition-overrides/**",
+        "server/src/services/connectors/**",
+        "doc/connections/**"
+      ]
     }
   ]
 }

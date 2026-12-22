@@ -81,6 +81,7 @@ import { authApi } from "../api/auth";
 import type { CompanyListResult } from "../api/companies-query";
 import { healthApi } from "../api/health";
 import { useCompany } from "./CompanyContext";
+import { prepareToastMarkdown } from "../lib/toast-markdown";
 import type { ToastActor, ToastInput } from "./ToastContext";
 import { useToastActions } from "./ToastContext";
 import { upsertIssueCommentInPages } from "../lib/optimistic-issue-comments";
@@ -94,7 +95,6 @@ import { isReplayWorkContentSourceChange, replayWorkContentQueryKeys } from "../
 import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
 import { useLocation } from "../lib/router";
 import { agentRouteRef } from "../lib/utils";
-import { markdownToPlainText } from "../lib/markdown-plain-text";
 import { buildSameOriginWebSocketUrl } from "../lib/websocket-url";
 import { tryCreateWebSocket } from "../lib/websocket";
 
@@ -1975,15 +1975,20 @@ function buildActivityToast(
 
   const commentId = readString(details?.commentId);
   const isFastResponse = readString(details?.origin) === "fast_response";
-  const snippet = markdownToPlainText(readString(details?.bodySnippet) ?? "");
+  const rawBodySnippet = readString(details?.bodySnippet) ?? "";
+  const rawSnippet = rawBodySnippet.trim();
   const change = changeDesc ? changeDesc.charAt(0).toUpperCase() + changeDesc.slice(1) : null;
   const taskTitle = issue.title?.trim() ? title : null;
   const fallback = change ?? (taskTitle ? `Commented on ${taskTitle}` : "Added a comment");
+  const body = rawSnippet
+    ? prepareToastMarkdown(change ? `${change}: ${rawBodySnippet.trimStart()}` : rawBodySnippet, 240)
+    : truncate(fallback, 240);
   return {
     actor: toastActor,
     ...(isFastResponse && toastActor ? { actorPosition: "top-right" as const } : {}),
     title: truncate(actor.replace(/\s+/g, " "), 120),
-    body: truncate(snippet ? (change ? `${change}: ${snippet}` : snippet) : fallback, 240),
+    body,
+    ...(rawSnippet ? { bodyFormat: "markdown" as const } : {}),
     tone: "info",
     action: actionLink,
     dedupeKey: `activity:${action}:${entityId}:${commentId ?? "na"}`,
@@ -2903,6 +2908,17 @@ function invalidateActivityQueries(
     entityType === "routine_run"
   ) {
     queryClient.invalidateQueries({ queryKey: ["routines"] });
+    if (entityType === "routine") {
+      const sourceIssueId =
+        readString(payload.sourceIssueId) ??
+        readString(details?.sourceIssueId) ??
+        readString(payload.issueId);
+      if (sourceIssueId) {
+        for (const ref of resolveIssueActivityQueryRefs(queryClient, companyId, sourceIssueId, details, options)) {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref) });
+        }
+      }
+    }
     if (
       entityType === "routine" &&
       action &&
@@ -3034,6 +3050,16 @@ function handleLiveEvent(
 
   const nameOf = (id: string) =>
     resolveAgentName(queryClient, expectedCompanyId, id);
+  if (event.type === "heartbeat.run.progress" && event.payload?.executionProjectionChanged === true) {
+    const issueId = readString(event.payload.issueId);
+    if (!issueId) return;
+    for (const ref of resolveIssueQueryRefs(queryClient, expectedCompanyId, issueId, null)) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(ref) });
+    }
+    return;
+  }
+
   // Tool call progress is read by the tool row itself (useToolCallProgress); it
   // changes no cached run state and must not invalidate queries several times a second.
   if (event.type === "heartbeat.run.tool_progress") return;
@@ -3135,6 +3161,29 @@ function handleLiveEvent(
     // The server saved a new provider rate-limit snapshot for this agent.
     const agentId = readString(payload.agentId);
     if (agentId) queryClient.invalidateQueries({ queryKey: queryKeys.agents.runtimeState(agentId) });
+    return;
+  }
+
+  if (event.type === "ai_provider.budget_exhausted") {
+    queryClient.invalidateQueries({
+      queryKey: queryKeys.aiConnections.all(expectedCompanyId),
+    });
+    queryClient.invalidateQueries({
+      queryKey: queryKeys.agents.list(expectedCompanyId),
+    });
+    if (typeof window !== "undefined") {
+      const pluginKey = readString(payload.pluginKey);
+      const agentId = readString(payload.agentId);
+      window.dispatchEvent(
+        new CustomEvent("paperclip:ai-provider-budget-exhausted", {
+          detail: {
+            companyId: expectedCompanyId,
+            ...(pluginKey ? { pluginKey } : {}),
+            ...(agentId ? { agentId } : {}),
+          },
+        }),
+      );
+    }
     return;
   }
 

@@ -242,6 +242,7 @@
   --native-select-caret-stroke: 1.5px;
   --native-select-end-padding: calc(var(--spacing) * 9);
   --composer-effort-track-height: calc(var(--spacing) * 3);
+  --composer-mention-surface: color-mix(in srgb, var(--muted-highlight) 75%, var(--composer-surface, var(--background)));
   --composer-effort-thumb-size: calc(var(--spacing) * 7);
   --composer-effort-hover-scale: 1.08;
   --composer-effort-press-scale: 1.16;
@@ -593,6 +594,7 @@
   --profile-popover-header-height: 76px;
   --profile-popover-row-height: 38px;
   --profile-popover-row-gap: 9px;
+  --profile-popover-close-delay: 250ms;
   --profile-popover-label-line-height: 18px;
   --profile-popover-meta-line-height: 15px;
   --shadow-profile-popover: 0 18px 45px oklch(0 0 0 / 18%);
@@ -791,6 +793,7 @@
 
 .dark {
   --background: oklch(0.205 0 0);
+  --composer-mention-surface: color-mix(in srgb, var(--foreground) 10%, var(--composer-surface, var(--background)));
   --foreground: oklch(0.985 0 0);
   --artifact-shadow-sheet: drop-shadow(0 3.406px 10px rgba(26, 26, 26, 0.18));
   --artifact-shadow-print: 0 3.406px 20px rgba(26, 26, 26, 0.18);
@@ -2727,6 +2730,11 @@ html[data-fixed-task-viewport] #root {
   user-select: none;
 }
 
+.paperclip-mdxeditor-content a.paperclip-mention-chip:has(> [data-mention-display]) {
+  background-color: var(--composer-mention-surface);
+  border-color: color-mix(in srgb, var(--foreground) 3%, var(--composer-mention-surface));
+}
+
 /* Strip the MDXEditor's default inline-code styling from the text inside chips
    (the link label otherwise picks up a monospace font + gray tint). */
 .paperclip-mdxeditor-content a.paperclip-mention-chip code,
@@ -2741,6 +2749,13 @@ html[data-fixed-task-viewport] #root {
 a.paperclip-mention-chip::before {
   content: "";
   flex: none;
+}
+
+/* Keep the editor's Markdown label intact under the visible chip. */
+.paperclip-mdxeditor-content [data-mention-display]:empty,
+.paperclip-mdxeditor-content a.paperclip-mention-chip:has(> [data-mention-display]:not(:empty)) > :not([data-mention-display]),
+.paperclip-mdxeditor-content a.paperclip-mention-chip:is([data-mention-kind="issue"], [data-mention-kind="user"])::before {
+  display: none;
 }
 
 .paperclip-mdxeditor-content a.paperclip-mention-chip[data-mention-kind="project"]::before,
@@ -3125,6 +3140,98 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
   --tw-prose-invert-code: currentColor;
   --tw-prose-invert-th-borders: color-mix(in oklab, currentColor 34%, transparent);
   --tw-prose-invert-td-borders: color-mix(in oklab, currentColor 22%, transparent);
+}
+
+.paperclip-toast-markdown {
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  max-height: 12rem;
+  overflow-y: auto;
+}
+
+.paperclip-toast-markdown :where(p, ul, ol, blockquote, pre) {
+  margin-top: 0.25rem;
+  margin-bottom: 0.25rem;
+}
+
+.paperclip-toast-markdown > :first-child {
+  margin-top: 0;
+}
+
+.paperclip-toast-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.paperclip-toast-markdown :where(h1, h2, h3, h4, h5, h6) {
+  margin-top: 0.35rem;
+  margin-bottom: 0.15rem;
+  font-size: inherit;
+  font-weight: var(--font-weight-semibold);
+  line-height: inherit;
+  color: inherit;
+}
+
+.paperclip-toast-markdown strong {
+  font-weight: var(--font-weight-semibold);
+}
+
+.paperclip-toast-markdown :where(ul, ol) {
+  padding-left: 1.15rem;
+}
+
+.paperclip-toast-markdown ul {
+  list-style-type: disc;
+}
+
+.paperclip-toast-markdown ol {
+  list-style-type: decimal;
+}
+
+.paperclip-toast-markdown li {
+  margin: 0.1rem 0;
+}
+
+.paperclip-toast-markdown li > :where(p, ul, ol) {
+  margin-top: 0.15rem;
+  margin-bottom: 0.15rem;
+}
+
+.paperclip-toast-markdown blockquote {
+  border-left: 2px solid color-mix(in oklab, currentColor 40%, transparent);
+  padding-left: 0.5rem;
+}
+
+.paperclip-toast-markdown code {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+
+.paperclip-toast-markdown :not(pre) > code {
+  background-color: color-mix(in oklab, currentColor 12%, transparent);
+  padding: 0.1em 0.3em;
+  border-radius: 3px;
+  font-weight: var(--font-weight-medium);
+}
+
+.paperclip-toast-markdown pre {
+  border: 1px solid color-mix(in oklab, currentColor 18%, transparent);
+  border-radius: var(--radius-md);
+  background-color: color-mix(in oklab, currentColor 8%, transparent);
+  padding: 0.3rem 0.45rem;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.paperclip-toast-markdown pre code {
+  background: none;
+  padding: 0;
+}
+
+.paperclip-toast-markdown a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .paperclip-markdown > :first-child {
@@ -6452,7 +6559,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   .agent-config-panels > * {
     grid-column: 1 / -1;
   }
-  .agent-config-panels > [data-config-section="adapter"] {
+  .agent-config-panels:has(> [data-config-section="configuration"], > [data-config-section="environment"]) > [data-config-section="adapter"] {
     grid-column: 1;
   }
   .agent-config-panels:has(> [data-config-section="environment"]) > [data-config-section="adapter"] {
