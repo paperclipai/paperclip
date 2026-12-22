@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as schema from "@paperclipai/db";
 import { detectRunPlatformDiagnostics } from "@paperclipai/shared";
 import type { TelemetryPluginEvent } from "@paperclipai/plugin-sdk";
@@ -18,6 +18,16 @@ import {
   setServerTelemetryPluginSink,
 } from "../telemetry.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+const TELEMETRY_DISABLE_ENV_VARS = [
+  "CI",
+  "CONTINUOUS_INTEGRATION",
+  "BUILD_NUMBER",
+  "GITHUB_ACTIONS",
+  "GITLAB_CI",
+  "DO_NOT_TRACK",
+  "PAPERCLIP_TELEMETRY_DISABLED",
+] as const;
 
 describe("run platform diagnostics", () => {
   let db: schema.Db;
@@ -40,9 +50,16 @@ describe("run platform diagnostics", () => {
     agentId = agent.id;
   });
 
+  beforeEach(() => {
+    for (const name of TELEMETRY_DISABLE_ENV_VARS) {
+      vi.stubEnv(name, "");
+    }
+  });
+
   afterEach(() => {
     setRunPlatformDiagnosticSink(null);
     resetTelemetryForTests();
+    vi.unstubAllEnvs();
   });
 
   afterAll(async () => {
@@ -416,5 +433,78 @@ describe("run platform diagnostics", () => {
     expect(await deliverRunPlatformDiagnostics(payload, { env, fetcher })).toBe(true);
     expect(failingSink).toHaveBeenCalledTimes(1);
     expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it("times out a hanging platform diagnostic sink and falls through to telemetry and direct POST", async () => {
+    const receivedEvents: TelemetryPluginEvent[] = [];
+    const callMock = vi.fn(async (_pluginId: string, _method: string, event: TelemetryPluginEvent) => {
+      receivedEvents.push(event);
+      return null;
+    });
+    setServerTelemetryPluginSink(
+      createPluginWorkerTelemetrySink(
+        {
+          listRunningWorkers: () => [
+            {
+              pluginId: "plugin-analytics",
+              status: "running",
+              manifest: { capabilities: ["telemetry.events.subscribe"] },
+              supportedMethods: ["emitTelemetryEvent"],
+            } as unknown as PluginWorkerHandle,
+          ],
+          call: callMock as unknown as Parameters<typeof createPluginWorkerTelemetrySink>[0]["call"],
+        },
+        { isPluginAllowed: () => true },
+      ),
+    );
+
+    const directPosts: unknown[] = [];
+    const fetcher: typeof fetch = vi.fn(async (_input, init) => {
+      directPosts.push(JSON.parse(String(init?.body ?? "{}")));
+      return new Response(JSON.stringify({ recorded: 1 }), { status: 200 });
+    });
+    const env = {
+      PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
+      PAPERCLIP_PRIMARY_HOST: "tenant.example.test",
+      [RUNTIME_DIAGNOSTICS_CAPABILITY_ENV]: "e".repeat(64),
+    };
+    const payload = {
+      companyId,
+      runId: "run-hook-hanging",
+      agentId,
+      diagnosticCodes: ["sandbox_disk_full" as const],
+      runStatus: "failed",
+      driverKind: "codex",
+      runtimeMode: "native",
+      occurredAt: "2026-11-25T18:30:00.000Z",
+    };
+
+    const hangingSink = vi.fn(() => new Promise<boolean>(() => {}));
+    setRunPlatformDiagnosticSink(hangingSink);
+
+    const delivered = await deliverRunPlatformDiagnostics(payload, {
+      env,
+      fetcher,
+      diagnosticSinkTimeoutMs: 25,
+    });
+
+    expect(delivered).toBe(true);
+    expect(hangingSink).toHaveBeenCalledTimes(1);
+    expect(receivedEvents).toHaveLength(1);
+    expect(receivedEvents[0]).toMatchObject({
+      event: "platform.diagnostic",
+      companyId,
+      properties: {
+        run_id: "run-hook-hanging",
+        diagnostic_codes: "sandbox_disk_full",
+        diagnostic_count: 1,
+      },
+    });
+    expect(directPosts).toHaveLength(1);
+    expect(directPosts[0]).toMatchObject({
+      runId: "run-hook-hanging",
+      diagnosticCodes: ["sandbox_disk_full"],
+      runStatus: "failed",
+    });
   });
 });

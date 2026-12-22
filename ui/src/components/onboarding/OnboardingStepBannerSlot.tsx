@@ -42,28 +42,27 @@ export function OnboardingStepBannerSlot({
     latchedRef.current = null;
   }
 
-  if (!latchedRef.current) {
-    if (isLoading && !errorMessage && !hasDiscoveryFailure) {
-      return null;
-    }
-    if (errorMessage || hasDiscoveryFailure || slots.length === 0) {
+  const hasDiscoveryError = Boolean(errorMessage || hasDiscoveryFailure);
+  const isDiscoverySuccess = !isLoading && !hasDiscoveryError;
+
+  if (isDiscoverySuccess) {
+    if (slots.length === 0) {
       latchedRef.current = { sessionKey, mode: "legacy" };
     } else {
       latchedRef.current = { sessionKey, mode: "plugin", slots };
     }
+  } else if (!latchedRef.current) {
+    if (isLoading && !hasDiscoveryError) {
+      return null;
+    }
+    latchedRef.current = { sessionKey, mode: "legacy" };
   }
 
   if (latchedRef.current.mode === "legacy") {
     return <>{fallback}</>;
   }
 
-  const latchedSlots = latchedRef.current.slots ?? [];
-  const activeSlots = latchedSlots.map(
-    (latched) =>
-      slots.find(
-        (candidate) => candidate.pluginId === latched.pluginId && candidate.id === latched.id,
-      ) ?? latched,
-  );
+  const activeSlots = latchedRef.current.slots ?? [];
 
   const slotProps: Omit<PluginOnboardingStepBannerProps, "context"> = {
     onboardingStepBanner: {

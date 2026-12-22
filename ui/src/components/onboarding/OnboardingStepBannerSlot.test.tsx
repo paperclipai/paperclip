@@ -177,4 +177,38 @@ describe("OnboardingStepBannerSlot", () => {
     renderSlot({ companyId: "company-2" });
     expect(host.querySelector('[data-testid="legacy-mobile-desktop-nudge"]')).not.toBeNull();
   });
+
+  it("clears a mounted plugin banner and restores the legacy fallback when a successful discovery no longer includes the plugin", () => {
+    mockUsePluginSlots.mockReturnValue({
+      slots: [PLUGIN_SLOT],
+      isLoading: false,
+      hasDiscoveryFailure: false,
+      errorMessage: null,
+    });
+    renderSlot();
+    expect(host.querySelector('[data-testid="plugin-onboarding-banner-mobile-handoff-banner"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="legacy-mobile-desktop-nudge"]')).toBeNull();
+
+    // Transient reload while already mounted keeps the plugin banner instead of flashing fallback.
+    mockUsePluginSlots.mockReturnValue({
+      slots: [],
+      isLoading: true,
+      hasDiscoveryFailure: false,
+      errorMessage: null,
+    });
+    renderSlot();
+    expect(host.querySelector('[data-testid="plugin-onboarding-banner-mobile-handoff-banner"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="legacy-mobile-desktop-nudge"]')).toBeNull();
+
+    // Once discovery settles without the disabled/uninstalled plugin, clear the banner and restore fallback.
+    mockUsePluginSlots.mockReturnValue({
+      slots: [],
+      isLoading: false,
+      hasDiscoveryFailure: false,
+      errorMessage: null,
+    });
+    renderSlot();
+    expect(host.querySelector('[data-testid="plugin-onboarding-banner-mobile-handoff-banner"]')).toBeNull();
+    expect(host.querySelector('[data-testid="legacy-mobile-desktop-nudge"]')).not.toBeNull();
+  });
 });
