@@ -1,6 +1,7 @@
 import type { DeadlineReconciliationSnapshot } from "./deadline-reconciliation.js";
 import { idleDeadlineRowLimit, type IdleDeadlineSnapshot } from "./idle-deadline-types.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { preparedStatement, supportsPreparedStatements } from "./prepared-statements.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { createHash } from "node:crypto";
 import { and, asc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
@@ -32,6 +33,18 @@ import { TASK_WATCHDOG_ORIGIN_KIND } from "./task-watchdog-scope.js";
 const TASK_WATCHDOG_STOP_FINGERPRINT_PREFIX = "task_watchdog_stop:";
 const TASK_WATCHDOG_SUBTREE_MAX_DEPTH = 100;
 const TASK_WATCHDOG_LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
+
+const activeWatchdogForIssueStatement = preparedStatement((db: Db) =>
+  db
+    .select()
+    .from(issueWatchdogs)
+    .where(and(
+      eq(issueWatchdogs.companyId, sql.placeholder("companyId")),
+      eq(issueWatchdogs.issueId, sql.placeholder("issueId")),
+      eq(issueWatchdogs.status, "active"),
+    ))
+    .prepare("task_watchdogs_active_for_issue"),
+);
 const TASK_WATCHDOG_WAKE_REQUEST_STATUSES = ["queued", "deferred_issue_execution"] as const;
 const TASK_WATCHDOG_TERMINAL_ISSUE_STATUSES = ["done", "cancelled"] as const;
 const TASK_WATCHDOG_TERMINAL_RUN_STATUSES = ["succeeded", "interrupted", "failed", "cancelled", "timed_out"] as const;
@@ -1806,15 +1819,19 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
     },
 
     getActiveForIssue: async (companyId: string, issueId: string): Promise<IssueWatchdog | null> => {
-      const row = await db
-        .select()
-        .from(issueWatchdogs)
-        .where(and(
-          eq(issueWatchdogs.companyId, companyId),
-          eq(issueWatchdogs.issueId, issueId),
-          eq(issueWatchdogs.status, "active"),
-        ))
-        .then((rows) => rows[0] ?? null);
+      const row = supportsPreparedStatements(db)
+        ? await activeWatchdogForIssueStatement(db)
+            .execute({ companyId, issueId })
+            .then((rows) => rows[0] ?? null)
+        : await db
+            .select()
+            .from(issueWatchdogs)
+            .where(and(
+              eq(issueWatchdogs.companyId, companyId),
+              eq(issueWatchdogs.issueId, issueId),
+              eq(issueWatchdogs.status, "active"),
+            ))
+            .then((rows) => rows[0] ?? null);
       return row ? toIssueWatchdog(row) : null;
     },
 

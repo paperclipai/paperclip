@@ -21,7 +21,7 @@ export const updateFastResponseSchema = z
   .refine(
     (v) =>
       Boolean(v.connectionId) === Boolean(v.grantId) &&
-      (!v.enabled || Boolean(v.connectionId && v.model)),
+      (!v.enabled || Boolean(v.connectionId && v.model) || (!v.connectionId && !v.grantId && !v.model)),
     {
       message: "Choose a connection and model before enabling fast responses",
     },
@@ -31,6 +31,7 @@ export interface FastResponseSettings extends UpdateFastResponse {
   companyId: string;
   provider: AiProvider | null;
   usingCloudTrialDefault?: boolean;
+  usingPluginDefault?: boolean;
   managedByCloud?: boolean;
 }
 export interface FastResponseSettingsResponse {

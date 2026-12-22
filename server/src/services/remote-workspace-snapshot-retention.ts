@@ -1,5 +1,5 @@
-import { and, asc, eq, exists, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL } from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
+import { and, asc, eq, exists, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { alias, unionAll } from "drizzle-orm/pg-core";
 import { executionWorkspaceSnapshots, executionWorkspaces, heartbeatRuns, issueRecoveryActions, workspaceOperations, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, type EnvironmentLease } from "@paperclipai/shared";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -63,8 +63,18 @@ function abandonedUploadOperationId(row: Snapshot) {
 type Pin = { kind: "workspace" } | { kind: "import" | "child"; snapshotId: string } | { kind: "operation"; operationId: string }
   | { kind: "run"; runId: string } | { kind: "recovery"; actionId: string };
 type PinRow = { companyId: SQL; id: SQL; workspaceId: SQL; sourceOperationId: SQL; abandonedOperationId: SQL; sourceIssueId: SQL; importedChild: SQL };
+type PinSourceColumns = {
+  id: SQLWrapper;
+  companyId: SQLWrapper;
+  executionWorkspaceId: SQLWrapper;
+  sourceOperationId: SQLWrapper;
+  status: SQLWrapper;
+  metadata: SQLWrapper;
+};
 const RETENTION_PIN = "retentionPin";
 const UUID_PATTERN = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+const NON_COMMITTED_ACTIVE_STATUSES = ["pending", "uploaded", "superseded", "delete_requested"] as const;
+const ACTIVE_SNAPSHOT_STATUSES = ["pending", "uploaded", "committed", "superseded", "delete_requested"] as const;
 const pinSource = alias(executionWorkspaceSnapshots, "retention_pin_source");
 const snapshot = executionWorkspaceSnapshots;
 
@@ -75,16 +85,18 @@ function literalPinRow(row: Snapshot, sourceIssueId: string | null | undefined):
     importedChild: sql`${JSON.stringify([{ workspaceId: row.executionWorkspaceId, snapshotId: row.id }])}::jsonb` };
 }
 
-const correlatedPinRow: PinRow = {
-  companyId: sql`${snapshot.companyId}`, id: sql`${snapshot.id}`, workspaceId: sql`${snapshot.executionWorkspaceId}`,
-  sourceOperationId: sql`${snapshot.sourceOperationId}`,
-  abandonedOperationId: sql`(case when ${snapshot.status} = 'delete_requested'
-    and ${snapshot.metadata}->'abandonedUpload'->>'operationId' = ${snapshot.sourceOperationId}::text
-    then ${snapshot.sourceOperationId}::text end)`,
-  sourceIssueId: sql`(select w.source_issue_id from ${executionWorkspaces} w
-    where w.company_id = ${snapshot.companyId} and w.id = ${snapshot.executionWorkspaceId})`,
-  importedChild: sql`jsonb_build_array(jsonb_build_object('workspaceId', ${snapshot.executionWorkspaceId}::text, 'snapshotId', ${snapshot.id}::text))`,
-};
+function correlatedPinRow(source: PinSourceColumns): PinRow {
+  return {
+    companyId: sql`${source.companyId}`, id: sql`${source.id}`, workspaceId: sql`${source.executionWorkspaceId}`,
+    sourceOperationId: sql`${source.sourceOperationId}`,
+    abandonedOperationId: sql`(case when ${source.status} = 'delete_requested'
+      and ${source.metadata}->'abandonedUpload'->>'operationId' = ${source.sourceOperationId}::text
+      then ${source.sourceOperationId}::text end)`,
+    sourceIssueId: sql`(select w.source_issue_id from ${executionWorkspaces} w
+      where w.company_id = ${source.companyId} and w.id = ${source.executionWorkspaceId})`,
+    importedChild: sql`jsonb_build_array(jsonb_build_object('workspaceId', ${source.executionWorkspaceId}::text, 'snapshotId', ${source.id}::text))`,
+  };
+}
 
 const importPin = (row: PinRow) => and(sql`${pinSource.companyId} = ${row.companyId}`, ne(pinSource.status, "deleted"),
   sql`${pinSource.metadata} ? 'importedWorkspaceChildren'`,
@@ -136,23 +148,23 @@ async function pinned(db: ReadDb, row: Snapshot): Promise<Pin | null> {
   return recovery ? { kind: "recovery", actionId: recovery.id } : null;
 }
 
-function recordedPinId(key: "snapshotId" | "operationId" | "runId" | "actionId") {
-  const value = sql`${snapshot.metadata}->${sql.raw(`'${RETENTION_PIN}'`)}->>${sql.raw(`'${key}'`)}`;
+function recordedPinId(source: PinSourceColumns, key: "snapshotId" | "operationId" | "runId" | "actionId") {
+  const value = sql`${source.metadata}->${sql.raw(`'${RETENTION_PIN}'`)}->>${sql.raw(`'${key}'`)}`;
   return sql`(case when ${value} ~* ${UUID_PATTERN} then (${value})::uuid end)`;
 }
 
-function recordedPinHolds(db: Db) {
-  const row = correlatedPinRow;
-  return sql`(case ${snapshot.metadata}->${sql.raw(`'${RETENTION_PIN}'`)}->>'kind'
+function recordedPinHolds(db: Db, source: PinSourceColumns = snapshot) {
+  const row = correlatedPinRow(source);
+  return sql`(case ${source.metadata}->${sql.raw(`'${RETENTION_PIN}'`)}->>'kind'
     when 'workspace' then exists (select 1 from ${executionWorkspaces} w where w.company_id = ${row.companyId}
       and w.id = ${row.workspaceId} and w.metadata->'remoteWorkspace'->>'snapshotId' = ${row.id}::text)
-    when 'import' then ${exists(db.select({ id: pinSource.id }).from(pinSource).where(and(eq(pinSource.id, recordedPinId("snapshotId")), importPin(row))))}
+    when 'import' then ${exists(db.select({ id: pinSource.id }).from(pinSource).where(and(eq(pinSource.id, recordedPinId(source, "snapshotId")), importPin(row))))}
     when 'operation' then ${exists(db.select({ id: workspaceOperations.id }).from(workspaceOperations)
-      .where(and(eq(workspaceOperations.id, recordedPinId("operationId")), operationPin(row))))}
-    when 'child' then ${exists(db.select({ id: pinSource.id }).from(pinSource).where(and(eq(pinSource.id, recordedPinId("snapshotId")), childPin(row))))}
-    when 'run' then ${exists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, recordedPinId("runId")), runPin(row))))}
+      .where(and(eq(workspaceOperations.id, recordedPinId(source, "operationId")), operationPin(row))))}
+    when 'child' then ${exists(db.select({ id: pinSource.id }).from(pinSource).where(and(eq(pinSource.id, recordedPinId(source, "snapshotId")), childPin(row))))}
+    when 'run' then ${exists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, recordedPinId(source, "runId")), runPin(row))))}
     when 'recovery' then ${exists(db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
-      .where(and(eq(issueRecoveryActions.id, recordedPinId("actionId")), recoveryPin(row))))}
+      .where(and(eq(issueRecoveryActions.id, recordedPinId(source, "actionId")), recoveryPin(row))))}
     else false end)`;
 }
 
@@ -176,29 +188,95 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: {
   let after: string | null = null;
   let scanning = false;
   let rescanRequested = false;
-  async function tick(signal?: AbortSignal) {
-    scanning = true;
+  async function tick(signal?: AbortSignal, scope?: { workspaceIds?: readonly string[] }) {
+    const requestedWorkspaceIds = scope?.workspaceIds?.length ? [...new Set(scope.workspaceIds)] : null;
+    let workspaceScopeFilter: SQL | undefined;
+    let isScoped = false;
+    if (requestedWorkspaceIds) {
+      const resolvedWorkspaces = await db.select({
+        id: executionWorkspaces.id,
+        companyId: executionWorkspaces.companyId,
+      }).from(executionWorkspaces).where(inArray(executionWorkspaces.id, requestedWorkspaceIds));
+      // Only use the indexed (company_id, execution_workspace_id) fast path when
+      // every hinted workspace still exists in execution_workspaces; if any was
+      // hard-deleted, fall through to a full scan so orphaned snapshots are not missed.
+      if (resolvedWorkspaces.length === requestedWorkspaceIds.length) {
+        const companyIds = [...new Set(resolvedWorkspaces.map((row) => row.companyId))];
+        workspaceScopeFilter = and(
+          inArray(executionWorkspaceSnapshots.companyId, companyIds),
+          inArray(executionWorkspaceSnapshots.executionWorkspaceId, requestedWorkspaceIds),
+        );
+        isScoped = true;
+      }
+    }
+    if (!isScoped) scanning = true;
     try {
     const at = now(), result = { checked: 0, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: false };
-    const rows = await db.select().from(executionWorkspaceSnapshots).where(and(
-      sql`${executionWorkspaceSnapshots.status} <> 'deleted'`,
-      // Ordinary execution notifications must not turn each healthy current
-      // version into a per-workspace maintenance read. A version with a stale
-      // deadline still needs one pass to clear it; orphaned versions need grace.
-      or(ne(executionWorkspaceSnapshots.status, "committed"), isNotNull(executionWorkspaceSnapshots.deleteAfter),
+    const afterFilter = !isScoped && after ? sql`${executionWorkspaceSnapshots.id} > ${after}::uuid` : undefined;
+    const pinColumns = {
+      id: executionWorkspaceSnapshots.id,
+      companyId: executionWorkspaceSnapshots.companyId,
+      executionWorkspaceId: executionWorkspaceSnapshots.executionWorkspaceId,
+      sourceOperationId: executionWorkspaceSnapshots.sourceOperationId,
+      status: executionWorkspaceSnapshots.status,
+      metadata: executionWorkspaceSnapshots.metadata,
+    };
+    const orphanedCommitted = db.$with("orphaned_committed").as(
+      db.select(pinColumns).from(executionWorkspaceSnapshots).where(and(
+        workspaceScopeFilter,
+        eq(executionWorkspaceSnapshots.status, "committed"),
+        isNull(executionWorkspaceSnapshots.deleteAfter),
+        afterFilter,
         sql`not exists (select 1 from ${executionWorkspaces} w
           where w.company_id = ${executionWorkspaceSnapshots.companyId}
             and w.id = ${executionWorkspaceSnapshots.executionWorkspaceId}
-            and w.metadata->'remoteWorkspace'->>'snapshotId' = ${executionWorkspaceSnapshots.id}::text)`),
-      or(isNull(executionWorkspaceSnapshots.deleteAfter),
-        lte(executionWorkspaceSnapshots.deleteAfter, at),
-        eq(executionWorkspaceSnapshots.status, "committed")),
-      sql`not (${executionWorkspaceSnapshots.deleteAfter} is null and ${recordedPinHolds(db)})`,
-      after ? sql`${executionWorkspaceSnapshots.id} > ${after}::uuid` : undefined,
-    )).orderBy(asc(executionWorkspaceSnapshots.id)).limit(batch + 1);
+            and w.metadata->'remoteWorkspace'->>'snapshotId' = ${executionWorkspaceSnapshots.id}::text)`,
+      )).offset(0),
+    );
+    const unscheduledCandidates = db.$with("unscheduled_candidates").as(
+      unionAll(
+        db.select(pinColumns).from(executionWorkspaceSnapshots).where(and(
+          workspaceScopeFilter,
+          inArray(executionWorkspaceSnapshots.status, [...NON_COMMITTED_ACTIVE_STATUSES]),
+          isNull(executionWorkspaceSnapshots.deleteAfter),
+          afterFilter,
+        )),
+        db.select({
+          id: orphanedCommitted.id,
+          companyId: orphanedCommitted.companyId,
+          executionWorkspaceId: orphanedCommitted.executionWorkspaceId,
+          sourceOperationId: orphanedCommitted.sourceOperationId,
+          status: orphanedCommitted.status,
+          metadata: orphanedCommitted.metadata,
+        }).from(orphanedCommitted),
+      ),
+    );
+    const candidates = db.$with("candidates").as(
+      unionAll(
+        db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
+          workspaceScopeFilter,
+          inArray(executionWorkspaceSnapshots.status, [...NON_COMMITTED_ACTIVE_STATUSES]),
+          lte(executionWorkspaceSnapshots.deleteAfter, at),
+          afterFilter,
+        )),
+        db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
+          workspaceScopeFilter,
+          eq(executionWorkspaceSnapshots.status, "committed"),
+          isNotNull(executionWorkspaceSnapshots.deleteAfter),
+          afterFilter,
+        )),
+        db.select({ id: unscheduledCandidates.id }).from(unscheduledCandidates)
+          .where(sql`not ${recordedPinHolds(db, unscheduledCandidates)}`),
+      ),
+    );
+    const rows = await db.with(orphanedCommitted, unscheduledCandidates, candidates)
+      .select({ id: candidates.id })
+      .from(candidates)
+      .orderBy(asc(candidates.id))
+      .limit(batch + 1);
     result.truncated = rows.length > batch;
     for (const candidate of rows.slice(0, batch)) {
-      signal?.throwIfAborted(); result.checked++; after = candidate.id;
+      signal?.throwIfAborted(); result.checked++; if (!isScoped) after = candidate.id;
       try {
         const claimed = await db.transaction(async tx => {
           const [row] = await tx.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, candidate.id)).for("update");
@@ -268,33 +346,103 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: {
           deleteAfter: new Date(at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS) }).where(eq(executionWorkspaceSnapshots.id, candidate.id));
       }
     }
-    if (!result.truncated) {
-      after = null;
-      // Finish the current ordered scan before revisiting a producer that may
-      // have inserted a lower UUID. Repeated hints cannot starve later pages.
-      if (rescanRequested) { rescanRequested = false; result.truncated = true; }
+    if (!isScoped) {
+      if (!result.truncated) {
+        after = null;
+        // Finish the current ordered scan before revisiting a producer that may
+        // have inserted a lower UUID. Repeated hints cannot starve later pages.
+        if (rescanRequested) { rescanRequested = false; result.truncated = true; }
+      }
+    } else if (rescanRequested) {
+      rescanRequested = false;
+      result.truncated = true;
     }
     return result;
-    } finally { scanning = false; }
+    } finally { if (!isScoped) scanning = false; }
   }
   async function nextDeadlineAt() {
-    const [row] = await db.select({ at: sql<Date | null>`min(${executionWorkspaceSnapshots.deleteAfter})` }).from(executionWorkspaceSnapshots)
-      .where(sql`${executionWorkspaceSnapshots.status} <> 'deleted'`);
+    const [firstStatus, secondStatus, ...restStatuses] = ACTIVE_SNAPSHOT_STATUSES;
+    const perStatusQuery = (status: (typeof ACTIVE_SNAPSHOT_STATUSES)[number]) =>
+      db.select({ at: executionWorkspaceSnapshots.deleteAfter })
+        .from(executionWorkspaceSnapshots)
+        .where(and(eq(executionWorkspaceSnapshots.status, status), isNotNull(executionWorkspaceSnapshots.deleteAfter)))
+        .orderBy(asc(executionWorkspaceSnapshots.deleteAfter))
+        .limit(1);
+    const earliestDeadlines = db.$with("earliest_deadlines").as(
+      unionAll(perStatusQuery(firstStatus), perStatusQuery(secondStatus), ...restStatuses.map(perStatusQuery)),
+    );
+    const [row] = await db.with(earliestDeadlines)
+      .select({ at: sql<Date | null>`min(${earliestDeadlines.at})` })
+      .from(earliestDeadlines);
     return row?.at ? new Date(row.at).getTime() : null;
   }
   return { tick, nextDeadlineAt, resetCursor: () => { if (scanning || after !== null) rescanRequested = true; } };
 }
+
+const WORKSPACE_HINT_UUID_RE = /^workspace:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const MAX_SCOPED_WORKSPACE_HINTS = 50;
 
 export function registerRemoteWorkspaceSnapshotRetentionWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, service: ReturnType<typeof remoteWorkspaceSnapshotRetentionService>,
   onResult: (result: Awaited<ReturnType<typeof service.tick>>) => void,
 ) {
   let next: number | null = null;
+  let deadlineTimerAt: number | null = null;
+  let fullScanPending = true;
+  const pendingWorkspaceIds = new Set<string>();
   return coordinator.register(DELIVERY_QUEUES.remoteWorkspaceSnapshots, {
     retryMs: REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS, coalesceMs: REMOTE_WORKSPACE_SNAPSHOT_COALESCE_MS, pausePassiveMaintenance: true,
-    onSettled: () => service.resetCursor(),
-    run: async signal => { next = null; const result = await service.tick(signal); onResult(result);
-      next = result.truncated ? Date.now() + 1000 : await service.nextDeadlineAt(); },
+    onSettled: hints => {
+      if (!hints || hints.size === 0) {
+        fullScanPending = true;
+        service.resetCursor();
+        return;
+      }
+      for (const hint of hints) {
+        const match = WORKSPACE_HINT_UUID_RE.exec(hint);
+        if (match) pendingWorkspaceIds.add(match[1]!);
+        else {
+          fullScanPending = true;
+          service.resetCursor();
+        }
+      }
+    },
+    run: async signal => {
+      next = null;
+      const timerDue = deadlineTimerAt !== null && Date.now() >= deadlineTimerAt;
+      const runScoped = !fullScanPending && !timerDue
+        && pendingWorkspaceIds.size > 0 && pendingWorkspaceIds.size <= MAX_SCOPED_WORKSPACE_HINTS;
+      if (runScoped) {
+        const workspaceIds = [...pendingWorkspaceIds];
+        pendingWorkspaceIds.clear();
+        const result = await service.tick(signal, { workspaceIds });
+        onResult(result);
+        if (result.truncated) {
+          fullScanPending = true;
+          next = Date.now() + 1000;
+        } else if (result.scheduled > 0 || result.deleted > 0 || result.failed > 0) {
+          deadlineTimerAt = await service.nextDeadlineAt();
+          next = deadlineTimerAt;
+        } else {
+          next = deadlineTimerAt;
+        }
+        return;
+      }
+      fullScanPending = false;
+      if (pendingWorkspaceIds.size > 0) {
+        service.resetCursor();
+        pendingWorkspaceIds.clear();
+      }
+      const result = await service.tick(signal);
+      onResult(result);
+      if (result.truncated) {
+        fullScanPending = true;
+        next = Date.now() + 1000;
+      } else {
+        deadlineTimerAt = await service.nextDeadlineAt();
+        next = deadlineTimerAt;
+      }
+    },
     hasPending: async () => false, nextRunAt: () => next,
   });
 }

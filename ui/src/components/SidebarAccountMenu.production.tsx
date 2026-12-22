@@ -12,14 +12,14 @@ import { Link } from "@/lib/router";
 import { authApi } from "@/api/auth";
 import { queryKeys } from "@/lib/queryKeys";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
-import { useCloudSidebarLinks } from "@/hooks/useCloudSidebarLinks";
-import { SidebarSlackFeedback } from "./SidebarSlackFeedback";
 import { useCanInviteCompanyMembers } from "@/hooks/useCompanyInviteAccess";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useSignOut } from "@/hooks/useSignOut";
 import { useStagingCommit } from "@/hooks/useStagingCommit";
 import { userProfilePath } from "@/lib/userProfileLinks";
 import { useSidebar } from "../context/SidebarContext";
+import { useCompany } from "../context/CompanyContext";
+import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -116,6 +116,26 @@ function MenuAction({
   );
 }
 
+function StagingCommitLink({ commit }: { commit: string }) {
+  return (
+    <a
+      className="pointer-events-auto block truncate font-mono text-(length:--text-micro) leading-(--profile-popover-meta-line-height) text-muted-foreground hover:underline focus-visible:underline"
+      href={`https://github.com/paperclipai/paperclip/commit/${commit}`}
+      target="_blank"
+      rel="noreferrer"
+      aria-label={`View commit ${commit} on GitHub`}
+      title={commit}
+    >
+      SHA {commit.slice(0, 7)}
+    </a>
+  );
+}
+
+function LegacyStagingCommitFallback({ menuOpen }: { menuOpen: boolean }) {
+  const commit = useStagingCommit(menuOpen);
+  return commit ? <StagingCommitLink commit={commit} /> : null;
+}
+
 export function SidebarAccountMenu({
   deploymentMode,
   open: controlledOpen,
@@ -123,28 +143,48 @@ export function SidebarAccountMenu({
 }: SidebarAccountMenuProps) {
   const cloud = useCloudInstance();
   const isCloud = Boolean(cloud);
+  const { selectedCompany, selectedCompanyId } = useCompany();
   // Invites live on the Members page (or in Cloud's People settings). Hide the
   // shortcut when the hosting operator hides either surface, and until the
   // health response resolves so a hidden surface never flashes.
   const { hidden: hiddenSettings, loaded: hiddenSettingsLoaded } = useHiddenSettings();
-  // On Cloud the shortcut exists only for the current stack's owner/admin and
-  // only once the stack metadata is known; the in-app Invites tab is never a
-  // fallback there because it drives a different invitation flow.
-  const { inviteUrl: cloudInviteUrl, slackFeedback } = useCloudSidebarLinks(cloud);
+  const footerActionSlotsResult = usePluginSlots({
+    slotTypes: ["sidebarFooterAction"],
+    companyId: selectedCompanyId,
+  });
+  const accountMenuActionSlotsResult = usePluginSlots({
+    slotTypes: ["sidebarAccountMenuAction"],
+    companyId: selectedCompanyId,
+  });
+  const headerMetaSlotsResult = usePluginSlots({
+    slotTypes: ["sidebarAccountMenuHeaderMeta"],
+    companyId: selectedCompanyId,
+  });
+  const footerActionSlots = footerActionSlotsResult?.slots ?? [];
+  const footerActionError = footerActionSlotsResult?.errorMessage ?? null;
+  const accountMenuActionSlots = accountMenuActionSlotsResult?.slots ?? [];
+  const accountMenuActionError = accountMenuActionSlotsResult?.errorMessage ?? null;
+  const headerMetaSlots = headerMetaSlotsResult?.slots ?? [];
+  const headerMetaError = headerMetaSlotsResult?.errorMessage ?? null;
+  const headerMetaIsLoading = headerMetaSlotsResult?.isLoading ?? false;
+  const hasPluginFooterAction = !footerActionError && footerActionSlots.length > 0;
+  const hasPluginAccountMenuAction = !accountMenuActionError && accountMenuActionSlots.length > 0;
+  const hasPluginHeaderMeta = !headerMetaError && headerMetaSlots.length > 0;
   // Self-hosted invites need the `users:invite` grant. Offer the shortcut only
   // to boards with role-default access (company owner/admin/operator,
   // instance admins, local boards). The server checks the actual grants.
   const canInviteMembers = useCanInviteCompanyMembers(!isCloud);
-  const inviteHref = isCloud ? cloudInviteUrl : canInviteMembers ? INVITES_PATH : null;
+  const inviteHref = !isCloud && canInviteMembers ? INVITES_PATH : null;
   const showInvite =
     hiddenSettingsLoaded &&
     inviteHref !== null &&
     !hidesCompanyPage(hiddenSettings, "company.members") &&
     !hidesCompanyPage(hiddenSettings, "company.invites");
+  const showStandaloneInvite = !hasPluginAccountMenuAction && showInvite;
   const [internalOpen, setInternalOpen] = useState(false);
   const { isMobile, setSidebarOpen } = useSidebar();
   const open = controlledOpen ?? internalOpen;
-  const stagingCommit = useStagingCommit(open);
+  const stagingCommit = useStagingCommit(open && !headerMetaIsLoading && !hasPluginHeaderMeta);
   const setOpen = onOpenChange ?? setInternalOpen;
   const { data: session } = useQuery({
     queryKey: queryKeys.auth.session,
@@ -153,9 +193,9 @@ export function SidebarAccountMenu({
 
   const signOutMutation = useSignOut({ onSignedOut: closeNavigationChrome });
 
-  const displayName = session?.user.name?.trim() || "Board";
+  const displayName = session?.user.name?.trim() || "User";
   const secondaryLabel =
-    session?.user.email?.trim() || (deploymentMode === "authenticated" ? "Signed in" : "Local workspace board");
+    session?.user.email?.trim() || (deploymentMode === "authenticated" ? "Signed in" : "Local workspace");
   const initials = deriveInitials(displayName);
   const profileHref = userProfilePath(session?.user);
 
@@ -196,7 +236,7 @@ export function SidebarAccountMenu({
         >
           <div className="h-24 bg-(image:--gradient-extract-25)" />
           <div className="-mt-8 px-4 pb-4">
-            {/* The profile link is a stretched overlay so the staging SHA anchor can sit beside the email without nesting anchors. */}
+            {/* The profile link is a stretched overlay so header metadata links can sit beneath the email without nesting anchors. */}
             <div className="relative flex items-start gap-3">
               <Link
                 to={profileHref}
@@ -213,29 +253,72 @@ export function SidebarAccountMenu({
               <div className="pointer-events-none relative min-w-0 flex-1 pt-1">
                 <h2 className="truncate text-base font-semibold text-foreground">{displayName}</h2>
                 <p className="truncate text-sm text-muted-foreground">{secondaryLabel}</p>
-                {stagingCommit ? (
-                  <a
-                    className="pointer-events-auto block truncate font-mono text-(length:--text-micro) leading-(--profile-popover-meta-line-height) text-muted-foreground hover:underline focus-visible:underline"
-                    href={`https://github.com/paperclipai/paperclip/commit/${stagingCommit}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    aria-label={`View commit ${stagingCommit} on GitHub`}
-                    title={stagingCommit}
-                  >
-                    SHA {stagingCommit.slice(0, 7)}
-                  </a>
-                ) : null}
+                {hasPluginHeaderMeta
+                  ? (
+                    <div className="pointer-events-auto">
+                      {headerMetaSlots.map((slot, index) => (
+                        <PluginSlotMount
+                          key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
+                          slot={slot}
+                          context={{
+                            companyId: selectedCompanyId,
+                            companyPrefix: selectedCompany?.issuePrefix ?? null,
+                          }}
+                          componentProps={{
+                            sidebarAccountMenuHeaderMeta: {
+                              menuOpen: open,
+                            },
+                          }}
+                          fallback={
+                            index === 0 && !headerMetaIsLoading ? (
+                              <LegacyStagingCommitFallback menuOpen={open} />
+                            ) : null
+                          }
+                        />
+                      ))}
+                    </div>
+                  )
+                  : stagingCommit ? (
+                    <StagingCommitLink commit={stagingCommit} />
+                  ) : null}
               </div>
             </div>
 
             <div className="mt-4 space-y-1">
-              {showInvite && inviteHref ? (
+              {hasPluginAccountMenuAction &&
+                accountMenuActionSlots.map((slot, index) => (
+                  <PluginSlotMount
+                    key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
+                    slot={slot}
+                    context={{
+                      companyId: selectedCompanyId,
+                      companyPrefix: selectedCompany?.issuePrefix ?? null,
+                    }}
+                    componentProps={{
+                      sidebarAccountMenuAction: {
+                        variant: "production",
+                        onNavigate: closeNavigationChrome,
+                      },
+                    }}
+                    fallback={
+                      index === 0 && showInvite && inviteHref ? (
+                        <MenuAction
+                          label="Invite"
+                          description="Invite people to your organization."
+                          icon={UserPlus}
+                          href={inviteHref}
+                          onClick={closeNavigationChrome}
+                        />
+                      ) : null
+                    }
+                  />
+                ))}
+              {showStandaloneInvite && inviteHref ? (
                 <MenuAction
                   label="Invite"
                   description="Invite people to your organization."
                   icon={UserPlus}
                   href={inviteHref}
-                  topLevel={isCloud}
                   onClick={closeNavigationChrome}
                 />
               ) : null}
@@ -276,7 +359,21 @@ export function SidebarAccountMenu({
           </div>
         </PopoverContent>
         </Popover>
-        {slackFeedback && <SidebarSlackFeedback feedback={slackFeedback} className="hover:bg-accent/50" />}
+        {hasPluginFooterAction
+          ? footerActionSlots.map((slot) => (
+            <PluginSlotMount
+              key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
+              slot={slot}
+              context={{
+                companyId: selectedCompanyId,
+                companyPrefix: selectedCompany?.issuePrefix ?? null,
+              }}
+              componentProps={{
+                sidebarFooterAction: { variant: "production" },
+              }}
+            />
+          ))
+          : null}
         {!isCloud ? (
           <Tooltip>
             <TooltipTrigger asChild>

@@ -27,6 +27,7 @@ import { canonicalProviderPackJson } from "./remote-provider-pack-verification.j
 import type { SettledControllerArchiveOwner } from "./native-controller-archive-source.js";
 import type { SettledNativeHarnessBackupOwner } from "./native-harness-preservation-source.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
+import { attachNativeHarnessRestoreProgress, type NativeHarnessRestoreProgress } from "./native-harness-restore-diagnostics.js";
 
 const SCHEMA = "paperclip.native-harness-object.v1";
 type Binding = { companyId: string; scopeDigest: string; id: string };
@@ -77,13 +78,17 @@ async function digest(file: string, signal?: AbortSignal) {
   for await (const bytes of createReadStream(file, { signal })) { hash.update(bytes); byteSize += bytes.length; }
   return { sha256: hash.digest("hex"), byteSize };
 }
-async function receive(storage: StorageService, ref: Reference, target?: string, signal?: AbortSignal) {
+async function receive(storage: StorageService, ref: Reference, target?: string, signal?: AbortSignal,
+  onBytes?: (byteSize: number) => void) {
   const object = await storage.getObject(ref.companyId, ref.objectKey, { signal });
   const hash = createHash("sha256"); let byteSize = 0;
-  const observed = new Transform({ transform(bytes, _encoding, callback) {
-    hash.update(bytes); byteSize += bytes.length;
-    callback(byteSize > ref.byteSize ? new Error("native_harness_storage_size_mismatch") : null, bytes);
-  } });
+  const observed = new Transform({
+    highWaterMark: 256 * 1024,
+    transform(bytes, _encoding, callback) {
+      hash.update(bytes); byteSize += bytes.length; onBytes?.(byteSize);
+      callback(byteSize > ref.byteSize ? new Error("native_harness_storage_size_mismatch") : null, bytes);
+    },
+  });
   try {
     if (target) await pipeline(object.stream, observed, createWriteStream(target, { flags: "wx", mode: 0o600 }), { signal });
     else for await (const bytes of object.stream) {
@@ -408,20 +413,41 @@ async function withTransferProgressDeadline<T>(
   } finally { clearTimeout(outer); }
 }
 
+export interface NativeHarnessRestoreTimings {
+  byteSize: number; downloadMs: number; checkMs: number; unpackMs: number; providerArtifactsMs: number; publishMs: number;
+}
+
 export async function restoreDurableNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
-  backupRoot: string; signal?: AbortSignal; downloadIdleTimeoutMs?: number; restoreMaxMs?: number;
+  backupRoot: string; signal?: AbortSignal; downloadIdleTimeoutMs?: number; restoreMaxMs?: number; replaceLocal?: boolean;
+  onRestored?: (timings: NativeHarnessRestoreTimings) => void;
 }): Promise<boolean> {
-  return withDownloadProgressDeadline(input, (storage, signal) => restoreCurrentNativeHarnessBackup({ ...input, storage, signal }));
+  const progress: NativeHarnessRestoreProgress = { phase: "lookup", receivedBytes: 0, byteSize: null };
+  // A step that ignores the abort can finish and let the restore move on before
+  // it next checks the signal, so keep the step that was running when it fired.
+  let atAbort: NativeHarnessRestoreProgress | undefined;
+  try {
+    return await withDownloadProgressDeadline(input, (storage, signal) => {
+      if (signal?.aborted) atAbort = { ...progress };
+      else signal?.addEventListener("abort", () => { atAbort = { ...progress }; }, { once: true });
+      return restoreCurrentNativeHarnessBackup({ ...input, storage, signal, progress });
+    });
+  } catch (error) {
+    attachNativeHarnessRestoreProgress(error, atAbort ?? progress);
+    throw error;
+  }
 }
 
 async function restoreCurrentNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
-  backupRoot: string; signal?: AbortSignal;
+  backupRoot: string; signal?: AbortSignal; replaceLocal?: boolean; onRestored?: (timings: NativeHarnessRestoreTimings) => void;
+  progress: NativeHarnessRestoreProgress;
 }): Promise<boolean> {
+  const { progress } = input;
   const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));
   if (!row) return false;
   const ref = reference(row);
+  progress.byteSize = ref.byteSize;
   const wrapped = JSON.parse(createLocalEncryptedCipher("read").decrypt(ref.material));
   if (wrapped.schema !== SCHEMA || wrapped.id !== ref.id || wrapped.companyId !== ref.companyId
     || wrapped.scopeDigest !== ref.scopeDigest) fail("binding_mismatch");
@@ -429,42 +455,60 @@ async function restoreCurrentNativeHarnessBackup(input: {
   const localManifest = await readFile(join(current, "manifest.json")).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return null; throw error;
   });
-  if (localManifest && `sha256:${createHash("sha256").update(localManifest).digest("hex")}` === ref.manifestSha256) {
+  if (localManifest && !input.replaceLocal && `sha256:${createHash("sha256").update(localManifest).digest("hex")}` === ref.manifestSha256) {
     if (canonicalProviderPackJson(JSON.parse(localManifest.toString("utf8")).providerArtifacts)
       !== canonicalProviderPackJson(ref.providerArtifacts)) fail("provider_artifacts_mismatch");
+    progress.phase = "provider_artifacts";
     if (ref.providerArtifacts) await restoreNativeProviderArtifacts({ ...input, receipt: ref.providerArtifacts,
       targetRoot: join(current, "provider-artifacts") });
     return true;
   }
   const scratch = await mkdtemp(join(os.tmpdir(), "pc-harness-restore-"));
   const key = Buffer.from(wrapped.key, "base64");
+  let lapStartedAt = performance.now();
+  const lap = () => {
+    const now = performance.now(), elapsed = Math.round(now - lapStartedAt);
+    lapStartedAt = now;
+    return elapsed;
+  };
   try {
     if (key.length !== 32) fail("key_invalid");
     const encrypted = join(scratch, "encrypted"), archive = join(scratch, "archive");
-    await receive(input.storage, ref, encrypted, input.signal);
+    progress.phase = "download";
+    await receive(input.storage, ref, encrypted, input.signal, bytes => { progress.receivedBytes = bytes; });
+    const downloadMs = lap();
+    progress.phase = "decrypt";
     const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(wrapped.iv, "base64"));
     decipher.setAAD(aad(ref)); decipher.setAuthTag(Buffer.from(wrapped.tag, "base64"));
     await pipeline(createReadStream(encrypted), decipher, createWriteStream(archive, { flags: "wx", mode: 0o600 }), { signal: input.signal });
     const actual = await digest(archive, input.signal);
     if (actual.sha256 !== wrapped.plaintext?.sha256 || actual.byteSize !== wrapped.plaintext?.byteSize) fail("plaintext_mismatch");
+    const checkMs = lap();
     const restored = join(scratch, "restored");
+    progress.phase = "unpack";
     await restoreNativeHarnessArchive(archive, restored, input.signal);
     const manifest = await readFile(join(restored, "manifest.json"));
     if (`sha256:${createHash("sha256").update(manifest).digest("hex")}` !== ref.manifestSha256) fail("manifest_mismatch");
     const restoredManifest = JSON.parse(manifest.toString("utf8"));
     if (canonicalProviderPackJson(restoredManifest.providerArtifacts) !== canonicalProviderPackJson(ref.providerArtifacts)) fail("provider_artifacts_mismatch");
+    const unpackMs = lap();
+    progress.phase = "provider_artifacts";
     if (ref.providerArtifacts) await restoreNativeProviderArtifacts({ ...input, receipt: ref.providerArtifacts,
       targetRoot: join(restored, "provider-artifacts") });
+    const providerArtifactsMs = lap();
     const { mkdir, cp } = await import("node:fs/promises");
     await mkdir(input.backupRoot, { recursive: true, mode: 0o700 });
     const pending = join(input.backupRoot, `.durable-${randomUUID()}`);
     try {
+      progress.phase = "copy";
       await cp(restored, pending, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false });
       // A deadline or Stop that fired during the local copy must not publish.
       input.signal?.throwIfAborted();
+      progress.phase = "publish";
       await publishNativeHarnessBackup({ db: input.db, companyId: input.companyId, scopeDigest: input.scopeDigest,
         backupRoot: input.backupRoot, pendingRoot: pending });
     } finally { await removeNativeHarnessBackup(pending); }
+    input.onRestored?.({ byteSize: actual.byteSize, downloadMs, checkMs, unpackMs, providerArtifactsMs, publishMs: lap() });
     return true;
   } finally { key.fill(0); await removeNativeHarnessBackup(scratch); }
 }

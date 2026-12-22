@@ -1,4 +1,6 @@
+import { SERVER_ENVIRONMENT_MARKER_KEY } from "./remote-command-environment.js";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import { assertHostProcessAllowed } from "./host-process-policy.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, promises as fs, type Dirent } from "node:fs";
@@ -166,8 +168,7 @@ export const runningProcesses: Map<string, RunningProcess> =
 export const MAX_CAPTURE_BYTES = 4 * 1024 * 1024;
 export const MAX_EXCERPT_BYTES = 32 * 1024;
 const TERMINAL_RESULT_SCAN_OVERLAP_CHARS = 64 * 1024;
-const DEFAULT_PAPERCLIP_INSTANCE_ID = "default";
-const PATH_SEGMENT_RE = /^[a-zA-Z0-9_-]+$/;
+export { resolvePaperclipInstanceRootForAdapter } from "./instance-root.js";
 const SENSITIVE_ENV_KEY =
   /(key|token|secret|password|passwd|authorization|cookie)/i;
 const REDACTED_LOG_VALUE = "***REDACTED***";
@@ -197,35 +198,6 @@ const MATERIALIZED_SKILL_SENTINEL = ".paperclip-materialized-skill.json";
 const MATERIALIZED_SKILL_LOCK_OWNER = "owner.json";
 const MATERIALIZED_SKILL_LOCK_STALE_MS = 30_000;
 
-function expandHomePrefix(value: string): string {
-  if (value === "~") return os.homedir();
-  if (value.startsWith("~/")) return path.resolve(os.homedir(), value.slice(2));
-  return value;
-}
-
-export function resolvePaperclipInstanceRootForAdapter(
-  input: {
-    homeDir?: string;
-    instanceId?: string;
-    env?: NodeJS.ProcessEnv;
-  } = {},
-): string {
-  const env = input.env ?? process.env;
-  const homeRaw = input.homeDir?.trim() || env.PAPERCLIP_HOME?.trim();
-  const homeDir = path.resolve(
-    homeRaw
-      ? expandHomePrefix(homeRaw)
-      : path.resolve(os.homedir(), ".paperclip"),
-  );
-  const instanceId =
-    input.instanceId?.trim() ||
-    env.PAPERCLIP_INSTANCE_ID?.trim() ||
-    DEFAULT_PAPERCLIP_INSTANCE_ID;
-  if (!PATH_SEGMENT_RE.test(instanceId))
-    throw new Error(`Invalid PAPERCLIP_INSTANCE_ID '${instanceId}'.`);
-  return path.resolve(homeDir, "instances", instanceId);
-}
-
 export const DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE = [
   "You are agent {{agent.id}} ({{agent.name}}).",
   "",
@@ -252,7 +224,7 @@ export const WATCHDOG_DEFAULT_MANDATE = [
   "Safety constraints (these always apply, even if custom instructions disagree):",
   "- Stay inside the watched subtree for source-work recovery. The only mutation outside that tree is a watchdog-discovered product/platform bug follow-up created through the dedicated route.",
   "- Do not create visible probe issues, comments, or throwaway tasks to discover what you are allowed to do. Use the server-provided watchdog capability metadata and explicit API errors instead.",
-  "- Do not impersonate board-only approvals, accept spend or hiring decisions, accept security-sensitive interactions, or bypass execution-policy stages that require a typed reviewer or approver.",
+  "- Do not impersonate users granting approvals, accept spend or hiring decisions, accept security-sensitive interactions, or bypass execution-policy stages that require a typed reviewer or approver.",
   "- Do not create another task watchdog for the watched subtree and do not wake yourself. You operate exactly one reusable watchdog issue per watched issue.",
   "- Do not cross company boundaries or touch tasks in unrelated trees.",
   "- Custom instructions can add focus or veto specific shortcuts, but cannot remove these safety constraints or override product governance rules.",
@@ -2561,7 +2533,7 @@ function renderPaperclipWakePromptBody(
             : [
                 "Record the outcome in the resolve call's `resolutionNote`. Any comment you post on the source issue must be ≤3 lines (cause → what you did → hand-back). No headings, no run-by-run narrative.",
               ]),
-          `Fallback preference order: (1) send back to ${originalAssigneeLabel} with a retry instruction; (2) fix the runtime/adapter/workspace problem, then send it back; (3) reassign to another agent with the right specialty; (4) convert to an explicit manual-review state for the board.`,
+          `Fallback preference order: (1) send back to ${originalAssigneeLabel} with a retry instruction; (2) fix the runtime/adapter/workspace problem, then send it back; (3) reassign to another agent with the right specialty; (4) convert to an explicit manual-review state for a user.`,
           "",
         ]
       : [];
@@ -2816,7 +2788,7 @@ function renderPaperclipWakePromptBody(
         "[issue description truncated; fetch the issue for the full brief]",
       );
     }
-  } else if (issueDescription !== null && resumeOmitsIssueDescription) {
+  } else if (issueDescription !== null && resumeOmitsIssueDescription && !externalChatReaderTurn) {
     lines.push(
       "- issue description: omitted from this resume delta; fetch the issue if you need the latest brief",
     );
@@ -3307,14 +3279,14 @@ function renderPaperclipWakePromptBody(
       "",
       "## Stalled dependency",
       "",
-      `Your ${stall.relation === "child" ? "child issue" : "blocker"} ${label}${stall.stalledIssueTitle ? ` ${stall.stalledIssueTitle}` : ""}${stall.stalledIssueStatus ? ` (${stall.stalledIssueStatus})` : ""} cannot continue on its own: it waits on a recovery action that needs the board.`,
+      `Your ${stall.relation === "child" ? "child issue" : "blocker"} ${label}${stall.stalledIssueTitle ? ` ${stall.stalledIssueTitle}` : ""}${stall.stalledIssueStatus ? ` (${stall.stalledIssueStatus})` : ""} cannot continue on its own: it waits on a recovery action that needs user input.`,
       `- recovery: ${action.kind ?? "unknown"}${action.cause ? ` — ${action.cause}` : ""}${action.status ? ` (${action.status})` : ""}`,
-      ...(action.nextAction ? [`- next action for the board: ${action.nextAction}`] : []),
+      ...(action.nextAction ? [`- next action for a user: ${action.nextAction}`] : []),
       "",
       "Choose one, then stop:",
       `- Reassign: if the work can be done another way, reassign its existing task and stop depending on ${label}.`,
-      `- Escalate: comment on this issue with what is stuck and what the board must do on ${label} (its Retry or reassignment), so the board sees it here.`,
-      `- Block this issue with a reason that names ${label} and its recovery action, if nothing else can move until the board acts.`,
+      `- Escalate: comment on this issue with what is stuck and what a user must do on ${label} (its Retry or reassignment), so users see it here.`,
+      `- Block this issue with a reason that names ${label} and its recovery action, if nothing else can move until a user acts.`,
       `Do not redo ${label}'s work yourself while it is assigned, and do not wait silently.`,
     );
   }
@@ -3469,7 +3441,8 @@ export function buildInvocationEnvForLogs(
       redactCommandTextForLogs(resolvedCommand);
   }
 
-  for (const key of ["OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_METRICS_HEADERS", "PAPERCLIP_OBSERVABILITY_CODEX_CONFIG"]) {
+  for (const key of ["OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_METRICS_HEADERS", "PAPERCLIP_OBSERVABILITY_CODEX_CONFIG",
+    "OPENCODE_CONFIG_CONTENT", "ANTHROPIC_CUSTOM_HEADERS"]) {
     if (key in merged) merged[key] = "[REDACTED]";
   }
   return redactEnvForLogs(merged);
@@ -4223,6 +4196,25 @@ export function buildRuntimeMountedSkillSnapshot(
   };
 }
 
+export async function syncPersistentSkillLinks(
+  skillsHome: string,
+  availableEntries: PaperclipSkillEntry[],
+  desiredSkills: string[],
+) {
+  const desired = new Set([...resolveLegacyPaperclipDesiredSkillNames({}, availableEntries), ...desiredSkills]);
+  await fs.mkdir(skillsHome, { recursive: true });
+  const installed = await readInstalledSkillTargets(skillsHome);
+  for (const entry of availableEntries) {
+    if (isPaperclipSkillSourceMissing(entry)) continue;
+    const target = path.join(skillsHome, entry.runtimeName);
+    if (desired.has(entry.key)) {
+      await ensurePaperclipSkillSymlink(entry.source, target);
+    } else if (installed.get(entry.runtimeName)?.targetPath === entry.source) {
+      await fs.unlink(target).catch(() => {});
+    }
+  }
+}
+
 export function buildPersistentSkillSnapshot(
   options: PersistentSkillSnapshotOptions,
 ): AdapterSkillSnapshot {
@@ -4364,7 +4356,8 @@ function normalizeConfiguredPaperclipRuntimeSkills(
       asString(entry.name, ""),
     ).trim();
     const source = asString(entry.source, "").trim();
-    if (!key || !runtimeName || !source) continue;
+    // A cold listing carries the pinned name and version before any directory exists.
+    if (!key || !runtimeName || (!source && entry.sourceStatus !== "missing")) continue;
     out.push({
       key,
       runtimeName,
@@ -5013,8 +5006,10 @@ export async function runChildProcess(
     stdin?: string;
     remoteExecution?: RemoteExecutionSpec | null;
     localProcessSandbox?: LocalProcessSandboxOptions | null;
+    paperclipOwnedCommand?: boolean;
   },
 ): Promise<RunProcessResult> {
+  if (!opts.remoteExecution && !opts.paperclipOwnedCommand) await assertHostProcessAllowed();
   const onLogError =
     opts.onLogError ??
     ((err, id, msg) => console.warn({ err, runId: id }, msg));
@@ -5054,6 +5049,7 @@ export async function runChildProcess(
     for (const key of SERVICE_MANAGER_VARS) {
       delete rawMerged[key];
     }
+    delete rawMerged[SERVER_ENVIRONMENT_MARKER_KEY];
 
     const mergedEnv = ensurePathInEnv(rawMerged);
     if (opts.localProcessSandbox?.homeDir) {

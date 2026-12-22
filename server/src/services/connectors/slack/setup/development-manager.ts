@@ -5,7 +5,7 @@ import type { PaperclipCloudConnector, SealedConnectorCredentials } from "../../
 import { createSlackSetupClient, object, providerFailure } from "./provider-client.js";
 
 export type SlackManagerClient = Pick<PaperclipCloudConnector,
-  "getSlackManagerAppId" | "startAuthorization" | "claim" | "refresh" | "revoke"
+  "brokerId" | "getSlackManagerAppId" | "startAuthorization" | "claim" | "refresh" | "revoke"
 > & { authorizationMode?: "code" };
 
 // Explicit local qualification only. Production continues using the sealed Cloud

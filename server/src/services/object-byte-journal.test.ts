@@ -91,7 +91,7 @@ describe("object byte journal", () => {
     const claimB = waitOutStorageOutages(() => createObjectByteJournal({ provider: s.provider, prefix: "company/b/log" })
       .claim({ assertAuthority: authority }));
     void claimA.catch(() => undefined);
-    setTimeout(() => stopA.abort(new Error("Stopped by a board operator")), 200);
+    setTimeout(() => stopA.abort(new Error("Stopped by a user")), 200);
     await expect(claimA).rejects.toBeTruthy();
     await expect(claimB).resolves.toMatchObject({ head: { generation: 1 } });
   }, 30_000);

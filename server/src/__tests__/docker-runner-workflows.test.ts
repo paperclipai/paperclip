@@ -107,7 +107,9 @@ describe("the Runner image an application image build copies in docker.yml", () 
   };
 
   it("runs only when the repository variable has the enabling value, in the canonical repository, and not otherwise", () => {
-    expect(condition(resolver, 4)).toBe(`vars.RUNNER_IMAGE_CONSUME_ENABLED == 'true' && ${canonical}`);
+    expect(condition(resolver, 4)).toBe(
+      `\${{ !cancelled() && (needs.admit.result == 'success' || needs.admit.result == 'skipped') && vars.RUNNER_IMAGE_CONSUME_ENABLED == 'true' && ${canonical} }}`,
+    );
     expect(workflow.match(/RUNNER_IMAGE_CONSUME_ENABLED/g)).toHaveLength(1);
     expect(Object.keys(jobs).filter((name) => jobs[name].includes("runner-image-resolve.mjs"))).toEqual(["runner_image"]);
     expect(read("docker-app-check.yml")).not.toMatch(/runner-image-resolve|RUNNER_IMAGE_CONSUME_ENABLED|build-contexts|--build-context|io\.paperclip\.runner|runner_image/);
@@ -122,7 +124,12 @@ describe("the Runner image an application image build copies in docker.yml", () 
     expect(/^ {4}needs: \[(.+)\]$/m.exec(legs)![1].split(", ")).toContain("runner_image");
     const reads = [...legs.matchAll(/needs\.runner_image\.[a-z_.]+/g)].map((match) => match[0]);
     expect(new Set(reads)).toEqual(new Set(["mode", "inputs_digest", "build_args", "build_contexts", "labels"].map((name) => `needs.runner_image.outputs.${name}`)));
-    for (const line of legs.split("\n").filter((entry) => entry.includes("needs.runner_image"))) expect(line).not.toContain("matrix.");
+    for (const line of legs.split("\n").filter((entry) => entry.includes("needs.runner_image") && !entry.trimStart().startsWith("key: cross-linux-ssh-v1-"))) {
+      expect(line).not.toContain("matrix.");
+    }
+    expect(named(legs, "Cache the cross-arch Linux SSH runtime")).toContain(
+      "key: cross-linux-ssh-v1-${{ matrix.arch }}-${{ needs.runner_image.outputs.inputs_digest }}-${{ needs.macos_runner_runtime.outputs.inputs_digest }}",
+    );
     expect(buildInputs(published)).toEqual({
       buildArgs: [...inlineBuild.buildArgs, BUILD_ARGS],
       buildContexts: [`runner-artifacts=docker-image://${IMAGE}`],
@@ -196,6 +203,8 @@ describe("the Runner image an application image build copies in docker.yml", () 
     expect(permissions(resolver)).toEqual(["contents: read", "actions: read", "attestations: read"]);
     expect(resolver.slice(0, resolver.indexOf("\n    steps:\n"))).not.toMatch(credential);
     expect(steps(resolver).filter((step) => credential.test(step)).map((step) => /- name: (.+)/.exec(step)![1])).toEqual([
+      "Check release CI reader app credentials",
+      "Create read-only GitHub App token for Runner image wait",
       "Find the published Runner image of these inputs",
       "Verify the attestation of the Runner image",
     ]);

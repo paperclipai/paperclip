@@ -1,6 +1,4 @@
 import { isPaperclipExternalChatContractTurn, normalizePaperclipWakePayload, PAPERCLIP_EARLIER_READ_COMMENT_NOTE } from "@paperclipai/adapter-utils/server-utils";
-import type { CaseExecutionContext, projectCaseContinuation } from "../case-context.js";
-import { caseInstructionAlreadyRepresented } from "../case-context.js";
 
 /** Only new, authorized events belong in an already retained provider conversation.
  * Full bootstrap input is kept separately for an actual provider resume failure.
@@ -15,15 +13,12 @@ export function buildNativeContinuationPrompt(input: {
   previousIssue: { title: string; description: string | null };
   /** The constructor opts complete plain-text chat batches into the resume protocol. */
   allowExternalChat?: boolean;
-  caseContext?: CaseExecutionContext | null;
-  workflowCase?: ReturnType<typeof projectCaseContinuation>;
   previousGitHubReviewConfigurationKeys?: readonly string[];
 }): string | null {
   const wake = normalizePaperclipWakePayload(input.wakePayload);
   const continuation = wake?.executionContinuation;
   const delta = continuation?.resumeDelta;
   if (!wake || !delta || delta.baseRunId !== input.previousRunId) return null;
-  if (input.caseContext && !input.workflowCase) return null;
   const rawWake = input.wakePayload && typeof input.wakePayload === "object"
     ? input.wakePayload as Record<string, unknown> : {};
   // Attachment descriptors are intentionally omitted by the generic normalizer.
@@ -51,11 +46,10 @@ export function buildNativeContinuationPrompt(input: {
         messages[0]!.authorType === comments[0]!.authorType &&
         messages[0]!.authorId === comments[0]!.authorId;
     });
-  const caseHandoff = wake.reason === "case_handoff" && !!input.workflowCase && !!input.caseContext?.incomingHandoff;
   // Other provider, attachment, question, approval, and recovery paths keep
   // their specialized framing. A matching prior run still gates every delta.
   if (rawWake.chatCompletionUpdates || (wake.externalChatProvider && !externalChat) ||
-    (!['issue_commented', 'issue_children_completed'].includes(wake.reason ?? '') && !caseHandoff &&
+    (!['issue_commented', 'issue_children_completed'].includes(wake.reason ?? '') &&
       !(externalChat && wake.reason === "External chat message received")) ||
     wake.fallbackFetchNeeded || wake.truncated || wake.recovery || continuation?.interruptedRunId ||
     (wake.externalChatExecutionBound && !externalChat) || wake.externalChatQuestionResponse ||
@@ -80,8 +74,7 @@ export function buildNativeContinuationPrompt(input: {
     // agent response; neither becomes a new provider instruction.
     messages: externalChat
       ? wake.commentIds.map((id) => delta.messages.find((message) => message.id === id)!)
-      : delta.messages.filter(message => !input.workflowCase || !caseInstructionAlreadyRepresented(input.caseContext, message)),
-    ...(input.workflowCase ? { workflowCase: input.workflowCase } : {}),
+      : delta.messages,
     ...(humanResponses.length ? { humanResponses } : {}),
     ...(Object.keys(taskChanges).length ? { taskChanges } : {}),
     ...(wake.childIssueSummaries.length ? { childResults: wake.childIssueSummaries } : {}),
@@ -94,7 +87,7 @@ export function buildNativeContinuationPrompt(input: {
   const earlierRead = wake.comments.filter((comment) => comment.readByEarlierTurn && comment.id
     && events.messages.some((message) => message.id === comment.id)).map((comment) => comment.id!);
   if (earlierRead.length > 0) Object.assign(events, { readByEarlierTurn: { messageIds: earlierRead, note: PAPERCLIP_EARLIER_READ_COMMENT_NOTE } });
-  if (!events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length && !input.workflowCase) return null;
+  if (!events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length) return null;
   const compact = JSON.stringify(events);
   // One turn travels in a ~510 KiB PRP command. A delta too large for it uses
   // the bootstrap prompt instead, whose continuation history is bounded. The

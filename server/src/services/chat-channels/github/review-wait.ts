@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { HttpError } from "../../../errors.js";
 import { chatRunSourceMessageId, chatRunSourceMessageIds } from "../run-origin.js";
-import { and, desc, eq, or, sql, type SQLWrapper } from "drizzle-orm";
+import { and, desc, eq, sql, type SQLWrapper } from "drizzle-orm";
 import {
   chatActions,
   chatConversations,
@@ -19,24 +19,22 @@ export async function hasPublishedGitHubReview(db: Db, binding: {
   issueId: string;
   runId: string;
 }): Promise<boolean> {
-  const reviews = await db.select({ id: chatGitHubReviews.id, endpointId: chatGitHubReviews.endpointId })
+  const [publication] = await db.select({ id: chatActions.id })
     .from(chatGitHubReviews)
+    .innerJoin(chatActions, and(
+      eq(chatActions.companyId, binding.companyId),
+      eq(chatActions.endpointId, chatGitHubReviews.endpointId),
+      sql`${chatActions.kind} = 'github_review_publication'`,
+      sql`${chatActions.status} = 'processed'`,
+      eq(chatActions.providerActionId, publicationActionIdSql(chatGitHubReviews.issueId, chatGitHubReviews.id)),
+    ))
     .where(and(
       eq(chatGitHubReviews.companyId, binding.companyId),
       eq(chatGitHubReviews.issueId, binding.issueId),
       eq(chatGitHubReviews.runId, binding.runId),
-      eq(chatGitHubReviews.state, "completed"),
-    ));
-  if (!reviews.length) return false;
-  const [publication] = await db.select({ id: chatActions.id }).from(chatActions).where(and(
-    eq(chatActions.companyId, binding.companyId),
-    or(...reviews.map(review => and(
-      eq(chatActions.endpointId, review.endpointId),
-      eq(chatActions.providerActionId, publicationActionId(binding.issueId, review.id)),
-    ))),
-    eq(chatActions.kind, "github_review_publication"),
-    eq(chatActions.status, "processed"),
-  )).limit(1);
+      sql`${chatGitHubReviews.state} = 'completed'`,
+    ))
+    .limit(1);
   return !!publication;
 }
 
@@ -59,28 +57,6 @@ function inheritedReviewFields(reviews: typeof chatGitHubReviews) {
   };
 }
 
-// Keep `assessment` as a raw column inside the `ORDER BY ... LIMIT 1` lateral
-// subquery so PostgreSQL carries only the TOAST pointer through `Sort` and
-// detoasts `assessment->'reviewedCommit'` in the outer SELECT only for the
-// single newest review per key, never for discarded older reviews.
-const latestReviewColumns = {
-  id: chatGitHubReviews.id, endpointId: chatGitHubReviews.endpointId,
-  state: chatGitHubReviews.state, repository: chatGitHubReviews.repository,
-  repositoryId: chatGitHubReviews.repositoryId, headSha: chatGitHubReviews.headSha,
-  assessment: chatGitHubReviews.assessment,
-  runId: chatGitHubReviews.runId,
-  pullNumber: chatGitHubReviews.pullNumber, createdAt: chatGitHubReviews.createdAt,
-};
-
-function latestGitHubReviewSubquery(db: Db, companyId: string, endpointId: SQLWrapper) {
-  return db.select(latestReviewColumns).from(chatGitHubReviews)
-    .where(and(eq(chatGitHubReviews.companyId, companyId),
-      eq(chatGitHubReviews.endpointId, endpointId),
-      eq(chatGitHubReviews.issueId, chatConversations.issueId)))
-    .orderBy(desc(chatGitHubReviews.createdAt), desc(chatGitHubReviews.id)).limit(1)
-    .as("latest_github_review");
-}
-
 const inheritedReviewQueries = new WeakMap<Db, ReturnType<typeof prepareInheritedReviewQuery>>();
 
 function prepareInheritedReviewQuery(db: Db) {
@@ -89,7 +65,7 @@ function prepareInheritedReviewQuery(db: Db) {
       eq(chatConversations.endpointId, chatMessageLinks.endpointId),
       eq(chatConversations.companyId, sql.placeholder("companyId")), eq(chatConversations.issueId, sql.placeholder("issueId"))))
     .innerJoin(chatEndpoints, and(eq(chatEndpoints.id, chatConversations.endpointId),
-      eq(chatEndpoints.companyId, sql.placeholder("companyId")), eq(chatEndpoints.provider, "github"),
+      eq(chatEndpoints.companyId, sql.placeholder("companyId")), sql`${chatEndpoints.provider} = 'github'`,
       eq(chatEndpoints.assignedAgentId, sql.placeholder("agentId"))))
     .leftJoin(toolConnections, and(eq(toolConnections.id, chatEndpoints.connectionId),
       eq(toolConnections.companyId, sql.placeholder("companyId"))))
@@ -99,7 +75,7 @@ function prepareInheritedReviewQuery(db: Db) {
       eq(chatGitHubReviews.companyId, sql.placeholder("companyId")), eq(chatGitHubReviews.issueId, sql.placeholder("issueId"))))
     .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, chatGitHubReviews.runId))
     .where(and(eq(chatMessageLinks.companyId, sql.placeholder("companyId")), eq(chatMessageLinks.commentId, sql.placeholder("commentId")),
-      eq(chatMessageLinks.direction, "inbound")))
+      sql`${chatMessageLinks.direction} = 'inbound'`))
     .orderBy(desc(chatGitHubReviews.createdAt), desc(chatGitHubReviews.id)).limit(1)
     .prepare("inherited_github_review_wait");
 }
@@ -121,13 +97,14 @@ function inheritedReviewKey(key: InheritedReviewKey) {
   return `${key.commentId}:${key.issueId}:${key.agentId}`;
 }
 
-const requestedReviewKey = sql.identifier("inherited_review_key");
-const requestedKeyCommentId = sql`${requestedReviewKey}."comment_id"`;
-const requestedKeyIssueId = sql`${requestedReviewKey}."issue_id"`;
-const requestedKeyAgentId = sql`${requestedReviewKey}."agent_id"`;
-
 type BatchedInheritedReviewRow = InheritedReviewRow & {
   hasPublication: boolean;
+};
+
+type RawBatchedInheritedReviewRow = BatchedInheritedReviewRow & {
+  keyCommentId: string | null;
+  keyIssueId: string | null;
+  keyAgentId: string | null;
 };
 
 async function readInheritedReviewsForKeys(db: Db, companyId: string, keys: InheritedReviewKey[]) {
@@ -146,99 +123,161 @@ async function readInheritedReviewsForKeys(db: Db, companyId: string, keys: Inhe
   const byKey = new Map<string, BatchedInheritedReviewRow>();
   if (!commentIds.length) return byKey;
 
-  // Resolve this company's GitHub endpoints and their tool connections once
-  // rather than probing `tool_connections` per matched comment.
-  const githubEndpoints = db.$with("inherited_github_endpoints").as(
-    db.select({
-      id: chatEndpoints.id,
-      assignedAgentId: chatEndpoints.assignedAgentId,
-      connectionEnabled: toolConnections.enabled,
-      connectionStatus: toolConnections.status,
-    })
-      .from(chatEndpoints)
-      .leftJoin(toolConnections, and(
-        eq(toolConnections.id, chatEndpoints.connectionId),
-        eq(toolConnections.companyId, companyId),
-      ))
-      .where(and(
-        eq(chatEndpoints.companyId, companyId),
-        sql`${chatEndpoints.provider} = 'github'`,
-      ))
-      .offset(0),
-  );
-
-  const latestReview = latestGitHubReviewSubquery(db, companyId, githubEndpoints.id);
-
-  // Fold the `chat_actions` publication check into the same statement via
-  // `chat_actions_provider_action_uq (endpoint_id, provider_action_id)` and
-  // guard it behind `state = 'completed'` so non-completed reviews skip it.
-  const hasPublication = sql<boolean>`case
-    when ${latestReview.state} = 'completed' then exists (
-      select 1 from ${chatActions}
-      where ${chatActions.companyId} = ${companyId}
-        and ${chatActions.endpointId} = ${latestReview.endpointId}
-        and ${chatActions.kind} = 'github_review_publication'
-        and ${chatActions.status} = 'processed'
-        and ${chatActions.providerActionId} = ${publicationActionIdSql(chatConversations.issueId, latestReview.id)}
+  const companyIdParam = sql`${sql.param(companyId)}::uuid`;
+  const rows = await db.execute<RawBatchedInheritedReviewRow>(sql`
+    with "inherited_github_endpoints" as materialized (
+      select
+        "chat_endpoints"."id",
+        "chat_endpoints"."assigned_agent_id",
+        "tool_connections"."enabled",
+        "tool_connections"."status"
+      from ${chatEndpoints}
+      left join ${toolConnections}
+        on ("tool_connections"."id" = "chat_endpoints"."connection_id"
+          and "tool_connections"."company_id" = ${companyIdParam})
+      where ("chat_endpoints"."company_id" = ${companyIdParam}
+        and "chat_endpoints"."provider" = 'github')
+    ),
+    "matched_links" as materialized (
+      select
+        "chat_message_links"."comment_id",
+        "chat_message_links"."conversation_id",
+        "inherited_review_key"."issue_id",
+        "inherited_github_endpoints"."id" as "endpoint_id",
+        "inherited_github_endpoints"."assigned_agent_id",
+        "inherited_github_endpoints"."enabled" as "connection_enabled",
+        "inherited_github_endpoints"."status" as "connection_status"
+      from ${chatMessageLinks}
+      inner join unnest(${sql.param(commentIds)}::uuid[], ${sql.param(issueIds)}::uuid[], ${sql.param(agentIds)}::uuid[])
+        as "inherited_review_key"("comment_id", "issue_id", "agent_id")
+        on "chat_message_links"."comment_id" = "inherited_review_key"."comment_id"
+      inner join "inherited_github_endpoints"
+        on ("inherited_github_endpoints"."id" = "chat_message_links"."endpoint_id"
+          and "inherited_github_endpoints"."assigned_agent_id" = "inherited_review_key"."agent_id")
+      where "chat_message_links"."company_id" = ${companyIdParam}
+        and "chat_message_links"."direction" = 'inbound'
+    ),
+    "matched_conversations" as materialized (
+      select
+        "matched_links"."comment_id",
+        "chat_conversations"."issue_id",
+        "chat_conversations"."resource_id",
+        "chat_conversations"."external_thread_id",
+        "matched_links"."endpoint_id",
+        "matched_links"."assigned_agent_id",
+        "matched_links"."connection_enabled",
+        "matched_links"."connection_status"
+      from "matched_links"
+      inner join ${chatConversations}
+        on ("chat_conversations"."id" = "matched_links"."conversation_id"
+          and "chat_conversations"."endpoint_id" = "matched_links"."endpoint_id"
+          and "chat_conversations"."company_id" = ${companyIdParam}
+          and "chat_conversations"."issue_id" = "matched_links"."issue_id")
+    ),
+    "matched_resources" as materialized (
+      select
+        "chat_endpoint_resources"."id",
+        "chat_endpoint_resources"."endpoint_id",
+        "chat_endpoint_resources"."provider_resource_id",
+        "chat_endpoint_resources"."metadata"->>'providerRepositoryId' as "resource_repository_id"
+      from (
+        select distinct "resource_id", "endpoint_id"
+        from "matched_conversations"
+      ) "needed_resources"
+      inner join ${chatEndpointResources}
+        on ("chat_endpoint_resources"."id" = "needed_resources"."resource_id"
+          and "chat_endpoint_resources"."company_id" = ${companyIdParam}
+          and "chat_endpoint_resources"."endpoint_id" = "needed_resources"."endpoint_id")
     )
-    else false
-  end`;
-
-  const rows = await db
-    .with(githubEndpoints)
-    .selectDistinctOn([chatMessageLinks.commentId, chatConversations.issueId, githubEndpoints.assignedAgentId], {
-      id: latestReview.id,
-      endpointId: latestReview.endpointId,
-      state: latestReview.state,
-      repository: latestReview.repository,
-      repositoryId: latestReview.repositoryId,
-      headSha: latestReview.headSha,
-      reviewedCommit: sql<unknown>`${latestReview.assessment}->'reviewedCommit'`,
-      reviewRunId: latestReview.runId,
-      connectionEnabled: githubEndpoints.connectionEnabled,
-      connectionStatus: githubEndpoints.connectionStatus,
-      reviewAgentId: heartbeatRuns.agentId,
-      reviewCompanyId: heartbeatRuns.companyId,
-      resourceRepository: chatEndpointResources.providerResourceId,
-      resourceRepositoryId: sql<string | null>`${chatEndpointResources.metadata}->>'providerRepositoryId'`,
-      pullNumber: latestReview.pullNumber,
-      thread: chatConversations.externalThreadId,
-      hasPublication,
-      keyCommentId: chatMessageLinks.commentId,
-      keyIssueId: chatConversations.issueId,
-      keyAgentId: githubEndpoints.assignedAgentId,
-    })
-    .from(chatMessageLinks)
-    .innerJoin(sql`unnest(${sql.param(commentIds)}::uuid[], ${sql.param(issueIds)}::uuid[], ${sql.param(agentIds)}::uuid[]) as ${requestedReviewKey}("comment_id", "issue_id", "agent_id")`,
-      eq(chatMessageLinks.commentId, requestedKeyCommentId))
-    .innerJoin(chatConversations, and(
-      eq(chatConversations.id, chatMessageLinks.conversationId),
-      eq(chatConversations.endpointId, chatMessageLinks.endpointId),
-      eq(chatConversations.companyId, companyId),
-      eq(chatConversations.issueId, requestedKeyIssueId),
-    ))
-    .innerJoin(githubEndpoints, and(
-      eq(githubEndpoints.id, chatConversations.endpointId),
-      eq(githubEndpoints.assignedAgentId, requestedKeyAgentId),
-    ))
-    .innerJoin(chatEndpointResources, and(
-      eq(chatEndpointResources.id, chatConversations.resourceId),
-      eq(chatEndpointResources.companyId, companyId),
-      eq(chatEndpointResources.endpointId, githubEndpoints.id),
-    ))
-    .crossJoinLateral(latestReview)
-    .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, latestReview.runId))
-    .where(and(
-      eq(chatMessageLinks.companyId, companyId),
-      sql`${chatMessageLinks.direction} = 'inbound'`,
-    ))
-    .orderBy(
-      chatMessageLinks.commentId,
-      chatConversations.issueId,
-      githubEndpoints.assignedAgentId,
-      desc(latestReview.createdAt),
-      desc(latestReview.id),
-    );
+    select distinct on (
+      "matched_conversations"."comment_id",
+      "matched_conversations"."issue_id",
+      "matched_conversations"."assigned_agent_id"
+    )
+      "latest_github_review"."id" as "id",
+      "latest_github_review"."endpoint_id" as "endpointId",
+      "latest_github_review"."state" as "state",
+      "latest_github_review"."repository" as "repository",
+      "latest_github_review"."repository_id" as "repositoryId",
+      "latest_github_review"."head_sha" as "headSha",
+      "reviewed_commit_extract"."reviewed_commit" as "reviewedCommit",
+      "latest_github_review"."run_id" as "reviewRunId",
+      "matched_conversations"."connection_enabled" as "connectionEnabled",
+      "matched_conversations"."connection_status" as "connectionStatus",
+      "heartbeat_runs"."agent_id" as "reviewAgentId",
+      "heartbeat_runs"."company_id" as "reviewCompanyId",
+      "matched_resources"."provider_resource_id" as "resourceRepository",
+      "matched_resources"."resource_repository_id" as "resourceRepositoryId",
+      "latest_github_review"."pull_number" as "pullNumber",
+      "matched_conversations"."external_thread_id" as "thread",
+      case
+        when "reviewed_commit_extract"."reviewed_commit" is not null
+          and "reviewed_commit_extract"."reviewed_commit" = to_jsonb("latest_github_review"."head_sha")
+        then exists (
+          select 1 from ${chatActions}
+          where "chat_actions"."company_id" = ${companyIdParam}
+            and "chat_actions"."endpoint_id" = "latest_github_review"."endpoint_id"
+            and "chat_actions"."kind" = 'github_review_publication'
+            and "chat_actions"."status" = 'processed'
+            and "chat_actions"."provider_action_id" = ${publicationActionIdSql(
+              sql`"matched_conversations"."issue_id"`,
+              sql`"latest_github_review"."id"`,
+            )}
+        )
+        else false
+      end as "hasPublication",
+      "matched_conversations"."comment_id" as "keyCommentId",
+      "matched_conversations"."issue_id" as "keyIssueId",
+      "matched_conversations"."assigned_agent_id" as "keyAgentId"
+    from "matched_conversations"
+    inner join "matched_resources"
+      on ("matched_resources"."id" = "matched_conversations"."resource_id"
+        and "matched_resources"."endpoint_id" = "matched_conversations"."endpoint_id")
+    cross join lateral (
+      select
+        "id",
+        "endpoint_id",
+        "state",
+        "repository",
+        "repository_id",
+        "head_sha",
+        "assessment",
+        "run_id",
+        "pull_number",
+        "created_at"
+      from ${chatGitHubReviews}
+      where ("chat_github_reviews"."company_id" = ${companyIdParam}
+        and "chat_github_reviews"."endpoint_id" = "matched_conversations"."endpoint_id"
+        and "chat_github_reviews"."issue_id" = "matched_conversations"."issue_id")
+      order by "chat_github_reviews"."created_at" desc, "chat_github_reviews"."id" desc
+      limit 1
+    ) "latest_github_review"
+    left join ${heartbeatRuns}
+      on "heartbeat_runs"."id" = case
+        when "latest_github_review"."state" = 'completed'
+          and "matched_conversations"."connection_enabled"
+          and "matched_conversations"."connection_status" = 'active'
+          and lower("matched_resources"."provider_resource_id") = lower("latest_github_review"."repository")
+          and "matched_resources"."resource_repository_id" = "latest_github_review"."repository_id"
+          and lower("matched_conversations"."external_thread_id") = lower('github:' || "latest_github_review"."repository" || ':' || "latest_github_review"."pull_number"::text)
+        then "latest_github_review"."run_id"
+      end
+    cross join lateral (
+      select case
+        when "heartbeat_runs"."company_id" = ${companyIdParam}
+          and "heartbeat_runs"."agent_id" = "matched_conversations"."assigned_agent_id"
+        then "latest_github_review"."assessment"->'reviewedCommit'
+        else null::jsonb
+      end as "reviewed_commit"
+      offset 0
+    ) "reviewed_commit_extract"
+    order by
+      "matched_conversations"."comment_id",
+      "matched_conversations"."issue_id",
+      "matched_conversations"."assigned_agent_id",
+      "latest_github_review"."created_at" desc,
+      "latest_github_review"."id" desc
+  `);
 
   for (const { keyCommentId, keyIssueId, keyAgentId, ...review } of rows) {
     if (keyCommentId && keyIssueId && keyAgentId) {
@@ -324,7 +363,7 @@ export async function readInheritedGitHubReviewWait(db: Db, run: WaitRun): Promi
   if (inheritedReviewRevoked(run, review)) return { kind: "revoked" };
   const [publication] = await db.select({ id: chatActions.id }).from(chatActions).where(and(
     eq(chatActions.companyId, run.companyId), eq(chatActions.endpointId, review.endpointId),
-    eq(chatActions.kind, "github_review_publication"), eq(chatActions.status, "processed"),
+    sql`${chatActions.kind} = 'github_review_publication'`, sql`${chatActions.status} = 'processed'`,
     eq(chatActions.providerActionId, publicationActionId(run.nativeIssueId!, review.id)),
   )).limit(1);
   if (!publication) return { kind: "revoked" };
@@ -337,7 +376,11 @@ export async function readInheritedGitHubReviewWait(db: Db, run: WaitRun): Promi
  * decision. All lineage walks share one recursive statement, and the reviews
  * and publications of one company share one combined statement, so the
  * statement count stays constant regardless of run count or lineage depth. */
-export async function readInheritedGitHubReviewWaits(db: Db, runs: WaitRun[]): Promise<InheritedGitHubReviewWait[]> {
+export async function readInheritedGitHubReviewWaits(
+  db: Db,
+  runs: WaitRun[],
+  options?: { lookupReviewFor?: (run: WaitRun, index: number) => boolean },
+): Promise<InheritedGitHubReviewWait[]> {
   if (runs.length === 0) return [];
   const sources = await inheritedSourceComments(db, runs);
   const results: InheritedGitHubReviewWait[] = sources.map(source => source && !("commentId" in source) ? source : null);
@@ -345,6 +388,7 @@ export async function readInheritedGitHubReviewWaits(db: Db, runs: WaitRun[]): P
   runs.forEach((run, index) => {
     const source = sources[index];
     if (!source || !("commentId" in source)) return;
+    if (options?.lookupReviewFor && !options.lookupReviewFor(run, index)) return;
     const entries = byCompany.get(run.companyId) ?? [];
     entries.push({ index, run, commentId: source.commentId });
     byCompany.set(run.companyId, entries);

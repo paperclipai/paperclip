@@ -1,3 +1,5 @@
+import { ifGitFails } from "@paperclipai/adapter-utils/server-git";
+import { assertRepositorySourceAllowed } from "./managed-sandbox-host-floor.js";
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -243,6 +245,7 @@ export async function inspectArchivedGitMigrationSource(db: Pick<Db, "select">, 
         && await physicalPath(sourcePath) === sourcePath) sourcePath = original;
     }
   }
+  if (originalLocalSource(workspace, sourcePath)) await assertRepositorySourceAllowed(workspace.repoUrl!);
   if (originalLocalSource(workspace, sourcePath) && (!projectWorkspace || projectWorkspace.repoUrl !== workspace.repoUrl
     || !originalDeletionReceipt(workspace, operation))) throw unavailable();
   await verifiedReceiptObjectSource(workspace, sourcePath, projectWorkspace?.cwd);
@@ -303,7 +306,7 @@ export async function materializeArchivedGitMigrationSource(input: {
       : await verifiedReceiptObjectSource(workspace, source.sourcePath);
     if (source.retainedBranch && (await runGit(verified, ["rev-parse", "--verify", `refs/heads/${source.retainedBranch}^{commit}`])) !== source.commit) throw unavailable();
     await fs.mkdir(cwd, { mode: 0o700 }); await runGit(cwd, ["init", "--quiet"]);
-    if (source.recipe?.restorePoint) await copyVerifiedGitExcludes(verified, cwd).catch(() => { throw unavailable(); });
+    if (source.recipe?.restorePoint) await copyVerifiedGitExcludes(verified, cwd).catch(ifGitFails(() => { throw unavailable(); }));
     // Fetch objects, never the current working tree of a shared project root.
     const presentCommit = await runGit(verified, ["cat-file", "-e", `${source.commit}^{commit}`]).then(() => true, () => false);
     if (presentCommit) {

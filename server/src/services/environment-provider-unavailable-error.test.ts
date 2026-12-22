@@ -4,6 +4,7 @@ import { captureEnvironmentAcquisitionDiagnostic } from "./environment-acquisiti
 import {
   EnvironmentProviderUnavailableError,
   findEnvironmentProviderUnavailableError,
+  findTransientEnvironmentRpcUnavailableError,
   readTransientEnvironmentProviderFailure,
   readTransientLeaseAcquisitionFailure,
 } from "./environment-provider-unavailable-error.js";
@@ -249,5 +250,41 @@ describe("readTransientLeaseAcquisitionFailure", () => {
       evidence: { reason: "database_error" }, cause: null });
     expect(error.providerFailure).toMatchObject({ category: "overloaded", providerCode: "database_error" });
     expect(error.message).toContain("a database query failed while recording the lease");
+  });
+});
+
+describe("findTransientEnvironmentRpcUnavailableError", () => {
+  it.each([502, 503, 504])("classifies JsonRpcCallError carrying upstream HTTP %i message", (status) => {
+    const rpcError = new JsonRpcCallError({
+      code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+      message: `Request failed with status code ${status}`,
+    });
+    const unavailable = findTransientEnvironmentRpcUnavailableError(rpcError);
+    expect(unavailable).toBeInstanceOf(EnvironmentProviderUnavailableError);
+    expect(unavailable?.httpStatus).toBe(status);
+    expect(unavailable?.providerFailure).toMatchObject({
+      phase: "startup",
+      httpStatus: status,
+      retryability: "transient",
+    });
+  });
+
+  it("classifies JsonRpcCallError carrying structured retryable data.httpStatus", () => {
+    const rpcError = new JsonRpcCallError({
+      code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+      message: "upstream failed",
+      data: { httpStatus: 503 },
+    });
+    const unavailable = findTransientEnvironmentRpcUnavailableError(new Error("wrapped", { cause: rpcError }));
+    expect(unavailable?.httpStatus).toBe(503);
+  });
+
+  it("returns null for non-transient HTTP status or non-RPC Error", () => {
+    expect(findTransientEnvironmentRpcUnavailableError(new JsonRpcCallError({
+      code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+      message: "Request failed with status code 400",
+      data: { httpStatus: 400 },
+    }))).toBeNull();
+    expect(findTransientEnvironmentRpcUnavailableError(new Error("Request failed with status code 502"))).toBeNull();
   });
 });

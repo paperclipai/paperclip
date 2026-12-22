@@ -1,9 +1,7 @@
 import { getTaskHistoryAction } from "../protocol-actions/get-task-history.js";
+import { createTaskKvLabelsSchema } from "../protocol-actions/create-task.js";
 import { taskDocumentKeySchema } from "../protocol-actions/task-document-key-schema.js";
 import { getWorkspaceAction } from "../protocol-actions/get-workspace.js";
-import { handoffCaseAction } from "../protocol-actions/handoff-case.js";
-import { createCaseAction, readCaseAction, updateCaseAction } from "../protocol-actions/case-data.js";
-import { createWorkflowAction, listWorkflowsAction, readWorkflowAction, updateWorkflowAction } from "../protocol-actions/workflows.js";
 import { listWorkspacesAction } from "../protocol-actions/list-workspaces.js";
 import { selectWorkspaceAction } from "../protocol-actions/select-workspace.js";
 import { prepareRepositoryAction } from "../protocol-actions/prepare-repository.js";
@@ -20,6 +18,11 @@ import {
   findResponsibilitiesForAction, getResponsibilityAction, listResponsibilitiesAction, removeFromResponsibilityAction,
   updateAreaAction, updateResponsibilityAction,
 } from "../protocol-actions/responsibilities.js";
+import {
+  attachRecordFileAction, createRecordDatabaseAction, getRecordAction, getRecordDatabaseAction,
+  listRecordDatabasesAction, queryRecordsAction, updateRecordAction,
+  updateRecordDatabaseAction, upsertRecordAction,
+} from "../protocol-actions/records.js";
 import type {
   PaperclipJsonSchema,
   PaperclipSemanticActionDescriptor,
@@ -29,6 +32,7 @@ import type {
 import { createSkillAction } from "../protocol-actions/create-skill.js";
 import { searchApiAction } from "../protocol-actions/search-api.js";
 import { callApiAction } from "../protocol-actions/call-api.js";
+import { finishTaskAction } from "../protocol-actions/finish-task.js";
 import { getTaskContextAction } from "../protocol-actions/get-task-context.js";
 import { projectIconSchema, projectRepositoryUrlSchema } from "../protocol-actions/create-project.js";
 import {
@@ -279,7 +283,8 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
   descriptor({
     operationId: "request_human_input",
     title: "Request structured human input",
-    description: "Create a typed, durable interaction on the active task.",
+    description:
+      "Create a typed, durable interaction on the active task. Always include Markdown links to any Paperclip Records (using their returned `href`), documents, issues, PRs, or URLs the human needs to inspect before deciding — never reference artifacts by name alone. Embed `![alt](url)` image previews when asking the human to compare or approve visual assets.",
     effect: "write",
     allowedModes: ALL_MODES,
     inputSchema: object(
@@ -295,9 +300,12 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
           ],
         },
         title: text("Interaction card title.", REQUEST_HUMAN_INPUT_TITLE_MAX_LENGTH),
-        prompt: text("Question or decision prompt.", REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH),
+        prompt: text(
+          "Question or decision prompt (supports Markdown links, issue refs, and inline image previews).",
+          REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH,
+        ),
         payload: openObject,
-        resolverPolicy: { const: "human_only", description: "Optionally require an authenticated human response." },
+        resolverPolicy: { const: "human_only", description: 'Optionally require an authenticated human response for confirmations, checkboxes, or item_verdicts. Disallowed for interactionKind "questions" (omit resolverPolicy for questions).' },
         targetRevisionId: nullableText(
           "Optional bound document revision.",
           240,
@@ -348,13 +356,10 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
   descriptor({
     operationId: "finish_task",
     title: "Finish active task",
-    description: "Finish the active task with a durable summary.",
+    description: finishTaskAction.live.descriptor.description,
     effect: "write",
     allowedModes: STANDARD_MODE,
-    inputSchema: object(
-      { ...idempotency, summary: text("Completion summary.") },
-      ["idempotencyKey", "summary"],
-    ),
+    inputSchema: finishTaskAction.live.descriptor.inputSchema,
     outputSchema: operationReceipt,
   }),
   descriptor({
@@ -546,12 +551,6 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
     ),
     outputSchema: operationReceipt,
   }),
-  descriptor({ ...handoffCaseAction.live.descriptor, placement: "optional", effect: "write" }),
-  ...[createCaseAction, readCaseAction, updateCaseAction, createWorkflowAction, listWorkflowsAction, readWorkflowAction, updateWorkflowAction].map(action => descriptor({
-    ...action.live.descriptor,
-    placement: "optional",
-    effect: action.canonical.sideEffectClass === "read" ? "read" : "write",
-  })),
   descriptor({ ...getWorkspaceAction.live.descriptor, placement: "optional" }),
   descriptor({ ...listWorkspacesAction.live.descriptor, placement: "optional" }),
   descriptor({ ...selectWorkspaceAction.live.descriptor, placement: "optional" }),
@@ -577,6 +576,9 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
     createResponsibilityAction, updateResponsibilityAction, deleteResponsibilityAction,
     fileUnderResponsibilityAction, removeFromResponsibilityAction,
     listRoutinesAction, updateRoutineAction, updateSkillDetailsAction,
+    listRecordDatabasesAction, getRecordDatabaseAction, createRecordDatabaseAction, updateRecordDatabaseAction,
+    queryRecordsAction, getRecordAction, upsertRecordAction, updateRecordAction,
+    attachRecordFileAction,
   ].map((action) => descriptor({
     operationId: action.id,
     title: action.documentation.title,
@@ -631,18 +633,7 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
         status: { enum: ["backlog", "todo"], description: "Initial status. Use backlog to save work without execution. Defaults to todo (blocked when dependencies are unresolved)." },
         priority: { enum: ["critical", "high", "medium", "low"] },
         blockedByTaskIds: stringArray("Initial blocker task identifiers."),
-        kvLabels: {
-          type: "array",
-          description: "Optional key-value metadata attached to the created task (max 64 entries). Keys must match ^[a-z0-9][a-z0-9_.-]{0,63}$ and cannot start with 'paperclip.'.",
-          maxItems: 64,
-          items: object(
-            {
-              key: { type: "string", pattern: "^[a-z0-9][a-z0-9_.-]{0,63}$", minLength: 1, maxLength: 64 },
-              value: { type: "string", minLength: 1, maxLength: 256 },
-            },
-            ["key", "value"],
-          ),
-        },
+        kvLabels: createTaskKvLabelsSchema,
         resultSchemaRef: {
           type: ["string", "null"],
           pattern: "^[a-z0-9][a-z0-9_-]{0,63}@[1-9][0-9]*$",

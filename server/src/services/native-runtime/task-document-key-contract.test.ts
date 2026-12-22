@@ -11,7 +11,6 @@ const binding = {
   agentId: "00000000-0000-4000-8000-000000000002",
   issueId: "00000000-0000-4000-8000-000000000003",
   runId: "00000000-0000-4000-8000-000000000004",
-  casesEnabled: true,
 };
 const trimWhitespace = "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
 const keys = [
@@ -98,12 +97,5 @@ describe("ordinary task-document key contract parity", () => {
     expect(issueDocumentKeySchema.safeParse(key.trim().toLowerCase()).success).toBe(true);
     const tool = definitions.find(definition => definition.name === operation)!;
     expect(ajv.validate(tool.inputSchema as object, input(operation, key))).toBe(false);
-  });
-
-  it("keeps historical case keys distinct from ordinary task-document keys", () => {
-    const tool = definitions.find(definition => definition.name === "read_case")!;
-    for (const documentKey of ["Research:v1.notes", "a".repeat(120)]) {
-      expect(ajv.validate(tool.inputSchema as object, { section: "document", documentKey }), JSON.stringify(ajv.errors)).toBe(true);
-    }
   });
 });

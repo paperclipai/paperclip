@@ -1,13 +1,50 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, heartbeatRuns, projects } from "@paperclipai/db";
 import {
   LOW_TRUST_REVIEW_PRESET,
+  type SchemaBlock,
+  type SourceTrustArtifactKind,
   type SourceTrustMetadata,
 } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { readObject } from "../lib/objects.js";
+import { preparedStatement, supportsPreparedStatements } from "./prepared-statements.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
+
+const sourceTrustAgentStatement = preparedStatement((db: Db) =>
+  db
+    .select({
+      companyId: agents.companyId,
+      permissions: agents.permissions,
+    })
+    .from(agents)
+    .where(and(eq(agents.id, sql.placeholder("agentId")), eq(agents.companyId, sql.placeholder("companyId"))))
+    .prepare("source_trust_agent"),
+);
+
+const sourceTrustProjectStatement = preparedStatement((db: Db) =>
+  db
+    .select({
+      companyId: projects.companyId,
+      executionWorkspacePolicy: projects.executionWorkspacePolicy,
+    })
+    .from(projects)
+    .where(and(eq(projects.id, sql.placeholder("projectId")), eq(projects.companyId, sql.placeholder("companyId"))))
+    .prepare("source_trust_project"),
+);
+
+const sourceTrustRunStatement = preparedStatement((db: Db) =>
+  db
+    .select({
+      companyId: heartbeatRuns.companyId,
+      agentId: heartbeatRuns.agentId,
+      contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy')`,
+    })
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, sql.placeholder("runId")), eq(heartbeatRuns.companyId, sql.placeholder("companyId"))))
+    .prepare("source_trust_run"),
+);
 
 export const LOW_TRUST_QUARANTINED_BODY =
   "[Quarantined low-trust output omitted from higher-trust agent context. A trusted reviewer can inspect and promote a sanitized artifact.]";
@@ -28,6 +65,55 @@ export type SourceTrustIssueContext = {
 
 export function isLowTrustQuarantined(sourceTrust: SourceTrustMetadata | null | undefined): boolean {
   return sourceTrust?.preset === LOW_TRUST_REVIEW_PRESET && sourceTrust.disposition === "quarantined";
+}
+
+export type MaterializableSchemaBlockCandidate = {
+  block: SchemaBlock;
+  sourceTrust?: SourceTrustMetadata | null;
+  authoredInCurrentRequest?: boolean;
+};
+
+/**
+ * Decides whether a schema block candidate may satisfy a completion gate (`readable`)
+ * and whether it may be materialized onto higher-trust `issues.schemaBlocks` (`materializable`).
+ */
+export function evaluateSchemaBlockCandidateTrust(input: {
+  sourceTrust?: SourceTrustMetadata | null;
+  authoredInCurrentRequest?: boolean;
+  actorSourceTrust?: SourceTrustMetadata | null;
+}): { readable: boolean; materializable: boolean } {
+  if (isLowTrustQuarantined(input.actorSourceTrust)) {
+    return { readable: true, materializable: false };
+  }
+  if (input.authoredInCurrentRequest) {
+    return { readable: true, materializable: true };
+  }
+  const candidateTrusted = !isLowTrustQuarantined(input.sourceTrust);
+  return { readable: candidateTrusted, materializable: candidateTrusted };
+}
+
+export function selectMaterializableResultBlock<
+  T extends {
+    sourceTrust?: SourceTrustMetadata | null;
+    authoredInCurrentRequest?: boolean;
+  },
+>(
+  candidates: readonly T[],
+  options: { actorSourceTrust?: SourceTrustMetadata | null },
+): { selected: T | null; materializable: T | null } {
+  for (const candidate of candidates) {
+    const trust = evaluateSchemaBlockCandidateTrust({
+      sourceTrust: candidate.sourceTrust,
+      authoredInCurrentRequest: candidate.authoredInCurrentRequest,
+      actorSourceTrust: options.actorSourceTrust,
+    });
+    if (!trust.readable) continue;
+    return {
+      selected: candidate,
+      materializable: trust.materializable ? candidate : null,
+    };
+  }
+  return { selected: null, materializable: null };
 }
 
 export function redactQuarantinedBodyForHigherTrust<T extends { body?: string | null; sourceTrust?: SourceTrustMetadata | null }>(
@@ -58,22 +144,22 @@ export function sanitizeQuarantinedCommentForHigherTrust<
 }
 
 export function buildLowTrustSourceTrust(input: {
-  issueId: string;
+  issueId?: string | null;
   runId?: string | null;
   agentId?: string | null;
 }): SourceTrustMetadata {
   return {
     preset: LOW_TRUST_REVIEW_PRESET,
     disposition: "quarantined",
-    sourceIssueId: input.issueId,
+    sourceIssueId: input.issueId ?? null,
     sourceRunId: input.runId ?? null,
     sourceAgentId: input.agentId ?? null,
   };
 }
 
 export function buildPromotedSourceTrust(input: {
-  sourceIssueId: string;
-  sourceArtifactKind: "comment" | "document" | "work_product" | "issue";
+  sourceIssueId?: string | null;
+  sourceArtifactKind: SourceTrustArtifactKind;
   sourceArtifactId: string;
   promotedByActorType: "agent" | "user" | "system";
   promotedByActorId: string;
@@ -82,11 +168,11 @@ export function buildPromotedSourceTrust(input: {
   return {
     preset: LOW_TRUST_REVIEW_PRESET,
     disposition: "promoted",
-    sourceIssueId: input.sourceIssueId,
+    sourceIssueId: input.sourceIssueId ?? null,
     promotedFrom: {
       artifactKind: input.sourceArtifactKind,
       artifactId: input.sourceArtifactId,
-      issueId: input.sourceIssueId,
+      issueId: input.sourceIssueId ?? null,
     },
     promotedByActorType: input.promotedByActorType,
     promotedByActorId: input.promotedByActorId,
@@ -108,35 +194,51 @@ export async function resolveActorSourceTrustStateForIssue(input: {
     return { kind: "standard", sourceTrust: null };
   }
 
+  const usePrepared = supportsPreparedStatements(input.db);
   const [agent, project, run] = await Promise.all([
-    input.db
-      .select({
-        companyId: agents.companyId,
-        permissions: agents.permissions,
-      })
-      .from(agents)
-      .where(and(eq(agents.id, input.actor.agentId), eq(agents.companyId, input.issue.companyId)))
-      .then((rows) => rows[0] ?? null),
-    input.issue.projectId
-      ? input.db
+    (usePrepared
+      ? sourceTrustAgentStatement(input.db).execute({
+          agentId: input.actor.agentId,
+          companyId: input.issue.companyId,
+        })
+      : input.db
           .select({
-            companyId: projects.companyId,
-            executionWorkspacePolicy: projects.executionWorkspacePolicy,
+            companyId: agents.companyId,
+            permissions: agents.permissions,
           })
-          .from(projects)
-          .where(and(eq(projects.id, input.issue.projectId), eq(projects.companyId, input.issue.companyId)))
-          .then((rows) => rows[0] ?? null)
+          .from(agents)
+          .where(and(eq(agents.id, input.actor.agentId), eq(agents.companyId, input.issue.companyId)))
+    ).then((rows) => rows[0] ?? null),
+    input.issue.projectId
+      ? (usePrepared
+          ? sourceTrustProjectStatement(input.db).execute({
+              projectId: input.issue.projectId,
+              companyId: input.issue.companyId,
+            })
+          : input.db
+              .select({
+                companyId: projects.companyId,
+                executionWorkspacePolicy: projects.executionWorkspacePolicy,
+              })
+              .from(projects)
+              .where(and(eq(projects.id, input.issue.projectId), eq(projects.companyId, input.issue.companyId)))
+        ).then((rows) => rows[0] ?? null)
       : Promise.resolve(null),
     input.actor.runId
-      ? input.db
-          .select({
-            companyId: heartbeatRuns.companyId,
-            agentId: heartbeatRuns.agentId,
-            contextSnapshot: heartbeatRuns.contextSnapshot,
-          })
-          .from(heartbeatRuns)
-          .where(and(eq(heartbeatRuns.id, input.actor.runId), eq(heartbeatRuns.companyId, input.issue.companyId)))
-          .then((rows) => rows[0] ?? null)
+      ? (usePrepared
+          ? sourceTrustRunStatement(input.db).execute({
+              runId: input.actor.runId,
+              companyId: input.issue.companyId,
+            })
+          : input.db
+              .select({
+                companyId: heartbeatRuns.companyId,
+                agentId: heartbeatRuns.agentId,
+                contextSnapshot: heartbeatRuns.contextSnapshot,
+              })
+              .from(heartbeatRuns)
+              .where(and(eq(heartbeatRuns.id, input.actor.runId), eq(heartbeatRuns.companyId, input.issue.companyId)))
+        ).then((rows) => rows[0] ?? null)
       : Promise.resolve(null),
   ]);
 

@@ -393,20 +393,20 @@ describe("Browse aggregator connect dialog navigation", () => {
     );
   });
 
-  it("navigates to Composio setup when clicking Composio from Plugins -> HubSpot -> Connect with no saved Composio gateway", async () => {
-    await renderBrowseAt("/PAP/apps/plugin/aggregator%3Ahubspot");
+  it("navigates to Composio setup when clicking Composio from Plugins -> Salesforce -> Connect with no saved Composio gateway", async () => {
+    await renderBrowseAt("/PAP/apps/plugin/aggregator%3Asalesforce");
 
     await vi.waitFor(() => {
-      expect(findButton("Connect HubSpot")).toBeDefined();
+      expect(findButton("Connect Salesforce")).toBeDefined();
     });
 
     await act(async () => {
-      findButton("Connect HubSpot")!.click();
+      findButton("Connect Salesforce")!.click();
     });
 
     await vi.waitFor(() => {
       const dialog = document.querySelector('[role="dialog"]');
-      expect(dialog?.textContent).toContain("Connect HubSpot");
+      expect(dialog?.textContent).toContain("Connect Salesforce");
       expect(findButton(/Composio/, dialog!)).toBeDefined();
     });
 
@@ -416,20 +416,20 @@ describe("Browse aggregator connect dialog navigation", () => {
     });
 
     expect(`${window.location.pathname}${window.location.search}`).toBe(
-      "/PAP/apps/connect?source=composio&targetToolkit=hubspot",
+      "/PAP/apps/connect?source=composio&targetToolkit=salesforce",
     );
     expect(host.querySelector('[data-testid="connect-destination"]')?.textContent).toBe(
-      "/PAP/apps/connect?source=composio&targetToolkit=hubspot",
+      "/PAP/apps/connect?source=composio&targetToolkit=salesforce",
     );
   });
 
   it("navigates to new Composio account setup instead of bouncing back to /apps when opened via ?source=composio", async () => {
     fixtures.connections = [activeComposioConnection()];
-    await renderBrowseAt("/PAP/apps?source=composio&targetToolkit=hubspot");
+    await renderBrowseAt("/PAP/apps?source=composio&targetToolkit=salesforce");
 
     await vi.waitFor(() => {
       expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
-        "Connect HubSpot through Composio",
+        "Connect Salesforce through Composio",
       );
     });
 
@@ -449,20 +449,20 @@ describe("Browse aggregator connect dialog navigation", () => {
     });
 
     expect(`${window.location.pathname}${window.location.search}`).toBe(
-      "/PAP/apps/connect?source=composio&targetToolkit=hubspot&new=1",
+      "/PAP/apps/connect?source=composio&targetToolkit=salesforce&new=1",
     );
     expect(host.querySelector('[data-testid="connect-destination"]')?.textContent).toBe(
-      "/PAP/apps/connect?source=composio&targetToolkit=hubspot&new=1",
+      "/PAP/apps/connect?source=composio&targetToolkit=salesforce&new=1",
     );
   });
 
   it("strips ?source=composio back to /apps when the dialog is dismissed without navigating", async () => {
     fixtures.connections = [activeComposioConnection()];
-    await renderBrowseAt("/PAP/apps?source=composio&targetToolkit=hubspot");
+    await renderBrowseAt("/PAP/apps?source=composio&targetToolkit=salesforce");
 
     await vi.waitFor(() => {
       expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
-        "Connect HubSpot through Composio",
+        "Connect Salesforce through Composio",
       );
     });
 
@@ -482,15 +482,15 @@ describe("Browse aggregator connect dialog navigation", () => {
     expect(`${window.location.pathname}${window.location.search}`).toBe("/PAP/apps");
   });
 
-  it("stays on the HubSpot plugin page when the connect dialog is cancelled", async () => {
-    await renderBrowseAt("/PAP/apps/plugin/aggregator%3Ahubspot");
+  it("stays on the Salesforce plugin page when the connect dialog is cancelled", async () => {
+    await renderBrowseAt("/PAP/apps/plugin/aggregator%3Asalesforce");
 
     await vi.waitFor(() => {
-      expect(findButton("Connect HubSpot")).toBeDefined();
+      expect(findButton("Connect Salesforce")).toBeDefined();
     });
 
     await act(async () => {
-      findButton("Connect HubSpot")!.click();
+      findButton("Connect Salesforce")!.click();
     });
     await vi.waitFor(() => {
       expect(findButton("Cancel")).toBeDefined();
@@ -503,7 +503,7 @@ describe("Browse aggregator connect dialog navigation", () => {
       expect(document.querySelector('[role="dialog"]')).toBeNull();
     });
     expect(`${window.location.pathname}${window.location.search}`).toBe(
-      "/PAP/apps/plugin/aggregator%3Ahubspot",
+      "/PAP/apps/plugin/aggregator%3Asalesforce",
     );
   });
 });
