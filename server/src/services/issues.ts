@@ -9399,6 +9399,31 @@ export function issueService(db: Db) {
         || TERMINAL_HEARTBEAT_RUN_STATUSES.has(actorRun.status)) {
         return null;
       }
+      if (
+        isExplicitContinuationRetryClaim(lockedIssue, holderRun)
+        || (await nativeManualAdmissionHoldsExecution(tx as unknown as Db, {
+          companyId: lockedIssue.companyId,
+          runId: input.holderRunId,
+          issueId: input.issueId,
+        }))
+      ) {
+        return null;
+      }
+      if (lockedIssue.executionRunId && lockedIssue.executionRunId !== input.holderRunId) {
+        const executionRun = await tx.select().from(heartbeatRuns)
+          .where(eq(heartbeatRuns.id, lockedIssue.executionRunId)).for("no key update")
+          .then((rows) => rows[0] ?? null);
+        if (
+          isExplicitContinuationRetryClaim(lockedIssue, executionRun)
+          || (await nativeManualAdmissionHoldsExecution(tx as unknown as Db, {
+            companyId: lockedIssue.companyId,
+            runId: lockedIssue.executionRunId,
+            issueId: input.issueId,
+          }))
+        ) {
+          return null;
+        }
+      }
       const snapshot = actorRun.contextSnapshot
         && typeof actorRun.contextSnapshot === "object"
         && !Array.isArray(actorRun.contextSnapshot)
@@ -13012,11 +13037,14 @@ export function issueService(db: Db) {
           && (await instanceSettings.getExperimental({ db: tx })).enableCreateLatchOwnership
         ) {
           const [creatorRun] = await tx
-            .select({ id: heartbeatRuns.id })
+            .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
             .from(heartbeatRuns)
             .where(and(eq(heartbeatRuns.id, actorRunId), eq(heartbeatRuns.companyId, companyId)))
             .limit(1);
-          if (creatorRun) {
+          if (
+            creatorRun
+            && (values.assigneeAgentId == null || values.assigneeAgentId === creatorRun.agentId)
+          ) {
             values.checkoutRunId = actorRunId;
           }
         }
