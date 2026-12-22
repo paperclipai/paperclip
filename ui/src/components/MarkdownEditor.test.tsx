@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { flushSync } from "react-dom";
-import { LinkExtension, LinkNode, $isLinkNode, registerLink, TOGGLE_LINK_COMMAND } from "@lexical/link";
+import { LinkExtension, LinkNode, $createLinkNode, $isLinkNode, registerLink, TOGGLE_LINK_COMMAND } from "@lexical/link";
 import { createEditor, $createParagraphNode, $createTextNode, $createLineBreakNode, $getRoot, $getSelection,
   $isRangeSelection, $isElementNode, $createNodeSelection, $setSelection, DecoratorNode,
   PASTE_COMMAND, COMMAND_PRIORITY_HIGH, type LexicalEditor } from "lexical";
@@ -22,12 +22,14 @@ import {
   placeCaretAtEditableEnd,
   shouldAcceptAutocompleteKey,
 } from "./MarkdownEditor";
+import { MentionAwareLinkNode, mentionAwareLinkNodeReplacement } from "../lib/mention-aware-link-node";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 
 const mdxEditorMockState = vi.hoisted(() => ({
   linkValidator: null as ((url: string) => boolean) | null,
   pluginDefinitions: [] as unknown[],
   emitMountEmptyReset: false,
+  editableOnMount: true,
   emitMountParseError: false,
   emitMountSilentEmptyState: false,
   throwOnRender: false,
@@ -178,7 +180,7 @@ vi.mock("@mdxeditor/editor", async () => {
         ref={editableRef}
         data-testid="mdx-editor"
         className={className}
-        contentEditable
+        contentEditable={mdxEditorMockState.editableOnMount}
         suppressContentEditableWarning
         onKeyDown={(event) => {
           if (event.key === "Delete" || event.key === "Backspace") {
@@ -342,6 +344,7 @@ describe("MarkdownEditor", () => {
     mdxEditorMockState.linkValidator = null;
     mdxEditorMockState.pluginDefinitions = [];
     mdxEditorMockState.emitMountEmptyReset = false;
+    mdxEditorMockState.editableOnMount = true;
     mdxEditorMockState.emitMountParseError = false;
     mdxEditorMockState.emitMountSilentEmptyState = false;
     mdxEditorMockState.throwOnRender = false;
@@ -766,11 +769,15 @@ describe("MarkdownEditor", () => {
       });
 
       await flush();
-      const editable = container.querySelector('[contenteditable="true"]');
-      expect(editable).not.toBeNull();
-      const mentionObserverCountAfterInitialRender = MockMutationObserver.instances.filter(
-        (observer) => observer.observe.mock.calls.some(([target]) => target === editable),
-      ).length;
+      const host = container.querySelector(".paperclip-mdxeditor-scope");
+      // The health observer also watches the host, but only the mention
+      // observer tracks when Lexical enables editing.
+      const mentionObservers = () => MockMutationObserver.instances.filter(
+        (observer) => observer.observe.mock.calls.some(([target, options]) =>
+          target === host && options?.attributeFilter?.includes("contenteditable")),
+      );
+      const initial = mentionObservers();
+      expect(initial).toHaveLength(1);
 
       await act(async () => {
         root.render(
@@ -783,15 +790,7 @@ describe("MarkdownEditor", () => {
       });
 
       await flush();
-
-      // A separate rich-editor health observer is expected to recreate when the
-      // controlled value changes. This assertion only covers the mention
-      // decoration observer that attaches to the editable element itself.
-      expect(
-        MockMutationObserver.instances.filter(
-          (observer) => observer.observe.mock.calls.some(([target]) => target === editable),
-        ),
-      ).toHaveLength(mentionObserverCountAfterInitialRender);
+      expect(mentionObservers()).toEqual(initial);
     } finally {
       await act(async () => {
         root.unmount();
@@ -1824,13 +1823,15 @@ describe("MarkdownEditor", () => {
     ],
     matchText = "Paperclip App",
     onSubmit?: () => void,
+    text = "@Pap",
   ): Promise<{ option: HTMLButtonElement; root: ReturnType<typeof createRoot>; menu: HTMLElement }> {
     const root = createRoot(container);
 
     await act(async () => {
       root.render(
         <MarkdownEditor
-          value="@Pap"
+          value={text}
+          currentIssueId="current"
           onChange={handleChange}
           mentions={mentions}
           onSubmit={onSubmit}
@@ -1848,7 +1849,7 @@ describe("MarkdownEditor", () => {
 
     const selection = window.getSelection();
     const range = document.createRange();
-    range.setStart(textNode!, "@Pap".length);
+    range.setStart(textNode!, text.length);
     range.collapse(true);
     selection?.removeAllRanges();
     selection?.addRange(range);
@@ -1881,6 +1882,41 @@ describe("MarkdownEditor", () => {
     await act(() => { root.unmount(); });
   });
 
+  it("updates the selected task before Enter can accept a shorter ID from the previous frame", async () => {
+    const { root, menu } = await openMentionMenuFor(vi.fn(), [
+      { kind: "issue", id: "issue:10", name: "PAP-10 First", issueIdentifier: "PAP-10" },
+      { kind: "issue", id: "issue:104", name: "PAP-104 Second", issueIdentifier: "PAP-104" },
+    ], "PAP-10", undefined, "@PAP-10");
+    const editable = container.querySelector('[contenteditable="true"]')!;
+    expect(menu.querySelector("button")?.textContent).toContain("First");
+    act(() => {
+      const text = editable.firstChild as Text;
+      text.appendData("4");
+      window.getSelection()?.collapse(text, text.length);
+      editable.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(menu.querySelector("button")?.textContent).toContain("Second");
+    await act(() => { root.unmount(); });
+  });
+
+  it.each(["Enter", "Tab"])("does not accept a stale task on %s before selectionchange", async (key) => {
+    const onChange = vi.fn();
+    const onSubmit = vi.fn();
+    const { root } = await openMentionMenuFor(onChange, [
+      { kind: "issue", id: "issue:10", name: "PAP-10 First", issueIdentifier: "PAP-10" },
+    ], "PAP-10", onSubmit, "@PAP-10");
+    const editable = container.querySelector('[contenteditable="true"]')!;
+    const text = editable.firstChild as Text;
+    text.appendData("4");
+    window.getSelection()?.collapse(text, text.length);
+    const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+    await act(() => { editable.dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(true);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(onSubmit).not.toHaveBeenCalled();
+    await act(() => { root.unmount(); });
+  });
+
   it("accepts mention selection from a touch tap", async () => {
     const handleChange = vi.fn();
     const { option, root } = await openMentionMenuFor(handleChange);
@@ -1900,6 +1936,20 @@ describe("MarkdownEditor", () => {
     await act(async () => {
       root.unmount();
     });
+  });
+
+  it("shows recent tasks alongside a large directory and omits the current task", async () => {
+    const directory = Array.from({ length: 500 }, (_, i) => ({ id: `agent:${i}`, name: `Agent ${i}` }));
+    const { root, menu } = await openMentionMenuFor(vi.fn(), [
+      ...directory,
+      { id: "issue:current", name: "PAP-1 Current", kind: "issue", issueId: "current", issueIdentifier: "PAP-1" },
+      { id: "issue:other", name: "PAP-2 Other", kind: "issue", issueId: "other", issueIdentifier: "PAP-2" },
+    ], "Agent 0", undefined, "@");
+    const rows = Array.from(menu.querySelectorAll("button"));
+    expect(rows).toHaveLength(50);
+    expect(rows.slice(0, 5).some(row => row.textContent?.includes("PAP-2"))).toBe(true);
+    expect(menu.textContent).not.toContain("PAP-1");
+    await act(() => root.unmount());
   });
 
   it("inserts a compact issue link when an @task reference is selected", async () => {
@@ -1946,6 +1996,7 @@ describe("MarkdownEditor", () => {
           name: "PAP-102 @task references",
           issueId: "issue-1",
           issueIdentifier: "PAP-102",
+          issueStatus: { status: "done" },
         },
       ],
       "PAP-102",
@@ -1954,10 +2005,116 @@ describe("MarkdownEditor", () => {
     expect(option.textContent).toContain("PAP-102");
     expect(option.textContent).toContain("@task references");
     expect(option.textContent).toContain("Task");
+    expect(option.querySelector("svg")?.getAttribute("aria-label")).toBe("Done");
+    expect(option.querySelector("svg")?.getAttribute("width")).toBe("14");
 
     await act(async () => {
       root.unmount();
     });
+  });
+
+  it("shows mention names and status without changing the editor's underlying labels", async () => {
+    const root = createRoot(container);
+    const onChange = vi.fn();
+    await act(() => root.render(
+      <MarkdownEditor value="" onChange={onChange} mentions={[
+        { id: "agent:iris", kind: "agent", name: "Iris" },
+        { id: "issue:1", kind: "issue", name: "PAP-1 Work", issueIdentifier: "PAP-1", issueStatus: { status: "done" }, issueAssigneeKey: "agent:iris" },
+      ]} />,
+    ));
+    const editor = createEditor({
+      nodes: [MentionAwareLinkNode, mentionAwareLinkNodeReplacement],
+      onError(error) { throw error; },
+    });
+    const editable = container.querySelector<HTMLElement>('[contenteditable="true"]')!;
+    editor.setRootElement(editable);
+    editor.update(() => {
+      const paragraph = $createParagraphNode();
+      for (const [href, label] of [
+        ["agent://iris", "@Iris"], ["project://spring", "@Spring"],
+        ["user://local-board", "@Local user"], ["/issues/PAP-1", "PAP-1"],
+      ]) {
+        paragraph.append($createLinkNode(href).append($createTextNode(label)), $createTextNode(" "));
+      }
+      $getRoot().append(paragraph);
+    }, { discrete: true });
+
+    await vi.waitFor(() => expect(editable.querySelector('[data-mention-display] svg[aria-label="Done"]')).toBeTruthy());
+    const displays = editable.querySelectorAll("[data-mention-display]");
+    expect(displays[0].textContent).toBe("Iris");
+    expect(displays[1].textContent).toBe("Spring");
+    expect(displays[2].querySelector('[data-slot="avatar-fallback"]')?.textContent).toBe("LU");
+    expect(displays[2].textContent).not.toContain("@");
+    const task = displays[3].closest("a")!;
+    task.dispatchEvent(new MouseEvent("mouseenter"));
+    await vi.waitFor(() => {
+      const preview = document.querySelector('[data-slot="popover-content"]');
+      expect(preview?.textContent).toContain("Work");
+      expect(preview?.textContent).toContain("Done");
+      expect(preview?.textContent).toContain("Iris");
+    });
+    task.dispatchEvent(new MouseEvent("mouseleave"));
+    await vi.waitFor(() => expect(document.querySelector('[data-slot="popover-content"]')).toBeNull());
+    expect(editor.getEditorState().read(() => $getRoot().getTextContent())).toBe("@Iris @Spring @Local user PAP-1 ");
+    expect(onChange).not.toHaveBeenCalled();
+    editor.setRootElement(null);
+    await act(() => root.unmount());
+  });
+
+  it("keeps earlier chips on undo and redo when Lexical enables editing after mount", async () => {
+    mdxEditorMockState.editableOnMount = false;
+    const root = createRoot(container);
+    await act(() => root.render(
+      <MarkdownEditor value="" onChange={() => {}} mentions={[
+        { id: "issue:1", kind: "issue", name: "PAP-1 Work", issueIdentifier: "PAP-1", issueStatus: { status: "todo" } },
+      ]} />,
+    ));
+    const editor = createEditor({
+      nodes: [MentionAwareLinkNode, mentionAwareLinkNodeReplacement],
+      onError(error) { throw error; },
+    });
+    const editable = container.querySelector<HTMLElement>('[data-testid="mdx-editor"]')!;
+    editable.setAttribute("contenteditable", "true");
+    editor.setRootElement(editable);
+    const snapshot = (selected: boolean) => {
+      editor.update(() => {
+        const paragraph = $createParagraphNode().append(
+          $createLinkNode("agent://iris").append($createTextNode("@Iris")),
+          $createTextNode(" "),
+          $createLinkNode("/issues/PAP-1").append($createTextNode("PAP-1")),
+          $createTextNode(" "),
+          selected ? $createLinkNode("user://local-board").append($createTextNode("@Local user")) : $createTextNode("@loc"),
+        );
+        $getRoot().clear().append(paragraph);
+      }, { discrete: true });
+      return editor.getEditorState();
+    };
+    const before = snapshot(false);
+    const after = snapshot(true);
+    const expectChips = async (kinds: string[]) => {
+      await vi.waitFor(() => {
+        const links = Array.from(editable.querySelectorAll("a"));
+        expect(links.map(link => link.dataset.mentionKind)).toEqual(kinds);
+        expect(links[0].querySelector("[data-mention-display]")?.textContent).toBe("Iris");
+        expect(links[1].querySelector('svg[aria-label="Todo"]')).toBeTruthy();
+      });
+    };
+    await expectChips(["agent", "issue", "user"]);
+    editor.setEditorState(before);
+    await expectChips(["agent", "issue"]);
+    expect(editable.textContent).toContain("@loc");
+    editor.setEditorState(after);
+    await expectChips(["agent", "issue", "user"]);
+    editor.setRootElement(null);
+    await act(() => root.unmount());
+  });
+
+  it("uses the local user's avatar in the mention menu", async () => {
+    const { option, root } = await openMentionMenuFor(vi.fn(), [
+      { id: "user:local-board", userId: "local-board", kind: "user", name: "Local user" },
+    ], "Local user", undefined, "@Loc");
+    expect(option.querySelector('[data-slot="avatar-fallback"]')?.textContent).toBe("LU");
+    await act(() => root.unmount());
   });
 
   it("marks the autocomplete portal as floating UI for modal pointer handling", async () => {
