@@ -6559,7 +6559,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   .agent-config-panels > * {
     grid-column: 1 / -1;
   }
-  .agent-config-panels > [data-config-section="adapter"] {
+  .agent-config-panels:has(> [data-config-section="configuration"], > [data-config-section="environment"]) > [data-config-section="adapter"] {
     grid-column: 1;
   }
   .agent-config-panels:has(> [data-config-section="environment"]) > [data-config-section="adapter"] {

@@ -347,8 +347,8 @@ import { awaitFailedChatRetrySourceStop } from "./chat-channels/failed-chat-retr
 import {
   prepareManagedAiRuntime,
   assertManagedAiProjectAuth,
-  shouldPreserveLivePluginAiLease,
 } from "./ai-connection-runtime.js";
+import { shouldPreserveLivePluginAiLease } from "./plugin-ai-lease-handover.js";
 import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, type AiConnectionRouterSelection } from "@paperclipai/shared";
 import { aiConnectionRouterService, AiConnectionPoolExhausted, applyAiConnectionRouterTaskSettings } from "./ai-connection-router.js";
 import {

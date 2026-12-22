@@ -51,10 +51,8 @@ import { MANAGED_CONFIG_ENV_KEY } from "../services/managed-config.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { fastResponseService } from "../services/fast-responses.js";
 import { fastResponseModel } from "../services/fast-response-provider.js";
-import {
-  prepareManagedAiRuntime,
-  shouldPreserveLivePluginAiLease,
-} from "../services/ai-connection-runtime.js";
+import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
+import { shouldPreserveLivePluginAiLease } from "../services/plugin-ai-lease-handover.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { aiConnectionRoutes } from "../routes/ai-connections.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
