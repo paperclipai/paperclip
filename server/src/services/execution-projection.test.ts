@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { projectExecution } from "./execution-projection.js";
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { agents, companies, createDb, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { executionProjectionsForRuns, projectExecution } from "./execution-projection.js";
 import { startTaskDrain, stopTaskDrain } from "./task-admission.js";
 import { resetStartupRecoveryStateForTests, setStartupRecoveryPhase } from "../startup-recovery-state.js";
 
@@ -387,5 +391,99 @@ describe("execution truth projection", () => {
         }),
       ).phase,
     ).toBe("recovery_needed");
+  });
+
+  it("projects runner_revision_mismatch as completed when a bounded retry successor exists", () => {
+    const parent = run({ id: "parent-run", status: "failed", errorCode: "runner_revision_mismatch" });
+    const c = coordinator({
+      phase: "terminal_failure",
+      failureCode: "runner_revision_mismatch",
+      failureDetail: {},
+    });
+    expect(projectExecution(parent, c, [], undefined, now, undefined, false, undefined, false, undefined, undefined, false, "retry-run"))
+      .toMatchObject({
+        phase: "completed",
+        label: "Continued in another run",
+        successorRunId: "retry-run",
+        recoveryOwner: null,
+      });
+    // Without any successor (e.g. retries exhausted), recovery_needed remains visible.
+    expect(projectExecution(parent, c, [], undefined, now)).toMatchObject({
+      phase: "recovery_needed",
+      recoveryOwner: "board",
+    });
+  });
+});
+
+const support = await getEmbeddedPostgresTestSupport();
+(support.supported ? describe : describe.skip)("runner_revision_wait parent execution projection", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("runner-revision-projection-");
+    db = createDb(database.connectionString);
+  }, 60_000);
+
+  afterAll(async () => {
+    await database?.cleanup();
+  });
+
+  it("does not project recovery_needed on a runner_revision_mismatch parent once a runner_revision_wait child exists", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const parentId = randomUUID();
+    const childId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Revision wait projection", issuePrefix: `R${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Runner agent", adapterType: "paperclip_runner" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Runner mismatch retry", assigneeAgentId: agentId, status: "in_progress" });
+    await db.insert(heartbeatRuns).values({
+      id: parentId,
+      companyId,
+      agentId,
+      nativeIssueId: issueId,
+      runtimeMode: "native",
+      status: "failed",
+      errorCode: "runner_revision_mismatch",
+      startedAt: now,
+      finishedAt: now,
+    });
+    await db.insert(nativeRunFinalizations).values({
+      runId: parentId,
+      companyId,
+      issueId,
+      phase: "terminal_failure",
+      failureCode: "runner_revision_mismatch",
+      failureDetail: {},
+    });
+    await db.insert(heartbeatRuns).values({
+      id: childId,
+      companyId,
+      agentId,
+      nativeIssueId: issueId,
+      runtimeMode: "native",
+      status: "scheduled_retry",
+      retryOfRunId: parentId,
+      scheduledRetryReason: "runner_revision_wait",
+      scheduledRetryAttempt: 1,
+    });
+
+    const scheduledProjections = await executionProjectionsForRuns(db, companyId, [parentId], now);
+    expect(scheduledProjections.get(parentId)).toMatchObject({
+      phase: "completed",
+      label: "Continued in another run",
+      successorRunId: childId,
+      recoveryOwner: null,
+    });
+
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: now }).where(eq(heartbeatRuns.id, childId));
+    const succeededProjections = await executionProjectionsForRuns(db, companyId, [parentId], now);
+    expect(succeededProjections.get(parentId)).toMatchObject({
+      phase: "completed",
+      label: "Continued in another run",
+      successorRunId: childId,
+      recoveryOwner: null,
+    });
   });
 });

@@ -156,6 +156,35 @@ type RunState = ReturnType<typeof createHeartbeatRunState>;
 type IssueContext = Awaited<ReturnType<ReturnType<typeof createHeartbeatRunPreparation>["getIssueExecutionContext"]>> | null;
 type TaskSession = Awaited<ReturnType<RunState["getTaskSession"]>> | null;
 
+function classifyPreExecutionNativePlatformErrorCode(
+  error: unknown,
+  depth = 0,
+): "runner_remote_process_identity_unavailable" | "native_log_source_coverage_unproven" | "runner_harness_state_mismatch" | null {
+  if (!error || depth > 5) return null;
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  if (/\brunner_remote_process_identity_unavailable\b/.test(message)) {
+    return "runner_remote_process_identity_unavailable";
+  }
+  if (/\bnative_log_source_coverage_unproven\b/.test(message)) {
+    return "native_log_source_coverage_unproven";
+  }
+  if (/\brunner_state_identity_mismatch:\s*prior_attach_failed\b/.test(message)) {
+    return "runner_harness_state_mismatch";
+  }
+  if (typeof error === "object") {
+    const value = error as Record<string, unknown>;
+    const nested = classifyPreExecutionNativePlatformErrorCode(value.cause, depth + 1);
+    if (nested) return nested;
+    if (Array.isArray(value.errors)) {
+      for (const item of value.errors.slice(0, 3)) {
+        const branch = classifyPreExecutionNativePlatformErrorCode(item, depth + 1);
+        if (branch) return branch;
+      }
+    }
+  }
+  return null;
+}
+
 /** Completion persists terminal outcomes; the executor retains dispatch and cleanup ownership. */
 export interface HeartbeatRunCompletionDependencies extends Pick<RunState,
   "getRun" | "getAgent" | "resolveNormalizedUsageForSession" | "clearTaskSessions" | "upsertTaskSession">,
@@ -1758,6 +1787,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         : null;
     const portableTaskOwnershipUnverified =
       run.runtimeMode === "native" && nativeTerminalFailureCode === null && hasPortableTaskOwnershipUnverifiedError(err);
+    const preExecutionNativePlatformCode =
+      run.runtimeMode === "native" && nativeTerminalFailureCode === null
+        ? classifyPreExecutionNativePlatformErrorCode(err)
+        : null;
     const failureErrorCode =
       nonRetryablePreflightCode ??
       (workspaceValidationFailure ? resolveWorkspaceValidationErrorCode(workspaceValidationFailure) : null) ??
@@ -1775,6 +1808,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (portableTaskOwnershipUnverified ? PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX : null) ??
       (stagedAttachmentRefusal ? "runner_harness_state_mismatch" : null) ??
       attachmentStagingRefusal ??
+      preExecutionNativePlatformCode ??
       "adapter_failed";
     // Only a `storage_unavailable` run gets a storage wait. Under any other code
     // (for example a native recovery hold that keeps the files without
@@ -2024,6 +2058,32 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             })
             : null;
         runnerRevisionWaitOutcome = runnerRevisionWait?.outcome;
+        if (
+          livenessRun.runtimeMode === "native" &&
+          runnerRevisionWait?.outcome === "scheduled" &&
+          "run" in runnerRevisionWait &&
+          runnerRevisionWait.run?.id &&
+          runnerRevisionWait.run.id !== livenessRun.id
+        ) {
+          await db
+            .update(nativeRunFinalizations)
+            .set({
+              failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ successorRunId: runnerRevisionWait.run.id })}::jsonb`,
+              updatedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(nativeRunFinalizations.companyId, livenessRun.companyId),
+                eq(nativeRunFinalizations.runId, livenessRun.id),
+                eq(nativeRunFinalizations.phase, "terminal_failure"),
+                eq(nativeRunFinalizations.failureCode, RUNNER_REVISION_MISMATCH_CODE),
+                isNull(nativeRunFinalizations.resultId),
+              ),
+            )
+            .catch((updateError: unknown) => {
+              logger.warn({ err: updateError, runId: livenessRun.id }, "failed to record runner_revision_wait successorRunId on native coordinator");
+            });
+        }
         reportRunnerRevisionDecision(runnerRevisionWait?.outcome === "scheduled" ? "scheduled" : "not_scheduled");
         const workspaceStorageWait = storageWait !== null || runnerRevisionWait !== null ? null
           : livenessRun.errorCode !== null && WORKSPACE_STORAGE_RETRY_CODES.has(livenessRun.errorCode)
