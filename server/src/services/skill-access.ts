@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { RequestHandler } from 'express';
 import { and, eq, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
-import { activityLog, companySkills, companySkillSources, heartbeatRuns, projectSkillSources, projects, type Db } from '@paperclipai/db';
+import { activityLog, companyMemberships, companySkills, companySkillSources, heartbeatRuns, instanceUserRoles, projectAccessMembers, projectSkillSources, projects, type Db } from '@paperclipai/db';
 import { isUuidLike, type CompanySkill } from '@paperclipai/shared';
 import { inUuidArray, textAsUuid } from '../database-id-filter.js';
 import { authorizationService, projectReadSqlCondition, type AuthorizationActor } from './authorization.js';
@@ -167,7 +167,13 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
     return pending;
   }
   async function loadRunAuthorizedSkillIds(companyId: string): Promise<string[]> {
-    if (actor?.type !== 'agent' || !actor.agentId || !actor.runId || !isUuidLike(actor.runId)) {
+    if (
+      actor?.type !== 'agent' ||
+      actor.source !== 'agent_jwt' ||
+      !actor.agentId ||
+      !actor.runId ||
+      !isUuidLike(actor.runId)
+    ) {
       return [];
     }
     const [row] = await db
@@ -179,6 +185,7 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
         eq(heartbeatRuns.id, actor.runId),
         eq(heartbeatRuns.companyId, companyId),
         eq(heartbeatRuns.agentId, actor.agentId),
+        inArray(heartbeatRuns.status, ['queued', 'running']),
       ))
       .limit(1);
     if (!Array.isArray(row?.skillIds)) return [];
@@ -187,7 +194,13 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
     )];
   }
   async function runAuthorizedSkillIds(companyId: string): Promise<string[]> {
-    if (actor?.type !== 'agent' || !actor.agentId || !actor.runId || !isUuidLike(actor.runId)) {
+    if (
+      actor?.type !== 'agent' ||
+      actor.source !== 'agent_jwt' ||
+      !actor.agentId ||
+      !actor.runId ||
+      !isUuidLike(actor.runId)
+    ) {
       return [];
     }
     const store = contexts.getStore();
@@ -261,7 +274,134 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
     }
     return clauses.length ? and(...clauses)! : sql<boolean>`true`;
   }
-  return { canReadCompany, condition, projectIds, visibleSourceIds, assertSkill, assertSource, activityCondition };
+  /**
+   * Batch-verifies which of `invokingUserIdsBySkillId`'s skill IDs are readable by at least
+   * one active human invoker in `companyId`, reusing this service's source-binding rules.
+   */
+  async function filterUserReadableSkillIds(
+    companyId: string,
+    invokingUserIdsBySkillId: Map<string, Set<string>>,
+  ): Promise<string[]> {
+    const skillIds = [...invokingUserIdsBySkillId.keys()].filter(isUuidLike);
+    if (skillIds.length === 0) return [];
+    const candidateUserIds = [
+      ...new Set(skillIds.flatMap(skillId => [...(invokingUserIdsBySkillId.get(skillId) ?? [])])),
+    ];
+    if (candidateUserIds.length === 0) return [];
+
+    const allowLocalBoard = process.env.PAPERCLIP_DEPLOYMENT_MODE !== 'authenticated';
+    const nonLocalCandidates = candidateUserIds.filter(id => id !== 'local-board');
+    const [activeMemberships, adminRows] = nonLocalCandidates.length > 0
+      ? await Promise.all([
+          db.select({ principalId: companyMemberships.principalId })
+            .from(companyMemberships)
+            .where(and(
+              eq(companyMemberships.companyId, companyId),
+              eq(companyMemberships.principalType, 'user'),
+              eq(companyMemberships.status, 'active'),
+              sql`${companyMemberships.principalId} = any(${sql.param(nonLocalCandidates)}::text[])`,
+            )),
+          db.select({ userId: instanceUserRoles.userId })
+            .from(instanceUserRoles)
+            .where(and(
+              eq(instanceUserRoles.role, 'instance_admin'),
+              sql`${instanceUserRoles.userId} = any(${sql.param(nonLocalCandidates)}::text[])`,
+            )),
+        ])
+      : [[], []];
+
+    const verifiedUserIds = new Set(activeMemberships.map(row => row.principalId));
+    if (allowLocalBoard && candidateUserIds.includes('local-board')) {
+      verifiedUserIds.add('local-board');
+    }
+    if (verifiedUserIds.size === 0) return [];
+    const instanceAdminIds = new Set(adminRows.map(row => row.userId));
+
+    const skillRows = await db
+      .select({
+        id: companySkills.id,
+        accessSourceId: companySkills.accessSourceId,
+        accessScope: companySkillSources.accessScope,
+      })
+      .from(companySkills)
+      .leftJoin(
+        companySkillSources,
+        and(eq(companySkillSources.id, companySkills.accessSourceId), eq(companySkillSources.companyId, companyId)),
+      )
+      .where(and(eq(companySkills.companyId, companyId), inUuidArray(companySkills.id, skillIds)));
+
+    const projectScopedSourceIds = [
+      ...new Set(skillRows.filter(row => row.accessSourceId && row.accessScope === 'projects').map(row => row.accessSourceId!)),
+    ];
+    const bindings = projectScopedSourceIds.length > 0
+      ? await db
+          .select({
+            sourceId: projectSkillSources.sourceId,
+            projectId: projectSkillSources.projectId,
+            visibility: projects.visibility,
+          })
+          .from(projectSkillSources)
+          .innerJoin(projects, and(eq(projects.id, projectSkillSources.projectId), eq(projects.companyId, companyId)))
+          .where(and(sourceBindingRule(companyId), inUuidArray(projectSkillSources.sourceId, projectScopedSourceIds)))
+      : [];
+
+    const privateProjectIds = [
+      ...new Set(bindings.filter(binding => binding.visibility !== 'open').map(binding => binding.projectId)),
+    ];
+    const nonLocalVerified = [...verifiedUserIds].filter(id => id !== 'local-board' && !instanceAdminIds.has(id));
+    const memberRows = privateProjectIds.length > 0 && nonLocalVerified.length > 0
+      ? await db
+          .select({ projectId: projectAccessMembers.projectId, subjectId: projectAccessMembers.subjectId })
+          .from(projectAccessMembers)
+          .where(and(
+            eq(projectAccessMembers.companyId, companyId),
+            eq(projectAccessMembers.subjectType, 'user'),
+            sql`${projectAccessMembers.subjectId} = any(${sql.param(nonLocalVerified)}::text[])`,
+            inUuidArray(projectAccessMembers.projectId, privateProjectIds),
+          ))
+      : [];
+
+    const membersByProjectId = new Map<string, Set<string>>();
+    for (const row of memberRows) {
+      let set = membersByProjectId.get(row.projectId);
+      if (!set) {
+        set = new Set<string>();
+        membersByProjectId.set(row.projectId, set);
+      }
+      set.add(row.subjectId);
+    }
+    const bindingsBySourceId = new Map<string, typeof bindings>();
+    for (const binding of bindings) {
+      if (!binding.sourceId) continue;
+      let list = bindingsBySourceId.get(binding.sourceId);
+      if (!list) {
+        list = [];
+        bindingsBySourceId.set(binding.sourceId, list);
+      }
+      list.push(binding);
+    }
+
+    const authorized: string[] = [];
+    for (const row of skillRows) {
+      const invokers = [...(invokingUserIdsBySkillId.get(row.id) ?? [])].filter(id => verifiedUserIds.has(id));
+      if (invokers.length === 0) continue;
+      if (!row.accessSourceId || row.accessScope === 'company') {
+        authorized.push(row.id);
+        continue;
+      }
+      if (row.accessScope !== 'projects') continue;
+      const sourceBindings = bindingsBySourceId.get(row.accessSourceId) ?? [];
+      const readableByInvoker = invokers.some(userId => {
+        if (userId === 'local-board' || instanceAdminIds.has(userId)) return sourceBindings.length > 0;
+        return sourceBindings.some(
+          binding => binding.visibility === 'open' || (membersByProjectId.get(binding.projectId)?.has(userId) ?? false),
+        );
+      });
+      if (readableByInvoker) authorized.push(row.id);
+    }
+    return authorized;
+  }
+  return { canReadCompany, condition, projectIds, visibleSourceIds, runAuthorizedSkillIds, filterUserReadableSkillIds, assertSkill, assertSource, activityCondition };
 }
 
 /** Independent editable forks retain the originating project set at creation.

@@ -585,6 +585,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
   if (githubIdentity.status === "rejected") throw githubIdentity.reason;
   const { skillKeys: runScopedMentionedSkillKeys, userAuthorizedSkillIds } = mentionedSkills.value;
   if (userAuthorizedSkillIds.length > 0) {
+    context.userAuthorizedSkillIds = userAuthorizedSkillIds;
     await db
       .update(heartbeatRuns)
       .set({

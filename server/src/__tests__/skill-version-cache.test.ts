@@ -6,9 +6,14 @@ import os from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, heartbeatRuns, heartbeatRunEvents, issues, issueRecoveryActions, nativeRunFinalizations, environmentLeases, companies, companySkills, companySkillVersions, companySkillRepositorySnapshots, createDb } from "@paperclipai/db";
+import { agents, authUsers, companyMemberships, companySkillSourceEntries, companySkillSources, heartbeatRuns, heartbeatRunEvents, issueComments, issues, issueRecoveryActions, nativeRunFinalizations, environmentLeases, companies, companySkills, companySkillVersions, companySkillRepositorySnapshots, createDb, projectAccessMembers, projectSkillSources, projects } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { companySkillService } from "../services/company-skills.js";
+import { skillAccessService, withSkillActor } from "../services/skill-access.js";
+import { skillSourceService, type SkillSourceContext } from "../services/skill-sources.js";
+import { resolveRunScopedMentionedSkills } from "../services/heartbeat/run-preparation.js";
+import { readInstalledSkills } from "../modules/skills/index.js";
+import type { AuthorizationActor } from "../services/authorization.js";
 import { installSkillVersion } from "../services/native-runtime/runtime-context.js";
 import { repositorySkillWrapper } from "../services/skill-repository-package.js";
 import { protectedVersions } from "../services/skill-version-pins.js";
@@ -562,5 +567,232 @@ describePostgres("immutable skill version cache", () => {
       expect(statements.filter(query => /advisory|idle_in_transaction_session_timeout|^begin/i.test(query))).toEqual([]);
       expect(await fs.readFile(path.join(entry.source, "SKILL.md"), "utf8")).toContain("Saved revision 1");
     } finally { db.$client.options.debug = debug; }
+  });
+
+  it("allows board users to toggle skill source accessScope between company and projects and backfills accessSourceId", async () => {
+    const [company] = await db.insert(companies).values({ name: "Scope Toggle Co", issuePrefix: `SC${randomUUID().slice(0, 4).toUpperCase()}` }).returning();
+    const companyId = company!.id;
+    const [skillProject] = await db.insert(projects).values({ companyId, name: "Skill Project", visibility: "open" }).returning();
+    const [agentProject] = await db.insert(projects).values({ companyId, name: "Agent Project", visibility: "open" }).returning();
+    const sourceId = randomUUID();
+    await db.insert(companySkillSources).values({
+      id: sourceId,
+      companyId,
+      repositoryUrl: "https://github.com/acme/skills",
+      fullName: "acme/skills",
+      trackingRef: "main",
+      accessScope: "projects",
+      enabled: true,
+      automaticUpdates: false,
+    });
+    await db.insert(projectSkillSources).values({
+      companyId,
+      projectId: skillProject!.id,
+      sourceId,
+      repositoryUrl: "https://github.com/acme/skills",
+      trackingRef: "main",
+      active: true,
+      status: "ready",
+    });
+    const skillId = randomUUID();
+    await db.insert(companySkills).values({
+      id: skillId,
+      companyId,
+      key: `github/acme/skills/shared-${skillId.slice(0, 6)}`,
+      slug: `shared-${skillId.slice(0, 6)}`,
+      name: "Shared Principle",
+      markdown: "# Shared Principle",
+      sourceType: "github",
+      accessSourceId: null,
+    });
+    await db.insert(companySkillSourceEntries).values({
+      companyId,
+      sourceId,
+      path: "shared/SKILL.md",
+      name: "Shared Principle",
+      skillId,
+      selection: "selected",
+      present: true,
+    });
+    const [lowTrustAgent] = await db.insert(agents).values({
+      companyId,
+      name: "Low-trust reader",
+      adapterType: "codex_local",
+      status: "idle",
+      permissions: {
+        trustPreset: "low_trust_review",
+        authorizationPolicy: {
+          trustPreset: "low_trust_review",
+          trustBoundary: { mode: "low_trust_review", companyId, projectIds: [agentProject!.id] },
+        },
+      },
+    }).returning();
+    const lowTrustActor: AuthorizationActor = { type: "agent", source: "agent_jwt", agentId: lowTrustAgent!.id, companyId };
+    const ctx: SkillSourceContext = {
+      actor: { type: "user", userId: "board-user" },
+      setup: { userId: "board-user", localTrusted: true },
+      authorize: async () => {},
+      audit: async () => {},
+      read: () => { throw new Error("unexpected GitHub read"); },
+    };
+    const svc = skillSourceService(db);
+    const skills = companySkillService(db);
+
+    // Agents cannot change accessScope.
+    await expect(
+      svc.settings(companyId, sourceId, { revision: 0, accessScope: "company" }, { ...ctx, actor: { type: "agent", agentId: lowTrustAgent!.id } }),
+    ).rejects.toThrow(/Only a board user/);
+
+    // Switch projects -> company.
+    const asCompany = await svc.settings(companyId, sourceId, { revision: 0, accessScope: "company" }, ctx);
+    expect(asCompany.accessScope).toBe("company");
+    await withSkillActor(lowTrustActor, async () => {
+      expect((await skills.getById(companyId, skillId))?.id).toBe(skillId);
+    });
+
+    // Switch company -> projects backfills accessSourceId so previously company-scoped skills are restricted too.
+    const asProjects = await svc.settings(companyId, sourceId, { revision: asCompany.revision, accessScope: "projects" }, ctx);
+    expect(asProjects.accessScope).toBe("projects");
+    const [storedSkill] = await db.select({ accessSourceId: companySkills.accessSourceId }).from(companySkills).where(eq(companySkills.id, skillId));
+    expect(storedSkill?.accessSourceId).toBe(sourceId);
+    await withSkillActor(lowTrustActor, async () => {
+      expect(await skills.getById(companyId, skillId)).toBeNull();
+    });
+  });
+
+  it("grants active low-trust agent runs access to user-invoked skills across runtime selection and HTTP reads without leaking edits or finished runs", async () => {
+    const [company] = await db.insert(companies).values({ name: "User Invoked Co", issuePrefix: `UI${randomUUID().slice(0, 4).toUpperCase()}` }).returning();
+    const companyId = company!.id;
+    const [privateProject] = await db.insert(projects).values({ companyId, name: "Private Skills", visibility: "private" }).returning();
+    const [agentProject] = await db.insert(projects).values({ companyId, name: "Agent Scope", visibility: "open" }).returning();
+    const sourceId = randomUUID();
+    await db.insert(companySkillSources).values({
+      id: sourceId,
+      companyId,
+      repositoryUrl: "https://github.com/acme/private-skills",
+      fullName: "acme/private-skills",
+      trackingRef: "main",
+      accessScope: "projects",
+      enabled: true,
+      automaticUpdates: false,
+    });
+    await db.insert(projectSkillSources).values({
+      companyId,
+      projectId: privateProject!.id,
+      sourceId,
+      repositoryUrl: "https://github.com/acme/private-skills",
+      trackingRef: "main",
+      active: true,
+      status: "ready",
+    });
+    const invokedSkillId = randomUUID();
+    const siblingSkillId = randomUUID();
+    const invokedKey = `github/acme/private/invoked-${invokedSkillId.slice(0, 6)}`;
+    const siblingKey = `github/acme/private/sibling-${siblingSkillId.slice(0, 6)}`;
+    await db.insert(companySkills).values([
+      { id: invokedSkillId, companyId, key: invokedKey, slug: `invoked-${invokedSkillId.slice(0, 6)}`, name: "Invoked Skill", markdown: "# Invoked", sourceType: "github", accessSourceId: sourceId },
+      { id: siblingSkillId, companyId, key: siblingKey, slug: `sibling-${siblingSkillId.slice(0, 6)}`, name: "Sibling Skill", markdown: "# Sibling", sourceType: "github", accessSourceId: sourceId },
+    ]);
+
+    const authorizedUserId = randomUUID();
+    const unauthorizedUserId = randomUUID();
+    await db.insert(authUsers).values([
+      { id: authorizedUserId, name: "Authorized User", email: `${authorizedUserId}@example.test`, createdAt: new Date(), updatedAt: new Date() },
+      { id: unauthorizedUserId, name: "Unauthorized User", email: `${unauthorizedUserId}@example.test`, createdAt: new Date(), updatedAt: new Date() },
+    ]);
+    await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: authorizedUserId, membershipRole: "member", status: "active" },
+      { companyId, principalType: "user", principalId: unauthorizedUserId, membershipRole: "member", status: "active" },
+    ]);
+    await db.insert(projectAccessMembers).values({ companyId, projectId: privateProject!.id, subjectType: "user", subjectId: authorizedUserId });
+
+    const [lowTrustAgent] = await db.insert(agents).values({
+      companyId,
+      name: "Low-trust invoked agent",
+      adapterType: "codex_local",
+      status: "idle",
+      permissions: {
+        trustPreset: "low_trust_review",
+        authorizationPolicy: {
+          trustPreset: "low_trust_review",
+          trustBoundary: { mode: "low_trust_review", companyId, projectIds: [agentProject!.id] },
+        },
+      },
+    }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: lowTrustAgent!.id,
+      status: "running",
+      invocationSource: "assignment",
+    }).returning();
+    const activeJwtActor: AuthorizationActor = { type: "agent", source: "agent_jwt", agentId: lowTrustAgent!.id, runId: run!.id, companyId };
+
+    // 1. Mutable issue description does NOT borrow createdByUserId's private-skill access.
+    const [editedDescIssue] = await db.insert(issues).values({
+      companyId,
+      projectId: agentProject!.id,
+      title: "Mutable description",
+      description: `Injected [invoked](skill://${invokedSkillId})`,
+      status: "todo",
+      assigneeAgentId: lowTrustAgent!.id,
+      createdByUserId: authorizedUserId,
+    }).returning();
+    await expect(resolveRunScopedMentionedSkills({ db, companyId, issueId: editedDescIssue!.id, actor: activeJwtActor })).rejects.toThrow(/referenced skill is unavailable/);
+
+    // 2. Agent comment and unauthorized-user comment are rejected.
+    const [unauthIssue] = await db.insert(issues).values({
+      companyId,
+      projectId: agentProject!.id,
+      title: "Unauthorized mention",
+      status: "todo",
+      assigneeAgentId: lowTrustAgent!.id,
+      createdByUserId: unauthorizedUserId,
+    }).returning();
+    await db.insert(issueComments).values([
+      { companyId, issueId: unauthIssue!.id, authorType: "agent", authorAgentId: lowTrustAgent!.id, body: `Use [invoked](skill://${invokedSkillId})` },
+      { companyId, issueId: unauthIssue!.id, authorType: "user", authorUserId: unauthorizedUserId, body: `Use [invoked](skill://${invokedSkillId})` },
+    ]);
+    await expect(resolveRunScopedMentionedSkills({ db, companyId, issueId: unauthIssue!.id, actor: activeJwtActor })).rejects.toThrow(/referenced skill is unavailable/);
+
+    // 3. Immutable comment from authorized user grants run-scoped access across runtime selection and HTTP reads.
+    const [authIssue] = await db.insert(issues).values({
+      companyId,
+      projectId: agentProject!.id,
+      title: "Authorized mention",
+      status: "todo",
+      assigneeAgentId: lowTrustAgent!.id,
+      createdByUserId: authorizedUserId,
+    }).returning();
+    await db.insert(issueComments).values({
+      companyId,
+      issueId: authIssue!.id,
+      authorType: "user",
+      authorUserId: authorizedUserId,
+      body: `Please use [invoked](skill://${invokedSkillId}).`,
+    });
+    const resolved = await resolveRunScopedMentionedSkills({ db, companyId, issueId: authIssue!.id, actor: activeJwtActor });
+    expect(resolved).toEqual({ skillKeys: [invokedKey], userAuthorizedSkillIds: [invokedSkillId] });
+
+    await db.update(heartbeatRuns).set({ contextSnapshot: { userAuthorizedSkillIds: resolved.userAuthorizedSkillIds } }).where(eq(heartbeatRuns.id, run!.id));
+
+    // Active agent_jwt run can read the invoked skill via getById AND readInstalledSkills, but not the sibling.
+    await withSkillActor(activeJwtActor, async () => {
+      expect((await companySkillService(db).getById(companyId, invokedSkillId))?.id).toBe(invokedSkillId);
+      expect(await companySkillService(db).getById(companyId, siblingSkillId)).toBeNull();
+      const installed = await readInstalledSkills(db, skillAccessService(db, activeJwtActor), companyId, { keys: new Set([invokedKey, siblingKey]) });
+      expect(installed.map(row => row.skill.id)).toEqual([invokedSkillId]);
+    });
+
+    // agent_key spoofing x-paperclip-run-id cannot use the run's grant.
+    const agentKeyActor: AuthorizationActor = { type: "agent", source: "agent_key", agentId: lowTrustAgent!.id, runId: run!.id, companyId };
+    await withSkillActor(agentKeyActor, async () => {
+      expect(await companySkillService(db).getById(companyId, invokedSkillId)).toBeNull();
+    });
+
+    // Finished run revokes the grant immediately.
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run!.id));
+    await withSkillActor(activeJwtActor, async () => {
+      expect(await companySkillService(db).getById(companyId, invokedSkillId)).toBeNull();
+    });
   });
 });

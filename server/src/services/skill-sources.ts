@@ -9,7 +9,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { skillSourceRetryAt } from './skill-source-retry.js';
 import path from 'node:path';
 import { folderService } from './folders.js';
-import { and, eq, isNull, lt, or, sql } from 'drizzle-orm';
+import { and, eq, isNotNull, isNull, lt, or, sql } from 'drizzle-orm';
 import { companySkillSources as sources, companySkillSourceEntries as entries, companySkills, companySkillRepositorySnapshots, projectSkillSources, projects, type Db, type SkillPackageRestoreRecipe, authUsers } from '@paperclipai/db';
 import type { CompanySkill, SkillSource, SkillSourceCreateRequest, SkillSourceDiscoveryRequest, SkillSourceSelectionRequest, SkillSourceRefreshResult, SkillSourcePreviewRequest, SkillSourceSettingsRequest, SkillSourceDisconnectRequest, SkillSourceDisconnectResult, SkillSourceBranchesQuery } from '@paperclipai/shared';
 import { normalizeAgentUrlKey } from '@paperclipai/shared';
@@ -17,6 +17,7 @@ import { conflict, forbidden, notFound, unprocessable } from '../errors.js';
 import { skillPublisher } from '../modules/skills/index.js';
 import { companySkillService, parseSkillImportSourceInput, toCompanySkill } from './company-skills.js';
 import { scanGitHubSkillsWithPackageFallback as scanGitHubSkills, previewGitHubSkillFile, type GitHubRead, type ScannedSkillSource, type SkillScanOptions } from './github-skill-source.js';
+import { inUuidArray } from '../database-id-filter.js';
 import { skillAccessService } from './skill-access.js';
 import { skillSnapshotHash } from './skill-snapshot.js';
 import { retryDeadlockVictim } from './transient-lock-contention.js';
@@ -468,6 +469,15 @@ export function skillSourceService(db: Db) {
         revision: sql`${sources.revision} + 1`, nextSyncAt: new Date(),
       }).where(and(scope(companyId, id), eq(sources.revision, input.revision), or(isNull(sources.leaseToken), lt(sources.leaseExpiresAt, new Date())))).returning();
       if (!updated) throw conflict('This source is refreshing or changed. Reload before saving.', { code: 'skill_source_settings_changed' });
+      if (input.accessScope === 'projects' && source.accessScope !== 'projects') {
+        const linkedEntries = await tx.select({ skillId: entries.skillId }).from(entries)
+          .where(and(eq(entries.companyId, companyId), eq(entries.sourceId, id), isNotNull(entries.skillId)));
+        const linkedSkillIds = [...new Set(linkedEntries.map(entry => entry.skillId!).filter(Boolean))];
+        if (linkedSkillIds.length > 0) {
+          await tx.update(companySkills).set({ accessSourceId: id })
+            .where(and(eq(companySkills.companyId, companyId), inUuidArray(companySkills.id, linkedSkillIds)));
+        }
+      }
       await context.audit(tx, id, 'company.skill_source_settings_updated', { automaticUpdates: updated.automaticUpdates, importNewSkills: updated.importNewSkills, connectionChanged: input.connectionId !== undefined,
         ...(input.accessScope !== undefined ? { previousAccessScope: source.accessScope, accessScope: updated.accessScope } : {}),
         ...(input.trackingRef !== undefined ? { previousRef: source.trackingRef, trackingRef: updated.trackingRef } : {}) });
