@@ -127,11 +127,11 @@ describe("GitHub App bot E2E commit -> push -> Draft PR flow", () => {
 
       // 3. Push to low-trust/* branch on the bare remote & open a Draft PR using the minted bot token
       const branchName = buildLowTrustProposalBranchName("fix-null-guard", "a1b2c3d4");
-      const prBody = buildLowTrustPullRequestBody("Fixes null guard reported via Plain support.", {
-        issueIdentifier: "PAP-12588",
-        issueId: "eec08359-b4c9-41e1-bc02-354cf726f224",
-        agentName: "Plain Support",
-        agentId: "466292be-86ce-4146-b4d1-f3fcab0d747a",
+      const prBody = buildLowTrustPullRequestBody("Fixes null guard reported by a user.", {
+        issueIdentifier: "TEST-1",
+        issueId: "00000000-0000-4000-8000-000000000001",
+        agentName: "Support Bot",
+        agentId: "00000000-0000-4000-8000-000000000002",
         branchName,
         baseBranch: "master",
         changedFiles: validation.summary.changedFiles,

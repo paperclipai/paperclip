@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { getConnectableAppDefinition, type ToolCredentialSecretRef } from "@paperclipai/shared";
 import { githubAppJwt } from "../../chat-github-client.js";
 
@@ -211,10 +212,14 @@ export function createGitHubAppCredentialMinter(
 
   return {
     async mintInstallationToken(input) {
+      const normalizedKey = normalizeGitHubAppPrivateKey(input.privateKey);
+      const keyFingerprint = createHash("sha256").update(normalizedKey).digest("hex").slice(0, 16);
       const parsedRepo = parseRepoFullName(input.repoFullName);
-      const effectiveCacheKey = `${input.cacheKey}:${input.installationId ?? "auto"}:${parsedRepo ? `${parsedRepo.owner}/${parsedRepo.repo}`.toLowerCase() : "*"}`;
+      const effectiveCacheKey = `${input.cacheKey}:${input.appId}:${keyFingerprint}:${input.installationId ?? "auto"}:${parsedRepo ? `${parsedRepo.owner}/${parsedRepo.repo}`.toLowerCase() : "*"}`;
       const currentMs = now();
-      if (!input.forceRefresh) {
+      if (input.forceRefresh) {
+        cache.delete(effectiveCacheKey);
+      } else {
         const cached = cache.get(effectiveCacheKey);
         if (cached && cached.expiresAtMs - TOKEN_REFRESH_BUFFER_MS > currentMs) {
           return {
@@ -225,7 +230,6 @@ export function createGitHubAppCredentialMinter(
         }
       }
 
-      const normalizedKey = normalizeGitHubAppPrivateKey(input.privateKey);
       let jwt: string;
       try {
         jwt = githubAppJwt(input.appId, normalizedKey, new Date(currentMs));

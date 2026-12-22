@@ -14,6 +14,12 @@ const { privateKey: TEST_PEM } = generateKeyPairSync("rsa", {
   publicKeyEncoding: { type: "spki", format: "pem" },
 });
 
+const { privateKey: TEST_PEM_ROTATED } = generateKeyPairSync("rsa", {
+  modulusLength: 2048,
+  privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  publicKeyEncoding: { type: "spki", format: "pem" },
+});
+
 function connection(overrides: Partial<{
   id: string;
   companyId: string;
@@ -186,5 +192,71 @@ describe("GitHub App bot credential minter", () => {
     expect(auth.token).toBe("ghs_bot_header_token");
     expect(auth.headers).toEqual({ Authorization: "Bearer ghs_bot_header_token" });
     expect(auth.installationId).toBe("999");
+  });
+
+  it("invalidates cached tokens immediately when appId or privateKey changes and evicts on failed forceRefresh", async () => {
+    let tokenSeq = 0;
+    let shouldFail = false;
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      if (shouldFail) {
+        return jsonResponse(401, { message: "Bad credentials" });
+      }
+      if (String(url) === "https://api.github.com/app/installations/999/access_tokens") {
+        tokenSeq += 1;
+        return jsonResponse(201, {
+          token: `ghs_rotated_${tokenSeq}`,
+          expires_at: "2099-01-01T00:00:00.000Z",
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    const minter = createGitHubAppCredentialMinter({ fetchImpl: fetchMock as unknown as typeof fetch });
+
+    const first = await minter.mintInstallationToken({
+      cacheKey: "c1:conn1:g1",
+      appId: "111",
+      privateKey: TEST_PEM,
+      installationId: "999",
+    });
+    expect(first.token).toBe("ghs_rotated_1");
+
+    // Different appId on the same cacheKey must not reuse the old bot's token
+    const newApp = await minter.mintInstallationToken({
+      cacheKey: "c1:conn1:g1",
+      appId: "222",
+      privateKey: TEST_PEM,
+      installationId: "999",
+    });
+    expect(newApp.token).toBe("ghs_rotated_2");
+
+    // Rotated private key on the same cacheKey + appId must not reuse the old token
+    const rotatedKey = await minter.mintInstallationToken({
+      cacheKey: "c1:conn1:g1",
+      appId: "222",
+      privateKey: TEST_PEM_ROTATED,
+      installationId: "999",
+    });
+    expect(rotatedKey.token).toBe("ghs_rotated_3");
+
+    // A failed forceRefresh must evict the previously cached entry so subsequent calls don't serve stale tokens
+    shouldFail = true;
+    await expect(
+      minter.mintInstallationToken({
+        cacheKey: "c1:conn1:g1",
+        appId: "222",
+        privateKey: TEST_PEM_ROTATED,
+        installationId: "999",
+        forceRefresh: true,
+      }),
+    ).rejects.toMatchObject({ code: "github_app_token_denied", status: 403 });
+
+    shouldFail = false;
+    const afterFailure = await minter.mintInstallationToken({
+      cacheKey: "c1:conn1:g1",
+      appId: "222",
+      privateKey: TEST_PEM_ROTATED,
+      installationId: "999",
+    });
+    expect(afterFailure.token).toBe("ghs_rotated_4");
   });
 });

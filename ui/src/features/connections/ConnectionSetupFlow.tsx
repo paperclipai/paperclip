@@ -3112,7 +3112,7 @@ function StandardConnectionSetupFlow({
             backToGallery();
           }
         }}
-        onSubmit={connectApp}
+        onSubmit={() => connectApp()}
       />
     ) : undefined;
   const customCredentialStep = awsRoleStep ?? githubAppStep ?? (entry ? renderCredentialStep?.({ app: entry, name: galleryName || entry.name, grantKind: effectiveGrantKind, agentIds: [...installAgentIds], allAgents: installChoice === "all", onBack: () => backToGallery() }) : undefined);
@@ -3231,45 +3231,13 @@ function StandardConnectionSetupFlow({
               ? `${entry.name} sign-in through Paperclip Cloud isn’t set up on this instance. Ask your instance administrator to finish the Paperclip Cloud settings.`
               : `This instance is connected to Paperclip, but ${entry.name} sign-in is not currently available. Try again shortly or contact your instance administrator.`}
           </p>
-          {fallbackNonManagedMethods.length > 0 ? (
-            <Collapsible
-              open={connectorEnrollmentAdvancedOpen}
-              onOpenChange={setConnectorEnrollmentAdvancedOpen}
-              className="mt-4"
-            >
-              <CollapsibleTrigger asChild>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="-ml-2 h-auto px-2 py-1 text-xs text-muted-foreground hover:text-foreground"
-                >
-                  <ChevronRight className={`mr-1 h-3.5 w-3.5 transition-transform ${connectorEnrollmentAdvancedOpen ? "rotate-90" : ""}`} />
-                  Advanced
-                </Button>
-              </CollapsibleTrigger>
-              <CollapsibleContent className="mt-2.5 grid gap-2">
-                {fallbackNonManagedMethods.map((candidate) => (
-                  <Button
-                    key={candidate.key}
-                    type="button"
-                    variant="outline"
-                    className="h-auto w-full flex-col items-start justify-start gap-1 whitespace-normal px-3.5 py-2.5 text-left"
-                    onClick={() => changeConnectionMethod(candidate)}
-                  >
-                    <span className="text-sm font-medium text-foreground">
-                      {connectionMethodAcceptsCustomerOAuthClient(candidate)
-                        ? `Use your own ${entry.name} OAuth app`
-                        : candidate.label ?? `Use a ${entry.name} API key`}
-                    </span>
-                    {candidate.whenToUse ? (
-                      <span className="text-xs font-normal text-muted-foreground">{candidate.whenToUse}</span>
-                    ) : null}
-                  </Button>
-                ))}
-              </CollapsibleContent>
-            </Collapsible>
-          ) : null}
+          <FallbackConnectionMethods
+            appName={entry.name}
+            methods={fallbackNonManagedMethods}
+            open={connectorEnrollmentAdvancedOpen}
+            onOpenChange={setConnectorEnrollmentAdvancedOpen}
+            onSelectMethod={changeConnectionMethod}
+          />
           <div className="mt-6 flex items-center justify-between gap-3">
             <Button type="button" variant="ghost" onClick={backToGallery}>Back</Button>
             <Button
@@ -3302,45 +3270,13 @@ function StandardConnectionSetupFlow({
               </div>
             </div>
 
-            {fallbackNonManagedMethods.length > 0 ? (
-              <Collapsible
-                open={connectorEnrollmentAdvancedOpen}
-                onOpenChange={setConnectorEnrollmentAdvancedOpen}
-                className="mt-4"
-              >
-                <CollapsibleTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="-ml-2 h-auto px-2 py-1 text-xs text-muted-foreground hover:text-foreground"
-                  >
-                    <ChevronRight className={`mr-1 h-3.5 w-3.5 transition-transform ${connectorEnrollmentAdvancedOpen ? "rotate-90" : ""}`} />
-                    Advanced
-                  </Button>
-                </CollapsibleTrigger>
-                <CollapsibleContent className="mt-2.5 grid gap-2">
-                  {fallbackNonManagedMethods.map((candidate) => (
-                    <Button
-                      key={candidate.key}
-                      type="button"
-                      variant="outline"
-                      className="h-auto w-full flex-col items-start justify-start gap-1 whitespace-normal px-3.5 py-2.5 text-left"
-                      onClick={() => changeConnectionMethod(candidate)}
-                    >
-                      <span className="text-sm font-medium text-foreground">
-                        {connectionMethodAcceptsCustomerOAuthClient(candidate)
-                          ? `Use your own ${entry.name} OAuth app`
-                          : candidate.label ?? `Use a ${entry.name} API key`}
-                      </span>
-                      {candidate.whenToUse ? (
-                        <span className="text-xs font-normal text-muted-foreground">{candidate.whenToUse}</span>
-                      ) : null}
-                    </Button>
-                  ))}
-                </CollapsibleContent>
-              </Collapsible>
-            ) : null}
+            <FallbackConnectionMethods
+              appName={entry.name}
+              methods={fallbackNonManagedMethods}
+              open={connectorEnrollmentAdvancedOpen}
+              onOpenChange={setConnectorEnrollmentAdvancedOpen}
+              onSelectMethod={changeConnectionMethod}
+            />
 
             {connectorEnrollmentView.kind === "error" || connectorEnrollmentError ? (
               <InlineBanner tone="danger" className="mt-4">
@@ -5416,5 +5352,56 @@ export function ConnectionSetupCompletionScreen({
         </Button>
       </div>
     </div>
+  );
+}
+
+function FallbackConnectionMethods({
+  appName,
+  methods,
+  open,
+  onOpenChange,
+  onSelectMethod,
+}: {
+  appName: string;
+  methods: readonly AppDefinition["methods"][number][];
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onSelectMethod: (method: AppDefinition["methods"][number]) => void;
+}) {
+  if (methods.length === 0) return null;
+  return (
+    <Collapsible open={open} onOpenChange={onOpenChange} className="mt-4">
+      <CollapsibleTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="-ml-2 h-auto px-2 py-1 text-xs text-muted-foreground hover:text-foreground"
+        >
+          <ChevronRight className={`mr-1 h-3.5 w-3.5 transition-transform ${open ? "rotate-90" : ""}`} />
+          Advanced
+        </Button>
+      </CollapsibleTrigger>
+      <CollapsibleContent className="mt-2.5 grid gap-2">
+        {methods.map((candidate) => (
+          <Button
+            key={candidate.key}
+            type="button"
+            variant="outline"
+            className="h-auto w-full flex-col items-start justify-start gap-1 whitespace-normal px-3.5 py-2.5 text-left"
+            onClick={() => onSelectMethod(candidate)}
+          >
+            <span className="text-sm font-medium text-foreground">
+              {connectionMethodAcceptsCustomerOAuthClient(candidate)
+                ? `Use your own ${appName} OAuth app`
+                : candidate.label ?? `Use a ${appName} API key`}
+            </span>
+            {candidate.whenToUse ? (
+              <span className="text-xs font-normal text-muted-foreground">{candidate.whenToUse}</span>
+            ) : null}
+          </Button>
+        ))}
+      </CollapsibleContent>
+    </Collapsible>
   );
 }
