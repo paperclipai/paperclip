@@ -27,6 +27,13 @@ import {
   type OAuthBrokerRefreshCredentialsParams,
   type OAuthBrokerRevokeTokenParams,
 } from "./oauth-broker.js";
+import {
+  mcpBrokerErrorData,
+  type McpBrokerIdentityParams,
+  type McpBrokerSyncClientMirrorParams,
+  type McpBrokerSyncRevocationIndexParams,
+  type McpBrokerVerifySubscriptionAuthorityParams,
+} from "./mcp-broker.js";
 import { createInvocationTracer } from "./invocation-tracer.js";
 import { createPluginIdleDrain } from "./idle-drain.js";
 /**
@@ -1772,7 +1779,13 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
         || method === "claimBrokerCredentials"
         || method === "refreshBrokerCredentials"
         || method === "revokeBrokerToken";
+      const isMcpBrokerMethod =
+        method === "getMcpBrokerIdentity"
+        || method === "syncMcpClientMirror"
+        || method === "syncMcpRevocationIndex"
+        || method === "verifyMcpSubscriptionAuthority";
       const brokerError = isOAuthBrokerMethod ? oauthBrokerErrorData(err) : undefined;
+      const mcpBrokerError = isMcpBrokerMethod ? mcpBrokerErrorData(err) : undefined;
       const errorCode =
         typeof (err as any)?.code === "number"
           ? (err as any).code
@@ -1781,14 +1794,17 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
         ? "Plugin Runner source state unavailable"
         : isOAuthBrokerMethod && errorCode !== PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED
           ? (brokerError ? `OAuth broker error (${brokerError.brokerErrorCode})` : "OAuth broker operation failed")
-          : err instanceof Error
-            ? err.message
-            : String(err);
+          : isMcpBrokerMethod && errorCode !== PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED
+            ? (mcpBrokerError ? `MCP broker error (${mcpBrokerError.brokerErrorCode})` : "MCP broker operation failed")
+            : err instanceof Error
+              ? err.message
+              : String(err);
 
       sendMessage(createErrorResponse(id, errorCode, errorMessage,
         // An interactive setup creates a sandbox the same way an acquisition does,
         // so a failed create keeps the same ownership envelope and create status.
         isOAuthBrokerMethod ? brokerError
+          : isMcpBrokerMethod ? mcpBrokerError
           : method === "environmentAcquireLease" || method === "environmentStartInteractiveSetup" ? environmentAcquireErrorData(err)
           : method === "environmentDestroyLease" ? environmentCreationCleanupErrorData(err)
           : method === "environmentSyncOut" ? environmentSyncErrorData(err)
@@ -2032,6 +2048,22 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
         if (!plugin.definition.onRunChannelBrokerOperation) throw methodNotImplemented("runChannelBrokerOperation");
         return plugin.definition.onRunChannelBrokerOperation(params as PluginChannelBrokerOperationParams);
 
+      case "getMcpBrokerIdentity":
+        if (!plugin.definition.onGetMcpBrokerIdentity) throw methodNotImplemented("getMcpBrokerIdentity");
+        return plugin.definition.onGetMcpBrokerIdentity((params ?? {}) as McpBrokerIdentityParams);
+
+      case "syncMcpClientMirror":
+        if (!plugin.definition.onSyncMcpClientMirror) throw methodNotImplemented("syncMcpClientMirror");
+        return plugin.definition.onSyncMcpClientMirror(params as McpBrokerSyncClientMirrorParams);
+
+      case "syncMcpRevocationIndex":
+        if (!plugin.definition.onSyncMcpRevocationIndex) throw methodNotImplemented("syncMcpRevocationIndex");
+        return plugin.definition.onSyncMcpRevocationIndex(params as McpBrokerSyncRevocationIndexParams);
+
+      case "verifyMcpSubscriptionAuthority":
+        if (!plugin.definition.onVerifyMcpSubscriptionAuthority) throw methodNotImplemented("verifyMcpSubscriptionAuthority");
+        return plugin.definition.onVerifyMcpSubscriptionAuthority(params as McpBrokerVerifySubscriptionAuthorityParams);
+
       default:
         throw Object.assign(
           new Error(`Unknown method: ${method}`),
@@ -2140,6 +2172,10 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     if (plugin.definition.onLeaseBrokerEvents) supportedMethods.push("leaseBrokerEvents");
     if (plugin.definition.onAcknowledgeBrokerEvents) supportedMethods.push("acknowledgeBrokerEvents");
     if (plugin.definition.onRunChannelBrokerOperation) supportedMethods.push("runChannelBrokerOperation");
+    if (plugin.definition.onGetMcpBrokerIdentity) supportedMethods.push("getMcpBrokerIdentity");
+    if (plugin.definition.onSyncMcpClientMirror) supportedMethods.push("syncMcpClientMirror");
+    if (plugin.definition.onSyncMcpRevocationIndex) supportedMethods.push("syncMcpRevocationIndex");
+    if (plugin.definition.onVerifyMcpSubscriptionAuthority) supportedMethods.push("verifyMcpSubscriptionAuthority");
 
     return { ok: true, supportedMethods };
   }

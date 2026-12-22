@@ -200,10 +200,10 @@ pool settings):
 | Source | Connections |
 | --- | --- |
 | Main pool | `DATABASE_POOL_MAX` (default 25 for single-process `createDb`) |
-| Private pools: controller lease 2, legacy controller lease 1, controller-instance lease 1, runner checkpoint 3, file storage 2, health probes 2, run events 4 | 15 |
+| Private pools: controller lease 2, legacy controller lease 1, controller-instance lease 1, runner checkpoint 3, file storage 2, health probes 2, run events 4, accounting 3 | 18 |
 | Notification listeners: plugin lifecycle 1, deployment notifications 1 | 2 |
 | Dedicated clients: 2 x `DATABASE_DEDICATED_CONNECTION_MAX` in use (one nested client per holder) + 4 idle | 52 with the default limit |
-| Total with defaults | 94 |
+| Total with defaults | 97 |
 
 A separate `DATABASE_MIGRATION_URL` adds a second owner with its own pools.
 Admission over the limit after the wait bound can exceed this total.

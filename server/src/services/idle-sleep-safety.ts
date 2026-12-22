@@ -2,6 +2,10 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { nativeEffectiveRunTerminalStateSqlText } from "./native-runtime/native-accepted-outcome.js";
 import { idleMcpWorkQuery } from "./public-mcp/idle-work-query.js";
+import {
+  prepareIdleMcpBrokerIdentitySnapshot,
+  type IdleMcpBrokerIdentitySnapshot,
+} from "./public-mcp/idle-wake-proof.js";
 import type { McpWakeAdmission } from "./public-mcp/wake-admission.js";
 import { pendingBudgetEvaluationWorkQuery } from "./budget-evaluation-work.js";
 import { createIdleDeadlineInspectionBudget, readIdleDeadlineOwners, deadlineOwnerWorkReplacement, readIdleDeadlineProof, deadlineWorkReplacement, type IdleDeadlineProof } from "./idle-deadline-proof.js";
@@ -385,6 +389,23 @@ export async function readIdleSleepSafety(
       if (prepared !== "none") return report(prepared);
       localBefore = idleWorkSnapshot();
     }
+    let mcpBrokerIdentitySnapshot: IdleMcpBrokerIdentitySnapshot | undefined;
+    if (options.incomingWake?.incomingWake?.routes.includes("mcp-oauth-http-v1") && owned() && localBefore.active === 0) {
+      failureReason = "durable.snapshot";
+      mcpBrokerIdentitySnapshot = await prepareIdleMcpBrokerIdentitySnapshot(db, {
+        now: () => new Date(now()),
+        timeoutMs: Math.min(5_000, Math.max(100, before.expiresAt!.getTime() - now())),
+      });
+      if (mcpBrokerIdentitySnapshot) {
+        if (!sameQuietHold(before, getDrainStatus(), now())) {
+          diagnostic?.record("inspection.hold", "unknown");
+          diagnostic?.record("durable.snapshot", "not_checked");
+          return report("unknown");
+        }
+        localBefore = idleWorkSnapshot();
+      }
+      failureReason = "local.inspection";
+    }
     const localFirst = await inspectLocalWork(diagnostic?.record);
     diagnostic?.record("local.inspection", localFirst);
     if (localFirst !== "none" && !diagnostic) return report(localFirst);
@@ -424,7 +445,13 @@ export async function readIdleSleepSafety(
       const mcpTasksEnabled = (await instanceSettingsService(db).getExperimentalReadOnly(tx)).enableMcpTasks;
       if (options.incomingWake?.incomingWake) {
         if (!ownerId || ownerId !== before.ownerId) return undefined;
-        incomingProof = await readIdleIncomingWakeProof(tx, { capabilities: options.incomingWake, ownerId, receiverOwner: db, inspectionNow: now() });
+        incomingProof = await readIdleIncomingWakeProof(tx, {
+          capabilities: options.incomingWake,
+          ownerId,
+          receiverOwner: db,
+          inspectionNow: now(),
+          mcpBrokerIdentitySnapshot,
+        });
       }
       if (deadlines) {
         if (!owned() || !scheduledRoutines || !scheduledIssueMonitors) return undefined;
