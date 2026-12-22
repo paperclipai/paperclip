@@ -284,6 +284,7 @@ it("keeps the picker open and the typed path when a background refresh fails", a
     expect(onUnavailable).not.toHaveBeenCalled();
     expect(document.querySelector('ul[aria-label="Subfolders"]')).not.toBeNull();
     expect(document.querySelector<HTMLInputElement>('input[aria-label="Folder path"]')!.value).toBe("/home/me/par");
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Server down");
   } finally { await unmount(); }
 });
 

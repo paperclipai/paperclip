@@ -114,7 +114,7 @@ export function FolderPickerDialog({ open, onOpenChange, initialPath, onSelect, 
     if (typed.trim()) setRequested(typed);
   }
 
-  const showError = pathProblem && !fallingBack;
+  const showError = (pathProblem && !fallingBack) || (Boolean(error) && Boolean(data));
 
   return (
     <Dialog open={open && !unavailable} onOpenChange={onOpenChange}>
