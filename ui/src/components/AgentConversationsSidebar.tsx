@@ -64,7 +64,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
   const historyAgentsSignature = historyAgents
     .map(result => `${result.data?.id ?? ""}:${String(result.data?.updatedAt ?? "")}`)
     .join("|");
-  const { active, activeId, orderedAgents } = useMemo(() => {
+  const { active, activeId, orderedAgents, terminatedIds } = useMemo(() => {
     const byId = new Map(roster.map(agent => [agent.id, agent]));
     for (const result of historyAgents) if (result.data) byId.set(result.data.id, result.data);
     let resolvedActive: Agent | undefined;
@@ -81,10 +81,10 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     }
     const conversations = (chats.data ?? []).flatMap(chat => {
       const agent = chat.conversationAgentId ? byId.get(chat.conversationAgentId) : undefined;
-      return agent ? [agent] : [];
+      return agent && agent.status !== "terminated" ? [agent] : [];
     });
     const listedIds = new Set(conversations.map(agent => agent.id));
-    if (resolvedActive && !listedIds.has(resolvedActive.id)) {
+    if (resolvedActive && resolvedActive.status !== "terminated" && !listedIds.has(resolvedActive.id)) {
       conversations.unshift(resolvedActive);
       listedIds.add(resolvedActive.id);
     }
@@ -96,8 +96,19 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       active: resolvedActive,
       activeId: resolvedActive?.id,
       orderedAgents: [...conversations, ...teammates],
+      terminatedIds: new Set(
+        [...byId.values()].filter((agent) => agent.status === "terminated").map((agent) => agent.id),
+      ),
     };
   }, [roster, chats.data, activeRef, historyAgentsSignature, memberships.isSuccess, memberships.data]);
+  const visibleUnreadMessageCounts = useMemo(() => {
+    if (!terminatedIds.size) return unreadMessageCounts;
+    const filtered = new Map<string, number>();
+    for (const [id, count] of unreadMessageCounts) {
+      if (!terminatedIds.has(id)) filtered.set(id, count);
+    }
+    return filtered;
+  }, [terminatedIds, unreadMessageCounts]);
   const existingChatAgentIds = useMemo(() => {
     const ids = (chats.data ?? []).flatMap(chat => chat.conversationAgentId ? [chat.conversationAgentId] : []);
     if (activeId && !chatByAgentId.has(activeId)) ids.unshift(activeId);
@@ -111,13 +122,19 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     const prefix = `agent-chat:${companyId}:`;
     return agentChatPins.orderedKeys.filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
   }, [companyId, agentChatPins.orderedKeys]);
+  const activeRoster = useMemo(
+    () => roster.filter((agent) => agent.status !== "terminated"),
+    [roster],
+  );
   const preloadTargets = useMemo(() => {
     if (!isChatsRoute || !chats.data?.length) return [];
     const chatsData: Issue[] = chats.data;
+    const visibleAgentIds = new Set(orderedAgents.map((agent) => agent.id));
     function* orderedConversationChats(): Iterable<Issue> {
       const seenChatIds = new Set<string>();
       const takeChat = (chat: Issue | undefined): Issue | null => {
         if (!chat?.id || seenChatIds.has(chat.id)) return null;
+        if (agents.isSuccess && chat.conversationAgentId && !visibleAgentIds.has(chat.conversationAgentId)) return null;
         seenChatIds.add(chat.id);
         return chat;
       };
@@ -135,7 +152,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       }
     }
     return topTaskTargets(orderedConversationChats(), (chat) => ({ id: chat.id, identifier: chat.identifier ?? null }));
-  }, [isChatsRoute, chats.data, chatByAgentId, orderedAgents, pinnedAgentIds]);
+  }, [agents.isSuccess, isChatsRoute, chats.data, chatByAgentId, orderedAgents, pinnedAgentIds]);
   usePreloadTaskChats(
     companyId,
     preloadTargets,
@@ -247,7 +264,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
 
   const sidebar = useMemo(
     () => (
-      <AgentConversationSidebar key={`${companyId}:${userId}`} agents={orderedAgents} availableAgents={roster}
+      <AgentConversationSidebar key={`${companyId}:${userId}`} agents={orderedAgents} availableAgents={activeRoster}
         compact={compact}
         mobileSwitcher={mobileSwitcher}
         existingChatAgentIds={existingChatAgentIds}
@@ -255,7 +272,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
         activeAgent={active}
         previews={previews}
         unreadAgentIds={unreadAgentIds}
-        unreadMessageCounts={unreadMessageCounts}
+        unreadMessageCounts={visibleUnreadMessageCounts}
         pinnedAgentIds={pinnedAgentIds}
         pinError={agentChatPins.error}
         onReorderPins={handleReorderPins}
@@ -277,7 +294,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       companyId,
       userId,
       orderedAgents,
-      roster,
+      activeRoster,
       compact,
       mobileSwitcher,
       existingChatAgentIds,
@@ -285,7 +302,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       active,
       previews,
       unreadAgentIds,
-      unreadMessageCounts,
+      visibleUnreadMessageCounts,
       pinnedAgentIds,
       agentChatPins.error,
       handleReorderPins,

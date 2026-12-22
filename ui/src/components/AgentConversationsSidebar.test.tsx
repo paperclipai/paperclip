@@ -14,10 +14,21 @@ const state = vi.hoisted(() => ({
   userId: "user-1",
   agents: [] as Agent[],
   chats: [] as Issue[],
+  getAgent: vi.fn(),
   usePreloadTaskChats: vi.fn(),
   startIssueChatBootstrap: vi.fn(),
   loadIssueChatBootstraps: vi.fn(),
   navigate: vi.fn(),
+}));
+
+vi.mock("@/api/agents", () => ({
+  agentsApi: {
+    get: (...args: unknown[]) => state.getAgent(...args),
+  },
+}));
+
+vi.mock("@/hooks/useChatInitialLoadSettled", () => ({
+  useChatInitialLoadSettled: () => true,
 }));
 
 vi.mock("@/lib/router", () => ({
@@ -195,5 +206,40 @@ describe("AgentConversationsSidebar preload gating", () => {
       true,
       { cooldownScope: "agent-conversations" },
     );
+  });
+
+  it("excludes terminated agents from orderedAgents and chat preloads even when they have chat history or match the active route", async () => {
+    const activeAgent = makeAgent({ id: "agent-1", name: "Codie", urlKey: "codie", status: "active" });
+    const terminatedRosterAgent = makeAgent({ id: "agent-2", name: "Dot 2", urlKey: "dot-2", status: "terminated" });
+    const terminatedHistoryAgent = makeAgent({ id: "agent-3", name: "Dot 3", urlKey: "dot-3", status: "terminated" });
+
+    state.pathname = "/ISS/chats/agent-3";
+    state.agents = [activeAgent, terminatedRosterAgent];
+    state.chats = [
+      makeChat("issue-3", "ISS-3", terminatedHistoryAgent.id),
+      makeChat("issue-2", "ISS-2", terminatedRosterAgent.id),
+      makeChat("issue-1", "ISS-1", activeAgent.id),
+    ];
+    state.getAgent.mockResolvedValue(terminatedHistoryAgent);
+
+    await renderSidebar();
+    await vi.waitFor(() => {
+      expect(state.getAgent).toHaveBeenCalledWith("agent-3", "company-1", expect.anything());
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const renderedNames = [...container.querySelectorAll<HTMLAnchorElement>('[data-testid="mock-conversation-sidebar"] a')]
+      .map((anchor) => anchor.textContent);
+    expect(renderedNames).toEqual(["Codie"]);
+
+    const lastPreloadCall = state.usePreloadTaskChats.mock.calls.at(-1);
+    expect(lastPreloadCall).toEqual([
+      "company-1",
+      [{ id: "issue-1", identifier: "ISS-1" }],
+      true,
+      { cooldownScope: "agent-conversations" },
+    ]);
   });
 });
