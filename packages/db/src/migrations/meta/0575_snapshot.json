@@ -1,6 +1,6 @@
 {
-  "id": "cb4c7227-083b-4665-90b5-12d4a7eb63cc",
-  "prevId": "09e6dcd8-1c89-4796-977f-b7d2f07133b8",
+  "id": "0cbd7256-d209-490c-8a93-196aa8a66e9d",
+  "prevId": "f79ca409-5839-49a3-a5f2-c4f50f67df23",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -4803,6 +4803,110 @@
           ],
           "isUnique": false,
           "where": "\"agent_wakeup_requests\".\"idempotency_key\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "agent_wakeup_requests_unknown_status_idx": {
+          "name": "agent_wakeup_requests_unknown_status_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"agent_wakeup_requests\".\"status\" NOT IN ('completed', 'failed', 'cancelled', 'skipped', 'timed_out', 'coalesced', 'queued', 'deferred_issue_execution', 'claimed')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "agent_wakeup_requests_coalesced_unfinished_idx": {
+          "name": "agent_wakeup_requests_coalesced_unfinished_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"agent_wakeup_requests\".\"status\" = 'coalesced' AND \"agent_wakeup_requests\".\"finished_at\" IS NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "agent_wakeup_requests_coalesced_finished_run_idx": {
+          "name": "agent_wakeup_requests_coalesced_finished_run_idx",
+          "columns": [
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"agent_wakeup_requests\".\"status\" = 'coalesced' AND \"agent_wakeup_requests\".\"finished_at\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "agent_wakeup_requests_admission_refusal_updated_idx": {
+          "name": "agent_wakeup_requests_admission_refusal_updated_idx",
+          "columns": [
+            {
+              "expression": "updated_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"agent_wakeup_requests\".\"error\" IS NOT NULL OR (\"agent_wakeup_requests\".\"payload\"->'executionWait'->>'message') IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "agent_wakeup_requests_skipped_failed_updated_idx": {
+          "name": "agent_wakeup_requests_skipped_failed_updated_idx",
+          "columns": [
+            {
+              "expression": "updated_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"agent_wakeup_requests\".\"status\" IN ('skipped', 'failed')",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -11785,6 +11889,28 @@
           "method": "btree",
           "with": {}
         },
+        "chat_actions_github_check_company_work_idx": {
+          "name": "chat_actions_github_check_company_work_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_actions\".\"kind\" = 'github_review_check' and (\"chat_actions\".\"status\" = 'received' or (\"chat_actions\".\"status\" = 'failed' and \"chat_actions\".\"result\"->>'retryable' = 'true'))",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "chat_actions_github_task_publications_idx": {
           "name": "chat_actions_github_task_publications_idx",
           "columns": [
@@ -11897,6 +12023,34 @@
           "method": "btree",
           "with": {}
         },
+        "chat_actions_github_terminal_company_work_idx": {
+          "name": "chat_actions_github_terminal_company_work_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "conversation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_actions\".\"kind\" = 'github_response_comment' and \"chat_actions\".\"status\" = 'processed' and \"chat_actions\".\"delivery_id\" is not null and coalesce(\"chat_actions\".\"result\"->>'final', 'false') <> 'true'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "chat_actions_github_ack_work_idx": {
           "name": "chat_actions_github_ack_work_idx",
           "columns": [
@@ -11910,6 +12064,34 @@
           "isUnique": false,
           "where": "\"chat_actions\".\"kind\" = 'github_response_comment'\n      and \"chat_actions\".\"delivery_id\" is not null and coalesce(\"chat_actions\".\"result\"->>'final', 'false') <> 'true'\n      and (\"chat_actions\".\"status\" = 'received' or (\"chat_actions\".\"status\" = 'failed' and \"chat_actions\".\"result\"->>'retryable' = 'true'))",
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_actions_github_ack_company_work_idx": {
+          "name": "chat_actions_github_ack_company_work_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "conversation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_actions\".\"kind\" = 'github_response_comment' and \"chat_actions\".\"delivery_id\" is not null and coalesce(\"chat_actions\".\"result\"->>'final', 'false') <> 'true' and (\"chat_actions\".\"status\" = 'received' or (\"chat_actions\".\"status\" = 'failed' and \"chat_actions\".\"result\"->>'retryable' = 'true'))",
+          "concurrently": true,
           "method": "btree",
           "with": {}
         }
@@ -12677,6 +12859,40 @@
           ],
           "isUnique": false,
           "where": "\"chat_deliveries\".\"event_kind\" in ('message_updated', 'message_deleted', 'message_restored')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_deliveries_lifecycle_provider_message_idx": {
+          "name": "chat_deliveries_lifecycle_provider_message_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "endpoint_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "conversation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"normalized_event\"->'message'->>'providerMessageId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_deliveries\".\"state\" = 'processed' and \"chat_deliveries\".\"event_kind\" in ('message_updated', 'message_deleted', 'message_restored')",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -22875,6 +23091,12 @@
         "repository_wrapper": {
           "name": "repository_wrapper",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "runtime_receipt": {
+          "name": "runtime_receipt",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },
@@ -34454,6 +34676,22 @@
           "method": "btree",
           "with": {}
         },
+        "environment_leases_failed_status_id_idx": {
+          "name": "environment_leases_failed_status_id_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"environment_leases\".\"status\" = 'failed'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "environment_leases_retained_orphan_candidate_idx": {
           "name": "environment_leases_retained_orphan_candidate_idx",
           "columns": [
@@ -37495,7 +37733,7 @@
       "checkConstraints": {
         "company_fast_responses_configured": {
           "name": "company_fast_responses_configured",
-          "value": "(\"company_fast_responses\".\"connection_id\" is null) = (\"company_fast_responses\".\"grant_id\" is null) and (not \"company_fast_responses\".\"enabled\" or (\"company_fast_responses\".\"connection_id\" is not null and \"company_fast_responses\".\"model\" is not null))"
+          "value": "(\"company_fast_responses\".\"connection_id\" is null) = (\"company_fast_responses\".\"grant_id\" is null) and (not \"company_fast_responses\".\"enabled\" or (\"company_fast_responses\".\"connection_id\" is not null and \"company_fast_responses\".\"model\" is not null) or (\"company_fast_responses\".\"connection_id\" is null and \"company_fast_responses\".\"model\" is null))"
         }
       },
       "isRLSEnabled": false
@@ -42811,6 +43049,46 @@
           "method": "btree",
           "with": {}
         },
+        "heartbeat_runs_company_revision_wait_retry_of_idx": {
+          "name": "heartbeat_runs_company_revision_wait_retry_of_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "retry_of_run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"scheduled_retry_reason\" = 'runner_revision_wait' AND \"heartbeat_runs\".\"retry_of_run_id\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "heartbeat_runs_company_live_recovery_action_idx": {
           "name": "heartbeat_runs_company_live_recovery_action_idx",
           "columns": [
@@ -42973,6 +43251,120 @@
           ],
           "isUnique": false,
           "where": "CASE WHEN jsonb_typeof(\"heartbeat_runs\".\"context_snapshot\" -> 'paperclipSecretRedactions') = 'array' THEN jsonb_array_length(\"heartbeat_runs\".\"context_snapshot\" -> 'paperclipSecretRedactions') > 0 ELSE false END",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_scheduled_retry_id_idx": {
+          "name": "heartbeat_runs_scheduled_retry_id_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"status\" = 'scheduled_retry'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_legacy_interrupted_prep_idx": {
+          "name": "heartbeat_runs_legacy_interrupted_prep_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"status\" IN ('interrupted', 'failed') AND \"heartbeat_runs\".\"runtime_mode\" = 'legacy' AND \"heartbeat_runs\".\"runtime_mode_resolved_at\" IS NULL AND \"heartbeat_runs\".\"execution_stage\" = 'preparing'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_completed_turn_cleanup_quarantined_idx": {
+          "name": "heartbeat_runs_completed_turn_cleanup_quarantined_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"runtime_mode\" = 'native' AND \"heartbeat_runs\".\"status\" = 'failed' AND \"heartbeat_runs\".\"error_code\" = 'native_session_cleanup_quarantined'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_admission_refusal_updated_idx": {
+          "name": "heartbeat_runs_admission_refusal_updated_idx",
+          "columns": [
+            {
+              "expression": "updated_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"status\" IN ('cancelled', 'failed') AND (\"heartbeat_runs\".\"error\" IS NOT NULL OR (\"heartbeat_runs\".\"result_json\"->>'admissionBlockReason') IS NOT NULL)",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_native_finished_at_idx": {
+          "name": "heartbeat_runs_native_finished_at_idx",
+          "columns": [
+            {
+              "expression": "finished_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"runtime_mode\" = 'native' AND \"heartbeat_runs\".\"finished_at\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_native_non_settled_terminal_idx": {
+          "name": "heartbeat_runs_native_non_settled_terminal_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"runtime_mode\" = 'native' AND \"heartbeat_runs\".\"status\" NOT IN ('queued', 'running', 'scheduled_retry') AND (\"heartbeat_runs\".\"finished_at\" IS NULL OR \"heartbeat_runs\".\"status\" NOT IN ('succeeded', 'failed', 'cancelled', 'timed_out'))",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -53816,6 +54208,22 @@
           "concurrently": true,
           "method": "btree",
           "with": {}
+        },
+        "native_run_finalizations_uncommitted_unleased_result_idx": {
+          "name": "native_run_finalizations_uncommitted_unleased_result_idx",
+          "columns": [
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"native_run_finalizations\".\"result_id\" IS NOT NULL AND \"native_run_finalizations\".\"lease_owner\" IS NULL AND \"native_run_finalizations\".\"phase\" NOT IN ('committed', 'terminal_failure')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -61682,6 +62090,12 @@
         "archived_at": {
           "name": "archived_at",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "source_trust": {
+          "name": "source_trust",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },
@@ -78828,6 +79242,28 @@
           ],
           "isUnique": false,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "mcp_event_deliveries_unfinished_due_idx": {
+          "name": "mcp_event_deliveries_unfinished_due_idx",
+          "columns": [
+            {
+              "expression": "next_attempt_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subscription_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"mcp_event_deliveries\".\"finished_at\" IS NULL",
+          "concurrently": true,
           "method": "btree",
           "with": {}
         }

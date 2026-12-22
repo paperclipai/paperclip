@@ -51,6 +51,7 @@ export interface AgentKey {
 export interface AdapterModel {
   id: string;
   label: string;
+  access?: string;
 }
 
 export interface DetectedAdapterModel {

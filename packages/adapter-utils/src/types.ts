@@ -298,6 +298,7 @@ export interface AdapterExecutionContext {
 export interface AdapterModel {
   id: string;
   label: string;
+  access?: string;
 }
 
 export type AdapterEnvironmentCheckLevel = "info" | "warn" | "error";

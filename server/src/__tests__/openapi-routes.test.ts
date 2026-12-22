@@ -1819,6 +1819,38 @@ it("documents canonical saved-resource links in catalog team install responses",
   expect(schema.properties.resourceLinks.items.required).toEqual(["kind", "id", "name", "href"]);
 });
 
+it("documents runtimeConfig.aiConnection modes and hiring verification on POST /api/companies/{companyId}/agent-hires", () => {
+  const operation = buildOpenApiSpec().paths["/api/companies/{companyId}/agent-hires"].post;
+  expect(operation.description).toContain("runtimeConfig.aiConnection");
+  expect(operation.description).toContain("shared");
+  expect(operation.description).toContain("responsible_user");
+  expect(operation.description).toContain("router");
+  expect(operation.description).toContain("GET /api/companies/{companyId}/ai-connections");
+  expect(operation.description).toContain("test-environment");
+  expect(operation.description).toContain("lifecycleState");
+  expect(operation.description).toContain("ready");
+
+  const bodySchema = operation.requestBody.content["application/json"].schema;
+  const aiConnectionSchema = bodySchema.properties.runtimeConfig.properties.aiConnection;
+  expect(aiConnectionSchema.description).toContain("shared");
+  expect(aiConnectionSchema.description).toContain("responsible_user");
+  expect(aiConnectionSchema.description).toContain("router");
+
+  const collectModeVariants = (node: any): any[] => {
+    if (!node || typeof node !== "object") return [];
+    if (Array.isArray(node.oneOf)) return node.oneOf.flatMap(collectModeVariants);
+    if (node.properties?.mode?.enum?.length === 1) return [node];
+    return [];
+  };
+  const byMode = new Map(
+    collectModeVariants(aiConnectionSchema).map((variant) => [variant.properties.mode.enum[0], variant]),
+  );
+  expect(byMode.get("shared")?.description).toMatch(/single saved company/i);
+  expect(byMode.get("responsible_user")?.description).toMatch(/personal default/i);
+  expect(byMode.get("router")?.description).toMatch(/pool/i);
+  expect(byMode.get("router")?.description).toMatch(/never.*single saved connection|not.*single saved connection/i);
+});
+
 describe("GET /api/openapi.json deployment-mode authentication", () => {
   it("requires an authenticated actor in authenticated mode while keeping local_trusted open", async () => {
     const buildModeApp = (

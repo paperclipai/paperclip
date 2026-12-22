@@ -87,6 +87,15 @@ const NON_RETRYABLE_WORKSPACE_FAILURE_REASONS: ReadonlySet<PluginWorkspaceOperat
 export const DEFAULT_PLUGIN_TASK_UNAVAILABLE_MESSAGE =
   "Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying";
 
+export const RUNNER_REVISION_MISMATCH_MESSAGE =
+  "The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically.";
+
+export const RUNNER_REVISION_MISMATCH_EXHAUSTED_MESSAGE =
+  "The remote Runner did not finish updating to match this Paperclip version after automatic retries. Check the Runner and Retry.";
+
+export const RUNNER_REVISION_MISMATCH_HELD_MESSAGE =
+  "The remote Runner does not match this Paperclip version. Paperclip is not retrying automatically. Check the Runner and Retry.";
+
 export interface PluginTaskOperationErrorMetadata {
   operation: PluginEnvironmentTaskOperation["kind"];
   errorCode?: PluginEnvironmentTaskErrorCode;
@@ -199,6 +208,10 @@ export function pluginTaskOperationFailureMessage(
   code: PluginEnvironmentTaskErrorCode | null,
   workspaceFailureReason: PluginWorkspaceOperationFailureReason | null,
 ): string {
+  const taskErrorCode = code ?? pluginTaskError.errorCode ?? null;
+  if (taskErrorCode === "runner_revision_mismatch") {
+    return RUNNER_REVISION_MISMATCH_MESSAGE;
+  }
   if (!code && workspaceFailureReason) {
     return workspaceProviderFailureMessage(workspaceFailureReason) ?? DEFAULT_PLUGIN_TASK_UNAVAILABLE_MESSAGE;
   }
