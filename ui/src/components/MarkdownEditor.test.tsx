@@ -1,6 +1,10 @@
 // @vitest-environment jsdom
 
 import { flushSync } from "react-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { issuesApi } from "@/api/issues";
+import { queryKeys } from "@/lib/queryKeys";
+import { EditorMentionChips } from "./EditorMentionChips";
 import { LinkExtension, LinkNode, $createLinkNode, $isLinkNode, registerLink, TOGGLE_LINK_COMMAND } from "@lexical/link";
 import { createEditor, $createParagraphNode, $createTextNode, $createLineBreakNode, $getRoot, $getSelection,
   $isRangeSelection, $isElementNode, $createNodeSelection, $setSelection, DecoratorNode,
@@ -488,8 +492,8 @@ describe("MarkdownEditor", () => {
       );
     });
 
-    await flush();
-    expect(container.textContent).toContain("Loaded plan body");
+    // The mock installs its ref on a timer, then React commits setMarkdown.
+    await vi.waitFor(() => expect(container.textContent).toContain("Loaded plan body"));
 
     await act(async () => {
       root.unmount();
@@ -2107,6 +2111,64 @@ describe("MarkdownEditor", () => {
     await expectChips(["agent", "issue", "user"]);
     editor.setRootElement(null);
     await act(() => root.unmount());
+  });
+
+  it("refreshes visible older task chips when the company issue list changes", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = createRoot(container);
+    const display = document.createElement("span");
+    const link = document.createElement("a");
+    document.body.append(link);
+    link.append(display);
+    const read = vi.spyOn(issuesApi, "listCompact").mockResolvedValue([
+      { id: "one", identifier: "PAP-1", title: "Initial", status: "todo" },
+    ] as Awaited<ReturnType<typeof issuesApi.listCompact>>);
+    let visibility: (visible: boolean) => void;
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(callback: (entries: { isIntersecting: boolean }[]) => void) {
+        visibility = visible => callback([{ isIntersecting: visible }]);
+      }
+      observe() {}
+      disconnect() {}
+    });
+    try {
+      await act(() => root.render(
+        <QueryClientProvider client={client}>
+          <EditorMentionChips companyId="company" directory={new Map()}
+            chips={[{ display, kind: "issue", identifier: "PAP-1", label: "PAP-1" }]} />
+        </QueryClientProvider>,
+      ));
+      expect(read).not.toHaveBeenCalled();
+      await act(() => visibility(true));
+      await vi.waitFor(() => expect(display.querySelector('[aria-label="Todo"]')).toBeTruthy());
+      read.mockResolvedValue([
+        { id: "other", identifier: "PAP-10", title: "Another", status: "todo" },
+        { id: "one", identifier: "PAP-1", title: "Updated", status: "done" },
+      ] as Awaited<ReturnType<typeof issuesApi.listCompact>>);
+      await client.invalidateQueries({ queryKey: queryKeys.issues.list("company") });
+      await vi.waitFor(() => expect(display.querySelector('[aria-label="Done"]')).toBeTruthy());
+      link.dispatchEvent(new MouseEvent("mouseenter"));
+      await vi.waitFor(() => expect(document.querySelector("[data-quicklook]")?.textContent).toContain("Updated"));
+    } finally {
+      await act(() => root.unmount());
+      read.mockRestore();
+      client.clear();
+      link.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("requests a double-density thumbnail for a local mention photo", async () => {
+    const src = vi.spyOn(HTMLImageElement.prototype, "src", "set");
+    try {
+      const { root } = await openMentionMenuFor(vi.fn(), [
+        { id: "user:local-board", userId: "local-board", kind: "user", name: "Local user", userImage: "/api/assets/photo/content" },
+      ], "Local user", undefined, "@Loc");
+      await act(() => root.unmount());
+      expect(src).toHaveBeenCalledWith("/api/assets/photo/content?size=32");
+    } finally {
+      src.mockRestore();
+    }
   });
 
   it("uses the local user's avatar in the mention menu", async () => {

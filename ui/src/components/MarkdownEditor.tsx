@@ -1,4 +1,6 @@
 import { FILE_DROP_TARGET_ATTRIBUTE } from "../lib/file-drop-target";
+import { QueryClientContext } from "@tanstack/react-query";
+import { taskMentionQuery } from "@/lib/mention-pool-query";
 import { filterMentionOptions, useTaskMentionSearch } from "../hooks/useTaskMentionSearch";
 import { EditorMentionChips, MentionAvatar, issueMentionTitle, type EditorChip } from "./EditorMentionChips";
 import { StatusIcon } from "./StatusIcon";
@@ -11,6 +13,7 @@ import {
   type KeyboardEvent,
   forwardRef,
   useCallback,
+  useContext,
   useEffect,
   useImperativeHandle,
   useMemo,
@@ -848,9 +851,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     || (mentionState.trigger === "skill" && slashCommands.length > 0)
   );
   const [chips, setChips] = useState<EditorChip[]>([]);
-  // Search results disappear when the picker closes. Keep selected tasks that
-  // aren't in the recent pool available to the editor for this company.
-  const selectedTasks = useMemo(() => new Map<string, MentionOption>(), [taskMentionCompanyId]);
+  const queryClient = useContext(QueryClientContext);
   const mentionOptionByKey = useMemo(() => {
     const map = new Map<string, MentionOption>();
     for (const mention of mentions ?? []) {
@@ -1129,7 +1130,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
         .filter(node => node !== display)
         .map(node => node.textContent).join("").replace(/^@/, "");
       const option = parsed.kind === "user" ? mentionOptionByKey.get(`user:${parsed.userId}`)
-        : parsed.kind === "issue" ? mentionOptionByKey.get(`issue:${parsed.identifier}`) ?? selectedTasks.get(parsed.identifier)
+        : parsed.kind === "issue" ? mentionOptionByKey.get(`issue:${parsed.identifier}`)
         : undefined;
       next.push({
         display, kind: parsed.kind, label, image: option?.userImage,
@@ -1142,7 +1143,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       return chip.display === item.display && chip.label === item.label && chip.kind === item.kind
         && chip.image === item.image && chip.identifier === item.identifier && chip.task === item.task;
     }) ? previous : next);
-  }, [mentionOptionByKey, selectedTasks]);
+  }, [mentionOptionByKey]);
 
   // Mention detection: listen for selection changes and input events
   const checkMention = useCallback(() => {
@@ -1282,8 +1283,10 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       const state = mentionStateRef.current;
       if (!state) return false;
       if (option.kind === "action" && option.disabled) return false;
-      if (option.kind === "issue" && option.issueIdentifier) {
-        selectedTasks.set(option.issueIdentifier, option);
+      if (option.kind === "issue" && option.issueIdentifier && taskMentionCompanyId
+        && !mentionOptionByKey.has(`issue:${option.issueIdentifier}`)) {
+        // Seed the exact reference from this search, never the free-form draft query.
+        queryClient?.setQueryData(taskMentionQuery(taskMentionCompanyId, option.issueIdentifier).queryKey, option);
       }
       const current = latestValueRef.current;
       const next = preserveTrailingMarkdownSpaces(applyMention(current, state, option));
@@ -1326,7 +1329,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       setMentionState(null);
       return true;
     },
-    [decorateMentions, onChange, selectedTasks],
+    [decorateMentions, onChange, mentionOptionByKey, queryClient, taskMentionCompanyId],
   );
 
   const handleAutocompletePress = useCallback((

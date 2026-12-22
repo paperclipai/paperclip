@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { useTaskMentionSearch } from "@/hooks/useTaskMentionSearch";
+import { useQuery } from "@tanstack/react-query";
+import { taskMentionQuery } from "@/lib/mention-pool-query";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { paperclipHumanAvatarUrl } from "@/lib/issue-chat-human-author";
 import type { MentionOption } from "./MarkdownEditor";
@@ -13,7 +14,7 @@ export function MentionAvatar({ name, image }: { name: string; image?: string | 
   const src = paperclipHumanAvatarUrl(image);
   return (
     <Avatar size="xs" className="data-[size=xs]:size-4" aria-hidden="true">
-      {src && <AvatarImage src={src} alt="" />}
+      {src && <AvatarImage src={src} thumbnailSize={32} alt="" />}
       <AvatarFallback>{deriveInitials(name)}</AvatarFallback>
     </Avatar>
   );
@@ -40,11 +41,7 @@ export function issueMentionTitle(option: MentionOption): string {
 
 type MentionDirectory = ReadonlyMap<string, MentionOption>;
 
-function TaskPreview({ display, task, directory }: {
-  display: HTMLElement;
-  task: MentionOption;
-  directory: MentionDirectory;
-}) {
+function useTaskPreview(display: HTMLElement) {
   const [open, setOpen] = useState(false);
   const link = display.parentElement;
   // Lexical owns the anchor, including the padding around the portal.
@@ -65,7 +62,7 @@ function TaskPreview({ display, task, directory }: {
     link.addEventListener("mouseleave", close);
     link.addEventListener("focus", show);
     link.addEventListener("blur", close);
-    // A draft lookup may have completed under a stationary pointer.
+    // The editor can restore a chip under a stationary pointer.
     if (link.matches(":hover") || document.activeElement === link) schedule();
     return () => {
       clearTimeout(timer);
@@ -76,6 +73,17 @@ function TaskPreview({ display, task, directory }: {
     };
   }, [link]);
 
+  return { open, setOpen, link };
+}
+
+interface TaskChipProps {
+  task: MentionOption;
+  directory: MentionDirectory;
+  preview: ReturnType<typeof useTaskPreview>;
+}
+
+function TaskPreview({ task, directory, preview }: TaskChipProps) {
+  const { open, setOpen, link } = preview;
   if (!open || !link) return null;
   const assignee = task.issueAssigneeKey
     ? directory.get(task.issueAssigneeKey)?.name ?? "Unknown assignee"
@@ -110,33 +118,50 @@ function TaskPreview({ display, task, directory }: {
   );
 }
 
+function TaskChipContent(props: TaskChipProps) {
+  return (
+    <>
+      {props.task.issueStatus && <StatusIcon {...props.task.issueStatus} size="sm" />}
+      {props.preview.open && <TaskPreview {...props} />}
+    </>
+  );
+}
+
+function LiveTaskChip({ chip, identifier, companyId, directory, preview }: {
+  chip: EditorChip;
+  identifier: string;
+  companyId: string;
+  directory: MentionDirectory;
+  preview: ReturnType<typeof useTaskPreview>;
+}) {
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    if (chip.task) return;
+    const observer = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting));
+    observer.observe(chip.display);
+    return () => observer.disconnect();
+  }, [chip.display, chip.task]);
+  // Recent chips can paint from the pool. Check the current assignee and
+  // status on hover because a live update can just reorder that pool.
+  const { data, isError } = useQuery({
+    ...taskMentionQuery(companyId, identifier),
+    enabled: preview.open || (!chip.task && visible),
+    placeholderData: chip.task,
+  });
+  if (!data || isError) return null;
+  return <TaskChipContent task={data} directory={directory} preview={preview} />;
+}
+
 function TaskChip({ chip, companyId, directory }: {
   chip: EditorChip;
   companyId?: string | null;
   directory: MentionDirectory;
 }) {
-  // Restored drafts can refer to older tasks outside the recent pool. Look up
-  // only visible chips, and never substitute data from a partial ID match.
-  const { display, identifier, task } = chip;
-  const [visible, setVisible] = useState(false);
-  useEffect(() => {
-    if (task || !companyId) return;
-    const observer = new IntersectionObserver(([entry]) => {
-      if (!entry.isIntersecting) return;
-      setVisible(true);
-      observer.disconnect();
-    });
-    observer.observe(display);
-    return () => observer.disconnect();
-  }, [display, task, companyId]);
-  const result = useTaskMentionSearch(companyId, !task && visible && identifier ? identifier : "");
-  const match = task ?? result.options.find(option => option.issueIdentifier === identifier);
-  return (
-    <>
-      {match?.issueStatus && <StatusIcon {...match.issueStatus} size="sm" />}
-      {match && <TaskPreview display={display} task={match} directory={directory} />}
-    </>
-  );
+  const preview = useTaskPreview(chip.display);
+  if (chip.identifier && companyId) {
+    return <LiveTaskChip chip={chip} identifier={chip.identifier} companyId={companyId} directory={directory} preview={preview} />;
+  }
+  return chip.task ? <TaskChipContent task={chip.task} directory={directory} preview={preview} /> : null;
 }
 
 export function EditorMentionChips({ chips, companyId, directory }: {
