@@ -105,6 +105,7 @@ export function GitHubAppAgentSetup({
 }: GitHubAppAgentSetupProps) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [showPrivateKey, setShowPrivateKey] = useState(false);
+  const [editingPrivateKey, setEditingPrivateKey] = useState(false);
   const [agentCredentialsReady, setAgentCredentialsReady] = useState(false);
   const [agentCredentialsError, setAgentCredentialsError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -135,6 +136,8 @@ export function GitHubAppAgentSetup({
         loadedRevision.current = revisionKey;
         setAgentCredentialsError(null);
         setAgentCredentialsReady(true);
+        setEditingPrivateKey(false);
+        setShowPrivateKey(false);
         onAppIdChange(result.appId);
         onInstallationIdChange(result.installationId ?? "");
         onPrivateKeyChange(result.privateKey);
@@ -317,6 +320,7 @@ export function GitHubAppAgentSetup({
                         aria-label="Clear private key"
                         onClick={() => {
                           setShowPrivateKey(false);
+                          setEditingPrivateKey(false);
                           onPrivateKeyChange("");
                         }}
                       >
@@ -332,6 +336,7 @@ export function GitHubAppAgentSetup({
                     className="hidden"
                     onChange={(event) => {
                       setShowPrivateKey(false);
+                      setEditingPrivateKey(false);
                       void handlePemFile(event.target.files?.[0]);
                       event.target.value = "";
                     }}
@@ -348,7 +353,7 @@ export function GitHubAppAgentSetup({
                   </Button>
                 </div>
               </div>
-              {privateKey.trim() && !showPrivateKey ? (
+              {privateKey.trim() && !showPrivateKey && !editingPrivateKey ? (
                 <div className="mt-1.5 flex items-center gap-2 rounded-md border border-input bg-muted/40 px-3 py-2.5 text-xs">
                   <KeyRound className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                   <input
@@ -359,7 +364,7 @@ export function GitHubAppAgentSetup({
                     aria-label="GitHub App Private Key (PEM)"
                     className="w-full bg-transparent font-mono text-xs text-foreground outline-none"
                   />
-                  <span className="shrink-0 text-[11px] text-muted-foreground">
+                  <span className="shrink-0 text-xs text-muted-foreground">
                     PEM key loaded
                   </span>
                 </div>
@@ -367,6 +372,8 @@ export function GitHubAppAgentSetup({
                 <Textarea
                   id="github-app-private-key"
                   value={privateKey}
+                  onFocus={() => setEditingPrivateKey(true)}
+                  onBlur={() => setEditingPrivateKey(false)}
                   onChange={(event) => onPrivateKeyChange(event.target.value)}
                   placeholder={"Paste PEM private key or click Load .pem file"}
                   autoComplete="off"

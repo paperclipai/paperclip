@@ -109,8 +109,8 @@ describeEmbeddedPostgres("connectApp GitHub App under existing GitHub applicatio
   });
 
   it("creates a new dedicated agent GitHub App connection instead of reviving an archived personal OAuth row", async () => {
-    const handleMcpFetch = async (url: string | URL, init?: RequestInit) => {
-      const target = String(url);
+    const handleMcpFetch = async (url: string | URL | Request, init?: RequestInit) => {
+      const target = typeof url === "string" ? url : url instanceof URL ? url.toString() : url.url;
       if (target === "https://api.github.com/app/installations/196060544/access_tokens") {
         return new Response(
           JSON.stringify({ token: "ghs_test_connect_token", expires_at: "2099-01-01T00:00:00.000Z" }),
