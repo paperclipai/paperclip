@@ -194,6 +194,7 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
 
         let uniformKeyId: string | undefined;
         let sqlCompanyIds: string[] | null = null;
+        let disabledByPlugin: ReadonlyMap<string, ReadonlySet<string>> | undefined;
         let resolvePublisherForCompany: (companyId: string) => Promise<GrantPublisherResolution>;
 
         if (input.client) {
@@ -240,6 +241,7 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
             method: "syncMcpRevocationIndex",
             workerManager: input.workerManager,
           });
+          disabledByPlugin = brokerPass.disabledCompaniesByPlugin;
           if (!brokerPass.hasCandidatePlugins && !legacyPublisher) {
             deferAndReturn();
             return;
@@ -319,6 +321,9 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
           }
           if (publisher.kind === "plugin") {
             if (!publisher.client.isAuthorityCurrent()) {
+              throw new Error("MCP revocation index current authority changed");
+            }
+            if (disabledByPlugin?.get(publisher.client.pluginId)?.has(companyId)) {
               throw new Error("MCP revocation index current authority changed");
             }
             let companyStillAllowed = false;

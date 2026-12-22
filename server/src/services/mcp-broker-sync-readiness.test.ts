@@ -10,6 +10,7 @@ import {
   mcpOauthDeviceRequests as mirrorDevices,
   mcpOauthGrants as oauthGrants,
   mcpOauthTokens as oauthTokens,
+  pluginCompanySettings as pluginCompanySettingsTable,
   plugins as pluginsTable,
   type Db,
 } from "@paperclipai/db";
@@ -132,6 +133,14 @@ function createSyncHarness() {
                 return pluginRows;
               },
             }),
+          };
+        }
+        if (table === pluginCompanySettingsTable) {
+          return {
+            where: async () => {
+              queryCount++;
+              return [];
+            },
           };
         }
         if (table === mirrorClients) {

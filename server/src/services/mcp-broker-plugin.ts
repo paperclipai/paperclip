@@ -1,5 +1,4 @@
-import { asc, eq } from "drizzle-orm";
-import { plugins, type Db } from "@paperclipai/db";
+import type { Db } from "@paperclipai/db";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import {
   JsonRpcCallError,
@@ -12,11 +11,6 @@ import {
   cloudStackAuthConfigFromEnv,
   CloudStackJwsError,
 } from "./cloud-stack-jws.js";
-import {
-  hasManagedPluginEnabledCompaniesScope,
-  isManagedAutoInstalledPlugin,
-  managedPluginEnabledCompanies,
-} from "./managed-plugin-worker-env.js";
 import {
   assertNonEmptyString,
   badBrokerResponse,
@@ -32,34 +26,36 @@ import {
   parseMcpBrokerIdentityResult,
   type McpBrokerIdentity,
 } from "./mcp-broker-plugin-protocol.js";
+import {
+  computeAllowedMcpBrokerCompanies,
+  filterCandidateMcpBrokerPlugins,
+  isMcpBrokerManagedScopeAllowedForCompany,
+  isOperatorTrustedMcpBrokerPlugin,
+  loadDisabledMcpBrokerCompaniesBatch,
+  loadDisabledMcpBrokerPluginsForCompany,
+  loadReadyMcpBrokerPluginRows,
+  mcpBrokerWorkerSupportsMethod,
+  selectAuthorizedMcpBrokerPlugin,
+  type AuthorizedMcpBrokerPlugin,
+  type McpBrokerMethodName,
+} from "./mcp-broker-plugin-selection.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { MCP_MIRROR_MAX_BINDING_BYTES } from "./public-mcp/client-mirror-wire.js";
 
 export {
+  isOperatorTrustedMcpBrokerPlugin,
   MCP_BROKER_DEFAULT_TIMEOUT_MS,
   MCP_BROKER_MAX_TIMEOUT_MS,
   MCP_BROKER_MIN_TIMEOUT_MS,
+  mcpBrokerWorkerSupportsMethod,
   MCP_REVOCATION_MAX_BINDING_BYTES,
   MCP_SUBSCRIPTION_AUTHORITY_MAX_BINDING_BYTES,
   normalizeMcpBrokerError,
+  type AuthorizedMcpBrokerPlugin,
   type McpBrokerIdentity,
+  type McpBrokerMethodName,
 };
-
-export type McpBrokerMethodName =
-  | "getMcpBrokerIdentity"
-  | "syncMcpClientMirror"
-  | "syncMcpRevocationIndex"
-  | "verifyMcpSubscriptionAuthority";
-
-export interface AuthorizedMcpBrokerPlugin {
-  pluginId: string;
-  pluginKey: string;
-  manifest: PaperclipPluginManifestV1;
-  workerManager: PluginWorkerManager;
-  processToken: symbol | null;
-  managed: true;
-}
 
 export type McpBrokerIdentityResolution = {
   identity: McpBrokerIdentity | null;
@@ -116,10 +112,14 @@ export interface McpBrokerScopedResolver {
   }>;
   /**
    * When non-null, every running operator-trusted candidate plugin has an
-   * `enabledCompanies` allowlist; only these company IDs may be routed to a
-   * plugin. When null, at least one candidate plugin is unscoped (or none exist).
+   * `enabledCompanies` allowlist; only these company IDs (excluding companies
+   * that disabled every scoped candidate via `pluginCompanySettings.enabled = false`)
+   * may be routed to a plugin. When null, at least one candidate plugin is
+   * unscoped (or none exist).
    */
   readonly allowedCompanyIds: readonly string[] | null;
+  /** Per-plugin sets of company IDs explicitly disabled via `pluginCompanySettings.enabled = false`. */
+  readonly disabledCompaniesByPlugin: ReadonlyMap<string, ReadonlySet<string>>;
   resolveClientForCompany(companyId: string): Promise<McpBrokerClientResolution>;
 }
 
@@ -285,28 +285,6 @@ export function subscribeMcpBrokerReadiness(
   };
 }
 
-export function isOperatorTrustedMcpBrokerPlugin(
-  pluginKey: string,
-  env: NodeJS.ProcessEnv = process.env,
-): boolean {
-  try {
-    return isManagedAutoInstalledPlugin(pluginKey, env);
-  } catch {
-    return false;
-  }
-}
-
-export function mcpBrokerWorkerSupportsMethod(
-  workerManager: PluginWorkerManager,
-  pluginId: string,
-  method?: McpBrokerMethodName,
-): boolean {
-  if (!method) return true;
-  const worker = workerManager.getWorker?.(pluginId) as { supportedMethods?: readonly string[] } | undefined;
-  if (!worker || !Array.isArray(worker.supportedMethods)) return true;
-  return worker.supportedMethods.includes(method);
-}
-
 export function hasRegisteredMcpBrokerManager(
   db: Db | undefined,
   workerManager?: PluginWorkerManager | null,
@@ -387,54 +365,6 @@ async function callMcpBrokerWithTimeout<M extends HostToWorkerMethodName & McpBr
   }
 }
 
-type ReadyMcpBrokerPluginRow = {
-  id: string;
-  pluginKey: string;
-  manifestJson: PaperclipPluginManifestV1 | null;
-};
-
-function selectAuthorizedMcpBrokerPlugin(
-  readyPlugins: readonly ReadyMcpBrokerPluginRow[],
-  workerManager: PluginWorkerManager,
-  options: {
-    companyId?: string | null;
-    pluginKey?: string;
-    method?: McpBrokerMethodName;
-    env: NodeJS.ProcessEnv;
-  },
-): AuthorizedMcpBrokerPlugin | null {
-  const companyId = options.companyId?.trim() || null;
-  for (const plugin of readyPlugins) {
-    if (options.pluginKey && plugin.pluginKey !== options.pluginKey) continue;
-    const manifest = plugin.manifestJson;
-    if (!manifest?.capabilities?.includes("mcp.broker.provide")) continue;
-    if (!workerManager.isRunning(plugin.id)) continue;
-    if (!mcpBrokerWorkerSupportsMethod(workerManager, plugin.id, options.method)) continue;
-    if (!isOperatorTrustedMcpBrokerPlugin(plugin.pluginKey, options.env)) continue;
-    if (companyId) {
-      try {
-        if (
-          hasManagedPluginEnabledCompaniesScope(plugin.pluginKey, options.env)
-          && !managedPluginEnabledCompanies(plugin.pluginKey, options.env).includes(companyId)
-        ) {
-          continue;
-        }
-      } catch {
-        continue;
-      }
-    }
-    return {
-      pluginId: plugin.id,
-      pluginKey: plugin.pluginKey,
-      manifest,
-      workerManager,
-      processToken: workerManager.getWorker?.(plugin.id)?.processToken ?? null,
-      managed: true,
-    };
-  }
-  return null;
-}
-
 /**
  * Resolve an operator-trusted `mcp.broker.provide` plugin.
  *
@@ -444,6 +374,8 @@ function selectAuthorizedMcpBrokerPlugin(
  * - Selection is STRICTLY restricted to operator-managed auto-installed plugins
  *   declared in `PAPERCLIP_MANAGED_CONFIG.plugins.autoInstall`. Third-party
  *   plugins are always rejected.
+ * - For company-scoped calls (`companyId` provided), `pluginCompanySettings.enabled === false`
+ *   excludes the plugin for that company even when operator-managed.
  */
 export async function resolveAuthorizedMcpBrokerPlugin(
   db: Db,
@@ -455,21 +387,39 @@ export async function resolveAuthorizedMcpBrokerPlugin(
   if (!workerManager) return null;
 
   const env = options.env ?? process.env;
-  const readyPlugins = await db
-    .select({
-      id: plugins.id,
-      pluginKey: plugins.pluginKey,
-      manifestJson: plugins.manifestJson,
-    })
-    .from(plugins)
-    .where(eq(plugins.status, "ready"))
-    .orderBy(asc(plugins.pluginKey), asc(plugins.id));
-
-  return selectAuthorizedMcpBrokerPlugin(readyPlugins, workerManager, {
-    companyId: options.companyId,
+  const readyPlugins = await loadReadyMcpBrokerPluginRows(db);
+  const candidatePlugins = filterCandidateMcpBrokerPlugins(readyPlugins, workerManager, {
     pluginKey: options.pluginKey,
     method: options.method,
     env,
+  });
+  if (candidatePlugins.length === 0) return null;
+
+  const companyId = options.companyId?.trim() || null;
+  if (!companyId) {
+    return selectAuthorizedMcpBrokerPlugin(candidatePlugins, workerManager, {
+      pluginKey: options.pluginKey,
+      method: options.method,
+      env,
+    });
+  }
+
+  const scopeEligible = candidatePlugins.filter((plugin) =>
+    isMcpBrokerManagedScopeAllowedForCompany(plugin.pluginKey, companyId, env),
+  );
+  if (scopeEligible.length === 0) return null;
+
+  const disabledByPlugin = await loadDisabledMcpBrokerPluginsForCompany(
+    db,
+    scopeEligible.map((plugin) => plugin.id),
+    companyId,
+  );
+  return selectAuthorizedMcpBrokerPlugin(scopeEligible, workerManager, {
+    companyId,
+    pluginKey: options.pluginKey,
+    method: options.method,
+    env,
+    disabledByPlugin,
   });
 }
 
@@ -760,14 +710,16 @@ export async function resolveMcpBrokerClient(
 }
 
 /**
- * Load ready MCP broker plugin candidates once per pass (O(1) DB query) and
- * resolve/memoize company-scoped broker clients on demand while enforcing each
- * plugin's `enabledCompanies` allowlist.
+ * Load ready MCP broker plugin candidates and per-company disablement rows once
+ * per pass (O(1) DB queries regardless of company count) and resolve/memoize
+ * company-scoped broker clients on demand while enforcing both `enabledCompanies`
+ * allowlists and `pluginCompanySettings.enabled === false`.
  */
 export async function createMcpBrokerScopedResolver(
   db: Db,
   options: Omit<ResolveMcpBrokerOptions, "companyId"> = {},
 ): Promise<McpBrokerScopedResolver> {
+  const emptyDisabled: ReadonlyMap<string, ReadonlySet<string>> = new Map();
   const workerManager = options.workerManager !== undefined
     ? options.workerManager
     : getRegisteredPluginWorkerManager(db);
@@ -776,53 +728,24 @@ export async function createMcpBrokerScopedResolver(
       hasCandidatePlugins: false,
       candidatePlugins: [],
       allowedCompanyIds: null,
+      disabledCompaniesByPlugin: emptyDisabled,
       resolveClientForCompany: async () => ({ client: null, transientFailure: false }),
     };
   }
 
   const env = options.env ?? process.env;
-  const readyPlugins = await db
-    .select({
-      id: plugins.id,
-      pluginKey: plugins.pluginKey,
-      manifestJson: plugins.manifestJson,
-    })
-    .from(plugins)
-    .where(eq(plugins.status, "ready"))
-    .orderBy(asc(plugins.pluginKey), asc(plugins.id));
-
-  const candidatePlugins = readyPlugins.filter((plugin) => {
-    if (options.pluginKey && plugin.pluginKey !== options.pluginKey) return false;
-    const manifest = plugin.manifestJson;
-    if (!manifest?.capabilities?.includes("mcp.broker.provide")) return false;
-    if (!workerManager.isRunning(plugin.id)) return false;
-    if (!mcpBrokerWorkerSupportsMethod(workerManager, plugin.id, options.method)) return false;
-    if (!isOperatorTrustedMcpBrokerPlugin(plugin.pluginKey, env)) return false;
-    return true;
+  const readyPlugins = await loadReadyMcpBrokerPluginRows(db);
+  const candidatePlugins = filterCandidateMcpBrokerPlugins(readyPlugins, workerManager, {
+    pluginKey: options.pluginKey,
+    method: options.method,
+    env,
   });
 
-  let allowedCompanyIds: string[] | null = null;
-  if (candidatePlugins.length > 0) {
-    let hasUnscopedCandidate = false;
-    const allowedSet = new Set<string>();
-    for (const plugin of candidatePlugins) {
-      try {
-        if (!hasManagedPluginEnabledCompaniesScope(plugin.pluginKey, env)) {
-          hasUnscopedCandidate = true;
-          break;
-        }
-        for (const companyId of managedPluginEnabledCompanies(plugin.pluginKey, env)) {
-          const trimmed = companyId.trim();
-          if (trimmed) allowedSet.add(trimmed);
-        }
-      } catch {
-        // Fail closed for this candidate plugin.
-      }
-    }
-    if (!hasUnscopedCandidate) {
-      allowedCompanyIds = [...allowedSet];
-    }
-  }
+  const disabledByPlugin = candidatePlugins.length > 0
+    ? await loadDisabledMcpBrokerCompaniesBatch(db, candidatePlugins.map((plugin) => plugin.id))
+    : new Map<string, Set<string>>();
+
+  const allowedCompanyIds = computeAllowedMcpBrokerCompanies(candidatePlugins, env, disabledByPlugin);
 
   const resolutionByCompany = new Map<string, Promise<McpBrokerClientResolution>>();
   const resolveClientForCompany = (companyId: string): Promise<McpBrokerClientResolution> => {
@@ -839,6 +762,7 @@ export async function createMcpBrokerScopedResolver(
         pluginKey: options.pluginKey,
         method: options.method,
         env,
+        disabledByPlugin,
       });
       if (!plugin) {
         return { client: null, transientFailure: false };
@@ -880,6 +804,7 @@ export async function createMcpBrokerScopedResolver(
     hasCandidatePlugins: candidatePlugins.length > 0,
     candidatePlugins: candidatePluginSummary,
     allowedCompanyIds,
+    disabledCompaniesByPlugin: disabledByPlugin,
     resolveClientForCompany,
   };
 }

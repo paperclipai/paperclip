@@ -12,6 +12,7 @@ import {
   mcpOauthClients,
   mcpOauthGrants,
   mcpOauthTokens,
+  pluginCompanySettings,
   plugins,
   type Db,
 } from "@paperclipai/db";
@@ -37,8 +38,10 @@ import { readIdleSleepSafety } from "./idle-sleep-safety.js";
 import { MANAGED_CONFIG_ENV_KEY } from "./managed-config.js";
 import {
   createMcpBrokerScopedResolver,
+  getMcpBrokerCacheEpoch,
   invalidateMcpBrokerIdentityCache,
 } from "./mcp-broker-plugin.js";
+import { pluginRegistryService } from "./plugin-registry.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import {
   registerDbPluginWorkerManager,
@@ -311,6 +314,7 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
     await db.delete(mcpOauthClientMirrorState);
     await db.delete(companyMemberships);
     await db.delete(authUsers);
+    await db.delete(pluginCompanySettings);
     await db.delete(plugins);
     await db.delete(companies);
     await rm(root, { recursive: true, force: true });
@@ -358,8 +362,8 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
       return resolver.resolveClientForCompany(first.companyId);
     });
     expect(scopedOne.result.client?.identity.instanceId).toBe(INSTANCE_ID);
-    expect(scopedOne.statementCount).toBe(1);
-    expect(scopedOne.waits).toBe(1);
+    expect(scopedOne.statementCount).toBe(2);
+    expect(scopedOne.waits).toBe(2);
 
     // 1-company baseline: prepareIdleMcpBrokerIdentitySnapshot + readIdleMcpWakeProof
     invalidateMcpBrokerIdentityCache(workerManager);
@@ -367,8 +371,8 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
       prepareIdleMcpBrokerIdentitySnapshot(db, { workerManager }),
     );
     expect(snapshotOne.result?.hasCandidatePlugins).toBe(true);
-    expect(snapshotOne.statementCount).toBe(2);
-    expect(snapshotOne.waits).toBe(2);
+    expect(snapshotOne.statementCount).toBe(3);
+    expect(snapshotOne.waits).toBe(3);
 
     const wakeOne = await measure(() =>
       readIdleMcpWakeProof(db, {
@@ -387,8 +391,8 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
       }),
     );
     expect(wakeOne.result.grantIds).toEqual([first.grantId]);
-    expect(wakeOne.statementCount).toBe(3);
-    expect(wakeOne.waits).toBe(3);
+    expect(wakeOne.statementCount).toBe(4);
+    expect(wakeOne.waits).toBe(4);
 
     // Seed 5 more companies (6 total), each with its own active grant + token.
     const seeded = [first];
@@ -440,9 +444,11 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
     expect(wakeSix.result.admission.revocationAuthorities).toHaveLength(6);
     expect(wakeSix.statementCount).toBe(wakeOne.statementCount);
     expect(wakeSix.waits).toBe(wakeOne.waits);
-    // Confirm the plugins table is queried only once even with 6 distinct companies.
+    // Confirm plugins and plugin_company_settings are each queried only once even with 6 distinct companies.
     const pluginSelects = wakeSix.statements.filter((s) => s.sql.includes('"plugins"'));
+    const companySettingsSelects = wakeSix.statements.filter((s) => s.sql.includes('"plugin_company_settings"'));
     expect(pluginSelects).toHaveLength(1);
+    expect(companySettingsSelects).toHaveLength(1);
   });
 
   it("refreshes expired 60s plugin identities before holding workers for idle sleep so held workers do not block sleep, and fails closed on stale or invalidated snapshots", async () => {
@@ -673,6 +679,48 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
         }),
       ).rejects.toThrow("MCP revocation key rotation is incomplete");
       expect(rpcCallsWhileHeld).toBe(0);
+
+      // 7. Fail-closed check: disabling the plugin for a company in Postgres after pre-hold
+      //    snapshot capture (even without an in-process cache invalidation) must reject
+      //    readIdleMcpWakeProof cleanly rather than allowing stale sleep.
+      heldForIdleSleep = false;
+      const preDisableSnapshot = await prepareIdleMcpBrokerIdentitySnapshot(db, {
+        workerManager,
+        now: () => new Date(currentNow),
+      });
+      heldForIdleSleep = true;
+      await db.insert(pluginCompanySettings).values({
+        pluginId,
+        companyId: seeded.companyId,
+        enabled: false,
+        settingsJson: {},
+      });
+      await expect(
+        readIdleMcpWakeProof(db, {
+          brokerOwner: db,
+          workerManager,
+          brokerIdentitySnapshot: preDisableSnapshot,
+          stackId: STACK_ID,
+          ownerId: OWNER_ID,
+          capabilityGeneration: "a".repeat(64),
+          challenge: "c".repeat(64),
+          personalResource: PERSONAL_RESOURCE,
+          dotResource: DOT_RESOURCE,
+          personalEnabled: true,
+          dotEnabled: false,
+          now: currentNow,
+        }),
+      ).rejects.toThrow("MCP revocation key rotation is incomplete");
+      expect(rpcCallsWhileHeld).toBe(0);
+
+      // 8. Re-enabling via pluginRegistryService.upsertCompanySettings must immediately
+      //    bump the MCP broker identity cache epoch so in-flight authorities invalidate.
+      const epochBeforeToggle = getMcpBrokerCacheEpoch(workerManager);
+      await pluginRegistryService(db).upsertCompanySettings(pluginId, seeded.companyId, {
+        enabled: true,
+        settingsJson: {},
+      });
+      expect(getMcpBrokerCacheEpoch(workerManager)).toBeGreaterThan(epochBeforeToggle);
     } finally {
       unregisterOwners();
     }

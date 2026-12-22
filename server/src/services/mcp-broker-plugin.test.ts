@@ -1,14 +1,21 @@
+import { generateKeyPairSync } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
-import { plugins as pluginsTable, type Db } from "@paperclipai/db";
+import {
+  pluginCompanySettings as pluginCompanySettingsTable,
+  plugins as pluginsTable,
+  type Db,
+} from "@paperclipai/db";
 import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "./bundled-plugins.js";
 import { CloudStackJwsError } from "./cloud-stack-jws.js";
 import { distributionBundleDigest } from "./distribution-plugin-catalog.js";
 import { MANAGED_CONFIG_ENV_KEY } from "./managed-config.js";
 import {
+  createMcpBrokerScopedResolver,
   getCachedMcpBrokerIdentity,
   invalidateMcpBrokerIdentityCache,
   MCP_SUBSCRIPTION_AUTHORITY_MAX_BINDING_BYTES,
@@ -22,6 +29,24 @@ import {
   sanitizeSensitiveRpcError,
   type PluginWorkerManager,
 } from "./plugin-worker-manager.js";
+import {
+  registerDbPluginWorkerManager,
+  unregisterDbPluginWorkerManager,
+} from "./plugin-worker-registry.js";
+import { authorizeDotCloudEvent } from "./public-mcp/dot-cloud-event-authority.js";
+import type { McpPrincipal } from "./public-mcp/oauth.js";
+
+const runtimeIdentityState = vi.hoisted(() => ({
+  identity: null as { stackId: string; claimId: string; canonicalOrigin: string } | null,
+}));
+
+vi.mock("./cloud-runtime-identity.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./cloud-runtime-identity.js")>();
+  return {
+    ...actual,
+    getCloudRuntimeIdentity: () => runtimeIdentityState.identity ?? actual.getCloudRuntimeIdentity(),
+  };
+});
 
 const MANAGED_CATALOG_KEY = "cloud-mcp-broker";
 const MANAGED_PLUGIN_KEY = "paperclip.cloud-mcp-broker";
@@ -34,7 +59,34 @@ type ReadyPluginRow = {
   manifestJson: { capabilities?: string[] };
 };
 
-function createMockDb(pluginRows: ReadyPluginRow[]): Db {
+type CompanySettingRow = {
+  pluginId: string;
+  companyId: string;
+  enabled: boolean;
+};
+
+function filterCompanySettingsByCondition(
+  rows: readonly CompanySettingRow[],
+  condition: unknown,
+): CompanySettingRow[] {
+  if (!condition) return [...rows];
+  const query = new PgDialect().sqlToQuery(condition as Parameters<PgDialect["sqlToQuery"]>[0]);
+  const companyEqMatch = query.sql.match(/"plugin_company_settings"\."company_id"\s*=\s*\$(\d+)/);
+  const companyFilter = companyEqMatch ? query.params[Number(companyEqMatch[1]) - 1] : undefined;
+  const enabledEqMatch = query.sql.match(/"plugin_company_settings"\."enabled"\s*=\s*\$(\d+)/);
+  const enabledFilter = enabledEqMatch ? query.params[Number(enabledEqMatch[1]) - 1] : undefined;
+  return rows.filter((row) => {
+    if (typeof companyFilter === "string" && row.companyId !== companyFilter) return false;
+    if (typeof enabledFilter === "boolean" && row.enabled !== enabledFilter) return false;
+    return true;
+  });
+}
+
+function createMockDb(
+  pluginRows: ReadyPluginRow[],
+  companySettingsRows: CompanySettingRow[] = [],
+  counters?: { companySettingsQueries: number },
+): Db {
   return {
     select: () => ({
       from: (table: unknown) => {
@@ -43,6 +95,14 @@ function createMockDb(pluginRows: ReadyPluginRow[]): Db {
             where: () => ({
               orderBy: async () => pluginRows,
             }),
+          };
+        }
+        if (table === pluginCompanySettingsTable) {
+          return {
+            where: async (condition?: unknown) => {
+              if (counters) counters.companySettingsQueries += 1;
+              return filterCompanySettingsByCondition(companySettingsRows, condition);
+            },
           };
         }
         return { where: () => ({ limit: async () => [] }) };
@@ -128,6 +188,7 @@ describe("mcp-broker-plugin security, trust, caching, and error normalization", 
   });
 
   afterEach(async () => {
+    runtimeIdentityState.identity = null;
     vi.unstubAllEnvs();
     await rm(root, { recursive: true, force: true });
   });
@@ -426,7 +487,8 @@ describe("mcp-broker-plugin security, trust, caching, and error normalization", 
     gateGlobal.resolve();
 
     const [resA1, resA2, resB, resGlobal] = await Promise.all([pA1, pA2, pB, pGlobal]);
-    expect(scopeCalls).toEqual([COMPANY_A, COMPANY_B, "__instance__"]);
+    expect(scopeCalls).toHaveLength(3);
+    expect(new Set(scopeCalls)).toEqual(new Set([COMPANY_A, COMPANY_B, "__instance__"]));
     expect(resA1.configured).toBe(false);
     expect(resA1.identity).toBeNull();
     expect(resA2.configured).toBe(false);
@@ -519,5 +581,184 @@ describe("mcp-broker-plugin security, trust, caching, and error normalization", 
     clientGate.resolve();
     expect(await inFlightCurrent).toBeNull();
     expect(liveClient!.isAuthorityCurrent()).toBe(false);
+  });
+
+  it("excludes operator-managed MCP broker plugins when pluginCompanySettings.enabled is false for a company while keeping enabled companies working", async () => {
+    const COMPANY_DISABLED = "11111111-1111-4111-8111-111111111111";
+    const COMPANY_ENABLED = "22222222-2222-4222-8222-222222222222";
+    const counters = { companySettingsQueries: 0 };
+    const db = createMockDb(
+      [
+        {
+          id: "plugin-managed",
+          pluginKey: MANAGED_PLUGIN_KEY,
+          manifestJson: { capabilities: ["mcp.broker.provide"] },
+        },
+      ],
+      [
+        { pluginId: "plugin-managed", companyId: COMPANY_DISABLED, enabled: false },
+        { pluginId: "plugin-managed", companyId: COMPANY_ENABLED, enabled: true },
+      ],
+      counters,
+    );
+    const { manager, call } = createMockWorkerManager({
+      runningIds: ["plugin-managed"],
+      processTokens: { "plugin-managed": Symbol("tok-disable") },
+      callImpl: async (_id, method, params) => {
+        if (method === "getMcpBrokerIdentity") {
+          return { configured: true, instanceId: "inst-plugin-enabled", environment: "test" };
+        }
+        if (method === "verifyMcpSubscriptionAuthority") {
+          const parsed = JSON.parse((params as { serialized: string }).serialized) as { resource: string };
+          return {
+            authority: {
+              version: 1,
+              stackId: "stack-disable-1",
+              instanceId: "inst-plugin-enabled",
+              userId: (params as { subject: string }).subject,
+              companyId: (params as { companyId: string }).companyId,
+              grantId: "33333333-3333-4333-8333-333333333333",
+              clientId: "cloud-client",
+              upstreamClientId: "client-dot",
+              resource: parsed.resource,
+              expiresAt: Date.parse("2099-01-01T00:00:00.000Z"),
+            },
+          };
+        }
+        return null;
+      },
+    });
+    const env = managedEnv({ enabledCompanies: [COMPANY_DISABLED, COMPANY_ENABLED] });
+
+    // 1. Single-company selection excludes disabled company even when listed in enabledCompanies.
+    expect(
+      await resolveAuthorizedMcpBrokerPlugin(db, {
+        workerManager: manager,
+        env,
+        companyId: COMPANY_DISABLED,
+        method: "verifyMcpSubscriptionAuthority",
+      }),
+    ).toBeNull();
+    const enabledPlugin = await resolveAuthorizedMcpBrokerPlugin(db, {
+      workerManager: manager,
+      env,
+      companyId: COMPANY_ENABLED,
+      method: "verifyMcpSubscriptionAuthority",
+    });
+    expect(enabledPlugin?.pluginId).toBe("plugin-managed");
+
+    // 2. Scoped resolver loads pluginCompanySettings once (O(1)) and filters both allowedCompanyIds and resolveClientForCompany.
+    counters.companySettingsQueries = 0;
+    const scoped = await createMcpBrokerScopedResolver(db, {
+      workerManager: manager,
+      env,
+      method: "syncMcpRevocationIndex",
+    });
+    expect(counters.companySettingsQueries).toBe(1);
+    expect(scoped.allowedCompanyIds).toEqual([COMPANY_ENABLED]);
+    expect(scoped.disabledCompaniesByPlugin.get("plugin-managed")?.has(COMPANY_DISABLED)).toBe(true);
+    const disabledRes = await scoped.resolveClientForCompany(COMPANY_DISABLED);
+    const enabledRes = await scoped.resolveClientForCompany(COMPANY_ENABLED);
+    expect(disabledRes).toEqual({ client: null, transientFailure: false });
+    expect(enabledRes.client?.identity.instanceId).toBe("inst-plugin-enabled");
+    expect(counters.companySettingsQueries).toBe(1);
+
+    // 3. End-to-end verifyMcpSubscriptionAuthority (authorizeDotCloudEvent):
+    //    disabled company must fail closed (plugin-only) without invoking the plugin worker at all,
+    //    while the enabled company routes through the plugin normally.
+    vi.stubEnv(BUNDLED_CATALOG_ROOT_ENV_VAR, root);
+    vi.stubEnv(MANAGED_CONFIG_ENV_KEY, env[MANAGED_CONFIG_ENV_KEY]!);
+    runtimeIdentityState.identity = {
+      stackId: "stack-disable-1",
+      claimId: "claim-disable-1",
+      canonicalOrigin: ORIGIN,
+    };
+    const resource = `${ORIGIN}/mcp/runner`;
+    const proof = {
+      token: "dot-proof-secret",
+      expiresAt: Date.parse("2099-01-01T00:00:00.000Z"),
+      transport: "tenant-dot-v1" as const,
+    };
+    const makePrincipal = (companyId: string): McpPrincipal => ({
+      grant: {
+        id: "33333333-3333-4333-8333-333333333333",
+        companyId,
+        userId: "user-1",
+        clientId: "client-dot",
+        resource,
+        scopes: ["paperclip:agent"],
+        purpose: "agent",
+        agentId: "44444444-4444-4444-8444-444444444444",
+        revokedAt: null,
+        revocationRevision: 0,
+        revocationIndexReceipt: null,
+        createdAt: new Date(),
+      },
+      actor: { type: "none", source: "mcp_oauth", companyId },
+      company: { id: companyId, name: "Co", issuePrefix: "CO", status: "active" },
+    });
+
+    call.mockClear();
+    registerDbPluginWorkerManager(db, manager);
+    try {
+      const disabledPrincipal = makePrincipal(COMPANY_DISABLED);
+      const disabledOauth = {
+        config: { origin: ORIGIN, resource },
+        authorizeGrant: vi.fn().mockResolvedValue(disabledPrincipal),
+      };
+      await expect(
+        authorizeDotCloudEvent(disabledOauth, disabledPrincipal, proof, vi.fn(), () => Date.parse("2098-12-31T00:00:00.000Z"), { db }),
+      ).rejects.toMatchObject({ code: -32602 });
+      // Plugin worker must NEVER receive getMcpBrokerIdentity or verifyMcpSubscriptionAuthority for the disabled company.
+      expect(call).not.toHaveBeenCalled();
+
+      const enabledPrincipal = makePrincipal(COMPANY_ENABLED);
+      const enabledOauth = {
+        config: { origin: ORIGIN, resource },
+        authorizeGrant: vi.fn().mockResolvedValue(enabledPrincipal),
+      };
+      await authorizeDotCloudEvent(enabledOauth, enabledPrincipal, proof, vi.fn(), () => Date.parse("2098-12-31T00:00:00.000Z"), { db });
+      expect(enabledOauth.authorizeGrant).toHaveBeenCalledTimes(1);
+      expect(call).toHaveBeenCalledWith(
+        "plugin-managed",
+        "verifyMcpSubscriptionAuthority",
+        expect.objectContaining({ companyId: COMPANY_ENABLED }),
+        expect.any(Number),
+      );
+
+      // 4. With legacy fallback configured: disabled company falls back to legacy cloud-stack-jws
+      //    without calling the disabled plugin worker.
+      call.mockClear();
+      const signKey = generateKeyPairSync("ed25519").privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+      const sealKey = generateKeyPairSync("x25519").privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID", "inst-legacy-dot");
+      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY", signKey);
+      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY", sealKey);
+      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT", "test");
+      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_BASE_URL", "https://legacy-dot.example.test");
+      const legacyFetcher = vi.fn(async () => new Response(
+        JSON.stringify({
+          dotSubscriptionAuthority: {
+            version: 1,
+            stackId: "stack-disable-1",
+            instanceId: "inst-legacy-dot",
+            userId: disabledPrincipal.grant.userId,
+            companyId: COMPANY_DISABLED,
+            grantId: disabledPrincipal.grant.id,
+            clientId: "cloud-client",
+            upstreamClientId: disabledPrincipal.grant.clientId,
+            resource,
+            expiresAt: proof.expiresAt,
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ));
+      await authorizeDotCloudEvent(disabledOauth, disabledPrincipal, proof, legacyFetcher, () => Date.parse("2098-12-31T00:00:00.000Z"), { db });
+      expect(legacyFetcher).toHaveBeenCalledTimes(1);
+      expect(disabledOauth.authorizeGrant).toHaveBeenCalledTimes(1);
+      expect(call).not.toHaveBeenCalled();
+    } finally {
+      unregisterDbPluginWorkerManager(db);
+    }
   });
 });

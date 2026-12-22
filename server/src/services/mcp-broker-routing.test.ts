@@ -12,6 +12,7 @@ import {
   mcpOauthDeviceRequests as mirrorDevices,
   mcpOauthGrants as oauthGrants,
   mcpOauthTokens as oauthTokens,
+  pluginCompanySettings as pluginCompanySettingsTable,
   plugins as pluginsTable,
   type Db,
 } from "@paperclipai/db";
@@ -358,6 +359,9 @@ describe("mcp-broker-plugin caller routing and fallback", () => {
               }),
             };
           }
+          if (table === pluginCompanySettingsTable) {
+            return { where: async () => [] };
+          }
           if (table === oauthTokens) {
             return { where: () => ({ orderBy: () => ({ limit: async () => [] }) }) };
           }
@@ -484,6 +488,9 @@ describe("mcp-broker-plugin caller routing and fallback", () => {
                 }),
               }),
             };
+          }
+          if (table === pluginCompanySettingsTable) {
+            return { where: async () => [] };
           }
           if (table === oauthTokens) {
             return { where: () => ({ orderBy: () => ({ limit: async () => [] }) }) };

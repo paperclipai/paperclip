@@ -7,6 +7,7 @@ import { PgDialect } from "drizzle-orm/pg-core";
 import {
   mcpOauthGrants as oauthGrants,
   mcpOauthTokens as oauthTokens,
+  pluginCompanySettings as pluginCompanySettingsTable,
   plugins as pluginsTable,
   type Db,
 } from "@paperclipai/db";
@@ -188,12 +189,17 @@ function extractEqGrantId(condition: unknown): string | null {
   return typeof value === "string" ? value : null;
 }
 
-function createPaginatedHarness(initialGrants: MockGrantRow[], initialTokens: MockTokenRow[] = []) {
+function createPaginatedHarness(
+  initialGrants: MockGrantRow[],
+  initialTokens: MockTokenRow[] = [],
+  initialCompanySettings: Array<{ pluginId: string; companyId: string; enabled: boolean }> = [],
+) {
   let xid = 0;
   let queryCount = 0;
   let pluginQueryCount = 0;
   const grantRows = initialGrants.map((g) => structuredClone(g));
   const tokenRows = initialTokens.map((t) => structuredClone(t));
+  const companySettingsRows = initialCompanySettings.map((s) => ({ ...s }));
 
   const buildSelect = () => () => ({
     from: (table: unknown) => {
@@ -212,6 +218,14 @@ function createPaginatedHarness(initialGrants: MockGrantRow[], initialTokens: Mo
               ];
             },
           }),
+        };
+      }
+      if (table === pluginCompanySettingsTable) {
+        return {
+          where: async () => {
+            queryCount++;
+            return companySettingsRows.filter((row) => row.enabled === false);
+          },
         };
       }
       if (table === oauthGrants) {
@@ -832,6 +846,126 @@ describe("MCP broker revocation sync pagination, company isolation, and split-ro
     } finally {
       await coordinator.stop();
       unregisterDbPluginWorkerManager(harness.db);
+    }
+  });
+
+  it("excludes companies with pluginCompanySettings.enabled = false from plugin revocation sync (falling back to legacy when configured, deferring without key leaks when plugin-only)", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000_000);
+    const companyDisabled = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const companyEnabled = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const grantDisabledId = makeGrantId(301);
+    const grantEnabledId = makeGrantId(302);
+    const makeGrants = (): MockGrantRow[] => [
+      {
+        id: grantDisabledId,
+        companyId: companyDisabled,
+        userId: "user-disabled",
+        clientId: "client-disabled",
+        purpose: "personal",
+        scopes: ["paperclip:read"],
+        resource: `${ORIGIN}/mcp/paperclip`,
+        revokedAt: null,
+        revocationRevision: 0,
+        revocationIndexReceipt: null,
+      },
+      {
+        id: grantEnabledId,
+        companyId: companyEnabled,
+        userId: "user-enabled",
+        clientId: "client-enabled",
+        purpose: "personal",
+        scopes: ["paperclip:read"],
+        resource: `${ORIGIN}/mcp/paperclip`,
+        revokedAt: null,
+        revocationRevision: 0,
+        revocationIndexReceipt: null,
+      },
+    ];
+
+    stubManagedEnv(root, { enabledCompanies: [companyDisabled, companyEnabled] });
+
+    // Case 1: Legacy fallback configured -> disabled company must NOT be excluded from SQL scan
+    // and must publish via legacy while enabled company publishes via plugin; disabled company key
+    // is never sent to the disabled plugin.
+    const pluginPublished: McpRevocationIndexRequest[] = [];
+    const legacyPublished: McpRevocationIndexRequest[] = [];
+    const legacyHarness = createPaginatedHarness(makeGrants(), [], [
+      { pluginId: "plugin-managed", companyId: companyDisabled, enabled: false },
+      { pluginId: "plugin-managed", companyId: companyEnabled, enabled: true },
+    ]);
+    runtimeState.envConfig = {
+      baseUrl: "https://legacy-broker.example.test",
+      instanceId: "inst-legacy-fallback",
+      environment: "test",
+      signPrivateKey: "sign-k",
+      sealPrivateKey: "seal-k",
+    };
+    runtimeState.fallbackSyncRevocation.mockImplementation(async ({ serialized }: { serialized: string }) => {
+      const req = JSON.parse(serialized) as McpRevocationIndexRequest;
+      legacyPublished.push(req);
+      return completeRevocation(req);
+    });
+    const { manager } = createMockWorkerManager(async (_id, method, params) => {
+      if (method === "getMcpBrokerIdentity") {
+        return { configured: true, instanceId: "inst-plugin-active", environment: "test" };
+      }
+      if (method === "syncMcpRevocationIndex") {
+        const req = JSON.parse((params as { serialized: string }).serialized) as McpRevocationIndexRequest;
+        pluginPublished.push(req);
+        return { mcpRevocationIndex: completeRevocation(req) };
+      }
+      return null;
+    });
+
+    registerDbPluginWorkerManager(legacyHarness.db, manager);
+    const legacyCoord = createDeliveryWorkCoordinator({
+      owner: legacyHarness.db,
+      canRun: () => true,
+      onError: (err) => {
+        throw err;
+      },
+    });
+    try {
+      const worker = startMcpRevocationIndexSync(legacyHarness.db, legacyCoord);
+      worker?.wake();
+      await vi.advanceTimersByTimeAsync(50);
+
+      expect(pluginPublished.map((r) => r.companyId)).toEqual([companyEnabled]);
+      expect(legacyPublished.map((r) => r.companyId)).toEqual([companyDisabled]);
+      expect(legacyHarness.grantRows[0]!.revocationIndexReceipt?.keyId).toBe(deriveKeyId("inst-legacy-fallback"));
+      expect(legacyHarness.grantRows[1]!.revocationIndexReceipt?.keyId).toBe(deriveKeyId("inst-plugin-active"));
+    } finally {
+      await legacyCoord.stop();
+      unregisterDbPluginWorkerManager(legacyHarness.db);
+    }
+
+    // Case 2: Plugin-only (no legacy configured) -> disabled company is deferred/skipped without
+    // sending its revocation key to the disabled plugin, while enabled company still publishes.
+    pluginPublished.length = 0;
+    runtimeState.envConfig = null;
+    const pluginOnlyHarness = createPaginatedHarness(makeGrants(), [], [
+      { pluginId: "plugin-managed", companyId: companyDisabled, enabled: false },
+    ]);
+    registerDbPluginWorkerManager(pluginOnlyHarness.db, manager);
+    const pluginOnlyCoord = createDeliveryWorkCoordinator({
+      owner: pluginOnlyHarness.db,
+      canRun: () => true,
+      onError: (err) => {
+        throw err;
+      },
+    });
+    try {
+      const worker = startMcpRevocationIndexSync(pluginOnlyHarness.db, pluginOnlyCoord);
+      worker?.wake();
+      await vi.advanceTimersByTimeAsync(50);
+
+      expect(pluginPublished.map((r) => r.companyId)).toEqual([companyEnabled]);
+      expect(pluginOnlyHarness.grantRows[0]!.revocationIndexReceipt).toBeNull();
+      expect(pluginOnlyHarness.grantRows[1]!.revocationIndexReceipt?.keyId).toBe(deriveKeyId("inst-plugin-active"));
+    } finally {
+      await pluginOnlyCoord.stop();
+      unregisterDbPluginWorkerManager(pluginOnlyHarness.db);
     }
   });
 });

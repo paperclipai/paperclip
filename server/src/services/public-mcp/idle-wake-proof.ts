@@ -61,6 +61,7 @@ export interface IdleMcpBrokerIdentitySnapshot {
   readonly cacheEpoch: number;
   readonly hasCandidatePlugins: boolean;
   readonly allowedCompanyIds: readonly string[] | null;
+  readonly disabledCompaniesByPlugin: ReadonlyMap<string, readonly string[]>;
   readonly candidatePluginTokens: ReadonlyMap<string, symbol | null>;
   readonly resolutionsByCompany: ReadonlyMap<string, IdleMcpBrokerCompanyIdentityResolution>;
 }
@@ -129,6 +130,32 @@ function sameAllowedCompanies(left: readonly string[] | null, right: readonly st
   return true;
 }
 
+function normalizeDisabledCompaniesByPlugin(
+  map: ReadonlyMap<string, ReadonlySet<string>>,
+): ReadonlyMap<string, readonly string[]> {
+  const normalized = new Map<string, readonly string[]>();
+  for (const [pluginId, companyIds] of map.entries()) {
+    if (companyIds.size === 0) continue;
+    normalized.set(pluginId, [...companyIds].sort());
+  }
+  return normalized;
+}
+
+function sameDisabledCompaniesByPlugin(
+  left: ReadonlyMap<string, readonly string[]>,
+  right: ReadonlyMap<string, readonly string[]>,
+): boolean {
+  if (left.size !== right.size) return false;
+  for (const [pluginId, leftCompanies] of left.entries()) {
+    const rightCompanies = right.get(pluginId);
+    if (!rightCompanies || leftCompanies.length !== rightCompanies.length) return false;
+    for (let i = 0; i < leftCompanies.length; i += 1) {
+      if (leftCompanies[i] !== rightCompanies[i]) return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Refresh and capture verified company-scoped MCP broker plugin identities
  * BEFORE plugin workers are held for idle sleep, so `readIdleMcpWakeProof`
@@ -164,6 +191,7 @@ export async function prepareIdleMcpBrokerIdentitySnapshot(
     candidatePluginTokens.set(candidate.pluginId, candidate.processToken);
   }
   const allowedCompanyIds = normalizeAllowedCompanies(brokerPass.allowedCompanyIds);
+  const disabledCompaniesByPlugin = normalizeDisabledCompaniesByPlugin(brokerPass.disabledCompaniesByPlugin);
   const resolutionsByCompany = new Map<string, IdleMcpBrokerCompanyIdentityResolution>();
 
   if (!brokerPass.hasCandidatePlugins) {
@@ -172,6 +200,7 @@ export async function prepareIdleMcpBrokerIdentitySnapshot(
       cacheEpoch,
       hasCandidatePlugins: false,
       allowedCompanyIds,
+      disabledCompaniesByPlugin,
       candidatePluginTokens,
       resolutionsByCompany,
     };
@@ -203,6 +232,7 @@ export async function prepareIdleMcpBrokerIdentitySnapshot(
     cacheEpoch,
     hasCandidatePlugins: true,
     allowedCompanyIds,
+    disabledCompaniesByPlugin,
     candidatePluginTokens,
     resolutionsByCompany,
   };
@@ -309,6 +339,10 @@ export async function readIdleMcpWakeProof(tx: Pick<Db, "select">, input: IdleMc
           || getMcpBrokerCacheEpoch(workerManager) !== snapshot.cacheEpoch
           || snapshot.hasCandidatePlugins !== brokerPass.hasCandidatePlugins
           || !sameAllowedCompanies(snapshot.allowedCompanyIds, normalizeAllowedCompanies(brokerPass.allowedCompanyIds))
+          || !sameDisabledCompaniesByPlugin(
+            snapshot.disabledCompaniesByPlugin,
+            normalizeDisabledCompaniesByPlugin(brokerPass.disabledCompaniesByPlugin),
+          )
           || snapshot.candidatePluginTokens.size !== brokerPass.candidatePlugins.length
         ) {
           throw new Error("MCP revocation key rotation is incomplete");
