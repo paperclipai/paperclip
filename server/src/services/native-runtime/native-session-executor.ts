@@ -284,6 +284,7 @@ import {
   OPENCODE_ISOLATED_HOMES_DIRECTORY,
   opencodeRuntimeSessionDirectoryName,
   createNativeSessionBackend,
+  validatePreparedRunnerLaunch,
   createRunnerdCodexTransport,
   executeNativeSession,
   runnerProviderSupportsHostParking,
@@ -20757,9 +20758,6 @@ async function createRunnerdBackendWithinSessionClaim(
   } : rawPluginTask;
   let runnerControlPlane: DurablePrpControlPlane | undefined;
   if (pluginTask && input.runnerIngressAuthorized !== true) throw new Error("runner_ingress_unavailable");
-  if (pluginTask && (input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8")) {
-    throw new Error("Plugin Runner tasks require a workspace session");
-  }
   const remoteCommandRunner = remoteTarget
     ? remoteTarget.transport === "ssh"
       ? createNativeSshCommandRunner({
@@ -21765,14 +21763,72 @@ async function createRunnerdBackendWithinSessionClaim(
   }
   if (input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8") {
     if (target.kind === "remote" && input.dotWorkspaceRoot) throw new Error("dot_remote_workspace_access_unavailable");
-    const remoteDot = target.kind === "remote"
+    const externalExecution = input.execution;
+    const identity = { runnerInstanceId: effectiveRunnerInstanceId, environmentLeaseId: effectiveEnvironmentLeaseId,
+      runId: externalExecution.binding.runId, normalizedSessionId: nativeSessionKey(externalExecution),
+      turnId: `turn-${externalExecution.binding.runId}`, itemId: `item-${externalExecution.binding.runId}` };
+    let pluginOwner: ReturnType<typeof createPluginRunnerTaskOwner> | undefined;
+    let pluginOptions: Partial<NonNullable<NonNullable<Parameters<typeof createNativeSessionBackend>[1]>["dotRunnerOptions"]>> | undefined;
+    if (pluginTask && remoteTarget?.transport === "sandbox") {
+      const description = environmentTaskResultSchema.parse(await pluginTask({ kind: "describe" }));
+      if (description.kind !== "description" || description.externalProviderBridgeVersion !== 1
+        || description.launchPreparationVersion !== 1 || description.projectAuthCheckVersion !== 1
+        || !remoteTarget.leaseId || description.taskId !== remoteTarget.sandboxLeaseAcquisition?.providerLeaseId
+        || remoteTarget.runnerTaskProjectIds?.length) throw new Error("Plugin environment does not support a controller-only external Runner");
+      const recovering = input.restartRecovery?.kind === "reattach_remote_runner";
+      if (recovering) await assertPluginTaskReattachmentBinding(input, remoteTarget, durableBinding ? durableIdentity : null);
+      else if (remoteTarget.sandboxLeaseAcquisition.outcome === "resumed") throw new Error("External Runner requires a new task lease");
+      const owner = pluginOwner = createPluginRunnerTaskOwner({
+        taskId: description.taskId, task: pluginTask, projectIds: [], harness: externalExecution.provider.kind,
+        executionContext: input.executionContext?.pluginSupported ? input.executionContext : undefined,
+        projectAuthCheckVersion: description.projectAuthCheckVersion, launchDigestVersion: description.launchDigestVersion,
+        authorityRunId: identity.runId, onDispatched: input.onTaskDispatched,
+        ...(recovering ? { adoptIdentity: identity } : {}),
+      });
+      input.onPluginTaskOwner?.(owner);
+      if (!recovering) {
+        const requirements = {
+          schema: "paperclip.runner.launch-requirements.v1" as const, identity, provider: externalExecution.provider.kind,
+          model: null, instructions: "", runtimeContext: null, settings: {}, approvalPolicy: "never" as const,
+          readOnly: true, preparedConversation: false, includeCollaborationModeInstructions: false,
+        };
+        validatePreparedRunnerLaunch(requirements, await owner.driver.prepareLaunch!(requirements));
+      }
+      let firstCheckpointRead = true;
+      pluginOptions = {
+        runnerArtifact: input.controllerPersistence?.runnerArtifact ?? description.runner,
+        runnerProcessLauncher: owner.driver.runnerProcessLauncher,
+        adoptExistingRunner: owner.driver.adoptExistingRunner,
+        runnerReconnectGraceMs: REMOTE_RUNNER_RECONNECT_GRACE_MS,
+        readProviderState: async () => {
+          // A fresh controller reads before run.prepare creates its provider
+          // checkpoint. Every subsequent read must come from the owned task.
+          if (!recovering && firstCheckpointRead) {
+            firstCheckpointRead = false;
+            return null;
+          }
+          const state = environmentTaskResultSchema.parse(await pluginTask({
+            kind: "read_external_provider_state", identity,
+          }, { expectedTaskId: description.taskId }));
+          if (state.kind !== "state" || state.taskId !== description.taskId) throw new Error("External Runner checkpoint unavailable");
+          return state.state;
+        },
+        controlPlaneRegistration: async (authority, attachmentIdentity, signal) => {
+          if (input.controllerPersistence) {
+            await nativeRunnerCheckpointRegistration({
+              ...nativeRunnerCheckpointPersistence(input.db, input.controllerPersistence.bootId, identity.runId, detachNativeSessionsForRestart),
+              binding: externalExecution.binding,
+            })(authority, attachmentIdentity);
+          }
+          return owner.driver.controlPlaneRegistration!(authority, attachmentIdentity, signal);
+        },
+      };
+    }
+    const remoteDot = target.kind === "remote" && !pluginOptions
       ? await prepareRemoteExternalRunner({ input, target, runner: remoteCommandRunner!, root,
-          identity: { runnerInstanceId: effectiveRunnerInstanceId, environmentLeaseId: effectiveEnvironmentLeaseId,
-            runId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
-            turnId: `turn-${input.execution.binding.runId}`, itemId: `item-${input.execution.binding.runId}` } })
+          identity })
       : null;
     const recoveredProcess = input.restartRecovery?.kind === "reattach_existing_runner" ? input.restartRecovery.process : null;
-    const externalExecution = input.execution;
     const externalOptions = {
         stateDirectory: root, runnerBinary: remoteDot?.runnerBinary ?? resolvePaperclipRunnerBinary(),
         runnerArtifact: input.controllerPersistence?.runnerArtifact,
@@ -21780,15 +21836,14 @@ async function createRunnerdBackendWithinSessionClaim(
         recoverSemanticToolInput: (call: { operationId: string; callId: string; input: unknown; admission: SemanticInputAdmission }) =>
           authorityEpoch.recover({ tool: call.operationId, callId: call.callId, arguments: call.input }, call.admission),
         ...(remoteDot ?? {}),
-        identity: { runnerInstanceId: effectiveRunnerInstanceId, environmentLeaseId: effectiveEnvironmentLeaseId,
-          runId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
-          turnId: `turn-${input.execution.binding.runId}`, itemId: `item-${input.execution.binding.runId}` },
+        identity,
         controlPlaneRegistration: remoteDot?.controlPlaneRegistration ?? createNativeRunnerExecutionDriver({
           target, binding: input.execution.binding, trace: input.trace, onLog: input.onLog,
         }).controlPlaneRegistration,
         adoptExistingRunner: remoteDot?.adoptExistingRunner ?? (recoveredProcess ? { ...recoveredProcess,
           isAlive: () => recoveryProcessMayBeAlive(recoveredProcess),
           signal: (signal: NodeJS.Signals = "SIGTERM") => signalVerifiedRecoveryProcess(recoveredProcess, signal) } : undefined),
+        ...pluginOptions,
     };
     const backendOptions = {
       onSpawn: input.onSpawn, dynamicTools,
@@ -21806,7 +21861,11 @@ async function createRunnerdBackendWithinSessionClaim(
     const prior = sessionToolAuthorityEpochs.get(sessionScopeId); if (prior) prior.revoke();
     sessionToolAuthorityEpochs.set(sessionScopeId, authorityEpoch);
     return { ...backend, descriptor: () => backend.descriptor(), openSession: input => backend.openSession(input),
-      recoverSession: (snapshot, options) => backend.recoverSession!(snapshot, options), bindManagedSession: session => session };
+      recoverSession: (snapshot, options) => backend.recoverSession!(snapshot, options),
+      bindManagedSession: session => {
+        if (pluginOwner) pluginTaskSessionOwners.set(session, pluginOwner);
+        return session;
+      } };
   }
   if (remoteTarget && input.controllerPersistence && durableNativeHarnessStorage()) {
     sessionHarnessBackupOwners.set(authorityEpoch, await nativeHarnessBackupOwner(input.db, {

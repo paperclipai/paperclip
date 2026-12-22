@@ -206,7 +206,8 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     && typeof probe.expiresAtMs === "number" && probe.expiresAtMs > Date.now();
   // write_file shares read_file's authority: the submitted Runner identity of the running task.
   const fileOperation = operation.kind === "read_file" || operation.kind === "write_file";
-  const checkpointIdentity = operation.kind === "read_state" || fileOperation ? operation.identity
+  const externalState = operation.kind === "read_external_provider_state";
+  const checkpointIdentity = operation.kind === "read_state" || externalState || fileOperation ? operation.identity
     : operation.kind === "archive_state" ? operation.priorIdentity : null;
   const runner = checkpointIdentity ? { runnerId: checkpointIdentity.runnerInstanceId, leaseId: checkpointIdentity.environmentLeaseId,
     runId: checkpointIdentity.runId, sessionId: checkpointIdentity.normalizedSessionId } : operation.kind === "submit" ? operation.runner : operation.kind === "prepare" ? {
@@ -237,6 +238,11 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
   const ownCheckpoint = checkpointIdentity && !resumeFrom &&
     (portableCheckpoint || matches(checkpointIdentity,savedIdentity) || !fileOperation && matches(checkpointIdentity,priorSaved));
   if (checkpointIdentity && !resumeFrom && !ownCheckpoint) throw new Error("Plugin Runner state identity mismatch");
+  if (externalState && (!matches(checkpointIdentity ?? undefined, savedIdentity) || activeProbe ||
+    checkpointIdentity?.runId !== run?.id || checkpointIdentity?.environmentLeaseId !== lease.id ||
+    metadata.runnerTaskDispatched !== true || metadata.runnerTaskExecutionStopped === true)) {
+    throw new Error("Plugin external Runner state identity mismatch");
+  }
   const retainedCheckpointRead = operation.kind === "read_state" && ownCheckpoint &&
     lease.leasePolicy === "reuse_by_environment" && ["retained", "expired"].includes(lease.status) &&
     run?.status === "succeeded" && metadata.runnerTaskDispatched === true &&
@@ -247,7 +253,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     metadata.runnerTaskDispatched === true && metadata.runnerTaskExecutionStopped !== true &&
     metadata.runnerTaskRetiring !== true && (!lease.expiresAt || lease.expiresAt.getTime() > Date.now()) &&
     (metadata.runnerTaskLifecyclePolicy as { mode?: unknown } | undefined)?.mode === "warm";
-  if ((fileOperation || operation.kind === "describe" || operation.kind === "prepare" || operation.kind === "submit" || (operation.kind === "connection" && !retainedConnection) || (operation.kind === "read_state" && metadata.runnerTaskExecutionStopped !== true && !retainedCheckpointRead) || operation.kind === "archive_state" || operation.kind === "check_project_auth" || operation.kind === "copilot_metadata") &&
+  if ((externalState || fileOperation || operation.kind === "describe" || operation.kind === "prepare" || operation.kind === "submit" || (operation.kind === "connection" && !retainedConnection) || (operation.kind === "read_state" && metadata.runnerTaskExecutionStopped !== true && !retainedCheckpointRead) || operation.kind === "archive_state" || operation.kind === "check_project_auth" || operation.kind === "copilot_metadata") &&
       (metadata.runnerTaskRetiring === true || !environment || (!activeProbe && run?.status !== "running") || lease.status !== "active" || (lease.expiresAt && lease.expiresAt.getTime() <= Date.now()))) throw new Error("Plugin-provided Runner execution lease is not active");
   if (operation.kind === "copilot_metadata" && !activeProbe) throw new Error("Copilot metadata requires a private setup lease");
   const portableAttachment = prior && metadata.runnerTaskReused !== true &&
@@ -431,7 +437,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     : operation.kind === "resume" ? [metadata.runnerTaskHarness, savedIdentity?.harness].find(value => typeof value === "string") as string | undefined
     : undefined;
   if (gatedHarness && driver.supportedAdapters) {
-    const adapter = agentHarnessName("paperclip_runner", ["codex", "opencode"].includes(gatedHarness)
+    const adapter = agentHarnessName("paperclip_runner", ["codex", "opencode", "openai_dot", "grok_bot", "muse"].includes(gatedHarness)
       ? { provider: gatedHarness } : { provider: "acpx", acpxAgent: gatedHarness });
     if (!pluginDriverSupportedAdapters(driver, worker.supportedMethods)?.includes(adapter)) {
       throw new Error("Plugin Runner harness is unavailable on this environment");
