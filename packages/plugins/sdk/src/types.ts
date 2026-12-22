@@ -954,9 +954,7 @@ export interface PluginProjectSnapshot {
 
 export interface PluginProjectsClient {
   /** Transient GitHub credential for a stored repository in the current host-issued
-   * lifecycle/workspace invocation, or in a Runner task's `prepare`/`resume` for a repository of the task's
-   * own project or a project it references (the host rechecks the run's access and uses the run's GitHub
-   * credential). Requires projects.git-credentials. Never persist or log. */
+   * lifecycle/workspace invocation. Requires projects.git-credentials. Never persist or log. */
   resolveGitCredential(projectId: string, workspaceId: string, companyId: string): Promise<string | null>;
   /** Trusted worker access to this plugin’s native project credentials.
    * Requires projects.instance-secrets; never expose via UI/data handlers. */

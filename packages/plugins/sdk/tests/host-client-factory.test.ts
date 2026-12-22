@@ -503,12 +503,10 @@ describe("project Git credentials", () => {
     expect(resolveGitCredential).not.toHaveBeenCalled();
     await expect(allowed["projects.resolveGitCredential"](params, context)).resolves.toBe("transient-token");
     expect(resolveGitCredential).toHaveBeenCalledWith(params, context);
-    // A Runner task's preparation may ask only for its own and referenced projects.
     resolveGitCredential.mockClear();
     const task = { invocationScope: { companyId: "company-a", taskProjectGit: { projectIds: ["project-b", "project-a"], runId: "run-a", agentId: "agent-a" } } };
     await expect(allowed["projects.resolveGitCredential"](params, task)).resolves.toBe("transient-token");
     await expect(allowed["projects.resolveGitCredential"]({ ...params, projectId: "project-c" }, task)).rejects.toThrow();
-    // A project operation's scope is never widened by a task scope.
     await expect(allowed["projects.resolveGitCredential"](params, { invocationScope: { ...task.invocationScope,
       projectGit: { projectId: "project-b" } } })).rejects.toThrow();
     expect(resolveGitCredential).toHaveBeenCalledTimes(1);

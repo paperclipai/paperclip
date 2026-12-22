@@ -1436,7 +1436,6 @@ export function createPluginWorkerHandle(
       }
       if (method === "environmentTask" && isRecord(params.operation) &&
           (params.operation.kind === "prepare" || params.operation.kind === "resume")) {
-        // Task preparation refreshes the repositories the task may read; the host rechecks each one per request.
         const runId = readNonEmptyString(params.runId);
         const agentId = readNonEmptyString(params.agentId);
         const projectIds = Array.isArray(params.projectIds) ? params.projectIds.map(readNonEmptyString) : [];

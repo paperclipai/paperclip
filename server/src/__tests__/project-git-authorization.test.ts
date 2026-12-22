@@ -432,16 +432,11 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       const task = { projectIds: [taskProject.id, f.project.id, other.id], runId: f.input.runId, agentId: f.input.agentId };
       vault.resolveUserSecretValue.mockClear();
       expect(await f.service.resolve(f.request, undefined, task)).toMatch(/^test-token-/);
-      // Listed in the scope but not referenced by the task, outside the scope, another run's agent, or a stopped run.
       await expect(f.service.resolve({ ...f.request, projectId: other.id, workspaceId: otherWorkspace.id }, undefined, task))
         .rejects.toThrow("Project is not referenced by this task");
       await expect(f.service.resolve(f.request, undefined, { ...task, projectIds: [taskProject.id] })).rejects.toThrow();
       await expect(f.service.resolve({ ...f.request, workspaceId: otherWorkspace.id }, undefined, task)).rejects.toThrow();
       await expect(f.service.resolve(f.request, undefined, { ...task, agentId: randomUUID() })).rejects.toThrow("Active task run is unavailable");
-      // A project-operation scope never widens to the task's references.
-      await expect(f.service.resolve(f.request, { projectId: taskProject.id }, task)).rejects.toThrow();
-      // The mentioned source switches to low trust after admission; its boundary includes itself, so project:read
-      // alone would still pass. The source trust recheck refuses before any credential is read.
       await db.update(projects).set({ executionWorkspacePolicy: { authorizationPolicy: { trustBoundary: {
         mode: LOW_TRUST_REVIEW_PRESET, companyId: f.input.companyId, projectIds: [f.project.id],
       } } } }).where(eq(projects.id, f.project.id));

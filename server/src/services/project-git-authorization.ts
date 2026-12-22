@@ -53,12 +53,6 @@ type GitCredentialRequest = { companyId: string; projectId: string; workspaceId:
 
 /** Consent is for this exact personal grant, independent of tasks and agent delegation. */
 export function projectGitAuthorizationService(db: Db) {
-  /**
-   * A Runner task's preparation or resume reads the repositories of its own project and of the projects it
-   * references. Each request rechecks that the run is active, that the project is the task's own or one it mentions,
-   * and that the run's actor may read it, then uses the run's GitHub credential for that repository, as a local run's
-   * referenced-project checkout does. Project consent stays with the project's own lifecycle and workspace operations.
-   */
   async function resolveForTaskReference(input: GitCredentialRequest, task: { projectIds: string[]; runId: string; agentId: string }) {
     if (!task.projectIds.includes(input.projectId)) throw forbidden("Git credentials require a matching host project operation");
     const row = await project(input.companyId, input.projectId);
@@ -95,7 +89,6 @@ export function projectGitAuthorizationService(db: Db) {
       scope: { projectId: row.id },
     }).catch(() => null);
     if (decision?.allowed !== true) throw forbidden("Project is not authorized for this run");
-    // The source project's trust policy can change after admission; recheck it as referenced-repository attach does.
     await assertSelectedWorkspaceTrust(db, { companyId: input.companyId, actor, issueId, sourceProjectId: row.id });
     if (!(await projectRepositoryIsPrivate(db, input.companyId, workspace))) return null;
     const result = await resolveGitHubWorkspacePrepareCredentials(db, {
