@@ -8029,14 +8029,20 @@ export function issueRoutes(
         ? await heartbeat.getActiveRunIssueControlForAgent(issue.assigneeAgentId)
         : await heartbeat.getActiveRunForAgent(issue.assigneeAgentId);
       const activeIssueId =
-        activeRun &&
+        (activeRun && typeof activeRun.issueId === "string" && activeRun.issueId
+          ? activeRun.issueId
+          : null) ??
+        (activeRun && typeof activeRun.nativeIssueId === "string" && activeRun.nativeIssueId
+          ? activeRun.nativeIssueId
+          : null) ??
+        (activeRun &&
         activeRun.contextSnapshot &&
         typeof activeRun.contextSnapshot === "object" &&
         typeof (activeRun.contextSnapshot as Record<string, unknown>)
           .issueId === "string"
           ? ((activeRun.contextSnapshot as Record<string, unknown>)
               .issueId as string)
-          : null;
+          : null);
       if (
         activeRun &&
         activeRun.status === "running" &&
@@ -19182,6 +19188,7 @@ export function issueRoutes(
               req.body.agentId,
               req.body.expectedStatuses,
               checkoutRunId,
+              ...(creatorRunLatchEligible(actor) ? [{ actorRunIdVerified: true as const }] : []),
             );
       } catch (error) {
         if (isUniqueViolation(error, "issues_open_routine_execution_uq")) {

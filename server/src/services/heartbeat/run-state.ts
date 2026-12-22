@@ -594,6 +594,7 @@ const heartbeatRunLogAccessColumns = {
 
 const heartbeatRunIssueControlColumns = {
   id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+  issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId,
   status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode,
   runtimeModeResolvedAt: heartbeatRuns.runtimeModeResolvedAt,
   startedAt: heartbeatRuns.startedAt, createdAt: heartbeatRuns.createdAt,
