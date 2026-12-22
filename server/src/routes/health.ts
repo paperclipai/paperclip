@@ -448,7 +448,7 @@ export function healthRoutes(
 
     const experimentalFeaturesPromise =
       exposeFullDetails && hasSelect
-        ? measureCloudBootstrapPhase("health.details", () => instanceSettingsService(db).getExperimental()).catch(() => null)
+        ? measureCloudBootstrapPhase("health.details", () => instanceSettingsService(probeDb).getExperimental()).catch(() => null)
         : Promise.resolve(null);
 
     try {

@@ -409,6 +409,9 @@ describe("PaperclipRunnerToolAuthority", () => {
         submitLabel: "Send approved",
       },
     });
+    // Clean up the created interaction and activity row so sibling tests sharing `issueId` start cleanly.
+    await db.delete(issueThreadInteractions).where(eq(issueThreadInteractions.id, result.interaction.id));
+    await db.delete(activityLog).where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.thread_interaction_created")));
   });
 
   it("advertises only real bindings and reads the bound task", async () => {
