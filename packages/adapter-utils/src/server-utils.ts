@@ -17,12 +17,15 @@ import {
 } from "./local-process-sandbox.js";
 import { buildSshSpawnTarget, type SshRemoteExecutionSpec } from "./ssh.js";
 import { redactCommandText } from "./command-redaction.js";
-import { boundExecutionContinuationForPrompt, continuationPromptOmissionNote } from "./execution-continuation-bounds.js";
+import { boundExecutionContinuationForPrompt, continuationPromptOmissionNote, type ContinuationHistoryRetrieval } from "./execution-continuation-bounds.js";
 export { boundInteractionResponsesForRunnerTurn, continuationMessageRevisions, runnerCommandBytes } from "./execution-continuation-bounds.js";
 
 export type RunnerTurnContinuationBound = {
   maxBytes: number;
   onBound?: (continuation: ExecutionContinuationEnvelope) => void;
+  /** How omitted history can be retrieved; defaults to the runner tools.
+   * Legacy adapters without those tools pass "paperclip-api". */
+  historyRetrieval?: ContinuationHistoryRetrieval;
 };
 import { paperclipChatFilePreparationDelivery } from "./chat-file-delivery.js";
 import { withoutModelHiddenRunIds } from "./model-facing-history.js";
@@ -2844,7 +2847,7 @@ function renderPaperclipWakePromptBody(
         : omitted
           ? "History is shown through the coverage cursor. Prefer source messages over summaries."
           : "History is complete through the coverage cursor. Prefer source messages over summaries.",
-      ...(omitted ? [continuationPromptOmissionNote(omitted)] : []),
+      ...(omitted ? [continuationPromptOmissionNote(omitted, typeof runnerBound === "object" ? runnerBound.historyRetrieval : undefined)] : []),
       "humanResponses contains server-verified user answers and decisions; apply each only to its question or approval scope.");
     const earlierRead = normalized.comments.filter((comment) => comment.readByEarlierTurn && comment.id
       && continuation.messages.some((message) => message.id === comment.id && !message.deleted)).map((comment) => comment.id);
