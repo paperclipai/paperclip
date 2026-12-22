@@ -25,6 +25,7 @@ import { AGENT_LIFECYCLE_STOP_REASON, COMPANY_ARCHIVED_STOP_REASON } from "./gov
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 
 const INTERRUPTED_TESTS_BEFORE_NOTICE = 3;
+const VERIFICATION_PAUSE_NOTICE_BATCH_SIZE = 200;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DEFAULT_VERIFICATION_PAUSED_REASON =
   "Automatic verification is paused. Update Configuration or choose Retry now.";
@@ -170,55 +171,58 @@ async function notifyQueuedIssuesOfPausedVerification(db: Db, agent: LifecycleAg
     await notifyIssueRecovery(tx, { companyId: agent.companyId });
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `company:${agent.companyId}`);
 
-    const insertedComments = await tx
-      .insert(issueComments)
-      .values(targetIssues.map(issue => ({
-        companyId: agent.companyId,
-        issueId: issue.id,
-        authorAgentId: null,
-        authorUserId: null,
-        onBehalfOfUserId: null,
-        authorType: "system" as const,
-        createdByRunId: null,
-        body: redactedBody,
-        clientRequestId: dedupeKey,
-        presentation,
-        metadata: null,
-        sourceTrust: null,
-        createdAt: sql`statement_timestamp()`,
-        updatedAt: sql`statement_timestamp()`,
-      })))
-      .returning({
-        id: issueComments.id,
-        issueId: issueComments.issueId,
-      });
-
-    const targetIssueIds = targetIssues.map(issue => issue.id);
-    await tx
-      .update(issues)
-      .set({ updatedAt: sql`statement_timestamp()` })
-      .where(and(
-        eq(issues.companyId, agent.companyId),
-        inUuidArray(issues.id, targetIssueIds),
-      ));
-
     const issueById = new Map(targetIssues.map(issue => [issue.id, issue]));
-    const activityInputs: LogActivityInput[] = insertedComments.map(comment => ({
-      companyId: agent.companyId,
-      actorType: "system",
-      actorId: "agent-lifecycle",
-      action: "issue.comment_added",
-      entityType: "issue",
-      entityId: comment.issueId,
-      issueId: comment.issueId,
-      details: {
-        commentId: comment.id,
-        identifier: issueById.get(comment.issueId)?.identifier ?? comment.issueId,
-        agentId: agent.id,
-        lifecycleVersion: currentAgent.lifecycleVersion,
-      },
-    }));
-    await logActivitiesBatch(tx as unknown as Db, activityInputs, publications);
+    for (let offset = 0; offset < targetIssues.length; offset += VERIFICATION_PAUSE_NOTICE_BATCH_SIZE) {
+      const batch = targetIssues.slice(offset, offset + VERIFICATION_PAUSE_NOTICE_BATCH_SIZE);
+      const insertedComments = await tx
+        .insert(issueComments)
+        .values(batch.map(issue => ({
+          companyId: agent.companyId,
+          issueId: issue.id,
+          authorAgentId: null,
+          authorUserId: null,
+          onBehalfOfUserId: null,
+          authorType: "system" as const,
+          createdByRunId: null,
+          body: redactedBody,
+          clientRequestId: dedupeKey,
+          presentation,
+          metadata: null,
+          sourceTrust: null,
+          createdAt: sql`statement_timestamp()`,
+          updatedAt: sql`statement_timestamp()`,
+        })))
+        .returning({
+          id: issueComments.id,
+          issueId: issueComments.issueId,
+        });
+
+      const batchIssueIds = batch.map(issue => issue.id);
+      await tx
+        .update(issues)
+        .set({ updatedAt: sql`statement_timestamp()` })
+        .where(and(
+          eq(issues.companyId, agent.companyId),
+          inUuidArray(issues.id, batchIssueIds),
+        ));
+
+      const activityInputs: LogActivityInput[] = insertedComments.map(comment => ({
+        companyId: agent.companyId,
+        actorType: "system",
+        actorId: "agent-lifecycle",
+        action: "issue.comment_added",
+        entityType: "issue",
+        entityId: comment.issueId,
+        issueId: comment.issueId,
+        details: {
+          commentId: comment.id,
+          identifier: issueById.get(comment.issueId)?.identifier ?? comment.issueId,
+          agentId: agent.id,
+          lifecycleVersion: currentAgent.lifecycleVersion,
+        },
+      }));
+      await logActivitiesBatch(tx as unknown as Db, activityInputs, publications);
+    }
   });
 
   for (const publication of publications) {
