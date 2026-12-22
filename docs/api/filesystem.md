@@ -35,16 +35,19 @@ Response:
 
 Access:
 
-- Only instance admins and the local implicit board user can call this route. Agents get `403`. Unauthenticated requests get `401`.
+- Only instance admins and the local implicit board user can call this route. Agents and other board users get `403` with no `details.code`. Unauthenticated requests get `401`.
 - The route returns `403` with code `host_folders_unavailable` when the instance runs agents only in the platform-managed environment.
 
 Errors:
 
 | Status | `details.code` | Cause |
 | --- | --- | --- |
+| 400 | None. `details` is an array of validation issues. | The path is longer than 4,096 characters. |
+| 400 | None. `details` is an array of validation issues. | `showHidden` is not `true` or `false`. |
 | 404 | `folder_not_found` | The path does not exist. |
 | 422 | `not_a_directory` | The path is a file. |
 | 422 | `path_not_absolute` | The path is relative. |
-| 422 | `invalid_path` | The path is too long or holds a null byte. |
+| 422 | `invalid_path` | The path holds a null byte. |
 | 403 | `folder_permission_denied` | The server user cannot read the folder. |
+| 429 | `folder_reads_busy` | Earlier reads of slow or unresponsive folders are still running. Try again later. |
 | 422 | `folder_unreadable` | The folder cannot be read for another reason. |

@@ -27,8 +27,9 @@ async function settle() {
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 }
 
-async function mount(props: { initialPath?: string; onSelect?: (path: string) => void; onUnavailable?: () => void; onOpenChange?: (open: boolean) => void }) {
+async function mount(props: { initialPath?: string; onSelect?: (path: string) => void; onUnavailable?: () => void; onOpenChange?: (open: boolean) => void; onClient?: (client: QueryClient) => void }) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  props.onClient?.(client);
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -221,6 +222,16 @@ it("shows a full-size listing a page at a time", async () => {
     await settle();
     expect(document.querySelectorAll('ul[aria-label="Subfolders"] li')).toHaveLength(100);
     expect(filesystemApi.listDirectories).toHaveBeenCalledTimes(2);
+    const pathInput = document.querySelector<HTMLInputElement>('input[aria-label="Folder path"]')!;
+    for (const value of ["/b", "/bi", "/big/x"]) {
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+        setter.call(pathInput, value);
+        pathInput.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(document.querySelectorAll('ul[aria-label="Subfolders"] li').length).toBeLessThanOrEqual(100);
+    }
+    expect(filesystemApi.listDirectories).toHaveBeenCalledTimes(2);
   } finally { await unmount(); }
 });
 
@@ -229,5 +240,91 @@ it("passes an abort signal to the folder request", async () => {
   const unmount = await mount({});
   try {
     expect(vi.mocked(filesystemApi.listDirectories).mock.calls[0]?.[2]?.signal).toBeInstanceOf(AbortSignal);
+  } finally { await unmount(); }
+});
+
+it("shows an inline error for an unreadable folder without closing", async () => {
+  vi.mocked(filesystemApi.listDirectories).mockImplementation(async (path) => {
+    if (path === "/loop") throw pathError(422, "folder_unreadable");
+    return listing("/home/me", "/home", ["docs"]);
+  });
+  const onUnavailable = vi.fn();
+  const unmount = await mount({ onUnavailable });
+  try {
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="Folder path"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "/loop");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { input.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    await settle();
+    expect(document.querySelector('[role="alert"]')).not.toBeNull();
+    expect(onUnavailable).not.toHaveBeenCalled();
+  } finally { await unmount(); }
+});
+
+it("keeps the picker open and the typed path when a background refresh fails", async () => {
+  let calls = 0;
+  vi.mocked(filesystemApi.listDirectories).mockImplementation(async () => {
+    calls += 1;
+    if (calls > 1) throw new ApiError("Server down", 500, { error: "Server down" });
+    return listing("/home/me", "/home", ["docs"]);
+  });
+  const onUnavailable = vi.fn();
+  let client!: QueryClient;
+  const unmount = await mount({ onUnavailable, onClient: (created) => { client = created; } });
+  try {
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="Folder path"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "/home/me/par");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { await client.refetchQueries({ queryKey: ["filesystem", "directories"] }); });
+    await settle();
+    expect(onUnavailable).not.toHaveBeenCalled();
+    expect(document.querySelector('ul[aria-label="Subfolders"]')).not.toBeNull();
+    expect(document.querySelector<HTMLInputElement>('input[aria-label="Folder path"]')!.value).toBe("/home/me/par");
+  } finally { await unmount(); }
+});
+
+it("falls back to the home folder when the starting path is rejected as invalid", async () => {
+  vi.mocked(filesystemApi.listDirectories).mockImplementation(async (path) => {
+    if (path) throw new ApiError("Validation error", 400, { error: "Validation error", details: [{ message: "too long" }] });
+    return listing("/home/me", "/home", ["docs"]);
+  });
+  const onUnavailable = vi.fn();
+  const unmount = await mount({ initialPath: "/x".repeat(3000), onUnavailable });
+  try {
+    await settle();
+    expect(onUnavailable).not.toHaveBeenCalled();
+    expect(document.querySelector<HTMLInputElement>('input[aria-label="Folder path"]')!.value).toBe("/home/me");
+  } finally { await unmount(); }
+});
+
+it("keeps the picker open and shows the message when the server is busy", async () => {
+  vi.mocked(filesystemApi.listDirectories).mockImplementation(async (path) => {
+    if (path === "/slow") throw new ApiError("Too many folder reads are still running", 429, { error: "Too many folder reads are still running", details: { code: "folder_reads_busy" } });
+    return listing("/home/me", "/home", ["docs"]);
+  });
+  const onUnavailable = vi.fn();
+  const unmount = await mount({ onUnavailable });
+  try {
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="Folder path"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "/slow");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { input.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    await settle();
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Too many folder reads");
+    expect(onUnavailable).not.toHaveBeenCalled();
+  } finally { await unmount(); }
+});
+
+it("starts at a starting path that ends in a space exactly as given", async () => {
+  vi.mocked(filesystemApi.listDirectories).mockResolvedValue(listing("/home/me/work ", "/home/me", []));
+  const unmount = await mount({ initialPath: "/home/me/work " });
+  try {
+    expect(filesystemApi.listDirectories).toHaveBeenCalledWith("/home/me/work ", false, expect.anything());
   } finally { await unmount(); }
 });

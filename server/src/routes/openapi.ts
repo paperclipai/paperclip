@@ -11873,6 +11873,7 @@ registerCurrentRoute({
   path: "/api/filesystem/directories",
   tags: ["filesystem"],
   summary: "List the sub-folders of a folder on the host (instance admins only)",
+  description: "Returns sub-folders only, never files. Callers must be instance admins or the local board user; agents get 403 and unauthenticated requests get 401. Errors carry details.code. See docs/api/filesystem.md.",
   query: directoryListingQuerySchema,
 });
 

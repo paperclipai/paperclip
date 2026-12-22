@@ -84,6 +84,17 @@ it("creates a project from a local folder without a repository", async () => {
   } finally { await unmount(); }
 });
 
+it("sends a local folder name that ends in a space unchanged", async () => {
+  const unmount = await mountForm();
+  try {
+    await typeInto(document.querySelector<HTMLInputElement>('input[aria-label="Project name"]')!, "Folder project");
+    await act(async () => buttonByText("Local folder").click());
+    await typeInto(document.querySelector<HTMLInputElement>("#project-local-folder")!, "/work/site ");
+    await act(async () => buttonByText("Create project").click());
+    expect(vi.mocked(projectsApi.create).mock.calls.at(-1)?.[1]).toEqual(expect.objectContaining({ workspace: { cwd: "/work/site " } }));
+  } finally { await unmount(); }
+});
+
 it("fills the local folder from the folder browser", async () => {
   vi.mocked(filesystemApi.listDirectories).mockImplementation(async path => path === "/home/me/site"
     ? { path: "/home/me/site", parent: "/home/me", home: "/home/me", entries: [], truncated: false }

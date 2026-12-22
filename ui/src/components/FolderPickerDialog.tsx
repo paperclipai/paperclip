@@ -21,6 +21,7 @@ const PATH_PROBLEM_CODES = new Set([
   "path_not_absolute",
   "invalid_path",
   "folder_permission_denied",
+  "folder_unreadable",
 ]);
 
 function errorCode(error: unknown): string | null {
@@ -31,6 +32,7 @@ function errorCode(error: unknown): string | null {
 }
 
 function isPathProblem(error: unknown) {
+  if (error instanceof ApiError && (error.status === 400 || error.status === 429)) return true;
   const code = errorCode(error);
   return code !== null && PATH_PROBLEM_CODES.has(code);
 }
@@ -62,7 +64,7 @@ interface FolderPickerDialogProps {
 }
 
 export function FolderPickerDialog({ open, onOpenChange, initialPath, onSelect, onUnavailable }: FolderPickerDialogProps) {
-  const initial = initialPath?.trim() || null;
+  const initial = initialPath && initialPath.trim() ? initialPath : null;
   const [requested, setRequested] = useState<string | null>(initial);
   const [fallbackArmed, setFallbackArmed] = useState(initial !== null);
   const [showHidden, setShowHidden] = useState(false);
@@ -79,12 +81,13 @@ export function FolderPickerDialog({ open, onOpenChange, initialPath, onSelect, 
 
   const data = listing.data;
   const error = listing.error;
-  const unavailable = Boolean(error) && !isPathProblem(error);
+  const unavailable = Boolean(error) && !isPathProblem(error) && !data;
 
+  const dataPath = data?.path;
   useEffect(() => {
-    if (data) setTyped(data.path);
+    if (dataPath) setTyped(dataPath);
     setVisibleCount(PAGE_SIZE);
-  }, [data]);
+  }, [dataPath, showHidden]);
 
   useEffect(() => {
     if (!open || !unavailable) return;
@@ -92,7 +95,7 @@ export function FolderPickerDialog({ open, onOpenChange, initialPath, onSelect, 
     onUnavailable();
   }, [open, unavailable, onOpenChange, onUnavailable]);
 
-  const pathProblem = Boolean(error) && !unavailable;
+  const pathProblem = Boolean(error) && !unavailable && !data;
   const fallingBack = pathProblem && fallbackArmed && requested === initial;
 
   useEffect(() => {

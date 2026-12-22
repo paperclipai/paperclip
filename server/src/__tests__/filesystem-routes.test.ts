@@ -119,6 +119,46 @@ describe("filesystem directory routes", () => {
     expect(res.body.details.code).toBe("invalid_path");
   });
 
+  it("refuses a path longer than 4096 characters with 400", async () => {
+    const app = await createApp(admin);
+    const res = await request(app).get("/api/filesystem/directories").query({ path: `/${"a".repeat(4096)}` });
+    expect(res.status).toBe(400);
+    expect(Array.isArray(res.body.details)).toBe(true);
+  });
+
+  it("refuses an invalid showHidden value with 400", async () => {
+    const app = await createApp(admin);
+    const res = await request(app).get("/api/filesystem/directories").query({ showHidden: "maybe" });
+    expect(res.status).toBe(400);
+  });
+
+  it("returns 403 folder_permission_denied when the folder cannot be read", async () => {
+    const error = Object.assign(new Error("denied"), { code: "EACCES" });
+    vi.spyOn(fs, "readdir").mockRejectedValueOnce(error);
+    const app = await createApp(admin);
+    const res = await request(app).get("/api/filesystem/directories").query({ path: home });
+    expect(res.status).toBe(403);
+    expect(res.body.details.code).toBe("folder_permission_denied");
+  });
+
+  it("returns 422 folder_unreadable for another read failure", async () => {
+    const error = Object.assign(new Error("loop"), { code: "ELOOP" });
+    vi.spyOn(fs, "realpath").mockRejectedValueOnce(error);
+    const app = await createApp(admin);
+    const res = await request(app).get("/api/filesystem/directories").query({ path: home });
+    expect(res.status).toBe(422);
+    expect(res.body.details.code).toBe("folder_unreadable");
+  });
+
+  it("returns 422 folder_unreadable when the folder disappears after it is resolved", async () => {
+    const error = Object.assign(new Error("io"), { code: "EIO" });
+    vi.spyOn(fs, "stat").mockRejectedValueOnce(error);
+    const app = await createApp(admin);
+    const res = await request(app).get("/api/filesystem/directories").query({ path: home });
+    expect(res.status).toBe(422);
+    expect(res.body.details.code).toBe("folder_unreadable");
+  });
+
   it("returns 404 for a missing path", async () => {
     const app = await createApp(admin);
     const res = await request(app).get("/api/filesystem/directories").query({ path: path.join(home, "missing") });
@@ -180,7 +220,24 @@ describe("filesystem directory routes", () => {
     const app = await createApp(admin);
     const res = await request(app).get("/api/filesystem/directories").query({ path: many });
     expect(res.body.entries).toHaveLength(80);
+    expect(peak).toBeGreaterThan(1);
     expect(peak).toBeLessThanOrEqual(16);
+  });
+
+  it("gives up with folder_unreadable when the host does not answer in time", async () => {
+    vi.resetModules();
+    vi.spyOn(fs, "readdir").mockImplementation(() => new Promise(() => {}));
+    const { listDirectories } = await import("../services/directory-browser.js");
+    await expect(listDirectories({ path: home, deadlineMs: 20 })).rejects.toMatchObject({ details: { code: "folder_unreadable" } });
+  });
+
+  it("refuses new reads while earlier reads that timed out are still running", async () => {
+    vi.resetModules();
+    vi.spyOn(fs, "readdir").mockImplementation(() => new Promise(() => {}));
+    const { listDirectories } = await import("../services/directory-browser.js");
+    await expect(listDirectories({ path: home, deadlineMs: 10 })).rejects.toMatchObject({ details: { code: "folder_unreadable" } });
+    await expect(listDirectories({ path: home, deadlineMs: 10 })).rejects.toMatchObject({ details: { code: "folder_unreadable" } });
+    await expect(listDirectories({ path: home, deadlineMs: 10 })).rejects.toMatchObject({ status: 429, details: { code: "folder_reads_busy" } });
   });
 
   it("returns a null parent at the filesystem root", async () => {
