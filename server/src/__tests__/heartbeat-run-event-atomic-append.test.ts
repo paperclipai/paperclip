@@ -3,9 +3,10 @@ import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, inArray, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
-import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunnerCheckpoints, databaseWorkPending,
-  reconcileDatabaseWork, signalDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db";
+import { agents, afterTransactionCommit, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunnerCheckpoints, databaseWorkPending,
+  reconcileDatabaseWork, runEventsDb, signalDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db";
 import { DATABASE_WORK_CHANNEL, enableDatabaseWorkNotifications } from "@paperclipai/db/work-signals";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch } from "../services/heartbeat-run-events.js";
 import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "../services/heartbeat/run-lifecycle.js";
@@ -38,6 +39,13 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     .where(eq(heartbeatRuns.id, id)))[0]!;
   const readEvents = (id: string) => db.select().from(heartbeatRunEvents)
     .where(eq(heartbeatRunEvents.runId, id)).orderBy(heartbeatRunEvents.seq);
+  const sentStatements = async <T>(client: typeof db.$client, action: () => Promise<T>) => {
+    const statements: string[] = [];
+    const options = client.options as { debug?: unknown };
+    const previous = options.debug;
+    options.debug = (_connection: number, text: string) => { statements.push(text.trim().replace(/\s+/g, " ")); };
+    try { return { result: await action(), statements }; } finally { options.debug = previous; }
+  };
 
   beforeAll(async () => {
     if (!externalTestDatabaseUrl) temporary = await startEmbeddedPostgresTestDatabase("paperclip-atomic-events-");
@@ -72,17 +80,15 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
 
   it("appends ordinary read receipts in one statement with contiguous sequences under a concurrent writer", async () => {
     const runId = await makeRun();
-    const statements: string[] = [];
-    const recorded = drizzle(db.$client, { schema: db._.fullSchema, logger: { logQuery: query => statements.push(query) } }) as typeof db;
     const inputs = Array.from({ length: 146 }, (_, index) => ({
       companyId, agentId, runId, eventType: "chat_handoff.completed_read", stream: "system", level: "info",
       payload: { taskId: `task-${index}`, statusVersion: index, nested: ["before\u0000after"] },
     }));
-    const [receipts] = await Promise.all([
-      appendHeartbeatRunEventBatch(recorded, inputs),
+    const [{ result: receipts, statements }] = await Promise.all([
+      sentStatements(runEventsDb(db).$client, () => appendHeartbeatRunEventBatch(db, inputs)),
       appendHeartbeatRunEvent(otherDb, { companyId, agentId, runId, eventType: "run.performance.span", payload: { concurrent: true } }),
     ]);
-    expect(statements).toHaveLength(1);
+    expect(statements.filter(text => !text.includes("pg_catalog"))).toHaveLength(1);
     expect(receipts).toHaveLength(146);
     for (const [index, receipt] of receipts.entries()) {
       expect(receipt).toMatchObject({ disposition: "committed", highestContiguousSourceSeq: 0, row: { payload: inputs[index].payload } });
@@ -96,12 +102,10 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
   it("persists deferred native run trace spans in one batched SQL statement via heartbeat lifecycle and falls back for waking batches", async () => {
     const runId = await makeRun();
     const run = await readRun(runId);
-    const statements: string[] = [];
-    const recorded = drizzle(db.$client, { schema: db._.fullSchema, logger: { logQuery: query => statements.push(query) } }) as typeof db;
-    const lifecycle = createHeartbeatLifecycle(recorded, {
+    const lifecycle = createHeartbeatLifecycle(db, {
       getCurrentUserRedactionOptions: async () => ({ enabled: false }),
     } as unknown as HeartbeatLifecycleDependencies);
-    const runOutput = createHeartbeatRunOutput(recorded, {
+    const runOutput = createHeartbeatRunOutput(db, {
       run,
       runId,
       issueId: null,
@@ -118,25 +122,26 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
       getCurrentUserRedactionOptions: async () => ({ enabled: false }),
     });
     const handlers = await runOutput.begin(run);
-    statements.length = 0;
 
     const baseMs = 10_000;
-    const trace = createNativeRunTrace({
-      runId,
-      startedAtMs: baseMs,
-      onEvent: handlers.onAdapterEvent,
-      onEventBatch: handlers.onAdapterEventBatch,
-    });
     const spanNames = Array.from({ length: 25 }, (_, i) => (i === 0 ? "heartbeat.queue" : `preparation.step_${i}`));
-    for (const [index, name] of spanNames.entries()) {
-      await trace.record({
-        name,
-        parentName: isNativeRunRootHistoricalSpan(name) ? "task.provider_session" : "task.prepare",
-        startedAtMs: baseMs + index * 10,
-        endedAtMs: baseMs + index * 10 + 5,
-      }, { deferRunLog: true });
-    }
-    await trace.finish("ok");
+    const { statements } = await sentStatements(runEventsDb(db).$client, async () => {
+      const trace = createNativeRunTrace({
+        runId,
+        startedAtMs: baseMs,
+        onEvent: handlers.onAdapterEvent,
+        onEventBatch: handlers.onAdapterEventBatch,
+      });
+      for (const [index, name] of spanNames.entries()) {
+        await trace.record({
+          name,
+          parentName: isNativeRunRootHistoricalSpan(name) ? "task.provider_session" : "task.prepare",
+          startedAtMs: baseMs + index * 10,
+          endedAtMs: baseMs + index * 10 + 5,
+        }, { deferRunLog: true });
+      }
+      await trace.finish("ok");
+    });
 
     expect(statements).toHaveLength(2);
     const events = await readEvents(runId);
@@ -172,16 +177,11 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
 
   it("persists a decoded receipt in one executed statement", async () => {
     const runId = await makeRun();
-    const statements: string[] = [];
-    const recorded = drizzle(db.$client, {
-      schema: db._.fullSchema,
-      logger: { logQuery: query => statements.push(query) },
-    }) as typeof db;
     const payload = { nested: ["before\u0000after"], $paperclipRunEventJsonV1: "literal" };
-    const receipt = await appendHeartbeatRunEvent(recorded, {
+    const { result: receipt, statements } = await sentStatements(runEventsDb(db).$client, () => appendHeartbeatRunEvent(db, {
       companyId, agentId, runId, eventType: "run.performance.span", stream: "system",
       level: "info", color: "green", message: "runner span", payload,
-    });
+    }));
     expect(receipt.disposition).toBe("committed");
     expect(receipt.highestContiguousSourceSeq).toBe(0);
     expect(receipt.row).toEqual(expect.objectContaining({
@@ -193,7 +193,7 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     expect(receipt.row.id).toEqual(expect.any(Number));
     expect(receipt.row.createdAt).toBeInstanceOf(Date);
     expect(await readEvents(runId)).toEqual([receipt.row]);
-    expect(statements).toHaveLength(1);
+    expect(statements.filter(text => !text.includes("pg_catalog"))).toHaveLength(1);
   });
 
   it("shares the run lock and sequence with native writers on separate connections", async () => {
@@ -223,14 +223,6 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     expect((await readRun(runId)).nextEventSeq).toBe(41);
   });
 
-  /** Every statement the driver sends, transaction control included. */
-  const sentStatements = async <T>(client: typeof db.$client, action: () => Promise<T>) => {
-    const statements: string[] = [];
-    const options = client.options as { debug?: unknown };
-    const previous = options.debug;
-    options.debug = (_connection: number, text: string) => { statements.push(text.trim().replace(/\s+/g, " ")); };
-    try { return { result: await action(), statements }; } finally { options.debug = previous; }
-  };
   const nativeEvent = (runId: string, sourceSeq: number, eventType = "item.delta") => ({
     companyId, agentId, runId, eventType, stream: "system", level: "info", payload: { prpEvent: { sourceSeq } },
     nativeSource: { sourceInstanceId: "native-writer", sourceEventId: `native-writer:${sourceSeq}`, sourceSeq,
@@ -239,14 +231,14 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
 
   it("appends an in-order native source event in one statement, and a replay under the run lock", async () => {
     const runId = await makeRun();
-    const first = await sentStatements(db.$client, () => appendHeartbeatRunEvent(db, nativeEvent(runId, 1)));
+    const first = await sentStatements(runEventsDb(db).$client, () => appendHeartbeatRunEvent(db, nativeEvent(runId, 1)));
     expect(first.statements).toHaveLength(1);
     expect(first.statements[0]).toMatch(/^with snapshot_run as .* update heartbeat_runs .* insert into heartbeat_run_events /);
     expect(first.result).toMatchObject({ disposition: "committed", highestContiguousSourceSeq: 1 });
     expect(first.result.row.createdAt).toBeInstanceOf(Date);
     expect(await readEvents(runId)).toEqual([first.result.row]);
 
-    const replay = await sentStatements(db.$client, () => appendHeartbeatRunEvent(db, nativeEvent(runId, 1)));
+    const replay = await sentStatements(runEventsDb(db).$client, () => appendHeartbeatRunEvent(db, nativeEvent(runId, 1)));
     expect(replay.statements).toHaveLength(5);
     expect(replay.statements[1]).toMatch(/^begin/i);
     expect(replay.statements[2]).toMatch(/^select "company_id", "agent_id", \("native_source_cursors" ->> \$1\)::bigint as "source_cursor" from "heartbeat_runs" .* for no key update$/);
@@ -259,7 +251,7 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
       appendHeartbeatRunEvent(tx as unknown as typeof db, nativeEvent(runId, 2))));
     expect(nested.statements).toHaveLength(5);
     let checks = 0;
-    const checked = await sentStatements(db.$client, () => appendHeartbeatRunEvent(db, {
+    const checked = await sentStatements(runEventsDb(db).$client, () => appendHeartbeatRunEvent(db, {
       ...nativeEvent(runId, 3), assertWritable: () => { checks += 1; },
     }));
     expect(checked.statements).toHaveLength(1);
@@ -272,13 +264,13 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     const runId = await makeRun();
     await appendHeartbeatRunEvent(db, nativeEvent(runId, 1));
     for (let sourceSeq = 2; sourceSeq <= 6; sourceSeq += 1) {
-      const appended = await sentStatements(db.$client, () => appendHeartbeatRunEvent(db, nativeEvent(runId, sourceSeq)));
+      const appended = await sentStatements(runEventsDb(db).$client, () => appendHeartbeatRunEvent(db, nativeEvent(runId, sourceSeq)));
       expect(appended.result).toMatchObject({ disposition: "committed", highestContiguousSourceSeq: sourceSeq });
       expect(appended.statements).toHaveLength(1);
       // The append statement reads no other event of the run.
       expect(appended.statements[0]).not.toMatch(/count\(|max\(source_seq\)/);
     }
-    const replay = await sentStatements(db.$client, () => appendHeartbeatRunEvent(db, nativeEvent(runId, 3)));
+    const replay = await sentStatements(runEventsDb(db).$client, () => appendHeartbeatRunEvent(db, nativeEvent(runId, 3)));
     expect(replay.result).toMatchObject({ disposition: "duplicate", highestContiguousSourceSeq: 6 });
     expect(replay.statements[3]).not.toMatch(/count\(/);
     expect((await readRun(runId)).nativeSourceCursors).toEqual({ "native-writer": 6 });
@@ -315,7 +307,7 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     await appendHeartbeatRunEvent(db, nativeEvent(runId, 1));
     await appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType: "stdout", message: "ordinary" });
     const batch = [2, 3, 4, 5, 6].map(sourceSeq => nativeEvent(runId, sourceSeq));
-    const appended = await sentStatements(db.$client, () => appendHeartbeatRunEventBatch(db, batch));
+    const appended = await sentStatements(runEventsDb(db).$client, () => appendHeartbeatRunEventBatch(db, batch));
     expect(appended.statements).toHaveLength(1);
     expect(appended.statements.filter(text => text.includes("insert into heartbeat_run_events"))).toHaveLength(1);
     expect(appended.result.map(receipt => [receipt.disposition, receipt.row.seq, receipt.row.sourceSeq, receipt.highestContiguousSourceSeq]))
@@ -358,7 +350,7 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     await appendHeartbeatRunEvent(db, nativeEvent(runId, 1));
     const before = await readRun(runId);
     const batch = [2, 3, 4].map(sourceSeq => nativeEvent(runId, sourceSeq));
-    const revoked = await sentStatements(db.$client, () => appendHeartbeatRunEventBatch(db, batch, () => {
+    const revoked = await sentStatements(runEventsDb(db).$client, () => appendHeartbeatRunEventBatch(db, batch, () => {
       throw new Error("writer revoked");
     }).catch((error: Error) => error.message));
     expect(revoked).toEqual({ result: "writer revoked", statements: [] });
@@ -451,7 +443,7 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
       })));
       await tx.update(heartbeatRuns).set({ nextEventSeq: 4 }).where(eq(heartbeatRuns.id, runId));
     });
-    const batch = sentStatements(db.$client, () => appendHeartbeatRunEventBatch(db, [2, 3, 4].map(sourceSeq => nativeEvent(runId, sourceSeq))));
+    const batch = sentStatements(runEventsDb(db).$client, () => appendHeartbeatRunEventBatch(db, [2, 3, 4].map(sourceSeq => nativeEvent(runId, sourceSeq))));
     const batchSettledWhileHeld = await settlesWhileHeld(batch);
     await older.release();
     expect(batchSettledWhileHeld).toBe(false);
@@ -490,7 +482,7 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
   it("commits a batch larger than any bind parameter limit in one statement", async () => {
     const runId = await makeRun();
     const batch = Array.from({ length: 7_000 }, (_, index) => nativeEvent(runId, index + 1));
-    const appended = await sentStatements(db.$client, () => appendHeartbeatRunEventBatch(db, batch));
+    const appended = await sentStatements(runEventsDb(db).$client, () => appendHeartbeatRunEventBatch(db, batch));
     expect(appended.statements).toHaveLength(1);
     expect(appended.result.at(-1)).toMatchObject({ disposition: "committed", highestContiguousSourceSeq: 7_000, row: { seq: 7_000 } });
     const [stored] = await db.select({ count: sql<number>`count(*)::int`, last: sql<number>`max(seq)::int` })
@@ -502,7 +494,7 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
   it("starts a source without a cursor at its first event, and recounts a run that holds events from an older server", async () => {
     const fresh = await makeRun();
     expect((await readRun(fresh)).nativeSourceCursors).toBeNull();
-    const started = await sentStatements(db.$client, () => appendHeartbeatRunEventBatch(db, [1, 2].map(sourceSeq => nativeEvent(fresh, sourceSeq))));
+    const started = await sentStatements(runEventsDb(db).$client, () => appendHeartbeatRunEventBatch(db, [1, 2].map(sourceSeq => nativeEvent(fresh, sourceSeq))));
     expect(started.statements).toHaveLength(1);
     expect((await readRun(fresh)).nativeSourceCursors).toEqual({ "native-writer": 2 });
 
@@ -562,7 +554,7 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
           if (sent.length > 0 && random(2) === 0) await appendBoth(fast, slow, [sent[random(sent.length)]!], 1_000);
           continue;
         }
-        const measured = await sentStatements(db.$client, () => appendBoth(fast, slow, sourceSeqs));
+        const measured = await sentStatements(runEventsDb(db).$client, () => appendBoth(fast, slow, sourceSeqs));
         fastStatements += measured.statements.filter(text => text.startsWith("with snapshot_run as")).length;
         for (const sourceSeq of sourceSeqs) if (!sent.includes(sourceSeq)) sent.push(sourceSeq);
         next = Math.max(next, ...sourceSeqs.map(sourceSeq => sourceSeq + 1));
@@ -606,13 +598,13 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     const wakes: string[] = [];
     const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.chatNativeProgress, event => { wakes.push(event); });
     try {
-      const first = await sentStatements(db.$client, () => appendHeartbeatRunEvent(db, nativeEvent(runId, 1, "tool.execution.progressed")));
+      const first = await sentStatements(runEventsDb(db).$client, () => appendHeartbeatRunEvent(db, nativeEvent(runId, 1, "tool.execution.progressed")));
       expect(first.statements).toHaveLength(1);
       expect(first.statements[0]).toMatch(/^with snapshot_run as .* insert into heartbeat_run_events .* pg_notify/);
       expect(wakes).toEqual(["settled"]);
       expect(first.result).toMatchObject({ disposition: "committed", highestContiguousSourceSeq: 1 });
       wakes.length = 0;
-      const replay = await sentStatements(db.$client, () => appendHeartbeatRunEvent(db, nativeEvent(runId, 1, "tool.execution.progressed")));
+      const replay = await sentStatements(runEventsDb(db).$client, () => appendHeartbeatRunEvent(db, nativeEvent(runId, 1, "tool.execution.progressed")));
       expect(wakes).toEqual([]);
       expect(replay.result).toEqual({ row: first.result.row, disposition: "duplicate", highestContiguousSourceSeq: 1 });
       expect(await readEvents(runId)).toEqual([first.result.row]);
@@ -650,7 +642,7 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     const received: string[] = [];
     const listener = await otherDb.$client.listen(DATABASE_WORK_CHANNEL, payload => { received.push(payload); });
     try {
-      const appended = await sentStatements(notifying.$client, () =>
+      const appended = await sentStatements(runEventsDb(notifying).$client, () =>
         appendHeartbeatRunEvent(notifying, nativeEvent(runId, 1, "tool.execution.completed")));
       expect(appended.statements.filter(text => !text.includes("pg_catalog"))).toHaveLength(1);
       await vi.waitFor(() => {
@@ -670,7 +662,7 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     const wakes: string[] = [];
     const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.chatNativeProgress, event => { wakes.push(event); });
     try {
-      const first = await sentStatements(db.$client, () => appendHeartbeatRunEvent(db, finalMessage(runId, 1)));
+      const first = await sentStatements(runEventsDb(db).$client, () => appendHeartbeatRunEvent(db, finalMessage(runId, 1)));
       expect(first.statements).toHaveLength(4);
       expect(first.statements[0]).toMatch(/^begin/i);
       expect(first.statements[1]).toMatch(/^with "snapshot_run" as .*pg_current_xact_id\(\).* for no key update.*"replay_found"/);
@@ -678,7 +670,7 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
       expect(first.statements[3]).toMatch(/^commit/i);
       expect(wakes).toEqual(["intent", "settled"]);
       wakes.length = 0;
-      const replay = await sentStatements(db.$client, () => appendHeartbeatRunEvent(db, finalMessage(runId, 1)));
+      const replay = await sentStatements(runEventsDb(db).$client, () => appendHeartbeatRunEvent(db, finalMessage(runId, 1)));
       expect(wakes).toEqual([]);
       expect(replay.statements).toHaveLength(4);
       expect(replay.result).toEqual({ row: first.result.row, disposition: "duplicate", highestContiguousSourceSeq: 1 });
@@ -701,7 +693,7 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     ] as const;
     const paths: Array<[string, string]> = [];
     for (const [name, input] of events) {
-      const { statements } = await sentStatements(db.$client, () => appendHeartbeatRunEvent(db, input));
+      const { statements } = await sentStatements(runEventsDb(db).$client, () => appendHeartbeatRunEvent(db, input));
       paths.push([name, /^begin/i.test(statements[0] ?? "") ? "transaction" : "one statement"]);
     }
     expect(paths).toEqual([
@@ -819,7 +811,7 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     const wakes: string[] = [];
     const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.chatNativeProgress, wake => { wakes.push(wake); });
     try {
-      const appended = sentStatements(db.$client, () => appendHeartbeatRunEvent(db, event));
+      const appended = sentStatements(runEventsDb(db).$client, () => appendHeartbeatRunEvent(db, event));
       void appended.catch(() => undefined);
       await vi.waitFor(async () => {
         const [waiting] = await otherDb.execute<{ count: number }>(sql`select count(*)::int as count from pg_stat_activity
@@ -1050,5 +1042,97 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     const receipt = await appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType: "stdout" });
     expect(receipt.row.seq).toBe(1);
     expect(receipt.row.payload).toBeNull();
+  });
+
+  it("routes top-level run event appends to runEventsDb with zero main-pool statements while keeping transactions and post-commit signals on tx", async () => {
+    const connectionString = externalTestDatabaseUrl ?? temporary!.connectionString;
+    const runId = await nativeTaskRun("Run events pool isolation");
+    const isolatedDb = createDb(connectionString);
+    const runEventsPool = runEventsDb(isolatedDb);
+    expect(runEventsPool).not.toBe(isolatedDb);
+    const mainMeter = meterDatabaseStatements(isolatedDb, connectionString);
+    const runEventsMeter = meterDatabaseStatements(runEventsPool, connectionString);
+    const wakes: string[] = [];
+    const unsubscribe = subscribeDatabaseWork(isolatedDb, DELIVERY_QUEUES.chatNativeProgress, event => { wakes.push(event); });
+    try {
+      const mainBefore = mainMeter.read();
+      const poolBefore = runEventsMeter.read();
+
+      await appendHeartbeatRunEvent(isolatedDb, {
+        companyId, agentId, runId, eventType: "run.performance.span", stream: "system", level: "info", message: "span",
+        payload: { ok: true },
+      });
+      await appendHeartbeatRunEventBatch(isolatedDb, [
+        { companyId, agentId, runId, eventType: "stdout", message: "batch-1" },
+        { companyId, agentId, runId, eventType: "stdout", message: "batch-2" },
+      ]);
+      await appendHeartbeatRunEvent(isolatedDb, nativeEvent(runId, 1, "tool.execution.progressed"));
+
+      const mainAfterTopLevel = mainMeter.read();
+      const poolAfterTopLevel = runEventsMeter.read();
+      expect(mainAfterTopLevel.statements - mainBefore.statements).toBe(0);
+      expect(poolAfterTopLevel.statements - poolBefore.statements).toBe(3);
+      expect(wakes).toEqual(["settled"]);
+      wakes.length = 0;
+
+      const commitOrder: string[] = [];
+      await isolatedDb.transaction(async tx => {
+        afterTransactionCommit(() => { commitOrder.push("afterCommit"); });
+        await appendHeartbeatRunEvent(tx as unknown as typeof isolatedDb, {
+          companyId, agentId, runId, eventType: "stdout", message: "tx-ordinary",
+        });
+        await appendHeartbeatRunEvent(tx as unknown as typeof isolatedDb, nativeEvent(runId, 2, "tool.execution.progressed"));
+        commitOrder.push("insideTx");
+        expect(wakes).not.toContain("settled");
+      });
+      expect(commitOrder).toEqual(["insideTx", "afterCommit"]);
+      expect(wakes).toEqual(["intent", "settled"]);
+      expect(runEventsMeter.read().statements - poolAfterTopLevel.statements).toBe(0);
+      expect(mainMeter.read().statements - mainAfterTopLevel.statements).toBeGreaterThan(0);
+
+      wakes.length = 0;
+      const poolBeforeRollback = runEventsMeter.read();
+      const commitBeforeRollback = commitOrder.length;
+      await expect(isolatedDb.transaction(async tx => {
+        afterTransactionCommit(() => { commitOrder.push("shouldNotRun"); });
+        await appendHeartbeatRunEvent(tx as unknown as typeof isolatedDb, {
+          companyId, agentId, runId, eventType: "stdout", message: "rolled-back",
+        });
+        throw new Error("rollback_tx");
+      })).rejects.toThrow("rollback_tx");
+      expect(runEventsMeter.read().statements - poolBeforeRollback.statements).toBe(0);
+      expect(commitOrder).toHaveLength(commitBeforeRollback);
+      expect((await readEvents(runId)).map(row => row.message ?? row.eventType)).toEqual([
+        "span", "batch-1", "batch-2", "tool.execution.progressed", "tx-ordinary", "tool.execution.progressed",
+      ]);
+
+      const mockRow = {
+        id: 999, company_id: companyId, run_id: runId, agent_id: agentId, seq: 1,
+        event_type: "stdout", stream: null, level: null, color: null, message: "mock-fallback",
+        payload: null, source_instance_id: null, source_event_id: null, source_seq: null,
+        source_payload_sha256: null, protocol_schema_version: null, created_at: new Date(),
+      };
+      let mockExecuteCalls = 0;
+      const mockDb = {
+        execute: async () => {
+          mockExecuteCalls += 1;
+          return [mockRow];
+        },
+      } as unknown as typeof isolatedDb;
+      const mockSingle = await appendHeartbeatRunEvent(mockDb, {
+        companyId, agentId, runId, eventType: "stdout", message: "mock-fallback",
+      });
+      const mockBatch = await appendHeartbeatRunEventBatch(mockDb, [
+        { companyId, agentId, runId, eventType: "stdout", message: "mock-fallback" },
+      ]);
+      expect(mockExecuteCalls).toBe(2);
+      expect(mockSingle.row.message).toBe("mock-fallback");
+      expect(mockBatch[0]?.row.message).toBe("mock-fallback");
+    } finally {
+      unsubscribe();
+      runEventsMeter.uninstall();
+      mainMeter.uninstall();
+      await isolatedDb.$client.end({ timeout: 1 });
+    }
   });
 });

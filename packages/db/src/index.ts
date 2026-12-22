@@ -27,6 +27,8 @@ export {
   closeFileStorageDb,
   healthDb,
   closeHealthDb,
+  runEventsDb,
+  closeRunEventsDb,
   closeRegisteredClients,
   getPostgresDataDirectory,
   ensurePostgresDatabase,

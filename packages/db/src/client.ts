@@ -478,7 +478,7 @@ function markOpenTransactions(db: Db) {
 
 export const DRIVER_DEFAULT_POOL_MAX_CONNECTIONS = 10;
 export const PRIVATE_POOL_MAX_CONNECTIONS = {
-  liveness: 2, legacyControllerLease: 1, controllerInstanceLease: 1, checkpoint: 3, fileStorage: 2, health: 2,
+  liveness: 2, legacyControllerLease: 1, controllerInstanceLease: 1, checkpoint: 3, fileStorage: 2, health: 2, runEvents: 4,
 } as const;
 export const DATABASE_LISTENER_CONNECTIONS = 2;
 
@@ -715,6 +715,27 @@ export async function closeHealthDb(db: Db, timeoutSeconds: number): Promise<voi
   await healthDbs.get(db)?.$client.end({ timeout: timeoutSeconds });
 }
 
+const runEventsDbFactories = new WeakMap<object, () => Db>();
+const runEventsDbs = new WeakMap<object, Db>();
+const closedRunEventsOwners = new WeakSet<object>();
+
+export function runEventsDb(db: Db): Db {
+  const existing = runEventsDbs.get(db);
+  if (existing) return existing;
+  const factory = runEventsDbFactories.get(db);
+  if (!factory) return db;
+  if (closedRunEventsOwners.has(db)) throw new Error("run_events_pool_closed");
+  const created = factory();
+  runEventsDbs.set(db, created);
+  runEventsDbs.set(created, created);
+  return created;
+}
+
+export async function closeRunEventsDb(db: Db, timeoutSeconds: number): Promise<void> {
+  closedRunEventsOwners.add(db);
+  await runEventsDbs.get(db)?.$client.end({ timeout: timeoutSeconds });
+}
+
 export function createDb(url: string, options?: DatabaseClientOptions) {
   const envOptions = databaseClientOptionsFromEnv();
   const resolved = resolveDatabaseClientOptions(
@@ -754,6 +775,7 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
       closeDedicatedDbConnections(db, timeoutSeconds ?? 1),
       closeLivenessDb(db, timeoutSeconds ?? 1),
       closeHealthDb(db, timeoutSeconds ?? 1),
+      closeRunEventsDb(db, timeoutSeconds ?? 1),
     ]).then(() => undefined));
   }
   ownedDatabaseListenerFactories.set(db, () => createDbClient(url, {
@@ -777,6 +799,9 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
   }, db));
   healthDbFactories.set(db, () => createDbClient(url, {
     ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.health, applicationName: "paperclip-health",
+  }, db));
+  runEventsDbFactories.set(db, () => createDbClient(url, {
+    ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.runEvents, applicationName: "paperclip-run-events",
   }, db));
   return db;
 }
