@@ -96,8 +96,6 @@ export function authRoutes(db: Db) {
       sentryDsn: resolveSentryDsns().frontend,
       // Match the server SDK's runtime environment, including in reused images.
       sentryEnvironment: process.env.SENTRY_ENVIRONMENT || null,
-      browserTracing: null,
-      browserAnalytics: null,
       ...(onboardingVariant ? { onboardingVariant } : {}),
     });
     res.json({ ...session, ...(boardBootstrap ? { boardBootstrap } : {}) });
