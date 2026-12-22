@@ -93,13 +93,13 @@ function fakeWorkers() {
       calls.push({ method, params: structuredClone(params) });
       if (method === "listConnectorTools") return { tools: dynamicTools };
       if (method === "executeTool" && params.toolName === "request_access") return { error: `upstream rejected: Authorization: Bearer ${"ghp_" + "a".repeat(36)}` };
-      if (method === "executeTool" && rejectedToken && params.runContext.connection?.credential?.accessToken === rejectedToken) return { error: "401", credentialRejected: true };
+      if (method === "executeTool" && rejectedToken && (rejectedToken === "*" || params.runContext.connection?.credential?.accessToken === rejectedToken)) return { credentialRejected: true };
       if (method === "executeTool") return { content: `ran ${params.toolName}`, data: { ok: true } };
       throw new Error(`unexpected ${method}`);
     }),
   } as unknown as PluginWorkerManager;
   return { manager, calls, stop: () => { running = false; }, start: () => { running = true; }, setDynamic: (tools: typeof dynamicTools) => { dynamicTools = tools; },
-    rejectToken: (token: string) => { rejectedToken = token; } };
+    rejectToken: (token: string | null) => { rejectedToken = token; } };
 }
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -306,6 +306,11 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(f.workers.calls.filter(entry => entry.method === "executeTool").map(entry => entry.params.runContext.connection.credential.accessToken))
         .toEqual(["access-2", "access-3"]);
       expect(JSON.stringify(retried)).toContain("ran ");
+      // A refusal that stands after the retry is a failed call, even when the worker sent no error text.
+      f.workers.rejectToken("*");
+      await expect(f.gateway.executeTool({ sessionToken: f.a.token, tool: tool.name, parameters: {}, idempotencyKey: randomUUID() }))
+        .rejects.toThrow("refused this connection's credential");
+      f.workers.rejectToken(null);
 
       // Settings changed while a sign-in is open cannot send the code and client secret to another token server,
       // not even another tenant's path on the same host.
@@ -325,6 +330,12 @@ const support = await getEmbeddedPostgresTestSupport();
         oauth: { ...oauthConfig, tokenUrl: "https://8.8.8.8/other-tenant/token" },
         settings: { ...(saved!.config.settings as object), tokenUrl: "https://8.8.8.8/other-tenant/token" } } }))
         .rejects.toMatchObject({ details: { code: "credential_destination_changed" } });
+
+      // A reconnect cannot take the saved client secret to a new token address, not even on the same host.
+      await expect(f.service.connectGalleryApp(f.company.id, { galleryKey: OAUTH_SLUG, connectionMethodKey: "oauth", reconnectConnectionId: connected.connectionId,
+        settings: { authorizationUrl: "https://8.8.8.8/authorize", tokenUrl: "https://8.8.8.8/other-tenant/token", scopes: "read write" },
+        oauthClient: { clientId: "my-client" } }, actor))
+        .rejects.toMatchObject({ status: 422, details: { code: "plugin_oauth_client_secret_required" } });
 
       // A disabled plugin is reported as unavailable, not as a connection to remove.
       await db.update(plugins).set({ status: "disabled" }).where(eq(plugins.pluginKey, PLUGIN_KEY));

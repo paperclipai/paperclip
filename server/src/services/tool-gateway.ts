@@ -6852,6 +6852,10 @@ export function createToolGatewayService(
         const remainingMs = deadline - Date.now();
         if (remainingMs > 0) result = await call(renewed, remainingMs);
       }
+      // Callers treat a result without an error as success, so a refusal that stands must carry one.
+      if (result?.credentialRejected && !result.error) {
+        result = { ...result, error: "The provider refused this connection's credential. Reconnect it to keep using it." };
+      }
     } catch (error) {
       const unavailable = findPluginWorkerUnavailableError(error);
       if (unavailable) {

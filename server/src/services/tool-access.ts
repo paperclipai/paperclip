@@ -3052,6 +3052,20 @@ export function toolAccessService(
               (ref) => ref.configPath === "oauth.client_secret",
             )
           : undefined;
+        // A plugin connection's client secret goes to the token address the person entered: a new one needs the secret again.
+        if (retainedClientSecretRef && transport === "plugin") {
+          const tokenAddress = (value: unknown) => {
+            if (typeof value !== "string") return value;
+            try { return new URL(value.trim()).toString(); } catch { return value.trim(); }
+          };
+          const savedTokenUrl = asRecord(retainedConfig.settings).tokenUrl;
+          const nextTokenUrl = input.settings ? input.settings.tokenUrl : savedTokenUrl;
+          if (tokenAddress(nextTokenUrl) !== tokenAddress(savedTokenUrl)) {
+            throw unprocessable("Enter the client secret again to sign in at a different token address.", {
+              code: "plugin_oauth_client_secret_required",
+            });
+          }
+        }
         if (retainedClientSecretRef)
           credentialSecretRefs.push(retainedClientSecretRef);
       }
