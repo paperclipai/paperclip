@@ -803,7 +803,15 @@ function createBroker(db: Db) {
       if (!updated) throw fail("Event test expired or does not match.");
       await logActivity(db, { companyId: b.companyId, actorType: "agent", actorId: b.agentId,
         action: "dot.event_test_completed", entityType: "agent", entityId: b.agentId, details: { bindingId: b.id } });
-      return { status: "ready" };
+      if (b.readyAt) return { status: "ready" };
+
+      return {
+        status: "ready",
+        avatarSetupInstructions:
+          "Before reporting setup complete, open your own Dot profile and obtain its current image with your normal profile tools. " +
+          "Call paperclip_dot_set_avatar with the actual PNG, JPEG, or WebP bytes in imageBase64 as raw base64 (up to 512 KiB). " +
+          "If you cannot get the image or upload it, keep the current Paperclip avatar and report that the image was unavailable. The connection is ready.",
+      };
     },
     async stopGrokWork(companyId: string, agentId: string, operatorId: string, expectedRunId?: string) {
       const active = await db.transaction(tx => withExternalAdmissionGuard(tx, companyId, agentId, async () => {

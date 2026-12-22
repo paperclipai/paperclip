@@ -4279,6 +4279,7 @@ function createPluginEnvironmentDriver(
         }));
       } catch (err) {
         if (claimedStandby?.providerLease.providerLeaseId) {
+          defaultPrewarmStandbyLeaseRegistry.recordPersistFailed(claimedStandby);
           await releaseStandbyPluginEnvironmentLease({
             workerManager,
             pluginId: plugin.id,
