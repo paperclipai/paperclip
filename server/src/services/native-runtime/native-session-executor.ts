@@ -11667,7 +11667,8 @@ function classifyNativeSessionFailure(
     return "native_event_replay_conflict";
   }
   if (
-    /native_runner_process_exited|runnerd exited|runner process failed/i.test(
+    !/\brunner_process_termination_unconfirmed\b/i.test(message) &&
+    /native_runner_process_exited|runnerd exited|runnerd? process failed/i.test(
       message,
     )
   ) {
