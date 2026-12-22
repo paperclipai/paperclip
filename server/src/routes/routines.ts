@@ -1,9 +1,9 @@
 import { Router, type Request, type Response } from "express";
-import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { triggerUpdateActivityAction } from "../services/routine-trigger-update-plan.js";
 import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } from "../services/protected-environment-keys.js";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import type { Db } from "@paperclipai/db";
+import { logRoutineRevisionCreated, resolveRoutineSourceIssueId } from "./routine-revision-activity.js";
 import {
   createRoutineSchema,
   createDocumentAnnotationCommentSchema,
@@ -180,38 +180,6 @@ export function routineRoutes(
     return routine;
   }
 
-  const RUN_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-  async function resolveSourceIssueId(req: Request, companyId: string): Promise<string | null> {
-    const actor = getActorInfo(req);
-    if (!actor.runId || !RUN_UUID_RE.test(actor.runId)) return null;
-    if (typeof (db as { select?: unknown })?.select !== "function") return null;
-    const [existingRun] = await db
-      .select({
-        issueId: heartbeatRuns.issueId,
-        nativeIssueId: heartbeatRuns.nativeIssueId,
-        contextSnapshot: heartbeatRuns.contextSnapshot,
-      })
-      .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.id, actor.runId),
-          eq(heartbeatRuns.companyId, companyId),
-          ...(actor.agentId ? [eq(heartbeatRuns.agentId, actor.agentId)] : []),
-        ),
-      )
-      .limit(1);
-    if (!existingRun) return null;
-    const snapshotIssueId =
-      existingRun.contextSnapshot &&
-      typeof existingRun.contextSnapshot === "object" &&
-      typeof (existingRun.contextSnapshot as Record<string, unknown>).issueId === "string"
-        ? ((existingRun.contextSnapshot as Record<string, unknown>).issueId as string)
-        : null;
-    const candidate = existingRun.nativeIssueId ?? existingRun.issueId ?? snapshotIssueId;
-    return candidate && RUN_UUID_RE.test(candidate) ? candidate : null;
-  }
-
   async function canRestoreRoutine(
     req: Request,
     routine: { companyId: string; assigneeAgentId: string | null; responsibleUserId: string | null },
@@ -228,43 +196,10 @@ export function routineRoutes(
     return false;
   }
 
-  async function logRoutineRevisionCreated(req: Request, input: {
-    companyId: string;
-    routineId: string;
-    routineTitle?: string | null;
-    revisionId: string | null;
-    revisionNumber: number;
-    previousRevisionId?: string | null;
-    previousRevisionNumber?: number | null;
-    changeSummary?: string | null;
-    triggerCount?: number | null;
-  }) {
-    if (!input.revisionId) return;
-    const actor = getActorInfo(req);
-    const sourceIssueId = await resolveSourceIssueId(req, input.companyId);
-    await logActivity(db, {
-      companyId: input.companyId,
-      actorType: actor.actorType,
-      actorId: actor.actorId,
-      agentId: actor.agentId,
-      runId: actor.runId,
-      agentApiKeyId: actor.agentApiKeyId,
-      ...(sourceIssueId ? { issueId: sourceIssueId } : {}),
-      action: "routine.revision_created",
-      entityType: "routine",
-      entityId: input.routineId,
-      details: {
-        revisionId: input.revisionId,
-        revisionNumber: input.revisionNumber,
-        previousRevisionId: input.previousRevisionId ?? null,
-        previousRevisionNumber: input.previousRevisionNumber ?? null,
-        routineTitle: input.routineTitle ?? null,
-        sourceIssueId,
-        changeSummary: input.changeSummary ?? null,
-        triggerCount: input.triggerCount ?? null,
-      },
-    });
-  }
+  const recordRoutineRevisionCreated = (
+    req: Request,
+    input: Parameters<typeof logRoutineRevisionCreated>[2],
+  ) => logRoutineRevisionCreated(db, req, input);
 
   router.get("/companies/:companyId/routines", async (req, res) => {
     const companyId = req.params.companyId as string;
@@ -313,7 +248,7 @@ export function routineRoutes(
     if (telemetryClient) {
       trackRoutineCreated(telemetryClient);
     }
-    await logRoutineRevisionCreated(req, {
+    await recordRoutineRevisionCreated(req, {
       companyId,
       routineId: created.id,
       routineTitle: created.title,
@@ -661,7 +596,7 @@ export function routineRoutes(
         : routine.latestRevisionNumber;
     if (updated && updated.latestRevisionId !== prevRevisionId) {
       await remapRoutineDescriptionAnnotations(req, routine.id);
-      await logRoutineRevisionCreated(req, {
+      await recordRoutineRevisionCreated(req, {
         companyId: routine.companyId,
         routineId: routine.id,
         routineTitle: updated.title,
@@ -715,7 +650,7 @@ export function routineRoutes(
         })
       : await svc.restoreRevision(routine.id, req.params.revisionId as string, restoreActor);
     const actor = getActorInfo(req);
-    const sourceIssueId = await resolveSourceIssueId(req, routine.companyId);
+    const sourceIssueId = await resolveRoutineSourceIssueId(db, req, routine.companyId);
     const {
       previousRevisionId: restoredPrevRevisionId,
       previousRevisionNumber: restoredPrevRevisionNumber,
@@ -793,7 +728,7 @@ export function routineRoutes(
       previousRevisionNumber: createdTriggerPrevRevisionNumber,
       ...createdTriggerResponse
     } = created;
-    await logRoutineRevisionCreated(req, {
+    await recordRoutineRevisionCreated(req, {
       companyId: routine.companyId,
       routineId: routine.id,
       routineTitle: routine.title,
@@ -839,7 +774,7 @@ export function routineRoutes(
       details: { triggerId: trigger.id, kind: updated?.trigger.kind ?? trigger.kind },
     });
     if (updated) {
-      await logRoutineRevisionCreated(req, {
+      await recordRoutineRevisionCreated(req, {
         companyId: routine.companyId,
         routineId: routine.id,
         routineTitle: routine.title,
@@ -886,7 +821,7 @@ export function routineRoutes(
       details: { routineId: routine.id, kind: trigger.kind },
     });
     if (deleted.revision) {
-      await logRoutineRevisionCreated(req, {
+      await recordRoutineRevisionCreated(req, {
         companyId: routine.companyId,
         routineId: routine.id,
         routineTitle: routine.title,
@@ -939,7 +874,7 @@ export function routineRoutes(
         previousRevisionNumber: rotatedPrevRevisionNumber,
         ...rotatedResponse
       } = rotated;
-      await logRoutineRevisionCreated(req, {
+      await recordRoutineRevisionCreated(req, {
         companyId: routine.companyId,
         routineId: routine.id,
         routineTitle: routine.title,

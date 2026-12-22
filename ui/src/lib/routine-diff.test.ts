@@ -168,6 +168,17 @@ describe("routine-diff", () => {
       ]),
     );
 
+    // Legacy snapshots missing activityGatePolicy / activityGateScope default to always / company.
+    const legacyRev = makeRevision(1, {
+      activityGatePolicy: undefined as unknown as "always",
+      activityGateScope: undefined as unknown as "company",
+    });
+    const currentRev = makeRevision(2, {
+      activityGatePolicy: "always",
+      activityGateScope: "company",
+    });
+    expect(computeRoutineFieldChanges(legacyRev, currentRev)).toEqual([]);
+
     const historyChanges = computeRoutineHistoryFieldChanges(rev1, rev2, lookups);
     expect(historyChanges.some((c) => c.field === "Default agent" && c.oldValue === "Maya" && c.newValue === "Codie")).toBe(true);
     expect(summarizeRoutineCadence(rev2.snapshot.triggers)).toBe("Weekdays at 9:00 AM UTC");

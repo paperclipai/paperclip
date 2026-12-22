@@ -30,6 +30,7 @@ import {
   type RoutineFieldChangeKind,
 } from "@/lib/routine-diff";
 import { cn } from "@/lib/utils";
+import { copyTextToClipboard } from "@/lib/clipboard";
 import { routinesApi, type RestoreRoutineRevisionResponse } from "@/api/routines";
 import { describeError } from "@/api/errors";
 import { queryKeys } from "@/lib/queryKeys";
@@ -176,13 +177,15 @@ export function RoutineEditDiffCard({
     }
   }, [isSuperseded, confirmingUndo]);
 
-  const handleCopyCredential = (key: string, value: string) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(value);
+  const handleCopyCredential = async (key: string, value: string) => {
+    try {
+      await copyTextToClipboard(value);
       setCopiedCredentialKey(key);
       window.setTimeout(() => {
         setCopiedCredentialKey((prev) => (prev === key ? null : prev));
       }, 2000);
+    } catch (error) {
+      setRestoreError(describeError(error, { action: "copy the webhook credential" }).body);
     }
   };
 
@@ -576,7 +579,7 @@ export function RoutineEditDiffCard({
 }
 
 export function RoutineEditNoticeCard({ notice }: { notice: RoutineEditNoticeData }) {
-  const isError = notice.kind === "error";
+  const isLoadFailure = notice.kind === "error";
   return (
     <ChatRecordCardShell
       testId="chat-routine-edit-notice"
@@ -584,7 +587,7 @@ export function RoutineEditNoticeCard({ notice }: { notice: RoutineEditNoticeDat
     >
       <div className="flex items-start justify-between gap-2.5 px-3 py-2.5 text-xs text-muted-foreground sm:px-4">
         <div className="flex min-w-0 items-start gap-2.5">
-          {isError ? (
+          {isLoadFailure ? (
             <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden="true" />
           ) : (
             <Lock className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
@@ -601,7 +604,7 @@ export function RoutineEditNoticeCard({ notice }: { notice: RoutineEditNoticeDat
             <p>{notice.message}</p>
           </div>
         </div>
-        {isError && notice.onRetry ? (
+        {isLoadFailure && notice.onRetry ? (
           <Button
             type="button"
             variant="outline"

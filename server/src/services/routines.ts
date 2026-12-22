@@ -2916,7 +2916,17 @@ export function routineService(
       return createdRoutine;
     },
 
-    update: async (id: string, patch: UpdateRoutine, actor: Actor): Promise<(Routine & { previousResponsibleUserId: string | null }) | null> => {
+    update: async (
+      id: string,
+      patch: UpdateRoutine,
+      actor: Actor,
+    ): Promise<
+      (Routine & {
+        previousResponsibleUserId: string | null;
+        previousRevisionId?: string | null;
+        previousRevisionNumber?: number | null;
+      }) | null
+    > => {
       const existing = await getRoutineById(id);
       if (!existing) return null;
       const nextProjectId = patch.projectId === undefined ? existing.projectId : patch.projectId;

@@ -247,7 +247,7 @@ export function buildRoutineEditCardData(
   const kind: RoutineEditKind =
     group.kind === "restored" || targetRevision.restoredFromRevisionId != null
       ? "restored"
-      : baseRevision === null && targetRevision.revisionNumber <= 1
+      : baseRevision === null && (group.kind === "created" || targetRevision.revisionNumber <= 1)
         ? "created"
         : "updated";
 

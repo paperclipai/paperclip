@@ -332,22 +332,26 @@ export function computeRoutineFieldChanges(
       after: newRoutine.catchUpPolicy.replaceAll("_", " "),
     });
   }
-  if (oldRoutine.activityGatePolicy !== newRoutine.activityGatePolicy) {
+  const oldActivityGatePolicy = oldRoutine.activityGatePolicy ?? "always";
+  const newActivityGatePolicy = newRoutine.activityGatePolicy ?? "always";
+  if (oldActivityGatePolicy !== newActivityGatePolicy) {
     changes.push({
       key: "activityGatePolicy",
       label: "Activity gate",
       kind: "status",
-      before: oldRoutine.activityGatePolicy.replaceAll("_", " "),
-      after: newRoutine.activityGatePolicy.replaceAll("_", " "),
+      before: oldActivityGatePolicy.replaceAll("_", " "),
+      after: newActivityGatePolicy.replaceAll("_", " "),
     });
   }
-  if (oldRoutine.activityGateScope !== newRoutine.activityGateScope) {
+  const oldActivityGateScope = oldRoutine.activityGateScope ?? "company";
+  const newActivityGateScope = newRoutine.activityGateScope ?? "company";
+  if (oldActivityGateScope !== newActivityGateScope) {
     changes.push({
       key: "activityGateScope",
       label: "Activity gate scope",
       kind: "status",
-      before: oldRoutine.activityGateScope.replaceAll("_", " "),
-      after: newRoutine.activityGateScope.replaceAll("_", " "),
+      before: oldActivityGateScope.replaceAll("_", " "),
+      after: newActivityGateScope.replaceAll("_", " "),
     });
   }
   if (oldRoutine.goalId !== newRoutine.goalId) {
