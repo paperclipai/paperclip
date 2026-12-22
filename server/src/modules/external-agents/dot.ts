@@ -22,6 +22,7 @@ import { agents, companies, heartbeatRuns, issues, issueAttachments, issueCommen
 import { CAPABILITY_SEMANTIC_TOOL_CATALOG, externalOperationDigest, type DotBindingSnapshot, type ExternalProviderPort, type ExternalProviderOperation } from "../../vendor/paperclip-runner/index.js";
 import { McpOAuthError, type McpPrincipal } from "../../services/public-mcp/oauth.js";
 import type { PublicMcpToolExtension } from "../../services/public-mcp/dot-runner.js";
+import { withAgentMcpSpan } from "../../services/public-mcp/agent-mcp-timing.js";
 import { boardAuthService } from "../../services/board-auth.js";
 import { logActivity } from "../../services/activity-log.js";
 import { authorizationService } from "../../services/authorization.js";
@@ -956,15 +957,14 @@ export function createDotRunnerMcpTools(db: Db, heartbeat?: DotHeartbeat, transf
     }
     return definition;
   });
-  return {
-    async listTools(principal) { const provider = await providerFor(principal); const available = provider === "grok_bot" ? grokTools : definitions;
-      return provider ? available.map(d => ({ name: d.name, description: d.description,
-      inputSchema: z.toJSONSchema(d.schema) as { type: "object"; properties: Record<string, unknown> },
-      annotations: { readOnlyHint: ["paperclip_dot_capabilities", "paperclip_dot_tasks", "paperclip_dot_inbox", "paperclip_dot_read", "paperclip_dot_operation_status"].includes(d.name.replace("paperclip_grok_", "paperclip_dot_")), destructiveHint: false, idempotentHint: true, openWorldHint: true } })) : []; },
-    async callTool(principal, name, raw) {
-      const provider = await providerFor(principal);
-      const available = provider === "grok_bot" ? grokTools : definitions;
-      const definition = available.find(d => d.name === name); if (!provider || !definition) throw fail("Unknown or unavailable external-agent tool.");
+  async function resolveAgentTool(principal: McpPrincipal, requestedName: string) {
+    const provider = await providerFor(principal);
+    if (!provider) return null;
+    const available = provider === "grok_bot" ? grokTools : definitions;
+    const definition = available.find(d => d.name === requestedName);
+    if (!definition) return null;
+    return (raw: unknown) => withAgentMcpSpan("call", async () => {
+      let name = definition.name;
       // The wake receipt verifies the binding and records contact atomically.
       if (name === "paperclip_grok_ack_wake") {
         const { includeAssignment, ...wake } = grokAck.parse(raw);
@@ -1017,6 +1017,18 @@ export function createDotRunnerMcpTools(db: Db, heartbeat?: DotHeartbeat, transf
         const action = name.replace("paperclip_dot_", "") as ExternalProviderOperation["action"];
         result = await broker.operation(principal, String(assignmentId), String(requestId), action, args); }
       return { outcome: "completed", result };
+    }, principal.grant.agentId, definition.name);
+  }
+  return {
+    resolveAgentTool,
+    async listTools(principal) { const provider = await providerFor(principal); const available = provider === "grok_bot" ? grokTools : definitions;
+      return provider ? available.map(d => ({ name: d.name, description: d.description,
+      inputSchema: z.toJSONSchema(d.schema) as { type: "object"; properties: Record<string, unknown> },
+      annotations: { readOnlyHint: ["paperclip_dot_capabilities", "paperclip_dot_tasks", "paperclip_dot_inbox", "paperclip_dot_read", "paperclip_dot_operation_status"].includes(d.name.replace("paperclip_grok_", "paperclip_dot_")), destructiveHint: false, idempotentHint: true, openWorldHint: true } })) : []; },
+    async callTool(principal, name, raw) {
+      const call = await resolveAgentTool(principal, name);
+      if (!call) throw fail("Unknown or unavailable external-agent tool.");
+      return call(raw);
     },
   };
 }
