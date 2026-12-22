@@ -3,7 +3,7 @@ import sharp from "sharp";
 import { describe, expect, it, vi } from "vitest";
 import { GENERATED_ACPX_TOOL_RESULT_IMAGES_SCHEMA } from "../../vendor/paperclip-runner/index.js";
 import { captureAssignedToolResult } from "./assigned-tool-result-images.js";
-import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
+import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, RUNNER_TOOL_RESULT_MAX_BYTES, runnerToolResultMaxBytes } from "./runner-tool-results.js";
 
 const io = () => ({
   reserveResponseCapture: vi.fn(async () => async () => {}),
@@ -72,15 +72,15 @@ describe("assigned tool result images", () => {
     expect(storage.saveResponse).not.toHaveBeenCalled();
   });
 
-  it.each([["claude", 60_000, CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES], [undefined, 300_000, RUNNER_TOOL_RESULT_MAX_BYTES]] as const)(
-    "delivers an image beside long text that is saved (%s)", async (presentation, length, limit) => {
+  it.each([["claude", 20_000], [undefined, 300_000]] as const)(
+    "delivers an image beside long text that is saved (%s)", async (presentation, length) => {
       const data = await png(64, 64, 8);
       const storage = io();
       const response = await captureAssignedToolResult(gatewayResult([text("x".repeat(length)), image(data)]), storage, presentation, () => true) as unknown as Saved;
       expect(response.schema).toBe(GENERATED_ACPX_TOOL_RESULT_IMAGES_SCHEMA);
       expect(response.images).toEqual([{ data, mimeType: "image/png" }]);
       expect(response.result.readWith).toMatchObject({ tool: "read_tool_result" });
-      expect(Buffer.byteLength(JSON.stringify(response.result))).toBeLessThanOrEqual(limit);
+      expect(Buffer.byteLength(JSON.stringify(response.result))).toBeLessThanOrEqual(runnerToolResultMaxBytes(presentation, 1));
       expect(Buffer.byteLength(JSON.stringify(response))).toBeLessThanOrEqual(RUNNER_TOOL_RESULT_MAX_BYTES);
       expect(storage.saveResponse.mock.calls[0]![0].toString("utf8")).not.toContain(data.slice(0, 64));
     });

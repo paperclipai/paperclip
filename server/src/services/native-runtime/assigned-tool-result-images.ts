@@ -76,7 +76,7 @@ export async function captureAssignedToolResult(
     const reserved = isRecord(result) && result.schema === GENERATED_ACPX_TOOL_RESULT_IMAGES_SCHEMA;
     return captureRunnerToolResult(reserved ? { result } : result, io, presentation);
   }
-  const textLimit = runnerToolResultMaxBytes(presentation);
+  const textLimit = runnerToolResultMaxBytes(presentation, split.images.length);
   const restBytes = Buffer.byteLength(JSON.stringify(split.rest));
   const textBytes = restBytes <= textLimit ? restBytes : presentation === "claude" ? textLimit : SAVED_RESULT_RESERVED_BYTES;
   if (encodedBytes(split.images) > RUNNER_TOOL_RESULT_MAX_BYTES - textBytes - ENVELOPE_RESERVED_BYTES || !(await areImages(split.images))) {
@@ -84,7 +84,7 @@ export async function captureAssignedToolResult(
   }
   return {
     schema: GENERATED_ACPX_TOOL_RESULT_IMAGES_SCHEMA,
-    result: await captureRunnerToolResult(split.rest, io, presentation),
+    result: await captureRunnerToolResult(split.rest, io, presentation, split.images.length),
     images: split.images,
   };
 }
