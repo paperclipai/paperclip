@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { RequestHandler } from 'express';
 import { and, eq, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
-import { activityLog, companyMemberships, companySkills, companySkillSources, heartbeatRuns, instanceUserRoles, projectAccessMembers, projectSkillSources, projects, type Db } from '@paperclipai/db';
+import { activityLog, companyMemberships, companySkills, companySkillSources, heartbeatRuns, projectSkillSources, projects, type Db } from '@paperclipai/db';
 import { isUuidLike, type CompanySkill } from '@paperclipai/shared';
 import { inUuidArray, textAsUuid } from '../database-id-filter.js';
 import { authorizationService, projectReadSqlCondition, type AuthorizationActor } from './authorization.js';
@@ -291,31 +291,22 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
 
     const allowLocalBoard = process.env.PAPERCLIP_DEPLOYMENT_MODE !== 'authenticated';
     const nonLocalCandidates = candidateUserIds.filter(id => id !== 'local-board');
-    const [activeMemberships, adminRows] = nonLocalCandidates.length > 0
-      ? await Promise.all([
-          db.select({ principalId: companyMemberships.principalId })
-            .from(companyMemberships)
-            .where(and(
-              eq(companyMemberships.companyId, companyId),
-              eq(companyMemberships.principalType, 'user'),
-              eq(companyMemberships.status, 'active'),
-              sql`${companyMemberships.principalId} = any(${sql.param(nonLocalCandidates)}::text[])`,
-            )),
-          db.select({ userId: instanceUserRoles.userId })
-            .from(instanceUserRoles)
-            .where(and(
-              eq(instanceUserRoles.role, 'instance_admin'),
-              sql`${instanceUserRoles.userId} = any(${sql.param(nonLocalCandidates)}::text[])`,
-            )),
-        ])
-      : [[], []];
+    const activeMemberships = nonLocalCandidates.length > 0
+      ? await db.select({ principalId: companyMemberships.principalId })
+          .from(companyMemberships)
+          .where(and(
+            eq(companyMemberships.companyId, companyId),
+            eq(companyMemberships.principalType, 'user'),
+            eq(companyMemberships.status, 'active'),
+            sql`${companyMemberships.principalId} = any(${sql.param(nonLocalCandidates)}::text[])`,
+          ))
+      : [];
 
     const verifiedUserIds = new Set(activeMemberships.map(row => row.principalId));
     if (allowLocalBoard && candidateUserIds.includes('local-board')) {
       verifiedUserIds.add('local-board');
     }
     if (verifiedUserIds.size === 0) return [];
-    const instanceAdminIds = new Set(adminRows.map(row => row.userId));
 
     const skillRows = await db
       .select({
@@ -338,39 +329,13 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
           .select({
             sourceId: projectSkillSources.sourceId,
             projectId: projectSkillSources.projectId,
-            visibility: projects.visibility,
           })
           .from(projectSkillSources)
-          .innerJoin(projects, and(eq(projects.id, projectSkillSources.projectId), eq(projects.companyId, companyId)))
           .where(and(sourceBindingRule(companyId), inUuidArray(projectSkillSources.sourceId, projectScopedSourceIds)))
       : [];
 
-    const privateProjectIds = [
-      ...new Set(bindings.filter(binding => binding.visibility !== 'open').map(binding => binding.projectId)),
-    ];
-    const nonLocalVerified = [...verifiedUserIds].filter(id => id !== 'local-board' && !instanceAdminIds.has(id));
-    const memberRows = privateProjectIds.length > 0 && nonLocalVerified.length > 0
-      ? await db
-          .select({ projectId: projectAccessMembers.projectId, subjectId: projectAccessMembers.subjectId })
-          .from(projectAccessMembers)
-          .where(and(
-            eq(projectAccessMembers.companyId, companyId),
-            eq(projectAccessMembers.subjectType, 'user'),
-            sql`${projectAccessMembers.subjectId} = any(${sql.param(nonLocalVerified)}::text[])`,
-            inUuidArray(projectAccessMembers.projectId, privateProjectIds),
-          ))
-      : [];
-
-    const membersByProjectId = new Map<string, Set<string>>();
-    for (const row of memberRows) {
-      let set = membersByProjectId.get(row.projectId);
-      if (!set) {
-        set = new Set<string>();
-        membersByProjectId.set(row.projectId, set);
-      }
-      set.add(row.subjectId);
-    }
-    const bindingsBySourceId = new Map<string, typeof bindings>();
+    const boundProjectIds = [...new Set(bindings.map(binding => binding.projectId))];
+    const bindingsBySourceId = new Map<string, string[]>();
     for (const binding of bindings) {
       if (!binding.sourceId) continue;
       let list = bindingsBySourceId.get(binding.sourceId);
@@ -378,7 +343,25 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
         list = [];
         bindingsBySourceId.set(binding.sourceId, list);
       }
-      list.push(binding);
+      list.push(binding.projectId);
+    }
+
+    const readableProjectsByUserId = new Map<string, Set<string>>();
+    if (boundProjectIds.length > 0) {
+      const auth = authorizationService(db);
+      const projectResources = boundProjectIds.map(projectId => ({ type: 'project' as const, companyId, projectId }));
+      const entries = await Promise.all(
+        [...verifiedUserIds].map(async userId => {
+          const userActor: AuthorizationActor = userId === 'local-board'
+            ? { type: 'board', userId, companyIds: [companyId], source: 'local_implicit', isInstanceAdmin: true }
+            : { type: 'board', userId, companyIds: [companyId], source: 'session' };
+          const decisions = await auth.decideReads(userActor, projectResources);
+          return [userId, new Set(boundProjectIds.filter((_, index) => decisions[index]?.allowed))] as const;
+        }),
+      );
+      for (const [userId, readable] of entries) {
+        readableProjectsByUserId.set(userId, readable);
+      }
     }
 
     const authorized: string[] = [];
@@ -390,12 +373,10 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
         continue;
       }
       if (row.accessScope !== 'projects') continue;
-      const sourceBindings = bindingsBySourceId.get(row.accessSourceId) ?? [];
+      const sourceProjectIds = bindingsBySourceId.get(row.accessSourceId) ?? [];
       const readableByInvoker = invokers.some(userId => {
-        if (userId === 'local-board' || instanceAdminIds.has(userId)) return sourceBindings.length > 0;
-        return sourceBindings.some(
-          binding => binding.visibility === 'open' || (membersByProjectId.get(binding.projectId)?.has(userId) ?? false),
-        );
+        const readableProjects = readableProjectsByUserId.get(userId);
+        return Boolean(readableProjects && sourceProjectIds.some(projectId => readableProjects.has(projectId)));
       });
       if (readableByInvoker) authorized.push(row.id);
     }
