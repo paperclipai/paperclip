@@ -997,6 +997,7 @@ function OnboardingWizardInner({
       setStartingCloudTrial(false);
     }
   }
+  const adapterNeedsNoManagedSandbox = getCapabilities(adapterType).needsNoManagedSandbox === true;
   const loginEnvironmentResolution = useMemo(() => {
     try {
       return { environmentId: resolveAdapterTestEnvironmentId({
@@ -1006,6 +1007,7 @@ function OnboardingWizardInner({
         managedSandboxOnly: experimentalSettingsForLogin?.enableManagedSandboxOnly === true,
         managedSandboxEnvironmentId: resolveManagedSandboxEnvironmentId(loginEnvironmentList),
         visibleEnvironmentIds: loginEnvironmentList.map((environment) => environment.id),
+        needsNoManagedSandbox: adapterNeedsNoManagedSandbox,
       }), error: null };
     } catch (error) {
       return { environmentId: null, error: error instanceof Error ? error.message : "Could not resolve the execution environment." };
@@ -1015,6 +1017,7 @@ function OnboardingWizardInner({
     instanceSettingsForLogin?.defaultEnvironmentId,
     loginEnvironmentList,
     experimentalSettingsForLogin?.enableManagedSandboxOnly,
+    adapterNeedsNoManagedSandbox,
   ]);
   const resolvedLoginEnvironmentId = loginEnvironmentResolution.environmentId;
   const loginEnvironmentSettingsReady = loginEnvironmentsReady && loginSettingsReady && loginPolicyReady;
@@ -1912,6 +1915,7 @@ function OnboardingWizardInner({
           // Pass the visible ids so the resolver redirects that stale local
           // default to the managed sandbox instead of sending the hidden local id.
           visibleEnvironmentIds: environmentList.map((environment) => environment.id),
+          needsNoManagedSandbox: getCapabilities(adapterType).needsNoManagedSandbox === true,
         });
         if (!testIsCurrent()) return null;
         const selectedEnvironment = environmentList.find(environment => environment.id === environmentId);
