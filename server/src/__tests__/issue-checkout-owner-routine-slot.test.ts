@@ -25,7 +25,7 @@ describeEmbeddedPostgres("checkout ownership with a taken routine execution slot
     await database?.cleanup();
   });
 
-  async function seed(options: { orphanCheckoutRunStatus: "none" | "failed" }) {
+  async function seed(options: { orphanCheckoutRunStatus: "none" | "failed" | "running" }) {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const slotRunId = randomUUID();
@@ -45,7 +45,7 @@ describeEmbeddedPostgres("checkout ownership with a taken routine execution slot
     await db.insert(heartbeatRuns).values([
       { id: slotRunId, status: "running" },
       { id: actorRunId, status: "running" },
-      { id: deadRunId, status: "failed" },
+      { id: deadRunId, status: options.orphanCheckoutRunStatus === "running" ? "running" : "failed" },
     ].map((run) => ({
       ...run, companyId, agentId, invocationSource: "manual" as const, startedAt: new Date(),
     })));
@@ -64,7 +64,7 @@ describeEmbeddedPostgres("checkout ownership with a taken routine execution slot
     await db.insert(issues).values({
       id: orphanIssueId, companyId, title: "Second open routine execution", status: "in_progress",
       priority: "medium", assigneeAgentId: agentId,
-      checkoutRunId: options.orphanCheckoutRunStatus === "failed" ? deadRunId : null,
+      checkoutRunId: options.orphanCheckoutRunStatus === "none" ? null : deadRunId,
       executionRunId: null, ...routineOrigin,
     });
     return { agentId, actorRunId, slotRunId, slotIssueId, orphanIssueId, deadRunId };
@@ -115,6 +115,53 @@ describeEmbeddedPostgres("checkout ownership with a taken routine execution slot
     const locks = await readLocks(orphanIssueId);
     expect(locks.executionRunId).toBeNull();
     expect([null, deadRunId]).toContain(locks.checkoutRunId);
+    expect(await readLocks(slotIssueId)).toEqual({ checkoutRunId: slotRunId, executionRunId: slotRunId });
+  });
+
+  it("answers a 409 conflict when stale adoption would take the routine slot after the old run finishes", async () => {
+    const { agentId, actorRunId, slotRunId, slotIssueId, orphanIssueId, deadRunId } = await seed({
+      orphanCheckoutRunStatus: "running",
+    });
+    // The old checkout run is still live during the terminal-lock pre-check, so
+    // the lock survives it. The run then finishes before the stale-adoption
+    // transaction opens. The only top-level read in assertCheckoutOwner is the
+    // ownership load that precedes the adoption, so the next transaction after
+    // it is the stale adoption.
+    let ownershipLoaded = false;
+    let runFinished = false;
+    const racingDb = new Proxy(db, {
+      get(target, prop) {
+        if (prop === "select") {
+          return (...args: Parameters<typeof target.select>) => {
+            ownershipLoaded = true;
+            return target.select(...args);
+          };
+        }
+        if (prop === "transaction") {
+          return async (...args: Parameters<typeof target.transaction>) => {
+            if (ownershipLoaded && !runFinished) {
+              runFinished = true;
+              await target.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, deadRunId));
+            }
+            return target.transaction(...args);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const result = await issueService(racingDb)
+      .assertCheckoutOwner(orphanIssueId, agentId, actorRunId)
+      .then((value) => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }));
+
+    expect(runFinished).toBe(true);
+    expect(result.ok).toBe(false);
+    expect(!result.ok && result.error).toMatchObject({
+      status: 409,
+      message: "Another execution for this routine is already in progress",
+    });
+    expect(await readLocks(orphanIssueId)).toEqual({ checkoutRunId: deadRunId, executionRunId: null });
     expect(await readLocks(slotIssueId)).toEqual({ checkoutRunId: slotRunId, executionRunId: slotRunId });
   });
 
