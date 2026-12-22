@@ -51,24 +51,25 @@ const MAX_IMAGE_SIDE = 8_000;
 const MAX_RESULT_PIXELS = 7_680 * 4_320;
 
 async function areImages(images: readonly GeneratedAcpxToolResultImage[]): Promise<boolean> {
-  let pixels = 0;
-  // One image at a time, and the full decode only within the result's pixel budget.
-  for (const image of images) {
-    try {
+  try {
+    const decoders = [];
+    let pixels = 0;
+    for (const image of images) {
       const bytes = Buffer.from(image.data, "base64");
-      // Signature, declared format and pixel budget, before the full decode.
+      // Signature, declared format and pixel budget, before any decode.
       await validatePhotonImage(bytes, image.mimeType);
-      const decoded = sharp(bytes, { failOn: "error" });
-      const { width, height } = await decoded.metadata();
+      const decoder = sharp(bytes, { failOn: "error" });
+      const { width, height } = await decoder.metadata();
       if (!width || !height || width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE) return false;
       if ((pixels += width * height) > MAX_RESULT_PIXELS) return false;
-      // Decode every pixel so a truncated or corrupt body is caught here.
-      await decoded.stats();
-    } catch {
-      return false;
+      decoders.push(decoder);
     }
+    // Decode every pixel, one image at a time, so a truncated or corrupt body is caught here.
+    for (const decoder of decoders) await decoder.stats();
+    return true;
+  } catch {
+    return false;
   }
-  return true;
 }
 
 export async function captureAssignedToolResult(
