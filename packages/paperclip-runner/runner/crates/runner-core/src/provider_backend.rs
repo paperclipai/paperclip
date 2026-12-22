@@ -4041,63 +4041,55 @@ impl CodexCommandExecutor {
             )
         };
         self.save_state()?;
-        let mut events = vec![
-            (
-                if resumed {
-                    "session.resumed"
-                } else {
-                    "session.started"
-                }
-                .to_owned(),
-                EventPriority::P0,
-                json!({
-                    "provider": provider_name,
-                    "providerSessionId": thread_id,
-                    "providerAccountSessionId": provider_session_id,
-                    "processId": process_id,
-                    "providerDescriptor": { "driver": driver, "providerVersion": provider_version, "effectiveModel": observed_model },
-                }),
-            ),
-            (
-                "session.capabilities.updated".to_owned(),
-                EventPriority::P0,
-                json!({"sessionGoals": goal_capability}),
-            ),
-            (
-                "session.goal.snapshot".to_owned(),
-                EventPriority::P0,
-                goal_event_payload(goal.as_ref(), Some(&goal_capability), goal_revision),
-            ),
-        ];
+        let mut result = json!({
+            "status": if resumed { "resumed" } else { "started" },
+            "provider": provider_name,
+            "driver": driver,
+            "providerVersion": provider_version,
+            "providerSessionId": thread_id,
+            "processId": process_id,
+        });
         if let Some(timing) = bootstrap_timing {
-            events.push((
-                "harness.diagnostic".to_owned(),
-                EventPriority::P1,
-                json!({
-                    "provider": provider_name,
-                    "code": "codex_bootstrap_timing",
-                    "message": serde_json::to_string(&json!({
-                        "provider": provider_name,
-                        "spawnMs": timing.spawn_ms,
-                        "initializeMs": timing.initialize_ms,
-                        "threadOpenMs": timing.thread_open_ms,
-                        "threadReadMs": timing.thread_read_ms,
-                        "goalProbeMs": goal_probe_ms,
-                        "totalMs": timing.total_ms.saturating_add(goal_probe_ms),
-                    })).unwrap_or_default(),
-                }),
-            ));
+            result["bootstrapTiming"] = json!({
+                "provider": provider_name,
+                "spawnMs": timing.spawn_ms,
+                "initializeMs": timing.initialize_ms,
+                "threadOpenMs": timing.thread_open_ms,
+                "threadReadMs": timing.thread_read_ms,
+                "goalProbeMs": goal_probe_ms,
+                "totalMs": timing.total_ms.saturating_add(goal_probe_ms),
+            });
         }
         Ok(CommandExecution {
-            result: json!({
-                "status": if resumed { "resumed" } else { "started" },
-                "provider": provider_name,
-                "driver": driver,
-                "providerVersion": provider_version,
-                "providerSessionId": thread_id,
-                "processId": process_id,
-            }),
-            events,
+            result,
+            events: vec![
+                (
+                    if resumed {
+                        "session.resumed"
+                    } else {
+                        "session.started"
+                    }
+                    .to_owned(),
+                    EventPriority::P0,
+                    json!({
+                        "provider": provider_name,
+                        "providerSessionId": thread_id,
+                        "providerAccountSessionId": provider_session_id,
+                        "processId": process_id,
+                        "providerDescriptor": { "driver": driver, "providerVersion": provider_version, "effectiveModel": observed_model },
+                    }),
+                ),
+                (
+                    "session.capabilities.updated".to_owned(),
+                    EventPriority::P0,
+                    json!({"sessionGoals": goal_capability}),
+                ),
+                (
+                    "session.goal.snapshot".to_owned(),
+                    EventPriority::P0,
+                    goal_event_payload(goal.as_ref(), Some(&goal_capability), goal_revision),
+                ),
+            ],
         })
     }
 
@@ -10314,21 +10306,11 @@ done
         executor.restore_checked = true;
 
         let opened = executor.open_session().unwrap();
-        let timing_event = opened
-            .events
-            .iter()
-            .find(|(event_type, _, payload)| {
-                event_type == "harness.diagnostic"
-                    && payload.get("code").and_then(Value::as_str) == Some("codex_bootstrap_timing")
-            })
-            .expect("open_session emits codex_bootstrap_timing diagnostic");
-        let parsed: Value = serde_json::from_str(
-            timing_event.2["message"]
-                .as_str()
-                .expect("timing diagnostic message"),
-        )
-        .expect("timing diagnostic JSON");
-        assert_eq!(parsed["provider"], "codex");
+        let timing = opened
+            .result
+            .get("bootstrapTiming")
+            .expect("open_session includes bootstrapTiming in result");
+        assert_eq!(timing["provider"], "codex");
         for field in [
             "spawnMs",
             "initializeMs",
@@ -10338,8 +10320,8 @@ done
             "totalMs",
         ] {
             assert!(
-                parsed.get(field).and_then(Value::as_u64).is_some(),
-                "missing numeric {field}: {parsed}"
+                timing.get(field).and_then(Value::as_u64).is_some(),
+                "missing numeric {field}: {timing}"
             );
         }
         if let Some(mut provider) = executor.provider.take() {
