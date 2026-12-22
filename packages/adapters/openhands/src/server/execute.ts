@@ -44,10 +44,14 @@ import {
   MAX_EVENT_PAGES_PER_POLL,
   PROVIDER,
   SESSION_KEY_ENV,
+  BUSY_RETRY_MS,
+  IDLE_SETTLE_MS,
+  MAX_BUSY_RETRY_MS,
   START_GRACE_MS,
   STOP_GRACE_MS,
 } from "./constants.js";
 import {
+  agentFinishMessage,
   agentMessageText,
   isHiddenEvent,
   projectEvent,
@@ -71,10 +75,11 @@ export type ExecuteDeps = {
 type RunOutcome =
   | { kind: "terminal"; status: string; conversation: ConversationInfoLike }
   | { kind: "cancelled" }
-  | { kind: "timeout" };
+  | { kind: "timeout" }
+  | { kind: "not_started" };
 
 const ACTIVE_STATUSES = new Set(["running", "waiting_for_confirmation"]);
-const TERMINAL_STATUSES = new Set(["finished", "error", "stuck", "paused", "idle"]);
+const TERMINAL_STATUSES = new Set(["finished", "error", "stuck", "paused"]);
 
 function defaultClientFactory(options: { host: string; apiKey?: string; fetch?: FetchLike }): OpenHandsConversationApi {
   return createOpenHandsApi(options);
@@ -142,6 +147,10 @@ function formatError(err: unknown): string {
 
 function isNotFound(err: unknown): boolean {
   return isOpenHandsHttpError(err) && err.status === 404;
+}
+
+function isStatus(err: unknown, status: number): boolean {
+  return isOpenHandsHttpError(err) && err.status === status;
 }
 
 function createRedactor(secrets: string[]): (text: string) => string {
@@ -512,6 +521,26 @@ export async function execute(
     return false;
   };
 
+  const startRunWhenCapacityFrees = async (id: string): Promise<void> => {
+    for (;;) {
+      try {
+        await api.runConversation(id, runRequest());
+        return;
+      } catch (err) {
+        if (isStatus(err, 409)) return;
+        if (!isStatus(err, 429)) throw err;
+        const waitMs = Math.min(
+          MAX_BUSY_RETRY_MS,
+          Math.max(BUSY_RETRY_MS, isOpenHandsHttpError(err) ? err.retryAfterMs ?? 0 : 0),
+        );
+        await onLog("stdout", `${LOG_PREFIX} The Agent Server is at run capacity; the message is saved. Retrying the run in ${Math.round(waitMs / 1000)}s.\n`);
+        await sleep(waitMs, ctx.signal);
+        if (ctx.signal?.aborted) throw new Error("The run was cancelled.");
+        if (deadline !== null && now() >= deadline) throw new Error(`OpenHands run timed out after ${timeoutSec}s.`);
+      }
+    }
+  };
+
   let conversationId: string | null = null;
   let resumed = false;
   let clearedStaleSession = false;
@@ -660,19 +689,26 @@ export async function execute(
     const before = readUsageSnapshot(await api.getConversation(activeConversationId, runRequest()));
 
     promptSent = true;
-    await api.sendEvent(
-      activeConversationId,
-      { role: "user", content: [{ type: "text", text: prompt }] },
-      { run: true },
-      runRequest(),
-    );
+    try {
+      await api.sendEvent(
+        activeConversationId,
+        { role: "user", content: [{ type: "text", text: prompt }] },
+        { run: true },
+        runRequest(),
+      );
+    } catch (err) {
+      if (!isStatus(err, 429)) throw err;
+      await startRunWhenCapacityFrees(activeConversationId);
+    }
 
-    const agentMessages: string[] = [];
+    let finalAnswer: string | null = null;
     let errorDetail: string | null = null;
     const emitEvents = async (events: OpenHandsEvent[]) => {
       for (const event of events) {
         const message = agentMessageText(event);
-        if (message) agentMessages.push(message);
+        if (message) finalAnswer = message;
+        const finish = agentFinishMessage(event);
+        if (finish) finalAnswer = finish;
         if (event.kind === "ConversationErrorEvent" && typeof event.detail === "string") {
           errorDetail = event.detail;
         }
@@ -683,6 +719,9 @@ export async function execute(
 
     const startedAt = now();
     let sawRun = false;
+    let runRequestedAt = startedAt;
+    let runRetried = false;
+    let idleSince: number | null = null;
     let outcome: RunOutcome | null = null;
     while (!outcome) {
       if (ctx.signal?.aborted) {
@@ -718,11 +757,31 @@ export async function execute(
         outcome = { kind: "terminal", status, conversation };
         break;
       }
+      if (status === "idle") {
+        if (sawRun) {
+          idleSince ??= now();
+          if (now() - idleSince >= IDLE_SETTLE_MS) {
+            outcome = { kind: "terminal", status, conversation };
+            break;
+          }
+        } else if (now() - runRequestedAt >= START_GRACE_MS) {
+          if (runRetried) {
+            outcome = { kind: "not_started" };
+            break;
+          }
+          runRetried = true;
+          await onLog("stdout", `${LOG_PREFIX} The run did not start; starting it again.\n`);
+          await startRunWhenCapacityFrees(activeConversationId);
+          runRequestedAt = now();
+        }
+      } else {
+        idleSince = null;
+      }
       await sleep(pollIntervalMs, ctx.signal);
     }
 
     let stopConfirmed = true;
-    if (outcome.kind !== "terminal") {
+    if (outcome.kind === "cancelled" || outcome.kind === "timeout") {
       stopConfirmed = await stopConversation(activeConversationId);
     }
 
@@ -733,7 +792,7 @@ export async function execute(
     const runUsage = diffUsage(before, readUsageSnapshot(finalConversation));
     const reportedModel = runUsage.model ?? model;
     const provider = providerFromModel(reportedModel);
-    const summary = agentMessages.at(-1) ?? null;
+    const summary = finalAnswer;
     const accounting = {
       provider,
       biller: provider,
@@ -795,7 +854,20 @@ export async function execute(
         clearSession: false,
       };
     }
-    if (outcome.status === "finished" || outcome.status === "idle") {
+    if (outcome.kind === "not_started") {
+      return {
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        errorCode: "openhands_run_not_started",
+        errorMessage: "The Agent Server saved the message but did not start the run.",
+        ...accounting,
+        ...sessionResult,
+        resultJson,
+        clearSession: false,
+      };
+    }
+    if (outcome.status === "finished") {
       return {
         exitCode: 0,
         signal: null,
@@ -810,6 +882,8 @@ export async function execute(
     }
     const message = outcome.status === "stuck"
       ? "OpenHands stopped because the agent was stuck in a loop."
+      : outcome.status === "idle"
+        ? "OpenHands stopped before the run finished. A newer message is waiting in the conversation."
       : outcome.status === "paused"
         ? "The OpenHands conversation was paused outside Paperclip."
         : `OpenHands run failed${errorDetail ? `: ${redact(errorDetail)}` : "."}`;
@@ -850,7 +924,9 @@ export async function execute(
           ? "openhands_timeout"
           : isOpenHandsHttpError(err) && (err.status === 401 || err.status === 403)
             ? "openhands_auth_failed"
-            : "openhands_request_failed",
+            : isStatus(err, 429)
+              ? "openhands_server_busy"
+              : "openhands_request_failed",
       `${message}${stopNote}`,
       {
         ...(cancelled ? { signal: "SIGTERM" } : {}),

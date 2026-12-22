@@ -27,6 +27,7 @@ const directBuiltInAdapterTypes = [
   "hermes_local",
   "kimi_local",
   "openclaw_gateway",
+  "openhands_agent_server",
   "opencode_local",
   "process",
   "http",

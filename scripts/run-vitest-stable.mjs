@@ -47,6 +47,7 @@ const nonServerProjects = [
   "@paperclipai/hermes-paperclip-adapter",
   "@paperclipai/adapter-kimi-local",
   "@paperclipai/adapter-openclaw-gateway",
+  "@paperclipai/adapter-openhands",
   "@paperclipai/adapter-opencode-local",
   "@paperclipai/adapter-pi-local",
   "@paperclipai/plugin-daytona",

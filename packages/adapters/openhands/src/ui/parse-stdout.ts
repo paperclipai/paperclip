@@ -47,7 +47,7 @@ export function parseOpenHandsStdoutLine(line: string, ts: string): TranscriptEn
       cachedTokens: asNumber(event.cachedTokens),
       costUsd: asNumber(event.costUsd),
       subtype: status || "unknown",
-      isError: status !== "finished" && status !== "idle",
+      isError: status !== "finished",
       errors: [],
     }];
   }

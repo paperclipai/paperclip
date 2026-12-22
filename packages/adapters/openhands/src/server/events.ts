@@ -51,6 +51,12 @@ export function agentMessageText(event: OpenHandsEvent): string | null {
   return text.length > 0 ? text : null;
 }
 
+export function agentFinishMessage(event: OpenHandsEvent): string | null {
+  if (eventKind(event) !== "ActionEvent" || event.source !== "agent" || event.tool_name !== "finish") return null;
+  const action = asRecord(event.action);
+  return asString(action?.message).trim();
+}
+
 function boundedAction(action: Record<string, unknown>): Record<string, unknown> {
   if (JSON.stringify(action).length <= MAX_LOGGED_TEXT_CHARS * 2) return action;
   return { kind: asString(action.kind), truncated: true };

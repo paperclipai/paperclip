@@ -15,6 +15,8 @@ type FakeOptions = {
   statsBefore?: Record<string, unknown>;
   statsAfter?: Record<string, unknown>;
   interrupt404?: boolean;
+  send429?: boolean;
+  runFailures?: number[];
 };
 
 function metrics(model: string, prompt: number, completion: number, cacheRead: number, cost: number) {
@@ -39,6 +41,7 @@ function createFake(options: FakeOptions = {}) {
     events.set(id, [{ id: "old-1", timestamp: "2026-01-01T00:00:00.000001+00:00", kind: "MessageEvent", source: "agent", llm_message: { role: "assistant", content: [{ type: "text", text: "old answer" }] } }]);
   }
   const statuses = [...(options.statuses ?? ["running", "finished"])];
+  const runFailures = [...(options.runFailures ?? [])];
   let status = existing.size > 0 ? "finished" : "idle";
   let sent = false;
   let stats = options.statsBefore ?? { usage_to_metrics: {} };
@@ -71,11 +74,19 @@ function createFake(options: FakeOptions = {}) {
     },
     async sendEvent(id, event, sendOptions) {
       calls.push({ method: "sendEvent", args: [id, event, sendOptions] });
-      sent = true;
+      sent = !options.send429;
       const list = events.get(id) ?? [];
       list.push({ id: `user-${clock}`, timestamp: `2026-06-01T00:00:00.${String(clock++).padStart(6, "0")}+00:00`, kind: "MessageEvent", source: "user", llm_message: { role: "user", content: [{ type: "text", text: "prompt" }] } });
       for (const runEvent of options.runEvents ?? []) list.push(runEvent);
       events.set(id, list);
+      if (options.send429) throw new OpenHandsHttpError(429, "Too Many Requests", "Message saved but server run capacity is full", 1000);
+    },
+    async runConversation(id) {
+      calls.push({ method: "runConversation", args: [id] });
+      const failure = runFailures.shift();
+      if (failure) throw new OpenHandsHttpError(failure, "Too Many Requests", "Server conversation run capacity is full", 1000);
+      sent = true;
+      return { success: true };
     },
     async pauseConversation(id) {
       calls.push({ method: "pauseConversation", args: [id] });
@@ -412,5 +423,50 @@ describe("openhands execute", () => {
     expect(isSensitiveEnv("PAPERCLIP_NOTE", "ghp_abcdefghijklmnopqrstuvwxyz")).toBe(true);
     expect(isSensitiveEnv("SERVICE_PAT", "x")).toBe(true);
     expect(isSensitiveEnv("PAPERCLIP_TASK_ID", "issue-9")).toBe(false);
+  });
+  it("takes the final answer from the finish tool", async () => {
+    const fake = createFake({
+      runEvents: [
+        agentEvents[3]!,
+        { id: "f1", timestamp: "2026-06-01T00:00:04.000000+00:00", kind: "ActionEvent", source: "agent", tool_name: "finish", tool_call_id: "call-9", action: { kind: "FinishAction", message: "Final answer from finish" } },
+      ],
+    });
+    const result = await execute(makeCtx().ctx, fastDeps(fake.api));
+    expect(result.exitCode).toBe(0);
+    expect(result.summary).toBe("Final answer from finish");
+  });
+
+  it("keeps the last message when the finish tool has no message", async () => {
+    const fake = createFake({
+      runEvents: [
+        agentEvents[3]!,
+        { id: "f1", timestamp: "2026-06-01T00:00:04.000000+00:00", kind: "ActionEvent", source: "agent", tool_name: "finish", tool_call_id: "call-9", action: { kind: "FinishAction", message: "" } },
+      ],
+    });
+    const result = await execute(makeCtx().ctx, fastDeps(fake.api));
+    expect(result.summary).toBe("All done with [redacted] hidden");
+  });
+
+  it("does not treat idle as success and starts the run again once", async () => {
+    const fake = createFake({ statuses: Array(200).fill("idle") });
+    const result = await execute(makeCtx().ctx, fastDeps(fake.api));
+    expect(result.exitCode).toBe(1);
+    expect(result.errorCode).toBe("openhands_run_not_started");
+    expect(fake.calls.filter((call) => call.method === "runConversation")).toHaveLength(1);
+  });
+
+  it("reports idle after a run as an incomplete run", async () => {
+    const fake = createFake({ statuses: ["running", ...Array(20).fill("idle")] });
+    const result = await execute(makeCtx().ctx, fastDeps(fake.api));
+    expect(result.exitCode).toBe(1);
+    expect(result.errorCode).toBe("openhands_idle");
+  });
+
+  it("retries /run instead of resending the message after a 429", async () => {
+    const fake = createFake({ send429: true, runFailures: [429] });
+    const result = await execute(makeCtx().ctx, fastDeps(fake.api));
+    expect(result.exitCode).toBe(0);
+    expect(fake.calls.filter((call) => call.method === "sendEvent")).toHaveLength(1);
+    expect(fake.calls.filter((call) => call.method === "runConversation")).toHaveLength(2);
   });
 });

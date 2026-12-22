@@ -22,6 +22,7 @@ export type OpenHandsConversationApi = {
   getConversation(conversationId: string, options?: RequestOptions): Promise<ConversationInfoLike>;
   searchEvents(conversationId: string, search: EventSearchOptions, options?: RequestOptions): Promise<EventPage>;
   sendEvent(conversationId: string, event: object, body?: { run?: boolean }, options?: RequestOptions): Promise<void>;
+  runConversation(conversationId: string, options?: RequestOptions): Promise<unknown>;
   pauseConversation(conversationId: string, options?: RequestOptions): Promise<unknown>;
   interruptConversation(conversationId: string, options?: RequestOptions): Promise<unknown>;
   updateSecrets(
@@ -48,12 +49,14 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 export class OpenHandsHttpError extends Error {
   readonly status: number;
   readonly detail: string | null;
+  readonly retryAfterMs: number | null;
 
-  constructor(status: number, statusText: string, detail: string | null) {
+  constructor(status: number, statusText: string, detail: string | null, retryAfterMs: number | null = null) {
     super(`HTTP request failed (${status} ${statusText})${detail ? `: ${detail}` : ""}`);
     this.name = "OpenHandsHttpError";
     this.status = status;
     this.detail = detail;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -75,6 +78,14 @@ function readDetail(body: string): string | null {
     return trimmed.slice(0, 500);
   }
   return trimmed.slice(0, 500);
+}
+
+function readRetryAfterMs(value: string | null): number | null {
+  if (!value) return null;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? null : Math.max(0, date - Date.now());
 }
 
 function requestSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
@@ -107,7 +118,12 @@ function createRequester(options: OpenHandsApiOptions) {
     });
     const text = await response.text();
     if (!response.ok) {
-      throw new OpenHandsHttpError(response.status, response.statusText, readDetail(text));
+      throw new OpenHandsHttpError(
+        response.status,
+        response.statusText,
+        readDetail(text),
+        readRetryAfterMs(response.headers.get("retry-after")),
+      );
     }
     if (!text.trim()) return undefined as T;
     try {
@@ -137,6 +153,8 @@ export function createOpenHandsApi(options: OpenHandsApiOptions): OpenHandsConve
         signal: opts?.signal,
       });
     },
+    runConversation: (conversationId, opts) =>
+      request("POST", conversationPath(conversationId, "/run"), { body: {}, signal: opts?.signal }),
     pauseConversation: (conversationId, opts) =>
       request("POST", conversationPath(conversationId, "/pause"), { body: {}, signal: opts?.signal }),
     interruptConversation: (conversationId, opts) =>
