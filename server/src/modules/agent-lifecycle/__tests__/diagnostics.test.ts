@@ -80,11 +80,28 @@ describe("lifecycle readiness handoff", () => {
 });
 
 describe("lifecycle failure diagnostics", () => {
-  it.each(["ai_connection_required", "harness_auth_failed", "harness_model_unavailable", "harness_command_unavailable", "harness_cwd_invalid", "harness_probe_unexpected_output"])("waits for repair only for a host verification failure: %s", code => {
+  it.each([
+    "ai_connection_required", "harness_auth_failed", "harness_permission_denied", "harness_quota_exhausted",
+    "harness_model_unavailable", "harness_command_unavailable", "harness_cwd_invalid", "harness_probe_unexpected_output",
+  ])("waits for repair only for a host verification failure: %s", code => {
     const error = { code };
     expect(lifecycleVerificationNeedsRetry({ stage: "host", phase: "verifying" }, error)).toBe(true);
     expect(lifecycleVerificationNeedsRetry({ stage: "plugin", phase: "verifying" }, error)).toBe(false);
     expect(lifecycleVerificationNeedsRetry({ stage: "host", phase: "cleaning_up" }, error)).toBe(false);
+  });
+
+  it.each([
+    ["harness_rate_limited", "temporarily rate limited"],
+    ["harness_provider_overloaded", "temporarily unavailable"],
+  ] as const)("keeps transient provider failures retryable with safe guidance: %s", (code, expected) => {
+    const context = { stage: "host" as const, phase: "verifying" as const };
+    const error = Object.assign(new Error("secret provider output"), { code });
+    expect(lifecycleVerificationNeedsRetry(context, error)).toBe(false);
+    const message = lifecycleFailureMessage(context, error);
+    expect(message).toContain(expected);
+    expect(message).toContain("retry automatically");
+    expect(message).not.toContain("Automatic verification is paused");
+    expect(message).not.toContain("secret provider output");
   });
 
   it.each([
@@ -112,6 +129,8 @@ describe("lifecycle failure diagnostics", () => {
   });
 
   it.each([
+    ["host", "harness_permission_denied", "Execution configuration check failed. The agent's AI account does not have permission"],
+    ["host", "harness_quota_exhausted", "Execution configuration check failed. The agent's AI account has no usage remaining."],
     ["host", "harness_model_unavailable", "Execution configuration check failed. The selected model is unavailable."],
     ["host", "ai_connection_required", "Execution configuration check failed. This agent's environment requires a managed AI connection and an isolated Runner home."],
     ["plugin", "required_plugin_unavailable", "Execution configuration check: required plugin step failed. A required plugin is unavailable."],
@@ -188,6 +207,10 @@ describe("lifecycle failure diagnostics", () => {
     [{ code: "required_plugin_unavailable" }, "required_plugin_unavailable"],
     [{ code: "harness_test_failed" }, "harness_test_failed"],
     [{ code: "harness_auth_failed" }, "harness_auth_failed"],
+    [{ code: "harness_permission_denied" }, "harness_permission_denied"],
+    [{ code: "harness_quota_exhausted" }, "harness_quota_exhausted"],
+    [{ code: "harness_rate_limited" }, "harness_rate_limited"],
+    [{ code: "harness_provider_overloaded" }, "harness_provider_overloaded"],
     [{ cause: { code: "40P01", message: "private query" } }, "40P01"],
     [{ code: "private credential value" }, "unclassified"],
   ])("logs known codes without provider error contents", (details, failureCode) => {
