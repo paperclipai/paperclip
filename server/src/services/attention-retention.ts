@@ -367,11 +367,12 @@ export function attentionRetentionService(db: Db) {
       const [candidate] = await candidates(database, { companyId: entry.companyId, sourceKind: entry.sourceKind }, undefined, entry.rootId);
       if (!candidate) return null;
       const current = await eligible(database, candidate, entry.variant, true);
-      if (!current || current.dueAt > Date.now()) return current;
+      const now = new Date();
+      if (!current || current.dueAt > now.getTime()) return current;
       const retention = decisionRetentionService(database);
       const item = { sourceKind: current.sourceKind, subject: { id: current.sourceId }, activityAt: current.activityAt };
-      const state = (await retention.syncItems(current.companyId, [item])).get(`${current.sourceKind}:${current.sourceId}`)!;
-      await retention.autoArchive({ companyId: current.companyId, items: [{ ...item,
+      const state = (await retention.syncItems(current.companyId, [item], { notify: false })).get(`${current.sourceKind}:${current.sourceId}`)!;
+      await retention.autoArchive({ companyId: current.companyId, now, notify: false, items: [{ ...item,
         keep: state.keep, archivedAt: state.archivedAt?.toISOString() ?? null, retentionVersion: state.version }] });
       return null;
     });
@@ -392,6 +393,7 @@ export function registerAttentionRetentionWork(
     queue: DELIVERY_QUEUES.attentionRetention,
     minimumPassIntervalMs: options.minimumPassIntervalMs ?? ATTENTION_RETENTION_PASS_INTERVAL_MS,
     reconstructionIntervalMs: options.reconstructionIntervalMs ?? ATTENTION_RETENTION_RECONSTRUCTION_INTERVAL_MS,
+    holdIdleWhileDeferred: false,
     scopeKey: {
       entry: entry => entry.companyId,
       scope: scope => scope.companyId,

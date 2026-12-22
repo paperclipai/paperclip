@@ -160,7 +160,12 @@ export function decisionRetentionService(
     );
   }
 
-  async function syncItems(companyId: string, items: readonly RetentionSource[]) {
+  async function syncItems(
+    companyId: string,
+    items: readonly RetentionSource[],
+    syncOptions: { notify?: boolean } = {},
+  ) {
+    const shouldNotify = syncOptions.notify !== false;
     if (items.length === 0) return new Map<string, DecisionRetentionState>();
     const unique = [...new Map(items.map(item => [itemSourceKey(item), item])).values()];
     const sourcePredicate = groupedSourcePredicate(
@@ -191,11 +196,13 @@ export function decisionRetentionService(
       const existing = new Set(rows.map(row => sourceKey(row.sourceKind, row.sourceId)));
       const missing = unique.filter(item => !existing.has(itemSourceKey(item)));
       if (missing.length) {
-        await notifyRetentionBatch(
-          tx,
-          companyId,
-          missing.map(item => ({ sourceKind: item.sourceKind, sourceId: item.subject.id })),
-        );
+        if (shouldNotify) {
+          await notifyRetentionBatch(
+            tx,
+            companyId,
+            missing.map(item => ({ sourceKind: item.sourceKind, sourceId: item.subject.id })),
+          );
+        }
         const inserted = await tx.insert(decisionRetention).values(missing.map(item => ({
           companyId, sourceKind: item.sourceKind, sourceId: item.subject.id, sourceActivityAt: new Date(item.activityAt),
         }))).onConflictDoNothing({ target: [decisionRetention.companyId, decisionRetention.sourceKind, decisionRetention.sourceId] }).returning();
@@ -217,7 +224,7 @@ export function decisionRetentionService(
       }
       if (changed.length > 0) {
         changed.sort((a, b) => a.row.id.localeCompare(b.row.id));
-        await notifyRetentionBatch(tx, companyId, changed);
+        if (shouldNotify) await notifyRetentionBatch(tx, companyId, changed);
         const now = new Date();
         const changedIds = changed.map(entry => entry.row.id);
         const changedTimestamps = changed.map(entry => entry.activityAt.toISOString());
@@ -566,15 +573,16 @@ export function decisionRetentionService(
     });
   }
 
-  async function autoArchive(input: { companyId: string; items: readonly ArchiveSource[]; now?: Date }) {
+  async function autoArchive(input: { companyId: string; items: readonly ArchiveSource[]; now?: Date; notify?: boolean }) {
     const now = input.now ?? new Date();
+    const shouldNotify = input.notify !== false;
     const cutoff = new Date(now.getTime() - DEFAULT_DECISION_ARCHIVE_DAYS * DAY_MS);
     const candidates = input.items.filter((item) => new Date(item.activityAt) <= cutoff && !item.keep && !item.archivedAt);
     let archived = 0;
     await db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
       for (const item of candidates) {
-        await notifyRetentionWork(txDb, item.sourceKind, { companyId: input.companyId, sourceId: item.subject.id });
+        if (shouldNotify) await notifyRetentionWork(txDb, item.sourceKind, { companyId: input.companyId, sourceId: item.subject.id });
         const updated = await txDb.update(decisionRetention).set({
           archivedAt: now,
           archivedReason: "idle_ttl",
