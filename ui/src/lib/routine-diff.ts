@@ -332,6 +332,53 @@ export function computeRoutineFieldChanges(
       after: newRoutine.catchUpPolicy.replaceAll("_", " "),
     });
   }
+  if (oldRoutine.activityGatePolicy !== newRoutine.activityGatePolicy) {
+    changes.push({
+      key: "activityGatePolicy",
+      label: "Activity gate",
+      kind: "status",
+      before: oldRoutine.activityGatePolicy.replaceAll("_", " "),
+      after: newRoutine.activityGatePolicy.replaceAll("_", " "),
+    });
+  }
+  if (oldRoutine.activityGateScope !== newRoutine.activityGateScope) {
+    changes.push({
+      key: "activityGateScope",
+      label: "Activity gate scope",
+      kind: "status",
+      before: oldRoutine.activityGateScope.replaceAll("_", " "),
+      after: newRoutine.activityGateScope.replaceAll("_", " "),
+    });
+  }
+  if (oldRoutine.goalId !== newRoutine.goalId) {
+    changes.push({
+      key: "goalId",
+      label: "Goal",
+      kind: "project",
+      before: oldRoutine.goalId ?? "None",
+      after: newRoutine.goalId ?? "None",
+      mono: Boolean(oldRoutine.goalId || newRoutine.goalId),
+    });
+  }
+  if (oldRoutine.parentIssueId !== newRoutine.parentIssueId) {
+    changes.push({
+      key: "parentIssueId",
+      label: "Parent issue",
+      kind: "project",
+      before: oldRoutine.parentIssueId ?? "None",
+      after: newRoutine.parentIssueId ?? "None",
+      mono: Boolean(oldRoutine.parentIssueId || newRoutine.parentIssueId),
+    });
+  }
+  if (oldRoutine.responsibleUserId !== newRoutine.responsibleUserId) {
+    changes.push({
+      key: "responsibleUserId",
+      label: "Responsible person",
+      kind: "assignee",
+      before: oldRoutine.responsibleUserId ?? "None",
+      after: newRoutine.responsibleUserId ?? "None",
+    });
+  }
   if (JSON.stringify(oldRoutine.variables) !== JSON.stringify(newRoutine.variables)) {
     changes.push({
       key: "variables",

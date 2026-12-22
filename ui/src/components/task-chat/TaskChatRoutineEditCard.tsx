@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -9,6 +9,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Copy,
   FileText,
   FolderKanban,
   History,
@@ -20,6 +21,7 @@ import {
   RotateCcw,
   SlidersHorizontal,
   UserRound,
+  X,
 } from "lucide-react";
 import { Link } from "@/lib/router";
 import { buildLineDiff } from "@/lib/line-diff";
@@ -28,7 +30,7 @@ import {
   type RoutineFieldChangeKind,
 } from "@/lib/routine-diff";
 import { cn } from "@/lib/utils";
-import { routinesApi } from "@/api/routines";
+import { routinesApi, type RestoreRoutineRevisionResponse } from "@/api/routines";
 import { describeError } from "@/api/errors";
 import { queryKeys } from "@/lib/queryKeys";
 import { useToastActions } from "@/context/ToastContext";
@@ -99,6 +101,16 @@ function headerChipConfig(data: RoutineEditDiffCardData) {
   };
 }
 
+type RestoredWebhookSecretMaterial = RestoreRoutineRevisionResponse["secretMaterials"][number];
+
+export type RoutineEditRestoreResult =
+  | number
+  | {
+      revisionNumber: number;
+      secretMaterials?: RestoredWebhookSecretMaterial[];
+    }
+  | void;
+
 export function RoutineEditDiffCard({
   data,
   defaultConfirmUndo = false,
@@ -106,12 +118,19 @@ export function RoutineEditDiffCard({
 }: {
   data: RoutineEditDiffCardData;
   defaultConfirmUndo?: boolean;
-  onRestore?: (targetRevisionId: string, targetRevisionNumber: number) => Promise<number | void> | void;
+  onRestore?: (
+    targetRevisionId: string,
+    targetRevisionNumber: number,
+  ) => Promise<RoutineEditRestoreResult> | RoutineEditRestoreResult;
 }) {
   const [showFullDiff, setShowFullDiff] = useState(false);
   const [instructionsExpanded, setInstructionsExpanded] = useState(true);
   const [confirmingUndo, setConfirmingUndo] = useState(defaultConfirmUndo);
   const [restoredAsRevision, setRestoredAsRevision] = useState<number | null>(null);
+  const [restoredSecretMaterials, setRestoredSecretMaterials] = useState<
+    RestoredWebhookSecretMaterial[]
+  >([]);
+  const [copiedCredentialKey, setCopiedCredentialKey] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
   const [restoreError, setRestoreError] = useState<string | null>(null);
 
@@ -150,13 +169,41 @@ export function RoutineEditDiffCard({
     !isSuperseded &&
     restoredAsRevision == null;
 
+  useEffect(() => {
+    if (isSuperseded && confirmingUndo) {
+      setConfirmingUndo(false);
+      setRestoreError(null);
+    }
+  }, [isSuperseded, confirmingUndo]);
+
+  const handleCopyCredential = (key: string, value: string) => {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(value);
+      setCopiedCredentialKey(key);
+      window.setTimeout(() => {
+        setCopiedCredentialKey((prev) => (prev === key ? null : prev));
+      }, 2000);
+    }
+  };
+
   const handleConfirmRestore = async () => {
-    if (undoTargetRevision == null || !undoTargetRevisionId || restoring) return;
+    if (isSuperseded || undoTargetRevision == null || !undoTargetRevisionId || restoring) return;
     setRestoring(true);
     setRestoreError(null);
     try {
-      const nextRevisionNumber = await onRestore?.(undoTargetRevisionId, undoTargetRevision);
-      setRestoredAsRevision(typeof nextRevisionNumber === "number" ? nextRevisionNumber : data.toRevisionNumber + 1);
+      const result = await onRestore?.(undoTargetRevisionId, undoTargetRevision);
+      const nextRevisionNumber =
+        typeof result === "number"
+          ? result
+          : result && typeof result === "object" && typeof result.revisionNumber === "number"
+            ? result.revisionNumber
+            : data.toRevisionNumber + 1;
+      const materials =
+        result && typeof result === "object" && Array.isArray(result.secretMaterials)
+          ? result.secretMaterials
+          : [];
+      setRestoredAsRevision(nextRevisionNumber);
+      setRestoredSecretMaterials(materials);
       setConfirmingUndo(false);
     } catch (error) {
       setRestoreError(describeError(error, { action: "restore the revision" }).body);
@@ -338,7 +385,7 @@ export function RoutineEditDiffCard({
         </div>
       ) : null}
 
-      {confirmingUndo && undoTargetRevision != null ? (
+      {confirmingUndo && !isSuperseded && restoredAsRevision == null && undoTargetRevision != null ? (
         <div
           className="space-y-2 border-t border-border/70 bg-muted/30 px-3 py-2.5 text-xs sm:px-4"
           data-testid="routine-edit-undo-confirm"
@@ -388,6 +435,88 @@ export function RoutineEditDiffCard({
               <RotateCcw className="size-3" aria-hidden="true" />
               {restoring ? "Restoring…" : `Restore rev ${undoTargetRevision}`}
             </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {restoredSecretMaterials.length > 0 ? (
+        <div
+          className="space-y-2 border-t border-border/70 bg-muted/30 px-3 py-2.5 text-xs sm:px-4"
+          data-testid="routine-edit-restored-webhook-secrets"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-1.5 text-warning">
+              <KeyRound className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+              <div className="space-y-0.5">
+                <p className="font-semibold text-foreground">
+                  Recreated webhook credentials (shown once)
+                </p>
+                <p className="text-muted-foreground">
+                  Copy these values now. They will not be displayed again after you dismiss this notice.
+                </p>
+              </div>
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-6 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+              aria-label="Dismiss webhook credentials"
+              onClick={() => setRestoredSecretMaterials([])}
+            >
+              <X className="size-3.5" aria-hidden="true" />
+            </Button>
+          </div>
+          <div className="space-y-2">
+            {restoredSecretMaterials.map((material) => {
+              const urlKey = `url:${material.triggerId}`;
+              const secretKey = `secret:${material.triggerId}`;
+              return (
+                <div
+                  key={material.triggerId}
+                  className="space-y-1.5 rounded-md border border-border bg-background/80 p-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate font-mono text-xs text-muted-foreground">
+                      URL: <span className="text-foreground">{material.webhookUrl}</span>
+                    </span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-6 shrink-0 px-2 text-xs"
+                      onClick={() => handleCopyCredential(urlKey, material.webhookUrl)}
+                    >
+                      {copiedCredentialKey === urlKey ? (
+                        <Check className="size-3" aria-hidden="true" />
+                      ) : (
+                        <Copy className="size-3" aria-hidden="true" />
+                      )}
+                      {copiedCredentialKey === urlKey ? "Copied" : "Copy URL"}
+                    </Button>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate font-mono text-xs text-muted-foreground">
+                      Secret: <span className="text-foreground">{material.webhookSecret}</span>
+                    </span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-6 shrink-0 px-2 text-xs"
+                      onClick={() => handleCopyCredential(secretKey, material.webhookSecret)}
+                    >
+                      {copiedCredentialKey === secretKey ? (
+                        <Check className="size-3" aria-hidden="true" />
+                      ) : (
+                        <Copy className="size-3" aria-hidden="true" />
+                      )}
+                      {copiedCredentialKey === secretKey ? "Copied" : "Copy secret"}
+                    </Button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
       ) : null}
@@ -447,24 +576,42 @@ export function RoutineEditDiffCard({
 }
 
 export function RoutineEditNoticeCard({ notice }: { notice: RoutineEditNoticeData }) {
+  const isError = notice.kind === "error";
   return (
     <ChatRecordCardShell
       testId="chat-routine-edit-notice"
       ariaLabel={notice.routineTitle ? `Routine update unavailable: ${notice.routineTitle}` : "Routine update unavailable"}
     >
-      <div className="flex items-start gap-2.5 px-3 py-2.5 text-xs text-muted-foreground sm:px-4">
-        <Lock className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-        <div className="min-w-0 space-y-0.5">
-          <p className="font-semibold text-foreground">
-            {notice.routineTitle ?? "Routine edit"}
-            {notice.revisionNumber != null ? (
-              <span className="ml-1.5 font-mono text-xs text-muted-foreground">
-                rev {notice.revisionNumber}
-              </span>
-            ) : null}
-          </p>
-          <p>{notice.message}</p>
+      <div className="flex items-start justify-between gap-2.5 px-3 py-2.5 text-xs text-muted-foreground sm:px-4">
+        <div className="flex min-w-0 items-start gap-2.5">
+          {isError ? (
+            <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden="true" />
+          ) : (
+            <Lock className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+          )}
+          <div className="min-w-0 space-y-0.5">
+            <p className="font-semibold text-foreground">
+              {notice.routineTitle ?? "Routine edit"}
+              {notice.revisionNumber != null ? (
+                <span className="ml-1.5 font-mono text-xs text-muted-foreground">
+                  rev {notice.revisionNumber}
+                </span>
+              ) : null}
+            </p>
+            <p>{notice.message}</p>
+          </div>
         </div>
+        {isError && notice.onRetry ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-7 shrink-0 px-2.5 text-xs"
+            onClick={notice.onRetry}
+          >
+            Retry
+          </Button>
+        ) : null}
       </div>
     </ChatRecordCardShell>
   );
@@ -489,12 +636,13 @@ export function TaskChatRoutineEditCard({
   const handleRestore = async (targetRevisionId: string, targetRevisionNumber: number) => {
     const response = await routinesApi.restoreRevision(card.routineId, targetRevisionId, {
       changeSummary: `Restored revision ${targetRevisionNumber} from chat`,
+      expectedLatestRevisionId: card.toRevisionId,
     });
     pushToast({
       title: `Restored revision ${response.restoredFromRevisionNumber} as revision ${response.revision.revisionNumber}`,
       body:
         response.secretMaterials.length > 0
-          ? "Webhook triggers were recreated with new secrets. Open the routine page to review them."
+          ? "Webhook triggers were recreated with new credentials shown in the card below."
           : "Previous run history is preserved.",
       tone: "success",
     });
@@ -506,7 +654,10 @@ export function TaskChatRoutineEditCard({
         ? [queryClient.invalidateQueries({ queryKey: queryKeys.routines.list(companyId) })]
         : []),
     ]);
-    return response.revision.revisionNumber;
+    return {
+      revisionNumber: response.revision.revisionNumber,
+      secretMaterials: response.secretMaterials,
+    };
   };
 
   return <RoutineEditDiffCard data={card} onRestore={handleRestore} />;

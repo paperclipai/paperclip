@@ -1289,6 +1289,7 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
           description: "Review open PRs.\nEligible PRs: ONLY cryppadotta PRs.",
           env: {
             GH_TOKEN: { type: "secret_ref", secretId: secret!.id, version: "latest" },
+            PLAIN_SECRET: { type: "plain", value: "plain-secret-never-returned" },
           },
         });
       expect(updatedRes.status, JSON.stringify(updatedRes.body)).toBe(200);
@@ -1340,11 +1341,27 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
       expect(diffRes.body.lookups.agents[agentId]).toBeTruthy();
       expect(diffRes.body.lookups.secrets[secret!.id]).toBe("GITHUB_TOKEN");
       expect(JSON.stringify(diffRes.body)).not.toContain("super-secret-value-never-returned");
+      expect(JSON.stringify(diffRes.body)).not.toContain("plain-secret-never-returned");
+      expect(diffRes.body.targetRevision?.snapshot?.routine?.env?.PLAIN_SECRET?.value).toMatch(/^sha256:[0-9a-f]{64}$/);
 
       const rev1DiffRes = await request(boardApp).get(`/api/routines/${routineId}/revisions/${rev1Id}/diff`);
       expect(rev1DiffRes.status).toBe(200);
       expect(rev1DiffRes.body.baseRevision).toBeNull();
       expect(rev1DiffRes.body.targetRevision?.id).toBe(rev1Id);
+
+      // Explicit baseRevisionId=none omits baseRevision even for rev 2 (creation + edit groups).
+      const noBaseDiffRes = await request(boardApp).get(
+        `/api/routines/${routineId}/revisions/${rev2Id}/diff?baseRevisionId=none`,
+      );
+      expect(noBaseDiffRes.status).toBe(200);
+      expect(noBaseDiffRes.body.baseRevision).toBeNull();
+      expect(noBaseDiffRes.body.targetRevision?.id).toBe(rev2Id);
+
+      // Stale expectedLatestRevisionId on restore is rejected with 409 Conflict.
+      const staleRestoreRes = await request(boardApp)
+        .post(`/api/routines/${routineId}/revisions/${rev1Id}/restore`)
+        .send({ expectedLatestRevisionId: rev1Id });
+      expect(staleRestoreRes.status).toBe(409);
 
       // Cross-company access is concealed with 404.
       const otherCompanyApp = await createApp({

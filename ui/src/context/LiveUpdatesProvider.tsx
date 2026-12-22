@@ -2903,6 +2903,17 @@ function invalidateActivityQueries(
     entityType === "routine_run"
   ) {
     queryClient.invalidateQueries({ queryKey: ["routines"] });
+    if (entityType === "routine") {
+      const sourceIssueId =
+        readString(payload.sourceIssueId) ??
+        readString(details?.sourceIssueId) ??
+        readString(payload.issueId);
+      if (sourceIssueId) {
+        for (const ref of resolveIssueActivityQueryRefs(queryClient, companyId, sourceIssueId, details, options)) {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref) });
+        }
+      }
+    }
     if (
       entityType === "routine" &&
       action &&

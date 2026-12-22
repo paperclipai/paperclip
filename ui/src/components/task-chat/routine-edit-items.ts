@@ -40,10 +40,11 @@ export interface RoutineEditDiffCardData {
 }
 
 export interface RoutineEditNoticeData {
-  kind: "deleted" | "restricted";
+  kind: "deleted" | "restricted" | "error";
   routineTitle?: string | null;
   revisionNumber?: number | null;
   message: string;
+  onRetry?: () => void;
 }
 
 export type TaskChatRoutineEditPresentation =

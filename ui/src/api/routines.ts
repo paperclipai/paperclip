@@ -55,14 +55,22 @@ export const routinesApi = {
       : api.get<RoutineDetail>(`/routines/${id}`),
   update: (id: string, data: Record<string, unknown>) => api.patch<Routine>(`/routines/${id}`, data),
   listRevisions: (id: string) => api.get<RoutineRevision[]>(`/routines/${id}/revisions`),
-  getRevisionDiff: (id: string, revisionId: string, baseRevisionId?: string | null) => {
+  getRevisionDiff: (
+    id: string,
+    revisionId: string,
+    baseRevisionId?: string | null,
+    options?: RequestOptions,
+  ) => {
     const query = baseRevisionId ? `?baseRevisionId=${encodeURIComponent(baseRevisionId)}` : "";
-    return api.get<RoutineRevisionDiffResponse>(`/routines/${id}/revisions/${revisionId}/diff${query}`);
+    const path = `/routines/${id}/revisions/${revisionId}/diff${query}`;
+    return options?.signal
+      ? api.get<RoutineRevisionDiffResponse>(path, { signal: options.signal })
+      : api.get<RoutineRevisionDiffResponse>(path);
   },
   restoreRevision: (
     id: string,
     revisionId: string,
-    body: { changeSummary?: string | null } = {},
+    body: { changeSummary?: string | null; expectedLatestRevisionId?: string | null } = {},
   ) =>
     api.post<RestoreRoutineRevisionResponse>(
       `/routines/${id}/revisions/${revisionId}/restore`,

@@ -952,4 +952,19 @@ describe("routine routes", () => {
     expect(res.status).toBe(404);
     expect(mockRoutineService.getRevisionDiffForRoutine).not.toHaveBeenCalled();
   });
+
+  it("forbids unrelated company agents from reading revision diffs", async () => {
+    const app = await createApp({
+      type: "agent",
+      agentId: "77777777-7777-4777-8777-777777777777",
+      companyId,
+      source: "agent_key",
+      runId: "run-other",
+    });
+
+    const res = await request(app).get(`/api/routines/${routineId}/revisions/${revisionId}/diff`);
+
+    expect(res.status).toBe(403);
+    expect(mockRoutineService.getRevisionDiffForRoutine).not.toHaveBeenCalled();
+  });
 });

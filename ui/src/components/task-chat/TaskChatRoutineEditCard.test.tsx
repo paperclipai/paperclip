@@ -157,24 +157,80 @@ describe("TaskChatRoutineEditCard", () => {
 
     expect(restoreSpy).toHaveBeenCalledWith("routine-1", "rev-19", {
       changeSummary: "Restored revision 19 from chat",
+      expectedLatestRevisionId: "rev-20",
     });
     expect(invalidateSpy).toHaveBeenCalled();
     expect(container.textContent).toContain("Restored rev 19 as rev 21");
   });
 
-  it("renders restricted and deleted fallback notice cards", () => {
+  it("displays recreated webhook credentials inline after restore", async () => {
+    vi.spyOn(routinesApi, "restoreRevision").mockResolvedValue({
+      routine: { id: "routine-1" } as never,
+      revision: { id: "rev-21", revisionNumber: 21 } as never,
+      restoredFromRevisionId: "rev-19",
+      restoredFromRevisionNumber: 19,
+      secretMaterials: [
+        {
+          triggerId: "trig-1",
+          webhookUrl: "https://example.test/webhooks/abc123",
+          webhookSecret: "whsec_new_secret_123",
+        },
+      ],
+    });
+
+    const item: TaskChatRoutineEditItem = {
+      id: "item-1",
+      kind: "routine_edit",
+      timestamp: "2026-12-22T12:00:00Z",
+      routineId: "routine-1",
+      presentation: { variant: "diff", card: makeCardData() },
+    };
+
+    renderWithProviders(<TaskChatRoutineEditCard item={item} companyId="company-1" />);
+
+    const undoButton = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Undo",
+    );
+    act(() => {
+      undoButton!.click();
+    });
+
+    const confirmButton = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Restore rev 19"),
+    );
+    await act(async () => {
+      confirmButton!.click();
+    });
+
+    const secretsPanel = container.querySelector('[data-testid="routine-edit-restored-webhook-secrets"]');
+    expect(secretsPanel).not.toBeNull();
+    expect(secretsPanel?.textContent).toContain("https://example.test/webhooks/abc123");
+    expect(secretsPanel?.textContent).toContain("whsec_new_secret_123");
+  });
+
+  it("renders restricted, deleted, and retryable error notice cards", () => {
+    const onRetry = vi.fn();
     renderWithProviders(
       <RoutineEditNoticeCard
         notice={{
-          kind: "restricted",
+          kind: "error",
           routineTitle: "Payroll sync",
           revisionNumber: 4,
-          message: "You don't have access to view this routine's revision diff.",
+          message: "Couldn't load this routine edit diff.",
+          onRetry,
         }}
       />,
     );
     expect(container.querySelector('[data-testid="chat-routine-edit-notice"]')).not.toBeNull();
     expect(container.textContent).toContain("Payroll sync");
     expect(container.textContent).toContain("rev 4");
+    const retryButton = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Retry",
+    );
+    expect(retryButton).toBeTruthy();
+    act(() => {
+      retryButton!.click();
+    });
+    expect(onRetry).toHaveBeenCalledTimes(1);
   });
 });

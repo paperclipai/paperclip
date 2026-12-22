@@ -32,27 +32,31 @@ export function useRoutineEditItems(
   }, [events]);
 
   const queries = useQueries({
-    queries: groups.map((group) => ({
-      queryKey: queryKeys.routines.revisionDiff(
-        group.routineId,
-        group.toRevisionId,
-        group.fromRevisionId,
-      ),
-      queryFn: () =>
-        routinesApi.getRevisionDiff(
+    queries: groups.map((group) => {
+      const requestedBaseRevisionId = group.kind === "created" ? "none" : group.fromRevisionId;
+      return {
+        queryKey: queryKeys.routines.revisionDiff(
           group.routineId,
           group.toRevisionId,
-          group.fromRevisionId,
+          requestedBaseRevisionId,
         ),
-      enabled: Boolean(companyId),
-      staleTime: 60_000,
-      retry: (failureCount: number, error: unknown) => {
-        if (error instanceof ApiError && (error.status === 403 || error.status === 404)) {
-          return false;
-        }
-        return failureCount < 1;
-      },
-    })),
+        queryFn: ({ signal }: { signal: AbortSignal }) =>
+          routinesApi.getRevisionDiff(
+            group.routineId,
+            group.toRevisionId,
+            requestedBaseRevisionId,
+            { signal },
+          ),
+        enabled: Boolean(companyId),
+        staleTime: 60_000,
+        retry: (failureCount: number, error: unknown) => {
+          if (error instanceof ApiError && (error.status === 403 || error.status === 404)) {
+            return false;
+          }
+          return failureCount < 1;
+        },
+      };
+    }),
   });
 
   return useMemo(() => {
@@ -92,6 +96,28 @@ export function useRoutineEditItems(
               message: isForbidden
                 ? "You don't have access to view this routine's revision diff."
                 : "This routine or revision is no longer available.",
+            },
+          },
+        });
+        continue;
+      }
+
+      if (query.error) {
+        items.push({
+          id: group.id,
+          kind: "routine_edit",
+          timestamp: group.timestamp,
+          routineId: group.routineId,
+          presentation: {
+            variant: "notice",
+            notice: {
+              kind: "error",
+              routineTitle: group.routineTitle,
+              revisionNumber: group.toRevisionNumber,
+              message: "Couldn't load this routine edit diff.",
+              onRetry: () => {
+                void query.refetch();
+              },
             },
           },
         });

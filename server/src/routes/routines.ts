@@ -357,8 +357,11 @@ export function routineRoutes(
   });
 
   router.get("/routines/:id/revisions/:revisionId/diff", async (req, res) => {
-    const routine = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Routine not found");
-    if (!routine) return;
+    const routine = await assertCanManageExistingRoutine(req, req.params.id as string);
+    if (!routine) {
+      res.status(404).json({ error: "Routine not found" });
+      return;
+    }
     const rawBaseRevisionId = typeof req.query.baseRevisionId === "string" && req.query.baseRevisionId.trim().length > 0
       ? req.query.baseRevisionId.trim()
       : null;
@@ -648,7 +651,15 @@ export function routineRoutes(
         } : {}),
       },
     });
-    if (updated && updated.latestRevisionId !== routine.latestRevisionId) {
+    const prevRevisionId =
+      updated && "previousRevisionId" in updated && updated.previousRevisionId !== undefined
+        ? updated.previousRevisionId
+        : routine.latestRevisionId;
+    const prevRevisionNumber =
+      updated && "previousRevisionNumber" in updated && updated.previousRevisionNumber !== undefined
+        ? updated.previousRevisionNumber
+        : routine.latestRevisionNumber;
+    if (updated && updated.latestRevisionId !== prevRevisionId) {
       await remapRoutineDescriptionAnnotations(req, routine.id);
       await logRoutineRevisionCreated(req, {
         companyId: routine.companyId,
@@ -656,14 +667,19 @@ export function routineRoutes(
         routineTitle: updated.title,
         revisionId: updated.latestRevisionId,
         revisionNumber: updated.latestRevisionNumber,
-        previousRevisionId: routine.latestRevisionId,
-        previousRevisionNumber: routine.latestRevisionNumber,
+        previousRevisionId: prevRevisionId,
+        previousRevisionNumber: prevRevisionNumber,
         changeSummary: "Updated routine",
         triggerCount: null,
       });
     }
     if (updated) {
-      const { previousResponsibleUserId: _previousResponsibleUserId, ...response } = updated;
+      const {
+        previousResponsibleUserId: _previousResponsibleUserId,
+        previousRevisionId: _previousRevisionId,
+        previousRevisionNumber: _previousRevisionNumber,
+        ...response
+      } = updated;
       const configurationWarnings = req.body.env !== undefined
         ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), req.body.env, "env") : [];
       res.json({ ...response, ...(configurationWarnings.length ? { configurationWarnings } : {}) });
@@ -683,14 +699,28 @@ export function routineRoutes(
     // person it acts for must be allowed to assign. (The service refuses any agent restore that would
     // hand the routine to another agent.)
     await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId);
-    const result = await svc.restoreRevision(routine.id, req.params.revisionId as string, {
+    const expectedLatestRevisionId =
+      typeof req.body?.expectedLatestRevisionId === "string" && req.body.expectedLatestRevisionId.trim().length > 0
+        ? req.body.expectedLatestRevisionId.trim()
+        : undefined;
+    const restoreActor = {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
       runId: req.actor.runId ?? null,
       requester: req.actor,
-    });
+    };
+    const result = expectedLatestRevisionId
+      ? await svc.restoreRevision(routine.id, req.params.revisionId as string, restoreActor, {
+          expectedLatestRevisionId,
+        })
+      : await svc.restoreRevision(routine.id, req.params.revisionId as string, restoreActor);
     const actor = getActorInfo(req);
     const sourceIssueId = await resolveSourceIssueId(req, routine.companyId);
+    const {
+      previousRevisionId: restoredPrevRevisionId,
+      previousRevisionNumber: restoredPrevRevisionNumber,
+      ...restoreResponse
+    } = result;
     await logActivity(db, {
       companyId: routine.companyId,
       actorType: actor.actorType,
@@ -705,8 +735,8 @@ export function routineRoutes(
       details: {
         revisionId: result.revision.id,
         revisionNumber: result.revision.revisionNumber,
-        previousRevisionId: routine.latestRevisionId,
-        previousRevisionNumber: routine.latestRevisionNumber,
+        previousRevisionId: restoredPrevRevisionId ?? routine.latestRevisionId,
+        previousRevisionNumber: restoredPrevRevisionNumber ?? routine.latestRevisionNumber,
         routineTitle: result.routine.title,
         sourceIssueId,
         restoredFromRevisionId: result.restoredFromRevisionId,
@@ -715,7 +745,7 @@ export function routineRoutes(
       },
     });
     await remapRoutineDescriptionAnnotations(req, routine.id);
-    res.json(result);
+    res.json(restoreResponse);
   });
 
   router.get("/routines/:id/runs", async (req, res) => {
@@ -758,18 +788,23 @@ export function routineRoutes(
       entityId: created.trigger.id,
       details: { routineId: routine.id, kind: created.trigger.kind },
     });
+    const {
+      previousRevisionId: createdTriggerPrevRevisionId,
+      previousRevisionNumber: createdTriggerPrevRevisionNumber,
+      ...createdTriggerResponse
+    } = created;
     await logRoutineRevisionCreated(req, {
       companyId: routine.companyId,
       routineId: routine.id,
       routineTitle: routine.title,
       revisionId: created.revision.id,
       revisionNumber: created.revision.revisionNumber,
-      previousRevisionId: routine.latestRevisionId,
-      previousRevisionNumber: routine.latestRevisionNumber,
+      previousRevisionId: createdTriggerPrevRevisionId ?? routine.latestRevisionId,
+      previousRevisionNumber: createdTriggerPrevRevisionNumber ?? routine.latestRevisionNumber,
       changeSummary: created.revision.changeSummary,
       triggerCount: created.revision.snapshot.triggers.length,
     });
-    res.status(201).json(created);
+    res.status(201).json(createdTriggerResponse);
   });
 
   router.patch("/routine-triggers/:id", validate(updateRoutineTriggerSchema), async (req, res) => {
@@ -810,8 +845,8 @@ export function routineRoutes(
         routineTitle: routine.title,
         revisionId: updated.revision.id,
         revisionNumber: updated.revision.revisionNumber,
-        previousRevisionId: routine.latestRevisionId,
-        previousRevisionNumber: routine.latestRevisionNumber,
+        previousRevisionId: updated.previousRevisionId ?? routine.latestRevisionId,
+        previousRevisionNumber: updated.previousRevisionNumber ?? routine.latestRevisionNumber,
         changeSummary: updated.revision.changeSummary,
         triggerCount: updated.revision.snapshot.triggers.length,
       });
@@ -857,8 +892,8 @@ export function routineRoutes(
         routineTitle: routine.title,
         revisionId: deleted.revision.id,
         revisionNumber: deleted.revision.revisionNumber,
-        previousRevisionId: routine.latestRevisionId,
-        previousRevisionNumber: routine.latestRevisionNumber,
+        previousRevisionId: deleted.previousRevisionId ?? routine.latestRevisionId,
+        previousRevisionNumber: deleted.previousRevisionNumber ?? routine.latestRevisionNumber,
         changeSummary: deleted.revision.changeSummary,
         triggerCount: deleted.revision.snapshot.triggers.length,
       });
@@ -899,18 +934,23 @@ export function routineRoutes(
         entityId: trigger.id,
         details: { routineId: routine.id },
       });
+      const {
+        previousRevisionId: rotatedPrevRevisionId,
+        previousRevisionNumber: rotatedPrevRevisionNumber,
+        ...rotatedResponse
+      } = rotated;
       await logRoutineRevisionCreated(req, {
         companyId: routine.companyId,
         routineId: routine.id,
         routineTitle: routine.title,
         revisionId: rotated.revision.id,
         revisionNumber: rotated.revision.revisionNumber,
-        previousRevisionId: routine.latestRevisionId,
-        previousRevisionNumber: routine.latestRevisionNumber,
+        previousRevisionId: rotatedPrevRevisionId ?? routine.latestRevisionId,
+        previousRevisionNumber: rotatedPrevRevisionNumber ?? routine.latestRevisionNumber,
         changeSummary: rotated.revision.changeSummary,
         triggerCount: rotated.revision.snapshot.triggers.length,
       });
-      res.json(rotated);
+      res.json(rotatedResponse);
     },
   );
 

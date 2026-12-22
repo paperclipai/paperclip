@@ -146,6 +146,28 @@ describe("routine-diff", () => {
     expect(JSON.stringify(changes)).not.toContain("old-plain-value");
     expect(JSON.stringify(changes)).not.toContain("new-plain-value");
 
+    const gateRev1 = makeRevision(1, {
+      activityGatePolicy: "always",
+      activityGateScope: "company",
+      goalId: null,
+      parentIssueId: null,
+    });
+    const gateRev2 = makeRevision(2, {
+      activityGatePolicy: "require_external_activity",
+      activityGateScope: "project",
+      goalId: "goal-1",
+      parentIssueId: "issue-1",
+    });
+    const gateChanges = computeRoutineFieldChanges(gateRev1, gateRev2);
+    expect(gateChanges).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ key: "activityGatePolicy", before: "always", after: "require external activity" }),
+        expect.objectContaining({ key: "activityGateScope", before: "company", after: "project" }),
+        expect.objectContaining({ key: "goalId", before: "None", after: "goal-1" }),
+        expect.objectContaining({ key: "parentIssueId", before: "None", after: "issue-1" }),
+      ]),
+    );
+
     const historyChanges = computeRoutineHistoryFieldChanges(rev1, rev2, lookups);
     expect(historyChanges.some((c) => c.field === "Default agent" && c.oldValue === "Maya" && c.newValue === "Codie")).toBe(true);
     expect(summarizeRoutineCadence(rev2.snapshot.triggers)).toBe("Weekdays at 9:00 AM UTC");
