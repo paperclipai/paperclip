@@ -57,6 +57,12 @@ function agentTaskRunCalls(fromIndex: number) {
     .filter((call) => call[0] === "agent.task_run");
 }
 
+function agentTaskCompletedCalls(fromIndex: number) {
+  return mockTelemetryClient.track.mock.calls
+    .slice(fromIndex)
+    .filter((call) => call[0] === "agent.task_completed");
+}
+
 function captureRunFailureCallsFrom(fromIndex: number) {
   return mockCaptureRunFailure.mock.calls.slice(fromIndex);
 }
@@ -66,11 +72,13 @@ import { restoreNativeWorkspaceBestEffort } from "./native-workspace-best-effort
 import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
 import { recoverLegacyUnsafeWorkspaceExports } from "./native-workspace-export-recovery.js";
 import { finalizeNativeRun, recordNativeFinalizationFailure } from "./native-run-finalizer.js";
+import { nativeRunProjectionWork } from "./native-run-projection-work.js";
 import { REMOTE_WORKSPACE_SANDBOX_DISK_FULL } from "../remote-workspace-transport.js";
 import { waitForPendingRunFailureReports } from "../run-failure-report.js";
 import { deliverExecutionStatuses } from "../execution-status-delivery.js";
 import { commitNativeStatusDecision } from "./status-decision-committer.js";
-import { NATIVE_STATUS_ARBITER_POLICY_VERSION, type NativeStatusDecision } from "./status-arbiter.js";
+import { NATIVE_RUN_FAILED_RETRY_CAUSE, NATIVE_STATUS_ARBITER_POLICY_VERSION, type NativeStatusDecision } from "./status-arbiter.js";
+import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_NATIVE_FINALIZER_TEST_DATABASE_URL");
@@ -260,6 +268,46 @@ describeEmbeddedPostgres("native run finalizer / status decision committer — a
     expect(run?.status).toBe("succeeded");
     // "succeeded" is not a failure status, so it never reports to Sentry.
     expect(captureRunFailureCallsFrom(captureCallsBefore)).toHaveLength(0);
+  });
+
+  it("emits exactly one agent.task_completed event when finalizeNativeRun closes a task, and none on replay", async () => {
+    const fixture = await seedNativeRun();
+    await db.update(completionContracts).set({
+      risk: "low",
+      completionAuthority: "agent_claim_policy",
+      contractJson: {
+        revision: CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.contractRevision,
+        objective: "Emit task completion telemetry",
+        criteria: [{ id: "objective", requirement: "Complete the task" }],
+      },
+    }).where(eq(completionContracts.id, fixture.contractId));
+    await driveToCompleteResult(fixture);
+
+    const callsBefore = mockTelemetryClient.track.mock.calls.length;
+    await finalizeNativeRun({
+      db,
+      runId: fixture.runId,
+      workspaceFinalizeStatus: "succeeded",
+      projectRunStatus: true,
+    });
+
+    const [closedIssue] = await db.select().from(issues).where(eq(issues.id, fixture.issueId));
+    expect(closedIssue?.status).toBe("done");
+    await vi.waitFor(() => expect(agentTaskCompletedCalls(callsBefore)).toHaveLength(1));
+    expect(agentTaskCompletedCalls(callsBefore)[0]?.[1]).toMatchObject({
+      agent_id: agentId,
+      adapter_type: "codex_local",
+      task_id: `hashed:${fixture.issueId}`,
+    });
+
+    await finalizeNativeRun({
+      db,
+      runId: fixture.runId,
+      workspaceFinalizeStatus: "succeeded",
+      projectRunStatus: true,
+    });
+    await reconcileNativeFinalizations(db, [fixture.runId]);
+    expect(agentTaskCompletedCalls(callsBefore)).toHaveLength(1);
   });
 
   it("emits zero events when a repeat finalize call preserves the succeeded terminal state", async () => {
@@ -571,6 +619,46 @@ describeEmbeddedPostgres("native run finalizer / status decision committer — a
     await finalize();
     const [replayed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
     expect(replayed).toEqual(repaired);
+  });
+
+  it("skips a run row another transaction holds and projects it on the recheck", async () => {
+    const fixture = await seedNativeRun();
+    await driveToCompleteResult(fixture);
+    await finalizeNativeRun({ db, runId: fixture.runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    await db.update(heartbeatRuns).set({ status: "running", finishedAt: null, nativePhase: "arbitrating" })
+      .where(eq(heartbeatRuns.id, fixture.runId));
+    const work = nativeRunProjectionWork(db);
+    const [entry] = await work.load({ companyId, issueId: fixture.issueId, runId: fixture.runId });
+    expect(entry).toMatchObject({ id: fixture.runId });
+    const callsBefore = mockTelemetryClient.track.mock.calls.length;
+    let release!: () => void;
+    let locked!: () => void;
+    const holding = new Promise<void>(resolve => { locked = resolve; });
+    const holder = db.transaction(async tx => {
+      await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId)).for("update");
+      locked();
+      await new Promise<void>(resolve => { release = resolve; });
+    });
+    await holding;
+    let recheck: Awaited<ReturnType<typeof work.check>>;
+    try {
+      const checking = work.check(entry);
+      const outcome = await Promise.race([checking.then(() => "returned" as const),
+        new Promise<"waited">(resolve => setTimeout(() => resolve("waited"), 1_000))]);
+      expect(outcome).toBe("returned");
+      recheck = await checking;
+    } finally {
+      release();
+      await holder;
+    }
+    expect(recheck).toMatchObject({ id: fixture.runId, dueAt: expect.any(Number) });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId)))[0]?.status).toBe("running");
+    expect(agentTaskRunCalls(callsBefore)).toHaveLength(0);
+    await expect(work.check(recheck!)).resolves.toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId)))[0]).toMatchObject({
+      status: "succeeded", nativePhase: "committed",
+    });
+    expect(agentTaskRunCalls(callsBefore)).toHaveLength(1);
   });
 
   it("reports a committed failure once when the run row was an unreported pending retry", async () => {
@@ -930,8 +1018,9 @@ describeEmbeddedPostgres("native run finalizer / status decision committer — a
     expect(run?.error).toMatch(/sandbox disk is full/);
     expect(run?.error).not.toMatch(/after 3 attempts/);
     // The export hold owns the next step; no provider turn is requested.
-    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, fixture.issueId)))
-      .toEqual([expect.objectContaining({ status: "active", ownerType: "board", cause: "native_workspace_sync_out_retry_exhausted" })]);
+    const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, fixture.issueId));
+    expect(actions).toEqual([expect.objectContaining({ status: "active", ownerType: "board", cause: "native_workspace_sync_out_retry_exhausted" })]);
+    expect(actions[0].nextAction).not.toMatch(/Finalization retry budget exhausted/);
     expect(await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.agentId, agentId))).toEqual(wakeupsBefore);
   });
@@ -945,6 +1034,61 @@ describeEmbeddedPostgres("native run finalizer / status decision committer — a
       db, runId: fixture.runId, error: new Error("native_workspace_sync_out_failed"),
       projectRunStatus: true, failureScope: "workspace",
       failureCause: "remote_workspace_capture_failed: stage=archive code=ECONNRESET",
+    });
+    expect(failure).toMatchObject({ phase: "retryable_failure", failureCode: "native_workspace_sync_out_failed" });
+  });
+
+  it("stops copy-back on the first unfinished Git operation failure and keeps the accepted result", async () => {
+    const gitOpCause = "remote_workspace_archive_git_operation_in_progress: finish or abort the Git operation before saving the workspace";
+    const fixture = await seedNativeRun();
+    await driveToCompleteResult(fixture);
+    const [accepted] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, fixture.runId));
+    expect(accepted).toBeDefined();
+    const wakeupsBefore = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.agentId, agentId));
+    const failure = await recordNativeFinalizationFailure({
+      db, runId: fixture.runId, error: new Error("native_workspace_sync_out_failed"),
+      projectRunStatus: true, failureScope: "workspace", failureCause: gitOpCause,
+    });
+    expect(failure).toMatchObject({
+      phase: "terminal_failure",
+      failureCode: "native_workspace_sync_out_retry_exhausted",
+      nextAttemptAt: null,
+    });
+    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, fixture.runId));
+    expect(coordinator.failureDetail).toMatchObject({
+      recoveryOwner: { kind: "board" },
+      workspaceFinalizeAttempt: 1,
+      failureCause: gitOpCause,
+    });
+    expect(coordinator.resultId).toBe(accepted.id);
+    expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, fixture.runId))).toEqual([accepted]);
+    const run = await readRunError(fixture.runId);
+    expect(run).toMatchObject({ status: "failed", errorCode: "native_workspace_sync_out_retry_exhausted" });
+    expect(run?.error).toMatch(/Git operation is still in progress/);
+    expect(run?.error).not.toMatch(/after 3 attempts/);
+    const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, fixture.issueId));
+    expect(actions).toEqual([expect.objectContaining({
+      status: "active",
+      ownerType: "board",
+      cause: "native_workspace_sync_out_retry_exhausted",
+      wakePolicy: null,
+    })]);
+    expect(actions[0].nextAction).toMatch(/Git operation/);
+    expect(actions[0].nextAction).not.toMatch(/Finalization retry budget exhausted/);
+    expect(await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.agentId, agentId))).toEqual(wakeupsBefore);
+  });
+
+  it("keeps transient workspace archive change failures on their bounded retry", async () => {
+    const fixture = await seedNativeRun();
+    await db.insert(nativeRunFinalizations).values({
+      runId: fixture.runId, companyId, issueId: fixture.issueId, phase: "observed", attempt: 1,
+    });
+    const failure = await recordNativeFinalizationFailure({
+      db, runId: fixture.runId, error: new Error("native_workspace_sync_out_failed"),
+      projectRunStatus: true, failureScope: "workspace",
+      failureCause: "remote_workspace_archive_changed",
     });
     expect(failure).toMatchObject({ phase: "retryable_failure", failureCode: "native_workspace_sync_out_failed" });
   });
@@ -1217,6 +1361,41 @@ describeEmbeddedPostgres("native run finalizer / status decision committer — a
       expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, failed.runId)))[0].phase).toBe("terminal_failure");
       expect(settled.mock.calls.length).toBeGreaterThan(beforeFailure);
     } finally { unsubscribe(); }
+  });
+
+  it("proves a used failed-turn continuation only for a run dispatched from a native_run_failed retry intent", async () => {
+    const issueId = randomUUID();
+    const committerIntent = async (retryCause: string) => {
+      const [intent] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
+        reason: "issue_status_changed", status: "completed", requestedByActorType: "system", requestedByActorId: "native-status-committer",
+        payload: { issueId, retryCause } }).returning();
+      return intent!.id;
+    };
+    const dispatchedRun = async (intentId: string | null) => {
+      const runId = randomUUID();
+      const [receipt] = intentId ? await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation",
+        triggerDetail: "system", reason: "issue_status_changed", status: "claimed", requestedByActorType: "system",
+        requestedByActorId: `native-status-wake-dispatch:${intentId}`, payload: { issueId } }).returning() : [];
+      const [run] = await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native",
+        nativeIssueId: issueId, invocationSource: "automation", triggerDetail: "system", wakeupRequestId: receipt?.id ?? null,
+        contextSnapshot: { issueId, ...(intentId ? { nativeStatusWakeIntentId: intentId } : {}) } }).returning();
+      if (receipt) await db.update(agentWakeupRequests).set({ runId }).where(eq(agentWakeupRequests.id, receipt.id));
+      return run!;
+    };
+
+    const intentId = await committerIntent(NATIVE_RUN_FAILED_RETRY_CAUSE);
+    const continuation = await dispatchedRun(intentId);
+    expect(await isFailedTurnContinuationRun(db, continuation, issueId)).toBe(true);
+    expect(await isFailedTurnContinuationRun(db, continuation, randomUUID())).toBe(false);
+
+    const firstAttempt = await dispatchedRun(null);
+    expect(await isFailedTurnContinuationRun(db, firstAttempt, issueId)).toBe(false);
+
+    const otherCause = await dispatchedRun(await committerIntent("native_provider_overloaded"));
+    expect(await isFailedTurnContinuationRun(db, otherCause, issueId)).toBe(false);
+
+    const copiedIntent = { ...otherCause, contextSnapshot: { issueId, nativeStatusWakeIntentId: intentId } };
+    expect(await isFailedTurnContinuationRun(db, copiedIntent, issueId)).toBe(false);
   });
 });
 

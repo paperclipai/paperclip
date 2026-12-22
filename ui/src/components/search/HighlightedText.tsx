@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import type { CompanySearchHighlight } from "@paperclipai/shared";
 import { cn } from "@/lib/utils";
 
@@ -53,7 +54,7 @@ export function HighlightedText({ text, highlights, className, markClassName }: 
           <mark
             key={segment.key}
             className={cn(
-              "rounded-sm bg-yellow-200/60 px-0.5 text-foreground dark:bg-yellow-300/30",
+              uiStyle("rounded-sm bg-yellow-200/60 px-0.5 text-foreground dark:bg-yellow-300/30", "rounded-sm bg-(--selection) px-0.5 text-foreground"),
               markClassName,
             )}
           >

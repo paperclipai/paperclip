@@ -1,5 +1,7 @@
+import { assertSignInServerUnchanged, destinationsAfterDiscovery } from "../../connection-credential-destination.js";
 import { notifyIssueReviewState } from "../../issue-review-state-notifications.js";
 import { notifyToolConnectionHealth } from "../../tool-connection-health-notifications.js";
+import { retryTransientLockContention } from "../../transient-lock-contention.js";
 import { credentialScope } from "./client-settings.js";
 import { withoutOAuthRefreshLease } from "./refresh-leases.js";
 import type { ActorInfo } from "../types.js";
@@ -8,7 +10,7 @@ import { createOAuthClientProtocol, storedOAuthTokenEndpointAuthMethod } from ".
 import { normalizeOAuthProviderError, oauthProviderErrorMessage } from "./provider-errors.js";
 import { oauthConfig, normalizeOauthScopes, resolveGrantedOauthScopes } from "./metadata.js";
 import { connectionMethodForConnection } from "../connection-methods.js";
-import { googleWorkspaceEffectiveScopes, googleWorkspaceSubmittedScopesIn, isGoogleWorkspaceScopeGrant } from "@paperclipai/shared";
+import { googleWorkspaceEffectiveScopes, googleWorkspaceSubmittedScopesIn, isGoogleWorkspaceScopeGrant, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
 import { emitConnectionUpdated } from "../../connector-telemetry.js";
 import { and, eq, ne } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -16,9 +18,13 @@ import { connectionGrants, companyMemberships, principalPermissionGrants, issueT
 import type { ConnectToolAppResult } from "@paperclipai/shared";
 import { getConnectableAppDefinition, recommendedDefaultsForApp } from "@paperclipai/shared";
 import { badRequest, forbidden, HttpError, unprocessable } from "../../../errors.js";
+import { lockConnectionForSignIn } from "../connections/first-sign-in.js";
 import { secretService } from "../../secrets.js";
 
-import type { OAuthStateStore } from "./state.js";
+import { type OAuthStateStore } from "./state.js";
+import { decodeOAuthStateCodeVerifier } from "./relay-state.js";
+import { LEGACY_OAUTH_BROKER_ID } from "../../oauth-broker-plugin.js";
+import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
 import type { OAuthCredentialStore } from "./credential-store.js";
 import type { OAuthCatalogCompletion } from "./catalog-completion.js";
 import type { RefreshConnectionCatalog, CheckConnectionHealth } from "../catalog/contracts.js";
@@ -47,11 +53,12 @@ type Dependencies = {
   ensureDefaultOrganizationGrant: ReturnType<typeof createOrganizationGrantStore>;
   oauthEndpointsForConnection: ReturnType<typeof createOAuthDiscovery>["oauthEndpointsForConnection"];
   exchangeOAuthToken: ReturnType<typeof createOAuthClientProtocol>["exchangeOAuthToken"];
+  currentCloudConnector?: (companyId?: string, pinnedBrokerId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
 };
 
 export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
-  const { now, getConnectionRow, state, store, setupPolicy, refreshCatalog, finishOAuthCatalogWithRecommendedDefaults, checkConnectionHealth, ensureDefaultOrganizationGrant, oauthEndpointsForConnection, exchangeOAuthToken } = dependencies;
-  const { consumeOAuthState, rejectPendingOAuthInteraction } = state;
+  const { now, getConnectionRow, state, store, setupPolicy, refreshCatalog, finishOAuthCatalogWithRecommendedDefaults, checkConnectionHealth, ensureDefaultOrganizationGrant, oauthEndpointsForConnection, exchangeOAuthToken, currentCloudConnector } = dependencies;
+  const { validateOAuthState, consumeOAuthState, rejectPendingOAuthInteraction } = state;
   const { createOrRotateOAuthSecret, oauthClientForConnection, syncCredentialBindings } = store;
   const { assertConnectorConnectionSetupEnabled } = setupPolicy;
   async function completeOAuthCallback(input: {
@@ -67,22 +74,73 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
     redirectUri: string;
     /** RFC 9207 `iss`, when the authorization server returns it. */
     iss?: string | null;
+    /** Short-lived sealed claim ID returned by Paperclip Cloud's MCP OAuth callback relay. */
+    relayClaimId?: string | null;
     actor?: ActorInfo;
   }): Promise<ConnectToolAppResult> {
     // Binding first, outcome second: the provider's report of a failure is only
     // acted on once the callback is bound to a state Paperclip issued and to the
     // actor that started the flow, so an unsolicited callback cannot drive any
-    // path here. Consuming the state up front is what makes a denial terminal —
-    // a refused request must not stay completable by a later code (PAP-17109).
+    // path here. For relayed callbacks, redeem the sealed claim before consuming
+    // the local state so a transient broker error stays retryable; then consume
+    // atomically before acting on the provider outcome (PAP-17109).
+    const validatedState = await validateOAuthState(input.state, input.actor);
+    const decodedVerifier = decodeOAuthStateCodeVerifier(validatedState.codeVerifier);
+    if (decodedVerifier.mode === "non_direct") {
+      throw badRequest("OAuth state does not belong to this callback flow", { code: "oauth_state_invalid" });
+    }
+    let effectiveCode = input.code ?? null;
+    let effectiveError = input.error ?? null;
+    let effectiveIss = input.iss ?? null;
+    let effectiveRedirectUri = input.redirectUri;
+    const effectiveCodeVerifier = decodedVerifier.codeVerifier;
+    if (decodedVerifier.mode === "cloud_relay") {
+      if (!input.relayClaimId) {
+        throw badRequest("OAuth callback is missing a relay claim identifier", { code: "oauth_relay_claim_missing" });
+      }
+      const relayClient = (await currentCloudConnector?.(
+        validatedState.companyId,
+        decodedVerifier.brokerId ?? LEGACY_OAUTH_BROKER_ID,
+      ))?.mcpOAuthRelay ?? null;
+      if (!relayClient) {
+        throw unprocessable(
+          "Paperclip Cloud OAuth callback relay is not available on this instance yet",
+          { code: "paperclip_cloud_connector_unavailable" },
+        );
+      }
+      const relaySubject = validatedState.subjectUserId ?? validatedState.createdByActorId;
+      if (!relaySubject) {
+        throw forbidden("OAuth relay callback requires an authenticated subject");
+      }
+      const sealed = await relayClient.claim({
+        subject: relaySubject,
+        companyId: validatedState.companyId,
+        claimId: input.relayClaimId,
+        redemptionId: input.state,
+      });
+      if (sealed.redirectUri !== decodedVerifier.redirectUri) {
+        throw badRequest("OAuth relay callback URI did not match the started sign-in flow", {
+          code: "oauth_relay_binding_mismatch",
+        });
+      }
+      effectiveCode = sealed.code ?? null;
+      effectiveError = sealed.error ?? null;
+      effectiveIss = sealed.iss ?? null;
+      effectiveRedirectUri = decodedVerifier.redirectUri;
+    } else if (input.relayClaimId) {
+      throw badRequest("OAuth callback mode does not match the started sign-in flow", {
+        code: "oauth_relay_mode_mismatch",
+      });
+    }
     const stateRow = await consumeOAuthState(input.state, input.actor);
-    if (input.error) {
+    if (effectiveError) {
       // RFC 9207: an error from a server other than the one we sent the user to
       // is neither acted on nor shown.
       const errorConnection = await getConnectionRow(stateRow.connectionId, stateRow.companyId);
       const savedIssuer = oauthConfig(errorConnection).issuer;
-      assertOAuthCallbackIssuer(errorConnection, { issuer: typeof savedIssuer === "string" ? savedIssuer : null }, input.iss);
+      assertOAuthCallbackIssuer(errorConnection, { issuer: typeof savedIssuer === "string" ? savedIssuer : null }, effectiveIss);
       await rejectPendingOAuthInteraction(stateRow, input.actor);
-      const providerError = normalizeOAuthProviderError(input.error);
+      const providerError = normalizeOAuthProviderError(effectiveError);
       throw new HttpError(
         400,
         oauthProviderErrorMessage(
@@ -98,7 +156,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
     // Neither a code nor an error is not a usable answer either. It still spends
     // the request: the recovery is a fresh authorization, not a state left live
     // waiting for a better callback.
-    if (!input.code) throw badRequest("OAuth callback is missing a code");
+    if (!effectiveCode) throw badRequest("OAuth callback is missing a code");
 
     let connection = await getConnectionRow(
       stateRow.connectionId,
@@ -119,13 +177,13 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
     const galleryEntry = sourceTemplateKey
       ? getConnectableAppDefinition(sourceTemplateKey)
       : null;
-    assertOAuthRedirectConstraints(galleryEntry, input.redirectUri);
+    assertOAuthRedirectConstraints(galleryEntry, effectiveRedirectUri);
     const endpoints = await oauthEndpointsForConnection(
       connection,
       null,
-      input.redirectUri,
+      effectiveRedirectUri,
     );
-    assertOAuthCallbackIssuer(connection, endpoints, input.iss);
+    assertOAuthCallbackIssuer(connection, endpoints, effectiveIss);
     // Generic states created before requested scopes were persisted may still
     // complete after an upgrade. Keep their original cached/discovered scope set.
     const authorizedScopes = normalizeOauthScopes(
@@ -134,11 +192,13 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
     const client = await oauthClientForConnection(
       connection,
       endpoints.provider,
+      endpoints.tokenUrl,
       input.actor,
     );
     if (!client.clientId)
       throw unprocessable(
         `OAuth client id is not configured for ${endpoints.provider}`,
+        { code: "oauth_client_not_configured" },
       );
 
     const token = await exchangeOAuthToken({
@@ -149,12 +209,12 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         oauthConfig(connection),
         client.clientSecret,
       ),
-      redirectUri: input.redirectUri,
-      codeVerifier: stateRow.codeVerifier,
-      code: input.code,
+      redirectUri: effectiveRedirectUri,
+      codeVerifier: effectiveCodeVerifier,
+      code: effectiveCode,
       resource: endpoints.resource,
     });
-    if (sourceTemplateKey === "google-workspace") {
+    if (isGoogleWorkspaceUnifiedSlug(sourceTemplateKey)) {
       token.scope = googleWorkspaceEffectiveScopes(googleWorkspaceSubmittedScopesIn(authorizedScopes), googleWorkspaceSubmittedScopesIn(normalizeOauthScopes(token.scope))).join(" ");
       if (!isGoogleWorkspaceScopeGrant(normalizeOauthScopes(token.scope))) throw unprocessable("Google did not grant any selected service permissions", { code: "oauth_scope_grant_invalid" });
     }
@@ -163,9 +223,10 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
       ? new Date(connectedAt.getTime() + token.expiresIn * 1000).toISOString()
       : null;
     if (stateRow.subjectUserId) {
-      let personalCredentialSecretRefs: typeof connectionGrants.$inferSelect.credentialSecretRefs =
-        [];
-      await db.transaction(async (tx) => {
+      const initialConnection = connection;
+      connection = await retryTransientLockContention(() => db.transaction(async (tx) => {
+        let personalCredentialSecretRefs: typeof connectionGrants.$inferSelect.credentialSecretRefs =
+          [];
         // Serialize callback persistence with suspension/removal. Those paths
         // lock this same membership row before sweeping personal credentials.
         const [membership] = await tx
@@ -173,7 +234,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           .from(companyMemberships)
           .where(
             and(
-              eq(companyMemberships.companyId, connection.companyId),
+              eq(companyMemberships.companyId, initialConnection.companyId),
               eq(companyMemberships.principalType, "user"),
               eq(companyMemberships.principalId, stateRow.subjectUserId!),
               eq(companyMemberships.status, "active"),
@@ -206,9 +267,8 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         await tx.select({ id: toolApplications.id }).from(toolApplications)
           .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, connection.companyId)))
           .for("update");
-        await tx.select({ id: toolConnections.id }).from(toolConnections)
-          .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)))
-          .for("update");
+        await lockConnectionForSignIn(tx, connection);
+        await assertSignInServerUnchanged(tx, connection, endpoints.tokenUrl);
         const subjectCredentialSecretRefs =
           existingUserGrant?.credentialSecretRefs ?? [];
         const accessRef = await createOrRotateOAuthSecret(
@@ -346,6 +406,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
             credentialPolicy: connection.credentialPolicy,
             config: nextConfig,
             transportConfig: nextConfig,
+            credentialDestinations: await destinationsAfterDiscovery(tx, connection, nextConfig),
             // A personal-only connection keeps tokens exclusively on its user
             // grant. Adding a personal identity to an existing shared/fallback
             // connection must not erase that connection's organization token.
@@ -369,14 +430,13 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           .returning();
         if (!updatedConnection)
           throw new Error("OAuth connection was not found");
-        connection = updatedConnection;
         await tx
           .update(toolApplications)
           .set({
             status: "active",
             updatedAt: new Date(),
           })
-          .where(eq(toolApplications.id, connection.applicationId));
+          .where(eq(toolApplications.id, updatedConnection.applicationId));
         const linkedInteraction = stateRow.interactionId
           ? await tx
               .select({ kind: issueThreadInteractions.kind, issueId: issueThreadInteractions.issueId })
@@ -389,7 +449,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           stateRow.interactionId &&
           linkedInteraction?.kind === "request_confirmation"
         ) {
-          await notifyIssueReviewState(tx, { companyId: connection.companyId, issueId: linkedInteraction.issueId });
+          await notifyIssueReviewState(tx, { companyId: updatedConnection.companyId, issueId: linkedInteraction.issueId });
           await tx
             .update(issueThreadInteractions)
             .set({
@@ -402,18 +462,19 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
             .where(
               and(
                 eq(issueThreadInteractions.id, stateRow.interactionId),
-                eq(issueThreadInteractions.companyId, connection.companyId),
+                eq(issueThreadInteractions.companyId, updatedConnection.companyId),
               ),
             );
         }
         await syncCredentialBindings(
-          connection,
-          connection.credentialPolicy === "per_user"
+          updatedConnection,
+          updatedConnection.credentialPolicy === "per_user"
             ? personalCredentialSecretRefs
             : [],
           tx,
         );
-      });
+        return updatedConnection;
+      }));
       emitConnectionUpdated(
         connection,
         preCallbackLifecycle,
@@ -468,7 +529,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         "Organization OAuth completion requires the user who started sign-in",
       );
     }
-    await db.transaction(async (tx) => {
+    connection = await retryTransientLockContention(() => db.transaction(async (tx) => {
       // Keep callback persistence serialized with membership suspension, role
       // downgrade, and removal. Once this row is locked, authority cannot be
       // revoked between the live check and the shared credential/grant writes.
@@ -532,9 +593,8 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
       await tx.select({ id: toolApplications.id }).from(toolApplications)
         .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, connection.companyId)))
         .for("update");
-      await tx.select({ id: toolConnections.id }).from(toolConnections)
-        .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)))
-        .for("update");
+      await lockConnectionForSignIn(tx, connection);
+      await assertSignInServerUnchanged(tx, connection, endpoints.tokenUrl);
       const txSecrets = secretService(tx);
       const txSecretContext = { dbClient: tx, secretClient: txSecrets };
 
@@ -626,6 +686,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           authKind: "oauth",
           config: nextConfig,
           transportConfig: nextConfig,
+          credentialDestinations: await destinationsAfterDiscovery(tx, connection, nextConfig),
           credentialSecretRefs: nextCredentialSecretRefs,
           credentialRefs: [
             ...connection.credentialRefs.filter(
@@ -644,23 +705,25 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         })
         .where(eq(toolConnections.id, connection.id))
         .returning();
-      connection = updatedConnection;
+      if (!updatedConnection)
+        throw new Error("OAuth connection was not found");
       await tx
         .update(toolApplications)
         .set({ status: "active", updatedAt: new Date() })
-        .where(eq(toolApplications.id, connection.applicationId));
+        .where(eq(toolApplications.id, updatedConnection.applicationId));
       // The organization grant is created before OAuth has any secrets to attach.
       // Synchronize it after every successful callback/rotation so all real tool
       // execution paths receive the credentials that setup and catalog discovery
       // just proved.
-      await ensureDefaultOrganizationGrant(connection, tx, undefined, {
+      await ensureDefaultOrganizationGrant(updatedConnection, tx, undefined, {
         scopes: organizationGrantedScopes.scopes,
         scopeSource: organizationGrantedScopes.scopeSource,
         unrequestedScopes: organizationGrantedScopes.unrequestedScopes,
         requestedScopes: authorizedScopes,
       });
-      await syncCredentialBindings(connection, [], tx);
-    });
+      await syncCredentialBindings(updatedConnection, [], tx);
+      return updatedConnection;
+    }));
     emitConnectionUpdated(
       connection,
       preCallbackLifecycle,

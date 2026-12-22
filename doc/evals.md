@@ -39,6 +39,17 @@ browser, semantic interaction, file/artifact, Stop and continuation oracles with
 scoped candidate admission and an encrypted Code credential. Registration does
 not establish a live pass, native question/plan support or usable cost accounting.
 
+The explicit-only [Google Antigravity qualification suite](../tests/runner-e2e/SUITES.md#google-antigravity-qualification)
+registers 24 Gemini API-key cells across local and Daytona, including the shared
+pending-permission Stop and provider-loss oracles. Separate
+[model-lineup suites](../tests/runner-e2e/SUITES.md#google-antigravity-model-lineups)
+check one exact-model receipt per model ID. Chat and instruction evals can run
+under Antigravity with `--profile runner-acpx-antigravity`. Registration is not a
+live pass; pending cells need a company-bound candidate grant that the harness
+stages itself. The explicit-only [Antigravity swarm suite](../tests/runner-e2e/SUITES.md#google-antigravity-swarm)
+lists five attended native `/swarm` cells; they run through a live recipe, not
+an automated executor.
+
 The public directory calls full-product testing **E2E tests**. Suites describe
 what is tested; deployment targets describe which app instance was tested.
 QA smoke is a named selection of existing journeys against QA, and appears in
@@ -157,29 +168,6 @@ PostgreSQL producer/consumer tests run in ordinary CI; native provider cells
 require an explicit paid selection and a recorded live result.
 
 The deployment-targeted [saved skill journey](../tests/runner-e2e/product-journeys/saved-skill-use.md) checks one company skill assigned by key, its exact admitted immutable version, a bound native source read/load, and a run-authored saved result from skill-only inputs. It uses the reusable Product journey target and remains unqualified until a real target run passes.
-
-The explicit-only [case handoff workflow](../tests/runner-e2e/SUITES.md#persistent-case-handoffs-explicit-only)
-contains arithmetic and receipt smoke cells for a same-task round trip among three native agents using real case/task
-APIs, saved documents, handoff receipts, and browser readback. Receipt smoke has
-an explicit terminal handoff to `done` on its fourth run, proving case closure
-through normal task completion without a fifth provider run. It also has
-an initial task-owned brief supplied at kickoff through `initialDocuments`,
-ordinary native task document reads/writes, and case-page rollup readback.
-Earlier case-document campaign results remain preserved and do not qualify
-this subsequent document ownership change. The suite has
-separately selectable local Codex API-key and subscription profiles with the
-same model and limits. The API profile uses an encrypted company-secret
-reference; the subscription profile receives only an explicitly supplied private
-login fixture. The original arithmetic cell remains subscription-only.
-The receipt cell declares exactly four task work runs, 90-second work-run limits,
-a five-minute attempt, and 100-cent accounted-work budgets. Initial agent setup
-also performs production hello probes outside heartbeat counts, budget accounting
-and the work-run usage report. Up to three initial probes are expected; their
-detailed tokens and cost are unavailable, and a timeout need not cancel an
-in-flight probe immediately. These limits do not establish an absolute provider
-inference cap, and unknown setup usage is not free. The original arithmetic cell
-retains its own limits.
-Service tests and workflow discovery remain distinct from a completed provider run.
 
 The [Slack connector probe catalog](../server/src/services/connectors/slack/evals/README.md)
 organizes eleven manual model acceptance probes and a selector for existing

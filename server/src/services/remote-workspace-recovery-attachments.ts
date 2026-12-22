@@ -1,12 +1,12 @@
 import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { hasRemoteRecoveryAttachment, removeRemoteRecoveryAttachment, type RemoteWorkspaceTarget } from "./remote-workspace-transport.js";
+import { hasRemoteRecoveryAttachment, isRemoteRecoveryAttachmentRefusal, removeRemoteRecoveryAttachment, type RemoteWorkspaceTarget } from "./remote-workspace-transport.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { LEGACY_WORKSPACE_RECOVERY_MIGRATION } from "./legacy-workspace-recovery-migration.js";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { executionWorkspaceSnapshots, executionWorkspaces, heartbeatRuns, workspaceOperations, type Db } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
+import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type RemoteWorkspaceRunReference } from "@paperclipai/shared";
 import { readSnapshot, verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
 import { immutableRemoteWorkspaceRecoveryAttachment } from "./workspace-recovery-receipt.js";
@@ -54,7 +54,8 @@ export async function attachPreservedRemoteWorkspaceSnapshots(input: {
       eq(workspaceOperations.phase, "workspace_recovery"), sql`${workspaceOperations.metadata}->>'storage' = 'remote_workspace'`,
     )) : [];
   const canonicalSources = new Set(canonicalReceipts.map(receipt => receipt.runId));
-  const result: Array<{ operationId: string; path: string; sourceRunId: string }> = [];
+  const candidates: Array<{ source: typeof sources[number]; remote: RemoteWorkspaceRunReference;
+    proof: NonNullable<Awaited<ReturnType<typeof immutableRemoteWorkspaceRecoveryAttachment>>> }> = [];
   for (const source of sources) {
     if (source.runnerProfileJson?.remoteWorkspace == null) {
       if (canonicalSources.has(source.id)) skipUnverifiedRecoverySource(input, source.id, "receipt_without_reference");
@@ -79,14 +80,30 @@ export async function attachPreservedRemoteWorkspaceSnapshots(input: {
         skipUnverifiedRecoverySource(input, source.id, "receipt_unverified");
       continue;
     }
+    candidates.push({ source, remote, proof });
+  }
+  // A run that restores a save and then fails can save the same version again,
+  // so one saved version can carry a receipt from each of several failed runs.
+  // Its files are one piece of work: attach them once, under the earliest
+  // receipt. Each extra copy filled the sandbox disk before the first save.
+  // Retiring any receipt of a version retires the version.
+  const versionOf = (candidate: typeof candidates[number]) =>
+    JSON.stringify([candidate.proof.workspaceId, candidate.proof.snapshotId, candidate.proof.sha256]);
+  const retiredVersions = new Set(candidates
+    .filter(candidate => input.retiredOperationIds?.has(candidate.proof.operationId)).map(versionOf));
+  const attachedVersions = new Set<string>();
+  candidates.sort((a, b) => a.source.createdAt.getTime() - b.source.createdAt.getTime() || a.source.id.localeCompare(b.source.id));
+  const result: Array<{ operationId: string; path: string; sourceRunId: string }> = [];
+  for (const candidate of candidates) {
+    const { source, remote, proof } = candidate, version = versionOf(candidate);
+    if (retiredVersions.has(version) || attachedVersions.has(version)) continue;
     const operationId = proof.operationId;
-    if (input.retiredOperationIds?.has(operationId)) continue;
     await assertExecutionWorkspaceRecordAccess(input.db, { type: "agent", source: "agent_jwt",
       companyId: input.companyId, agentId: writer.agentId, runId: writer.id,
       onBehalfOfUserId: writer.responsibleUserId === "local-board" ? null : writer.responsibleUserId },
     input.companyId, remote.workspaceId);
     const saved = await getWorkspaceSnapshot(input.db, { companyId: input.companyId,
-      workspaceId: remote.workspaceId, snapshotId: remote.snapshotId });
+      workspaceId: remote.workspaceId, snapshotId: proof.snapshotId });
     if (!saved || saved.sha256 !== proof.sha256 || saved.generation !== proof.generation) {
       skipUnverifiedRecoverySource(input, source.id, "receipt_snapshot_missing");
       continue;
@@ -117,6 +134,7 @@ export async function attachPreservedRemoteWorkspaceSnapshots(input: {
         await rename(staging, destination);
       } finally { await removeTaskDirectoryTree(staging); }
     }
+    attachedVersions.add(version);
     result.push({ operationId, path: destination, sourceRunId: source.id });
   }
   return result;
@@ -283,7 +301,17 @@ export async function retainRemoteRecoveryAttachments(input: {
       await input.assertOwned?.();
       const location = { target: input.target, remoteCwd: input.remoteRoot, operationId: item.operationId, provenance };
       if (input.retiredOperationIds.has(item.operationId)) {
-        await removeRemoteRecoveryAttachment(location);
+        // Removing a retired copy only reduces save size; it is never shown
+        // again. When the sandbox refuses (its proof changed, the path is not a
+        // plain directory, a file cannot be deleted), its files stay in place
+        // and the run continues. Failing here failed every later preparation
+        // that restored the same save.
+        await removeRemoteRecoveryAttachment(location).catch((error: unknown) => {
+          if (!isRemoteRecoveryAttachmentRefusal(error)) throw error;
+          logger.warn({ companyId: input.workspace.companyId, workspaceId: input.workspace.id, runId: input.runId,
+            operationId: item.operationId, code: "remote_workspace_retired_copy_kept", cause: error.message },
+          "A retired recovered copy was left in the workspace because the sandbox refused to remove it");
+        });
         input.recoveredFiles.push({ operationId: item.operationId, sourceRunId: item.sourceRunId, path: item.path, provenance, retired: true });
         continue;
       }

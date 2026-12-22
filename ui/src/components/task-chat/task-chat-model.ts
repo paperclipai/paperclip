@@ -13,6 +13,8 @@
  * CSS motion tokens in ui/src/index.css.
  */
 import type { TaskChatMcpStartupFailure } from "./TaskChatRunHealthBanner";
+import type { TaskChatRecordActivityItem } from "./record-activity-items";
+export type { TaskChatRecordActivityItem };
 import type {
   Issue,
   TaskBrowser,
@@ -123,7 +125,10 @@ export interface TaskChatTokenUsage {
 
 /** A human/agent/system message bubble. */
 export interface TaskChatMessageItem {
+  questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   origin?: "comment" | "fast_response";
+  hasContinuation?: boolean;
+  fastReplyText?: string;
   /** Stable UI identity through optimistic acknowledgement; id remains canonical. */
   renderKey?: string;
   id: string;
@@ -134,11 +139,16 @@ export interface TaskChatMessageItem {
   authorUserId?: string | null;
   authorAvatarUrl?: string | null;
   isCurrentUser?: boolean;
+  actorProfileAttribution?: import("../CommentStructuredMeta").ResolvedActorProfileAttribution | null;
+  kvLabels?: Record<string, string> | null;
+  schemaBlocks?: readonly import("@paperclipai/shared").SchemaBlock[] | null;
   text: string;
   /** Runner-authored output channel. Legacy adapters leave this unset. */
   channel?: "progress" | "final" | "unknown";
   /** Transport attribution for an inbound human comment. */
   sourceChannel?: IssueCommentMetadata["sourceChannel"];
+  /** Server-derived: this human message asked the assignee's native command (`/swarm`). */
+  nativeCommand?: "swarm";
   timestamp?: string;
   /** Show a streaming cursor and suppress collapse while true. */
   streaming?: boolean;
@@ -259,6 +269,8 @@ export interface TaskChatToolItem {
   blockedReason?: string;
   /** Execution id of the delegation (subagent) that made this call. */
   parentToolUseId?: string;
+  /** A failed call the agent repeated on the same target and the repeat succeeded. */
+  retried?: boolean;
 }
 
 /**
@@ -450,6 +462,8 @@ export interface TaskChatProviderActivityItem {
   startedAt?: string;
   /** Automatic approval review that let this tool execution run. */
   autoReview?: TaskChatAutoReview;
+  /** A failed tool execution the agent repeated on the same target and the repeat succeeded. */
+  retried?: boolean;
 }
 
 export type TaskChatSubagentStatus = "running" | "completed" | "failed" | "cancelled";
@@ -625,6 +639,8 @@ export type TaskChatTurnChildItem =
 export interface TaskChatTurnItem {
   id: string;
   kind: "turn";
+  /** Heartbeat run that produced this turn, when known. */
+  sourceRunId?: string;
   items: TaskChatTurnChildItem[];
   settled: boolean;
   /** Superseded execution status is omitted; activity remains inspectable. */
@@ -644,6 +660,10 @@ export interface TaskChatTurnItem {
   standaloneHeader?: boolean;
   /** This segment resumes the same native run after a steering input. */
   continuedAfterSteering?: boolean;
+  /** The posted reply owns this segment’s final text. */
+  hasSavedReply?: boolean;
+  /** Inspect the full activity of a compact, saved reply on demand. */
+  workHistory?: { label?: string; inspect: () => void; message?: string };
   /** Durable response shown after the ordered Paperclip Runner timeline. */
   finalResponse?: TaskChatMessageItem;
   /** MCP servers the harness could not start for this run (run-health banner). */
@@ -706,6 +726,7 @@ export type TaskChatItem =
   | TaskChatTaskCreatedItem
   | TaskChatProjectCreatedItem
   | TaskChatSkillCreatedItem
+  | TaskChatRecordActivityItem
   | TaskChatMessageItem
   | TaskChatThinkingItem
   | TaskChatToolItem

@@ -37,17 +37,36 @@
 // still captures `window.onerror` and `window.onunhandledrejection`
 // (`GlobalHandlers`), the two React error boundaries, deduplicates a repeat
 // event (`Dedupe`), and links a caused-by chain (`LinkedErrors`).
+//
+// Without `Breadcrumbs`, nothing in the SDK wraps `fetch`, so a browser's
+// stackless `TypeError: Failed to fetch` arrives with no caller. Once a DSN
+// starts monitoring, `fetch-rejection-origin.ts` wraps `fetch` itself and
+// tags an unhandled rejection with an enum for who started the request. It
+// sends no URL, path, or stack text.
+//
+// Plugin UI modules run from random `blob:` URLs. `plugin-module-origins.ts`
+// maps such a frame back to its plugin key and tags the event with it.
 
 import {
   buildBrowserErrorContext,
   buildQueryErrorContext,
   classifyRejectionReason,
+  classifyThrownValue,
   readBrowserErrorState,
   readPageLifecycle,
   startPageDiagnostics,
   takeRejectionEventSnapshot,
   type BrowserErrorDetails,
 } from "./browser-error-context";
+import {
+  readFetchInitiator,
+  readFetchWrapperState,
+  startFetchRejectionDiagnostics,
+} from "./fetch-rejection-origin";
+import { readChunkLoadRecoveryOutcome, readChunkLoadRecoveryPriorOutcome } from "./chunk-load-recovery";
+import { isApiFetchNetworkFailure } from "./api-fetch-network-failure";
+import { isIntentionalAbortReason } from "./intentional-abort";
+import { readPluginModuleOrigin } from "./plugin-module-origins";
 
 let queue: Promise<void> = Promise.resolve();
 
@@ -85,6 +104,9 @@ export function initBrowserErrorMonitoring(dsn: string, environment?: string | n
       // `onunhandledrejection` handler. Diagnostics never block monitoring.
       try {
         startPageDiagnostics();
+      } catch { /* diagnostic unavailable */ }
+      try {
+        startFetchRejectionDiagnostics();
       } catch { /* diagnostic unavailable */ }
       Sentry.init(buildBrowserSentryInitOptions(dsn, environment));
       sentry = Sentry;
@@ -190,6 +212,129 @@ function enqueueCapture(
   });
 }
 
+export const BROWSER_EXTENSION_SCRIPT_URLS: readonly RegExp[] = [
+  /^(?:chrome|moz|safari|safari-web|ms-browser)-extension:\/\//i,
+  /^webpack:\/\/jam-extension\//,
+];
+
+const POSTHOG_REQUEST_TIMEOUT_MESSAGE = /^PostHog request timed out(?: after \d+ms)?$/;
+
+export function isPostHogRequestTimeout(reason: unknown): boolean {
+  try {
+    return reason instanceof Error
+      && reason.name === "AbortError"
+      && POSTHOG_REQUEST_TIMEOUT_MESSAGE.test(reason.message);
+  } catch {
+    return false;
+  }
+}
+
+function isGlobalOnError(event: { exception?: { values?: Array<{ mechanism?: { type?: string } }> } }) {
+  return event.exception?.values?.some((value) =>
+    value.mechanism?.type === "onerror"
+    || value.mechanism?.type === "auto.browser.global_handlers.onerror",
+  ) ?? false;
+}
+
+function isGlobalUnhandledRejection(event: { exception?: { values?: Array<{ mechanism?: { type?: string } }> } }) {
+  return event.exception?.values?.some((value) =>
+    value.mechanism?.type === "onunhandledrejection"
+    || value.mechanism?.type === "auto.browser.global_handlers.onunhandledrejection",
+  ) ?? false;
+}
+
+type StackFrameShape = { filename?: string; function?: string; lineno?: number };
+type ExceptionShape = { stacktrace?: { frames?: StackFrameShape[] } };
+
+const EVALUATED_SCRIPT_FILENAME = "<anonymous>";
+
+/**
+ * Whether an uncaught error came from a script evaluated into the page with
+ * no source URL, such as a DevTools console snippet or a browser automation
+ * tool's `Runtime.evaluate` call. V8 names that script's frames
+ * `<anonymous>` and gives them line numbers. Paperclip's own code always runs
+ * from a script URL (bundle, lazy chunk or plugin `blob:` module), and the
+ * SDK attributes `eval`/`new Function` code to the URL that created it. A
+ * built-in such as `Array.map` is also named `<anonymous>`, but it has no line
+ * number, so a stack of built-ins alone still reports.
+ */
+export function isPageEvaluatedScriptError(
+  event: { exception?: { values?: ExceptionShape[] } },
+): boolean {
+  try {
+    const frames = (event.exception?.values ?? []).flatMap((value) => value.stacktrace?.frames ?? []);
+    return frames.length > 0
+      && frames.every((frame) => frame.filename === EVALUATED_SCRIPT_FILENAME)
+      && frames.some((frame) => typeof frame.lineno === "number");
+  } catch {
+    return false;
+  }
+}
+
+/** A path the browser loads as script: a module file or a Vite dev module such as `/@vite/client`. */
+const SCRIPT_RESOURCE_PATH = /(?:\.[cm]?[jt]sx?$|^\/@)/i;
+
+function readPageOrigin(): string | undefined {
+  try {
+    return typeof window === "undefined" ? undefined : window.location.origin;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The SDK's WebKit/Gecko stack parser splits a `render@blob:https://host/id`
+ * frame into the function `render@blob:` and the filename `https://host/id`.
+ */
+const SPLIT_BLOB_FUNCTION = /(?:^|@)blob:$/;
+
+function isPageDocumentFrame(frame: StackFrameShape, pageOrigin: string): boolean {
+  if (typeof frame.filename !== "string" || typeof frame.lineno !== "number") return false;
+  // A plugin module runs from a same-origin `blob:` URL, which has the page's
+  // origin too but is never the page document.
+  if (typeof frame.function === "string" && SPLIT_BLOB_FUNCTION.test(frame.function)) return false;
+  let url: URL;
+  try {
+    url = new URL(frame.filename);
+  } catch {
+    return false;
+  }
+  return (url.protocol === "http:" || url.protocol === "https:")
+    && url.origin === pageOrigin
+    && !SCRIPT_RESOURCE_PATH.test(url.pathname);
+}
+
+/**
+ * Whether an uncaught error came from a script that WebKit attributes to the
+ * page document itself, such as one an in-app browser or page translator
+ * injects with `evaluateJavaScript`. Each frame then carries the address of
+ * the route the page showed, for example `/ACME/dashboard:236:427`. Paperclip's
+ * application code runs from script files (bundle, lazy chunks, Vite dev
+ * modules) or plugin `blob:` modules, never from a route address. The only
+ * code in the document is two small inline scripts in `index.html` that catch
+ * their own failures. A frame with no line number is a built-in such as
+ * `forEach@[native code]` and decides nothing, so at least one document frame
+ * is required and every located frame must be one.
+ */
+export function isPageDocumentScriptError(
+  event: { exception?: { values?: ExceptionShape[] } },
+  pageOrigin: string | undefined = readPageOrigin(),
+): boolean {
+  try {
+    if (!pageOrigin) return false;
+    const frames = (event.exception?.values ?? []).flatMap((value) => value.stacktrace?.frames ?? []);
+    const located = frames.filter((frame) => typeof frame.lineno === "number");
+    return located.length > 0 && located.every((frame) => isPageDocumentFrame(frame, pageOrigin));
+  } catch {
+    return false;
+  }
+}
+
+/** An uncaught error from code something else put into the page, not Paperclip code. */
+function isInjectedPageScriptError(event: { exception?: { values?: ExceptionShape[] } }): boolean {
+  return isPageEvaluatedScriptError(event) || isPageDocumentScriptError(event);
+}
+
 /**
  * Build the `Sentry.init` options object. A pure function, split out from
  * `initBrowserErrorMonitoring` so a test can call it with the real
@@ -210,7 +355,26 @@ export function buildBrowserSentryInitOptions(
         : undefined,
     tracesSampleRate: 0,
     sendDefaultPii: false,
+    ignoreErrors: ["__firefox__"],
+    denyUrls: [...BROWSER_EXTENSION_SCRIPT_URLS],
     beforeSend: (event, hint) => {
+      const isUnhandledRejection = isGlobalUnhandledRejection(event);
+      // A console, automation or injected script that throws is not a
+      // Paperclip error. Only uncaught errors qualify: an error Paperclip code
+      // captures itself is reported whatever its stack holds.
+      if (isGlobalOnError(event) && isInjectedPageScriptError(event)) return null;
+      if (
+        isUnhandledRejection
+        && (
+          isIntentionalAbortReason(hint.originalException)
+          || isApiFetchNetworkFailure(hint.originalException)
+          || isPostHogRequestTimeout(hint.originalException)
+          || isInjectedPageScriptError(event)
+        )
+      ) {
+        takeRejectionEventSnapshot(classifyRejectionReason(hint.originalException));
+        return null;
+      }
       // Global handlers do not pass through our React boundaries. Give their
       // reports the same bounded document state, without URLs or breadcrumbs.
       // Preserve a boundary's earlier snapshot across the asynchronous queue.
@@ -224,14 +388,31 @@ export function buildBrowserSentryInitOptions(
           ...event.tags,
           browser_build_mode: import.meta.env.DEV ? "development" : "production",
         };
-        if (event.exception?.values?.some((value) =>
-          value.mechanism?.type === "onunhandledrejection"
-          || value.mechanism?.type === "auto.browser.global_handlers.onunhandledrejection",
-        )) {
+        // A plugin UI module runs from a random `blob:` URL. Name the plugin
+        // whose module holds the innermost such frame, never the URL.
+        const pluginModule = readPluginModuleOrigin(event.exception?.values);
+        if (pluginModule) event.tags.browser_plugin_module = pluginModule;
+        // A lazy chunk that failed to load normally reloads the page. Record
+        // which recovery step gave up, so a report shows why it still surfaced.
+        const chunkReload = readChunkLoadRecoveryOutcome(hint.originalException);
+        if (chunkReload) event.tags.browser_chunk_reload = chunkReload;
+        const priorChunkReload = readChunkLoadRecoveryPriorOutcome(hint.originalException);
+        if (priorChunkReload) event.tags.browser_chunk_reload_prior = priorChunkReload;
+        if (isGlobalOnError(event)) {
+          event.tags.browser_thrown_kind = classifyThrownValue(hint.originalException);
+        }
+        if (isUnhandledRejection) {
           // The SDK supplies the rejected value directly. Classify without
           // reading object properties, coercing strings, or copying its value.
           const kind = classifyRejectionReason(hint.originalException);
           event.tags.browser_rejection_kind = kind;
+          if (kind === "object") {
+            // A stackless network error carries no caller. Record who started
+            // the request, as an enum, and whether another script wraps fetch.
+            event.tags.browser_fetch_initiator = readFetchInitiator(hint.originalException);
+            const wrapper = readFetchWrapperState();
+            if (wrapper) event.tags.browser_fetch_wrapper = wrapper;
+          }
           // Whether the browser or a script dispatched the event, and which
           // promise implementation carried it. Without a stack these are the
           // remaining attribution facts for an `undefined` rejection.

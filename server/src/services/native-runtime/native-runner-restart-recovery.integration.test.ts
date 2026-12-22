@@ -62,6 +62,7 @@ import { materializeAsset } from "./runtime-context.js";
 import { createRunnerTestTlsTunnel, dockerCommandRunner } from "../../__tests__/helpers/docker-command-runner.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
 import { waitForPendingRunFailureReports } from "../run-failure-report.js";
+import { nativeSha256 } from "./canonical.js";
 import {
   closeIdleWarmNativeSessionsForRestart,
   detachNativeSessionsForRestart,
@@ -3211,12 +3212,121 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
     ["a turn event was committed", { mutate: core => openSession(core, ["session.started", "turn.started"]) }, null],
     ["an acknowledged event is missing", { mutate: core => { openSession(core); core.store.state.ackedSourceSeq = 4; } }, null],
     ["a provider turn event was projected", { mutate: core => openSession(core) }, { eventType: "turn.started" }],
+    ["a turn event follows a startup provider notice", { mutate: core => openSession(core, ["session.started", "provider.notice.recorded", "turn.started"]) }, null],
+    ["a turn-scoped provider notice was committed", { mutate: core => {
+      openSession(core, ["session.started", "provider.notice.recorded"]);
+      const notice = core.store.state.committedEvents.at(-1)! as unknown as {
+        envelope: { payload: { payload: Record<string, unknown> } };
+      };
+      notice.envelope.payload.payload = {
+        schema: "paperclip.provider.notice.v1",
+        noticeId: "notice-turn-1",
+        severity: "info",
+        category: "acpx_provider_update",
+        scope: "turn",
+        recoverable: true,
+        userActionable: false,
+        summary: "Turn-scoped provider update",
+      };
+    } }, null],
   ])("keeps a drained remote session held when %s", async (label, options, projected) => {
     const fixture = await seedClaimedRemoteBootstrap(`OPENED-${label.replace(/\W+/g, "-")}`, options);
     if (projected) await fixture.db.insert(heartbeatRunEvents).values({ companyId, runId: fixture.runId, agentId, seq: 902,
       stream: "system", level: "info", ...projected });
     expect(await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
       restartKind: "hard", runIds: [fixture.runId] })).toEqual([expect.objectContaining({ kind: "blocked", runId: fixture.runId })]);
+  });
+
+  it("restarts a drained remote session whose startup emitted pre-turn provider notices before any turn", async () => {
+    const fixture = await seedClaimedRemoteBootstrap("SESSION-OPENED-STARTUP-NOTICE", {
+      mutate: (core) => {
+        openSession(core, [
+          "session.started",
+          "session.capabilities.updated",
+          "session.goal.snapshot",
+          "provider.notice.recorded",
+          "auth.credentials.updated",
+        ]);
+        const notice = core.store.state.committedEvents[3]! as unknown as {
+          envelope: { payload: { payload: Record<string, unknown> } };
+        };
+        notice.envelope.payload.payload = {
+          schema: "paperclip.provider.notice.v1",
+          noticeId: "codex-rate-limits-1",
+          severity: "info",
+          category: "codex_rate_limits",
+          scope: "account",
+          recoverable: true,
+          userActionable: false,
+          summary: "Account rate limit snapshot",
+        };
+        core.queueCommand("session.goal.get", {});
+        const goal = core.store.state.commands.at(-1)!;
+        goal.status = "completed";
+        goal.result = { goal: null } as never;
+      },
+    });
+    const [seeded] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    const { nativeWorkspaceSync: _legacyRemote, ...restProfile } = seeded.runnerProfileJson as Record<string, unknown>;
+    await fixture.db.update(heartbeatRuns).set({
+      runnerProfileJson: {
+        ...restProfile,
+        remoteWorkspace: {
+          schema: "paperclip.remote-workspace-run.v1",
+          workspaceId: randomUUID(),
+          leaseId: randomUUID(),
+          providerLeaseId: `lease-${fixture.runId}`,
+          remoteCwd: "/home/daytona/workspace",
+          epoch: 1,
+          state: "prepared",
+          snapshotId: null,
+        },
+      },
+    }).where(eq(heartbeatRuns.id, fixture.runId));
+    await fixture.db.update(nativeRunFinalizations).set({
+      recoveryState: "awaiting_runner_reattach",
+      recoveryHistory: [{
+        at: new Date(Date.now() - 10_000).toISOString(),
+        restartKind: "graceful",
+        disposition: "restart_suspended",
+        reason: "graceful_shutdown_detached_controller",
+        controllerBootId: randomUUID(),
+        controllerGeneration: 1,
+        providerAttempt: 1,
+      }],
+    }).where(eq(nativeRunFinalizations.runId, fixture.runId));
+
+    expect(await claimNativeRestartRecoveries({
+      db: fixture.db,
+      controller: successor,
+      restartKind: "hard",
+      runIds: [fixture.runId],
+    })).toEqual([expect.objectContaining({
+      kind: "bootstrap_incomplete",
+      runId: fixture.runId,
+      controllerGeneration: 2,
+    })]);
+    const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, fixture.runId));
+    expect(coordinator.recoveryHistory.at(-1)).toMatchObject({
+      disposition: "bootstrap_incomplete",
+      reason: "remote_session_opened_without_turn",
+    });
+
+    const executor = await seedClaimedRemoteBootstrap("SESSION-OPENED-STARTUP-NOTICE-EXECUTOR", {
+      mutate: (core) => openSession(core, ["session.started", "provider.notice.recorded", "auth.credentials.updated"]),
+    });
+    const root = resolve(runtimeRoot, `notice-${executor.runId}`);
+    try {
+      expect(await restoreNativeRunnerCheckpoint(
+        executor.db,
+        { companyId, issueId: executor.issueId, runId: executor.runId },
+        root,
+      )).not.toBeNull();
+      expect(runnerdStateProvesNoRemoteProviderTurn(root)).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   // RC-29b: a restart while the executor was still preparing a claimed Daytona
@@ -3344,13 +3454,14 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
   // provider session ID, but it records no cursor, turn, result or request.
   // That carried session is not this run's provider work.
   async function reboundFollowUpCheckpoint(fixture: Awaited<ReturnType<typeof seedRun>>, extra: Record<string, unknown> = {},
-    predecessor = true) {
+    predecessor: boolean | Partial<typeof heartbeatRuns.$inferInsert> = true) {
     const [seeded] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
     // The settled previous turn of the same session saved the provider session.
     if (predecessor) await fixture.db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", runtimeMode: "native",
       nativeIssueId: fixture.issueId, nativeSessionId: seeded.nativeSessionId, runnerInstanceId: seeded.runnerInstanceId,
       createdAt: new Date(seeded.createdAt.getTime() - 120_000), finishedAt: new Date(seeded.createdAt.getTime() - 10_000),
-      contextSnapshot: { issueId: fixture.issueId }, runnerProfileJson: { sessionCheckpoint: { providerSessionId: "inherited-thread" } } });
+      contextSnapshot: { issueId: fixture.issueId }, runnerProfileJson: { sessionCheckpoint: { providerSessionId: "inherited-thread" } },
+      ...(predecessor === true ? {} : predecessor) });
     await fixture.db.update(heartbeatRuns).set({ sessionIdBefore: "inherited-thread", runnerProfileJson: {
       ...seeded.runnerProfileJson, sessionCheckpoint: {
         driverKind: "codex_app_server", backendKind: "runner", sessionId: "inherited-thread", cursor: null,
@@ -3462,6 +3573,67 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
     expect(coordinator.recoveryHistory.at(-1)).toMatchObject({ reason: "remote_execution_never_claimed" });
   });
 
+  // A hard restart reached a continued-session follow-up on a new Daytona
+  // sandbox before any executor claimed it. Admission had
+  // already rebound the previous turn's checkpoint and recorded that provider
+  // session as sessionIdBefore. Reattaching found no runner state in the new
+  // sandbox (remote_reattach_root_missing), and the failed run then became the
+  // next follow-up's metadata_format source.
+  it.each([
+    { label: "restarts", mode: "rebound" },
+    { label: "keeps the reattach decision when no settled earlier run saved the provider session in", mode: "no_predecessor" },
+    { label: "keeps the reattach decision for a carried active turn in", mode: "active_turn" },
+    { label: "keeps the reattach decision for a projected provider event in", mode: "provider_event" },
+    { label: "keeps the reattach decision when sessionIdBefore differs from the checkpoint in", mode: "other_session" },
+    { label: "restarts after a graceful drain", mode: "replaced_session" },
+    { label: "keeps the reattach decision when only an unrelated earlier run started from sessionIdBefore in", mode: "unrelated_before" },
+  ] as const)("$label an unclaimed continued-session follow-up", async ({ mode }) => {
+    const fixture = await seedUnlaunchedRemoteClaim(`UNCLAIMED-CONTINUED-${mode}`);
+    const processStartedAt = new Date(Date.now() - 120_000);
+    const inheritedProcess = { processPid: 1505, processGroupId: null, processStartedAt, processHostHash: "remote" };
+    await reboundFollowUpCheckpoint(fixture, mode === "active_turn" ? { activeTurnId: "turn-in-flight" } : {},
+      mode === "replaced_session" ? { sessionIdBefore: "earlier-thread", sessionIdAfter: "inherited-thread", ...inheritedProcess }
+        : mode !== "no_predecessor");
+    if (mode === "other_session") await fixture.db.update(heartbeatRuns).set({ sessionIdBefore: "other-thread" })
+      .where(eq(heartbeatRuns.id, fixture.runId));
+    if (mode === "replaced_session" || mode === "unrelated_before") await fixture.db.update(heartbeatRuns)
+      .set({ sessionIdBefore: "earlier-thread", ...(mode === "replaced_session" ? inheritedProcess : {}) })
+      .where(eq(heartbeatRuns.id, fixture.runId));
+    if (mode === "unrelated_before") {
+      const [current] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+      await fixture.db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", runtimeMode: "native",
+        nativeIssueId: fixture.issueId, nativeSessionId: current.nativeSessionId, runnerInstanceId: current.runnerInstanceId,
+        createdAt: new Date(current.createdAt.getTime() - 300_000), finishedAt: new Date(current.createdAt.getTime() - 200_000),
+        sessionIdBefore: "earlier-thread", sessionIdAfter: "earlier-thread", contextSnapshot: { issueId: fixture.issueId },
+        runnerProfileJson: { sessionCheckpoint: { providerSessionId: "earlier-thread" } } });
+    }
+    const drainedAt = new Date(Date.now() - 60_000);
+    await fixture.db.update(nativeRunFinalizations).set({ attempt: 0, controllerGeneration: 0, controllerBootId: null,
+      controllerPid: null, controllerProcessStartedAt: null, leaseOwner: null,
+      ...(mode === "replaced_session" ? { leaseExpiresAt: drainedAt, recoveryState: "awaiting_runner_reattach",
+        recoveryHistory: [{ at: drainedAt.toISOString(), restartKind: "graceful", disposition: "restart_suspended",
+          reason: "SIGTERM", processPid: 1505, processStartedAt: processStartedAt.toISOString() }] }
+        : { leaseExpiresAt: null }) })
+      .where(eq(nativeRunFinalizations.runId, fixture.runId));
+    if (mode === "provider_event") await fixture.db.insert(heartbeatRunEvents).values({ companyId, runId: fixture.runId,
+      agentId, seq: 901, stream: "system", level: "info", eventType: "session.started" });
+    const [claim] = await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
+      restartKind: "hard", runIds: [fixture.runId] });
+    const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, fixture.runId));
+    if (mode !== "rebound" && mode !== "replaced_session") {
+      // Excluded shapes must reach the pre-existing reattach decision, not a
+      // recovery error that would also avoid bootstrap_incomplete.
+      expect(claim).toMatchObject({ kind: "reattach_remote_runner", runId: fixture.runId, providerAttempt: 0,
+        controllerGeneration: 1 });
+      expect(coordinator.recoveryHistory.at(-1)).toMatchObject({ reason: "remote_runner_requires_sandbox_verification",
+        disposition: "reattach_remote_runner" });
+      return;
+    }
+    expect(claim).toMatchObject({ kind: "bootstrap_incomplete", runId: fixture.runId, providerAttempt: 0, controllerGeneration: 1 });
+    expect(coordinator.recoveryHistory.at(-1)).toMatchObject({ reason: "remote_execution_never_claimed" });
+  });
+
   it.each([
     { label: "bootstraps a follow-up carrying its predecessor's Runner identity", mode: "inherited", restarts: true },
     { label: "bootstraps a follow-up that requested its warm Runner on its predecessor's identity", mode: "inherited_requested", restarts: true },
@@ -3525,6 +3697,171 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
     expect(run).toMatchObject({ status: "running", errorCode: null, finishedAt: null });
     expect(await fixture.db.select().from(issueRecoveryActions)
       .where(eq(issueRecoveryActions.sourceIssueId, fixture.issueId))).toHaveLength(0);
+  });
+
+  it("restarts an unlaunched remote bootstrap a second time before execution claims attempt 1", async () => {
+    const fixture = await seedUnlaunchedRemoteClaim("REPEATED-UNCLAIMED-ATTEMPT-0");
+    const [seeded] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    const { nativeWorkspaceSync: _legacyRemote, ...restProfile } = seeded.runnerProfileJson as Record<string, unknown>;
+    await fixture.db.update(heartbeatRuns).set({
+      runnerProfileJson: {
+        ...restProfile,
+        remoteWorkspace: {
+          schema: "paperclip.remote-workspace-run.v1",
+          workspaceId: randomUUID(),
+          leaseId: randomUUID(),
+          providerLeaseId: `lease-${fixture.runId}`,
+          remoteCwd: "/home/daytona/workspace",
+          epoch: 1,
+          state: "prepared",
+          snapshotId: null,
+        },
+      },
+    }).where(eq(heartbeatRuns.id, fixture.runId));
+    await fixture.db.update(nativeRunFinalizations).set({
+      attempt: 0,
+      controllerGeneration: 0,
+      controllerBootId: null,
+      controllerHostHash: null,
+      controllerPid: null,
+      controllerProcessStartedAt: null,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+      recoveryState: "awaiting_runner_reattach",
+      recoveryHistory: [{
+        at: new Date(Date.now() - 20_000).toISOString(),
+        restartKind: "graceful",
+        disposition: "restart_suspended",
+        reason: "graceful_shutdown_detached_controller",
+        controllerBootId: randomUUID(),
+        controllerGeneration: 0,
+        providerAttempt: 0,
+      }],
+    }).where(eq(nativeRunFinalizations.runId, fixture.runId));
+
+    const firstController: NativeControllerIdentity = {
+      bootId: randomUUID(),
+      pid: 2_000_000_002,
+      processStartedAt: new Date(Date.now() - 10_000),
+    };
+    const firstClaims = await claimNativeRestartRecoveries({
+      db: fixture.db,
+      controller: firstController,
+      restartKind: "hard",
+      runIds: [fixture.runId],
+    });
+    expect(firstClaims).toEqual([expect.objectContaining({
+      kind: "bootstrap_incomplete",
+      runId: fixture.runId,
+      providerAttempt: 0,
+      controllerGeneration: 1,
+    })]);
+
+    // First replacement controller dies before the executor claims attempt 1.
+    await fixture.db.update(nativeRunFinalizations).set({
+      leaseExpiresAt: new Date(Date.now() - 1_000),
+      controllerHostHash: await knownFixtureControllerHostHash(),
+    }).where(eq(nativeRunFinalizations.runId, fixture.runId));
+
+    const secondClaims = await claimNativeRestartRecoveries({
+      db: fixture.db,
+      controller: successor,
+      restartKind: "hard",
+      runIds: [fixture.runId],
+    });
+    expect(secondClaims).toEqual([expect.objectContaining({
+      kind: "bootstrap_incomplete",
+      runId: fixture.runId,
+      providerAttempt: 0,
+      controllerGeneration: 2,
+    })]);
+    const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, fixture.runId));
+    expect(coordinator).toMatchObject({ phase: "observed", attempt: 0, recoveryState: "bootstrap_incomplete", failureCode: null });
+    expect(coordinator.recoveryHistory.at(-1)).toMatchObject({
+      disposition: "bootstrap_incomplete",
+      reason: "remote_runner_never_launched",
+    });
+  });
+
+  it.each([
+    { label: "restarts a settled continued-session follow-up claimed at attempt 0", mode: "settled", expectedKind: "bootstrap_incomplete" },
+    { label: "keeps a continued-session follow-up without a settled predecessor in reattach", mode: "no_predecessor", expectedKind: "reattach_remote_runner" },
+    { label: "restarts a continued-session follow-up claimed at attempt 0 after its provider replaced the session", mode: "replaced_session", expectedKind: "bootstrap_incomplete" },
+    { label: "keeps an attempt-0 follow-up whose sessionIdBefore only an unrelated earlier run started from in reattach", mode: "unrelated_before", expectedKind: "reattach_remote_runner" },
+    { label: "keeps an attempt-0 run held when process_start_requested was recorded", mode: "process_start_requested", expectedKind: "blocked" },
+    { label: "keeps an attempt-0 run held when process_identity_recorded was recorded", mode: "process_identity_recorded", expectedKind: "blocked" },
+    { label: "keeps an attempt-0 run held when turn.started was recorded", mode: "turn_started", expectedKind: "blocked" },
+  ] as const)("$label", async ({ mode, expectedKind }) => {
+    const fixture = await seedUnlaunchedRemoteClaim(`ATTEMPT0-GUARD-${mode}`, { attempt: 0 });
+    if (mode === "settled" || mode === "no_predecessor") {
+      await reboundFollowUpCheckpoint(fixture, {}, mode === "settled");
+    } else if (mode === "replaced_session" || mode === "unrelated_before") {
+      await reboundFollowUpCheckpoint(fixture, {}, mode === "replaced_session"
+        ? { sessionIdBefore: "earlier-thread", sessionIdAfter: "inherited-thread" } : true);
+      await fixture.db.update(heartbeatRuns).set({ sessionIdBefore: "earlier-thread" })
+        .where(eq(heartbeatRuns.id, fixture.runId));
+      if (mode === "unrelated_before") {
+        const [current] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+        await fixture.db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", runtimeMode: "native",
+          nativeIssueId: fixture.issueId, nativeSessionId: current.nativeSessionId, runnerInstanceId: current.runnerInstanceId,
+          createdAt: new Date(current.createdAt.getTime() - 300_000), finishedAt: new Date(current.createdAt.getTime() - 200_000),
+          sessionIdBefore: "earlier-thread", sessionIdAfter: "earlier-thread", contextSnapshot: { issueId: fixture.issueId },
+          runnerProfileJson: { sessionCheckpoint: { providerSessionId: "earlier-thread" } } });
+      }
+    } else {
+      await fixture.db.insert(heartbeatRunEvents).values({
+        companyId,
+        runId: fixture.runId,
+        agentId,
+        seq: 901,
+        stream: "system",
+        level: "info",
+        eventType: mode === "process_start_requested"
+          ? "native.process_start_requested"
+          : mode === "process_identity_recorded"
+            ? "native.process_identity_recorded"
+            : "turn.started",
+      });
+    }
+    const [claim] = await claimNativeRestartRecoveries({
+      db: fixture.db,
+      controller: successor,
+      restartKind: "hard",
+      runIds: [fixture.runId],
+    });
+    expect(claim).toMatchObject({ kind: expectedKind, runId: fixture.runId });
+  });
+
+  it("bounds repeated unlaunched attempt-0 restarts past the generation and no-progress limits", async () => {
+    const fixture = await seedUnlaunchedRemoteClaim("ATTEMPT0-GEN-CAP", { attempt: 0 });
+    await fixture.db.update(nativeRunFinalizations).set({
+      controllerGeneration: NATIVE_PROGRESS_CREDIT_GENERATION_LIMIT,
+      recoveryHistory: Array.from({ length: NATIVE_NO_PROGRESS_RESTART_LIMIT }, (_, index) => ({
+        at: new Date(Date.now() - (NATIVE_NO_PROGRESS_RESTART_LIMIT - index) * 1_000).toISOString(),
+        restartKind: "hard",
+        disposition: "bootstrap_incomplete",
+        reason: "remote_runner_never_launched",
+        controllerGeneration: index + 1,
+        providerAttempt: 0,
+        progressWatermarkSeq: 0,
+        progressAttempt: 1,
+        noProgressRestarts: index + 1,
+        interruptionStartedAt: Date.now() - 10_000,
+      })),
+    }).where(eq(nativeRunFinalizations.runId, fixture.runId));
+
+    const [claim] = await claimNativeRestartRecoveries({
+      db: fixture.db,
+      controller: successor,
+      restartKind: "hard",
+      runIds: [fixture.runId],
+    });
+    expect(claim).toEqual({
+      kind: "blocked",
+      runId: fixture.runId,
+      reason: "execution_recovery_budget_exhausted",
+    });
   });
 
   /** Daytona wave s9301: the relaunched remote runner exited before run.prepare. */
@@ -4491,6 +4828,53 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
     expect(issue).toMatchObject({ assigneeAgentId: agentId, executionRunId: null });
     expect(await fixture.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, fixture.issueId))).toHaveLength(1);
   });
+
+  it.each([
+    { scenario: "usage-limit", category: "quota_exhausted", laterTurn: false, reported: false },
+    { scenario: "rate-limit", category: "rate_limit", laterTurn: false, reported: false },
+    { scenario: "other-failure", category: "unknown", laterTurn: false, reported: true },
+    { scenario: "later-turn", category: "quota_exhausted", laterTurn: true, reported: true },
+  ])("reports a failed checkpoint a restart ended only when its last turn was not a provider usage limit ($scenario)",
+    async ({ scenario, category, laterTurn, reported }) => {
+      // Staging run 3f4a9403: the ACP turn failed on a weekly allowance, and a
+      // deploy restarted the server while the run settled. Normal settlement
+      // keeps that expected failure out of Sentry; restart recovery must too.
+      const fixture = await seedRun(`FAILED-CHECKPOINT-LIMIT-${scenario}`);
+      await fixture.db.update(heartbeatRuns).set({ runnerProfileJson: { sessionCheckpoint: {
+        terminal: { runTerminalState: "failed", turnTerminalState: "failed" },
+        providerSessionId: "limited-provider-session",
+      } } }).where(eq(heartbeatRuns.id, fixture.runId));
+      await fixture.db.update(nativeRunFinalizations).set({ attempt: 1 }).where(eq(nativeRunFinalizations.runId, fixture.runId));
+      const runnerEvent = (sourceSeq: number, eventType: string, turnId: string, payload: Record<string, unknown>) => ({
+        schema: "paperclip.prp.event.v1", runId: fixture.runId, normalizedSessionId: fixture.native.normalizedSessionId,
+        turnId, sourceInstanceId: fixture.native.runnerInstanceId,
+        sourceEventId: `${fixture.native.runnerInstanceId}:${fixture.runId}:${sourceSeq}`, sourceSeq,
+        sourceKind: "runner", eventType, schemaVersion: 1, priority: 1, emittedAt: new Date().toISOString(), payload,
+      });
+      const events = [runnerEvent(12, "turn.failed", "limited-turn", { status: "failed", error: {
+        code: "RUNTIME", message: "ACP agent reported a terminal limit failure.",
+        providerFailure: { schema: "paperclip.provider-failure.v1", phase: "turn", provider: "anthropic", category,
+          retryability: "requires_action", message: "ACP agent reported a terminal limit failure." },
+      } })];
+      if (laterTurn) events.push(runnerEvent(13, "turn.started", "later-turn", { status: "inProgress" }));
+      for (const [index, event] of events.entries()) {
+        await fixture.db.insert(heartbeatRunEvents).values({ companyId, runId: fixture.runId, agentId, seq: 900 + index,
+          stream: "system", level: "info", eventType: event.eventType, payload: { prpEvent: event },
+          sourceInstanceId: event.sourceInstanceId, sourceEventId: event.sourceEventId, sourceSeq: event.sourceSeq,
+          sourcePayloadSha256: nativeSha256(event) });
+      }
+      const captureCallsBefore = mockCaptureRunFailure.mock.calls.length;
+
+      expect(await claimNativeRestartRecoveries({
+        db: fixture.db, controller: successor, restartKind: "hard", runIds: [fixture.runId],
+      })).toEqual([{ kind: "blocked", runId: fixture.runId, reason: "provider_checkpoint_permanently_failed" }]);
+      await waitForPendingRunFailureReports();
+
+      const [run] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+      expect(run).toMatchObject({ status: "failed", errorCode: "native_restart_recovery_blocked",
+        error: "provider_checkpoint_permanently_failed" });
+      expect(mockCaptureRunFailure.mock.calls.slice(captureCallsBefore)).toHaveLength(reported ? 1 : 0);
+    });
 
   it("reports one event when it blocks a failed run that was an unreported pending retry", async () => {
     const fixture = await seedRun("PENDING-RETRY-BLOCKED");

@@ -1,4 +1,6 @@
 import type { WorkspaceCheckpointMetrics } from "./workspace-checkpoint.js";
+import { assertHostProcessAllowed } from "./host-process-policy.js";
+import { ownRemoteCommandEnvironment, remoteSetupEnvironment } from "./remote-command-environment.js";
 import fs from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -79,6 +81,7 @@ import { createSshCommandManagedRuntimeRunner, parseSshRemoteExecutionSpec, runS
 import {
   ensureAbsoluteDirectory,
   ensureCommandResolvable,
+  ensurePathInEnv,
   resolveCommandForLogs,
   runChildProcess,
   type RunProcessResult,
@@ -144,6 +147,13 @@ export interface AdapterSshExecutionTarget extends AdapterExecutionTargetWorkspa
   transport: "ssh";
   environmentId?: string | null;
   leaseId?: string | null;
+  sshLeaseBinding?: {
+    readonly providerLeaseId: string;
+    readonly host: string;
+    readonly port: number;
+    readonly username: string;
+    readonly remoteWorkspacePath: string;
+  };
   remoteCwd: string;
   spec: SshRemoteExecutionSpec;
 }
@@ -727,10 +737,29 @@ function adapterExecutionTargetShellCommand(target: AdapterCommandCapableExecuti
   return target.transport === "ssh" ? "sh" : preferredSandboxShell(target);
 }
 
+// An SSH command opens a new connection (ConnectTimeout=10, possibly through a
+// Tailscale proxy) and sources the host's login profiles before it runs. Small
+// GitHub preparation commands need that setup time plus their own work; a
+// sandbox runner keeps its existing budget. Launcher staging still runs as a
+// bridge control command, which caps every such command at 30 seconds.
+const SSH_GITHUB_PREPARATION_TIMEOUT_MS = 60_000;
+
+function githubPreparationTimeoutMs(target: AdapterCommandCapableExecutionTarget, sandboxTimeoutMs: number): number {
+  return target.transport === "ssh" ? SSH_GITHUB_PREPARATION_TIMEOUT_MS : sandboxTimeoutMs;
+}
+
 function adapterExecutionTargetTimeoutMs(
   target: AdapterCommandCapableExecutionTarget,
 ): number | null | undefined {
   return target.transport === "sandbox" ? target.timeoutMs : undefined;
+}
+
+export async function adapterExecutionTargetSetupEnv<Local extends NodeJS.ProcessEnv>(
+  target: AdapterExecutionTarget | null | undefined,
+  ownEnv: Record<string, string>,
+  localEnv: Local,
+): Promise<Record<string, string> | Local> {
+  return target?.kind === "remote" ? await remoteSetupEnvironment(ownEnv) : localEnv;
 }
 
 export async function ensureAdapterExecutionTargetCommandResolvable(
@@ -752,9 +781,13 @@ export async function ensureAdapterExecutionTargetCommandResolvable(
     );
     return;
   }
-  await ensureCommandResolvable(command, cwd, env, {
-    remoteExecution: adapterExecutionTargetToRemoteSpec(target),
-  });
+  const remoteExecution = adapterExecutionTargetToRemoteSpec(target);
+  await ensureCommandResolvable(command, cwd, remoteExecution ? sshClientLookupEnv() : env, { remoteExecution });
+}
+
+function sshClientLookupEnv(): NodeJS.ProcessEnv {
+  const { PATH, Path, PATHEXT } = ensurePathInEnv(process.env);
+  return { PATH: PATH || Path, ...(PATHEXT ? { PATHEXT } : {}) };
 }
 
 function executionTargetCheckUnavailable(message: string, cause?: unknown): Error {
@@ -1341,6 +1374,7 @@ export async function ensureAdapterExecutionTargetDirectory(
   const createIfMissing = options.createIfMissing ?? false;
 
   if (!target || target.kind === "local") {
+    await assertHostProcessAllowed();
     const { ensureAbsoluteDirectory } = await import("./server-utils.js");
     await ensureAbsoluteDirectory(cwd, { createIfMissing });
     return;
@@ -1548,6 +1582,7 @@ export async function prepareAdapterExecutionTargetRuntime(input: {
   // forwarded down to the transport so the sandbox/SSH children can attach byte
   // counters without further changes here.
   onProgress?: RuntimeProgressSink;
+  onNotice?: RuntimeProgressSink;
   onRuntimeProgress?: RuntimeStatusSink;
   // Optional host span runner for the workspace tarball build. Only the confined
   // sandbox lane uses it: it forwards the runner to prepareCommandManagedRuntime
@@ -1643,6 +1678,7 @@ export async function prepareAdapterExecutionTargetRuntime(input: {
     installCommand: input.installCommand,
     detectCommand: input.detectCommand,
     onProgress: input.onProgress,
+    onNotice: input.onNotice,
     onRuntimeProgress: input.onRuntimeProgress,
     runtimeSpan: input.runtimeSpan,
     workspaceRestoreRetryDelaysMs: input.workspaceRestoreRetryDelaysMs,
@@ -1688,7 +1724,7 @@ export async function cleanupGitHubOperationLaunchers(input: GitHubLauncherLocat
   if (input.target?.kind === "remote") {
     const result = await adapterExecutionTargetCommandRunner(input.target).execute({
       command: "sh", args: ["-c", `rm -rf -- ${shellQuote(directory)}`],
-      cwd: input.target.remoteCwd, timeoutMs: 5_000,
+      cwd: input.target.remoteCwd, timeoutMs: githubPreparationTimeoutMs(input.target, 5_000),
     });
     if (result.exitCode !== 0) throw new Error("Could not clean managed GitHub launchers");
   } else {
@@ -1704,6 +1740,10 @@ async function githubOperationLauncherBasePath(
   const configuredPath = sanitizeRemoteExecutionEnv(env).PATH;
   if (configuredPath !== undefined) return configuredPath;
 
+  const remotePathCacheKey = sandboxRemotePathCacheKey(target);
+  const cachedRemotePath = readCachedSandboxRemotePath(remotePathCacheKey);
+  if (cachedRemotePath !== null) return cachedRemotePath;
+
   // The provider owns login/profile setup. Query its effective PATH before
   // staging BASH_ENV, rather than substituting the controller's toolchain or
   // a minimal PATH that hides legacy NVM/user-local agent installations.
@@ -1711,14 +1751,67 @@ async function githubOperationLauncherBasePath(
     command: "sh",
     args: ["-c", "printf '\\000%s\\000' \"$PATH\""],
     cwd: target.remoteCwd,
-    timeoutMs: 15_000,
+    timeoutMs: githubPreparationTimeoutMs(target, 15_000),
   });
   // Frame the value so login banners cannot become executable search paths.
   const remotePath = result.stdout.match(/\0([^\0]+)\0/)?.[1];
   if (result.timedOut || result.exitCode !== 0 || !remotePath) {
     throw new Error("Could not resolve remote PATH for managed GitHub launchers");
   }
+  writeCachedSandboxRemotePath(remotePathCacheKey, remotePath);
   return remotePath;
+}
+
+export const EXECUTION_TARGET_GIT_CONTEXT_UNAVAILABLE_CODE = "execution_target_git_context_unavailable";
+
+function gitContextUnavailable(reason: string): Error {
+  return Object.assign(new Error(`Could not read execution-target Git context: ${reason}`),
+    { code: EXECUTION_TARGET_GIT_CONTEXT_UNAVAILABLE_CODE });
+}
+
+function gitContextProbeFailureReason(result: Pick<RunProcessResult, "exitCode" | "signal" | "timedOut">): string {
+  if (result.timedOut) return "the probe timed out";
+  if (typeof result.signal === "string" && /^SIG[A-Z0-9]{1,12}$/.test(result.signal)) return `the probe was stopped by ${result.signal}`;
+  if (Number.isSafeInteger(result.exitCode)) return `the probe exited with code ${result.exitCode}`;
+  return "the probe reported no exit status";
+}
+
+const SANDBOX_GITHUB_ENV_CACHE_TTL_MS = 5 * 60_000;
+const MAX_CACHED_SANDBOX_GITHUB_ENVS = 256;
+const sandboxGitHubEnvCache = new Map<string, { discovered: Record<string, string>; cachedAtMs: number }>();
+const sandboxRemotePathCache = new Map<string, { remotePath: string; cachedAtMs: number }>();
+
+function sandboxRemotePathCacheKey(target: AdapterCommandCapableExecutionTarget | null): string | null {
+  if (!target || target.transport !== "sandbox" || target.runnerTask) return null;
+  const sandboxInstanceId = target.sandboxLeaseAcquisition?.providerLeaseId || target.leaseId || null;
+  if (!sandboxInstanceId) return null;
+  return `sandbox:${target.environmentId ?? ""}:${sandboxInstanceId}:${target.remoteCwd}`;
+}
+
+function readCachedSandboxRemotePath(key: string | null): string | null {
+  if (!key) return null;
+  const cached = sandboxRemotePathCache.get(key);
+  if (!cached) return null;
+  if (Date.now() - cached.cachedAtMs >= SANDBOX_GITHUB_ENV_CACHE_TTL_MS) {
+    sandboxRemotePathCache.delete(key);
+    return null;
+  }
+  sandboxRemotePathCache.delete(key);
+  sandboxRemotePathCache.set(key, cached);
+  return cached.remotePath;
+}
+
+function writeCachedSandboxRemotePath(key: string | null, remotePath: string): void {
+  if (!key || !remotePath) return;
+  while (sandboxRemotePathCache.size >= MAX_CACHED_SANDBOX_GITHUB_ENVS) {
+    sandboxRemotePathCache.delete(sandboxRemotePathCache.keys().next().value!);
+  }
+  sandboxRemotePathCache.set(key, { remotePath, cachedAtMs: Date.now() });
+}
+
+export function clearSandboxGitHubExecutionEnvironmentCacheForTests(): void {
+  sandboxGitHubEnvCache.clear();
+  sandboxRemotePathCache.clear();
 }
 
 /** Read only execution-target Git context; never import the controller's credentials into SSH. */
@@ -1753,14 +1846,29 @@ process.stdout.write("\0" + JSON.stringify(env) + "\0");
   const args = ["-e", script, input.hostCredentials ? "host" : "managed"];
   const remote = input.target?.kind === "remote" ? input.target : null;
   let discovered: Record<string, string>;
+  const sandboxInstanceId =
+    remote?.transport === "sandbox" && !remote.runnerTask
+      ? remote.sandboxLeaseAcquisition?.providerLeaseId || remote.leaseId || null
+      : null;
+  const sandboxCacheKey =
+    remote?.transport === "sandbox" && sandboxInstanceId && !input.hostCredentials
+      ? `sandbox:${remote.environmentId ?? ""}:${sandboxInstanceId}:${remote.remoteCwd}`
+      : null;
+  const cachedSandbox = sandboxCacheKey ? sandboxGitHubEnvCache.get(sandboxCacheKey) : undefined;
   if (remote?.transport === "sandbox" && remote.runnerTask) {
     if (input.hostCredentials) throw new Error("Task-only Runner environments cannot import host GitHub credentials");
     discovered = {};
+  } else if (sandboxCacheKey && cachedSandbox && Date.now() - cachedSandbox.cachedAtMs < SANDBOX_GITHUB_ENV_CACHE_TTL_MS) {
+    sandboxGitHubEnvCache.delete(sandboxCacheKey);
+    sandboxGitHubEnvCache.set(sandboxCacheKey, cachedSandbox);
+    discovered = { ...cachedSandbox.discovered };
   } else if (remote) {
+    if (sandboxCacheKey && cachedSandbox) sandboxGitHubEnvCache.delete(sandboxCacheKey);
     // A legacy SSH host may run a standalone agent binary without Node. Use
     // only the shell and Git, and emit bounded, NUL-framed environment records.
     const probe = String.raw`
 printf '\0PAPERCLIP_GIT_CONTEXT_V1\0'
+[ -z "${"$"}{PATH-}" ] || printf 'PAPERCLIP_INTERNAL_REMOTE_PATH\0%s\0' "$PATH"
 if [ "$1" = host ]; then
   for key in GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN PAPERCLIP_GIT_TOKEN GH_CONFIG_DIR GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_CONFIG_COUNT GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_ASKPASS SSH_ASKPASS SSH_AUTH_SOCK GIT_SSH_COMMAND GIT_SSH; do
     eval 'value=${"$"}{'"$key"'-}'
@@ -1805,28 +1913,39 @@ printf '\0PAPERCLIP_GIT_CONTEXT_END\0'
       command: "sh", args: ["-c", probe, "paperclip-git-context", input.hostCredentials ? "host" : "managed"],
       // The caller's cwd belongs to the controller. Copied sandbox/SSH
       // workspaces can live at a different path on the execution target.
-      cwd: remote.remoteCwd, timeoutMs: 15_000,
+      cwd: remote.remoteCwd, timeoutMs: githubPreparationTimeoutMs(remote, 15_000),
     });
-    if (result.exitCode !== 0) throw new Error("Could not read execution-target Git context");
+    if (result.exitCode !== 0) throw gitContextUnavailable(gitContextProbeFailureReason(result));
     const payload = result.stdout.split("\0PAPERCLIP_GIT_CONTEXT_V1\0")[1]?.split("\0PAPERCLIP_GIT_CONTEXT_END\0")[0];
-    if (payload === undefined) throw new Error("Could not read execution-target Git context");
+    if (payload === undefined) throw gitContextUnavailable("the probe output was incomplete");
     discovered = {};
     const records = payload.split("\0");
     const roots: string[] = [];
     const networkRoots: string[] = [];
+    let probedRemotePath: string | null = null;
     for (let index = 0; index + 1 < records.length; index += 2) {
       const key = records[index]!;
       const value = records[index + 1]!;
-      if (key === "PAPERCLIP_GIT_METADATA_ROOT") roots.push(value);
+      if (key === "PAPERCLIP_INTERNAL_REMOTE_PATH") probedRemotePath = value;
+      else if (key === "PAPERCLIP_GIT_METADATA_ROOT") roots.push(value);
       else if (key === "PAPERCLIP_RUNNER_NETWORK_ROOT") networkRoots.push(value);
       else discovered[key] = value;
     }
+    if (probedRemotePath) {
+      writeCachedSandboxRemotePath(sandboxRemotePathCacheKey(remote), probedRemotePath);
+    }
     discovered.PAPERCLIP_GIT_METADATA_ROOTS = JSON.stringify([...new Set(roots)]);
     discovered.PAPERCLIP_RUNNER_NETWORK_ROOTS = JSON.stringify([...new Set(networkRoots)]);
+    if (sandboxCacheKey) {
+      while (sandboxGitHubEnvCache.size >= MAX_CACHED_SANDBOX_GITHUB_ENVS) {
+        sandboxGitHubEnvCache.delete(sandboxGitHubEnvCache.keys().next().value!);
+      }
+      sandboxGitHubEnvCache.set(sandboxCacheKey, { discovered: { ...discovered }, cachedAtMs: Date.now() });
+    }
   } else {
     const result = await promisify(execFile)(process.execPath, args, { cwd: input.cwd, timeout: 15_000, maxBuffer: 1024 * 1024 });
     try { discovered = JSON.parse(result.stdout.split("\0")[1] ?? ""); }
-    catch { throw new Error("Could not read execution-target Git context"); }
+    catch { throw gitContextUnavailable("the probe output was not valid"); }
   }
   // Controller-derived roots and mode must not be replaced by agent bindings.
   return { ...discovered, ...input.env,
@@ -1842,6 +1961,7 @@ printf '\0PAPERCLIP_GIT_CONTEXT_END\0'
 export async function prepareGitHubOperationLaunchers(input: {
   runId: string; target: AdapterExecutionTarget | null | undefined; cwd: string; env: Record<string, string>;
   broker?: { url: string; token: string };
+  anonymous?: boolean;
 }): Promise<Record<string, string>> {
   const remote = input.target?.kind === "remote" ? input.target : null;
   const directory = githubOperationLauncherDirectory(input);
@@ -1861,7 +1981,7 @@ export async function prepareGitHubOperationLaunchers(input: {
     // Remote launchers live beneath the checkout. Pin their own package scope
     // so an enclosing project's "type": "module" cannot reinterpret require().
     ["package.json", '{"type":"commonjs"}\n'],
-    ...["git", "gh"].map((name) => [name, githubLauncherSource({ brokerFile: input.broker !== undefined })] as const),
+    ...["git", "gh"].map((name) => [name, githubLauncherSource({ brokerFile: input.broker !== undefined, anonymous: input.anonymous })] as const),
     ...[".zshenv", ".zprofile", ".zshrc", ".bash_profile", ".bashrc", ".profile"].map((name) => [name, profile] as const),
     ...(input.broker ? [["broker.json", `${JSON.stringify({ url: input.broker.url, token: input.broker.token })}\n`] as const] : []),
   ]);
@@ -1877,7 +1997,7 @@ export async function prepareGitHubOperationLaunchers(input: {
         private: program === "broker.json",
       })),
       ensureDirectories: [configDirectory], action: "stage GitHub operation launchers",
-      timeoutMs: 15_000, shellCommand: adapterExecutionTargetShellCommand(remote),
+      timeoutMs: githubPreparationTimeoutMs(remote, 15_000), shellCommand: adapterExecutionTargetShellCommand(remote),
     });
   } else {
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
@@ -2185,7 +2305,7 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
     // adapter/runtime inputs and registered contributions. Compare against an
     // empty inherited baseline so an explicit identity value (notably PATH)
     // is not reclassified as ambient merely because it equals the host value.
-    env: sanitizeRemoteExecutionEnv(launchEnv, {}),
+    env: sanitizeRemoteExecutionEnv(ownRemoteCommandEnvironment(launchEnv, "agent launch"), {}),
   }), "utf8").toString("base64");
   // Base64 plus JSON escaping can push an otherwise valid child environment
   // past Linux's per-argument/per-variable exec limit. Keep small launches on

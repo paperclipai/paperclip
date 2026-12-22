@@ -1,68 +1,282 @@
 // @vitest-environment jsdom
-import { useEffect, useState } from "react";
-import { createRoot, type Root } from "react-dom/client";
-import { flushSync } from "react-dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { act, useEffect } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NavigationType, UNSAFE_LocationContext } from "react-router-dom";
+import { markAgentChatPainted, resetAgentChatPaintedForTest } from "@/hooks/useChatInitialLoadSettled";
 import { PluginAppShellOverlays } from "./PluginAppShellOverlays";
 
-const state = vi.hoisted(() => ({ userId: "alice" as string | null, settled: true, company: "first", onboarding: false, dismissed: false, pathname: "/ACME/issues", context: {} as Record<string, unknown>, failed: false, mounts: 0, disposals: 0 }));
-vi.mock("@/api/companies-query", () => ({ useAccountIdentity: () => ({ userId: state.userId, settled: state.settled }) }));
-vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: state.company, selectedCompany: { issuePrefix: "ACME" }, loading: false }) }));
-vi.mock("@/context/DialogContext", () => ({ useDialogState: () => ({ onboardingOpen: state.onboarding, onboardingRouteDismissed: state.dismissed }) }));
-vi.mock("@/lib/router", () => ({ useLocation: () => ({ pathname: state.pathname }) }));
+const accountState = vi.hoisted(() => ({
+  userId: "user-1" as string | null,
+  settled: true,
+}));
+
+const companyState = vi.hoisted(() => ({
+  selectedCompanyId: "company-1" as string | null,
+  selectedCompany: { issuePrefix: "PAP" } as { issuePrefix: string } | null,
+  loading: false,
+}));
+
+const dialogState = vi.hoisted(() => ({
+  onboardingOpen: false,
+  onboardingRouteDismissed: false,
+}));
+
+const locationState = vi.hoisted(() => ({
+  pathname: "/PAP/dashboard",
+}));
+
+const slotsState = vi.hoisted(() => ({
+  slots: [] as Array<{
+    pluginId: string;
+    pluginKey: string;
+    pluginDisplayName: string;
+    pluginVersion: string;
+    type: "appShellOverlay";
+    id: string;
+    displayName: string;
+    exportName: string;
+    mountScope?: "shell" | "session";
+  }>,
+  errorMessage: null as string | null,
+}));
+
+const mountCounts = vi.hoisted(() => ({
+  mounts: new Map<string, number>(),
+  unmounts: new Map<string, number>(),
+}));
+
+vi.mock("@/api/companies-query", () => ({
+  useAccountIdentity: () => accountState,
+}));
+
+vi.mock("@/context/CompanyContext", () => ({
+  useCompany: () => companyState,
+}));
+
+vi.mock("@/context/DialogContext", () => ({
+  useDialogState: () => dialogState,
+}));
+
+vi.mock("@/lib/router", () => ({
+  useLocation: () => locationState,
+}));
+
 vi.mock("@/plugins/slots", () => ({
-  usePluginSlots: () => ({ errorMessage: state.failed ? "unavailable" : null, slots: [{ pluginId: "fixture", pluginVersion: "1.0.0", id: "overlay" }] }),
-  PluginSlotMount: ({ context }: { context: Record<string, unknown> }) => {
-    state.context = context;
-    const [draft, setDraft] = useState("");
-    useEffect(() => { state.mounts++; return () => { state.disposals++; }; }, []);
-    return <button onClick={() => setDraft("private draft")}>{draft || "empty"}</button>;
+  usePluginSlots: () => ({
+    slots: slotsState.slots,
+    errorMessage: slotsState.errorMessage,
+  }),
+  PluginSlotMount: ({ slot }: { slot: { id: string } }) => {
+    useEffect(() => {
+      mountCounts.mounts.set(slot.id, (mountCounts.mounts.get(slot.id) ?? 0) + 1);
+      return () => {
+        mountCounts.unmounts.set(slot.id, (mountCounts.unmounts.get(slot.id) ?? 0) + 1);
+      };
+    }, [slot.id]);
+    return <div data-testid={`slot-${slot.id}`} />;
   },
 }));
-let root: Root | undefined;
-let container: HTMLDivElement;
-function render(localTrusted = false) {
-  if (!root) { container = document.createElement("div"); document.body.append(container); root = createRoot(container); }
-  flushSync(() => root!.render(<PluginAppShellOverlays localTrusted={localTrusted} />));
-}
-afterEach(() => {
-  if (root) flushSync(() => root!.unmount());
-  root = undefined; container?.remove();
-  Object.assign(state, { userId: "alice", settled: true, company: "first", onboarding: false, dismissed: false, pathname: "/ACME/issues", context: {}, failed: false, mounts: 0, disposals: 0 });
-});
-describe("persistent app-shell plugin lifecycle", () => {
-  it("passes the complete host context promised by PluginWidgetProps", () => {
-    render();
-    expect(state.context).toEqual({ companyId: "first", companyPrefix: "ACME", projectId: null, entityId: null, entityType: null, parentEntityId: null, userId: "alice" });
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+
+describe("PluginAppShellOverlays", () => {
+  let container: HTMLDivElement;
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    accountState.userId = "user-1";
+    accountState.settled = true;
+    companyState.selectedCompanyId = "company-1";
+    companyState.selectedCompany = { issuePrefix: "PAP" };
+    companyState.loading = false;
+    dialogState.onboardingOpen = false;
+    dialogState.onboardingRouteDismissed = false;
+    locationState.pathname = "/PAP/dashboard";
+    slotsState.errorMessage = null;
+    slotsState.slots = [
+      {
+        pluginId: "p-support",
+        pluginKey: "support",
+        pluginDisplayName: "Support",
+        pluginVersion: "1.0.0",
+        type: "appShellOverlay",
+        id: "support-chat",
+        displayName: "Support",
+        exportName: "SupportChat",
+      },
+      {
+        pluginId: "p-analytics",
+        pluginKey: "analytics",
+        pluginDisplayName: "Analytics",
+        pluginVersion: "1.0.0",
+        type: "appShellOverlay",
+        id: "runtime-analytics",
+        displayName: "Analytics",
+        exportName: "AnalyticsRuntime",
+        mountScope: "session",
+      },
+    ];
+    mountCounts.mounts.clear();
+    mountCounts.unmounts.clear();
   });
-  it("disposes drafts on route-driven onboarding and remounts after dismissal", () => {
-    render(); flushSync(() => container.querySelector("button")!.click());
-    state.pathname = "/ACME/onboarding"; render();
-    expect(state.onboarding).toBe(false); expect(container.textContent).toBe(""); expect(state.disposals).toBe(1);
-    state.dismissed = true; render(); expect(container.textContent).toBe("empty");
+
+  afterEach(() => {
+    container.remove();
+    document.body.innerHTML = "";
+    vi.clearAllMocks();
   });
-  it("keeps a draft during shell rerenders and clears it on account/company transitions", () => {
-    render(); flushSync(() => container.querySelector("button")!.click());
-    render(); expect(container.textContent).toBe("private draft"); expect(state.mounts).toBe(1);
-    state.userId = "bob"; render(); expect(container.textContent).toBe("empty"); expect(state.disposals).toBe(1);
-    flushSync(() => container.querySelector("button")!.click());
-    state.company = "second"; render(); expect(container.textContent).toBe("empty"); expect(state.disposals).toBe(2);
+
+  it("mounts only shell-scoped slots by default and hides them during onboarding", async () => {
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<PluginAppShellOverlays />);
+    });
+    expect(container.querySelector('[data-testid="slot-support-chat"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="slot-runtime-analytics"]')).toBeNull();
+
+    locationState.pathname = "/onboarding";
+    await act(async () => {
+      root.render(<PluginAppShellOverlays />);
+    });
+    expect(container.querySelector('[data-testid="slot-support-chat"]')).toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
   });
-  it("disposes private UI on sign-out and waits for a settled identity", () => {
-    render(); state.userId = null; render(); expect(container.textContent).toBe(""); expect(state.disposals).toBe(1);
-    state.userId = "bob"; state.settled = false; render(); expect(state.mounts).toBe(1);
-    state.settled = true; render(); expect(state.mounts).toBe(2);
+
+  it("keeps session-scoped slots mounted on /onboarding, while loading companies, and across company switches", async () => {
+    locationState.pathname = "/onboarding";
+    companyState.selectedCompanyId = null;
+    companyState.selectedCompany = null;
+    companyState.loading = true;
+    dialogState.onboardingOpen = true;
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<PluginAppShellOverlays scope="session" />);
+    });
+
+    expect(container.querySelector('[data-testid="slot-runtime-analytics"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="slot-support-chat"]')).toBeNull();
+    expect(mountCounts.mounts.get("runtime-analytics")).toBe(1);
+    expect(mountCounts.unmounts.get("runtime-analytics") ?? 0).toBe(0);
+
+    // Company creation / navigation into dashboard must not remount the session slot.
+    locationState.pathname = "/PAP/dashboard";
+    companyState.selectedCompanyId = "company-1";
+    companyState.selectedCompany = { issuePrefix: "PAP" };
+    companyState.loading = false;
+    dialogState.onboardingOpen = false;
+    await act(async () => {
+      root.render(<PluginAppShellOverlays scope="session" />);
+    });
+    expect(mountCounts.mounts.get("runtime-analytics")).toBe(1);
+    expect(mountCounts.unmounts.get("runtime-analytics") ?? 0).toBe(0);
+
+    // Account switch disposes and remounts the session slot cleanly.
+    accountState.userId = "user-2";
+    await act(async () => {
+      root.render(<PluginAppShellOverlays scope="session" />);
+    });
+    expect(mountCounts.mounts.get("runtime-analytics")).toBe(2);
+    expect(mountCounts.unmounts.get("runtime-analytics")).toBe(1);
+
+    // Sign-out disposes the session slot.
+    accountState.userId = null;
+    await act(async () => {
+      root.render(<PluginAppShellOverlays scope="session" />);
+    });
+    expect(container.querySelector('[data-testid="slot-runtime-analytics"]')).toBeNull();
+    expect(mountCounts.unmounts.get("runtime-analytics")).toBe(2);
+
+    await act(async () => {
+      root.unmount();
+    });
   });
-  it("does not render during onboarding or contribution errors", () => {
-    state.onboarding = true; render(); expect(state.mounts).toBe(0);
-    state.onboarding = false; state.failed = true; render(); expect(container.textContent).toBe("");
+
+  it("never mounts session-scoped slots on /auth even in localTrusted mode", async () => {
+    accountState.userId = null;
+    locationState.pathname = "/auth";
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<PluginAppShellOverlays scope="session" localTrusted />);
+    });
+    expect(container.querySelector('[data-testid="slot-runtime-analytics"]')).toBeNull();
+
+    locationState.pathname = "/onboarding";
+    await act(async () => {
+      root.render(<PluginAppShellOverlays scope="session" localTrusted />);
+    });
+    expect(container.querySelector('[data-testid="slot-runtime-analytics"]')).not.toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
   });
-  it("clears account state when returning to the sessionless local board", () => {
-    render(true); flushSync(() => container.querySelector("button")!.click());
-    state.settled = false; render(true); expect(container.textContent).toBe(""); expect(state.disposals).toBe(1);
-    state.userId = null; state.settled = true; render(true);
-    expect(container.textContent).toBe("empty"); expect(state.mounts).toBe(2);
-    flushSync(() => container.querySelector("button")!.click());
-    state.userId = "bob"; render(true); expect(container.textContent).toBe("empty"); expect(state.disposals).toBe(2);
+
+  it("defers both shell and session plugin overlays until markAgentChatPainted() on /:prefix/chats/:agentRef", async () => {
+    resetAgentChatPaintedForTest();
+    const rafQueue: FrameRequestCallback[] = [];
+    const origRaf = window.requestAnimationFrame;
+    const origCancelRaf = window.cancelAnimationFrame;
+    window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    }) as typeof window.requestAnimationFrame;
+    window.cancelAnimationFrame = vi.fn();
+
+    try {
+      locationState.pathname = "/ACME/chats/ceo";
+      const locationContextValue = {
+        location: { pathname: "/ACME/chats/ceo", search: "", hash: "", state: null, key: "chat" },
+        navigationType: NavigationType.Pop,
+      };
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(
+          <UNSAFE_LocationContext.Provider value={locationContextValue}>
+            <PluginAppShellOverlays scope="shell" />
+            <PluginAppShellOverlays scope="session" />
+          </UNSAFE_LocationContext.Provider>,
+        );
+      });
+
+      // Neither shell nor session plugin overlay mounts before conversation paint.
+      expect(container.querySelector('[data-testid="slot-support-chat"]')).toBeNull();
+      expect(container.querySelector('[data-testid="slot-runtime-analytics"]')).toBeNull();
+      expect(mountCounts.mounts.size).toBe(0);
+
+      // Signal conversation paint and flush the two-frame browser paint boundary.
+      await act(async () => {
+        markAgentChatPainted();
+      });
+      await act(async () => {
+        const first = rafQueue.splice(0);
+        first.forEach((cb) => cb(16));
+      });
+      await act(async () => {
+        const second = rafQueue.splice(0);
+        second.forEach((cb) => cb(32));
+      });
+
+      expect(container.querySelector('[data-testid="slot-support-chat"]')).not.toBeNull();
+      expect(container.querySelector('[data-testid="slot-runtime-analytics"]')).not.toBeNull();
+      expect(mountCounts.mounts.get("support-chat")).toBe(1);
+      expect(mountCounts.mounts.get("runtime-analytics")).toBe(1);
+
+      await act(async () => {
+        root.unmount();
+      });
+    } finally {
+      window.requestAnimationFrame = origRaf;
+      window.cancelAnimationFrame = origCancelRaf;
+      resetAgentChatPaintedForTest();
+    }
   });
 });

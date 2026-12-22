@@ -12,6 +12,7 @@ const PROJECTED_INPUT_PROVIDER_ID: &str = "input / réquest";
 static BACKGROUND_TASKS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 static PROVIDER_TURNS_STARTED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+static SNAPSHOT_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn background_tasks_mode(snapshot: bool) -> Option<String> {
     let path = BACKGROUND_TASKS.get()?.as_ref()?;
@@ -225,6 +226,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
         }
+        // `--open-rejection <file>`: while the file holds `<scope> <code>`,
+        // reject `session.open` with that sidecar error code. Scope `any`
+        // rejects every open; `recovering` only an open that reloads a saved
+        // conversation (one that names its expected identity).
+        if command == "session.open" {
+            let rejection = args
+                .windows(2)
+                .find(|pair| pair[0] == "--open-rejection")
+                .and_then(|pair| std::fs::read_to_string(&pair[1]).ok())
+                .unwrap_or_default();
+            if let Some((scope, code)) = rejection.trim().split_once(' ') {
+                if scope == "any"
+                    || (scope == "recovering" && !request["params"]["expectedIdentity"].is_null())
+                {
+                    write_json(
+                        &mut stdout,
+                        &json!({"protocolVersion":GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,"id":id,"ok":false,
+                            "error":{"code":code,"message":"The saved conversation cannot be reloaded.","retryable":false}}),
+                    )?;
+                    continue;
+                }
+            }
+        }
         if command == "turn.cancel"
             && provider_turn_tokens()
                 .iter()
@@ -370,6 +394,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             if command == "session.snapshot" && fault == "foreign-snapshot" {
                 response["result"]["identity"]["agentSessionId"] = json!("foreign-session");
+            }
+            if let Some(reads) = fault
+                .strip_prefix("turn-changes=")
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|_| command == "session.snapshot")
+            {
+                if SNAPSHOT_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < reads {
+                    response["result"]["turnId"] = json!("changed-turn");
+                    write_json(
+                        &mut stdout,
+                        &json!({"protocolVersion":GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,"sequence":next_sequence,
+                            "eventType":"runtime.diagnostic","runId":null,"turnId":null,
+                            "payload":{"code":"TURN_CHANGED","message":"The turn changed."}}),
+                    )?;
+                    next_sequence += 1;
+                }
             }
             if command == "session.goal.get" {
                 source_goal_revision += 1;
@@ -830,7 +870,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "remote-error" => {
                 let mut error = json!({
                     "code": request["params"]["errorCode"].as_str().unwrap_or("Q7Z9"),
-                    "message": "violet-circuit-4821",
+                    "message": request["params"]["errorMessage"].as_str().unwrap_or("violet-circuit-4821"),
                     "retryable": false,
                 });
                 if let Some(cause) = request["params"].get("providerFailure") {

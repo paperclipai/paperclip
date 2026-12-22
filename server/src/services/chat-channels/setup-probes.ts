@@ -1,4 +1,5 @@
 import { notifyChatConnectionHealth } from "./connection-health-notifications.js";
+import { emitChatChannelConnectedAfterCommit } from "./telemetry.js";
 import type { ConnectionManagementContext } from "../connection-management.js";
 import type { EndpointRow, DbOrTransaction } from "./runtime-types.js";
 
@@ -47,7 +48,10 @@ import {
 
 import {
   logActivity,
+  publishActivity,
+  type ActivityPublication,
 } from "../activity-log.js";
+import { retryTransientLockContention } from "../transient-lock-contention.js";
 
 import {
   githubRunReplyState,
@@ -85,7 +89,7 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
       db.select({ at: chatDeliveries.createdAt }).from(chatDeliveries).where(and(
         eq(chatDeliveries.companyId, record.endpoint.companyId), eq(chatDeliveries.endpointId, endpointId),
         inArray(chatDeliveries.principalId, principalIds), gte(chatDeliveries.createdAt, new Date(startedAt)),
-        inArray(chatDeliveries.eventKind, ["message", "mention"]),
+        inArray(chatDeliveries.eventKind, ["message", "mention", "direct_message"]),
       )).orderBy(asc(chatDeliveries.createdAt)).limit(1).then((rows) => rows[0]),
       db.select({ at: chatActions.createdAt }).from(chatActions).where(and(
         eq(chatActions.companyId, record.endpoint.companyId), eq(chatActions.endpointId, endpointId),
@@ -125,11 +129,17 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
           : null;
         const optionalSlackTest = Boolean(finishOptions?.optionalSlackTestForUser);
         if (optionalSlackTest) {
-          if (!["slack", "github"].includes(endpoint.provider) || !endpoint.setup.webhookVerifiedAt || !endpoint.providerAccountId) {
-            throw conflict("Verify the connection before finishing setup");
+          if (endpoint.provider === "speko") {
+            if (!endpoint.providerAccountId || !endpoint.botExternalId || runtimeGeneration(endpoint.setup) < 1) {
+              throw conflict("Verify the Speko connection before finishing setup");
+            }
+          } else {
+            if (!["slack", "github", "telegram"].includes(endpoint.provider) || !endpoint.setup.webhookVerifiedAt || !endpoint.providerAccountId) {
+              throw conflict("Verify the connection before finishing setup");
+            }
+            const linked = await findAuthorizedIdentityLink(endpoint, finishOptions!.optionalSlackTestForUser);
+            if (!linked) throw forbidden("Connect your account before finishing setup");
           }
-          const linked = await findAuthorizedIdentityLink(endpoint, finishOptions!.optionalSlackTestForUser);
-          if (!linked) throw forbidden("Connect your account before finishing setup");
         }
         if (!optionalSlackTest) {
           if (
@@ -292,64 +302,89 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
         await options.setupTestActivationBarrier?.();
         await managementContext?.reauthorize();
         const expectedGeneration = runtimeGeneration(endpoint.setup);
-        await db.transaction(async (tx) => {
-          await credentialLease.assertOwned(tx);
-          if (optionalSlackTest) {
-            const linked = await tx.select({ principalId: chatIdentityLinks.principalId }).from(chatIdentityLinks).where(and(
-              eq(chatIdentityLinks.endpointId, endpoint.id), eq(chatIdentityLinks.paperclipUserId, finishOptions!.optionalSlackTestForUser), eq(chatIdentityLinks.status, "linked"),
-            )).limit(1).then((rows) => rows[0]);
-            if (!linked || !(await lockCurrentPrincipalAuthorization(tx, endpoint, linked.principalId)).allowed) throw forbidden("Your connected account is no longer authorized");
-          }
-          await notifyChatEndpointWork(tx, endpoint.connectionId, endpoint.companyId);
-          const [activated] = await tx
-            .update(chatEndpoints)
-            .set({
-              status: "active",
-              setup: {
-                ...endpoint.setup,
-                step: "complete",
-                testStartedAt: null,
-                testSkipped: optionalSlackTest,
-              },
-              healthMessage: optionalSlackTest ? "Connected; conversation test optional" : "Connected",
-              activatedAt: endpoint.activatedAt ?? new Date(),
-              updatedAt: new Date(),
-            })
-            .where(
-              and(
-                eq(chatEndpoints.id, endpointId),
-                eq(chatEndpoints.status, "verifying"),
-                sql`${chatEndpoints.setup}->>'step' = 'test'`,
-                sql`coalesce((${chatEndpoints.setup}->>'runtimeGeneration')::integer, 0) = ${expectedGeneration}`,
-                sql`${chatEndpoints.setup}->>'testStartedAt' = ${testStartedAtValue}`,
-              ),
-            )
-            .returning({ id: chatEndpoints.id });
-          if (!activated) {
-            throw conflict("This setup test was superseded by a reconnect", {
-              code: "chat_endpoint_test_superseded",
+        // Activating a chat endpoint fires the connector-runtime invalidation
+        // trigger across active company agents, which can contend with
+        // concurrent runs or membership updates and abort with a transient
+        // deadlock (40P01). Retry the whole rolled-back transaction and publish
+        // activity only after commit.
+        const postCommitPublications = await retryTransientLockContention(async () => {
+          const publications: ActivityPublication[] = [];
+          await db.transaction(async (tx) => {
+            await credentialLease.assertOwned(tx);
+            // Lock chat_endpoints BEFORE taking the chat-identity advisory lock
+            // inside lockCurrentPrincipalAuthorization so setup completion follows
+            // the same endpoint -> advisory -> membership -> trigger(agents) order
+            // as Slack connect, task-start, and external action authorization.
+            await tx
+              .select({ id: chatEndpoints.id })
+              .from(chatEndpoints)
+              .where(eq(chatEndpoints.id, endpointId))
+              .for("no key update");
+            if (optionalSlackTest && endpoint.provider !== "speko") {
+              const linked = await tx.select({ principalId: chatIdentityLinks.principalId }).from(chatIdentityLinks).where(and(
+                eq(chatIdentityLinks.endpointId, endpoint.id), eq(chatIdentityLinks.paperclipUserId, finishOptions!.optionalSlackTestForUser), eq(chatIdentityLinks.status, "linked"),
+              )).limit(1).then((rows) => rows[0]);
+              if (!linked || !(await lockCurrentPrincipalAuthorization(tx, endpoint, linked.principalId)).allowed) throw forbidden("Your connected account is no longer authorized");
+            }
+            await notifyChatEndpointWork(tx, endpoint.connectionId, endpoint.companyId);
+            const [activated] = await tx
+              .update(chatEndpoints)
+              .set({
+                status: "active",
+                setup: {
+                  ...endpoint.setup,
+                  step: "complete",
+                  testStartedAt: null,
+                  testSkipped: optionalSlackTest,
+                },
+                healthMessage: optionalSlackTest ? "Connected; conversation test optional" : "Connected",
+                activatedAt: endpoint.activatedAt ?? new Date(),
+                updatedAt: new Date(),
+              })
+              .where(
+                and(
+                  eq(chatEndpoints.id, endpointId),
+                  eq(chatEndpoints.status, "verifying"),
+                  sql`${chatEndpoints.setup}->>'step' = 'test'`,
+                  sql`coalesce((${chatEndpoints.setup}->>'runtimeGeneration')::integer, 0) = ${expectedGeneration}`,
+                  sql`${chatEndpoints.setup}->>'testStartedAt' = ${testStartedAtValue}`,
+                ),
+              )
+              .returning({ id: chatEndpoints.id });
+            if (!activated) {
+              throw conflict("This setup test was superseded by a reconnect", {
+                code: "chat_endpoint_test_superseded",
+              });
+            }
+            await notifyChatConnectionHealth(tx, endpoint);
+            await tx
+              .update(toolConnections)
+              .set({
+                status: "active",
+                enabled: true,
+                healthStatus: "healthy",
+                healthMessage: optionalSlackTest ? "Connected; conversation test optional" : "Connected",
+                lastError: null,
+                healthCheckedAt: new Date(),
+                updatedAt: new Date(),
+              })
+              .where(eq(toolConnections.id, endpoint.connectionId));
+            if (optionalSlackTest) await logActivity(tx as unknown as Db, {
+              companyId: endpoint.companyId, ...(managementContext?.audit ?? { actorType: "user" as const, actorId: finishOptions!.optionalSlackTestForUser }),
+              action: "chat.setup_completed", entityType: "chat_endpoint", entityId: endpointId,
+              details: { conversationTestOptional: true },
+            }, publications);
+            emitChatChannelConnectedAfterCommit({
+              endpoint,
+              transition: "activated",
+              actorUserId: finishOptions?.optionalSlackTestForUser ?? endpoint.sponsorUserId,
+              testSkipped: optionalSlackTest,
             });
-          }
-          await notifyChatConnectionHealth(tx, endpoint);
-          await tx
-            .update(toolConnections)
-            .set({
-              status: "active",
-              enabled: true,
-              healthStatus: "healthy",
-              healthMessage: optionalSlackTest ? "Connected; conversation test optional" : "Connected",
-              lastError: null,
-              healthCheckedAt: new Date(),
-              updatedAt: new Date(),
-            })
-            .where(eq(toolConnections.id, endpoint.connectionId));
-          if (optionalSlackTest) await logActivity(tx as unknown as Db, {
-            companyId: endpoint.companyId, ...(managementContext?.audit ?? { actorType: "user" as const, actorId: finishOptions!.optionalSlackTestForUser }),
-            action: "chat.setup_completed", entityType: "chat_endpoint", entityId: endpointId,
-            details: { conversationTestOptional: true },
+            await credentialLease.assertOwned(tx);
           });
-          await credentialLease.assertOwned(tx);
+          return publications;
         });
+        for (const publication of postCommitPublications) publishActivity(publication);
         return get(endpointId);
       },
     );

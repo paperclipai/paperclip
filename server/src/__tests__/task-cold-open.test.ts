@@ -121,6 +121,49 @@ const support = externalDatabase ? { supported: true } : await getEmbeddedPostgr
     expect(await activity.runsForIssue(randomUUID(), issueId, null, undefined, [runId])).toEqual([]);
     expect(await activity.runsForIssue(companyId, issueId, null, undefined, [])).toEqual([]);
   });
+  it("returns only compact work markers and counts a tool lifecycle once", async () => {
+    const id = randomUUID();
+    const taskId = randomUUID();
+    await db.insert(issues).values({ id: taskId, companyId, title: "Disclosure preview" });
+    await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId: taskId, runtimeMode: "native", status: "succeeded" });
+    const activity = activityService(db);
+    const preview = async () => (await activity.runsForIssue(companyId, taskId, null, undefined, [id], { skipLivenessBackfill: true }))[0].workPreview;
+    expect(await preview()).toEqual([]);
+    const emittedAt = "2026-12-01T12:00:00.000Z";
+    const event = (seq: number, eventType: string, payload: Record<string, unknown>) => ({
+      companyId, runId: id, agentId, seq, eventType,
+      payload: { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1, runId: id, emittedAt, eventType, payload } },
+    });
+    const read = { schema: "paperclip.tool.execution.v1", executionId: "read", operation: "read", target: "report.md", transport: "process" };
+    await db.insert(heartbeatRunEvents).values([
+      event(1, "item.completed", { channel: "final", text: "Here is the answer." }),
+      event(2, "tool.execution.started", read),
+      event(3, "tool.execution.completed", { ...read, output: "sensitive output".repeat(10_000) }),
+      event(4, "item.started", { item: { type: "tool_use", id: "grep", name: "Grep" } }),
+      event(5, "item.completed", { item: { type: "tool_result", tool_use_id: "grep" } }),
+      event(6, "item.started", { item: { type: "tool_use", id: "finish", name: "paperclip_finish" } }),
+    ]);
+    const markers = await preview();
+    expect(markers).toEqual(expect.arrayContaining([
+      { at: emittedAt, kind: "tool", name: "Read" }, { at: emittedAt, kind: "tool", name: "Grep" },
+    ]));
+    expect(markers).toHaveLength(2);
+
+    // A provider and its bridge can assign different IDs to the same call.
+    const search = { schema: "paperclip.tool.execution.v1", namespace: "paperclip", name: "search_tasks", executionId: "provider-1" };
+    await db.insert(heartbeatRunEvents).values([
+      event(7, "tool.execution.started", search),
+      event(8, "item.started", { item: { type: "tool_use", id: "bridge-1", name: "search_tasks" } }),
+      event(9, "item.completed", { item: { type: "tool_result", tool_use_id: "bridge-1" } }),
+      event(10, "tool.execution.completed", search),
+    ]);
+    expect((await preview()).filter(mark => mark.name === "search_tasks")).toHaveLength(1);
+    // A later call to the same tool has its own row.
+    await db.insert(heartbeatRunEvents).values([
+      event(11, "item.started", { item: { type: "tool_use", id: "bridge-2", name: "search_tasks" } }),
+    ]);
+    expect((await preview()).filter(mark => mark.name === "search_tasks")).toHaveLength(2);
+  });
   it.each(["user", null] as const)("preserves initial and latest human instructions without a description (authorType=%s)", async (authorType) => {
     const bareIssueId = randomUUID();
     await db.insert(issues).values({ id: bareIssueId, companyId, title: "No description" });
@@ -134,6 +177,26 @@ const support = externalDatabase ? { supported: true } : await getEmbeddedPostgr
     expect(response.body.comments.map((c: { body: string }) => c.body)).toEqual([
       "Human direction", "Newest direction", "New reply 5", "New reply 4", "New reply 3", "New reply 2",
     ]);
+    expect(response.body.hasMore).toBe(true);
+  });
+  it.each([
+    { replies: 4, pinned: 2, hasMore: false },
+    { replies: 4, pinned: 3, hasMore: true },
+    { replies: 4, pinned: 6, hasMore: true },
+  ])("reports more comments only when one stays hidden ($replies replies after $pinned older)", async ({ replies, pinned, hasMore }) => {
+    const bareIssueId = randomUUID();
+    await db.insert(issues).values({ id: bareIssueId, companyId, title: "No description" });
+    await db.insert(issueComments).values([
+      ...Array.from({ length: pinned }, (_, i) => ({
+        companyId, issueId: bareIssueId, body: `Older ${i}`, createdAt: new Date(i),
+        ...(i === 0 || i === pinned - 1 ? { authorType: "user" as const, authorUserId: "local-board" } : { authorType: "agent" as const, authorAgentId: agentId }),
+      })),
+      ...Array.from({ length: replies }, (_, i) => ({ companyId, issueId: bareIssueId, body: `Reply ${i}`, authorType: "agent" as const, authorAgentId: agentId, createdAt: new Date(1000 + i) })),
+    ]);
+    const response = await request(app()).get(`/api/issues/${bareIssueId}/recent-comments`);
+    expect(response.status).toBe(200);
+    expect(response.body.comments).toHaveLength(replies + 2);
+    expect(response.body.hasMore).toBe(hasMore);
   });
   it("loads the original input receipts outside the recent activity window and ignores replay receipts", async () => {
     const commentId = randomUUID();

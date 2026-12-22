@@ -197,7 +197,14 @@ it.each(["local", "local pending finish", "custom local directory", "external la
     action, input: args, digest: externalOperationDigest(action, args),
   });
   try {
-    await session.startTurn({ message: { role: "user", text: "Read the synthetic counter." } });
+    const prompt = `${"Earlier conversation context. ".repeat(300)}
+Authorization: Bearer synthetic-provider-secret
+Current request: Read the synthetic counter.`;
+    await session.startTurn({ message: { role: "user", text: prompt } });
+    await vi.waitFor(() => expect(dispatches).toHaveLength(1));
+    const offeredText = (dispatches[0] as { payload: { text: string } }).payload.text;
+    expect(offeredText.endsWith("Authorization: Bearer [REDACTED]\nCurrent request: Read the synthetic counter.")).toBe(true);
+    expect(offeredText).not.toContain("synthetic-provider-secret");
     await send!(operation("accept", {}));
     const call = operation("tool", { name: "synthetic_counter", arguments: {} });
     await send!(call);

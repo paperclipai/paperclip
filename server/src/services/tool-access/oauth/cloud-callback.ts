@@ -1,8 +1,10 @@
+import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
 import type { createGitHubGrantContinuity } from "../github-grant-continuity.js";
 import { randomUUID } from "node:crypto";
 import { notifyIssueReviewState } from "../../issue-review-state-notifications.js";
 import { notifyToolConnectionHealth } from "../../tool-connection-health-notifications.js";
+import { retryTransientLockContention } from "../../transient-lock-contention.js";
 import { managedConnectorProfile } from "./client-settings.js";
 import type { ActorInfo } from "../types.js";
 import { oauthConfig, normalizeOauthScopes } from "./metadata.js";
@@ -12,14 +14,18 @@ import { googleWorkspaceEffectiveScopes, googleWorkspaceSubmittedScopesIn, isGoo
 import { emitConnectionUpdated } from "../../connector-telemetry.js";
 import { and, eq, gte, ne } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { reauthorizeAgentGrant } from "../connections/agent-grant.js";
 import { connectionGrants, companyMemberships, principalPermissionGrants, issueThreadInteractions, toolApplications, toolConnections, toolOauthStates } from "@paperclipai/db";
 import type { ConnectionGrantKind, ConnectToolAppResult } from "@paperclipai/shared";
 import { getConnectableAppDefinition, recommendedDefaultsForApp } from "@paperclipai/shared";
 import { badRequest, forbidden, HttpError, unprocessable } from "../../../errors.js";
+import { lockConnectionForSignIn } from "../connections/first-sign-in.js";
 import { secretService } from "../../secrets.js";
 import { isPaperclipCloudConnectorStrategy, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import { LEGACY_OAUTH_BROKER_ID } from "../../oauth-broker-plugin.js";
 
 import type { OAuthStateStore } from "./state.js";
+import { decodeCloudConnectorBrokerId } from "./relay-state.js";
 import type { OAuthCredentialStore } from "./credential-store.js";
 import type { OAuthCatalogCompletion } from "./catalog-completion.js";
 import type { RefreshConnectionCatalog } from "../catalog/contracts.js";
@@ -34,7 +40,7 @@ type Dependencies = {
   refreshCatalog: RefreshConnectionCatalog;
   finishOAuthCatalogWithRecommendedDefaults: OAuthCatalogCompletion;
   store: Pick<OAuthCredentialStore, "createOrRotateOAuthSecret" | "syncCredentialBindings">;
-  currentCloudConnector: () => PaperclipCloudConnector | null;
+  currentCloudConnector: (companyId?: string, pinnedBrokerId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
   syncGitHubGrantBindings: ReturnType<typeof createGitHubGrantContinuity>["syncGitHubGrantBindings"];
 };
 
@@ -96,7 +102,11 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
       throw badRequest(
         `${providerName} callback is missing a claim identifier`,
       );
-    const cloudConnector = currentCloudConnector();
+    const pinnedBrokerId = decodeCloudConnectorBrokerId(stateRow.codeVerifier);
+    if (!pinnedBrokerId) {
+      throw badRequest("OAuth state does not belong to a valid managed connector broker");
+    }
+    const cloudConnector = await currentCloudConnector(stateRow.companyId, pinnedBrokerId);
     if (!cloudConnector) {
       throw unprocessable(
         `${providerName} connections through Paperclip are not available on this instance yet`,
@@ -136,7 +146,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
       if (!isGoogleWorkspaceScopeGrant(credentials.scopes)) throw unprocessable("Google did not grant any selected service permissions", { code: "oauth_scope_grant_invalid" });
     }
     const refreshToken = credentials.refreshToken;
-    if ((profile.provider === "google" || profile.provider === "asana") && !refreshToken) {
+    if ((profile.provider === "google" || profile.provider === "asana" || profile.provider === "buffer" || profile.provider === "dreamdata") && !refreshToken) {
       throw unprocessable(
         `${providerName} did not return offline access. Reconnect and grant the requested permissions.`,
         {
@@ -162,7 +172,9 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
         `A signed-in connection manager must authorize ${providerName}`,
       );
 
-    await db.transaction(async (tx) => {
+    connection = await retryTransientLockContention(() =>
+      withAccountHomeSecretMutationLock(undefined, connection.companyId, () =>
+        db.transaction(async (tx) => {
       // Keep connector credential persistence serialized with membership
       // suspension, downgrade, and removal. A successful claim is only durable
       // while the initiating user still holds connection-management authority.
@@ -260,9 +272,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
       await tx.select({ id: toolApplications.id }).from(toolApplications)
         .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, connection.companyId)))
         .for("update");
-      await tx.select({ id: toolConnections.id }).from(toolConnections)
-        .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)))
-        .for("update");
+      await lockConnectionForSignIn(tx, connection);
       const existingRefs =
         existingCredentialGrant?.credentialSecretRefs ??
         (personalCredential || agentCredential
@@ -307,12 +317,17 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
       ];
       await notifyGitHubCredentialChange(tx, connection);
       await notifyToolConnectionHealth(tx, connection);
+      const resolvedBrokerId = cloudConnector.brokerId
+        ?? (pinnedBrokerId !== LEGACY_OAUTH_BROKER_ID ? pinnedBrokerId : undefined);
+      const legacyWebhookBindingSupported = pinnedBrokerId === LEGACY_OAUTH_BROKER_ID
+        && (!cloudConnector.brokerId || cloudConnector.brokerId === LEGACY_OAUTH_BROKER_ID);
       const grantValues = {
         providerTenant: {
           name: githubMetadata?.login ?? providerName,
           externalId: credentials.subject,
           oauth: {
             strategy: "paperclip_cloud_connector",
+            ...(resolvedBrokerId ? { brokerId: resolvedBrokerId } : {}),
             accessTokenExpiresAt: credentials.accessTokenExpiresAt,
             scopes: credentials.scopes,
             requestedScopes: stateRow.requestedScopes ?? undefined,
@@ -325,12 +340,20 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
               ? { refreshedAt: now().toISOString() }
               : {}),
           },
-          ...(githubMetadata ? { github: { ...githubMetadata, bindingSync: {
-            id: randomUUID(), removeInstallationIds: [...new Set([
-              ...(existingCredentialGrant?.providerTenant?.github?.bindingSync?.removeInstallationIds ?? []),
-              ...(existingCredentialGrant?.providerTenant?.github?.installationIds ?? []),
-            ])].filter(id => !githubMetadata.installationIds.includes(id)),
-          } } } : {}),
+          ...(githubMetadata ? {
+            github: {
+              ...githubMetadata,
+              ...(legacyWebhookBindingSupported ? {
+                bindingSync: {
+                  id: randomUUID(),
+                  removeInstallationIds: [...new Set([
+                    ...(existingCredentialGrant?.providerTenant?.github?.bindingSync?.removeInstallationIds ?? []),
+                    ...(existingCredentialGrant?.providerTenant?.github?.installationIds ?? []),
+                  ])].filter(id => !githubMetadata.installationIds.includes(id)),
+                },
+              } : {}),
+            },
+          } : {}),
         },
         credentialSecretRefs,
         status: "active" as const,
@@ -340,9 +363,10 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
         updatedAt: now(),
       };
       if (existingCredentialGrant) {
+        const authorizer = await reauthorizeAgentGrant(tx, existingCredentialGrant, { authorizingUserId, externalId: credentials.subject });
         await tx
           .update(connectionGrants)
-          .set(grantValues)
+          .set({ ...grantValues, ...authorizer })
           .where(eq(connectionGrants.id, existingCredentialGrant.id));
       } else {
         await tx.insert(connectionGrants).values({
@@ -367,9 +391,10 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
           connectorSubjectAgentId: subjectAgentId,
           resource: method.defaults?.serverUrl,
           scopes: [...profile.scopes],
+          connectedAt: now().toISOString(),
         },
       };
-      [connection] = await tx
+      const [updatedConnection] = await tx
         .update(toolConnections)
         .set({
           status: shouldFinalizeManagedDefaults ? "draft" : "active",
@@ -407,15 +432,17 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
         })
         .where(eq(toolConnections.id, connection.id))
         .returning();
+      if (!updatedConnection)
+        throw new Error("OAuth connection was not found");
       await tx
         .update(toolApplications)
         .set({
           status: shouldFinalizeManagedDefaults ? "draft" : "active",
           updatedAt: now(),
         })
-        .where(eq(toolApplications.id, connection.applicationId));
+        .where(eq(toolApplications.id, updatedConnection.applicationId));
       await syncCredentialBindings(
-        connection,
+        updatedConnection,
         personalCredential || agentCredential ? credentialSecretRefs : [],
         tx,
       );
@@ -431,7 +458,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
         stateRow.interactionId &&
         linkedInteraction?.kind === "request_confirmation"
       ) {
-        await notifyIssueReviewState(tx, { companyId: connection.companyId, issueId: linkedInteraction.issueId });
+        await notifyIssueReviewState(tx, { companyId: updatedConnection.companyId, issueId: linkedInteraction.issueId });
         await tx
           .update(issueThreadInteractions)
           .set({
@@ -443,7 +470,10 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
           })
           .where(eq(issueThreadInteractions.id, stateRow.interactionId));
       }
-    });
+      return updatedConnection;
+        }),
+      ),
+    );
     // The transaction above committed the connection's lifecycle write; a
     // Paperclip Cloud connector callback is the managed variant of an OAuth
     // callback completion.
@@ -470,7 +500,9 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
           actor: input.actor,
         })
       : null;
-    if (githubMetadata) {
+    const legacyWebhookBindingSupported = pinnedBrokerId === LEGACY_OAUTH_BROKER_ID
+      && (!cloudConnector.brokerId || cloudConnector.brokerId === LEGACY_OAUTH_BROKER_ID);
+    if (githubMetadata && legacyWebhookBindingSupported) {
       const [grant] = await db.select().from(connectionGrants).where(and(
         eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id),
         subjectAgentId ? and(eq(connectionGrants.kind, "agent"), eq(connectionGrants.subjectAgentId, subjectAgentId))

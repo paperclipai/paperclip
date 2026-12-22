@@ -9,11 +9,13 @@ import {
   agents,
   companies,
   companyMemberships,
+  companySecrets,
   createDb,
   issueThreadInteractions,
   issues,
   responsibilities,
   responsibilityLinks,
+  routineRevisions,
   routineRuns,
   routineTriggers,
   routines,
@@ -274,14 +276,14 @@ describeEmbeddedPostgres("automation conversations and standing checks", () => {
     expect(started.body.details?.code ?? started.body.code).toBe("routine_from_task_private");
     expect(await db.select().from(issues).where(eq(issues.originId, privateId))).toHaveLength(0);
     const [open] = await db.select().from(issues).where(eq(issues.id, (await start(seeded, seeded.tasks.weekly.id, { agentId: seeded.agents.analyst.id })).body.conversation.issueId));
-    expect(open).toMatchObject({ visibility: "open" });
+    expect(open).toMatchObject({ visibility: "private", responsibleUserId: OWNER });
   });
 
   it("lets only the conversation's agent propose, validates, keeps one pending, and creates nothing", async () => {
     const seeded = await seed();
     const started = await start(seeded, seeded.tasks.weekly.id, { agentId: seeded.agents.analyst.id });
     const issueId = started.body.conversation.issueId as string;
-    expect((await propose(seeded, seeded.agents.watcher.id, issueId, SCHEDULE)).status).toBe(403);
+    expect((await propose(seeded, seeded.agents.watcher.id, issueId, SCHEDULE)).status).toBe(404);
     expect((await request(seeded.app).post(`/api/issues/${issueId}/automation-proposals`).send(SCHEDULE)).status).toBe(403);
     expect((await propose(seeded, seeded.agents.analyst.id, seeded.tasks.weekly.id, SCHEDULE)).status).toBe(422);
     expect((await propose(seeded, seeded.agents.analyst.id, issueId, { ...SCHEDULE, trigger: { kind: "schedule", cadence: { frequency: "weekly", time: "16:00" } } })).status).toBe(400);
@@ -318,9 +320,8 @@ describeEmbeddedPostgres("automation conversations and standing checks", () => {
     const before = row(await read(seeded), seeded.responsibilities.finance.id);
     expect(before).toMatchObject({ level: "manual", automationCount: 0, manualTaskCount: 3 });
     const { issueId, interactionId } = await proposed(seeded, seeded.tasks.weekly.id, seeded.agents.analyst.id, SCHEDULE);
-    // A person without the assignment permission cannot accept.
     expect((await request(createApp(sessionBoardActor(seeded.company.id, OTHER)))
-      .post(`/api/issues/${issueId}/automation-proposals/${interactionId}/accept`).send({ timezone: "UTC" })).status).toBe(403);
+      .post(`/api/issues/${issueId}/automation-proposals/${interactionId}/accept`).send({ timezone: "UTC" })).status).toBe(404);
 
     const accepts = await Promise.all([1, 2].map(() =>
       request(seeded.app).post(`/api/issues/${issueId}/automation-proposals/${interactionId}/accept`).send({ timezone: "America/New_York" })));
@@ -360,6 +361,32 @@ describeEmbeddedPostgres("automation conversations and standing checks", () => {
     expect(trigger).toMatchObject({ kind: "webhook", signingMode: "bearer", enabled: true });
     const automation = row(await read(seeded), seeded.responsibilities.finance.id).automations[0]!;
     expect(automation.start).toMatchObject({ kind: "webhook", webhookUrl: res.body.webhook.url, signingMode: "bearer" });
+  });
+
+  it("saves nothing when a support session accepts a webhook, and leaves the proposal open for the owner", async () => {
+    const seeded = await seed();
+    const { issueId, interactionId } = await proposed(seeded, seeded.tasks.tickets.id, seeded.agents.analyst.id, WEBHOOK);
+    const path = `/api/issues/${issueId}/automation-proposals/${interactionId}/accept`;
+    const saved = async () => ({
+      routines: await db.select().from(routines),
+      revisions: await db.select().from(routineRevisions),
+      triggers: await db.select().from(routineTriggers),
+      secrets: await db.select().from(companySecrets),
+      activity: await actions(seeded.company.id),
+    });
+    const before = await saved();
+    const support = createApp({ ...sessionBoardActor(seeded.company.id, OWNER, "owner"), source: "cloud_tenant", supportSession: true });
+    const refused = await request(support).post(path).send({});
+    expect(refused.status).toBe(403);
+    expect(refused.body.code).toBe("support_session_credentials_restricted");
+    expect(await saved()).toEqual(before);
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId));
+    expect(card).toMatchObject({ status: "pending", result: null });
+
+    const owner = createApp({ ...sessionBoardActor(seeded.company.id, OWNER, "owner"), source: "cloud_tenant" });
+    const accepted = await request(owner).post(path).send({});
+    expect(accepted.status).toBe(200);
+    expect(accepted.body.webhook.secret).toMatch(/^[0-9a-f]{20,}$/);
   });
 
   it("accepts a standing check as a routine that never fires, and stalls it when its agent stops waking", async () => {

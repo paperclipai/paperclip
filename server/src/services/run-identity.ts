@@ -10,7 +10,7 @@ import {
   runIdentityContexts,
   type Db,
 } from "@paperclipai/db";
-import { conflict, forbidden } from "../errors.js";
+import { HttpError, conflict, forbidden } from "../errors.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { boundRunIssueId, boundRunIssueIdSql, runTaskContextColumn } from "./run-task-binding.js";
 import { isUuidLike } from "@paperclipai/shared";
@@ -149,43 +149,83 @@ async function append(
     correlationId: string;
     status?: "accepted" | "pending";
   },
-) {
-  const [existing] = await executor
-    .select()
-    .from(runIdentityContexts)
-    .where(
-      and(
-        eq(runIdentityContexts.runId, input.runId),
-        eq(runIdentityContexts.correlationId, input.correlationId),
-      ),
-    );
-  if (existing) return existing;
-  const [last] = await executor
-    .select()
-    .from(runIdentityContexts)
-    .where(eq(runIdentityContexts.runId, input.runId))
-    .orderBy(desc(runIdentityContexts.revision))
-    .limit(1);
+  options?: {
+    deferActivate?: boolean;
+    existingByCorrelationId?: Map<string, RunIdentityContext>;
+    nextRevision?: number;
+    knownIssueId?: string | null;
+  },
+): Promise<{ context: RunIdentityContext; created: boolean }> {
+  const existing = options?.existingByCorrelationId
+    ? options.existingByCorrelationId.get(input.correlationId)
+    : (
+        await executor
+          .select()
+          .from(runIdentityContexts)
+          .where(
+            and(
+              eq(runIdentityContexts.runId, input.runId),
+              eq(runIdentityContexts.correlationId, input.correlationId),
+            ),
+          )
+      )[0];
+  if (existing) return { context: existing, created: false };
+  const revision =
+    typeof options?.nextRevision === "number"
+      ? options.nextRevision
+      : (
+          (
+            await executor
+              .select()
+              .from(runIdentityContexts)
+              .where(eq(runIdentityContexts.runId, input.runId))
+              .orderBy(desc(runIdentityContexts.revision))
+              .limit(1)
+          )[0]?.revision ?? 0
+        ) + 1;
   const [created] = await executor
     .insert(runIdentityContexts)
     .values({
       ...input,
-      revision: (last?.revision ?? 0) + 1,
+      revision,
       acceptedAt: input.status === "pending" ? null : new Date(),
     })
     .returning();
   if (!created) throw new Error("Failed to persist run identity");
-  if (created.status === "accepted") await activate(executor, created);
-  return created;
+  options?.existingByCorrelationId?.set(created.correlationId, created);
+  if (created.status === "accepted" && !options?.deferActivate) {
+    await activate(
+      executor,
+      created,
+      options && "knownIssueId" in options
+        ? { knownIssueId: options.knownIssueId }
+        : undefined,
+    );
+  }
+  return { context: created, created: true };
 }
 
-async function activate(executor: Executor, context: RunIdentityContext) {
-  const [binding] = await executor.select({ issueId: boundRunIssueIdSql() })
-    .from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.id, context.runId), eq(heartbeatRuns.companyId, context.companyId),
-    ));
-  if (binding?.issueId) {
-    await notifyChatRunMilestones(executor, { companyId: context.companyId, issueId: binding.issueId });
+async function activate(
+  executor: Executor,
+  context: RunIdentityContext,
+  options?: { knownIssueId?: string | null },
+) {
+  const knownIssueIdProvided = Boolean(options && "knownIssueId" in options);
+  const bindingIssueId = knownIssueIdProvided
+    ? options?.knownIssueId ?? null
+    : (
+        await executor
+          .select({ issueId: boundRunIssueIdSql() })
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.id, context.runId),
+              eq(heartbeatRuns.companyId, context.companyId),
+            ),
+          )
+      )[0]?.issueId ?? null;
+  if (bindingIssueId) {
+    await notifyChatRunMilestones(executor, { companyId: context.companyId, issueId: bindingIssueId });
   }
   const [run] = await executor
     .update(heartbeatRuns)
@@ -205,7 +245,11 @@ async function activate(executor: Executor, context: RunIdentityContext) {
       issueId: heartbeatRuns.issueId,
       contextSnapshot: runTaskContextColumn,
     });
-  const issueId = run ? boundRunIssueId(run) : null;
+  const issueId = knownIssueIdProvided
+    ? options?.knownIssueId ?? null
+    : run
+      ? boundRunIssueId(run)
+      : null;
   if (typeof issueId === "string")
     await executor
       .update(issues)
@@ -352,13 +396,37 @@ export async function initializeRunIdentity(
           responsibleUserId: origin ? origin.responsibleUserId : uninitializedRetryUserId ?? input.responsibleUserId,
           cause: origin?.cause === "company_default" ? "company_default" : input.cause,
         };
-    let current = await append(tx, {
-      companyId: input.companyId,
-      runId: input.runId,
-      ...identity,
-      parentContextId: origin?.id ?? null,
-      correlationId: "dispatch",
-    });
+    const existingContexts = await tx
+      .select()
+      .from(runIdentityContexts)
+      .where(eq(runIdentityContexts.runId, input.runId));
+    const existingByCorrelationId = new Map(
+      existingContexts.map((row) => [row.correlationId, row]),
+    );
+    let nextRevision =
+      existingContexts.reduce((max, row) => Math.max(max, row.revision), 0) + 1;
+    let latestCreated: RunIdentityContext | null = null;
+
+    const dispatchResult = await append(
+      tx,
+      {
+        companyId: input.companyId,
+        runId: input.runId,
+        ...identity,
+        parentContextId: origin?.id ?? null,
+        correlationId: "dispatch",
+      },
+      {
+        deferActivate: true,
+        existingByCorrelationId,
+        nextRevision,
+      },
+    );
+    let current = dispatchResult.context;
+    if (dispatchResult.created) {
+      nextRevision = current.revision + 1;
+      latestCreated = current;
+    }
     const ids = [...new Set(input.messageIds ?? [])];
     const comments =
       ids.length && input.issueId
@@ -376,15 +444,31 @@ export async function initializeRunIdentity(
     for (const id of ids) {
       const comment = comments.find((c) => c.id === id);
       if (!comment?.authorUserId) continue;
-      current = await append(tx, {
-        companyId: input.companyId,
-        runId: input.runId,
-        responsibleUserId: operatorIdentity?.actorId ?? comment.authorUserId,
-        messageId: id,
-        parentContextId: current.id,
-        cause: operatorIdentity?.cause ?? "instruction",
-        correlationId: `message:${id}`,
-      });
+      const messageResult = await append(
+        tx,
+        {
+          companyId: input.companyId,
+          runId: input.runId,
+          responsibleUserId: operatorIdentity?.actorId ?? comment.authorUserId,
+          messageId: id,
+          parentContextId: current.id,
+          cause: operatorIdentity?.cause ?? "instruction",
+          correlationId: `message:${id}`,
+        },
+        {
+          deferActivate: true,
+          existingByCorrelationId,
+          nextRevision,
+        },
+      );
+      current = messageResult.context;
+      if (messageResult.created) {
+        nextRevision = current.revision + 1;
+        latestCreated = current;
+      }
+    }
+    if (latestCreated && latestCreated.status === "accepted") {
+      await activate(tx, latestCreated, { knownIssueId: boundRunIssueId(run) });
     }
     return current;
   });
@@ -435,7 +519,7 @@ export async function prepareSteeredIdentity(
   ) {
     throw conflict("Steering targets a different or inactive execution");
   }
-  return append(executor, {
+  return (await append(executor, {
     companyId: input.companyId,
     runId: input.runId,
     responsibleUserId,
@@ -444,7 +528,7 @@ export async function prepareSteeredIdentity(
     cause: "steering",
     correlationId: `${input.source === "interaction" ? "interaction" : "message"}:${input.messageId}`,
     status: "pending",
-  });
+  })).context;
 }
 
 export async function reserveSteeredIdentity(
@@ -591,10 +675,61 @@ export type RunIdentityCapture<Scope extends RunIdentityReadScope | undefined = 
   context: RunIdentityContext | null;
 };
 
+export const RUN_IDENTITY_RECONCILING_CODE = "run_identity_reconciling";
+const DEFAULT_RUN_IDENTITY_RECONCILE_RETRY_DELAYS_MS = [50, 100, 200, 400, 800] as const;
+
+export function isRunIdentityReconcilingError(error: unknown): boolean {
+  return error instanceof HttpError
+    && error.status === 409
+    && typeof error.details === "object"
+    && error.details !== null
+    && (error.details as { code?: unknown }).code === RUN_IDENTITY_RECONCILING_CODE;
+}
+
 export async function captureRunIdentity<Scope extends RunIdentityReadScope | undefined = undefined>(
   db: Db,
   input: { companyId: string; runId: string; agentId: string },
   options?: { readScope: Scope },
+): Promise<RunIdentityCapture<Scope>> {
+  return captureRunIdentityForPurpose(db, input, options);
+}
+
+/**
+ * Retry boundedly when an in-flight steered message is still awaiting its
+ * runner acknowledgement (`run_identity_reconciling` 409). Callers during a
+ * live run use this so concurrent steering does not abort credential or tool
+ * acquisition.
+ */
+export async function captureRunIdentityWithRetry<Scope extends RunIdentityReadScope | undefined = undefined>(
+  db: Db,
+  input: { companyId: string; runId: string; agentId: string },
+  options?: { readScope?: Scope; retryDelaysMs?: readonly number[] },
+): Promise<RunIdentityCapture<Scope>> {
+  const retryDelaysMs = options?.retryDelaysMs ?? DEFAULT_RUN_IDENTITY_RECONCILE_RETRY_DELAYS_MS;
+  const captureOptions = options?.readScope !== undefined ? { readScope: options.readScope } : undefined;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await captureRunIdentity(db, input, captureOptions);
+    } catch (error) {
+      if (!isRunIdentityReconcilingError(error) || attempt >= retryDelaysMs.length) throw error;
+      const delayMs = retryDelaysMs[attempt]!;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
+export async function captureRunCompletionIdentity(
+  db: Db,
+  input: { companyId: string; runId: string; agentId: string; issueId: string },
+): Promise<RunIdentityCapture<"github_credentials">> {
+  return captureRunIdentityForPurpose(db, input, { readScope: "github_credentials" }, input.issueId);
+}
+
+async function captureRunIdentityForPurpose<Scope extends RunIdentityReadScope | undefined = undefined>(
+  db: Db,
+  input: { companyId: string; runId: string; agentId: string },
+  options?: { readScope: Scope },
+  completionIssueId?: string,
 ): Promise<RunIdentityCapture<Scope>> {
   // Lock acquisition serializes with steering delivery and its durable acknowledgement.
   return db.transaction(async (tx) => {
@@ -620,10 +755,11 @@ export async function captureRunIdentity<Scope extends RunIdentityReadScope | un
           eq(heartbeatRuns.id, input.runId),
           eq(heartbeatRuns.companyId, input.companyId),
           eq(heartbeatRuns.agentId, input.agentId),
+          completionIssueId !== undefined ? eq(heartbeatRuns.nativeIssueId, completionIssueId) : undefined,
         ),
       )
       .for("no key update");
-    if (!run || run.status !== "running")
+    if (!run || (run.status !== "running" && !(completionIssueId !== undefined && run.status === "succeeded")))
       throw forbidden(
         "Credential acquisition requires this agent's active run",
       );
@@ -642,6 +778,7 @@ export async function captureRunIdentity<Scope extends RunIdentityReadScope | un
       if (!acknowledgement)
         throw conflict(
           "Message acceptance is being reconciled; retry credential acquisition",
+          { code: RUN_IDENTITY_RECONCILING_CODE },
         );
       await acceptSteeredIdentity(tx, pending);
       run.activeIdentityContextId = pending.id;
@@ -692,7 +829,7 @@ export async function resolveRequestRunIdentity(
     return { activeIdentityContextId: run.activeIdentityContextId, responsibleUserId: run.responsibleUserId };
   }
   if (run.pendingIdentityContext) {
-    const captured = await captureRunIdentity(db, input, { readScope: "request_authentication" });
+    const captured = await captureRunIdentityWithRetry(db, input, { readScope: "request_authentication" });
     return { activeIdentityContextId: captured.context?.id ?? null, responsibleUserId: captured.context?.responsibleUserId ?? null };
   }
   assertRunTaskIdentity({ nativeIssueId: run.nativeIssueId, issueId: run.issueId, contextSnapshot: run.taskContext });

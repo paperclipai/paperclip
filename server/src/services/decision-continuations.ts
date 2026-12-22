@@ -1,5 +1,6 @@
 import { and, asc, eq, gt, sql } from "drizzle-orm";
 import { databaseWorkScopeKey, decisions, type Db } from "@paperclipai/db";
+import { hasAnyDecisionRow } from "./decision-presence-cache.js";
 
 export type DecisionContinuationWake = (input: {
   companyId: string; agentId: string; issueId: string; decisionId: string;
@@ -39,6 +40,10 @@ export function decisionContinuationService(db: Db, wake: DecisionContinuationWa
   }
 
   async function sweep(maxRows = 100, signal?: AbortSignal) {
+    if (!(await hasAnyDecisionRow(db))) {
+      recoveryCursor = undefined;
+      return { retry: false };
+    }
     let attempted = 0;
     const errors: unknown[] = [];
     while (attempted < maxRows) {

@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, chatActions, chatEndpoints, companies, createDb, applyPendingMigrations, environmentLeases, heartbeatRuns, issueRecoveryActions,
-  issueRelations, issues,
+import { agents, agentWakeupRequests, approvals, chatActions, chatEndpoints, companies, createDb, applyPendingMigrations, environmentLeases, heartbeatRuns, issueRecoveryActions,
+  issueApprovals, issueComments, issueRelations, issues, issueThreadInteractions,
   toolApplications, toolConnections,
   nativeRunFinalizations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { createSystemRecovery } from "../services/system-recovery-state.js";
@@ -31,6 +31,46 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
   // The shared fixture's failures are historical; reporting tests need a current failure.
   const markFailuresFresh = (companyId: string) => db.update(heartbeatRuns).set({ finishedAt: new Date() })
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "failed")));
+
+  it("shows an unresolved question over an older provider failure, until the question resolves", async () => {
+    const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Question fixture", issuePrefix: `Q${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Question agent", adapterType: "paperclip_runner" });
+    const tasks = await db.insert(issues).values([
+      { companyId, title: "Question pending", status: "todo", assigneeAgentId: agentId },
+      { companyId, title: "No question", status: "todo", assigneeAgentId: agentId },
+    ]).returning();
+    for (const task of tasks) await db.insert(heartbeatRuns).values({ companyId, agentId, nativeIssueId: task.id,
+      scopeKind: "issue", status: "failed", runtimeMode: "native", errorCode: "native_session_interrupted",
+      resultJson: { providerFailure: { schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "startup",
+        category: "rate_limit", httpStatus: 429, retryability: "unknown", message: "API error: 429" } } });
+    const [question] = await db.insert(issueThreadInteractions).values({ companyId, issueId: tasks[0].id,
+      kind: "ask_user_questions", status: "pending", continuationPolicy: "wake_assignee",
+      payload: { version: 1, supersedeOnUserComment: false, questions: [{ id: "scope", prompt: "Choose the scope",
+        selectionMode: "single", required: true, options: [{ id: "small", label: "Small" }, { id: "full", label: "Full" }] }] } }).returning();
+    const presentations = await taskInterruptionPresentations(db, companyId, tasks);
+    expect(presentations.get(tasks[0].id)).toMatchObject({ state: "waiting_for_user", userAction: "question", canRetry: true });
+    expect(presentations.get(tasks[0].id)?.providerFailure).toBeUndefined();
+    expect(presentations.get(tasks[1].id)).toMatchObject({ state: "failed", providerFailure: { httpStatus: 429 } });
+    const [approval] = await db.insert(approvals).values({ companyId, type: "approve_ceo_strategy", status: "pending", payload: {} }).returning();
+    await db.insert(issueApprovals).values({ companyId, issueId: tasks[1].id, approvalId: approval.id });
+    const gated = await taskInterruptionPresentations(db, companyId, tasks);
+    expect(gated.get(tasks[0].id)).toMatchObject({ userAction: "question", canRetry: true });
+    expect(gated.get(tasks[1].id)).toMatchObject({ userAction: "approval", canRetry: false });
+    await db.update(issueThreadInteractions).set({ dismissedAt: new Date() }).where(eq(issueThreadInteractions.id, question.id));
+    expect(await taskInterruptionPresentation(db, tasks[0])).toMatchObject({ state: "failed", canRetry: true });
+    await db.update(issueThreadInteractions).set({ dismissedAt: null }).where(eq(issueThreadInteractions.id, question.id));
+    await db.insert(issueComments).values({ companyId, issueId: tasks[0].id, authorUserId: "board-user", authorType: "user",
+      body: "Continue with the current scope", createdAt: new Date(question.createdAt.getTime() + 1) });
+    expect(await taskInterruptionPresentation(db, tasks[0])).toMatchObject({ state: "failed", canRetry: true });
+    await db.update(issueThreadInteractions).set({ dismissedAt: new Date(), payload: sql`${issueThreadInteractions.payload} || '{"toolAction":{}}'::jsonb` })
+      .where(eq(issueThreadInteractions.id, question.id));
+    expect(await taskInterruptionPresentation(db, tasks[0])).toMatchObject({ state: "waiting_for_user", userAction: "question" });
+    await db.update(issueThreadInteractions).set({ status: "answered" }).where(eq(issueThreadInteractions.id, question.id));
+    expect(await taskInterruptionPresentation(db, tasks[0])).toMatchObject({ state: "failed", providerFailure: { httpStatus: 429 } });
+    const [historical] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.nativeIssueId, tasks[0].id));
+    expect(historical.resultJson).toMatchObject({ providerFailure: { httpStatus: 429 } });
+  });
 
   it("shows a pending native same-run resume instead of a competing Retry", async () => {
     const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
@@ -333,6 +373,17 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     list.forEach((issue, index) => expect(result.get(issue.id)).toMatchObject(index % 2
       ? { state: "failed", canRetry: true }
       : { state: "retry_scheduled", canRetry: false, nextRetryAt: resumeAt.toISOString() }));
+  });
+
+  it.each([["git_cache_restoration_failed", true], ["ECONNRESET", false]])("names saved commits that could not be restored on task detail and list reads (%s)", async (failureCause, isNamed) => {
+    const f = await seedInterruptionFixture(db, { selected: 1, history: 1, unrelated: 0, payloadBytes: 0 });
+    await db.update(heartbeatRuns).set({ errorCode: "setup_failed", error: "made-up private text", resultJson: { failureCause } }).where(eq(heartbeatRuns.companyId, f.companyId));
+    const list = await taskInterruptionPresentations(db, f.companyId, f.input);
+    for (const presentation of [list.get(f.input[0]!.id), await taskInterruptionPresentation(db, f.input[0]!)]) {
+      expect(presentation).toMatchObject({ state: "failed" });
+      expect(presentation?.workspaceFailure?.message ?? "").toBe(isNamed ? "Paperclip could not restore the saved commits of this task, so the agent did not start. Paperclip keeps the save." : "");
+      expect(JSON.stringify(presentation)).not.toContain("made-up private text");
+    }
   });
 
   it("redacts workspace preparation errors on task detail and list reads", async () => {
@@ -804,4 +855,89 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
       expect(presentation).toMatchObject({ responsibility: "system", state: "working", canRetry: false });
       expect(captureTaskInterruptionFailure).not.toHaveBeenCalled();
     });
+
+  it("suppresses Retry when a batched recovery action matches the shared restore-hold pre-filter", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Restore hold", issuePrefix: `H${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Export agent", adapterType: "paperclip_runner" });
+    const [issue] = await db.insert(issues).values({
+      companyId,
+      title: "Lost export workspace",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+    }).returning();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      nativeIssueId: issue!.id,
+      scopeKind: "issue",
+      runtimeMode: "native",
+      status: "failed",
+      errorCode: "native_workspace_sync_out_unrecoverable",
+      finishedAt: new Date(Date.now() - 60_000),
+      runnerProfileJson: { nativeWorkspaceSync: { state: "prepared" } },
+    });
+    expect((await taskInterruptionPresentations(db, companyId, [issue!])).get(issue!.id))
+      .toMatchObject({ state: "failed", canRetry: true });
+
+    await db.insert(issueRecoveryActions).values({
+      companyId,
+      sourceIssueId: issue!.id,
+      kind: "workspace_recovery",
+      status: "active",
+      ownerType: "board",
+      cause: "native_workspace_sync_out_unrecoverable",
+      fingerprint: `restore-hold:${runId}`,
+      nextAction: "Inspect lost workspace export.",
+      evidence: { runId },
+    });
+    const held = (await taskInterruptionPresentations(db, companyId, [issue!])).get(issue!.id);
+    expect(held).toMatchObject({ state: "failed", canRetry: false });
+  });
+
+  it("loads bounded error text for historical and current skill/configuration limit failures through PostgreSQL", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Limit fixture", issuePrefix: `L${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Limit agent", adapterType: "paperclip_runner" });
+    const [historicalIssue, currentIssue] = await db.insert(issues).values([
+      { companyId, title: "Historical limit", status: "blocked", assigneeAgentId: agentId },
+      { companyId, title: "Current limit", status: "blocked", assigneeAgentId: agentId },
+    ]).returning();
+    await db.insert(heartbeatRuns).values([
+      {
+        companyId,
+        agentId,
+        nativeIssueId: historicalIssue!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "native_session_interrupted",
+        error: "PRP command run.prepare failed (/Users/secret/path): AgentCore context exceeds the Harness skill-source limit",
+        finishedAt: new Date(Date.now() - 60_000),
+      },
+      {
+        companyId,
+        agentId,
+        nativeIssueId: currentIssue!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "native_run_payload_too_large",
+        error: "PRP command run.prepare failed: Codex arguments exceed the bounded launch contract",
+        finishedAt: new Date(Date.now() - 60_000),
+      },
+    ]);
+
+    const presentations = await taskInterruptionPresentations(db, companyId, [historicalIssue!, currentIssue!]);
+    const historical = presentations.get(historicalIssue!.id);
+    expect(historical).toMatchObject({ state: "failed", canRetry: true, configurationLimitFailure: { manageSkills: true } });
+    expect(historical?.configurationLimitFailure?.message).toContain("AWS AgentCore");
+    expect(historical?.configurationLimitFailure?.message).not.toContain("/Users/secret/path");
+
+    const current = presentations.get(currentIssue!.id);
+    expect(current).toMatchObject({ state: "failed", canRetry: true, configurationLimitFailure: { manageSkills: true } });
+    expect(current?.configurationLimitFailure?.message).toContain("Codex");
+  });
 });

@@ -70,7 +70,7 @@ Always set `parentId` to maintain the task hierarchy. Set `goalId` when applicab
 
 ## Confirmation Pattern
 
-When the board/user must explicitly accept or reject a proposal, create a `request_confirmation` issue-thread interaction instead of asking for a yes/no answer in markdown.
+When the user must explicitly accept or reject a proposal, create a `request_confirmation` issue-thread interaction instead of asking for a yes/no answer in markdown.
 
 ```
 POST /api/issues/{issueId}/interactions
@@ -89,7 +89,7 @@ POST /api/issues/{issueId}/interactions
 }
 ```
 
-Use `continuationPolicy: "wake_assignee"` when acceptance should wake you to continue. For `request_confirmation`, rejection does not wake the assignee by default; the board/user can add a normal comment with revision notes.
+Use `continuationPolicy: "wake_assignee"` when acceptance should wake you to continue. For `request_confirmation`, rejection does not wake the assignee by default; the user can add a normal comment with revision notes.
 
 ## Plan Approval Pattern
 
@@ -100,7 +100,7 @@ When a plan needs approval before implementation:
 3. Create a `request_confirmation` targeting that exact `plan` revision.
 4. Use an idempotency key such as `confirmation:${issueId}:plan:${latestRevisionId}`.
 5. Wait for acceptance before implementation.
-6. If a board/user comment supersedes the pending confirmation, revise the plan and create a fresh confirmation if approval is still needed.
+6. If a user comment supersedes the pending confirmation, revise the plan and create a fresh confirmation if approval is still needed.
 
 Plan approval targets look like this:
 

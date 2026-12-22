@@ -73,7 +73,7 @@ test("finished files and hooks count as progress", () => {
 test("a file that never finishes loading is named from the moment it is queued", () => {
   let now = 0;
   const lines = [];
-  const reporter = new StalledFileReporter({ limitMs: 1000, now: () => now, write: line => lines.push(line), exit: () => {}, root: "/repo" });
+  const reporter = new StalledFileReporter({ limitMs: 1000, now: () => now, write: line => lines.push(line), exit: () => {}, root: "/repo", graceMs: 0 });
   reporter.onTestModuleQueued({ moduleId: "/repo/server/src/top-level-await.test.ts" });
   now = 1000; reporter.check();
   assert.match(lines[0] ?? "", /^::error file=server\/src\/top-level-await\.test\.ts,.*while in: loading the file\./);
@@ -97,7 +97,27 @@ test("passes", () => {});
     let fixtureReporter = reporterPath;
     if (label === "a test that never settles") {
       fixtureReporter = path.join(directory, "after-test-start.mjs");
-      writeFileSync(fixtureReporter, 'import Base from ' + JSON.stringify(pathToFileURL(reporterPath).href) + ';\nimport { existsSync } from "node:fs";\nexport default class extends Base { check() { if (!existsSync(' + JSON.stringify(startedMarker) + ')) return; super.check(); } }\n');
+      writeFileSync(fixtureReporter, `
+import Base from ${JSON.stringify(pathToFileURL(reporterPath).href)};
+import { existsSync } from "node:fs";
+export default class extends Base {
+  ready = false;
+  onTestCaseReady(testCase) {
+    if (testCase.module.moduleId !== ${JSON.stringify(path.join(directory, "stuck.test.mjs"))}) {
+      super.onTestCaseReady(testCase);
+      return;
+    }
+    setTimeout(() => {
+      super.onTestCaseReady(testCase);
+      this.ready = true;
+    }, this.limitMs + 500);
+  }
+  check() {
+    if (!this.ready || !existsSync(${JSON.stringify(startedMarker)})) return;
+    super.check();
+  }
+}
+`);
     }
     const configFile = path.join(directory, "vitest.config.mjs");
     writeFileSync(configFile, `export default ${JSON.stringify({ test: { include: ["*.test.mjs"],

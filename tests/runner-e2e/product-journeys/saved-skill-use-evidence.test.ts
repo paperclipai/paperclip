@@ -6,7 +6,7 @@ import { savedSkillDocumentAttributed, savedSkillFixture, savedSkillReadAssignme
 type Row = Record<string, any>;
 const fixture = savedSkillFixture("campaign-id", "62ff548dfec748da8fef6d5fbf6cc23d");
 const binding = { companyId: "company", agentId: "agent", issueId: "issue", runId: "run" };
-const assignment = { key: `company/${binding.companyId}/${fixture.slug}`, versionId: "version" };
+const assignment = { skillId: "skill", key: `company/${binding.companyId}/${fixture.slug}`, versionId: "version" };
 function native(seq: number, eventType: string, payload: Row): Row {
   return { ...binding, seq, eventType, protocolSchemaVersion: 1, sourceSeq: seq, sourceInstanceId: "runner-instance", sourceEventId: `event-${seq}`,
     payload: { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", runId: binding.runId,
@@ -135,6 +135,17 @@ describe("saved skill use evidence", () => {
     expect(savedSkillReadReceipts(assignedReadEvents(), binding, fixture, runtimeName)).toEqual([]);
     expect(savedSkillReadReceipts(assignedReadEvents(), binding, fixture, runtimeName, { ...assignment, key: "foreign" })).toEqual([]);
     expect(savedSkillReadReceipts(assignedReadEvents(), binding, fixture, runtimeName, { ...assignment, versionId: "foreign" })).toEqual([]);
+  });
+  it.each(["1: ", "2|", "3→"])("preserves literal assigned-source prefixes %s", prefix => {
+    const procedure = `${prefix}${fixture.procedure}`;
+    const sourceFixture = { ...fixture, procedure, markdown: fixture.markdown.replace(fixture.procedure, procedure) };
+    const events = assignedReadEvents();
+    changeAssignedResult(events, r => {
+      r.text = sourceFixture.markdown; r.byteSize = Buffer.byteLength(r.text);
+      r.sha256 = createHash("sha256").update(r.text).digest("hex");
+    });
+    const payload = events[1]!.payload.prpEvent.payload; payload.outputBytes = Buffer.byteLength(payload.output);
+    expect(savedSkillReadReceipts(events, binding, sourceFixture, runtimeName, assignment)).toHaveLength(1);
   });
   it.each([{ kind: "codex" }, { kind: "acpx", agent: "cursor" }, { kind: "cursor_cloud" }])(
     "binds the semantic source to common native skill entries for %j while preserving the OpenCode file guard", provider => {
@@ -270,6 +281,16 @@ describe("saved skill use evidence", () => {
       wrong[1]!.payload.prpEvent.payload.outputBytes = Buffer.byteLength(output);
       expect(savedSkillReadReceipts(wrong, binding, fixture)).toEqual([]);
     }
+  });
+  it.each(["1: ", "2|", "3→"])("preserves literal provider skill procedure prefixes %s", prefix => {
+    const procedure = `${prefix}${fixture.procedure}`;
+    const sourceFixture = { ...fixture, procedure, markdown: fixture.markdown.replace(fixture.procedure, procedure) };
+    const events = ["pending", "completed"].map((status, index) => {
+      const event = canonicalProviderEventsFromOpenCodePart({ id: "load-skill", type: "tool", tool: "skill",
+        state: { status, output: `<skill_content name="${fixture.slug}">\n${procedure}\n</skill_content>` } })[0]!;
+      return native(index + 1, event.eventType, event.payload);
+    });
+    expect(savedSkillReadReceipts(events, binding, sourceFixture)).toHaveLength(1);
   });
   it("allows known file-reader line prefixes without treating partial output as a complete read", () => {
     const events = readEvents();

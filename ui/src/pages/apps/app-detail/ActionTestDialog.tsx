@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -11,20 +12,21 @@ import {
   Search,
   ShieldQuestion,
 } from "lucide-react";
-import type {
-  ToolCatalogEntry,
-  ToolConnectionAccessSummary,
-  ToolConnectionTestAgent,
-  ToolConnectionTestCallResult,
-  ToolConnectionTestCallStatus,
-  ToolConnectionTestDecision,
-  ToolUpstreamPending,
+import {
+  checkOAuthEndpointUrl,
+  type ToolCatalogEntry,
+  type ToolConnectionAccessSummary,
+  type ToolConnectionTestAgent,
+  type ToolConnectionTestCallResult,
+  type ToolConnectionTestCallStatus,
+  type ToolConnectionTestDecision,
+  type ToolUpstreamPending,
 } from "@paperclipai/shared";
-import { checkOAuthEndpointUrl } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
 import { describeError } from "@/api/errors";
 import { toolsApi } from "@/api/tools";
 import { queryKeys } from "@/lib/queryKeys";
+import { toolCatalogQuery } from "@/lib/tools-queries";
 import { useCompany } from "@/context/CompanyContext";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
@@ -45,7 +47,9 @@ import {
 } from "@/components/JsonSchemaForm";
 import { cn, relativeTime } from "@/lib/utils";
 import { appTabHref } from "../app-tabs";
+import { actionLabel } from "./action-permissions";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { safeExternalHttpUrl } from "@/lib/safe-url";
 
 // ---------------------------------------------------------------------------
 // Small format helpers
@@ -128,7 +132,7 @@ export function ActionTestDialog({
     ));
     return tool?.decision ?? "off";
   }, [entry.toolName, selectedAgent]);
-  const title = entry.title ?? entry.toolName;
+  const title = actionLabel(entry);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -203,11 +207,11 @@ export function ActionTestDialog({
 const DECISION_META: Record<ToolConnectionTestDecision, DecisionMeta> = {
   allowed: {
     label: "Allowed",
-    className: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+    className: uiStyle("border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300", "border-success/30 bg-success-surface text-success"),
   },
   ask_first: {
     label: "Ask first",
-    className: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+    className: uiStyle("border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300", "border-warning/30 bg-warning-surface text-warning"),
   },
   off: {
     label: "Off",
@@ -697,7 +701,7 @@ function ProviderResumeControls({ pending, connectionId, agent, onResult }: {
   pending: ToolUpstreamPending; connectionId: string; agent: TestAgentWithAccess;
   onResult: (result: { outcome: RunOutcome; entry: ToolCatalogEntry; action: "accept" | "decline" | "cancel" }) => void;
 }) {
-  const catalog = useQuery({ queryKey: queryKeys.tools.catalog(connectionId), queryFn: () => toolsApi.listCatalog(connectionId) });
+  const catalog = useQuery(toolCatalogQuery(connectionId));
   const catalogView = useQueryView(catalog);
   const entry = catalog.data?.catalog.find((item) => item.toolName === pending.resumeTool && item.status === "active");
   const schema = (pending.requestedSchema ?? { type: "object", properties: {} }) as JsonSchemaNode;
@@ -863,9 +867,9 @@ function AllowedResult({
   const value = outcome.result.result;
   const preview = resultPreview(value);
   return (
-    <div className={cn("rounded-md border border-emerald-500/40 bg-emerald-500/5 p-4", ANALYTICS_MASK_CLASS)}>
+    <div className={cn(`rounded-md border ${uiStyle("border-emerald-500/40 bg-emerald-500/5", "border-success/30 bg-success-surface")} p-4`, ANALYTICS_MASK_CLASS)}>
       <div className="flex items-center gap-2">
-        <Check className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+        <Check className={uiStyle("h-4 w-4 text-emerald-600 dark:text-emerald-400", "h-4 w-4 text-success")} />
         <span className="text-sm font-medium text-foreground">{successHeadline(preview.summary, entry, appName)}</span>
       </div>
       <p className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -955,9 +959,9 @@ function PrettyPreview({ value }: { value: unknown }) {
     return (
       <dl className="max-h-64 overflow-auto divide-y divide-border rounded-md border border-border bg-background text-xs">
         {Object.entries(value as Record<string, unknown>).map(([key, field]) => (
-          <div key={key} className="grid grid-cols-3 gap-3 px-3 py-2">
+          <div key={key} className="grid grid-cols-1 gap-1 px-3 py-2 sm:grid-cols-3 sm:gap-3">
             <dt className="min-w-0 break-words text-muted-foreground">{key}</dt>
-            <dd className="col-span-2 min-w-0 break-words whitespace-pre-wrap text-foreground">{typeof field === "object" && field !== null ? safeStringify(collapseDeep(field, 2)) : cellText(field)}</dd>
+            <dd className="min-w-0 break-words whitespace-pre-wrap text-foreground sm:col-span-2">{typeof field === "object" && field !== null ? safeStringify(collapseDeep(field, 2)) : cellText(field)}</dd>
           </div>
         ))}
       </dl>
@@ -973,7 +977,7 @@ function PrettyPreview({ value }: { value: unknown }) {
 function PreviewRowCard({ row, index }: { row: Record<string, unknown>; index: number }) {
   const titleKey = ["title", "name", "label"].find((key) => typeof row[key] === "string" && row[key] !== "");
   const summaryKey = ["highlight", "description", "summary"].find((key) => typeof row[key] === "string" && row[key] !== "");
-  const url = typeof row.url === "string" && /^https?:\/\//i.test(row.url) ? row.url : null;
+  const url = safeExternalHttpUrl(row.url);
   const details = Object.entries(row)
     .filter(([key]) => key !== titleKey && key !== summaryKey && (key !== "url" || !url))
     .sort(([left], [right]) => {
@@ -994,9 +998,9 @@ function PreviewRowCard({ row, index }: { row: Record<string, unknown>; index: n
       {details.length > 0 && (
         <dl className="mt-2 space-y-1">
           {details.slice(0, 3).map(([key, field]) => (
-            <div key={key} className="grid grid-cols-3 gap-2">
+            <div key={key} className="grid grid-cols-1 gap-0.5 sm:grid-cols-3 sm:gap-2">
               <dt className="min-w-0 break-words text-muted-foreground">{key}</dt>
-              <dd className="col-span-2 min-w-0 break-all text-foreground">{cellText(field)}</dd>
+              <dd className="min-w-0 break-all text-foreground sm:col-span-2">{cellText(field)}</dd>
             </div>
           ))}
         </dl>
@@ -1062,9 +1066,9 @@ function ErrorResult({
   const hints = errorHints(toolErrorMessage, error.reasonCode);
   const needsReconnect = isReconnectError(error.reasonCode);
   return (
-    <div className={cn("rounded-md border border-amber-500/40 bg-amber-500/5 p-4", ANALYTICS_MASK_CLASS)}>
+    <div className={cn(`rounded-md border ${uiStyle("border-amber-500/40 bg-amber-500/5", "border-warning/30 bg-warning-surface")} p-4`, ANALYTICS_MASK_CLASS)}>
       <div className="flex items-center gap-2">
-        <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+        <AlertTriangle className={uiStyle("h-4 w-4 text-amber-600 dark:text-amber-400", "h-4 w-4 text-warning")} />
         <span className="text-sm font-medium text-foreground">It didn't work.</span>
       </div>
       <p className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -1203,9 +1207,9 @@ function AskFirstResult({
   const settled = phase === "denied" || phase === "cancelled" || phase === "expired";
 
   return (
-    <div className="rounded-md border border-amber-500/40 bg-amber-500/5 p-4">
+    <div className={`rounded-md border ${uiStyle("border-amber-500/40 bg-amber-500/5", "border-warning/30 bg-warning-surface")} p-4`}>
       <div className="flex items-center gap-2">
-        <ShieldQuestion className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+        <ShieldQuestion className={uiStyle("h-4 w-4 text-amber-600 dark:text-amber-400", "h-4 w-4 text-warning")} />
         <span className="text-sm font-medium text-foreground">Sent for your OK.</span>
       </div>
       <p className="mt-0.5 text-xs text-muted-foreground">{outcome.agentName} needs your approval before this runs.</p>
@@ -1213,7 +1217,7 @@ function AskFirstResult({
       <dl className="mt-3 space-y-1.5 text-sm">
         <div className="flex gap-3">
           <dt className="w-16 shrink-0 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Action</dt>
-          <dd className="text-foreground">{entry.title ?? entry.toolName}</dd>
+          <dd className="text-foreground">{actionLabel(entry)}</dd>
         </div>
         {where && (
           <div className="flex gap-3">
@@ -1270,7 +1274,7 @@ function OffExplanation({
   allAgents: ToolConnectionTestAgent[];
   onSelectAgent: (agentId: string) => void;
 }) {
-  const title = entry.title ?? entry.toolName;
+  const title = actionLabel(entry);
   const permHref = `${appTabHref(connectionId, "permissions")}?focus=${encodeURIComponent(entry.id)}`;
 
   // Other agents are intentionally not summarized up front. Selecting one

@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { SecretStatus, UserSecretDefinition } from "@paperclipai/shared";
@@ -181,7 +182,7 @@ export function UserSecretDefinitionsTab({ companyId }: { companyId: string }) {
             />
           </div>
         ) : definitions.length === 0 && !definitionsQuery.isPending && definitionsView.kind !== "reconnecting" ? (
-          <EmptyState
+          <EmptyState placement="upper"
             icon={UserRound}
             message="No user secret definitions yet. Create one to require each member to supply their own credential."
             action="New user secret"
@@ -382,7 +383,7 @@ function CoverageBadge({
       <Users className="h-3 w-3" />
       Coverage: {coverageSummaryLabel(summary)}
       {summary && missing > 0 ? (
-        <span className="text-amber-600 dark:text-amber-400">· {missing} not set</span>
+        <span className={uiStyle("text-amber-600 dark:text-amber-400", "text-warning")}>· {missing} not set</span>
       ) : null}
     </p>
   );

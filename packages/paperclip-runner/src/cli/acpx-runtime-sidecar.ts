@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 import { recordSidecarShutdownThenQueue, sidecarShutdownSnapshot } from "./acpx-sidecar-shutdown.js";
 import { RUNNER_TOOL_BRIDGE_DIAGNOSTIC_CODE } from "../drivers/tool-input-coercion.js";
-import { classifyClaudeStatusBanner } from "../drivers/acpx/claude-status-banners.js";
+import {
+  classifyClaudeStatusBanner,
+  CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE,
+  createClaudeCompactionLoopGuard,
+  isClaudeContextWindowExhaustedText,
+} from "../drivers/acpx/claude-status-banners.js";
 import { resolveGrokDisableWebSearch } from "../drivers/acpx/grok-web-search.js";
 import { toolFileChangesFromAcpContent, workspaceRootsFor, type ToolFileChange } from "../tool-file-changes.js";
 import { redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
@@ -11,6 +16,7 @@ import { acpxProviderFailure, acpxTerminalResult, type AcpxTerminalSessionFailur
 import { providerFailureFromError } from "../drivers/provider-failure.js";
 import { resolveGrokEffort } from "../drivers/acpx/grok-effort.js";
 import { parseProviderMode } from "../contracts/provider-mode.js";
+import { resolveAcpxProviderMode } from "../drivers/acpx/provider-mode.js";
 import { assertAcpxExecutionAdmission, parseAcpxCandidateStartupAdmission, type AcpxCandidateStartupAdmission } from "../drivers/acpx/candidate-admission.js";
 import { acpxProfileActivity, type AcpxActivityAdapter, type AcpxToolEvidence } from "../drivers/acpx/profile-activity.js";
 
@@ -20,6 +26,7 @@ import { resolveCompletionContinuation } from "../drivers/completion-continuatio
 import { createInterface } from "node:readline";
 import { deliverAcpxResponse, requireAcpxResponseDelivery } from "../drivers/acpx/response-delivery.js";
 import { createAcpxSidecarHostEnvironment } from "../drivers/acpx/environment.js";
+import { acpxCredentialFileSourcePath } from "../drivers/acpx/credential-file.js";
 
 import type {
   AcpElicitationContext,
@@ -32,12 +39,16 @@ import type {
 
 import { acpxProfileClientCapabilities, bindAcpxExtensionTurn, validateAcpxRichEvent, createAcpxProfileExtensionAdapter, type AcpxExtensionInput } from "../drivers/acpx/profile-extensions.js";
 import type { PaperclipQuestionSet } from "../contracts/question-set.js";
-import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, claudePlanProposalEvent, type AcpRuntimeEventShape, createAcpxToolEventNormalizer, createGrokMessageNormalizer } from "../provider-events.js";
+import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, claudePlanProposalEvent, type AcpRuntimeEventShape, createAcpxToolBoundaryMessageNormalizer, createAcpxToolEventNormalizer, createGrokMessageNormalizer } from "../provider-events.js";
 import { acpxOpaqueToolItemId, createClaudeSubagentLineageTracker } from "../claude-subagent-lineage.js";
+import { createAntigravitySubagentLineageTracker } from "../drivers/acpx/antigravity-subagent-lineage.js";
+import { createGrokSubagentLineageTracker } from "../grok-subagent-lineage.js";
+import { createCursorTaskSubagentTracker } from "../drivers/acpx/cursor-extensions.js";
 import { claudeHookCanonicalEvent } from "../governance-events.js";
 import { createPiMessageProjection, type PiProjectedMessageEvent } from "../drivers/acpx/pi-message-projection.js";
 import { createKimiMessageProjection, type KimiProjectedMessageEvent } from "../drivers/acpx/kimi-message-boundary.js";
 import { parseNativeRuntimeContext } from "../contracts/runtime-context.js";
+import { assertSemanticInputJsonBounds } from "../contracts/semantic-input-bounds.js";
 import {
   PRP_BLOCK_TOOL_NAME,
   PRP_COMPLETION_TOOL_NAME,
@@ -213,8 +224,10 @@ let bootstrapFailure: Error | null = null;
 let initializedAgent: QualifiedAcpxAgent | null = null;
 let initializedModel: string | null = null;
 let initializedCandidateAdmission: AcpxCandidateStartupAdmission | undefined;
+let grokSubagents: ReturnType<typeof createGrokSubagentLineageTracker<AcpRuntimeEventShape>> | null = null;
 let inputClosed = false;
 const tools = new Map<string, PendingTool>();
+const abortedTools = new Map<string, string>();
 const normalizingTools = new Set<string>();
 const inputs = new Map<string, PendingInput>();
 const permissions = new Map<string, PendingPermission>();
@@ -295,7 +308,9 @@ async function receiveLine(line: string): Promise<void> {
         acpxSidecarErrorCode(normalized),
         "acpx_sidecar_command_failed",
       ),
-      message: safeMessage(normalized),
+      // Operator detail beside a typed provider cause (the Runner keeps it for diagnostics).
+      message: typeof normalizedRecord.diagnostic === "string" && normalizedRecord.diagnostic
+        ? safeText(normalizedRecord.diagnostic) : safeMessage(normalized),
       retryable: normalizedRecord.retryable === true,
       ...(request.command === "session.open" && initializedAgent
         ? { providerFailure: providerFailureFromError(error) ?? acpxProviderFailure(error, initializedAgent, "startup", process.env) ?? undefined } : {}),
@@ -343,7 +358,10 @@ async function dispatch(
       throw new Error("ACPX sidecar already owns a session or its cleanup");
     }
     if (!initializedModel) throw new Error("initialize the ACPX sidecar first");
-    const params = parseOpenParams(request.params);
+    const params = sidecarRequestContract(() => parseOpenParams(request.params));
+    grokSubagents = params.agent === "grok"
+      ? createGrokSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool"))
+      : null;
     if (
       params.agent !== initializedAgent ||
       params.model !== initializedModel
@@ -355,6 +373,7 @@ async function dispatch(
       {
         candidateAdmission: params.candidateAdmission,
         runtimeDirectory: params.runtimeDirectory,
+        ...(params.harnessStateDirectory === undefined ? {} : { harnessStateDirectory: params.harnessStateDirectory }),
         normalizedSessionId: params.normalizedSessionId,
         workingDirectory: params.workingDirectory,
         agent: params.agent,
@@ -376,6 +395,7 @@ async function dispatch(
           MCP_TOOL_TIMEOUT: String(60 * 60 * 1_000),
         } : createAcpxSidecarHostEnvironment(process.env, params.agent, params.normalizedSessionId),
         expectedIdentity: params.expectedIdentity,
+        managedCredentialSourcePath: acpxCredentialFileSourcePath(process.env),
         assignedMcpTransport: "prp",
         semanticTools: {
           tools: params.tools,
@@ -425,6 +445,21 @@ async function dispatch(
       processGroupId: null,
       startedAt: new Date().toISOString(),
     });
+    const bootstrapTiming = openedHost.bootstrapTiming?.();
+    if (bootstrapTiming) {
+      diagnostic("acpx_bootstrap_timing", JSON.stringify(bootstrapTiming));
+    }
+    let initialGoal: ReturnType<typeof observedGoalProjection> | undefined;
+    if (typeof openedHost.goalCapability === "function" && typeof openedHost.goalSnapshot === "function") {
+      try {
+        const candidate = observedGoalProjection(openedHost.goalCapability(), openedHost.goalSnapshot(), false);
+        if (Buffer.byteLength(JSON.stringify(candidate), "utf8") <= 64 * 1024) {
+          initialGoal = candidate;
+        }
+      } catch {
+        // Fall back to explicit session.goal.get when initial goal observation is unavailable.
+      }
+    }
     return {
       identity: acpxProviderSessionIdentity(
         openedHost.identity(),
@@ -433,6 +468,7 @@ async function dispatch(
       sidecarPid: process.pid,
       status: opened.status,
       turnControls: openedHost.steeringCapability() ?? { steering: false, queuedFollowUp: false },
+      ...(initialGoal === undefined ? {} : { goal: initialGoal }),
     };
   }
   if (request.command === "run.attach") {
@@ -609,11 +645,19 @@ async function dispatch(
     const callId = boundedIdentity(request.params.callId, "callId");
     const expectedTurnId = boundedIdentity(request.params.turnId, "turnId");
     const pending = tools.get(callId);
-    if (
-      !pending ||
-      pending.turnId !== expectedTurnId ||
-      turnId !== expectedTurnId
-    ) {
+    if (!pending) {
+      if (
+        turnId === expectedTurnId &&
+        abortedTools.get(callId) === expectedTurnId
+      ) {
+        abortedTools.delete(callId);
+        return { resolved: true };
+      }
+      throw Object.assign(new Error("tool call is stale or unknown"), {
+        code: "ACPX_TOOL_CALL_STALE",
+      });
+    }
+    if (pending.turnId !== expectedTurnId || turnId !== expectedTurnId) {
       throw Object.assign(new Error("tool call is stale or unknown"), {
         code: "ACPX_TOOL_CALL_STALE",
       });
@@ -756,16 +800,73 @@ function createRuntimeEventStep(
   const piMessages = initializedAgent === "pi" ? createPiMessageProjection<AcpRuntimeEvent>() : null;
   const kimiMessages = initializedAgent === "kimi" ? createKimiMessageProjection<AcpRuntimeEvent>() : null;
   const normalizeMessage = kimiMessages ? kimiMessages.normalize : piMessages ? piMessages.normalize : initializedAgent === "grok"
-    ? createGrokMessageNormalizer<AcpRuntimeEvent>() : (event: AcpRuntimeEvent) => event;
-  // Claude subagent lineage reads the bounded `_meta` and `rawInput` before
-  // they are dropped at this boundary. Only display data leaves: a
-  // schema-checked delegation rich event and a child tool's parent id.
+    ? createGrokMessageNormalizer<AcpRuntimeEvent>()
+    : initializedAgent === "antigravity"
+      ? createAcpxToolBoundaryMessageNormalizer<AcpRuntimeEvent>("antigravity")
+      : (event: AcpRuntimeEvent) => event;
+  // Subagent lineage reads the bounded `_meta`, `rawInput`, and Antigravity
+  // swarm annotations before they are dropped at this boundary. Only display
+  // data leaves: a schema-checked delegation rich event and any child parent id.
+  const antigravitySubagents = initializedAgent === "antigravity"
+    ? createAntigravitySubagentLineageTracker<AcpRuntimeEventShape>()
+    : null;
   const trackSubagents = initializedAgent === "claude"
     ? createClaudeSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool"))
+    : initializedAgent === "grok"
+      ? (grokSubagents ??= createGrokSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool")))
+      : antigravitySubagents;
+  const trackCursorTaskSubagents = initializedAgent === "cursor"
+    ? createCursorTaskSubagentTracker()
     : null;
-  const accept = (event: AcpRuntimeEvent): void => {
-    toolUseAdmission?.observe(currentTurnId, event);
-    toolEvidence?.tool(event);
+  const emitDelegationRichEvents = (
+    lineageEvent: AcpRuntimeEventShape & {
+      paperclipSubagent?: { delegationId?: string };
+      paperclipSubagents?: readonly { delegationId?: string }[];
+    },
+    fallbackToolCallId: string,
+  ): void => {
+    if (lineageEvent.paperclipSubagents?.length) {
+      for (const subagent of lineageEvent.paperclipSubagents) {
+        const delegationId = acpxOpaqueToolItemId(String(subagent.delegationId ?? fallbackToolCallId));
+        for (const mapped of canonicalProviderEventsFromAcpxRuntimeEvent(
+          { ...lineageEvent, paperclipSubagent: subagent as never, paperclipSubagents: undefined },
+          `${currentTurnId}:subagent`,
+          currentTurnId,
+        )) {
+          if (mapped.payload.schema !== "paperclip.delegation.v1") continue;
+          const rich = withDelegationIdentity(mapped, delegationId);
+          try {
+            validateAcpxRichEvent(rich);
+            emit("runtime.rich_event", { ...rich }, currentTurnId);
+          } catch {
+            // Display-only lineage must never fail the provider turn.
+          }
+        }
+      }
+      return;
+    }
+    if (!lineageEvent.paperclipSubagent) return;
+    // Rust names the tool call (and each child's parentItemId) with
+    // acpx_opaque_item_id; the delegation must use the same identity.
+    const delegationId = acpxOpaqueToolItemId(String(lineageEvent.paperclipSubagent.delegationId ?? fallbackToolCallId));
+    for (const mapped of canonicalProviderEventsFromAcpxRuntimeEvent(lineageEvent, `${currentTurnId}:subagent`, currentTurnId)) {
+      if (mapped.payload.schema !== "paperclip.delegation.v1") continue;
+      const rich = withDelegationIdentity(mapped, delegationId);
+      try {
+        validateAcpxRichEvent(rich);
+        emit("runtime.rich_event", { ...rich }, currentTurnId);
+      } catch {
+        // Display-only lineage must never fail the provider turn.
+      }
+    }
+  };
+  const projectToolEvent = acpxProfileActivity(openParams?.agent ?? initializedAgent).createToolEventProjection?.()
+    ?? ((event: AcpRuntimeEvent) => event);
+  const accept = (raw: AcpRuntimeEvent): void => {
+    toolUseAdmission?.observe(currentTurnId, raw);
+    toolEvidence?.tool(raw);
+    const event = projectToolEvent(raw);
+    if (!event) return;
     // Claude hook lifecycle rides on session_info_update `_meta`; publish it
     // as schema-validated display activity rather than a raw status event.
     const hook = claudeHookCanonicalEvent(event);
@@ -773,42 +874,151 @@ function createRuntimeEventStep(
       try { validateAcpxRichEvent(hook); emit("runtime.rich_event", { ...hook }, currentTurnId); } catch { /* display only */ }
       return;
     }
-    const sanitized = sanitizeRuntimeEvent(
-      normalizeMessage(normalizeToolEvent(withSidecarToolDetail(event, boundRuntimeEventForNormalization(event)))),
-    );
-    const lineage = trackSubagents && event.type === "tool_call" && typeof sanitized.toolCallId === "string"
+    const cursorDelegation = trackCursorTaskSubagents?.(event) ?? null;
+    if (cursorDelegation) {
+      try {
+        validateAcpxRichEvent(cursorDelegation);
+        emit("runtime.rich_event", { ...cursorDelegation }, currentTurnId);
+      } catch {
+        // Display-only delegation projection must never fail the provider turn.
+      }
+      return;
+    }
+    const normalizedTool = normalizeToolEvent(withSidecarToolDetail(event, boundRuntimeEventForNormalization(event)));
+    const lineage = trackSubagents && event.type === "tool_call" && normalizedTool.type === "tool_call" && typeof normalizedTool.toolCallId === "string"
       ? trackSubagents({
           type: "tool_call",
-          toolCallId: sanitized.toolCallId,
+          toolCallId: normalizedTool.toolCallId,
           tag: event.tag,
+          title: event.title,
           status: event.status,
           rawInput: event.rawInput,
           rawOutput: event.rawOutput,
+          content: event.content,
+          paperclipToolDetail: (event as { paperclipToolDetail?: unknown }).paperclipToolDetail,
+          paperclipAntigravitySwarm: (event as { paperclipAntigravitySwarm?: unknown }).paperclipAntigravitySwarm,
           _meta: boundedAcpMeta((event as { _meta?: unknown })._meta),
         })
       : null;
+    const sanitized = sanitizeRuntimeEvent(
+      normalizeMessage(
+        lineage?.paperclipSuppressToolExecution
+          ? ({ ...normalizedTool, paperclipSuppressToolExecution: true } as unknown as AcpRuntimeEvent)
+          : normalizedTool,
+      ),
+    );
     if (lineage?.paperclipParentToolCallId) sanitized.parentToolCallId = lineage.paperclipParentToolCallId;
-    emit("runtime.event", sanitized, currentTurnId);
-    if (lineage?.paperclipSubagent) {
-      // Rust names the tool call (and each child's parentItemId) with
-      // acpx_opaque_item_id; the delegation must use the same identity.
-      const delegationId = acpxOpaqueToolItemId(String(sanitized.toolCallId));
-      for (const mapped of canonicalProviderEventsFromAcpxRuntimeEvent(lineage, `${currentTurnId}:subagent`, currentTurnId)) {
-        const rich = withDelegationIdentity(mapped, delegationId);
-        try {
-          validateAcpxRichEvent(rich);
-          emit("runtime.rich_event", { ...rich }, currentTurnId);
-        } catch {
-          // Display-only lineage must never fail the provider turn.
+    if (!lineage?.paperclipSuppressToolExecution) {
+      emit("runtime.event", sanitized, currentTurnId);
+    }
+    if (lineage?.paperclipSubagent || lineage?.paperclipSubagents?.length) {
+      emitDelegationRichEvents(lineage, String(sanitized.toolCallId));
+    }
+    if (lineage?.paperclipSettledSubagents?.length) {
+      for (const settled of lineage.paperclipSettledSubagents) {
+        const delegationId = acpxOpaqueToolItemId(settled.toolCallId);
+        for (const mapped of canonicalProviderEventsFromAcpxRuntimeEvent(
+          {
+            type: "tool_call",
+            tag: "tool_call_update",
+            toolCallId: settled.toolCallId,
+            status: settled.subagent.state ?? "completed",
+            paperclipSubagent: settled.subagent,
+          },
+          `${currentTurnId}:subagent`,
+          currentTurnId,
+        )) {
+          const rich = withDelegationIdentity(mapped, delegationId);
+          try {
+            validateAcpxRichEvent(rich);
+            emit("runtime.rich_event", { ...rich }, currentTurnId);
+          } catch {
+            // Display-only lineage must never fail the provider turn.
+          }
         }
       }
     }
   };
-  return { accept, settle: () => { piMessages?.settle(); kimiMessages?.settle(); } };
+  return {
+    accept,
+    settle: () => {
+      piMessages?.settle();
+      kimiMessages?.settle();
+      if (antigravitySubagents) {
+        for (const settled of antigravitySubagents.settle()) {
+          emitDelegationRichEvents(settled, String(settled.toolCallId ?? ""));
+        }
+      }
+    },
+  };
 }
 
 /** Turns whose native plan approval was declined after capturing the proposal. */
 const planProposalTurns = new Set<string>();
+
+function observeSidecarCompactionEvent(
+  guard: ReturnType<typeof createClaudeCompactionLoopGuard> | null,
+  event: AcpRuntimeEvent,
+  cancelTurn: (reason: string) => void,
+  state: { interrupted: boolean },
+): void {
+  if (!guard) return;
+  if (event.type === "tool_call") {
+    guard.observeProgress();
+    return;
+  }
+  if (event.type === "text_delta" && event.stream !== "thought") {
+    const banner = classifyClaudeStatusBanner(
+      event.text,
+      typeof event.messageId === "string" && event.messageId ? event.messageId : null,
+    );
+    if (banner) {
+      const trip = guard.observeBanner(banner);
+      if (trip && !state.interrupted) {
+        state.interrupted = true;
+        cancelTurn(trip.code);
+      }
+    } else if (event.text.trim().length > 0) {
+      guard.observeProgress();
+    }
+  }
+}
+
+function applySidecarCompactionTerminal(
+  terminal: Record<string, unknown>,
+  guard: ReturnType<typeof createClaudeCompactionLoopGuard> | null,
+  agent: string | undefined,
+  sessionFailure?: AcpxTerminalSessionFailure,
+): Record<string, unknown> {
+  if (guard?.tripped) {
+    return {
+      status: "failed",
+      error: {
+        code: guard.tripped.code,
+        message: guard.tripped.message,
+        retryable: false,
+      },
+    };
+  }
+  if (agent === "claude" && terminal.status === "failed") {
+    const err = record(terminal.error);
+    const haystack = [
+      text(err.message),
+      text(record(err.providerFailure).message),
+      sessionFailure?.title,
+      sessionFailure?.details,
+    ]
+      .filter((part): part is string => typeof part === "string" && part.length > 0)
+      .join("\n");
+    if (haystack && isClaudeContextWindowExhaustedText(haystack)) {
+      return {
+        ...terminal,
+        error: { ...err, code: CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE, retryable: false },
+      };
+    }
+  }
+  return terminal;
+}
 
 async function pumpTurn(
   currentTurnId: string,
@@ -821,9 +1031,19 @@ async function pumpTurn(
   sessionFailure: { value?: AcpxTerminalSessionFailure } = {},
 ): Promise<void> {
   let terminal: Record<string, unknown>;
+  const compactionGuard = openParams?.agent === "claude" ? createClaudeCompactionLoopGuard() : null;
+  const compactionState = { interrupted: false };
   try {
     const step = createRuntimeEventStep(currentTurnId, toolEvidence);
-    for await (const event of runtimeTurn.events) step.accept(event);
+    for await (const event of runtimeTurn.events) {
+      observeSidecarCompactionEvent(
+        compactionGuard,
+        event,
+        (reason) => { void activeHost.interruptActiveTurn(reason).catch(() => undefined); },
+        compactionState,
+      );
+      step.accept(event);
+    }
     const result = await runtimeTurn.result;
     if (result.status === "completed") step.settle();
     await drainExtensions();
@@ -856,6 +1076,7 @@ async function pumpTurn(
       diagnostic("acpx_terminal_usage_unavailable", safeMessage(error));
     }
     terminal = openParams ? acpxTerminalResult(result, openParams.agent, process.env, sessionFailure.value) : boundedSidecarValue(result);
+    terminal = applySidecarCompactionTerminal(terminal, compactionGuard, openParams?.agent, sessionFailure.value);
   } catch (error) {
     terminal = {
       status: "failed",
@@ -984,10 +1205,23 @@ function disarmProviderTurn(): void {
 
 async function pumpProviderTurn(currentTurnId: string, cycles: AcpxProviderCycleStream, activeHost: AcpxRuntimeHost): Promise<void> {
   let terminal: Record<string, unknown>;
+  const compactionGuard = openParams?.agent === "claude" ? createClaudeCompactionLoopGuard() : null;
+  const compactionState = { interrupted: false };
   try {
     const step = createRuntimeEventStep(currentTurnId);
     let item = await cycles.next();
-    for (; item?.type === "event"; item = await cycles.next()) step.accept(item.event);
+    for (; item?.type === "event"; item = await cycles.next()) {
+      observeSidecarCompactionEvent(
+        compactionGuard,
+        item.event,
+        (reason) => {
+          providerCycles?.cancel();
+          void activeHost.close({ reason }).catch(() => undefined);
+        },
+        compactionState,
+      );
+      step.accept(item.event);
+    }
     const result = item?.type === "ended" ? item.result
       : { status: "failed" as const, error: { code: CLAUDE_PROVIDER_TURN_CLOSED, message: "Claude's own turn ended without its result.", retryable: false } };
     if (result.status === "completed") {
@@ -999,6 +1233,7 @@ async function pumpProviderTurn(currentTurnId: string, cycles: AcpxProviderCycle
     } else {
       terminal = { status: "failed", error: result.error };
     }
+    terminal = applySidecarCompactionTerminal(terminal, compactionGuard, openParams?.agent);
   } catch (error) {
     terminal = { status: "failed", error: { message: safeMessage(error), retryable: false } };
   } finally {
@@ -1043,7 +1278,8 @@ async function waitForTool(call: RunnerToolCall, internal = false): Promise<unkn
       ? providerCallId
       : boundedIdentity(`${callIdNamespace}:${providerCallId}`, "callId");
   }
-  if (tools.has(callId) || normalizingTools.has(callId)) throw new Error("ACPX tool call is duplicated");
+  if (tools.has(callId) || normalizingTools.has(callId) || abortedTools.has(callId))
+    throw new Error("ACPX tool call is duplicated");
   const operationId = boundedIdentity(call.tool, "operationId");
   if (tools.size + normalizingTools.size >= MAX_PENDING_TOOLS) {
     throw new Error("ACPX pending tool limit reached");
@@ -1135,6 +1371,7 @@ async function waitForTool(call: RunnerToolCall, internal = false): Promise<unkn
   if (Buffer.byteLength(encodedToolCall) > MAX_EVENT_PAYLOAD_BYTES) {
     throw new Error(`ACPX tool arguments exceed the ${MAX_EVENT_PAYLOAD_BYTES / 1024} KiB tool-call limit`);
   }
+  assertSemanticInputJsonBounds(toolCall.input, "ACPX tool arguments");
   if (!emit("runtime.tool_called", toolCall, activeTurnId)) {
     throw new Error("ACPX tool call exceeds the sidecar frame limit");
   }
@@ -1143,6 +1380,13 @@ async function waitForTool(call: RunnerToolCall, internal = false): Promise<unkn
       const pending = tools.get(callId);
       if (!pending || !tools.delete(callId)) return;
       pending.cleanup();
+      if (turnId === activeTurnId) {
+        if (abortedTools.size >= MAX_PENDING_TOOLS) {
+          const oldest = abortedTools.keys().next().value;
+          if (oldest !== undefined) abortedTools.delete(oldest);
+        }
+        abortedTools.set(callId, activeTurnId);
+      }
       reject(new Error("ACPX tool call was cancelled"));
     };
     call.signal.addEventListener("abort", abort, { once: true });
@@ -1305,6 +1549,9 @@ function rejectTurnWaiters(terminalTurnId: string, message: string): void {
     pending.cleanup();
     pending.reject(new Error(message));
   }
+  for (const [callId, abortedTurnId] of abortedTools) {
+    if (abortedTurnId === terminalTurnId) abortedTools.delete(callId);
+  }
   for (const [requestId, pending] of inputs) {
     if (pending.turnId !== terminalTurnId || !inputs.delete(requestId))
       continue;
@@ -1327,7 +1574,8 @@ type BoundedRuntimeToolEvent = AcpRuntimeEvent & {
  */
 function withSidecarToolDetail(raw: AcpRuntimeEvent, bounded: AcpRuntimeEvent): AcpRuntimeEvent {
   if (raw.type !== "tool_call" || bounded.type !== "tool_call") return bounded;
-  const detail = acpxToolDetailFromRuntimeEvent(raw);
+  // A provider projection (profile-activity.ts) may already name the tool.
+  const detail = { ...acpxToolDetailFromRuntimeEvent(raw), ...record(record(raw).paperclipToolDetail) };
   const inputPath = bounded.locations?.length ? undefined : acpxToolInputPath(raw);
   const locations = inputPath
     ? safeAcpxLocations([{ path: inputPath }], openParams?.workingDirectory, bounded.kind, bounded.title)
@@ -1666,6 +1914,22 @@ function safeOutput(value: unknown): Record<string, unknown> {
 // Generated from the sidecar schema's closed session.open parameter set.
 const OPEN_PARAMS: ReadonlySet<string> = new Set(GENERATED_ACPX_SIDECAR_OPEN_PARAMS);
 
+/**
+ * A request the sidecar refuses by its own parameter contract (Runner and
+ * sidecar disagree) carries a closed code, so the Runner names the class.
+ * The messages are the sidecar's own text; typed refusals keep their code.
+ */
+function sidecarRequestContract<T>(parse: () => T): T {
+  try {
+    return parse();
+  } catch (error) {
+    if (error instanceof Error && typeof (error as Error & { code?: unknown }).code !== "string") {
+      Object.assign(error, { code: "ACPX_SIDECAR_REQUEST_INVALID", retryable: false });
+    }
+    throw error;
+  }
+}
+
 function parseOpenParams(
   value: Record<string, unknown>,
 ): AcpxSidecarOpenParams {
@@ -1674,7 +1938,8 @@ function parseOpenParams(
   const candidateAdmission = value.candidateAdmission === undefined ? undefined
     : parseAcpxCandidateStartupAdmission(value.candidateAdmission, { agent: String(value.agent), model, normalizedSessionId: String(value.normalizedSessionId) });
   const agent = requireQualifiedAgent(value.agent, model, candidateAdmission);
-  if (value.mode !== undefined && agent !== "cursor") throw new Error("mode is supported only for Cursor");
+  // The adapter registry decides which agents take a provider mode, and which modes.
+  const mode = resolveAcpxProviderMode(agent, value.mode);
   const piThinkingLevel = resolvePiThinkingLevel(agent, value.piThinkingLevel);
   const claudeEffort = resolveClaudeEffort(agent, value.claudeEffort);
   const grokEffort = resolveGrokEffort(agent, value.grokEffort);
@@ -1691,6 +1956,9 @@ function parseOpenParams(
   return {
     ...(candidateAdmission ? { candidateAdmission } : {}),
     runtimeDirectory: requiredText(value.runtimeDirectory, "runtimeDirectory"),
+    ...(value.harnessStateDirectory === undefined
+      ? {}
+      : { harnessStateDirectory: requiredText(value.harnessStateDirectory, "harnessStateDirectory") }),
     normalizedSessionId: boundedIdentity(
       value.normalizedSessionId,
       "normalizedSessionId",
@@ -1699,7 +1967,7 @@ function parseOpenParams(
     agent,
     model,
     permissionMode: requiredPermissionMode(value.permissionMode),
-    ...(value.mode === undefined ? {} : { mode: parseProviderMode(value.mode) }),
+    ...(mode === undefined ? {} : { mode }),
     ...(piThinkingLevel ? { piThinkingLevel } : {}),
     ...(claudeEffort ? { claudeEffort } : {}),
     ...(grokEffort ? { grokEffort } : {}),

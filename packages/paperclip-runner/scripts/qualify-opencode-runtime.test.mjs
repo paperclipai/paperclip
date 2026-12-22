@@ -154,6 +154,7 @@ for (const custody of [false, true]) {
     timeout: 90_000,
   }, async (t) => {
     const { prepareOpenCodeOutputCustody } = await import("../dist/drivers/opencode/output-custody.js");
+    const { markOpenCodeConfigDependenciesInstalled } = await import("../dist/drivers/opencode/config-dependencies.js");
     const secret = `synthetic-qualification-secret-${Date.now().toString(36)}`;
     const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-custody-"));
     const workspace = join(root, "workspace");
@@ -189,6 +190,9 @@ for (const custody of [false, true]) {
     await once(provider, "listening");
     const configHome = join(root, "config");
     await mkdir(join(configHome, "opencode"), { recursive: true });
+    // As every Runner launch does: without this, OpenCode installs its plugin
+    // package with npm inside `opencode serve` and stops answering requests.
+    await markOpenCodeConfigDependenciesInstalled(join(configHome, "opencode"));
     const env = {
       PATH: `${dirname(process.execPath)}:${process.env.PATH ?? "/usr/bin:/bin"}`,
       HOME: root, XDG_CONFIG_HOME: configHome, XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"),
@@ -203,7 +207,7 @@ for (const custody of [false, true]) {
     };
     if (custody) {
       const prepared = await prepareOpenCodeOutputCustody({ directory: join(root, "custody"), binDirectory: join(root, "bin"),
-        configDirectory: join(configHome, "opencode"), environment: env, secrets: [{ name: "QUALIFY_SECRET", value: secret }] });
+        environment: env, secrets: [{ name: "QUALIFY_SECRET", value: secret }] });
       Object.assign(config, prepared.config);
       Object.assign(env, prepared.environment);
     }

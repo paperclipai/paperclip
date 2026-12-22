@@ -36,7 +36,23 @@ This mode is ideal for local development and one-command installs.
 
 Docker note: the Docker quickstart image also uses embedded PostgreSQL by default. Persist `/paperclip` to keep DB state across container restarts (see `doc/DOCKER.md`).
 
-## 2. Local PostgreSQL (Docker)
+## 2. Local PostgreSQL
+
+### Unix sockets
+
+For a local PostgreSQL service with Unix sockets, set the socket directory in
+the connection URI's `host` query parameter:
+
+```sh
+export DATABASE_URL='postgresql://paperclip@localhost:5432/paperclip?host=/run/postgresql'
+```
+
+The query parameter selects the socket directory instead of the URI hostname.
+Percent-encoded paths, such as `host=%2Frun%2Fpostgresql`, also work. PostgreSQL's
+local authentication rules still apply. Application connections, migrations,
+database backups, and restores use the same socket setting.
+
+### Docker
 
 For a full PostgreSQL server locally, use the included Docker Compose setup:
 
@@ -126,13 +142,14 @@ See [Supabase pricing](https://supabase.com/pricing) for current details.
 
 ## Client tuning (optional)
 
-All of these are optional; when unset, the driver defaults apply and behavior is unchanged — typical self-hosted setups need none of them:
+All of these are optional; when unset, Paperclip's defaults (`DATABASE_POOL_MAX=25` for single-process `createDb`, `DATABASE_IDLE_TIMEOUT_SECONDS=60`, `DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS=2000`) and driver defaults for the rest apply — typical self-hosted setups need none of them:
 
 ```sh
 DATABASE_PREPARED_STATEMENTS=false   # use false when the pooler does not support named prepared statements
-DATABASE_POOL_MAX=25                 # connection pool size; default: 10
+DATABASE_POOL_MAX=25                 # connection pool size; default: 25 (single-process createDb; 10 driver default for standalone connectPostgres)
 DATABASE_IDLE_TIMEOUT_SECONDS=60     # close idle pooled connections; default: 60 (0 = keep open)
 DATABASE_CONNECT_TIMEOUT_SECONDS=10  # default: 30
+DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS=2000  # time for each address of the host before the next; default: 2000
 DATABASE_MAX_LIFETIME_SECONDS=1800   # recycle a pooled connection after this long; default: 30-60 min (random)
 DATABASE_APPLICATION_NAME=paperclip  # application_name in pg_stat_activity; default for the server's main pool: paperclip:<boot id>
 ```
@@ -182,11 +199,11 @@ pool settings):
 
 | Source | Connections |
 | --- | --- |
-| Main pool | `DATABASE_POOL_MAX` (driver default 10) |
-| Private pools: controller lease 2, legacy controller lease 1, controller-instance lease 1, runner checkpoint 3, file storage 2 | 9 |
+| Main pool | `DATABASE_POOL_MAX` (default 25 for single-process `createDb`) |
+| Private pools: controller lease 2, legacy controller lease 1, controller-instance lease 1, runner checkpoint 3, file storage 2, health probes 2 | 11 |
 | Notification listeners: plugin lifecycle 1, deployment notifications 1 | 2 |
 | Dedicated clients: 2 x `DATABASE_DEDICATED_CONNECTION_MAX` in use (one nested client per holder) + 4 idle | 52 with the default limit |
-| Total with defaults | 73 |
+| Total with defaults | 90 |
 
 A separate `DATABASE_MIGRATION_URL` adds a second owner with its own pools.
 Admission over the limit after the wait bound can exceed this total.
@@ -287,7 +304,7 @@ because a failed run starts again from the first statement. The pull-request
 guard fails a new `CONCURRENTLY` migration that is not in that list.
 
 **The rule for a new migration.** A pull request fails when a migration it adds
-is `unknown`. Rewrite the migration, split it into expand and contract
+is `unknown` or `requires_staging`. Rewrite the migration, split it into expand and contract
 migrations, or, when you have verified the migration yourself, state the class
 in the first lines of the migration file:
 
@@ -301,7 +318,10 @@ override is read only from the migration file, so it is reviewed with the SQL
 and travels with it. A contract migration (for example the `DROP COLUMN` that
 follows an expand release) always classifies as `requires_staging`; mark it
 `online_compatible` this way once no running release uses the column.
-`requires_staging` does not fail the pull request yet; it prints a notice.
+Cloud stacks that serve two releases at once refuse a `requires_staging`
+release, so it ships only through a maintenance deploy. Prefer splitting it
+into expand and contract migrations; add the `requires_staging` override only
+when the maintenance deploy is accepted.
 
 Check a migration locally:
 

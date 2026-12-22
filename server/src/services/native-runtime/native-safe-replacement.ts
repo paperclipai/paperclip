@@ -22,6 +22,7 @@ import {
 } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { decideNativeReplacement, type NativeReplacementDecision } from "./native-replacement-evidence.js";
+import { freshSessionRetryContext } from "./fresh-session-retry-context.js";
 import { issueService } from "../issues.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
@@ -239,6 +240,10 @@ export async function remoteWorkspaceReplacementEvidence(
 export function nativeReplacementPending() {
   return and(
     eq(heartbeatRuns.status, "failed"),
+    // An exact chat Retry is authorized only through its own chat action and
+    // the user's Retry intent. A system successor cannot hold that authority,
+    // so admission would always refuse it. Keep the task's hold for the user.
+    sql`not (coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) ? 'chatFailedRunRetry')`,
     eq(nativeRunFinalizations.phase, "terminal_failure"),
     or(inArray(
       nativeRunFinalizations.failureCode,
@@ -572,6 +577,30 @@ export async function reconcileSafeNativeReplacements(
         }),
       ])] : [];
       const unprovenAction = unconfirmedActions[0];
+      const isContextWindowExhausted =
+        coordinator.failureDetail?.originalFailureCode === "context_window_exhausted";
+      const contextWindowExhaustedToolEvent = isContextWindowExhausted && Boolean(run.sessionIdBefore) && invocations.length === 0 && uncertainProviderActions.length === 0
+        ? await db
+            .select({ id: heartbeatRunEvents.id })
+            .from(heartbeatRunEvents)
+            .where(and(
+              eq(heartbeatRunEvents.companyId, run.companyId),
+              eq(heartbeatRunEvents.runId, run.id),
+              sql`(${heartbeatRunEvents.eventType} like 'tool.%'
+                or ${heartbeatRunEvents.eventType} like 'semantic_tool.%'
+                or (${heartbeatRunEvents.eventType} in ('item.started', 'item.completed')
+                  and coalesce(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}', ${heartbeatRunEvents.payload} ->> 'kind', '') not in ('', 'agentMessage', 'userMessage', 'reasoning', 'usage', 'steering_acknowledgement', 'plan')))`,
+            ))
+            .limit(1)
+            .then(rows => rows.length > 0)
+        : false;
+      const contextWindowExhausted = isContextWindowExhausted
+        ? {
+            resumedPriorSession: Boolean(run.sessionIdBefore),
+            providerToolWorkStarted:
+              invocations.length > 0 || uncertainProviderActions.length > 0 || contextWindowExhaustedToolEvent,
+          }
+        : undefined;
       const decision: NativeReplacementDecision = stopProofUnavailable ? unprovenAction ? { allowed: false,
         cause: "uncertain_external_action",
         nextAction: `Reconcile ${unprovenAction} and preserve its result before continuing. Do not repeat it automatically.` }
@@ -603,12 +632,15 @@ export async function reconcileSafeNativeReplacements(
           ))),
         historyComplete,
         effectInventoryComplete:
-          preClaim || Boolean(stoppedSession) || (record(run.runnerProfileJson).recoveryEventInventoryVersion === 1 &&
+          preClaim || Boolean(stoppedSession)
+          || Boolean(contextWindowExhausted && contextWindowExhausted.resumedPriorSession && !contextWindowExhausted.providerToolWorkStarted)
+          || (record(run.runnerProfileJson).recoveryEventInventoryVersion === 1 &&
           record(execution.provider).kind === "codex"),
         attempts: coordinator.attempt,
         invocations,
         apiReceipts: record(record(run.resultJson).apiToolReceipts),
         uncertainProviderActions,
+        ...(contextWindowExhausted ? { contextWindowExhausted } : {}),
       });
       if (!decision.allowed) {
         // Lack of containment can be temporary; do not prevent the next proof.
@@ -778,17 +810,8 @@ export async function reconcileSafeNativeReplacements(
         }
         const successorRunId = randomUUID();
         const dueAt = new Date(now.getTime() + 30_000);
-        const predecessorContext = { ...record(run.contextSnapshot) };
-        // History comes from the failed source run. Consumed wake fields must
-        // not grant this automatic retry fresh comment/resume authority.
-        for (const key of [
-          "explicitUserContinuation", "wakeCommentId", "wakeCommentIds", "commentId",
-          "commentIds", "latestCommentId", "resumeIntent", "followUpRequested",
-          "paperclipWake", "paperclipWakeComment", "paperclipTaskMarkdown", "paperclipTaskMarkdownCompact",
-          "paperclipTaskMarkdownAssignment", "paperclipTaskMarkdownAssignmentCompact", "paperclipTurnContext",
-        ]) delete predecessorContext[key];
         const context = {
-          ...predecessorContext,
+          ...freshSessionRetryContext(record(run.contextSnapshot)),
           issueId: task.id,
           retryOfRunId: run.id,
           wakeReason: NATIVE_SAFE_REPLACEMENT_REASON,

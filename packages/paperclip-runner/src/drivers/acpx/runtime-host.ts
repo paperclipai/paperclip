@@ -14,14 +14,19 @@ import type { ClaudeProviderCycleItem } from "./claude-provider-turns.js";
 import { resolveAcpxProviderMode } from "./provider-mode.js";
 import { resolvePiThinkingLevel, type PiThinkingLevel } from "./pi-thinking.js";
 import { preparedHarnessHome, preconfiguredHomeEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
-import { dirname, join } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { dirname, isAbsolute, join } from "node:path";
 import { bindAcpxAgentFiles } from "./agent-files-binding.js";
 import { assertAcpxProfileEnvironment, assertAcpxProfileWorkspace, classifyAcpxProfileError, verifyAcpxProfileInstallation } from "./profile-installation.js";
 import { createAcpxRuntimeSkillLease } from "./runtime-skill-lease.js";
 import { stageManagedGrokCredential } from "./grok-credentials.js";
+import { supportsAcpxCredentialFile, validateCodexAuthDocument } from "./credential-file.js";
 import { stageManagedAntigravityCredential } from "./antigravity-credentials.js";
+import { verifyAntigravityInstallation } from "./antigravity-installation.js";
 import { claudeNativeSkillPrompt } from "./native-skill-prompt.js";
-import { prepareStdioMcpBindings } from "../stdio-mcp.js";
+import { prepareStdioMcpBindings, stdioMcpLaunchBindings } from "../stdio-mcp.js";
+import { antigravityLocalLinkEvents } from "./antigravity-local-links.js";
+import { antigravityRouteChangeRefusal, antigravitySwarmArguments, antigravitySwarmBinding, antigravitySwarmLaunchEnvironment, type AntigravitySwarmChannel, antigravitySwarmTools, antigravitySwarmRouteRefusal, antigravitySwarmStateDirectory, isAntigravitySwarmRoute, verifyAntigravitySwarmInstallation } from "./antigravity-swarm-route.js";
 
 import type {
   AcpRuntimeOptions,
@@ -36,12 +41,15 @@ import {
   releaseMaterializedNativeRuntimeSkills,
 } from "../runtime-context-materializer.js";
 import {
+  antigravityBridgeToolListBudget,
+  canonicalRunnerToolName,
   startRunnerToolBridge,
   type RunnerToolBridge,
   type RunnerToolBridgeOptions,
 } from "../runner-tool-bridge.js";
 import {
   acquireAcpxProviderLifetimeLease,
+  readManagedCredential,
   stageManagedCodexCredential,
   type AcpxProviderLifetimeLease,
 } from "./codex-credentials.js";
@@ -62,6 +70,7 @@ import {
   type QualifiedAcpxProfile,
 } from "./qualified-profiles.js";
 import {
+  assertAcpxProviderLifetimeFence,
   createAcpxIdentityRecord,
   createAcpxRecoveryBinding,
   verifyExpectedAcpxIdentity,
@@ -193,9 +202,20 @@ export interface AcpxRuntimePort {
   close(input: { reason: string }): Promise<void>;
 }
 
+export interface AcpxBootstrapSpan {
+  name: string;
+  startOffsetMs: number;
+  durationMs: number;
+}
+
+export interface AcpxBootstrapTiming {
+  totalMs: number;
+  spans: readonly AcpxBootstrapSpan[];
+}
+
 export interface AcpxRuntimePortOpenOptions {
   /** A durable identity was admitted; restored native mode must already match. */
-  restoringSession?: boolean;
+  resumeIdentity?: AcpxRuntimePortIdentity;
   /** Ephemeral provider extension metadata; mandatory ACP caps remain host-owned. */
   clientCapabilities?: Record<string, unknown>;
   command: VerifiedAcpxCommandLease;
@@ -204,6 +224,10 @@ export interface AcpxRuntimePortOpenOptions {
   profile: QualifiedAcpxProfile;
   cwd: string;
   stateDirectory: string;
+  /** The Antigravity CLI's private `--gemini-dir` for this run (swarm route only). */
+  antigravityStateDirectory?: string;
+  /** Swarm route only: the Google channel and the connection account's digest (antigravitySwarmBinding). */
+  antigravitySwarm?: { channel: AntigravitySwarmChannel; accountDigest: string | null };
   providerSessionKey: string;
   permissionMode: NativeAcpxPermissionMode;
   readOnly?: boolean;
@@ -224,7 +248,11 @@ export interface AcpxRuntimePortOpenOptions {
   /** Abort provider admission and clean any runtime that resolves too late. */
   signal?: AbortSignal;
   mcpServers: readonly AcpxMcpServerBinding[];
+  /** Canonical names of the tools the runner-owned Paperclip bridge registered. */
+  paperclipTools?: readonly string[];
   onGoalUpdate?: (goal: AcpxRuntimeGoalSnapshot | null) => void;
+  /** Record numeric bootstrap sub-spans (e.g. acpx.spawn, acpx.initialize, acpx.session_open). */
+  onBootstrapSpan?: (span: AcpxBootstrapSpan) => void;
   /**
    * Transfer the provider cleanup proof before a failed open settles. The host
    * keeps credentials fenced until this exact cleanup succeeds.
@@ -281,6 +309,7 @@ export interface OpenAcpxRuntimeHostOptions {
   /** Never persisted as session options or recovery identity. */
   clientCapabilities?: Record<string, unknown>;
   runtimeDirectory: string;
+  harnessStateDirectory?: string;
   normalizedSessionId: string;
   workingDirectory: string;
   agent: QualifiedAcpxAgent;
@@ -294,7 +323,7 @@ export interface OpenAcpxRuntimeHostOptions {
   systemInstructions?: string;
   runtimeContext?: NativeRuntimeContextSnapshot | null;
   environment?: NodeJS.ProcessEnv;
-  managedCodexCredentialSourcePath?: string;
+  managedCredentialSourcePath?: string;
   expectedIdentity?: AcpxExpectedSessionIdentity;
   /** Revalidate a pinned recovery workspace through provider admission. */
   assertWorkspaceHeld?: () => void;
@@ -348,6 +377,8 @@ export class AcpxRuntimeHost {
   readonly #claudeSkillNames: readonly string[];
   readonly #assertAgentFilesHeld: (() => void) | undefined;
   readonly #candidateAdmission: AcpxCandidateStartupAdmission | undefined;
+  readonly #shapeTurnEvents: ((events: AsyncIterable<AcpRuntimeEvent>) => AsyncIterable<AcpRuntimeEvent>) | undefined;
+  readonly #bootstrapTiming: AcpxBootstrapTiming;
   #activeTurn: AcpxRuntimeTurn | null = null;
   #activeTurnInterruption: AcpxRuntimeTurn["cancel"] | null = null;
   #closingStarted = false;
@@ -365,6 +396,9 @@ export class AcpxRuntimeHost {
     claudeSkillNames: readonly string[];
     assertAgentFilesHeld?: () => void;
     candidateAdmission?: AcpxCandidateStartupAdmission;
+    /** Provider-owned projection of a turn's events before they leave the host. */
+    shapeTurnEvents?: (events: AsyncIterable<AcpRuntimeEvent>) => AsyncIterable<AcpRuntimeEvent>;
+    bootstrapTiming: AcpxBootstrapTiming;
   }) {
     this.#runtime = input.runtime;
     this.#binding = input.binding;
@@ -376,15 +410,51 @@ export class AcpxRuntimeHost {
     this.#claudeSkillNames = [...input.claudeSkillNames];
     this.#assertAgentFilesHeld = input.assertAgentFilesHeld;
     this.#candidateAdmission = input.candidateAdmission ? structuredClone(input.candidateAdmission) : undefined;
+    this.#shapeTurnEvents = input.shapeTurnEvents;
+    this.#bootstrapTiming = input.bootstrapTiming;
   }
 
   static async open(
     options: OpenAcpxRuntimeHostOptions,
     dependencies: AcpxRuntimeHostDependencies,
   ): Promise<AcpxRuntimeHost> {
+    const bootstrapStartedAtMs = performance.now();
+    const bootstrapSpans: AcpxBootstrapSpan[] = [];
+    const roundMs = (value: number) => Math.max(0, Math.round(value * 100) / 100);
+    const measureBootstrapPhase = async <T>(name: string, work: () => Promise<T>): Promise<T> => {
+      const startedAt = performance.now();
+      try {
+        return await work();
+      } finally {
+        bootstrapSpans.push(Object.freeze({
+          name,
+          startOffsetMs: roundMs(startedAt - bootstrapStartedAtMs),
+          durationMs: roundMs(performance.now() - startedAt),
+        }));
+      }
+    };
+    const recordRuntimeBootstrapSpan = (span: AcpxBootstrapSpan) => {
+      if (bootstrapSpans.length >= 32) return;
+      if (!Number.isFinite(span.startOffsetMs) || !Number.isFinite(span.durationMs)) return;
+      bootstrapSpans.push(Object.freeze({
+        name: span.name,
+        startOffsetMs: roundMs(span.startOffsetMs),
+        durationMs: roundMs(span.durationMs),
+      }));
+    };
     options.signal?.throwIfAborted();
     if (options.agent === "pi" && typeof options.providerPolicy?.readOnly !== "boolean") {
       throw new Error("Pi admission requires an explicit task execution policy");
+    }
+    if (options.agent === "antigravity" && options.managedCredentialSourcePath) {
+      const file = options.managedCredentialSourcePath;
+      if (!isAbsolute(file) || options.environment?.GEMINI_API_KEY || options.environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET) {
+        throw new Error("Antigravity requires one absolute credential file or one inline credential");
+      }
+      const content = await readManagedCredential(file);
+      try {
+        options = { ...options, environment: { ...options.environment, PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: content.toString("utf8") } };
+      } finally { content.fill(0); }
     }
     const preconfigured = usesPreconfiguredHome(options.environment);
     const preparedHome = preparedHarnessHome(options.environment, options.agent);
@@ -412,8 +482,10 @@ export class AcpxRuntimeHost {
       () =>
         createAcpxRecoveryBinding({
           runtimeDirectory: options.runtimeDirectory,
+          ...(options.harnessStateDirectory === undefined ? {} : { harnessStateDirectory: options.harnessStateDirectory }),
           normalizedSessionId: options.normalizedSessionId,
           workingDirectory: options.workingDirectory,
+          expectedRecordId: options.expectedIdentity?.acpxRecordId,
           profile,
           requestedModel: options.model,
           ...(options.agent === "pi" ? { providerConfigurationDigest: piProviderConfiguration(options.environment)?.digest } : {}),
@@ -430,31 +502,56 @@ export class AcpxRuntimeHost {
       dependencies.retainAdmissionCleanup,
     ).catch(error => { throw recordAcpxAdmissionFailure(error, "binding"); });
     if (options.expectedIdentity) {
+      const routeChange = antigravityRouteChangeRefusal(options.agent, options.expectedIdentity.mode, binding.mode);
+      if (routeChange) throw routeChange;
       verifyExpectedAcpxIdentity(options.expectedIdentity, binding, null);
     }
     options.assertWorkspaceHeld?.();
     if (
-      options.agent !== "codex" &&
-      options.managedCodexCredentialSourcePath !== undefined
+      options.managedCredentialSourcePath !== undefined &&
+      !supportsAcpxCredentialFile(options.agent)
     ) {
       throw new Error(
-        "Managed Codex credentials require the Codex ACPX profile",
+        "Managed credential files require a supported ACPX profile",
       );
     }
 
-    const installation = await runAbortableAdmissionStage(
+    const swarmRoute = isAntigravitySwarmRoute(options.agent, binding.mode);
+    if (swarmRoute) {
+      const refusal = antigravitySwarmRouteRefusal({ environment: options.environment ?? {} });
+      if (refusal) throw refusal;
+    }
+    const swarmBinding = options.agent === "antigravity" ? antigravitySwarmBinding(options.environment ?? {}) : null;
+    const antigravitySkipPermissions = binding.permissionMode === "approve-all" && options.providerPolicy?.readOnly !== true;
+    let antigravityStateDirectory: string | null = null;
+    const installation = await measureBootstrapPhase("acpx.verify_installation", () => runAbortableAdmissionStage(
       options.signal,
       () =>
         dependencies.verifyInstallation
           ? dependencies.verifyInstallation(profile)
-          : verifyAcpxProfileInstallation(profile, options.candidateAdmission),
+          : swarmRoute
+            // The trusted /swarm turn runs the pinned Antigravity CLI with driver-owned flags.
+            ? verifyAntigravitySwarmInstallation(() => {
+              if (antigravityStateDirectory === null) throw new Error("Antigravity CLI state directory is not prepared");
+              return antigravityStateDirectory;
+            }, { channel: swarmBinding!.channel, dangerouslySkipPermissions: antigravitySkipPermissions })
+            : options.agent === "antigravity"
+              ? verifyAntigravityInstallation(profile, options.candidateAdmission, () => {
+                if (antigravityStateDirectory === null) throw new Error("Antigravity CLI state directory is not prepared");
+                return antigravitySwarmArguments(antigravityStateDirectory, swarmBinding?.channel, {
+                  dangerouslySkipPermissions: antigravitySkipPermissions,
+                });
+              })
+              : verifyAcpxProfileInstallation(profile, options.candidateAdmission),
       dependencies.retainAdmissionCleanup,
-    ).catch(error => { throw recordAcpxAdmissionFailure(error, "installation"); });
-    if (installation.commandDigest !== profile.commandDigest) {
+    )).catch(error => { throw recordAcpxAdmissionFailure(error, "installation"); });
+    if (!swarmRoute && installation.commandDigest !== profile.commandDigest) {
       throw new Error("Verified ACPX installation does not match its profile");
     }
     let admissionSucceeded = false;
     let command: VerifiedAcpxCommandLease | null = null;
+    let prefetchedCommand: Promise<VerifiedAcpxCommandLease> | null = null;
+    let prefetchedBridge: Promise<RunnerToolBridge | null> | null = null;
     let credential: AcpxProviderLifetimeLease | null = null;
     let toolBridge: RunnerToolBridge | null = null;
     let runtime: AcpxRuntimePort | null = null;
@@ -497,7 +594,7 @@ export class AcpxRuntimeHost {
     };
     let admissionStage: keyof typeof ACPX_ADMISSION_CODES = "sandbox";
     try {
-      const sandbox = await runAbortableAdmissionStage(
+      const sandbox = await measureBootstrapPhase("acpx.sandbox", () => runAbortableAdmissionStage(
         options.signal,
         () =>
           (dependencies.prepareSandbox ?? prepareAcpxRuntimeSandbox)({
@@ -517,62 +614,151 @@ export class AcpxRuntimeHost {
             } }),
           }),
         dependencies.retainAdmissionCleanup,
-      );
-      admissionStage = "credential";
-      if (options.agent === "antigravity") assertAcpxProfileEnvironment(options.agent, options.environment ?? {});
-      if (options.agent === "codex" && !preconfigured) {
-        credential = await acquireAbortableAdmissionResource({
-          signal: options.signal,
-          acquire: async () => {
-            const lease = await (dependencies.stageCredential ?? stageManagedCodexCredential)({
-              agentHomeDirectory: sandbox.agentHomeDirectory,
-              environment: options.environment,
-              sourcePath: options.managedCodexCredentialSourcePath,
-            });
-            return retainAcpxCredentialRefresh({
-              lease, agentHomeDirectory: sandbox.agentHomeDirectory,
-              retainRefresh: () => admissionSucceeded && lease.mode !== "api_key",
-            });
-          },
-          resource: "credential",
-          releaseLate: (lateCredential) => lateCredential.close(),
-          reportFailure: (failure) =>
-            dependencies.reportRetainedCleanupFailure(failure),
-        });
-      } else if (options.agent === "antigravity") {
-        credential = await acquireAbortableAdmissionResource({
-          signal: options.signal,
-          acquire: () => stageManagedAntigravityCredential({ agentHomeDirectory: sandbox.agentHomeDirectory,
-            environment: options.environment, retainRefresh: () => admissionSucceeded }),
-          resource: "credential", releaseLate: late => late.close(),
-          reportFailure: failure => dependencies.reportRetainedCleanupFailure(failure),
-        });
-      } else if (options.agent === "grok") {
-        credential = await acquireAbortableAdmissionResource({
-          signal: options.signal,
-          acquire: () => stageManagedGrokCredential({ agentHomeDirectory: sandbox.agentHomeDirectory, environment: options.environment, retainRefresh: () => admissionSucceeded }),
-          resource: "credential", releaseLate: (lease) => lease.close(),
-          reportFailure: (failure) => dependencies.reportRetainedCleanupFailure(failure),
-        });
-      } else {
-        credential = await acquireAbortableAdmissionResource({
-          signal: options.signal,
-          acquire: () =>
-            acquireAcpxProviderLifetimeLease({
-              agentHomeDirectory: preconfigured ? sandbox.root : sandbox.agentHomeDirectory,
+      ));
+      const openProviderCommand = () => acquireAbortableAdmissionResource({
+        signal: options.signal,
+        acquire: () => installation.openCommand({ signal: options.signal }),
+        resource: "command",
+        releaseLate: (lateCommand) => lateCommand.close(),
+        reportFailure: (failure) =>
+          dependencies.reportRetainedCleanupFailure(failure),
+      });
+      const startPrefetchedCommand = () => {
+        const pending = openProviderCommand();
+        void pending.catch(() => undefined);
+        return pending;
+      };
+      const startBridge = (stdioMcpServerCount = 0) => options.semanticTools
+        ? acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: () => startRunnerToolBridge({
+              ...options.semanticTools!,
+              ...(swarmRoute && options.semanticTools!.tools ? { tools: antigravitySwarmTools(options.semanticTools!.tools) } : {}),
+              preserveToolNames: options.assignedMcpTransport === "prp",
+              preloadClaudeTaskTools: options.agent === "claude",
+              // The Antigravity CLI checks tool schemas with RE2, adds ~360 B of
+              // per-tool wrapper metadata, and packs MCP declarations smallest-first
+              // under a ~90 KB global cap across all MCP servers, silently dropping
+              // large tools like `paperclip_finish` / `paperclip_block` when combined
+              // catalogs overflow. Reserve headroom for any attached stdio MCP servers
+              // and keep the Runner bridge within the remaining safe budget.
+              ...(options.agent === "antigravity"
+                ? {
+                    schemaPatternDialect: "re2" as const,
+                    compactToolSchemas: true,
+                    toolListBudget: antigravityBridgeToolListBudget(stdioMcpServerCount),
+                  }
+                : {}),
             }),
-          resource: "provider_lifetime",
-          releaseLate: (lateLifetime) => lateLifetime.close(),
-          reportFailure: (failure) =>
-            dependencies.reportRetainedCleanupFailure(failure),
-        });
+            resource: "tool_bridge",
+            releaseLate: (lateToolBridge) => lateToolBridge.close(),
+            reportFailure: (failure) =>
+              dependencies.reportRetainedCleanupFailure(failure),
+          })
+        : Promise.resolve(null);
+      admissionStage = "credential";
+      if (options.agent === "antigravity") {
+        assertAcpxProfileEnvironment(options.agent, options.environment ?? {});
+        antigravityStateDirectory = antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
+        // Antigravity's environment is already validated, its lazy command args
+        // only read the state-directory path, and its stdio MCP count can be
+        // read without mutating shared sandbox files; start opening the verified
+        // command closure and loopback tool bridge in parallel with credential
+        // staging, configuration, and mkdir.
+        const antigravityStdioMcpCount = options.providerPolicy?.readOnly
+          ? 0
+          : stdioMcpLaunchBindings(options.environment ?? {}).length;
+        prefetchedCommand = startPrefetchedCommand();
+        if (options.semanticTools) {
+          prefetchedBridge = startBridge(antigravityStdioMcpCount);
+          void prefetchedBridge.catch(() => undefined);
+        }
+      } else if (options.agent === "grok" || options.agent === "claude") {
+        // Grok and Claude's verified command closures and loopback tool bridge do
+        // not depend on staged credentials/lifetime leases, owned configuration,
+        // or skill materialization; overlap them with those admission steps.
+        prefetchedCommand = startPrefetchedCommand();
+        if (options.semanticTools) {
+          prefetchedBridge = startBridge();
+          void prefetchedBridge.catch(() => undefined);
+        }
       }
+      credential = await measureBootstrapPhase("acpx.credential", async () => {
+        if (options.agent === "codex" && !preconfigured) {
+          return await acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: async () => {
+              const lease = await (dependencies.stageCredential ?? stageManagedCodexCredential)({
+                agentHomeDirectory: sandbox.agentHomeDirectory,
+                environment: options.environment,
+                ...(options.managedCredentialSourcePath === undefined ? {} : {
+                  sourcePath: options.managedCredentialSourcePath,
+                  validateDocument: validateCodexAuthDocument,
+                }),
+              });
+              return retainAcpxCredentialRefresh({
+                lease, agentHomeDirectory: sandbox.agentHomeDirectory,
+                retainRefresh: () => (admissionSucceeded || options.managedCredentialSourcePath !== undefined) && lease.mode !== "api_key",
+                keepPreviousRefresh: options.managedCredentialSourcePath !== undefined,
+              });
+            },
+            resource: "credential",
+            releaseLate: (lateCredential) => lateCredential.close(),
+            reportFailure: (failure) =>
+              dependencies.reportRetainedCleanupFailure(failure),
+          });
+        } else if (options.agent === "antigravity") {
+          return await acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: () => stageManagedAntigravityCredential({ agentHomeDirectory: sandbox.agentHomeDirectory,
+              environment: options.environment, retainRefresh: () => admissionSucceeded }),
+            resource: "credential", releaseLate: late => late.close(),
+            reportFailure: failure => dependencies.reportRetainedCleanupFailure(failure),
+          });
+        } else if (options.agent === "grok") {
+          return await acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: () => stageManagedGrokCredential({ agentHomeDirectory: sandbox.agentHomeDirectory, environment: options.environment,
+              sourcePath: options.managedCredentialSourcePath,
+              retainRefresh: () => admissionSucceeded || options.managedCredentialSourcePath !== undefined }),
+            resource: "credential", releaseLate: (lease) => lease.close(),
+            reportFailure: (failure) => dependencies.reportRetainedCleanupFailure(failure),
+          });
+        } else {
+          return await acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: () =>
+              acquireAcpxProviderLifetimeLease({
+                agentHomeDirectory: preconfigured ? sandbox.root : sandbox.agentHomeDirectory,
+              }),
+            resource: "provider_lifetime",
+            releaseLate: (lateLifetime) => lateLifetime.close(),
+            reportFailure: (failure) =>
+              dependencies.reportRetainedCleanupFailure(failure),
+          });
+        }
+      });
       options.signal?.throwIfAborted();
       admissionStage = "configuration";
       const configurationLifetime = credential;
-      await runAbortableAdmissionStage(
+      let antigravityStateDirectoryPrepared = false;
+      await measureBootstrapPhase("acpx.configuration", () => runAbortableAdmissionStage(
         options.signal,
-        async () => { await sandbox.initializeOwnedConfiguration?.(); },
+        async () => {
+          if (options.agent === "antigravity") {
+            antigravityStateDirectory ??= antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
+            const targetStateDir = antigravityStateDirectory;
+            const results = await Promise.allSettled([
+              sandbox.initializeOwnedConfiguration ? sandbox.initializeOwnedConfiguration() : Promise.resolve(),
+              mkdir(targetStateDir, { recursive: true, mode: 0o700 }),
+            ]);
+            const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+            if (failed !== undefined) throw failed.reason;
+            antigravityStateDirectoryPrepared = true;
+            return;
+          }
+          await sandbox.initializeOwnedConfiguration?.();
+        },
         cleanup => {
           pendingRuntimeOwnsCredential = true;
           const retained = cleanup.then(() => cleanupAbortedRuntimeAdmission(
@@ -581,7 +767,7 @@ export class AcpxRuntimeHost {
           retainRuntimeHostCleanup(retained);
           dependencies.retainAdmissionCleanup?.(retained);
         },
-      );
+      ));
       options.signal?.throwIfAborted();
       admissionStage = "credential";
       // Antigravity's selected OAuth document has already been validated and
@@ -589,12 +775,28 @@ export class AcpxRuntimeHost {
       if (options.agent !== "antigravity") assertAcpxProfileEnvironment(options.agent, sandbox.launchEnvironment);
       admissionStage = "configuration";
       let launchEnvironment = sandbox.launchEnvironment;
+      if (options.agent === "antigravity") {
+        antigravityStateDirectory ??= antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
+        if (!antigravityStateDirectoryPrepared) {
+          await mkdir(antigravityStateDirectory, { recursive: true, mode: 0o700 });
+        }
+        if (swarmRoute) {
+          launchEnvironment = Object.freeze(antigravitySwarmLaunchEnvironment(launchEnvironment, { agentHomeDirectory: sandbox.agentHomeDirectory }));
+        }
+      } else if (options.agent !== "pi" && prefetchedCommand === null) {
+        // Non-Pi agents have already passed environment and lifetime admission
+        // above; overlap verified command open with post-credential setup
+        // (Copilot instruction refresh, Claude/Kimi skill materialization,
+        // and tool bridge startup).
+        prefetchedCommand = startPrefetchedCommand();
+      }
       // This copy is registered by the authenticated controller for its company,
       // agent and run. Environment/config values cannot widen the grant. Each
       // resumed process receives the newly registered copy; collection already
       // requires verified provider shutdown in the native executor.
       const agentFiles = ["cursor", "copilot", "pi", "kimi"].includes(options.agent)
         ? bindAcpxAgentFiles(options.runtimeContext, [sandbox.root,
+          ...(sandbox.harnessStateRoot === undefined ? [] : [sandbox.harnessStateRoot]),
           ...(installation.agentServerPackageJsonPath === null ? [] : [dirname(installation.agentServerPackageJsonPath)]),
         ]) : null;
       if (agentFiles) {
@@ -640,6 +842,11 @@ export class AcpxRuntimeHost {
         // The lifetime lease proves the previous provider has stopped. Refresh
         // the assigned snapshot before every launch, including durable resume;
         // Claude discovers user skills beneath its isolated CLAUDE_CONFIG_DIR.
+        // Overlap loopback tool-bridge startup with skill materialization.
+        if (options.semanticTools && prefetchedBridge === null) {
+          prefetchedBridge = startBridge();
+          void prefetchedBridge.catch(() => undefined);
+        }
         const skillsHome = join(sandbox.agentHomeDirectory, "skills");
         await releaseMaterializedNativeRuntimeSkills(skillsHome);
         await materializeNativeRuntimeSkills(
@@ -648,41 +855,54 @@ export class AcpxRuntimeHost {
         );
         options.signal?.throwIfAborted();
       }
-      admissionStage = "command";
-      command = await acquireAbortableAdmissionResource({
-        signal: options.signal,
-        acquire: () => installation.openCommand({ signal: options.signal }),
-        resource: "command",
-        releaseLate: (lateCommand) => lateCommand.close(),
-        reportFailure: (failure) =>
-          dependencies.reportRetainedCleanupFailure(failure),
+      const extraStdioMcpServers = options.providerPolicy?.readOnly
+        ? []
+        : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root);
+      // Pi verifies signed command bytes at the command boundary before opening
+      // any tool bridge; other agents can overlap command open with tool bridge setup.
+      await measureBootstrapPhase("acpx.command_and_bridge", async () => {
+        if (options.agent === "pi") {
+          admissionStage = "command";
+          command = await openProviderCommand();
+          admissionStage = "tool_bridge";
+          toolBridge = await startBridge(extraStdioMcpServers.length);
+        } else {
+          admissionStage = "command";
+          const commandPromise = prefetchedCommand ?? openProviderCommand();
+          prefetchedCommand = null;
+          const bridgePromise = prefetchedBridge ?? startBridge(extraStdioMcpServers.length);
+          prefetchedBridge = null;
+          const [commandResult, toolBridgeResult] = await Promise.allSettled([
+            commandPromise,
+            bridgePromise,
+          ]);
+          if (commandResult.status === "fulfilled") command = commandResult.value;
+          if (toolBridgeResult.status === "fulfilled") toolBridge = toolBridgeResult.value;
+          if (commandResult.status === "rejected") {
+            admissionStage = "command";
+            throw commandResult.reason;
+          }
+          if (toolBridgeResult.status === "rejected") {
+            admissionStage = "tool_bridge";
+            throw toolBridgeResult.reason;
+          }
+        }
       });
       const commandOwner = createAcpxCommandLeaseOwner(
-        command,
+        command!,
         signal => installation.openCommand({ signal }),
       );
       command = commandOwner.command;
-      admissionStage = "tool_bridge";
-      toolBridge = options.semanticTools
-        ? await acquireAbortableAdmissionResource({
-            signal: options.signal,
-            acquire: () => startRunnerToolBridge({
-              ...options.semanticTools!,
-              preserveToolNames: options.assignedMcpTransport === "prp",
-              preloadClaudeTaskTools: options.agent === "claude",
-            }),
-            resource: "tool_bridge",
-            releaseLate: (lateToolBridge) => lateToolBridge.close(),
-            reportFailure: (failure) =>
-              dependencies.reportRetainedCleanupFailure(failure),
-          })
-        : null;
       const admittedLifetime = credential;
       if (admittedLifetime === null) {
         throw new Error("ACPX provider lifetime lease is unavailable");
       }
+      if (options.expectedIdentity) {
+        assertAcpxProviderLifetimeFence(options.expectedIdentity.providerLifetimeFenceCandidates, admittedLifetime.lifetimeFenceCandidates);
+      }
       admissionStage = "runtime";
-      runtime = await acquireAbortableAdmissionResource({
+      const runtimeOpenStartedAtMs = performance.now();
+      runtime = await measureBootstrapPhase("acpx.runtime_open", () => acquireAbortableAdmissionResource({
         signal: options.signal,
         acquire: async () => {
           options.assertWorkspaceHeld?.();
@@ -698,8 +918,10 @@ export class AcpxRuntimeHost {
             profile,
             cwd: binding.workspacePath,
             stateDirectory: sandbox.stateDirectory,
+            ...(antigravityStateDirectory === null ? {} : { antigravityStateDirectory }),
+            ...(swarmRoute && swarmBinding !== null ? { antigravitySwarm: swarmBinding } : {}),
             providerSessionKey: binding.profileSessionKey,
-            restoringSession: options.expectedIdentity !== undefined,
+            resumeIdentity: options.expectedIdentity,
             permissionMode: binding.permissionMode,
             readOnly: options.providerPolicy?.readOnly,
             mode: binding.mode,
@@ -719,13 +941,22 @@ export class AcpxRuntimeHost {
               : { assertWorkspaceHeld: () => { options.assertWorkspaceHeld?.(); agentFiles?.assertHeld(); } }),
             ...(options.signal === undefined ? {} : { signal: options.signal }),
             mcpServers: [
-              ...(options.providerPolicy?.readOnly ? [] : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root)),
+              ...extraStdioMcpServers,
               ...(toolBridge ? [{ name: preconfigured ? `paperclip_runner_${binding.profileSessionKey.slice(-16)}` : "paperclip", url: toolBridge.url,
                 bearerToken: toolBridge.secret, runnerOwned: true }] : []),
             ],
+            // The bridge's own admitted names, one source: the run's tools,
+            // the reserved finish and block tools it adds itself, and any
+            // private tools.
+            ...(toolBridge ? { paperclipTools: toolBridge.admittedToolNames.map(canonicalRunnerToolName) } : {}),
             ...(options.onGoalUpdate === undefined
               ? {}
               : { onGoalUpdate: options.onGoalUpdate }),
+            onBootstrapSpan: (span) => recordRuntimeBootstrapSpan({
+              name: span.name,
+              startOffsetMs: (runtimeOpenStartedAtMs - bootstrapStartedAtMs) + span.startOffsetMs,
+              durationMs: span.durationMs,
+            }),
             retainFailedAdmissionCleanup,
           });
         },
@@ -749,9 +980,9 @@ export class AcpxRuntimeHost {
             failedAdmissionCleanupTransfer,
           });
         },
-      });
+      }));
       admissionStage = "identity";
-      const runtimeIdentity = await runAbortableAdmissionStage(
+      const runtimeIdentity = await measureBootstrapPhase("acpx.identity", () => runAbortableAdmissionStage(
         options.signal,
         () =>
           boundedRuntimeAdmissionVerification(
@@ -760,7 +991,7 @@ export class AcpxRuntimeHost {
             admissionVerificationTimeoutMs,
           ),
         dependencies.retainAdmissionCleanup,
-      );
+      ));
       if (runtimeIdentity.mode !== binding.mode) {
         throw new Error("ACPX runtime Provider mode does not match the admitted session configuration");
       }
@@ -787,6 +1018,10 @@ export class AcpxRuntimeHost {
       }
       options.signal?.throwIfAborted();
       admissionSucceeded = true;
+      const bootstrapTiming: AcpxBootstrapTiming = Object.freeze({
+        totalMs: roundMs(performance.now() - bootstrapStartedAtMs),
+        spans: Object.freeze([...bootstrapSpans]),
+      });
       return new AcpxRuntimeHost({
         runtime,
         binding,
@@ -797,13 +1032,75 @@ export class AcpxRuntimeHost {
         toolBridge,
         assertAgentFilesHeld: agentFiles?.assertHeld,
         candidateAdmission: options.candidateAdmission,
+        // Both Antigravity routes (registry server and swarm CLI) link the files they wrote by local path.
+        ...(options.agent === "antigravity"
+          ? { shapeTurnEvents: (events: AsyncIterable<AcpRuntimeEvent>) => antigravityLocalLinkEvents(events, [options.workingDirectory, binding.workspacePath]) } : {}),
         claudeSkillNames: options.agent === "claude"
           ? (options.runtimeContext?.skills.map((skill) => skill.runtimeName) ?? [])
           : [],
+        bootstrapTiming,
       });
     } catch (error) {
       error = classifyAcpxProfileError(options.agent, error) ?? error;
       recordAcpxAdmissionFailure(error, admissionStage);
+      if (prefetchedBridge !== null && toolBridge === null) {
+        const pendingBridge = prefetchedBridge;
+        prefetchedBridge = null;
+        const settledBridge = await Promise.race([
+          pendingBridge.then(
+            (bridge) => ({ status: "fulfilled" as const, value: bridge }),
+            () => ({ status: "rejected" as const }),
+          ),
+          new Promise<{ status: "pending" }>((resolve) => setTimeout(() => resolve({ status: "pending" }), 0)),
+        ]);
+        if (settledBridge.status === "fulfilled") {
+          toolBridge = settledBridge.value;
+        } else if (settledBridge.status === "pending") {
+          const lateBridgeCleanup = pendingBridge.then(
+            (bridge) =>
+              bridge === null
+                ? undefined
+                : releaseRetainedAdmissionResource({
+                    resource: bridge,
+                    resourceKind: "tool_bridge",
+                    release: (lateToolBridge) => lateToolBridge.close(),
+                    reportFailure: (failure) =>
+                      dependencies.reportRetainedCleanupFailure(failure),
+                  }),
+            () => undefined,
+          );
+          retainRuntimeHostCleanup(lateBridgeCleanup);
+          dependencies.retainAdmissionCleanup?.(lateBridgeCleanup);
+        }
+      }
+      if (prefetchedCommand !== null && command === null) {
+        const pending = prefetchedCommand;
+        prefetchedCommand = null;
+        const settled = await Promise.race([
+          pending.then(
+            (lease) => ({ status: "fulfilled" as const, value: lease }),
+            () => ({ status: "rejected" as const }),
+          ),
+          new Promise<{ status: "pending" }>((resolve) => setTimeout(() => resolve({ status: "pending" }), 0)),
+        ]);
+        if (settled.status === "fulfilled") {
+          command = settled.value;
+        } else if (settled.status === "pending") {
+          const lateCleanup = pending.then(
+            (lease) =>
+              releaseRetainedAdmissionResource({
+                resource: lease,
+                resourceKind: "command",
+                release: (lateCommand) => lateCommand.close(),
+                reportFailure: (failure) =>
+                  dependencies.reportRetainedCleanupFailure(failure),
+              }),
+            () => undefined,
+          );
+          retainRuntimeHostCleanup(lateCleanup);
+          dependencies.retainAdmissionCleanup?.(lateCleanup);
+        }
+      }
       const cleanup = cleanupRuntimeResources(
         runtime,
         toolBridge,
@@ -858,6 +1155,10 @@ export class AcpxRuntimeHost {
 
   binding(): AcpxRecoveryBinding {
     return structuredClone(this.#binding);
+  }
+
+  bootstrapTiming(): AcpxBootstrapTiming {
+    return structuredClone(this.#bootstrapTiming);
   }
 
   runtimeRoot(): string {
@@ -948,7 +1249,7 @@ export class AcpxRuntimeHost {
     const text = claudeNativeSkillPrompt(
       boundedTurnText(input.text), this.#claudeSkillNames,
     );
-    const turn = this.#runtime.startTurn({
+    const raw = this.#runtime.startTurn({
       text,
       requestId,
       ...(input.signal ? { signal: input.signal } : {}),
@@ -960,6 +1261,11 @@ export class AcpxRuntimeHost {
       ...(input.onTerminalSessionFailure ? { onTerminalSessionFailure: input.onTerminalSessionFailure } : {}),
       ...(input.dispatchJournal ? { dispatchJournal: input.dispatchJournal } : {}),
     });
+    const turn: AcpxRuntimeTurn = this.#shapeTurnEvents ? {
+      requestId: raw.requestId, promptStarted: raw.promptStarted, result: raw.result,
+      events: this.#shapeTurnEvents(raw.events),
+      cancel: input => raw.cancel(input), closeStream: input => raw.closeStream(input),
+    } : raw;
     this.#activeTurn = turn;
     const managed = withAcpxTurnCancellation(turn, reason => this.close({ reason }), ACPX_TURN_CANCELLATION_SHUTDOWN_BOUND_MS);
     this.#activeTurnInterruption = managed.cancel;

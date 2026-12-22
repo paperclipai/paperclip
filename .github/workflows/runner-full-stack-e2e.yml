@@ -238,7 +238,7 @@ jobs:
         run: node tests/runner-e2e/prepare-report-lock.mjs
 
       - name: Validate report dependency manifests offline
-        run: pnpm install --lockfile-only --frozen-lockfile --ignore-scripts --offline
+        run: node tests/runner-e2e/prepare-report-lock.mjs --reporting-preflight
 
       - name: Classify manual evidence before any protected credential job
         id: evidence_route
@@ -389,6 +389,7 @@ jobs:
       execution_ids: ${{ steps.catalog.outputs.execution_ids }}
       max_parallel: ${{ steps.catalog.outputs.max_parallel }}
       daytona_image_content_id: ${{ steps.daytona_image_content.outputs.content_id }}
+      candidate_providers: ${{ steps.catalog.outputs.candidate_providers }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -434,12 +435,6 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      # The v2 contract fails closed unless every Docker FROM is digest-pinned,
-      # and hashes those exact base references into the immutable image tag.
-      - name: Compute Daytona image content ID with pinned bases
-        id: daytona_image_content
-        run: echo "content_id=$(pnpm --silent test:e2e:runner:image-id)" >> "$GITHUB_OUTPUT"
-
       - name: Validate selectors and emit matrix
         id: catalog
         env:
@@ -484,6 +479,7 @@ jobs:
               echo "needs_runner_typescript=true"
               echo "needs_native_binaries=true"
               echo "needs_remote_provider_pack=false"
+              echo "candidate_providers="
               echo "max_parallel=1"
             } >> "$GITHUB_OUTPUT"
             exit 0
@@ -538,6 +534,11 @@ jobs:
             echo "needs_remote_provider_pack=$(jq -r '[.include[] | select((.environmentId == "daytona") and ((.profileId | startswith("runner-opencode")) or (.profileId | startswith("runner-acpx-"))))] | length > 0' <<< "$catalog_json")"
             echo "execution_ids=$(jq -c '.executionIds' <<< "$catalog_json")"
           } >> "$GITHUB_OUTPUT"
+          # Pending candidates the selected Daytona cells run, derived from
+          # their profiles; the image and the controller pack carry exactly these.
+          candidate_providers="$(jq -r '(.candidateProviders // []) | join(",")' <<< "$catalog_json")"
+          [[ "$candidate_providers" =~ ^([a-z]+(,[a-z]+)*)?$ ]]
+          echo "candidate_providers=$candidate_providers" >> "$GITHUB_OUTPUT"
           if ! [[ "$MAX_PARALLEL_LIMIT" =~ ^[1-9][0-9]*$ ]] || [ "$MAX_PARALLEL_LIMIT" -gt 100 ]; then
             echo "Runner selection emitted an invalid max-parallel limit." >&2
             exit 1
@@ -554,6 +555,21 @@ jobs:
             MAX_PARALLEL="$REQUESTED_MAX_PARALLEL"
           fi
           echo "max_parallel=$MAX_PARALLEL" >> "$GITHUB_OUTPUT"
+
+      # The v2 contract fails closed unless every Docker FROM is digest-pinned,
+      # and hashes those exact base references into the immutable image tag.
+      # A candidate image has its own identity, never the default image's.
+      - name: Compute Daytona image content ID with pinned bases
+        id: daytona_image_content
+        env:
+          CANDIDATE_PROVIDERS: ${{ steps.catalog.outputs.candidate_providers }}
+        run: |
+          set -euo pipefail
+          if [ -n "$CANDIDATE_PROVIDERS" ]; then
+            echo "content_id=$(pnpm --silent test:e2e:runner:image-id "--candidate-providers=$CANDIDATE_PROVIDERS")" >> "$GITHUB_OUTPUT"
+          else
+            echo "content_id=$(pnpm --silent test:e2e:runner:image-id)" >> "$GITHUB_OUTPUT"
+          fi
 
   daytona_image:
     name: Publish verified Daytona image
@@ -634,8 +650,10 @@ jobs:
           TARGET_LOCK_SHA256: ${{ needs.target_lock.outputs.lock_sha256 }}
           TARGET_REF: ${{ needs.authorize.outputs.target_ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          CANDIDATE_PROVIDERS: ${{ needs.catalog.outputs.candidate_providers }}
         run: |
           set -euo pipefail
+          [[ "$CANDIDATE_PROVIDERS" =~ ^([a-z]+(,[a-z]+)*)?$ ]]
           if [ "$NEEDS_DAYTONA" != true ]; then
             {
               echo "image="
@@ -683,6 +701,7 @@ jobs:
               --build-arg "PAPERCLIP_RUNNER_CONTENT_ID=${IMAGE_CONTENT_ID}" \
               --build-arg "PAPERCLIP_RUNNER_SOURCE_REVISION=${TARGET_SHA}" \
               --build-arg "PAPERCLIP_RUNNER_LOCK_SHA256=${TARGET_LOCK_SHA256}" \
+              --build-arg "PAPERCLIP_RUNNER_CANDIDATE_PROVIDERS=${CANDIDATE_PROVIDERS}" \
               --file docker/daytona-runner/Dockerfile \
               --tag "$IMAGE_TAG" \
               "${cache_args[@]}" \
@@ -965,7 +984,13 @@ jobs:
           # content ID. Matching that revision lets remote execution reuse the
           # verified pack already installed in the immutable image.
           PAPERCLIP_RUNNER_SOURCE_REVISION: ${{ needs.daytona_image.outputs.source_revision }}
-        run: node packages/paperclip-runner/scripts/build-provider-pack.mjs packages/paperclip-runner/provider-pack
+          # The same candidate selection as the image, so the image pack is reused.
+          CANDIDATE_PROVIDERS: ${{ needs.catalog.outputs.candidate_providers }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_PROVIDERS" =~ ^([a-z]+(,[a-z]+)*)?$ ]]
+          node packages/paperclip-runner/scripts/build-provider-pack.mjs packages/paperclip-runner/provider-pack \
+            "--candidate-providers=$CANDIDATE_PROVIDERS"
 
       - name: Package verified remote provider pack
         if: needs.catalog.outputs.needs_remote_provider_pack == 'true'
@@ -1122,7 +1147,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           node tests/runner-e2e/prepare-report-lock.mjs
-          pnpm install --frozen-lockfile --ignore-scripts --store-dir "$RUNNER_TEMP/manual-private-publication-store"
+          node tests/runner-e2e/prepare-report-lock.mjs --reporting-install -- pnpm install --frozen-lockfile --ignore-scripts --store-dir "$RUNNER_TEMP/manual-private-publication-store"
 
       - name: Bind protected original run and compatible target evidence protocol
         id: manual_private
@@ -1144,7 +1169,7 @@ jobs:
       - name: Obtain exact-key manual archive session
         id: manual_private_credentials
         if: steps.manual_private.outcome == 'success'
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
         with:
           role-to-assume: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_ROLE_ARN }}
           aws-region: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_REGION }}
@@ -1217,6 +1242,13 @@ jobs:
       - name: Install checksum-verified Grok executable
         if: matrix.environmentId == 'local' && (matrix.profileId == 'runner-acpx-grok' || matrix.profileId == 'runner-acpx-grok-subscription')
         run: sudo node packages/paperclip-runner/scripts/provision-grok.mjs /opt/paperclip/providers/grok/1.0.13/grok
+
+      # Antigravity is not an npm package: provision its checksum-verified,
+      # admission-patched native closure into the runner-owned cache. Daytona
+      # cells use the closure carried by the remote provider pack instead.
+      - name: Provision verified Antigravity runtime
+        if: matrix.environmentId == 'local' && startsWith(matrix.profileId, 'runner-acpx-antigravity')
+        run: node --use-env-proxy packages/paperclip-runner/scripts/provision-antigravity.mjs
 
       - name: Download immutable campaign outputs
         if: startsWith(matrix.profileId, 'runner-') || matrix.suiteId == 'openrouter-model-breadth'
@@ -1385,7 +1417,7 @@ jobs:
       - name: Obtain scoped private history credentials
         id: private_history_credentials
         if: needs.catalog.outputs.operations_cadence != ''
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6
         with:
           role-to-assume: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_ROLE_ARN }}
           aws-region: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_REGION }}
@@ -1445,6 +1477,7 @@ jobs:
           XAI_API_KEY: ${{ matrix.credentialName == 'XAI_API_KEY' && secrets.XAI_API_KEY || '' }}
           GROK_AUTH_JSON: ${{ matrix.credentialName == 'GROK_AUTH_JSON' && secrets.GROK_AUTH_JSON || '' }}
           COPILOT_GITHUB_TOKEN: ${{ matrix.credentialName == 'COPILOT_GITHUB_TOKEN' && secrets.COPILOT_GITHUB_TOKEN || '' }}
+          GEMINI_API_KEY: ${{ matrix.credentialName == 'GEMINI_API_KEY' && secrets.GEMINI_API_KEY || '' }}
           DAYTONA_API_KEY: ${{ matrix.environmentId == 'daytona' && secrets.DAYTONA_API_KEY || '' }}
           PAPERCLIP_E2E_DAYTONA_IMAGE: ${{ needs.daytona_image.outputs.image }}
           PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH: ${{ github.workspace }}/packages/paperclip-runner/provider-pack
@@ -1593,7 +1626,7 @@ jobs:
         run: node tests/runner-e2e/prepare-report-lock.mjs
 
       - name: Install pinned reporting dependencies
-        run: pnpm install --frozen-lockfile --ignore-scripts --store-dir "${{ runner.temp }}/eval-report-store"
+        run: node tests/runner-e2e/prepare-report-lock.mjs --reporting-install -- pnpm install --frozen-lockfile --ignore-scripts --store-dir "${{ runner.temp }}/eval-report-store"
 
       - name: Prepare exact manual report storage identity
         id: manual_report
@@ -1612,7 +1645,7 @@ jobs:
       - name: Obtain exact current manual report archive session
         id: manual_report_credentials
         if: steps.manual_report.outcome == 'success'
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
         with:
           role-to-assume: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_ROLE_ARN }}
           aws-region: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_REGION }}
@@ -1625,7 +1658,7 @@ jobs:
       - name: Obtain exact private cell 0 read session
         id: manual_read_credentials_0
         if: steps.manual_report.outcome == 'success' && fromJSON(steps.manual_report.outputs.cell_count) > 0
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
         with:
           role-to-assume: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_ROLE_ARN }}
           aws-region: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_REGION }}
@@ -1657,7 +1690,7 @@ jobs:
       - name: Obtain exact private cell 1 read session
         id: manual_read_credentials_1
         if: steps.manual_report.outcome == 'success' && fromJSON(steps.manual_report.outputs.cell_count) > 1
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
         with:
           role-to-assume: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_ROLE_ARN }}
           aws-region: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_REGION }}
@@ -1689,7 +1722,7 @@ jobs:
       - name: Obtain exact private cell 2 read session
         id: manual_read_credentials_2
         if: steps.manual_report.outcome == 'success' && fromJSON(steps.manual_report.outputs.cell_count) > 2
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
         with:
           role-to-assume: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_ROLE_ARN }}
           aws-region: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_REGION }}
@@ -1721,7 +1754,7 @@ jobs:
       - name: Obtain exact private cell 3 read session
         id: manual_read_credentials_3
         if: steps.manual_report.outcome == 'success' && fromJSON(steps.manual_report.outputs.cell_count) > 3
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
         with:
           role-to-assume: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_ROLE_ARN }}
           aws-region: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_REGION }}
@@ -1753,7 +1786,7 @@ jobs:
       - name: Obtain exact private cell 4 read session
         id: manual_read_credentials_4
         if: steps.manual_report.outcome == 'success' && fromJSON(steps.manual_report.outputs.cell_count) > 4
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
         with:
           role-to-assume: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_ROLE_ARN }}
           aws-region: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_REGION }}
@@ -1785,7 +1818,7 @@ jobs:
       - name: Obtain exact private cell 5 read session
         id: manual_read_credentials_5
         if: steps.manual_report.outcome == 'success' && fromJSON(steps.manual_report.outputs.cell_count) > 5
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
         with:
           role-to-assume: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_ROLE_ARN }}
           aws-region: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_REGION }}
@@ -1817,7 +1850,7 @@ jobs:
       - name: Obtain exact private cell 6 read session
         id: manual_read_credentials_6
         if: steps.manual_report.outcome == 'success' && fromJSON(steps.manual_report.outputs.cell_count) > 6
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
         with:
           role-to-assume: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_ROLE_ARN }}
           aws-region: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_REGION }}
@@ -1849,7 +1882,7 @@ jobs:
       - name: Obtain exact private cell 7 read session
         id: manual_read_credentials_7
         if: steps.manual_report.outcome == 'success' && fromJSON(steps.manual_report.outputs.cell_count) > 7
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
         with:
           role-to-assume: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_ROLE_ARN }}
           aws-region: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_REGION }}
@@ -1931,7 +1964,7 @@ jobs:
       - name: Obtain scoped private history credentials
         id: private_history_credentials
         if: needs.catalog.outputs.operations_cadence != ''
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6
         with:
           role-to-assume: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_ROLE_ARN }}
           aws-region: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_REGION }}
@@ -2211,7 +2244,7 @@ jobs:
         run: node tests/runner-e2e/prepare-report-lock.mjs
 
       - name: Install pinned publication dependencies
-        run: pnpm install --frozen-lockfile --ignore-scripts --store-dir "${{ runner.temp }}/eval-publisher-store"
+        run: node tests/runner-e2e/prepare-report-lock.mjs --reporting-install -- pnpm install --frozen-lockfile --ignore-scripts --store-dir "${{ runner.temp }}/eval-publisher-store"
 
       - name: Install publisher-only Chromium
         run: pnpm exec playwright install --with-deps --only-shell chromium
@@ -2223,7 +2256,7 @@ jobs:
           path: runner-e2e-merged-report
 
       - name: Exchange GitHub OIDC identity for scoped AWS credentials
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6
         with:
           role-to-assume: ${{ vars.RUNNER_E2E_HISTORY_AWS_ROLE_ARN }}
           aws-region: ${{ vars.RUNNER_E2E_HISTORY_AWS_REGION }}
@@ -2243,7 +2276,7 @@ jobs:
 
       - name: Package pruned dashboard with declared screenshots for GitHub Pages
         if: vars.RUNNER_FULL_STACK_E2E_PUBLISH_PAGES == 'true'
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           name: ${{ steps.pages_artifact_name.outputs.name }}
           path: runner-e2e-merged-report/pages

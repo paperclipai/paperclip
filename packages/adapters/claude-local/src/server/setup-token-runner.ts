@@ -9,6 +9,7 @@ import {
   parseSetupTokenCredential,
   parseSetupTokenPrompt,
   hasSetupTokenOAuthError,
+  hasSetupTokenPromptLine,
   type SetupTokenPrompt,
 } from "./setup-token-parse.js";
 
@@ -124,7 +125,7 @@ export type SetupTokenOutcome = LoginRunnerOutcome;
  * the base result with the two setup-token status fields.
  */
 export interface SetupTokenLoginResult extends LoginRunnerResult {
-  failureReason?: "oauth_error";
+  failureReason?: "oauth_error" | "code_state_mismatch" | "exchange_timeout";
   codeSubmitted: boolean;
   /** True when the runner bound the token and invoked `onCredential` one time. */
   credentialDelivered: boolean;
@@ -149,6 +150,7 @@ export interface RunSetupTokenLoginOptions extends LoginRunnerLifecycleOptions {
    * write. Defaults to {@link CODE_SUBMIT_SETTLE_MS}. A test sets it to 0.
    */
   codeSubmitSettleMs?: number;
+  codeExchangeTimeoutMs?: number;
 }
 
 /**
@@ -218,9 +220,12 @@ export async function runSetupTokenLogin(
   }
 
   let promptSurfaced = false;
+  let bracketedPaste = false;
+  let unrecognizedPromptLogged = false;
   let codeSubmitted = false;
   let submitStarted = false;
-  let oauthError = false;
+  let failureReason: SetupTokenLoginResult["failureReason"];
+  let exchangeTimer: ReturnType<typeof setTimeout> | undefined;
   // The runner sets this true one time, only after the mandatory sink resolves.
   let credentialDelivered = false;
   // The bound token bytes. The runner binds them from the success record during
@@ -249,7 +254,7 @@ export async function runSetupTokenLogin(
   // Reads the browser code and writes it to the matched prompt one time. The
   // routine never throws: it logs a fixed line on a provider error or a write
   // error, so the code never reaches a log or a thrown error.
-  const submitCode = async (): Promise<void> => {
+  const submitCode = async (prompt: SetupTokenPrompt): Promise<void> => {
     let code: string;
     try {
       code = await provideCode(controller.signal);
@@ -258,16 +263,27 @@ export async function runSetupTokenLogin(
       return;
     }
     if (controller.signal.aborted) return;
+    const separator = code.indexOf("#");
+    const expectedState = new URL(prompt.url).searchParams.get("state");
+    if (separator !== -1 && expectedState !== null && code.slice(separator + 1) !== expectedState) {
+      failureReason = "code_state_mismatch";
+      controller.abort();
+      return;
+    }
     try {
       // Write the code, let the Ink paste buffer settle, then write the Return as
       // its own write. A glued `code + "\r"` burst folds the Return into the
       // pasted text and never submits (live characterization). Two writes with a
       // settle gap submit on the first Return.
-      driver.write(code);
+      driver.write(bracketedPaste ? `\x1b[200~${code}\x1b[201~` : code);
       await settleDelay(codeSubmitSettleMs, controller.signal);
       if (controller.signal.aborted) return;
       driver.write(CODE_SUBMISSION_TERMINATOR);
       codeSubmitted = true;
+      exchangeTimer = setTimeout(() => {
+        failureReason = "exchange_timeout";
+        controller.abort();
+      }, options.codeExchangeTimeoutMs ?? 45_000);
       log("[paperclip] Setup-token login: sent the browser code to the prompt.");
     } catch {
       log("[paperclip] Setup-token login: the code input step errored.");
@@ -318,14 +334,19 @@ export async function runSetupTokenLogin(
       const prompt = parseSetupTokenPrompt(buffer);
       if (prompt) {
         promptSurfaced = true;
+        bracketedPaste = buffer.lastIndexOf("\x1b[?2004h") > buffer.lastIndexOf("\x1b[?2004l");
         buffer = "";
         onPrompt(prompt);
         log("[paperclip] Setup-token login: surfaced the sign-in prompt.");
         if (!submitStarted) {
           submitStarted = true;
-          submitPromise = submitCode();
+          submitPromise = submitCode(prompt);
         }
         return;
+      }
+      if (!unrecognizedPromptLogged && hasSetupTokenPromptLine(buffer)) {
+        unrecognizedPromptLogged = true;
+        log("[paperclip] Setup-token login: the browser-code prompt is on screen, but the parser did not recognize the sign-in screen.");
       }
       if (buffer.length > CLAUDE_SETUP_TOKEN_MAX_BUFFER_CHARS) {
         buffer = buffer.slice(buffer.length - CLAUDE_SETUP_TOKEN_MAX_BUFFER_CHARS);
@@ -334,10 +355,10 @@ export async function runSetupTokenLogin(
     }
     // Observe a rejected code even if the CLI remains open waiting for Enter.
     // Retain only the bounded private buffer; return a fixed failure reason.
-    if (tokenBytes || oauthError) return;
+    if (tokenBytes || failureReason) return;
     tokenBuffer += chunk;
     if (hasSetupTokenOAuthError(tokenBuffer)) {
-      oauthError = true;
+      failureReason = "oauth_error";
       tokenBuffer = "";
       controller.abort();
       return;
@@ -354,7 +375,7 @@ export async function runSetupTokenLogin(
     promptSurfaced,
     codeSubmitted,
     credentialDelivered,
-    ...(oauthError ? { failureReason: "oauth_error" as const } : {}),
+    ...(failureReason ? { failureReason } : {}),
   });
 
   try {
@@ -370,9 +391,8 @@ export async function runSetupTokenLogin(
     controller.abort();
     await submitPromise;
 
-    if (oauthError) {
-      log("[paperclip] Setup-token login: the provider rejected the authorization code.");
-      return result("failure", null);
+    if (failureReason) {
+      return result(failureReason === "exchange_timeout" ? "timeout" : "failure", null);
     }
 
     if (raced.kind === "timeout") {
@@ -408,6 +428,7 @@ export async function runSetupTokenLogin(
     // may embed streamed bytes, so the runner never propagates its message.
     throw new Error("setup-token login failed: the sandbox login command errored.");
   } finally {
+    clearTimeout(exchangeTimer);
     if (signal) signal.removeEventListener("abort", onExternalAbort);
     // Zero any bound token bytes that the delivery path did not consume, so a
     // timeout, a cancellation, or an error never leaves the secret in memory. The

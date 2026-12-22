@@ -6,10 +6,28 @@ import {
   googleWorkspaceServiceGranted, isGoogleWorkspaceScopeGrant,
   googleWorkspaceSelectedScopes, googleWorkspaceEffectiveScopes, GOOGLE_WORKSPACE_DEFAULT_SELECTION,
   googleWorkspaceDraftRequestedScopes, GOOGLE_WORKSPACE_SERVICE_GROUPS, GOOGLE_WORKSPACE_SUBMITTED_SCOPES,
-  GOOGLE_WORKSPACE_CONNECTOR_PROFILE_IDS, googleWorkspaceProfileWithinSubmittedScopes,
+  GOOGLE_WORKSPACE_APP_SLUGS,
+  GOOGLE_WORKSPACE_CLOSED_BETA_SLUG,
+  GOOGLE_WORKSPACE_CONNECTOR_PROFILE_IDS,
+  isGoogleWorkspaceConnectionConfig,
+  isGoogleWorkspaceSourceTemplateKey, googleWorkspaceProfileWithinSubmittedScopes,
   GOOGLE_WORKSPACE_TOOL_TRANSPORT, googleWorkspaceServiceToolNames, googleWorkspaceSelectionForScopes,
-  type GoogleWorkspaceServiceSelection,
+  googleWorkspaceToolTitle, type GoogleWorkspaceServiceSelection,
 } from "./google-workspace-connectors.js";
+
+describe("googleWorkspaceToolTitle", () => {
+  it("names a Google tool by service and action, never by its internal name", () => {
+    expect(googleWorkspaceToolTitle("gmail__get_message")).toBe("Gmail: Get message");
+    expect(googleWorkspaceToolTitle("gmail__get_message", "Read a message")).toBe("Gmail: Read a message");
+    expect(googleWorkspaceToolTitle("calendar__list_events", "Calendar: List events")).toBe("Calendar: List events");
+    expect(googleWorkspaceToolTitle("search__search_corpus")).toBe("Workspace search: Search corpus");
+  });
+
+  it("returns the given title for anything that is not an allowlisted Google tool", () => {
+    expect(googleWorkspaceToolTitle("gmail__send_message")).toBeNull();
+    expect(googleWorkspaceToolTitle("create_issue", " Create issue ")).toBe("Create issue");
+  });
+});
 
 const scope = (value: string) => `https://www.googleapis.com/auth/${value}`;
 
@@ -158,10 +176,14 @@ describe("combined Google Workspace consent", () => {
     expect(isGoogleWorkspaceToolGranted("gmail__send_message", profiles["workspace.all"].scopes)).toBe(false);
   });
 
-  it("sends every service to Google's MCP servers by default and reports the transport on each target", () => {
+  it("runs every service on Google's MCP servers, as the AI Tools Addendum requires, and reports the transport on each target", () => {
     expect(Object.keys(GOOGLE_WORKSPACE_TOOL_TRANSPORT).sort()).toEqual(Object.keys(GOOGLE_WORKSPACE_SERVICES).sort());
-    expect(new Set(Object.values(GOOGLE_WORKSPACE_TOOL_TRANSPORT))).toEqual(new Set(["google_mcp"]));
+    expect(GOOGLE_WORKSPACE_TOOL_TRANSPORT).toEqual({
+      gmail: "google_mcp", drive: "google_mcp", docs: "google_mcp", sheets: "google_mcp",
+      slides: "google_mcp", calendar: "google_mcp", chat: "google_mcp", people: "google_mcp", search: "google_mcp",
+    });
     expect(googleWorkspaceToolTarget("gmail__get_message")?.transport).toBe("google_mcp");
+    expect(googleWorkspaceToolTarget("chat__list_messages")?.transport).toBe("google_mcp");
     expect(googleWorkspaceServiceToolNames("docs")).toEqual(["read_doc", "update_doc"]);
   });
 
@@ -169,5 +191,11 @@ describe("combined Google Workspace consent", () => {
     expect(googleWorkspaceGrantedScopes(null)).toEqual([]);
     expect(googleWorkspaceGrantedScopes({ providerTenant: { oauth: { scopes: [scope("documents")], scopeSource: "requested_fallback" } } })).toEqual([]);
     expect(googleWorkspaceGrantedScopes({ providerTenant: { oauth: { scopes: [scope("documents")], scopeSource: "provider" } } })).toEqual([scope("documents")]);
+  });
+
+  it("classifies google-workspace-closed-beta as a Google Workspace connection for cleanup and retention", () => {
+    expect(GOOGLE_WORKSPACE_APP_SLUGS).toContain(GOOGLE_WORKSPACE_CLOSED_BETA_SLUG);
+    expect(isGoogleWorkspaceSourceTemplateKey(GOOGLE_WORKSPACE_CLOSED_BETA_SLUG)).toBe(true);
+    expect(isGoogleWorkspaceConnectionConfig({ sourceTemplateKey: GOOGLE_WORKSPACE_CLOSED_BETA_SLUG })).toBe(true);
   });
 });
