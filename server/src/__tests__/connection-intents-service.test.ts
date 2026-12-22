@@ -2127,6 +2127,45 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     // Searching for an unauthorized connection name does not leak it.
     const byUnauthorizedName = await service.search(aiClaims, "Other User Boundless");
     expect(JSON.stringify(byUnauthorizedName.results)).not.toContain("Other User Boundless");
+
+    // Instruction distinguishes connected accounts from expired/needs_attention accounts.
+    expect(byName.instruction).toContain('status "connected"');
+    expect(byName.instruction).toContain('"expired"');
+
+    // Statement-count check: batching keeps AI connection authorization O(1) as saved AI connections grow,
+    // and unrelated tool searches skip AI connection list/auth reads entirely.
+    const beforeBaseline = databaseStatementCount();
+    await service.search(aiClaims, "boundless");
+    const statementsWithThree = databaseStatementCount() - beforeBaseline;
+
+    for (let i = 0; i < 6; i++) {
+      await insertAiConn({
+        companyId: company!.id,
+        applicationId: boundlessApp!.id,
+        name: `Extra Boundless ${i}`,
+        kind: "organization",
+        createdByUserId: responsibleUserId,
+      });
+    }
+    const beforeExpanded = databaseStatementCount();
+    const expandedSearch = await service.search(aiClaims, "boundless");
+    const statementsWithNine = databaseStatementCount() - beforeExpanded;
+    expect(expandedSearch.results.find((item) => item.service === "boundless")?.savedConnections).toHaveLength(9);
+    expect(statementsWithNine).toBeLessThanOrEqual(statementsWithThree + 2);
+
+    // Unrelated tool search does not query ai_provider_defaults even with 9 saved AI connections.
+    const executedSql: string[] = [];
+    const origUnsafe = db.$client.unsafe;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      if (typeof args[0] === "string") executedSql.push(args[0]);
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    try {
+      await service.search(aiClaims, "linear");
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+    expect(executedSql.some((q) => q.includes('"ai_provider_defaults"'))).toBe(false);
   });
 
   it("omits savedConnections when the calling agent lacks connections:read permission or active membership", async () => {
