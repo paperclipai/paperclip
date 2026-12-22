@@ -449,6 +449,50 @@ describe("run failure diagnostics", () => {
     }) }).execution).toEqual({ closeSuspendCommandStatus: "not_queued", closeRunnerLifecycle: "unobserved", closeProviderState: "unreadable" });
   });
 
+  it("exports why a suspended runner's close drain was unproven, with bounded labels and timings", () => {
+    const closeFailure = (settlement: unknown) => Object.assign(
+      new Error("provider_transport_failed: runner did not durably suspend before checkpoint"),
+      { code: "native_session_close_unrecoverable", settlement },
+    );
+    const execution = collectRunFailureDiagnostics(run(), { nativeCloseFailure: closeFailure({
+      runnerSuspended: true, providerDrained: false, suspensionState: null, finalProviderState: null,
+      proofWindowEnd: "proven",
+      startupComplete: true,
+      failureCode: "native_runner_warm_transition_result_unproven",
+      drain: { outcome: "deadline", drainCommands: 2, lastCommandStatus: "pending",
+        lastRetainedEventsDrained: false, semanticResultsSettled: true },
+      timings: { stopMs: 2004.4, drainMs: 5012, drainBudgetMs: 5000, suspendMs: 9311, totalMs: 19640,
+        suspendQueuedAfterMs: 7600, privateMs: 1 },
+    }) }).execution;
+    expect(execution).toEqual({
+      closeRunnerSuspended: true, closeProviderDrained: false, closeProviderState: "not_local",
+      closeProofWindowEnd: "proven", closeStartupComplete: true,
+      closeFailureCode: "native_runner_warm_transition_result_unproven",
+      closeDrainOutcome: "deadline", closeDrainCommands: 2, closeDrainCommandStatus: "pending",
+      closeDrainRetainedEventsDrained: false, closeDrainSemanticResultsSettled: true,
+      closeStopMs: 2004, closeDrainMs: 5012, closeDrainBudgetMs: 5000, closeSuspendMs: 9311,
+      closeTotalMs: 19640, closeSuspendQueuedAfterMs: 7600,
+    });
+
+    expect(collectRunFailureDiagnostics(run(), { nativeCloseFailure: closeFailure({
+      runnerSuspended: true, providerDrained: false, drain: null, failureCode: null, startupComplete: false,
+    }) }).execution).toEqual({ closeRunnerSuspended: true, closeProviderDrained: false,
+      closeDrainOutcome: "not_attempted", closeStartupComplete: false });
+
+    const hostile = collectRunFailureDiagnostics(run(), { nativeCloseFailure: closeFailure({
+      proofWindowEnd: "private-window",
+      startupComplete: "yes",
+      failureCode: "Private Failure: /home/user/secret",
+      drain: { outcome: "private-outcome", drainCommands: -1, lastCommandStatus: "private-status",
+        lastRetainedEventsDrained: "true", semanticResultsSettled: 1 },
+      timings: { stopMs: -5, drainMs: Number.POSITIVE_INFINITY, totalMs: "12", suspendMs: Number.MAX_SAFE_INTEGER + 2 },
+    }) }).execution;
+    expect(hostile).toEqual({});
+    expect(collectRunFailureDiagnostics(run(), { nativeCloseFailure: closeFailure({
+      failureCode: `native_${"x".repeat(200)}`,
+    }) }).execution).toEqual({});
+  });
+
   it("ignores unrelated errors and unknown or hostile native close settlement values", () => {
     expect(collectRunFailureDiagnostics(run(), { nativeCloseFailure: Object.assign(new Error("x"), {
       code: "provider_transport_failed", settlement: { runnerSuspended: false },

@@ -146,6 +146,23 @@ function read(value: unknown, key: string): unknown {
 
 const NATIVE_CLOSE_COMMAND_STATUSES: ReadonlySet<unknown> = new Set(["pending", "completed", "failed", "rejected", "indeterminate"]);
 const NATIVE_CLOSE_RUNNER_LIFECYCLES: ReadonlySet<unknown> = new Set(["ready", "suspended", "closed", "recoverable_failure"]);
+const NATIVE_CLOSE_PROOF_WINDOW_ENDS: ReadonlySet<unknown> = new Set([
+  "proven", "suspend_not_completed", "wrong_identity", "not_suspended_after_settle", "unreadable_after_window",
+]);
+const NATIVE_CLOSE_DRAIN_OUTCOMES: ReadonlySet<unknown> = new Set([
+  "proven", "deadline", "receipt_invalid", "command_not_completed", "runner_gone", "threw",
+]);
+const NATIVE_CLOSE_FAILURE_CODE = /^[a-z]+(?:_[a-z0-9]+)+$/;
+const NATIVE_CLOSE_TIMINGS = [
+  ["stopMs", "closeStopMs"], ["drainMs", "closeDrainMs"], ["drainBudgetMs", "closeDrainBudgetMs"],
+  ["suspendMs", "closeSuspendMs"], ["suspendQueuedAfterMs", "closeSuspendQueuedAfterMs"], ["totalMs", "closeTotalMs"],
+] as const;
+
+function boundedDurationMs(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined;
+  const rounded = Math.round(value);
+  return Number.isSafeInteger(rounded) ? rounded : undefined;
+}
 
 function boundedCount(value: unknown): number | undefined {
   if (Array.isArray(value)) return value.length;
@@ -188,6 +205,36 @@ function readNativeCloseSettlement(error: unknown): Context | null {
     if (pending !== undefined) result.closeProviderPendingEventCount = pending;
     const activeTurn = read(provider, "activeProviderTurnId");
     if (activeTurn === null || typeof activeTurn === "string") result.closeProviderTurnActive = activeTurn !== null;
+  }
+  const proofWindowEnd = read(settlement, "proofWindowEnd");
+  if (NATIVE_CLOSE_PROOF_WINDOW_ENDS.has(proofWindowEnd)) result.closeProofWindowEnd = proofWindowEnd as string;
+  const startupComplete = read(settlement, "startupComplete");
+  if (typeof startupComplete === "boolean") result.closeStartupComplete = startupComplete;
+  const failureCode = read(settlement, "failureCode");
+  if (typeof failureCode === "string" && failureCode.length <= 80 && NATIVE_CLOSE_FAILURE_CODE.test(failureCode)) {
+    result.closeFailureCode = failureCode;
+  }
+  const drain = read(settlement, "drain");
+  if (drain === null) result.closeDrainOutcome = "not_attempted";
+  else if (drain && typeof drain === "object") {
+    const outcome = read(drain, "outcome");
+    if (NATIVE_CLOSE_DRAIN_OUTCOMES.has(outcome)) result.closeDrainOutcome = outcome as string;
+    const drainCommands = boundedCount(read(drain, "drainCommands"));
+    if (drainCommands !== undefined) result.closeDrainCommands = drainCommands;
+    const drainStatus = read(drain, "lastCommandStatus");
+    if (NATIVE_CLOSE_COMMAND_STATUSES.has(drainStatus)) result.closeDrainCommandStatus = drainStatus as string;
+    for (const [field, key] of [
+      ["lastRetainedEventsDrained", "closeDrainRetainedEventsDrained"],
+      ["semanticResultsSettled", "closeDrainSemanticResultsSettled"],
+    ] as const) {
+      const value = read(drain, field);
+      if (typeof value === "boolean") result[key] = value;
+    }
+  }
+  const timings = read(settlement, "timings");
+  for (const [field, key] of NATIVE_CLOSE_TIMINGS) {
+    const value = boundedDurationMs(read(timings, field));
+    if (value !== undefined) result[key] = value;
   }
   const tools = read(settlement, "semanticTools");
   const persistenceFailed = read(tools, "persistenceFailed");

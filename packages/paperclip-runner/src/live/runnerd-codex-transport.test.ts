@@ -1415,6 +1415,50 @@ it("waits for a fresh empty provider suffix after a confirmed drain receipt", as
   expect(commands).toHaveLength(2);
 });
 
+it.each([
+  { title: "a proven remote receipt", mode: "proven",
+    expected: { outcome: "proven", drainCommands: 1, lastCommandStatus: "completed", lastRetainedEventsDrained: true, semanticResultsSettled: true } },
+  { title: "receipts that keep reporting retained events", mode: "retained",
+    expected: { outcome: "deadline", lastCommandStatus: "completed", lastRetainedEventsDrained: false, semanticResultsSettled: true } },
+  { title: "a receipt that never arrives", mode: "pending",
+    expected: { outcome: "deadline", drainCommands: 1, lastCommandStatus: "pending", lastRetainedEventsDrained: null, semanticResultsSettled: true } },
+  { title: "a failed drain command", mode: "failed",
+    expected: { outcome: "command_not_completed", drainCommands: 1, lastCommandStatus: "failed", lastRetainedEventsDrained: null, semanticResultsSettled: true } },
+  { title: "a receipt without a boolean proof", mode: "invalid",
+    expected: { outcome: "receipt_invalid", drainCommands: 1, lastCommandStatus: "completed", lastRetainedEventsDrained: null, semanticResultsSettled: true } },
+  { title: "a runner that ended while draining", mode: "gone",
+    expected: { outcome: "runner_gone", drainCommands: 1, lastCommandStatus: "pending", lastRetainedEventsDrained: null, semanticResultsSettled: true } },
+  { title: "tool results that never settle", mode: "unsettled",
+    expected: { outcome: "deadline", drainCommands: 0, lastCommandStatus: null, lastRetainedEventsDrained: null, semanticResultsSettled: false } },
+] as const)("reports why the close drain stopped: $title", async ({ mode, expected }) => {
+  const commands: { commandId: string; status: string; result?: unknown }[] = [];
+  const observe = vi.fn();
+  let gone = false;
+  const drained = await runnerdRecoveryInternals.awaitProviderDrainBarrier({
+    readProviderState: () => null,
+    semanticResultsSettled: () => mode !== "unsettled",
+    commands: () => commands,
+    queueDrain: (commandId) => {
+      if (mode === "gone") gone = true;
+      commands.push(mode === "pending" || mode === "gone"
+        ? { commandId, status: "pending" }
+        : mode === "failed"
+          ? { commandId, status: "failed" }
+          : { commandId, status: "completed",
+            result: { result: { retainedEventsDrained: mode === "invalid" ? "yes" : mode === "proven" } } });
+    },
+    pump: () => undefined,
+    deadline: Date.now() + 30,
+    runnerGone: () => gone,
+    pollIntervalMs: 1,
+    observe,
+  });
+  expect(drained).toBe(mode === "proven");
+  expect(observe).toHaveBeenCalledTimes(1);
+  expect(observe.mock.calls[0]![0]).toMatchObject(expected);
+  if (mode === "retained") expect(observe.mock.calls[0]![0].drainCommands).toBeGreaterThan(1);
+});
+
 it("refuses a reusable close checkpoint when the local provider snapshot is unreadable", async () => {
   const stateDirectory = await mkdtemp(
     join(tmpdir(), "runnerd-close-unreadable-"),

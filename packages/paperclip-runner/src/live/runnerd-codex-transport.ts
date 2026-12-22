@@ -855,6 +855,20 @@ function providerDrainStateFromSnapshot(state: Record<string, unknown>): {
 type ProviderDrainState =
   ReturnType<typeof providerDrainStateFromSnapshot> | "unreadable" | null;
 
+/** The snake_case code that leads a transport failure message, if any. */
+function closeFailureCode(failure: Error | null): string | null {
+  return /^[a-z]+(?:_[a-z0-9]+)+(?=:|$)/.exec(failure?.message ?? "")?.[0] ?? null;
+}
+
+/** Why a close drain barrier returned; labels and counts only. */
+type ProviderDrainObservation = {
+  outcome: "proven" | "deadline" | "receipt_invalid" | "command_not_completed" | "runner_gone";
+  drainCommands: number;
+  lastCommandStatus: string | null;
+  lastRetainedEventsDrained: boolean | null;
+  semanticResultsSettled: boolean;
+};
+
 async function awaitProviderDrainBarrier(input: {
   readProviderState: () => ProviderDrainState;
   semanticResultsSettled: () => boolean;
@@ -869,15 +883,30 @@ async function awaitProviderDrainBarrier(input: {
   /** True once the Runner has ended on its own and can answer nothing more. */
   runnerGone?: () => boolean;
   pollIntervalMs?: number;
+  /** Receives why the barrier returned, once, for close diagnostics. */
+  observe?: (observation: ProviderDrainObservation) => void;
 }): Promise<boolean> {
   let receiptConfirmed = false;
+  let drainCommands = 0;
+  let lastCommandStatus: string | null = null;
+  let lastRetainedEventsDrained: boolean | null = null;
+  let semanticResultsSettled = false;
+  const finish = (outcome: ProviderDrainObservation["outcome"]): boolean => {
+    try {
+      input.observe?.({ outcome, drainCommands, lastCommandStatus, lastRetainedEventsDrained, semanticResultsSettled });
+    } catch {
+      // Diagnostics never change the barrier's answer.
+    }
+    return outcome === "proven";
+  };
   while (Date.now() < input.deadline) {
     input.pump();
-    if (input.runnerGone?.()) return false;
+    if (input.runnerGone?.()) return finish("runner_gone");
     // A callback is not part of the provider FIFO until its result is durably
     // queued and completed. Never certify a temporarily empty prefix while
     // that admitted old-authority result is still being produced.
-    if (!input.semanticResultsSettled()) {
+    semanticResultsSettled = input.semanticResultsSettled();
+    if (!semanticResultsSettled) {
       await new Promise((resolveWait) =>
         setTimeout(resolveWait, input.pollIntervalMs ?? 5),
       );
@@ -893,7 +922,7 @@ async function awaitProviderDrainBarrier(input: {
           state.pendingEventCount === 0 &&
           state.providerSettled))
     )
-      return true;
+      return finish("proven");
     if (state === "unreadable") {
       await new Promise((resolveWait) =>
         setTimeout(resolveWait, input.pollIntervalMs ?? 5),
@@ -902,28 +931,32 @@ async function awaitProviderDrainBarrier(input: {
     }
     const commandId = `command_close_drain_${randomUUID().replaceAll("-", "")}`;
     input.queueDrain(commandId);
+    drainCommands += 1;
+    lastRetainedEventsDrained = null;
     while (Date.now() < input.deadline) {
       input.pump();
       const command = input
         .commands()
         .find((candidate) => candidate.commandId === commandId);
+      lastCommandStatus = command?.status ?? null;
       if (command?.status === "completed") {
         const proof = record(
           record(command.result).result,
         ).retainedEventsDrained;
         // Older runners and malformed/truthy values cannot certify closure.
-        if (typeof proof !== "boolean") return false;
+        if (typeof proof !== "boolean") return finish("receipt_invalid");
+        lastRetainedEventsDrained = proof;
         receiptConfirmed = proof;
         break;
       }
-      if (command !== undefined && command.status !== "pending") return false;
-      if (input.runnerGone?.()) return false;
+      if (command !== undefined && command.status !== "pending") return finish("command_not_completed");
+      if (input.runnerGone?.()) return finish("runner_gone");
       await new Promise((resolveWait) =>
         setTimeout(resolveWait, input.pollIntervalMs ?? 5),
       );
     }
   }
-  return false;
+  return finish("deadline");
 }
 
 const RECOVERY_BINDING_PASSTHROUGH_EVENT_TYPES: ReadonlySet<string> = new Set([
@@ -4698,6 +4731,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #resolveClosedSignal!: () => void;
   #closePromise: Promise<void> | null = null;
   #closeTimings: CloseTimings = {};
+  #closeDrainObservation: ProviderDrainObservation | { outcome: "threw" } | null = null;
   #retainUnsettledRemoteRunner = false;
   #pendingCloseCheckpointRetry: CloseCheckpointRetry | null = null;
   #failedCloseCheckpoint: CloseCheckpointRetry | null = null;
@@ -6158,8 +6192,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   ): Promise<boolean> {
     const core = this.#core;
     if (!core) return false;
+    this.#closeTimings.drainBudgetMs = Math.max(0, Math.round(timeoutMs));
     try {
       const drained = await awaitProviderDrainBarrier({
+        observe: (observation) => { this.#closeDrainObservation = observation; },
         readProviderState: () => this.#providerDrainState(),
         semanticResultsSettled: () => core.semanticToolResultsSettled()
           || (this.options.recoveryPurpose === "stop_cleanup" && providerStopConfirmed),
@@ -6173,6 +6209,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       });
       if (drained) return true;
     } catch {
+      this.#closeDrainObservation = { outcome: "threw" };
       // A failed drain still proceeds through bounded suspension/containment,
       // but can never authorize a reusable checkpoint or deletion of evidence.
     }
@@ -6643,7 +6680,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             ...suspensionState, providerDrained, proofWindowEnd, connections: this.#core.activeRunnerConnectionCount(),
             // A Runner that ended on its own explains a suspend nobody answered.
             runnerExited: this.#evidence.runnerExited, runnerExitCode: this.#evidence.runnerExitCode, runnerSignal: this.#evidence.runnerSignal,
-            failureCode: /^[a-z]+(?:_[a-z0-9]+)+(?=:|$)/.exec(this.#failure?.message ?? "")?.[0] ?? null,
+            failureCode: closeFailureCode(this.#failure),
             runnerNotes: Array.isArray(state?.diagnostics) ? state.diagnostics.slice(-4) : [],
             timings: { ...timings, totalMs: Date.now() - closeStartedAt },
           })}`,
@@ -6769,6 +6806,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           runnerSuspended,
           runnerRetained,
           providerDrained,
+          // Why the provider suffix was unproven, and what was closing the
+          // session: fixed labels and counts for run-failure reports.
+          drain: this.#closeDrainObservation,
+          failureCode: closeFailureCode(this.#failure),
+          startupComplete: this.#startupComplete,
           suspensionState,
           semanticTools: this.#core?.semanticToolSettlementDiagnostics(),
           finalProviderState,
