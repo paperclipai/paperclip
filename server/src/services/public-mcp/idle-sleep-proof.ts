@@ -15,8 +15,8 @@ import { readIdleMcpAuthorizationHandoffs } from "./idle-authorization-handoffs.
 import type { IdleDeadlineSnapshot } from "../idle-deadline-types.js";
 import { logger } from "../../middleware/logger.js";
 
-const owners = new WeakMap<object, { config: PublicMcpConfig | null; personal: PublicMcpEvents | null; dot: PublicMcpEvents | null; clientMirrorInstanceId?:string }>();
-export function registerIdleMcpOwners(owner: object, services: { config: PublicMcpConfig | null; personal: PublicMcpEvents | null; dot: PublicMcpEvents | null; clientMirrorInstanceId?:string }) {
+const owners = new WeakMap<object, { config: PublicMcpConfig | null; personal: PublicMcpEvents | null; dot: PublicMcpEvents | null; clientMirrorInstanceId?: string | (() => string | undefined) }>();
+export function registerIdleMcpOwners(owner: object, services: { config: PublicMcpConfig | null; personal: PublicMcpEvents | null; dot: PublicMcpEvents | null; clientMirrorInstanceId?: string | (() => string | undefined) }) {
   owners.set(owner, services);
   return () => { if (owners.get(owner) === services) owners.delete(owner); };
 }
@@ -46,7 +46,10 @@ export async function readIdleMcpSleepProof(tx: Pick<Db, "select">, owner: objec
   const services = owners.get(owner);
   await context.budget.beforeRead();
   const feature = await instanceSettingsService(tx as Db).getExperimentalReadOnly();
-  const frontDoor = await readIdleMcpClientMirror(tx,{budget:context.budget,enabled:true,origin:services?.config?.origin,instanceId:services?.clientMirrorInstanceId,managedStackId:getCloudRuntimeIdentity()?.stackId,authorizationOrigin:services?.config?.authorizationOrigin,dotEnabled:feature.enableOpenAiDot,unsupportedProfiles:feature.enableGrokBot&&feature.enableNativeRunner});
+  const clientMirrorInstanceId = typeof services?.clientMirrorInstanceId === "function"
+    ? services.clientMirrorInstanceId()
+    : services?.clientMirrorInstanceId;
+  const frontDoor = await readIdleMcpClientMirror(tx,{budget:context.budget,enabled:true,origin:services?.config?.origin,instanceId:clientMirrorInstanceId,managedStackId:getCloudRuntimeIdentity()?.stackId,authorizationOrigin:services?.config?.authorizationOrigin,dotEnabled:feature.enableOpenAiDot,unsupportedProfiles:feature.enableGrokBot&&feature.enableNativeRunner});
   reportFrontDoorHold(frontDoor);
   const ingress = await readIdleMcpWakeProof(tx, { ...context,
     clientMirror:frontDoor.receipt,

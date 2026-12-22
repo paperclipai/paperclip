@@ -13,6 +13,12 @@ import {
   CloudStackJwsError,
   createCloudStackJwsClient,
 } from "../cloud-stack-jws.js";
+import {
+  getCachedMcpBrokerIdentity,
+  resolveMcpBrokerClient,
+  sameMcpBrokerIdentity,
+  type McpBrokerClient,
+} from "../mcp-broker-plugin.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -68,10 +74,20 @@ function nextClientMirrorRetryAt(consecutiveFailures: number, error: unknown, no
 
 export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>,"register">,
   originSource: LiveOrigin<string | undefined>, input: {authorizationOrigin?:string;instanceId?:string;publish?:(request:McpClientMirrorRequest)=>Promise<unknown>} = {}) {
-  const config = cloudStackAuthConfigFromEnv();
-  const stackClient = config ? createCloudStackJwsClient({ config }) : undefined;
-  const instanceId = input.instanceId ?? config?.instanceId;
-  const publish = input.publish ?? (stackClient ? (request: McpClientMirrorRequest) => stackClient.syncMcpClientMirror(JSON.stringify(request)) : undefined);
+  const startupConfig = cloudStackAuthConfigFromEnv();
+  const startupStackClient = startupConfig ? createCloudStackJwsClient({ config: startupConfig }) : undefined;
+  let activeInstanceId: string | undefined = input.instanceId ?? getCachedMcpBrokerIdentity(db)?.instanceId ?? startupConfig?.instanceId;
+  const getInstanceId = () => {
+    if (input.instanceId) return input.instanceId;
+    const cachedPlugin = getCachedMcpBrokerIdentity(db);
+    if (cachedPlugin) return cachedPlugin.instanceId;
+    if (activeInstanceId) return activeInstanceId;
+    try {
+      return cloudStackAuthConfigFromEnv()?.instanceId ?? startupConfig?.instanceId;
+    } catch {
+      return startupConfig?.instanceId;
+    }
+  };
   let pending = true,refreshPublished=true,fullRecovery=false,reserveFullRevision=false;
   let consecutiveFailures=0,retryAt:number|null=null;
   let boundStackId=getCloudRuntimeIdentity()?.stackId;
@@ -83,7 +99,7 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
     async run(signal) {
       const origin = resolveLiveOrigin(originSource);
       const managedIdentity=getCloudRuntimeIdentity();
-      if(!managedIdentity||!origin||!instanceId||!publish){
+      if(!managedIdentity||!origin){
         pending=false;consecutiveFailures=0;retryAt=null;return;
       }
       if(retryAt!==null&&Date.now()<retryAt)return;
@@ -91,15 +107,66 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
       pending=false;
       let enabled=false,publicationAttempted=false,beginAccepted=false;
       try {
+        let runPluginClient: McpBrokerClient | null = null;
+        let runConfig = startupConfig;
+        let instanceId: string | undefined = input.instanceId;
+        let publish: ((request: McpClientMirrorRequest) => Promise<unknown>) | undefined = input.publish;
+        if (!publish) {
+          const pluginResolution = await resolveMcpBrokerClient(db, { method: "syncMcpClientMirror" });
+          if (pluginResolution.client) {
+            runPluginClient = pluginResolution.client;
+            runConfig = null;
+            instanceId = input.instanceId ?? runPluginClient.identity.instanceId;
+            publish = (request: McpClientMirrorRequest) =>
+              runPluginClient!.syncMcpClientMirror({
+                subject: "instance-client-metadata",
+                companyId: "instance-client-metadata",
+                serialized: JSON.stringify(request),
+              });
+          } else {
+            const currentEnvConfig = cloudStackAuthConfigFromEnv();
+            if (currentEnvConfig) {
+              runConfig = currentEnvConfig;
+              instanceId = input.instanceId ?? currentEnvConfig.instanceId;
+              const stackClient =
+                startupStackClient
+                && startupConfig
+                && currentEnvConfig.instanceId === startupConfig.instanceId
+                && currentEnvConfig.baseUrl === startupConfig.baseUrl
+                && currentEnvConfig.environment === startupConfig.environment
+                && currentEnvConfig.signPrivateKey === startupConfig.signPrivateKey
+                && currentEnvConfig.sealPrivateKey === startupConfig.sealPrivateKey
+                  ? startupStackClient
+                  : createCloudStackJwsClient({ config: currentEnvConfig });
+              publish = (request: McpClientMirrorRequest) => stackClient.syncMcpClientMirror(JSON.stringify(request));
+            } else if (pluginResolution.transientFailure) {
+              throw pluginResolution.error instanceof Error
+                ? pluginResolution.error
+                : new CloudStackJwsError("MCP broker plugin is unavailable", "CONNECTOR_UNAVAILABLE");
+            }
+          }
+        } else {
+          instanceId = input.instanceId ?? startupConfig?.instanceId;
+        }
+        if (!instanceId || !publish) {
+          consecutiveFailures=0;retryAt=null;return;
+        }
+        activeInstanceId = instanceId;
         enabled=true;
         const feature = await instanceSettingsService(db).getExperimentalReadOnly();
         const dotProfile = feature.enableOpenAiDot ? "hosted-dot-v1" as const : undefined;
         const assertCurrentAuthority=()=>{
-          const identity=getCloudRuntimeIdentity(),currentConfig=cloudStackAuthConfigFromEnv();
+          const identity=getCloudRuntimeIdentity();
           if(!identity||identity.stackId!==managedIdentity.stackId||boundStackId!==undefined&&identity.stackId!==boundStackId
-            ||identity.canonicalOrigin!==origin||config&&(!currentConfig||currentConfig.instanceId!==instanceId
-              ||currentConfig.baseUrl!==config.baseUrl||currentConfig.environment!==config.environment
-              ||currentConfig.signPrivateKey!==config.signPrivateKey||currentConfig.sealPrivateKey!==config.sealPrivateKey))throw new Error("MCP client mirror current authority changed");
+            ||identity.canonicalOrigin!==origin)throw new Error("MCP client mirror current authority changed");
+          if (runPluginClient) {
+            if (!runPluginClient.isAuthorityCurrent()) throw new Error("MCP client mirror current authority changed");
+          } else if (runConfig) {
+            const currentConfig=cloudStackAuthConfigFromEnv();
+            if(!currentConfig||currentConfig.instanceId!==instanceId
+              ||currentConfig.baseUrl!==runConfig.baseUrl||currentConfig.environment!==runConfig.environment
+              ||currentConfig.signPrivateKey!==runConfig.signPrivateKey||currentConfig.sealPrivateKey!==runConfig.sealPrivateKey)throw new Error("MCP client mirror current authority changed");
+          }
           boundStackId??=identity.stackId;
         };
         if(enabled)assertCurrentAuthority();
@@ -192,6 +259,12 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
         }
         if(!result.complete||!result.receipt.enabled||result.receipt.dotProfile!==dotProfile||JSON.stringify(result.receipt.deviceStatus)!==JSON.stringify(deviceStatus)||result.receipt.instanceId!==instanceId||result.receipt.origin!==origin||result.receipt.revision!==captured.revision||result.receipt.generation!==mcpClientMirrorGeneration(result.receipt))throw new Error("MCP client mirror was not acknowledged");
         const receipt=result.receipt;
+        if (runPluginClient) {
+          const liveIdentity = await runPluginClient.getCurrentIdentity();
+          if (!sameMcpBrokerIdentity(runPluginClient.identity, liveIdentity)) {
+            throw new Error("MCP client mirror current authority changed");
+          }
+        }
         let retained=false;
         await db.transaction(async tx=>{
           await tx.execute(sql`SELECT pg_advisory_xact_lock(736721042)`);
@@ -235,5 +308,5 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
     });
   }
   const worker=registered?{...registered,wake(){retryAt=null;registered.wake();}}:registered;
-  return {worker,instanceId};
+  return {worker,get instanceId(){return getInstanceId();},getInstanceId};
 }

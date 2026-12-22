@@ -6,6 +6,11 @@ import {
   CloudStackJwsError,
   createCloudStackJwsClient,
 } from "../cloud-stack-jws.js";
+import {
+  resolveMcpBrokerClient,
+  sameMcpBrokerIdentity,
+  type McpBrokerClient,
+} from "../mcp-broker-plugin.js";
 import { deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -60,10 +65,8 @@ function nextRevocationIndexRetryAt(consecutiveFailures: number, error: unknown,
 
 export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>, "register">,
   input: { client?: { publish: (request: McpRevocationIndexRequest) => Promise<unknown> }; key?: string } = {}) {
-  const config = cloudStackAuthConfigFromEnv();
-  const stackClient = config ? createCloudStackJwsClient({ config }) : undefined;
-  const client = input.client ?? (stackClient ? { publish: (request: McpRevocationIndexRequest) => stackClient.syncMcpRevocationIndex({
-    subject: request.operatorId, companyId: request.companyId, serialized: JSON.stringify(request) }) } : undefined);
+  const startupConfig = cloudStackAuthConfigFromEnv();
+  const startupStackClient = startupConfig ? createCloudStackJwsClient({ config: startupConfig }) : undefined;
   const requested = new Set<string>(["*"]);
   let consecutiveFailures = 0;
   let retryAt: number | null = null;
@@ -73,24 +76,80 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
     onSettled: hints => { for (const hint of hints ?? ["*"]) requested.add(hint); },
     async run(signal) {
       const managed = getCloudRuntimeIdentity();
-      if (!client || !managed) { requested.clear(); consecutiveFailures = 0; retryAt = null; return; }
+      if (!managed) { requested.clear(); consecutiveFailures = 0; retryAt = null; return; }
       if (retryAt !== null && Date.now() < retryAt) return;
       retryAt = null;
       const resources = [managed.canonicalOrigin + "/mcp/paperclip", managed.canonicalOrigin + "/mcp/runner"];
-      const assertCurrentAuthority = () => {
-        const current = getCloudRuntimeIdentity(), currentConfig = cloudStackAuthConfigFromEnv();
-        if (!current || current.stackId !== managed.stackId || current.canonicalOrigin !== managed.canonicalOrigin
-          || config && (!currentConfig || currentConfig.instanceId !== config.instanceId || currentConfig.baseUrl !== config.baseUrl
-            || currentConfig.environment !== config.environment || currentConfig.signPrivateKey !== config.signPrivateKey
-            || currentConfig.sealPrivateKey !== config.sealPrivateKey)) throw new Error("MCP revocation index current authority changed");
-      };
-      const publish = (request: McpRevocationIndexRequest) => { assertCurrentAuthority(); return client.publish(request); };
       const hints = [...requested]; requested.clear();
       try {
+        let runPluginClient: McpBrokerClient | null = null;
+        let runConfig = startupConfig;
+        let runInstanceId: string | undefined = startupConfig?.instanceId;
+        let runClient: { publish: (request: McpRevocationIndexRequest) => Promise<unknown> } | undefined = input.client;
+        if (!runClient) {
+          const pluginResolution = await resolveMcpBrokerClient(db, { method: "syncMcpRevocationIndex" });
+          if (pluginResolution.client) {
+            runPluginClient = pluginResolution.client;
+            runConfig = null;
+            runInstanceId = runPluginClient.identity.instanceId;
+            runClient = {
+              publish: (request: McpRevocationIndexRequest) =>
+                runPluginClient!.syncMcpRevocationIndex({
+                  subject: request.operatorId,
+                  companyId: request.companyId,
+                  serialized: JSON.stringify(request),
+                }),
+            };
+          } else {
+            const currentEnvConfig = cloudStackAuthConfigFromEnv();
+            if (currentEnvConfig) {
+              runConfig = currentEnvConfig;
+              runInstanceId = currentEnvConfig.instanceId;
+              const stackClient =
+                startupStackClient
+                && startupConfig
+                && currentEnvConfig.instanceId === startupConfig.instanceId
+                && currentEnvConfig.baseUrl === startupConfig.baseUrl
+                && currentEnvConfig.environment === startupConfig.environment
+                && currentEnvConfig.signPrivateKey === startupConfig.signPrivateKey
+                && currentEnvConfig.sealPrivateKey === startupConfig.sealPrivateKey
+                  ? startupStackClient
+                  : createCloudStackJwsClient({ config: currentEnvConfig });
+              runClient = {
+                publish: (request: McpRevocationIndexRequest) =>
+                  stackClient.syncMcpRevocationIndex({
+                    subject: request.operatorId,
+                    companyId: request.companyId,
+                    serialized: JSON.stringify(request),
+                  }),
+              };
+            } else if (pluginResolution.transientFailure) {
+              throw pluginResolution.error instanceof Error
+                ? pluginResolution.error
+                : new CloudStackJwsError("MCP broker plugin is unavailable", "CONNECTOR_UNAVAILABLE");
+            }
+          }
+        }
+        if (!runClient) { requested.clear(); consecutiveFailures = 0; retryAt = null; return; }
+        const assertCurrentAuthority = () => {
+          const current = getCloudRuntimeIdentity();
+          if (!current || current.stackId !== managed.stackId || current.canonicalOrigin !== managed.canonicalOrigin) {
+            throw new Error("MCP revocation index current authority changed");
+          }
+          if (runPluginClient) {
+            if (!runPluginClient.isAuthorityCurrent()) throw new Error("MCP revocation index current authority changed");
+          } else if (runConfig) {
+            const currentConfig = cloudStackAuthConfigFromEnv();
+            if (!currentConfig || currentConfig.instanceId !== runConfig.instanceId || currentConfig.baseUrl !== runConfig.baseUrl
+              || currentConfig.environment !== runConfig.environment || currentConfig.signPrivateKey !== runConfig.signPrivateKey
+              || currentConfig.sealPrivateKey !== runConfig.sealPrivateKey) throw new Error("MCP revocation index current authority changed");
+          }
+        };
+        const publish = (request: McpRevocationIndexRequest) => { assertCurrentAuthority(); return runClient!.publish(request); };
         const [configured] = await db.select({ id: grants.id }).from(grants)
           .where(and(isNull(grants.revokedAt), inArray(grants.resource, resources))).limit(1);
         if (!configured) { consecutiveFailures = 0; retryAt = null; return; }
-        const key = input.key ?? deriveLocalEncryptedInstanceSecret(`mcp-revocation-index:v1:${config!.instanceId}`);
+        const key = input.key ?? deriveLocalEncryptedInstanceSecret(`mcp-revocation-index:v1:${runInstanceId!}`);
         const keyId = mcpRevocationKeyId(key);
         const pending = await db.select({ grant: grants }).from(grants)
           .where(and(isNull(grants.revokedAt), inArray(grants.resource, resources),
@@ -125,6 +184,12 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
             result = response(await publish({ ...identity, operation: "complete" }));
           }
           if (!result.complete || result.receipt.authorityId !== identity.authorityId || result.receipt.keyId !== keyId || result.receipt.revision !== grant.revocationRevision) throw new Error("MCP revocation publication was not acknowledged");
+          if (runPluginClient) {
+            const liveIdentity = await runPluginClient.getCurrentIdentity();
+            if (!sameMcpBrokerIdentity(runPluginClient.identity, liveIdentity)) {
+              throw new Error("MCP revocation index current authority changed");
+            }
+          }
           assertCurrentAuthority();
           await db.update(grants).set({ revocationIndexReceipt: result.receipt }).where(and(eq(grants.id, grant.id), eq(grants.revocationRevision, grant.revocationRevision), isNull(grants.revokedAt)));
           consecutiveFailures = 0;

@@ -613,7 +613,7 @@ export async function createApp(
     chatWebhookBodyParser,
   );
   let dotPrincipalOAuth: ReturnType<typeof createPublicMcpOAuth> | null = null;
-  const dotPrincipalHttp = createDotPrincipalHttp(() => dotPrincipalOAuth);
+  const dotPrincipalHttp = createDotPrincipalHttp(() => dotPrincipalOAuth, { db });
   app.use(dotPrincipalHttp.bodyParser);
   const jsonBodyParser = express.json({ limit: DEFAULT_JSON_BODY_LIMIT, verify: captureRawBody });
   // File tickets authenticate before parsing bytes; JSON attachments and computer file upload streams must remain raw bytes too.
@@ -1479,7 +1479,7 @@ export async function createApp(
   });
   agentLifecycle.setWake(agentLifecycleDelivery.wake);
   const clientMirror = startMcpClientMirrorSync(db, deliveryWork, () => mcpConfig?.origin, { authorizationOrigin: mcpConfig?.authorizationOrigin });
-  const unregisterMcpOwners = registerIdleMcpOwners(db, { config: mcpConfig, personal: publicMcpEvents, dot: dotMcpEvents, clientMirrorInstanceId:clientMirror.instanceId });
+  const unregisterMcpOwners = registerIdleMcpOwners(db, { config: mcpConfig, personal: publicMcpEvents, dot: dotMcpEvents, clientMirrorInstanceId: () => clientMirror.getInstanceId() });
   startMcpRevocationIndexSync(db, deliveryWork);
   startMcpIngressHandoffExpiry(db, deliveryWork);
   const computerUploadCleanupWorker = deliveryWork.register(

@@ -1,7 +1,7 @@
 import {beforeEach,describe,it,expect,vi} from "vitest";
 import type {Db} from "@paperclipai/db";
 const current=vi.hoisted(()=>({identity:null as null|{stackId:string;canonicalOrigin:string},connectorInstanceId: undefined as string | undefined}));
-vi.mock("../paperclip-cloud-connector.js",()=>({paperclipCloudConnectorConfigFromEnv:()=>current.connectorInstanceId ? { instanceId: current.connectorInstanceId } : undefined}));
+vi.mock("../cloud-stack-jws.js",()=>({cloudStackAuthConfigFromEnv:()=>current.connectorInstanceId ? { instanceId: current.connectorInstanceId } : null}));
 vi.mock("../cloud-runtime-identity.js",()=>({getCloudRuntimeIdentity:()=>current.identity}));
 vi.mock("../delivery-work-notifications.js",async importOriginal=>({...await importOriginal<typeof import("../delivery-work-notifications.js")>(),notifyDeliveryWork:vi.fn(async()=>{})}));
 import {mcpClientMirrorGeneration} from "./client-mirror-contract.js";
