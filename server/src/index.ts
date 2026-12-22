@@ -183,6 +183,7 @@ import {
   createManagedEnvironmentRecovery,
   backfillPrincipalAccessCompatibility,
   backfillLegacyToolOAuthTokens,
+  refreshGitHubBotToolSchemas,
   recordExistingCredentialDestinations,
   tagConnectionOAuthTokenSecrets,
   bootstrapExecutionPolicyFromEnv,
@@ -233,7 +234,6 @@ import { isLoopbackHost, rewriteLoopbackUrlPort } from "./url-utils.js";
 import { createPluginWorkerManager } from "./services/plugin-worker-manager.js";
 import { createStorageServiceFromConfig } from "./storage/index.js";
 import { abortInFlightMultipartUploads } from "./storage/s3-multipart.js";
-import { refreshGitHubBotToolSchemas } from "./services/chat-github-tools.js";
 import { printStartupBanner } from "./startup-banner.js";
 import { getBoardClaimWarningUrl, initializeBoardClaimChallenge } from "./board-claim.js";
 import { maybePersistWorktreeRuntimePorts } from "./worktree-config.js";
