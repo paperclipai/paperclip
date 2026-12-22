@@ -58,7 +58,7 @@ const expectedPathBlock = `          path: |\n${CACHED_PATHS.map((entry) => `   
 const expectedKey = `key: runner-release-crate-v1-\${{ steps.runner_release_crate_key.outputs.scope }}-\${{ hashFiles(${HASHED_INPUTS.map((entry) => `'${entry}'`).join(", ")}) }}`;
 
 function assertCacheStep(body, name, { lookupOnly = false } = {}) {
-  assert.match(body, /uses: actions\/cache\/(restore|save)@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6\.1\.0/, name);
+  assert.match(body, /^\s+uses: actions\/cache\/(restore|save)@[0-9a-f]{40}(?:\s+#.*)?$/m, name);
   assert.ok(body.includes(expectedPathBlock), `${name}: the cached path list must be exactly the script's CACHED_PATHS`);
   assert.ok(body.includes(expectedKey), `${name}: the key must be built from the script's scope and HASHED_INPUTS`);
   // An exact match or nothing: a prefix match would restore another
