@@ -8,6 +8,7 @@ import {
   extractLatestTurnAssistantMessage,
   OpenCodeTurnLivenessTracker,
   parseOpenCodeSessionStatus,
+  type OpenCodeTurnLivenessPolicy,
 } from "./turn-liveness.js";
 
 describe("OpenCodeTurnLivenessTracker", () => {
@@ -154,10 +155,26 @@ describe("OpenCodeTurnLivenessTracker", () => {
       ),
     ).toBeNull();
 
+    // Never cross backward past the current turn's user prompt into an earlier turn's reply,
+    // even when priorTurnMessageIds is empty (for example after session recovery).
+    expect(
+      extractLatestTurnAssistantMessage(
+        [
+          {
+            info: { id: "msg-prev-turn", role: "assistant", finish: "stop", time: { completed: 2 } },
+            parts: [{ id: "p-prev", messageID: "msg-prev-turn", type: "text", text: "Previous turn answer" }],
+          },
+          { info: { id: "msg-user-2", role: "user" }, parts: [] },
+        ],
+        new Set(),
+      ),
+    ).toBeNull();
+
     expect(
       extractLatestTurnAssistantMessage(
         [
           { info: { id: "msg-old", role: "assistant" }, parts: [] },
+          { info: { id: "msg-user-2", role: "user" }, parts: [] },
           {
             info: { id: "msg-new", role: "assistant", finish: "stop", time: { completed: 2 } },
             parts: [{ id: "p1", messageID: "msg-new", type: "text", text: "Recovered answer", time: { start: 1, end: 2 } }],
@@ -182,7 +199,7 @@ describe("OpenCodeServerDriver turn liveness reconciliation and stall recovery",
     sessionStatus: () => unknown;
     messages?: () => unknown;
     onPrompt?: (sessionID: string, emit: (value: unknown) => void) => void;
-    livenessPolicy?: Parameters<typeof OpenCodeTurnLivenessTracker>[0];
+    livenessPolicy?: Partial<OpenCodeTurnLivenessPolicy>;
   }) {
     const root = await mkdtemp(join(tmpdir(), "opencode-liveness-"));
     const command = join(root, "fake-opencode.mjs");
@@ -265,7 +282,7 @@ describe("OpenCodeServerDriver turn liveness reconciliation and stall recovery",
         currentNowMs += ms;
       },
       async cleanup() {
-        await session.close();
+        await session.close({ reason: "test" });
         await collecting;
         await rm(root, { recursive: true, force: true });
       },
@@ -358,23 +375,29 @@ describe("OpenCodeServerDriver turn liveness reconciliation and stall recovery",
       const turn = await h.session.startTurn({ message: { role: "user", text: "Run task." } });
       const sessionID = h.session.ids().providerSessionId!;
 
-      h.emit({ type: "session.status", properties: { sessionID, status: { type: "retry", attempt: 1, message: "502 upstream" } } });
+      const retryMarker = "provider-retry-marker-9482";
+      h.emit({ type: "session.status", properties: { sessionID, status: { type: "retry", attempt: 1, message: `502 upstream ${retryMarker}` } } });
       h.advanceClock(500);
-      h.emit({ type: "session.status", properties: { sessionID, status: { type: "retry", attempt: 2, message: "502 upstream" } } });
+      h.emit({ type: "session.status", properties: { sessionID, status: { type: "retry", attempt: 2, message: `502 upstream ${retryMarker}` } } });
       h.advanceClock(500);
-      h.emit({ type: "session.status", properties: { sessionID, status: { type: "retry", attempt: 3, message: "502 upstream" } } });
+      h.emit({ type: "session.status", properties: { sessionID, status: { type: "retry", attempt: 3, message: `502 upstream ${retryMarker}` } } });
 
       await vi.waitFor(() =>
         expect(h.observed.some((event) => event.eventType === "turn.failed" && event.turnId === turn.turnId)).toBe(true),
       );
-      expect(h.observed.some((event) => event.eventType === "harness.diagnostic" && event.payload.code === "opencode_session_retrying")).toBe(true);
-      expect(h.observed.some((event) => event.eventType === "harness.diagnostic" && event.payload.code === "opencode_retry_stalled")).toBe(true);
+      const retryingDiag = h.observed.find((event) => event.eventType === "harness.diagnostic" && event.payload.code === "opencode_session_retrying");
+      const stalledDiag = h.observed.find((event) => event.eventType === "harness.diagnostic" && event.payload.code === "opencode_retry_stalled");
+      expect(String(retryingDiag?.payload.message ?? "")).toContain(retryMarker);
+      expect(String(stalledDiag?.payload.lastRetryMessage ?? "")).toContain(retryMarker);
       const failed = h.observed.find((event) => event.eventType === "turn.failed" && event.turnId === turn.turnId);
       expect(failed?.payload).toMatchObject({
         status: "failed",
         providerTerminalObserved: false,
         error: { code: "opencode_retry_stalled" },
       });
+      // Untrusted provider retry text must stay in display-only diagnostics and
+      // never leak into turn.failed.error.message (which becomes run.error / Sentry).
+      expect(String((failed?.payload.error as { message?: string } | undefined)?.message ?? "")).not.toContain(retryMarker);
       await vi.waitFor(() => expect(h.aborts).toEqual([sessionID]));
     } finally {
       await h.cleanup();
@@ -411,7 +434,7 @@ describe("OpenCodeServerDriver turn liveness reconciliation and stall recovery",
       const turn = await h.session.startTurn({ message: { role: "user", text: "Build project." } });
       await vi.advanceTimersByTimeAsync(0);
 
-      // While the native bash tool is still running, long silence must NOT stall the turn.
+      // While the native bash tool is still running and OpenCode reports busy, long silence must NOT stall the turn.
       h.advanceClock(5_000);
       await vi.advanceTimersByTimeAsync(500);
       expect(h.observed.some((event) => event.eventType === "turn.failed")).toBe(false);
@@ -559,9 +582,123 @@ describe("OpenCodeServerDriver turn liveness reconciliation and stall recovery",
         ),
       ).toBe(true);
     } finally {
-      await session.close();
+      await session.close({ reason: "test" });
       await collecting;
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers when both a native tool completion update and session.idle are lost", async () => {
+    let statusMap: Record<string, unknown> = {};
+    const h = await createHarness({
+      sessionStatus: () => statusMap,
+      messages: () => [
+        { info: { id: "user-1", role: "user" }, parts: [] },
+        {
+          info: { id: "asst-after-lost-tool", role: "assistant", finish: "stop", time: { completed: 5 } },
+          parts: [
+            { id: "bash-lost", messageID: "asst-after-lost-tool", type: "tool", tool: "bash", callID: "c1", state: { status: "completed", output: "done" } },
+            { id: "text-after-lost-tool", messageID: "asst-after-lost-tool", type: "text", text: "Completed after lost tool update.", time: { start: 4, end: 5 } },
+          ],
+        },
+      ],
+      onPrompt: (sessionID, emit) => {
+        statusMap = { [sessionID]: { type: "busy" } };
+        queueMicrotask(() => {
+          emit({ type: "message.updated", properties: { info: { id: "asst-after-lost-tool", sessionID, role: "assistant" } } });
+          emit({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                id: "bash-lost",
+                messageID: "asst-after-lost-tool",
+                sessionID,
+                type: "tool",
+                tool: "bash",
+                callID: "c1",
+                state: { status: "running", input: { command: "echo hi" } },
+              },
+            },
+          });
+        });
+      },
+    });
+    try {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const turn = await h.session.startTurn({ message: { role: "user", text: "Run command." } });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // While OpenCode is busy, active native tool keeps the turn alive.
+      h.advanceClock(3_000);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(h.observed.some((event) => event.eventType === "turn.completed" || event.eventType === "turn.failed")).toBe(false);
+
+      // Now OpenCode becomes idle, but both tool completion and session.idle SSE frames were lost.
+      statusMap = {};
+      h.advanceClock(1_200);
+      await vi.advanceTimersByTimeAsync(500);
+      await vi.waitFor(() =>
+        expect(h.observed.some((event) => event.eventType === "turn.completed" && event.turnId === turn.turnId)).toBe(true),
+      );
+      expect(
+        h.observed.some(
+          (event) =>
+            event.eventType === "item.completed" &&
+            event.payload.kind === "agentMessage" &&
+            String(event.payload.text ?? "").includes("Completed after lost tool update."),
+        ),
+      ).toBe(true);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("retries without settling when reading stored messages fails after OpenCode becomes idle", async () => {
+    let messageReadAttempts = 0;
+    const h = await createHarness({
+      sessionStatus: () => ({}),
+      messages: () => {
+        messageReadAttempts += 1;
+        if (messageReadAttempts === 1) throw new Error("transient /message read failure");
+        return [
+          { info: { id: "user-err", role: "user" }, parts: [] },
+          {
+            info: {
+              id: "asst-err-after-retry",
+              role: "assistant",
+              error: {
+                name: "APIError",
+                data: { statusCode: 503, message: "Upstream model overloaded", isRetryable: true },
+              },
+            },
+            parts: [],
+          },
+        ];
+      },
+    });
+    try {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const turn = await h.session.startTurn({ message: { role: "user", text: "Run task." } });
+
+      // First reconcile hits /message failure: must NOT emit session.idle or complete.
+      h.advanceClock(1_200);
+      await vi.advanceTimersByTimeAsync(500);
+      await vi.waitFor(() => expect(messageReadAttempts).toBe(1));
+      expect(h.observed.some((event) => event.eventType === "turn.completed" || event.eventType === "turn.failed")).toBe(false);
+
+      // Second reconcile succeeds and surfaces the stored session.error instead of hiding it.
+      h.advanceClock(500);
+      await vi.advanceTimersByTimeAsync(500);
+      await vi.waitFor(() =>
+        expect(h.observed.some((event) => event.eventType === "turn.failed" && event.turnId === turn.turnId)).toBe(true),
+      );
+      const failed = h.observed.find((event) => event.eventType === "turn.failed" && event.turnId === turn.turnId);
+      expect(failed?.payload.error).toMatchObject({
+        name: "APIError",
+        providerFailure: { category: "overloaded" },
+      });
+    } finally {
+      await h.cleanup();
     }
   });
 });

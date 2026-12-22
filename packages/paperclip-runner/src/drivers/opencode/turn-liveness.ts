@@ -117,7 +117,11 @@ export function extractLatestTurnAssistantMessage(
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const entry = record(messages[index]);
     const info = record(entry.info);
-    if (text(info.role) !== "assistant") continue;
+    const role = text(info.role);
+    // Stop at the latest user prompt so an earlier turn's assistant reply or
+    // error can never settle a newer turn that produced no assistant message.
+    if (role === "user") return null;
+    if (role !== "assistant") continue;
     const messageId = text(info.id, text(info.messageID, text(info.messageId)));
     if (messageId && priorTurnMessageIds.has(messageId)) return null;
     const parts = Array.isArray(entry.parts)
@@ -200,7 +204,7 @@ export class OpenCodeTurnLivenessTracker {
       stall: exceeded
         ? {
             code: "opencode_retry_stalled",
-            message: `OpenCode remained in a provider retry loop without progress (${this.#retryAttempts} attempts over ${Math.round(retryDurationMs / 1000)}s): ${input.message}`,
+            message: `OpenCode remained in a provider retry loop without progress (${this.#retryAttempts} attempts over ${Math.round(retryDurationMs / 1000)}s).`,
             silentMs,
             retryAttempts: this.#retryAttempts,
             retryDurationMs,
@@ -216,20 +220,24 @@ export class OpenCodeTurnLivenessTracker {
     context: {
       nowMs: number;
       hasPendingWork: boolean;
+      hasActiveNativeTools?: boolean;
       providerInflightResponses?: number;
       statusQueryFailed?: boolean;
     },
   ): OpenCodeReconcileDecision {
     if (this.#turnId !== turnId) return { action: "wait" };
     if (context.hasPendingWork) {
-      // A running native tool, MCP call, or pending user request is active work;
-      // refresh the inactivity baseline so completing a long tool never trips a stall.
+      // Driver-owned pending work (in-flight prompt submission, MCP tool call,
+      // or pending user request) is active work; refresh the inactivity baseline.
       this.#lastProgressAtMs = context.nowMs;
       return { action: "wait" };
     }
     const silentMs = Math.max(0, context.nowMs - this.#lastProgressAtMs);
     const parsed = context.statusQueryFailed ? null : parseOpenCodeSessionStatus(rawStatus);
     if (!context.statusQueryFailed && (parsed === null || parsed.type === "idle")) {
+      // Even if a native tool part still appears running locally, OpenCode
+      // reporting idle means the tool-completion SSE event was lost; reconcile
+      // once the grace window (or resume flag) allows it.
       if (this.#resumed || silentMs >= this.policy.idleReconcileGraceMs) {
         return { action: "reconcile_idle" };
       }
@@ -246,6 +254,12 @@ export class OpenCodeTurnLivenessTracker {
       if (obs?.emitDiagnostic) {
         return { action: "retry_diagnostic", attempt: obs.attempt, message: obs.message };
       }
+      return { action: "wait" };
+    }
+    if (context.hasActiveNativeTools) {
+      // OpenCode is still busy (or status could not be read) while a native tool
+      // is running; keep the stall exemption and refresh the progress baseline.
+      this.#lastProgressAtMs = context.nowMs;
       return { action: "wait" };
     }
     const threshold =
@@ -288,6 +302,8 @@ export interface OpenCodeTurnLivenessControllerHost {
   isTurnInterrupted: (turnId: string) => boolean;
   isEmptyResponseRecoveryArmed: () => boolean;
   hasPendingWork: () => boolean;
+  hasActiveNativeTools: () => boolean;
+  clearStaleNativeTools: () => void;
   providerInflightResponses: () => number | undefined;
   awaitCompletionSettlement: () => Promise<void>;
   readSessionStatus: () => Promise<unknown>;
@@ -353,10 +369,19 @@ export function createOpenCodeTurnLivenessController(
   const reconcileIdle = async (turnId: string) => {
     await host.awaitCompletionSettlement();
     if (!canStillAct(turnId) || host.hasPendingWork() || host.isEmptyResponseRecoveryArmed()) return;
-    const messages = await host.readRecentMessages().catch(() => null);
+    let messages: unknown;
+    try {
+      messages = await host.readRecentMessages();
+    } catch {
+      // Do not synthesize session.idle when stored messages cannot be read:
+      // a missed session.error could be hidden. Retry on the next check.
+      return;
+    }
+    if (!Array.isArray(messages)) return;
     if (!canStillAct(turnId) || host.hasPendingWork() || host.isEmptyResponseRecoveryArmed()) return;
     const latest = extractLatestTurnAssistantMessage(messages, host.priorTurnMessageIds());
     if (latest?.error) {
+      host.clearStaleNativeTools();
       host.replayReconciledEvent({
         type: "session.error",
         properties: { sessionID: host.providerSessionId, error: latest.error },
@@ -375,6 +400,7 @@ export function createOpenCodeTurnLivenessController(
         });
       }
     }
+    host.clearStaleNativeTools();
     host.replayReconciledEvent({
       type: "session.idle",
       properties: { sessionID: host.providerSessionId },
@@ -407,6 +433,7 @@ export function createOpenCodeTurnLivenessController(
       const decision = tracker.evaluateReconcileStatus(turnId, rawStatus, {
         nowMs: host.nowMs(),
         hasPendingWork: host.hasPendingWork(),
+        hasActiveNativeTools: host.hasActiveNativeTools(),
         providerInflightResponses: host.providerInflightResponses(),
         statusQueryFailed,
       });

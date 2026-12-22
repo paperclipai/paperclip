@@ -732,7 +732,9 @@ class OpenCodeHarnessSession implements HarnessSession {
   /** Last emitted normalized `delegation.updated` payload fingerprint per `${turnId}:${delegationId}`. */
   readonly #lastDelegationUpdatedFingerprints = new Map<string, string>();
   readonly #liveness: OpenCodeTurnLivenessController;
-  #priorTurnMessageIds = new Set<string>();
+  readonly #recoveredFromSnapshot: boolean;
+  #seededRecoveredMessageBoundary = false;
+  readonly #priorTurnMessageIds = new Set<string>();
   #promptInFlight = false;
   #abort = new AbortController();
 
@@ -768,7 +770,9 @@ class OpenCodeHarnessSession implements HarnessSession {
       isTurnTerminal: (turnId) => this.#terminalTurns.has(turnId),
       isTurnInterrupted: (turnId) => this.#interruptedTurnId === turnId,
       isEmptyResponseRecoveryArmed: () => this.#emptyResponseAckTimer !== undefined,
-      hasPendingWork: () => this.#promptInFlight || this.#pendingToolCalls > 0 || this.#runningNativeToolParts.size > 0 || this.#pendingRuntimeRequests.size > 0,
+      hasPendingWork: () => this.#promptInFlight || this.#pendingToolCalls > 0 || this.#pendingRuntimeRequests.size > 0,
+      hasActiveNativeTools: () => this.#runningNativeToolParts.size > 0,
+      clearStaleNativeTools: () => { this.#runningNativeToolParts.clear(); },
       providerInflightResponses: () => this.#runtime.providerTraffic?.evidence().providerInflightResponses,
       awaitCompletionSettlement: async () => { await this.#completionSettlement; },
       readSessionStatus: async () => record(await api(this.#fetch, this.#runtime, "/session/status", {}, 5_000))[this.#providerSessionId] ?? null,
@@ -803,6 +807,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#dynamicToolHandler = input.dynamicToolHandler;
     this.#completionFeedback = input.completionFeedback;
     this.#now = input.now;
+    this.#recoveredFromSnapshot = input.snapshot !== null;
     this.#sendFullContext = input.snapshot === null && this.#conversationMode !== "prepared";
     this.#sourceSequence = input.snapshot?.lastSourceSequence ?? 0;
     this.#activeTurnId = input.snapshot?.activeTurnId ?? null;
@@ -959,7 +964,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#emptyResponseRecovery = null;
     this.#interruptedTurnId = null;
     this.#runningNativeToolParts.clear();
-    this.#priorTurnMessageIds = new Set(this.#messageRoles.keys());
+    for (const id of this.#messageRoles.keys()) this.#priorTurnMessageIds.add(id);
     this.#liveness.onTurnStarted(turnId);
     this.#emit("turn.submitted", {
       envelopeSchema: this.#taskEnvelope.schema,
@@ -978,6 +983,23 @@ class OpenCodeHarnessSession implements HarnessSession {
       : input.message.text;
     this.#promptInFlight = true;
     try {
+      if (this.#recoveredFromSnapshot && !this.#seededRecoveredMessageBoundary) {
+        this.#seededRecoveredMessageBoundary = true;
+        const tail = await api(
+          this.#fetch,
+          this.#runtime,
+          `/session/${encodeURIComponent(this.#providerSessionId)}/message?limit=1`,
+          { signal: this.#abort.signal },
+          3_000,
+        ).catch(() => null);
+        if (Array.isArray(tail)) {
+          for (const entry of tail) {
+            const info = record(record(entry).info);
+            const id = text(info.id, text(info.messageID, text(info.messageId)));
+            if (id) this.#priorTurnMessageIds.add(id);
+          }
+        }
+      }
       await this.#submitPrompt(prompt);
     } finally {
       this.#promptInFlight = false;
