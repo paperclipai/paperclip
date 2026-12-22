@@ -47,25 +47,21 @@ const encodedBytes = (images: readonly GeneratedAcpxToolResultImage[]) =>
 // Providers reject a larger side outright (Anthropic: 8000 px).
 const MAX_IMAGE_SIDE = 8_000;
 
-// The images of one result decode to at most one 8K frame in all.
+// The images of one result are at most one 8K frame in all.
 const MAX_RESULT_PIXELS = 7_680 * 4_320;
 
+// Headers only: the controller never decodes the pixels of an untrusted image.
 async function areImages(images: readonly GeneratedAcpxToolResultImage[]): Promise<boolean> {
   try {
-    const decoders = [];
     let pixels = 0;
     for (const image of images) {
       const bytes = Buffer.from(image.data, "base64");
-      // Signature, declared format and pixel budget, before any decode.
+      // Signature, declared format and per-image pixel limit.
       await validatePhotonImage(bytes, image.mimeType);
-      const decoder = sharp(bytes, { failOn: "error" });
-      const { width, height } = await decoder.metadata();
+      const { width, height } = await sharp(bytes, { failOn: "error" }).metadata();
       if (!width || !height || width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE) return false;
       if ((pixels += width * height) > MAX_RESULT_PIXELS) return false;
-      decoders.push(decoder);
     }
-    // Decode every pixel, one image at a time, so a truncated or corrupt body is caught here.
-    for (const decoder of decoders) await decoder.stats();
     return true;
   } catch {
     return false;
