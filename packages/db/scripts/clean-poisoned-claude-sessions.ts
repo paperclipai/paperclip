@@ -281,6 +281,7 @@ interface Row {
   taskKey: string;
   sessionDisplayId: string | null;
   sessionParamsJson: Record<string, unknown> | null;
+  adapterConfig: unknown;
 }
 
 function extractSessionParams(row: Row): ClaudeSessionRowInput {
@@ -353,8 +354,10 @@ async function main(argv: string[]): Promise<void> {
         taskKey: agentTaskSessions.taskKey,
         sessionDisplayId: agentTaskSessions.sessionDisplayId,
         sessionParamsJson: agentTaskSessions.sessionParamsJson,
+        adapterConfig: agents.adapterConfig,
       })
       .from(agentTaskSessions)
+      .leftJoin(agents, eq(agents.id, agentTaskSessions.agentId))
       .where(
         and(
           eq(agentTaskSessions.adapterType, CLAUDE_ADAPTER_TYPE),
@@ -362,17 +365,8 @@ async function main(argv: string[]): Promise<void> {
         ),
       );
 
-    const agentRows = await db
-      .select({ id: agents.id, adapterConfig: agents.adapterConfig })
-      .from(agents);
-    const claudeConfigDirByAgent = new Map<string, string>();
-    for (const agent of agentRows) {
-      const dir = agentClaudeConfigDir(agent.adapterConfig);
-      if (dir) claudeConfigDirByAgent.set(agent.id, dir);
-    }
-
     log(
-      `Scanning ${rows.length} claude_local rows; claudeConfigDir=${claudeConfigDir}; agentClaudeConfigDirs=${claudeConfigDirByAgent.size}; dryRun=${args.dryRun}`,
+      `Scanning ${rows.length} claude_local rows; claudeConfigDir=${claudeConfigDir}; dryRun=${args.dryRun}`,
     );
 
     const toDelete: HealedPair[] = [];
@@ -381,7 +375,7 @@ async function main(argv: string[]): Promise<void> {
       const input = extractSessionParams(row);
       const classification = classifyRow(input, {
         claudeConfigDir,
-        agentClaudeConfigDir: claudeConfigDirByAgent.get(row.agentId),
+        agentClaudeConfigDir: agentClaudeConfigDir(row.adapterConfig),
         readJsonl: readJsonlSafe,
       });
       switch (classification.kind) {
