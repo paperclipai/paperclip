@@ -1453,7 +1453,8 @@ export class PaperclipRunnerToolAuthority {
         // recent comments retain full blocks and older comments report truncation
         // before reversing into chronological order.
         const historyBlocksBudget = createSchemaBlocksResponseBudget();
-        const projectedNewestFirst = comments.map(({ updatedAt: _updatedAt, ...comment }) => {
+        const includeCommentRevision = this.binding.dotRuntime && context.actor.adapterConfig.provider === "grok_bot";
+        const projectedNewestFirst = comments.map(({ updatedAt, ...comment }) => {
           const redactQuarantined = !readerIsLowTrust && isLowTrustQuarantined(comment.sourceTrust);
           const visible = redactQuarantined ? sanitizeQuarantinedCommentForHigherTrust(comment) : comment;
           const projectedBlocks = redactQuarantined
@@ -1465,6 +1466,7 @@ export class PaperclipRunnerToolAuthority {
           return {
             ...visible,
             body: fastResponseHistoryBody(visible),
+            ...(includeCommentRevision ? { updatedAt: updatedAt.toISOString() } : {}),
             actorProfile: redactQuarantined ? null : (visible.actorProfile ?? null),
             kvLabels: redactQuarantined ? {} : (visible.kvLabels ?? {}),
             ...projectedBlocks,
