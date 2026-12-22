@@ -192,7 +192,7 @@ export function TaskChatRunnerHeader({ statusContent, queueWaitAction, ...props 
   const agentQueue = agentQueueWaitFor(props);
   const waitingAction = waitingToStart && waitingLabel === WAITING_TO_START_LABEL && !statusContent && !agentQueue
     ? queueWaitAction : null;
-  return <div className={cn("flex min-h-6 min-w-0 items-center gap-2 pb-1", waitingAction && "flex-wrap")} data-testid="task-chat-runner-identity-row">
+  return <div className={cn("flex min-h-6 min-w-0 items-center gap-2 pb-1", !props.agentName && "px-1", waitingAction && "flex-wrap")} data-testid="task-chat-runner-identity-row">
     {props.agentName ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
     {statusContent ?? (agentQueue ? <AgentQueueWait queue={agentQueue} /> : null) ?? <RunnerTurnStatus status={props.status} startedAtMs={props.startedAtMs} finishedAtMs={props.finishedAtMs}
       continuedAfterSteering={props.continuedAfterSteering} waitingLabel={waitingLabel} />}
