@@ -319,6 +319,19 @@ describe("unclaimed Cloud background work", () => {
       expect(active).toBe(2);
       expect(startedOrder).toEqual([queues[0], queues[1]]);
 
+      // A time-sensitive lease renewal marked bypassConcurrencyLimit runs
+      // immediately even while all shared sweep slots are occupied.
+      const leaseRun = vi.fn().mockResolvedValue(undefined);
+      const leaseWorker = coordinator.register(DELIVERY_QUEUES.runStartHandover, {
+        retryMs: 20,
+        bypassConcurrencyLimit: true,
+        run: leaseRun,
+        hasPending: async () => false,
+      });
+      await leaseWorker.ready;
+      expect(leaseRun).toHaveBeenCalledOnce();
+      expect(active).toBe(2);
+
       // Stopping a queued worker removes it cleanly without running it.
       await workers[5]!.stop();
 
@@ -340,6 +353,28 @@ describe("unclaimed Cloud background work", () => {
       expect(peak).toBe(2);
     } finally {
       for (const resolve of resolvers.values()) resolve();
+      await coordinator.stop();
+    }
+  });
+
+  it("clamps fractional maxConcurrentRuns to at least one so workers never stall", async () => {
+    const db = installDatabaseWorkSignals({ execute: vi.fn(), transaction: vi.fn() }) as unknown as Db;
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: db,
+      canRun: () => true,
+      maxConcurrentRuns: 0.5,
+      onError: vi.fn(),
+    });
+    const ran = vi.fn().mockResolvedValue(undefined);
+    try {
+      const worker = coordinator.register(DELIVERY_QUEUES.agentLifecycle, {
+        retryMs: 20,
+        run: ran,
+        hasPending: async () => false,
+      });
+      await worker.ready;
+      expect(ran).toHaveBeenCalledOnce();
+    } finally {
       await coordinator.stop();
     }
   });

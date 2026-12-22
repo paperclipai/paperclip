@@ -22,7 +22,7 @@ export function createDeliveryWorkCoordinator(input: {
   const maxConcurrentRuns = input.maxConcurrentRuns !== undefined
     && Number.isFinite(input.maxConcurrentRuns)
     && input.maxConcurrentRuns > 0
-    ? Math.floor(input.maxConcurrentRuns)
+    ? Math.max(1, Math.floor(input.maxConcurrentRuns))
     : Number.POSITIVE_INFINITY;
   let activeRuns = 0;
   const queuedStarts: Array<() => void> = [];
@@ -62,6 +62,9 @@ export function createDeliveryWorkCoordinator(input: {
       // Accounting and stop delivery finish already-admitted obligations;
       // they must continue during admission drain, never warm standby.
       runDuringDrain?: boolean;
+      // Time-sensitive lease renewals and dedicated-connection control loops
+      // must not wait behind slow background sweeps on the shared pool.
+      bypassConcurrencyLimit?: boolean;
     }) {
       if (stopped) throw new Error("Delivery coordinator is stopped");
       if (workers.has(queue)) throw new Error(`Delivery worker already registered: ${queue}`);
@@ -115,7 +118,8 @@ export function createDeliveryWorkCoordinator(input: {
           schedule(task.retryMs);
           return;
         }
-        if (activeRuns >= maxConcurrentRuns) {
+        const usesSharedSlot = task.bypassConcurrencyLimit !== true;
+        if (usesSharedSlot && activeRuns >= maxConcurrentRuns) {
           queuedForSlot = true;
           pendingStart ??= new Promise<void>((resolve) => {
             resolvePendingStart = (run) => {
@@ -135,7 +139,7 @@ export function createDeliveryWorkCoordinator(input: {
         const attempt = new AbortController();
         let runFailed = false;
         controller = attempt;
-        activeRuns += 1;
+        if (usesSharedSlot) activeRuns += 1;
         running = withDatabaseOperation(`delivery.${queue}`, () => Promise.resolve().then(() => reconcileDatabaseWork(input.owner, queue))
           .then(() => {
             if (workerStopped) return;
@@ -172,13 +176,13 @@ export function createDeliveryWorkCoordinator(input: {
         }).finally(() => {
           running = null;
           controller = null;
-          activeRuns = Math.max(0, activeRuns - 1);
+          if (usesSharedSlot) activeRuns = Math.max(0, activeRuns - 1);
           if (dirty) schedule(task.coalesceMs ?? 0);
           else if (reschedulePending) {
             reschedulePending = false;
             scheduleNextRun();
           }
-          drainQueuedStarts();
+          if (usesSharedSlot) drainQueuedStarts();
           finish();
         }));
         settlePendingStart(running);
