@@ -82,10 +82,13 @@ async function receive(storage: StorageService, ref: Reference, target?: string,
   onBytes?: (byteSize: number) => void) {
   const object = await storage.getObject(ref.companyId, ref.objectKey, { signal });
   const hash = createHash("sha256"); let byteSize = 0;
-  const observed = new Transform({ transform(bytes, _encoding, callback) {
-    hash.update(bytes); byteSize += bytes.length; onBytes?.(byteSize);
-    callback(byteSize > ref.byteSize ? new Error("native_harness_storage_size_mismatch") : null, bytes);
-  } });
+  const observed = new Transform({
+    highWaterMark: 256 * 1024,
+    transform(bytes, _encoding, callback) {
+      hash.update(bytes); byteSize += bytes.length; onBytes?.(byteSize);
+      callback(byteSize > ref.byteSize ? new Error("native_harness_storage_size_mismatch") : null, bytes);
+    },
+  });
   try {
     if (target) await pipeline(object.stream, observed, createWriteStream(target, { flags: "wx", mode: 0o600 }), { signal });
     else for await (const bytes of object.stream) {

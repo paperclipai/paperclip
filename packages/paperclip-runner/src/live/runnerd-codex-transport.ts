@@ -94,6 +94,7 @@ import {
   type RunnerProcessConnection,
   type DurablePrpControlPlaneOptions,
   runAttachToolCatalogFits,
+  runAttachToolCatalogByteLimit,
   runAttachToolCatalogBytes,
   initialCatalogRejections,
   type InitialCatalogIdentity,
@@ -4163,10 +4164,12 @@ function resolveRunnerOpenCodeExecutable(options: RunnerdCodexTransportOptions):
 export const RUNNER_AUTHORIZED_TOOL_LIMIT = 256;
 export const RUNNER_AUTHORIZED_TOOL_BYTES = 768 * 1024;
 
-export function authorizedToolSet(
+const FIT_PLACEHOLDER_CATALOG_DIGEST = `sha256:${"0".repeat(64)}`;
+
+function authorizedToolSetOperations(
   tools: readonly Readonly<Record<string, unknown>>[],
-): Record<string, unknown> {
-  const operations = tools
+) {
+  return tools
     .map((tool) => ({
       operationId: String(tool.name ?? ""),
       version: 1,
@@ -4181,6 +4184,12 @@ export function authorizedToolSet(
           ? 1
           : 0,
     );
+}
+
+export function authorizedToolSet(
+  tools: readonly Readonly<Record<string, unknown>>[],
+): Record<string, unknown> {
+  const operations = authorizedToolSetOperations(tools);
   return {
     schema: "paperclip.runner.authorized-tools.v1",
     schemaVersion: 1,
@@ -4210,8 +4219,18 @@ export function runnerCodexDynamicToolsFit(
   // large optional catalogs before run.prepare; never raise the protocol caps.
   if (supplied.length > RUNNER_AUTHORIZED_TOOL_LIMIT) return false;
   try {
-    const catalog = authorizedToolSet(supplied);
-    return Buffer.byteLength(JSON.stringify(catalog), "utf8") <= RUNNER_AUTHORIZED_TOOL_BYTES && runAttachToolCatalogFits(catalog, reservedRunAttachBytes);
+    const catalog = {
+      schema: "paperclip.runner.authorized-tools.v1",
+      schemaVersion: 1,
+      catalogDigest: FIT_PLACEHOLDER_CATALOG_DIGEST,
+      operations: authorizedToolSetOperations(supplied),
+    };
+    // Every SHA-256 catalogDigest has the exact same 71-byte ASCII length as
+    // FIT_PLACEHOLDER_CATALOG_DIGEST, and canonicalJson(catalog) produces the
+    // exact same UTF-8 byte length as JSON.stringify(catalog) while enforcing
+    // node/depth/value bounds. Measure once without computing SHA-256.
+    const bytes = runAttachToolCatalogBytes(catalog);
+    return bytes <= RUNNER_AUTHORIZED_TOOL_BYTES && bytes <= runAttachToolCatalogByteLimit(reservedRunAttachBytes);
   } catch {
     return false;
   }

@@ -550,7 +550,63 @@ export class PaperclipRunnerToolAuthority {
       return true;
     });
   }
+  #definitionsCache: {
+    apiToolsEnabled: boolean;
+    assignedMcpTools: Binding["assignedMcpTools"];
+    directToolNamesRef: readonly string[] | undefined;
+    directToolNamesLength: number;
+    hasCustomByteBudget: boolean;
+    withPreview: Array<Record<string, unknown>> | null;
+    withoutPreview: Array<Record<string, unknown>> | null;
+    toolNames: Set<string> | null;
+  } | null = null;
+
   constructor(readonly db: Db, readonly binding: Binding) {}
+
+  #invalidateDefinitionsCache() {
+    this.#definitionsCache = null;
+  }
+
+  #getDefinitionsCache() {
+    const apiToolsEnabled = runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled);
+    const assignedMcpTools = this.binding.assignedMcpTools;
+    const directToolNamesRef = assignedMcpTools?.directToolNames;
+    const directToolNamesLength = directToolNamesRef?.length ?? 0;
+    const hasCustomByteBudget = Boolean(assignedMcpTools?.hasCustomByteBudget);
+    const cached = this.#definitionsCache;
+    if (
+      cached &&
+      cached.apiToolsEnabled === apiToolsEnabled &&
+      cached.assignedMcpTools === assignedMcpTools &&
+      cached.directToolNamesRef === directToolNamesRef &&
+      cached.directToolNamesLength === directToolNamesLength &&
+      cached.hasCustomByteBudget === hasCustomByteBudget
+    ) {
+      return cached;
+    }
+    const fresh = {
+      apiToolsEnabled,
+      assignedMcpTools,
+      directToolNamesRef,
+      directToolNamesLength,
+      hasCustomByteBudget,
+      withPreview: null,
+      withoutPreview: null,
+      toolNames: null,
+    };
+    this.#definitionsCache = fresh;
+    return fresh;
+  }
+
+  #hasDefinition(toolName: string): boolean {
+    const cache = this.#getDefinitionsCache();
+    if (!cache.toolNames) {
+      const defs = cache.withPreview ?? cache.withoutPreview ?? this.#computeDefinitions({ scriptPreview: false });
+      if (!cache.withoutPreview && !cache.withPreview) cache.withoutPreview = defs;
+      cache.toolNames = new Set(defs.map((definition) => String(definition.name)));
+    }
+    return cache.toolNames.has(toolName);
+  }
 
   async #queueConnectionRefresh(digest: string) {
     const enqueue = this.binding.enqueueWakeup;
@@ -573,6 +629,7 @@ export class PaperclipRunnerToolAuthority {
   /** Reserve the final first-party and discovery definitions before selecting app tools. */
   async prepareDirectTools() {
     if (this.binding.firstPartyOnly || this.binding.museRuntime || this.binding.nativeReview || this.binding.workMode === "skill_test") return;
+    this.#invalidateDefinitionsCache();
     const existingDirect = new Set(this.binding.assignedMcpTools?.directToolNames ?? []);
     // Reserve only the base description so the preview cannot displace an app tool.
     const base = this.definitions({ scriptPreview: false });
@@ -580,9 +637,24 @@ export class PaperclipRunnerToolAuthority {
       ? base.filter(def => !(typeof def.name === "string" && existingDirect.has(def.name)))
       : base;
     await this.binding.assignedMcpTools?.prepareDirectTools?.(reserved);
+    this.#invalidateDefinitionsCache();
   }
 
   definitions({ scriptPreview = true }: { scriptPreview?: boolean } = {}): Array<Record<string, unknown>> {
+    const cache = this.#getDefinitionsCache();
+    if (scriptPreview) {
+      if (!cache.withPreview) {
+        cache.withPreview = this.#computeDefinitions({ scriptPreview: true });
+      }
+      return cache.withPreview.slice();
+    }
+    if (!cache.withoutPreview) {
+      cache.withoutPreview = this.#computeDefinitions({ scriptPreview: false });
+    }
+    return cache.withoutPreview.slice();
+  }
+
+  #computeDefinitions({ scriptPreview = true }: { scriptPreview?: boolean } = {}): Array<Record<string, unknown>> {
     if (this.binding.nativeReview) {
       // Scope Paperclip control-plane actions. Provider file and shell access
       // still follow the configured agent/environment policy, including tests.
@@ -777,7 +849,7 @@ export class PaperclipRunnerToolAuthority {
       if (!runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)) return null;
       let request = call.arguments;
       if (Object.hasOwn(TASK_API_PATHS, call.tool)) {
-        if (!this.definitions().some(definition => definition.name === call.tool)) return null;
+        if (!this.#hasDefinition(call.tool)) return null;
         const parsed = RUNNER_BRIDGE_SCHEMAS.get(call.tool)!.safeParse(call.arguments);
         if (!parsed.success) return null;
         request = taskBridgeApiRequest(call.tool, parsed.data as Record<string, any>);
@@ -953,7 +1025,7 @@ export class PaperclipRunnerToolAuthority {
       });
     }
     if (SKILL_LIBRARY_SCHEMAS.has(call.tool)) {
-      if (!this.definitions().some(definition => definition.name === call.tool)) throw forbidden("Tool is not available to this run");
+      if (!this.#hasDefinition(call.tool)) throw forbidden("Tool is not available to this run");
       const assignedSkillKeys = new Set(this.binding.runtimeContext?.skills.map(skill => skill.key) ?? []);
       return executeSkillLibraryTool({ db: this.db, companyId: this.binding.companyId, tool: call.tool, arguments: call.arguments, cache: this.#skillLibraryCache,
         assignedSkillKeys,
@@ -963,7 +1035,7 @@ export class PaperclipRunnerToolAuthority {
       // One bind authorizes this dispatch. Branches below reuse it until they
       // perform I/O of their own; later rechecks still re-bind.
       const bound = await this.#boundContext({ tool: call.tool });
-      if (!this.definitions().some(definition => definition.name === call.tool)) throw forbidden("Tool is not available to this run");
+      if (!this.#hasDefinition(call.tool)) throw forbidden("Tool is not available to this run");
       const parsed = RUNNER_BRIDGE_SCHEMAS.get(call.tool)!.safeParse(call.arguments);
       if (!parsed.success) return { outcome: "failed", code: "runner_bridge_invalid_arguments", message: "Arguments do not match this tool's advertised schema." };
       const input = parsed.data as Record<string, any>;
@@ -1774,7 +1846,7 @@ export class PaperclipRunnerToolAuthority {
     let asset: Awaited<ReturnType<ReturnType<typeof assetService>["getById"]>> | null = null;
     const authorize = async () => {
       const current = await this.#boundContext({ tool: DOWNLOAD_ARTIFACT });
-      if (!this.definitions().some(tool => tool.name === DOWNLOAD_ARTIFACT) || current.issue.workMode !== "standard") throw forbidden("Artifact installation is unavailable to this run or provider");
+      if (!this.#hasDefinition(DOWNLOAD_ARTIFACT) || current.issue.workMode !== "standard") throw forbidden("Artifact installation is unavailable to this run or provider");
       const actor = this.#privacyActor(current.run);
       const [decision, freshAsset] = await Promise.all([
         authorizationService(this.db).decide({ actor, action: "issue:mutate",
