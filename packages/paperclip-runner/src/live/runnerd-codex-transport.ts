@@ -11,7 +11,6 @@ import type { PreparedRunnerProviderLaunch, RunnerProviderLaunchRequirements } f
 import { preparedRunnerLaunchWorkingDirectory, validatePreparedRunnerLaunch, runnerLaunchRequirementsDigest, runnerLaunchSettingsMatch, runnerProviderLaunchRequirements, createRunnerProviderLaunch, createRunnerdCodexAppServerArgs, codexRuntimeContextReadOnlyRoots } from "./runner-provider-launch.js";
 import { trustedRuntimeReadOnlyRoots } from "../sandbox-roots.js";
 export { createRunnerdCodexAppServerArgs, resolveRunnerdAcpxPermissionMode, withCodexCollaborationRuntimeInstructions } from "./runner-provider-launch.js";
-export { trustedRuntimeReadOnlyRoots } from "../sandbox-roots.js";
 import { applyProviderObservabilityEnvironment, redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
 import type { RunnerExecutionDriver } from "../control-plane/runner-execution-driver.js";
 import { resolvePinnedOpenCodeCommand } from "../drivers/opencode/opencode-server-driver.js";

@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, existsSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os, { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
@@ -174,7 +174,6 @@ export async function openClaudeSandbox(input: {
   const write = [...input.writablePaths, ...roots.write, readOnly ? undefined : input.workspacePath];
   const base = baseArgs();
   const directory = await mkdtemp(join(os.tmpdir(), "paperclip-claude-sandbox-"));
-  const runtimeDirectory = join(directory, "runtime");
   let launches = 0;
   const args = (fdCount: number, readablePaths: readonly string[], runtimeExecutable: string) => [
     ...base, ...nestedBindArgs([...read, ...readablePaths, dirname(runtimeExecutable)], write),
@@ -191,8 +190,7 @@ export async function openClaudeSandbox(input: {
           if (sourceFd === null) return realpathSync(executable);
           // The verified runtime is a sealed memfd, which bubblewrap cannot execute on Ubuntu,
           // so each launch gets its own fresh copy of the verified bytes.
-          copy = join(runtimeDirectory, `node-${++launches}`);
-          mkdirSync(runtimeDirectory, { recursive: true, mode: 0o700 });
+          copy = join(directory, `node-${++launches}`);
           copyFileSync(`/proc/self/fd/${sourceFd}`, copy, constants.COPYFILE_EXCL);
           chmodSync(copy, 0o500);
           return copy;
@@ -246,8 +244,9 @@ function sandboxedKill(child: ChildProcess): ChildProcess["kill"] {
   const kill = child.kill.bind(child);
   return (signal?: NodeJS.Signals | number): boolean => {
     const pid = child.pid;
+    if (pid === undefined) return kill(signal);
     const requested = typeof signal === "number" ? signal : osConstants.signals[signal ?? "SIGTERM"];
-    if (pid !== undefined && SANDBOX_FORWARDED_SIGNALS.has(requested)) {
+    if (SANDBOX_FORWARDED_SIGNALS.has(requested)) {
       const bridge = sandboxBridgePid(pid);
       if (bridge !== null) {
         try {
@@ -257,7 +256,7 @@ function sandboxedKill(child: ChildProcess): ChildProcess["kill"] {
       }
     }
     const sent = kill(signal);
-    if (requested === osConstants.signals.SIGCONT && pid !== undefined) {
+    if (requested === osConstants.signals.SIGCONT) {
       for (const descendant of processDescendants(pid)) {
         try { process.kill(descendant, "SIGCONT"); } catch { /* Already exited. */ }
       }
