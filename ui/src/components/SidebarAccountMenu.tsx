@@ -287,12 +287,6 @@ export function SidebarAccountMenu({
             </FlyoutHeader>
 
             <FlyoutOptions className="flex flex-col gap-0.5 border-t border-border p-2.5">
-              <MenuAction
-                label="Settings"
-                icon={Settings}
-                href="/company/settings"
-                onClick={closeNavigationChrome}
-              />
               {hasPluginAccountMenuAction &&
                 accountMenuActionSlots.map((slot, index) => (
                   <PluginSlotMount
@@ -320,6 +314,12 @@ export function SidebarAccountMenu({
                     }
                   />
                 ))}
+              <MenuAction
+                label="Settings"
+                icon={Settings}
+                href="/company/settings"
+                onClick={closeNavigationChrome}
+              />
               {showStandaloneInvite && inviteHref ? (
                 <MenuAction
                   label="Invite"
