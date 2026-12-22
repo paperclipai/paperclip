@@ -22,6 +22,16 @@ on:
         required: false
         default: "0"
         type: string
+      incremental_from_verified_parent:
+        description: Skip lanes whose complete Turbo input closure is unchanged from a Cloud source verified v1 master ancestor
+        required: false
+        default: false
+        type: boolean
+      incremental_plan:
+        description: Validated incremental lane selection JSON produced by Cloud readiness admission
+        required: false
+        default: ""
+        type: string
     outputs:
       runner_artifact_prefix:
         value: ${{ jobs.runner_binaries.outputs.artifact_prefix }}
@@ -48,7 +58,7 @@ jobs:
       ref: ${{ inputs.ref }}
 
   typecheck:
-    if: ${{ !inputs.runner_binaries_only }}
+    if: ${{ !inputs.runner_binaries_only && !(inputs.incremental_from_verified_parent && inputs.incremental_plan != '' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha && fromJSON(inputs.incremental_plan).version == 1 && fromJSON(inputs.incremental_plan).headSha == github.sha && fromJSON(inputs.incremental_plan).typecheck == false) }}
     name: Typecheck
     runs-on: ${{ vars.AWS_POST_MERGE_CI_ENABLED == 'true' && github.run_attempt >= 1 && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.sha != '' && inputs.ref == github.sha && 'runs-on/fleet=paperclip-post-merge-x64/env=public-ci' || 'ubuntu-latest' }}
     timeout-minutes: 20
@@ -158,7 +168,7 @@ jobs:
           key: typecheck-incremental-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.nvmrc', 'pnpm-lock.yaml', 'tsconfig.base.json', 'server/tsconfig.json', 'server/src/__tests__/tsconfig.json', 'server/scripts/typecheck-layers.mjs', 'ui/tsconfig.json') }}-${{ github.sha }}
 
   general_tests:
-    if: ${{ !inputs.runner_binaries_only }}
+    if: ${{ !inputs.runner_binaries_only && !(inputs.incremental_from_verified_parent && inputs.incremental_plan != '' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha && fromJSON(inputs.incremental_plan).version == 1 && fromJSON(inputs.incremental_plan).headSha == github.sha && fromJSON(inputs.incremental_plan).general_tests == false) }}
     name: General tests (${{ matrix.group_label }})
     runs-on: ${{ vars.AWS_POST_MERGE_CI_ENABLED == 'true' && github.run_attempt >= 1 && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.sha != '' && inputs.ref == github.sha && 'runs-on/fleet=paperclip-post-merge-x64/env=public-ci' || 'ubuntu-latest' }}
     timeout-minutes: 20
@@ -303,31 +313,59 @@ jobs:
             group_label: workspaces-c
 
     steps:
+      - name: Check incremental general test group selection
+        id: lane_scope
+        env:
+          INCREMENTAL_ENABLED: ${{ inputs.incremental_from_verified_parent && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha && 'true' || 'false' }}
+          INCREMENTAL_PLAN: ${{ inputs.incremental_plan }}
+          MATRIX_GROUP: ${{ matrix.group }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFileSync } from 'node:fs';
+          let run = true;
+          if (process.env.INCREMENTAL_ENABLED === 'true' && process.env.INCREMENTAL_PLAN) {
+            try {
+              const plan = JSON.parse(process.env.INCREMENTAL_PLAN);
+              if (plan?.version === 1 && plan.headSha === process.env.GITHUB_SHA && typeof plan.general_groups === 'string') {
+                run = plan.general_groups.includes(`|${process.env.MATRIX_GROUP}|`);
+              }
+            } catch {
+              run = true;
+            }
+          }
+          if (!run) console.log(`Skipping unaffected general_tests group ${process.env.MATRIX_GROUP} from verified ancestor.`);
+          appendFileSync(process.env.GITHUB_OUTPUT, `run=${run}\n`);
+          NODE
+
       - name: Checkout repository
+        if: steps.lane_scope.outputs.run == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.ref }}
 
       - name: Setup pnpm
+        if: steps.lane_scope.outputs.run == 'true'
         uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
         with:
           version: 9.15.4
 
       - name: Setup Node.js
+        if: steps.lane_scope.outputs.run == 'true'
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
 
       - name: Restore materialized dependencies and shared builds
-        if: hashFiles('.github/actions/setup-ci-dependencies/action.yml') != ''
+        if: steps.lane_scope.outputs.run == 'true' && hashFiles('.github/actions/setup-ci-dependencies/action.yml') != ''
         uses: ./.github/actions/setup-ci-dependencies
 
       - name: Install dependencies
-        if: hashFiles('.github/actions/setup-ci-dependencies/action.yml') == ''
+        if: steps.lane_scope.outputs.run == 'true' && hashFiles('.github/actions/setup-ci-dependencies/action.yml') == ''
         run: pnpm install --no-frozen-lockfile
 
       - name: Run grouped general test suites
+        if: steps.lane_scope.outputs.run == 'true'
         run: |
           if [ -n "${{ matrix.shard_count }}" ]; then
             pnpm test:run:general -- --group '${{ matrix.group }}' \
@@ -337,7 +375,7 @@ jobs:
           fi
 
   serialized_tests:
-    if: ${{ !inputs.runner_binaries_only }}
+    if: ${{ !inputs.runner_binaries_only && !(inputs.incremental_from_verified_parent && inputs.incremental_plan != '' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha && fromJSON(inputs.incremental_plan).version == 1 && fromJSON(inputs.incremental_plan).headSha == github.sha && fromJSON(inputs.incremental_plan).serialized_tests == false) }}
     name: Serialized tests (${{ matrix.shard_label }})
     runs-on: ${{ vars.AWS_POST_MERGE_CI_ENABLED == 'true' && github.run_attempt >= 1 && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.sha != '' && inputs.ref == github.sha && 'runs-on/fleet=paperclip-post-merge-x64/env=public-ci' || 'ubuntu-latest' }}
     timeout-minutes: 20
@@ -437,7 +475,7 @@ jobs:
         run: pnpm test:run:serialized -- --shard-index ${{ matrix.shard_index }} --shard-count ${{ matrix.shard_count }}
 
   runner_workflow_evals:
-    if: ${{ !inputs.runner_binaries_only }}
+    if: ${{ !inputs.runner_binaries_only && !(inputs.incremental_from_verified_parent && inputs.incremental_plan != '' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha && fromJSON(inputs.incremental_plan).version == 1 && fromJSON(inputs.incremental_plan).headSha == github.sha && fromJSON(inputs.incremental_plan).runner_workflow_evals == false) }}
     name: Runner workflow eval scorer contract
     runs-on: ${{ vars.AWS_POST_MERGE_CI_ENABLED == 'true' && github.run_attempt >= 1 && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.sha != '' && inputs.ref == github.sha && 'runs-on/fleet=paperclip-post-merge-x64/env=public-ci' || 'ubuntu-latest' }}
     timeout-minutes: 10
@@ -473,7 +511,7 @@ jobs:
         run: pnpm test:runner-workflow-evals
 
   verify_paperclip_runner:
-    if: ${{ !inputs.runner_binaries_only }}
+    if: ${{ !inputs.runner_binaries_only && !(inputs.incremental_from_verified_parent && inputs.incremental_plan != '' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha && fromJSON(inputs.incremental_plan).version == 1 && fromJSON(inputs.incremental_plan).headSha == github.sha && fromJSON(inputs.incremental_plan).verify_paperclip_runner == false) }}
     name: Verify Paperclip Runner (${{ matrix.lane }})
     runs-on: ${{ vars.AWS_POST_MERGE_CI_ENABLED == 'true' && github.run_attempt >= 1 && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.sha != '' && inputs.ref == github.sha && 'runs-on/fleet=paperclip-post-merge-x64/env=public-ci' || 'ubuntu-latest' }}
     timeout-minutes: 20
@@ -524,6 +562,35 @@ jobs:
             server_integration_shard_count: 8
 
     steps:
+      - name: Check incremental Runner lane selection
+        id: lane_scope
+        env:
+          INCREMENTAL_ENABLED: ${{ inputs.incremental_from_verified_parent && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha && 'true' || 'false' }}
+          INCREMENTAL_PLAN: ${{ inputs.incremental_plan }}
+          MATRIX_LANE: ${{ matrix.lane }}
+          MATRIX_VITEST_LANE: ${{ matrix.vitest_lane }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFileSync } from 'node:fs';
+          let run = true;
+          if (process.env.INCREMENTAL_ENABLED === 'true' && process.env.INCREMENTAL_PLAN) {
+            try {
+              const plan = JSON.parse(process.env.INCREMENTAL_PLAN);
+              if (plan?.version === 1 && plan.headSha === process.env.GITHUB_SHA) {
+                if (process.env.MATRIX_LANE === 'rust' && plan.runner_rust === false) {
+                  run = false;
+                } else if (process.env.MATRIX_VITEST_LANE && plan.runner_package === false) {
+                  run = false;
+                }
+              }
+            } catch {
+              run = true;
+            }
+          }
+          if (!run) console.log(`Skipping unaffected Runner lane ${process.env.MATRIX_LANE} from verified ancestor.`);
+          appendFileSync(process.env.GITHUB_OUTPUT, `run=${run}\n`);
+          NODE
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -665,8 +732,13 @@ jobs:
         if: ${{ !startsWith(matrix.lane, 'server-integration') && matrix.vitest_lane == '' }}
         env:
           RUNNER_CHECKS: ${{ matrix.checks }}
+          RUNNER_LANE_ACTIVE: ${{ steps.lane_scope.outputs.run }}
         run: |
           set -euo pipefail
+          if [ "${RUNNER_LANE_ACTIVE:-true}" = "false" ]; then
+            echo "Skipping unaffected Runner check lane from verified ancestor."
+            exit 0
+          fi
           for check in $RUNNER_CHECKS; do
             pnpm --filter @paperclipai/paperclip-runner "$check"
           done
@@ -675,8 +747,15 @@ jobs:
         if: ${{ matrix.vitest_lane != '' }}
         env:
           RUNNER_VITEST_LANE: ${{ matrix.vitest_lane }}
+          RUNNER_LANE_ACTIVE: ${{ steps.lane_scope.outputs.run }}
         # Do not insert `--`: pnpm forwards it literally to run-pr-vitest-lane.mjs.
-        run: pnpm --filter @paperclipai/paperclip-runner test:typescript:vitest "--package-lane=$RUNNER_VITEST_LANE"
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_LANE_ACTIVE:-true}" = "false" ]; then
+            echo "Skipping unaffected Runner package Vitest lane $RUNNER_VITEST_LANE from verified ancestor."
+            exit 0
+          fi
+          pnpm --filter @paperclipai/paperclip-runner test:typescript:vitest "--package-lane=$RUNNER_VITEST_LANE"
 
       - name: Compute the Runner debug crate cache key
         id: runner_debug_crate_key
@@ -772,7 +851,7 @@ jobs:
           key: runner-release-crate-v1-${{ steps.runner_release_crate_key.outputs.scope }}-${{ hashFiles('packages/paperclip-runner/rust-toolchain.toml', 'packages/paperclip-runner/acpx-profiles.json', 'packages/paperclip-runner/antigravity-distributions.json', 'packages/paperclip-runner/runner/Cargo.toml', 'packages/paperclip-runner/runner/Cargo.lock', 'packages/paperclip-runner/runner/crates/**', 'packages/paperclip-runner/protocol/**', 'packages/paperclip-runner/test-fixtures/**', 'packages/paperclip-runner/test/fixtures/**', 'tests/runner-e2e/fixtures/**') }}
 
   build:
-    if: ${{ !inputs.runner_binaries_only }}
+    if: ${{ !inputs.runner_binaries_only && !(inputs.incremental_from_verified_parent && inputs.incremental_plan != '' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha && fromJSON(inputs.incremental_plan).version == 1 && fromJSON(inputs.incremental_plan).headSha == github.sha && fromJSON(inputs.incremental_plan).build == false) }}
     name: Build
     runs-on: ${{ vars.AWS_POST_MERGE_CI_ENABLED == 'true' && github.run_attempt >= 1 && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.sha != '' && inputs.ref == github.sha && 'runs-on/fleet=paperclip-post-merge-x64/env=public-ci' || 'ubuntu-latest' }}
     timeout-minutes: 20

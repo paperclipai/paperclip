@@ -51,6 +51,85 @@ test("Runner chaos evals still run but stay out of the publication gate", async 
   for (const file of ["release.yml", "release-smoke.yml"]) {
     const caller = readFileSync(new URL(`../../workflows/${file}`, import.meta.url), "utf8");
     assert.doesNotMatch(caller, /runner_chaos_evals:\s*false/, file);
+    assert.doesNotMatch(caller, /incremental_from_verified_parent:\s*true/, file);
+  }
+});
+
+test("Cloud readiness wires verified-parent incremental scope only on master pushes and release-verify fails closed otherwise", async () => {
+  const { runInNewContext } = await import("node:vm");
+  const jobs = Object.fromEntries([...workflow.split(/^jobs:\n/m)[1].matchAll(/^  ([a-z_]+):\n([\s\S]*?)(?=^  [a-z_]+:\n|(?![\s\S]))/gm)]
+    .map(([, name, body]) => [name, body]));
+
+  assert.match(jobs.admission, /incremental_active: \$\{\{ steps\.merge_group\.outputs\.incremental_active \}\}/);
+  assert.match(jobs.admission, /incremental_plan: \$\{\{ steps\.merge_group\.outputs\.incremental_plan \}\}/);
+  assert.match(jobs.admission, /GITHUB_REPO_READ_TOKEN: \$\{\{ github\.token \}\}/);
+  assert.match(jobs.source_verified, /GITHUB_REPO_READ_TOKEN: \$\{\{ github\.token \}\}/);
+  assert.match(jobs.verify, /incremental_from_verified_parent: \$\{\{ github\.event_name == 'push' && needs\.admission\.outputs\.incremental_active == 'true' \}\}/);
+  assert.match(jobs.verify, /incremental_plan: \$\{\{ github\.event_name == 'push' && needs\.admission\.outputs\.incremental_active == 'true' && needs\.admission\.outputs\.incremental_plan \|\| '' \}\}/);
+
+  const releaseVerify = readFileSync(new URL("../../workflows/release-verify.yml", import.meta.url), "utf8");
+  assert.match(releaseVerify, /incremental_from_verified_parent:\n\s+description: [^\n]+\n\s+required: false\n\s+default: false\n\s+type: boolean/);
+  assert.match(releaseVerify, /incremental_plan:\n\s+description: [^\n]+\n\s+required: false\n\s+default: ""\n\s+type: string/);
+
+  const sha = "a".repeat(40);
+  const planObj = {
+    version: 1,
+    baseSha: "b".repeat(40),
+    headSha: sha,
+    typecheck: true,
+    general_tests: true,
+    general_groups: "|general-workspaces-a|",
+    serialized_tests: false,
+    runner_workflow_evals: false,
+    verify_paperclip_runner: false,
+    runner_rust: false,
+    runner_package: false,
+    build: true,
+  };
+  const planJson = JSON.stringify(planObj);
+
+  for (const [jobName, expectedWhenIncremental] of [
+    ["typecheck", true],
+    ["general_tests", true],
+    ["serialized_tests", false],
+    ["runner_workflow_evals", false],
+    ["verify_paperclip_runner", false],
+    ["build", true],
+  ]) {
+    const jobBody = releaseVerify.match(new RegExp(`^  ${jobName}:\\n([\\s\\S]*?)(?=^  [a-z_]+:\\n|(?![\\s\\S]))`, "m"))?.[1];
+    assert.ok(jobBody, `missing ${jobName} in release-verify.yml`);
+    const expr = jobBody.match(/^    if: \$\{\{ (.+) \}\}$/m)?.[1];
+    assert.ok(expr, `missing single-line if expression on ${jobName}`);
+
+    const evalIf = (githubOverrides = {}, inputOverrides = {}) => runInNewContext(expr, {
+      fromJSON: JSON.parse,
+      github: {
+        repository: "paperclipai/paperclip",
+        repository_id: "1170821064",
+        event_name: "push",
+        ref: "refs/heads/master",
+        sha,
+        ...githubOverrides,
+      },
+      inputs: {
+        ref: sha,
+        runner_binaries_only: false,
+        incremental_from_verified_parent: true,
+        incremental_plan: planJson,
+        ...inputOverrides,
+      },
+    });
+
+    assert.equal(evalIf(), expectedWhenIncremental, `${jobName} canonical incremental push`);
+    assert.equal(evalIf({}, { incremental_from_verified_parent: false, incremental_plan: "" }), true, `${jobName} release.yml default`);
+    assert.equal(evalIf({}, { incremental_plan: "" }), true, `${jobName} empty plan fails closed to full run`);
+    assert.equal(evalIf({ event_name: "workflow_dispatch" }), true, `${jobName} manual dispatch runs full suite`);
+    assert.equal(evalIf({ repository: "fork/paperclip" }), true, `${jobName} fork runs full suite`);
+    assert.equal(evalIf({ repository_id: "999" }), true, `${jobName} wrong repo id runs full suite`);
+    assert.equal(evalIf({ ref: "refs/tags/v2026.1222.0" }), true, `${jobName} tag release runs full suite`);
+    assert.equal(evalIf({}, { ref: "c".repeat(40) }), true, `${jobName} non-HEAD ref runs full suite`);
+    assert.equal(evalIf({}, { incremental_plan: JSON.stringify({ ...planObj, headSha: "c".repeat(40) }) }), true, `${jobName} mismatched plan headSha fails closed`);
+    assert.equal(evalIf({}, { runner_binaries_only: true }), false, `${jobName} runner_binaries_only skips`);
   }
 });
 
