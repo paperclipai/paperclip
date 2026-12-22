@@ -601,6 +601,8 @@ describe("agentRunFailureCause", () => {
     [{ errorCode: "runner_remote_codex_artifact_unavailable", providerFailureCategory: null }, "missing_access"],
     [{ errorCode: "dot_remote_workspace_access_unavailable", providerFailureCategory: null }, "missing_access"],
     [{ errorCode: "runner_remote_artifact_verification_failed", providerFailureCategory: null }, "platform_error"],
+    [{ errorCode: "native_provider_state_incompatible", providerFailureCategory: null }, "platform_error"],
+    [{ errorCode: "native_portable_task_ownership_unverified", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "operator_interrupted", providerFailureCategory: null }, "task_changed"],
     [{ errorCode: "server_shutdown_interrupted", providerFailureCategory: null }, "task_changed"],
     [{ errorCode: "process_lost", providerFailureCategory: null }, "platform_error"],

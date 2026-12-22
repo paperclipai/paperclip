@@ -561,6 +561,88 @@ async function missingPortableClaimReason(
     ? "portable_claim_missing_same_task" : "portable_claim_missing_other_task";
 }
 
+export type RunnerTaskIdentityRecord = {
+  runnerId: string;
+  leaseId: string;
+  runId: string;
+  sessionId: string;
+  turnId: string;
+  itemId: string;
+};
+
+/**
+ * Map a runner identity object to the raw persisted `runnerTaskIdentity`
+ * field shape without enforcing non-empty field validation.
+ */
+export function formatRunnerTaskIdentityMetadata(
+  identity: Record<string, unknown>,
+): Record<string, unknown> {
+  return {
+    runnerId: identity.runnerInstanceId,
+    leaseId: identity.environmentLeaseId,
+    runId: identity.runId,
+    sessionId: identity.normalizedSessionId,
+    turnId: identity.turnId,
+    itemId: identity.itemId,
+  };
+}
+
+/**
+ * Normalize and validate a runner durable identity into the persisted
+ * `runnerTaskIdentity` metadata shape shared across attach updates.
+ */
+export function buildRunnerTaskIdentityMetadata(
+  identity: Record<string, unknown>,
+): RunnerTaskIdentityRecord {
+  const fields = formatRunnerTaskIdentityMetadata(identity);
+  for (const value of Object.values(fields)) {
+    if (typeof value !== "string" || value.length === 0) return unavailable();
+  }
+  return fields as RunnerTaskIdentityRecord;
+}
+
+/**
+ * Synchronize active reusable plugin lease ownership metadata when a follow-up
+ * or recovered turn attaches on `controlPlaneRegistration`.
+ */
+export async function syncAttachedPluginTaskLeaseIdentity(
+  db: Db,
+  binding: {
+    companyId: string;
+    leaseId: string;
+    runId: string;
+    taskId: string;
+  },
+  identity: Record<string, unknown>,
+): Promise<void> {
+  if (identity.runId !== binding.runId) return;
+  const runnerTaskIdentity = buildRunnerTaskIdentityMetadata(identity);
+  const updated = await db
+    .update(environmentLeases)
+    .set({
+      metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
+        runnerTaskDispatched: true,
+        runnerTaskExecutionStopped: false,
+        runnerTaskSessionRetained: false,
+        runnerTaskIdentity,
+      })}::jsonb`,
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(environmentLeases.id, binding.leaseId),
+        eq(environmentLeases.companyId, binding.companyId),
+        eq(environmentLeases.providerLeaseId, binding.taskId),
+        eq(environmentLeases.heartbeatRunId, binding.runId),
+        eq(environmentLeases.status, "active"),
+        isNull(environmentLeases.releasedAt),
+        sql`(${environmentLeases.provider} like 'plugin:%' or ${environmentLeases.metadata}->>'driver' = 'plugin') and coalesce(${environmentLeases.metadata}->>'runnerTaskRetiring', 'false') <> 'true'`,
+      ),
+    )
+    .returning({ id: environmentLeases.id });
+  if (updated.length !== 1) return unavailable();
+}
+
 export async function assertAttachedPortableTask(db: Db, input: {
   companyId: string; leaseId: string; taskId: string; runId: string; identity: Record<string, unknown>;
 }) {

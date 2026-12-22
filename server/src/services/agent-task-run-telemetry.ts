@@ -120,6 +120,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   remote_workspace_restore_failed: "platform_error",
   workspace_busy: "platform_error",
   native_execution_ownership_unverified: "platform_error",
+  native_portable_task_ownership_unverified: "platform_error",
   lease_released_before_terminal: "platform_error",
   plugin_worker_unavailable: "platform_error",
   plugin_runner_task_cleanup_pending: "platform_error",
