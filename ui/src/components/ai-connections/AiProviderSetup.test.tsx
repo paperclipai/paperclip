@@ -186,7 +186,7 @@ it("hides managed-harness plugins with hideFromPlugins from manual provider setu
 
 it.each([
   { kind: "boundless", label: "Boundless", region: "us" },
-  { kind: "youcom-inference", label: "You.com Inference Router", region: undefined },
+  { kind: "youcom-inference", label: "You.com", region: undefined },
 ] as const)("connects $label with fixed bearer API key routing", async ({ kind, label, region }) => {
   listAiConnectionsMock.mockResolvedValue({
     currentUserId: "user-1",

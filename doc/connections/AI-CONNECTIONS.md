@@ -871,7 +871,7 @@ fallback. Cloud cutover must settle any observed legacy credential files first.
 
 ## Advanced provider routing (2026-10-02)
 
-Use the regular rows on **Connectors** to add OpenRouter, Boundless, You.com Inference Router, Amazon Bedrock,
+Use the regular rows on **Connectors** to add OpenRouter, Boundless, You.com, Amazon Bedrock,
 Google Gemini, a Responses API, Messages API, Chat Completions API, or local
 endpoint connection. Each row has its own Connect action and saved accounts.
 The catalog tags these entries `model-provider`; no category UI is shown.
@@ -909,8 +909,8 @@ configuration, and `acpx_local` is retired. Cursor/Copilot custom routing, Pi cu
 Vertex, ambient AWS identity, arbitrary authentication headers, and automatic
 catalog discovery for custom gateways are not part of this implementation.
 
-For [You.com Inference Router](https://you.com/docs/guides/inference-router/quickstart),
-select **You.com Inference Router** and enter a [You.com API key](https://you.com/platform).
+For [You.com](https://you.com/docs/guides/inference-router/quickstart),
+select **You.com** under AI connections and enter a [You.com API key](https://you.com/platform).
 Paperclip verifies the key with `GET https://api.you.com/v1/models` and saves up to
 200 model IDs and display names with that connection. Reconnect to refresh the
 list if the account's access changes. Select a model on the agent and test it

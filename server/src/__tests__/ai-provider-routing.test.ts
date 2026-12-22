@@ -330,7 +330,7 @@ describe("provider routing", () => {
   });
 });
 
-describe("You.com Inference Router", () => {
+describe("You.com", () => {
   const route = { kind: "youcom-inference", protocol: "chat", auth: "bearer", models: [] } as const;
   const key = "fixture-youcom-key";
 

@@ -130,7 +130,7 @@ export function providerDisplayName(provider: string): string {
     openai: "OpenAI",
     openrouter: "OpenRouter",
     boundless: "Boundless",
-    "youcom-inference": "You.com Inference Router",
+    "youcom-inference": "You.com",
     ollama: "Ollama",
     "ollama-cloud": "Ollama Cloud",
     chatgpt: "ChatGPT",

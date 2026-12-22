@@ -56,7 +56,7 @@ const providers = [
   },
   {
     id: "youcom-inference",
-    name: "You.com Inference Router",
+    name: "You.com",
     description: "Use models available to your You.com API key",
     advanced: true,
   },

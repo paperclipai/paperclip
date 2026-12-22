@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "slug": "youcom-inference",
-  "name": "You.com Inference Router",
+  "name": "You.com",
   "description": "Run models available to your You.com account through the Inference Router.",
   "categories": [
     "ai"
@@ -16,7 +16,7 @@
   "methods": [
     {
       "key": "ai-api_key",
-      "label": "You.com Inference Router API key",
+      "label": "You.com API key",
       "purpose": "ai",
       "transport": "runtime_auth",
       "auth": "api_key",
