@@ -10,6 +10,10 @@ import * as nativeControllerRecoveryModule from "./native-controller-recovery.js
 import * as nativeReviewAssignmentModule from "./native-review-participant.js";
 import * as runtimeApiModule from "../../runtime-api.js";
 import { createRunnerdBackend } from "./native-session-executor.js";
+import {
+  computePrewarmSkillDigest,
+  defaultPrewarmPluginReadinessCache,
+} from "./prewarm-plugin-readiness-cache.js";
 
 function makeExecution(cwd: string, runId: string) {
   return parseNativeExecutionInput({
@@ -706,6 +710,195 @@ describe("backend setup speed optimizations", () => {
       await expect(backendPromise).rejects.toThrow("runner_env_boom");
       expect(probeSettled).toBe(true);
     } finally {
+      env.restore();
+    }
+  });
+
+  it("consumes PrewarmPluginReadinessCache fail-closed on a brand-new task and falls back on projectId mismatch", async () => {
+    const env = await withTempStateAndWorkspace();
+    defaultPrewarmPluginReadinessCache.clear();
+    try {
+      vi.spyOn(nativeControllerRecoveryModule, "resolveNativeControllerRecovery").mockResolvedValue({
+        kind: "no_prior_execution",
+      } as never);
+      vi.spyOn(assignedMcpToolsModule, "createAssignedMcpTools").mockResolvedValue({
+        definitions: () => [],
+        has: () => false,
+        execute: async () => ({ result: null }),
+        close: async () => undefined,
+      } as never);
+
+      const execution = makeExecution(env.workspace, "10000000-0000-4000-8000-000000000011");
+      const skillDigest = computePrewarmSkillDigest([]);
+      const description = {
+        kind: "description" as const,
+        taskId: "task-prewarm-ready-1",
+        runner: { version: "0.4.0", digest: `sha256:${"a".repeat(64)}` },
+        launchPreparationVersion: 1 as const,
+        projectAuthCheckVersion: 1 as const,
+        warmTaskVersion: 1 as const,
+        configuredEnvironmentVersion: 1 as const,
+      };
+      defaultPrewarmPluginReadinessCache.set(
+        {
+          companyId: execution.binding.companyId,
+          agentId: execution.binding.agentId,
+          environmentId: "env-prewarm-ready",
+          projectId: null,
+          skillDigest,
+          providerLeaseId: "task-prewarm-ready-1",
+        },
+        { description, isWorkerCurrent: () => true },
+      );
+
+      const runnerTask = vi.fn(async () => {
+        throw new Error("should not call pluginTask describe on readiness cache hit");
+      });
+
+      const backend = await createRunnerdBackend({
+        db: makeFakeDb(),
+        execution,
+        runnerInstanceId: "runner-prewarm-hit",
+        runnerIngressAuthorized: true,
+        managedAiAccountIdentity: "acct-prewarm-hit",
+        preResolvedWakeComments: { value: null },
+        runnerEnvironment: { OPENAI_API_KEY: "sk-test-not-a-real-key" },
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          providerKey: "plugin:paperclip-cloud.plugin-agent-computer:tasks",
+          environmentId: "env-prewarm-ready",
+          leaseId: "lease-prewarm-ready",
+          remoteCwd: ".",
+          runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 },
+          reusableLeaseConfigured: true,
+          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "task-prewarm-ready-1" },
+          runnerTask,
+        } as never,
+      });
+
+      expect(backend).toBeDefined();
+      expect(runnerTask).not.toHaveBeenCalled();
+      expect(defaultPrewarmPluginReadinessCache.size).toBe(0);
+
+      // Mismatched projectId must fail closed and fall back to fresh describe RPC
+      defaultPrewarmPluginReadinessCache.set(
+        {
+          companyId: execution.binding.companyId,
+          agentId: execution.binding.agentId,
+          environmentId: "env-prewarm-ready",
+          projectId: "00000000-0000-4000-8000-000000000099",
+          skillDigest,
+          providerLeaseId: "task-prewarm-ready-2",
+        },
+        { description: { ...description, taskId: "task-prewarm-ready-2" }, isWorkerCurrent: () => true },
+      );
+
+      const fallbackRunnerTask = vi.fn(async (op: { kind?: string }) => {
+        if (op.kind === "describe") return { ...description, taskId: "task-prewarm-ready-2" };
+        throw new Error(`Unexpected op: ${String(op.kind)}`);
+      });
+
+      await createRunnerdBackend({
+        db: makeFakeDb(),
+        execution: makeExecution(env.workspace, "10000000-0000-4000-8000-000000000012"),
+        runnerInstanceId: "runner-prewarm-miss",
+        runnerIngressAuthorized: true,
+        managedAiAccountIdentity: "acct-prewarm-miss",
+        preResolvedWakeComments: { value: null },
+        runnerEnvironment: { OPENAI_API_KEY: "sk-test-not-a-real-key" },
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          providerKey: "plugin:paperclip-cloud.plugin-agent-computer:tasks",
+          environmentId: "env-prewarm-ready",
+          leaseId: "lease-prewarm-ready-2",
+          remoteCwd: ".",
+          runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 },
+          reusableLeaseConfigured: true,
+          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "task-prewarm-ready-2" },
+          runnerTask: fallbackRunnerTask,
+        } as never,
+      });
+
+      expect(fallbackRunnerTask).toHaveBeenCalledWith({ kind: "describe" });
+    } finally {
+      defaultPrewarmPluginReadinessCache.clear();
+      env.restore();
+    }
+  });
+
+  it("overlaps read-only plugin_task_describe with review_run DB query on fresh sandbox tasks", async () => {
+    const env = await withTempStateAndWorkspace();
+    defaultPrewarmPluginReadinessCache.clear();
+    try {
+      vi.spyOn(nativeControllerRecoveryModule, "resolveNativeControllerRecovery").mockResolvedValue({
+        kind: "no_prior_execution",
+      } as never);
+      vi.spyOn(assignedMcpToolsModule, "createAssignedMcpTools").mockResolvedValue({
+        definitions: () => [],
+        has: () => false,
+        execute: async () => ({ result: null }),
+        close: async () => undefined,
+      } as never);
+
+      let describeEntered!: () => void;
+      let releaseReview!: () => void;
+      const describeStarted = new Promise<void>((resolve) => { describeEntered = resolve; });
+      const reviewGate = new Promise<void>((resolve) => { releaseReview = resolve; });
+      let describeStartedBeforeReviewResolved = false;
+
+      const runnerTask = vi.fn(async (op: { kind?: string }) => {
+        if (op.kind === "describe") {
+          describeEntered();
+          return {
+            kind: "description",
+            taskId: "task-overlap-review",
+            runner: { version: "0.4.0", digest: `sha256:${"a".repeat(64)}` },
+            launchPreparationVersion: 1,
+            projectAuthCheckVersion: 1,
+            warmTaskVersion: 1,
+            configuredEnvironmentVersion: 1,
+          };
+        }
+        throw new Error(`Unexpected op: ${String(op.kind)}`);
+      });
+
+      await createRunnerdBackend({
+        db: makeFakeDb(),
+        execution: makeExecution(env.workspace, "10000000-0000-4000-8000-000000000013"),
+        runnerInstanceId: "runner-overlap-review",
+        runnerIngressAuthorized: true,
+        managedAiAccountIdentity: "acct-overlap-review",
+        preResolvedWakeComments: { value: null },
+        runnerEnvironment: { OPENAI_API_KEY: "sk-test-not-a-real-key" },
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          providerKey: "plugin:paperclip-cloud.plugin-agent-computer:tasks",
+          environmentId: "env-overlap-review",
+          leaseId: "lease-overlap-review",
+          remoteCwd: ".",
+          runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 },
+          reusableLeaseConfigured: true,
+          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "task-overlap-review" },
+          runnerTask,
+        } as never,
+        timeController: async (phase, fn) => {
+          if (phase === "review_run") {
+            await describeStarted;
+            describeStartedBeforeReviewResolved = true;
+            releaseReview();
+            await reviewGate;
+          }
+          return await fn();
+        },
+      });
+
+      expect(describeStartedBeforeReviewResolved).toBe(true);
+      expect(runnerTask).toHaveBeenCalledTimes(1);
+    } finally {
+      defaultPrewarmPluginReadinessCache.clear();
       env.restore();
     }
   });

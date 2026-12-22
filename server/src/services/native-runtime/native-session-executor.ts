@@ -99,6 +99,10 @@ import {
   createPluginRunnerTaskOwner,
   verifyPluginRunnerTaskReattachment,
 } from "./plugin-runner-task.js";
+import {
+  computePrewarmSkillDigest,
+  defaultPrewarmPluginReadinessCache,
+} from "./prewarm-plugin-readiness-cache.js";
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
@@ -20692,14 +20696,56 @@ async function createRunnerdBackendWithinSessionClaim(
           expectedSandboxTaskId,
         )
       : undefined;
+  const prewarmReadinessProjectId =
+    remoteTarget?.transport === "sandbox" &&
+    (remoteTarget.runnerTaskProjectIds?.length ?? 0) <= 1
+      ? (remoteTarget.runnerTaskProjectIds?.[0] ?? null)
+      : undefined;
+  const prewarmReadinessDescription =
+    canPrefetchPluginTaskReads &&
+    pluginTask &&
+    !needsResumedStopBeforeDescribe &&
+    !hasMatchingPriorDescription &&
+    !input.restartRecovery &&
+    !earlyPrefetchedPluginTaskDescription &&
+    expectedSandboxTaskId &&
+    remoteTarget?.transport === "sandbox" &&
+    remoteTarget.environmentId &&
+    prewarmReadinessProjectId !== undefined
+      ? defaultPrewarmPluginReadinessCache.take({
+          companyId: input.execution.binding.companyId,
+          agentId: input.execution.binding.agentId,
+          environmentId: remoteTarget.environmentId,
+          projectId: prewarmReadinessProjectId,
+          skillDigest: computePrewarmSkillDigest([...pinnedSkills]),
+          providerLeaseId: expectedSandboxTaskId,
+        })
+      : null;
   const shouldPrefetchPluginTaskDescription = Boolean(
     canPrefetchPluginTaskReads && pluginTask && (needsResumedStopBeforeDescribe || !hasMatchingPriorDescription),
   );
+  const runReadOnlyPluginTaskDescribe = () =>
+    timeController("plugin_task_describe", async () => {
+      if (prewarmReadinessDescription && expectedSandboxTaskId && prewarmReadinessDescription.taskId === expectedSandboxTaskId) {
+        return environmentTaskResultSchema.parse(prewarmReadinessDescription);
+      }
+      if (earlyPrefetchedPluginTaskDescription) {
+        const prefetched = await earlyPrefetchedPluginTaskDescription;
+        if (
+          prefetched &&
+          expectedSandboxTaskId &&
+          prefetched.taskId === expectedSandboxTaskId
+        ) {
+          return environmentTaskResultSchema.parse(prefetched);
+        }
+      }
+      return environmentTaskResultSchema.parse(await pluginTask!({ kind: "describe" }));
+    });
   const pluginTaskDescriptionPromise = shouldPrefetchPluginTaskDescription
-    ? toSettled(reviewRunPromise.then(async (reviewRow) => {
-        if (pluginTaskPrefetchCancelled || readNativeReviewAssignmentContext(reviewRow?.contextSnapshot)) return undefined;
-        input.executionContext?.signal.throwIfAborted();
-        if (needsResumedStopBeforeDescribe) {
+    ? needsResumedStopBeforeDescribe
+      ? toSettled(reviewRunPromise.then(async (reviewRow) => {
+          if (pluginTaskPrefetchCancelled || readNativeReviewAssignmentContext(reviewRow?.contextSnapshot)) return undefined;
+          input.executionContext?.signal.throwIfAborted();
           let stoppedCleanly = false;
           await timeController("plugin_task_resumed_reset", async () => {
             if (pluginTaskPrefetchCancelled) return;
@@ -20714,22 +20760,22 @@ async function createRunnerdBackendWithinSessionClaim(
             stoppedCleanly = true;
           });
           if (pluginTaskPrefetchCancelled || !stoppedCleanly) return undefined;
-        }
-        if (pluginTaskPrefetchCancelled) return undefined;
-        return timeController("plugin_task_describe", async () => {
-          if (earlyPrefetchedPluginTaskDescription) {
-            const prefetched = await earlyPrefetchedPluginTaskDescription;
-            if (
-              prefetched &&
-              expectedSandboxTaskId &&
-              prefetched.taskId === expectedSandboxTaskId
-            ) {
-              return environmentTaskResultSchema.parse(prefetched);
-            }
+          return runReadOnlyPluginTaskDescribe();
+        }))
+      : toSettled((async () => {
+          input.executionContext?.signal.throwIfAborted();
+          // describe is strictly read-only; overlap it with reviewRunPromise instead of
+          // blocking the plugin RPC behind the DB round-trip, then discard if this is a review run.
+          const describeAttempt = toSettled(runReadOnlyPluginTaskDescribe());
+          const reviewRow = await reviewRunPromise;
+          if (pluginTaskPrefetchCancelled || readNativeReviewAssignmentContext(reviewRow?.contextSnapshot)) {
+            await describeAttempt;
+            return undefined;
           }
-          return environmentTaskResultSchema.parse(await pluginTask!({ kind: "describe" }));
-        });
-      }))
+          const settled = await describeAttempt;
+          if (settled.status === "rejected") throw settled.reason;
+          return settled.value;
+        })())
     : undefined;
   const pluginTaskResumeFromPromise = canPrefetchPluginResume && prefetchedPluginPrior && remoteTarget?.leaseId
     ? {
@@ -21178,6 +21224,14 @@ async function createRunnerdBackendWithinSessionClaim(
       }
       priorDescription = undefined;
     }
+    const harness = provider.kind === "acpx" ? provider.agent : provider.kind;
+    const settledCredentialsPromise = toSettled(
+      timeController("plugin_task_credentials", () => preparePluginRunnerCredentials({
+        provider: harness,
+        identity: input.managedAiCredentialIdentity, accountIdentity: input.managedAiAccountIdentity,
+        home: input.managedAiCredentialHome, environment: input.runnerEnvironment ?? {},
+      })),
+    );
     const settledDescription = prefetched?.description ? await prefetched.description : undefined;
     const description = priorDescription
       ?? (settledDescription?.status === "fulfilled" && settledDescription.value
@@ -21235,12 +21289,9 @@ async function createRunnerdBackendWithinSessionClaim(
       });
       if (refusal) throw new AntigravityConnectionConfigurationError(refusal);
     }
-    const harness = provider.kind === "acpx" ? provider.agent : provider.kind;
-    const credentials = await timeController("plugin_task_credentials", () => preparePluginRunnerCredentials({
-      provider: harness,
-      identity: input.managedAiCredentialIdentity, accountIdentity: input.managedAiAccountIdentity,
-      home: input.managedAiCredentialHome, environment: input.runnerEnvironment ?? {},
-    }));
+    const settledCredentials = await settledCredentialsPromise;
+    if (settledCredentials.status === "rejected") throw settledCredentials.reason;
+    const credentials = settledCredentials.value;
     if (credentials.writeback && (!input.managedAiCredentialWriteback
       || Boolean(credentials.writeback.requiresGoogleGeneration) !== Boolean(input.managedAiCredentialWriteback.google))) {
       throw new Error("Plugin Runner credential writeback authority unavailable");
