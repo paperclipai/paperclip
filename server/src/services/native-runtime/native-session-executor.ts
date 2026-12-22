@@ -11691,8 +11691,17 @@ export async function nativeProviderRecoveryEvidence(input: {
   checkpointExists: boolean;
   unclaimedBootstrap?: { fingerprint: string };
 }> {
+  const needsPersistedPluginTaskError =
+    input.sourceFailureCode === PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE
+    && input.pluginTaskError === undefined;
   const run = await input.db
-    .select({ runnerProfileJson: heartbeatRuns.runnerProfileJson, resultJson: heartbeatRuns.resultJson,
+    .select({
+      runnerProfileJson: heartbeatRuns.runnerProfileJson,
+      ...(needsPersistedPluginTaskError
+        ? {
+            pluginTaskError: sql<unknown>`case when coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'pluginTaskError' then ${heartbeatRuns.resultJson}->'pluginTaskError' else null end`,
+          }
+        : {}),
       companyId: heartbeatRuns.companyId, nativeIssueId: heartbeatRuns.nativeIssueId,
       nativeSessionId: heartbeatRuns.nativeSessionId, runnerInstanceId: heartbeatRuns.runnerInstanceId,
       id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt })
@@ -11760,9 +11769,11 @@ export async function nativeProviderRecoveryEvidence(input: {
       checkpointExists,
     };
   }
+  const persistedPluginTaskError =
+    run && "pluginTaskError" in run ? run.pluginTaskError : undefined;
   const pluginTaskError = input.pluginTaskError !== undefined
     ? input.pluginTaskError
-    : readPluginTaskError({ pluginTaskError: record(run?.resultJson).pluginTaskError });
+    : readPluginTaskError({ pluginTaskError: persistedPluginTaskError });
   const preSessionPluginTaskUnavailable =
     input.sourceFailureCode === PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE
     && pluginTaskError !== null
@@ -16796,7 +16807,9 @@ async function executePaperclipNativeSessionAttempt(
         failureCode === "native_session_retry_exhausted";
       const startupExhaustedAction = sourceFailureCode === "runner_ingress_acquisition_failed"
         ? `Paperclip could not acquire the computer's connection endpoint after ${attempt} attempts. Automatic retries are stopped. Inspect the computer provider's service status before retrying.`
-        : null;
+        : sourceFailureCode === PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE
+          ? `The environment plugin failed a pre-session task operation after ${attempt} attempts. Automatic retries are stopped. Inspect the environment plugin and worker health before retrying.`
+          : null;
       const startupRetry =
         recoveryEvidence.recoveryMode === "bootstrap_retry" &&
         (phase === "retryable_failure" || startupRetryExhausted)
