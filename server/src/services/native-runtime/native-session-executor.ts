@@ -8037,6 +8037,19 @@ async function migrateRunnerdStateRoot(input: {
       input.onPriorOwnerRetired?.();
       return;
     }
+    if (!identity && !input.retainedWarmOwnerRunId
+      && !input.restartRecovery && input.bootstrapRetryLeaseOwner
+      && input.runnerExecutionTarget?.kind === "remote"
+      && await hasRetiredUnclaimedBootstrapBreak({
+        db: input.db,
+        root: scoped,
+        execution: input.execution,
+        preparedExecutionAdmission: input.preparedExecutionAdmission,
+        leaseOwner: input.bootstrapRetryLeaseOwner,
+        target: input.runnerExecutionTarget,
+      })) {
+      return;
+    }
     if (!identity && input.restartRecovery?.kind === "bootstrap_incomplete" &&
         !existsSync(resolve(scoped, "control-plane", "control-plane-state.json")) &&
         (input.runnerExecutionTarget?.kind === "remote" || await noLocalRunnerProcessForRun(input.execution.binding.runId))) {
@@ -8062,6 +8075,25 @@ async function migrateRunnerdStateRoot(input: {
       throw new Error("runner_state_identity_mismatch: session_scope_mismatch");
     }
     const taskTarget = input.runnerExecutionTarget;
+    if (durableIdentityMatchesExecution(identity, input.execution)
+      && !input.restartRecovery && !input.retainedWarmOwnerRunId && input.bootstrapRetryLeaseOwner
+      && taskTarget?.kind === "remote"
+      && runnerdAuthorityLifecycle(scoped, identity) === "absent") {
+      const bootstrapDisposition = await admitUnclaimedNativeBootstrapRetry({
+        db: input.db,
+        execution: input.execution,
+        leaseOwner: input.bootstrapRetryLeaseOwner,
+        preparedExecutionAdmission: input.preparedExecutionAdmission,
+        localStateContents: readUnclaimedBootstrapControlPlaneState(scoped),
+        localEnvironmentLeaseId: identity.environmentLeaseId,
+        expectedEnvironmentLeaseId: expectedBootstrapEnvironmentLeaseId(input.execution, taskTarget),
+      });
+      if (bootstrapDisposition === "reuse") return;
+      if (bootstrapDisposition === "retire" && hasOnlyKnownRetirableBootstrapEntries(scoped)) {
+        retireUnclaimedBootstrapRoot(scoped);
+        return;
+      }
+    }
     if (durableIdentityMatchesExecution(identity, input.execution)
       && taskTarget?.kind === "remote" && taskTarget.transport === "sandbox" && taskTarget.runnerTask && taskTarget.leaseId
       && (input.restartRecovery?.kind === "resume_dead_runner"
@@ -8132,13 +8164,6 @@ async function migrateRunnerdStateRoot(input: {
       if (!input.restartRecovery && !input.retainedWarmOwnerRunId
         && (!input.runnerExecutionTarget || input.runnerExecutionTarget.kind === "local")
         && await retireNeverOpenedCandidateRunRoot(input.execution, scoped)) return;
-      if (!input.restartRecovery && !input.retainedWarmOwnerRunId && input.bootstrapRetryLeaseOwner
-        && input.runnerExecutionTarget?.kind === "remote"
-        && runnerdAuthorityLifecycle(scoped, identity) === "absent"
-        && await admitUnclaimedNativeBootstrapRetry({ db: input.db, execution: input.execution,
-          leaseOwner: input.bootstrapRetryLeaseOwner, preparedExecutionAdmission: input.preparedExecutionAdmission,
-          localStateContents: readBoundedNativeFile(resolve(scoped, "control-plane", "control-plane-state.json"),
-            8 * 1024 * 1024, "native_runner_checkpoint_invalid").toString("utf8") })) return;
       if (!input.restartRecovery
         && taskTarget?.kind === "remote" && taskTarget.transport === "sandbox" && taskTarget.runnerTask && taskTarget.leaseId
         && identity.environmentLeaseId === taskTarget.leaseId
@@ -9736,6 +9761,97 @@ function controllerProjectionInput(input: { db: Db; execution: NativeExecutionIn
  * contains a `continuity-breaks/<archive>` entry for a retired prior run of
  * this same native session.
  */
+function expectedBootstrapEnvironmentLeaseId(
+  execution: NativeExecutionInput,
+  target?: AdapterExecutionTarget | null,
+): string {
+  return target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask && target.leaseId
+    ? target.leaseId
+    : execution.binding.executionWorkspaceId;
+}
+
+function hasOnlyKnownRetirableBootstrapEntries(root: string): boolean {
+  if (!isSafeNativeStateDirectory(root)) return false;
+  try {
+    return readdirSync(root).every(
+      name => isKnownNativeSessionRootEntry(name) && name !== "authority-epochs" && name !== "failover-backups",
+    );
+  } catch {
+    return false;
+  }
+}
+
+function readUnclaimedBootstrapControlPlaneState(root: string): string {
+  return readBoundedNativeFile(
+    resolve(root, "control-plane", "control-plane-state.json"),
+    8 * 1024 * 1024,
+    "native_runner_checkpoint_invalid",
+  ).toString("utf8");
+}
+
+function retireUnclaimedBootstrapRoot(root: string): void {
+  const archivedAt = Date.now();
+  noteNativeRunnerEvidence(archivedAt);
+  const archiveRoot = resolve(root, "continuity-breaks", `${archivedAt}-${randomUUID()}`);
+  mkdirSync(archiveRoot, { recursive: true, mode: 0o700 });
+  moveNativeContinuityState(root, archiveRoot);
+}
+
+async function hasRetiredUnclaimedBootstrapBreak(input: {
+  db: Db;
+  root: string;
+  execution: NativeExecutionInput;
+  preparedExecutionAdmission?: NativePreparedExecutionAdmission;
+  leaseOwner: string;
+  target?: AdapterExecutionTarget | null;
+}): Promise<boolean> {
+  if (!isSafeNativeStateDirectory(input.root)) return false;
+  let rootEntries: string[];
+  try {
+    rootEntries = readdirSync(input.root);
+  } catch {
+    return false;
+  }
+  if (!rootEntries.includes(NATIVE_CONTINUITY_ARCHIVE_ENTRY)
+    || rootEntries.some(entry => !NATIVE_SESSION_ROOT_RETIRED_ENTRIES.includes(entry))) {
+    return false;
+  }
+  const archiveParent = resolve(input.root, "continuity-breaks");
+  if (!isSafeNativeStateDirectory(archiveParent)) return false;
+  let archiveEntries: string[];
+  try {
+    archiveEntries = readdirSync(archiveParent).sort((left, right) => right.localeCompare(left));
+  } catch {
+    return false;
+  }
+  for (const entry of archiveEntries) {
+    const archiveDir = resolve(archiveParent, entry);
+    if (!isSafeNativeStateDirectory(archiveDir)) continue;
+    const identity = readRunnerdDurableIdentity(archiveDir);
+    if (!identity || !durableIdentityMatchesSession(identity, input.execution)
+      || !durableIdentityMatchesExecution(identity, input.execution)) continue;
+    if (runnerdAuthorityLifecycle(archiveDir, identity) !== "absent"
+      || !hasOnlyKnownRetirableBootstrapEntries(archiveDir)) {
+      return false;
+    }
+    try {
+      const disposition = await admitUnclaimedNativeBootstrapRetry({
+        db: input.db,
+        execution: input.execution,
+        leaseOwner: input.leaseOwner,
+        preparedExecutionAdmission: input.preparedExecutionAdmission,
+        localStateContents: readUnclaimedBootstrapControlPlaneState(archiveDir),
+        localEnvironmentLeaseId: identity.environmentLeaseId,
+        expectedEnvironmentLeaseId: expectedBootstrapEnvironmentLeaseId(input.execution, input.target),
+      });
+      return Boolean(disposition);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 function hasRetiredSessionContinuityBreak(
   root: string,
   execution: NativeExecutionInput,
@@ -17470,7 +17586,8 @@ async function executePaperclipNativeSessionAttempt(
           ? {
               binding: input.execution.binding,
               identity: { runnerInstanceId: effectiveRunnerInstanceId,
-                environmentLeaseId: durableRunnerBinding?.environmentLeaseId ?? input.execution.binding.executionWorkspaceId,
+                environmentLeaseId: durableRunnerBinding?.environmentLeaseId
+                  ?? expectedBootstrapEnvironmentLeaseId(input.execution, input.runnerExecutionTarget),
                 runId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
                 turnId: `turn-${input.execution.binding.runId}`, itemId: `item-${input.execution.binding.runId}` },
               transientIngressFailure: initialSourceFailureCode === "runner_ingress_acquisition_failed" && error instanceof NativeRunnerIngressAcquisitionError

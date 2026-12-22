@@ -1,5 +1,6 @@
 import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import {
+  environmentLeases,
   heartbeatRunEvents,
   heartbeatRuns,
   issues,
@@ -32,11 +33,17 @@ export function nativeBootstrapExecutionMatches(stored: unknown, input: NativeBo
     && (!prepared || executionSha256 === prepared.preparedSha256);
 }
 
+export type UnclaimedBootstrapRetryDisposition = "reuse" | "retire";
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export async function admitUnclaimedNativeBootstrapRetry(input: NativeBootstrapAdmission & {
   db: Db;
   leaseOwner: string;
   localStateContents: string;
-}): Promise<boolean> {
+  localEnvironmentLeaseId?: string;
+  expectedEnvironmentLeaseId?: string;
+}): Promise<UnclaimedBootstrapRetryDisposition | false> {
   const { binding } = input.execution;
   return input.db.transaction(async tx => {
     await tx.execute(sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`);
@@ -57,13 +64,50 @@ export async function admitUnclaimedNativeBootstrapRetry(input: NativeBootstrapA
       || run.resultJson?.startupCancellation != null
       || !isUnusedNativeSessionBootstrap(run, (await nativeSessionProviderEvidence(tx, [run.id])).has(run.id))) return false;
     if (!await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run, coordinator })) return false;
-    if (!nativeBootstrapExecutionMatches(run.runnerProfileJson?.nativeExecutionInput, input)) return false;
-    const identity = { runnerInstanceId: run.runnerInstanceId, environmentLeaseId: binding.executionWorkspaceId,
+    let admitted: NativeExecutionInput;
+    try { admitted = parseNativeExecutionInput(run.runnerProfileJson?.nativeExecutionInput); }
+    catch { return false; }
+    if (admitted.binding.companyId !== binding.companyId
+      || admitted.binding.agentId !== binding.agentId
+      || admitted.binding.issueId !== binding.issueId
+      || admitted.binding.runId !== binding.runId
+      || admitted.session.normalizedSessionId !== input.execution.session.normalizedSessionId) return false;
+    const localLeaseId = input.localEnvironmentLeaseId ?? admitted.binding.executionWorkspaceId;
+    const expectedLeaseId = input.expectedEnvironmentLeaseId ?? binding.executionWorkspaceId;
+    if (typeof localLeaseId !== "string" || localLeaseId.length === 0) return false;
+    if (UUID_PATTERN.test(localLeaseId)) {
+      const [localLease] = await tx.select({
+        id: environmentLeases.id,
+        issueId: environmentLeases.issueId,
+        heartbeatRunId: environmentLeases.heartbeatRunId,
+        metadata: environmentLeases.metadata,
+      }).from(environmentLeases).where(and(
+        eq(environmentLeases.companyId, binding.companyId),
+        eq(environmentLeases.id, localLeaseId),
+      )).limit(1);
+      if (localLease) {
+        const leaseMetadata = typeof localLease.metadata === "object" && localLease.metadata !== null
+          && !Array.isArray(localLease.metadata)
+          ? (localLease.metadata as Record<string, unknown>)
+          : {};
+        if (localLease.heartbeatRunId !== binding.runId
+          || (localLease.issueId !== null && localLease.issueId !== binding.issueId)
+          || leaseMetadata.runnerTaskIdentity != null
+          || leaseMetadata.runnerTaskSessionRetained === true
+          || leaseMetadata.runnerTaskDispatched === true) {
+          return false;
+        }
+      }
+    }
+    const identity = { runnerInstanceId: run.runnerInstanceId, environmentLeaseId: localLeaseId,
       runId: binding.runId, normalizedSessionId: run.nativeSessionId, turnId: `turn-${binding.runId}`, itemId: `item-${binding.runId}` };
     const canonical = await loadNativeUnclaimedBootstrapCheckpoint(tx, binding, identity);
     if (!canonical) return false;
-    return inspectUnclaimedBootstrapState(input.localStateContents, identity,
-      { version: canonical.runnerVersion, digest: canonical.runnerDigest })?.fingerprint === canonical.fingerprint;
+    if (inspectUnclaimedBootstrapState(input.localStateContents, identity,
+      { version: canonical.runnerVersion, digest: canonical.runnerDigest })?.fingerprint !== canonical.fingerprint) return false;
+    return nativeBootstrapExecutionMatches(admitted, input) && localLeaseId === expectedLeaseId
+      ? "reuse"
+      : "retire";
   });
 }
 
