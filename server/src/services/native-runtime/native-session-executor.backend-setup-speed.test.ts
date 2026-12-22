@@ -714,7 +714,7 @@ describe("backend setup speed optimizations", () => {
     }
   });
 
-  it("consumes PrewarmPluginReadinessCache fail-closed on a brand-new task and falls back on projectId mismatch", async () => {
+  it("consumes PrewarmPluginReadinessCache fail-closed on a resumed retained lease handoff and falls back on projectId mismatch", async () => {
     const env = await withTempStateAndWorkspace();
     defaultPrewarmPluginReadinessCache.clear();
     try {
@@ -737,6 +737,7 @@ describe("backend setup speed optimizations", () => {
         launchPreparationVersion: 1 as const,
         projectAuthCheckVersion: 1 as const,
         warmTaskVersion: 1 as const,
+        releaseResumeVersion: 1 as const,
         configuredEnvironmentVersion: 1 as const,
       };
       defaultPrewarmPluginReadinessCache.set(
@@ -752,7 +753,7 @@ describe("backend setup speed optimizations", () => {
       );
 
       const runnerTask = vi.fn(async () => {
-        throw new Error("should not call pluginTask describe on readiness cache hit");
+        throw new Error("should not call pluginTask describe on retained-lease readiness cache hit");
       });
 
       const backend = await createRunnerdBackend({
@@ -763,6 +764,24 @@ describe("backend setup speed optimizations", () => {
         managedAiAccountIdentity: "acct-prewarm-hit",
         preResolvedWakeComments: { value: null },
         runnerEnvironment: { OPENAI_API_KEY: "sk-test-not-a-real-key" },
+        remoteWarmRecovery: {
+          identity: {
+            runnerInstanceId: "runner-prewarm-hit",
+            environmentLeaseId: "lease-prewarm-ready",
+            runId: "10000000-0000-4000-8000-000000000010",
+            normalizedSessionId: "session-prewarm-1",
+            turnId: "turn-1",
+            itemId: "item-1",
+          },
+          releasedSource: {
+            runnerInstanceId: "runner-prewarm-hit",
+            environmentLeaseId: "lease-prewarm-ready",
+            runId: "10000000-0000-4000-8000-000000000010",
+            normalizedSessionId: "session-prewarm-1",
+            turnId: "turn-1",
+            itemId: "item-1",
+          },
+        } as never,
         runnerExecutionTarget: {
           kind: "remote",
           transport: "sandbox",
@@ -772,7 +791,7 @@ describe("backend setup speed optimizations", () => {
           remoteCwd: ".",
           runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 },
           reusableLeaseConfigured: true,
-          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "task-prewarm-ready-1" },
+          sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "task-prewarm-ready-1" },
           runnerTask,
         } as never,
       });
@@ -807,6 +826,24 @@ describe("backend setup speed optimizations", () => {
         managedAiAccountIdentity: "acct-prewarm-miss",
         preResolvedWakeComments: { value: null },
         runnerEnvironment: { OPENAI_API_KEY: "sk-test-not-a-real-key" },
+        remoteWarmRecovery: {
+          identity: {
+            runnerInstanceId: "runner-prewarm-miss",
+            environmentLeaseId: "lease-prewarm-ready-2",
+            runId: "10000000-0000-4000-8000-000000000010",
+            normalizedSessionId: "session-prewarm-2",
+            turnId: "turn-1",
+            itemId: "item-1",
+          },
+          releasedSource: {
+            runnerInstanceId: "runner-prewarm-miss",
+            environmentLeaseId: "lease-prewarm-ready-2",
+            runId: "10000000-0000-4000-8000-000000000010",
+            normalizedSessionId: "session-prewarm-2",
+            turnId: "turn-1",
+            itemId: "item-1",
+          },
+        } as never,
         runnerExecutionTarget: {
           kind: "remote",
           transport: "sandbox",
@@ -816,7 +853,7 @@ describe("backend setup speed optimizations", () => {
           remoteCwd: ".",
           runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 },
           reusableLeaseConfigured: true,
-          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "task-prewarm-ready-2" },
+          sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "task-prewarm-ready-2" },
           runnerTask: fallbackRunnerTask,
         } as never,
       });

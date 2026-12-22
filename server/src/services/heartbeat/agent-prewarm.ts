@@ -820,14 +820,25 @@ export async function runAgentPrewarmWork(
           }
           resolveSkillDigestReady(computedDigest);
           if (!input.signal.aborted && preparedRuntimeSkillEntries && preparedRuntimeSkillEntries.length > 0) {
-            const remainingEntries = preparedRuntimeSkillEntries.filter(
-              (entry) => Boolean(entry.source) && !mentionedSkillKeySet.has(entry.key),
-            );
-            if (remainingEntries.length > 0) {
-              await mapWithConcurrency(remainingEntries, 4, async (entry) => {
-                if (input.signal.aborted || !entry.source) return;
-                await materializeAsset(entry.source).catch(() => undefined);
+            const remainingKeys = preparedRuntimeSkillEntries
+              .map((entry) => entry.key)
+              .filter((key) => !mentionedSkillKeySet.has(key));
+            if (remainingKeys.length > 0) {
+              const scopedSkills = companySkillService(db, {
+                actor: { type: "agent", agentId: agent.id, companyId: agent.companyId },
               });
+              const materializedEntries = await scopedSkills
+                .listRuntimeSkillEntries(agent.companyId, {
+                  onlyKeys: new Set(remainingKeys),
+                  materializeMissing: true,
+                })
+                .catch(() => []);
+              if (!input.signal.aborted && materializedEntries.length > 0) {
+                await mapWithConcurrency(materializedEntries, 4, async (entry) => {
+                  if (input.signal.aborted || !entry.source) return;
+                  await materializeAsset(entry.source).catch(() => undefined);
+                });
+              }
             }
           }
         } finally {
@@ -914,18 +925,10 @@ export async function runAgentPrewarmWork(
                 })
               : Promise.resolve();
             const describeBaseArgs = {
-              db,
-              workerManager,
-              companyId: agent.companyId,
-              agentId: agent.id,
-              environmentId: envId,
-              projectId: resolvedProject?.id ?? null,
-              config: envConfig,
-              providerLeaseId: activeProviderLeaseId,
-              leaseMetadata: activeLeaseMetadata,
-              timeoutMs,
-              describeCache,
-              readinessCache,
+              db, workerManager, companyId: agent.companyId, agentId: agent.id,
+              environmentId: envId, projectId: resolvedProject?.id ?? null,
+              config: envConfig, providerLeaseId: activeProviderLeaseId,
+              leaseMetadata: activeLeaseMetadata, timeoutMs, describeCache, readinessCache,
             };
             const describeOutcome = await Promise.allSettled([
               describeTask({

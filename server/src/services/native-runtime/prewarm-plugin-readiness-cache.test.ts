@@ -1,4 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as companySkillsModule from "../company-skills.js";
+import * as executionConfigurationModule from "../heartbeat/execution-configuration.js";
+import { runAgentPrewarmWork } from "../heartbeat/agent-prewarm.js";
+import * as environmentsModule from "../environments.js";
+import * as instanceSettingsModule from "../instance-settings.js";
+import * as secretsModule from "../secrets.js";
+import { WarmTurnPrepareCache } from "../heartbeat/warm-turn-prepare-cache.js";
 import {
   PREWARM_PLUGIN_READINESS_TTL_MS,
   PrewarmPluginReadinessCache,
@@ -115,5 +122,83 @@ describe("PrewarmPluginReadinessCache", () => {
     expect(cache.size).toBe(1);
     cache.invalidateByAgent("c1", "a2");
     expect(cache.size).toBe(0);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("materializes cold deferred agent skills via listRuntimeSkillEntries(materializeMissing: true) during runAgentPrewarmWork", async () => {
+    const companyId = "00000000-0000-4000-8000-000000000101";
+    const agentId = "00000000-0000-4000-8000-000000000102";
+    const fakeDb = {
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            then: (fn: (rows: unknown[]) => unknown) =>
+              Promise.resolve(
+                fn([
+                  {
+                    id: agentId,
+                    companyId,
+                    status: "idle",
+                    adapterType: "paperclip_runner",
+                    adapterConfig: { provider: "codex" },
+                    runtimeConfig: {},
+                    permissions: null,
+                    defaultEnvironmentId: null,
+                  },
+                ]),
+              ),
+          }),
+        }),
+      }),
+    } as never;
+
+    vi.spyOn(instanceSettingsModule, "instanceSettingsService").mockReturnValue({
+      get: async () => ({ defaultEnvironmentId: null }),
+    } as never);
+    vi.spyOn(environmentsModule, "environmentService").mockReturnValue({
+      getById: async () => null,
+      listLeases: async () => [],
+    } as never);
+    vi.spyOn(secretsModule, "secretService").mockReturnValue({} as never);
+
+    const listRuntimeSkillEntries = vi.fn(async () => [
+      { key: "company/cold-deferred-skill", source: "/materialized/cold-deferred-skill" },
+    ]);
+    vi.spyOn(companySkillsModule, "companySkillService").mockReturnValue({
+      listRuntimeSkillEntries,
+    } as never);
+    vi.spyOn(executionConfigurationModule, "prepareHeartbeatExecutionConfiguration").mockResolvedValue({
+      prepared: true,
+      runtimeSkillEntries: [
+        { key: "company/cold-deferred-skill", source: "/uninstalled/deferred-path" },
+      ],
+    } as never);
+
+    const materializeSpy = vi.fn(async () => ({}) as never);
+    await runAgentPrewarmWork(
+      fakeDb,
+      {
+        warmPrepareCache: new WarmTurnPrepareCache(),
+        materializeSkillAsset: materializeSpy,
+      },
+      {
+        companyId,
+        userId: "user-1",
+        agentId,
+        source: "composer",
+        projectId: null,
+        mentionedSkillKeys: [],
+        signal: new AbortController().signal,
+      },
+    );
+
+    expect(listRuntimeSkillEntries).toHaveBeenCalledWith(companyId, {
+      onlyKeys: new Set(["company/cold-deferred-skill"]),
+      materializeMissing: true,
+    });
+    expect(materializeSpy).toHaveBeenCalledWith("/materialized/cold-deferred-skill");
   });
 });

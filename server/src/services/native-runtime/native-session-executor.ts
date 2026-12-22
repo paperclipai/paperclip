@@ -14990,7 +14990,35 @@ async function executePaperclipNativeSessionAttempt(
           ? entry.warmAttachState?.pluginTaskDescription : undefined;
         const priorDescription = pluginTaskDescription?.taskId === taskTarget.sandboxLeaseAcquisition?.providerLeaseId
           ? pluginTaskDescription : (usedCachedEntryDescription = cachedEntryDescription !== undefined, cachedEntryDescription);
-        const describePluginTask = async () => priorDescription ?? environmentTaskResultSchema.parse(await timeController("plugin_task_describe", () => (executionContext
+        const prewarmReadinessProjectId =
+          (taskTarget.runnerTaskProjectIds?.length ?? 0) <= 1
+            ? (taskTarget.runnerTaskProjectIds?.[0] ?? null)
+            : undefined;
+        const prewarmedDescription =
+          !priorDescription &&
+          !input.restartRecovery &&
+          taskTarget.environmentId &&
+          taskTarget.sandboxLeaseAcquisition?.providerLeaseId &&
+          prewarmReadinessProjectId !== undefined
+            ? defaultPrewarmPluginReadinessCache.take({
+                companyId: input.execution.binding.companyId,
+                agentId: input.execution.binding.agentId,
+                environmentId: taskTarget.environmentId,
+                projectId: prewarmReadinessProjectId,
+                skillDigest: computePrewarmSkillDigest(
+                  "runtimeContext" in input.execution
+                    ? input.execution.runtimeContext.skills.map((skill) => skill.key)
+                    : [],
+                ),
+                providerLeaseId: taskTarget.sandboxLeaseAcquisition.providerLeaseId,
+              })
+            : null;
+        const matchedPrewarmDescription =
+          prewarmedDescription &&
+          prewarmedDescription.taskId === taskTarget.sandboxLeaseAcquisition?.providerLeaseId
+            ? environmentTaskResultSchema.parse(prewarmedDescription)
+            : undefined;
+        const describePluginTask = async () => priorDescription ?? matchedPrewarmDescription ?? environmentTaskResultSchema.parse(await timeController("plugin_task_describe", () => (executionContext
           ? executionContext.wait(() => taskTarget.runnerTask!({ kind: "describe" }, { executionContext }))
           : taskTarget.runnerTask!({ kind: "describe" }))));
         const shouldOverlapWarmApps = !priorDescription && needsWarmAppCheck && (!entry?.busy || entry.instructionPreparationRunId === input.execution.binding.runId);
@@ -20624,6 +20652,11 @@ async function createRunnerdBackendWithinSessionClaim(
     });
   }
   const localRuntimeApiUrl = resolveLocalRuntimeApiUrl();
+  const toSettled = <T>(promise: Promise<T>): Promise<PromiseSettledResult<T>> =>
+    promise.then(
+      (value): PromiseSettledResult<T> => ({ status: "fulfilled", value }),
+      (reason): PromiseSettledResult<T> => ({ status: "rejected", reason }),
+    );
   const earlyPluginTaskOwner = isPluginTaskWorkspace && input.beginRetainedRunAttachment
     && input.retainedPluginTaskOwner && !input.remoteWarmRecovery && !input.restartRecovery && !input.prepareRunnerEnvironment
     ? pluginTaskOwner = preparePluginTaskOwner().then(prepared => { input.beginRetainedRunAttachment!(); return prepared; })
@@ -20675,11 +20708,6 @@ async function createRunnerdBackendWithinSessionClaim(
         eq(heartbeatRuns.id, input.execution.binding.runId),
         eq(heartbeatRuns.companyId, input.execution.binding.companyId),
       )).limit(1).then((rows) => rows[0]));
-  const toSettled = <T>(promise: Promise<T>): Promise<PromiseSettledResult<T>> =>
-    promise.then(
-      (value): PromiseSettledResult<T> => ({ status: "fulfilled", value }),
-      (reason): PromiseSettledResult<T> => ({ status: "rejected", reason }),
-    );
   let pluginTaskPrefetchCancelled = false;
   const expectedSandboxTaskId =
     remoteTarget?.transport === "sandbox"
