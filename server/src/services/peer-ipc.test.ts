@@ -487,6 +487,105 @@ describe("peer-ipc HMAC authentication, replay protection, and body limits", () 
       await closeServer(started.server);
     }
   });
+
+  it("re-derives the signing key when the env secret rotates and clears the cache on resetForTests", async () => {
+    let activeSecret = "peer-secret-rotation-a";
+    let clock = 1_700_000_000_000;
+    const dynamicService = createPeerIpcService({
+      localBootId: "receiver-rot",
+      env: () => (activeSecret ? { PAPERCLIP_PEER_IPC_SECRET: activeSecret } : {}),
+      now: () => clock,
+    });
+    dynamicService.registerTopicHandler("ping", () => ({ pong: true }));
+    const started = await startNodeServer((req, res) => {
+      void dynamicService.handleNodeRequest(req, res);
+    });
+    try {
+      const body = Buffer.from(JSON.stringify({ ok: 1 }), "utf8");
+      const keyA = resolvePeerIpcKey({ PAPERCLIP_PEER_IPC_SECRET: "peer-secret-rotation-a" })!;
+      const keyB = resolvePeerIpcKey({ PAPERCLIP_PEER_IPC_SECRET: "peer-secret-rotation-b" })!;
+
+      expect(dynamicService.isConfigured()).toBe(true);
+      const resA = await fetch(`${started.origin}${PEER_IPC_MESSAGE_PATH}`, {
+        method: "POST",
+        headers: buildSignedHeaders({
+          key: keyA,
+          originBootId: "peer-1",
+          topic: "ping",
+          body,
+          timestampMs: clock,
+          nonce: "nonce-rotation-000001",
+        }),
+        body,
+      });
+      expect(resA.status).toBe(200);
+
+      activeSecret = "peer-secret-rotation-b";
+      const staleAfterRotate = await fetch(`${started.origin}${PEER_IPC_MESSAGE_PATH}`, {
+        method: "POST",
+        headers: buildSignedHeaders({
+          key: keyA,
+          originBootId: "peer-1",
+          topic: "ping",
+          body,
+          timestampMs: clock,
+          nonce: "nonce-rotation-000002",
+        }),
+        body,
+      });
+      expect(staleAfterRotate.status).toBe(401);
+      expect(await staleAfterRotate.json()).toEqual({ ok: false, error: "invalid_signature" });
+
+      const resB = await fetch(`${started.origin}${PEER_IPC_MESSAGE_PATH}`, {
+        method: "POST",
+        headers: buildSignedHeaders({
+          key: keyB,
+          originBootId: "peer-1",
+          topic: "ping",
+          body,
+          timestampMs: clock,
+          nonce: "nonce-rotation-000003",
+        }),
+        body,
+      });
+      expect(resB.status).toBe(200);
+
+      activeSecret = "";
+      expect(dynamicService.isConfigured()).toBe(false);
+      const unsetRes = await fetch(`${started.origin}${PEER_IPC_MESSAGE_PATH}`, {
+        method: "POST",
+        headers: buildSignedHeaders({
+          key: keyB,
+          originBootId: "peer-1",
+          topic: "ping",
+          body,
+          timestampMs: clock,
+          nonce: "nonce-rotation-000004",
+        }),
+        body,
+      });
+      expect(unsetRes.status).toBe(503);
+
+      activeSecret = "peer-secret-rotation-b";
+      dynamicService.resetForTests();
+      dynamicService.registerTopicHandler("ping", () => ({ pong: true }));
+      const afterReset = await fetch(`${started.origin}${PEER_IPC_MESSAGE_PATH}`, {
+        method: "POST",
+        headers: buildSignedHeaders({
+          key: keyB,
+          originBootId: "peer-1",
+          topic: "ping",
+          body,
+          timestampMs: clock,
+          nonce: "nonce-rotation-000005",
+        }),
+        body,
+      });
+      expect(afterReset.status).toBe(200);
+    } finally {
+      await closeServer(started.server);
+    }
+  });
 });
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -558,7 +657,10 @@ dbSuite("peer-ipc multi-process mesh and cross-process run control (embedded Pos
     return { bootId, peer, server: started.server, origin: started.origin };
   }
 
-  function createRunControlForPeer(peer: ReturnType<typeof createPeerIpcService>) {
+  function createRunControlForPeer(
+    peer: ReturnType<typeof createPeerIpcService>,
+    hooks?: { onGetAgentStart?: () => void },
+  ) {
     const deps = callbacks(db);
     deps.options.peerIpc = peer;
     deps.options.localBootId = peer.localBootId;
@@ -567,6 +669,7 @@ dbSuite("peer-ipc multi-process mesh and cross-process run control (embedded Pos
       return row ?? null;
     });
     deps.getAgent.mockImplementation(async (id: string) => {
+      hooks?.onGetAgentStart?.();
       const [row] = await db.select().from(agents).where(eq(agents.id, id));
       return row ?? null;
     });
@@ -648,7 +751,12 @@ dbSuite("peer-ipc multi-process mesh and cross-process run control (embedded Pos
     });
 
     try {
-      const runControlA = createRunControlForPeer(peerA.peer);
+      let agentReadStartedAtMs = 0;
+      const runControlA = createRunControlForPeer(peerA.peer, {
+        onGetAgentStart: () => {
+          agentReadStartedAtMs = performance.now();
+        },
+      });
       // Note: Peer A's local process does NOT own this run (clear adapterExecutionControls check by
       // letting Peer A see only DB? Wait: both Peer A and Peer B share the same test process Map,
       // so we simulate cross-process isolation by moving liveControl into Peer B's handler scope!).
@@ -679,7 +787,9 @@ dbSuite("peer-ipc multi-process mesh and cross-process run control (embedded Pos
       let persistedAtMs = 0;
       const transactionSpy = vi.spyOn(db, "transaction").mockImplementation((async (...args: Parameters<typeof db.transaction>) => {
         const result = await originalTransaction(...args);
-        persistedAtMs = performance.now();
+        if (persistedAtMs === 0) {
+          persistedAtMs = performance.now();
+        }
         return result;
       }) as typeof db.transaction);
 
@@ -690,6 +800,8 @@ dbSuite("peer-ipc multi-process mesh and cross-process run control (embedded Pos
         expect(prepController.signal.aborted).toBe(true);
         expect(dbCancellationPersistedBeforeNudge).toBe(true);
         expect(persistedAtMs).toBeGreaterThan(0);
+        expect(abortedAtMs).toBeGreaterThanOrEqual(persistedAtMs);
+        expect(agentReadStartedAtMs).toBeGreaterThanOrEqual(abortedAtMs);
         expect(abortedAtMs - persistedAtMs).toBeLessThan(50);
       } finally {
         transactionSpy.mockRestore();
@@ -763,7 +875,12 @@ dbSuite("peer-ipc multi-process mesh and cross-process run control (embedded Pos
       );
 
       // Interrupt persists durable state first, then delivers action "interrupt" to Peer B.
-      const runControlA = createRunControlForPeer(peerA.peer);
+      let agentReadStartedAtMs = 0;
+      const runControlA = createRunControlForPeer(peerA.peer, {
+        onGetAgentStart: () => {
+          agentReadStartedAtMs = performance.now();
+        },
+      });
       // Mark legacy for clean local settlement without remote native session mock.
       await db.update(heartbeatRuns).set({ runtimeMode: "legacy", runtimeModeResolvedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
       const interrupted = await runControlA.interruptRunInternal(runId, "Board comment interrupt");

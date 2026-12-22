@@ -418,13 +418,17 @@ function resolvePeerIpcKeyMaterial(
  * Uses `PAPERCLIP_PEER_IPC_SECRET` when set; otherwise derives a domain-separated
  * HKDF-SHA256 subkey from `BETTER_AUTH_SECRET` (or `PAPERCLIP_AGENT_JWT_SECRET`).
  */
+function derivePeerIpcKey(material: PeerIpcKeyMaterial): Buffer {
+  return Buffer.from(hkdfSync("sha256", material.secret, HKDF_SALT, material.info, 32));
+}
+
 export function resolvePeerIpcKey(
   env: NodeJS.ProcessEnv = process.env,
   overrideSecret?: string | null,
 ): Buffer | null {
   const material = resolvePeerIpcKeyMaterial(env, overrideSecret);
   if (!material) return null;
-  return Buffer.from(hkdfSync("sha256", material.secret, HKDF_SALT, material.info, 32));
+  return derivePeerIpcKey(material);
 }
 
 function buildCanonicalSigningInput(input: {
@@ -647,7 +651,7 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
     if (cachedSigningKey?.cacheKey === material.cacheKey) {
       return cachedSigningKey.key;
     }
-    const key = Buffer.from(hkdfSync("sha256", material.secret, HKDF_SALT, material.info, 32));
+    const key = derivePeerIpcKey(material);
     cachedSigningKey = { cacheKey: material.cacheKey, key };
     return key;
   }
