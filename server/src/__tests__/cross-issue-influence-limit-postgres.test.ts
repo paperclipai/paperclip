@@ -144,11 +144,6 @@ describeEmbeddedPostgres("cross-issue influence limit PostgreSQL serialization",
       contextSnapshot: { issueId: randomUUID() },
     });
 
-    // The observation locks the run row, then its activity insert asks for a
-    // foreign-key share lock on the agent row. The competitor holds the agent
-    // row and then updates the run, so PostgreSQL aborts one side with 40P01.
-    // The competitor's longer deadlock_timeout makes the observation the
-    // deterministic loser, as in PAPERCLIP-BACKEND-C8.
     let agentLocked!: () => void, observationBlocked!: () => void;
     const agentLock = new Promise<void>((resolve) => { agentLocked = resolve; });
     const blocked = new Promise<void>((resolve) => { observationBlocked = resolve; });
@@ -180,8 +175,6 @@ describeEmbeddedPostgres("cross-issue influence limit PostgreSQL serialization",
         expect(waiting?.count).toBe(1);
       }, { timeout: 10_000, interval: 25 });
     } finally {
-      // Release the competitor even when the wait check fails, so no
-      // transaction keeps its row locks into later tests.
       observationBlocked();
       await Promise.allSettled([competitor, settled]);
     }

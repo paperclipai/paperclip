@@ -73,14 +73,6 @@ export function evaluateCrossIssueInfluenceLimit(input: {
  * observation is intentionally recorded before the route mutation: once the
  * rollout reaches enforcement, failures cannot be used to race or probe past
  * the fail-closed backstop.
- *
- * The activity insert takes foreign-key share locks on the company and agent
- * rows while this transaction holds the run row. A concurrent writer that holds
- * the agent or company row and then asks for the run row makes PostgreSQL abort
- * one side with a deadlock (40P01). When this function owns the transaction,
- * the rollback leaves no observation behind and the count is re-read, so the
- * whole observation runs again. A caller-owned transaction is aborted as a
- * whole, so only its owner can retry it.
  */
 export async function observeCrossIssueInfluence(
   db: Db,
