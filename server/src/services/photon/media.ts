@@ -102,7 +102,7 @@ export function detectPhotonRasterFormat(body: Buffer): PhotonRasterFormat | nul
 export async function validatePhotonImage(
   body: Buffer,
   contentType: string,
-): Promise<void> {
+): Promise<{ width: number; height: number } | void> {
   if (!contentType.startsWith("image/")) return;
   if (HEIF_CONTENT_TYPES.has(contentType)) return validateHeifDimensions(body);
   const declared = PHOTON_RASTER_FORMATS[contentType];
@@ -123,6 +123,7 @@ export async function validatePhotonImage(
     metadata.width * metadata.height * (metadata.pages ?? 1) > MAX_PIXELS
   )
     throw new Error("Decoded image exceeds the pixel limit");
+  return { width: metadata.width, height: metadata.height };
 }
 
 /** Isolate the native converter with a deadline and bounded input/output.
