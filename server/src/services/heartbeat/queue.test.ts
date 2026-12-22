@@ -1932,7 +1932,11 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user" }).where(eq(heartbeatRuns.id, run.id));
 
     const deps = callbacks(db);
-    deps.getAgent.mockImplementation(async (id) => [agent, otherAgent].find(candidate => candidate.id === id) ?? null);
+    deps.getAgent.mockImplementation(async (id) => {
+      const candidate = [agent, otherAgent].find(candidate => candidate.id === id);
+      if (!candidate) throw new Error(`Unexpected agent lookup: ${id}`);
+      return candidate;
+    });
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
     let slowAgentId: string | null = null;
