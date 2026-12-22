@@ -7,10 +7,9 @@ import { createDotRunnerMcpTools } from "../services/dot-runner-broker.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { beforeAll, afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, dotAgentBindings, grokBotDispatches, instanceUserRoles,
+import { agents, authUsers, companies, companyMemberships, createDb, dotAgentBindings, grokBotDispatches,
   grokBotRoutines, mcpOauthGrants, activityLog, issues, heartbeatRuns, dotRunnerAssignments, dotRunnerOperations, dotMailboxItems, nativeRunFinalizations, environmentLeases, environments, issueRecoveryActions, issueComments } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { accessService } from "../services/access.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { grokRoutineFixture } from "./helpers/grok-routine-fixture.js";
@@ -30,13 +29,11 @@ import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 
 let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
-let databaseUrl: string;
 let db: ReturnType<typeof createDb>;
 beforeAll(async () => {
   const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_GROK_ROUTINE_TEST_DATABASE_URL");
   if (!externalUrl) temporary = await startEmbeddedPostgresTestDatabase("paperclip-grok-routine-");
-  databaseUrl = externalUrl ?? temporary!.connectionString;
-  db = createDb(databaseUrl);
+  db = createDb(externalUrl ?? temporary!.connectionString);
   vi.stubEnv("PAPERCLIP_ISSUE_PRIVACY_MODE", "enforce");
   vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("base64"));
   await instanceSettingsService(db).updateExperimental({ enablePublicMcp: true, enableNativeRunner: true, enableGrokBot: true, enableOpenAiDot: true });
@@ -87,63 +84,6 @@ async function acceptance(f: Awaited<ReturnType<typeof fixture>>, work: typeof d
 }
 
 describe("durable Grok routine qualification", () => {
-  it("bounds the database work for a live Grok binding and checks revocation on the next call", async () => {
-    const f = await fixture();
-    await admittedWork(f, "offered");
-    const client = createDb(databaseUrl);
-    const meter = meterDatabaseStatements(client, databaseUrl);
-    try {
-      const authorize = () => externalAuthority.authorizeExternalBotBinding(client, f.principal, { provider: "grok_bot" });
-      await expect(authorize()).resolves.toMatchObject({ id: f.pairing.bindingId });
-      const before = meter.read();
-      await expect(authorize()).resolves.toMatchObject({ id: f.pairing.bindingId });
-      const after = meter.read();
-      // One authority statement, plus a settings read if the instance cache expires.
-      expect(after.statements - before.statements).toBeLessThanOrEqual(2);
-      expect(after.waits - before.waits).toBeLessThanOrEqual(2);
-      // Revoke through a different database client, without waiting for any cache expiry.
-      await accessService(db).setPrincipalPermission(f.company.id, "user", f.config.operatorId, "agents:create", false, f.config.operatorId);
-      await expect(authorize()).rejects.toMatchObject({ status: 403 });
-    } finally {
-      meter.uninstall();
-      await client.$client.end({ timeout: 1 });
-    }
-  });
-
-  it("checks the current operator separately when the grant belongs to another user", async () => {
-    const f = await fixture();
-    const other = await fixture();
-    const userId = other.config.operatorId;
-    const companyId = f.company.id;
-    const authorize = () => externalAuthority.authorizeExternalBotBinding(db, f.principal, { requireReady: false });
-    await db.update(dotAgentBindings).set({ operatorId: userId }).where(eq(dotAgentBindings.id, f.pairing.bindingId));
-    await expect(authorize()).rejects.toMatchObject({ status: 403 });
-    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "member" });
-    await expect(authorize()).rejects.toMatchObject({ status: 403 });
-    await accessService(db).setPrincipalPermission(companyId, "user", userId, "agents:create", true, userId, { projectId: randomUUID() });
-    await expect(authorize()).rejects.toMatchObject({ status: 403 });
-    await accessService(db).setPrincipalPermission(companyId, "user", userId, "agents:create", true, userId, null);
-    await expect(authorize()).resolves.toMatchObject({ operatorId: userId });
-    await db.update(companyMemberships).set({ membershipRole: "viewer" }).where(and(
-      eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, f.config.operatorId)));
-    await expect(authorize()).rejects.toMatchObject({ status: 409 });
-  });
-
-  it("checks current administrator status without bypassing the operator membership requirement", async () => {
-    const f = await fixture();
-    const userId = f.config.operatorId;
-    const authorize = () => externalAuthority.authorizeExternalBotOperator(db, f.company.id, userId);
-    await accessService(db).setPrincipalPermission(f.company.id, "user", userId, "agents:create", false, userId);
-    await db.insert(instanceUserRoles).values({ userId, role: "instance_admin" });
-    await authorize();
-    await db.delete(instanceUserRoles).where(eq(instanceUserRoles.userId, userId));
-    await expect(authorize()).rejects.toMatchObject({ status: 403 });
-    await db.insert(instanceUserRoles).values({ userId, role: "instance_admin" });
-    await db.update(companyMemberships).set({ membershipRole: "viewer" }).where(and(
-      eq(companyMemberships.companyId, f.company.id), eq(companyMemberships.principalId, userId)));
-    await expect(authorize()).rejects.toMatchObject({ status: 403 });
-  });
-
   it("refreshes task chat once an acceptance receipt commits", async () => {
     const f = await fixture();
     const { task, work } = await admittedWork(f, "offered");

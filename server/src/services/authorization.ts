@@ -1356,10 +1356,8 @@ export function issueReadPrivacySelection(actor: AuthorizationActor): IssueReadP
  * runner's run/task/agent binding), so decide() does not read them again.
  * Every row must be the current row for its id; decide() applies its usual
  * company, status, policy, privacy and membership rules to them unchanged.
- * Project privacy and anything not supplied are still read.
  */
 export type RetainedAuthorizationRows = {
-  /** Current rows from one active user membership and its left joins for one permission. */
   boardPermission?: {
     membership: Pick<typeof companyMemberships.$inferSelect, "companyId" | "principalType" | "principalId" | "status" | "membershipRole">;
     instanceAdmin: Pick<typeof instanceUserRoles.$inferSelect, "userId" | "role"> | null;

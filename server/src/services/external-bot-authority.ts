@@ -69,8 +69,6 @@ export async function authorizeExternalBotBinding(db: Db, principal: McpPrincipa
   if (principal.grant.purpose !== "agent" || !principal.grant.scopes.includes("paperclip:agent")) {
     throw new McpOAuthError("access_denied", "Use a dedicated external-agent connection.", 403);
   }
-  // Read a fresh snapshot on every call. Left joins keep binding readiness and
-  // provider errors distinct from missing grant, member or agent authority.
   const [row] = await db.select({
     binding: dotAgentBindings,
     grantUserId: mcpOauthGrants.userId,
