@@ -137,6 +137,12 @@ const GROK_SINGLE_TASK_COMMENT_INSTRUCTIONS =
   "When the only requested deliverable is one exact task comment and posting at completion satisfies the request, put only the requested comment text in the paperclip_finish summary. Paperclip publishes that text when the task completes. " +
   "Use report_progress for a separately requested earlier comment or live progress update. If a prior comment receipt is required as evidence, post the comment first and preserve the receipt. Follow all file, evidence, and approval requirements.";
 
+const GROK_POSTED_COMMENT_LOOKUP_INSTRUCTIONS =
+  "Use get_task_history for the current task. To read posted comments on another requested task, use its UUID from current authorized results. " +
+  'Through paperclip_grok_tool, call search_api once with {"query":"GET /api/issues/{id}/comments","limit":1}. ' +
+  'If permitted, use call_api with that operationId and pathParams.id set to the target task UUID. For only the latest comment, pass query {"order":"desc","limit":1}. ' +
+  "Read queued comments only when requested. If access is unavailable, report that to the user.";
+
 async function isDirectOperatorChatMessage(
   db: Db,
   binding: Pick<typeof bindings.$inferSelect, "companyId" | "agentId" | "operatorId">,
@@ -468,6 +474,9 @@ function createBroker(db: Db) {
       const fromBotConversation = grok
         ? isGrokProactiveRequest(run?.contextSnapshot, binding)
         : issue?.originId?.startsWith(dotIntakeOriginPrefix(binding)) === true;
+      const tools = assignment.projection.tools;
+      const canLookUpPostedComments = grok && fromBotConversation && Array.isArray(tools) &&
+        ["search_api", "call_api"].every(operationId => tools.some(tool => tool?.operationId === operationId));
       const directChatReply = !fromBotConversation && await isDirectOperatorChatMessage(db, binding, issue, run);
       const wake = run?.contextSnapshot?.paperclipWake as { externalChatProvider?: string; fallbackFetchNeeded?: boolean } | undefined;
       const tools = assignment.projection.tools;
@@ -490,7 +499,8 @@ function createBroker(db: Db) {
         completionInstructions: completionInstructions(toolPrefix),
         leaseInstructions: `Renew before expiry using ${toolPrefix}_renew and a stable requestId. Renewal is bounded to 24 hours from admission and cannot revive an expired or fenced run.`,
         ...(grok ? {
-          toolUsageInstructions: `${GROK_BOT_AGENT_TOOL_GUIDANCE}\n\n${GROK_TASK_CREATION_INSTRUCTIONS}`,
+          toolUsageInstructions: `${GROK_BOT_AGENT_TOOL_GUIDANCE}\n\n${GROK_TASK_CREATION_INSTRUCTIONS}` +
+            (canLookUpPostedComments ? `\n\n${GROK_POSTED_COMMENT_LOOKUP_INSTRUCTIONS}` : ""),
           taskLinkBaseUrl: new URL(`/${encodeURIComponent(principal.company.issuePrefix)}/issues/`, principal.grant.resource).href,
         } : {}),
         accounting: { usage: null, cost: null } };
