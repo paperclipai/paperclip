@@ -115,7 +115,9 @@ describe("ACPX launch environment", () => {
       expect(configuredEnvironmentProjection({ [key]: "/caller/override" })).not.toHaveProperty(key);
     }
   });
-  it.each([["MCP_TOOL_TIMEOUT", "120000"], ["PAPERCLIP_RUNNER_NETWORK_ACCESS", "enabled"], ["PAPERCLIP_RUNNER_NETWORK_ROOTS", "[\"/etc/hosts\"]"]])(
+  it.each([["MCP_TOOL_TIMEOUT", "120000"], ["PAPERCLIP_RUNNER_NETWORK_ACCESS", "enabled"], ["PAPERCLIP_RUNNER_NETWORK_ROOTS", "[\"/etc/hosts\"]"],
+    ["PAPERCLIP_RUNNER_EXTERNAL_SANDBOX", "1"], ["PAPERCLIP_GIT_METADATA_ROOTS", "[\"/repo/.git\"]"], ["PAPERCLIP_GITHUB_AUTH_MODE", "host"],
+    ["PAPERCLIP_GITHUB_HOST_HOME", "/home/agent"], ["GIT_CONFIG_GLOBAL", "/dev/null"], ["GIT_CONFIG_SYSTEM", "/dev/null"], ["SSH_AUTH_SOCK", "/run/agent.sock"]])(
     "retains an explicit Claude %s without inheriting an ambient or sibling setting", (key, value) => {
       vi.stubEnv(key, value);
       expect(createSanitizedAcpxSpawnInput(undefined, "claude").env).not.toHaveProperty(key);

@@ -321,10 +321,17 @@ impl AcpxSidecarTransport {
                     "PAPERCLIP_GITHUB_BRIDGE_TOKEN",
                 ]);
             }
-            // Core's network decision, which the Claude sandbox follows.
+            // Core's network, Git and external-sandbox decisions, which the Claude sandbox follows.
             keys.extend_from_slice(&[
                 "PAPERCLIP_RUNNER_NETWORK_ACCESS",
                 "PAPERCLIP_RUNNER_NETWORK_ROOTS",
+                "PAPERCLIP_RUNNER_EXTERNAL_SANDBOX",
+                "PAPERCLIP_GIT_METADATA_ROOTS",
+                "PAPERCLIP_GITHUB_AUTH_MODE",
+                "PAPERCLIP_GITHUB_HOST_HOME",
+                "GIT_CONFIG_GLOBAL",
+                "GIT_CONFIG_SYSTEM",
+                "SSH_AUTH_SOCK",
             ]);
             keys.extend_from_slice(&[
                 // Launcher/controller-owned helper paths; credentials stay behind the broker.
