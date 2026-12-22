@@ -175,7 +175,11 @@ import { createNativeProviderFailureObservation, nativeAttemptProviderFailure, n
 import { explainNativeTurnFailure } from "./native-run-failure-explanation.js";
 import { nativeStartupRetryExhaustedAction, nativeStartupRetryWait, planNativeStartupRetry } from "./native-startup-retry.js";
 import { nativeToolCatalogFallbackMode, openWithNativeToolCatalog, type NativeToolCatalogStartup } from "./native-tool-catalog-fallback.js";
-import { admitUnclaimedNativeBootstrapRetry, admitUnconnectedContinuationRetry } from "./native-bootstrap-retry.js";
+import {
+  admitUnconnectedContinuationRetry,
+  expectedBootstrapEnvironmentLeaseId,
+  resolveUnclaimedNativeBootstrapMigration,
+} from "./native-bootstrap-retry.js";
 import { attemptLaunchesFreshBootstrap, RUNNERD_CONTROL_PLANE_STATE_SCHEMAS, runnerdStateIsIncompleteBootstrap,
   runnerdStateHasNoProviderTurn, runnerdStateHasNoTurnCommand, runnerdStateIsOpenedSessionBeforeTurn,
   runnerdStateIsUnconnectedAuthority, runnerdStateIsUnconnectedBootstrap, unconnectedAuthorityRefusals,
@@ -7128,6 +7132,14 @@ export async function recoverPluginRunnerCheckpoint(input: {
   input.onCheckpointVerified?.();
 }
 
+function archiveNativeContinuityBreakRoot(root: string, extraEntries: readonly string[] = []): void {
+  const archivedAt = Date.now();
+  const archiveRoot = resolve(root, "continuity-breaks", `${archivedAt}-${randomUUID()}`);
+  mkdirSync(archiveRoot, { recursive: true, mode: 0o700 });
+  noteNativeRunnerEvidence(archivedAt);
+  moveNativeContinuityState(root, archiveRoot, extraEntries);
+}
+
 function moveNativeContinuityState(root: string, archiveRoot: string, extraEntries: readonly string[] = []): void {
   for (const name of [...NATIVE_CONTINUITY_STATE_ENTRIES, ...extraEntries]) {
     const source = resolve(root, name);
@@ -7532,13 +7544,8 @@ async function retireFinishedPerTurnRunnerdOwner(input: Parameters<typeof inspec
   if (!proof.finished) return { retired: false, refused: proof.refused };
   const changed = await proof.recheck();
   if (changed) return { retired: false, refused: changed };
-  const archivedAt = Date.now();
-  const archiveRoot = resolve(input.root, "continuity-breaks", `${archivedAt}-${randomUUID()}`);
-  mkdirSync(archiveRoot, { recursive: true, mode: 0o700 });
-  noteNativeRunnerEvidence(archivedAt);
-  moveNativeContinuityState(
+  archiveNativeContinuityBreakRoot(
     input.root,
-    archiveRoot,
     input.pluginCheckpointUnavailableConfirmed ? ["plugin-runner-state.json"] : [],
   );
   await input.onLog?.(
@@ -8040,15 +8047,29 @@ async function migrateRunnerdStateRoot(input: {
     if (!identity && !input.retainedWarmOwnerRunId
       && !input.restartRecovery && input.bootstrapRetryLeaseOwner
       && input.runnerExecutionTarget?.kind === "remote"
-      && await hasRetiredUnclaimedBootstrapBreak({
-        db: input.db,
-        root: scoped,
-        execution: input.execution,
-        preparedExecutionAdmission: input.preparedExecutionAdmission,
-        leaseOwner: input.bootstrapRetryLeaseOwner,
-        target: input.runnerExecutionTarget,
-      })) {
-      return;
+      && isRetiredSessionRootLayout(scoped)) {
+      for (const archiveDir of listContinuityBreakArchiveDirs(scoped)) {
+        const archivedIdentity = readRunnerdDurableIdentity(archiveDir);
+        if (!archivedIdentity || !durableIdentityMatchesSession(archivedIdentity, input.execution)
+          || !durableIdentityMatchesExecution(archivedIdentity, input.execution)) continue;
+        const retiredAdmitted = runnerdAuthorityLifecycle(archiveDir, archivedIdentity) === "absent"
+          && Boolean(await resolveUnclaimedNativeBootstrapMigration({
+            db: input.db,
+            execution: input.execution,
+            preparedExecutionAdmission: input.preparedExecutionAdmission,
+            leaseOwner: input.bootstrapRetryLeaseOwner,
+            localEnvironmentLeaseId: archivedIdentity.environmentLeaseId,
+            target: input.runnerExecutionTarget,
+            rootEntries: safeReaddirNames(archiveDir),
+            readLocalState: () => readBoundedNativeFile(
+              resolve(archiveDir, "control-plane", "control-plane-state.json"),
+              NATIVE_CONTROL_PLANE_STATE_MAX_BYTES,
+              "native_runner_checkpoint_invalid",
+            ).toString("utf8"),
+          }).catch(() => false));
+        if (retiredAdmitted) return;
+        break;
+      }
     }
     if (!identity && input.restartRecovery?.kind === "bootstrap_incomplete" &&
         !existsSync(resolve(scoped, "control-plane", "control-plane-state.json")) &&
@@ -8079,18 +8100,23 @@ async function migrateRunnerdStateRoot(input: {
       && !input.restartRecovery && !input.retainedWarmOwnerRunId && input.bootstrapRetryLeaseOwner
       && taskTarget?.kind === "remote"
       && runnerdAuthorityLifecycle(scoped, identity) === "absent") {
-      const bootstrapDisposition = await admitUnclaimedNativeBootstrapRetry({
+      const bootstrapDisposition = await resolveUnclaimedNativeBootstrapMigration({
         db: input.db,
         execution: input.execution,
         leaseOwner: input.bootstrapRetryLeaseOwner,
         preparedExecutionAdmission: input.preparedExecutionAdmission,
-        localStateContents: readUnclaimedBootstrapControlPlaneState(scoped),
         localEnvironmentLeaseId: identity.environmentLeaseId,
-        expectedEnvironmentLeaseId: expectedBootstrapEnvironmentLeaseId(input.execution, taskTarget),
+        target: taskTarget,
+        rootEntries: safeReaddirNames(scoped),
+        readLocalState: () => readBoundedNativeFile(
+          resolve(scoped, "control-plane", "control-plane-state.json"),
+          NATIVE_CONTROL_PLANE_STATE_MAX_BYTES,
+          "native_runner_checkpoint_invalid",
+        ).toString("utf8"),
       });
       if (bootstrapDisposition === "reuse") return;
-      if (bootstrapDisposition === "retire" && hasOnlyKnownRetirableBootstrapEntries(scoped)) {
-        retireUnclaimedBootstrapRoot(scoped);
+      if (bootstrapDisposition === "retire") {
+        archiveNativeContinuityBreakRoot(scoped);
         return;
       }
     }
@@ -9756,134 +9782,50 @@ function controllerProjectionInput(input: { db: Db; execution: NativeExecutionIn
   };
 }
 
+function safeReaddirNames(directory: string): string[] | null {
+  if (!isSafeNativeStateDirectory(directory)) return null;
+  try {
+    return readdirSync(directory);
+  } catch {
+    return null;
+  }
+}
+
+function isRetiredSessionRootLayout(root: string): boolean {
+  const rootEntries = safeReaddirNames(root);
+  return Boolean(
+    rootEntries &&
+    rootEntries.includes(NATIVE_CONTINUITY_ARCHIVE_ENTRY) &&
+    rootEntries.every(entry => NATIVE_SESSION_ROOT_RETIRED_ENTRIES.includes(entry)),
+  );
+}
+
+function listContinuityBreakArchiveDirs(root: string): string[] {
+  const archiveParent = resolve(root, "continuity-breaks");
+  const archiveEntries = safeReaddirNames(archiveParent);
+  if (!archiveEntries) return [];
+  return archiveEntries
+    .sort((left, right) => right.localeCompare(left))
+    .map(entry => resolve(archiveParent, entry))
+    .filter(archiveDir => isSafeNativeStateDirectory(archiveDir));
+}
+
 /**
  * Returns true only when `root` holds no active/held/unexpected entries and
  * contains a `continuity-breaks/<archive>` entry for a retired prior run of
  * this same native session.
  */
-function expectedBootstrapEnvironmentLeaseId(
-  execution: NativeExecutionInput,
-  target?: AdapterExecutionTarget | null,
-): string {
-  return target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask && target.leaseId
-    ? target.leaseId
-    : execution.binding.executionWorkspaceId;
-}
-
-function hasOnlyKnownRetirableBootstrapEntries(root: string): boolean {
-  if (!isSafeNativeStateDirectory(root)) return false;
-  try {
-    return readdirSync(root).every(
-      name => isKnownNativeSessionRootEntry(name) && name !== "authority-epochs" && name !== "failover-backups",
-    );
-  } catch {
-    return false;
-  }
-}
-
-function readUnclaimedBootstrapControlPlaneState(root: string): string {
-  return readBoundedNativeFile(
-    resolve(root, "control-plane", "control-plane-state.json"),
-    8 * 1024 * 1024,
-    "native_runner_checkpoint_invalid",
-  ).toString("utf8");
-}
-
-function retireUnclaimedBootstrapRoot(root: string): void {
-  const archivedAt = Date.now();
-  noteNativeRunnerEvidence(archivedAt);
-  const archiveRoot = resolve(root, "continuity-breaks", `${archivedAt}-${randomUUID()}`);
-  mkdirSync(archiveRoot, { recursive: true, mode: 0o700 });
-  moveNativeContinuityState(root, archiveRoot);
-}
-
-async function hasRetiredUnclaimedBootstrapBreak(input: {
-  db: Db;
-  root: string;
-  execution: NativeExecutionInput;
-  preparedExecutionAdmission?: NativePreparedExecutionAdmission;
-  leaseOwner: string;
-  target?: AdapterExecutionTarget | null;
-}): Promise<boolean> {
-  if (!isSafeNativeStateDirectory(input.root)) return false;
-  let rootEntries: string[];
-  try {
-    rootEntries = readdirSync(input.root);
-  } catch {
-    return false;
-  }
-  if (!rootEntries.includes(NATIVE_CONTINUITY_ARCHIVE_ENTRY)
-    || rootEntries.some(entry => !NATIVE_SESSION_ROOT_RETIRED_ENTRIES.includes(entry))) {
-    return false;
-  }
-  const archiveParent = resolve(input.root, "continuity-breaks");
-  if (!isSafeNativeStateDirectory(archiveParent)) return false;
-  let archiveEntries: string[];
-  try {
-    archiveEntries = readdirSync(archiveParent).sort((left, right) => right.localeCompare(left));
-  } catch {
-    return false;
-  }
-  for (const entry of archiveEntries) {
-    const archiveDir = resolve(archiveParent, entry);
-    if (!isSafeNativeStateDirectory(archiveDir)) continue;
-    const identity = readRunnerdDurableIdentity(archiveDir);
-    if (!identity || !durableIdentityMatchesSession(identity, input.execution)
-      || !durableIdentityMatchesExecution(identity, input.execution)) continue;
-    if (runnerdAuthorityLifecycle(archiveDir, identity) !== "absent"
-      || !hasOnlyKnownRetirableBootstrapEntries(archiveDir)) {
-      return false;
-    }
-    try {
-      const disposition = await admitUnclaimedNativeBootstrapRetry({
-        db: input.db,
-        execution: input.execution,
-        leaseOwner: input.leaseOwner,
-        preparedExecutionAdmission: input.preparedExecutionAdmission,
-        localStateContents: readUnclaimedBootstrapControlPlaneState(archiveDir),
-        localEnvironmentLeaseId: identity.environmentLeaseId,
-        expectedEnvironmentLeaseId: expectedBootstrapEnvironmentLeaseId(input.execution, input.target),
-      });
-      return Boolean(disposition);
-    } catch {
-      return false;
-    }
-  }
-  return false;
-}
-
 function hasRetiredSessionContinuityBreak(
   root: string,
   execution: NativeExecutionInput,
 ): boolean {
-  if (!isSafeNativeStateDirectory(root)) return false;
-  let rootEntries: string[];
-  try {
-    rootEntries = readdirSync(root);
-  } catch {
-    return false;
-  }
-  if (!rootEntries.includes(NATIVE_CONTINUITY_ARCHIVE_ENTRY) ||
-      rootEntries.some(entry => !NATIVE_SESSION_ROOT_RETIRED_ENTRIES.includes(entry))) {
-    return false;
-  }
-  return hasRetiredPriorRunArchive(root, execution);
+  return isRetiredSessionRootLayout(root) && hasRetiredPriorRunArchive(root, execution);
 }
 
 /** Returns archived prior identities in `continuity-breaks/` for this session, keyed by runId. */
 function retiredPriorArchiveIdentities(root: string, execution: NativeExecutionInput): Map<string, RunnerdDurableIdentity[]> {
   const byRunId = new Map<string, RunnerdDurableIdentity[]>();
-  const archiveRoot = resolve(root, "continuity-breaks");
-  if (!isSafeNativeStateDirectory(archiveRoot)) return byRunId;
-  let archiveEntries: string[];
-  try {
-    archiveEntries = readdirSync(archiveRoot);
-  } catch {
-    return byRunId;
-  }
-  for (const entry of archiveEntries) {
-    const archiveDir = resolve(archiveRoot, entry);
-    if (!isSafeNativeStateDirectory(archiveDir)) continue;
+  for (const archiveDir of listContinuityBreakArchiveDirs(root)) {
     const identity = readRunnerdDurableIdentity(archiveDir) ?? readRunnerdDurableIdentity(archiveDir, true);
     if (identity && durableIdentityMatchesSession(identity, execution) && identity.runId !== execution.binding.runId) {
       const list = byRunId.get(identity.runId);

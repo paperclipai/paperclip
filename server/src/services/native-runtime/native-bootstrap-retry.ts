@@ -15,6 +15,7 @@ import { PROCESS_IDENTITY_RECORDED } from "../native-process-start-events.js";
 import { nativeSha256 } from "./canonical.js";
 import { loadNativeUnclaimedBootstrapCheckpoint, nativeRunnerNeverAuthenticated } from "./native-runner-checkpoint.js";
 import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
+import { isKnownNativeSessionRootEntry } from "./native-session-root-entries.js";
 import { isUnusedNativeSessionBootstrap, nativeSessionProviderEvidence } from "./native-session-resume.js";
 import { readNativeSessionResumptionAgent } from "./native-session-resumption-admission.js";
 
@@ -37,12 +38,45 @@ export type UnclaimedBootstrapRetryDisposition = "reuse" | "retire";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/** Returns true only when `metadata` is a plain object with no plugin-task start, dispatch, or retention markers. */
+export function isUnclaimedRunnerTaskLeaseMetadata(metadata: unknown): boolean {
+  if (typeof metadata !== "object" || metadata === null || Array.isArray(metadata)) {
+    return false;
+  }
+  const record = metadata as Record<string, unknown>;
+  return (
+    record.runnerTaskIdentity == null &&
+    record.runnerTaskDispatched !== true &&
+    record.runnerTaskSessionRetained !== true &&
+    record.runnerTaskStartup == null &&
+    record.runnerTaskStartupCleanup == null &&
+    record.runnerTaskRetiring !== true
+  );
+}
+
+/** Resolves the environment lease id recorded in bootstrap identity for remote targets. */
+export function expectedBootstrapEnvironmentLeaseId(
+  execution: NativeExecutionInput,
+  target?: { kind?: string; transport?: string; runnerTask?: unknown; leaseId?: string | null } | null,
+): string {
+  return target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask && target.leaseId
+    ? target.leaseId
+    : execution.binding.executionWorkspaceId;
+}
+
+/** Pre-session unclaimed bootstrap roots never hold rotated authority epochs or failover backups. */
+export function hasOnlyRetirableUnclaimedBootstrapEntries(entries: readonly string[]): boolean {
+  return entries.every(
+    name => isKnownNativeSessionRootEntry(name) && name !== "authority-epochs" && name !== "failover-backups",
+  );
+}
+
 export async function admitUnclaimedNativeBootstrapRetry(input: NativeBootstrapAdmission & {
   db: Db;
   leaseOwner: string;
   localStateContents: string;
-  localEnvironmentLeaseId?: string;
-  expectedEnvironmentLeaseId?: string;
+  localEnvironmentLeaseId: string;
+  expectedEnvironmentLeaseId: string;
 }): Promise<UnclaimedBootstrapRetryDisposition | false> {
   const { binding } = input.execution;
   return input.db.transaction(async tx => {
@@ -72,8 +106,7 @@ export async function admitUnclaimedNativeBootstrapRetry(input: NativeBootstrapA
       || admitted.binding.issueId !== binding.issueId
       || admitted.binding.runId !== binding.runId
       || admitted.session.normalizedSessionId !== input.execution.session.normalizedSessionId) return false;
-    const localLeaseId = input.localEnvironmentLeaseId ?? admitted.binding.executionWorkspaceId;
-    const expectedLeaseId = input.expectedEnvironmentLeaseId ?? binding.executionWorkspaceId;
+    const localLeaseId = input.localEnvironmentLeaseId;
     if (typeof localLeaseId !== "string" || localLeaseId.length === 0) return false;
     if (UUID_PATTERN.test(localLeaseId)) {
       const [localLease] = await tx.select({
@@ -86,15 +119,9 @@ export async function admitUnclaimedNativeBootstrapRetry(input: NativeBootstrapA
         eq(environmentLeases.id, localLeaseId),
       )).limit(1);
       if (localLease) {
-        const leaseMetadata = typeof localLease.metadata === "object" && localLease.metadata !== null
-          && !Array.isArray(localLease.metadata)
-          ? (localLease.metadata as Record<string, unknown>)
-          : {};
         if (localLease.heartbeatRunId !== binding.runId
           || (localLease.issueId !== null && localLease.issueId !== binding.issueId)
-          || leaseMetadata.runnerTaskIdentity != null
-          || leaseMetadata.runnerTaskSessionRetained === true
-          || leaseMetadata.runnerTaskDispatched === true) {
+          || !isUnclaimedRunnerTaskLeaseMetadata(localLease.metadata)) {
           return false;
         }
       }
@@ -105,10 +132,34 @@ export async function admitUnclaimedNativeBootstrapRetry(input: NativeBootstrapA
     if (!canonical) return false;
     if (inspectUnclaimedBootstrapState(input.localStateContents, identity,
       { version: canonical.runnerVersion, digest: canonical.runnerDigest })?.fingerprint !== canonical.fingerprint) return false;
-    return nativeBootstrapExecutionMatches(admitted, input) && localLeaseId === expectedLeaseId
+    return nativeBootstrapExecutionMatches(admitted, input) && localLeaseId === input.expectedEnvironmentLeaseId
       ? "reuse"
       : "retire";
   });
+}
+
+/** Evaluates whether an active or previously retired unclaimed bootstrap root can be reused or retired. */
+export async function resolveUnclaimedNativeBootstrapMigration(input: NativeBootstrapAdmission & {
+  db: Db;
+  leaseOwner: string;
+  localEnvironmentLeaseId: string;
+  target?: { kind?: string; transport?: string; runnerTask?: unknown; leaseId?: string | null } | null;
+  rootEntries: readonly string[] | null;
+  readLocalState: () => string;
+}): Promise<UnclaimedBootstrapRetryDisposition | false> {
+  if (!input.rootEntries || !hasOnlyRetirableUnclaimedBootstrapEntries(input.rootEntries)) {
+    return false;
+  }
+  const disposition = await admitUnclaimedNativeBootstrapRetry({
+    db: input.db,
+    execution: input.execution,
+    preparedExecutionAdmission: input.preparedExecutionAdmission,
+    leaseOwner: input.leaseOwner,
+    localStateContents: input.readLocalState(),
+    localEnvironmentLeaseId: input.localEnvironmentLeaseId,
+    expectedEnvironmentLeaseId: expectedBootstrapEnvironmentLeaseId(input.execution, input.target),
+  });
+  return disposition;
 }
 
 /**

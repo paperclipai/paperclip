@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import {
   agents,
@@ -15,6 +16,7 @@ import {
   heartbeatRuns,
   issues,
   nativeRunFinalizations,
+  nativeRunnerCheckpoints,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { describeEmbeddedPostgres } from "../../__tests__/helpers/native-restart.js";
@@ -25,6 +27,7 @@ import {
   type NativeExecutionInput,
 } from "../../vendor/paperclip-runner/index.js";
 import { ensureNativeCompletionContract } from "./completion-contracts.js";
+import { expectedBootstrapEnvironmentLeaseId } from "./native-bootstrap-retry.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { migrateRunnerdStateRootForExecution, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
@@ -55,6 +58,12 @@ describeEmbeddedPostgres("unclaimed pre-session bootstrap_retry state migration"
   async function seedUnclaimedBootstrapRun(options: {
     target: "plugin_task" | "remote_sandbox";
     priorLeaseMetadata?: Record<string, unknown>;
+    priorLeaseOverrides?: {
+      heartbeatRunId?: string;
+      issueId?: string | null;
+      metadata?: unknown;
+    };
+    localEnvironmentLeaseId?: string;
     runOverrides?: {
       sessionCheckpoint?: Record<string, unknown> | null;
       processPid?: number | null;
@@ -92,7 +101,8 @@ describeEmbeddedPostgres("unclaimed pre-session bootstrap_retry state migration"
     const priorLeaseId = randomUUID();
     const nextLeaseId = randomUUID();
     const leaseOwner = options.coordinatorOverrides?.leaseOwner ?? `worker-${randomUUID()}`;
-    const localEnvironmentLeaseId = options.target === "plugin_task" ? priorLeaseId : executionWorkspaceId;
+    const localEnvironmentLeaseId = options.localEnvironmentLeaseId
+      ?? (options.target === "plugin_task" ? priorLeaseId : executionWorkspaceId);
 
     await db.insert(companies).values({
       id: companyId,
@@ -212,13 +222,42 @@ describeEmbeddedPostgres("unclaimed pre-session bootstrap_retry state migration"
     }
 
     if (options.target === "plugin_task") {
+      if (options.priorLeaseOverrides?.heartbeatRunId && options.priorLeaseOverrides.heartbeatRunId !== runId) {
+        await db.insert(heartbeatRuns).values({
+          id: options.priorLeaseOverrides.heartbeatRunId,
+          companyId,
+          agentId,
+          issueId,
+          nativeIssueId: issueId,
+          runtimeMode: "native",
+          status: "failed",
+        });
+      }
+      if (options.priorLeaseOverrides?.issueId) {
+        await db.insert(issues).values({
+          id: options.priorLeaseOverrides.issueId,
+          companyId,
+          title: "Foreign issue",
+          status: "in_progress",
+          assigneeAgentId: agentId,
+        });
+      }
+      const leaseMetadata = options.priorLeaseOverrides?.metadata !== undefined
+        ? options.priorLeaseOverrides.metadata
+        : {
+            driver: "plugin",
+            pluginId: "fixture",
+            driverKey: "tasks",
+            runnerTaskLease: true,
+            ...(options.priorLeaseMetadata ?? {}),
+          };
       await db.insert(environmentLeases).values([
         {
           id: priorLeaseId,
           companyId,
           environmentId,
-          issueId,
-          heartbeatRunId: runId,
+          issueId: options.priorLeaseOverrides?.issueId !== undefined ? options.priorLeaseOverrides.issueId : issueId,
+          heartbeatRunId: options.priorLeaseOverrides?.heartbeatRunId ?? runId,
           executionWorkspaceId,
           status: "failed",
           leasePolicy: "ephemeral",
@@ -226,13 +265,7 @@ describeEmbeddedPostgres("unclaimed pre-session bootstrap_retry state migration"
           providerLeaseId: `task-${priorLeaseId}`,
           releasedAt: new Date(),
           cleanupStatus: "success",
-          metadata: {
-            driver: "plugin",
-            pluginId: "fixture",
-            driverKey: "tasks",
-            runnerTaskLease: true,
-            ...(options.priorLeaseMetadata ?? {}),
-          },
+          metadata: leaseMetadata as Record<string, unknown>,
         },
         {
           id: nextLeaseId,
@@ -540,6 +573,10 @@ describeEmbeddedPostgres("unclaimed pre-session bootstrap_retry state migration"
     "runnerTaskIdentity",
     "runnerTaskDispatched",
     "runnerTaskSessionRetained",
+    "runnerTaskStartup",
+    "runnerTaskStartupCleanup",
+    "runnerTaskRetiring",
+    "malformedMetadata",
   ] as const)("fails closed when prior plugin_task lease carries %s", async (marker) => {
     const priorLeaseMetadata =
       marker === "runnerTaskIdentity"
@@ -553,10 +590,15 @@ describeEmbeddedPostgres("unclaimed pre-session bootstrap_retry state migration"
               itemId: "i1",
             },
           }
-        : { [marker]: true };
+        : marker === "runnerTaskStartup" || marker === "runnerTaskStartupCleanup"
+          ? { [marker]: { startedAt: new Date().toISOString() } }
+          : marker === "malformedMetadata"
+            ? undefined
+            : { [marker]: true };
     const f = await seedUnclaimedBootstrapRun({
       target: "plugin_task",
       priorLeaseMetadata,
+      ...(marker === "malformedMetadata" ? { priorLeaseOverrides: { metadata: ["unexpected-array"] } } : {}),
     });
 
     await expect(
@@ -570,6 +612,106 @@ describeEmbeddedPostgres("unclaimed pre-session bootstrap_retry state migration"
       }),
     ).rejects.toThrow(/predecessor_candidate_missing/);
     expect(existsSync(join(f.root, "control-plane/control-plane-state.json"))).toBe(true);
+  });
+
+  it.each([
+    "foreign_run",
+    "foreign_issue",
+  ] as const)("fails closed when prior plugin_task lease belongs to %s", async (mismatch) => {
+    const f = await seedUnclaimedBootstrapRun({
+      target: "plugin_task",
+      priorLeaseOverrides:
+        mismatch === "foreign_run"
+          ? { heartbeatRunId: randomUUID() }
+          : { issueId: randomUUID() },
+    });
+
+    await expect(
+      migrateRunnerdStateRootForExecution({
+        db,
+        execution: f.execution,
+        allowVerifiedBackup: true,
+        allowLocalRecovery: false,
+        bootstrapRetryLeaseOwner: f.leaseOwner,
+        runnerExecutionTarget: f.remoteTarget as never,
+      }),
+    ).rejects.toThrow(/predecessor_candidate_missing/);
+    expect(existsSync(join(f.root, "control-plane/control-plane-state.json"))).toBe(true);
+  });
+
+  it("handles non-UUID localEnvironmentLeaseId without a SQL syntax failure and allows fresh bootstrap after retirement", async () => {
+    const f = await seedUnclaimedBootstrapRun({
+      target: "remote_sandbox",
+      localEnvironmentLeaseId: "legacy-non-uuid-lease",
+    });
+
+    await expect(
+      migrateRunnerdStateRootForExecution({
+        db,
+        execution: f.execution,
+        allowVerifiedBackup: true,
+        allowLocalRecovery: false,
+        bootstrapRetryLeaseOwner: f.leaseOwner,
+        runnerExecutionTarget: f.remoteTarget as never,
+      }),
+    ).resolves.toMatchObject({ priorOwnerRetired: false });
+    expect(existsSync(join(f.root, "control-plane"))).toBe(false);
+    expect(existsSync(join(f.root, "continuity-breaks"))).toBe(true);
+
+    // Next attempt writes a fresh unclaimed bootstrap on the canonical workspace lease and reuses it cleanly.
+    const nextArtifact = { version: "0.3.0", digest: `sha256:${"a".repeat(64)}` };
+    const nextIdentity = { ...f.identity, environmentLeaseId: f.executionWorkspaceId };
+    const template = { provider: { provider: "codex", command: "fixture" }, authorizedTools: {} };
+    const nextCp = new DurablePrpControlPlane({
+      stateDirectory: join(f.root, "control-plane"),
+      identity: nextIdentity,
+      expectedRunnerVersion: nextArtifact.version,
+      expectedRunnerDigest: nextArtifact.digest,
+    });
+    nextCp.persistRunAttachTemplate(template);
+    nextCp.queueCommand("run.prepare", template);
+    nextCp.queueCommand("session.open", { reuse: "same_session" });
+    const nextBytes = JSON.stringify(nextCp.store.state);
+    await nextCp.stop();
+
+    const nextCheckpoint = captureLegacyDurablePrpCheckpoint(nextBytes, nextIdentity, nextArtifact);
+    await db.transaction(async (tx) => {
+      await tx.update(heartbeatRuns)
+        .set({ runnerProfileJson: { nativeExecutionInput: f.execution } })
+        .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, f.runId)));
+      await tx.delete(nativeRunnerCheckpoints).where(and(
+        eq(nativeRunnerCheckpoints.companyId, f.companyId),
+        eq(nativeRunnerCheckpoints.issueId, f.issueId),
+        eq(nativeRunnerCheckpoints.runId, f.runId),
+      ));
+      await insertMigratedNativeRunnerCheckpoint(
+        tx,
+        { companyId: f.companyId, issueId: f.issueId, runId: f.runId },
+        nextCheckpoint,
+      );
+    });
+    nextCheckpoint.restoreSessionDirectory(f.root);
+
+    await expect(
+      migrateRunnerdStateRootForExecution({
+        db,
+        execution: f.execution,
+        allowVerifiedBackup: true,
+        allowLocalRecovery: false,
+        bootstrapRetryLeaseOwner: f.leaseOwner,
+        runnerExecutionTarget: f.remoteTarget as never,
+      }),
+    ).resolves.toMatchObject({ priorOwnerRetired: false });
+    expect(existsSync(join(f.root, "control-plane/control-plane-state.json"))).toBe(true);
+  });
+
+  it("derives bootstrap environmentLeaseId from task lease for plugin_task and executionWorkspaceId otherwise", async () => {
+    const pluginRun = await seedUnclaimedBootstrapRun({ target: "plugin_task" });
+    expect(expectedBootstrapEnvironmentLeaseId(pluginRun.execution, pluginRun.remoteTarget as never)).toBe(pluginRun.nextLeaseId);
+
+    const sandboxRun = await seedUnclaimedBootstrapRun({ target: "remote_sandbox" });
+    expect(expectedBootstrapEnvironmentLeaseId(sandboxRun.execution, sandboxRun.remoteTarget as never)).toBe(sandboxRun.executionWorkspaceId);
+    expect(expectedBootstrapEnvironmentLeaseId(sandboxRun.execution, { kind: "local" })).toBe(sandboxRun.executionWorkspaceId);
   });
 
   it.each([
