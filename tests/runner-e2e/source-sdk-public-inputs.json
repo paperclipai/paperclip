@@ -690,7 +690,7 @@
     "packages/shared/src/types/adapter-skills.ts": "ac77f7e013e8fb8de6fcbe916b7f7923554de815",
     "packages/shared/src/types/agent-lifecycle.ts": "dcc5105d57856cc8ca34a122cf54117c950184ea",
     "packages/shared/src/types/agent.adapter-auth-session.test.ts": "d651511d78cb44b29940252df6138cd202e0ab45",
-    "packages/shared/src/types/agent.ts": "11f5dbdf5b4c16271b5d79e22b159f97be68e896",
+    "packages/shared/src/types/agent.ts": "a3a7c72bab0dafab9de24028501ae22e5956eed3",
     "packages/shared/src/types/app-definition.ts": "09be6d9056ce33048606841bfc6935e748632e61",
     "packages/shared/src/types/approval.ts": "4554d36f804cb74b825b29711ed4c622df07ff6d",
     "packages/shared/src/types/artifact.ts": "6d022d34a718196df5c109a6164e7a70ede287e8",
