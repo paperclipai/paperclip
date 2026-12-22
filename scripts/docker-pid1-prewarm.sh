@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Pre-warm the local Docker daemon with the most recent published master
-# image's layers while Buildx builds and pushes, so the post-push PID 1
-# orphan-reaping probe (`docker run --pull always`) only downloads and
-# extracts the small changed top layers.
+# Pre-warm and ensure the tiny `base` stage (~75 MB, with node + tini + gosu)
+# in the local Docker daemon so the post-push PID 1 orphan-reaping probe runs
+# in ~2-5s without pulling 4.12 GB of production image layers from GHCR.
 set -euo pipefail
 
 is_docker_pid() {
@@ -11,31 +10,58 @@ is_docker_pid() {
   kill -0 "$pid" 2>/dev/null || return 1
   local args
   args="$(ps -p "$pid" -o args= 2>/dev/null || true)"
-  printf '%s\n' "$args" | grep -Eq '(^|[[:space:]/])docker[[:space:]]+pull([[:space:]]|$)'
+  printf '%s\n' "$args" | grep -Eq '(^|[[:space:]/])docker(-buildx|[[:space:]]+(pull|buildx|build))([[:space:]]|$)'
+}
+
+resolve_probe_image() {
+  local explicit="${1:-}"
+  if [ -n "$explicit" ]; then
+    printf '%s\n' "$explicit"
+  elif [ -n "${PROBE_IMAGE:-}" ]; then
+    printf '%s\n' "$PROBE_IMAGE"
+  else
+    printf 'paperclip-pid1-probe:%s\n' "${PLATFORM//\//-}"
+  fi
+}
+
+resolve_cache_ref() {
+  if [ -n "${CACHE_REF:-}" ]; then
+    printf '%s\n' "$CACHE_REF"
+  elif [ -n "${IMAGE_NAME:-}" ] && [[ "${PLATFORM:-}" == linux/* ]]; then
+    printf '%s:buildcache-%s\n' "$IMAGE_NAME" "${PLATFORM#linux/}"
+  fi
 }
 
 case "${1:-}" in
   start)
-    : "${IMAGE_NAME:?IMAGE_NAME is required}"
     : "${PLATFORM:?PLATFORM is required}"
     : "${PID_FILE:?PID_FILE is required}"
     : "${LOG_FILE:?LOG_FILE is required}"
-    ref=""
-    for depth in 1 2 3 4 5 6 7 8 9 10; do
-      sha="$(git rev-parse --verify "HEAD~${depth}^{commit}" 2>/dev/null || true)"
-      [ -n "$sha" ] || break
-      if docker manifest inspect "$IMAGE_NAME:sha-$sha" >/dev/null 2>&1; then
-        ref="$IMAGE_NAME:sha-$sha"
-        break
-      fi
-    done
-    if [ -z "$ref" ]; then
-      echo "No recent published master image found in the last 10 commits; skipping base-layer pre-warm."
+    probe_image="$(resolve_probe_image)"
+    cache_ref="$(resolve_cache_ref || true)"
+    cache_args=()
+    if [ -n "$cache_ref" ]; then
+      cache_args=(--cache-from "type=registry,ref=${cache_ref}")
+    fi
+    echo "Pre-warming $PLATFORM PID 1 base probe image ($probe_image) in background"
+    nohup docker buildx build --quiet --platform "$PLATFORM" --target base "${cache_args[@]}" --load --tag "$probe_image" . >"$LOG_FILE" 2>&1 </dev/null &
+    echo "$!" > "$PID_FILE"
+    ;;
+  ensure)
+    : "${PLATFORM:?PLATFORM is required}"
+    probe_image="$(resolve_probe_image "${2:-}")"
+    existing_platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$probe_image" 2>/dev/null || true)"
+    if [ "$existing_platform" = "$PLATFORM" ]; then
+      echo "Using pre-warmed PID 1 base probe image $probe_image ($PLATFORM)"
       exit 0
     fi
-    echo "Pre-warming $PLATFORM base layers in background from $ref"
-    nohup docker pull --quiet --platform "$PLATFORM" "$ref" >"$LOG_FILE" 2>&1 </dev/null &
-    echo "$!" > "$PID_FILE"
+    cache_ref="${CACHE_REF:-}"
+    cache_args=()
+    if [ -n "$cache_ref" ]; then
+      cache_args=(--cache-from "type=registry,ref=${cache_ref}")
+    fi
+    echo "Building local PID 1 base probe image $probe_image ($PLATFORM)"
+    docker buildx build --quiet --platform "$PLATFORM" --target base "${cache_args[@]}" --load --tag "$probe_image" .
     ;;
   stop)
     : "${PID_FILE:?PID_FILE is required}"
@@ -61,7 +87,7 @@ case "${1:-}" in
     fi
     ;;
   *)
-    echo "Usage: $0 start | stop [wait_seconds]" >&2
+    echo "Usage: $0 start | ensure [probe_image] | stop [wait_seconds]" >&2
     exit 2
     ;;
 esac
