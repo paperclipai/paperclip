@@ -33,6 +33,7 @@ import {
 import { getStorageService } from "../../storage/index.js";
 import type { StorageService } from "../../storage/types.js";
 import { loadConfig } from "../../config.js";
+import { preparedStatement } from "../prepared-statements.js";
 import { HttpError } from "../../errors.js";
 import { voiceSessionStore, type VoiceTransaction } from "../voice/voice-session-store.js";
 import { issueService } from "../issues.js";
@@ -1037,16 +1038,7 @@ function prepareBatchedBoundRunAuth(tx: Db) {
 type BatchedBoundRunAuthQuery = ReturnType<typeof prepareBatchedBoundRunAuth>;
 type BatchedBoundRunAuthRow = Awaited<ReturnType<BatchedBoundRunAuthQuery["execute"]>>[number];
 
-const batchedBoundRunAuthTemplates = new WeakMap<Db, BatchedBoundRunAuthQuery>();
-
-function batchedBoundRunAuthTemplate(tx: Db): BatchedBoundRunAuthQuery {
-  let template = batchedBoundRunAuthTemplates.get(tx);
-  if (!template) {
-    template = prepareBatchedBoundRunAuth(tx);
-    batchedBoundRunAuthTemplates.set(tx, template);
-  }
-  return template;
-}
+const batchedBoundRunAuthTemplate = preparedStatement(prepareBatchedBoundRunAuth);
 
 function toBatchedAuthorizationEndpoint(
   companyId: string,
