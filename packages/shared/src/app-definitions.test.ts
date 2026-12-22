@@ -378,8 +378,14 @@ describe("AppDefinition catalog", () => {
   it("separates GitHub tools from the review bot without changing the provider identity", () => {
     const github = getConnectableAppDefinition("github")!;
     const bot = getConnectableAppDefinition("github-code-review-bot")!;
-    expect(github.methods.map((method) => method.key)).toEqual(["managed", "mcp-key"]);
+    expect(github.methods.map((method) => method.key)).toEqual(["managed", "mcp-key", "github-app"]);
     expect(github.methods.every((method) => method.purpose === "tool")).toBe(true);
+    expect(github.methods.find((method) => method.key === "github-app")).toMatchObject({
+      transport: "mcp_remote",
+      auth: "api_key",
+      credentialMinter: "github_app",
+      grantKinds: ["agent", "organization"],
+    });
     expect(bot.name).toBe("GitHub Code Review Bot");
     expect(bot.methods).toHaveLength(1);
     expect(bot.methods[0]).toMatchObject({ provider: "github", purpose: "channel", transport: "chat_sdk" });
@@ -1643,6 +1649,7 @@ describe("AppDefinition catalog", () => {
       "convex:rest-api-key:deployment",
       "descope:rest-api-key:projectId",
       "fibery:rest-api-key:workspace",
+      "github:github-app:appId",
       "grafana:rest-api-key:stack",
       "harvest:rest-api-key:accountId",
       "honcho:mcp-api-key:workspaceId",
@@ -6763,4 +6770,11 @@ it("includes Supermetrics as a hosted MCP OAuth DCR and API key connector", () =
   expect(app!.reviewedTools?.read).toHaveLength(18);
   expect(app!.reviewedTools?.write).toHaveLength(12);
   expect(app!.agentInstructions?.id).toBe("supermetrics-default-v1");
+});
+
+it("assigns at least one discovery category to every store-visible app definition", () => {
+  const uncategorized = APP_STORE_DEFINITIONS
+    .filter((app) => !Array.isArray(app.categories) || app.categories.length === 0)
+    .map((app) => app.slug);
+  expect(uncategorized).toEqual([]);
 });

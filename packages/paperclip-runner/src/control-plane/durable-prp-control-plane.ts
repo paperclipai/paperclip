@@ -1086,7 +1086,10 @@ function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Parti
 function isUnauthenticatedContinuationState(state: StoredCoreState, expected: Partial<DurableRecoveryIdentity>): boolean {
   return isUnauthenticatedControlPlaneBase(state, expected)
     && (state.commands.length === 0
-      || (state.commands.length === 1 && state.commands[0]?.type === "run.attach"));
+      || (state.commands.length === 1 && state.commands[0]?.type === "run.attach")
+      || (state.commands.length === 2
+        && state.commands[0]?.type === "run.prepare"
+        && state.commands[1]?.type === "session.open"));
 }
 
 export function inspectUnauthenticatedBootstrapCheckpoint(

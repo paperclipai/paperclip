@@ -2011,6 +2011,7 @@ export function heartbeatService(
     traceStore,
     processRunCancellationSettlements,
     failedProcessRunCancellations,
+    pluginWorkerManager,
   });
 
   async function executeRun(
@@ -4235,7 +4236,7 @@ export function heartbeatService(
         const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent, onAdapterEventBatch } =
           settledRunStartOutput!;
         if (!runtimeSelection.selected) return;
-        const { nativeExecution, nativeRunnerInstanceId, getNativeFreshSessionHandoff } = runtimeSelection;
+        const { nativeExecution, nativeRunnerInstanceId, brandNewNativeSession, getNativeFreshSessionHandoff } = runtimeSelection;
         if (
           nativeExecution &&
           usesLiveApps(nativeExecution) &&
@@ -4260,6 +4261,7 @@ export function heartbeatService(
             nativeRuntimeResolution,
             nativeExecution,
             nativeRunnerInstanceId,
+            brandNewNativeSession,
             adapter,
             runtimeForAdapter,
             getNativeFreshSessionHandoff,
@@ -4409,7 +4411,11 @@ export function heartbeatService(
           configFreshnessResultMetadata, runLedgerScope, currentUserRedactionOptions,
           providerTraceCapture: providerTraceCapture !== null,
           onProviderTraceFinalized: () => { providerTraceFinalized = true; },
-          issueContext, onLog,
+          issueContext,
+          resolvedAiConnectionId:
+            managedAiRuntime?.attribution?.connectionId ??
+            (aiBinding && "connectionId" in aiBinding ? aiBinding.connectionId : undefined),
+          onLog,
         }));
       } catch (err) {
         await persistUsageCaptureFailure?.();

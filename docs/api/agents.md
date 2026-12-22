@@ -164,6 +164,20 @@ other harness uses one turn at a time, whatever lifecycle the agent has saved.
 - The field is absent when the environment does not run Paperclip Runner tasks
   through a plugin. The agent's saved lifecycle then applies as usual.
 
+### OpenAI Dot workspace access
+
+OpenAI Dot (`adapterType: "paperclip_runner"`, `adapterConfig.provider: "openai_dot"`)
+supports `adapterConfig.dotWorkspaceAccess: true` only on local non-sandbox
+environments. Create, hire, update, and configuration rollback check
+`dotWorkspaceAccess` against the agent's target environment (the agent's
+`defaultEnvironmentId`, or the instance default when it has none, as well as
+managed-only and Kubernetes execution policies):
+
+- Enabling `dotWorkspaceAccess: true` on a managed-only instance, a
+  Kubernetes-forced instance, or a non-local environment (`sandbox`, `ssh`,
+  or `plugin`) fails with `422` and `details.code` set to `dot_workspace`.
+- Local non-sandbox Dot agents keep `dotWorkspaceAccess: true` support.
+
 ## Pause Agent
 
 ```

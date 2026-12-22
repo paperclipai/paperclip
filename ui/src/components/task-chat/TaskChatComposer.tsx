@@ -168,6 +168,7 @@ interface TaskChatComposerProps {
   onImageUpload?: (file: File) => Promise<string>;
   /** Mentionable entities for the editor's @-autocomplete. */
   mentions?: MentionOption[];
+  currentIssueId?: string | null;
   enableReassign?: boolean;
   conversationMode?: boolean;
   reassignOptions?: InlineEntityOption[];
@@ -412,6 +413,7 @@ export function TaskChatComposer({
   placeholder,
   onAttachImage,
   onImageUpload,
+  currentIssueId,
   mentions,
   enableReassign = false,
   conversationMode = false,
@@ -1670,6 +1672,8 @@ export function TaskChatComposer({
               }
               readOnly={disabled || !!uncertainSubmission || Boolean(creation && (submitting || creation.readOnly))}
               mentions={mentions}
+              taskMentionCompanyId={companyId}
+              currentIssueId={currentIssueId}
               actionCommands={editorActionCommands}
               onSubmit={() => void submit()}
               submitKey={submitKey}

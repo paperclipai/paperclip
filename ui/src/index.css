@@ -242,6 +242,7 @@
   --native-select-caret-stroke: 1.5px;
   --native-select-end-padding: calc(var(--spacing) * 9);
   --composer-effort-track-height: calc(var(--spacing) * 3);
+  --composer-mention-surface: color-mix(in srgb, var(--muted-highlight) 75%, var(--composer-surface, var(--background)));
   --composer-effort-thumb-size: calc(var(--spacing) * 7);
   --composer-effort-hover-scale: 1.08;
   --composer-effort-press-scale: 1.16;
@@ -593,6 +594,7 @@
   --profile-popover-header-height: 76px;
   --profile-popover-row-height: 38px;
   --profile-popover-row-gap: 9px;
+  --profile-popover-close-delay: 250ms;
   --profile-popover-label-line-height: 18px;
   --profile-popover-meta-line-height: 15px;
   --shadow-profile-popover: 0 18px 45px oklch(0 0 0 / 18%);
@@ -791,6 +793,7 @@
 
 .dark {
   --background: oklch(0.205 0 0);
+  --composer-mention-surface: color-mix(in srgb, var(--foreground) 10%, var(--composer-surface, var(--background)));
   --foreground: oklch(0.985 0 0);
   --artifact-shadow-sheet: drop-shadow(0 3.406px 10px rgba(26, 26, 26, 0.18));
   --artifact-shadow-print: 0 3.406px 20px rgba(26, 26, 26, 0.18);
@@ -2727,6 +2730,11 @@ html[data-fixed-task-viewport] #root {
   user-select: none;
 }
 
+.paperclip-mdxeditor-content a.paperclip-mention-chip:has(> [data-mention-display]) {
+  background-color: var(--composer-mention-surface);
+  border-color: color-mix(in srgb, var(--foreground) 3%, var(--composer-mention-surface));
+}
+
 /* Strip the MDXEditor's default inline-code styling from the text inside chips
    (the link label otherwise picks up a monospace font + gray tint). */
 .paperclip-mdxeditor-content a.paperclip-mention-chip code,
@@ -2741,6 +2749,13 @@ html[data-fixed-task-viewport] #root {
 a.paperclip-mention-chip::before {
   content: "";
   flex: none;
+}
+
+/* Keep the editor's Markdown label intact under the visible chip. */
+.paperclip-mdxeditor-content [data-mention-display]:empty,
+.paperclip-mdxeditor-content a.paperclip-mention-chip:has(> [data-mention-display]:not(:empty)) > :not([data-mention-display]),
+.paperclip-mdxeditor-content a.paperclip-mention-chip:is([data-mention-kind="issue"], [data-mention-kind="user"])::before {
+  display: none;
 }
 
 .paperclip-mdxeditor-content a.paperclip-mention-chip[data-mention-kind="project"]::before,

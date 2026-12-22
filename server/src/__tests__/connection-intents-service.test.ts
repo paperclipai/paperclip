@@ -521,6 +521,12 @@ describeEmbeddedPostgres("connectionIntentService", () => {
             auth: "api_key",
             purpose: "tool",
           }),
+          expect.objectContaining({
+            key: "github-app",
+            label: "GitHub App (Bot identity)",
+            auth: "api_key",
+            purpose: "tool",
+          }),
         ],
       }),
     );
@@ -550,6 +556,11 @@ describeEmbeddedPostgres("connectionIntentService", () => {
       expect.objectContaining({
         key: "mcp-key",
         label: "Personal access token (advanced)",
+        auth: "api_key",
+      }),
+      expect.objectContaining({
+        key: "github-app",
+        label: "GitHub App (Bot identity)",
         auth: "api_key",
       }),
     ]);

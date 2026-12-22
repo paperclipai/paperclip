@@ -28,6 +28,36 @@ databaseSuite("environment task lease authority", () => {
   });
   afterAll(async () => { await stopDb?.(); });
 
+  it("reads an external checkpoint only from the active, dispatched task and exact Runner", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), environmentId = randomUUID(), pluginId = randomUUID(), runId = randomUUID(), leaseId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "External checkpoint", issuePrefix: `E${companyId.slice(0, 7).toUpperCase()}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Dot", adapterType: "paperclip_runner", adapterConfig: { provider: "openai_dot" } });
+    await db.insert(plugins).values({ id: pluginId, pluginKey: pluginId, packageName: "fixture", version: "1", status: "ready",
+      manifestJson: { capabilities: ["environment.drivers.register"], environmentDrivers: [{ driverKey: "tasks", supportsTasks: true }] } as never });
+    await db.insert(environments).values({ id: environmentId, name: `External controller ${environmentId}`, driver: "plugin",
+      config: { pluginKey: pluginId, driverKey: "tasks", driverConfig: {} } });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "manual", status: "running" });
+    const runnerTaskIdentity = { runnerId: "runner", leaseId, runId, sessionId: "session", turnId: "turn", itemId: "item" };
+    const metadata = { driver: "plugin", pluginId, pluginKey: pluginId, driverKey: "tasks",
+      runnerTaskLease: true, runnerTaskDispatched: true, runnerTaskIdentity };
+    await db.insert(environmentLeases).values({ id: leaseId, companyId, environmentId, heartbeatRunId: runId,
+      provider: "plugin:fixture:tasks", providerLeaseId: "external-task", status: "active", leasePolicy: "ephemeral", metadata });
+    const call = vi.fn().mockResolvedValue({ kind: "state", taskId: "external-task", state: { runId } });
+    const workers = { getWorker: () => ({ supportedMethods: ["environmentTask"] }), call } as unknown as PluginWorkerManager;
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: workers });
+    const identity = { runnerInstanceId: "runner", environmentLeaseId: leaseId, runId, normalizedSessionId: "session", turnId: "turn", itemId: "item" };
+    const read = (id = identity, expectedTaskId = "external-task") => runtime.task({
+      companyId, leaseId, expectedTaskId, operation: { kind: "read_external_provider_state", identity: id },
+    });
+    await expect(read({ ...identity, turnId: "someone-elses-turn" })).rejects.toThrow("identity mismatch");
+    await expect(read(identity, "replaced-task")).rejects.toThrow("physical task changed");
+    expect(call).not.toHaveBeenCalled();
+    await expect(read()).resolves.toEqual({ kind: "state", taskId: "external-task", state: { runId } });
+    await db.update(environmentLeases).set({ metadata: { ...metadata, runnerTaskExecutionStopped: true } }).where(eq(environmentLeases.id, leaseId));
+    await expect(read()).rejects.toThrow("state identity mismatch");
+    expect(call).toHaveBeenCalledTimes(1);
+  });
+
   it.each(["dispatch", "writeback"])("fences stale owner %s through maintained physical task replacement", async mode => {
     const companyId = randomUUID(), agentId = randomUUID(), environmentId = randomUUID(), pluginId = randomUUID(), runId = randomUUID(), leaseId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Warm candidate", issuePrefix: `T${companyId.slice(0, 7).replace(/-/g, "").toUpperCase()}` });
