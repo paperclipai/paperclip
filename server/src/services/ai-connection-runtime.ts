@@ -45,6 +45,32 @@ export function isAiConnectionIncompatible(error: unknown): error is HttpError {
     (error.details as { code?: unknown } | undefined)?.code === "ai_connection_incompatible";
 }
 
+export interface ManagedAiRuntimeCleanupOptions {
+  /** Keep a plugin-managed AI gateway lease active when handing off a live run across controller restart. */
+  preservePluginLease?: boolean;
+}
+
+/**
+ * Decide whether heartbeat teardown should skip revoking a plugin-managed AI
+ * runtime lease. Only preserve the lease when a live native runner may still be
+ * using it after this controller hands off or detaches before a terminal status.
+ */
+export function shouldPreserveLivePluginAiLease(input: {
+  nativeDispatchMayHaveStarted: boolean;
+  nativeSessionResumeScheduled: boolean;
+  nativeOwnershipHeld: boolean;
+  shutdownHandedOff: boolean;
+  latestRunTerminal: boolean;
+}): boolean {
+  if (!input.nativeDispatchMayHaveStarted) return false;
+  if (input.latestRunTerminal) return false;
+  return (
+    input.nativeSessionResumeScheduled ||
+    input.nativeOwnershipHeld ||
+    input.shutdownHandedOff
+  );
+}
+
 export { ManagedProjectAuthCheckUnavailableError } from "./managed-project-auth-check-unavailable-error.js";
 
 function projectAuthConflict(files: string[]) {
@@ -584,21 +610,31 @@ export async function prepareManagedAiRuntime(
     const identity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${generation}`;
     const sessionIdentity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${noAuth ? "no-auth" : isPluginManaged ? `plugin-ai:${routing!.pluginKey}:${selection.connection.id}` : `${credentialRef!.secretId}:${freshness!.epoch}`}`;
     let homeRemoved = false;
+    let pluginLeaseReleased = false;
     let ownsGoogleRecovery = false;
     let removalOnly = false;
     let deferredWriteback: { cause: unknown } | undefined;
-    const removeHome = async () => {
-      await releasePluginAi?.();
-      if (home) await rm(home, { recursive: true, force: true });
-      homeRemoved = true;
-      releaseCredentialHome?.();
+    const removeHome = async (options?: ManagedAiRuntimeCleanupOptions) => {
+      if (!options?.preservePluginLease && !pluginLeaseReleased) {
+        await releasePluginAi?.();
+        pluginLeaseReleased = true;
+      }
+      if (!homeRemoved) {
+        if (home) await rm(home, { recursive: true, force: true });
+        homeRemoved = true;
+        releaseCredentialHome?.();
+      }
     };
     let cleanupRunning: Promise<void> | undefined;
-    const cleanupRuntime = (): Promise<void> => cleanupRunning ??= (async () => {
-      if (homeRemoved) return;
-      const cleanup = async () => {
-        if (removalOnly) {
-          await removeHome();
+    const cleanupRuntime = async (options?: ManagedAiRuntimeCleanupOptions): Promise<void> => {
+      while (cleanupRunning) {
+        await cleanupRunning;
+      }
+      if (homeRemoved && (options?.preservePluginLease || pluginLeaseReleased || !releasePluginAi)) return;
+      cleanupRunning = (async () => {
+        const cleanup = async () => {
+        if (removalOnly || homeRemoved) {
+          await removeHome(options);
           return;
         }
         let googleRecovery: ReturnType<typeof quotaCredentialRecovery> | undefined;
@@ -732,7 +768,7 @@ export async function prepareManagedAiRuntime(
           // A committed save, intentional generation discard, or encrypted
           // recovery handoff must own the refresh before deleting its home.
           removalOnly = true;
-          await removeHome();
+          await removeHome(options);
         } catch (error) {
           if (!durableGoogleRefresh && !removalOnly) throw error;
           // Once native retirement and encrypted fsync transfer ownership, the
@@ -741,7 +777,7 @@ export async function prepareManagedAiRuntime(
             removalOnly = true;
             deferredWriteback = { cause: error };
           }
-          await removeHome();
+          await removeHome(options);
           if (deferredWriteback) throw new RetiredCredentialRecoveryError(deferredWriteback.cause);
         }
       };
@@ -753,7 +789,9 @@ export async function prepareManagedAiRuntime(
         if (retainedCleanupScope && !homeRemoved) retainAiCredentialCleanup({ scope: retainedCleanupScope, home: providerHome, cleanup: cleanupRuntime });
         throw error;
       }
-    })().finally(() => { cleanupRunning = undefined; });
+      })().finally(() => { cleanupRunning = undefined; });
+      return cleanupRunning;
+    };
     return {
       sessionIdentity,
       ...(retainedCleanupScope ? { retainedCleanupScope } : {}),

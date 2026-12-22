@@ -347,6 +347,7 @@ import { awaitFailedChatRetrySourceStop } from "./chat-channels/failed-chat-retr
 import {
   prepareManagedAiRuntime,
   assertManagedAiProjectAuth,
+  shouldPreserveLivePluginAiLease,
 } from "./ai-connection-runtime.js";
 import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, type AiConnectionRouterSelection } from "@paperclipai/shared";
 import { aiConnectionRouterService, AiConnectionPoolExhausted, applyAiConnectionRouterTaskSettings } from "./ai-connection-router.js";
@@ -4745,11 +4746,25 @@ export function heartbeatService(
       let legacyCleanupSettled = false;
       let failedProcessCancellationSeen = failedProcessRunCancellations.has(run.id);
       await instructionWorkingCopy?.nativeInstructionReservation?.release().catch(error => logger.warn({ runId: run.id, err: error }, "Managed warm session preparation cleanup failed"));
-      if (managedAiRuntime) await managedAiRuntime.cleanup().catch(() => logger.warn({ runId: run.id }, "AI connection refresh or cleanup failed"));
-      if (cloudTrialRuntimeCleanup) await cloudTrialRuntimeCleanup().catch(() => logger.warn({ runId: run.id }, "Cloud trial inference proxy cleanup failed"));
-      await earlyWarmFingerprintPrefetch?.drain();
       let latestRun = await getRun(run.id).catch(() => null);
       if (preparationHandedOff() && (!latestRun || latestRun.status === "running")) nativeSessionResumeScheduled = true;
+      nativeOwnershipHeld =
+        nativeOwnershipHeld ||
+        Boolean(latestRun && isNativeRunnerOwnershipHeld(latestRun));
+      const preserveLivePluginAiLease = shouldPreserveLivePluginAiLease({
+        nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
+        nativeSessionResumeScheduled,
+        nativeOwnershipHeld,
+        shutdownHandedOff: shutdownHandedOff(),
+        latestRunTerminal: Boolean(latestRun && isHeartbeatRunTerminalStatus(latestRun.status)),
+      });
+      if (managedAiRuntime) {
+        await managedAiRuntime
+          .cleanup(preserveLivePluginAiLease ? { preservePluginLease: true } : undefined)
+          .catch(() => logger.warn({ runId: run.id }, "AI connection refresh or cleanup failed"));
+      }
+      if (cloudTrialRuntimeCleanup) await cloudTrialRuntimeCleanup().catch(() => logger.warn({ runId: run.id }, "Cloud trial inference proxy cleanup failed"));
+      await earlyWarmFingerprintPrefetch?.drain();
       try {
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) {
           await writeExecutionControl(db, DELIVERY_QUEUES.executionFinalization, tx => tx
@@ -4757,9 +4772,6 @@ export function heartbeatService(
             .set({ executionControlDeadlineAt: null })
             .where(eq(heartbeatRuns.id, run.id)), { companyId: run.companyId, runId: run.id });
         }
-        nativeOwnershipHeld =
-          nativeOwnershipHeld ||
-          Boolean(latestRun && isNativeRunnerOwnershipHeld(latestRun));
         // Trace capture is debug-only and must settle independently of every
         // provider outcome. Adapter/setup failures used to skip the success-path
         // finalizer, leaving metadata permanently stuck at `capturing` even when
