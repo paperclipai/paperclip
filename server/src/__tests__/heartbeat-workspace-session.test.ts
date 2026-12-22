@@ -49,7 +49,7 @@ import {
   buildAnchorFallbackWorkspaceNotes,
   type ResolvedWorkspaceForRun,
 } from "../services/heartbeat.ts";
-import { stripHostWorkspaceProvision } from "../services/heartbeat/workspaces.js";
+import { resolveHostExecutionWorkspaceConfig, stripHostWorkspaceProvision } from "../services/heartbeat/workspaces.js";
 import type { TrustPresetResolution } from "../services/trust-preset-resolver.ts";
 
 const execFile = promisify(execFileCallback);
@@ -978,6 +978,74 @@ describe("assertGitWorktreeBaseWorkspaceReady", () => {
         repoRef: null,
       },
     })).resolves.toBeUndefined();
+  });
+
+  it("keeps a saved project_primary strategy on a reused workspace", () => {
+    const config = resolveHostExecutionWorkspaceConfig({
+      controllerOnly: false,
+      fresh: false,
+      useIsolatedTaskDirectory: false,
+      remoteAuthority: false,
+      mergedConfig: {},
+      reusableExistingExecutionWorkspace: {
+        strategyType: "project_primary",
+        metadata: { workspaceRealization: { mode: "clone", provider: "local" } },
+      },
+    });
+    expect(config.workspaceStrategy).toEqual({ type: "project_primary" });
+  });
+
+  it("keeps project_primary for a reused workspace realized as copy", async () => {
+    const nonGitCopyCwd = await fs.mkdtemp(path.join(os.tmpdir(), "pc-copy-ws-"));
+    try {
+      const config = resolveHostExecutionWorkspaceConfig({
+        controllerOnly: false,
+        fresh: false,
+        useIsolatedTaskDirectory: false,
+        remoteAuthority: false,
+        mergedConfig: {},
+        reusableExistingExecutionWorkspace: {
+          strategyType: null,
+          metadata: { workspaceRealization: { mode: "copy", provider: "local" } },
+        },
+      });
+      expect(config.workspaceStrategy).toEqual({ type: "project_primary" });
+      await expect(assertGitWorktreeBaseWorkspaceReady({
+        requestedExecutionWorkspaceMode: "isolated_workspace",
+        config,
+        issue: {
+          id: "issue-arc-52",
+          identifier: "ARC-52",
+          projectId: "proj-1",
+          projectWorkspaceId: "ws-1",
+          executionWorkspaceId: "exec-ws-1",
+          executionWorkspacePreference: "reuse_existing",
+        },
+        base: {
+          baseCwd: nonGitCopyCwd,
+          source: "project_primary",
+          projectId: "proj-1",
+          workspaceId: "ws-1",
+          repoUrl: null,
+          repoRef: null,
+        },
+      })).resolves.toBeUndefined();
+
+      const explicitGitConfig = resolveHostExecutionWorkspaceConfig({
+        controllerOnly: false,
+        fresh: false,
+        useIsolatedTaskDirectory: false,
+        remoteAuthority: false,
+        mergedConfig: { workspaceStrategy: { type: "git_worktree" } },
+        reusableExistingExecutionWorkspace: {
+          strategyType: "project_primary",
+          metadata: { workspaceRealization: { mode: "copy", provider: "local" } },
+        },
+      });
+      expect(explicitGitConfig.workspaceStrategy).toEqual({ type: "git_worktree" });
+    } finally {
+      await fs.rm(nonGitCopyCwd, { recursive: true, force: true });
+    }
   });
 });
 
