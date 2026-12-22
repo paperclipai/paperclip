@@ -647,9 +647,9 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
    * The credential a dynamic plugin connector may need to list its tools: the
    * connection's default grant, resolved for this one call only.
    */
-  async function pluginListingCredential(connection: typeof toolConnections.$inferSelect, actor?: ActorInfo) {
+  async function pluginListingCredential(connection: typeof toolConnections.$inferSelect, actor?: ActorInfo, credentialHeaders?: Record<string, string>) {
     if (connection.authKind === "oauth") {
-      const bearer = /^Bearer (.+)$/.exec((await resolveCredentialHeaders(connection, actor)).Authorization ?? "");
+      const bearer = /^Bearer (.+)$/.exec((credentialHeaders ?? await resolveCredentialHeaders(connection, actor)).Authorization ?? "");
       return bearer ? { kind: "oauth" as const, accessToken: bearer[1]! } : undefined;
     }
     if (connection.authKind !== "api_key") return undefined;
@@ -699,7 +699,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     }
     if (connection.transport === "plugin") {
       try {
-        return await listPluginConnectionTools(db, connection, await pluginListingCredential(connection, actor));
+        return await listPluginConnectionTools(db, connection, await pluginListingCredential(connection, actor, credentialHeaders));
       } catch (error) {
         if (findPluginWorkerUnavailableError(error)) {
           throw unprocessable(error instanceof Error ? error.message : "This connector's plugin is not running right now.", { code: PLUGIN_CONNECTOR_UNAVAILABLE_CODE, retryable: true });

@@ -176,9 +176,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
       if (!galleryMethod) return input.scopes ?? null;
       // A plugin method uses the customer's own client, so the scopes they
       // entered for this connection win; the plugin's hint is only the default.
-      const enteredScopes = asRecord(connection.config.settings).scopes;
-      const entered = galleryMethod.transport === "plugin" && typeof enteredScopes === "string"
-        ? normalizeOauthScopes(enteredScopes.split(/\s+/)) : [];
+      const entered = galleryMethod.transport === "plugin" ? normalizeOauthScopes(asRecord(connection.config.settings).scopes) : [];
       const allowed = entered.length > 0 ? entered : normalizeOauthScopes(galleryMethod.defaults?.scopesHint);
       if (!input.scopes) return allowed;
       const requested = normalizeOauthScopes(input.scopes);

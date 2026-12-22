@@ -6847,7 +6847,7 @@ export function createToolGatewayService(
       result = await call(credential, executionTimeoutMs);
       // The provider refused the token before its recorded expiry: renew it and retry once, as the remote transports do on a 401.
       // No retry starts once the caller's time is up: it has already been told the call timed out.
-      if (result?.credentialRejected && credential?.kind === "oauth") {
+      if (result?.credentialRejected && credential?.kind === "oauth" && deadline > Date.now()) {
         const renewed = await oauthCredential(true);
         const remainingMs = deadline - Date.now();
         if (remainingMs > 0) result = await call(renewed, remainingMs);

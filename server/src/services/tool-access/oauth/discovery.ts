@@ -383,6 +383,7 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
     let authorizationUrl = plugin ? enteredText("authorizationUrl") : method.defaults?.authorizationEndpoint ?? null;
     let tokenUrl = plugin ? enteredText("tokenUrl") : method.defaults?.tokenEndpoint ?? null;
     const metadataUrl = plugin ? null : method.defaults?.metadataUrl ?? null;
+    const enteredScopes = normalizeOauthScopes(entered.scopes);
     if ((!authorizationUrl || !tokenUrl) && metadataUrl) {
       const response = await fetchRemoteHttpUrl(metadataUrl);
       if (!response.ok)
@@ -414,7 +415,7 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
     return {
       provider: app.slug,
       // Entered scopes exist only for a plugin method, where they win over the hint.
-      scopes: enteredText("scopes")?.split(/\s+/) ?? method.defaults?.scopesHint ?? [],
+      scopes: enteredScopes.length > 0 ? enteredScopes : method.defaults?.scopesHint ?? [],
       authorizationUrl: assertOAuthEndpointUrl(
         "authorization",
         authorizationUrl,
