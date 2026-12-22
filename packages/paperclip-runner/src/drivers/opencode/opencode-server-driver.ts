@@ -648,6 +648,11 @@ class OpenCodeHarnessSession implements HarnessSession {
     text: string;
     item: Record<string, unknown>;
     observedSourceSeq: number;
+    /**
+     * The text ended where the model opened textual call markup, so an
+     * output limit in its message cut only that markup, not this text.
+     */
+    endsBeforeMarkup?: true;
   }> = [];
   readonly #messageUsageFingerprints = new Map<string, string>();
   /** Assistant messages OpenCode stopped at the model output limit. */
@@ -1007,9 +1012,13 @@ class OpenCodeHarnessSession implements HarnessSession {
     return this.#reasoningEchoPartIds.has(part.partId) || this.#echoesReasoning(part.text, true);
   }
 
-  /** A response cut off at the output limit is incomplete, so it is never a final answer. */
-  #isOutputLimited(part: { messageId: string | null }): boolean {
-    return part.messageId !== null && this.#outputLimitedMessageIds.has(part.messageId);
+  /**
+   * A response cut off at the output limit is incomplete, so it is never a
+   * final answer. A text-first answer that ended before its textual
+   * completion call is complete even when that call ran to the limit.
+   */
+  #isOutputLimited(part: { messageId: string | null; endsBeforeMarkup?: true }): boolean {
+    return part.endsBeforeMarkup !== true && part.messageId !== null && this.#outputLimitedMessageIds.has(part.messageId);
   }
 
   #turnHitOutputLimit(turnId: string): boolean {
@@ -2901,6 +2910,7 @@ class OpenCodeHarnessSession implements HarnessSession {
           text: textFirstAnswer,
           item: bounded({ ...part, type: "agentMessage", phase: "final_answer", text: textFirstAnswer }),
           observedSourceSeq: this.#sourceSequence,
+          endsBeforeMarkup: true,
         });
         return;
       }
