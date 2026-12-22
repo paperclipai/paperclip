@@ -1036,15 +1036,17 @@ export async function acquireStandbyPluginEnvironmentLease(input: {
     };
 
     let callerAbortedOrTimedOut = false;
-    const settledAcquire = workerAcquirePromise.then(
-      async (lease) => {
-        if (callerAbortedOrTimedOut || input.signal?.aborted) {
-          if (lease?.providerLeaseId) await releaseLease(lease);
-          return null;
-        }
-        return lease ?? null;
-      },
-      () => null,
+    const settledAcquire = registry.trackBackgroundWork(
+      workerAcquirePromise.then(
+        async (lease) => {
+          if (callerAbortedOrTimedOut || input.signal?.aborted) {
+            if (lease?.providerLeaseId) await releaseLease(lease);
+            return null;
+          }
+          return lease ?? null;
+        },
+        () => null,
+      ),
     );
 
     let waitTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1078,12 +1080,12 @@ export async function acquireStandbyPluginEnvironmentLease(input: {
     if (!providerLease?.providerLeaseId) return null;
 
     // Verify provider-attested expiry when present: reject invalid or short-lived
-    // leases (< 10 min execution lifetime) so a claimed first turn never inherits an imminent deadline.
+    // leases that cannot cover both the standby idle TTL and the minimum execution window.
     if (providerLease.expiresAt !== undefined && providerLease.expiresAt !== null) {
       const parsedExpiryMs = Date.parse(providerLease.expiresAt);
       if (
         !Number.isFinite(parsedExpiryMs) ||
-        parsedExpiryMs - Date.now() < PREWARM_STANDBY_LEASE_MIN_EXECUTION_REMAINING_MS
+        parsedExpiryMs - Date.now() < ttlMs + PREWARM_STANDBY_LEASE_MIN_EXECUTION_REMAINING_MS
       ) {
         await releaseLease(providerLease);
         return null;

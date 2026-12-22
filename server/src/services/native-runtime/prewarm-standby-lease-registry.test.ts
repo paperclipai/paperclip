@@ -257,10 +257,43 @@ describe("PrewarmStandbyLeaseRegistry", () => {
     });
     expect(timedOut).toBeNull();
 
-    // Late reply arrives after timeout -> must be released automatically
+    // Late reply arrives after timeout -> shutdown() must await both late reply and release RPC
+    let shutdownCompleted = false;
+    const shutdownPromise = registry.shutdown().then(() => {
+      shutdownCompleted = true;
+    });
+    await Promise.resolve();
+    expect(shutdownCompleted).toBe(false);
     resolveLateAcquire({ providerLeaseId: "standby-late-1" });
-    await vi.waitFor(() => expect(releasedIds).toContain("standby-late-1"));
+    await shutdownPromise;
+    expect(shutdownCompleted).toBe(true);
+    expect(releasedIds).toContain("standby-late-1");
     expect(registry.size).toBe(0);
+
+    // hasFresh() must also reject and release a standby with <10 min provider lifetime remaining
+    let nowMs = 1_000_000;
+    const expiryRegistry = new PrewarmStandbyLeaseRegistry({ now: () => nowMs });
+    const expiredReleases: string[] = [];
+    const expKey = makeKey();
+    expiryRegistry.register({
+      key: expKey,
+      userId: "user-1",
+      standbyRunId: "standby-exp",
+      providerLease: {
+        providerLeaseId: "provider-near-expiry",
+        expiresAt: new Date(nowMs + 10 * 60_000 + 30_000).toISOString(),
+      },
+      ttlMs: 150_000,
+      onRelease: (rec) => {
+        expiredReleases.push(rec.providerLease.providerLeaseId ?? "");
+      },
+    });
+    expect(expiryRegistry.hasFresh(expKey, "user-1")).toBe(true);
+    nowMs += 40_000; // now <10 min remaining on providerExpiresAt
+    expect(expiryRegistry.hasFresh(expKey, "user-1")).toBe(false);
+    await expiryRegistry.shutdown();
+    expect(expiredReleases).toContain("provider-near-expiry");
+    expect(expiryRegistry.size).toBe(0);
 
     // Short-lived provider expiry -> rejected and released immediately
     const shortLived = await acquireStandbyPluginEnvironmentLease({

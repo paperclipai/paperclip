@@ -121,6 +121,7 @@ export class PrewarmStandbyLeaseRegistry {
   private readonly maxTotal: number;
   private readonly minRemainingMs: number;
   private readonly entries = new Map<string, StoredStandbyLeaseEntry>();
+  private readonly pendingBackgroundWork = new Set<Promise<unknown>>();
   private nextId = 1;
 
   constructor(options: {
@@ -135,12 +136,38 @@ export class PrewarmStandbyLeaseRegistry {
     this.minRemainingMs = options.minRemainingMs ?? PREWARM_STANDBY_LEASE_MIN_REMAINING_MS;
   }
 
+  trackBackgroundWork<T>(work: Promise<T>): Promise<T> {
+    const tracked = trackIdleWork(work);
+    const settled = tracked.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.pendingBackgroundWork.add(settled);
+    void settled.finally(() => {
+      this.pendingBackgroundWork.delete(settled);
+    });
+    return tracked;
+  }
+
+  private hasUsableRemainingLifetime(entry: StoredStandbyLeaseEntry, nowMs: number): boolean {
+    if (entry.record.expiresAtMs - nowMs < this.minRemainingMs) {
+      return false;
+    }
+    if (
+      entry.record.providerExpiresAtMs !== null &&
+      entry.record.providerExpiresAtMs - nowMs < PREWARM_STANDBY_LEASE_MIN_EXECUTION_REMAINING_MS
+    ) {
+      return false;
+    }
+    return true;
+  }
+
   private releaseEntry(entry: StoredStandbyLeaseEntry): Promise<void> {
     clearTimeout(entry.timer);
     this.entries.delete(entry.id);
     if (entry.released) return Promise.resolve();
     entry.released = true;
-    return trackIdleWork(
+    return this.trackBackgroundWork(
       Promise.resolve()
         .then(() => entry.onRelease(entry.record))
         .catch(() => undefined),
@@ -158,14 +185,14 @@ export class PrewarmStandbyLeaseRegistry {
   hasFresh(key: PrewarmStandbyLeaseKey, userId?: string): boolean {
     const nowMs = this.now();
     this.pruneExpired(nowMs);
-    for (const entry of this.entries.values()) {
+    for (const entry of [...this.entries.values()]) {
       if (userId !== undefined && entry.record.userId !== userId) continue;
-      if (
-        keyMatches(entry.record.key, key) &&
-        entry.record.expiresAtMs - nowMs >= this.minRemainingMs
-      ) {
-        return true;
+      if (!keyMatches(entry.record.key, key)) continue;
+      if (!this.hasUsableRemainingLifetime(entry, nowMs)) {
+        void this.releaseEntry(entry);
+        continue;
       }
+      return true;
     }
     return false;
   }
@@ -270,10 +297,7 @@ export class PrewarmStandbyLeaseRegistry {
         continue;
       }
       if (!keyMatches(entry.record.key, key)) continue;
-      const providerTooShort =
-        entry.record.providerExpiresAtMs !== null &&
-        entry.record.providerExpiresAtMs - nowMs < PREWARM_STANDBY_LEASE_MIN_EXECUTION_REMAINING_MS;
-      if (entry.record.expiresAtMs - nowMs < this.minRemainingMs || providerTooShort) {
+      if (!this.hasUsableRemainingLifetime(entry, nowMs)) {
         void this.releaseEntry(entry);
         continue;
       }
@@ -323,6 +347,10 @@ export class PrewarmStandbyLeaseRegistry {
   async shutdown(): Promise<void> {
     const all = [...this.entries.values()];
     await Promise.allSettled(all.map((entry) => this.releaseEntry(entry)));
+    while (this.pendingBackgroundWork.size > 0) {
+      const pending = [...this.pendingBackgroundWork];
+      await Promise.allSettled(pending);
+    }
   }
 
   get size(): number {
