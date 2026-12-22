@@ -58,7 +58,7 @@ import {
   type TrustPresetResolution,
 } from "./trust-preset-resolver.js";
 import { logger } from "../middleware/logger.js";
-import { normalizeAgentPermissions } from "../lib/agent-permissions.js";
+import { hasExplicitTaskAssignDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import { grantsForHumanRole, normalizeHumanRole } from "./company-member-roles.js";
 import { isRunPhaseActive, measureRunPhase, type ExecutionPhase } from "./execution-preparation-timing.js";
 
@@ -3477,6 +3477,16 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           reason: "deny_company_boundary",
           explanation: "Task assignment target agent is not active in the target company.",
         });
+      }
+      if (
+        actorAgent.role !== "ceo" &&
+        !canCreateAgentsLegacy(actorAgent) &&
+        hasExplicitTaskAssignDenial(actorAgent.permissions)
+      ) {
+        const grantDecision = await decideWithTaskAssignmentGrants("agent", actorAgentId);
+        if (!grantDecision.allowed) {
+          return grantDecision;
+        }
       }
       const policyEffect = await requestedAssignmentPolicy();
       const policyDeny = await denyForAssignmentPolicyIfNeeded(policyEffect);

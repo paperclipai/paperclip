@@ -10,7 +10,7 @@ import { eq } from "drizzle-orm";
 import { unprocessable } from "../errors.js";
 import { agentRecordQueries, isPlainRecord, configPatchFromApprovalPayload, normalizeRuntimeConfigForNewAgent,
   deduplicateAgentName, type CreateAgentData, type CreateAgentOptions, type AgentConfigurationPatch, type AgentHireRecord } from "../lib/agent-records.js";
-import { CEO_HIRING_DENIAL_KEY, normalizeAgentPermissions, permissionsImplyLowTrust, NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS,
+import { CEO_HIRING_DENIAL_KEY, normalizeAgentPermissions, permissionsImplyLowTrust, filterNewStandardAgentDefaultGrantKeys,
   newStandardAgentGrantScope } from "../lib/agent-permissions.js";
 import { readBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
 import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
@@ -91,15 +91,18 @@ export async function initializeAgentHire(txDb: Db, created: AgentHireRecord, op
   // Low-trust and bundled agents keep their explicit, narrower grants.
   if (!options?.setupOnly && created.status !== "pending_approval" && !permissionsImplyLowTrust(created.permissions) &&
       !readBuiltInAgentMarker(created.metadata)) {
-    await tx.insert(principalPermissionGrants).values(
-      NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS.map((permissionKey) => ({
-        companyId,
-        principalType: "agent" as const,
-        principalId: created.id,
-        permissionKey,
-        scope: newStandardAgentGrantScope(permissionKey, created.id),
-      })),
-    ).onConflictDoNothing();
+    const defaultGrantKeys = filterNewStandardAgentDefaultGrantKeys(created.permissions);
+    if (defaultGrantKeys.length > 0) {
+      await tx.insert(principalPermissionGrants).values(
+        defaultGrantKeys.map((permissionKey) => ({
+          companyId,
+          principalType: "agent" as const,
+          principalId: created.id,
+          permissionKey,
+          scope: newStandardAgentGrantScope(permissionKey, created.id),
+        })),
+      ).onConflictDoNothing();
+    }
   }
   if (options?.aiConnectionInstall) {
     const install = options.aiConnectionInstall;
@@ -161,14 +164,17 @@ export async function completeAgentHireApproval(txDb: Db, updated: AgentHireReco
   const tx = txDb;
   await agentCredentialService(txDb).syncAgentSecretBindings(updated, txDb, existing.adapterConfig);
   if (!permissionsImplyLowTrust(updated.permissions) && !readBuiltInAgentMarker(updated.metadata)) {
-    await tx.insert(principalPermissionGrants).values(
-      NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS.map((permissionKey) => ({
-        companyId: updated.companyId,
-        principalType: "agent" as const,
-        principalId: updated.id,
-        permissionKey,
-        scope: newStandardAgentGrantScope(permissionKey, updated.id),
-      })),
-    ).onConflictDoNothing();
+    const defaultGrantKeys = filterNewStandardAgentDefaultGrantKeys(updated.permissions);
+    if (defaultGrantKeys.length > 0) {
+      await tx.insert(principalPermissionGrants).values(
+        defaultGrantKeys.map((permissionKey) => ({
+          companyId: updated.companyId,
+          principalType: "agent" as const,
+          principalId: updated.id,
+          permissionKey,
+          scope: newStandardAgentGrantScope(permissionKey, updated.id),
+        })),
+      ).onConflictDoNothing();
+    }
   }
 }
