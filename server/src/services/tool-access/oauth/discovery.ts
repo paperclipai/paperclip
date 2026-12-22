@@ -383,7 +383,6 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
     let authorizationUrl = plugin ? enteredText("authorizationUrl") : method.defaults?.authorizationEndpoint ?? null;
     let tokenUrl = plugin ? enteredText("tokenUrl") : method.defaults?.tokenEndpoint ?? null;
     const metadataUrl = plugin ? null : method.defaults?.metadataUrl ?? null;
-    const enteredScopes = normalizeOauthScopes(entered.scopes);
     if ((!authorizationUrl || !tokenUrl) && metadataUrl) {
       const response = await fetchRemoteHttpUrl(metadataUrl);
       if (!response.ok)
@@ -411,11 +410,11 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
     }
     // A gallery default is Paperclip's own data, but it is still a URL that ends
     // up as a browser navigation, and the metadata branch above reads the same
-    // untrusted document a generic connection does. Both go through the gate.
+    // untrusted document a generic connection does. Endpoints a person entered for a plugin
+    // method are untrusted too. All of them go through the gate.
     return {
       provider: app.slug,
-      // Entered scopes exist only for a plugin method, where they win over the hint.
-      scopes: enteredScopes.length > 0 ? enteredScopes : method.defaults?.scopesHint ?? [],
+      scopes: method.defaults?.scopesHint ?? [],
       authorizationUrl: assertOAuthEndpointUrl(
         "authorization",
         authorizationUrl,
