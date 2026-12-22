@@ -48,7 +48,7 @@ function isFutureAssignmentTime(value:unknown):boolean {
 export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:Identity<S>) {
   const store=STORES[provider];
   const bindingTable=sql.raw(store.binding),assignmentTable=sql.raw(store.assignment),operationTable=sql.raw(store.operation),mailboxTable=sql.raw(store.mailbox);
-  const ports=new Map<string,{token:symbol;generation:number;send:(command:ExternalProviderOperation)=>Promise<void>;revoke?:()=>Promise<void>}>();
+  const ports=new Map<string,{token:symbol;generation:number;send:(command:ExternalProviderOperation)=>Promise<void>;revoke?:()=>Promise<void>;isRunnerConnected?:()=>boolean}>();
   const bindingColumns=sql.raw(`id,company_id AS "companyId",agent_id AS "agentId",generation,operator_id AS "operatorId",status,revoked_at AS "revokedAt",grant_id AS "grantId",${provider==="muse"?"NULL::text":"provider_kind"} AS "providerKind"`);
   const assignmentColumns=sql.raw(`id,company_id AS "companyId",agent_id AS "agentId",binding_id AS "bindingId",binding_generation AS "bindingGeneration",run_id AS "runId",normalized_session_id AS "normalizedSessionId",turn_id AS "turnId",revision,controller_generation AS "controllerGeneration",status,accept_by AS "acceptBy",expires_at AS "expiresAt",created_at AS "createdAt",${provider==="muse"?"claimed_at":"accepted_at"} AS "claimedAt",projection`);
   const receiptColumns=sql.raw(`id,company_id AS "companyId",assignment_id AS "assignmentId",request_id AS "requestId",digest,command,status,outcome,${provider==="muse"?"continuation_receipt_id":"NULL::uuid"} AS "continuationReceiptId"`);
@@ -191,7 +191,8 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     const command:ExternalProviderOperation={requestId,bindingId:b.id,bindingGeneration:b.generation,runId:a.runId,normalizedSessionId:a.normalizedSessionId,turnId:a.turnId,assignmentRevision:a.revision,action,input,digest:externalOperationDigest(action,input)};
     const reserved=await reserveNativeOperation(subject,authority,command,proof);
     if(store.replay.some(status=>status===reserved.status))void forward(reserved).catch(()=>{});
-    const extendedReportWait = waitForInlineGrokReport && ports.has(a.runId);
+    const runnerConnected = () => ports.get(a.runId)?.isRunnerConnected?.() === true;
+    const extendedReportWait = waitForInlineGrokReport && runnerConnected();
     const waitStartedAt = performance.now();
     const deadline = waitStartedAt + (extendedReportWait ? 8_000 : 1_500);
     for (;;) {
@@ -199,7 +200,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       if(r?.outcome){await identity.authorize(subject,id,true);if(provider==="openai_dot"){const [binding]=await db.select({providerKind:dotAgentBindings.providerKind}).from(dotAgentBindings).where(eq(dotAgentBindings.id,b.id));if(binding?.providerKind==="grok_bot")await db.update(dotRunnerOperations).set({observedAt:new Date()}).where(eq(dotRunnerOperations.id,r.id));}await consumeHistory(r);return r.outcome;}
       if(r?.status==="unknown"){await identity.authorize(subject,id,true);return {status:"unknown",assignmentId:id,requestId,canReplay:false};}
       const now = performance.now();
-      if (now >= deadline || (extendedReportWait && !ports.has(a.runId))) break;
+      if (now >= deadline || (extendedReportWait && !runnerConnected())) break;
       const interval = extendedReportWait && now - waitStartedAt >= 400 ? 350 : 50;
       await new Promise(resolve => setTimeout(resolve, Math.min(interval, deadline - now)));
       if (!extendedReportWait && performance.now() >= deadline) break;
@@ -233,12 +234,12 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       return false;
     }
     return {
-      attach:async(send,revoke,checkpoint)=>{
+      attach:async(send,revoke,checkpoint,isRunnerConnected)=>{
         const [existing]=await db.execute<Assignment>(sql`select ${assignmentColumns} from ${assignmentTable} where run_id=${runId}::uuid`);
         if(existing&&checkpoint!==true)throw conflict(provider==="openai_dot"?"Dot bridge checkpoint missing; reconcile external work before continuing.":"Muse target-owned checkpoint missing; reconcile the original execution.");
         const [owner]=await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId,runId));
         if(!owner?.leaseExpiresAt||owner.leaseExpiresAt<=new Date()||ports.has(runId))throw conflict("Native run controller unavailable or already attached.");
-        const token=Symbol(runId);ports.set(runId,{token,generation:owner.controllerGeneration,send,revoke});
+        const token=Symbol(runId);ports.set(runId,{token,generation:owner.controllerGeneration,send,revoke,isRunnerConnected});
         try {
           await db.transaction(tx=>withExecutionAdmission(tx,execution.binding.companyId,execution.binding.agentId,runId,async()=>{
             const [binding]=await tx.execute<Binding>(sql`select ${bindingColumns} from ${bindingTable} where id=${ref.bindingId}::uuid for update`);

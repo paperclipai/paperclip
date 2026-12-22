@@ -1696,26 +1696,31 @@ describe("durable Dot Runner integration", () => {
 
   function holdGrokOperation(requestId: string) {
     let forwarded = false;
+    let disconnected = false;
     const release = Promise.withResolvers<void>();
     const realBroker = dotBrokerModule.dotRunnerBroker;
     const barrier = vi.spyOn(dotBrokerModule, "dotRunnerBroker").mockImplementation((...args) => {
       const broker = realBroker(...args);
       return { ...broker, port: execution => {
         const port = broker.port(execution);
-        return { ...port, attach: async (send, revoke, checkpoint) => port.attach(async operation => {
+        return { ...port, attach: async (send, revoke, checkpoint, isRunnerConnected) => port.attach(async operation => {
           if (operation.requestId === requestId) {
             forwarded = true;
             await release.promise;
           }
           return send(operation);
-        }, revoke, checkpoint) };
+        }, revoke, checkpoint, () => !disconnected && isRunnerConnected?.() === true) };
       } };
     });
-    return { waitForForward: () => vi.waitFor(() => expect(forwarded).toBe(true), { timeout: 4_000 }),
-      release: release.resolve, close: () => {
-      release.resolve();
-      barrier.mockRestore();
-    } };
+    return {
+      waitForForward: () => vi.waitFor(() => expect(forwarded).toBe(true), { timeout: 4_000 }),
+      setDisconnected: (value: boolean) => { disconnected = value; },
+      release: release.resolve,
+      close: () => {
+        release.resolve();
+        barrier.mockRestore();
+      },
+    };
   }
 
   async function receiveGrokOffer(f: Awaited<ReturnType<typeof fixture>>, assignmentId: string, call: ReturnType<typeof grokTestClient>) {
@@ -2160,7 +2165,8 @@ describe("durable Dot Runner integration", () => {
     }
   }, 75_000);
 
-  it("recovers one Grok reply after losing the inline finish response while the report is pending", async () => {
+  it.each(["deadline elapsed", "Runner disconnected"] as const)(
+    "recovers one Grok reply after losing the inline finish response while the report is pending (%s)", async (reason) => {
     const answer = "The square root of sixty-four is eight.";
     const requestId = randomUUID();
     const reportRequestId = randomUUID();
@@ -2218,9 +2224,17 @@ describe("durable Dot Runner integration", () => {
       expect(await status(rejectedId)).toEqual(rejection);
       expect(await receipts()).toEqual([]);
 
-      const dropped = await call.send("paperclip_grok_finish", finish).set("X-Test-Drop-Response", "1")
-        .then(() => null, (error: NodeJS.ErrnoException) => error.code);
-      expect(dropped).toBe("ECONNRESET");
+      let responseEnded = false;
+      const dropped = call.send("paperclip_grok_finish", finish).set("X-Test-Drop-Response", "1")
+        .then(() => null, (error: NodeJS.ErrnoException) => error.code)
+        .finally(() => { responseEnded = true; });
+      if (reason === "Runner disconnected") {
+        await heldReport.waitForForward();
+        heldReport.setDisconnected(true);
+        await vi.waitFor(() => expect(responseEnded).toBe(true), { timeout: 4_000 });
+        heldReport.setDisconnected(false);
+      }
+      expect(await dropped).toBe("ECONNRESET");
       const missingFinish = await call.send("paperclip_grok_operation_status", { assignmentId, requestId });
       expect(missingFinish.status).toBe(200);
       expect(missingFinish.body.result).toMatchObject({ isError: true });
