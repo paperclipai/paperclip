@@ -120,6 +120,45 @@ describe("OpenCode local skill injection", () => {
     expect(signalled.resultJson?.finalResponse).toBeUndefined();
   });
 
+  it("gives OpenCode the run's connected-app MCP servers", async () => {
+    const commandPath = path.join(configHome, "fake-opencode-mcp");
+    await fs.writeFile(commandPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    let mcpAtSpawn: unknown;
+    runProcessMock.mockReset();
+    runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
+      const configPath = path.join(options.env?.XDG_CONFIG_HOME ?? "", "opencode", "opencode.json");
+      mcpAtSpawn = (JSON.parse(await fs.readFile(configPath, "utf8")) as { mcp?: unknown }).mcp;
+      return probeResult({ stdout: JSON.stringify({ type: "text", sessionID: "mcp-session", part: { text: "done" } }) });
+    });
+
+    const result = await execute({
+      runId: "mcp-run",
+      agent: { id: "agent-1", companyId: "company-1", name: "OpenCode", adapterType: "opencode_local", adapterConfig: {} },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: { command: commandPath, cwd: configHome, model: "openai/gpt-5", env: { OPENCODE_ALLOW_ALL_MODELS: "1" } },
+      runtimeMcp: {
+        getServers: () => [{
+          name: "paperclip-assigned",
+          url: "https://paperclip.example/mcp/gateways/gw_1",
+          token: "run-token",
+          connectionId: "connection-1",
+        }],
+      },
+      context: {},
+      onLog: async () => {},
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(mcpAtSpawn).toEqual({
+      "paperclip-assigned": {
+        type: "remote",
+        url: "https://paperclip.example/mcp/gateways/gw_1",
+        headers: { Authorization: "Bearer run-token" },
+        oauth: false,
+      },
+    });
+  });
+
   it("delivers assignment context on an ordinary task turn and rebuilds it after resume fallback", async () => {
     const commandPath = path.join(configHome, "fake-opencode-context");
     await fs.writeFile(commandPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });

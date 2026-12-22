@@ -3,6 +3,7 @@ import { isOpenRouterUrl, openRouterAttributionHeaders } from "@paperclipai/adap
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { AdapterRuntimeMcpServer } from "@paperclipai/adapter-utils";
 import { asBoolean } from "@paperclipai/adapter-utils/server-utils";
 import { installSandboxToolMemoryPreference } from "./sandbox-tool-memory.js";
 
@@ -105,6 +106,26 @@ async function readJsonObject(filepath: string): Promise<Record<string, unknown>
   }
 }
 
+function runtimeMcpEntries(servers: AdapterRuntimeMcpServer[]): Record<string, unknown> {
+  const entries = new Map<string, unknown>();
+  for (const server of servers) {
+    let name = server.name;
+    if (entries.has(name)) name = `${name}-${server.connectionId.slice(0, 8)}`;
+    let suffix = 2;
+    while (entries.has(name)) {
+      name = `${server.name}-${server.connectionId.slice(0, 8)}-${suffix}`;
+      suffix += 1;
+    }
+    entries.set(name, {
+      type: "remote",
+      url: server.url,
+      headers: { Authorization: `Bearer ${server.token}` },
+      oauth: false,
+    });
+  }
+  return Object.fromEntries(entries);
+}
+
 /**
  * OpenCode's built-in Google provider (@ai-sdk/google) reads
  * GOOGLE_GENERATIVE_AI_API_KEY, whereas Paperclip's Google/Antigravity setup
@@ -136,6 +157,7 @@ export async function prepareOpenCodeRuntimeConfig(input: {
    */
   useSourceGlobalPaths?: boolean;
   sandboxToolOomPreference?: boolean;
+  runtimeMcpServers?: AdapterRuntimeMcpServer[];
 }): Promise<PreparedOpenCodeRuntimeConfig> {
   const skipPermissions = asBoolean(input.config.dangerouslySkipPermissions, true);
   const aliasedEnv = applyOpenCodeProviderEnvAliases(input.env);
@@ -245,6 +267,14 @@ export async function prepareOpenCodeRuntimeConfig(input: {
   if (Object.keys(nextProvider).length > 0) {
     nextConfig.provider = nextProvider;
   }
+  const runtimeMcpServers = input.runtimeMcpServers ?? [];
+  if (runtimeMcpServers.length > 0) {
+    nextConfig.mcp = {
+      ...(isPlainObject(existingConfig.mcp) ? existingConfig.mcp : {}),
+      ...runtimeMcpEntries(runtimeMcpServers),
+    };
+    notes.push(`Added ${runtimeMcpServers.length} Paperclip-managed MCP server(s) to the runtime OpenCode config.`);
+  }
 
   // Pin OpenCode's auxiliary "small" model (used for session-title generation and
   // other helper tasks) via PAPERCLIP_OPENCODE_SMALL_MODEL. OpenCode otherwise
@@ -257,7 +287,8 @@ export async function prepareOpenCodeRuntimeConfig(input: {
     nextConfig.small_model = smallModel;
     notes.push(`Pinned OpenCode small_model to ${smallModel}.`);
   }
-  await fs.writeFile(runtimeConfigPath, `${JSON.stringify(nextConfig, null, 2)}\n`, "utf8");
+  await fs.rm(runtimeConfigPath, { force: true });
+  await fs.writeFile(runtimeConfigPath, `${JSON.stringify(nextConfig, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
   if (input.sandboxToolOomPreference) {
     try {
       await installSandboxToolMemoryPreference(runtimeConfigDir);
