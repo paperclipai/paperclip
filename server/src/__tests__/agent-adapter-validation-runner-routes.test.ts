@@ -1183,7 +1183,51 @@ describe("agent routes adapter validation: runner rollout and upgrades", () => {
               }))
             : sendWithEnvApp());
         expect(localRes.status, JSON.stringify(localRes.body)).toBe(mode === "create" || mode === "hire" ? 201 : 200);
+
+        // Kubernetes-forced mode rejects dotWorkspaceAccess=true even when the target environment is absent or local.
+        if (mode === "create" || mode === "patch") {
+          mockInstanceSettingsService.getGeneral.mockResolvedValue({ censorUsernameInLogs: false, executionMode: "kubernetes" } as never);
+          mockAgentService.getById.mockResolvedValue({
+            ...existing,
+            adapterType: "paperclip_runner",
+            adapterConfig: baseDotConfig,
+            defaultEnvironmentId: localEnv.id,
+          });
+          const k8sRes = await (mode === "create"
+            ? requestApp(envApp, base => request(base).post("/api/companies/company-1/agents").send({
+                name: "Dot", adapterType: "paperclip_runner", defaultEnvironmentId: localEnv.id,
+                adapterConfig: { ...baseDotConfig, dotWorkspaceAccess: true },
+              }))
+            : requestApp(envApp, base => request(base).patch(`/api/agents/${existing.id}`).send({
+                adapterConfig: { dotWorkspaceAccess: true },
+              })));
+          expect(k8sRes.status, JSON.stringify(k8sRes.body)).toBe(422);
+          expect(k8sRes.body.details).toMatchObject({ code: "dot_workspace" });
+
+          // Null agent defaultEnvironmentId falls back to instanceSettings.defaultEnvironmentId sandbox environment.
+          mockInstanceSettingsService.getGeneral.mockResolvedValue({ censorUsernameInLogs: false, executionMode: "local" } as never);
+          mockInstanceSettingsService.get.mockResolvedValue({ defaultEnvironmentId: sandboxEnv.id } as never);
+          mockAgentService.getById.mockResolvedValue({
+            ...existing,
+            adapterType: "paperclip_runner",
+            adapterConfig: baseDotConfig,
+            defaultEnvironmentId: null,
+          });
+          const inheritedSandboxRes = await (mode === "create"
+            ? requestApp(envApp, base => request(base).post("/api/companies/company-1/agents").send({
+                name: "Dot", adapterType: "paperclip_runner",
+                adapterConfig: { ...baseDotConfig, dotWorkspaceAccess: true },
+              }))
+            : requestApp(envApp, base => request(base).patch(`/api/agents/${existing.id}`).send({
+                adapterConfig: { dotWorkspaceAccess: true },
+              })));
+          expect(inheritedSandboxRes.status, JSON.stringify(inheritedSandboxRes.body)).toBe(422);
+          expect(inheritedSandboxRes.body.details).toMatchObject({ code: "dot_workspace" });
+          mockInstanceSettingsService.get.mockResolvedValue({ defaultEnvironmentId: null });
+        }
       } finally {
+        mockInstanceSettingsService.getGeneral.mockResolvedValue({ censorUsernameInLogs: false });
+        mockInstanceSettingsService.get.mockResolvedValue({ defaultEnvironmentId: null });
         envSpy.mockRestore();
       }
     },

@@ -44,6 +44,10 @@ const mockInstanceSettingsApi = vi.hoisted(() => ({
   getGeneral: vi.fn(),
 }));
 
+const mockHealthApi = vi.hoisted(() => ({
+  get: vi.fn(),
+}));
+
 const mockSecretsApi = vi.hoisted(() => ({
   list: vi.fn(),
   listProposals: vi.fn(),
@@ -61,6 +65,7 @@ vi.mock("../api/grokBot", () => ({
 vi.mock("../api/adapters", () => ({ adaptersApi: mockAdaptersApi }));
 vi.mock("../api/environments", () => ({ environmentsApi: mockEnvironmentsApi }));
 vi.mock("../api/instanceSettings", () => ({ instanceSettingsApi: mockInstanceSettingsApi }));
+vi.mock("../api/health", () => ({ healthApi: mockHealthApi }));
 vi.mock("../api/secrets", () => ({ secretsApi: mockSecretsApi }));
 vi.mock("../api/aiConnections", () => ({
   aiConnectionsApi: {
@@ -189,6 +194,7 @@ describe("AgentConfigForm Dot workspace access draft environment", () => {
       enableManagedSandboxOnly: false,
     });
     mockInstanceSettingsApi.getGeneral.mockResolvedValue({ executionMode: "local" });
+    mockHealthApi.get.mockResolvedValue({ status: "ok" });
     mockSecretsApi.list.mockResolvedValue([]);
     mockSecretsApi.listProposals.mockResolvedValue([]);
   });
@@ -318,5 +324,114 @@ describe("AgentConfigForm Dot workspace access draft environment", () => {
     });
     await flushReact();
     expect(container.textContent).toContain("Workspace files and commands");
+  });
+
+  it("fails closed while loading or on error, and hides Dot workspace access on Cloud, Kubernetes, and instance-default sandbox targets", async () => {
+    const createValues = {
+      adapterType: "paperclip_runner",
+      name: "Dot",
+      role: "engineer",
+      title: "",
+      reportsTo: "",
+      capabilities: "",
+      model: "",
+      thinkingEffort: "",
+      chrome: false,
+      dangerouslySkipPermissions: false,
+      dangerouslyBypassSandbox: false,
+      search: false,
+      fastMode: false,
+      instructionsFilePath: "",
+      cwd: "",
+      command: "",
+      args: "",
+      extraArgs: "",
+      envVars: "",
+      promptTemplate: "",
+      bootstrapPrompt: "",
+      webhookUrl: "",
+      heartbeatEnabled: false,
+      intervalSec: 300,
+      maxTurnsPerRun: 25,
+      defaultEnvironmentId: "",
+      adapterSchemaValues: {
+        provider: "openai_dot",
+        lifecycleMode: "per_turn",
+        allowUnmeteredProvider: true,
+        dotWorkspaceAccess: false,
+      },
+    } as never;
+
+    const renderForm = async (
+      setupMocks: () => void,
+      values = createValues,
+    ) => {
+      setupMocks();
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      roots.push(root);
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <TooltipProvider>
+              <ToastProvider>
+                <AgentConfigForm mode="create" values={values} onChange={vi.fn()} adapterModels={[]} />
+              </ToastProvider>
+            </TooltipProvider>
+          </QueryClientProvider>,
+        );
+      });
+      await flushReact();
+      return container.textContent ?? "";
+    };
+
+    // 1. Loading: unresolved health/settings fail closed without flashing the toggle.
+    const loadingText = await renderForm(() => {
+      mockHealthApi.get.mockReturnValue(new Promise(() => {}));
+    });
+    expect(loadingText).not.toContain("Workspace files and commands");
+
+    // 2. Error: failed health check fails closed.
+    const errorText = await renderForm(() => {
+      mockHealthApi.get.mockRejectedValue(new Error("health unavailable"));
+    });
+    expect(errorText).not.toContain("Workspace files and commands");
+
+    // 3. Cloud deployment hides the toggle even when settings are otherwise local.
+    const cloudText = await renderForm(() => {
+      mockHealthApi.get.mockResolvedValue({
+        status: "ok",
+        cloud: { managed: true, managedBy: "paperclip-cloud", stackSlug: "demo", cloudBaseUrl: null },
+      });
+    });
+    expect(cloudText).not.toContain("Workspace files and commands");
+
+    // 4. Kubernetes-forced execution mode hides the toggle.
+    const k8sText = await renderForm(() => {
+      mockHealthApi.get.mockResolvedValue({ status: "ok" });
+      mockInstanceSettingsApi.getGeneral.mockResolvedValue({ executionMode: "kubernetes" });
+    });
+    expect(k8sText).not.toContain("Workspace files and commands");
+
+    // 5. Instance-default sandbox hides the toggle when agent inherits defaultEnvironmentId="".
+    const inheritedSandboxText = await renderForm(() => {
+      mockHealthApi.get.mockResolvedValue({ status: "ok" });
+      mockInstanceSettingsApi.getGeneral.mockResolvedValue({ executionMode: "local" });
+      mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: "sandbox-1" });
+    });
+    expect(inheritedSandboxText).not.toContain("Workspace files and commands");
+
+    // Overriding agent defaultEnvironmentId to explicit local re-enables it.
+    const localOverrideText = await renderForm(
+      () => {
+        mockHealthApi.get.mockResolvedValue({ status: "ok" });
+        mockInstanceSettingsApi.getGeneral.mockResolvedValue({ executionMode: "local" });
+        mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: "sandbox-1" });
+      },
+      { ...(createValues as Record<string, unknown>), defaultEnvironmentId: "local-1" } as never,
+    );
+    expect(localOverrideText).toContain("Workspace files and commands");
   });
 });

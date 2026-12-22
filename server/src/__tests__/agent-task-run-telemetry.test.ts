@@ -599,6 +599,7 @@ describe("agentRunFailureCause", () => {
     [{ errorCode: "plugin_workspace_lifecycle_changed", providerFailureCategory: null }, "task_changed"],
     [{ errorCode: "remote_workspace_authority_changed", providerFailureCategory: null }, "task_changed"],
     [{ errorCode: "runner_remote_codex_artifact_unavailable", providerFailureCategory: null }, "missing_access"],
+    [{ errorCode: "dot_remote_workspace_access_unavailable", providerFailureCategory: null }, "missing_access"],
     [{ errorCode: "runner_remote_artifact_verification_failed", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "operator_interrupted", providerFailureCategory: null }, "task_changed"],
     [{ errorCode: "server_shutdown_interrupted", providerFailureCategory: null }, "task_changed"],

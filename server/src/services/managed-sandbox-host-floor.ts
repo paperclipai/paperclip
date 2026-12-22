@@ -17,10 +17,53 @@ export const MANAGED_SANDBOX_HOST_COMMAND_MESSAGE =
 
 export const MANAGED_SANDBOX_HOST_COMMAND_CODE = "managed_sandbox_host_command_unavailable";
 
+export const DOT_WORKSPACE_UNSUPPORTED_MESSAGE =
+  "Managed Dot runners do not expose workspace access. Turn off workspace access before assigning work.";
+
 type ManagedSandboxExperimental = { enableManagedSandboxOnly?: boolean } | null | undefined;
 
 export interface ManagedSandboxFloorSettings {
   getExperimental: () => Promise<{ enableManagedSandboxOnly?: boolean }>;
+}
+
+export interface DotWorkspaceTargetSettings extends ManagedSandboxFloorSettings {
+  get?: () => Promise<{ defaultEnvironmentId?: string | null }>;
+  getGeneral?: () => Promise<{ executionMode?: string | null }>;
+}
+
+export async function isDotWorkspaceAccessUnsupportedForTarget(deps: {
+  instanceSettings: DotWorkspaceTargetSettings;
+  environments: { getById: (id: string) => Promise<{ driver: string } | null> };
+  defaultEnvironmentId?: string | null;
+}): Promise<boolean> {
+  if (await managedSandboxFloorActive(deps.instanceSettings)) return true;
+  const general = typeof deps.instanceSettings.getGeneral === "function"
+    ? await deps.instanceSettings.getGeneral().catch(() => null)
+    : null;
+  if (general?.executionMode === "kubernetes") return true;
+  const effectiveEnvironmentId =
+    deps.defaultEnvironmentId
+    ?? (typeof deps.instanceSettings.get === "function"
+      ? (await deps.instanceSettings.get().catch(() => null))?.defaultEnvironmentId
+      : null)
+    ?? null;
+  if (!effectiveEnvironmentId) return false;
+  const environment = await deps.environments.getById(effectiveEnvironmentId);
+  return Boolean(environment && environment.driver !== "local");
+}
+
+export async function assertDotWorkspaceAccessAllowed(deps: {
+  adapterType: string;
+  adapterConfig: Record<string, unknown>;
+  instanceSettings: DotWorkspaceTargetSettings;
+  environments: { getById: (id: string) => Promise<{ driver: string } | null> };
+  defaultEnvironmentId?: string | null;
+}): Promise<void> {
+  if (deps.adapterType !== "paperclip_runner" || deps.adapterConfig.provider !== "openai_dot") return;
+  if (deps.adapterConfig.dotWorkspaceAccess !== true) return;
+  if (await isDotWorkspaceAccessUnsupportedForTarget(deps)) {
+    throw unprocessable(DOT_WORKSPACE_UNSUPPORTED_MESSAGE, { code: "dot_workspace" });
+  }
 }
 
 export function managedSandboxRequired(experimental: ManagedSandboxExperimental): boolean {

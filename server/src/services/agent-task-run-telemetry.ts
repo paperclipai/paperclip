@@ -173,6 +173,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   plugin_workspace_owner_mismatch: "missing_access",
   runner_remote_artifact_platform_mismatch: "missing_access",
   runner_remote_codex_artifact_unavailable: "missing_access",
+  dot_remote_workspace_access_unavailable: "missing_access",
   responsible_user_unauthorized: "missing_access",
   ...mapFailureCodes(RESPONSIBLE_USER_DENIAL_CODES, "missing_access"),
   [CLOUD_TRIAL_EXHAUSTED_ERROR_CODE]: "missing_access",

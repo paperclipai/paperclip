@@ -537,7 +537,35 @@ describe("agent test-environment route", () => {
         .send({ adapterConfig: { provider: "openai_dot", allowUnmeteredProvider: true, dotWorkspaceAccess: true } });
       expect(localRes.status, JSON.stringify(localRes.body)).toBe(200);
       expect(localRes.body.checks.some((check: { code?: string }) => check.code === "dot_workspace")).toBe(false);
-    } finally { vi.unstubAllEnvs(); }
+
+      // Kubernetes-forced mode reports dot_workspace even with a local environment.
+      mockInstanceSettingsService.getGeneral.mockResolvedValue({ censorUsernameInLogs: false, executionMode: "kubernetes" });
+      const k8sRes = await request(app).post("/api/companies/company-1/adapters/paperclip_runner/test-environment")
+        .send({ adapterConfig: { provider: "openai_dot", allowUnmeteredProvider: true, dotWorkspaceAccess: true } });
+      expect(k8sRes.status, JSON.stringify(k8sRes.body)).toBe(200);
+      expect(k8sRes.body.status).toBe("fail");
+      expect(k8sRes.body.checks).toContainEqual(expect.objectContaining({ code: "dot_workspace", level: "error" }));
+
+      // Instance default sandbox reports dot_workspace when no explicit environment is supplied.
+      mockInstanceSettingsService.getGeneral.mockResolvedValue({ censorUsernameInLogs: false, executionMode: "local" });
+      mockInstanceSettingsService.get.mockResolvedValue({ defaultEnvironmentId: "22222222-2222-4222-8222-222222222222" });
+      mockEnvironmentService.getById.mockResolvedValue({
+        id: "22222222-2222-4222-8222-222222222222",
+        companyId: "company-1",
+        driver: "sandbox",
+        status: "active",
+        config: { provider: "daytona" },
+      });
+      const inheritedSandboxRes = await request(app).post("/api/companies/company-1/adapters/paperclip_runner/test-environment")
+        .send({ adapterConfig: { provider: "openai_dot", allowUnmeteredProvider: true, dotWorkspaceAccess: true } });
+      expect(inheritedSandboxRes.status, JSON.stringify(inheritedSandboxRes.body)).toBe(200);
+      expect(inheritedSandboxRes.body.status).toBe("fail");
+      expect(inheritedSandboxRes.body.checks).toContainEqual(expect.objectContaining({ code: "dot_workspace", level: "error" }));
+    } finally {
+      mockInstanceSettingsService.getGeneral.mockResolvedValue({ censorUsernameInLogs: false, executionMode: "local" });
+      mockInstanceSettingsService.get.mockResolvedValue({ defaultEnvironmentId: null });
+      vi.unstubAllEnvs();
+    }
   });
 
   it("lets an authorized agent editor discover Copilot models", async () => {

@@ -61,8 +61,8 @@ export interface AdapterConfigFieldsProps {
   museEnabled?: boolean;
   /** The parent Harness control determines the profile; hide runner and ACP agent selectors. */
   hideRunnerHarness?: boolean;
-  /** Draft-selected default environment ID from the form, if present. */
-  defaultEnvironmentId?: string | null;
+  /** Whether the resolved execution target refuses OpenAI Dot workspace access. */
+  dotWorkspaceAccessUnsupported?: boolean;
 }
 
 export interface UIAdapterModule extends TranscriptParserSource {

@@ -8,8 +8,6 @@ import type { CreateConfigValues } from "@paperclipai/adapter-utils";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { agentDetailQueryKey } from "@/lib/agent-detail-query";
-import { queryKeys } from "@/lib/queryKeys";
 
 import { sampleHarnesses } from "@/test-support/harness-availability";
 import { CodexLocalConfigFields } from "./config-fields";
@@ -439,117 +437,41 @@ describe("Paperclip Runner Codex configuration", () => {
     expect(turnHtml).not.toContain("Warm idle timeout (ms)");
   });
 
-  it("hides Dot workspace access on managed/sandbox environments unless already enabled, while keeping local Dot intact", async () => {
-    const renderWithClient = async (
+  it("hides Dot workspace access when dotWorkspaceAccessUnsupported is true unless already enabled", async () => {
+    const renderDot = async (
       config: Record<string, unknown>,
-      seed: (client: QueryClient) => void,
-      defaultEnvironmentId?: string | null,
+      dotWorkspaceAccessUnsupported: boolean,
     ) => {
-      const container = document.createElement("div");
-      document.body.appendChild(container);
-      const root = createRoot(container);
-      const client = new QueryClient();
-      seed(client);
-      await act(async () => root.render(
-        <QueryClientProvider client={client}>
-          <TooltipProvider>
-            <CodexLocalConfigFields
-              companyId="company-1"
-              agentId="agent-1"
-              mode="edit"
-              isCreate={false}
-              adapterType="paperclip_runner"
-              values={null}
-              set={null}
-              config={config}
-              eff={(_group, _field, original) => original}
-              mark={() => undefined}
-              models={[]}
-              hideInstructionsFile
-              managedSandboxOnly
-              defaultEnvironmentId={defaultEnvironmentId}
-            />
-          </TooltipProvider>
-        </QueryClientProvider>,
-      ));
-      const html = container.innerHTML;
-      await act(async () => root.unmount());
-      container.remove();
-      return html;
+      return renderMarkup(
+        <TooltipProvider>
+          <CodexLocalConfigFields
+            companyId="company-1"
+            agentId="agent-1"
+            mode="edit"
+            isCreate={false}
+            adapterType="paperclip_runner"
+            values={null}
+            set={null}
+            config={config}
+            eff={(_group, _field, original) => original}
+            mark={() => undefined}
+            models={[]}
+            hideInstructionsFile
+            dotWorkspaceAccessUnsupported={dotWorkspaceAccessUnsupported}
+          />
+        </TooltipProvider>,
+      );
     };
 
-    const localHtml = await renderWithClient(
-      { provider: "openai_dot", dotWorkspaceAccess: false },
-      client => {
-        client.setQueryData(queryKeys.instance.experimentalSettings, { enableManagedSandboxOnly: false });
-        client.setQueryData(queryKeys.instance.generalSettings, { executionMode: "local" });
-        client.setQueryData(queryKeys.instance.settings, { defaultEnvironmentId: null });
-        client.setQueryData(agentDetailQueryKey("agent-1", "company-1"), { id: "agent-1", defaultEnvironmentId: null });
-        client.setQueryData(queryKeys.environments.list("company-1"), []);
-      },
-    );
+    const localHtml = await renderDot({ provider: "openai_dot", dotWorkspaceAccess: false }, false);
     expect(localHtml).toContain("Workspace files and commands");
+    expect(localHtml).not.toContain("Managed Dot runners do not expose workspace access.");
 
-    const managedOffHtml = await renderWithClient(
-      { provider: "openai_dot", dotWorkspaceAccess: false },
-      client => {
-        client.setQueryData(queryKeys.instance.experimentalSettings, { enableManagedSandboxOnly: true });
-      },
-    );
-    expect(managedOffHtml).not.toContain("Workspace files and commands");
+    const unsupportedOffHtml = await renderDot({ provider: "openai_dot", dotWorkspaceAccess: false }, true);
+    expect(unsupportedOffHtml).not.toContain("Workspace files and commands");
 
-    const sandboxOffHtml = await renderWithClient(
-      { provider: "openai_dot", dotWorkspaceAccess: false },
-      client => {
-        client.setQueryData(queryKeys.instance.experimentalSettings, { enableManagedSandboxOnly: false });
-        client.setQueryData(queryKeys.instance.generalSettings, { executionMode: "local" });
-        client.setQueryData(queryKeys.instance.settings, { defaultEnvironmentId: "env-sandbox" });
-        client.setQueryData(agentDetailQueryKey("agent-1", "company-1"), { id: "agent-1", defaultEnvironmentId: null });
-        client.setQueryData(queryKeys.environments.list("company-1"), [{ id: "env-sandbox", driver: "sandbox" }]);
-      },
-    );
-    expect(sandboxOffHtml).not.toContain("Workspace files and commands");
-
-    // Draft environment override wins over saved agent defaultEnvironmentId in both directions.
-    const draftSandboxOverridesLocalHtml = await renderWithClient(
-      { provider: "openai_dot", dotWorkspaceAccess: false },
-      client => {
-        client.setQueryData(queryKeys.instance.experimentalSettings, { enableManagedSandboxOnly: false });
-        client.setQueryData(queryKeys.instance.generalSettings, { executionMode: "local" });
-        client.setQueryData(queryKeys.instance.settings, { defaultEnvironmentId: null });
-        client.setQueryData(agentDetailQueryKey("agent-1", "company-1"), { id: "agent-1", defaultEnvironmentId: "env-local" });
-        client.setQueryData(queryKeys.environments.list("company-1"), [
-          { id: "env-local", driver: "local" },
-          { id: "env-sandbox", driver: "sandbox" },
-        ]);
-      },
-      "env-sandbox",
-    );
-    expect(draftSandboxOverridesLocalHtml).not.toContain("Workspace files and commands");
-
-    const draftLocalOverridesSandboxHtml = await renderWithClient(
-      { provider: "openai_dot", dotWorkspaceAccess: false },
-      client => {
-        client.setQueryData(queryKeys.instance.experimentalSettings, { enableManagedSandboxOnly: false });
-        client.setQueryData(queryKeys.instance.generalSettings, { executionMode: "local" });
-        client.setQueryData(queryKeys.instance.settings, { defaultEnvironmentId: null });
-        client.setQueryData(agentDetailQueryKey("agent-1", "company-1"), { id: "agent-1", defaultEnvironmentId: "env-sandbox" });
-        client.setQueryData(queryKeys.environments.list("company-1"), [
-          { id: "env-local", driver: "local" },
-          { id: "env-sandbox", driver: "sandbox" },
-        ]);
-      },
-      "env-local",
-    );
-    expect(draftLocalOverridesSandboxHtml).toContain("Workspace files and commands");
-
-    const managedAlreadyOnHtml = await renderWithClient(
-      { provider: "openai_dot", dotWorkspaceAccess: true },
-      client => {
-        client.setQueryData(queryKeys.instance.experimentalSettings, { enableManagedSandboxOnly: true });
-      },
-    );
-    expect(managedAlreadyOnHtml).toContain("Workspace files and commands");
-    expect(managedAlreadyOnHtml).toContain("Managed Dot runners do not expose workspace access.");
+    const unsupportedAlreadyOnHtml = await renderDot({ provider: "openai_dot", dotWorkspaceAccess: true }, true);
+    expect(unsupportedAlreadyOnHtml).toContain("Workspace files and commands");
+    expect(unsupportedAlreadyOnHtml).toContain("Managed Dot runners do not expose workspace access.");
   });
 });

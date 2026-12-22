@@ -512,6 +512,7 @@ import {
   NativeSessionSteeringError,
   assertRemoteRunnerBuildMetadata,
   nativeSessionFailureDisposition,
+  nativeProviderRecoveryEvidence,
   nativeFailedRunRetryStateIsSafe,
   verifyStoppedNativeSessionForContinuation,
   verifyStoppedNativeSessionForReplacement,
@@ -32868,17 +32869,39 @@ it("classifies stopped sandbox container-IP 400 errors as provider_transport_fai
   expect(nativeSessionFailureSourceCode(new Error("generic unexpected failure"))).toBe("native_session_interrupted");
 });
 
-it("classifies dot_remote_workspace_access_unavailable as permanent configuration_incomplete instead of retryable platform interruption", () => {
+it("classifies dot_remote_workspace_access_unavailable as permanent pre-session refusal instead of retryable or ambiguous interruption", async () => {
   for (const error of [
     new Error("dot_remote_workspace_access_unavailable"),
     new Error("native_session_recovery_failed: Error: dot_remote_workspace_access_unavailable"),
   ]) {
     const code = nativeSessionFailureSourceCode(error);
-    expect(code).toBe("configuration_incomplete");
+    expect(code).toBe("dot_remote_workspace_access_unavailable");
     expect(nativeSessionFailureDisposition(1, new Date(), code)).toEqual({
       phase: "terminal_failure",
-      failureCode: "configuration_incomplete",
+      failureCode: "dot_remote_workspace_access_unavailable",
       nextAttemptAt: null,
+    });
+    const fakeDb = {
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            limit: async () => [],
+          }),
+        }),
+      }),
+    };
+    await expect(
+      nativeProviderRecoveryEvidence({
+        db: fakeDb as never,
+        runId: "run-dot-remote-workspace",
+        executionTargetKind: "remote",
+        sourceFailureCode: code,
+      }),
+    ).resolves.toEqual({
+      recoveryMode: "bootstrap_retry",
+      providerSessionEstablished: false,
+      providerEventsExist: false,
+      checkpointExists: false,
     });
   }
 });

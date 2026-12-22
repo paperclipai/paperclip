@@ -2,17 +2,7 @@ import { uiStyle } from "@/lib/ui-refresh";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue, SelectPopover } from "../../components/ui/select";
 import { AdapterMark } from "../../components/AdapterMark";
 import { createCloudHarnessPolicy } from "@/lib/cloud-harness-policy";
-import { useContext, useMemo } from "react";
-import { QueryClient, QueryClientContext, useQuery } from "@tanstack/react-query";
-import { healthApi } from "../../api/health";
-import { instanceSettingsApi } from "../../api/instanceSettings";
-import {
-  AGENT_DETAIL_STALE_TIME_MS,
-  agentDetailQueryKey,
-  fetchAgentDetailWithAliases,
-} from "../../lib/agent-detail-query";
-import { companyEnvironmentsQuery } from "../../lib/company-environments-query";
-import { queryKeys } from "../../lib/queryKeys";
+import { useMemo } from "react";
 import { MuseRunnerConnection } from "../../components/MuseRunnerConnection";
 import { GrokBotConnection } from "../../components/GrokBotConnection";
 import { DotRunnerConnection } from "../../components/DotRunnerConnection";
@@ -65,7 +55,6 @@ const runnerHarnessOptions = [
   { value: "cursor_cloud", label: "Cursor Cloud (experimental)", adapter: "cursor_cloud" },
   { value: "grok", label: "Grok Build", adapter: "grok_local" },
 ];
-let detachedDotQueryClient: QueryClient | null = null;
 
 export function buildCodexRunnerConfig(values: CreateConfigValues): Record<string, unknown> {
   const config = buildCodexLocalConfig(values);
@@ -100,7 +89,7 @@ export function CodexLocalConfigFields({
   availableHarnesses,
   perTurnOnly = false,
   hideRunnerHarness,
-  defaultEnvironmentId,
+  dotWorkspaceAccessUnsupported,
 }: AdapterConfigFieldsProps) {
   const harnessPolicy = useMemo(() => createCloudHarnessPolicy(availableHarnesses), [availableHarnesses]);
   const allowedAcpxProfiles = PAPERCLIP_RUNNER_ACPX_PROFILES.filter(profile => profile.qualified && harnessPolicy.isCloudRunnerProviderAllowed("acpx", profile.value));
@@ -124,70 +113,7 @@ export function CodexLocalConfigFields({
   const isMuse = runnerProvider === "muse";
   const isCursorCloud = runnerProvider === "cursor_cloud";
   const isExternal = isMuse || runnerProvider === "openai_dot" || runnerProvider === "grok_bot";
-  const isDot = runnerManaged && runnerProvider === "openai_dot";
-  const contextClient = useContext(QueryClientContext);
-  const dotQueryClient = contextClient ?? (detachedDotQueryClient ??= new QueryClient());
-  const dotEnvironmentCheckEnabled = contextClient != null && isDot;
-  const { data: experimentalSettings } = useQuery(
-    {
-      queryKey: queryKeys.instance.experimentalSettings,
-      queryFn: () => instanceSettingsApi.getExperimental(),
-      enabled: dotEnvironmentCheckEnabled,
-    },
-    dotQueryClient,
-  );
-  const { data: generalSettings } = useQuery(
-    {
-      queryKey: queryKeys.instance.generalSettings,
-      queryFn: () => instanceSettingsApi.getGeneral(),
-      enabled: dotEnvironmentCheckEnabled,
-    },
-    dotQueryClient,
-  );
-  const { data: instanceSettings } = useQuery(
-    {
-      queryKey: queryKeys.instance.settings,
-      queryFn: () => instanceSettingsApi.get(),
-      enabled: dotEnvironmentCheckEnabled,
-    },
-    dotQueryClient,
-  );
-  const { data: health } = useQuery(
-    {
-      queryKey: queryKeys.health,
-      queryFn: () => healthApi.get(),
-      enabled: false,
-    },
-    dotQueryClient,
-  );
-  const { data: agent } = useQuery(
-    {
-      queryKey: agentId ? agentDetailQueryKey(agentId, companyId) : ["agents", "detail", "none"],
-      queryFn: () => fetchAgentDetailWithAliases(dotQueryClient, agentId!, companyId),
-      enabled: dotEnvironmentCheckEnabled && defaultEnvironmentId === undefined && Boolean(agentId),
-      staleTime: AGENT_DETAIL_STALE_TIME_MS,
-      refetchOnWindowFocus: false,
-    },
-    dotQueryClient,
-  );
-  const { data: environments = [] } = useQuery(
-    companyEnvironmentsQuery(companyId, {
-      enabled: dotEnvironmentCheckEnabled && Boolean(companyId),
-    }),
-    dotQueryClient,
-  );
-  const effectiveDotEnvironmentId =
-    defaultEnvironmentId !== undefined
-      ? (defaultEnvironmentId ?? instanceSettings?.defaultEnvironmentId ?? null)
-      : (agent?.defaultEnvironmentId ?? instanceSettings?.defaultEnvironmentId ?? null);
-  const effectiveDotEnvironment = effectiveDotEnvironmentId
-    ? environments.find((environment) => environment.id === effectiveDotEnvironmentId) ?? null
-    : null;
-  const dotWorkspaceAccessUnavailable =
-    experimentalSettings?.enableManagedSandboxOnly === true ||
-    generalSettings?.executionMode === "kubernetes" ||
-    health?.cloud != null ||
-    (effectiveDotEnvironment !== null && effectiveDotEnvironment.driver !== "local");
+  const dotWorkspaceAccessUnavailable = dotWorkspaceAccessUnsupported ?? (managedSandboxOnly === true);
   const configuredRunnerPermissionMode =
     runnerManaged && runnerPermissionCapability.configurable
       ? isCreate
