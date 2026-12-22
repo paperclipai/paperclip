@@ -20,7 +20,7 @@ test("matches the pre-implementation frozen reference and mounts canonical compo
   page.on("pageerror", error => errors.push(error.message));
   await expect(rows(page)).toHaveCount(10);
   await expect(page.getByRole("columnheader")).toHaveText(["Task", "Task ID", "Last updated"]);
-  await expect(page.getByRole("textbox", { name: "Search tasks", exact: true })).toHaveValue("");
+  await expect(page.getByRole("searchbox", { name: "Search tasks", exact: true })).toHaveValue("");
   await expect(page.locator('.task-list-sort-button[data-active="true"]')).toHaveCount(0);
   await expect(page.getByRole("separator", { name: "Resize sidebar" })).toHaveAttribute("aria-valuenow", "240");
   const screenshot = await page.screenshot({ path: testInfo.outputPath("reproduction.png"), animations: "disabled" });
@@ -70,7 +70,7 @@ for (const target of [storyId, "tasks-list-page-design--default"]) {
     await page.keyboard.press("Escape");
     await expect(rows(page)).toHaveCount(10);
     await page.getByRole("button", { name: "Collapse Improve connector reliability", exact: true }).click();
-    await page.getByRole("textbox", { name: "Search tasks", exact: true }).fill("expired credential");
+    await page.getByRole("searchbox", { name: "Search tasks", exact: true }).fill("expired credential");
     await expect(rows(page)).toHaveCount(3);
     await expect(titles(page)).toHaveText(["Improve connector reliability", "Design reconnect and recovery flows", /Document connector recovery/]);
   });
@@ -78,7 +78,7 @@ for (const target of [storyId, "tasks-list-page-design--default"]) {
   test(`${target}: metadata search, view/filter expansion and board matching share the collection contract`, async ({ page }) => {
     await page.goto(`/iframe.html?id=${target}&viewMode=story&globals=theme:dark`);
     await expect(rows(page)).toHaveCount(10);
-    const search = page.getByRole("textbox", { name: "Search tasks", exact: true });
+    const search = page.getByRole("searchbox", { name: "Search tasks", exact: true });
     await search.fill("CodexCoder");
     await expect(rows(page)).toHaveCount(8);
     await search.fill("");
@@ -179,7 +179,7 @@ test("views, searches and canonical filters preserve ancestors", async ({ page }
     await page.getByRole("button", { name: `Task view: ${label}`, exact: true }).click();
     await page.getByRole("menuitemradio", { name: "All tasks", exact: true }).click();
   }
-  const search = page.getByRole("textbox", { name: "Search tasks", exact: true });
+  const search = page.getByRole("searchbox", { name: "Search tasks", exact: true });
   await search.fill("expired credential");
   await expect(rows(page)).toHaveCount(3);
   await expect(page.locator(".design-task-results")).toHaveText("1 matching task · Parent tasks included for context");

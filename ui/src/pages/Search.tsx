@@ -627,8 +627,10 @@ export function Search() {
               }
             }}
             placeholder="Search tasks, comments, documents, artifacts, agents, projects…"
+            type="search"
+            enterKeyHint="search"
             aria-label="Search query"
-            className="h-10 pl-9 pr-20 text-sm"
+            className="h-10 pl-9 pr-20 text-sm [&::-webkit-search-cancel-button]:hidden"
           />
           {draftQuery.length > 0 ? (
             <button

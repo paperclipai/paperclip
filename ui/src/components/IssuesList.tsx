@@ -591,6 +591,8 @@ function IssueSearchInput({
         }}
         placeholder="Search tasks..."
         className="pl-7 text-xs sm:text-sm"
+        type="search"
+        enterKeyHint="search"
         aria-label="Search tasks"
         data-page-search-target="true"
       />

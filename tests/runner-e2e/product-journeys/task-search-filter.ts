@@ -83,7 +83,7 @@ export async function taskSearchFilter(context: JourneyContext, session: TargetS
     stage = "open_collection";
     await page.goto(`${api.origin}/${company.issuePrefix}/issues`);
     await expect(page.locator("main#main-content")).toBeVisible();
-    const search = page.getByRole("textbox", { name: "Search tasks", exact: true });
+    const search = page.getByRole("searchbox", { name: "Search tasks", exact: true });
     // Select the task collection through its normal view control when present.
     const views = page.getByRole("button", { name: /^(Change view — currently |Task view: )/ }).first();
     await expect(views.or(search).first()).toBeVisible();

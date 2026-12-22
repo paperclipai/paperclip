@@ -42,6 +42,7 @@ export function ToolbarSearch({ query, onQueryChange, label, placeholder, clearL
     {command ? <Command.Input {...fieldProps} onValueChange={onQueryChange} className="placeholder:text-muted-foreground" /> : <Input
       {...fieldProps}
       type={inputType}
+      enterKeyHint={inputType === "search" ? "search" : undefined}
       data-page-search-target={pageSearchTarget}
       onChange={event => onQueryChange(event.target.value)}
     />}

@@ -60,7 +60,7 @@ test.describe("independent second trial", () => {
     await expect(page.getByRole("columnheader")).toHaveText(["Task", "Task ID", "Last updated"]);
     await expect(page.getByRole("button", { name: "Task view: All tasks", exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Collapse all tasks", exact: true })).toBeVisible();
-    await expect(page.getByRole("textbox", { name: "Search tasks", exact: true })).toHaveValue("");
+    await expect(page.getByRole("searchbox", { name: "Search tasks", exact: true })).toHaveValue("");
     await expect(page.getByRole("button", { name: "Filter", exact: true })).toBeVisible();
     await expect(page.locator('.task-list-sort-button[data-active="true"]')).toHaveCount(0);
     await expect(page.getByRole("separator", { name: "Resize sidebar" })).toHaveAttribute("aria-valuenow", "240");
@@ -238,7 +238,7 @@ test.describe("independent second trial", () => {
 
   test("collapsed parents reveal children after search, view and filter transitions", async ({ page }) => {
     const collapse = () => page.getByRole("button", { name: "Collapse Improve connector reliability", exact: true });
-    const search = page.getByRole("textbox", { name: "Search tasks", exact: true });
+    const search = page.getByRole("searchbox", { name: "Search tasks", exact: true });
     await collapse().click();
     await search.fill("expired credential");
     await expect(rows(page)).toHaveCount(3);
@@ -268,7 +268,7 @@ test.describe("independent second trial", () => {
   });
 
   test("metadata search covers creator, assignee, project and tags; empty state resets", async ({ page }) => {
-    const search = page.getByRole("textbox", { name: "Search tasks", exact: true });
+    const search = page.getByRole("searchbox", { name: "Search tasks", exact: true });
     for (const [query, count, matching] of [["Scott", 6, 6], ["CodexCoder", 8, 8], ["Design", 6, 5], ["Board UI", 9, 9], ["Design system", 3, 2]] as const) {
       await search.fill(query);
       await expect(rows(page), `Metadata query ${query}`).toHaveCount(count);
@@ -334,7 +334,7 @@ test("freeze reference before implementation", async ({ page, browser }) => {
   await expect(page.getByRole("columnheader")).toHaveText(["Task", "Task ID", "Last updated"]);
   await expect(page.getByRole("button", { name: "Task view: All tasks", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Collapse all tasks", exact: true })).toBeVisible();
-  await expect(page.getByRole("textbox", { name: "Search tasks", exact: true })).toHaveValue("");
+  await expect(page.getByRole("searchbox", { name: "Search tasks", exact: true })).toHaveValue("");
   await expect(page.getByRole("button", { name: "Filter", exact: true })).toBeVisible();
   await expect(page.getByRole("separator", { name: "Resize sidebar" })).toHaveAttribute("aria-valuenow", "240");
   await expect(page.locator('.task-list-sort-button[data-active="true"]')).toHaveCount(0);
