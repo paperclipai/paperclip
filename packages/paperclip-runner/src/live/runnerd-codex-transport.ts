@@ -7380,7 +7380,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const openedCommand = this.#openingCommandId
       ? core.getCommand(this.#openingCommandId)
       : core.store.state.commands.find((candidate) => candidate.type === "session.open");
-    const bootstrapTiming = record(openedCommand?.result).bootstrapTiming;
+    const bootstrapTiming = record(record(openedCommand?.result).result).bootstrapTiming;
     if (bootstrapTiming && typeof bootstrapTiming === "object" && !Array.isArray(bootstrapTiming)) {
       this.#diagnostic(`codex_bootstrap_timing ${JSON.stringify(bootstrapTiming)}`);
     }
