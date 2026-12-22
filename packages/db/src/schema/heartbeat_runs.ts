@@ -443,5 +443,36 @@ export const heartbeatRuns = pgTable(
         sql`CASE WHEN jsonb_typeof(${table.contextSnapshot} -> 'paperclipSecretRedactions') = 'array' THEN jsonb_array_length(${table.contextSnapshot} -> 'paperclipSecretRedactions') > 0 ELSE false END`,
       )
       .concurrently(),
+    // Unscoped partial index for `scheduled_retry` ownership reconciliation and
+    // native finalization candidate scans (disjoint from queued/running indexes).
+    scheduledRetryIdIdx: index("heartbeat_runs_scheduled_retry_id_idx")
+      .on(table.id)
+      .where(sql`${table.status} = 'scheduled_retry'`)
+      .concurrently(),
+    // Ownership reconciliation: `legacy_interrupted_preparation_hold` settling kind.
+    legacyInterruptedPrepIdx: index("heartbeat_runs_legacy_interrupted_prep_idx")
+      .on(table.id)
+      .where(sql`${table.status} IN ('interrupted', 'failed') AND ${table.runtimeMode} = 'legacy' AND ${table.runtimeModeResolvedAt} IS NULL AND ${table.executionStage} = 'preparing'`)
+      .concurrently(),
+    // Ownership reconciliation: `native_completed_turn_cleanup_hold` settling kind.
+    completedTurnCleanupQuarantinedIdx: index("heartbeat_runs_completed_turn_cleanup_quarantined_idx")
+      .on(table.id, table.companyId)
+      .where(sql`${table.runtimeMode} = 'native' AND ${table.status} = 'failed' AND ${table.errorCode} = 'native_session_cleanup_quarantined'`)
+      .concurrently(),
+    // Ownership invariant I3 (`checkAdmissionIndependence`) keyset scan on runs.
+    admissionRefusalUpdatedIdx: index("heartbeat_runs_admission_refusal_updated_idx")
+      .on(table.updatedAt, table.id)
+      .where(sql`${table.status} IN ('cancelled', 'failed') AND (${table.error} IS NOT NULL OR (${table.resultJson}->>'admissionBlockReason') IS NOT NULL)`)
+      .concurrently(),
+    // Native finalization reconciler candidate scans: recent committed runs and
+    // terminal-status anomalies (disjoint from queued/running/scheduled_retry indexes).
+    nativeFinishedAtIdx: index("heartbeat_runs_native_finished_at_idx")
+      .on(table.finishedAt, table.id)
+      .where(sql`${table.runtimeMode} = 'native' AND ${table.finishedAt} IS NOT NULL`)
+      .concurrently(),
+    nativeNonSettledTerminalIdx: index("heartbeat_runs_native_non_settled_terminal_idx")
+      .on(table.id)
+      .where(sql`${table.runtimeMode} = 'native' AND ${table.status} NOT IN ('queued', 'running', 'scheduled_retry') AND (${table.finishedAt} IS NULL OR ${table.status} NOT IN ('succeeded', 'failed', 'cancelled', 'timed_out'))`)
+      .concurrently(),
   }),
 );

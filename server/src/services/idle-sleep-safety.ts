@@ -153,12 +153,22 @@ const WORK_CHECKS = [
   workCheck("board_api_keys", incomingWakeWorkQuery("board_api_keys")!),
   // Coalescing consumes a request into another run. Retain it as work until
   // both the request and that exact company/agent's run have finished.
-  workCheck("agent_wakeup_requests", `SELECT 1 FROM agent_wakeup_requests w WHERE
-    w.status NOT IN ('completed', 'failed', 'cancelled', 'skipped', 'timed_out', 'coalesced')
-    OR (w.status = 'coalesced' AND (w.finished_at IS NULL OR NOT EXISTS (
+  // Split into disjoint UNION ALL branches so active, unknown-status,
+  // unfinished-coalesced, and finished-coalesced checks each hit a partial index.
+  workCheck("agent_wakeup_requests", `SELECT 1 FROM agent_wakeup_requests w
+    WHERE w.status IN ('queued', 'deferred_issue_execution', 'claimed')
+    UNION ALL
+    SELECT 1 FROM agent_wakeup_requests w
+    WHERE w.status NOT IN ('completed', 'failed', 'cancelled', 'skipped', 'timed_out', 'coalesced', 'queued', 'deferred_issue_execution', 'claimed')
+    UNION ALL
+    SELECT 1 FROM agent_wakeup_requests w
+    WHERE w.status = 'coalesced' AND w.finished_at IS NULL
+    UNION ALL
+    SELECT 1 FROM agent_wakeup_requests w
+    WHERE w.status = 'coalesced' AND w.finished_at IS NOT NULL AND NOT EXISTS (
       SELECT 1 FROM heartbeat_runs r WHERE r.id = w.run_id
         AND r.company_id = w.company_id AND r.agent_id = w.agent_id
-        AND ${finishedRun("r")})))`),
+        AND ${finishedRun("r")})`),
   workCheck("issues", ordinaryIssues),
   // A completed issue can still need its first watchdog review, including a
   // retry after immediate evaluation failed before creating a review/run.
@@ -195,8 +205,11 @@ const WORK_CHECKS = [
         AND COALESCE(w.metadata->'config'->>'teardownCommand', '') = ''
         AND COALESCE(w.metadata->'config'->>'cleanupCommand', '') = ''))
     ) IS NOT TRUE`),
-  workCheck("environment_leases", `SELECT 1 FROM environment_leases l WHERE status NOT IN ('released', 'expired')
-    AND (${finishedFailedLease("l")}) IS NOT TRUE`),
+  workCheck("environment_leases", `SELECT 1 FROM environment_leases l
+    WHERE l.status NOT IN ('released', 'expired', 'failed')
+    UNION ALL
+    SELECT 1 FROM environment_leases l
+    WHERE l.status = 'failed' AND (${finishedFailedLease("l")}) IS NOT TRUE`),
   workCheck("environment_custom_image_setup_sessions", `SELECT 1 FROM environment_custom_image_setup_sessions s WHERE
     (s.status IN ('promoted', 'cancelled', 'timed_out', 'failed') AND s.finished_at IS NOT NULL
       AND s.connection_secret_ref IS NULL AND (${verifiedResourceCleanup('s', 'image_setup')})) IS NOT TRUE`),
