@@ -3,9 +3,10 @@ import { brandChipBadge } from "../lib/status-colors";
 import { AgentAvatar } from "./AgentAvatar";
 import { deriveInitials } from "./Identity";
 import { Avatar, AvatarFallback, AvatarImage } from "./ui/avatar";
-import { useEffect, useState } from "react";
-import { Link } from "@/lib/router";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { Link, useInRouterContext } from "@/lib/router";
 import { X } from "lucide-react";
+import { useOptionalCompany } from "../context/CompanyContext";
 import {
   useToastActions,
   useToastState,
@@ -34,35 +35,99 @@ function isExternalHttpUrl(href: string): boolean {
   }
 }
 
-const TOAST_MARKDOWN_COMPONENTS: Components = {
-  a: ({ node: _node, href, children, title }) => {
-    const safeHref = safeNavigableUrl(href);
-    if (!safeHref) return <span>{children}</span>;
-    const external = isExternalHttpUrl(safeHref);
+function toInternalAppRoute(href: string): string | null {
+  if (href.startsWith("/") && !href.startsWith("//")) return href;
+  try {
+    const url = new URL(href);
+    if (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      typeof window !== "undefined" &&
+      url.origin === window.location.origin
+    ) {
+      return `${url.pathname}${url.search}${url.hash}`;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function ToastMarkdownLink({
+  href,
+  title,
+  children,
+  onNavigate,
+}: {
+  href?: string;
+  title?: string;
+  children?: ReactNode;
+  onNavigate?: () => void;
+}) {
+  const inRouter = useInRouterContext();
+  const companyContext = useOptionalCompany();
+  const safeHref = safeNavigableUrl(href);
+  if (!safeHref) return <span>{children}</span>;
+  if (isExternalHttpUrl(safeHref)) {
     return (
-      <a
-        href={safeHref}
-        title={title}
-        {...(external ? { target: "_blank", rel: "noopener noreferrer" } : { rel: "noreferrer" })}
-      >
+      <a href={safeHref} title={title} target="_blank" rel="noopener noreferrer">
         {children}
       </a>
     );
-  },
-  img: ({ src, alt, title }) => (
-    <span data-markdown-image-reference title={title}>
-      Image: {alt || "Untitled image"}
-      {src ? ` (${src})` : ""}
-    </span>
-  ),
-};
+  }
+  const internalTo = toInternalAppRoute(safeHref);
+  if (internalTo && inRouter && companyContext) {
+    return (
+      <Link to={internalTo} title={title} disableIssueQuicklook onClick={onNavigate}>
+        {children}
+      </Link>
+    );
+  }
+  return (
+    <a href={safeHref} title={title} rel="noreferrer" onClick={internalTo ? onNavigate : undefined}>
+      {children}
+    </a>
+  );
+}
 
-function ToastMarkdown({ children }: { children: string }) {
+function ToastMarkdown({
+  children,
+  onNavigate,
+}: {
+  children: string;
+  onNavigate?: () => void;
+}) {
+  const components = useMemo<Components>(
+    () => ({
+      a: ({ node: _node, href, children: linkChildren, title }) => (
+        <ToastMarkdownLink href={href} title={title} onNavigate={onNavigate}>
+          {linkChildren}
+        </ToastMarkdownLink>
+      ),
+      table: ({ node: _node, children: tableChildren, ...tableProps }) => (
+        <div
+          className="paperclip-markdown-table-scroll max-w-full overflow-x-auto"
+          role="region"
+          aria-label="Scrollable table"
+          tabIndex={0}
+        >
+          <table {...tableProps}>{tableChildren}</table>
+        </div>
+      ),
+      img: ({ src, alt, title }) => (
+        <span data-markdown-image-reference title={title}>
+          Image: {alt || "Untitled image"}
+          {src ? ` (${src})` : ""}
+        </span>
+      ),
+    }),
+    [onNavigate],
+  );
+
   return (
     <div className="paperclip-toast-markdown min-w-0 max-w-full break-words overflow-hidden">
       <Markdown
         remarkPlugins={TOAST_REMARK_PLUGINS}
-        components={TOAST_MARKDOWN_COMPONENTS}
+        components={components}
         urlTransform={(url) => safeNavigableUrl(url) ?? ""}
       >
         {children}
@@ -133,7 +198,7 @@ function AnimatedToast({
           {toast.body && (
             toast.bodyFormat === "markdown" ? (
               <div className={uiStyle("mt-1 text-xs leading-4 opacity-70", "mt-1 text-xs leading-4")}>
-                <ToastMarkdown>{toast.body}</ToastMarkdown>
+                <ToastMarkdown onNavigate={() => onDismiss(toast.id)}>{toast.body}</ToastMarkdown>
               </div>
             ) : (
               <p className={uiStyle("mt-1 text-xs leading-4 opacity-70", "mt-1 text-xs leading-4")}>

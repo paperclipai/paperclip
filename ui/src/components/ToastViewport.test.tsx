@@ -109,6 +109,31 @@ describe("toast markdown rendering", () => {
     }
   });
 
+  it("wraps markdown tables in a horizontally scrollable container", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      act(() => root.render(
+        <ToastProvider>
+          <Notify
+            toast={{
+              title: "Report",
+              body: "| Col A | Col B | Col C |\n| --- | --- | --- |\n| one | two | three |",
+              bodyFormat: "markdown",
+            }}
+          />
+        </ToastProvider>,
+      ));
+
+      const scrollWrapper = container.querySelector(".paperclip-markdown-table-scroll");
+      expect(scrollWrapper).not.toBeNull();
+      expect(scrollWrapper?.className).toContain("overflow-x-auto");
+      expect(scrollWrapper?.querySelector("table")).not.toBeNull();
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
   it("preserves literal markdown characters in toast titles and plain-text toasts", () => {
     const container = document.createElement("div");
     const root = createRoot(container);
