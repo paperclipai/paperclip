@@ -12,13 +12,15 @@ import { and, eq, gt, inArray, isNull, lt, lte, notExists, sql } from "drizzle-o
 import { z } from "zod";
 import type { Request } from "express";
 import {
-  type Db, activityLog, agents, authUsers, companies, companyLogos, dotAgentBindings, museAgentBindings, mcpOauthClients, mcpOauthGrants, mcpOauthRequests, mcpOauthTokens, mcpOauthDeviceRequests, mcpOauthMetadataAdmissions,
+  type Db, activityLog, agents, authUsers, companies, companyLogos, companyMemberships, dotAgentBindings, museAgentBindings, mcpOauthClients, mcpOauthGrants, mcpOauthRequests, mcpOauthTokens, mcpOauthDeviceRequests, mcpOauthMetadataAdmissions,
 } from "@paperclipai/db";
 import { DOT_RUNNER_MCP_PATH, DOT_RUNNER_MCP_SCOPES, PUBLIC_MCP_PATH, PUBLIC_MCP_SCOPES, MUSE_RESOURCE_PATH, MUSE_OAUTH_PATH, MUSE_OAUTH_SCOPES, type McpConnectionRequest, type McpDotPairingPreview } from "@paperclipai/shared";
 import { HttpError } from "../../errors.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
 import { assertMuseCurrentAuthority, revokeMuseOAuthGrant } from "../muse-identity.js";
 import { boardAuthService } from "../board-auth.js";
+import { isDatabaseTransaction } from "../membership-read-cache.js";
+import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
 import { logActivity } from "../activity-log.js";
 import { createClientMetadataResolver, mcpRedirectMatches, validMcpRedirect as validRedirect, type MetadataFetch } from "./client-metadata.js";
 import { beginMuseCodeExchange, decideMuseCodeExchange, observeMuseCodeBinding, publishMuseCodeActivities, recordMuseCodeRejection, recordMuseCodeSuccess, type MuseCodeExchangeCheck, type MuseCodeExchangeObservation } from "./muse-oauth-diagnostics.js";
@@ -135,27 +137,49 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
 
   async function actorForGrant(grant: typeof mcpOauthGrants.$inferSelect, queryDb: Db = db): Promise<Request["actor"]> {
     if (grant.revokedAt || grant.resource !== config.resource) throw invalidGrant();
+    if (dotAgentConnection) {
+      if (grant.purpose !== "agent" || !grant.scopes.includes("paperclip:agent")) throw invalidGrant();
+      const agentId = grant.agentId;
+      const readConnection = () => queryDb.select({
+        membershipRole: companyMemberships.membershipRole,
+        companyStatus: companies.status,
+        agent: { id: agents.id, status: agents.status },
+      }).from(companyMemberships)
+        .innerJoin(authUsers, eq(authUsers.id, companyMemberships.principalId))
+        .innerJoin(companies, eq(companies.id, companyMemberships.companyId))
+        .leftJoin(agents, agentId ? and(eq(agents.id, agentId), eq(agents.companyId, companyMemberships.companyId)) : sql`false`)
+        .where(and(
+          eq(companyMemberships.companyId, grant.companyId),
+          eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, grant.userId),
+          eq(companyMemberships.status, "active"),
+        ));
+      const [connection] = await (isDatabaseTransaction(queryDb)
+        ? readConnection()
+        : retryIdempotentDatabaseOperation(readConnection));
+      if (!connection || connection.companyStatus === "archived" || connection.membershipRole === "viewer") throw invalidGrant();
+      if (!agentId) return { type: "none", source: "mcp_oauth", companyId: grant.companyId };
+      // Paused Dot connections retain only the broker's fence inbox and ack
+      // authority. Each task/tool method independently rejects paused agents.
+      if (!connection.agent || ["terminated", "pending_approval"].includes(connection.agent.status)) throw invalidGrant();
+      return { type: "agent", source: "mcp_oauth", agentId: connection.agent.id, companyId: grant.companyId };
+    }
     const access = await boardAuthService(queryDb).resolveBoardAccess(grant.userId);
     const membership = access.memberships.find((m) => m.companyId === grant.companyId && m.status === "active");
     const [company] = await queryDb.select({ status: companies.status }).from(companies).where(eq(companies.id, grant.companyId));
     if (!access.user || !membership || !company || company.status === "archived") throw invalidGrant();
-    if (agentConnection) {
+    if (museAgentConnection) {
       if (grant.purpose !== "agent" || !grant.scopes.includes("paperclip:agent")) throw invalidGrant();
-      if (membership.membershipRole === "viewer") throw invalidGrant();
-      if (!grant.agentId) { if(museAgentConnection)throw invalidGrant(); return { type: "none", source: "mcp_oauth", companyId: grant.companyId }; }
+      if (membership.membershipRole === "viewer" || !grant.agentId) throw invalidGrant();
       const [agent] = await queryDb.select().from(agents).where(and(eq(agents.id, grant.agentId), eq(agents.companyId, grant.companyId)));
-      // Paused Dot connections retain only the broker's fence inbox and ack
-      // authority. Each task/tool method independently rejects paused agents.
       if (!agent || ["terminated", "pending_approval"].includes(agent.status)) throw invalidGrant();
-      if (museAgentConnection) {
-        if(!grant.scopes.includes("offline_access"))throw invalidGrant();
-        const [binding] = await queryDb.select().from(museAgentBindings).where(and(
-          eq(museAgentBindings.grantId, grant.id), eq(museAgentBindings.companyId, grant.companyId),
-          eq(museAgentBindings.agentId, agent.id), eq(museAgentBindings.operatorId, grant.userId), isNull(museAgentBindings.revokedAt),
-        ));
-        if (!binding || !binding.workerActivityAt || binding.workerActivityAt.getTime() + refreshLifetime <= Date.now()) throw invalidGrant();
-        await assertMuseCurrentAuthority(queryDb, binding, true, true);
-      }
+      if (!grant.scopes.includes("offline_access")) throw invalidGrant();
+      const [binding] = await queryDb.select().from(museAgentBindings).where(and(
+        eq(museAgentBindings.grantId, grant.id), eq(museAgentBindings.companyId, grant.companyId),
+        eq(museAgentBindings.agentId, agent.id), eq(museAgentBindings.operatorId, grant.userId), isNull(museAgentBindings.revokedAt),
+      ));
+      if (!binding || !binding.workerActivityAt || binding.workerActivityAt.getTime() + refreshLifetime <= Date.now()) throw invalidGrant();
+      await assertMuseCurrentAuthority(queryDb, binding, true, true);
       return { type: "agent", source: "mcp_oauth", agentId: agent.id, companyId: grant.companyId };
     }
     if (grant.purpose !== "personal") throw invalidGrant();
