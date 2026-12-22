@@ -113,7 +113,7 @@ test.describe("Announcement well (N-13)", () => {
   });
 
   test("an open legacy onboarding task hides Slack even after real task creation", async ({ page }) => {
-    await seedReturningAnnouncementVisit(page);
+    await seedReturningAnnouncementVisit(page, { alreadyReturned: true });
     const eligible = new Set<string>();
     await mockAnnouncementFeed(page, eligible);
     const company = await createCompany(board, "E2E-N13-Onboarding");
@@ -125,7 +125,17 @@ test.describe("Announcement well (N-13)", () => {
     await createIssue(board, company.id, { title: "Draft a launch email", status: "backlog" });
     eligible.add(company.id);
 
-    await page.goto(`/${company.prefix}/issues/${firstTask.identifier}`);
+    const readOnboardingTask = (status: string) => page.waitForResponse(async response => {
+      const url = new URL(response.url());
+      if (!response.ok() || url.pathname !== `/api/companies/${company.id}/issues`
+        || url.searchParams.get("originKind") !== "onboarding_first_task" || url.searchParams.get("view") !== "index") return false;
+      const tasks = await response.json() as Array<{ id: string; status: string }>;
+      return tasks.some(task => task.id === firstTask.id && task.status === status);
+    });
+    await Promise.all([
+      readOnboardingTask("todo"),
+      page.goto(`/${company.prefix}/issues/${firstTask.identifier}`),
+    ]);
     await expect(page.getByRole("button", { name: "Open account menu" })).toBeVisible();
     await page.waitForTimeout(SETTLE_WAIT_MS);
     await page.screenshot({ path: test.info().outputPath("onboarding-task.png") });
@@ -135,8 +145,13 @@ test.describe("Announcement well (N-13)", () => {
     // Positive control on the same page: once onboarding finishes, the same
     // mocked announcement renders without a reload. This proves the absence
     // above comes from the onboarding gate, not from a broken feed mock.
-    const finish = await board.patch(`${BASE_URL}/api/issues/${firstTask.id}`, { data: { status: "done" } });
-    if (!finish.ok()) throw new Error(`PATCH issue → ${finish.status()}: ${await finish.text()}`);
+    await Promise.all([
+      readOnboardingTask("done"),
+      (async () => {
+        const finish = await board.patch(`${BASE_URL}/api/issues/${firstTask.id}`, { data: { status: "done" } });
+        if (!finish.ok()) throw new Error(`PATCH issue → ${finish.status()}: ${await finish.text()}`);
+      })(),
+    ]);
     await expect(well).toBeVisible({ timeout: 20_000 });
     await expect(well.getByRole("link", { name: "Connect Slack" })).toBeVisible();
   });
