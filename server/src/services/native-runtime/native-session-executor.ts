@@ -17980,6 +17980,7 @@ async function createRunnerdBackendWithinSessionClaim(
       ? "claude" : undefined,
     // Only a sidecar built with this server's contract reads the image envelope;
     // an older remote provider pack (retained or reattached) gets the text path.
+    // The controller checks image headers only and never decodes the pixels.
     assignedToolResultImages: input.execution.provider.kind === "acpx" && !pluginTask
       ? () => !remoteTarget || remoteProviderPackIsCurrent() : undefined,
     companyId: input.execution.binding.companyId,
