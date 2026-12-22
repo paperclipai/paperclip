@@ -405,7 +405,7 @@ import {
   REMOTE_RECOVERY_MARKER_READ_SCRIPT, REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT, REMOTE_RUNNER_RECOVERY_ERROR_CODE,
   REMOTE_RUNNER_EXIT_EVIDENCE_SCRIPT, RemoteRunnerRecoveryError, attachRemoteRunnerRecoveryDiagnostic, boundRemoteRunnerExitEvidence,
   describeExitedRemoteRunner, describeExitedRemoteRunnerReason, diagnosticMatchesSettledRunnerExit,
-  exitedRunnerRequestedFreshBootstrap, readRemoteRunnerRecoveryError, remoteRecoveryProbeReason,
+  exitedRunnerRequestedFreshBootstrap, formatRemoteRunnerRecoveryLabel, readRemoteRunnerRecoveryError, remoteRecoveryProbeReason,
   runnerStateAllowsFreshStart, runnerStateMatchesSettledExitPolicy, runnerStateRequestsFreshBootstrap,
   type RemoteRunnerRecoveryDiagnostic, type SettledRemoteRunnerExitPolicy,
 } from "./remote-runner-recovery-diagnostics.js";
@@ -11258,21 +11258,8 @@ const RUNNER_PROVIDER_SESSION_CLOSED = "provider_session_closed";
 
 export const NATIVE_HARNESS_STATE_MISMATCH = "runner_harness_state_mismatch";
 
-/**
- * Builds the error thrown when `remoteWarmRecovery` fails to adopt the idle
- * warm Runner (`recoverSession` returned `{ recovered: false }`).
- *
- * When reusing the predecessor's sandbox (`!portableSourceTaskId`), the prior
- * run was already proven succeeded/committed/settled and the current run has
- * started no provider work. Wrapping in `NativePredecessorRetirementUnprovenError`
- * triggers the bounded fresh-sandbox fallback instead of looping on the same
- * reused sandbox in `native_session_interrupted`. Portable moves already run on
- * a fresh sandbox and fail deterministically without replacing the sandbox.
- */
 function formatRemoteRunnerRecoverySummary(diagnostic: RemoteRunnerRecoveryDiagnostic): string {
-  const parts = [
-    `${diagnostic.stage}/${diagnostic.reason}${diagnostic.runnerLifecycle ? `/${diagnostic.runnerLifecycle}` : ""}${diagnostic.runnerRecoverableFailure ? `:${diagnostic.runnerRecoverableFailure}` : ""}`,
-  ];
+  const parts = [formatRemoteRunnerRecoveryLabel(diagnostic)];
   const lastDiagnostic = diagnostic.runnerDiagnostics?.at(-1)?.trim();
   if (lastDiagnostic) {
     parts.push(redactSensitiveText(lastDiagnostic).replaceAll(/[\r\n]+/g, " ").slice(0, 200));
@@ -11325,6 +11312,17 @@ function formatRemoteWarmSessionUnprovenDetail(
   return redactSensitiveText(parts.join(" ")).trim();
 }
 
+/**
+ * Builds the error thrown when `remoteWarmRecovery` fails to adopt the idle
+ * warm Runner (`recoverSession` returned `{ recovered: false }`).
+ *
+ * When reusing the predecessor's sandbox (`!portableSourceTaskId`), the prior
+ * run was already proven succeeded/committed/settled and the current run has
+ * started no provider work. Wrapping in `NativePredecessorRetirementUnprovenError`
+ * triggers the bounded fresh-sandbox fallback instead of looping on the same
+ * reused sandbox in `native_session_interrupted`. Portable moves already run on
+ * a fresh sandbox and fail deterministically without replacing the sandbox.
+ */
 export function createRemoteWarmSessionUnprovenError(
   recovery: Pick<RemoteWarmSessionRecovery, "identity" | "portableSourceTaskId" | "remote">,
   recovered?: { reason?: string; failureClass?: string; cause?: unknown } | null,

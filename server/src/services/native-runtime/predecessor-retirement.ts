@@ -1,5 +1,8 @@
 import { redactSensitiveText } from "../../redaction.js";
-import { readRemoteRunnerRecoveryError } from "./remote-runner-recovery-diagnostics.js";
+import {
+  formatRemoteRunnerRecoveryLabel,
+  readRemoteRunnerRecoveryError,
+} from "./remote-runner-recovery-diagnostics.js";
 
 /**
  * A new run on a reused sandbox must first retire the previous run's warm
@@ -20,9 +23,7 @@ function formatPredecessorRetirementCause(cause: unknown): string {
   const redacted = redactSensitiveText(raw).replaceAll(/[\r\n]+/g, " ").trim();
   const diagnostic = readRemoteRunnerRecoveryError(cause);
   if (diagnostic) {
-    const label = `${diagnostic.stage}/${diagnostic.reason}` +
-      `${diagnostic.runnerLifecycle ? `/${diagnostic.runnerLifecycle}` : ""}` +
-      `${diagnostic.runnerRecoverableFailure ? `:${diagnostic.runnerRecoverableFailure}` : ""}`;
+    const label = formatRemoteRunnerRecoveryLabel(diagnostic);
     if (!redacted.includes(label)) {
       return redacted ? `${redacted} [${label}]` : `[${label}]`;
     }

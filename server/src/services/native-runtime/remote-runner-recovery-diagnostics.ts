@@ -418,3 +418,11 @@ export function runnerStateMatchesSettledExitPolicy(
       );
   }
 }
+
+export function formatRemoteRunnerRecoveryLabel(diagnostic: RemoteRunnerRecoveryDiagnostic): string {
+  return (
+    `${diagnostic.stage}/${diagnostic.reason}` +
+    `${diagnostic.runnerLifecycle ? `/${diagnostic.runnerLifecycle}` : ""}` +
+    `${diagnostic.runnerRecoverableFailure ? `:${diagnostic.runnerRecoverableFailure}` : ""}`
+  );
+}

@@ -625,7 +625,7 @@ export function createPluginRunnerTaskOwner(input: {
             const verify = (async () => {
               if (!desired || runId === input.adoptIdentity!.runId) {
                 if (desired && Object.entries(input.adoptIdentity!).some(([key, value]) => desired[key as keyof DurableRecoveryIdentity] !== value)) {
-                  reattachmentFailed = true;
+                  if (generation === registrationGeneration) reattachmentFailed = true;
                   throw attachRemoteRunnerRecoveryDiagnostic(
                     new Error("Plugin Runner adoption identity mismatch"),
                     { stage: "process_verification", reason: "process_identity_changed" },
@@ -635,17 +635,19 @@ export function createPluginRunnerTaskOwner(input: {
                   await verifyPluginRunnerTaskReattachment(input.task, input.adoptIdentity);
                 } catch (error) {
                   const mapped = input.mapReattachmentError ? input.mapReattachmentError(error) : error;
-                  if (readRemoteRunnerRecoveryError(mapped)?.reason === "process_not_running") {
-                    reattachmentExited = true;
-                    adoptedExitErrorPromise = Promise.resolve(mapped instanceof Error ? mapped : new Error(String(mapped)));
-                  } else {
-                    reattachmentFailed = true;
+                  if (generation === registrationGeneration) {
+                    if (readRemoteRunnerRecoveryError(mapped)?.reason === "process_not_running") {
+                      reattachmentExited = true;
+                      adoptedExitErrorPromise = Promise.resolve(mapped instanceof Error ? mapped : new Error(String(mapped)));
+                    } else {
+                      reattachmentFailed = true;
+                    }
                   }
                   throw mapped;
                 }
               } else if (!preparedIdentity || Object.entries(preparedIdentity).some(([key, value]) => desired[key as keyof DurableRecoveryIdentity] !== value)
                 || ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId"].some(key => desired[key as keyof DurableRecoveryIdentity] !== input.adoptIdentity![key as keyof DurableRecoveryIdentity])) {
-                reattachmentFailed = true;
+                if (generation === registrationGeneration) reattachmentFailed = true;
                 throw attachRemoteRunnerRecoveryDiagnostic(
                   new Error("Plugin Runner adoption identity mismatch"),
                   { stage: "process_verification", reason: "process_identity_changed" },
