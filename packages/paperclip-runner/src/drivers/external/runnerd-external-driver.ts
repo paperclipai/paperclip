@@ -34,7 +34,6 @@ export interface RunnerdExternalDriverOptions {
   dynamicToolHandler?: CodexNativeSessionBackendOptions["dynamicToolHandler"];
   completionFeedback?: CodexNativeSessionBackendOptions["completionFeedback"];
   adoptExistingRunner?: CapabilityRunnerdCodexTransportOptions["adoptExistingRunner"];
-  externalPersistence?: boolean;
 }
 
 export interface ExternalProviderCodec {
@@ -216,7 +215,6 @@ class RunnerdExternalSession implements HarnessSession {
     const core = this.#core = new DurablePrpControlPlane({
       identity: o.identity, stateDirectory: resolve(o.stateDirectory, "control-plane"),
       expectedRunnerVersion: artifact.version, expectedRunnerDigest: artifact.digest,
-      externalPersistence: o.externalPersistence,
       connectionLeaseTtlMs: Math.min(7_200_000, Math.max(60_000, o.execution.provider.binding.expiresAtUnixMs - Date.now())),
       onProtocolIntegrityError: error => { this.#failure = error; this.#wake(); },
       onCommittedEvent: async event => {
@@ -238,7 +236,6 @@ class RunnerdExternalSession implements HarnessSession {
     // persistence happens before ACK, so these events have durable projections.
     this.#events = core.store.state.committedEvents.map(e => e.envelope.payload as unknown as PrpEvent);
     const registration = o.controlPlaneRegistration ? await o.controlPlaneRegistration(core, o.identity, signal) : null;
-    await core.ensureExternalMarkerPersisted();
     this.#release = registration?.release ?? null;
     if (!registration) await core.start();
     signal?.throwIfAborted();

@@ -88,7 +88,6 @@ export interface RunnerExecutionDriver {
    * recovery budget for compatibility. Null uses the authenticated connection
    * lease as the lifetime bound, so controller downtime cannot kill its owner. */
   runnerProcessReconnectGraceMs?: number | null;
-  externalPersistence?: boolean;
   /**
    * A verified Runner that outlived its controller. Adoption registers
    * the durable authority and waits for this exact process to reconnect; it

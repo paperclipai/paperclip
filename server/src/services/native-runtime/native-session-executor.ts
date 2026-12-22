@@ -22220,7 +22220,6 @@ async function createRunnerdBackendWithinSessionClaim(
         codexTransportFactory: recovery => createRunnerdCodexTransport({ provider: provider.kind, stateDirectory: root,
           ...accountingTransportOptions,
           ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
-          ...(input.controllerPersistence && input.execution.binding.issueId ? { externalPersistence: true } : {}),
           measureOperation: measureAttachOperation,
           recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
           ...owner.driver, get authorityRunId() { return owner.driver.authorityRunId; }, runnerArtifact: input.controllerPersistence?.runnerArtifact ?? description.runner,
@@ -22243,7 +22242,6 @@ async function createRunnerdBackendWithinSessionClaim(
                 }, detachNativeSessionsForRestart),
               binding: input.execution.binding,
             })(authority, identity);
-              await authority.ensureExternalMarkerPersisted?.();
             }
             const registration = await owner.driver.controlPlaneRegistration!(authority, identity, signal);
             if (!owner.driver.prepareLaunch) {
@@ -22389,7 +22387,6 @@ async function createRunnerdBackendWithinSessionClaim(
       }
       let firstCheckpointRead = true;
       pluginOptions = {
-        ...(input.controllerPersistence && externalExecution.binding.issueId ? { externalPersistence: true } : {}),
         runnerArtifact: input.controllerPersistence?.runnerArtifact ?? description.runner,
         runnerProcessLauncher: owner.driver.runnerProcessLauncher,
         adoptExistingRunner: owner.driver.adoptExistingRunner,
@@ -22413,7 +22410,6 @@ async function createRunnerdBackendWithinSessionClaim(
               ...nativeRunnerCheckpointPersistence(input.db, input.controllerPersistence.bootId, identity.runId, detachNativeSessionsForRestart),
               binding: externalExecution.binding,
             })(authority, attachmentIdentity);
-            await authority.ensureExternalMarkerPersisted?.();
           }
           return owner.driver.controlPlaneRegistration!(authority, attachmentIdentity, signal);
         },
