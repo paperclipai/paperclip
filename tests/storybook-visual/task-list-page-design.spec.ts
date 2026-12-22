@@ -323,7 +323,7 @@ test("production account menu fits profile, settings, Invite and theme actions",
   await expect(invite).toBeVisible();
   await expect(invite).toHaveAttribute("href", /\/company\/settings\/members\?tab=invites$/);
   await expect(page.getByRole("link", { name: "Documentation", exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Switch to light mode", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Appearance", exact: true })).toBeVisible();
   const account = page.getByRole("dialog", { name: "Account", exact: true });
   await expect(account.locator('[data-slot="avatar-fallback"]')).toHaveText("R");
   const content = await account.evaluate(menu => {
@@ -339,6 +339,46 @@ test("production account menu fits profile, settings, Invite and theme actions",
   await trigger.click();
   await invite.click();
   await expect(account).toBeHidden();
+});
+
+test("account appearance supports pointer and keyboard selection and restores System", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "light" });
+  await openPage(page);
+  const trigger = page.getByRole("button", { name: "Open account menu" });
+  const account = page.getByRole("dialog", { name: "Account" });
+  const appearance = page.getByRole("button", { name: "Appearance" });
+  const light = page.getByRole("menuitemradio", { name: "Light mode" });
+  const dark = page.getByRole("menuitemradio", { name: "Dark mode" });
+  const system = page.getByRole("menuitemradio", { name: "System" });
+  await trigger.click();
+  await appearance.hover();
+  await expect(system).toBeChecked();
+  await appearance.click();
+  await expect(appearance).toHaveAttribute("aria-expanded", "true");
+  await light.click();
+  await expect(account).toBeHidden();
+  await expect(page.locator("html")).toHaveCSS("color-scheme", "light");
+  await trigger.click();
+  await appearance.press("ArrowRight");
+  await expect(light).toBeChecked();
+  await page.keyboard.press("Escape");
+  await expect(system).toBeHidden();
+  await expect(appearance).toBeFocused();
+  await appearance.press("Enter");
+  await expect(light).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(dark).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(account).toBeHidden();
+  await expect(page.locator("html")).toHaveCSS("color-scheme", "dark");
+  await trigger.click();
+  await appearance.click();
+  await expect(dark).toBeChecked();
+  await system.click();
+  await expect(account).toBeHidden();
+  await expect(page.locator("html")).toHaveCSS("color-scheme", "light");
+  await page.emulateMedia({ colorScheme: "dark" });
+  await expect(page.locator("html")).toHaveCSS("color-scheme", "dark");
 });
 
 test("organization, account, Views and Columns share the refreshed flyout appearance", async ({ page }, testInfo) => {
