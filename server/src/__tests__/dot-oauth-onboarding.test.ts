@@ -171,7 +171,14 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     const inbox = await broker.mailbox(principal);
     expect(inbox.items.map(item => item.kind)).toEqual(["readiness_challenge"]);
     expect(inbox.nextCursor).toBe(0);
-    await expect(broker.confirmChallenge(principal, String(inbox.items[0]!.references.challenge))).resolves.toEqual({ status: "ready" });
+    await expect(broker.confirmChallenge(principal, String(inbox.items[0]!.references.challenge))).resolves.toEqual({
+      status: "ready",
+      avatarSetupInstructions: expect.stringContaining("paperclip_dot_set_avatar"),
+    });
+    await broker.challenge(f.company.id, f.agent.id);
+    const repeat = (await broker.mailbox(principal)).items.findLast(item => item.kind === "readiness_challenge");
+    expect(repeat).toBeDefined();
+    await expect(broker.confirmChallenge(principal, String(repeat!.references.challenge))).resolves.toEqual({ status: "ready" });
     expect(await broker.capabilities(principal)).toMatchObject({ ready: false });
     await expect(broker.tasks(principal)).rejects.toThrow("authority");
     await expect(broker.snapshot(f.company.id, f.agent.id, f.pairing.bindingId)).rejects.toThrow("authority");
