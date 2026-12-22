@@ -238,6 +238,35 @@ func TestExecBackgroundChildHoldingStdoutReturnsCleanZero(t *testing.T) {
 	}
 }
 
+func TestExecWithCwdOutsideHomeSucceedsWithoutOwnershipScan(t *testing.T) {
+	home := t.TempDir()
+	outsideCwd := t.TempDir()
+	sentinel := filepath.Join(outsideCwd, "untouched.txt")
+	if err := os.WriteFile(sentinel, []byte("ok"), 0o600); err != nil {
+		t.Fatalf("write sentinel: %v", err)
+	}
+	beforeStat, err := os.Lstat(sentinel)
+	if err != nil {
+		t.Fatalf("lstat before: %v", err)
+	}
+
+	exec := NewExecutor(home)
+	res, err := exec.Run(context.Background(), ExecRequest{
+		Command: "pwd",
+		Cwd:     outsideCwd,
+	})
+	if err != nil {
+		t.Fatalf("Executor.Run outside homeDir failed: %v", err)
+	}
+	if res.ExitCode == nil || *res.ExitCode != 0 {
+		t.Fatalf("expected exit 0, got %+v", res)
+	}
+	afterStat, err := os.Lstat(sentinel)
+	if err != nil || afterStat.Mode() != beforeStat.Mode() {
+		t.Fatalf("expected outside file untouched, before=%v after=%v err=%v", beforeStat.Mode(), afterStat.Mode(), err)
+	}
+}
+
 func TestSyncInEmbeddedPublishedMarkerRemovedWhenPostUploadFails(t *testing.T) {
 	home := t.TempDir()
 	srv := NewServer(Config{HomeDir: home, LauncherSecret: testLauncherSecret})

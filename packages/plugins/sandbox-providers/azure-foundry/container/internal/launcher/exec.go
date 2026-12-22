@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -76,10 +75,9 @@ func (e *Executor) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 	if cwd == "" {
 		cwd = filepath.Join(e.homeDir, "workspaces")
 	}
-	if err := os.MkdirAll(cwd, 0o755); err != nil {
+	if err := mkdirAllOwnedInHome(e.homeDir, cwd, 0o755); err != nil {
 		return ExecResult{}, fmt.Errorf("prepare cwd %q: %w", cwd, err)
 	}
-	chownTreeForWorkloadUser(e.homeDir, cwd)
 	cmd.Dir = cwd
 	cmd.Env = MergeChildEnv(e.homeDir, req.Env)
 	sysAttr := &syscall.SysProcAttr{Setpgid: true}

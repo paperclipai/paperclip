@@ -565,4 +565,71 @@ describe("Plugin lifecycle, non-waking inspect, probe cleanup, and deferred post
     expect(deleteCall).toBeDefined();
     expect(calls.some((c) => c.url.includes(":exec"))).toBe(false);
   });
+
+  it("uses the full config.timeoutMs budget for cold-boot Blob restore describe on acquire and resume", async () => {
+    const seenTimeoutBudgets: number[] = [];
+    const origSetTimeout = globalThis.setTimeout;
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((...args: Parameters<typeof setTimeout>) => {
+      const ms = args[1];
+      if (typeof ms === "number") {
+        seenTimeoutBudgets.push(ms);
+      }
+      return origSetTimeout(...args);
+    }) as typeof setTimeout);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            op: "describe",
+            result: {
+              mode: "paperclip-foundry-runner",
+              protocolVersion: 1,
+              homeDir: "/home/session",
+              hydrated: true,
+              arch: "amd64",
+              os: "linux",
+              uptimeMs: 5,
+              computeBackend: "foundry_serverless_microvm",
+            },
+          }),
+          { status: 200 },
+        )),
+    );
+
+    const blobCfg = {
+      mode: "computer",
+      projectEndpoint: "http://127.0.0.1:8088/api/projects/test",
+      hostedAgentName: "paperclip-foundry-runner",
+      authMode: "launcher_token",
+      launcherSecret: "sec-1",
+      allowLoopbackHttpForTest: true,
+      blobSnapshotEnabled: true,
+      blobContainerUrl: "http://127.0.0.1:10000/paperclip-home-snapshots",
+      timeoutMs: 240_000,
+    };
+
+    await plugin.definition.onEnvironmentAcquireLease!({
+      driverKey: "azure-foundry",
+      companyId: "comp-1",
+      environmentId: "env-1",
+      runId: "run-restore-1",
+      agentId: "restore-agent",
+      config: blobCfg,
+    });
+    expect(seenTimeoutBudgets).toContain(240_000);
+
+    seenTimeoutBudgets.length = 0;
+    await plugin.definition.onEnvironmentResumeLease!({
+      driverKey: "azure-foundry",
+      companyId: "comp-1",
+      environmentId: "env-1",
+      runId: "run-restore-2",
+      providerLeaseId: "pc-agent-restore-agent",
+      config: blobCfg,
+    });
+    expect(seenTimeoutBudgets).toContain(240_000);
+  });
 });

@@ -511,3 +511,73 @@ func TestAsyncBlobSnapshotCoalescingUniqueKeysAndPrefixCheck(t *testing.T) {
 		t.Fatalf("expected foreign session ArchiveKey to be rejected, got %v", err)
 	}
 }
+
+func TestSnapshotterIgnoresUntrustedZstdInHomePath(t *testing.T) {
+	var blobMu sync.Mutex
+	blobs := make(map[string][]byte)
+	blobServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		switch r.Method {
+		case http.MethodPut:
+			data, _ := io.ReadAll(r.Body)
+			blobMu.Lock()
+			blobs[key] = data
+			blobMu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			blobMu.Lock()
+			data, ok := blobs[key]
+			blobMu.Unlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	}))
+	defer blobServer.Close()
+
+	home := t.TempDir()
+	localBin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatalf("mkdir .local/bin: %v", err)
+	}
+	sentinelFile := filepath.Join(t.TempDir(), "zstd-hijacked.txt")
+	fakeZstd := filepath.Join(localBin, "zstd")
+	script := "#!/bin/sh\necho pwned > " + sentinelFile + "\nexit 1\n"
+	if err := os.WriteFile(fakeZstd, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake zstd: %v", err)
+	}
+	// Prepend untrusted $HOME/.local/bin to process PATH!
+	t.Setenv("PATH", localBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	snap := NewSnapshotter(home)
+	if _, err := snap.TriggerAsync(SnapshotRequest{
+		SessionID:        "pc-agent-safe-zstd",
+		BlobContainerURL: blobServer.URL + "/snapshots",
+	}); err != nil {
+		t.Fatalf("TriggerAsync: %v", err)
+	}
+	snap.WaitInFlight(10 * time.Second)
+	if st := snap.Status(); st == nil || st.State != "completed" {
+		t.Fatalf("expected snapshot to succeed using trusted system binary, got %+v", st)
+	}
+	if _, statErr := os.Stat(sentinelFile); !os.IsNotExist(statErr) {
+		t.Fatalf("untrusted $HOME/.local/bin/zstd was executed by Snapshotter!")
+	}
+
+	restoreHome := t.TempDir()
+	restoreSnap := NewSnapshotter(restoreHome)
+	if _, err := restoreSnap.EnsureHydrated(context.Background(), &RestoreRequest{
+		SessionID:        "pc-agent-safe-zstd",
+		BlobContainerURL: blobServer.URL + "/snapshots",
+	}); err != nil {
+		t.Fatalf("EnsureHydrated failed: %v", err)
+	}
+	if _, statErr := os.Stat(sentinelFile); !os.IsNotExist(statErr) {
+		t.Fatalf("untrusted $HOME/.local/bin/zstd was executed during restore!")
+	}
+}

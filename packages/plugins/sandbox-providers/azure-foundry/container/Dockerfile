@@ -90,7 +90,7 @@ ENV HOME=/home/session \
     XDG_CONFIG_HOME=/home/session/.config \
     XDG_DATA_HOME=/home/session/.local/share \
     XDG_CACHE_HOME=/home/session/.cache \
-    PATH=/home/session/.local/bin:/home/session/.npm-global/bin:/home/session/.cargo/bin:/home/session/.go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     PAPERCLIP_LAUNCHER_ADDR=0.0.0.0:8088
 
 RUN mkdir -p \

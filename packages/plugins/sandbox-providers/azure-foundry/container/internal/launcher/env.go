@@ -8,6 +8,39 @@ import (
 	"strings"
 )
 
+const trustedSystemPathEnv = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+var trustedSystemBinDirs = []string{
+	"/usr/bin",
+	"/usr/local/bin",
+	"/bin",
+	"/opt/homebrew/bin",
+}
+
+// resolveTrustedSystemBinary locates a system executable strictly inside fixed
+// root-owned system directories without ever consulting PATH or $HOME.
+func resolveTrustedSystemBinary(name string) (string, bool) {
+	if name == "" || strings.ContainsRune(name, '/') || strings.ContainsRune(name, 0) {
+		return "", false
+	}
+	for _, dir := range trustedSystemBinDirs {
+		candidate := filepath.Join(dir, name)
+		info, err := os.Stat(candidate)
+		if err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return candidate, true
+		}
+	}
+	return "", false
+}
+
+func resolveTrustedZstdBinary() (string, bool) {
+	return resolveTrustedSystemBinary("zstd")
+}
+
+func resolveTrustedTarBinary() (string, bool) {
+	return resolveTrustedSystemBinary("tar")
+}
+
 // lookupWorkloadUserCredential resolves the unprivileged `session` user when
 // the launcher is running as root (UID 0) without PAPERCLIP_RUN_WORKLOAD_AS_ROOT=1.
 func lookupWorkloadUserCredential() (uid uint32, gid uint32, username string, ok bool) {
@@ -26,23 +59,52 @@ func lookupWorkloadUserCredential() (uid uint32, gid uint32, username string, ok
 	return uint32(parsedUID), uint32(parsedGID), u.Username, true
 }
 
-func chownTreeForWorkloadUser(rootDir, targetPath string) {
+// chownConfinedEntryForWorkloadUser transfers ownership of a single newly
+// created/extracted entry strictly confined within homeDir. It never walks
+// subdirectories and never touches paths outside homeDir.
+func chownConfinedEntryForWorkloadUser(homeDir, targetPath string) {
 	uid, gid, _, ok := lookupWorkloadUserCredential()
 	if !ok {
 		return
 	}
-	cleanRoot := filepath.Clean(rootDir)
-	cleanTarget := filepath.Clean(targetPath)
-	_ = os.Lchown(cleanRoot, int(uid), int(gid))
-	for cur := cleanTarget; strings.HasPrefix(cur, cleanRoot) && cur != cleanRoot; cur = filepath.Dir(cur) {
-		_ = os.Lchown(cur, int(uid), int(gid))
+	confined, err := ConfinePath(homeDir, targetPath)
+	if err != nil {
+		return
 	}
-	_ = filepath.WalkDir(cleanTarget, func(p string, _ os.DirEntry, walkErr error) error {
-		if walkErr == nil {
-			_ = os.Lchown(p, int(uid), int(gid))
-		}
+	_ = os.Lchown(confined, int(uid), int(gid))
+}
+
+// mkdirAllOwnedInHome creates missing directories along dirPath. For segments
+// confined inside homeDir, only newly created directories are Lchown'd to the
+// workload user; existing directories and paths outside homeDir (such as /tmp)
+// are never recursively scanned or re-owned.
+func mkdirAllOwnedInHome(homeDir, dirPath string, perm os.FileMode) error {
+	confined, err := ConfinePath(homeDir, dirPath)
+	if err != nil {
+		return os.MkdirAll(dirPath, perm)
+	}
+	cleanHome := filepath.Clean(homeDir)
+	if err := os.MkdirAll(cleanHome, perm); err != nil {
+		return err
+	}
+	rel, relErr := filepath.Rel(cleanHome, confined)
+	if relErr != nil || rel == "." || rel == "" {
 		return nil
-	})
+	}
+	cur := cleanHome
+	for _, seg := range strings.Split(rel, string(os.PathSeparator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		if _, statErr := os.Lstat(cur); os.IsNotExist(statErr) {
+			if mkErr := os.Mkdir(cur, perm); mkErr != nil && !os.IsExist(mkErr) {
+				return mkErr
+			}
+			chownConfinedEntryForWorkloadUser(cleanHome, cur)
+		}
+	}
+	return nil
 }
 
 // PersistentHomeEnv returns environment variables that redirect user-space
@@ -114,28 +176,50 @@ func PersistentHomeEnv(homeDir string) map[string]string {
 // $HOME so package managers and workspaces can write immediately without
 // failing on missing parent directories.
 func EnsurePersistentHomeDirs(homeDir string) error {
+	cleanHome := filepath.Clean(homeDir)
+	if err := os.MkdirAll(cleanHome, 0o755); err != nil {
+		return err
+	}
+	chownConfinedEntryForWorkloadUser(cleanHome, cleanHome)
+
 	dirs := []string{
-		filepath.Join(homeDir, ".local", "bin"),
-		filepath.Join(homeDir, ".local", "share", "uv", "tools"),
-		filepath.Join(homeDir, ".local", "share", "mise"),
-		filepath.Join(homeDir, ".cache", "uv"),
-		filepath.Join(homeDir, ".config"),
-		filepath.Join(homeDir, ".npm-global", "bin"),
-		filepath.Join(homeDir, ".cargo", "bin"),
-		filepath.Join(homeDir, ".go", "bin"),
-		filepath.Join(homeDir, "workspaces"),
-		filepath.Join(homeDir, ".paperclip"),
+		filepath.Join(cleanHome, ".local", "bin"),
+		filepath.Join(cleanHome, ".local", "share", "uv", "tools"),
+		filepath.Join(cleanHome, ".local", "share", "mise"),
+		filepath.Join(cleanHome, ".cache", "uv"),
+		filepath.Join(cleanHome, ".config", "pip"),
+		filepath.Join(cleanHome, ".npm-global", "bin"),
+		filepath.Join(cleanHome, ".cargo", "bin"),
+		filepath.Join(cleanHome, ".go", "bin"),
+		filepath.Join(cleanHome, "workspaces"),
+		filepath.Join(cleanHome, ".paperclip"),
 	}
 	for _, dir := range dirs {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := mkdirAllOwnedInHome(cleanHome, dir, 0o755); err != nil {
 			return err
 		}
+		chownConfinedEntryForWorkloadUser(cleanHome, dir)
 	}
-	npmrcPath := filepath.Join(homeDir, ".npmrc")
+	// Ensure top-level persistent directories also belong to the workload user on fresh root volumes.
+	for _, topDir := range []string{
+		".local",
+		filepath.Join(".local", "share"),
+		".cache",
+		".config",
+		".npm-global",
+		".cargo",
+		".go",
+		"workspaces",
+		".paperclip",
+	} {
+		chownConfinedEntryForWorkloadUser(cleanHome, filepath.Join(cleanHome, topDir))
+	}
+	npmrcPath := filepath.Join(cleanHome, ".npmrc")
 	if _, err := os.Stat(npmrcPath); os.IsNotExist(err) {
-		_ = os.WriteFile(npmrcPath, []byte("prefix="+filepath.Join(homeDir, ".npm-global")+"\n"), 0o644)
+		if writeErr := os.WriteFile(npmrcPath, []byte("prefix="+filepath.Join(cleanHome, ".npm-global")+"\n"), 0o644); writeErr == nil {
+			chownConfinedEntryForWorkloadUser(cleanHome, npmrcPath)
+		}
 	}
-	chownTreeForWorkloadUser(homeDir, homeDir)
 	return nil
 }
 

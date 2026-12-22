@@ -339,7 +339,12 @@ const plugin = definePlugin({
     await markSessionMutatedOrActive(trackingKey);
 
     // Hydrate >30d evicted Blob snapshots during acquire `describe` before workloads run.
-    const described = await client.describe(sessionId, Math.min(config.timeoutMs, 60_000), {
+    // Give cold-boot Blob restores the full configured `config.timeoutMs` budget.
+    const describeTimeoutMs =
+      config.blobSnapshotEnabled && config.blobContainerUrl
+        ? config.timeoutMs
+        : Math.min(config.timeoutMs, 60_000);
+    const described = await client.describe(sessionId, describeTimeoutMs, {
       includeRestoreHint: true,
     });
     const homeDir = described.result?.homeDir || DEFAULT_HOME_DIR;
@@ -374,7 +379,11 @@ const plugin = definePlugin({
     await markSessionMutatedOrActive(trackingKey);
 
     try {
-      const described = await client.describe(sessionId, Math.min(config.timeoutMs, 60_000), {
+      const describeTimeoutMs =
+        config.blobSnapshotEnabled && config.blobContainerUrl
+          ? config.timeoutMs
+          : Math.min(config.timeoutMs, 60_000);
+      const described = await client.describe(sessionId, describeTimeoutMs, {
         includeRestoreHint: true,
       });
       const homeDir = described.result?.homeDir || readLeaseHomeDir({ metadata: params.leaseMetadata });

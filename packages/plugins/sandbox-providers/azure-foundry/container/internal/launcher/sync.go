@@ -225,7 +225,7 @@ func HandleSyncIn(ctx context.Context, homeDir string, executor *Executor, req S
 
 	switch req.Kind {
 	case "file":
-		if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+		if err := mkdirAllOwnedInHome(allowedRoot, filepath.Dir(targetPath), 0o755); err != nil {
 			return SyncInResult{}, err
 		}
 		mode := os.FileMode(0o644)
@@ -235,6 +235,7 @@ func HandleSyncIn(ctx context.Context, homeDir string, executor *Executor, req S
 		if err := atomicWriteFile(targetPath, raw, mode); err != nil {
 			return SyncInResult{}, err
 		}
+		chownConfinedEntryForWorkloadUser(allowedRoot, targetPath)
 		filesTransferred = 1
 		bytesTransferred = int64(len(raw))
 
@@ -242,9 +243,10 @@ func HandleSyncIn(ctx context.Context, homeDir string, executor *Executor, req S
 		if !hasContent {
 			return SyncInResult{}, errors.New("contentBase64 is required for directory sync_in")
 		}
-		if err := os.MkdirAll(targetPath, 0o755); err != nil {
+		if err := mkdirAllOwnedInHome(allowedRoot, targetPath, 0o755); err != nil {
 			return SyncInResult{}, err
 		}
+		chownConfinedEntryForWorkloadUser(allowedRoot, targetPath)
 		// Remove any stale digest marker before extracting so a failed post-upload
 		// command forces a retry on the next sync.
 		if skillDigest != "" {
@@ -266,8 +268,6 @@ func HandleSyncIn(ctx context.Context, homeDir string, executor *Executor, req S
 		return SyncInResult{}, fmt.Errorf("unsupported sync_in kind %q", req.Kind)
 	}
 
-	chownTreeForWorkloadUser(allowedRoot, targetPath)
-
 	// Execute postUploadCommands verbatim, in order, fail-fast BEFORE writing the
 	// .paperclip-published digest marker.
 	if err := runSyncPostUploadCommands(ctx, executor, allowedRoot, targetPath, req.Kind, req.PostUploadCommands); err != nil {
@@ -275,10 +275,11 @@ func HandleSyncIn(ctx context.Context, homeDir string, executor *Executor, req S
 	}
 
 	if req.Kind == "directory" && skillDigest != "" {
-		if err := atomicWriteFile(filepath.Join(targetPath, publishedDigestMarker), []byte(skillDigest+"\n"), 0o644); err != nil {
+		markerFile := filepath.Join(targetPath, publishedDigestMarker)
+		if err := atomicWriteFile(markerFile, []byte(skillDigest+"\n"), 0o644); err != nil {
 			return SyncInResult{}, err
 		}
-		chownTreeForWorkloadUser(allowedRoot, filepath.Join(targetPath, publishedDigestMarker))
+		chownConfinedEntryForWorkloadUser(allowedRoot, markerFile)
 	}
 
 	return SyncInResult{
@@ -430,11 +431,12 @@ func extractGzipTarConfined(archive []byte, destDir string) (int, int64, error) 
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(destPath, os.FileMode(hdr.Mode&0o777)|0o700); err != nil {
+			if err := mkdirAllOwnedInHome(destDir, destPath, os.FileMode(hdr.Mode&0o777)|0o700); err != nil {
 				return 0, 0, err
 			}
+			chownConfinedEntryForWorkloadUser(destDir, destPath)
 		case tar.TypeReg, tar.TypeRegA:
-			if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+			if err := mkdirAllOwnedInHome(destDir, filepath.Dir(destPath), 0o755); err != nil {
 				return 0, 0, err
 			}
 			if hdr.Size < 0 || totalBytes+hdr.Size > maxSyncExtractBytes {
@@ -451,6 +453,7 @@ func extractGzipTarConfined(archive []byte, destDir string) (int, int64, error) 
 			if err := atomicWriteFile(destPath, buf, mode); err != nil {
 				return 0, 0, err
 			}
+			chownConfinedEntryForWorkloadUser(destDir, destPath)
 			files++
 			totalBytes += int64(len(buf))
 		case tar.TypeSymlink:
@@ -462,13 +465,14 @@ func extractGzipTarConfined(archive []byte, destDir string) (int, int64, error) 
 			if _, err := ConfinePath(destDir, resolvedTarget); err != nil {
 				return 0, 0, fmt.Errorf("tar symlink %q escapes destination: %w", hdr.Name, err)
 			}
-			if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+			if err := mkdirAllOwnedInHome(destDir, filepath.Dir(destPath), 0o755); err != nil {
 				return 0, 0, err
 			}
 			_ = os.Remove(destPath)
 			if err := os.Symlink(linkTarget, destPath); err != nil {
 				return 0, 0, err
 			}
+			chownConfinedEntryForWorkloadUser(destDir, destPath)
 			files++
 		case tar.TypeLink:
 			return 0, 0, fmt.Errorf("tar hardlink %q is not permitted", hdr.Name)

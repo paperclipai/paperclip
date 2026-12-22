@@ -264,9 +264,14 @@ func (s *Snapshotter) executeSnapshot(ctx context.Context, sessionID string, req
 	}
 	defer os.RemoveAll(tmpDir)
 
+	tarBin, hasTar := resolveTrustedTarBinary()
+	if !hasTar {
+		return nil, errors.New("trusted system tar binary not found")
+	}
+	zstdBin, useZstd := resolveTrustedZstdBinary()
+
 	codec := "gzip"
 	ext := "tar.gz"
-	useZstd := hasExecutable("zstd")
 	if useZstd {
 		codec = "zstd"
 		ext = "tar.zst"
@@ -291,8 +296,10 @@ func (s *Snapshotter) executeSnapshot(ctx context.Context, sessionID string, req
 	if useZstd {
 		tarArgs := append([]string{"-cf", "-"}, excludes...)
 		tarArgs = append(tarArgs, "-C", s.homeDir, ".")
-		tarCmd := exec.CommandContext(ctx, "tar", tarArgs...)
-		zstdCmd := exec.CommandContext(ctx, "zstd", "-q", "-3", "-o", archivePath)
+		tarCmd := exec.CommandContext(ctx, tarBin, tarArgs...)
+		tarCmd.Env = []string{trustedSystemPathEnv}
+		zstdCmd := exec.CommandContext(ctx, zstdBin, "-q", "-3", "-o", archivePath)
+		zstdCmd.Env = []string{trustedSystemPathEnv}
 
 		pipeReader, pipeWriter := io.Pipe()
 		tarCmd.Stdout = pipeWriter
@@ -333,7 +340,8 @@ func (s *Snapshotter) executeSnapshot(ctx context.Context, sessionID string, req
 	} else {
 		tarArgs := append([]string{"-czf", archivePath}, excludes...)
 		tarArgs = append(tarArgs, "-C", s.homeDir, ".")
-		cmd := exec.CommandContext(ctx, "tar", tarArgs...)
+		cmd := exec.CommandContext(ctx, tarBin, tarArgs...)
+		cmd.Env = []string{trustedSystemPathEnv}
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err != nil {
@@ -460,6 +468,7 @@ func ensureSafeRestoreAncestors(cleanHome, parentDir string) error {
 			if mkErr := os.Mkdir(cur, 0o755); mkErr != nil {
 				return mkErr
 			}
+			chownConfinedEntryForWorkloadUser(cleanHome, cur)
 			continue
 		}
 		if lerr != nil {
@@ -524,6 +533,7 @@ func extractHomeTar(r io.Reader, homeDir string) error {
 				if err := os.Mkdir(target, dirMode); err != nil {
 					return err
 				}
+				chownConfinedEntryForWorkloadUser(cleanHome, target)
 			} else if lerr != nil {
 				return lerr
 			} else if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
@@ -565,6 +575,7 @@ func extractHomeTar(r io.Reader, homeDir string) error {
 			if !hdr.ModTime.IsZero() {
 				_ = os.Chtimes(target, hdr.ModTime, hdr.ModTime)
 			}
+			chownConfinedEntryForWorkloadUser(cleanHome, target)
 
 		case tar.TypeSymlink:
 			if hdr.Linkname == "" {
@@ -576,6 +587,7 @@ func extractHomeTar(r io.Reader, homeDir string) error {
 			if err := os.Symlink(hdr.Linkname, target); err != nil {
 				return err
 			}
+			chownConfinedEntryForWorkloadUser(cleanHome, target)
 
 		case tar.TypeLink:
 			linkRel := filepath.Clean(hdr.Linkname)
@@ -625,7 +637,12 @@ func removeExistingTarget(target string) error {
 
 func extractHomeArchiveFile(ctx context.Context, archivePath, codec, homeDir string) error {
 	if codec == "zstd" || strings.HasSuffix(archivePath, ".zst") {
-		zstdCmd := exec.CommandContext(ctx, "zstd", "-dc", archivePath)
+		zstdBin, ok := resolveTrustedZstdBinary()
+		if !ok {
+			return errors.New("trusted system zstd binary not found for snapshot restore")
+		}
+		zstdCmd := exec.CommandContext(ctx, zstdBin, "-dc", archivePath)
+		zstdCmd.Env = []string{trustedSystemPathEnv}
 		stdout, err := zstdCmd.StdoutPipe()
 		if err != nil {
 			return err
@@ -797,9 +814,4 @@ func sha256File(path string) (string, int64, error) {
 		return "", 0, err
 	}
 	return hex.EncodeToString(h.Sum(nil)), n, nil
-}
-
-func hasExecutable(name string) bool {
-	_, err := exec.LookPath(name)
-	return err == nil
 }
