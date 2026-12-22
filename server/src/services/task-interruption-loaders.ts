@@ -166,7 +166,11 @@ export async function loadLatestInterruptionRuns(
     "setupCommandFailure" jsonb,
     "workspaceRestoreFailure" jsonb,
     "workspaceRestoreRecovery" jsonb,
-    "failureCause" jsonb
+    "failureCause" jsonb,
+    "continuationScheduling" jsonb,
+    "preDispatchTaskWait" jsonb,
+    "predecessorRetirementFallback" jsonb,
+    "nativePreDispatchFailure" jsonb
   )`;
   const rjCol = (name: string) => sql.raw(`"rj"."${name}"`);
 
@@ -322,6 +326,11 @@ export async function loadLatestInterruptionRuns(
         'setupCommandFailure', coalesce(${rjCol("setupCommandFailure")}, case when ${predNeedsSetup} then "pred_rj"."setupCommandFailure" end),
         'workspaceRestoreFailure', ${rjCol("workspaceRestoreFailure")},
         'workspaceRestoreRecovery', ${rjCol("workspaceRestoreRecovery")},
+        'failureCause', ${boundedJsonString(rjCol("failureCause"), 80)},
+        'continuationScheduling', ${boundedJsonString(rjCol("continuationScheduling"), 32)},
+        'preDispatchTaskWait', ${rjCol("preDispatchTaskWait")},
+        'predecessorRetirementFallback', ${rjCol("predecessorRetirementFallback")},
+        'nativePreDispatchFailure', ${rjCol("nativePreDispatchFailure")},
         'savedCommitsNotRestored', coalesce(${rjCol("failureCause")} = to_jsonb(${GIT_CACHE_RESTORATION_FAILED_CODE}::text), false)
       ) else '{}'::jsonb end`.as("result_json"),
     })

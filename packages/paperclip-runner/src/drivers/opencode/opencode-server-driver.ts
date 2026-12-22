@@ -25,6 +25,13 @@ import { parseOpenCodeReasoningMode, type OpenCodeReasoningMode } from "./reason
 import { type UpstreamServed } from "./upstream-served.js";
 import { openCodeProviderFailure } from "./provider-failure.js";
 import {
+  createOpenCodeTurnLivenessController,
+  parseOpenCodeSessionStatus,
+  type OpenCodeTurnLivenessController,
+  type OpenCodeTurnLivenessPolicy,
+  type OpenCodeTurnStallDecision,
+} from "./turn-liveness.js";
+import {
   startOpenCodeMemoryKillProbe,
   type OpenCodeMemoryKillEvidence,
   type OpenCodeMemoryKillProbe,
@@ -258,6 +265,7 @@ export interface OpenCodeServerDriverOptions {
    */
   memoryKillProbe?: OpenCodeMemoryKillProbePaths | false;
   onDiagnostic?: (message: string) => void;
+  livenessPolicy?: Partial<OpenCodeTurnLivenessPolicy>;
   fetch?: typeof globalThis.fetch;
   now?: () => Date;
 }
@@ -571,6 +579,7 @@ export class OpenCodeServerDriver implements HarnessDriver {
           observabilityEnvironment: this.#options.environment,
           managedToolNames: this.#options.dynamicTools?.map(tool => text(tool.name)).filter(Boolean),
           onDiagnostic: this.#options.onDiagnostic,
+          livenessPolicy: this.#options.livenessPolicy,
           startupSpans: [...startupSpans],
         });
         session.startEventPump();
@@ -722,6 +731,11 @@ class OpenCodeHarnessSession implements HarnessSession {
   readonly #uncorrelatedActiveTaskPartIds = new Set<string>();
   /** Last emitted normalized `delegation.updated` payload fingerprint per `${turnId}:${delegationId}`. */
   readonly #lastDelegationUpdatedFingerprints = new Map<string, string>();
+  readonly #liveness: OpenCodeTurnLivenessController;
+  readonly #recoveredFromSnapshot: boolean;
+  #seededRecoveredMessageBoundary = false;
+  readonly #priorTurnMessageIds = new Set<string>();
+  #promptInFlight = false;
   #abort = new AbortController();
 
   constructor(input: {
@@ -745,9 +759,32 @@ class OpenCodeHarnessSession implements HarnessSession {
     observabilityEnvironment?: NodeJS.ProcessEnv;
     managedToolNames?: readonly string[];
     onDiagnostic?: (message: string) => void;
+    livenessPolicy?: Partial<OpenCodeTurnLivenessPolicy>;
     startupSpans?: readonly ProviderPerformanceSpan[];
   }) {
     this.#runtime = input.runtime;
+    this.#liveness = createOpenCodeTurnLivenessController({
+      nowMs: () => this.#now().getTime(),
+      isClosed: () => this.#closed,
+      activeTurnId: () => this.#activeTurnId,
+      isTurnTerminal: (turnId) => this.#terminalTurns.has(turnId),
+      isTurnInterrupted: (turnId) => this.#interruptedTurnId === turnId,
+      isEmptyResponseRecoveryArmed: () => this.#emptyResponseAckTimer !== undefined,
+      hasPendingWork: () => this.#promptInFlight || this.#pendingToolCalls > 0 || this.#pendingRuntimeRequests.size > 0,
+      hasActiveNativeTools: () => this.#runningNativeToolParts.size > 0,
+      clearStaleNativeTools: () => { this.#runningNativeToolParts.clear(); },
+      providerInflightResponses: () => this.#runtime.providerTraffic?.evidence().providerInflightResponses,
+      awaitCompletionSettlement: async () => { await this.#completionSettlement; },
+      readSessionStatus: async () => record(await api(this.#fetch, this.#runtime, "/session/status", {}, 5_000))[this.#providerSessionId] ?? null,
+      readRecentMessages: () => api(this.#fetch, this.#runtime, `/session/${encodeURIComponent(this.#providerSessionId)}/message?limit=5`, {}, 5_000),
+      priorTurnMessageIds: () => this.#priorTurnMessageIds,
+      emitRetryDiagnostic: (turnId, attempt, message) => this.#emit("harness.diagnostic", {
+        code: "opencode_session_retrying", attempt, message: redact(message, this.#runtime.sensitiveValues).slice(0, 500),
+      }, { turnId }),
+      replayReconciledEvent: (event) => this.#mapProviderEvent(event),
+      failStalledTurn: (turnId, stall) => this.#failStalledTurn(turnId, stall),
+      providerSessionId: input.providerSessionId,
+    }, input.livenessPolicy);
     this.#companyObservability = createOpenCodeCompanyObservability({
       environment: input.observabilityEnvironment, model: input.model, sensitiveValues: input.runtime.sensitiveValues,
       managedToolNames: input.managedToolNames,
@@ -770,6 +807,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#dynamicToolHandler = input.dynamicToolHandler;
     this.#completionFeedback = input.completionFeedback;
     this.#now = input.now;
+    this.#recoveredFromSnapshot = input.snapshot !== null;
     this.#sendFullContext = input.snapshot === null && this.#conversationMode !== "prepared";
     this.#sourceSequence = input.snapshot?.lastSourceSequence ?? 0;
     this.#activeTurnId = input.snapshot?.activeTurnId ?? null;
@@ -783,6 +821,9 @@ class OpenCodeHarnessSession implements HarnessSession {
     }
     if (this.#activeTurnId && this.#terminalTurns.has(this.#activeTurnId)) {
       this.#activeTurnId = null;
+    }
+    if (this.#activeTurnId) {
+      this.#liveness.onTurnStarted(this.#activeTurnId, { resumed: true });
     }
     this.#emit(input.snapshot ? "session.resumed" : "session.started", {
       driverSessionId: input.providerSessionId,
@@ -888,6 +929,9 @@ class OpenCodeHarnessSession implements HarnessSession {
   }
 
   startEventPump(): void {
+    if (this.#activeTurnId && !this.#closed) {
+      this.#liveness.arm(this.#liveness.policy.resumeReconcileDelayMs);
+    }
     void this.#recoverPendingRuntimeRequests()
       .catch((error) =>
         this.#emit("harness.diagnostic", {
@@ -920,6 +964,8 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#emptyResponseRecovery = null;
     this.#interruptedTurnId = null;
     this.#runningNativeToolParts.clear();
+    for (const id of this.#messageRoles.keys()) this.#priorTurnMessageIds.add(id);
+    this.#liveness.onTurnStarted(turnId);
     this.#emit("turn.submitted", {
       envelopeSchema: this.#taskEnvelope.schema,
       text: input.message.text,
@@ -935,7 +981,52 @@ class OpenCodeHarnessSession implements HarnessSession {
           message: input.message.text,
         })
       : input.message.text;
-    await this.#submitPrompt(prompt);
+    this.#promptInFlight = true;
+    try {
+      if (this.#recoveredFromSnapshot && !this.#seededRecoveredMessageBoundary) {
+        this.#seededRecoveredMessageBoundary = true;
+        const tail = await api(
+          this.#fetch,
+          this.#runtime,
+          `/session/${encodeURIComponent(this.#providerSessionId)}/message?limit=1`,
+          { signal: this.#abort.signal },
+          3_000,
+        ).catch(() => null);
+        if (Array.isArray(tail)) {
+          for (const entry of tail) {
+            const info = record(record(entry).info);
+            const id = text(info.id, text(info.messageID, text(info.messageId)));
+            if (id) this.#priorTurnMessageIds.add(id);
+          }
+        }
+        if (this.#closed) {
+          throw new Error("OpenCode session closed before prompt submission");
+        }
+        if (this.#activeTurnId !== turnId || this.#interruptedTurnId === turnId) {
+          if (
+            this.#activeTurnId === turnId &&
+            this.#interruptedTurnId === turnId &&
+            !this.#terminalTurns.has(turnId)
+          ) {
+            this.#liveness.clear(turnId);
+            this.#terminalTurns.set(
+              turnId,
+              canonicalJson({ status: "cancelled", semanticResult: this.#resultFingerprint }),
+            );
+            this.#settlePendingRuntimeRequestsForTurn(turnId);
+            this.#emit("turn.cancelled", { status: "cancelled" }, { turnId });
+            this.#activeTurnId = null;
+          }
+          return { turnId };
+        }
+      }
+      await this.#submitPrompt(prompt);
+    } finally {
+      this.#promptInFlight = false;
+    }
+    if (this.#activeTurnId === turnId && !this.#closed) {
+      this.#liveness.arm();
+    }
     this.#sendFullContext = false;
     return { turnId };
   }
@@ -990,10 +1081,33 @@ class OpenCodeHarnessSession implements HarnessSession {
 
   #failEmptyResponse(turnId: string, message: string): void {
     if (this.#closed || this.#activeTurnId !== turnId || this.#interruptedTurnId === turnId || this.#result !== null || this.#pendingToolCalls > 0 || this.#runningNativeToolParts.size > 0) return;
+    this.#liveness.clear(turnId);
     const code = this.#turnHitOutputLimit(turnId) ? "opencode_output_limit_reached" : "opencode_empty_response";
     this.#emit("turn.failed", { status: "failed", error: { code, message, retryable: false } }, { turnId });
     this.#terminalTurns.set(turnId, canonicalJson({ status: "failed" }));
     this.#activeTurnId = null;
+  }
+
+  #failStalledTurn(turnId: string, stall: OpenCodeTurnStallDecision): void {
+    this.#clearEmptyResponseAckTimer();
+    const message = redact(stall.message, this.#runtime.sensitiveValues).slice(0, 1_000);
+    const lastRetryMessage = stall.lastRetryMessage
+      ? redact(stall.lastRetryMessage, this.#runtime.sensitiveValues).slice(0, 500)
+      : undefined;
+    this.#emit("harness.diagnostic", {
+      code: stall.code,
+      message,
+      silentMs: stall.silentMs,
+      ...(stall.retryAttempts !== undefined ? { retryAttempts: stall.retryAttempts } : {}),
+      ...(stall.retryDurationMs !== undefined ? { retryDurationMs: stall.retryDurationMs } : {}),
+      ...(lastRetryMessage ? { lastRetryMessage } : {}),
+      ...(stall.providerInflightResponses !== undefined ? { providerInflightResponses: stall.providerInflightResponses } : {}),
+    }, { turnId });
+    this.#settlePendingRuntimeRequestsForTurn(turnId);
+    this.#emit("turn.failed", { status: "failed", providerTerminalObserved: false, error: { code: stall.code, message } }, { turnId });
+    this.#terminalTurns.set(turnId, canonicalJson({ status: "failed" }));
+    this.#activeTurnId = null;
+    void api(this.#fetch, this.#runtime, `/session/${encodeURIComponent(this.#providerSessionId)}/abort`, { method: "POST" }, 3_000).catch(() => undefined);
   }
 
   /**
@@ -1403,6 +1517,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     await this.#completionSettlement;
     if (this.#closed) return;
     this.#closed = true;
+    this.#liveness.clear();
     this.#clearEmptyResponseAckTimer();
     this.#abort.abort();
     // Settle whatever is still pending, including a request whose turn
@@ -1472,7 +1587,10 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#pendingToolCalls += 1;
     this.#clearEmptyResponseAckTimer();
     try { return await this.#dispatchToolCall(call); }
-    finally { this.#pendingToolCalls -= 1; }
+    finally {
+      this.#pendingToolCalls -= 1;
+      if (this.#activeTurnId) this.#liveness.onProgressEvent(this.#activeTurnId);
+    }
   }
 
   async #dispatchToolCall(call: { tool: string; callId: string; arguments: unknown; signal?: AbortSignal }): Promise<unknown> {
@@ -1857,6 +1975,9 @@ class OpenCodeHarnessSession implements HarnessSession {
             reason: "Opened the OpenCode server-sent event stream",
           });
         }
+        if (attempts > 0 && this.#activeTurnId && !this.#closed) {
+          this.#liveness.onStreamReconnected(this.#activeTurnId);
+        }
         for await (const frame of parseOpenCodeSseFrames(response.body)) {
           if (this.#closed) return;
           const compaction = frame.compaction;
@@ -1972,6 +2093,7 @@ class OpenCodeHarnessSession implements HarnessSession {
   #failActiveTurnOnStreamLoss(failure: OpenCodeEventStreamFailure): void {
     const turnId = this.#activeTurnId;
     if (!turnId || this.#terminalTurns.has(turnId)) return;
+    this.#liveness.clear(turnId);
     this.#settlePendingRuntimeRequestsForTurn(turnId);
     this.#emit(
       "turn.failed",
@@ -2114,6 +2236,24 @@ class OpenCodeHarnessSession implements HarnessSession {
     if (sessionId && sessionId !== this.#providerSessionId && !isChildSession)
       return;
     const turnId = this.#activeTurnId;
+    if (
+      turnId &&
+      (type === "message.part.updated" ||
+        type === "message.part.delta" ||
+        type === "message.updated" ||
+        type === "question.asked" ||
+        type === "permission.updated" ||
+        type === "permission.asked" ||
+        type === "permission.v2.asked")
+    ) {
+      this.#liveness.onProgressEvent(turnId);
+    }
+    if (!isChildSession && turnId && type === "session.status") {
+      const parsedStatus = parseOpenCodeSessionStatus(properties.status);
+      if (parsedStatus?.type === "retry" && this.#liveness.onRetryStatus(turnId, parsedStatus)) {
+        return;
+      }
+    }
     if (
       !isChildSession &&
       this.#emptyResponseRecovery?.responseStarted &&
@@ -2320,6 +2460,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       turnId
     ) {
       if (this.#recoverEmptyResponse(turnId)) return;
+      this.#liveness.clear(turnId);
       const interrupted = this.#interruptedTurnId === turnId;
       const status = interrupted ? "cancelled" : "completed";
       const fingerprint = canonicalJson({
@@ -2347,6 +2488,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       return;
     }
     if (type === "session.error" && turnId) {
+      this.#liveness.clear(turnId);
       const providerError = record(properties.error);
       const providerErrorData = record(providerError.data);
       if (

@@ -2058,6 +2058,7 @@ const aiCatalogEntries = [
   { slug: "messages-api", name: "Messages API", provider: "anthropic", envKey: "ANTHROPIC_API_KEY", description: "Connect any compatible harness to an Anthropic Messages-compatible provider or gateway." },
   { slug: "chat-completions-api", name: "Chat Completions API", provider: "openai", envKey: "OPENAI_API_KEY", description: "Connect any compatible harness to a Chat Completions-compatible provider or gateway." },
   { slug: "youcom-inference", name: "You.com Inference Router", provider: "openai", envKey: "YDC_API_KEY", url: "https://api.you.com/v1/*", description: "Run models available to your You.com account through the Inference Router." },
+  { slug: "microsoft-foundry", name: "Microsoft Foundry", provider: "openai", envKey: "PAPERCLIP_AI_PROVIDER_KEY", url: "https://*.services.ai.azure.com/*", description: "Connect an Azure Microsoft Foundry project for model inference, hosted agent sandboxes (BYO AKS), and discovering deployed Foundry agents." },
   { slug: "local", name: "Local endpoint", provider: "openai", envKey: "OPENAI_API_KEY", description: "Use a local model server in the agent’s execution environment." },
 ];
 for (const { slug, name, provider, subscription, envKey, url, description } of aiCatalogEntries) {

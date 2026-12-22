@@ -536,6 +536,9 @@ export const queryKeys = {
     historyPrefix: (companyId: string) => ["routines", "history", companyId] as const,
     history: (companyId: string, routineId: string) => ["routines", "history", companyId, routineId] as const,
     revisions: (id: string) => ["routines", "revisions", id] as const,
+    revisionDiff: (id: string, revisionId: string, baseRevisionId?: string | null) =>
+      ["routines", "revision-diff", id, revisionId, baseRevisionId ?? "__prev__"] as const,
+    revisionDiffPrefix: (id: string) => ["routines", "revision-diff", id] as const,
     activity: (companyId: string, id: string) =>
       ["routines", "activity", companyId, id] as const,
     documentAnnotations: (

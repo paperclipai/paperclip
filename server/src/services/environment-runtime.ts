@@ -1764,7 +1764,11 @@ function createSandboxEnvironmentDriver(
         id: input.environment.id,
         driver: "sandbox",
         config: sandboxConfigForLeaseMetadata(metadataConfig),
-      }, { readOnlyInspection: options.readOnlyInspection });
+      }, {
+        heartbeatRunId: input.lease.heartbeatRunId,
+        leaseId: input.lease.id,
+        readOnlyInspection: options.readOnlyInspection,
+      });
       if (parsed.driver === "sandbox") {
         return storeCached(dropInternalPluginSandboxConfigKeys(parsed.config as unknown as Record<string, unknown>));
       }
@@ -1776,7 +1780,11 @@ function createSandboxEnvironmentDriver(
           db,
           input.lease.companyId,
           input.environment,
-          { readOnlyInspection: options.readOnlyInspection },
+          {
+            heartbeatRunId: input.lease.heartbeatRunId,
+            leaseId: input.lease.id,
+            readOnlyInspection: options.readOnlyInspection,
+          },
         );
         if (parsed.driver === "sandbox" && parsed.config.provider === input.provider) {
           return storeCached(dropInternalPluginSandboxConfigKeys(parsed.config as unknown as Record<string, unknown>));
@@ -2885,7 +2893,11 @@ function createSandboxEnvironmentDriver(
           db,
           input.lease.companyId,
           metadataConfig,
-          { issueId: input.lease.issueId, heartbeatRunId: input.lease.heartbeatRunId },
+          {
+            issueId: input.lease.issueId,
+            heartbeatRunId: input.lease.heartbeatRunId,
+            leaseId: input.lease.id,
+          },
         );
         const workerConfig = stripSandboxProviderEnvelope(config as SandboxEnvironmentConfig);
         if (exportResume) {
@@ -3756,6 +3768,7 @@ const INTERNAL_PLUGIN_SANDBOX_CONFIG_KEYS = new Set([
   "sandboxLeaseAcquisition",
   "nativeHarnessBackup",
   "nativeWorkspaceSync",
+  "foundryConnectionBoundByUserId",
   // The host process that holds the lease (ownership proof); never provider config.
   ENVIRONMENT_LEASE_CONTROLLER_KEY,
 ]);
@@ -4266,6 +4279,7 @@ function createPluginEnvironmentDriver(
         }));
       } catch (err) {
         if (claimedStandby?.providerLease.providerLeaseId) {
+          defaultPrewarmStandbyLeaseRegistry.recordPersistFailed(claimedStandby);
           await releaseStandbyPluginEnvironmentLease({
             workerManager,
             pluginId: plugin.id,
@@ -5121,7 +5135,11 @@ export function environmentRuntimeService(
           let resolved: SandboxEnvironmentConfig;
           try {
             resolved = await resolveSandboxCleanupConfigSecrets(db, operation.companyId,
-              operation.config as SandboxEnvironmentConfig, { issueId: operation.issueId });
+              operation.config as SandboxEnvironmentConfig, {
+                issueId: operation.issueId,
+                heartbeatRunId: operation.runId,
+                creationOperationId: operation.id,
+              });
           } catch (error) {
             // Missing or explicitly inactive saved credentials need an operator.
             // Temporary database/provider failures still retain retry ownership.

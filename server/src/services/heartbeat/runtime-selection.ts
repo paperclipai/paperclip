@@ -48,6 +48,7 @@ import { readPortableTaskReseed } from "../plugin-task-ownership.js";
 import type { PluginTaskDescription } from "../environment-task-runtime.js";
 import { managedAgentProfileService } from "../managed-agent-profiles.js";
 import { remoteAgentProfileService } from "../remote-agent-profiles.js";
+import { authorizeCompanyMicrosoftFoundryConnection } from "../microsoft-foundry/index.js";
 import {
   buildNativeExecutionInput,
   buildNativeExecutionWithCheckpoint,
@@ -68,6 +69,7 @@ import {
   type resolveHeartbeatNativeRuntimeMode,
 } from "../native-runtime/index.js";
 import {
+  PaperclipRunnerProviderProfileError,
   assertAgentCoreProfileRecoveryBinding,
   assertManagedProfileRecoveryBinding,
   projectPaperclipRunnerTaskConfig,
@@ -156,6 +158,7 @@ export interface HeartbeatRuntimeSelectionInput {
     resolvedConfig: Record<string, unknown>;
     managedAiRuntime: Awaited<ReturnType<typeof prepareManagedAiRuntime>> | undefined;
     codeModeEnabled?: boolean;
+    interactiveDecisionViewsEnabled?: boolean;
     preparedInstructionsPromise?: Promise<Pick<HeartbeatRuntimeSelectionInput["config"], "runtimeConfig" | "instructionCopy">>;
   };
   recovery: { nativeLeaseOwner?: string; nativeRestartRecovery?: NativeRestartRecoveryClaim; onNativeExecutionLeaseAcquired?: () => Promise<void> };
@@ -405,7 +408,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       && executionTarget?.kind !== "remote"
       && nativeRuntimeResolution.profile.backend !== "cursor_cloud_api"
       && nativeRuntimeResolution.profile.backend !== "claude_managed_agents_api"
-      && nativeRuntimeResolution.profile.backend !== "aws_agentcore_harness_api") {
+      && nativeRuntimeResolution.profile.backend !== "aws_agentcore_harness_api"
+      && nativeRuntimeResolution.profile.backend !== "azure_foundry_agent_api") {
       assertPaperclipRunnerBinaryConfiguration();
     }
     const nativeExecutionWorkspaceId =
@@ -721,6 +725,20 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "grok_bot" : "openai_dot",
           )
         : Promise.resolve(undefined),
+      nativeRuntimeResolution.profile.backend === "azure_foundry_agent_api"
+        ? measureRunPhase("runtime_selection.profile", () =>
+            authorizeCompanyMicrosoftFoundryConnection(db, {
+              companyId: agent.companyId,
+              connectionId: readNonEmptyString(runnerAdapterConfig.connectionId) ?? "",
+              userId: run.responsibleUserId ?? null,
+              agentId: agent.id,
+              allowSystemSharedWithoutUser: !run.responsibleUserId,
+            }).then((authorized) => ({
+              id: authorized.connectionId,
+              projectEndpoint: authorized.parsedEndpoint.projectEndpoint,
+            })),
+          )
+        : Promise.resolve(null),
     ]);
     const resumeStatePromise = loadResumeState();
     const readOnlyInputsPromise = persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshReadOnlyInputs();
@@ -870,6 +888,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           currentExecution: nativeExecution,
           executionTargetKind: executionTarget?.kind ?? "local",
           codeModeEnabled: input.config.codeModeEnabled === true,
+        interactiveDecisionViewsEnabled: input.config.interactiveDecisionViewsEnabled === true,
           lockedCurrentToolContractFingerprint: persistedProfile.nativeToolContractFingerprint,
         });
       }
@@ -901,6 +920,25 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           stored: recoveryProfile,
         });
       }
+      if (nativeExecution.provider.kind === "azure_foundry") {
+        const recoveryConnectionId = nativeExecution.provider.azureFoundryProfile.connectionId;
+        const recoveryEndpoint = nativeExecution.provider.azureFoundryProfile.projectEndpoint;
+        const recoveryConnection = await measureRunPhase("runtime_selection.profile", () =>
+          authorizeCompanyMicrosoftFoundryConnection(db, {
+            companyId: agent.companyId,
+            connectionId: recoveryConnectionId,
+            userId: run.responsibleUserId ?? null,
+            agentId: agent.id,
+            allowSystemSharedWithoutUser: !run.responsibleUserId,
+          }),
+        );
+        if (recoveryConnection.parsedEndpoint.projectEndpoint !== recoveryEndpoint) {
+          throw new PaperclipRunnerProviderProfileError(
+            "paperclip_runner_azure_foundry_recovery_endpoint_mismatch",
+            "The persisted Microsoft Foundry project endpoint no longer matches the company connection.",
+          );
+        }
+      }
     } else {
       const [
         managedProfileResult,
@@ -911,6 +949,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         codexCliVersionResult,
         museBindingResult,
         dotBindingResult,
+        azureFoundryConnectionResult,
       ] = readOnlyInputsResult.value!;
       const [
         interactionResponsesResult,
@@ -924,6 +963,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       const pinnedReviewContext = unwrapSettled(pinnedReviewContextResult);
       const museBinding = unwrapSettled(museBindingResult);
       const dotBinding = unwrapSettled(dotBindingResult);
+      const azureFoundryConnection = unwrapSettled(azureFoundryConnectionResult);
       const nativeRuntimeContext = unwrapSettled(nativeRuntimeContextResult);
       const workspaceMigration = unwrapSettled(workspaceMigrationResult);
       const antigravitySwarm = unwrapSettled(antigravitySwarmResult);
@@ -978,7 +1018,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       const requestedNativeProvider = resolvePaperclipRunnerNativeProviderInput({
         companyId: agent.companyId,
         backend: nativeRuntimeResolution.profile.backend,
-        adapterConfig: nativeProviderConfig, managedProfile, agentCoreProfile, dotBinding, museBinding,
+        adapterConfig: nativeProviderConfig, managedProfile, agentCoreProfile, dotBinding, museBinding, azureFoundryConnection,
       });
       const codexCliVersion = agent.adapterType === "paperclip_runner" && requestedNativeProvider.provider === "codex"
         ? precomputedCodexModel && requestedNativeProvider.model === precomputedCodexModel.model
@@ -994,7 +1034,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         ? resolvePaperclipRunnerNativeProviderInput({
             companyId: agent.companyId,
             backend: nativeRuntimeResolution.profile.backend,
-            adapterConfig: nativeProviderConfig, codexCliVersion, managedProfile, agentCoreProfile, dotBinding, museBinding,
+            adapterConfig: nativeProviderConfig, codexCliVersion, managedProfile, agentCoreProfile, dotBinding, museBinding, azureFoundryConnection,
           }) : requestedNativeProvider;
       if (nativeProvider.model !== requestedNativeProvider.model) {
         await awaitRuntimeSelectionCommitBarrier();
@@ -1115,6 +1155,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         toolRefreshOnResume,
         refreshTools: context.refreshTools === true,
         codeModeEnabled: input.config.codeModeEnabled === true,
+        interactiveDecisionViewsEnabled: input.config.interactiveDecisionViewsEnabled === true,
         buildExecution,
       });
       nativeExecution = nativeExecutionWithCheckpoint.execution;
@@ -1298,7 +1339,11 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                     : nativeToolContractFingerprintForTarget(
                         executionTarget?.kind ?? "local",
                         nativeExecution!.provider.kind,
-                        { codeModeEnabled: input.config.codeModeEnabled === true, liveApps: usesLiveApps(nativeExecution!) },
+                        {
+                          codeModeEnabled: input.config.codeModeEnabled === true,
+                          interactiveDecisionViewsEnabled: input.config.interactiveDecisionViewsEnabled === true,
+                          liveApps: usesLiveApps(nativeExecution!),
+                        },
                       ),
                 ...(lockedProfile.sessionCheckpoint != null
                   ? { sessionCheckpoint: lockedProfile.sessionCheckpoint }

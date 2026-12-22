@@ -40,7 +40,8 @@ export function createLiveEventDelivery(input: {
   let negotiated = false;
   let revision = 0;
   let interests = new Set<string>();
-  let queued: Array<{ event: LiveEvent; bytes: number; epoch: number; seq: number }> = [];
+  let queued: Array<{ event: LiveEvent; encoded: string; bytes: number; epoch: number; seq: number }> = [];
+  let queuedHead = 0;
   let enqueuedSeq = 0;
   let reads: LiveDeliveryReads = new Map();
   let readsCoverSeq = 0;
@@ -76,8 +77,11 @@ export function createLiveEventDelivery(input: {
     const stopResync = unsubscribeResync;
     unsubscribeResync = undefined;
     stopResync?.();
-    for (const item of queued) { retainedBytes -= item.bytes; retainedItems -= 1; }
-    queued = []; activityAt.clear(); closeReads();
+    for (let i = queuedHead; i < queued.length; i += 1) {
+      const item = queued[i]!;
+      retainedBytes -= item.bytes; retainedItems -= 1;
+    }
+    queued = []; queuedHead = 0; activityAt.clear(); closeReads();
     if (congestionTimer) clearTimeout(congestionTimer);
     if (pendingReadTimer) clearTimeout(pendingReadTimer);
     congestionTimer = pendingReadTimer = undefined;
@@ -100,8 +104,11 @@ export function createLiveEventDelivery(input: {
     if (!isOpen()) return;
     if (!negotiated) { socket.close(1013, "event backlog"); return; }
     epoch += 1;
-    for (const item of queued) { retainedBytes -= item.bytes; retainedItems -= 1; }
-    queued = [];
+    for (let i = queuedHead; i < queued.length; i += 1) {
+      const item = queued[i]!;
+      retainedBytes -= item.bytes; retainedItems -= 1;
+    }
+    queued = []; queuedHead = 0;
     needsResync = true;
     resyncReason = reason;
     if (!congestionTimer) {
@@ -132,8 +139,15 @@ export function createLiveEventDelivery(input: {
     draining = true;
     const finishIdleWork = beginIdleTrackedWork();
     try {
-      while (queued.length && isOpen()) {
-        const item = queued.shift()!;
+      while (queuedHead < queued.length && isOpen()) {
+        const item = queued[queuedHead++]!;
+        if (queuedHead === queued.length) {
+          queued = [];
+          queuedHead = 0;
+        } else if (queuedHead >= 64) {
+          queued = queued.slice(queuedHead);
+          queuedHead = 0;
+        }
         try {
           if (item.epoch !== epoch || !wants(item.event)) continue;
           pendingReadTimer = setTimeout(closeBacklog, CONGESTION_DEADLINE_MS);
@@ -143,8 +157,8 @@ export function createLiveEventDelivery(input: {
           const decorated = transcript(visible) || visible.type === "heartbeat.run.activity"
             ? visible : await input.decorate(visible);
           if (item.epoch !== epoch || !wants(item.event) || !isOpen()) continue;
-          const encoded = JSON.stringify(decorated);
-          const bytes = Buffer.byteLength(encoded);
+          const encoded = decorated === item.event ? item.encoded : JSON.stringify(decorated);
+          const bytes = decorated === item.event ? item.bytes : Buffer.byteLength(encoded);
           if (bytes > LIVE_DELIVERY_MAX_BYTES || retainedBytes - item.bytes + bytes + (socket.bufferedAmount ?? 0) > LIVE_DELIVERY_MAX_BYTES) {
             overflow(); continue;
           }
@@ -204,9 +218,10 @@ export function createLiveEventDelivery(input: {
       if (needsResync) return;
       const event = project(source);
       if (!event) return;
-      const bytes = Buffer.byteLength(JSON.stringify(event));
+      const encoded = JSON.stringify(event);
+      const bytes = Buffer.byteLength(encoded);
       if (!room(bytes)) { overflow(); return; }
-      queued.push({ event, bytes, epoch, seq: ++enqueuedSeq }); retainedBytes += bytes; retainedItems += 1;
+      queued.push({ event, encoded, bytes, epoch, seq: ++enqueuedSeq }); retainedBytes += bytes; retainedItems += 1;
       void drain();
     },
     requestResync: (reason?: string) => overflow(typeof reason === "string" && reason.length > 0 ? reason : "controller_change"),

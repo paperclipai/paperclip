@@ -297,7 +297,7 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     },
   );
 
-  it.each(["settled", "workspace-check-failed", "terminal-unreadable"] as const)("settles an accepted local result when runner close cannot prove suspension (%s)", async scenario => {
+  it.each(["settled", "scheduler-disabled", "workspace-check-failed", "terminal-unreadable"] as const)("settles an accepted local result when runner close cannot prove suspension (%s)", async scenario => {
     const { input } = await fixture(true);
     const issue = input.task.issueRef!;
     const [run] = await db.update(heartbeatRuns).set({ nativeIssueId: issue.id, contextSnapshot: { issueId: issue.id }, costAccountingPending: true }).where(eq(heartbeatRuns.id, input.run.id)).returning();
@@ -350,9 +350,33 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
       expect(after).toMatchObject({ phase: "retryable_failure", leaseOwner: null, failureCode: "workspace_finalization_failed" });
       return;
     }
-    // Runner bookkeeping after an accepted result is not an adapter failure:
-    // the result returns to ordinary completion like any successful turn.
-    const execution = await executeHeartbeatRuntime(db, input);
+    const schedulerEnabled = process.env.HEARTBEAT_SCHEDULER_ENABLED;
+    vi.stubEnv("HEARTBEAT_SCHEDULER_ENABLED", scenario === "scheduler-disabled" ? "false" : "true");
+    onTestFinished(() => { vi.stubEnv("HEARTBEAT_SCHEDULER_ENABLED", schedulerEnabled); });
+    const wakeDispatch = vi.mocked(input.services.dispatchPendingNativeStatusWakeups);
+    let notifyWakeDispatch!: () => void;
+    let releaseWakeDispatch!: () => void;
+    const wakeDispatchStarted = new Promise<"wake dispatch started">(resolve => {
+      notifyWakeDispatch = () => resolve("wake dispatch started");
+    });
+    const wakeDispatchGate = new Promise<void>(resolve => { releaseWakeDispatch = resolve; });
+    wakeDispatch.mockImplementationOnce(async () => {
+      notifyWakeDispatch();
+      await wakeDispatchGate;
+      return { scanned: 0, dispatched: 0, recovered: 0, deferred: 0 };
+    });
+    // Return the accepted result to ordinary completion without waiting for
+    // unrelated company wakeups when the durable worker owns their delivery.
+    const pending = executeHeartbeatRuntime(db, input);
+    try {
+      const first = await Promise.race([pending, wakeDispatchStarted]);
+      if (scenario === "scheduler-disabled") expect(first).toBe("wake dispatch started");
+      else expect(first).toMatchObject({ dispatched: true });
+    } finally {
+      releaseWakeDispatch();
+      await pending;
+    }
+    const execution = await pending;
     if (!execution.dispatched) throw new Error("expected a dispatched native execution");
     expect(execution.adapterResult).toMatchObject({ exitCode: 0, errorMessage: null, timedOut: false,
       resultJson: { nativePostResultFailure: { stage: "post_result_execution", category: "runner_settlement_incomplete", resultAlreadyAccepted: true } },

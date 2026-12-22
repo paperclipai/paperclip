@@ -79,10 +79,10 @@ async function nativeWire(port: number, path: string, closeGate?: Promise<void>)
   });
 }
 
-it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cache adoption", "adoption connection failure", "acpx cache adoption", "acpx relaunched adoption", "acpx slow restart", "unavailable", "claim cancellation", "expired ticket", "late claim reply", "held past deadline", "release admission", "no cleanup callback", "adoption no cleanup callback", "resume no cleanup callback", "deferred turn after close", "late wire close", "empty goal snapshot", "early claim", "early claim abandoned", "early claim cancellation", "early claim expired", "early claim stale ticket", "relaunched same build", "relaunched incompatible build", "relaunched flush retry"] as const)(
+it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cache adoption", "adoption close without attach", "adoption connection failure", "acpx cache adoption", "acpx adoption close without attach", "acpx relaunched adoption", "acpx slow restart", "unavailable", "claim cancellation", "expired ticket", "late claim reply", "held past deadline", "release admission", "no cleanup callback", "adoption no cleanup callback", "resume no cleanup callback", "deferred turn after close", "late wire close", "empty goal snapshot", "early claim", "early claim abandoned", "early claim cancellation", "early claim expired", "early claim stale ticket", "relaunched same build", "relaunched incompatible build", "relaunched flush retry"] as const)(
   "releases and resumes the native Codex source before attachment (%s)", async mode => {
     const root = await mkdtemp(join(tmpdir(), "runner-release-resume-"));
-    const acpx = mode === "acpx cache adoption" || mode === "acpx relaunched adoption" || mode === "acpx slow restart";
+    const acpx = mode === "acpx cache adoption" || mode === "acpx adoption close without attach" || mode === "acpx relaunched adoption" || mode === "acpx slow restart";
     const sidecar = join(root, "sidecar"), sidecarScript = join(root, "sidecar-entry");
     const restartStarted = join(root, "restart-started");
     if (acpx) {
@@ -149,7 +149,7 @@ it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cac
           throw new Error("Fixture source authentication timed out");
         },
         checkpoint: mode === "no cleanup callback" || mode === "deferred turn after close" || (mode === "adoption no cleanup callback" && adopting) || (mode === "resume no cleanup callback" && claimAccepted) ? undefined : async (settlement: "settled" | "unsettled") => {
-          expect(settlement).toBe("unsettled");
+          expect(settlement).toBe(mode === "adoption close without attach" || mode === "acpx adoption close without attach" ? "settled" : "unsettled");
           closeCheckpoint += 1;
           await (relaunchFixture ?? fixture).close();
         },
@@ -350,7 +350,7 @@ it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cac
       await expect(bundle.transport.request("turn/start", { input: [] })).rejects.toThrow("release_resume_pending");
       await expect(bundle.transport.request("thread/resume", { threadId })).rejects.toThrow("release_resume_pending");
       claimantRunId = "claimant-run";
-      if (mode === "cache adoption" || mode === "adoption connection failure" || mode === "acpx cache adoption" || mode === "acpx relaunched adoption" || mode === "adoption no cleanup callback") {
+      if (mode === "cache adoption" || mode === "adoption close without attach" || mode === "adoption connection failure" || mode === "acpx cache adoption" || mode === "acpx adoption close without attach" || mode === "acpx relaunched adoption" || mode === "adoption no cleanup callback") {
         await bundle.transport.detachControllerForRestart!();
         adopting = true;
         bundle = createCapabilityRunnerdCodexTransport({ ...options, get authorityRunId() { return claimantRunId; },
@@ -395,6 +395,20 @@ it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cac
         await expect(bundle.transport.request("thread/resume", { threadId: "foreign-thread" })).rejects.toThrow("history_identity_mismatch");
         await expect(bundle.transport.request("turn/start", { input: [] })).rejects.toThrow("release_resume_pending");
         await expect(bundle.transport.request("thread/goal/set", { threadId, objective: "Must stay fenced" })).rejects.toThrow("release_resume_pending");
+        if (mode === "adoption close without attach" || mode === "acpx adoption close without attach") {
+          await recoveredSession!.close({ reason: "recovered warm session requires current process configuration" });
+          expect(closeCheckpoint).toBe(1);
+          expect(handle!.isExitConfirmed?.()).toBe(true);
+          expect(await read(runnerFile)).toMatchObject({
+            lifecycle: "suspended",
+            runId: identity.runId,
+            environmentLeaseId: identity.environmentLeaseId,
+            runnerInstanceId: identity.runnerInstanceId,
+            normalizedSessionId: identity.normalizedSessionId,
+          });
+          expect(intervals.size).toBe(0);
+          return;
+        }
       }
       if (mode === "unavailable") await fixture.close();
       if (mode.startsWith("early claim")) {

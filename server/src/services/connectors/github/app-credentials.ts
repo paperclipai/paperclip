@@ -198,7 +198,8 @@ export interface GitHubAppCredentialMinter {
 export function createGitHubAppCredentialMinter(
   options: { fetchImpl?: typeof fetch; now?: () => number } = {},
 ): GitHubAppCredentialMinter {
-  const fetchImpl = options.fetchImpl ?? fetch;
+  const fetchImpl: typeof fetch =
+    options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
   const now = options.now ?? Date.now;
   const cache = new Map<string, CachedToken>();
 

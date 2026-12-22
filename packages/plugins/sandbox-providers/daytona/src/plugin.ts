@@ -2392,12 +2392,16 @@ async function executeOneShot(
   }
 }
 
-// Fallback polls status every 1s so exit detection stays prompt, while full
-// log snapshot reads adaptively back off up to every 5th poll (5s) during quiet
-// periods and reset to every poll (1s) as soon as new output arrives.
-const SESSION_LOG_POLL_INTERVAL_MS = 1000;
-const SESSION_LOG_SNAPSHOT_MAX_STRIDE = 5;
+// Fallback polls status at 1s while active and backs off to 2s when quiet
+// (clamped near commandDeadline), while full log snapshot reads adaptively back
+// off up to 5s during quiet periods and floor at 2s/5s once output grows large.
+const SESSION_LOG_POLL_INTERVAL_MS = 1_000;
+const SESSION_LOG_MAX_QUIET_STATUS_POLL_MS = 2_000;
+const SESSION_LOG_SNAPSHOT_MAX_INTERVAL_MS = 5_000;
 const SESSION_LOG_SNAPSHOT_BACKOFF_AFTER_UNCHANGED = 6;
+const SESSION_LOG_LARGE_BUFFER_BYTES = 256 * 1024;
+const SESSION_LOG_VERY_LARGE_BUFFER_BYTES = 1024 * 1024;
+const SESSION_STREAM_ANCHOR_CHARS = 64;
 const SESSION_INITIAL_STATUS_TIMEOUT_MS = 500;
 // A socket can stay open after it stops delivering output. Switch to saved
 // logs after this much silence; silence never proves that the command exited.
@@ -2442,13 +2446,29 @@ function createSessionStreamBuffer(
     chunks: Buffer[];
     length: number;
     deliveredUtf16Length: number;
+    headAnchor: string;
+    tailAnchor: string;
     connectionBytes: number;
     pendingReplacement: string;
     previousReplacement: { offset: number; text: string } | null;
   };
   const createStream = (): Stream => ({
-    chunks: [], length: 0, deliveredUtf16Length: 0, connectionBytes: 0, pendingReplacement: "", previousReplacement: null,
+    chunks: [], length: 0, deliveredUtf16Length: 0, headAnchor: "", tailAnchor: "", connectionBytes: 0, pendingReplacement: "", previousReplacement: null,
   });
+  const recordDeliveredAnchors = (stream: Stream, added: string): void => {
+    if (added.length === 0) return;
+    if (stream.headAnchor.length < SESSION_STREAM_ANCHOR_CHARS) {
+      stream.headAnchor += added.slice(0, SESSION_STREAM_ANCHOR_CHARS - stream.headAnchor.length);
+    }
+    if (added.length >= SESSION_STREAM_ANCHOR_CHARS) {
+      stream.tailAnchor = added.slice(added.length - SESSION_STREAM_ANCHOR_CHARS);
+    } else {
+      const combined = stream.tailAnchor + added;
+      stream.tailAnchor = combined.length > SESSION_STREAM_ANCHOR_CHARS
+        ? combined.slice(combined.length - SESSION_STREAM_ANCHOR_CHARS)
+        : combined;
+    }
+  };
   const streams = {
     stdout: createStream(),
     stderr: createStream(),
@@ -2482,6 +2502,7 @@ function createSessionStreamBuffer(
       stream.chunks.push(tail);
       stream.length += tail.length;
       stream.deliveredUtf16Length += body.length;
+      recordDeliveredAnchors(stream, body);
       if (publish && onNewTail && tail.length > 0) {
         onNewTail(streamName, body);
       }
@@ -2497,13 +2518,23 @@ function createSessionStreamBuffer(
       const safeBoundary = body.length === stream.deliveredUtf16Length || splitCode < 0xd800 || splitCode > 0xdbff;
       if (safeBoundary) {
         const tailText = body.length === stream.deliveredUtf16Length ? "" : body.slice(stream.deliveredUtf16Length);
-        // When every previously delivered code unit was 1-byte ASCII, the
-        // immutable append-only prefix has byte length === UTF-16 length, so we
-        // can skip scanning/copying the multi-MB prefix completely. For
-        // multibyte prefixes, compare total minus tail byte length to avoid
-        // copying the prefix string.
+        // O(1) prefix verification:
+        // 1. Pure-ASCII prefixes have byte length === UTF-16 length.
+        // 2. For multibyte UTF-8 logs (e.g. box-drawing chars, checkmarks,
+        //    em-dashes, emoji), Daytona replays append-only from byte 0. When
+        //    no replacement character is pending, checking the 64-char head and
+        //    tail anchors at [0..deliveredUtf16Length) verifies the immutable
+        //    prefix in O(1) without rescanning megabytes via Buffer.byteLength.
+        const anchorsMatch =
+          !stream.pendingReplacement &&
+          !stream.previousReplacement &&
+          stream.headAnchor.length > 0 &&
+          stream.tailAnchor.length > 0 &&
+          body.startsWith(stream.headAnchor, 0) &&
+          body.startsWith(stream.tailAnchor, stream.deliveredUtf16Length - stream.tailAnchor.length);
         const prefixMatches =
           stream.length === stream.deliveredUtf16Length ||
+          anchorsMatch ||
           (tailText.length === 0
             ? Buffer.byteLength(body, "utf8") === stream.length
             : Buffer.byteLength(body, "utf8") - Buffer.byteLength(tailText, "utf8") === stream.length);
@@ -2523,6 +2554,7 @@ function createSessionStreamBuffer(
           stream.chunks.push(tail);
           stream.length += tail.length;
           stream.deliveredUtf16Length += tailText.length;
+          recordDeliveredAnchors(stream, tailText);
           if (publish && onNewTail && tail.length > 0) {
             onNewTail(streamName, tailText);
           }
@@ -2545,6 +2577,7 @@ function createSessionStreamBuffer(
     stream.chunks.push(tail);
     stream.length += tail.length;
     stream.deliveredUtf16Length += tailText.length;
+    recordDeliveredAnchors(stream, tailText);
     if (publish && onNewTail && tail.length > 0) {
       onNewTail(streamName, tailText);
     }
@@ -2746,7 +2779,11 @@ async function runSessionLogStream(
       armIdleTimer();
       const observed = await withinCommandDeadline(commandDeadline, () => {
         exitObservation = observeSessionStreamExit(Promise.race([
-          idleActivity.track(() => sandbox.process.getSessionCommandLogs(
+          // `onEnvironmentExecute` is already tracked by `trackDaytonaHooks`;
+          // avoid wrapping the uncancelable follow WebSocket in an inner
+          // `idleActivity.track`, which would leak a pending request entry for
+          // the lifetime of the sandbox whenever the stream falls back on idle.
+          Promise.resolve().then(() => sandbox.process.getSessionCommandLogs(
             sessionId,
             commandId,
             logReceiver.onStdout,
@@ -2953,13 +2990,20 @@ async function executeInSession(
         throw error;
       }
     };
+    const minSnapshotIntervalMs = () => {
+      const totalBytes = streamResult.buffer.totalBytes;
+      if (totalBytes >= SESSION_LOG_VERY_LARGE_BUFFER_BYTES) return SESSION_LOG_SNAPSHOT_MAX_INTERVAL_MS;
+      if (totalBytes >= SESSION_LOG_LARGE_BUFFER_BYTES) return 2_000;
+      return SESSION_LOG_POLL_INTERVAL_MS;
+    };
     let unchangedSnapshots = 0;
-    let snapshotStride = 1;
-    let pollsUntilNextSnapshot = 0;
+    let snapshotIntervalMs = minSnapshotIntervalMs();
+    let nextSnapshotAtMs = 0;
     while (true) {
       const status = await observe(() => sandbox.process.getSessionCommand(sessionId, commandId));
       if (typeof status.exitCode === "number") confirmedExitCode = status.exitCode;
-      if (confirmedExitCode !== null || pollsUntilNextSnapshot <= 0) {
+      const nowMs = Date.now();
+      if (confirmedExitCode !== null || nowMs >= nextSnapshotAtMs) {
         const bytesBefore = streamResult.buffer.totalBytes;
         const logs = await observe(() => sandbox.process.getSessionCommandLogs(sessionId, commandId));
         streamResult.buffer.resetConnectionCursors();
@@ -2976,31 +3020,37 @@ async function executeInSession(
             metadata: { durationMs },
           };
         }
+        const floorIntervalMs = minSnapshotIntervalMs();
         if (streamResult.buffer.totalBytes > bytesBefore) {
           unchangedSnapshots = 0;
-          snapshotStride = 1;
+          snapshotIntervalMs = floorIntervalMs;
         } else {
           unchangedSnapshots += 1;
           if (unchangedSnapshots >= SESSION_LOG_SNAPSHOT_BACKOFF_AFTER_UNCHANGED) {
-            snapshotStride = Math.min(SESSION_LOG_SNAPSHOT_MAX_STRIDE, snapshotStride * 2);
+            snapshotIntervalMs = Math.min(SESSION_LOG_SNAPSHOT_MAX_INTERVAL_MS, Math.max(floorIntervalMs, snapshotIntervalMs * 2));
+          } else {
+            snapshotIntervalMs = Math.max(floorIntervalMs, snapshotIntervalMs);
           }
         }
-        pollsUntilNextSnapshot = snapshotStride - 1;
-      } else {
-        pollsUntilNextSnapshot -= 1;
+        nextSnapshotAtMs = Date.now() + snapshotIntervalMs;
       }
-      // Keep status/exit polling at 1s so quiet commands exiting near
-      // commandDeadline are detected promptly, while full log snapshots back
-      // off up to every 5s when unchanged. Failed-stream fallback retains its
-      // original deadline when no explicit commandDeadline overrides it; when
-      // commandDeadline is active, never clamp to deadlineMs - Date.now()
-      // because observe() uses commandDeadline rather than deadlineMs and a
-      // negative delta would spin at 0ms until commandDeadline expires.
+      // Back off status/exit polling from 1s to 2s once a command has been
+      // quiet, while clamping near `commandDeadline` so exits just before the
+      // deadline are still detected promptly. Full log snapshots back off up to
+      // 5s when unchanged and floor at 2s/5s once accumulated output grows large
+      // so active multi-MB commands never re-download megabytes every second.
+      let pollDelayMs = unchangedSnapshots >= SESSION_LOG_SNAPSHOT_BACKOFF_AFTER_UNCHANGED
+        ? SESSION_LOG_MAX_QUIET_STATUS_POLL_MS
+        : SESSION_LOG_POLL_INTERVAL_MS;
+      if (commandDeadline) {
+        const remainingMs = commandDeadline.remainingMs();
+        if (remainingMs <= 5_000) pollDelayMs = Math.min(pollDelayMs, SESSION_LOG_POLL_INTERVAL_MS);
+      }
       await sleepWithinCommandDeadline(
         commandDeadline,
         streamResult.pollUntilExit || commandDeadline
-          ? SESSION_LOG_POLL_INTERVAL_MS
-          : Math.max(0, Math.min(SESSION_LOG_POLL_INTERVAL_MS, deadlineMs - Date.now())),
+          ? pollDelayMs
+          : Math.max(0, Math.min(pollDelayMs, deadlineMs - Date.now())),
       );
     }
   } catch (error) {

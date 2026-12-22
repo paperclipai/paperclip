@@ -29,6 +29,7 @@ fn check_initial_catalog(command: &Command) -> Result<(), DurableRunnerError> {
         .and_then(Value::as_str)
     {
         Some("aws_agentcore") => crate::aws_agentcore_provider::MAX_AGENTCORE_TOOLS,
+        Some("azure_foundry") => crate::azure_foundry_provider::MAX_AZURE_FOUNDRY_TOOLS,
         Some("claude_managed") => crate::claude_managed_provider::MAX_REMOTE_TOOLS,
         Some("codex" | "acpx" | "cursor_cloud" | "opencode") => {
             crate::provider_bridge::MAX_AUTHORIZED_TOOLS
@@ -394,7 +395,7 @@ impl NativeProviderCommandExecutor {
                 &self.state_dir,
                 &self.config,
             )),
-            "claude_managed" | "aws_agentcore" => SelectedExecutor::Managed(
+            "claude_managed" | "aws_agentcore" | "azure_foundry" => SelectedExecutor::Managed(
                 ManagedProviderCommandExecutor::with_runner_config(&self.state_dir, &self.config),
             ),
             _ => {

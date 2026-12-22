@@ -25,6 +25,7 @@ import { remoteTerminationReceipt } from "../services/remote-execution-terminati
 import { admitExplicitNativeContinuation } from "../services/explicit-native-continuation.js";
 import { hasRequiredWorkspaceRecovery } from "../services/workspace-restore-recovery-state.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 
 let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
@@ -70,19 +71,40 @@ async function admittedWork(f: Awaited<ReturnType<typeof fixture>>, status: "off
   return { run: run!, task: task!, work: work! };
 }
 
-async function acceptance(f: Awaited<ReturnType<typeof fixture>>, work: typeof dotRunnerAssignments.$inferSelect) {
+async function acceptance(f: Awaited<ReturnType<typeof fixture>>, work: typeof dotRunnerAssignments.$inferSelect, issueId?: string) {
   const requestId = randomUUID();
   await db.insert(dotRunnerOperations).values({ companyId: f.company.id, assignmentId: work.id, requestId,
     digest: "accept", command: { action: "accept" }, status: "admitted" });
   const binding = { companyId: f.company.id, agentId: f.agent.id, bindingId: f.pairing.bindingId,
     bindingGeneration: 1, runId: work.runId, normalizedSessionId: work.normalizedSessionId,
     turnId: work.turnId, assignmentRevision: work.revision };
-  const port = dotRunnerBroker(db).port({ binding, provider: { binding: { ...binding,
+  const port = dotRunnerBroker(db).port({ binding: { ...binding, issueId }, provider: { binding: { ...binding,
     acceptByUnixMs: work.acceptBy.getTime(), expiresAtUnixMs: work.expiresAt.getTime() } } });
   return () => port.settle({ sourceEventId: randomUUID(), payload: { requestId, binding, outcome: { status: "accepted" } } });
 }
 
 describe("durable Grok routine qualification", () => {
+  it("refreshes task chat once an acceptance receipt commits", async () => {
+    const f = await fixture();
+    const { task, work } = await admittedWork(f, "offered");
+    const accept = await acceptance(f, work, task.id);
+    const updates: Array<Promise<typeof dotRunnerAssignments.$inferSelect | undefined>> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(f.company.id, (event) => {
+      if (event.type !== "heartbeat.run.progress" || event.payload.executionProjectionChanged !== true) return;
+      expect(event.payload).toMatchObject({ issueId: task.id, runId: work.runId, agentId: work.agentId });
+      updates.push(db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, work.id))
+        .then(([assignment]) => assignment));
+    });
+    try {
+      await accept();
+      await accept();
+      expect(await Promise.all(updates)).toEqual([expect.objectContaining({ status: "accepted", acceptedAt: expect.any(Date) })]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+
   it.each(["revoked", "missing"] as const)("reports a %s grant as disconnected and requires the exact binding for cleanup", async state => {
     const f = await fixture();
     const verified = await verification(f);
@@ -182,7 +204,9 @@ describe("durable Grok routine qualification", () => {
     await f.service.send(f.company.id, f.agent.id, row.id);
     const app = express(); app.use(express.json());
     const dispatch = async () => { throw new Error("Personal dispatch forbidden"); };
-    app.use(publicMcpIngressRoutes(f.oauth, createPublicMcpExecutor(db, f.oauth, dispatch), undefined, createDotRunnerMcpTools(db)));
+    const extension = createDotRunnerMcpTools(db);
+    const listTools = vi.spyOn(extension, "listTools");
+    app.use(publicMcpIngressRoutes(f.oauth, createPublicMcpExecutor(db, f.oauth, dispatch), undefined, extension));
     const invoke = (method: string, params: unknown) => request(app).post("/mcp/runner")
       .set("Authorization", `Bearer ${f.tokens.access_token}`).set("Accept", "application/json, text/event-stream")
       .send({ jsonrpc: "2.0", id: 1, method, params });
@@ -192,11 +216,17 @@ describe("durable Grok routine qualification", () => {
     expect(names).toContain("paperclip_grok_ack_wake");
     expect(names).not.toContain("paperclip_dot_confirm_event");
     expect(names).not.toContain("paperclip_call_api");
+    expect(listTools).toHaveBeenCalledTimes(1);
+    for (const name of ["paperclip_dot_confirm_event", "paperclip_call_api", "unlisted_tool"]) {
+      const denied = await invoke("tools/call", { name, arguments: {} });
+      expect(denied.body.result).toMatchObject({ isError: true, content: [{ text: "This tool is unavailable on the agent connection." }] });
+    }
     const reply = await invoke("tools/call", { name: "paperclip_grok_ack_wake", arguments: { ...acknowledgement(row), includeAssignment: true } });
     expect(reply.status).toBe(200);
     expect(reply.body.result.structuredContent).toMatchObject({ outcome: "completed", result: { status: "acknowledged" } });
     expect(reply.body.result.structuredContent.result).not.toHaveProperty("assignmentId");
     expect(reply.body.result.structuredContent.result).not.toHaveProperty("assignment");
+    expect(listTools).toHaveBeenCalledTimes(1);
     expect(await f.service.state(f.company.id, f.agent.id, row.bindingId)).toMatchObject({ verified: true });
 
     const { work } = await admittedWork(f, "offered");

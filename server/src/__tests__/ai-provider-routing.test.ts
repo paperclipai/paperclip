@@ -316,14 +316,24 @@ describe("provider routing", () => {
     expect(hermes.hermesConfig).not.toContain("fixture-boundless-key");
 
     // Fixed-origin key verification on US and EU endpoints with redirects disabled.
-    const request = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ data: [] }), { status: 200 }));
+    const request = vi.fn<typeof fetch>().mockImplementation(() =>
+      Promise.resolve(new Response(JSON.stringify({ data: [] }), { status: 200 })),
+    );
     await validateAiApiKey("boundless", "sk-boundless-us", request, { region: "us" });
     await validateAiApiKey("boundless", "sk-boundless-eu", request, { region: "eu" });
     expect(request).toHaveBeenNthCalledWith(1, "https://api.inference.boundless.network/v1/models", expect.objectContaining({
       redirect: "error",
       headers: { Authorization: "Bearer sk-boundless-us" },
     }));
-    expect(request).toHaveBeenNthCalledWith(2, "https://api.eu.inference.boundless.network/v1/models", expect.objectContaining({
+    expect(request).toHaveBeenNthCalledWith(2, "https://api.inference.boundless.network/v1/credits", expect.objectContaining({
+      redirect: "error",
+      headers: { Authorization: "Bearer sk-boundless-us" },
+    }));
+    expect(request).toHaveBeenNthCalledWith(3, "https://api.eu.inference.boundless.network/v1/models", expect.objectContaining({
+      redirect: "error",
+      headers: { Authorization: "Bearer sk-boundless-eu" },
+    }));
+    expect(request).toHaveBeenNthCalledWith(4, "https://api.eu.inference.boundless.network/v1/credits", expect.objectContaining({
       redirect: "error",
       headers: { Authorization: "Bearer sk-boundless-eu" },
     }));
@@ -372,5 +382,158 @@ describe("You.com Inference Router", () => {
     expect(project("claude_local").env).toMatchObject({ ANTHROPIC_BASE_URL: "https://api.you.com", ANTHROPIC_AUTH_TOKEN: key });
     expect(project("opencode_local").config.model).toBe("paperclip/kimi-k3");
     expect(project("hermes_local").env.OPENAI_BASE_URL).toBe("https://api.you.com/v1");
+  });
+});
+
+describe("Microsoft Foundry routing", () => {
+  const tenantId = "11111111-1111-4111-8111-111111111111";
+  const clientId = "22222222-2222-4222-8222-222222222222";
+  const projectEndpoint =
+    "https://contoso-ai.services.ai.azure.com/api/projects/demo-project";
+  const route = {
+    kind: "microsoft-foundry",
+    protocol: "responses",
+    auth: "bearer",
+    foundry: {
+      projectEndpoint,
+      authMode: "entra_service_principal",
+      tenantId,
+      clientId,
+      acrLoginServer: "contoso.azurecr.io",
+    },
+    models: [{ id: "gpt-5.4" }],
+  } as const;
+
+  it("validates Foundry routing config, rejects SSRF endpoints, and maps catalog slug and setup preset", () => {
+    const input = {
+      provider: "openai",
+      method: "api_key",
+      name: "Company Microsoft Foundry",
+      ownership: "shared",
+      routing: route,
+      apiKey: "entra-client-secret",
+    };
+    expect(createAiConnectionSchema.safeParse(input).success).toBe(true);
+    expect(
+      createAiConnectionSchema.safeParse({ ...input, provider: "anthropic" })
+        .success,
+    ).toBe(false);
+    expect(
+      aiProviderRoutingSchema.safeParse({
+        ...route,
+        foundry: {
+          ...route.foundry,
+          projectEndpoint: "https://evil.example.com/api/projects/demo",
+        },
+      }).success,
+    ).toBe(false);
+    expect(
+      aiProviderRoutingSchema.safeParse({
+        ...route,
+        foundry: {
+          ...route.foundry,
+          projectEndpoint: "http://127.0.0.1:8080/api/projects/demo",
+        },
+      }).success,
+    ).toBe(false);
+    expect(aiConnectionCatalogSlug("openai", route)).toBe("microsoft-foundry");
+  });
+
+  it("supports codex, opencode, claude, hermes, pi, and paperclip_runner harnesses with Foundry URLs", () => {
+    const routing = aiProviderRoutingSchema.parse(route);
+    const account = { provider: "openai", method: "api_key", routing } as const;
+    for (const harness of [
+      "codex_local",
+      "claude_local",
+      "opencode_local",
+      "hermes_local",
+      "pi_local",
+    ]) {
+      expect(isAiConnectionCompatible(account, harness, "gpt-5.4")).toBe(true);
+    }
+    expect(
+      isAiConnectionCompatible(account, "paperclip_runner", "gpt-5.4", "codex"),
+    ).toBe(true);
+    expect(
+      isAiConnectionCompatible(
+        account,
+        "paperclip_runner",
+        "gpt-5.4",
+        "opencode",
+      ),
+    ).toBe(true);
+    expect(
+      isAiConnectionCompatible(
+        account,
+        "paperclip_runner",
+        "claude-sonnet-4-6",
+        "acpx",
+        "claude",
+      ),
+    ).toBe(true);
+    expect(
+      isAiConnectionCompatible(
+        account,
+        "paperclip_runner",
+        "gpt-5.4",
+        "acpx",
+        "pi",
+      ),
+    ).toBe(true);
+
+    const token = "entra-bearer-token";
+    expect(
+      managedProviderRouting(routing, "codex_local", token, "gpt-5.4")
+        .codexConfig,
+    ).toContain(
+      'base_url = "https://contoso-ai.services.ai.azure.com/openai/v1"',
+    );
+    expect(
+      managedProviderRouting(routing, "opencode_local", token, "gpt-5.4").env,
+    ).toMatchObject({
+      PAPERCLIP_AI_PROVIDER_URL:
+        "https://contoso-ai.services.ai.azure.com/openai/v1",
+      PAPERCLIP_AI_PROVIDER_KEY: token,
+    });
+    expect(
+      managedProviderRouting(
+        routing,
+        "claude_local",
+        token,
+        "claude-sonnet-4-6",
+      ).env,
+    ).toMatchObject({
+      ANTHROPIC_BASE_URL:
+        "https://contoso-ai.services.ai.azure.com/anthropic",
+      ANTHROPIC_AUTH_TOKEN: token,
+      CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT: "1",
+    });
+    expect(
+      managedProviderRouting(routing, "hermes_local", token, "gpt-5.4").env,
+    ).toMatchObject({
+      OPENAI_BASE_URL: "https://contoso-ai.services.ai.azure.com/openai/v1",
+      OPENAI_API_KEY: token,
+    });
+    const piRouted = managedProviderRouting(routing, "pi_local", token, "gpt-5.4");
+    expect(piRouted).toMatchObject({
+      config: { model: "paperclip/gpt-5.4" },
+      env: {
+        AZURE_OPENAI_API_KEY: token,
+      },
+    });
+    expect(JSON.parse(piRouted.env.PAPERCLIP_PI_PROVIDERS!)).toEqual({
+      paperclip: {
+        baseUrl: "https://contoso-ai.services.ai.azure.com/openai/v1",
+        api: "openai-responses",
+        apiKey: "AZURE_OPENAI_API_KEY",
+        models: [{ id: "gpt-5.4", name: "gpt-5.4" }],
+      },
+    });
+    expect(aiRoutingModel(routing, "pi_local", "custom-deployment")).toBe(
+      "paperclip/custom-deployment",
+    );
+    expect(
+      aiRoutingModel(routing, "pi_local", "paperclip/custom-deployment"),
+    ).toBe("paperclip/custom-deployment");
   });
 });

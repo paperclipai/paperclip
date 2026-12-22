@@ -39,6 +39,32 @@ export function registerGitHubAcknowledgementWork(
         and f.delivery_id = ${chatActions.deliveryId} limit 1)`,
   };
   async function page(scope?: Scope, cursor?: string, actionId?: string) {
+    let issueConversationIds: string[] | undefined;
+    if (scope?.issueId && !actionId) {
+      // Short-circuit run-milestone wakes for issues with no GitHub
+      // conversations before scanning open github_response_comment actions.
+      const conversations = await db
+        .select({ id: chatConversations.id })
+        .from(chatConversations)
+        .innerJoin(
+          chatEndpoints,
+          and(
+            eq(chatEndpoints.id, chatConversations.endpointId),
+            eq(chatEndpoints.companyId, chatConversations.companyId),
+          ),
+        )
+        .where(
+          and(
+            eq(chatConversations.companyId, scope.companyId),
+            eq(chatConversations.issueId, scope.issueId),
+            sql`${chatEndpoints.provider} = 'github'`,
+            scope.endpointId ? eq(chatConversations.endpointId, scope.endpointId) : undefined,
+            scope.conversationId ? eq(chatConversations.id, scope.conversationId) : undefined,
+          ),
+        );
+      if (conversations.length === 0) return [];
+      issueConversationIds = conversations.map((c) => c.id);
+    }
     return db.select(selection).from(chatActions)
       .innerJoin(chatEndpoints, and(eq(chatEndpoints.id, chatActions.endpointId), eq(chatEndpoints.companyId, chatActions.companyId)))
       .leftJoin(chatConversations, and(eq(chatConversations.id, chatActions.conversationId), eq(chatConversations.companyId, chatActions.companyId)))
@@ -48,6 +74,7 @@ export function registerGitHubAcknowledgementWork(
         sql`(${chatActions.status} = 'received' or (${chatActions.status} = 'failed' and ${chatActions.result}->>'retryable' = 'true'))`,
         scope ? eq(chatActions.companyId, scope.companyId) : undefined,
         scope?.issueId ? eq(chatConversations.issueId, scope.issueId) : undefined,
+        issueConversationIds ? sql`${chatActions.conversationId} = any(${sql.param(issueConversationIds)}::uuid[])` : undefined,
         scope?.conversationId ? eq(chatActions.conversationId, scope.conversationId) : undefined,
         scope?.deliveryId ? eq(chatActions.deliveryId, scope.deliveryId) : undefined,
         scope?.endpointId ? eq(chatActions.endpointId, scope.endpointId) : undefined,

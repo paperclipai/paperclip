@@ -25,6 +25,7 @@ import {
   defaultWarmTurnPrepareCache,
   getWarmTurnPrepareCacheIneligibilityReason,
   type WarmTurnAgentSnapshotKey,
+  type WarmTurnEarlyFingerprintPrefetch,
   type WarmTurnPrepareCache,
   type WarmTurnPrepareCacheKey,
   type WarmTurnPrepareCacheLookupResult,
@@ -70,6 +71,7 @@ export function startWarmPrepareSpeculation(params: {
   prepareAiRuntime?: typeof prepareManagedAiRuntime;
   resolveObservability?: () => Promise<ResolvedAgentObservability | null>;
   requirePeekHit?: boolean;
+  earlyFingerprintPrefetch?: WarmTurnEarlyFingerprintPrefetch | null;
 }): WarmPrepareSpeculation | null {
   const peeked = params.warmCache.peekCandidate(params.key, params.inputDigest, {
     storedSkillVersions: params.storedSkillVersions,
@@ -89,6 +91,7 @@ export function startWarmPrepareSpeculation(params: {
       storedSkillVersions: params.storedSkillVersions,
       savedShadowedSkills: params.savedShadowedSkills,
       agentKey: params.agentKey,
+      earlyFingerprintPrefetch: params.earlyFingerprintPrefetch,
     })
     .finally(() => {
       lookupEndedAtMs = Date.now();
@@ -343,6 +346,7 @@ export function prefetchHeartbeatWarmExecutionConfiguration(
     >;
     pluginWorkerManager?: PluginWorkerManager;
     warmPrepareCache?: WarmTurnPrepareCache;
+    earlyFingerprintPrefetch?: WarmTurnEarlyFingerprintPrefetch | null;
     bindHomeMode: (config: Record<string, unknown>, persistedExecution: unknown) => Record<string, unknown>;
   },
 ): WarmPrepareSpeculation | null {
@@ -439,5 +443,6 @@ export function prefetchHeartbeatWarmExecutionConfiguration(
     unsupportedObservability,
     time: createHeartbeatPreparationTiming(run.id),
     requirePeekHit: true,
+    earlyFingerprintPrefetch: input.earlyFingerprintPrefetch,
   });
 }

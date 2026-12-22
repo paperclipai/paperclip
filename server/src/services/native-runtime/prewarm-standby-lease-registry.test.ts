@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { trace } from "@opentelemetry/api";
 import * as pluginRegistryModule from "../plugin-registry.js";
 import * as environmentsModule from "../environments.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
@@ -6,9 +7,12 @@ import { acquireStandbyPluginEnvironmentLease } from "../plugin-environment-driv
 import { resolveRunnerEnvironmentForRun } from "../runner-environment-lifecycle.js";
 import {
   PREWARM_STANDBY_LEASE_MIN_REMAINING_MS,
+  PREWARM_STANDBY_LEASE_TTL_MS,
   PrewarmStandbyLeaseRegistry,
   computePluginStandbyConfigDigest,
   defaultPrewarmStandbyLeaseRegistry,
+  isPrewarmStandbyLeasesEnabled,
+  resolvePrewarmStandbyLeaseTtlMs,
   type PrewarmStandbyLeaseKey,
 } from "./prewarm-standby-lease-registry.js";
 
@@ -491,5 +495,148 @@ describe("PrewarmStandbyLeaseRegistry", () => {
     expect(persistedLeases[0]?.assertCompanyBinding).toBe(true);
     expect((persistedLeases[0]?.expiresAt as Date)?.toISOString()).toBe(longExpiry);
     expect(defaultPrewarmStandbyLeaseRegistry.size).toBe(0);
+  });
+
+  it("emits OTel spans, tracks company-scoped standby stats, reclassifies persist_failed, and honors env guardrails", async () => {
+    const previousEndpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+    const previousEnabled = process.env.PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED;
+    const previousTtl = process.env.PAPERCLIP_PREWARM_STANDBY_TTL_MS;
+    try {
+      expect(PREWARM_STANDBY_LEASE_TTL_MS).toBe(90_000);
+      expect(isPrewarmStandbyLeasesEnabled({})).toBe(true);
+      expect(isPrewarmStandbyLeasesEnabled({ PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED: "0" })).toBe(false);
+      expect(isPrewarmStandbyLeasesEnabled({ PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED: "false" })).toBe(false);
+      expect(resolvePrewarmStandbyLeaseTtlMs({})).toBe(90_000);
+      expect(resolvePrewarmStandbyLeaseTtlMs({ PAPERCLIP_PREWARM_STANDBY_TTL_MS: "45000" })).toBe(45_000);
+      expect(resolvePrewarmStandbyLeaseTtlMs({ PAPERCLIP_PREWARM_STANDBY_TTL_MS: "5000" })).toBe(15_000);
+      expect(resolvePrewarmStandbyLeaseTtlMs({ PAPERCLIP_PREWARM_STANDBY_TTL_MS: "999999" })).toBe(300_000);
+
+      process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://127.0.0.1:4318";
+      const spans: Array<{ name: string; attributes: Record<string, unknown>; ended: boolean }> = [];
+      vi.spyOn(trace, "getTracer").mockReturnValue({
+        startSpan: (name: string, options?: { attributes?: Record<string, unknown> }) => {
+          const entry = { name, attributes: options?.attributes ?? {}, ended: false };
+          spans.push(entry);
+          return {
+            end: () => {
+              entry.ended = true;
+            },
+          } as never;
+        },
+      } as never);
+
+      let nowMs = 5_000_000;
+      const registry = new PrewarmStandbyLeaseRegistry({ now: () => nowMs, maxPerUser: 2, maxTotal: 16 });
+      const keyA1 = makeKey({ companyId: "co-a", agentId: "agent-1" });
+      const keyA2 = makeKey({ companyId: "co-a", agentId: "agent-2" });
+      const keyA3 = makeKey({ companyId: "co-a", agentId: "agent-3" });
+      const keyB1 = makeKey({ companyId: "co-b", agentId: "agent-b" });
+
+      registry.register({
+        key: keyA1,
+        userId: "user-1",
+        standbyRunId: "run-a1",
+        source: "composer",
+        providerLease: { providerLeaseId: "lease-a1" },
+        ttlMs: 90_000,
+        onRelease: () => undefined,
+      });
+      registry.register({
+        key: keyB1,
+        userId: "user-2",
+        standbyRunId: "run-b1",
+        source: "onboarding",
+        providerLease: { providerLeaseId: "lease-b1" },
+        ttlMs: 90_000,
+        onRelease: () => undefined,
+      });
+
+      nowMs += 4_000;
+      const claimedA1 = registry.claim(keyA1, { actingUserId: "user-1" });
+      expect(claimedA1?.providerLease.providerLeaseId).toBe("lease-a1");
+
+      registry.register({
+        key: keyA2,
+        userId: "user-1",
+        standbyRunId: "run-a2",
+        source: "composer",
+        providerLease: { providerLeaseId: "lease-a2" },
+        ttlMs: 90_000,
+        onRelease: () => undefined,
+      });
+      nowMs += 2_000;
+      await registry.cancelForUserAgent("co-a", "user-1", "agent-2");
+
+      registry.register({
+        key: keyA3,
+        userId: "user-1",
+        standbyRunId: "run-a3",
+        source: "composer",
+        providerLease: { providerLeaseId: "lease-a3" },
+        ttlMs: 90_000,
+        onRelease: () => undefined,
+      });
+      nowMs += 3_000;
+      const claimedA3 = registry.claim(keyA3, { actingUserId: "user-1" });
+      expect(claimedA3).not.toBeNull();
+      nowMs += 1_000;
+      registry.recordPersistFailed(claimedA3!);
+
+      const statsA = registry.getStatsForCompany("co-a");
+      expect(statsA.companyId).toBe("co-a");
+      expect(statsA.activeStandbyCount).toBe(0);
+      expect(statsA.processActiveStandbyCount).toBeUndefined();
+      expect(statsA.standbyAcquired).toBe(3);
+      expect(statsA.standbyClaimed).toBe(1);
+      expect(statsA.standbyCancelled).toBe(1);
+      expect(statsA.standbyPersistFailed).toBe(1);
+      expect(statsA.hitRate).toBeCloseTo(1 / 3, 3);
+      expect(statsA.claimedStandbySeconds).toBe(4);
+      expect(statsA.wastedStandbySeconds).toBe(6);
+      expect(statsA.totalStandbySeconds).toBe(10);
+
+      const adminStatsA = registry.getStatsForCompany("co-a", { includeProcessActiveCount: true });
+      expect(adminStatsA.processActiveStandbyCount).toBe(1);
+
+      const statsB = registry.getStatsForCompany("co-b");
+      expect(statsB.activeStandbyCount).toBe(1);
+      expect(statsB.standbyAcquired).toBe(1);
+      expect(statsB.standbyClaimed).toBe(0);
+
+      expect(spans.every((s) => s.ended)).toBe(true);
+      expect(spans.some((s) => s.name === "prewarm.standby.acquired" && s.attributes.companyId === "co-a" && s.attributes.source === "composer")).toBe(true);
+      expect(spans.some((s) => s.name === "prewarm.standby.claimed" && s.attributes.durationMs === 4_000 && s.attributes.wasted === false)).toBe(true);
+      expect(spans.some((s) => s.name === "prewarm.standby.released" && s.attributes.reason === "cancelled" && s.attributes.wasted === true)).toBe(true);
+      expect(spans.some((s) => s.name === "prewarm.standby.released" && s.attributes.reason === "persist_failed" && s.attributes.wasted === true)).toBe(true);
+
+      process.env.PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED = "false";
+      const workerCallSpy = vi.fn();
+      const disabledResult = await acquireStandbyPluginEnvironmentLease({
+        db: {} as never,
+        workerManager: { call: workerCallSpy } as never,
+        companyId: "co-a",
+        userId: "user-1",
+        agentId: "agent-1",
+        environmentId: "env-1",
+        config: {
+          pluginKey: "paperclip-cloud.plugin-agent-computer",
+          driverKey: "unikraft-tasks",
+          driverConfig: { region: "us" },
+          runnerLifecycleMode: "warm",
+        },
+        standbyRegistry: registry,
+      });
+      expect(disabledResult).toBeNull();
+      expect(workerCallSpy).not.toHaveBeenCalled();
+
+      await registry.shutdown();
+    } finally {
+      if (previousEndpoint === undefined) delete process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+      else process.env.OTEL_EXPORTER_OTLP_ENDPOINT = previousEndpoint;
+      if (previousEnabled === undefined) delete process.env.PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED;
+      else process.env.PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED = previousEnabled;
+      if (previousTtl === undefined) delete process.env.PAPERCLIP_PREWARM_STANDBY_TTL_MS;
+      else process.env.PAPERCLIP_PREWARM_STANDBY_TTL_MS = previousTtl;
+    }
   });
 });

@@ -1,7 +1,7 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { QueryClientContext } from "@tanstack/react-query";
 import { extractSkillMentionIds } from "@paperclipai/shared";
-import { agentsApi, type AgentPrewarmRequest, type AgentPrewarmSource } from "../api/agents";
+import { agentsApi, type AgentPrewarmMode, type AgentPrewarmRequest, type AgentPrewarmSource } from "../api/agents";
 import {
   companySkillsAutocompleteQueryOptions,
   type CompanySkillAutocompleteItem,
@@ -16,6 +16,7 @@ export interface UseAgentPrewarmOptions {
   projectId?: string | null;
   mentionedSkillKeys?: readonly string[] | null;
   source: AgentPrewarmSource;
+  mode?: AgentPrewarmMode;
   enabled?: boolean;
   onlyOnMentionedSkills?: boolean;
   skillDebounceMs?: number;
@@ -115,6 +116,7 @@ export function useAgentPrewarm({
   projectId,
   mentionedSkillKeys,
   source,
+  mode,
   enabled = true,
   onlyOnMentionedSkills = false,
   skillDebounceMs = DEFAULT_PREWARM_SKILL_DEBOUNCE_MS,
@@ -124,6 +126,7 @@ export function useAgentPrewarm({
     companyId: string | undefined;
     projectId: string | undefined;
     skillsSignature: string;
+    mode: AgentPrewarmMode;
   } | null>(null);
 
   const normalizedSkills = useMemo(
@@ -131,6 +134,7 @@ export function useAgentPrewarm({
     [mentionedSkillKeys],
   );
   const skillsSignature = normalizedSkills.join("\0");
+  const normalizedMode: AgentPrewarmMode = mode ?? "full";
 
   useEffect(() => {
     const trimmedAgentId = agentId?.trim() ?? "";
@@ -147,17 +151,21 @@ export function useAgentPrewarm({
         companyId: normalizedCompanyId,
         projectId: normalizedProjectId,
         skillsSignature: "",
+        mode: normalizedMode,
       };
       return;
     }
 
     const previous = lastPrewarmedRef.current;
-    if (
+    const sameTargetAndScope =
       previous !== null &&
       previous.agentId === trimmedAgentId &&
       previous.companyId === normalizedCompanyId &&
       previous.projectId === normalizedProjectId &&
-      previous.skillsSignature === skillsSignature
+      previous.skillsSignature === skillsSignature;
+    if (
+      sameTargetAndScope &&
+      (previous.mode === normalizedMode || (previous.mode === "full" && normalizedMode === "memory_only"))
     ) {
       return;
     }
@@ -168,6 +176,7 @@ export function useAgentPrewarm({
         previous.agentId === trimmedAgentId &&
         previous.companyId === normalizedCompanyId &&
         previous.projectId === normalizedProjectId &&
+        previous.mode === normalizedMode &&
         previous.skillsSignature !== skillsSignature);
 
     const firePrewarm = () => {
@@ -184,9 +193,11 @@ export function useAgentPrewarm({
         companyId: normalizedCompanyId,
         projectId: normalizedProjectId,
         skillsSignature,
+        mode: normalizedMode,
       };
 
       const body: AgentPrewarmRequest = { source };
+      if (mode) body.mode = mode;
       if (previousAgentId) body.previousAgentId = previousAgentId;
       if (normalizedProjectId) body.projectId = normalizedProjectId;
       if (normalizedSkills.length > 0) body.mentionedSkillKeys = normalizedSkills;
@@ -202,5 +213,5 @@ export function useAgentPrewarm({
     }
 
     firePrewarm();
-  }, [agentId, companyId, projectId, skillsSignature, source, enabled, onlyOnMentionedSkills, skillDebounceMs]);
+  }, [agentId, companyId, projectId, skillsSignature, source, mode, normalizedMode, enabled, onlyOnMentionedSkills, skillDebounceMs]);
 }

@@ -1351,12 +1351,10 @@ describe("native final-response feedback", () => {
       status: "done",
       schemaBlocks: [],
     });
-    expect(parentContext.childTasks.find((c) => c.id === quarantinedWithStoredBlocksId)).toMatchObject({
-      status: "done",
-      schemaBlocks: [
-        { schema: "finding", version: 1, data: { severity: "low", title: "Trusted replacement finding" } },
-      ],
-    });
+    // Quarantined issues stay hidden from standard-trust parent agents until human promotion.
+    expect(
+      parentContext.childTasks.find((c) => c.id === quarantinedWithStoredBlocksId),
+    ).toBeUndefined();
 
     const searched = (await parentAuthority.execute({
       tool: "search_tasks",
@@ -1372,8 +1370,8 @@ describe("native final-response feedback", () => {
       { schema: "finding", version: 1, data: { severity: "medium", title: "Missing timeout" } },
     ]);
     expect(searched.tasks.find((t) => t.id === lowTrustChildId)?.schemaBlocks).toEqual([]);
-    expect(searched.tasks.find((t) => t.id === quarantinedWithStoredBlocksId)?.schemaBlocks).toEqual([
-      { schema: "finding", version: 1, data: { severity: "low", title: "Trusted replacement finding" } },
-    ]);
+    expect(
+      searched.tasks.find((t) => t.id === quarantinedWithStoredBlocksId),
+    ).toBeUndefined();
   });
 });

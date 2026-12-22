@@ -24,9 +24,16 @@ import { SlackCloudReceiptError } from "./cloud-event.js";
 import { slackFormSetupRecord, parseSlackFormBinding, parseSlackFormPublicEnrollment, projectSlackIssuedFormGrant,
   type SlackFormPublicEnrollment, type SlackFormBinding } from "./cloud-forms.js";
 import { slackFormConnectorIdentity, type SlackFormConnectorIdentity } from "./cloud-consumer.js";
+import {
+  SLACK_FORM_ENROLLMENT_PENDING_REASON,
+  isDeferredSlackFormEnrollmentPublication,
+} from "./form-enrollment-wait.js";
 
 type Tx = Pick<Db, "select" | "insert" | "update">;
-export const SLACK_FORM_ENROLLMENT_PENDING_REASON = "form_publication_enrollment_pending";
+export {
+  SLACK_FORM_ENROLLMENT_PENDING_REASON,
+  isDeferredSlackFormEnrollmentPublication,
+};
 export async function clearWaitingSlackFormPublicationDeadlines(
   tx: Pick<Db, "update">,
   endpoint: { companyId: string; id: string },

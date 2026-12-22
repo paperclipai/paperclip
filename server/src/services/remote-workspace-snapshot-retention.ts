@@ -188,11 +188,31 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: {
   let after: string | null = null;
   let scanning = false;
   let rescanRequested = false;
-  async function tick(signal?: AbortSignal) {
-    scanning = true;
+  async function tick(signal?: AbortSignal, scope?: { workspaceIds?: readonly string[] }) {
+    const requestedWorkspaceIds = scope?.workspaceIds?.length ? [...new Set(scope.workspaceIds)] : null;
+    let workspaceScopeFilter: SQL | undefined;
+    let isScoped = false;
+    if (requestedWorkspaceIds) {
+      const resolvedWorkspaces = await db.select({
+        id: executionWorkspaces.id,
+        companyId: executionWorkspaces.companyId,
+      }).from(executionWorkspaces).where(inArray(executionWorkspaces.id, requestedWorkspaceIds));
+      // Only use the indexed (company_id, execution_workspace_id) fast path when
+      // every hinted workspace still exists in execution_workspaces; if any was
+      // hard-deleted, fall through to a full scan so orphaned snapshots are not missed.
+      if (resolvedWorkspaces.length === requestedWorkspaceIds.length) {
+        const companyIds = [...new Set(resolvedWorkspaces.map((row) => row.companyId))];
+        workspaceScopeFilter = and(
+          inArray(executionWorkspaceSnapshots.companyId, companyIds),
+          inArray(executionWorkspaceSnapshots.executionWorkspaceId, requestedWorkspaceIds),
+        );
+        isScoped = true;
+      }
+    }
+    if (!isScoped) scanning = true;
     try {
     const at = now(), result = { checked: 0, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: false };
-    const afterFilter = after ? sql`${executionWorkspaceSnapshots.id} > ${after}::uuid` : undefined;
+    const afterFilter = !isScoped && after ? sql`${executionWorkspaceSnapshots.id} > ${after}::uuid` : undefined;
     const pinColumns = {
       id: executionWorkspaceSnapshots.id,
       companyId: executionWorkspaceSnapshots.companyId,
@@ -203,6 +223,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: {
     };
     const orphanedCommitted = db.$with("orphaned_committed").as(
       db.select(pinColumns).from(executionWorkspaceSnapshots).where(and(
+        workspaceScopeFilter,
         eq(executionWorkspaceSnapshots.status, "committed"),
         isNull(executionWorkspaceSnapshots.deleteAfter),
         afterFilter,
@@ -215,6 +236,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: {
     const unscheduledCandidates = db.$with("unscheduled_candidates").as(
       unionAll(
         db.select(pinColumns).from(executionWorkspaceSnapshots).where(and(
+          workspaceScopeFilter,
           inArray(executionWorkspaceSnapshots.status, [...NON_COMMITTED_ACTIVE_STATUSES]),
           isNull(executionWorkspaceSnapshots.deleteAfter),
           afterFilter,
@@ -232,11 +254,13 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: {
     const candidates = db.$with("candidates").as(
       unionAll(
         db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
+          workspaceScopeFilter,
           inArray(executionWorkspaceSnapshots.status, [...NON_COMMITTED_ACTIVE_STATUSES]),
           lte(executionWorkspaceSnapshots.deleteAfter, at),
           afterFilter,
         )),
         db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
+          workspaceScopeFilter,
           eq(executionWorkspaceSnapshots.status, "committed"),
           isNotNull(executionWorkspaceSnapshots.deleteAfter),
           afterFilter,
@@ -252,7 +276,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: {
       .limit(batch + 1);
     result.truncated = rows.length > batch;
     for (const candidate of rows.slice(0, batch)) {
-      signal?.throwIfAborted(); result.checked++; after = candidate.id;
+      signal?.throwIfAborted(); result.checked++; if (!isScoped) after = candidate.id;
       try {
         const claimed = await db.transaction(async tx => {
           const [row] = await tx.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, candidate.id)).for("update");
@@ -322,14 +346,19 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: {
           deleteAfter: new Date(at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS) }).where(eq(executionWorkspaceSnapshots.id, candidate.id));
       }
     }
-    if (!result.truncated) {
-      after = null;
-      // Finish the current ordered scan before revisiting a producer that may
-      // have inserted a lower UUID. Repeated hints cannot starve later pages.
-      if (rescanRequested) { rescanRequested = false; result.truncated = true; }
+    if (!isScoped) {
+      if (!result.truncated) {
+        after = null;
+        // Finish the current ordered scan before revisiting a producer that may
+        // have inserted a lower UUID. Repeated hints cannot starve later pages.
+        if (rescanRequested) { rescanRequested = false; result.truncated = true; }
+      }
+    } else if (rescanRequested) {
+      rescanRequested = false;
+      result.truncated = true;
     }
     return result;
-    } finally { scanning = false; }
+    } finally { if (!isScoped) scanning = false; }
   }
   async function nextDeadlineAt() {
     const [firstStatus, secondStatus, ...restStatuses] = ACTIVE_SNAPSHOT_STATUSES;
@@ -350,16 +379,70 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: {
   return { tick, nextDeadlineAt, resetCursor: () => { if (scanning || after !== null) rescanRequested = true; } };
 }
 
+const WORKSPACE_HINT_UUID_RE = /^workspace:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const MAX_SCOPED_WORKSPACE_HINTS = 50;
+
 export function registerRemoteWorkspaceSnapshotRetentionWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, service: ReturnType<typeof remoteWorkspaceSnapshotRetentionService>,
   onResult: (result: Awaited<ReturnType<typeof service.tick>>) => void,
 ) {
   let next: number | null = null;
+  let deadlineTimerAt: number | null = null;
+  let fullScanPending = true;
+  const pendingWorkspaceIds = new Set<string>();
   return coordinator.register(DELIVERY_QUEUES.remoteWorkspaceSnapshots, {
     retryMs: REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS, coalesceMs: REMOTE_WORKSPACE_SNAPSHOT_COALESCE_MS, pausePassiveMaintenance: true,
-    onSettled: () => service.resetCursor(),
-    run: async signal => { next = null; const result = await service.tick(signal); onResult(result);
-      next = result.truncated ? Date.now() + 1000 : await service.nextDeadlineAt(); },
+    onSettled: hints => {
+      if (!hints || hints.size === 0) {
+        fullScanPending = true;
+        service.resetCursor();
+        return;
+      }
+      for (const hint of hints) {
+        const match = WORKSPACE_HINT_UUID_RE.exec(hint);
+        if (match) pendingWorkspaceIds.add(match[1]!);
+        else {
+          fullScanPending = true;
+          service.resetCursor();
+        }
+      }
+    },
+    run: async signal => {
+      next = null;
+      const timerDue = deadlineTimerAt !== null && Date.now() >= deadlineTimerAt;
+      const runScoped = !fullScanPending && !timerDue
+        && pendingWorkspaceIds.size > 0 && pendingWorkspaceIds.size <= MAX_SCOPED_WORKSPACE_HINTS;
+      if (runScoped) {
+        const workspaceIds = [...pendingWorkspaceIds];
+        pendingWorkspaceIds.clear();
+        const result = await service.tick(signal, { workspaceIds });
+        onResult(result);
+        if (result.truncated) {
+          fullScanPending = true;
+          next = Date.now() + 1000;
+        } else if (result.scheduled > 0 || result.deleted > 0 || result.failed > 0) {
+          deadlineTimerAt = await service.nextDeadlineAt();
+          next = deadlineTimerAt;
+        } else {
+          next = deadlineTimerAt;
+        }
+        return;
+      }
+      fullScanPending = false;
+      if (pendingWorkspaceIds.size > 0) {
+        service.resetCursor();
+        pendingWorkspaceIds.clear();
+      }
+      const result = await service.tick(signal);
+      onResult(result);
+      if (result.truncated) {
+        fullScanPending = true;
+        next = Date.now() + 1000;
+      } else {
+        deadlineTimerAt = await service.nextDeadlineAt();
+        next = deadlineTimerAt;
+      }
+    },
     hasPending: async () => false, nextRunAt: () => next,
   });
 }

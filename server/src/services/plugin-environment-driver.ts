@@ -31,9 +31,10 @@ import {
 } from "./native-runtime/plugin-task-describe-cache.js";
 import {
   PREWARM_STANDBY_LEASE_MIN_EXECUTION_REMAINING_MS,
-  PREWARM_STANDBY_LEASE_TTL_MS,
   buildPrewarmStandbyLeaseKey,
   defaultPrewarmStandbyLeaseRegistry,
+  isPrewarmStandbyLeasesEnabled,
+  resolvePrewarmStandbyLeaseTtlMs,
   type PrewarmStandbyLeaseKey,
   type PrewarmStandbyLeaseRegistry,
 } from "./native-runtime/prewarm-standby-lease-registry.js";
@@ -940,6 +941,7 @@ export async function acquireStandbyPluginEnvironmentLease(input: {
   agentId: string;
   environmentId: string;
   config: PluginEnvironmentConfig;
+  source?: string;
   ttlMs?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -953,7 +955,7 @@ export async function acquireStandbyPluginEnvironmentLease(input: {
   const registry = input.standbyRegistry ?? defaultPrewarmStandbyLeaseRegistry;
   let forwardedToWorker = false;
   try {
-    if (input.signal?.aborted) return null;
+    if (input.signal?.aborted || !isPrewarmStandbyLeasesEnabled()) return null;
     const resolved = await lookupPluginEnvironmentDriver(input);
     if (!resolved.ok) return null;
     const { plugin, driver } = resolved;
@@ -986,7 +988,7 @@ export async function acquireStandbyPluginEnvironmentLease(input: {
     });
     if (registry.hasFresh(key, input.userId)) return { status: "already_fresh" };
 
-    const ttlMs = input.ttlMs ?? PREWARM_STANDBY_LEASE_TTL_MS;
+    const ttlMs = input.ttlMs ?? resolvePrewarmStandbyLeaseTtlMs();
     const standbyRunId = randomUUID();
     const driverAcquireTimeoutMs =
       resolvePluginExecuteRpcTimeoutMs({
@@ -1107,6 +1109,7 @@ export async function acquireStandbyPluginEnvironmentLease(input: {
       key,
       userId: input.userId,
       standbyRunId,
+      source: input.source,
       providerLease,
       ttlMs,
       onRelease: () => releaseLease(providerLease),

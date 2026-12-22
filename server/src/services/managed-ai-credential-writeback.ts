@@ -190,9 +190,6 @@ export async function syncManagedAntigravityCredential(
 ) {
   const base = managedAiCredentialWritebackBindingSchema.parse(binding).google?.credentialSha256;
   if (!base) throw new Error("Managed credential binding is not a Google sign-in");
-  await withWritebackStage("retained_cleanup", () =>
-    reconcileRetainedGoogleCleanup({ companyId, accountKey: binding.grantId }),
-  );
   const account = async (database: Db) => withWritebackStage("account_read", async () => {
     const [grant] = await database.select().from(connectionGrants).where(and(
       eq(connectionGrants.companyId, companyId), eq(connectionGrants.id, binding.grantId),
@@ -258,6 +255,12 @@ export async function syncManagedAntigravityCredential(
     const previous = JSON.parse(current.stored);
     const token = JSON.parse(incoming).refresh_token;
     if (token === previous.refresh_token) return "unchanged" as const;
+    // Only settle prior local retained cleanup when this run actually rotated
+    // the refresh token. Read-only / unchanged settlements never mutate the
+    // saved grant and must not strand lease teardown behind an unrelated local cleanup.
+    await withWritebackStage("retained_cleanup", () =>
+      reconcileRetainedGoogleCleanup({ companyId, accountKey: binding.grantId }),
+    );
     const rotated = sanitizeAntigravityCredential(JSON.stringify({ ...previous, refresh_token: token }));
     return mutate(async database => {
       const selected = await account(database);
@@ -277,6 +280,9 @@ export async function syncManagedAntigravityCredential(
       return "rotated" as const;
     }, "credential_rotate");
   }
+  await withWritebackStage("retained_cleanup", () =>
+    reconcileRetainedGoogleCleanup({ companyId, accountKey: binding.grantId }),
+  );
   const accountEmail = current.grant.providerTenant?.name;
   const refuse = async (reason: string) => {
     await mutate(database => withWritebackStage("activity_log", () =>

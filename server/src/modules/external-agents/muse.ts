@@ -16,12 +16,12 @@ import { museIdentity, museCredentialHash, assertMuseCurrentAuthority, assertMus
 import { instanceSettingsService } from "../../services/instance-settings.js";
 import { updateAgentConfigurationInTransaction } from "../../services/agent-configuration-transaction.js";
 import { canConfigureAgentConnection, requestAgentLifecycleRecheckInTransaction } from "../agent-lifecycle/index.js";
-import { authorizationService, issueReadSqlCondition, type AuthorizationActor } from "../../services/authorization.js";
+import { authorizationService, canActorReadIssuePrivacy, issueReadSqlCondition, type AuthorizationActor } from "../../services/authorization.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../../services/activity-log.js";
 import { issueService } from "../../services/issues.js";
 import { resolveCoreTrustPreset } from "../../services/trust-preset-resolver.js";
 import { normalizeIssueExecutionPolicy } from "../../services/issue-execution-policy.js";
-import { buildLowTrustSourceTrust, isLowTrustQuarantined, redactQuarantinedBodyForHigherTrust, resolveActorSourceTrustForIssue, sanitizeQuarantinedCommentForHigherTrust } from "../../services/source-trust.js";
+import { buildLowTrustSourceTrust, isLowTrustQuarantined, isPositivelyLowTrustReaderForIssue, redactQuarantinedBodyForHigherTrust, resolveActorSourceTrustForIssue, sanitizeQuarantinedCommentForHigherTrust } from "../../services/source-trust.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
 import { withExternalAdmissionGuard, assertNoExternalOverlap, type ExternalAdmissionTransaction } from "./admission.js";
 import { createNativeExternalBroker } from "./native-broker.js";
@@ -593,7 +593,28 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         const [b]=await tx.select().from(bindings).where(and(eq(bindings.id,s.bindingId),eq(bindings.generation,s.generation),isNull(bindings.revokedAt))).for("update");
         if(!b)throw forbidden("Muse binding was fenced.");await assertMuseSubjectCredential(tx,s,s.credentialSource==="oauth"?connectionResource():undefined);await assertMuseCurrentAuthority(tx,b);if((await inspectMuseConnectionCredential(tx,b,b.grantId?connectionResource():undefined)).state!=="active")throw forbidden("Muse credential authority is unavailable.");
         const [old]=await tx.select().from(idleReceipts).where(and(eq(idleReceipts.bindingId,b.id),eq(idleReceipts.bindingGeneration,b.generation),eq(idleReceipts.requestId,c.requestId)));
-        if(old){if(old.digest!==digest)throw conflict("Request ID reused with changed input.");if(typeof old.outcome.issueId==="string")await assertIssue(s,old.outcome.issueId);return old.outcome;}
+        if(old){
+          if(old.digest!==digest)throw conflict("Request ID reused with changed input.");
+          if(typeof old.outcome.issueId==="string"){
+            if(c.command==="task.create"){
+              const [replayed]=await tx.select().from(issues).where(and(eq(issues.companyId,s.companyId),eq(issues.id,old.outcome.issueId),isNull(issues.hiddenAt),isNull(issues.harnessKind)));
+              if(!replayed)throw notFound("Task is unavailable to the current Muse agent and authorizer.");
+              if(isLowTrustQuarantined(replayed.sourceTrust)){
+                const replayAuth=authorizationService(tx as unknown as Db);
+                const replayLowTrust=await isPositivelyLowTrustReaderForIssue({db:tx as unknown as Db,issue:{id:replayed.id,companyId:replayed.companyId,projectId:replayed.projectId},actor:{actorType:"agent",actorId:s.agentId,agentId:s.agentId,runId:null}});
+                const replayPrivacy=await canActorReadIssuePrivacy(tx,agentActor(s),replayed);
+                const replayAuthorizer=await canReadIssue(replayAuth,authorizerActor(s),replayed);
+                const replayProjectOk=!replayed.projectId||(await replayAuth.decide({actor:agentActor(s),action:"project:read",resource:{type:"project",companyId:s.companyId,projectId:replayed.projectId}})).allowed;
+                if(!replayLowTrust||!replayPrivacy||!replayAuthorizer||!replayProjectOk)throw notFound("Task is unavailable to the current Muse agent and authorizer.");
+              }else{
+                await assertIssue(s,old.outcome.issueId,undefined,tx);
+              }
+            }else{
+              await assertIssue(s,old.outcome.issueId,undefined,tx);
+            }
+          }
+          return old.outcome;
+        }
         const authorization=authorizationService(tx as unknown as Db);
         const actors=[agentActor(s),authorizerActor(s)];
         const assertWrite=async(issue:typeof issues.$inferSelect,action:"issue:comment"|"issue:mutate")=>{

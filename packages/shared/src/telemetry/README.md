@@ -60,6 +60,13 @@ layer does not get that configuration, so it cannot derive the harness from
 `paperclip_runner`. The emitter sends the resolved value raw. It does not fall
 back to `other`.
 
+For a Paperclip runner agent backed by a hired Microsoft Foundry Hosted Agent
+(`provider: "azure_foundry"`), `agentHarnessType()` resolves the closed literal
+`azure_foundry` on `agent.task_run` and `agent.task_completed`. Foundry project
+endpoints, agent names, conversation identifiers, connection identifiers,
+credentials, and prompt or response content are never emitted in telemetry
+dimensions.
+
 If a dimension is privacy-protected before emission, emit only the protected
 value and its matching public marker as defined by the typed helper or generated
 contract. Do not emit private source material in telemetry dimensions.

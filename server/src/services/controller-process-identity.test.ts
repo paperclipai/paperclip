@@ -23,7 +23,7 @@ describe("server database client options", () => {
     const fixedReserve = privatePools + listeners;
     const minimumProcessBudget = fixedReserve + 3;
 
-    for (const containerCap of [5 * minimumProcessBudget, 5 * minimumProcessBudget + 10, 100]) {
+    for (const containerCap of [5 * minimumProcessBudget, 5 * minimumProcessBudget + 10, 5 * minimumProcessBudget + 25]) {
       // Split 1 web + 4 workers: aggregate worst-case connections across all 5 processes <= containerCap
       const web = serverDatabaseClientOptions({
         PAPERCLIP_PROCESS_ROLE: "web",

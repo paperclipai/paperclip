@@ -29,10 +29,39 @@ function remove(entry: Cleanup) {
   entries?.delete(entry);
   if (!entries?.size) retained.delete(key(entry.scope));
 }
-function warn(entry: Cleanup) {
+const SAFE_ERROR_CODE_PATTERN = /^[A-Za-z0-9_.:-]{1,64}$/;
+
+function redactedErrorMetadata(error: unknown): { errorName?: string; errorCode?: string } {
+  if (!error || typeof error !== "object") return {};
+  const record = error as { name?: unknown; code?: unknown; details?: { code?: unknown } };
+  const errorName = typeof record.name === "string" && SAFE_ERROR_CODE_PATTERN.test(record.name)
+    ? record.name
+    : undefined;
+  const rawCode = typeof record.code === "string"
+    ? record.code
+    : typeof record.details?.code === "string"
+      ? record.details.code
+      : undefined;
+  const errorCode = rawCode && SAFE_ERROR_CODE_PATTERN.test(rawCode) ? rawCode : undefined;
+  return {
+    ...(errorName ? { errorName } : {}),
+    ...(errorCode ? { errorCode } : {}),
+  };
+}
+
+function warn(entry: Cleanup, error?: unknown) {
   if (entry.warned) return;
   entry.warned = true;
-  logger.warn({ companyId: entry.scope.companyId, code: "AI_CREDENTIAL_CLEANUP_PENDING" }, "Selected AI credential cleanup remains pending");
+  logger.warn(
+    {
+      companyId: entry.scope.companyId,
+      code: "AI_CREDENTIAL_CLEANUP_PENDING",
+      retired: entry.retired,
+      hasRetryRetirement: Boolean(entry.retryRetirement),
+      ...redactedErrorMetadata(error),
+    },
+    "Selected AI credential cleanup remains pending",
+  );
 }
 function cleaningScope(scope: RetainedAiCleanupScope) {
   return [...(active.getStore() ?? [])].some(entry => entry.executing && key(entry.scope) === key(scope));
@@ -54,7 +83,7 @@ function attempt(entry: Cleanup): Promise<void> {
       // The encrypted journal now owns recovery; the next account preparation
       // reads it before it can launch another provider.
       if (entry.retired === "confirmed" && error instanceof RetiredCredentialRecoveryError) { remove(entry); return; }
-      warn(entry);
+      warn(entry, error);
       throw pending();
     } finally { entry.executing = false; }
   }).finally(() => { entry.running = undefined; });
@@ -77,7 +106,7 @@ export function retainAiCredentialCleanup(input: {
   if (input.retired) void input.retired.then(() => {
     entry.retired = "confirmed";
     return attempt(entry).catch(() => undefined);
-  }, () => { entry.retired = "failed"; warn(entry); });
+  }, (error) => { entry.retired = "failed"; warn(entry, error); });
   return () => attempt(entry);
 }
 

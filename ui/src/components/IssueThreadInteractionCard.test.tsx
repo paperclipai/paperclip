@@ -1566,6 +1566,25 @@ describe("IssueThreadInteractionCard tool-action card", () => {
     expect(host.textContent).toContain("Launch checklist");
   });
 
+  it.each(["default", "coordinator-decision"] as const)(
+    "renders multiline previewMarkdown in a scrollable container above collapsed Arguments (%s)",
+    (presentationVariant) => {
+      const interaction = structuredClone(pendingToolActionWriteInteraction);
+      interaction.payload.toolAction!.previewMarkdown =
+        "Reply to thread · **Recipient Email:** alex@acme.com\n\n**Markdown Content:**\n\nHi Alex,\n\nWe credited your invoice and sent an updated receipt.";
+      const host = renderCard({ interaction, presentationVariant });
+      const preview = host.querySelector('[data-testid="tool-action-preview"]');
+      expect(preview).not.toBeNull();
+      expect(preview?.className).toContain("max-h-56");
+      expect(preview?.className).toContain("overflow-auto");
+      expect(preview?.textContent).toContain("alex@acme.com");
+      expect(preview?.textContent).toContain("We credited your invoice and sent an updated receipt.");
+      const details = host.querySelector("details");
+      expect(details).not.toBeNull();
+      expect(details?.open).toBe(false);
+    },
+  );
+
   it("keeps an approved connection wait actionable without showing execution or another approval", () => {
     const interaction = structuredClone(runningToolActionInteraction);
     interaction.payload.toolAction!.expiresAt = null;

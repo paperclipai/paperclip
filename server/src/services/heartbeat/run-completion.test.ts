@@ -3994,6 +3994,131 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(write?.[3]).not.toHaveProperty("predecessorRetirementRetry");
   });
 
+  it("records preDispatchTaskWait and suppresses immediate recovery when predecessor fallback retry is waiting on a pending human response", async () => {
+    const f = await fixture({ runtimeMode: "native" }, "PTW1");
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Waiting on confirmation",
+      assigneeAgentId: f.agent.id,
+      status: "in_review",
+    }).returning();
+    const predecessorRunId = randomUUID();
+    const err = new NativePredecessorRetirementUnprovenError(predecessorRunId, "sandbox-lease-1",
+      new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"));
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "not_scheduled",
+      reason: "Conversation retry is waiting for a response to a pending question or approval",
+      errorCode: "issue_waiting_for_response",
+      issueId: issue!.id,
+    } as never);
+
+    await f.completion.failRun({
+      ...f.failure(err),
+      issueId: issue!.id,
+      legacyAdapterEntered: false,
+      nativeDispatchMayHaveStarted: false,
+      predecessorRetirementFallback: {
+        version: 1,
+        providerWorkStarted: false,
+        predecessorRunId,
+        replacedProviderLeaseIds: ["sandbox-lease-1"],
+      },
+    });
+
+    const failed = await read(f.run.id);
+    expect(failed.resultJson).toMatchObject({
+      continuationScheduling: "refused",
+      preDispatchTaskWait: {
+        version: 1,
+        providerWorkStarted: false,
+        errorCode: "issue_waiting_for_response",
+      },
+    });
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id }),
+      expect.objectContaining({ suppressImmediateRecovery: true }),
+    );
+  });
+
+  it("does not record preDispatchTaskWait or suppress immediate recovery when predecessor fallback retry is refused for a non-wait reason", async () => {
+    const f = await fixture({ runtimeMode: "native" }, "PTW2");
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Agent not invokable",
+      assigneeAgentId: f.agent.id,
+      status: "in_progress",
+    }).returning();
+    const predecessorRunId = randomUUID();
+    const err = new NativePredecessorRetirementUnprovenError(predecessorRunId, "sandbox-lease-1",
+      new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"));
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "not_scheduled",
+      reason: "Scheduled retry suppressed because the agent is not invokable",
+      errorCode: "agent_not_invokable",
+      issueId: issue!.id,
+    } as never);
+
+    await f.completion.failRun({
+      ...f.failure(err),
+      issueId: issue!.id,
+      legacyAdapterEntered: false,
+      nativeDispatchMayHaveStarted: false,
+      predecessorRetirementFallback: {
+        version: 1,
+        providerWorkStarted: false,
+        predecessorRunId,
+        replacedProviderLeaseIds: ["sandbox-lease-1"],
+      },
+    });
+
+    const failed = await read(f.run.id);
+    expect(failed.resultJson).toMatchObject({ continuationScheduling: "refused" });
+    expect(failed.resultJson).not.toHaveProperty("preDispatchTaskWait");
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id }),
+      expect.objectContaining({ suppressImmediateRecovery: false }),
+    );
+  });
+
+  it("records preDispatchTaskWait and suppresses immediate recovery when a transient native pre-dispatch retry is waiting on a pending human response", async () => {
+    const f = await fixture({ runtimeMode: "native" }, "PTW3");
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Transient pre-dispatch while waiting",
+      assigneeAgentId: f.agent.id,
+      status: "in_review",
+    }).returning();
+    const dbErr = Object.assign(new Error("could not serialize access"), { code: "40001" });
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "not_scheduled",
+      reason: "Conversation retry is waiting for a response to a pending question or approval",
+      errorCode: "issue_waiting_for_response",
+      issueId: issue!.id,
+    } as never);
+
+    await f.completion.failRun({
+      ...f.failure(dbErr),
+      issueId: issue!.id,
+      legacyAdapterEntered: false,
+      nativeDispatchMayHaveStarted: false,
+      predecessorRetirementFallback: null,
+    });
+
+    const failed = await read(f.run.id);
+    expect(failed.resultJson).toMatchObject({
+      nativePreDispatchFailure: { version: 1, providerWorkStarted: false },
+      preDispatchTaskWait: {
+        version: 1,
+        providerWorkStarted: false,
+        errorCode: "issue_waiting_for_response",
+      },
+    });
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id }),
+      expect.objectContaining({ suppressImmediateRecovery: true }),
+    );
+  });
+
   it("classifies refused plugin task resumes in failRun out of adapter_failed while preserving exact resume diagnostics", async () => {
     const interruption = {
       at: "2099-01-01T00:00:00.000Z",
