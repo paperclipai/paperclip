@@ -240,6 +240,12 @@ const support = await getEmbeddedPostgresTestSupport();
     const before = executeCalls();
     await expect(call({})).rejects.toThrow();
     await call({ query: "allowed" });
+    await db.update(toolCatalogEntries).set({ schemaHash: "changed" }).where(eq(toolCatalogEntries.id, id));
+    await expect(call({})).rejects.toMatchObject({ status: 403, reasonCode: "run_tool_unavailable", details: {} });
+    const audit = await db.select().from(toolAccessAuditEvents).where(eq(toolAccessAuditEvents.companyId, f.company.id));
+    expect(audit.find(row => row.reasonCode === "run_tool_unavailable")?.details).toMatchObject({
+      referencedCatalogEntryId: id, denialCause: "policy_denied_after_change",
+    });
     expect(executeCalls()).toBe(before + 1);
   });
 
