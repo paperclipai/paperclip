@@ -4658,11 +4658,13 @@ export function environmentRuntimeService(
   return {
     getDriver,
 
-    async confirmReleasedSshRunStops(runIds: string[]): Promise<number> {
+    async confirmReleasedSshRunStops(agentIds: string[]): Promise<number> {
+      const cancelledRunIds = db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+        .where(and(inArray(heartbeatRuns.agentId, agentIds), eq(heartbeatRuns.status, "cancelled")));
       const rows = await db.select({ lease: environmentLeases, environment: environments }).from(environmentLeases)
         .innerJoin(environments, eq(environments.id, environmentLeases.environmentId))
         .where(and(
-          inArray(environmentLeases.heartbeatRunId, runIds),
+          inArray(environmentLeases.heartbeatRunId, cancelledRunIds),
           eq(environmentLeases.provider, "ssh"),
           inArray(environmentLeases.status, ["released", "expired", "failed"]),
           isNotNull(environmentLeases.releasedAt),

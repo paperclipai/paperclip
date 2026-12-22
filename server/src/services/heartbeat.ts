@@ -5082,8 +5082,7 @@ export function heartbeatService(
     if (blocker) return blocker;
     const stopBlocker = await agentExecutionStopBlocker(db, agentIds);
     if (stopBlocker !== "remote_stop_unconfirmed") return stopBlocker;
-    const cancelled = runs.filter(run => run.status === "cancelled").map(run => run.id);
-    await environmentRuntime.confirmReleasedSshRunStops(cancelled);
+    await environmentRuntime.confirmReleasedSshRunStops(agentIds);
     return agentExecutionStopBlocker(db, agentIds);
   }
 
