@@ -56,12 +56,44 @@ export function registerGitHubReviewCheckWork(
     if (!scope && !cursor && actionId) {
       return reviewCheckActionByIdStatement(db).execute({ actionId });
     }
+    let issueReviewEndpoints: string[] | undefined;
+    let issueReviewRepos: string[] | undefined;
+    let issueReviewShas: string[] | undefined;
+    if (scope?.issueId && !actionId) {
+      // Probe chat_github_reviews by (company_id, issue_id) first so
+      // run-milestone wakes on non-GitHub issues short-circuit in one index
+      // lookup instead of scanning every open github_review_check action and
+      // running the correlated reviewIssueIdSql subquery per row.
+      const reviews = await db
+        .selectDistinct({
+          endpointId: chatGitHubReviews.endpointId,
+          repositoryId: chatGitHubReviews.repositoryId,
+          headSha: chatGitHubReviews.headSha,
+        })
+        .from(chatGitHubReviews)
+        .where(
+          and(
+            eq(chatGitHubReviews.companyId, scope.companyId),
+            eq(chatGitHubReviews.issueId, scope.issueId),
+            scope.endpointId ? eq(chatGitHubReviews.endpointId, scope.endpointId) : undefined,
+            scope.repositoryId ? eq(chatGitHubReviews.repositoryId, scope.repositoryId) : undefined,
+            scope.number ? eq(chatGitHubReviews.pullNumber, scope.number) : undefined,
+          ),
+        );
+      if (reviews.length === 0) return [];
+      issueReviewEndpoints = [...new Set(reviews.map((r) => r.endpointId))];
+      issueReviewRepos = [...new Set(reviews.map((r) => r.repositoryId))];
+      issueReviewShas = [...new Set(reviews.map((r) => r.headSha))];
+    }
     return db.select({ action: chatActions, reviewIssueId: reviewIssueIdSql, leaseExpiresAt: leaseExpiresAtSql })
       .from(chatActions).where(and(sql`${chatActions.kind} = 'github_review_check'`,
       sql`(${chatActions.status} = 'received' or (${chatActions.status} = 'failed' and ${chatActions.result}->>'retryable' = 'true'))`,
       scope ? eq(chatActions.companyId, scope.companyId) : undefined,
       scope?.endpointId ? eq(chatActions.endpointId, scope.endpointId) : undefined,
+      issueReviewEndpoints ? sql`${chatActions.endpointId} = any(${sql.param(issueReviewEndpoints)}::uuid[])` : undefined,
       scope?.repositoryId ? sql`${chatActions.payload}->'event'->>'repositoryId' = ${scope.repositoryId}` : undefined,
+      issueReviewRepos ? sql`(${chatActions.payload}->'event'->>'repositoryId') = any(${sql.param(issueReviewRepos)}::text[])` : undefined,
+      issueReviewShas ? sql`(${chatActions.payload}->'event'->>'headSha') = any(${sql.param(issueReviewShas)}::text[])` : undefined,
       scope?.number ? sql`${chatActions.payload}->'event'->>'pullNumber' = ${String(scope.number)}` : undefined,
       scope?.issueId ? sql`${reviewIssueIdSql} = ${scope.issueId}` : undefined,
       cursor ? gt(chatActions.id, cursor) : undefined, actionId ? eq(chatActions.id, actionId) : undefined,

@@ -15,6 +15,8 @@
 import type { TaskChatMcpStartupFailure } from "./TaskChatRunHealthBanner";
 import type { TaskChatRecordActivityItem } from "./record-activity-items";
 export type { TaskChatRecordActivityItem };
+import type { TaskChatRoutineEditItem } from "./routine-edit-items";
+export type { TaskChatRoutineEditItem };
 import type {
   Issue,
   TaskBrowser,
@@ -727,6 +729,7 @@ export type TaskChatItem =
   | TaskChatProjectCreatedItem
   | TaskChatSkillCreatedItem
   | TaskChatRecordActivityItem
+  | TaskChatRoutineEditItem
   | TaskChatMessageItem
   | TaskChatThinkingItem
   | TaskChatToolItem

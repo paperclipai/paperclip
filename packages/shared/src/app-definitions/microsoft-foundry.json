@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "slug": "microsoft-foundry",
+  "name": "Microsoft Foundry",
+  "description": "Connect an Azure Microsoft Foundry project for model inference, hosted agent sandboxes (BYO AKS), and discovering deployed Foundry agents.",
+  "categories": [
+    "ai"
+  ],
+  "branding": {
+    "logoUrl": "/brands/apps/microsoft-foundry.svg"
+  },
+  "urlPatterns": [
+    "https://*.services.ai.azure.com/*"
+  ],
+  "methods": [
+    {
+      "key": "ai-api_key",
+      "label": "Microsoft Foundry credentials",
+      "purpose": "ai",
+      "transport": "runtime_auth",
+      "auth": "api_key",
+      "ai": {
+        "provider": "openai",
+        "method": "api_key"
+      },
+      "grantKinds": [
+        "user",
+        "organization"
+      ],
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect an Azure Microsoft Foundry project with Entra Service Principal or API key credentials.",
+      "guidanceMd": "Use your personal account or an explicitly shared company Microsoft Foundry project connection.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "Client secret or API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Enter Entra client secret or Foundry API key",
+          "secret": true
+        }
+      ],
+      "keyPlacement": {
+        "location": "env",
+        "name": "PAPERCLIP_AI_PROVIDER_KEY"
+      }
+    }
+  ],
+  "tags": [
+    "model-provider"
+  ]
+}

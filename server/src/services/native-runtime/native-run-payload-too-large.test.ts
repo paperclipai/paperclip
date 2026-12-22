@@ -1,9 +1,23 @@
 import { describe, expect, it } from "vitest";
 import { NativeProviderTerminalFailure } from "../../vendor/paperclip-runner/index.js";
 import { nativeSessionFailureDisposition, nativeSessionFailureSourceCode } from "./native-session-executor.js";
-import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-run-payload-too-large.js";
+import { describeNativeRunConfigurationLimit, NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-run-payload-too-large.js";
 
 describe("a native run whose setup is too large for the runner", () => {
+  it("distinguishes catalog overflow from an oversized schema without advising disconnection", () => {
+    const count = describeNativeRunConfigurationLimit("authorized tool set exceeds the operation limit");
+    const schema = describeNativeRunConfigurationLimit("Codex tool input schema exceeds the 1 MiB limit");
+    expect(count.message).toContain("too many tools");
+    expect(schema.message).toContain("1 MiB");
+    for (const failure of [
+      count, schema,
+      describeNativeRunConfigurationLimit("ACPX sidecar request exceeds the frame limit"),
+      describeNativeRunConfigurationLimit("command_payload_too_large"),
+    ]) {
+      expect(failure.message).not.toMatch(/turn off|disable|disconnect/i);
+    }
+  });
+
   it.each([
     "durable_prp_canonical_json_too_large",
     "runner_ingress_unavailable: command_payload_too_large",

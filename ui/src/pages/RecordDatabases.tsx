@@ -652,6 +652,7 @@ export function RecordDetail() {
         onUnlinkTask={mutations.unlinkTask}
         onSaveDocumentBody={mutations.saveDocumentBody}
         onRestoreDocumentRevision={mutations.restoreDocumentRevision}
+        onPromoteRecord={mutations.promoteRecord}
         onToggleArchive={mutations.toggleArchive}
       />
     </div>

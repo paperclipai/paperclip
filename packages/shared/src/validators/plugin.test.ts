@@ -40,6 +40,22 @@ describe("plugin capability constants", () => {
   it("exposes each capability once", () => {
     expect(new Set(PLUGIN_CAPABILITIES).size).toBe(PLUGIN_CAPABILITIES.length);
   });
+
+  it("includes telemetry.events.subscribe and validates manifests declaring it", () => {
+    expect(PLUGIN_CAPABILITIES).toContain("telemetry.events.subscribe");
+    const parsed = pluginManifestV1Schema.parse({
+      id: "example.telemetry-sink",
+      apiVersion: 1,
+      version: "0.1.0",
+      displayName: "Telemetry Sink",
+      description: "Receives host telemetry events.",
+      author: "Tests",
+      categories: ["automation"],
+      capabilities: ["telemetry.events.subscribe"],
+      entrypoints: { worker: "./dist/worker.js" },
+    });
+    expect(parsed.capabilities).toEqual(["telemetry.events.subscribe"]);
+  });
 });
 
 describe("plugin manifest validators", () => {
@@ -688,6 +704,16 @@ describe("supported adapters", () => {
   });
 });
 
+it("negotiates skill archives only for task drivers implementing version one", () => {
+  const driver = { kind: "environment_driver", supportsTasks: true, runtimeSkillPackagesVersion: 1 };
+  const accepts = (overrides: Record<string, unknown>) =>
+    pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...driver, ...overrides })).success;
+  expect(accepts({})).toBe(true);
+  expect(accepts({ supportsTasks: false })).toBe(false);
+  expect(accepts({ runtimeSkillPackagesVersion: 2 })).toBe(true);
+  expect(accepts({ runtimeSkillPackagesVersion: 3 })).toBe(false);
+});
+
 describe("warm adapters", () => {
   const taskDriver = { kind: "environment_driver", supportsTasks: true, warmTaskVersion: 1 };
   const accepts = (driver: Record<string, unknown>) => pluginManifestV1Schema.safeParse(buildSandboxProviderManifest(driver)).success;
@@ -701,5 +727,51 @@ describe("warm adapters", () => {
     const supportedAdapters = ["antigravity_runtime", "acme_runtime"];
     expect(accepts({ ...taskDriver, supportedAdapters, warmAdapters: ["acme_runtime"] })).toBe(true);
     expect(accepts({ ...taskDriver, supportedAdapters, warmAdapters: ["antigravity"] })).toBe(false);
+  });
+});
+
+describe("webhooks.broker.provide capability", () => {
+  const baseBrokerManifest = {
+    id: "example.webhook-broker",
+    apiVersion: 1 as const,
+    version: "1.0.0",
+    displayName: "Webhook Broker",
+    description: "Generic webhook broker plugin",
+    author: "Tests",
+    categories: ["connector" as const],
+    capabilities: ["webhooks.broker.provide" as const],
+    entrypoints: { worker: "dist/worker.js" },
+  };
+
+  it("accepts webhooks.broker.provide capability with or without webhookBroker channel declaration", () => {
+    expect(pluginManifestV1Schema.safeParse(baseBrokerManifest).success).toBe(true);
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...baseBrokerManifest,
+        webhookBroker: { channels: ["slack-events", "slack-forms", "github-app", "photon-receiver"] },
+      }).success,
+    ).toBe(true);
+  });
+
+  it("requires webhooks.broker.provide when webhookBroker is declared and rejects duplicate or unknown channels", () => {
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...baseBrokerManifest,
+        capabilities: ["http.outbound"],
+        webhookBroker: { channels: ["slack-events"] },
+      }).success,
+    ).toBe(false);
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...baseBrokerManifest,
+        webhookBroker: { channels: ["slack-events", "slack-events"] },
+      }).success,
+    ).toBe(false);
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...baseBrokerManifest,
+        webhookBroker: { channels: ["unknown-channel"] },
+      }).success,
+    ).toBe(false);
   });
 });

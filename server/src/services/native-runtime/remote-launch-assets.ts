@@ -5,16 +5,19 @@ import { posix, resolve } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import {
   materializeNativeRuntimeSkills,
+  remoteSkillNameFormatter,
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
 import { redactSensitiveText } from "../../redaction.js";
 import type { NativeRunTrace } from "./native-run-trace.js";
 import { isSandboxDiskFullText, remoteStagingFailure } from "./remote-runner-disk-reserve.js";
+import { deliverSkillPackages, type RemoteSkillDelivery } from "./remote-skill-delivery.js";
 
 type StageAsset = {
   sourcePath: string;
   targetPath: string;
   mode: number;
+  signal?: AbortSignal;
 };
 
 type LaunchAssetsInput = {
@@ -32,6 +35,8 @@ type LaunchAssetsInput = {
     source: NativeRuntimeContextSnapshot;
     target: NativeRuntimeContextSnapshot;
     filesystemRoot: string;
+    skillDelivery?: RemoteSkillDelivery;
+    deferredSkills?: boolean;
   } | null;
   caBundleMapping: { sourcePath: string; targetPath: string } | null;
   stageFile: (input: StageAsset) => Promise<void>;
@@ -318,7 +323,7 @@ for (const name of ["auth.json", "config.toml"]) {
 }
 `;
 
-const clearRemoteCodexSkills = `${validateRemoteCodexHome}
+const resetSkills = `
 const skills = path.join(current, "skills");
 function unseal(directory) {
   const stat = fs.lstatSync(directory);
@@ -338,6 +343,7 @@ if (fs.lstatSync(skills, { throwIfNoEntry: false })) {
 fs.mkdirSync(skills, { mode: 0o700 });
 fs.chmodSync(skills, 0o700);
 `;
+const clearRemoteCodexSkills = validateRemoteCodexHome + resetSkills;
 
 const prepareRemoteCodexRecoveryHome = `${validateRemoteCodexHome}
 if (process.argv[3] === "remove-auth") fs.rmSync(path.join(current, "auth.json"), { force: true });
@@ -349,6 +355,8 @@ process.stdout.write(skillsStat ? "skills_present\\n" : "skills_absent\\n");
 
 const mirrorRemoteCodexSkills = `${validateRemoteCodexHome}
 const crypto = require("node:crypto");
+const fromPackages = process.argv[3] === "packages";
+if (fromPackages) {${resetSkills}}
 const skills = path.join(current, "skills");
 const skillsStat = fs.lstatSync(skills, { throwIfNoEntry: false });
 if (!skillsStat || skillsStat.isSymbolicLink() || !skillsStat.isDirectory()) throw Error("unsafe_skills_root");
@@ -356,7 +364,8 @@ const ctxRoot = path.resolve(process.argv[4]);
 if (!fs.lstatSync(ctxRoot, { throwIfNoEntry: false })) { process.stdout.write("mirror_unavailable\\n"); process.exit(0); }
 const realCtxRoot = fs.realpathSync(ctxRoot);
 if (!fs.lstatSync(realCtxRoot).isDirectory()) throw Error("unsafe_skill_source");
-const mappings = JSON.parse(process.argv[3]);
+if (fromPackages && realCtxRoot !== path.join(fs.realpathSync(workspace), path.relative(workspace, ctxRoot))) throw Error("unsafe_context");
+const mappings = JSON.parse(fromPackages ? fs.readFileSync(0, "utf8") : process.argv[3]);
 const resolvedSources = [];
 for (const item of mappings) {
   if (typeof item.runtimeName !== "string" || !item.runtimeName || item.runtimeName.includes("\\0") || path.isAbsolute(item.runtimeName)) throw Error("unsafe_skill_name");
@@ -396,7 +405,7 @@ function verifyAndCopyFile(srcRoot, dstRoot, relPath, expectedSha256, executable
     src = path.join(src, segments[i]);
     const st = fs.lstatSync(src);
     if (st.isSymbolicLink()) throw Error("unsafe_skill_source");
-    if (i < segments.length - 1 ? !st.isDirectory() : !st.isFile()) throw Error("unsafe_skill_source");
+    if (i < segments.length - 1 ? !st.isDirectory() : !st.isFile() || st.nlink !== 1) throw Error("unsafe_skill_source");
   }
   const dstParent = ensureParent(dstRoot, segments.slice(0, -1), createdDirs);
   const dst = path.join(dstParent, segments[segments.length - 1]);
@@ -424,10 +433,28 @@ for (const item of resolvedSources) {
   const segments = item.runtimeName.split("/");
   const parent = ensureParent(skills, segments.slice(0, -1), null);
   const dstRoot = path.join(parent, segments[segments.length - 1]);
-  fs.mkdirSync(dstRoot, { mode: 0o700 });
   const createdDirs = new Set([dstRoot]);
-  for (const [relPath, sha256Hex, executable] of item.files) {
-    verifyAndCopyFile(item.sourceDir, dstRoot, relPath, sha256Hex, executable, createdDirs);
+  if (fromPackages && item.files === null) {
+    // Runner just rebuilt this slot from a verified archive.
+    fs.cpSync(item.sourceDir, dstRoot, { recursive: true, mode: fs.constants.COPYFILE_FICLONE, filter(file) {
+      const st = fs.lstatSync(file);
+      if (!st.isDirectory() && (!st.isFile() || st.nlink !== 1)) throw Error("unsafe_skill_source");
+      return true;
+    }});
+  } else {
+    fs.mkdirSync(dstRoot, { mode: 0o700 });
+    for (const [relPath, sha256Hex, executable] of item.files) {
+      verifyAndCopyFile(item.sourceDir, dstRoot, relPath, sha256Hex, executable, createdDirs);
+    }
+  }
+  if (fromPackages) {
+    const entry = path.join(dstRoot, "SKILL.md");
+    const text = fs.readFileSync(entry, "utf8"), aligned = formatName(text, item.runtimeName);
+    if (aligned !== text) {
+      fs.chmodSync(entry, 0o600);
+      fs.writeFileSync(entry, aligned);
+      fs.chmodSync(entry, 0o444);
+    }
   }
   if (item.skillMdBase64 !== null) {
     const skillMdDst = path.join(dstRoot, "SKILL.md");
@@ -498,7 +525,10 @@ process.stdout.write(JSON.stringify(JSON.parse(process.argv[2]).map(digest)));`;
 
 async function retainedSkillDigests(input: LaunchAssetsInput, context: NonNullable<LaunchAssetsInput["runtimeContext"]>) {
   if (!input.retainedSession || !context.source.skills.length) return [];
-  const targets = context.target.skills.map(({ bundle }) =>
+  const remaining = context.target.skills.flatMap(({ bundle }, index) =>
+    context.skillDelivery?.packages.has(index) ? [] : [{ index, bundle }]);
+  if (!remaining.length) return [];
+  const targets = remaining.map(({ bundle }) =>
     [posix.relative(context.filesystemRoot, bundle.rootPath), bundle.fileCount, bundle.totalBytes] as const);
   if (targets.some(([relative]) => !/^context\/skills\/\d+-[a-f0-9]{12}$/.test(relative))) return [];
   const request = JSON.stringify(targets);
@@ -508,7 +538,11 @@ async function retainedSkillDigests(input: LaunchAssetsInput, context: NonNullab
       args: ["-e", readRetainedSkills, context.filesystemRoot, request], bypassSession: true, timeoutMs: 5000 });
     if (result.exitCode === 0 && !result.timedOut) {
       const digests: unknown = JSON.parse(result.stdout);
-      if (Array.isArray(digests) && digests.length === targets.length) return digests;
+      if (Array.isArray(digests) && digests.length === targets.length) {
+        const retained: unknown[] = [];
+        remaining.forEach(({ index }, i) => { retained[index] = digests[i]; });
+        return retained;
+      }
     }
   } catch { /* A provider without a usable probe uses the normal transfer. */ }
   return [];
@@ -614,6 +648,8 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
     }
     return;
   }
+  const delivery = input.runtimeContext?.skillDelivery;
+  const usePackages = Boolean(delivery?.packages.size);
   const stageRuntimeContext = async () => {
     const context = input.runtimeContext;
     if (!context) return;
@@ -623,12 +659,19 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
         targetPath: context.target.instructions.bundle.rootPath,
         mode: 0o555,
       });
+      if (delivery) {
+        // The fallback buffers an entire base64 file. Only overlap native
+        // uploads on transports that explicitly allow concurrent sync.
+        const limit = allowConcurrent && input.runner.syncIn ? RUNTIME_CONTEXT_STAGE_CONCURRENCY : 1;
+        await deliverSkillPackages(delivery, context.filesystemRoot, input.runner, input.stageFile,
+          jobs => runWithConcurrency(jobs, limit, job => job()));
+      }
       const retained = await retainedSkillDigests(input, context);
       await runWithConcurrency(
         context.source.skills,
         allowConcurrent ? RUNTIME_CONTEXT_STAGE_CONCURRENCY : 1,
         async (skill, index) => {
-          if (retained[index] === skill.bundle.digest) return;
+          if (delivery?.packages.has(index) || retained[index] === skill.bundle.digest) return;
           await input.stageDirectory({
             sourcePath: skill.bundle.rootPath,
             targetPath: context.target.skills[index]!.bundle.rootPath,
@@ -654,7 +697,10 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
     };
   })();
   const verifyCodexSkills = async () => {
-    if (!codexSkillsContext) return;
+    if (!codexSkillsContext || usePackages) return;
+    if (input.runtimeContext?.deferredSkills) {
+      await materializeNativeRuntimeSkills(input.runtimeContext.source, codexSkillsContext.sourcePath);
+    }
     await measure("stage.asset.codex_skills.verify", () =>
       assertSelectedSkillsTree(
         codexSkillsContext.sourcePath,
@@ -665,7 +711,8 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
     if (!codexSkillsContext) return;
     const cleared = await input.runner.execute({
       command: "node",
-      args: ["-e", clearRemoteCodexSkills, codexSkillsContext.targetPath, codexSkillsContext.workspaceRoot],
+      args: ["-e", usePackages ? validateRemoteCodexHome : clearRemoteCodexSkills,
+        codexSkillsContext.targetPath, codexSkillsContext.workspaceRoot],
       bypassSession: true,
       timeoutMs: 10_000,
     });
@@ -688,6 +735,37 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
     const context = input.runtimeContext;
     if (!context || context.source.skills.length === 0) {
       await uploadCodexSkills();
+      return;
+    }
+    if (usePackages && delivery) {
+      const format = remoteSkillNameFormatter(context.target, codexSkillsContext.targetPath);
+      // A failed archive acquisition also falls back to a directory. Only
+      // Runner-installed slots may be copied whole from a retained workspace.
+      const limit = createConcurrencyLimiter(SKILLS_TREE_VERIFY_CONCURRENCY);
+      const mappings = await Promise.all(context.target.skills.map(async (skill, index) => {
+        let files: ApprovedMirrorFile[] | null = null;
+        const installed = delivery.packages.get(index)?.reference;
+        if (installed) {
+          const slot = posix.join(context.filesystemRoot, "context/skills", index + "-" + installed.digest.slice(0, 12));
+          if (installed.index !== index || skill.bundle.digest !== installed.digest || skill.bundle.rootPath !== slot) {
+            throw new Error("runner_skill_assignment_failed");
+          }
+        } else {
+          const { readLocalManifest } = await import("./runtime-skill-preservation.js");
+          const { entries } = await limit(() => readLocalManifest(context.source.skills[index]!.bundle));
+          files = entries.map(file => [file.path, file.sha256, file.mode & 0o111 ? 1 : 0]);
+        }
+        return { runtimeName: skill.runtimeName, sourceRemotePath: skill.bundle.rootPath, files };
+      }));
+      const projected = await input.runner.execute({
+        command: "node", args: ["-e", `const formatName = ${format};\n${mirrorRemoteCodexSkills}`,
+          codexSkillsContext.targetPath, codexSkillsContext.workspaceRoot, "packages", posix.join(context.filesystemRoot, "context")],
+        stdin: JSON.stringify(mappings),
+        bypassSession: true, timeoutMs: 30_000,
+      });
+      if (projected.exitCode !== 0 || projected.timedOut || projected.stdout.trim() !== "mirrored") {
+        throw remoteCodexCommandFailure("runner_skill_assignment_failed", projected);
+      }
       return;
     }
     const mirrorable: Array<{ runtimeName: string; sourceRemotePath: string; files: ApprovedMirrorFile[]; skillMdBase64?: string }> = [];

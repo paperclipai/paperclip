@@ -223,7 +223,7 @@ export function skillSourceService(db: Db) {
           const packageSnapshotId = prepared.get(candidate.path)?.id;
           if (skillPackageStorageEnabled() && !packageSnapshotId) throw conflict('Installed skill changed during refresh.');
           const content = await publisher.prepareSnapshot(source.companyId, candidate.files, {
-            packageSnapshotId,
+            packageSnapshotId, manifest: prepared.get(candidate.path)?.restore.manifest,
             packageFileMap: repositorySnapshotId ? candidate.files.map(file => ({ path: file.path, kind: file.kind,
               sourcePath: file.path === 'SKILL.md' ? candidate.path : path.posix.join(path.posix.dirname(candidate.path), file.path) })) : null,
           });

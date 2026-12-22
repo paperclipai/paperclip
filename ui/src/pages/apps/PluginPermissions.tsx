@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { installStateFrom } from "@/lib/tool-installs";
 import { queryKeys } from "@/lib/queryKeys";
+import { toolCatalogQuery } from "@/lib/tools-queries";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import { actionLabel, actionPermissionMutation } from "./app-detail/action-permissions";
@@ -135,7 +136,7 @@ const NOTE = "rounded-2xl bg-muted/50 px-4 py-3 text-sm text-muted-foreground";
 function ConnectionPermissions({ companyId, connection }: { companyId: string; connection: ToolConnection }) {
   const connectionId = connection.id;
   const [saveError, setSaveError] = useState<string | null>(null);
-  const catalogQuery = useQuery({ queryKey: queryKeys.tools.catalog(connectionId), queryFn: () => toolsApi.listCatalog(connectionId) });
+  const catalogQuery = useQuery(toolCatalogQuery(connectionId));
   const profilesQuery = useQuery({
     queryKey: queryKeys.tools.connectionProfileConfiguration(companyId, connectionId),
     queryFn: ({ signal }) => toolsApi.listConnectionProfileConfiguration(connectionId, { signal, fresh: true }),

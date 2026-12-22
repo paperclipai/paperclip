@@ -240,6 +240,8 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     queue: DeliveryQueue;
     batchSize?: number;
     minimumPassIntervalMs?: number;
+    /** Whether throttled/deferred dirty hints keep the coordinator's idle hold active. Defaults to true. */
+    holdIdleWhileDeferred?: boolean;
     concurrentChecks?: {
       limit: number;
       key(entry: Entry): string | readonly string[];
@@ -301,8 +303,11 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     if (!options.backstop) return null;
     try { return options.backstop(decode(hint)); } catch { return null; }
   }
-  const holdsIdle = (hint: string) => backstopAt(hint) === null;
   const gate = (hint: string) => Math.max(reconstructAfter.get(hint) ?? 0, backstopAt(hint) ?? 0);
+  const holdsIdle = (hint: string) => backstopAt(hint) === null;
+  const holdsPendingIdle = (hint: string) => holdsIdle(hint)
+    && (options.holdIdleWhileDeferred !== false
+      || Math.max(earliest, gate(hint), scopeFailures.get(hint)?.retryAt ?? 0) <= Date.now());
   function forgetDecoded() {
     for (const hint of decodedScopes.keys()) if (!dirty.has(hint) && !scans.has(hint)) decodedScopes.delete(hint);
   }
@@ -600,7 +605,7 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     },
     // Retain scopes/deadlines for resume without retaining a settled write's
     // idle hold during drain. The coordinator still fences unresolved XIDs.
-    hasPending: async () => canRun() && [...dirty].some(holdsIdle),
+    hasPending: async () => canRun() && [...dirty].some(holdsPendingIdle),
     nextRunAt: next,
     nextRunAtOnError: next,
   });

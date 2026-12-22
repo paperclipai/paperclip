@@ -493,8 +493,9 @@ export function shouldRefreshOnboardingFirstTask(
   queryClient: QueryClient,
   companyId: string,
   action: string | null,
+  entityId?: string | null,
 ): boolean {
-  const cached = queryClient.getQueryData<Array<{ originKind?: string | null; status?: string | null }>>(
+  const cached = queryClient.getQueryData<Array<{ id: string; originKind?: string | null; status?: string | null }>>(
     queryKeys.issues.onboardingFirstTask(companyId),
   );
   if (!cached) return false;
@@ -503,6 +504,7 @@ export function shouldRefreshOnboardingFirstTask(
   }
   const hasUnfinished = cached.some(
     (issue) =>
+      (!entityId || issue.id === entityId) &&
       issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND &&
       issue.status !== "done" &&
       issue.status !== "cancelled",

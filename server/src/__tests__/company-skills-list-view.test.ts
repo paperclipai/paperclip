@@ -302,7 +302,7 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=list", () =>
     );
   }, 60_000);
 
-  it("preserves full metadata and fileInventory during local_path reconciliation in view=list mode", async () => {
+  it("keeps saved metadata and inventory intact when view=list omits local files", async () => {
     const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Slim Local Reconcile");
     const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
 
@@ -351,8 +351,7 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=list", () =>
       expect((persisted?.metadata as Record<string, unknown> | null)?.preservedCustomFlag).toBe(
         "must-not-be-wiped",
       );
-      expect(Array.isArray(persisted?.fileInventory)).toBe(true);
-      expect((persisted?.fileInventory as unknown[]).length).toBeGreaterThanOrEqual(1);
+      expect(persisted?.fileInventory).toEqual([{ path: "SKILL.md", kind: "skill" }]);
     } finally {
       await rm(tempSkillDir, { recursive: true, force: true });
     }

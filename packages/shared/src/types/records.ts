@@ -1,4 +1,5 @@
 import type { IssuePriority, IssueStatus } from "../constants.js";
+import type { SourceTrustMetadata } from "../trust-policy.js";
 
 export const RECORD_DATABASE_MAX_PATH_SEGMENTS = 4;
 export const RECORD_DATABASE_RESERVED_ROOT_SEGMENTS = ["item"] as const;
@@ -359,6 +360,7 @@ export interface RecordDocumentSummary {
   body: string;
   latestRevisionId: string | null;
   latestRevisionNumber: number;
+  sourceTrust?: SourceTrustMetadata | null;
   updatedAt: string;
   updatedByUserId: string | null;
   updatedByAgentId: string | null;
@@ -398,6 +400,7 @@ export interface CompanyRecord {
   updatedByUserId: string | null;
   updatedByAgentId: string | null;
   archivedAt: string | null;
+  sourceTrust?: SourceTrustMetadata | null;
   createdAt: string;
   updatedAt: string;
 }

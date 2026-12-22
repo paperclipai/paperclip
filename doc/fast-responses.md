@@ -10,7 +10,7 @@ The direct Vercel AI SDK service supports OpenAI Responses, Anthropic Messages, 
 
 Task creation, task comments (including comments submitted with updates), persistent agent chat, steering and queued follow-ups enqueue at human acceptance boundaries. Shared external chat intake covers the existing Slack, GitHub and other chat connectors; email has its own authorization and publication adapter. Experimental board chat uses the same inference service.
 
-Personal Dot chats show ordinary run progress while Dot prepares its reply. Dot supplies the answer in that conversation.
+In personal chats with Dot and Grok Bot, Paperclip shows run progress while the paired agent prepares its own reply. Paperclip suppresses separate fast responses in these chats.
 
 The durable request is unique by `(company_id, source_key)`. The worker runs at most eight pending requests per sweep, receives database work signals, and expires excess work. A claimed request is never regenerated after a restart. A stale claimed request becomes an unknown billing outcome with its reservation retained.
 

@@ -25,8 +25,9 @@ import {
   type UpdateRecordColumnInput,
   type UpdateRecordDatabaseInput,
 } from "@paperclipai/shared";
-import { badRequest, conflict, notFound } from "../../errors.js";
+import { badRequest, conflict, forbidden, notFound } from "../../errors.js";
 import { isUniqueViolation } from "../../db-errors.js";
+import { isLowTrustRecordActor } from "./trust-policy.js";
 import {
   assertCanCreateRecordDatabase,
   assertDatabasePermission,
@@ -622,6 +623,12 @@ export async function renameFolder(
   input: RenameRecordDatabaseFolderInput,
   actor?: RecordServiceActor,
 ): Promise<RenameRecordDatabaseFolderResponse> {
+  if (isLowTrustRecordActor(actor)) {
+    throw forbidden("Permission denied: low-trust agents cannot rename record database folders", {
+      code: "record_database_permission_denied",
+      action: "manage_schema",
+    });
+  }
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
     await acquireCompanyDatabasePathLockInTx(tx, companyId);

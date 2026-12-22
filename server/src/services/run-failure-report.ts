@@ -31,6 +31,7 @@ import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "./repository-catalog-unavai
 import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE } from "./managed-project-auth-check-unavailable-error.js";
 import { PLUGIN_RUNNER_TASK_CLEANUP_PENDING_CODE } from "./plugin-runner-task-cleanup-pending-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
 import { readProviderFailure } from "@paperclipai/shared";
 import { isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import {
@@ -429,6 +430,18 @@ function isScheduledPluginTaskCleanupRetry(run: HeartbeatRun, options: RunFailur
 }
 
 /**
+ * The predecessor session on a reused sandbox could not be retired (for
+ * example, its idle warm Runner exited), so this run did no provider work and
+ * the failure path scheduled its bounded retry on a fresh sandbox restored from
+ * the save. The retry owns recovery; an unscheduled or exhausted retry stays
+ * reportable.
+ */
+function isScheduledPredecessorRetirementRetry(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
+  return run.status === "failed" && run.errorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE &&
+    options.predecessorRetirementRetry === "scheduled";
+}
+
+/**
  * A native pre-turn Runner mismatch with no wait decision yet. The native
  * executor settles it as its coordinator's terminal failure and rethrows to the
  * heartbeat boundary, which decides the `runner_revision_wait` and reports the
@@ -512,7 +525,7 @@ export function reportRunFailure(db: Db, run: HeartbeatRun, options: RunFailureR
   if (options.reviewedChatRetry === "pending" || options.sandboxResumeRetry === "pending"
     || options.workspaceStorageRetry === "pending" || options.repositoryCatalogRetry === "pending"
     || options.runnerRevisionRetry === "pending" || options.projectAuthCheckRetry === "pending"
-    || options.pluginTaskCleanupRetry === "pending") return Promise.resolve();
+    || options.pluginTaskCleanupRetry === "pending" || options.predecessorRetirementRetry === "pending") return Promise.resolve();
   if (isUndecidedNativeRunnerRevisionMismatch(run, options)) return Promise.resolve();
   if (mode === "unexpected" && (
     isMissingSecretConfigurationBlocker(run, options) ||
@@ -535,6 +548,7 @@ export function reportRunFailure(db: Db, run: HeartbeatRun, options: RunFailureR
     isScheduledRunnerRevisionRetry(run, options) ||
     isScheduledProjectAuthCheckRetry(run, options) ||
     isScheduledPluginTaskCleanupRetry(run, options) ||
+    isScheduledPredecessorRetirementRetry(run, options) ||
     isRestartInterruptedSetup(run)
   )) return Promise.resolve();
   const runStatus = run.status;

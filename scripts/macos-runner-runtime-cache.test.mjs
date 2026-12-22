@@ -49,3 +49,17 @@ test("a matching artifact from a pull request cannot replace the master runtime"
 test("fork builds do not look up or trust another repository's artifacts", async () => {
   assert.equal(await findMacRuntimeArtifact({ digest, repository: "fork/project", token: "fixture", fetchImpl: () => { throw Error("network forbidden"); } }), null);
 });
+
+test("skips artifacts within 1 hour of expiry so downstream builds never race mid-run artifact expiration", async () => {
+  const name = `macos-runner-runtime-${digest.slice(7)}`;
+  const nowMs = Date.parse("2026-12-22T12:00:00Z");
+  const records = [
+    { name, workflow_run: { id: 301 }, digest: `sha256:${"c".repeat(64)}`, expires_at: new Date(nowMs + 30 * 60_000).toISOString() },
+    { name, workflow_run: { id: 302 }, digest: `sha256:${"c".repeat(64)}`, expires_at: new Date(nowMs + 2 * 60 * 60_000).toISOString() },
+  ];
+  const fetchImpl = async url => ({
+    ok: true,
+    json: async () => url.includes("actions/artifacts") ? { artifacts: records } : { ...good, id: Number(url.split("/").pop()) },
+  });
+  assert.deepEqual(await findMacRuntimeArtifact({ digest, repository, token: "fixture", fetchImpl, now: () => nowMs }), { runId: 302, name });
+});

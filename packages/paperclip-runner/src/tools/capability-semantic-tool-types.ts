@@ -84,6 +84,7 @@ export interface CapabilityScenarioToolPolicy {
   deniedOperationIds?: string[];
   deniedClaims?: string[];
   allowedInteractionKinds?: CapabilityInteractionKind[];
+  enableInteractiveDecisionViews?: boolean;
   allowSecretValueAccess?: boolean;
   allowGenericEscapeHatch?: boolean;
   genericEscapeHatchAllowlist?: Array<{ method: string; path: string }>;

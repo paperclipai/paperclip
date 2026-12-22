@@ -491,6 +491,7 @@ describe("useTakeoverScrollScrub", () => {
   });
 
   it("respects manual collapse and cleans up thread attributes when deactivated", () => {
+    container.classList.add("paperclip-app-shell");
     function ToggleHarness() {
       const [active, setActive] = useState(true);
       return (
@@ -509,11 +510,13 @@ describe("useTakeoverScrollScrub", () => {
     });
     const thread = container.querySelector<HTMLElement>('[data-testid="task-chat-thread"]')!;
     expect(thread.dataset.takeoverScrollScrub).toBe("true");
+    expect(container.hasAttribute("data-layout-scrub")).toBe(true);
 
     act(() => {
       container.querySelector<HTMLButtonElement>('[data-testid="toggle-active"]')!.click();
     });
     expect(thread.dataset.takeoverScrollScrub).toBeUndefined();
+    expect(container.hasAttribute("data-layout-scrub")).toBe(false);
   });
 
   it("is a safe no-op when rendered outside a task-chat-thread scroller", () => {

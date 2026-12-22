@@ -1,7 +1,11 @@
 import { getCloudRuntimeIdentity } from "../cloud-runtime-identity.js";
 import { and, asc, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { mcpOauthGrants as grants, mcpOauthTokens as tokens, type Db } from "@paperclipai/db";
-import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv, PaperclipCloudConnectorError } from "../paperclip-cloud-connector.js";
+import {
+  cloudStackAuthConfigFromEnv,
+  CloudStackJwsError,
+  createCloudStackJwsClient,
+} from "../cloud-stack-jws.js";
 import { deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -21,20 +25,22 @@ const MAX_UNSUPPORTED_RETRY_MS = 900_000;
 
 function isUnsupportedBrokerEndpointError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
-  if (typeof PaperclipCloudConnectorError === "function" && error instanceof PaperclipCloudConnectorError) {
+  if (typeof CloudStackJwsError === "function" && error instanceof CloudStackJwsError) {
     return error.status === 404 || error.status === 501;
   }
   const candidate = error as { name?: unknown; status?: unknown };
-  return candidate.name === "PaperclipCloudConnectorError" && (candidate.status === 404 || candidate.status === 501);
+  return (candidate.name === "CloudStackJwsError" || candidate.name === "PaperclipCloudConnectorError")
+    && (candidate.status === 404 || candidate.status === 501);
 }
 
 function connectorRetryAt(error: unknown): number | undefined {
   if (!error || typeof error !== "object") return undefined;
-  if (typeof PaperclipCloudConnectorError === "function" && error instanceof PaperclipCloudConnectorError) {
+  if (typeof CloudStackJwsError === "function" && error instanceof CloudStackJwsError) {
     return error.retryAt;
   }
   const candidate = error as { name?: unknown; retryAt?: unknown };
-  return candidate.name === "PaperclipCloudConnectorError" && typeof candidate.retryAt === "number"
+  return (candidate.name === "CloudStackJwsError" || candidate.name === "PaperclipCloudConnectorError")
+    && typeof candidate.retryAt === "number"
     ? candidate.retryAt
     : undefined;
 }
@@ -54,9 +60,9 @@ function nextRevocationIndexRetryAt(consecutiveFailures: number, error: unknown,
 
 export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>, "register">,
   input: { client?: { publish: (request: McpRevocationIndexRequest) => Promise<unknown> }; key?: string } = {}) {
-  const config = paperclipCloudConnectorConfigFromEnv();
-  const connector = config ? createPaperclipCloudConnector({ config }) : undefined;
-  const client = input.client ?? (connector ? { publish: (request: McpRevocationIndexRequest) => connector.syncMcpRevocationIndex({
+  const config = cloudStackAuthConfigFromEnv();
+  const stackClient = config ? createCloudStackJwsClient({ config }) : undefined;
+  const client = input.client ?? (stackClient ? { publish: (request: McpRevocationIndexRequest) => stackClient.syncMcpRevocationIndex({
     subject: request.operatorId, companyId: request.companyId, serialized: JSON.stringify(request) }) } : undefined);
   const requested = new Set<string>(["*"]);
   let consecutiveFailures = 0;
@@ -72,7 +78,7 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
       retryAt = null;
       const resources = [managed.canonicalOrigin + "/mcp/paperclip", managed.canonicalOrigin + "/mcp/runner"];
       const assertCurrentAuthority = () => {
-        const current = getCloudRuntimeIdentity(), currentConfig = paperclipCloudConnectorConfigFromEnv();
+        const current = getCloudRuntimeIdentity(), currentConfig = cloudStackAuthConfigFromEnv();
         if (!current || current.stackId !== managed.stackId || current.canonicalOrigin !== managed.canonicalOrigin
           || config && (!currentConfig || currentConfig.instanceId !== config.instanceId || currentConfig.baseUrl !== config.baseUrl
             || currentConfig.environment !== config.environment || currentConfig.signPrivateKey !== config.signPrivateKey

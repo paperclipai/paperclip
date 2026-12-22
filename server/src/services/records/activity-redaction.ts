@@ -15,6 +15,11 @@ import {
   sanitizeAuthorizationActorForRecords,
   type RecordServiceActor,
 } from "./common.js";
+import {
+  isHigherTrustAgentForQuarantineRedaction,
+  isLowTrustRecordScopeAllowed,
+  shouldRedactQuarantinedRecordForActor,
+} from "./trust-policy.js";
 
 const RECORD_ACTIVITY_ENTITY_TYPES = new Set([
   "record",
@@ -71,7 +76,7 @@ export async function redactUnauthorizedRecordActivityRows<
         resource: { type: "company", companyId },
       }),
     ]);
-    if (scopeDecision.allowed) {
+    if (isLowTrustRecordScopeAllowed(resolved, scopeDecision)) {
       recordActor = resolved;
     }
   }
@@ -84,30 +89,44 @@ export async function redactUnauthorizedRecordActivityRows<
     );
   }
 
+  const redactQuarantined = isHigherTrustAgentForQuarantineRedaction(recordActor);
   const dbIdByRow = new Map<T, string>();
-  const missingRecordIds = new Set<string>();
+  const recordIdsToLookup = new Set<string>();
   for (const row of recordRows) {
     const rawDbId = row.details?.databaseId;
     if (typeof rawDbId === "string" && isUuid(rawDbId)) {
       dbIdByRow.set(row, rawDbId);
+      if (redactQuarantined && row.entityType === "record" && isUuid(row.entityId)) {
+        recordIdsToLookup.add(row.entityId);
+      }
     } else if (row.entityType === "record_database" && isUuid(row.entityId)) {
       dbIdByRow.set(row, row.entityId);
     } else if (row.entityType === "record" && isUuid(row.entityId)) {
-      missingRecordIds.add(row.entityId);
+      recordIdsToLookup.add(row.entityId);
     }
   }
 
-  if (missingRecordIds.size > 0) {
+  const quarantinedRecordIds = new Set<string>();
+  if (recordIdsToLookup.size > 0) {
     const lookedUp = await db
-      .select({ id: records.id, databaseId: records.databaseId })
+      .select({
+        id: records.id,
+        databaseId: records.databaseId,
+        sourceTrust: records.sourceTrust,
+      })
       .from(records)
       .where(
         and(
           eq(records.companyId, companyId),
-          inArray(records.id, Array.from(missingRecordIds)),
+          inArray(records.id, Array.from(recordIdsToLookup)),
         ),
       );
     const dbByRecordId = new Map(lookedUp.map((r) => [r.id, r.databaseId]));
+    for (const r of lookedUp) {
+      if (shouldRedactQuarantinedRecordForActor(r.sourceTrust, recordActor)) {
+        quarantinedRecordIds.add(r.id);
+      }
+    }
     for (const row of recordRows) {
       if (!dbIdByRow.has(row)) {
         const foundDbId = dbByRecordId.get(row.entityId);
@@ -159,7 +178,9 @@ export async function redactUnauthorizedRecordActivityRows<
   const result = rows.map((row) => {
     if (!RECORD_ACTIVITY_ENTITY_TYPES.has(row.entityType)) return row;
     const dbId = dbIdByRow.get(row);
-    if (dbId && canReadByDbId.get(dbId) === true) {
+    const isQuarantinedRecord =
+      row.entityType === "record" && quarantinedRecordIds.has(row.entityId);
+    if (dbId && canReadByDbId.get(dbId) === true && !isQuarantinedRecord) {
       return row;
     }
     changed = true;

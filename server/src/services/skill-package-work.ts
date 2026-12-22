@@ -11,7 +11,9 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { validateSkillPackageManifest, skillPackageManifestBytes, packageSha256 } from "./skill-package-files.js";
 import { missingSkillRepresentation, skillPackageMaintenance } from "./skill-package-maintenance.js";
 import { skillPackagePaths, skillPackageStorageEnabled } from "./skill-package-store.js";
-import { ensureSkillCacheDirectory, protectedVersions, SkillCacheBusy, withSkillVersionCacheLock } from "./skill-version-cache.js";
+import { withDirectoryPublicationLock } from "@paperclipai/adapter-utils/workspace-restore-merge";
+import { ensureSkillCacheDirectory } from "./skill-package-cache.js";
+import { protectedVersions } from "./skill-version-pins.js";
 
 export const SKILL_PACKAGE_RETENTION_MS = 30 * 24 * 60 * 60_000;
 const RETRY_MS = 60 * 60_000;
@@ -55,15 +57,13 @@ export function skillPackageWork(db: Db, storage?: StorageService) {
       const paths = skillPackagePaths(row.companyId, id);
       try {
         await ensureSkillCacheDirectory(paths.parent);
-        await fs.rm(paths.directory, { recursive: true, force: true });
-        await fs.rm(paths.manifest, { force: true });
+        await withDirectoryPublicationLock(paths.directory, async () => {
+          await fs.rm(paths.directory, { recursive: true, force: true });
+          await fs.rm(paths.manifest, { force: true });
+        });
       } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     };
-    if (await withSkillVersionCacheLock(db, row.companyId, async () => {
-      if (!(await maintenance.collectOrphans({ id, apply: true, signal })).removed) return false;
-      await removeLocal();
-      return true;
-    }, true)) return;
+    if ((await maintenance.collectOrphans({ id, apply: true, signal })).removed) return removeLocal();
     const orphanAt = row.createdAt.getTime() + 24 * 60 * 60_000;
     let next: Date | null = orphanAt > Date.now() ? new Date(orphanAt) : null;
     if (row.upload) next = new Date(Math.max(Date.now() + RETRY_MS, new Date(row.upload.expiresAt).getTime(), row.createdAt.getTime() + 24 * 60 * 60_000));
@@ -76,36 +76,33 @@ export function skillPackageWork(db: Db, storage?: StorageService) {
           || packageSha256(skillPackageManifestBytes(manifest)) !== row.storage.manifestSha256) throw new Error("Invalid skill restore recipe; keep durable bytes");
         const publishing = await db.transaction(async tx => {
           // Publication takes this row lock before making a version current.
-          // Skip active publishers before taking the warm preparation lock.
           const [latest] = await tx.select({ storage: snapshots.storage, upload: snapshots.upload,
             migrationAt: snapshots.migrationAt, maintenanceAt: snapshots.maintenanceAt })
             .from(snapshots).where(eq(snapshots.id, id)).for("update", { skipLocked: true });
           if (!latest) return true;
           if (!latest.storage || latest.storage.durable || latest.upload || latest.migrationAt
             || !latest.maintenanceAt || latest.maintenanceAt.getTime() > Date.now()) return;
-          await withSkillVersionCacheLock(db, row.companyId, async () => {
-            const referenced = await tx.select({ id: versions.id, repositorySnapshotId: versions.repositorySnapshotId }).from(versions).where(and(eq(versions.companyId, row.companyId),
-              sql`(${versions.repositorySnapshotId} = ${id} or ${versions.packageSnapshotId} = ${id})`));
-            if (referenced.some(version => version.repositorySnapshotId !== id)) return;
-            const [current] = await tx.execute(sql`select 1 from company_skills s where s.company_id = ${row.companyId}
-              and s.current_version_id in (select id from company_skill_versions where repository_snapshot_id = ${id} or package_snapshot_id = ${id})
-              union all select 1 from company_skill_test_runs t where t.company_id = ${row.companyId}
-                and t.status in ('queued', 'running') and t.skill_version_id in
-                  (select id from company_skill_versions where repository_snapshot_id = ${id} or package_snapshot_id = ${id}) limit 1`);
-            if (current) return;
-            const pinned = new Set<string>();
-            for (const agent of await tx.select({ config: agents.adapterConfig }).from(agents).where(eq(agents.companyId, row.companyId))) {
-              for (const entry of readPaperclipSkillSyncPreference(agent.config ?? {}).desiredSkillEntries) if (entry.versionId) pinned.add(entry.versionId);
-            }
-            const { versions: active } = await protectedVersions(tx as unknown as Db, row.companyId);
-            if (!active || referenced.some(version => active.has(version.id) || pinned.has(version.id))) return;
-            signal.throwIfAborted();
-            // Metadata/recipe remain. Triggered deletion receipts retain the old
-            // object keys through the rollback grace; future reads reacquire the SHA.
-            const retired = await tx.update(snapshots).set({ storage: null }).where(and(eq(snapshots.id, id), isNull(snapshots.upload),
-              sql`${snapshots.storage}->>'durable' is distinct from 'true'`)).returning({ id: snapshots.id });
-            if (retired.length) await removeLocal();
-          }, true);
+          const referenced = await tx.select({ id: versions.id, repositorySnapshotId: versions.repositorySnapshotId }).from(versions).where(and(eq(versions.companyId, row.companyId),
+            sql`(${versions.repositorySnapshotId} = ${id} or ${versions.packageSnapshotId} = ${id})`));
+          if (referenced.some(version => version.repositorySnapshotId !== id)) return;
+          const [current] = await tx.execute(sql`select 1 from company_skills s where s.company_id = ${row.companyId}
+            and s.current_version_id in (select id from company_skill_versions where repository_snapshot_id = ${id} or package_snapshot_id = ${id})
+            union all select 1 from company_skill_test_runs t where t.company_id = ${row.companyId}
+              and t.status in ('queued', 'running') and t.skill_version_id in
+                (select id from company_skill_versions where repository_snapshot_id = ${id} or package_snapshot_id = ${id}) limit 1`);
+          if (current) return;
+          const pinned = new Set<string>();
+          for (const agent of await tx.select({ config: agents.adapterConfig }).from(agents).where(eq(agents.companyId, row.companyId))) {
+            for (const entry of readPaperclipSkillSyncPreference(agent.config ?? {}).desiredSkillEntries) if (entry.versionId) pinned.add(entry.versionId);
+          }
+          const active = await protectedVersions(tx as unknown as Db, row.companyId);
+          if (!active || referenced.some(version => active.has(version.id) || pinned.has(version.id))) return;
+          signal.throwIfAborted();
+          // Metadata/recipe remain. Triggered deletion receipts retain the old
+          // object keys through the rollback grace; future reads reacquire the SHA.
+          const retired = await tx.update(snapshots).set({ storage: null }).where(and(eq(snapshots.id, id), isNull(snapshots.upload),
+            sql`${snapshots.storage}->>'durable' is distinct from 'true'`)).returning({ id: snapshots.id });
+          if (retired.length) await removeLocal();
           return false;
         });
         if (publishing) return;
@@ -134,8 +131,8 @@ export function skillPackageWork(db: Db, storage?: StorageService) {
       try { await retire(id, signal); }
       catch (error) {
         signal.throwIfAborted();
-        await db.update(snapshots).set({ maintenanceAt: new Date(Date.now() + (error instanceof SkillCacheBusy ? 60_000 : RETRY_MS)) }).where(and(eq(snapshots.id, id), lte(snapshots.maintenanceAt, new Date())));
-        if (!(error instanceof SkillCacheBusy)) logger.warn({ packageId: id, failure: failureDetails(error) }, "Skill package cleanup deferred");
+        await db.update(snapshots).set({ maintenanceAt: new Date(Date.now() + RETRY_MS) }).where(and(eq(snapshots.id, id), lte(snapshots.maintenanceAt, new Date())));
+        logger.warn({ packageId: id, failure: failureDetails(error) }, "Skill package cleanup deferred");
       }
     }
     const deletions = await db.select({ id: skillPackageDeletions.id }).from(skillPackageDeletions).where(and(

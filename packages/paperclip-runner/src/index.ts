@@ -59,6 +59,7 @@ export {
   inspectDurablePrpCheckpointRunner,
   inspectUnclaimedBootstrapCheckpoint,
   inspectUnauthenticatedBootstrapCheckpoint,
+  inspectUnauthenticatedContinuationCheckpoint,
   inspectUnclaimedBootstrapState,
   type PrpWireConnection,
   type PrpWireAttachment,
@@ -120,6 +121,7 @@ export {
   readRunnerdArtifactBinding,
   drainRetainedRunnerdMaintenanceOperations,
   coldAdmissionTimeoutMs,
+  releasedResumeAdmissionTimeoutMs,
   resolveSourceCodexHome,
   settleRetainedRunnerdSession,
   retainedRunnerdCleanupProofIsCurrent,
@@ -173,4 +175,8 @@ export {
   nativeRunnerCheckpointError,
   type NativeRunnerCheckpointErrorCode,
 } from "./control-plane/checkpoint-errors.js";
-export { materializeNativeRuntimeSkills } from "./drivers/runtime-context-materializer.js";
+export { materializeNativeRuntimeSkills, remoteSkillNameFormatter } from "./drivers/runtime-context-materializer.js";
+export {
+  REQUEST_HUMAN_INPUT_DECISION_VIEW_DESCRIPTION_SUFFIX,
+  withInteractiveDecisionViewRequestHumanInput,
+} from "./protocol-actions/request-human-input.js";

@@ -612,4 +612,49 @@ describe("Antigravity managed Runner credentials", () => {
     expect(saveTurn2).toHaveBeenCalledOnce();
     expect(remove2).toHaveBeenCalledOnce();
   });
+
+  it("retries close() on reconcileRetainedGoogleCleanup when a non-runnerd close fails transiently instead of permanently poisoning the grant", async () => {
+    const managedHome = await home(), runtimeHome = await home();
+    const scope = { companyId: "company-close-retry", accountKey: "grant-close-retry" };
+    let closeFailuresRemaining = 2;
+    const close = vi.fn(async () => {
+      if (closeFailuresRemaining > 0) {
+        closeFailuresRemaining -= 1;
+        throw new Error("fixture transient close failure");
+      }
+    });
+    const saveRotation = vi.fn(async () => {});
+    const remove = vi.fn(async () => {});
+    const session = bindAntigravityCredentialTurn({ close } as unknown as NativeSession, {
+      managedHome,
+      runtimeHome,
+      credential: credential("fixture-original"),
+      runtimeStore: { read: vi.fn(async () => credential("fixture-refreshed")), remove },
+      saveRotation,
+      cleanupScope: scope,
+      deferHandoffToClose: true,
+    });
+
+    // Initial close fails without a runnerd retirementProofs entry.
+    await expect(session.close({ reason: "predecessor retirement" })).rejects.toThrow("fixture transient close failure");
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(saveRotation).not.toHaveBeenCalled();
+
+    // First reconcile retries close(), which still fails -> stays fail-closed without running handoff.
+    await expect(reconcileRetainedGoogleCleanup(scope))
+      .rejects.toMatchObject({ details: { code: "ai_credential_cleanup_pending" } });
+    expect(close).toHaveBeenCalledTimes(2);
+    expect(saveRotation).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+
+    // Next reconcile retries close(), which now succeeds -> runs saveRotation + remove and clears the fence.
+    await expect(reconcileRetainedGoogleCleanup(scope)).resolves.toBeUndefined();
+    expect(close).toHaveBeenCalledTimes(3);
+    expect(saveRotation).toHaveBeenCalledOnce();
+    expect(remove).toHaveBeenCalledOnce();
+
+    // Subsequent reconciles are no-ops.
+    await expect(reconcileRetainedGoogleCleanup(scope)).resolves.toBeUndefined();
+    expect(close).toHaveBeenCalledTimes(3);
+  });
 });

@@ -23,7 +23,7 @@ export default defineConfig({
     outDir: resolve(packageRoot, "dist-standalone"),
     emptyOutDir: true,
     target: "esnext",
-    rollupOptions: {
+    rolldownOptions: {
       input: resolve(packageRoot, "examples/standalone-demo/index.html"),
     },
   },

@@ -59,6 +59,11 @@ const LazyTaskChatRecordActivityCard = lazy(() =>
     default: m.TaskChatRecordActivityCard,
   })),
 );
+const LazyTaskChatRoutineEditCard = lazy(() =>
+  import("./TaskChatRoutineEditCard").then((m) => ({
+    default: m.TaskChatRoutineEditCard,
+  })),
+);
 type TaskChatProtocolCardComponent =
   typeof import("./TaskChatProtocolCard")["TaskChatProtocolCard"];
 let resolvedTaskChatProtocolCard: TaskChatProtocolCardComponent | null = null;
@@ -270,6 +275,11 @@ function renderItem(
     case "record_activity": return (
       <Suspense fallback={null}>
         <LazyTaskChatRecordActivityCard item={item} companyId={companyId} />
+      </Suspense>
+    );
+    case "routine_edit": return (
+      <Suspense fallback={null}>
+        <LazyTaskChatRoutineEditCard item={item} companyId={companyId} />
       </Suspense>
     );
     case "message": {

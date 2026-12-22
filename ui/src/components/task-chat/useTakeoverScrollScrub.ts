@@ -1,3 +1,4 @@
+import { bindScrubLayout } from "@/lib/layout-flag";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { uiRefresh } from "@/lib/ui-refresh";
@@ -401,6 +402,7 @@ export function useTakeoverScrollScrub({
     const wasPinned = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 48;
     if (!uiRefresh) measureResting();
     thread.dataset.takeoverScrollScrub = "true";
+    const releaseLayout = bindScrubLayout(thread);
     if (uiRefresh) measureResting();
     // Keep the reader pinned to the bottom when switching into overlay mode at rest.
     if (wasPinned) {
@@ -583,6 +585,7 @@ export function useTakeoverScrollScrub({
       takeoverEl.removeEventListener("touchmove", onTouchMove);
       takeoverEl.removeEventListener("touchend", onTouchEnd);
       takeoverEl.removeEventListener("touchcancel", onTouchEnd);
+      releaseLayout?.();
       delete thread.dataset.takeoverScrollScrub;
       if (uiRefresh) takeoverEl.style.removeProperty("--tc-takeover-room");
       thread.style.removeProperty("--task-takeover-resting-dock-height");

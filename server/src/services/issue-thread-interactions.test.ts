@@ -137,6 +137,7 @@ describe("issueThreadInteractionService", () => {
     ["request_confirmation", "board_only", {}, "human_only", "human_only", "explicit", "requested"],
     ["request_checkbox_confirmation", undefined, { request_checkbox_confirmation: { defaultPolicy: "not_creator" } }, "not_creator", "not_creator", "inherited", "requested"],
     ["request_item_verdicts", "anyone", { request_item_verdicts: { cap: "not_creator" } }, "anyone", "not_creator", "explicit", "company_cap"],
+    ["connection_intent", "anyone", { connection_intent: { cap: "human_only" } }, "anyone", "human_only", "explicit", "company_cap"],
   ] as const)(
     "resolves %s requested/default/cap policy snapshots",
     async (kind, requested, governance, expectedRequested, expectedEffective, expectedProvenance, expectedSource) => {

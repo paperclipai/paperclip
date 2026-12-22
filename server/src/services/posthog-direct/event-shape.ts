@@ -340,11 +340,19 @@ export function buildCloudDirectEvent(
     ...(resolvedVariant ? { initial_onboarding_variant: resolvedVariant } : {}),
     ...(input.setOncePersonProperties ?? {}),
   };
+  const insertId =
+    typeof input.properties?.$insert_id === "string" && input.properties.$insert_id.length > 0
+      ? input.properties.$insert_id
+      : undefined;
+  const uuid =
+    insertId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(insertId)
+      ? insertId
+      : randomUUID();
   return {
     event: input.event,
     distinct_id: distinctId,
     timestamp: input.occurredAt,
-    uuid: randomUUID(),
+    uuid,
     disableGeoip: true,
     sendFeatureFlags: false,
     properties: {

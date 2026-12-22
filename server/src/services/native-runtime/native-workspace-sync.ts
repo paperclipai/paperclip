@@ -914,7 +914,7 @@ export async function prepareNativeWorkspaceSync(input: {
   sameRunRecovery?: boolean;
   resourceDisposition?: NativeWorkspaceResourceDisposition;
   workspaceGitIndexRefresh?: boolean;
-  dotControllerOnly?: boolean;
+  controllerOnly?: boolean;
   onPhase?: RuntimeSpanRunner;
   onCheckpoint?: (metrics: WorkspaceCheckpointMetrics) => Promise<void>;
   onEvent?: (event: AdapterRuntimeEvent) => Promise<void>;
@@ -963,8 +963,9 @@ export async function prepareNativeWorkspaceSync(input: {
     return null;
   }
 
-  if ((existingReference?.controllerOnly || (!existingReference && input.dotControllerOnly))
-    && run.driverKind === "openai_dot_mcp" && nativeRunHasNoWorkspaceAccess(run)) {
+  if ((existingReference?.controllerOnly || (!existingReference && input.controllerOnly))
+    && (run.driverKind === "openai_dot_mcp" || run.driverKind === "grok_bot_mcp")
+    && nativeRunHasNoWorkspaceAccess(run)) {
     if (input.workspaceId !== run.id || run.companyId !== input.companyId
       || input.lease.companyId !== run.companyId || input.lease.heartbeatRunId !== run.id
       || input.lease.issueId !== (run.nativeIssueId ?? run.issueId)

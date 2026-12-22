@@ -484,6 +484,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
         issueId: null, heartbeatRunId, persistedExecutionWorkspace: null, adapterType: "paperclip_runner" }).catch((error: Error) => error);
       expect(failure).toBeInstanceOf(Error);
       expect((failure as Error).message).toContain("sandbox_snapshot_qualification_required");
+      expect((failure as Error & { code?: unknown }).code).toBe("sandbox_snapshot_qualification_required");
       expect((failure as Error).message).toContain("The check sandbox could not start.");
       expect((failure as Error).message).not.toContain("sk-live-secret-value");
     }
@@ -1641,6 +1642,55 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     });
     expect(third.lease.providerLeaseId).toBe("sandbox-2");
     expect(acquireCount).toBe(2);
+  });
+
+  it("gives a permanent pending_cleanup refusal its own error code without making it retryable", async () => {
+    const pluginId = randomUUID();
+    const pluginKey = "paperclip.test-permanent-pending-cleanup";
+    const seeded = await seedEnvironment({ driver: "plugin", config: { pluginKey, driverKey: "tasks", runnerLifecycleMode: "warm" } });
+    await insertSandboxProviderPlugin(pluginId, { pluginKey, environmentDrivers: [{
+      driverKey: "tasks", kind: "sandbox_provider", supportsTasks: true, warmTaskVersion: 1, sessionHandoffVersion: 1,
+    }] });
+    const issueId = randomUUID(), sessionId = randomUUID(), secondRunId = randomUUID(), thirdRunId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId: seeded.companyId, title: "Permanent cleanup gate", status: "in_progress" });
+    await db.insert(heartbeatRuns).values([
+      { id: secondRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "running" },
+      { id: thirdRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "running" },
+    ]);
+    let acquireCount = 0;
+    const call = vi.fn(async (_plugin: string, method: string) => {
+      if (method === "environmentAcquireLease") {
+        acquireCount += 1;
+        return { providerLeaseId: `sandbox-${acquireCount}`, metadata: { ownershipGeneration: `gen-${acquireCount}` } };
+      }
+      if (method === "environmentReleaseLease") throw new Error("transient provider timeout");
+      throw new Error(`Unexpected plugin method: ${method}`);
+    });
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: {
+      isRunning: () => true, call, getWorker: () => ({ supportedMethods: ["environmentResumeLease"] }),
+    } as unknown as PluginWorkerManager });
+    const orchestrator = environmentRunOrchestrator(db, { environmentRuntime: runtime });
+    const acquisitionInput = { companyId: seeded.companyId, environment: seeded.environment, issueId, agentId: seeded.agentId,
+      persistedExecutionWorkspace: null, adapterType: "paperclip_runner", selectedEnvironmentId: seeded.environment.id,
+      localEnvironmentId: randomUUID(), admittedLifecycleMode: "warm" as const, executionWorkspaceSettings: null };
+    const first = await orchestrator.acquireForRun({ ...acquisitionInput, heartbeatRunId: seeded.runId });
+    await db.update(environmentLeases).set({ status: "retained", metadata: { ...first.lease.metadata, runnerTaskIdentity: { sessionId } } })
+      .where(eq(environmentLeases.id, first.lease.id));
+    await orchestrator.acquireForRun({ ...acquisitionInput, heartbeatRunId: secondRunId, runnerTaskResumeSessionId: null }).catch(() => null);
+    const [pending] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, first.lease.id));
+    expect(pending?.status).toBe("pending_cleanup");
+    await db.update(environmentLeases).set({ metadata: { ...pending!.metadata,
+      runnerTaskCleanupDiagnostic: { stage: "complete", terminationConfirmed: true, reason: "credential_provider_mismatch" } } })
+      .where(eq(environmentLeases.id, first.lease.id));
+
+    const refused = await orchestrator.acquireForRun({ ...acquisitionInput, heartbeatRunId: thirdRunId, runnerTaskResumeSessionId: null })
+      .catch((err: unknown) => err);
+    expect(findPluginRunnerTaskCleanupPendingError(refused)).toBeNull();
+    const root = (refused as { cause?: unknown }).cause as Error & { code?: unknown; cleanupDiagnostic?: unknown };
+    expect(root.message).toBe("Plugin Runner termination is unconfirmed; the saved lease requires cleanup");
+    expect(root.code).toBe("plugin_runner_task_cleanup_failed");
+    expect(root.cleanupDiagnostic).toMatchObject({ reason: "credential_provider_mismatch" });
+    expect(acquireCount).toBe(1);
   });
 
   it.each(["same task", "different task", "different agent", "no task"])(

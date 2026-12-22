@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { getCloudRuntimeIdentity } from "../cloud-runtime-identity.js";
-import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv } from "../paperclip-cloud-connector.js";
+import { cloudStackAuthConfigFromEnv, createCloudStackJwsClient } from "../cloud-stack-jws.js";
 import { McpEventError, type EventFetch } from "./event-webhooks.js";
 import type { CloudEventAuthority } from "./cloud-event-authority.js";
 import type { McpPrincipal, PublicMcpOAuth } from "./oauth.js";
@@ -23,15 +23,15 @@ export async function authorizeDotCloudEvent(oauth: Pick<PublicMcpOAuth, "config
   authority: CloudEventAuthority, fetcher: EventFetch, now: () => number) {
   try {
     if (authority.transport !== "tenant-dot-v1" || authority.expiresAt <= now()) throw new Error();
-    const identity = currentDotEventNamespace(oauth), config = paperclipCloudConnectorConfigFromEnv();
+    const identity = currentDotEventNamespace(oauth), config = cloudStackAuthConfigFromEnv();
     if (!identity || !config || oauth.config.origin !== identity.canonicalOrigin
       || oauth.config.resource !== identity.canonicalOrigin + "/mcp/runner"
       || oauth.config.authorizationOrigin !== undefined && oauth.config.authorizationOrigin !== identity.canonicalOrigin) throw new Error();
-    const connector = createPaperclipCloudConnector({ config, now, request: (url, init) =>
+    const stackClient = createCloudStackJwsClient({ config, now, request: (url, init) =>
       fetcher(typeof url === "string" ? url : url instanceof URL ? url.href : url.url, init ?? {}) });
-    const value = authoritySchema.parse(await connector.dotSubscriptionAuthority({ subject: principal.grant.userId,
+    const value = authoritySchema.parse(await stackClient.dotSubscriptionAuthority({ subject: principal.grant.userId,
       companyId: principal.grant.companyId, serialized: JSON.stringify({ proof: authority.token, resource: oauth.config.resource }) }));
-    const current = getCloudRuntimeIdentity(), currentConfig = paperclipCloudConnectorConfigFromEnv();
+    const current = getCloudRuntimeIdentity(), currentConfig = cloudStackAuthConfigFromEnv();
     if (!current || !currentConfig || current.stackId !== identity.stackId || current.claimId !== identity.claimId
       || current.canonicalOrigin !== identity.canonicalOrigin || currentConfig.instanceId !== config.instanceId
       || currentConfig.baseUrl !== config.baseUrl || value.stackId !== identity.stackId || value.instanceId !== config.instanceId

@@ -30,8 +30,10 @@ export const AI_PROVIDERS: Record<
 export function aiConnectionProviderName(
   connection: Pick<AiConnectionMetadata, "provider" | "routing">,
 ): string {
+  if (connection.routing?.kind === "youcom-inference") return "You.com Inference Router";
   if (connection.routing?.kind === "boundless") return "Boundless";
   if (connection.routing?.kind === "bedrock") return "Amazon Bedrock";
+  if (connection.routing?.kind === "microsoft-foundry") return "Microsoft Foundry";
   return AI_PROVIDERS[connection.provider].name;
 }
 

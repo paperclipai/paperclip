@@ -209,6 +209,29 @@ describe("native provider failure observation", () => {
     expect(readNativeTurnFailureDiagnostic(diagnostic)).toEqual(diagnostic);
   });
 
+  it.each(["opencode_turn_stalled", "opencode_retry_stalled"] as const)(
+    "preserves %s as a recognized OpenCode runner failure code",
+    (code) => {
+      const observed = createNativeProviderFailureObservation({ kind: "opencode", model });
+      observed.observe({
+        ...event,
+        payload: {
+          status: "failed",
+          providerTerminalObserved: false,
+          error: { code, message: "OpenCode turn stalled with private details" },
+        },
+      });
+      expect(observed.forTerminal("turn", terminal)).toBeNull();
+      const diagnostic = observed.unclassifiedTurnFailure("turn", terminal);
+      expect(diagnostic).toEqual({
+        provider: "opencode",
+        category: "turn_failed",
+        runnerFailureCode: code,
+      });
+      expect(readNativeTurnFailureDiagnostic(diagnostic)).toEqual(diagnostic);
+    },
+  );
+
   it("still identifies an OpenCode turn that failed with no structured cause", () => {
     const observed = createNativeProviderFailureObservation({ kind: "opencode", model });
     observed.observe({ ...event, payload: { status: "failed", error: null } });

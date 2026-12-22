@@ -15,7 +15,7 @@ use crate::durable::{
     CommandExecutor, DurableRunnerConfig, DurableRunnerError, EventPriority, PolledEvent,
 };
 use crate::provider_bridge::{
-    semantic_value_digest, AuthorizedToolSet, ProviderToolBridge, ToolResult,
+    semantic_value_digest, AuthorizedToolSet, ProviderBridgeError, ProviderToolBridge, ToolResult,
 };
 
 pub const DOT_PROVIDER_STATE_FILE: &str = "dot-provider-state.json";
@@ -127,6 +127,12 @@ struct Receipt {
     outcome: Value,
 }
 
+impl Receipt {
+    fn is_api_search(&self) -> bool {
+        self.operation.action == "tool" && self.operation.input["name"] == "search_api"
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RuntimeInput {
@@ -160,6 +166,41 @@ struct State {
 
 fn invalid(message: impl Into<String>) -> DurableRunnerError {
     DurableRunnerError::invalid(message)
+}
+
+fn catalog_operation_ids(result: &Value) -> impl Iterator<Item = Option<&Value>> {
+    result["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.get("operationId"))
+}
+
+fn redact_api_search_body(result: &mut Value) -> Result<(), ProviderBridgeError> {
+    let redacted = crate::durable::sanitize_value(result);
+    if catalog_operation_ids(result).ne(catalog_operation_ids(&redacted)) {
+        return Err(ProviderBridgeError::invalid(
+            "API search operation identity would change during redaction",
+        ));
+    }
+    *result = redacted;
+    Ok(())
+}
+
+fn redact_api_search_result(result: &mut ToolResult) -> Result<(), ProviderBridgeError> {
+    if result.operation_id == "search_api" && !result.is_error {
+        redact_api_search_body(&mut result.result)?;
+    }
+    Ok(())
+}
+
+fn redact_api_search_outcome(outcome: &mut Value) -> Result<(), ProviderBridgeError> {
+    if outcome["status"] == "completed" && outcome["isError"] == false {
+        if let Some(result) = outcome.get_mut("result") {
+            redact_api_search_body(result)?;
+        }
+    }
+    Ok(())
 }
 
 fn bounded_id(value: &str) -> bool {
@@ -369,6 +410,31 @@ impl State {
         Ok(())
     }
 
+    fn push_agent_message(
+        &mut self,
+        id: &str,
+        text: &Value,
+        final_answer: bool,
+    ) -> Result<(), DurableRunnerError> {
+        let phase = if final_answer {
+            "final_answer"
+        } else {
+            "commentary"
+        };
+        // Core selects the final chat reply by kind and channel. Emit one
+        // canonical item for new Grok messages, preserving prior event receipts.
+        let payload = if self.codec()? == ExternalProviderCodec::Grok {
+            json!({
+                "provider": self.descriptor.kind, "itemId": id, "kind": "agentMessage",
+                "status": "completed", "channel": if final_answer { "final" } else { "progress" },
+                "providerPhase": phase, "text": text,
+            })
+        } else {
+            json!({"provider":self.descriptor.kind,"item":{"id":id,"type":"agentMessage","text":text,"phase":phase}})
+        };
+        self.push("item.completed", payload)
+    }
+
     fn binding(&self) -> Value {
         json!({"companyId":self.descriptor.company_id,"agentId":self.descriptor.agent_id,
             "bindingId":self.descriptor.binding_id,"bindingGeneration":self.descriptor.binding_generation,
@@ -385,6 +451,29 @@ impl State {
             "external_provider.operation_settled",
             json!({"binding":self.binding(),"requestId":id,"outcome":outcome}),
         )
+    }
+
+    fn redact_restored_api_searches(&mut self) -> Result<(), ProviderBridgeError> {
+        self.tools
+            .update_retained_results(redact_api_search_result)?;
+        for receipt in self.operations.values_mut() {
+            if receipt.is_api_search() {
+                redact_api_search_outcome(&mut receipt.outcome)?;
+            }
+        }
+        for event in &mut self.events {
+            if event.event_type == "external_provider.operation_settled"
+                && event.payload["requestId"]
+                    .as_str()
+                    .and_then(|id| self.operations.get(id))
+                    .is_some_and(Receipt::is_api_search)
+            {
+                if let Some(outcome) = event.payload.get_mut("outcome") {
+                    redact_api_search_outcome(outcome)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -441,7 +530,7 @@ impl ExternalCommandExecutor {
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)
                 .map_err(|_| invalid("Dot state cannot be read"))?;
-            let state: State =
+            let mut state: State =
                 serde_json::from_slice(&bytes).map_err(|_| invalid("Dot state is malformed"))?;
             state.validate(&self.config)?;
             let saved_codec = state.codec()?;
@@ -454,6 +543,9 @@ impl ExternalCommandExecutor {
             {
                 return Err(invalid("external checkpoint provider mismatch"));
             }
+            state
+                .redact_restored_api_searches()
+                .map_err(|e| invalid(e.to_string()))?;
             self.codec = saved_codec;
             self.state = Some(state);
         }
@@ -685,11 +777,11 @@ impl ExternalCommandExecutor {
                 if state.lifecycle != "running" {
                     return Err(invalid("Dot turn is not running"));
                 }
-                let text = op.input["text"]
+                op.input["text"]
                     .as_str()
                     .filter(|s| !s.is_empty() && s.len() <= 12000)
                     .ok_or_else(|| invalid("Dot progress must be bounded text"))?;
-                state.push("item.completed", json!({"provider":state.descriptor.kind,"item":{"id":id,"type":"agentMessage","text":text,"phase":"commentary"}}))?;
+                state.push_agent_message(&id, &op.input["text"], false)?;
                 json!({"status":"completed"})
             }
             "finish" => {
@@ -715,7 +807,7 @@ impl ExternalCommandExecutor {
                     .settle_turn("completed")
                     .map_err(|e| invalid(e.to_string()))?;
                 state.push("run.result.proposed", result.clone())?;
-                state.push("item.completed", json!({"provider":state.descriptor.kind,"item":{"id":id,"type":"agentMessage","text":result["summary"],"phase":"final_answer"}}))?;
+                state.push_agent_message(&id, &result["summary"], true)?;
                 state.push("turn.completed", json!({"provider":state.descriptor.kind,"providerTurnId":state.turn_id,"status":"completed"}))?;
                 state.push("run.terminal", json!({"schema":"paperclip.prp.terminal.v1","turnTerminalState":"completed","runTerminalState":"succeeded","reportedWorkDisposition":result["reportedWorkDisposition"]}))?;
                 json!({"status":"completed"})
@@ -727,8 +819,9 @@ impl ExternalCommandExecutor {
     }
 
     fn apply_tool_result(&mut self, payload: &Value) -> Result<Value, DurableRunnerError> {
-        let result: ToolResult = serde_json::from_value(payload.clone())
+        let mut result: ToolResult = serde_json::from_value(payload.clone())
             .map_err(|_| invalid("Dot semantic result is invalid"))?;
+        redact_api_search_result(&mut result).map_err(|e| invalid(e.to_string()))?;
         let state = self
             .state
             .as_mut()
@@ -1130,7 +1223,7 @@ mod tests {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let now = crate::durable::current_unix_ms().unwrap();
-        let tools = ["save_report", "paperclip_finish"]
+        let tools = ["save_report", "paperclip_finish", "search_api"]
             .into_iter()
             .map(|name| AuthorizedTool {
                 operation_id: name.into(),
@@ -1199,6 +1292,134 @@ mod tests {
             operation("accept-1", "accept", json!({})),
         );
     }
+
+    fn catalog_search_result() -> Value {
+        json!({
+            "callId":"search-1","operationId":"search_api","isError":false,
+            "result":{"results":[{
+                "operationId":"POST /api/issues/{id}/interactions",
+                "authorization":{"actor":"agent"},
+                "parameters":[{"name":"issueId","in":"path","required":true,"schema":{"type":"string"}}],
+                "requestBody":{"content":{"application/json":{"schema":{"properties":{
+                    "projectGitAuthorization":{"type":"object","example":"private-example"},
+                    "label":{"type":"string"}
+                }}}}},
+                "responses":{"200":{"description":"Success"}},
+                "skillReference":{"examples":[{"body":{"accessToken":"synthetic-example"}}]}
+            }]}
+        })
+    }
+
+    #[test]
+    fn grok_catalog_search_settles_once_with_redacted_openapi_schema() {
+        let dir = TestDirectory::new();
+        let mut executor = prepared_codec(dir.path(), ExternalProviderCodec::Grok);
+        accept(&mut executor);
+        let search = operation(
+            "search-1",
+            "tool",
+            json!({"name":"search_api","arguments":{"query":"POST create issue","limit":10}}),
+        );
+        call(&mut executor, "external_provider.operation", search.clone());
+        let result = catalog_search_result();
+        let mut changed_identity = result.clone();
+        changed_identity["result"]["results"][0]["operationId"] = json!("Bearer fixture-secret");
+        let error = executor
+            .execute(&command("semantic_tool.result", changed_identity))
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("API search operation identity would change during redaction"));
+        call(&mut executor, "semantic_tool.result", result.clone());
+        call(&mut executor, "semantic_tool.result", result);
+        let events = executor.poll_events().unwrap();
+        let mut receipts = events.iter().filter(|e| {
+            e.event_type == "external_provider.operation_settled"
+                && e.payload["requestId"] == "search-1"
+        });
+        let event = receipts.next().unwrap();
+        assert!(receipts.next().is_none());
+        let config = config(dir.path());
+        let mut durable = crate::durable::DurableState::new(&config);
+        durable
+            .enqueue_event(
+                &config,
+                &event.event_type,
+                EventPriority::P0,
+                event.payload.clone(),
+            )
+            .unwrap();
+        let replay = call(&mut executor, "external_provider.operation", search);
+        let entry = &replay["result"]["results"][0];
+        assert_eq!(replay, event.payload["outcome"]);
+        assert_eq!(entry["operationId"], "POST /api/issues/{id}/interactions");
+        assert_eq!(entry["authorization"], "[REDACTED]");
+        assert_eq!(entry["parameters"][0]["name"], "issueId");
+        assert_eq!(entry["responses"]["200"]["description"], "Success");
+        assert_eq!(
+            entry["skillReference"]["examples"][0]["body"]["accessToken"],
+            "[REDACTED]"
+        );
+        let properties =
+            &entry["requestBody"]["content"]["application/json"]["schema"]["properties"];
+        assert_eq!(properties["label"]["type"], "string");
+        assert_eq!(properties["projectGitAuthorization"], "[REDACTED]");
+        assert!(!event.payload.to_string().contains("private-example"));
+    }
+
+    #[test]
+    fn grok_catalog_search_recovers_legacy_result_and_queued_receipt() {
+        let dir = TestDirectory::new();
+        let config = config(dir.path());
+        let mut executor = prepared_codec(dir.path(), ExternalProviderCodec::Grok);
+        accept(&mut executor);
+        let search = operation(
+            "search-1",
+            "tool",
+            json!({"name":"search_api","arguments":{"query":"POST create issue","limit":10}}),
+        );
+        call(&mut executor, "external_provider.operation", search.clone());
+        let result = catalog_search_result();
+        let state = executor.state.as_mut().unwrap();
+        state
+            .tools
+            .apply_result(serde_json::from_value(result.clone()).unwrap())
+            .unwrap();
+        state
+            .settle(
+                "search-1",
+                json!({"status":"completed","isError":false,"result":result["result"]}),
+            )
+            .unwrap();
+        executor.save().unwrap();
+        drop(executor);
+
+        let mut recovered =
+            ExternalCommandExecutor::with_codec(dir.path(), &config, ExternalProviderCodec::Grok);
+        let events = recovered.poll_events().unwrap();
+        let event = events
+            .iter()
+            .find(|event| {
+                event.event_type == "external_provider.operation_settled"
+                    && event.payload["requestId"] == "search-1"
+            })
+            .unwrap();
+        let mut durable = crate::durable::DurableState::new(&config);
+        durable
+            .enqueue_event(
+                &config,
+                &event.event_type,
+                EventPriority::P0,
+                event.payload.clone(),
+            )
+            .unwrap();
+        call(&mut recovered, "semantic_tool.result", result);
+        assert_eq!(recovered.poll_events().unwrap(), events);
+        let replay = call(&mut recovered, "external_provider.operation", search);
+        assert_eq!(replay, event.payload["outcome"]);
+        assert!(!replay.to_string().contains("private-example"));
+    }
+
     #[test]
     fn grok_identity_survives_recovery_and_revocation_without_claiming_remote_termination() {
         let dir = TestDirectory::new();
@@ -1224,6 +1445,16 @@ mod tests {
             call(&mut recovered, "external_provider.operation", progress),
             result
         );
+        let messages: Vec<_> = recovered
+            .poll_events()
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_type == "item.completed")
+            .collect();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].payload["kind"], "agentMessage");
+        assert_eq!(messages[0].payload["channel"], "progress");
+        assert_eq!(messages[0].payload["text"], "Synthetic Grok progress");
         let snapshot = call(&mut recovered, "session.snapshot", json!({}));
         assert_eq!(snapshot["provider"], "grok_bot");
         assert_eq!(snapshot["driver"], "grok_bot_mcp");

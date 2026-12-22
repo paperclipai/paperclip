@@ -58,6 +58,7 @@ import type {
   PrincipalPermissionGrant,
   PrincipalType,
   EnvSecretRefBinding,
+  RepositoryIdentity,
 } from "@paperclipai/shared";
 import type { PluginPerformActionContext } from "./protocol.js";
 
@@ -108,6 +109,7 @@ export type {
   PluginStatus,
   PluginCategory,
   PluginCapability,
+  WebhookBrokerChannel,
   PluginUiSlotType,
   PluginUiSlotEntityType,
   PluginLauncherPlacementZone,
@@ -425,11 +427,24 @@ export interface PluginWorkspace {
   defaultRef: string | null;
   /** Whether this is the project's primary workspace. */
   isPrimary: boolean;
+  /**
+   * Normalized repository identity derived from `repoUrl` and the host
+   * repository ID Core recorded (GitHub `metadata.githubRepositoryId`).
+   * `null` when the workspace has no recognizable remote repository URL.
+   * Absent on hosts that predate this field.
+   *
+   * `host`, `path` and `canonicalUrl` are lookup hints only. Treat two
+   * workspaces as the same repository only after verifying a `hostRepoId`.
+   */
+  repository?: PluginWorkspaceRepository | null;
   /** ISO 8601 creation timestamp. */
   createdAt: string;
   /** ISO 8601 last-updated timestamp. */
   updatedAt: string;
 }
+
+/** Repository identity on a {@link PluginWorkspace}. */
+export type PluginWorkspaceRepository = RepositoryIdentity;
 
 // ---------------------------------------------------------------------------
 // Execution workspace metadata (read-only via ctx.executionWorkspaces)
@@ -1279,6 +1294,20 @@ export interface PluginTelemetryClient {
     eventName: string,
     dimensions?: Record<string, string | number | boolean>,
   ): Promise<void>;
+}
+
+/**
+ * Sanitized server-side telemetry event delivered to plugins subscribing via
+ * the `telemetry.events.subscribe` capability and `onTelemetryEvent` hook.
+ */
+export interface TelemetryPluginEvent {
+  event: string;
+  distinctId: string;
+  /** Authorized company scope for company-scoped telemetry events; omitted for instance-wide events. */
+  companyId?: string;
+  properties?: Record<string, string | number | boolean | null>;
+  groups?: Record<string, string>;
+  occurredAt?: string;
 }
 
 /**
@@ -2433,3 +2462,23 @@ export interface PluginContext {
    * only when tracing is on and an active host trace context is present. */
   tracer: PluginTracer;
 }
+
+export type {
+  OAuthBrokerMcpRelayConfig,
+  OAuthBrokerInstanceIdentity,
+  OAuthBrokerStatusParams,
+  OAuthBrokerStatusResult,
+  OAuthBrokerStartAuthorizationParams,
+  OAuthBrokerAuthorizationHandoff,
+  OAuthBrokerStartAuthorizationResult,
+  OAuthBrokerStartMcpOAuthRelaySessionParams,
+  OAuthBrokerStartMcpOAuthRelaySessionResult,
+  OAuthBrokerClaimCredentialsParams,
+  OAuthBrokerCredentialsPayload,
+  OAuthBrokerMcpRelayCallbackPayload,
+  OAuthBrokerClaimCredentialsResult,
+  OAuthBrokerRefreshCredentialsParams,
+  OAuthBrokerRevokeTokenParams,
+  OAuthBrokerRevokeTokenResult,
+  OAuthBrokerErrorData,
+} from "./oauth-broker.js";

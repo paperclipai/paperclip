@@ -256,16 +256,14 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills statements per re
     }
   }, 60_000);
 
-  it("batches external local-path reconciliation without N+1 usage queries and skips reconcile on warm TTL reads until invalidated", async () => {
+  it("lists assigned and unused linked skills in one read without touching missing sources", async () => {
     const statements = meter();
+    const checks = [vi.spyOn(fs, "stat"), vi.spyOn(fs, "lstat"), vi.spyOn(fs, "realpath"), vi.spyOn(fs, "readdir"), vi.spyOn(fs, "readFile")];
     try {
-      const company = await seedCompanyWithBoardAccess(ctx.db, "Skills external local TTL");
+      const company = await seedCompanyWithBoardAccess(ctx.db, "Skills linked sources");
       const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
-      const initialRes = await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
-      expect(String(initialRes.headers["server-timing"] ?? "")).toContain("paperclip_skills;dur=");
-      expect(String(initialRes.headers["server-timing"] ?? "")).toContain("skills_refresh;dur=");
-
-      const externalSkills = Array.from({ length: 20 }, (_, index) => {
+      const base = `/api/companies/${company.companyId}/skills`;
+      const externalSkills = Array.from({ length: 21 }, (_, index) => {
         const id = randomUUID();
         const slug = `project-scan-skill-${String(index).padStart(2, "0")}`;
         return {
@@ -296,85 +294,36 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills statements per re
         },
       })));
 
-      // Expire the initial 60s freshness window so the cold reconcile executes against the 20 external local-path skills.
-      const baseNow = Date.now();
-      const nowSpy = vi.spyOn(Date, "now").mockReturnValue(baseNow + 61_000);
-      try {
+      const assertList = async (suffix = "") => {
+        const before = statements.read();
         statements.startLog();
-        const coldRes = await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
-        const coldLog = statements.stopLog();
+        const res = await request(app).get(base + suffix).expect(200);
+        const log = statements.stopLog();
+        const after = statements.read();
 
-        expect(coldRes.body.filter((item: { key: string }) => item.key.startsWith("local/missing-"))).toHaveLength(20);
-        expect(coldLog.filter((entry) => /\bcost_events\b/i.test(entry.sql))).toEqual([]);
-        expect(coldLog.filter((entry) => /\bfrom\s+"agents"\b/i.test(entry.sql)).length).toBeLessThanOrEqual(2);
+        const linked = res.body.filter((item: { key: string }) => item.key.startsWith("local/missing-"));
+        expect(linked).toHaveLength(21);
+        expect(linked.filter((item: { attachedAgentCount: number }) => item.attachedAgentCount === 1)).toHaveLength(20);
+        expect(linked[20].attachedAgentCount).toBe(0);
+        expect(res.headers["server-timing"]).toContain("paperclip_skills;dur=");
+        expect(res.headers["server-timing"]).not.toContain("skills_refresh");
+        expect(after.transactions - before.transactions).toBe(0);
+        expect(after.statements - before.statements).toBeLessThanOrEqual(5);
+        expect(after.waits - before.waits).toBe(1);
+        expect(log.filter(entry => /cost_events|company_skill_versions|pg_advisory|^\s*(insert|update|delete)\b/i.test(entry.sql))).toEqual([]);
+        expect(log.filter(entry => /from\s+"agents"/i.test(entry.sql))).toHaveLength(1);
+      };
 
-        const beforeWarm = statements.read();
-        statements.startLog();
-        const warmRes = await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
-        const warmLog = statements.stopLog();
-        const afterWarm = statements.read();
-
-        expect(afterWarm.transactions - beforeWarm.transactions).toBe(0);
-        expect(afterWarm.statements - beforeWarm.statements).toBeLessThanOrEqual(5);
-        expect(warmLog.filter((entry) => /file_inventory/i.test(entry.sql) && /company_skill_versions/i.test(entry.sql))).toEqual([]);
-        expect(String(warmRes.headers["server-timing"] ?? "")).toContain("skills_refresh;dur=0.0");
-
-        // Intermediate inventory checks (such as GET /skills/categories -> listFull -> ensureSkillInventoryCurrent)
-        // while the 60s window is still fresh must NOT slide/postpone the original 60s local-source scan deadline.
-        const deadlineMissingId = randomUUID();
-        await ctx.db.insert(companySkills).values({
-          id: deadlineMissingId,
-          companyId: company.companyId,
-          key: "local/missing-deadline/deadline-scan-skill",
-          slug: "deadline-scan-skill",
-          name: "Deadline Scan Skill",
-          markdown: "# Deadline\n",
-          sourceType: "local_path",
-          sourceLocator: `/nonexistent-paperclip-workspace-${company.companyId}/deadline-scan-skill`,
-          trustLevel: "markdown_only",
-          compatibility: "compatible",
-          fileInventory: [{ path: "SKILL.md", kind: "skill" }],
-          metadata: { sourceKind: "project_scan" },
-        });
-        nowSpy.mockReturnValue(baseNow + 91_000); // 30s after coldRes (still inside the 60s window)
-        await request(app).get(`/api/companies/${company.companyId}/skills/categories`).expect(200);
-
-        nowSpy.mockReturnValue(baseNow + 122_000); // 61s after coldRes (past original 60s window, <60s after categories)
-        const afterOriginalDeadline = await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
-        expect(afterOriginalDeadline.body.some((item: { id: string }) => item.id === deadlineMissingId)).toBe(false);
-
-        // Mutating skills invalidates the freshness TTL immediately.
-        await request(app)
-          .post(`/api/companies/${company.companyId}/skills`)
-          .send({
-            name: "Invalidating Skill",
-            slug: "invalidating-skill",
-            markdown: "---\nname: invalidating-skill\n---\n\n# Invalidating Skill\n",
-          })
-          .expect(201);
-
-        const unusedMissingId = randomUUID();
-        await ctx.db.insert(companySkills).values({
-          id: unusedMissingId,
-          companyId: company.companyId,
-          key: `local/missing-unused/unused-scan-skill`,
-          slug: "unused-scan-skill",
-          name: "Unused Scan Skill",
-          markdown: "# Unused\n",
-          sourceType: "local_path",
-          sourceLocator: `/nonexistent-paperclip-workspace-${company.companyId}/unused-scan-skill`,
-          trustLevel: "markdown_only",
-          compatibility: "compatible",
-          fileInventory: [{ path: "SKILL.md", kind: "skill" }],
-          metadata: { sourceKind: "project_scan" },
-        });
-
-        const afterMutationRes = await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
-        expect(afterMutationRes.body.some((item: { id: string }) => item.id === unusedMissingId)).toBe(false);
-      } finally {
-        nowSpy.mockRestore();
+      await assertList();
+      await request(app).get(`${base}/categories`).expect(200);
+      await assertList("?view=list");
+      await request(app).post(base).send({ name: "Another skill", slug: "another-skill", markdown: "# Another skill\n" }).expect(201);
+      await assertList();
+      for (const check of checks) {
+        expect(check.mock.calls.filter(([file]) => String(file).startsWith(`/nonexistent-paperclip-workspace-${company.companyId}`))).toEqual([]);
       }
     } finally {
+      for (const check of checks) check.mockRestore();
       statements.uninstall();
     }
   }, 60_000);

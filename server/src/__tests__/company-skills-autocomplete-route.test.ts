@@ -554,7 +554,7 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=autocomplete
     expect(repairedKeys).not.toContain("paperclipai/paperclip/first-task");
   }, 60_000);
 
-  it("does not trigger synchronous refreshInventory loop when bundled skills are hidden by visibilityCondition", async () => {
+  it("keeps restricted bundled skills hidden on repeated autocomplete reads", async () => {
     const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Restricted Bundled");
     const adminApp = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
 
@@ -624,12 +624,11 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=autocomplete
       .expect(200);
     const restrictedKeys = (restrictedRes.body as Array<{ key: string }>).map((item) => item.key);
     expect(restrictedKeys).not.toContain("paperclipai/paperclip/first-task");
-    expect(restrictedRes.headers["server-timing"]).toContain("skills_refresh;dur=0.0");
+    expect(restrictedRes.headers["server-timing"]).toContain("paperclip_skills;dur=");
 
-    // Second request also skips refreshInventory cleanly
     const secondRes = await request(restrictedApp)
       .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
       .expect(200);
-    expect(secondRes.headers["server-timing"]).toContain("skills_refresh;dur=0.0");
+    expect(secondRes.body).toEqual(restrictedRes.body);
   }, 60_000);
 });

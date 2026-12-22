@@ -10,6 +10,7 @@ import type {
   RecordPermissionPrincipalType,
   RecordSortClause,
   RecordViewLayout,
+  SourceTrustMetadata,
 } from "@paperclipai/shared";
 import { sql } from "drizzle-orm";
 import {
@@ -164,6 +165,7 @@ export const records = pgTable(
       onDelete: "set null",
     }),
     archivedAt: timestamp("archived_at", { withTimezone: true }),
+    sourceTrust: jsonb("source_trust").$type<SourceTrustMetadata | null>(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },

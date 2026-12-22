@@ -4,6 +4,7 @@ import { eq } from "drizzle-orm";
 import { agents, companies, createDb, environmentLeases, environments, heartbeatRuns, issues, plugins } from "@paperclipai/db";
 import { createRunnerProviderLaunch, runnerLaunchRequirementsDigest, type RunnerProviderLaunchRequirements } from "@paperclipai/paperclip-runner";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
+import { assertAttachedPortableTask, syncAttachedPluginTaskLeaseIdentity } from "../services/plugin-task-ownership.js";
 import { environmentService } from "../services/environments.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -102,6 +103,13 @@ databaseSuite("reusable lease resume authority", () => {
       approvalPolicy: "never", readOnly: false, preparedConversation: false, includeCollaborationModeInstructions: false,
     } as const satisfies RunnerProviderLaunchRequirements;
     return { runner, requirements, configurationId: `launch-${runId}` };
+  }
+
+  function attachedIdentity(runner: ReturnType<typeof makeLaunchArgs>["runner"]) {
+    return {
+      runnerInstanceId: runner.runnerId, environmentLeaseId: runner.leaseId, runId: runner.runId,
+      normalizedSessionId: runner.sessionId, turnId: runner.turnId, itemId: runner.itemId,
+    };
   }
 
   it("resumes across a reusable lease replacement whose successor failed before prepare", async () => {
@@ -212,6 +220,10 @@ databaseSuite("reusable lease resume authority", () => {
     await expect(runtime.task({
       companyId, leaseId: lease4.id, operation: { kind: "submit", preparedLaunchId: configurationId, projectIds: [], bootstrapTicket: "ticket-4", runner, resumeFrom: "task-1" },
     })).resolves.toMatchObject({ kind: "accepted", taskId: "task-2" });
+    const attachLease4 = () => assertAttachedPortableTask(db, {
+      companyId, leaseId: lease4.id, taskId: "task-2", runId: run4Id, identity: attachedIdentity(runner),
+    });
+    await expect(attachLease4()).resolves.toBeUndefined();
 
     const rogueLeaseId = randomUUID();
     await db.insert(environmentLeases).values({
@@ -226,6 +238,7 @@ databaseSuite("reusable lease resume authority", () => {
     await expect(runtime.task({
       companyId, leaseId: lease4.id, operation: { kind: "prepare", requirements, projectIds: [], resumeFrom: "task-1" },
     })).rejects.toThrow("Plugin Runner resume identity mismatch");
+    await expect(attachLease4()).rejects.toThrow("native_portable_task_ownership_unverified (reason: resumed_lineage_unverified)");
   });
 
   it("resumes chained reusable owners after describe replaces the newest lease task in place", async () => {
@@ -283,6 +296,9 @@ databaseSuite("reusable lease resume authority", () => {
     await expect(runtime.task({
       companyId, leaseId: lease3.id, operation: { kind: "submit", preparedLaunchId: configurationId, projectIds: [], bootstrapTicket: "ticket-3", runner, resumeFrom: "task-a" },
     })).resolves.toMatchObject({ kind: "accepted", taskId: "task-b" });
+    await expect(assertAttachedPortableTask(db, {
+      companyId, leaseId: lease3.id, taskId: "task-b", runId: run3Id, identity: attachedIdentity(runner),
+    })).resolves.toBeUndefined();
   });
 
   it("propagates in-place describe stop proof to the original checkpoint owner when an intermediate reusable lease failed before prepare", async () => {
@@ -316,5 +332,120 @@ databaseSuite("reusable lease resume authority", () => {
 
     const [lease1After] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease1.id));
     expect(lease1After?.metadata).toMatchObject({ runnerTaskExecutionStopped: true, runnerTaskSessionRetained: true });
+  });
+
+  it("syncs reusable lease runnerTaskIdentity on warm attach so assertAttachedPortableTask accepts the follow-up turn", async () => {
+    const { companyId, agentId, environmentId, issueId, sessionId, runIds, pin, provider, envSvc } = await seedSuite("sync-attached-ownership", ["succeeded", "running"]);
+    const [run1Id, run2Id] = runIds as [string, string];
+    const lease1 = await envSvc.acquireLease({
+      companyId, environmentId, issueId, heartbeatRunId: run1Id, leasePolicy: "reuse_by_environment",
+      provider, providerLeaseId: "task-a", metadata: { ...pin, agentId },
+    });
+    const run1Identity = { runnerId: "runner-1", leaseId: lease1.id, runId: run1Id, sessionId, turnId: "turn-1", itemId: "item-1" };
+    await db.update(environmentLeases).set({
+      status: "retained",
+      metadata: {
+        ...lease1.metadata,
+        runnerTaskDispatched: false,
+        runnerTaskExecutionStopped: true,
+        runnerTaskSessionRetained: true,
+        runnerTaskIdentity: run1Identity,
+      },
+    }).where(eq(environmentLeases.id, lease1.id));
+
+    const lease2 = await envSvc.acquireLease({
+      companyId, environmentId, issueId, heartbeatRunId: run2Id, leasePolicy: "reuse_by_environment",
+      replacesReusableLeaseId: lease1.id, provider, providerLeaseId: "task-a",
+      metadata: {
+        ...pin, agentId,
+        runnerTaskReused: true,
+        runnerTaskDispatched: false,
+        runnerTaskExecutionStopped: true,
+        runnerTaskSessionRetained: true,
+        runnerTaskPreviousLeaseId: lease1.id,
+        runnerTaskIdentity: run1Identity,
+      },
+    });
+
+    const turn2Identity = {
+      runnerInstanceId: "runner-1",
+      environmentLeaseId: lease1.id,
+      runId: run2Id,
+      normalizedSessionId: sessionId,
+      turnId: "turn-2",
+      itemId: "item-2",
+    };
+
+    await expect(assertAttachedPortableTask(db, {
+      companyId, leaseId: lease2.id, taskId: "task-a", runId: run2Id, identity: turn2Identity,
+    })).rejects.toThrow("native_portable_task_ownership_unverified");
+
+    const runtime = makeTaskWorkers();
+    const prepared = await runtime.task({
+      companyId,
+      leaseId: lease2.id,
+      operation: {
+        kind: "prepare",
+        projectIds: [],
+        priorIdentity: {
+          runnerInstanceId: "runner-1",
+          environmentLeaseId: lease1.id,
+          runId: run1Id,
+          normalizedSessionId: sessionId,
+          turnId: "turn-1",
+          itemId: "item-1",
+        },
+        requirements: {
+          schema: "paperclip.runner.launch-requirements.v1",
+          identity: turn2Identity,
+          provider: "codex",
+          model: "gpt-5.4",
+          instructions: "Core policy",
+          runtimeContext: null,
+          settings: {},
+          approvalPolicy: "never",
+          readOnly: false,
+          preparedConversation: false,
+          includeCollaborationModeInstructions: false,
+        },
+      },
+    });
+    expect(prepared.kind).toBe("prepared");
+
+    await syncAttachedPluginTaskLeaseIdentity(
+      db,
+      { companyId, leaseId: lease2.id, runId: run2Id, taskId: "task-a" },
+      turn2Identity,
+    );
+
+    await expect(assertAttachedPortableTask(db, {
+      companyId, leaseId: lease2.id, taskId: "task-a", runId: run2Id, identity: turn2Identity,
+    })).resolves.toBeUndefined();
+
+    const [lease2After] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease2.id));
+    expect(lease2After?.metadata).toMatchObject({
+      runnerTaskDispatched: true,
+      runnerTaskExecutionStopped: false,
+      runnerTaskSessionRetained: false,
+      runnerTaskPriorIdentity: run1Identity,
+      runnerTaskIdentity: {
+        runnerId: "runner-1",
+        leaseId: lease1.id,
+        runId: run2Id,
+        sessionId,
+        turnId: "turn-2",
+        itemId: "item-2",
+      },
+    });
+
+    await db.update(environmentLeases).set({
+      metadata: { ...(lease2After?.metadata ?? {}), runnerTaskRetiring: true },
+    }).where(eq(environmentLeases.id, lease2.id));
+
+    await expect(syncAttachedPluginTaskLeaseIdentity(
+      db,
+      { companyId, leaseId: lease2.id, runId: run2Id, taskId: "task-a" },
+      turn2Identity,
+    )).rejects.toThrow("native_portable_task_ownership_unverified");
   });
 });

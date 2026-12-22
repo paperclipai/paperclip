@@ -95,7 +95,9 @@ import { companyService } from "./companies.js";
 import { validateCron } from "./cron.js";
 import { documentService } from "./documents.js";
 import { issueService } from "./issues.js";
+import { environmentService } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { assertDotWorkspaceAccessAllowed } from "./managed-sandbox-host-floor.js";
 import { projectService } from "./projects.js";
 import { workProductService } from "./work-products.js";
 import { routineService } from "./routines.js";
@@ -3588,6 +3590,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     companyId: string,
     adapterType: string,
     adapterConfig: Record<string, unknown>,
+    defaultEnvironmentId?: string | null,
   ) {
     if (adapterType === "paperclip_runner") {
       let profile;
@@ -3598,6 +3601,13 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         }
         if (adapterConfig.provider === "openai_dot") {
           validatePaperclipRunnerDotConfig(adapterConfig, false);
+          await assertDotWorkspaceAccessAllowed({
+            adapterType,
+            adapterConfig,
+            instanceSettings: instanceSettingsService(db),
+            environments: environmentService(db),
+            defaultEnvironmentId,
+          });
           return;
         }
         profile = resolvePaperclipRunnerProviderProfile(adapterConfig);
@@ -3666,6 +3676,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       companyId,
       effectiveAdapterType,
       normalizedAdapterConfig,
+      defaultEnvironmentId,
     );
     return {
       adapterType: effectiveAdapterType,

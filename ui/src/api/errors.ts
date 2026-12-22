@@ -175,6 +175,11 @@ export function errorCodes(err: unknown): string[] {
   return [...new Set(codes.filter((code): code is string => code !== null))];
 }
 
+/** Read a string field from `error.body.details`, if present. */
+export function errorDetail(err: unknown, key: string): string | null {
+  return stringField(record(record(record(err)?.body)?.details)?.[key]);
+}
+
 function structuredApplicationCodes(err: unknown): string[] {
   const body = record(record(err)?.body);
   if (!body) return [];

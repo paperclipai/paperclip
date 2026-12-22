@@ -20,6 +20,15 @@ const environment: RunnerProviderLaunchEnvironment = {
 };
 
 describe("built-in provider launch preparation", () => {
+  it.each(["openai_dot", "grok_bot", "muse"] as const)("prepares a controller-only %s launch without a local model command", provider => {
+    const controller = { ...requirements, provider, model: null, instructions: "", approvalPolicy: "never" as const };
+    const launch = createRunnerProviderLaunch(controller, environment);
+    expect(launch).toEqual({ kind: provider, model: null });
+    const prepared = { configurationId: "external-test", requirementsDigest: runnerLaunchRequirementsDigest(controller), provider: launch };
+    expect(() => validatePreparedRunnerLaunch(controller, prepared)).not.toThrow();
+    expect(() => validatePreparedRunnerLaunch(controller, { ...prepared, provider: { ...launch, command: "unexpected" } })).toThrow();
+  });
+
   it("compares effective ACPX defaults without changing the saved requirements", () => {
     const frozen = { ...requirements, provider: "acpx" as const, model: "gpt-5.4", settings: {} };
     expect(runnerLaunchSettingsMatch(frozen, { acpxAgent: "codex", acpxPermissionMode: "approve-all", acpxPermissionModePinned: true })).toBe(true);

@@ -678,6 +678,19 @@ export function isBoundChatAuthorizationDenial(error: unknown): boolean {
   return error instanceof Error && boundChatAuthorizationDenials.has(error.message);
 }
 
+/** Classifies only attachment-source denials that occur before file bytes are
+ * read or a reused attachment is prepared. Bound-chat policy denials delegate
+ * to the existing classifier above; run authority failures, malformed input,
+ * contention, scope closure, and ambiguous errors are not denials. */
+export function isChatAttachmentPreDispatchDenial(error: unknown): boolean {
+  return isBoundChatAuthorizationDenial(error) || (
+    error instanceof Error && [
+      "paperclip_runner_chat_attachment_source_denied",
+      "paperclip_runner_chat_attachment_read_not_authorized",
+    ].includes(error.message)
+  );
+}
+
 function parseDirectBoundRunRequest(
   context: Record<string, unknown>,
 ): { provider: string; commentIds: string[] } | null {

@@ -16,7 +16,6 @@ import type {
   ToolRiskLevel,
 } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
-import { routinesApi } from "@/api/routines";
 import {
   toolsApi,
   type CreateToolProfileInput,
@@ -25,6 +24,13 @@ import {
   type UpdateToolProfileInput,
 } from "@/api/tools";
 import { queryKeys } from "@/lib/queryKeys";
+import {
+  companyRoutinesQuery,
+  toolApplicationsQuery,
+  toolCatalogQuery,
+  toolConnectionsQuery,
+  toolProfilesQuery,
+} from "@/lib/tools-queries";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -316,18 +322,9 @@ function useLookupData(companyId: string) {
   const projects = useQuery({
     ...companyProjectsQuery(companyId, { includeArchived: true }),
   });
-  const routines = useQuery({
-    queryKey: queryKeys.routines.list(companyId),
-    queryFn: () => routinesApi.list(companyId),
-  });
-  const applications = useQuery({
-    queryKey: queryKeys.tools.applications(companyId),
-    queryFn: () => toolsApi.listApplications(companyId),
-  });
-  const connections = useQuery({
-    queryKey: queryKeys.tools.connections(companyId),
-    queryFn: () => toolsApi.listConnections(companyId),
-  });
+  const routines = useQuery(companyRoutinesQuery(companyId));
+  const applications = useQuery(toolApplicationsQuery(companyId));
+  const connections = useQuery(toolConnectionsQuery(companyId));
 
   const maps = useMemo(() => ({
     agentsById: new Map((agents.data ?? []).map((agent) => [agent.id, agent.name])),
@@ -675,10 +672,7 @@ export function ProfilesTab({ companyId }: { companyId: string }) {
   const [priority, setPriority] = useState("100");
 
   const lookups = useLookupData(companyId);
-  const profiles = useQuery({
-    queryKey: queryKeys.tools.profiles(companyId),
-    queryFn: () => toolsApi.listProfiles(companyId),
-  });
+  const profiles = useQuery(toolProfilesQuery(companyId));
   const profilesView = useQueryView(profiles);
 
   const connectionList = lookups.connections.data?.connections ?? [];
@@ -686,11 +680,7 @@ export function ProfilesTab({ companyId }: { companyId: string }) {
   // endpoint). It powers allow-list resolution: concrete tool + capabilities +
   // risk + which selector pulled it in.
   const catalogQueries = useQueries({
-    queries: connectionList.map((c) => ({
-      queryKey: queryKeys.tools.catalog(c.id),
-      queryFn: () => toolsApi.listCatalog(c.id),
-      staleTime: 60_000,
-    })),
+    queries: connectionList.map((c) => toolCatalogQuery(c.id)),
   });
   const catalog = useMemo(
     () => catalogQueries.flatMap((q) => q.data?.catalog ?? []),

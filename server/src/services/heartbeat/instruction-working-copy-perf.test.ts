@@ -279,4 +279,83 @@ describe("heartbeat instruction working copy performance", () => {
     expect(shellSpy).toHaveBeenCalledTimes(1);
     expect(workingCopySelectCount).toBe(1);
   });
+
+  it("projects only narrow JSONB scalar flags for prior heartbeat_runs on warmFiles runs", async () => {
+    const selectedFields: Array<Record<string, unknown>> = [];
+    const db = {
+      select: (fields: Record<string, unknown>) => {
+        selectedFields.push(fields);
+        return {
+          from: () => ({
+            where: async () => [
+              { hasNativeExecutionInput: true, workingCopyKind: "agent_files" },
+            ],
+          }),
+        };
+      },
+    } as unknown as Db;
+
+    const prepareSpy = vi.fn(async (_input?: Record<string, unknown>) => null);
+    const instructionCopies = {
+      prepare: prepareSpy,
+      canReuseWarm: vi.fn(async () => false),
+      adopt: vi.fn(async () => null),
+      checkpointWarm: vi.fn(async () => null),
+      hasChanges: vi.fn(async () => false),
+      collectStopped: vi.fn(async () => null),
+      reportRetirementUnconfirmed: vi.fn(async () => undefined),
+      get: vi.fn(async () => null),
+    } as unknown as ReturnType<typeof instructionWorkingCopiesModule.agentInstructionWorkingCopyService>;
+
+    const workingCopy = createHeartbeatInstructionWorkingCopy({
+      db,
+      instructionCopies,
+      readRun: () => ({
+        id: `run-${randomUUID()}`,
+        companyId: "company-1",
+        agentId: "agent-1",
+        runnerProfileJson: null,
+      }) as never,
+      agent: {
+        id: "agent-1",
+        companyId: "company-1",
+        adapterType: "paperclip_runner",
+        adapterConfig: { acpxAgent: "codex" },
+        runtimeConfig: {},
+      } as never,
+      context: {},
+      session: {
+        taskSession: { lastRunId: "prior-run-1" },
+        taskSessionForRun: null,
+        sessionConfigMetadata: {} as never,
+      },
+      workspace: {
+        executionTarget: { kind: "local" } as never,
+        executionWorkspace: { cwd: "/tmp/workspace" } as never,
+        persistedExecutionWorkspace: { id: "ws-1" } as never,
+      },
+      appendRunEvent: vi.fn(async () => undefined),
+    });
+
+    await workingCopy.prepare({
+      runtimeConfig: {},
+      nativeRuntimeResolution: {
+        kind: "native",
+        profile: { backend: "codex_app_server" },
+      } as never,
+      hasInstructionFilesystem: true,
+      nativeLifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } as never,
+    });
+
+    expect(selectedFields).toHaveLength(1);
+    expect(Object.keys(selectedFields[0]!).sort()).toEqual([
+      "hasNativeExecutionInput",
+      "workingCopyKind",
+    ]);
+    expect(prepareSpy).toHaveBeenCalledTimes(1);
+    expect(prepareSpy.mock.calls[0]?.[0]).toMatchObject({
+      legacy: false,
+      warm: true,
+    });
+  });
 });

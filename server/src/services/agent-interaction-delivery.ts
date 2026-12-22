@@ -432,12 +432,15 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
   return db.transaction(async tx => {
     if (issueId) await tx.select({ id: issues.id }).from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).for("update");
-    const wakes = await tx.select(INTERACTION_WAKE_COLUMNS).from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
-      or(eq(agentWakeupRequests.runId, run.id), run.wakeupRequestId ? eq(agentWakeupRequests.id, run.wakeupRequestId) : undefined),
-    )).orderBy(asc(agentWakeupRequests.id)).for("update");
-    const [current] = await tx.select().from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId))).for("update");
+    const [wakes, currentRows] = await Promise.all([
+      tx.select(INTERACTION_WAKE_COLUMNS).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+        or(eq(agentWakeupRequests.runId, run.id), run.wakeupRequestId ? eq(agentWakeupRequests.id, run.wakeupRequestId) : undefined),
+      )).orderBy(asc(agentWakeupRequests.id)).for("update"),
+      tx.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId))).for("update"),
+    ]);
+    const current = currentRows[0];
     if (!current || current.status !== "queued") return { run: current ?? run, denied: false, denials: {} };
     if (record(current.resultJson).interactionDeliveryDenied === true) {
       return { run: current, denied: true, denials: record(record(current.resultJson)[DENIALS_KEY]) };

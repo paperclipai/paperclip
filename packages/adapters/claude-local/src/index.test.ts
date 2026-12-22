@@ -43,6 +43,23 @@ describe("Claude model defaults", () => {
     expect(claudeLocalReasoningEffortsForModel(model)).toEqual(["low", "medium", "high", "xhigh", "max"]);
   });
 
+  it.each([
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "global.anthropic.claude-opus-5-6",
+    "global.anthropic.claude-sonnet-5-6",
+  ])("requires CLI 2.1.354 and offers all efforts for %s", (model) => {
+    expect(minimumClaudeCliVersionForModel(model)).toBe("2.1.354");
+    expect(claudeLocalReasoningEffortsForModel(model)).toEqual(["low", "medium", "high", "xhigh", "max"]);
+  });
+
+  it("lists Opus 5.6 and Sonnet 5.6 ahead of the 5.5 releases they replace", () => {
+    const ids = models.map((model) => model.id);
+    expect(ids.indexOf("claude-opus-5-6")).toBeLessThan(ids.indexOf("claude-opus-5-5"));
+    expect(ids.indexOf("claude-sonnet-5-6")).toBeLessThan(ids.indexOf("claude-sonnet-5-5"));
+    expect(ids).toEqual(expect.arrayContaining(["claude-opus-5-5", "claude-sonnet-5-5", "claude-sonnet-5-5[1m]"]));
+  });
+
   it("lists Fable 5.2 first and keeps Fable 5.1 selectable", () => {
     const ids = models.map((model) => model.id);
     expect(ids[0]).toBe("claude-fable-5-2");

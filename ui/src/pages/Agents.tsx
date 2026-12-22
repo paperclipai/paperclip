@@ -1,3 +1,4 @@
+import { bindOrgLayout } from "@/lib/layout-flag";
 import { uiStyle } from "@/lib/ui-refresh";
 import { PrimaryAgentIndicator } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { AgentBulkRoster } from "@/components/agents/AgentBulkRoster";
@@ -419,7 +420,7 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
   );
 
   return (
-    <div className={cn(
+    <div ref={effectiveView === "org" ? bindOrgLayout : undefined} className={cn(
       "agents-surface flex flex-col gap-4 @container",
       effectiveView === "org" && "agents-org-surface h-full min-h-0",
     )}>

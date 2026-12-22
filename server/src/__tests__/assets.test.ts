@@ -103,7 +103,11 @@ async function createApp(storage: ReturnType<typeof createStorageService>) {
     };
     next();
   });
-  app.use("/api", assetRoutes({ select: () => ({ from: () => ({ leftJoin: () => ({ where: async () => [] }), where: async () => [] }) }) } as any, storage));
+  const emptyQueryChain: Record<string, unknown> = {
+    where: async () => [],
+  };
+  emptyQueryChain.leftJoin = () => emptyQueryChain;
+  app.use("/api", assetRoutes({ select: () => ({ from: () => emptyQueryChain }) } as any, storage));
   return app;
 }
 

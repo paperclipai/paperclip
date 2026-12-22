@@ -26,6 +26,8 @@ export function registerRecordHistoryRoutes(params: {
   respondDomainError: (res: Response, err: unknown) => boolean;
 }): void {
   const { router, db, service, logMutation, respondDomainError } = params;
+  const resolveRecordActor = (req: Request, companyId: string) =>
+    resolveRecordServiceActor(db, req, companyId, { allowLowTrustRecordBoundary: true });
 
   router.get(
     "/companies/:companyId/records/:recordId/document/revisions",
@@ -34,7 +36,7 @@ export function registerRecordHistoryRoutes(params: {
       const recordId = req.params.recordId as string;
       assertCompanyAccess(req, companyId);
       const query = listRecordDocumentRevisionsQuerySchema.parse(req.query);
-      const actor = await resolveRecordServiceActor(db, req, companyId);
+      const actor = await resolveRecordActor(req, companyId);
       res.json(
         await service.listRecordDocumentRevisions(companyId, recordId, query, actor),
       );
@@ -48,7 +50,7 @@ export function registerRecordHistoryRoutes(params: {
       const recordId = req.params.recordId as string;
       const revisionId = req.params.revisionId as string;
       assertCompanyAccess(req, companyId);
-      const actor = await resolveRecordServiceActor(db, req, companyId);
+      const actor = await resolveRecordActor(req, companyId);
       res.json(
         await service.getRecordDocumentRevision(companyId, recordId, revisionId, actor),
       );
@@ -63,7 +65,7 @@ export function registerRecordHistoryRoutes(params: {
       const revisionId = req.params.revisionId as string;
       assertCompanyAccess(req, companyId);
       const body = restoreRecordDocumentRevisionSchema.parse(req.body ?? {});
-      const actor = await resolveRecordServiceActor(db, req, companyId);
+      const actor = await resolveRecordActor(req, companyId);
       try {
         const result = await service.restoreRecordDocumentRevision(
           companyId,
@@ -101,7 +103,7 @@ export function registerRecordHistoryRoutes(params: {
     const recordId = req.params.recordId as string;
     assertCompanyAccess(req, companyId);
     const query = listRecordHistoryQuerySchema.parse(req.query);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     res.json(await service.listRecordHistory(companyId, recordId, query, actor));
   });
 }

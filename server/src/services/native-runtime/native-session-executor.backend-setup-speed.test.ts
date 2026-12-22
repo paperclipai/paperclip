@@ -569,4 +569,217 @@ describe("backend setup speed optimizations", () => {
       env.restore();
     }
   });
+
+  it("overlaps remote Codex runner_binary discovery concurrently with runner_env", async () => {
+    const env = await withTempStateAndWorkspace();
+    try {
+      vi.spyOn(nativeControllerRecoveryModule, "resolveNativeControllerRecovery").mockResolvedValue({
+        kind: "no_prior_execution",
+      } as never);
+      vi.spyOn(assignedMcpToolsModule, "createAssignedMcpTools").mockResolvedValue({
+        definitions: () => [],
+        has: () => false,
+        execute: async () => ({ result: null }),
+        close: async () => undefined,
+      } as never);
+
+      let arrived = 0;
+      let releaseBarrier!: () => void;
+      const overlapBarrier = new Promise<void>((resolve) => {
+        releaseBarrier = resolve;
+      });
+      const markArrival = async () => {
+        arrived += 1;
+        if (arrived === 2) releaseBarrier();
+        await Promise.race([
+          overlapBarrier,
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error("expected runner_binary and runner_env to overlap concurrently")), 1_000),
+          ),
+        ]);
+      };
+
+      const remoteElfBinary = join(env.workspace, "paperclip-runnerd-linux-x64");
+      const elfHeader = Buffer.alloc(64);
+      elfHeader.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0], 0);
+      elfHeader.writeUInt16LE(2, 16);
+      elfHeader.writeUInt16LE(0x3e, 18);
+      await writeFile(remoteElfBinary, elfHeader);
+      await chmod(remoteElfBinary, 0o755);
+
+      const remoteRunner = {
+        execute: vi.fn(async () => {
+          await markArrival();
+          return { exitCode: 0, stdout: "Linux\nx86_64\n", stderr: "", timedOut: false };
+        }),
+      };
+
+      const backend = await createRunnerdBackend({
+        db: makeFakeDb(),
+        execution: makeExecution(env.workspace, "run-runner-bin-overlap"),
+        runnerInstanceId: "runner-bin-overlap",
+        runnerRemoteBinaryPath: remoteElfBinary,
+        preResolvedWakeComments: { value: null },
+        runnerEnvironment: { OPENAI_API_KEY: "sk-test-not-a-real-key" },
+        prepareRunnerEnvironment: async () => {
+          await markArrival();
+          return { OPENAI_API_KEY: "sk-test-not-a-real-key" };
+        },
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          environmentId: "env-codex-bin",
+          leaseId: "lease-codex-bin",
+          remoteCwd: "/workspace/repo",
+          runner: remoteRunner,
+          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "sandbox-codex-bin" },
+        } as never,
+      });
+
+      expect(backend).toBeDefined();
+      expect(arrived).toBe(2);
+      expect(remoteRunner.execute).toHaveBeenCalledTimes(1);
+    } finally {
+      env.restore();
+    }
+  });
+
+  it("drains in-flight remote Codex runner_binary before rejecting when runner_env fails", async () => {
+    const env = await withTempStateAndWorkspace();
+    try {
+      vi.spyOn(nativeControllerRecoveryModule, "resolveNativeControllerRecovery").mockResolvedValue({
+        kind: "no_prior_execution",
+      } as never);
+      vi.spyOn(assignedMcpToolsModule, "createAssignedMcpTools").mockResolvedValue({
+        definitions: () => [],
+        has: () => false,
+        execute: async () => ({ result: null }),
+        close: async () => undefined,
+      } as never);
+
+      let probeEntered!: () => void;
+      let releaseProbe!: () => void;
+      const probeStarted = new Promise<void>((resolve) => { probeEntered = resolve; });
+      const probeGate = new Promise<void>((resolve) => { releaseProbe = resolve; });
+      let probeSettled = false;
+
+      const remoteRunner = {
+        execute: vi.fn(async () => {
+          probeEntered();
+          await probeGate;
+          probeSettled = true;
+          return { exitCode: 0, stdout: "Linux\nx86_64\n", stderr: "", timedOut: false };
+        }),
+      };
+
+      let backendRejected = false;
+      const backendPromise = createRunnerdBackend({
+        db: makeFakeDb(),
+        execution: makeExecution(env.workspace, "run-runner-bin-drain"),
+        runnerInstanceId: "runner-bin-drain",
+        preResolvedWakeComments: { value: null },
+        runnerEnvironment: { OPENAI_API_KEY: "sk-test-not-a-real-key" },
+        prepareRunnerEnvironment: async () => {
+          await probeStarted;
+          throw new Error("runner_env_boom");
+        },
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          environmentId: "env-codex-bin-drain",
+          leaseId: "lease-codex-bin-drain",
+          remoteCwd: "/workspace/repo",
+          runner: remoteRunner,
+          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "sandbox-codex-bin-drain" },
+        } as never,
+      }).catch((error) => {
+        backendRejected = true;
+        throw error;
+      });
+
+      await probeStarted;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(backendRejected).toBe(false);
+      expect(probeSettled).toBe(false);
+
+      releaseProbe();
+      await expect(backendPromise).rejects.toThrow("runner_env_boom");
+      expect(probeSettled).toBe(true);
+    } finally {
+      env.restore();
+    }
+  });
+
+  it("overlaps plugin_task_credentials with plugin_task_describe inside preparePluginTaskOwner", async () => {
+    const env = await withTempStateAndWorkspace();
+    try {
+      vi.spyOn(nativeControllerRecoveryModule, "resolveNativeControllerRecovery").mockResolvedValue({
+        kind: "no_prior_execution",
+      } as never);
+      vi.spyOn(assignedMcpToolsModule, "createAssignedMcpTools").mockResolvedValue({
+        definitions: () => [],
+        has: () => false,
+        execute: async () => ({ result: null }),
+        close: async () => undefined,
+      } as never);
+
+      let credentialsEntered!: () => void;
+      let releaseDescribe!: () => void;
+      const credentialsStarted = new Promise<void>((resolve) => { credentialsEntered = resolve; });
+      const describeGate = new Promise<void>((resolve) => { releaseDescribe = resolve; });
+      let credentialsOverlappedDescribe = false;
+
+      const runnerTask = vi.fn(async (op: { kind?: string }) => {
+        if (op.kind === "describe") {
+          await credentialsStarted;
+          credentialsOverlappedDescribe = true;
+          releaseDescribe();
+          await describeGate;
+          return {
+            kind: "description",
+            taskId: "task-overlap-creds",
+            runner: { version: "0.4.0", digest: `sha256:${"a".repeat(64)}` },
+            launchPreparationVersion: 1,
+            projectAuthCheckVersion: 1,
+            warmTaskVersion: 1,
+            configuredEnvironmentVersion: 1,
+          };
+        }
+        throw new Error(`Unexpected op: ${String(op.kind)}`);
+      });
+
+      await createRunnerdBackend({
+        db: makeFakeDb(),
+        execution: makeExecution(env.workspace, "10000000-0000-4000-8000-000000000013"),
+        runnerInstanceId: "runner-overlap-creds",
+        runnerIngressAuthorized: true,
+        managedAiAccountIdentity: "acct-overlap-creds",
+        preResolvedWakeComments: { value: null },
+        runnerEnvironment: { OPENAI_API_KEY: "sk-test-not-a-real-key" },
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          providerKey: "plugin:paperclip-cloud.plugin-agent-computer:tasks",
+          environmentId: "env-overlap-creds",
+          leaseId: "lease-overlap-creds",
+          remoteCwd: ".",
+          runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 },
+          reusableLeaseConfigured: true,
+          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "task-overlap-creds" },
+          runnerTask,
+        } as never,
+        timeController: async (phase, fn) => {
+          if (phase === "plugin_task_credentials") {
+            credentialsEntered();
+          }
+          return await fn();
+        },
+      });
+
+      expect(credentialsOverlappedDescribe).toBe(true);
+      expect(runnerTask).toHaveBeenCalledTimes(1);
+    } finally {
+      env.restore();
+    }
+  });
 });

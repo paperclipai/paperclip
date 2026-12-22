@@ -1,4 +1,5 @@
 import { toolInputVariantError } from "../contracts/tool-input-variants.js";
+import { withInteractiveDecisionViewRequestHumanInput } from "../protocol-actions/request-human-input.js";
 import { Ajv2020, type ValidateFunction } from "ajv/dist/2020.js";
 import { FinishTaskInputError, normalizeFinishTaskPayload } from "../protocol-actions/finish-task-payload.js";
 import type {
@@ -72,13 +73,19 @@ export class CapabilitySemanticDispatcher {
     readonly options: CapabilitySemanticDispatcherOptions = {},
   ) {
     const ajv = new Ajv2020({ allErrors: true, strict: false });
+    const enableDecisionViews = options.scenario?.enableInteractiveDecisionViews === true;
     for (const descriptor of CAPABILITY_SEMANTIC_TOOL_CATALOG) {
-      this.#validators.set(descriptor.operationId, ajv.compile(descriptor.inputSchema));
+      const effectiveDescriptor =
+        descriptor.operationId === "request_human_input"
+          ? withInteractiveDecisionViewRequestHumanInput(descriptor, enableDecisionViews)
+          : descriptor;
+      this.#validators.set(descriptor.operationId, ajv.compile(effectiveDescriptor.inputSchema));
     }
   }
 
   listTools(runId: string): readonly CapabilitySemanticToolDefinition[] {
     const policyContext = this.#policyContext(runId);
+    const enableDecisionViews = policyContext.scenario.enableInteractiveDecisionViews === true;
     const definitions: CapabilitySemanticToolDefinition[] = [];
     for (const descriptor of CAPABILITY_SEMANTIC_TOOL_CATALOG) {
       const decision = decideCapabilitySemanticAuthorization(
@@ -87,7 +94,13 @@ export class CapabilitySemanticDispatcher {
         "exposure",
       );
       this.#record(policyContext, decision, null, null, null);
-      if (decision.allowed) definitions.push(toDefinition(descriptor));
+      if (decision.allowed) {
+        const effectiveDescriptor =
+          descriptor.operationId === "request_human_input"
+            ? withInteractiveDecisionViewRequestHumanInput(descriptor, enableDecisionViews)
+            : descriptor;
+        definitions.push(toDefinition(effectiveDescriptor));
+      }
     }
     return deepFreeze(definitions);
   }

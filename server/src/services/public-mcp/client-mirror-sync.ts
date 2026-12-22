@@ -8,7 +8,11 @@ import { installMcpDeviceCutover } from "./device-cutover.js";
 import { prepareMcpClientMirrorPolicy } from "./client-mirror-mutations.js";
 import { inArray, and, eq, gt, lte, sql } from "drizzle-orm";
 import { mcpOauthClients as clients,mcpOauthDeviceRequests as devices, mcpOauthClientMirrorState as state, mcpOauthClientChanges as changes, type Db } from "@paperclipai/db";
-import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv, PaperclipCloudConnectorError } from "../paperclip-cloud-connector.js";
+import {
+  cloudStackAuthConfigFromEnv,
+  CloudStackJwsError,
+  createCloudStackJwsClient,
+} from "../cloud-stack-jws.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -29,20 +33,22 @@ const MAX_UNSUPPORTED_RETRY_MS = 900_000;
 
 function isUnsupportedBrokerEndpointError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
-  if (typeof PaperclipCloudConnectorError === "function" && error instanceof PaperclipCloudConnectorError) {
+  if (typeof CloudStackJwsError === "function" && error instanceof CloudStackJwsError) {
     return error.status === 404 || error.status === 501;
   }
   const candidate = error as { name?: unknown; status?: unknown };
-  return candidate.name === "PaperclipCloudConnectorError" && (candidate.status === 404 || candidate.status === 501);
+  return (candidate.name === "CloudStackJwsError" || candidate.name === "PaperclipCloudConnectorError")
+    && (candidate.status === 404 || candidate.status === 501);
 }
 
 function connectorRetryAt(error: unknown): number | undefined {
   if (!error || typeof error !== "object") return undefined;
-  if (typeof PaperclipCloudConnectorError === "function" && error instanceof PaperclipCloudConnectorError) {
+  if (typeof CloudStackJwsError === "function" && error instanceof CloudStackJwsError) {
     return error.retryAt;
   }
   const candidate = error as { name?: unknown; retryAt?: unknown };
-  return candidate.name === "PaperclipCloudConnectorError" && typeof candidate.retryAt === "number"
+  return (candidate.name === "CloudStackJwsError" || candidate.name === "PaperclipCloudConnectorError")
+    && typeof candidate.retryAt === "number"
     ? candidate.retryAt
     : undefined;
 }
@@ -62,10 +68,10 @@ function nextClientMirrorRetryAt(consecutiveFailures: number, error: unknown, no
 
 export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>,"register">,
   originSource: LiveOrigin<string | undefined>, input: {authorizationOrigin?:string;instanceId?:string;publish?:(request:McpClientMirrorRequest)=>Promise<unknown>} = {}) {
-  const config = paperclipCloudConnectorConfigFromEnv();
-  const connector = config ? createPaperclipCloudConnector({config}) : undefined;
+  const config = cloudStackAuthConfigFromEnv();
+  const stackClient = config ? createCloudStackJwsClient({ config }) : undefined;
   const instanceId = input.instanceId ?? config?.instanceId;
-  const publish = input.publish ?? (connector ? (request:McpClientMirrorRequest) => connector.syncMcpClientMirror(JSON.stringify(request)) : undefined);
+  const publish = input.publish ?? (stackClient ? (request: McpClientMirrorRequest) => stackClient.syncMcpClientMirror(JSON.stringify(request)) : undefined);
   let pending = true,refreshPublished=true,fullRecovery=false,reserveFullRevision=false;
   let consecutiveFailures=0,retryAt:number|null=null;
   let boundStackId=getCloudRuntimeIdentity()?.stackId;
@@ -89,7 +95,7 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
         const feature = await instanceSettingsService(db).getExperimentalReadOnly();
         const dotProfile = feature.enableOpenAiDot ? "hosted-dot-v1" as const : undefined;
         const assertCurrentAuthority=()=>{
-          const identity=getCloudRuntimeIdentity(),currentConfig=paperclipCloudConnectorConfigFromEnv();
+          const identity=getCloudRuntimeIdentity(),currentConfig=cloudStackAuthConfigFromEnv();
           if(!identity||identity.stackId!==managedIdentity.stackId||boundStackId!==undefined&&identity.stackId!==boundStackId
             ||identity.canonicalOrigin!==origin||config&&(!currentConfig||currentConfig.instanceId!==instanceId
               ||currentConfig.baseUrl!==config.baseUrl||currentConfig.environment!==config.environment

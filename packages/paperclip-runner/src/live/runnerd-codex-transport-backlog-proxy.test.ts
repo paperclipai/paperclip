@@ -774,9 +774,15 @@ it.each([
       expect(completionCalls).toBe(2);
       expect(events.filter(event => event.eventType === "run.result.proposed")).toHaveLength(1);
       const performance = events.filter(event => event.eventType === "harness.diagnostic" && event.payload.code === "provider_performance_spans");
-      expect(performance).toHaveLength(supportsReasoning ? 1 : 0);
+      expect(performance).toHaveLength(supportsReasoning ? 2 : 1);
+      expect((performance[0].payload.spans as Array<{ name: string }>).map(span => span.name)).toEqual([
+        "opencode.prepare_state",
+        "opencode.prepare_runtime",
+        "opencode.spawn_and_health",
+        "opencode.mcp_and_session",
+      ]);
       if (supportsReasoning) {
-        expect(performance[0].payload.spans).toEqual([{
+        expect(performance[1].payload.spans).toEqual([{
           name: "provider.model.stream", startedAtMs: expect.any(Number), endedAtMs: expect.any(Number), outcome: "ok",
         }]);
         expect(JSON.stringify(performance)).not.toContain("private-performance-sentinel");

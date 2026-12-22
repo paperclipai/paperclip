@@ -21,8 +21,9 @@ describe("server database client options", () => {
   it("partitions PAPERCLIP_CONTAINER_DB_POOL_MAX strictly across primary, nested dedicated, private, and listener pools", () => {
     const { privatePools, listeners } = databaseConnectionBudget();
     const fixedReserve = privatePools + listeners;
+    const minimumProcessBudget = fixedReserve + 3;
 
-    for (const containerCap of [70, 80, 100]) {
+    for (const containerCap of [5 * minimumProcessBudget, 5 * minimumProcessBudget + 10, 5 * minimumProcessBudget + 25]) {
       // Split 1 web + 4 workers: aggregate worst-case connections across all 5 processes <= containerCap
       const web = serverDatabaseClientOptions({
         PAPERCLIP_PROCESS_ROLE: "web",
@@ -45,8 +46,8 @@ describe("server database client options", () => {
       expect(webWorstCase + 4 * workerWorstCase).toBeLessThanOrEqual(containerCap);
     }
 
-    // Single-process all-in-one with container cap (including 24): primary + 2*dedicated + privatePools + listeners <= cap
-    for (const containerCap of [14, 24, 48]) {
+    // Single-process all-in-one with container cap (including minimum budget and 24): primary + 2*dedicated + privatePools + listeners <= cap
+    for (const containerCap of [minimumProcessBudget, 24, 48]) {
       const all = serverDatabaseClientOptions({
         PAPERCLIP_PROCESS_ROLE: "all",
         PAPERCLIP_CONTAINER_DB_POOL_MAX: String(containerCap),
@@ -58,10 +59,12 @@ describe("server database client options", () => {
   });
 
   it("rejects a PAPERCLIP_CONTAINER_DB_POOL_MAX cap too small for a process's required pools", () => {
+    const { privatePools, listeners } = databaseConnectionBudget();
+    const belowMinimum = privatePools + listeners + 2;
     expect(() =>
       serverDatabaseClientOptions({
         PAPERCLIP_PROCESS_ROLE: "all",
-        PAPERCLIP_CONTAINER_DB_POOL_MAX: "13",
+        PAPERCLIP_CONTAINER_DB_POOL_MAX: String(belowMinimum),
       }),
     ).toThrow(/PAPERCLIP_CONTAINER_DB_POOL_MAX/);
 

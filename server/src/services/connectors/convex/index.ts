@@ -1,4 +1,5 @@
 import {
+  CONVEX_HOST_SUFFIX,
   CONVEX_METHOD,
   CONVEX_TOOLS,
   convexOperations,
@@ -159,7 +160,19 @@ export function convexClient(
   }
 
   async function probe() {
-    const value = await runFunction("/api/query", "_system/frontend/deploymentState:deploymentState", {}, true);
+    let value: unknown;
+    try {
+      value = await runFunction("/api/query", "_system/frontend/deploymentState:deploymentState", {}, true);
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 404) {
+        throw new HttpError(
+          404,
+          `Convex has no deployment named "${deploymentHost.slice(0, -CONVEX_HOST_SUFFIX.length)}". Check the deployment name, then reconnect.`,
+          { code: "convex_deployment_not_found", upstreamCredentialRejected: true },
+        );
+      }
+      throw error;
+    }
     const state = requireRecord(value);
     return sanitize({ deployment: deploymentHost, state: state.state ?? "unknown" });
   }

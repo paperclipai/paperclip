@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTarballFromDirectory } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { stageRemoteLaunchAssets } from "./remote-launch-assets.js";
+import { writeSkillPackageArchive } from "../skill-package-files.js";
+import { deliverSkillPackages, type AuthorizedSkillPackage } from "./remote-skill-delivery.js";
 import { prepareIsolatedCodexHome, releaseMaterializedNativeRuntimeSkills, resolveRunnerdCodexSkillInputs } from "../../vendor/paperclip-runner/testing.js";
 
 function deferred() {
@@ -104,9 +106,9 @@ async function filesystemFixture() {
     await createTarballFromDirectory({ localDir: sourcePath, archivePath });
     execFileSync("sh", ["-c", 'umask 022; mkdir -p "$1" && tar -xf "$2" -C "$1"', "native-directory-transfer", targetPath, archivePath]);
   });
-  f.input.runner.execute = async ({ command, args }) => {
+  f.input.runner.execute = async ({ command, args, stdin }) => {
     try {
-      const stdout = execFileSync(command, args, { encoding: "utf8", stdio: "pipe" });
+      const stdout = execFileSync(command, args, { encoding: "utf8", stdio: "pipe", input: stdin });
       return { exitCode: 0, signal: null, pid: null, startedAt: null, timedOut: false, stdout: stdout.toString(), stderr: "" };
     } catch {
       return { exitCode: 1, signal: null, pid: null, startedAt: null, timedOut: false, stdout: "", stderr: "fixture command rejected" };
@@ -114,6 +116,188 @@ async function filesystemFixture() {
   };
   return { ...f, source, remote };
 }
+
+it("restores deferred local projection when the remote Runner lacks package support", async () => {
+  const { root, input, remote } = await filesystemFixture();
+  await releaseMaterializedNativeRuntimeSkills(join(root, "codex-home", "skills"));
+  input.runtimeContext!.deferredSkills = true;
+  await stageRemoteLaunchAssets(input);
+  expect(readFileSync(join(remote, "skills", "test", "SKILL.md"), "utf8")).toContain("Use a native confirmation.");
+});
+
+// The general server shards do not build Rust. Exercise the real transport
+// when a Runner has been built or selected explicitly for this checkout.
+const binary = process.env.PAPERCLIP_RUNNER_BINARY ?? join(import.meta.dirname,
+  "../../../../packages/paperclip-runner/runner/target/release/paperclip-runnerd");
+it.runIf(process.platform !== "win32" && existsSync(binary))("installs only missing archives through Runner and exposes only assigned skills to Codex", async () => {
+  const { input, root, remote } = await filesystemFixture();
+  expect(JSON.parse(execFileSync(binary, ["--build-metadata"], { encoding: "utf8" }))).toMatchObject({ runtimeSkillPackagesVersion: 1 });
+  const context = input.runtimeContext!;
+  context.filesystemRoot = dirname(remote);
+  writeFileSync(join(root, "runtime-context.json"), "{}");
+  const packages = new Map<number, AuthorizedSkillPackage>();
+  context.skillDelivery = { binary, workspace: root, packages };
+  const installs: string[] = [];
+  const markdown = "---\nname: original\n---\nRun scripts/tool";
+  const assign = async (index: number, versionId: string) => {
+    const digest = createHash("sha256").update(versionId).digest("hex");
+    const archive = join(root, digest + ".tar.gz");
+    if (!existsSync(archive)) await writeSkillPackageArchive(archive, [
+      { path: "SKILL.md", kind: "skill", content: markdown },
+      { path: "scripts/tool", kind: "script", content: "#!/bin/sh", executable: true },
+      { path: "references/guide", kind: "reference", content: versionId },
+    ]);
+    const raw = readFileSync(archive);
+    const bundle = { ...context.source.skills[0]!.bundle, digest, fileCount: 3,
+      totalBytes: Buffer.byteLength(markdown + "#!/bin/sh" + versionId), rootPath: join(root, "no-local-tree") };
+    const runtimeName = "assigned-" + index;
+    context.source.skills[index] = { key: runtimeName, runtimeName, versionId, bundle };
+    const target = join(context.filesystemRoot, "context/skills", index + "-" + digest.slice(0, 12));
+    context.target.skills[index] = { key: runtimeName, runtimeName, versionId, bundle: { ...bundle, rootPath: target } };
+    packages.set(index, { reference: { index, versionId, digest, fileCount: bundle.fileCount, totalBytes: bundle.totalBytes,
+      archiveSha256: createHash("sha256").update(raw).digest("hex"), archiveBytes: raw.length },
+      stage: async consume => { installs.push(versionId); await consume(archive); } });
+    return target;
+  };
+  const first = await assign(0, "v1");
+  await assign(1, "v1");
+  await stageRemoteLaunchAssets(input);
+  expect(installs).toEqual(["v1"]);
+  const discovery = join(remote, "skills", "assigned-0");
+  const entry = join(discovery, "SKILL.md");
+
+  expect(readFileSync(entry, "utf8")).toContain("name: assigned-0");
+  expect(readFileSync(join(first, "SKILL.md"), "utf8")).toBe(markdown);
+  expect(statSync(join(discovery, "scripts/tool")).mode & 0o777).toBe(0o555);
+  for (const target of [first, discovery]) {
+    const script = join(target, "scripts/tool");
+    chmodSync(script, 0o755);
+    writeFileSync(script, "modified!");
+    chmodSync(script, 0o555);
+  }
+  await stageRemoteLaunchAssets(input);
+  expect(installs).toEqual(["v1"]);
+  for (const target of [first, discovery]) expect(readFileSync(join(target, "scripts/tool"), "utf8")).toBe("#!/bin/sh");
+  const second = await assign(1, "v2");
+  await stageRemoteLaunchAssets(input);
+  expect(installs).toEqual(["v1", "v2"]);
+  expect(readFileSync(join(first, "references/guide"), "utf8")).toBe("v1");
+  expect(readFileSync(join(second, "references/guide"), "utf8")).toBe("v2");
+  context.source.skills.pop(); context.target.skills.pop(); packages.delete(1);
+  await stageRemoteLaunchAssets(input);
+  expect(readdirSync(join(remote, "skills"))).toEqual(["assigned-0"]);
+  await releaseMaterializedNativeRuntimeSkills(join(context.filesystemRoot, "context/skills"));
+  await stageRemoteLaunchAssets(input);
+  expect(installs).toEqual(["v1", "v2", "v1"]);
+  expect(input.stageDirectory).toHaveBeenCalledTimes(5); // instructions only
+});
+
+it("refuses out-of-scope requests and cleans up an interrupted archive transfer", async () => {
+  const { input } = fixture();
+  const stage = vi.fn(async (consume: (path: string) => Promise<void>) => consume("authorized"));
+  const delivery = { workspace: "/session", binary: "runner", packages: new Map([[1, {
+    reference: { index: 1, versionId: "v", digest: "d", fileCount: 1, totalBytes: 1, archiveSha256: "a", archiveBytes: 1 },
+    stage,
+  }]]) };
+  const calls: Array<{ discard?: string[] }> = [];
+  let missing = [0];
+  input.runner.execute = async ({ stdin }) => {
+    calls.push(JSON.parse(stdin!));
+    return { exitCode: 0, timedOut: false, signal: null, pid: null, startedAt: null, stdout: JSON.stringify({ missing }), stderr: "" };
+  };
+  const send = () => deliverSkillPackages(delivery, "/session/filesystem", input.runner, input.stageFile,
+    async jobs => { for (const job of jobs) await job(); });
+  await expect(send()).rejects.toThrow("invalid_response");
+  expect(stage).not.toHaveBeenCalled();
+  missing = [1];
+  input.stageFile = async () => { throw new Error("interrupted"); };
+  await expect(send()).rejects.toThrow("interrupted");
+  expect(calls.at(-1)?.discard).toHaveLength(1);
+});
+
+it("falls back to an authorized directory only when archive acquisition fails", async () => {
+  const { input, root, remote } = await filesystemFixture();
+  vi.stubEnv("PAPERCLIP_HOME", root);
+  try {
+    const context = input.runtimeContext!;
+    context.filesystemRoot = dirname(remote);
+    writeFileSync(join(root, "runtime-context.json"), "{}");
+    const { materializeAsset } = await import("./runtime-context.js");
+    const bundle = await materializeAsset([{ path: "SKILL.md", content: Buffer.from("Approved"), mode: 0o444 }], "skill");
+    const slot = join(context.filesystemRoot, "context/skills", "0-" + bundle.digest.slice(0, 12));
+    context.source.skills[0]!.bundle = bundle;
+    context.target.skills[0]!.bundle = { ...bundle, rootPath: slot };
+    mkdirSync(join(slot, "stale"), { recursive: true });
+    writeFileSync(join(slot, "stale/SKILL.md"), "Unassigned");
+    const recover = vi.fn(async () => {});
+    const packages = new Map<number, AuthorizedSkillPackage>([[0, {
+      reference: { index: 0, versionId: "v", digest: bundle.digest, fileCount: 1, totalBytes: 8, archiveSha256: "a", archiveBytes: 1 },
+      stage: async () => { throw new Error("missing archive"); }, recover,
+    }]]);
+    // A second slot is installed by Runner from its retained archive.
+    const digest = "a".repeat(64);
+    const archiveSlot = join(context.filesystemRoot, "context/skills", "1-" + digest.slice(0, 12));
+    const archive = { ...context.source.skills[0]!, key: "archive", runtimeName: "archive", bundle: { ...bundle, digest, rootPath: archiveSlot } };
+    context.source.skills.push(archive);
+    context.target.skills.push(archive);
+    mkdirSync(archiveSlot);
+    writeFileSync(join(archiveSlot, "SKILL.md"), "Archived", { mode: 0o444 });
+    const fallback = packages.get(0)!;
+    packages.set(1, { reference: { ...fallback.reference, index: 1, digest }, stage: async () => { throw new Error("unexpected transfer"); } });
+    const execute = input.runner.execute;
+    input.runner.execute = async request => request.command === "runner"
+      ? { exitCode: 0, timedOut: false, signal: null, pid: null, startedAt: null, stdout: '{"missing":[0]}', stderr: "" }
+      : execute(request);
+    context.skillDelivery = { binary: "runner", workspace: root, packages };
+    await stageRemoteLaunchAssets(input);
+    expect(recover).toHaveBeenCalledOnce();
+    expect(input.stageDirectory).toHaveBeenCalledWith(expect.objectContaining({ sourcePath: bundle.rootPath }));
+    expect(readFileSync(join(remote, "skills/archive/SKILL.md"), "utf8")).toContain("Archived");
+    expect(readdirSync(join(remote, "skills/test"))).toEqual(["SKILL.md"]);
+    expect(readFileSync(join(remote, "skills/test/SKILL.md"), "utf8")).toContain("Approved");
+    chmodSync(join(slot, "SKILL.md"), 0o600);
+    writeFileSync(join(slot, "SKILL.md"), "Tampered");
+    input.stageDirectory = vi.fn(async () => {});
+    packages.set(0, fallback);
+    await expect(stageRemoteLaunchAssets(input)).rejects.toThrow("runner_skill_assignment_failed");
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it("settles concurrent missing archives before cleanup and never uploads a hit or duplicate", async () => {
+  const { input } = fixture({ concurrent: true });
+  const packages = new Map<number, AuthorizedSkillPackage>();
+  const started = deferred(), release = deferred();
+  const stages: string[] = [];
+  const requests: Array<{ discard?: string[] }> = [];
+  input.persistenceDirectories = [];
+  input.runner.syncIn = vi.fn();
+  input.runner.execute = async ({ stdin }) => {
+    requests.push(JSON.parse(stdin!));
+    return { exitCode: 0, timedOut: false, signal: null, pid: null, startedAt: null,
+      stdout: JSON.stringify({ missing: requests.length === 1 ? [0, 2, 3] : [] }), stderr: "" };
+  };
+  for (const [index, sha] of ["one", "installed", "two", "one"].entries()) {
+    packages.set(index, { reference: { index, versionId: "v" + index, digest: sha, fileCount: 1,
+      totalBytes: 1, archiveSha256: sha, archiveBytes: 1 },
+      stage: async consume => { stages.push(sha); await consume(sha); } });
+  }
+  input.runtimeContext!.skillDelivery = { binary: "runner", workspace: "/session", packages };
+  input.stageFile = async asset => {
+    if (asset.sourcePath === "one") { started.resolve(); await release.promise; return; }
+    throw new Error("interrupted");
+  };
+  const result = expect(stageRemoteLaunchAssets(input)).rejects.toThrow("interrupted");
+  await started.promise;
+  try {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(stages).toEqual(["one", "two"]);
+    expect(requests).toHaveLength(1);
+  } finally {
+    release.resolve();
+    await result;
+  }
+  expect(requests[1]?.discard).toHaveLength(2);
+});
 
 it("transfers only missing or changed skills when a retained Runner proves the full digest", async () => {
   const { input, root } = await filesystemFixture();

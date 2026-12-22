@@ -32,6 +32,11 @@ function requestHumanInput(input: Input): string[] {
     return typeof projectId === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(projectId)
       ? [] : ["project_git_authorization requires payload.projectId, the project's UUID."];
   }
+  if (input.interactionKind === "decision_view") {
+    const html = record(input.payload)?.html;
+    return typeof html === "string" && html.trim().length > 0
+      ? [] : ['interactionKind: "decision_view" requires payload.html (non-empty HTML string).'];
+  }
   if (input.interactionKind !== "questions") return [];
   const payload = record(input.payload);
   if (payload && (has(payload, "questionSet") || has(payload, "questions"))) return [];

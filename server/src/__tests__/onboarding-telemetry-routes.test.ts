@@ -4,10 +4,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/index.js";
 
 const mockTrackCloudPostHogEvent = vi.hoisted(() => vi.fn());
-const mockIsPostHogDirectTelemetryActive = vi.hoisted(() => vi.fn(() => true));
+const mockIsServerTelemetryActive = vi.hoisted(() => vi.fn(() => true));
 
 vi.mock("../telemetry.js", () => ({
-  isPostHogDirectTelemetryActive: mockIsPostHogDirectTelemetryActive,
+  isServerTelemetryActive: mockIsServerTelemetryActive,
   trackCloudPostHogEvent: mockTrackCloudPostHogEvent,
 }));
 
@@ -38,8 +38,9 @@ function createTestApp(
 describe("POST /api/onboarding/telemetry", () => {
   beforeEach(() => {
     mockTrackCloudPostHogEvent.mockReset();
-    mockIsPostHogDirectTelemetryActive.mockReset();
-    mockIsPostHogDirectTelemetryActive.mockReturnValue(true);
+    mockTrackCloudPostHogEvent.mockResolvedValue(true);
+    mockIsServerTelemetryActive.mockReset();
+    mockIsServerTelemetryActive.mockReturnValue(true);
   });
 
   it("forwards validated onboarding events to PostHog with board user and company context", async () => {
@@ -253,7 +254,7 @@ describe("POST /api/onboarding/telemetry", () => {
   });
 
   it("signals X-Paperclip-Telemetry-Delivered: 0 when direct delivery is inactive", async () => {
-    mockIsPostHogDirectTelemetryActive.mockReturnValue(false);
+    mockIsServerTelemetryActive.mockReturnValue(false);
     const app = createTestApp({
       type: "board",
       userId: "paperclip-id:user-1",
@@ -269,6 +270,26 @@ describe("POST /api/onboarding/telemetry", () => {
     expect(res.status).toBe(204);
     expect(res.headers[TELEMETRY_DELIVERED_HEADER.toLowerCase()]).toBe("0");
     expect(mockTrackCloudPostHogEvent).not.toHaveBeenCalled();
+  });
+
+  it("signals X-Paperclip-Telemetry-Delivered: 0 when a plugin is the only server sender and refuses delivery", async () => {
+    mockIsServerTelemetryActive.mockReturnValue(true);
+    mockTrackCloudPostHogEvent.mockResolvedValue(false);
+    const app = createTestApp({
+      type: "board",
+      userId: "paperclip-id:user-1",
+      source: "cloud_tenant",
+      isInstanceAdmin: false,
+      companyIds: [COMPANY_ID],
+    });
+
+    const res = await request(app)
+      .post("/api/onboarding/telemetry")
+      .send({ event: "onboarding_opened", step: "create_agent" });
+
+    expect(res.status).toBe(204);
+    expect(res.headers[TELEMETRY_DELIVERED_HEADER.toLowerCase()]).toBe("0");
+    expect(mockTrackCloudPostHogEvent).toHaveBeenCalledTimes(1);
   });
 
   it("rate limits excessive events per actor", async () => {

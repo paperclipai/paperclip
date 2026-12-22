@@ -427,7 +427,7 @@ describeEmbeddedPostgres("chat channels: slack setup and registration", () => {
       it("keeps configured Cloud drafts managed when the broker profile disappears", async () => {
         const f = await managedFixture();
         f.broker.getSlackManagerAppId.mockResolvedValue(null);
-        expect(f.grants.defaultMethod()).toBe("managed");
+        expect(await f.grants.defaultMethod(f.companyId)).toBe("managed");
         expect(await f.grants.choices(f.companyId, actor)).toEqual({ managedAvailable: false, defaultMethod: "managed", workspaces: [] });
         const next = await f.service.create(f.companyId, { provider: "slack", assignedAgentId: f.assignedAgentId }, actor.userId);
         expect(next.setup.slackSetupMethod).toBe("managed");

@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { catalogFromStories, generateStorybook, renderIndex, renderVerification, scanStories, validateCatalog } from "./storybook-catalog.mjs";
+import { annotation, catalogFromStories, generateStorybook, renderIndex, renderVerification, scanStories, validateCatalog } from "./storybook-catalog.mjs";
 import { featureIndex } from "./feature-map.mjs";
 import { mapFixture } from "./map-test-fixture.mjs";
 
@@ -60,6 +60,47 @@ test("parameter spreads cannot silently overwrite a source annotation", t => {
   assert.throws(() => scanStories(f.root), /must follow parameter spreads/);
   f.write(f.file, "export default { id: 'task', title: 'Work/Tasks/Test', parameters: { ['paperclip']: { capabilities: [] } } }; export const Empty = {};");
   assert.throws(() => scanStories(f.root), /must be a literal property/);
+});
+
+const estree = {
+  literal: value => ({ type: "Literal", value }),
+  property: (key, value, extra = {}) => ({ type: "Property", key: { type: "Identifier", name: key }, value, kind: "init", method: false, shorthand: false, computed: false, ...extra }),
+  object: properties => ({ type: "ObjectExpression", properties }),
+  array: elements => ({ type: "ArrayExpression", elements }),
+};
+function estreeMeta(paperclip, extra = {}) {
+  return { _metaAnnotations: { parameters: estree.object([estree.property("layout", estree.literal("fullscreen")), estree.property("paperclip", paperclip, extra)]) } };
+}
+
+test("ESTree-shaped metadata from Storybook 11 parses like Babel-shaped metadata", () => {
+  const paperclip = estree.object([
+    estree.property("capabilities", estree.array([estree.literal("tasks/create")])),
+    estree.property("status", estree.literal("current")),
+    estree.property("notes", { type: "TSAsExpression", expression: estree.literal("note") }),
+  ]);
+  assert.deepEqual(annotation(estreeMeta(paperclip), "estree"), { capabilities: ["tasks/create"], status: "current", notes: "note" });
+  assert.deepEqual(annotation(estreeMeta(estree.object([estree.property("home", estree.literal(true))])), "estree"), { home: true });
+  assert.deepEqual(annotation(estreeMeta(estree.object([estree.property("home", estree.literal(1))])), "estree"), { home: 1 });
+});
+
+test("ESTree-shaped metadata keeps the literal-only safety checks", () => {
+  const value = estree.object([estree.property("capabilities", estree.array([]))]);
+  for (const extra of [{ computed: true }, { kind: "get" }, { method: true }]) {
+    assert.throws(() => annotation(estreeMeta(value, extra), "estree"), /must be a literal property/);
+  }
+  const notes = node => estreeMeta(estree.object([estree.property("notes", node)]));
+  assert.throws(() => annotation(notes({ type: "Literal", value: /x/, regex: { pattern: "x", flags: "" } }), "estree"), /expressions are not executed/);
+  assert.throws(() => annotation(notes({ type: "Literal", value: 1n, bigint: "1" }), "estree"), /expressions are not executed/);
+  assert.throws(() => annotation(notes(estree.literal(null)), "estree"), /expressions are not executed/);
+  assert.throws(() => annotation(notes({ type: "Identifier", name: "x" }), "estree"), /expressions are not executed/);
+  const nested = props => estreeMeta(estree.object(props));
+  assert.throws(() => annotation(nested([estree.property("notes", estree.literal("a")), estree.property("notes", estree.literal("b"))]), "estree"), /unique literal properties/);
+  assert.throws(() => annotation(nested([estree.property("__proto__", estree.object([]))]), "estree"), /unique literal properties/);
+  assert.throws(() => annotation(nested([estree.property("notes", estree.literal("a"), { computed: true })]), "estree"), /unique literal properties/);
+  assert.throws(() => annotation(nested([estree.property("notes", estree.literal("a"), { kind: "set" })]), "estree"), /unique literal properties/);
+  assert.throws(() => annotation(nested([{ type: "SpreadElement", argument: { type: "Identifier", name: "x" } }]), "estree"), /unique literal properties/);
+  const spreadAfter = { _metaAnnotations: { parameters: estree.object([estree.property("paperclip", value), { type: "SpreadElement", argument: { type: "Identifier", name: "x" } }]) } };
+  assert.throws(() => annotation(spreadAfter, "estree"), /must follow parameter spreads/);
 });
 
 test("foundations preserve home and cross-capability references", t => {

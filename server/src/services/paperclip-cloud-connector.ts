@@ -24,6 +24,7 @@ import {
   googleWorkspaceSubmittedScopesIn,
   type GitHubConnectorProfileId,
   type GoogleWorkspaceConnectorProfileId,
+  type ToolOAuthHandoff,
 } from "@paperclipai/shared";
 import {
   loadPaperclipCloudConnectorIdentity,
@@ -688,6 +689,7 @@ function createPaperclipCloudConnectorInternal(input: {
   }
 
   const connector = {
+    brokerId: "legacy" as string,
     instanceIdentity: () => Object.freeze({ instanceId: config.instanceId, environment: config.environment }),
     async syncMcpClientMirror(serialized: string): Promise<unknown> {
       const response = await call("mcp-client-mirror", {subject:"instance-client-metadata",companyId:"instance-client-metadata"}, {field:"binding",value:serialized});
@@ -1012,7 +1014,29 @@ export function createPaperclipCloudConnector(input: {
   return createPaperclipCloudConnectorInternal(input).connector;
 }
 
-function parseCloudHandoff(value: unknown): { kind: "paperclip_cloud"; session: string } | undefined {
+function validateSameOriginHandoffPath(value: unknown): string | null {
+  if (typeof value !== "string" || value.length === 0 || value.length > 256) return null;
+  if (!value.startsWith("/") || value.startsWith("//")) return null;
+  if (/[\\\u0000-\u001f\u007f\s?#]/.test(value)) return null;
+  try {
+    const resolved = new URL(value, "https://paperclip.invalid");
+    if (
+      resolved.origin !== "https://paperclip.invalid"
+      || resolved.pathname !== value
+      || resolved.username
+      || resolved.password
+      || resolved.search
+      || resolved.hash
+    ) {
+      return null;
+    }
+    return resolved.pathname;
+  } catch {
+    return null;
+  }
+}
+
+function parseCloudHandoff(value: unknown): ToolOAuthHandoff | undefined {
   if (value === undefined) return undefined;
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new PaperclipCloudConnectorError("Paperclip Cloud connector returned an invalid handoff", "CONNECTOR_BAD_RESPONSE");
@@ -1028,11 +1052,33 @@ function parseCloudHandoff(value: unknown): { kind: "paperclip_cloud"; session: 
   ) {
     throw new PaperclipCloudConnectorError("Paperclip Cloud connector returned an invalid handoff", "CONNECTOR_BAD_RESPONSE");
   }
-  return { kind: "paperclip_cloud", session };
+  let handoffPath: string | undefined;
+  if (record.handoffPath !== undefined) {
+    const validated = validateSameOriginHandoffPath(record.handoffPath);
+    if (!validated) {
+      throw new PaperclipCloudConnectorError("Paperclip Cloud connector returned an invalid handoff", "CONNECTOR_BAD_RESPONSE");
+    }
+    handoffPath = validated;
+  }
+  let reauthPath: string | undefined;
+  if (record.reauthPath !== undefined) {
+    const validated = validateSameOriginHandoffPath(record.reauthPath);
+    if (!validated) {
+      throw new PaperclipCloudConnectorError("Paperclip Cloud connector returned an invalid handoff", "CONNECTOR_BAD_RESPONSE");
+    }
+    reauthPath = validated;
+  }
+  return {
+    kind: "paperclip_cloud",
+    session,
+    ...(handoffPath ? { handoffPath } : {}),
+    ...(reauthPath ? { reauthPath } : {}),
+  };
 }
 
 export type PaperclipCloudConnector = Omit<
   ReturnType<typeof createPaperclipCloudConnector>,
+  | "brokerId"
   | "instanceIdentity"
   | "slackFormOperation"
   | "photonReceiverOperation"
@@ -1040,6 +1086,7 @@ export type PaperclipCloudConnector = Omit<
   | "readCapabilities"
   | "mcpOAuthRelay"
 > & {
+  readonly brokerId?: string;
   readCapabilities?: ReturnType<typeof createPaperclipCloudConnector>["readCapabilities"];
   instanceIdentity?: () => Readonly<{ instanceId: string; environment: PaperclipCloudConnectorEnvironment }>;
   photonReceiverOperation?: ReturnType<typeof createPaperclipCloudConnector>["photonReceiverOperation"];
@@ -1059,12 +1106,14 @@ export function appWithPaperclipCloudConnectorAvailability(
   app: AppDefinition,
   profiles: readonly string[],
   cloudHosted: boolean,
+  options?: { brokerManagedProfiles?: boolean },
 ): AppDefinition {
   const enabledProfiles = new Set(profiles);
-  const methods = appDefinitionForDeployment(app, { cloudHosted }).methods.filter((method) =>
+  const allowBrokerProfiles = options?.brokerManagedProfiles === true;
+  const methods = appDefinitionForDeployment(app, { cloudHosted: cloudHosted || allowBrokerProfiles }).methods.filter((method) =>
     !isPaperclipCloudConnectorStrategy(method.oauthStrategy)
     || Boolean(method.connectorProfile && enabledProfiles.has(method.connectorProfile)
-      && paperclipCloudConnectorConsentAllowed(method.connectorProfile))
+      && (allowBrokerProfiles || paperclipCloudConnectorConsentAllowed(method.connectorProfile)))
   );
   return {
     ...app,

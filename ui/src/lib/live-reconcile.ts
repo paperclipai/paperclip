@@ -1,5 +1,7 @@
 import type { Query, QueryClient, QueryKey } from "@tanstack/react-query";
 import { queryKeys } from "./queryKeys";
+import { isFreshOnlyStatusCardQueryKey } from "./status-cards-queries";
+import { isFreshOnlyToolQueryKey } from "./tools-queries";
 
 /**
  * Instance- and person-level reads that no company live event updates.
@@ -37,9 +39,30 @@ export function startsWithQueryKey(key: QueryKey, prefix: QueryKey) {
   );
 }
 
+function isFreshOnlyVisibilityQueryKey(key: QueryKey): boolean {
+  return isFreshOnlyStatusCardQueryKey(key) || isFreshOnlyToolQueryKey(key);
+}
+
 /** Whether a socket reconcile should refresh this query. */
 export function isLiveReconciledQuery(query: Pick<Query, "queryKey">) {
   return !LIVE_EVENT_FREE_QUERY_KEYS.some((prefix) => startsWithQueryKey(query.queryKey, prefix));
+}
+
+function isQueryStaleNow(query: Pick<Query, "isStale"> & Partial<Pick<Query, "isStaleByTime" | "observers">>): boolean {
+  if (query.isStale()) return true;
+  if (typeof query.isStaleByTime !== "function" || !Array.isArray(query.observers)) return false;
+  return query.observers.some((observer) => {
+    const staleTime = observer.options?.staleTime;
+    return typeof staleTime === "number" ? query.isStaleByTime!(staleTime) : false;
+  });
+}
+
+export function isVisibilityReconciledQuery(
+  query: Pick<Query, "queryKey" | "isStale"> & Partial<Pick<Query, "isStaleByTime" | "observers">>,
+) {
+  if (!isLiveReconciledQuery(query)) return false;
+  if (isFreshOnlyVisibilityQueryKey(query.queryKey)) return isQueryStaleNow(query);
+  return true;
 }
 
 /** Gives the event-free reads a longer stale time, so tab focus does not refetch them each time. */

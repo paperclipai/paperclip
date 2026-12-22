@@ -88,6 +88,19 @@ const connections: AiConnectionMetadata[] = [
   })),
 ];
 describe("fast response provider", () => {
+  it("sends You.com fast responses to the Inference Router with bearer authentication", async () => {
+    const request = vi.fn<typeof fetch>(async () => response(chatResponse()));
+    await runFastResponseProvider(input({
+      provider: "openai",
+      method: "api_key",
+      routing: { kind: "youcom-inference", protocol: "chat", auth: "bearer", models: [] },
+    }), { fetch: request });
+    const [url, init] = request.mock.calls[0]!;
+    expect(String(url)).toBe("https://api.you.com/v1/chat/completions");
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer fixture-key");
+    expect(init?.redirect).toBe("error");
+  });
+
   it("rejects copied JSON output while retaining the provider charge", async () => {
     const body = chatResponse();
     body.choices[0].message.content = '{"message":"I’ll check the border."}';

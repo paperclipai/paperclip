@@ -218,7 +218,7 @@ async function connectPaperclipMcp() {
   }
 }
 
-async function callFirstPaperclipTool() {
+async function callFirstPaperclipTool(modelName) {
   if (!mcp?.url) return;
   await mcpRequest("initialize", {
     protocolVersion: "2025-03-26",
@@ -229,13 +229,14 @@ async function callFirstPaperclipTool() {
   mcpEvidence.tools = (listed.result?.tools ?? []).map((entry) => entry.name);
   const tool = listed.result?.tools?.find(
     (entry) =>
+      (!modelName || `paperclip_${entry.name}` === modelName) &&
       !["paperclip_finish", "paperclip_block"].includes(entry.name) &&
       (entry.inputSchema?.required?.length ?? 0) === 0,
   );
   if (tool)
     mcpEvidence.calls.push(
       await mcpRequest("tools/call", {
-        name: `paperclip_${tool.name}`,
+        name: modelName ? tool.name : `paperclip_${tool.name}`,
         arguments: {},
       }),
     );
@@ -671,7 +672,10 @@ const server = createServer(async (request, response) => {
           emit({ type: "session.idle", properties: { sessionID: session.id } });
           return;
         }
-        if (!String(parsedPrompt.message ?? parsedPrompt.task?.prompt ?? "").includes("current-wake-completion-feedback")) await callFirstPaperclipTool();
+        if (!String(parsedPrompt.message ?? parsedPrompt.task?.prompt ?? "").includes("current-wake-completion-feedback")) await callFirstPaperclipTool(
+          String(parsedPrompt.message ?? parsedPrompt.task?.prompt ?? "").includes("Discover assigned tools via model registry.")
+            ? "paperclip_search_assigned_tools" : undefined,
+        );
         if (String(parsedPrompt.message ?? "").includes("managed-github-operation")) {
           const result = await new Promise(resolve => {
             execFile("gh", ["api", "user"], { timeout: 5000 }, (error, stdout, stderr) => {

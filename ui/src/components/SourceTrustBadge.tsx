@@ -12,7 +12,7 @@ export function SourceTrustBadge({
   className,
 }: {
   sourceTrust: SourceTrustMetadata | null | undefined;
-  artifactLabel?: "comment" | "document" | "work product" | "content";
+  artifactLabel?: "comment" | "document" | "work product" | "record" | "content";
   className?: string;
 }) {
   const label = sourceTrustLabel(sourceTrust);

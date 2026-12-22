@@ -1,8 +1,9 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { agentHarnessType } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { ExternalAgentInviteDialog } from "@/components/new-agent/ExternalAgentInviteDialog";
+import { HireFromFoundryDialog } from "@/components/foundry/HireFromFoundryDialog";
 import {
   AgentBasicsDialog,
   isCoreProviderAdapter,
@@ -58,6 +59,11 @@ export function NewAgent() {
   const paramAdapterType = params.get("adapterType");
   const paramRunnerProvider = params.get("runnerProvider");
   const paramName = params.get("name") ?? "";
+  const [hireFoundry, setHireFoundry] = useState(
+    () =>
+      paramAdapterType === "azure_foundry" ||
+      paramRunnerProvider === "azure_foundry",
+  );
 
   const existingQuery = useQuery({
     queryKey: queryKeys.agents.detail(targetAgentId ?? "new"),
@@ -136,6 +142,18 @@ export function NewAgent() {
             ? "adapter"
             : "name";
 
+  if (hireFoundry) {
+    return (
+      <HireFromFoundryDialog
+        open
+        companyId={selectedCompanyId}
+        onClose={() => navigate("/agents/all")}
+        onBack={() => setHireFoundry(false)}
+        onHired={(agent) => navigate(`${agentUrl(agent)}/runtime`, { replace: true })}
+      />
+    );
+  }
+
   return (
     <AgentBasicsDialog
       key={`${selectedCompanyId}:${setupAgentId ?? "new"}`}
@@ -144,6 +162,7 @@ export function NewAgent() {
       initialName={initialName}
       initialAdapter={initialAdapter}
       initialStep={initialStep}
+      onHireFoundry={() => setHireFoundry(true)}
       onClose={() => navigate("/agents/all")}
       onComplete={(agent) => navigate(`${agentUrl(agent)}/runtime`, { replace: true })}
     />

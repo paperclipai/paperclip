@@ -1,10 +1,11 @@
+import { companySkillService } from "../company-skills.js";
 import { existsSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, writeFile, symlink, mkdir, open } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { and, eq, isNotNull } from "drizzle-orm";
 import { agents, agentApiKeys, agentWakeupRequests, activityLog, assets, authUsers, issueAttachments, companyLogos, toolRuntimeMetricCounters, documents, heartbeatRuns, issues, projects, routineDocuments, routineRevisions, routines, runnerApiResponseReservations, companySkills, companySkillVersions, companySkillTestRuns, companyMemberships, principalPermissionGrants, budgetPolicies, companies } from "@paperclipai/db";
-import { issueWorkProducts } from "@paperclipai/db";
+import { issueComments, issueWorkProducts } from "@paperclipai/db";
 import { initializeRunIdentity } from "../run-identity.js";
 import { beforeAll, afterAll, beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import * as nativeSetupReadiness from "./setup-readiness.js";
@@ -80,6 +81,25 @@ describe("runner API against real HTTP routes", () => {
     })).toMatchObject({
       ok: true, status: 200, data: { workProductsByIssueId: { [fixture.issueId]: [{ url }] } },
     });
+  });
+
+  it("discovers the exact posted comments operation and reads only the latest comment from another task", async () => {
+    const fixture = await server.fixture();
+    const [, latest] = await server.db.insert(issueComments).values([
+      { companyId: fixture.companyId, issueId: fixture.blockerId, body: "Earlier posted comment", createdAt: new Date(1) },
+      { companyId: fixture.companyId, issueId: fixture.blockerId, body: "Latest posted comment", createdAt: new Date(2) },
+    ]).returning();
+    const operationId = "GET /api/issues/{id}/comments";
+    const discovery = await fixture.authority.execute({
+      tool: "search_api", callId: "discover-posted-comments", arguments: { query: operationId, limit: 1 },
+    });
+    expect(discovery).toMatchObject({ total: 1, nextCursor: null, results: [{ operationId }] });
+
+    const read = await fixture.authority.execute({
+      tool: "call_api", callId: "read-latest-posted-comment",
+      arguments: { operationId, pathParams: { id: fixture.blockerId }, query: { order: "desc", limit: 1 } },
+    });
+    expect(read).toMatchObject({ ok: true, status: 200, data: [{ id: latest!.id, body: latest!.body }] });
   });
 
   it.each(["http_response", "runner_response"])("counts committed effects independently after losing the %s", async boundary => {
@@ -439,14 +459,9 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
       { companyId: fixture.companyId, principalType: "agent", principalId: fixture.agentId, permissionKey: "tasks:assign" },
       { companyId: fixture.companyId, principalType: "user", principalId: fixture.responsibleUserId!, permissionKey: "tasks:assign" },
     ]);
-    const skillDir = join(server.root, `parity-skill-${randomUUID()}`);
-    await mkdir(skillDir);
-    await writeFile(join(skillDir, "SKILL.md"), "# Parity skill\nReturn the supplied fixture input.\n");
-    const [skill] = await server.db.insert(companySkills).values({
-      companyId: fixture.companyId, key: `company/${fixture.companyId}/parity`, slug: "parity", name: "Parity skill",
-      markdown: "# Parity skill\n", sourceType: "local_path", sourceLocator: skillDir,
-      trustLevel: "markdown_only", compatibility: "compatible", fileInventory: [{ path: "SKILL.md", kind: "skill" }], metadata: { sourceKind: "managed_local" },
-    }).returning();
+    const skill = await companySkillService(server.db).createLocalSkill(fixture.companyId, {
+      name: "Parity skill", slug: "parity", markdown: "# Parity skill\nReturn the supplied fixture input.\n",
+    });
     const call = { tool: "call_api", callId: "skill-test-create", arguments: {
       operationId: "POST /api/companies/{companyId}/skills/{skillId}/test-runs", pathParams: { skillId: skill.id },
       body: { agentId: fixture.agentId, content: "Fixture input" },

@@ -120,7 +120,7 @@ describeEmbeddedPostgres("plugin-managed skills", () => {
     const input = { companyId, skillKey: "wiki-maintainer" };
     const { skill } = await services.skills.managedReconcile(input);
     const key = skill!.key;
-    const selection = { onlyKeys: new Set([key]), snapshotLatest: true };
+    const selection = { onlyKeys: new Set([key]) };
     const installed = await skills.listRuntimeSkillEntries(companyId, selection);
     expect(installed).toHaveLength(1);
     await registry.update(pluginId, { manifest: pluginManifest });

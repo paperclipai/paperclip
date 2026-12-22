@@ -73,6 +73,13 @@ export interface RunFailureReportOptions {
    * failure, with the same `pending` handshake.
    */
   runnerRevisionRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The fresh-sandbox retry decision for a native run that failed only because
+   * its predecessor on a reused sandbox could not be retired
+   * (`native_predecessor_retirement_unproven`), with the same `pending`
+   * handshake. No provider work ran; a scheduled retry owns recovery.
+   */
+  predecessorRetirementRetry?: "pending" | "scheduled" | "not_scheduled";
 }
 
 export interface RunFailureException {
@@ -82,6 +89,12 @@ export interface RunFailureException {
   code?: string;
   status?: number;
   requestId?: string;
+  /**
+   * The error opted in with `groupsUncodedCause: true`: its own code names the
+   * failure when the deepest cause carries no code. Reporting then groups by
+   * this code instead of the cause's bare class name.
+   */
+  groupsUncodedCause?: true;
 }
 
 export interface RunFailureDiagnostics {
@@ -473,6 +486,7 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     if (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599) entry.status = status;
     const requestId = read(error, "requestId") ?? read(error, "request_id");
     if (typeof requestId === "string") entry.requestId = requestId;
+    if (entry.code !== undefined && read(error, "groupsUncodedCause") === true) entry.groupsUncodedCause = true;
     if (Object.keys(entry).length > 0) exceptions.push(entry);
     else break;
     error = read(error, "cause");

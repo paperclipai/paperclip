@@ -38,7 +38,7 @@ import {
   assertTaskWorkspaceExecutionAccess,
   assertTaskWorkspaceSourceProjectAccess,
 } from "./task-workspace-access.js";
-import { forbidden, conflict } from "../errors.js";
+import { forbidden, conflict, unprocessable } from "../errors.js";
 import { PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "./plugin-workspace-lifecycle-error.js";
 
 export { isPluginWorkspaceLifecycleChangedError, PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "./plugin-workspace-lifecycle-error.js";
@@ -61,6 +61,67 @@ function readPreparationPlacement(workspace: Workspace) {
   return placement;
 }
 type EnsureTaskWorkspace = (taskId: string, assertOwned: () => void) => Promise<void> | undefined;
+
+const OPEN_EXECUTION_WORKSPACE_STATUSES = new Set(["active", "idle", "in_review"]);
+const TASK_WORKSPACE_BINDING_UNAVAILABLE_CODE = "task_workspace_binding_unavailable" as const;
+
+type PluginWorkspaceLifecycleState =
+  | "open"
+  | "retired"
+  | "removal_pending"
+  | "removed"
+  | "restoring"
+  | "closed";
+
+function classifyPluginWorkspaceLifecycle(
+  workspace: Pick<Workspace, "status" | "metadata">,
+): PluginWorkspaceLifecycleState {
+  if (workspace.metadata?.workspaceProviderRetired === true) return "retired";
+  if (workspace.metadata?.workspaceProviderRemoval) return "removal_pending";
+  if (workspace.metadata?.workspaceProviderRemoved === true) return "removed";
+  if (workspace.metadata?.workspaceProviderRestoration) return "restoring";
+  if (!OPEN_EXECUTION_WORKSPACE_STATUSES.has(workspace.status)) return "closed";
+  return "open";
+}
+
+/** Re-verify an apparently closed or removed plugin workspace under the lifecycle lock before failing permanently. */
+async function resolveOpenPluginWorkspaceBeforePlacement(
+  db: Db,
+  workspace: Workspace,
+  companyId: string,
+): Promise<Workspace> {
+  return withExecutionWorkspaceLifecycleLock(db, workspace.id, async (tx) => {
+    const [current] = await tx
+      .select()
+      .from(executionWorkspaces)
+      .where(
+        and(
+          eq(executionWorkspaces.id, workspace.id),
+          eq(executionWorkspaces.companyId, companyId),
+        ),
+      );
+    if (!current) {
+      throw unprocessable(
+        "Task execution workspace is unavailable; detach it before preparing",
+        { code: TASK_WORKSPACE_BINDING_UNAVAILABLE_CODE },
+      );
+    }
+    const lifecycle = classifyPluginWorkspaceLifecycle(current);
+    if (lifecycle === "open") return current;
+    if (lifecycle === "retired") {
+      throw conflict("Workspace storage is retired or awaiting cleanup", {
+        code: TASK_WORKSPACE_BINDING_UNAVAILABLE_CODE,
+      });
+    }
+    if (lifecycle === "removal_pending") {
+      throw conflict("Workspace storage is retired or awaiting cleanup");
+    }
+    throw unprocessable(
+      "Task execution workspace is archived or removed; reopen or detach it before preparing",
+      { code: TASK_WORKSPACE_BINDING_UNAVAILABLE_CODE },
+    );
+  });
+}
 
 export async function pluginWorkspaceSupportsMergeAncestry(db: Db, workers: WorkspaceWorkers | undefined, workspace: Workspace) {
   const pluginId = readWorkspaceProviderBinding(workspace.metadata)?.pluginId;
@@ -137,15 +198,26 @@ export async function preparePluginWorkspace(
       : Promise.resolve([]),
   ]);
   let existing = input.fresh ? reservation : previous;
-  if (input.verifyExisting && (!existing || existing.metadata?.workspaceProviderRemoved === true ||
-    existing.metadata?.workspaceProviderRestoration)) return null;
-  const prior = existing ?? previous;
   if (
-    existing?.metadata?.workspaceProviderRetired === true ||
-    existing?.metadata?.workspaceProviderRemoval
-  )
-    throw conflict("Workspace storage is retired or awaiting cleanup");
+    input.verifyExisting &&
+    (!existing || classifyPluginWorkspaceLifecycle(existing) !== "open")
+  ) {
+    return null;
+  }
+  let prior = existing ?? previous;
   if (!existing && (!input.projectId || !input.projectWorkspaceId)) return null;
+  // A fresh attempt starts from the project source, so storage the provider does not own does not decide it.
+  if (!input.fresh && prior && prior.providerType !== "plugin" && !readWorkspaceProviderBinding(prior.metadata) && !prior.metadata?.workspaceProviderOwner) return null;
+  if (
+    existing &&
+    (existing.providerType === "plugin" ||
+      existing.metadata?.workspaceProviderRetired === true ||
+      Boolean(existing.metadata?.workspaceProviderRemoval)) &&
+    classifyPluginWorkspaceLifecycle(existing) !== "open"
+  ) {
+    existing = await resolveOpenPluginWorkspaceBeforePlacement(db, existing, input.companyId);
+    if (!input.fresh) prior = existing;
+  }
   const saved = readWorkspaceProviderBinding(existing?.metadata);
   const priorBinding = readWorkspaceProviderBinding(prior?.metadata);
   const mode = input.fresh ? "isolated_workspace" : existing?.mode ?? input.mode,
@@ -164,8 +236,6 @@ export async function preparePluginWorkspace(
               eq(projects.companyId, input.companyId),
             ),
           );
-  // A fresh attempt starts from the project source, so storage the provider does not own does not decide it.
-  if (!input.fresh && prior && prior.providerType !== "plugin" && !priorBinding && !prior.metadata?.workspaceProviderOwner) return null;
   const owner = priorBinding?.pluginId ?? prior?.metadata?.workspaceProviderOwner ??
     (!existing && input.selectedProviderPluginId !== undefined ? input.selectedProviderPluginId :
       !existing && project ? (await effectiveProjectWorkspacePolicy(db, input.companyId, project.executionWorkspacePolicy, false))?.storageProviderPluginId : null);
@@ -435,9 +505,7 @@ export async function preparePluginWorkspace(
       .where(eq(executionWorkspaces.id, workspace.id));
     if (
       !current ||
-      !["active", "idle", "in_review"].includes(current.status) ||
-      current.metadata?.workspaceProviderRetired === true ||
-      current.metadata?.workspaceProviderRemoval ||
+      classifyPluginWorkspaceLifecycle(current) !== "open" ||
       current.providerRef !== workspace.providerRef ||
       (current.metadata?.lifecycleGeneration ?? 0) !==
         (workspace.metadata?.lifecycleGeneration ?? 0)

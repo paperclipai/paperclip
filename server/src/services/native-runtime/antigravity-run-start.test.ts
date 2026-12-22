@@ -78,7 +78,11 @@ const runStart = (execution: NativeExecutionInput, runnerExecutionTarget: Adapte
     runnerIngressAuthorized: true, runnerExecutionTarget });
 const INELIGIBLE = /paperclip_runner_antigravity_candidate_ineligible/;
 const COORDINATOR_CLAIM = /^native_finalization_coordinator_missing$/;
-const coordinatorReads = [{ table: "native_run_finalizations", locked: false }, { table: "native_run_finalizations", locked: true }];
+const coordinatorReads = [
+  { table: "native_run_finalizations", locked: false },
+  { table: "native_run_finalizations", locked: true },
+  { table: "heartbeat_runs", locked: true },
+];
 
 let ownerFactory: MockInstance<typeof pluginTaskRuntime.createPluginRunnerTaskOwner>;
 beforeEach(() => {

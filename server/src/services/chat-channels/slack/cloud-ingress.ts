@@ -28,7 +28,7 @@ export function createSlackCloudEventIngress(db: Db, options: {
   resolveCredentials: ReturnType<typeof createChatCredentials>["resolveCredentials"];
   runtimeGeneration(endpoint: EndpointRow): number;
   handleFormReceipt?(event: SlackCloudEvent): Promise<void>;
-  connectorIdentity?(): { instanceId: string; environment: string } | undefined;
+  connectorIdentity?(companyId?: string): { instanceId: string; environment: string } | undefined | Promise<{ instanceId: string; environment: string } | undefined>;
   handleWebhook(publicId: string, provider: "slack", request: Request, expectedGeneration: number): Promise<Response>;
 }) {
   return registerSlackCloudEventIngress(db, async event => {
@@ -37,7 +37,11 @@ export function createSlackCloudEventIngress(db: Db, options: {
       return options.handleFormReceipt(event);
     }
     const callback = event.payload.slackCallback !== undefined;
-    const identity = callback ? options.connectorIdentity?.() : undefined;
+    const rawCallback = callback && event.payload.slackCallback && typeof event.payload.slackCallback === "object" && !Array.isArray(event.payload.slackCallback)
+      ? (event.payload.slackCallback as Record<string, unknown>)
+      : undefined;
+    const hintedCompanyId = typeof rawCallback?.companyId === "string" ? rawCallback.companyId : undefined;
+    const identity = callback ? await options.connectorIdentity?.(hintedCompanyId) : undefined;
     if (callback && !identity) throw new SlackCloudReceiptError("callback_identity_unavailable", "retry");
     const value = callback ? event.payload.slackCallback : event.payload.slackEvent;
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new SlackCloudReceiptError("invalid_receipt", "invalid");

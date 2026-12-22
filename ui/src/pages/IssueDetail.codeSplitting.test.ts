@@ -57,6 +57,7 @@ describe("IssueDetail bundle code-splitting boundaries", () => {
 
     const viewSource = readSource("components/task-chat/TaskChatThreadView.tsx");
     expect(hasStaticValueImport(viewSource, "TaskChatRecordActivityCard")).toBe(false);
+    expect(hasStaticValueImport(viewSource, "TaskChatRoutineEditCard")).toBe(false);
     expect(hasStaticValueImport(viewSource, "TaskChatProtocolCard")).toBe(false);
     expect(hasStaticValueImport(viewSource, "PluginChatTurnEmbeds")).toBe(false);
 

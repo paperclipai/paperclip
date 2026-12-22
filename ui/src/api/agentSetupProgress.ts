@@ -1,4 +1,5 @@
 import type {
+  AgentSetupGitHubAppResult,
   AgentSetupOAuthClientResult,
   AgentSetupProgress,
   AgentSetupProgressHandoff,
@@ -12,4 +13,5 @@ export const agentSetupProgressApi = {
     api.post<AgentSetupProgressHandoff>(`/companies/${companyId}/agent-setup-progress`, input),
   get: (id: string) => api.get<AgentSetupProgress>(`/agent-setup-progress/${id}`),
   getOAuthClient: (id: string) => api.get<AgentSetupOAuthClientResult>(`/agent-setup-progress/${id}/oauth-client`),
+  getGitHubApp: (id: string) => api.get<AgentSetupGitHubAppResult>(`/agent-setup-progress/${id}/github-app`),
 };

@@ -276,8 +276,13 @@ function captureRunFailureEvent(event: RunFailureEvent): string | null {
     // A withScope mutation can then persist into unrelated later captures.
     // Pass these fields on this event only; do not mutate the ambient scope.
     const diagnostics = event.diagnostics;
+    // An error that opts in with `groupsUncodedCause` names the failure when the
+    // deepest cause has no code at all; that cause stays in the exception chain.
+    const deepestException = diagnostics?.exceptions.at(-1);
+    const coveringCode = deepestException && deepestException.code === undefined
+      ? diagnostics?.exceptions.findLast(entry => entry.groupsUncodedCause)?.code : undefined;
     const rootCodeCandidate = diagnostics?.execution.originalFailureCode ??
-      diagnostics?.exceptions.at(-1)?.code;
+      deepestException?.code ?? coveringCode;
     const rootErrorCode = typeof rootCodeCandidate === "string" && /^[a-zA-Z][a-zA-Z0-9_]{1,99}$/.test(rootCodeCandidate)
       ? rootCodeCandidate : undefined;
     const runErrorCode = typeof event.runErrorCode === "string" && /^[a-zA-Z][a-zA-Z0-9_]{1,99}$/.test(event.runErrorCode)

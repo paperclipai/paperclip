@@ -923,6 +923,15 @@ enum AmbiguousTurnMessage {
     ReconciledNeedsStart { provider_turn_id: String },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodexBootstrapTiming {
+    pub spawn_ms: u64,
+    pub initialize_ms: u64,
+    pub thread_open_ms: u64,
+    pub thread_read_ms: u64,
+    pub total_ms: u64,
+}
+
 pub struct CodexProvider {
     process: SupervisedProcess,
     _stdio_mcp: Option<crate::stdio_mcp::StdioMcpSession>,
@@ -981,6 +990,7 @@ pub struct CodexProvider {
     /// The latest stdout receive returned nothing because its own timeout
     /// passed, not because stdout closed or the reader disconnected.
     last_receive_timed_out: bool,
+    bootstrap_timing: Option<CodexBootstrapTiming>,
 }
 
 #[derive(Debug)]
@@ -1288,6 +1298,7 @@ impl CodexProvider {
         if config.provider == "codex" {
             validate_codex_launch_arg_bytes(&launch_args)?;
         }
+        let bootstrap_started_at = std::time::Instant::now();
         let spawn = (|| {
             if config.provider == "cursor_cloud" {
                 let profile = cursor_cloud_launch_profile.ok_or_else(|| {
@@ -1356,6 +1367,7 @@ impl CodexProvider {
                 return Err(error);
             }
         };
+        let spawn_ms = bootstrap_started_at.elapsed().as_millis() as u64;
         if let Err(error) = observe(ProviderStartupObservation::Spawned {
             process_id: process.id(),
             process_group_id: process.process_group_id(),
@@ -1430,9 +1442,11 @@ impl CodexProvider {
             exit_drain: None,
             last_request_got_no_reply: false,
             last_receive_timed_out: false,
+            bootstrap_timing: None,
         };
         let mut stage = ProviderStartupStage::Initialize;
         let initialized_result = (|| -> Result<(), LocalRunnerError> {
+            let initialize_started_at = std::time::Instant::now();
             let initialized = provider.request(
                 "initialize",
                 json!({
@@ -1448,6 +1462,7 @@ impl CodexProvider {
                 }),
             )?;
             provider.send_frame(&json!({"method": "initialized"}))?;
+            let initialize_ms = initialize_started_at.elapsed().as_millis() as u64;
 
             let mut params = json!({
                 "cwd": config.cwd,
@@ -1509,7 +1524,9 @@ impl CodexProvider {
                 "thread/start"
             };
             stage = ProviderStartupStage::ThreadOpen;
+            let thread_open_started_at = std::time::Instant::now();
             let opened = provider.request(method, params)?;
+            let thread_open_ms = thread_open_started_at.elapsed().as_millis() as u64;
             provider.thread_id = opened
                 .pointer("/thread/id")
                 .or_else(|| opened.get("threadId"))
@@ -1537,13 +1554,23 @@ impl CodexProvider {
                 .filter(|value| !value.is_empty() && value.len() <= 240)
                 .map(str::to_owned);
 
+            let mut thread_read_ms = 0u64;
             if resume_thread_id.is_some() {
                 stage = ProviderStartupStage::ThreadRead;
+                let thread_read_started_at = std::time::Instant::now();
                 let snapshot = provider.read_thread()?;
+                thread_read_ms = thread_read_started_at.elapsed().as_millis() as u64;
                 provider.active_provider_turn_id = latest_active_turn_id(&snapshot)
                     .map(|provider_turn_id| bounded_provider_turn_id(Some(&provider_turn_id)))
                     .transpose()?;
             }
+            provider.bootstrap_timing = Some(CodexBootstrapTiming {
+                spawn_ms,
+                initialize_ms,
+                thread_open_ms,
+                thread_read_ms,
+                total_ms: bootstrap_started_at.elapsed().as_millis() as u64,
+            });
             Ok(())
         })();
         if let Err(error) = initialized_result {
@@ -1585,6 +1612,10 @@ impl CodexProvider {
 
     pub fn observed_model(&self) -> Option<&str> {
         self.observed_model.as_deref()
+    }
+
+    pub(crate) fn take_bootstrap_timing(&mut self) -> Option<CodexBootstrapTiming> {
+        self.bootstrap_timing.take()
     }
 
     pub(crate) fn take_provider_trace_frame_id(&mut self) -> Option<u64> {
@@ -4323,12 +4354,32 @@ impl CodexProvider {
 fn verified_opencode_launch(
     profile: &OpenCodeLaunchProfile,
 ) -> Result<VerifiedProcessLaunch, LocalRunnerError> {
-    let command = verify_launch_artifact(&profile.command, "OpenCode proxy command")
-        .map_err(|error| LocalRunnerError::invalid(error.to_string()))?;
-    let proxy = verify_launch_artifact(&profile.proxy_script, "OpenCode proxy script")
-        .map_err(|error| LocalRunnerError::invalid(error.to_string()))?;
-    let executable = verify_launch_artifact(&profile.executable, "OpenCode provider executable")
-        .map_err(|error| LocalRunnerError::invalid(error.to_string()))?;
+    let (command, proxy, executable) = std::thread::scope(|scope| {
+        let proxy_handle = scope.spawn(|| {
+            verify_launch_artifact(&profile.proxy_script, "OpenCode proxy script")
+                .map_err(|error| LocalRunnerError::invalid(error.to_string()))
+        });
+        let executable_handle = scope.spawn(|| {
+            verify_launch_artifact(&profile.executable, "OpenCode provider executable")
+                .map_err(|error| LocalRunnerError::invalid(error.to_string()))
+        });
+        let command = verify_launch_artifact(&profile.command, "OpenCode proxy command")
+            .map_err(|error| LocalRunnerError::invalid(error.to_string()));
+        let proxy = proxy_handle.join().unwrap_or_else(|_| {
+            Err(LocalRunnerError::invalid(
+                "OpenCode proxy script verification panicked",
+            ))
+        });
+        let executable = executable_handle.join().unwrap_or_else(|_| {
+            Err(LocalRunnerError::invalid(
+                "OpenCode provider executable verification panicked",
+            ))
+        });
+        (command, proxy, executable)
+    });
+    let command = command?;
+    let proxy = proxy?;
+    let executable = executable?;
     let proxy = if is_node_interpreter(&profile.command.path) {
         VerifiedProcessArgument::CommonJsArtifact(proxy)
     } else {

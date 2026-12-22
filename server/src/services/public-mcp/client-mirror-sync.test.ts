@@ -31,6 +31,16 @@ vi.mock("../cloud-runtime-identity.js", () => ({
     return () => { managed.listeners.delete(listener); };
   },
 }));
+vi.mock("../cloud-stack-jws.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../cloud-stack-jws.js")>();
+  return { ...actual, cloudStackAuthConfigFromEnv: () => dot.connectorInstanceId ? {
+    instanceId: dot.connectorInstanceId,
+    baseUrl: "https://connector.example.test",
+    environment: "test",
+    signPrivateKey: "unused",
+    sealPrivateKey: "unused",
+  } : undefined, createCloudStackJwsClient: vi.fn() };
+});
 vi.mock("../paperclip-cloud-connector.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../paperclip-cloud-connector.js")>();
   return { ...actual, paperclipCloudConnectorConfigFromEnv: () => dot.connectorInstanceId ? {

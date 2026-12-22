@@ -1,6 +1,7 @@
 import { assertCredentialDestination } from "../connection-credential-destination.js";
 import { connectionActorUserId } from "./actor.js";
 import { AwsMcpCredentialError, isAwsMcpConnection, resolveAwsMcpAuthorization, sharedAwsMcpCredentialMinter, type AwsMcpClients } from "../connectors/aws/mcp-credentials.js";
+import { GitHubAppCredentialError, isGitHubAppConnection, resolveGitHubAppAuthorization, sharedGitHubAppCredentialMinter } from "../connectors/github/app-credentials.js";
 import { workloadIdentityService } from "../workload-identity.js";
 import type { ActorInfo } from "./types.js";
 import { oauthConfig } from "./oauth/metadata.js";
@@ -183,6 +184,55 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     }
   }
 
+  /** Minted at call time for a dedicated GitHub App bot connection; shares the minter cache. */
+  async function resolveGitHubAppHeaders(
+    connection: typeof toolConnections.$inferSelect,
+    actor: ActorInfo | undefined,
+    options: { forceRefresh?: boolean },
+  ): Promise<Record<string, string>> {
+    const grant = connection.credentialPolicy === "shared"
+      ? (await db.select().from(connectionGrants).where(and(
+          eq(connectionGrants.companyId, connection.companyId),
+          eq(connectionGrants.connectionId, connection.id),
+          eq(connectionGrants.kind, "organization"),
+          eq(connectionGrants.isDefault, true),
+          eq(connectionGrants.status, "active"),
+        )).limit(1))[0] ?? null
+      : await vaultGrantForConnection(connection, actor);
+    try {
+      const authorized = await resolveGitHubAppAuthorization({
+        minter: sharedGitHubAppCredentialMinter,
+        connection: {
+          id: connection.id,
+          companyId: connection.companyId,
+          transport: connection.transport,
+          config: (connection.config ?? {}) as Record<string, unknown>,
+          credentialSecretRefs: connection.credentialSecretRefs,
+        },
+        grant: grant ? { id: grant.id, credentialSecretRefs: grant.credentialSecretRefs } : null,
+        forceRefresh: options.forceRefresh,
+        readRef: async (ref) => grant
+          ? (await resolveOAuthGrantSecret(connection, grant, ref, actor, undefined)).value
+          : secrets.resolveSecretValue(connection.companyId, ref.secretId, ref.versionSelector ?? "latest", {
+            accessContext: {
+              consumerType: "tool_connection",
+              consumerId: connection.id,
+              configPath: ref.configPath,
+              actorType: actor?.actorType ?? "system",
+              actorId: actor?.actorId ?? null,
+            },
+          }),
+      });
+      return authorized.headers;
+    } catch (error) {
+      if (!(error instanceof GitHubAppCredentialError)) throw error;
+      throw new HttpError(error.status, error.message, {
+        code: error.code,
+        connectionId: connection.id,
+      });
+    }
+  }
+
   async function resolveCredentialHeaders(
     connection: typeof toolConnections.$inferSelect,
     actor?: ActorInfo,
@@ -194,6 +244,7 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
       return resolveVercelCredentialHeaders(connection, grant, options);
     }
     if (isAwsMcpConnection(connection)) return resolveAwsMcpHeaders(connection, actor, options);
+    if (isGitHubAppConnection(connection)) return resolveGitHubAppHeaders(connection, actor, options);
     let grant: typeof connectionGrants.$inferSelect | null = null;
     try {
       if (

@@ -63,11 +63,13 @@ export function AiConnectionSelect({
   onChange,
   adapterType,
   model,
+  allowYouCom = true,
   onUseHarnessAuth,
 }: AiConnectionPickerProps & {
   adapterType: string;
   model?: string;
   pluginProviders?: AiProviderPluginSummary[];
+  allowYouCom?: boolean;
   onUseHarnessAuth?: () => void;
 }) {
   const selectId = useId();
@@ -85,6 +87,7 @@ export function AiConnectionSelect({
   const compatible = connections
     .filter(
       (c) =>
+        (allowYouCom || c.routing?.kind !== "youcom-inference") &&
         c.companyId === requirement.companyId &&
         (!isHiddenManagedPluginConnection(c, pluginProviders) || c.id === selected?.id) &&
         isAiConnectionCompatibleForSelection(
@@ -106,7 +109,7 @@ export function AiConnectionSelect({
       !loading &&
       !error,
   );
-  const canUseDefault = isAiConnectionCompatibleForSelection(
+  const canUseDefault = (allowYouCom || personal?.routing?.kind !== "youcom-inference") && isAiConnectionCompatibleForSelection(
     personal ?? {
       provider: requirement.provider,
       method: "api_key",

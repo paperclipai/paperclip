@@ -35,6 +35,7 @@ describe("shouldInvalidateAttentionSummaryForLiveEvent", () => {
       "plugin.worker.crashed",
       "plugin.worker.restarted",
       "agent_setup_progress.updated",
+      "ai_provider.budget_exhausted",
       "cloud_trial.status.updated",
     ];
     for (const type of stateChangingEvents) {

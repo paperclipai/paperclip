@@ -57,6 +57,7 @@ export function healthFailureHttpStatus(failure: {
   if (failure.code === "cognee_access_unverified" || failure.code === "memory_api_key_rejected") return 422;
   if (failure.code.endsWith("_endpoint_rejected")) return 422;
   if (isAwsConfigurationFailureCode(failure.code)) return 422;
+  if (isGitHubAppConfigurationFailureCode(failure.code)) return 422;
   if (ONEPASSWORD_CREDENTIAL_FAILURE_CODES.has(failure.code)) return 422;
   if (OAUTH_CLIENT_SETUP_FAILURE_CODES.has(failure.code)) return 422;
   if (failure.code === CONNECTOR_CREDENTIAL_REJECTED_CODE) return 422;
@@ -82,6 +83,10 @@ const ONEPASSWORD_CREDENTIAL_FAILURE_CODES: ReadonlySet<string> = new Set([
 
 function isAwsConfigurationFailureCode(code: string): boolean {
   return code.startsWith("aws_") && code !== "aws_unavailable";
+}
+
+function isGitHubAppConfigurationFailureCode(code: string): boolean {
+  return code.startsWith("github_app_") && code !== "github_app_unavailable";
 }
 
 export const UNSUPPORTED_TOOL_CONNECTION_TRANSPORT_MESSAGE =
@@ -150,6 +155,9 @@ export function sanitizeHttpFailure(error: unknown): {
     if (typeof code === "string" && isAwsConfigurationFailureCode(code)) {
       return { status: "error", message: error.message, code };
     }
+    if (typeof code === "string" && isGitHubAppConfigurationFailureCode(code)) {
+      return { status: "error", message: error.message, code };
+    }
     if (typeof code === "string" && ONEPASSWORD_CREDENTIAL_FAILURE_CODES.has(code)) {
       return { status: "error", message: error.message, code };
     }
@@ -157,6 +165,7 @@ export function sanitizeHttpFailure(error: unknown): {
       return { status: "error", message: error.message, code };
     }
     if (code === "aws_unavailable") return { status: "degraded", message: error.message, code };
+    if (code === "github_app_unavailable") return { status: "degraded", message: error.message, code };
     // A reviewed REST provider refused the customer's token. Keep the
     // provider's reconnect message; the HTTP status says it is setup, not a
     // Paperclip outage.
