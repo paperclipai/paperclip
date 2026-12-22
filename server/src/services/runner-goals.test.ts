@@ -35,6 +35,52 @@ const external = resolveExternalTestDatabaseUrl("PAPERCLIP_RUNNER_GOALS_TEST_DAT
 const embeddedPostgresSupport = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
+/**
+ * Wraps a database so that the first awaited `select` whose SQL reads
+ * `heartbeat_runs` rejects with `failure` before it reaches Postgres. Drizzle
+ * reported this shape in production when postgres.js wrote a query to a pooled
+ * socket that the server or a proxy had already closed (`write EPIPE`).
+ */
+function failFirstHeartbeatRunRead(db: ReturnType<typeof createDb>, failure: () => Error) {
+  const state = { failures: 0, armed: true };
+  const wrap = <T extends object>(target: T): T => new Proxy(target, {
+    get(inner, prop) {
+      const value = Reflect.get(inner, prop, inner) as unknown;
+      if (typeof value !== "function") return value;
+      if (prop === "then") {
+        return (resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) => {
+          const text = (inner as unknown as { toSQL(): { sql: string } }).toSQL().sql;
+          if (state.armed && text.includes('from "heartbeat_runs"')) {
+            state.armed = false;
+            state.failures += 1;
+            return Promise.reject(failure()).then(resolve, reject);
+          }
+          return (value as (...args: unknown[]) => unknown).call(inner, resolve, reject);
+        };
+      }
+      return (...args: unknown[]) => {
+        const result = (value as (...a: unknown[]) => unknown).apply(inner, args);
+        return result && typeof result === "object" ? wrap(result) : result;
+      };
+    },
+  });
+  const proxied = new Proxy(db, {
+    get(inner, prop) {
+      const value = Reflect.get(inner, prop, inner) as unknown;
+      if (prop === "select" && typeof value === "function") {
+        return (...args: unknown[]) => wrap((value as (...a: unknown[]) => object).apply(inner, args));
+      }
+      return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(inner) : value;
+    },
+  });
+  return { db: proxied, state };
+}
+
+function brokenPooledSocketFailure(): Error {
+  const epipe = Object.assign(new Error("write EPIPE"), { code: "EPIPE", errno: -32, syscall: "write" });
+  return new Error('Failed query: select "id" from "heartbeat_runs"', { cause: epipe });
+}
+
 describeEmbeddedPostgres("runner goal service", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
@@ -834,5 +880,35 @@ describeEmbeddedPostgres("runner goal service", () => {
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }
+  });
+
+  it("replays the read-only goal projection after a write to a broken pooled socket", async () => {
+    // Sentry PAPERCLIP-BACKEND-BY: the active-run lookup failed with `write EPIPE`.
+    const binding = await seed();
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: binding.companyId,
+      agentId: binding.agentId,
+      nativeIssueId: binding.issueId,
+      status: "running",
+    });
+    const baseline = await runnerGoalService(db).projection(binding.companyId, binding.issueId);
+    expect(baseline?.activeRunId).toBe(runId);
+    const knownIssue = { id: binding.issueId, companyId: binding.companyId, assigneeAgentId: binding.agentId };
+
+    for (const options of [undefined, { knownIssue }]) {
+      const faulty = failFirstHeartbeatRunRead(db, brokenPooledSocketFailure);
+      const projected = await runnerGoalService(faulty.db as typeof db)
+        .projection(binding.companyId, binding.issueId, null, options);
+      expect(faulty.state.failures).toBe(1);
+      expect(projected).toEqual(baseline);
+    }
+
+    const denied = failFirstHeartbeatRunRead(db, () =>
+      Object.assign(new Error("permission denied for table heartbeat_runs"), { code: "42501" }));
+    await expect(runnerGoalService(denied.db as typeof db).projection(binding.companyId, binding.issueId))
+      .rejects.toThrow("permission denied for table heartbeat_runs");
+    expect(denied.state.failures).toBe(1);
   });
 });

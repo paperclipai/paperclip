@@ -2,9 +2,10 @@ import { isUuidLike, type ConnectionRequiredUserAction } from "@paperclipai/shar
 import { assertSupportSessionMayUseConnections, isCloudSupportSession, withoutGoogleRowsForSupportSession } from "../services/cloud-support-session.js";
 import type { Request, RequestHandler, Response } from "express";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { type Db, toolConnections, toolApplications, toolProfiles, toolProfileEntries, toolProfileBindings,
+import { type Db, toolConnections, toolProfiles, toolProfileEntries, toolProfileBindings,
   toolMcpGateways, toolMcpGatewayTokens, chatEndpoints, chatConversations, connectionGrants, connectionGrantDelegations, agents, issues,
   toolConnectionInstalls, heartbeatRuns, toolPolicies, toolRuntimeSlots, toolCatalogEntries, chatSlackManagerGrants, adapterAuthSessions, companySecrets, companies, companyMemberships } from "@paperclipai/db";
+import { readCachedToolApplicationById } from "../services/tool-access-read-cache.js";
 import { badRequest, forbidden, notFound, HttpError } from "../errors.js";
 import { assertAuthenticated, assertCompanyAccess, hasCompanyAccess, getActorInfo } from "./authz.js";
 import { connectionManagementService, responsibleConnectionUser, type ConnectionManagementContext } from "../services/connection-management.js";
@@ -228,13 +229,13 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
         if (gateway.agentId) targets.add(gateway.agentId);
       }
       if (req.params.applicationId || body.applicationId) {
-        const [application] = await db.select().from(toolApplications).where(eq(toolApplications.id, uuid(req.params.applicationId ?? body.applicationId)));
-        bindCompany(application);
-        applicationProvider = text(application.metadata.sourceTemplateKey);
+        const application = await readCachedToolApplicationById(db, uuid(req.params.applicationId ?? body.applicationId));
+        bindCompany(application ?? undefined);
+        applicationProvider = text(application!.metadata.sourceTemplateKey);
         resource.provider ??= applicationProvider;
         if (req.method !== "GET") {
-          if (application.ownerAgentId) targets.add(application.ownerAgentId);
-          const connections = await db.select({ id: toolConnections.id }).from(toolConnections).where(eq(toolConnections.applicationId, application.id)).limit(1025);
+          if (application!.ownerAgentId) targets.add(application!.ownerAgentId);
+          const connections = await db.select({ id: toolConnections.id }).from(toolConnections).where(eq(toolConnections.applicationId, application!.id)).limit(1025);
           connections.forEach(connection => extraResources.push({ ...resource, connectionId: connection.id }));
         }
       }
@@ -351,9 +352,12 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
           for (const id of Array.isArray(selected[`${key}s`]) ? selected[`${key}s`] as unknown[] : []) addSelector({ [key]: uuid(id) });
         }
         if (selected.applicationId) {
-          const [application] = await lookup(`application:${String(selected.applicationId)}`, () => db.select().from(toolApplications).where(eq(toolApplications.id, uuid(selected.applicationId))));
+          const [application] = await lookup(`application:${String(selected.applicationId)}`, async () => {
+            const row = await readCachedToolApplicationById(db, uuid(selected.applicationId));
+            return row ? [row] : [];
+          });
           bindCompany(application);
-          const connections = await lookup(`application-connections:${application.id}`, () => db.select({ id: toolConnections.id }).from(toolConnections).where(eq(toolConnections.applicationId, application.id)).limit(1025));
+          const connections = await lookup(`application-connections:${application!.id}`, () => db.select({ id: toolConnections.id }).from(toolConnections).where(eq(toolConnections.applicationId, application!.id)).limit(1025));
           connections.forEach(connection => addSelector({ connectionId: connection.id }));
         }
         if (text(selected.profileId) && selected.profileId !== profileId) extraResources.push({ ...resource, profileId: uuid(selected.profileId) });

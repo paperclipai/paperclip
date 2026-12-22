@@ -28,7 +28,7 @@ export const type = "claude_local";
 export function claudeLocalReasoningEffortsForModel(model: string): readonly string[] {
   const id = model.trim().replace(/\[1m\]$/, "").replace(/^(?:(?:us|eu|apac|global|jp|au)\.)?anthropic\./, "");
   if (/^claude-haiku-(?!5-5$)/.test(id)) return [];
-  if (/^claude-(?:opus-5(?:-5)?|opus-4-[78]|sonnet-5(?:-5)?|haiku-5-5|fable-5(?:-[12])?)$/.test(id)) {
+  if (/^claude-(?:opus-5(?:-[56])?|opus-4-[78]|sonnet-5(?:-[56])?|haiku-5-5|fable-5(?:-[12])?)$/.test(id)) {
     return ["low", "medium", "high", "xhigh", "max"];
   }
   if (/^claude-(?:opus|sonnet)-4-6(?:-v1)?$/.test(id)) return ["low", "medium", "high", "max"];
@@ -44,16 +44,19 @@ export const SANDBOX_INSTALL_COMMAND = "npm install -g @anthropic-ai/claude-code
 export const models = [
   { id: "claude-fable-5-2", label: "Claude Fable 5.2" },
   { id: "claude-mythos-5", label: "Claude Mythos 5" },
-  { id: "claude-opus-5-5", label: "Claude Opus 5.5" },
-  { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
+  { id: "claude-opus-5-6", label: "Claude Opus 5.6" },
+  { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6" },
   { id: "claude-haiku-5-5", label: "Claude Haiku 5.5" },
   { id: "claude-fable-5-1", label: "Claude Fable 5.1" },
   { id: "claude-fable-5", label: "Claude Fable 5" },
+  { id: "claude-opus-5-5", label: "Claude Opus 5.5" },
   { id: "claude-opus-5", label: "Claude Opus 5" },
   { id: "claude-opus-4-8", label: "Claude Opus 4.8" },
   { id: "claude-opus-4-7", label: "Claude Opus 4.7" },
   { id: "claude-opus-4-6", label: "Claude Opus 4.6" },
   { id: "claude-opus-4-5", label: "Claude Opus 4.5" },
+  { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
+  { id: "claude-sonnet-5-5[1m]", label: "Claude Sonnet 5.5 (1M context)" },
   { id: "claude-sonnet-5", label: "Claude Sonnet 5" },
   { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
   { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5" },
@@ -69,7 +72,7 @@ Core fields:
 - cwd (string, optional): default absolute working directory fallback for the agent process (created if missing when possible)
 - instructionsFilePath (string, optional): absolute path to a markdown instructions file injected at runtime
 - model (string, optional): Claude model id. Missing or blank defaults to ${DEFAULT_CLAUDE_LOCAL_MODEL} in both CLI and ACP, including existing agents. Explicit model IDs and ANTHROPIC_MODEL overrides are preserved. Bedrock/Vertex without an explicit model retain their provider default.
-- effort (string, optional): model-specific reasoning effort passed via --effort (low|medium|high; current Opus, Sonnet 5/5.5, and Fable models also support xhigh|max)
+- effort (string, optional): model-specific reasoning effort passed via --effort (low|medium|high; current Opus, Sonnet 5/5.5/5.6, and Fable models also support xhigh|max)
 - chrome (boolean, optional): pass --chrome when running Claude
 - promptTemplate (string, optional): run prompt template
 - maxTurnsPerRun (number, optional): max turns for one run
@@ -99,6 +102,7 @@ Operational fields:
 
 Notes:
 - Claude Fable 5.2 uses model ID \`claude-fable-5-2\` (Bedrock: \`global.anthropic.claude-fable-5-2\`) and requires Claude Code v2.1.321 or later.
+- Claude Opus 5.6 uses model ID \`claude-opus-5-6\` and Claude Sonnet 5.6 uses \`claude-sonnet-5-6\` (Bedrock: \`global.anthropic.claude-opus-5-6\`, \`global.anthropic.claude-sonnet-5-6\`). Both require Claude Code v2.1.354 or later.
 - Claude Opus 5.5 uses model ID \`claude-opus-5-5\` and requires Claude Code v2.1.280 or later.
 - Claude Sonnet 5.5 uses model ID \`claude-sonnet-5-5\` and requires Claude Code v2.1.284 or later.
 - Claude Haiku 5.5 uses model ID \`claude-haiku-5-5\` and requires Claude Code v2.1.293 or later. Claude Haiku 5.5 supports reasoning effort; older Haiku models do not.

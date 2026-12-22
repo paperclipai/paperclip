@@ -51,16 +51,20 @@ export async function liveAppsForExecution(db: Db, execution: NativeExecutionInp
 // accepting a warm process, even when it will bypass the fast attach path.
 export function warmAppCatalog() {
   let prepared: AssignedMcpTools | undefined;
+  let disposed = false;
   return {
     async matches(previous: AssignedMcpTools | undefined, next: AssignedMcpTools | undefined) {
+      let kept = false;
       try {
-        if (!previous?.reservedDefinitions || !next?.prepareDirectTools) return false;
+        if (disposed || !previous?.reservedDefinitions || !next?.prepareDirectTools) return false;
         await next.prepareDirectTools(previous.reservedDefinitions);
-        if (!next.catalogDigest || next.catalogDigest !== previous.catalogDigest) return false;
+        if (disposed) return false;
+        prepared?.close?.();
         prepared = next;
-        return true;
+        kept = true;
+        return Boolean(next.catalogDigest && next.catalogDigest === previous.catalogDigest);
       } finally {
-        if (!prepared) next?.close?.();
+        if (!kept) next?.close?.();
       }
     },
     take() {
@@ -68,7 +72,11 @@ export function warmAppCatalog() {
       prepared = undefined;
       return tools;
     },
-    [Symbol.dispose]() { prepared?.close?.(); },
+    [Symbol.dispose]() {
+      disposed = true;
+      prepared?.close?.();
+      prepared = undefined;
+    },
   };
 }
 
@@ -85,16 +93,30 @@ export function createLiveAssignedMcpTools(input: {
   let selected: Awaited<ReturnType<typeof catalog.select>> | undefined;
   let deferred = false;
   let reservedDefinitions: AssignedMcpTools["reservedDefinitions"];
+  let reservedDigest: string | undefined;
   const directRefs = new Map<string, string>();
   const isReadOnlyTool = (call: { tool: string }) =>
     call.tool === SEARCH_TOOL || selected?.actions.get(call.tool)?.risk === "read";
 
   return {
+    hasCustomByteBudget: budget.toolCatalog?.maxBytes != null || budget.toolCatalog?.bridge != null,
+    async discoverDirectTools() {
+      if (!deferred) await catalog.discover(budget);
+    },
     async prepareDirectTools(reserved) {
-      if (deferred || selected) return;
-      reservedDefinitions = reserved;
-      selected = await catalog.select(budget, reserved);
-      for (const [name, action] of selected.actions) directRefs.set(name, action.ref);
+      if (deferred) return;
+      const normalizedReserved = directRefs.size > 0
+        ? reserved.filter(def => !(typeof def.name === "string" && directRefs.has(def.name)))
+        : reserved;
+      const nextReservedDigest = hashToolValue(normalizedReserved);
+      if (selected && reservedDigest === nextReservedDigest) return;
+      const nextSelected = await catalog.select(budget, normalizedReserved);
+      if (deferred) return;
+      reservedDefinitions = normalizedReserved;
+      reservedDigest = nextReservedDigest;
+      selected = nextSelected;
+      directRefs.clear();
+      for (const [name, action] of nextSelected.actions) directRefs.set(name, action.ref);
     },
     get reservedDefinitions() { return reservedDefinitions; },
     get directToolNames() { return [...directRefs.keys()]; },
@@ -106,6 +128,7 @@ export function createLiveAssignedMcpTools(input: {
     deferDirectTools() {
       deferred = true;
       selected = undefined;
+      reservedDigest = undefined;
       directRefs.clear();
     },
     definitions() {
@@ -122,13 +145,17 @@ export function createLiveAssignedMcpTools(input: {
       if (call.tool === SEARCH_TOOL) {
         const { query, cursor, limit, schemaTool, schemaOffset } = search.parse(call.arguments);
         if (schemaTool !== undefined) {
-          if (query || cursor !== undefined || limit !== undefined) throw new Error("assigned_mcp_tool_invalid_arguments");
+          if (query) throw new Error('assigned_mcp_tool_invalid_arguments: With schemaTool, set query to "".');
+          if (cursor !== undefined) throw new Error("assigned_mcp_tool_invalid_arguments: With schemaTool, omit cursor.");
+          if (limit !== undefined) throw new Error("assigned_mcp_tool_invalid_arguments: With schemaTool, omit limit.");
           return gateway.readRunToolSchema({
             ...await catalog.authenticate(), ref: schemaTool, schemaOffset: schemaOffset ?? 0,
             maxCharacters: onDemand ? 16 * 1024 : undefined,
           });
         }
-        if (schemaOffset !== undefined) throw new Error("assigned_mcp_tool_invalid_arguments");
+        if (schemaOffset !== undefined) {
+          throw new Error("assigned_mcp_tool_invalid_arguments: schemaOffset requires schemaTool. Omit schemaOffset to search.");
+        }
         return gateway.searchRunTools({
           ...await catalog.authenticate(), query, cursor, limit, directToolRefs: directRefs,
           maxBytes: onDemand ? 32 * 1024 : undefined,

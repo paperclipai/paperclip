@@ -22,15 +22,23 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     outputs:
       admitted: ${{ steps.admission.outputs.admitted }}
       merge_group_verified: ${{ steps.merge_group.outputs.verified }}
       merge_group_run_id: ${{ steps.merge_group.outputs.run_id }}
+      incremental_active: ${{ steps.merge_group.outputs.incremental_active }}
+      incremental_plan: ${{ steps.merge_group.outputs.incremental_plan }}
+      incremental_skip_tokens: ${{ steps.merge_group.outputs.incremental_skip_tokens }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ github.sha }}
+          fetch-depth: 12
           persist-credentials: false
-          sparse-checkout: scripts
+          sparse-checkout: |
+            scripts
+            .github
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: 24
@@ -49,7 +57,7 @@ jobs:
       - name: Create read-only GitHub App token for release CI reads
         id: release_reader_token
         if: steps.release_reader_config.outputs.configured == 'true'
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
           private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
@@ -61,12 +69,13 @@ jobs:
           GITHUB_TOKEN: ${{ steps.release_reader_token.outputs.token || github.token }}
           GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
         run: node scripts/cloud-release-admission.mjs
-      - name: Check exact-SHA merge-queue verification receipt
+      - name: Check pre-merge verification receipt and incremental scope
         id: merge_group
         if: steps.admission.outputs.admitted == 'true' && github.event_name == 'push'
         env:
           GITHUB_TOKEN: ${{ steps.release_reader_token.outputs.token || github.token }}
           GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
+          GITHUB_REPO_READ_TOKEN: ${{ github.token }}
         run: node scripts/cloud-merge-group-receipt.mjs
 
   verify:
@@ -79,6 +88,9 @@ jobs:
       ref: ${{ github.sha }}
       runner_chaos_evals: false
       vitest_retry: ${{ vars.CI_VITEST_RETRY || '1' }}
+      incremental_from_verified_parent: ${{ github.event_name == 'push' && needs.admission.outputs.incremental_active == 'true' }}
+      incremental_plan: ${{ github.event_name == 'push' && needs.admission.outputs.incremental_active == 'true' && needs.admission.outputs.incremental_plan || '' }}
+      incremental_skip_tokens: ${{ github.event_name == 'push' && needs.admission.outputs.incremental_active == 'true' && needs.admission.outputs.incremental_skip_tokens || '' }}
 
   # Owner decision (2026-11-12): the Runner chaos evals are NOT a publication
   # prerequisite. They still run on every admitted master commit and still
@@ -122,6 +134,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -145,18 +158,19 @@ jobs:
       - name: Create read-only GitHub App token for release CI reads
         id: release_reader_token
         if: steps.release_reader_config.outputs.configured == 'true'
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
           private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
           repositories: ${{ github.event.repository.name }}
           permission-actions: read
           permission-metadata: read
-      - name: Re-verify exact-SHA merge-queue receipt when full verification was skipped
+      - name: Re-verify pre-merge verification receipt when full verification was skipped
         if: needs.verify.result == 'skipped'
         env:
           GITHUB_TOKEN: ${{ steps.release_reader_token.outputs.token || github.token }}
           GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
+          GITHUB_REPO_READ_TOKEN: ${{ github.token }}
         run: node scripts/cloud-merge-group-receipt.mjs --require
       - name: Check the source verification consumer and release-only evalbook contract
         run: node --test scripts/cloud-source-verification.test.mjs scripts/cloud-merge-group-receipt.test.mjs scripts/github-actions-rate-limit.test.mjs scripts/docker-image-metadata.test.mjs packages/paperclip-runner/scripts/render-runner-workflow-evalbook.test.mjs

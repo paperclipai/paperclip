@@ -1,12 +1,22 @@
+import { lazy, Suspense, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import { groupImageResources } from "./image-resources";
 import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
-import { PluginChatTurnEmbeds } from "@/components/plugin-chat-embed/PluginChatTurnEmbeds";
 import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
-import { TaskChatProjectCreatedCard } from "./TaskChatProjectCreatedCard";
-import { TaskChatRecordActivityCard } from "./TaskChatRecordActivityCard";
-import { TaskChatSkillCreatedCard } from "./TaskChatSkillCreatedCard";
-import { TaskChatTaskCreatedCard } from "./TaskChatTaskCreatedCard";
-import { useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+const LazyTaskChatProjectCreatedCard = lazy(() =>
+  import("./TaskChatProjectCreatedCard").then((m) => ({
+    default: m.TaskChatProjectCreatedCard,
+  })),
+);
+const LazyTaskChatSkillCreatedCard = lazy(() =>
+  import("./TaskChatSkillCreatedCard").then((m) => ({
+    default: m.TaskChatSkillCreatedCard,
+  })),
+);
+const LazyTaskChatTaskCreatedCard = lazy(() =>
+  import("./TaskChatTaskCreatedCard").then((m) => ({
+    default: m.TaskChatTaskCreatedCard,
+  })),
+);
 import { motionTokenMs } from "./motion-tokens";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { afterVisibleConversationPaint, useVisibleWelcomeEntry, type WelcomeAnimation } from "@/lib/onboarding-chat";
@@ -32,13 +42,51 @@ import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatActivityPhase } from "./TaskChatActivityPhase";
 import { TaskChatThinking } from "./TaskChatThinking";
 import { TaskMessageScroller, type ScrollingHistory } from "./TaskMessageScroller";
-import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
 import { TaskChatProtocolActivityRow } from "./TaskChatProtocolActivityRow";
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { compactAdjacentErrors, isRetryableFailureMarker } from "./adjacent-errors";
 import { CoordinatorChatTaskHandoff } from "@/components/coordinator/CoordinatorChatTaskHandoffs";
 import { CoordinatorChatDecisionReceipt } from "@/components/coordinator/CoordinatorChatDecisionReceipts";
 import { CoordinatorChatPendingQuestion } from "@/components/coordinator/CoordinatorChatPendingQuestions";
+
+const LazyPluginChatTurnEmbeds = lazy(() =>
+  import("@/components/plugin-chat-embed/PluginChatTurnEmbeds").then((m) => ({
+    default: m.PluginChatTurnEmbeds,
+  })),
+);
+const LazyTaskChatRecordActivityCard = lazy(() =>
+  import("./TaskChatRecordActivityCard").then((m) => ({
+    default: m.TaskChatRecordActivityCard,
+  })),
+);
+const LazyTaskChatRoutineEditCard = lazy(() =>
+  import("./TaskChatRoutineEditCard").then((m) => ({
+    default: m.TaskChatRoutineEditCard,
+  })),
+);
+type TaskChatProtocolCardComponent =
+  typeof import("./TaskChatProtocolCard")["TaskChatProtocolCard"];
+let resolvedTaskChatProtocolCard: TaskChatProtocolCardComponent | null = null;
+let taskChatProtocolCardPromise: Promise<TaskChatProtocolCardComponent> | null = null;
+
+export function getResolvedTaskChatProtocolCard(): TaskChatProtocolCardComponent | null {
+  return resolvedTaskChatProtocolCard;
+}
+
+export function loadTaskChatProtocolCard(): Promise<TaskChatProtocolCardComponent> {
+  if (resolvedTaskChatProtocolCard) return Promise.resolve(resolvedTaskChatProtocolCard);
+  if (!taskChatProtocolCardPromise) {
+    taskChatProtocolCardPromise = import("./TaskChatProtocolCard").then((m) => {
+      resolvedTaskChatProtocolCard = m.TaskChatProtocolCard;
+      return m.TaskChatProtocolCard;
+    });
+  }
+  return taskChatProtocolCardPromise;
+}
+
+const LazyTaskChatProtocolCard = lazy(() =>
+  loadTaskChatProtocolCard().then((Component) => ({ default: Component })),
+);
 
 const EMPTY_ATTACHMENTS: IssueAttachment[] = [];
 
@@ -221,10 +269,19 @@ function renderItem(
     case "task_handoff": return <CoordinatorChatTaskHandoff handoff={item.handoff} animateEntry={item.animateEntry} />;
     case "decision_receipt": return <CoordinatorChatDecisionReceipt receipt={item.receipt} />;
     case "browser": return <TaskBrowserActivity browser={item.browser} label={item.label} onOpen={onOpenBrowser} />;
-    case "project_created": return <TaskChatProjectCreatedCard item={item} />;
-    case "skill_created": return <TaskChatSkillCreatedCard item={item} onOpen={onOpenSkill} />;
-    case "task_created": return <TaskChatTaskCreatedCard item={item} />;
-    case "record_activity": return <TaskChatRecordActivityCard item={item} companyId={companyId} />;
+    case "project_created": return <Suspense fallback={null}><LazyTaskChatProjectCreatedCard item={item} /></Suspense>;
+    case "skill_created": return <Suspense fallback={null}><LazyTaskChatSkillCreatedCard item={item} onOpen={onOpenSkill} /></Suspense>;
+    case "task_created": return <Suspense fallback={null}><LazyTaskChatTaskCreatedCard item={item} /></Suspense>;
+    case "record_activity": return (
+      <Suspense fallback={null}>
+        <LazyTaskChatRecordActivityCard item={item} companyId={companyId} />
+      </Suspense>
+    );
+    case "routine_edit": return (
+      <Suspense fallback={null}>
+        <LazyTaskChatRoutineEditCard item={item} companyId={companyId} />
+      </Suspense>
+    );
     case "message": {
       // Compute the actions once: the bubble renders them for a runless reply
       // (footer = actions + timestamp), while an attached turn hands them to
@@ -277,7 +334,7 @@ function renderItem(
         : null;
       // Plugin chat embeds (e.g. Browser / Desktop) render directly below the agent's reply.
       const pluginEmbeds = pluginEmbedRunId
-        ? <PluginChatTurnEmbeds runId={pluginEmbedRunId} />
+        ? <Suspense fallback={null}><LazyPluginChatTurnEmbeds runId={pluginEmbedRunId} /></Suspense>
         : null;
       const bubble = (
         <TaskChatBubble
@@ -363,7 +420,7 @@ function renderItem(
       return <TaskChatSubagentTree subagents={item.subagents} />;
     case "turn": {
       const pluginEmbeds = pluginEmbedRunId
-        ? <PluginChatTurnEmbeds runId={pluginEmbedRunId} />
+        ? <Suspense fallback={null}><LazyPluginChatTurnEmbeds runId={pluginEmbedRunId} /></Suspense>
         : null;
       return (
         <>
@@ -394,13 +451,17 @@ function renderItem(
         </>
       );
     }
-    case "protocol":
+    case "protocol": {
+      const ProtocolCard = resolvedTaskChatProtocolCard ?? LazyTaskChatProtocolCard;
       return (
-        <TaskChatProtocolCard
-          item={item}
-          onRuntimeRequestDecision={onRuntimeRequestDecision}
-        />
+        <Suspense fallback={null}>
+          <ProtocolCard
+            item={item}
+            onRuntimeRequestDecision={onRuntimeRequestDecision}
+          />
+        </Suspense>
       );
+    }
     default: {
       // Exhaustiveness guard: a new item kind must add a branch above.
       const _never: never = item;

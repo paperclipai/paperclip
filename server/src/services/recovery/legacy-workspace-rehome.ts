@@ -44,6 +44,8 @@ export type RehomeWakeup = (agentId: string, options: {
  * is never revisited, and a failed guard leaves the task as it is. Returns the
  * IDs of the tasks that were moved and when the next owed wake is due.
  */
+const UUID_PATTERN = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+
 export async function rehomeStrandedLegacyWorkspaceTasks(db: Db, wake: RehomeWakeup | null,
   scope: { companyId?: string; issueId?: string; skipPendingWakes?: boolean } = {}) {
   const rehomed: string[] = [];
@@ -55,15 +57,27 @@ export async function rehomeStrandedLegacyWorkspaceTasks(db: Db, wake: RehomeWak
       actionId: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId, issueId: issueRecoveryActions.sourceIssueId,
     }).from(issueRecoveryActions)
       .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
+      .innerJoin(heartbeatRuns, and(
+        eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
+        eq(heartbeatRuns.id, sql`(case when (${issueRecoveryActions.evidence}->>'latestRunId') ~* ${UUID_PATTERN} then (${issueRecoveryActions.evidence}->>'latestRunId')::uuid end)`),
+      ))
       .where(and(
         scope.companyId ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
         scope.issueId ? eq(issueRecoveryActions.sourceIssueId, scope.issueId) : undefined,
         cursor ? gt(issueRecoveryActions.id, cursor) : undefined,
-        eq(issueRecoveryActions.kind, STRANDED_KIND), inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        eq(issueRecoveryActions.kind, STRANDED_KIND), sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
         sql`${issueRecoveryActions.evidence}->>'routingPolicy' = ${BOARD_ESCALATION_POLICY}`,
         sql`${issueRecoveryActions.evidence}->>'latestRunErrorCode' = 'setup_failed'`,
         eq(issues.status, "blocked"), isNull(issues.hiddenAt), isNull(issues.assigneeUserId),
-        sql`${issues.assigneeAgentId} is not null`, sql`${issues.executionWorkspaceId} is not null`,
+        isNotNull(issues.assigneeAgentId), isNotNull(issues.executionWorkspaceId),
+        isNotNull(issues.blockedTransitionAt),
+        eq(heartbeatRuns.agentId, issues.assigneeAgentId),
+        eq(heartbeatRuns.status, "failed"),
+        eq(heartbeatRuns.errorCode, "setup_failed"),
+        eq(heartbeatRuns.error, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE),
+        isNotNull(heartbeatRuns.finishedAt),
+        sql`${heartbeatRuns.resultJson}->'executionRecovery'->>'kind' = 'bootstrap'`,
+        sql`(${heartbeatRuns.resultJson}->'executionRecovery'->'providerWorkStarted') = 'false'::jsonb`,
       )).orderBy(asc(issueRecoveryActions.id)).limit(PAGE_SIZE);
     candidateCount += candidates.length;
     for (const candidate of candidates) {
@@ -96,6 +110,41 @@ const REHOME_WAKE = REHOME_RECOVERY_WAKE;
 const wakeField = (key: string, field: string) => sql`(${issueRecoveryActions.evidence} #>> array[${key}::text, ${field}::text])`;
 const wakeRetryAt = (key: string) => sql`coalesce(${wakeField(key, "wakeRetryAt")}::bigint, 0)`;
 
+function pendingWakePredicate(key: string) {
+  if (key === "legacyWorkspaceRehome") {
+    return sql`(${issueRecoveryActions.evidence}#>>'{legacyWorkspaceRehome,wake}') = 'pending'`;
+  }
+  if (key === "releasedWorkspaceWriter") {
+    return sql`(${issueRecoveryActions.evidence}#>>'{releasedWorkspaceWriter,wake}') = 'pending'`;
+  }
+  return sql`${wakeField(key, "wake")} = 'pending'`;
+}
+
+const PENDING_RECOVERY_WAKE_NEGATIVE_TTL_MS = 10_000;
+const MAX_PENDING_RECOVERY_WAKE_CACHE_ENTRIES = 512;
+const emptyPendingRecoveryWakesUntil = new Map<string, number>();
+const KNOWN_PENDING_RECOVERY_WAKE_KEYS = new Set(["legacyWorkspaceRehome", "releasedWorkspaceWriter"]);
+
+export function hasRecentEmptyPendingRecoveryWakes(companyId: string, now = Date.now()): boolean {
+  const until = emptyPendingRecoveryWakesUntil.get(companyId);
+  return until !== undefined && now < until;
+}
+
+export function recordEmptyPendingRecoveryWakes(companyId: string, now = Date.now()): void {
+  if (emptyPendingRecoveryWakesUntil.size >= MAX_PENDING_RECOVERY_WAKE_CACHE_ENTRIES) {
+    emptyPendingRecoveryWakesUntil.clear();
+  }
+  emptyPendingRecoveryWakesUntil.set(companyId, now + PENDING_RECOVERY_WAKE_NEGATIVE_TTL_MS);
+}
+
+export function invalidatePendingRecoveryWakeCache(companyId?: string): void {
+  if (!companyId) {
+    emptyPendingRecoveryWakesUntil.clear();
+    return;
+  }
+  emptyPendingRecoveryWakesUntil.delete(companyId);
+}
+
 /**
  * Checks multiple pending-wake keys in a single scan of resolved
  * `issue_recovery_actions` before delivering only the keys that actually have
@@ -109,11 +158,19 @@ export async function deliverPendingRecoveryWakesForKinds(
 ): Promise<number | null> {
   if (kinds.length === 0) return null;
   if (kinds.length === 1) return deliverPendingRecoveryWakes(db, wake, scope, kinds[0]!);
-  const keyMatches = kinds.map((kind) => sql`${wakeField(kind.key, "wake")} = 'pending'`);
+  const coversAllKnownKeys =
+    Boolean(scope.companyId) &&
+    !scope.issueId &&
+    kinds.every((kind) => KNOWN_PENDING_RECOVERY_WAKE_KEYS.has(kind.key)) &&
+    KNOWN_PENDING_RECOVERY_WAKE_KEYS.size === new Set(kinds.map((kind) => kind.key)).size;
+  if (coversAllKnownKeys && hasRecentEmptyPendingRecoveryWakes(scope.companyId!)) {
+    return null;
+  }
+  const keyMatches = kinds.map((kind) => pendingWakePredicate(kind.key));
   const presenceColumns = Object.fromEntries(
     kinds.map((kind, idx) => [
       `k${idx}`,
-      sql<boolean>`coalesce(bool_or(${wakeField(kind.key, "wake")} = 'pending'), false)`,
+      sql<boolean>`coalesce(bool_or(${pendingWakePredicate(kind.key)}), false)`,
     ]),
   );
   const [presence] = await db
@@ -123,12 +180,18 @@ export async function deliverPendingRecoveryWakesForKinds(
       scope.companyId ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
       scope.issueId ? eq(issueRecoveryActions.sourceIssueId, scope.issueId) : undefined,
       eq(issueRecoveryActions.kind, STRANDED_KIND),
-      eq(issueRecoveryActions.status, "resolved"),
+      sql`${issueRecoveryActions.status} = 'resolved'`,
       or(...keyMatches),
     ));
-  if (!presence) return null;
+  if (!presence) {
+    if (coversAllKnownKeys) recordEmptyPendingRecoveryWakes(scope.companyId!);
+    return null;
+  }
   const activeKinds = kinds.filter((_, idx) => Boolean(presence[`k${idx}`]));
-  if (activeKinds.length === 0) return null;
+  if (activeKinds.length === 0) {
+    if (coversAllKnownKeys) recordEmptyPendingRecoveryWakes(scope.companyId!);
+    return null;
+  }
   const retryAts: number[] = [];
   for (const kind of activeKinds) {
     try {
@@ -152,8 +215,8 @@ export async function deliverPendingRecoveryWakes(db: Db, wake: RehomeWakeup, sc
   const pendingIn = and(
     scope.companyId ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
     scope.issueId ? eq(issueRecoveryActions.sourceIssueId, scope.issueId) : undefined,
-    eq(issueRecoveryActions.kind, STRANDED_KIND), eq(issueRecoveryActions.status, "resolved"),
-    sql`${wakeField(kind.key, "wake")} = 'pending'`);
+    eq(issueRecoveryActions.kind, STRANDED_KIND), sql`${issueRecoveryActions.status} = 'resolved'`,
+    pendingWakePredicate(kind.key));
   const nowMs = Date.now();
   // Read pending rows ordered by retry time without filtering `wakeRetryAt <= now`
   // so empty or future-scheduled queues return in a single scan without a second
@@ -258,6 +321,7 @@ async function rehomeOne(tx: Db, input: { actionId: string; companyId: string; i
   const previousExecutionWorkspaceId = issue.executionWorkspaceId;
   if (!await releaseAncestorWorkspaceBinding(tx as never, { companyId: input.companyId, issueId: issue.id })) return null;
   const now = new Date();
+  invalidatePendingRecoveryWakeCache(input.companyId);
   await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: now, updatedAt: now,
     ownerType: "system", ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: issue.assigneeAgentId,
     resolutionNote: LEGACY_WORKSPACE_REHOME_OUTCOME, nextAction: LEGACY_WORKSPACE_REHOME_NOTE, wakePolicy: null, monitorPolicy: null,

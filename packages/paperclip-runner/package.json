@@ -207,13 +207,13 @@
     "@types/node": "^24.0.0",
     "@types/react": "^19.2.17",
     "@types/react-dom": "^19.2.5",
-    "@vitejs/plugin-react": "^4.7.0",
+    "@vitejs/plugin-react": "^6.3.1",
     "axe-core": "^4.12.1",
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "vite": "^6.4.4",
+    "vite": "^8.4.4",
     "vitest": "^5.0.3"
   },
   "optionalDependencies": {

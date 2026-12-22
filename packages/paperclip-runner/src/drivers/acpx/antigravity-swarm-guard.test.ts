@@ -187,6 +187,22 @@ describe("Antigravity CLI swarm guard (replaces the registry admission receipt)"
       .toBeNull();
     expect(classifyAntigravityRefusalText("Example:\n```\n⚠ Verification Required\n```\n"))
       .toBeNull();
+    expect(classifyAntigravityRefusalText("\n⚠ You do not have a valid license of this product. Please contact your administrator. (#3501)\n"))
+      .toMatchObject({ kind: "authentication" });
+    expect(classifyAntigravityRefusalText("Step 1 done.\n⚠ You do not have a valid license of this product. (#3501)\n"))
+      .toMatchObject({ kind: "authentication" });
+    expect(classifyAntigravityRefusalText("⚠️ agent executor error: You do not have a valid license of this product. (#3501)"))
+      .toMatchObject({ kind: "authentication" });
+    expect(classifyAntigravityRefusalText("Fixed the bug referenced in #3501.")).toBeNull();
+    expect(classifyAntigravityRefusalText("⚠ Note: verify #3501 in the release notes.")).toBeNull();
+    expect(classifyAntigravityRefusalText('⚠ Warning: users may see "You do not have a valid license of this product (#3501)" without a license.'))
+      .toBeNull();
+    expect(classifyAntigravityRefusalText("User saw:\n⚠ You do not have a valid license of this product. (#3501)\n\nI updated the parser.\n"))
+      .toBeNull();
+    expect(classifyAntigravityRefusalText("Root cause:\n⚠ You do not have a valid license of this product. (#3501)\nThe parser now handles this."))
+      .toBeNull();
+    expect(classifyAntigravityRefusalText("Example:\n```\n⚠ You do not have a valid license of this product. (#3501)\n```\n"))
+      .toBeNull();
   });
 
   it("carries its plain message to the user as a typed provider failure, without a code", () => {

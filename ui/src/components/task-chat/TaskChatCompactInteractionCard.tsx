@@ -88,6 +88,10 @@ import {
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { TaskChatRichInput } from "./TaskChatRichInput";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import {
+  SuggestedTaskDetailDialog,
+  findSuggestedTaskTreeNode,
+} from "@/components/SuggestedTaskDetailDialog";
 
 const TAKEOVER_TEXTAREA_CLASS =
   "min-h-16 resize-y border-0 bg-muted/35 text-sm shadow-none focus-visible:ring-0 focus-visible:ring-offset-0";
@@ -214,7 +218,10 @@ function InteractionShell({
   const Icon = kind.icon;
   const title = (
     <div className="flex min-w-0 items-center gap-2">
-      <Icon aria-hidden className="h-4 w-4 shrink-0 text-muted-foreground" />
+      <Icon
+        aria-hidden
+        className={cn("h-4 w-4 shrink-0 text-muted-foreground", interaction.kind === "ask_user_questions" && "tc-question-icon")}
+      />
       <strong className={cn("min-w-0 text-sm font-medium text-foreground", mobile ? "line-clamp-2 break-words" : "truncate")}>
         {interaction.title ?? kind.fallbackTitle}
       </strong>
@@ -1288,10 +1295,12 @@ function SuggestedTaskRow({
   node,
   selected,
   onToggle,
+  onInspect,
 }: {
   node: SuggestedTaskTreeNode;
   selected: Set<string>;
   onToggle: (node: SuggestedTaskTreeNode) => void;
+  onInspect: (node: SuggestedTaskTreeNode) => void;
 }) {
   if (node.task.hiddenInPreview) return null;
   const hiddenCount = collectSuggestedTaskClientKeys(node).filter(
@@ -1303,13 +1312,18 @@ function SuggestedTaskRow({
   ).length;
   return (
     <li>
-      <label className="flex cursor-pointer items-start gap-2 rounded-sm px-2 py-1.5 hover:bg-muted/50">
+      <div className="flex items-start gap-2 rounded-sm px-2 py-1.5 hover:bg-muted/50">
         <Checkbox
           checked={selected.has(node.task.clientKey)}
           onCheckedChange={() => onToggle(node)}
+          aria-label={`Include ${node.task.title}`}
           className="mt-0.5"
         />
-        <span className="min-w-0 flex-1">
+        <button
+          type="button"
+          onClick={() => onInspect(node)}
+          className="min-w-0 flex-1 cursor-pointer rounded-xs text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
           <span className="block text-sm leading-5 text-foreground">
             {node.task.title}
           </span>
@@ -1318,8 +1332,8 @@ function SuggestedTaskRow({
               + {hiddenCount} hidden follow-up
             </span>
           ) : null}
-        </span>
-      </label>
+        </button>
+      </div>
       {node.children.length > 0 ? (
         <ul className="ml-4 border-l border-border/80 pl-2">
           {node.children.map((child) => (
@@ -1328,6 +1342,7 @@ function SuggestedTaskRow({
               node={child}
               selected={selected}
               onToggle={onToggle}
+              onInspect={onInspect}
             />
           ))}
         </ul>
@@ -1338,6 +1353,10 @@ function SuggestedTaskRow({
 
 function SuggestedTasksCard({
   interaction,
+  agentMap,
+  currentUserId,
+  userLabelMap,
+  externalReferences,
   onAcceptInteraction,
   onRejectInteraction,
   errorMessage,
@@ -1345,6 +1364,10 @@ function SuggestedTasksCard({
   coordinator = false,
 }: {
   interaction: SuggestTasksInteraction;
+  agentMap?: SharedInteractionProps["agentMap"];
+  currentUserId?: SharedInteractionProps["currentUserId"];
+  userLabelMap?: SharedInteractionProps["userLabelMap"];
+  externalReferences?: SharedInteractionProps["externalReferences"];
   onAcceptInteraction?: SharedInteractionProps["onAcceptInteraction"];
   onRejectInteraction?: SharedInteractionProps["onRejectInteraction"];
   errorMessage: (error: unknown) => string;
@@ -1360,6 +1383,16 @@ function SuggestedTasksCard({
       new Map(interaction.payload.tasks.map((task) => [task.clientKey, task])),
     [interaction.payload.tasks],
   );
+  const [inspectedClientKey, setInspectedClientKey] = useState<string | null>(
+    null,
+  );
+  const inspectedNode = useMemo(
+    () => findSuggestedTaskTreeNode(roots, inspectedClientKey),
+    [roots, inspectedClientKey],
+  );
+  const inspectedParentTitle = inspectedNode?.task.parentClientKey
+    ? (taskByKey.get(inspectedNode.task.parentClientKey)?.title ?? null)
+    : null;
   const restored = draftKey
     ? loadStructuredDraft<{ selected: string[]; reason: string }>(draftKey, {
         selected: interaction.payload.tasks.map((task) => task.clientKey),
@@ -1460,9 +1493,27 @@ function SuggestedTasksCard({
             node={node}
             selected={selected}
             onToggle={toggle}
+            onInspect={(target) => setInspectedClientKey(target.task.clientKey)}
           />
         ))}
       </ul>
+      <SuggestedTaskDetailDialog
+        node={inspectedNode}
+        parentTitle={inspectedParentTitle}
+        onOpenChange={(open) => {
+          if (!open) setInspectedClientKey(null);
+        }}
+        onInspectNode={(target) => setInspectedClientKey(target.task.clientKey)}
+        selected={
+          inspectedNode ? selected.has(inspectedNode.task.clientKey) : false
+        }
+        onToggleSelection={(target) => toggle(target)}
+        selectionDisabled={working !== null}
+        agentMap={agentMap}
+        currentUserId={currentUserId}
+        userLabelMap={userLabelMap}
+        externalReferences={externalReferences}
+      />
       {rejecting ? (
         <div className="mt-3 space-y-1.5">
           <label
@@ -1933,8 +1984,10 @@ export function TaskChatCompactInteractionCard({
       {interaction.status === "pending" ? <div className="p-4 space-y-3">
         <h3 className="text-sm font-medium text-foreground">Suggested Task</h3>
         {audienceLabel ? <p className="text-xs text-muted-foreground">{audienceLabel}</p> : null}
-        <SuggestedTasksCard interaction={interaction} onAcceptInteraction={onAcceptInteraction}
-          onRejectInteraction={onRejectInteraction} errorMessage={errorMessage} draftKey={draftKey} coordinator />
+        <SuggestedTasksCard interaction={interaction} agentMap={agentMap} currentUserId={currentUserId}
+          userLabelMap={userLabelMap} externalReferences={externalReferences}
+          onAcceptInteraction={onAcceptInteraction} onRejectInteraction={onRejectInteraction}
+          errorMessage={errorMessage} draftKey={draftKey} coordinator />
       </div> : <div className="p-4"><ReceiptDisclosure interaction={interaction} externalReferences={externalReferences} compact /></div>}
     </CoordinatorTaskCommitment>;
   }
@@ -2055,6 +2108,10 @@ export function TaskChatCompactInteractionCard({
       ) : interaction.kind === "suggest_tasks" ? (
         <SuggestedTasksCard
           interaction={interaction}
+          agentMap={agentMap}
+          currentUserId={currentUserId}
+          userLabelMap={userLabelMap}
+          externalReferences={externalReferences}
           onAcceptInteraction={onAcceptInteraction}
           onRejectInteraction={onRejectInteraction}
           errorMessage={errorMessage}

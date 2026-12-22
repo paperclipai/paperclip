@@ -3066,7 +3066,10 @@ rl.on("line", (line) => {
       expect(catalogRead).toBeGreaterThanOrEqual(0);
       expect(recorded.statements[catalogRead]).toContain("regexp_replace");
       expect(recorded.statementParams[catalogRead]).toEqual(expect.arrayContaining([
-        connectionPrefix, "read-item", collidingName.split(":")[1],
+        `${connectionPrefix.toLowerCase()}-0000-0000-0000-000000000000`,
+        `${connectionPrefix.toLowerCase()}-ffff-ffff-ffff-ffffffffffff`,
+        "read-item",
+        collidingName.split(":")[1],
       ]));
       for (const entry of [unicode, natural]) {
         await expect(call(list.find((tool) => tool.catalogEntryId === entry.id)!.name))
@@ -3157,6 +3160,21 @@ rl.on("line", (line) => {
       query.includes('order by "tool_connections"."name", "tool_catalog_entries"."name"'));
     const gateway = createTestToolGatewayService(recorded.db, { oauthGrantRefresher: refresh, remoteHttpRequest });
     const session = await gateway.createSession({ companyId, agentId, runId, issueId });
+    // A run reference pins the connection even when the same account has a fallback.
+    const sessionToken = session.token;
+    const [entry] = await db.select().from(toolCatalogEntries).where(eq(toolCatalogEntries.connectionId, newer.connectionId));
+    const [action] = await gateway.resolveRunTools({ ...context, sessionToken, catalogEntryIds: [entry!.id] });
+    await expect(gateway.executeTool({
+      sessionToken, runTarget: { ...context, ref: action!.ref }, parameters: {},
+    })).rejects.toMatchObject({ status: 403, reasonCode: "run_tool_unavailable", details: {} });
+    const audit = await db.select().from(toolAccessAuditEvents).where(eq(toolAccessAuditEvents.companyId, companyId));
+    expect(audit.find(row => row.reasonCode === "run_tool_unavailable")?.details).toMatchObject({
+      referencedCatalogEntryId: entry!.id, denialCause: "binding_mismatch",
+    });
+    expect(remoteHttpRequest).not.toHaveBeenCalled();
+    refresh.mockClear();
+    recorded.statements.length = 0;
+
     const result = await gateway.executeTool({ sessionToken: session.token, tool: requestedName, parameters: {} });
 
     expect(result).toMatchObject({ status: "completed", result: { content: "alternate ok" } });

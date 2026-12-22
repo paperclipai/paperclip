@@ -120,6 +120,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     queryKey: detailKey,
     queryFn: () => routinesApi.get(routineId, { signal: getRoutineRequestSignal("detail") }),
     staleTime: 30_000,
+    refetchOnWindowFocus: false,
     refetchInterval: webhookDialogOpen ? 2000 : false,
   });
   const routineView = useQueryView(routineQuery);

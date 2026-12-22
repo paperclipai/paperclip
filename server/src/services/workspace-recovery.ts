@@ -708,7 +708,15 @@ export function retainedWorkspaceCandidates(db: Db, cursor?: string, unfinishedO
  * `cursor`, `complete` and `restart` belong to the obligation pass; `dueCursor`
  * to the due lane; `firstLane` names the lane that has priority in the next run.
  */
-export type PassiveSweep = { cursor?: string; complete?: boolean; restart?: boolean; dueCursor?: string; firstLane?: number };
+export type PassiveSweep = {
+  cursor?: string;
+  complete?: boolean;
+  restart?: boolean;
+  dueCursor?: string;
+  firstLane?: number;
+  settledGeneration?: number;
+  adoptedEmptyGeneration?: number;
+};
 
 type CandidateRow = Awaited<ReturnType<typeof retainedWorkspaceCandidates>>[number];
 type CandidateLane = { rows: CandidateRow[]; index: number; advance: (actionId: string) => void };
@@ -726,23 +734,37 @@ type CandidateLane = { rows: CandidateRow[]; index: number; advance: (actionId: 
 export async function reconcileRetainedWorkspaces(db: Db, runtime: EnvironmentRuntimeService,
   onRecovered: (run: typeof heartbeatRuns.$inferSelect) => Promise<void>, obligationsOnly = false,
   onFinished?: (continueSweep: boolean) => void, passiveSweep?: PassiveSweep) {
-  await adoptHistoricalWorkspaceRecoveries(db);
+  const settledGeneration = passiveSweep?.settledGeneration ?? 0;
+  if (!passiveSweep || passiveSweep.adoptedEmptyGeneration !== settledGeneration) {
+    const adopted = await adoptHistoricalWorkspaceRecoveries(db);
+    if (passiveSweep && adopted === 0 && (passiveSweep.settledGeneration ?? 0) === settledGeneration) {
+      passiveSweep.adoptedEmptyGeneration = settledGeneration;
+    }
+  }
   let pending = workInFlight.get(db);
   if (!pending) { pending = new Set(); workInFlight.set(db, pending); }
   if (pending.size >= 2) return;
   // Locally running exports already own their slot. Exclude them before
   // pagination so a page containing only held work cannot prevent wrapping.
   const inFlightRunIds = [...pending, ...(overdueInFlight.get(db) ?? [])];
-  let unfinishedRows = await retainedWorkspaceCandidates(db, unfinishedCursors.get(db), true, false, inFlightRunIds);
-  if (!unfinishedRows.length) unfinishedRows = await retainedWorkspaceCandidates(db, undefined, true, false, inFlightRunIds);
+  const unfinishedCursor = unfinishedCursors.get(db);
+  let unfinishedRows = await retainedWorkspaceCandidates(db, unfinishedCursor, true, false, inFlightRunIds);
+  if (!unfinishedRows.length && unfinishedCursor) {
+    unfinishedCursors.delete(db);
+    unfinishedRows = await retainedWorkspaceCandidates(db, undefined, true, false, inFlightRunIds);
+  }
   const unfinished: CandidateLane = { rows: unfinishedRows, index: 0, advance: id => unfinishedCursors.set(db, id) };
-  let rows = await retainedWorkspaceCandidates(db, passiveSweep ? passiveSweep.cursor : cursors.get(db), false, obligationsOnly, inFlightRunIds);
+  const sweepCursor = passiveSweep ? passiveSweep.cursor : cursors.get(db);
+  let rows = await retainedWorkspaceCandidates(db, sweepCursor, false, obligationsOnly, inFlightRunIds);
   if (passiveSweep && !rows.length && passiveSweep.restart) {
     Object.assign(passiveSweep, { cursor: undefined, restart: false });
     rows = await retainedWorkspaceCandidates(db, undefined, false, obligationsOnly, inFlightRunIds);
   }
   if (passiveSweep) passiveSweep.complete = !rows.length;
-  else if (!rows.length) rows = await retainedWorkspaceCandidates(db, undefined, false, obligationsOnly, inFlightRunIds);
+  else if (!rows.length && sweepCursor) {
+    cursors.delete(db);
+    rows = await retainedWorkspaceCandidates(db, undefined, false, obligationsOnly, inFlightRunIds);
+  }
   const sweep: CandidateLane = { rows, index: 0,
     advance: id => { if (passiveSweep) passiveSweep.cursor = id; else cursors.set(db, id); } };
   const lanes = [unfinished];

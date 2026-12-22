@@ -14,6 +14,7 @@ import {
   taskPanelPluginTab,
   taskPanelFilesTab,
   taskPanelPropertiesTab,
+  taskPanelRecordTab,
   taskPanelSkillTab,
   taskPanelSubtasksTab,
   taskPanelTaskTab,
@@ -194,5 +195,25 @@ describe("task side-panel persistence", () => {
     }
     expect(readTaskSidePanelState("user-1", "company-1", "task-0", true)).toBeNull();
     expect(readTaskSidePanelState("user-1", "company-1", "task-51", true)).not.toBeNull();
+  });
+
+  it("persists and carries record tabs", () => {
+    const recId = "11111111-1111-4111-8111-111111111111";
+    const recordTab = taskPanelRecordTab(recId, "T-170: Diagnostics");
+    writeTaskSidePanelState("user-1", "company-1", "task-rec", {
+      state: {
+        tabs: [taskPanelPropertiesTab(), recordTab],
+        activeTabId: recordTab.id,
+      },
+      launcherOpen: false,
+      userInteracted: true,
+      autoPlanHandled: true,
+      updatedAt: 10,
+    });
+
+    const restored = readTaskSidePanelState("user-1", "company-1", "task-rec", false);
+    expect(restored?.state.tabs.map((tab) => tab.id)).toEqual(["properties", `record:${recId}`]);
+    expect(restored?.state.activeTabId).toBe(`record:${recId}`);
+    expect(restored?.state.tabs[1]?.payload).toEqual({ kind: "record", recordId: recId });
   });
 });

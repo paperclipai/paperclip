@@ -105,6 +105,22 @@ export interface AgentWakeRequest {
   debug?: { providerTrace: "raw" };
 }
 
+export type AgentPrewarmSource = "composer" | "onboarding";
+export type AgentPrewarmMode = "memory_only" | "full";
+
+export interface AgentPrewarmRequest {
+  source?: AgentPrewarmSource;
+  mode?: AgentPrewarmMode;
+  previousAgentId?: string;
+  projectId?: string | null;
+  mentionedSkillKeys?: string[];
+}
+
+export interface AgentPrewarmResponse {
+  status: "accepted" | "debounced" | "skipped";
+  agentId?: string;
+}
+
 function withCompanyScope(path: string, companyId?: string) {
   if (!companyId) return path;
   const separator = path.includes("?") ? "&" : "?";
@@ -418,6 +434,20 @@ export const agentsApi = {
     ),
   availableSkills: () =>
     api.get<{ skills: AvailableSkill[] }>("/skills/available"),
+  prewarm: async (
+    id: string,
+    body?: AgentPrewarmRequest,
+    companyId?: string,
+  ): Promise<AgentPrewarmResponse | null> => {
+    try {
+      return await api.post<AgentPrewarmResponse>(
+        agentPath(id, companyId, "/prewarm"),
+        body ?? {},
+      );
+    } catch {
+      return null;
+    }
+  },
 };
 
 export interface AvailableSkill {

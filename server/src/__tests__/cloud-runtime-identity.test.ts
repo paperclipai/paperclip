@@ -8,7 +8,7 @@ import { generateKeyPairSync, sign } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createDb, instanceSettings } from "@paperclipai/db";
+import { createDb, healthDb, instanceSettings } from "@paperclipai/db";
 import {
   applyCloudRuntimeIdentityAssertion,
   CLOUD_RUNTIME_IDENTITY_AUDIENCE,
@@ -500,7 +500,7 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
   it("keeps probes idle until a verified durable claim and stays active across restart", async () => {
     const env = { ...process.env, PAPERCLIP_CLOUD_WARM_STANDBY: "1" };
     const isStandby = await createCloudWarmStandby(db, env);
-    const execute = vi.spyOn(db, "execute");
+    const execute = vi.spyOn(healthDb(db), "execute");
     const health = healthRoutes(db, {
       deploymentMode: "authenticated", deploymentExposure: "public",
       authReady: true, companyDeletionEnabled: false, isWarmStandby: isStandby,

@@ -32,7 +32,7 @@ export const companyFastResponses = pgTable(
   (t) => ({
     configured: check(
       "company_fast_responses_configured",
-      sql`(${t.connectionId} is null) = (${t.grantId} is null) and (not ${t.enabled} or (${t.connectionId} is not null and ${t.model} is not null))`,
+      sql`(${t.connectionId} is null) = (${t.grantId} is null) and (not ${t.enabled} or (${t.connectionId} is not null and ${t.model} is not null) or (${t.connectionId} is null and ${t.model} is null))`,
     ),
   }),
 );

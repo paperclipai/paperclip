@@ -434,6 +434,67 @@ describe("cloud-trial-inference", () => {
     });
   });
 
+  it("serves cached onboarding config stale-while-revalidate after TTL without blocking warm session reads", async () => {
+    const keypair = generateTestEd25519Pair();
+    let currentTimeMs = 1_000_000;
+    let calls = 0;
+    let releaseSecondFetch!: () => void;
+    const secondFetchBlocked = new Promise<void>((resolve) => {
+      releaseSecondFetch = resolve;
+    });
+
+    const controller = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_CLOUD_STACK_ID: "stack-swr-1",
+        PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
+        PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-unused-for-ed25519",
+        PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: keypair.privateKeyBase64Url,
+      },
+      now: () => currentTimeMs,
+      fetchImpl: (async () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Response(
+            JSON.stringify({ onboardingVariant: "free_inference_1", trialInferenceEnabled: true }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        await secondFetchBlocked;
+        return new Response(
+          JSON.stringify({ onboardingVariant: "baseline", trialInferenceEnabled: false }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch,
+    });
+
+    const db = fakeDbWithFlag(false);
+    // Cold call awaits the control-plane fetch.
+    expect(await controller.resolveOnboardingConfig(db)).toEqual({
+      onboardingVariant: "free_inference_1",
+      trialInferenceEnabled: true,
+    });
+    expect(calls).toBe(1);
+
+    // Advance past the 60s TTL: non-forced call must return cached value immediately
+    // while triggering a background refresh.
+    currentTimeMs += 120_000;
+    const staleResult = await controller.resolveOnboardingConfig(db);
+    expect(staleResult).toEqual({
+      onboardingVariant: "free_inference_1",
+      trialInferenceEnabled: true,
+    });
+    expect(calls).toBe(2);
+
+    // Once the background refresh settles, subsequent calls see the updated value.
+    releaseSecondFetch();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(await controller.resolveOnboardingConfig(db)).toEqual({
+      onboardingVariant: "baseline",
+      trialInferenceEnabled: false,
+    });
+    expect(calls).toBe(2);
+  });
+
   it("holds subtasks on trial-only inference, flips work_requires_model gate, broadcasts live event, and refuses LLM runs until connected", async () => {
     const companyId = "00000000-0000-0000-0000-000000000010";
     const agentId = "00000000-0000-0000-0000-000000000020";
