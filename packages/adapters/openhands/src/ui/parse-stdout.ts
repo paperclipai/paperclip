@@ -88,6 +88,9 @@ export function parseOpenHandsStdoutLine(line: string, ts: string): TranscriptEn
   if (kind === "PauseEvent") {
     return [{ kind: "system", ts, text: "OpenHands conversation paused" }];
   }
+  if (kind === "InterruptEvent") {
+    return [{ kind: "system", ts, text: "OpenHands run interrupted" }];
+  }
   if (kind === "Condensation" || kind === "CondensationSummaryEvent") {
     return [{ kind: "system", ts, text: "OpenHands condensed the conversation context" }];
   }
