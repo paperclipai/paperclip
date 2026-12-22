@@ -184,6 +184,9 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
       effectiveRedirectUri,
     );
     assertOAuthCallbackIssuer(connection, endpoints, effectiveIss);
+    // Settings can change while a sign-in is open: refuse a token address other than the one saved at the start
+    // before the client secret is read or the code is sent.
+    await assertSignInServerUnchanged(db, connection, endpoints.tokenUrl);
     // Generic states created before requested scopes were persisted may still
     // complete after an upgrade. Keep their original cached/discovered scope set.
     const authorizedScopes = normalizeOauthScopes(

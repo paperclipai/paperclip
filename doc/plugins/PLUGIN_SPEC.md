@@ -537,7 +537,18 @@ apps?: AppDefinition[];
   1 s more, so callers always see the gateway's `tool_timeout`. Worker calls
   cannot be cancelled, so a timed-out call may still finish in the worker;
   write tools should be idempotent on their arguments so a retry is safe.
-  Authentication is `none` or `api_key`. The gateway keeps every decision
+  Authentication is `none`, `api_key`, or `oauth` with the customer's own
+  OAuth client. For `oauth` the host runs sign-in and refresh as for a
+  built-in connector and gives the worker only the current access token
+  (`credential: { kind: "oauth", accessToken }`). The method requires the
+  string settings `authorizationUrl` and `tokenUrl` (and optionally `scopes`,
+  space separated) in `settingsSchema`, so the person who connects enters the
+  endpoints. Entered `scopes` are what sign-in requests; `defaults.scopesHint`
+  applies only when none are entered. The two endpoint settings are free
+  text: they take only `type`, `title` and `description`. A manifest cannot
+  declare OAuth endpoints, a metadata URL or a discovery URL for such a
+  method, because the host sends the client secret and the refresh
+  token to the token endpoint. The gateway keeps every decision
   (grant, policy, approval, rate limit, audit) and calls the worker's
   `executeTool` with `runContext.connection` (`id`, `appSlug`, `methodKey`,
   `grantId`, `settings`, and the call's `credential`). The worker never reads

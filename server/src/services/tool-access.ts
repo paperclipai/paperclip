@@ -2044,6 +2044,11 @@ export function toolAccessService(
     if (!result.valid) {
       throw unprocessable("Check this connection's settings", { code: "plugin_connection_settings_invalid", errors: result.errors });
     }
+    // OAuth endpoints a person entered pass the endpoint gate before the connection is saved.
+    if (method.auth === "oauth") {
+      assertOAuthEndpointUrl("authorization", settings.authorizationUrl);
+      assertOAuthEndpointUrl("token", settings.tokenUrl);
+    }
     return settings;
   }
 
@@ -2649,6 +2654,20 @@ export function toolAccessService(
       transport === "mcp_remote" && input.link
         ? splitRemoteUrlCredential(input.link)
         : null;
+    // A plugin could have fixed these addresses in an earlier, non-OAuth version of the method; only the person enters them,
+    // so a reconnect cannot carry them over, whether omitted or sent back from the saved form.
+    if (transport === "plugin" && method?.auth === "oauth" && retainedConnection && retainedConnection.authKind !== "oauth") {
+      const saved = asRecord(asRecord(retainedConnection.config).settings);
+      // Compared as parsed URLs, whatever the endpoint gate would later allow (loopback HTTP on a local install).
+      const address = (value: unknown) => {
+        if (typeof value !== "string") return value;
+        try { return new URL(value.trim()).toString(); } catch { return value.trim(); }
+      };
+      if (!input.settings || ["authorizationUrl", "tokenUrl"].some((key) => saved[key] !== undefined && address(input.settings![key]) === address(saved[key]))) {
+        throw unprocessable("This connector now signs in with OAuth. Remove this connection and add it again to enter its sign-in addresses.",
+          { code: "plugin_connection_settings_required" });
+      }
+    }
     const baseConfig = transport === "plugin" && method
       ? { settings: pluginConnectionSettings(method, input.settings ?? asRecord(asRecord(retainedConnection?.config).settings)) }
       : (transport === "mcp_remote" || transport === "rest_api")
@@ -3052,6 +3071,20 @@ export function toolAccessService(
               (ref) => ref.configPath === "oauth.client_secret",
             )
           : undefined;
+        // A plugin connection's client secret goes to the token address the person entered: a new one needs the secret again.
+        if (retainedClientSecretRef && transport === "plugin") {
+          const tokenAddress = (value: unknown) => {
+            if (typeof value !== "string") return value;
+            try { return new URL(value.trim()).toString(); } catch { return value.trim(); }
+          };
+          const savedTokenUrl = asRecord(retainedConfig.settings).tokenUrl;
+          const nextTokenUrl = input.settings ? input.settings.tokenUrl : savedTokenUrl;
+          if (tokenAddress(nextTokenUrl) !== tokenAddress(savedTokenUrl)) {
+            throw unprocessable("Enter the client secret again to sign in at a different token address.", {
+              code: "plugin_oauth_client_secret_required",
+            });
+          }
+        }
         if (retainedClientSecretRef)
           credentialSecretRefs.push(retainedClientSecretRef);
       }

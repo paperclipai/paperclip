@@ -368,14 +368,23 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
 
   async function oauthProviderEndpoints(
     app: AppDefinition,
-    methodKey?: string | null,
+    methodKey: string | null | undefined,
+    connectionSettings: Record<string, unknown>,
   ): Promise<OAuthProviderEndpoints> {
     const method = connectionMethodFor(app, methodKey);
     if (method.auth !== "oauth")
       throw unprocessable("This app does not support sign in");
-    let authorizationUrl = method.defaults?.authorizationEndpoint ?? null;
-    let tokenUrl = method.defaults?.tokenEndpoint ?? null;
-    const metadataUrl = method.defaults?.metadataUrl ?? null;
+    // A plugin method takes its endpoints only from what the person entered for
+    // this connection, never from the plugin's manifest: the client secret and
+    // the refresh token go to the token endpoint.
+    const plugin = method.transport === "plugin";
+    const enteredText = (key: string) => {
+      const value = connectionSettings[key];
+      return typeof value === "string" && value.trim() ? value.trim() : null;
+    };
+    let authorizationUrl = plugin ? enteredText("authorizationUrl") : method.defaults?.authorizationEndpoint ?? null;
+    let tokenUrl = plugin ? enteredText("tokenUrl") : method.defaults?.tokenEndpoint ?? null;
+    const metadataUrl = plugin ? null : method.defaults?.metadataUrl ?? null;
     if ((!authorizationUrl || !tokenUrl) && metadataUrl) {
       const response = await fetchRemoteHttpUrl(metadataUrl);
       if (!response.ok)
@@ -403,7 +412,8 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
     }
     // A gallery default is Paperclip's own data, but it is still a URL that ends
     // up as a browser navigation, and the metadata branch above reads the same
-    // untrusted document a generic connection does. Both go through the gate.
+    // untrusted document a generic connection does. Endpoints a person entered for a plugin
+    // method are untrusted too. All of them go through the gate.
     return {
       provider: app.slug,
       scopes: method.defaults?.scopesHint ?? [],
@@ -433,6 +443,19 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
     const galleryMethod = galleryEntry
       ? connectionMethodForConnection(galleryEntry, connection)
       : null;
+    // A plugin connection takes endpoints only from its settings and every other transport may take
+    // them from the definition. Refuse when an upgraded plugin moved the method across that line, when
+    // the method no longer signs in with OAuth, or when the connection was saved for a non-OAuth
+    // version of it, whose settings the plugin may have fixed.
+    if (connection.transport === "plugin") {
+      // A disabled plugin provides no app until it is enabled again; the connection itself is fine.
+      if (!galleryEntry)
+        throw unprocessable("This connector is not available. Its plugin is disabled or no longer provides it.", { code: "connector_unavailable" });
+      if (galleryMethod?.transport !== "plugin" || galleryMethod.auth !== "oauth" || connection.authKind !== "oauth")
+        throw unprocessable("This connector changed how it connects. Remove this connection and add it again.", { code: "connection_method_transport_changed" });
+    } else if (galleryMethod?.transport === "plugin") {
+      throw unprocessable("This connector changed how it connects. Remove this connection and add it again.", { code: "connection_method_transport_changed" });
+    }
     // Pinned endpoints describe the provider's console-registered OAuth app.
     // A method that also offers dynamic registration registers against the MCP
     // server's own authorization server (Linear: mcp.linear.app, not
@@ -448,7 +471,8 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
     // A reviewed protected-resource document is authoritative for this method.
     // Some hosts still serve metadata for a retired MCP server at the root.
     // Resolve it before cached endpoints, including on existing draft reconnects.
-    if (!smokeLabEndpoints && galleryMethod?.defaults?.discoveryUrl) {
+    // A plugin method never resolves endpoints from its manifest (see oauthProviderEndpoints).
+    if (!smokeLabEndpoints && galleryMethod?.defaults?.discoveryUrl && galleryMethod.transport !== "plugin") {
       const endpoints = await endpointsFromMetadataUrl(
         connection, galleryMethod.defaults.discoveryUrl, [], originOf(redirectUri),
       );
@@ -475,7 +499,7 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
       smokeLabEndpoints ??
       discovered ??
       (galleryEntry && galleryMethod?.auth === "oauth"
-        ? await oauthProviderEndpoints(galleryEntry, galleryMethod.key)
+        ? await oauthProviderEndpoints(galleryEntry, galleryMethod.key, asRecord(connection.config.settings))
         : await discoverOAuthEndpoints(
             connection,
             challenge,

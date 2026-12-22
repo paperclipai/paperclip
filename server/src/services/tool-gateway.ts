@@ -188,7 +188,7 @@ import {
   toolProfiles,
   toolStdioCommandTemplates,
 } from "@paperclipai/db";
-import type { ToolRunContext } from "@paperclipai/plugin-sdk";
+import type { ConnectionCredential, ToolRunContext } from "@paperclipai/plugin-sdk";
 import type {
   CreateToolMcpGateway,
   CreateToolMcpGatewayToken,
@@ -6871,36 +6871,57 @@ export function createToolGatewayService(
     parameters: unknown,
     executionTimeoutMs: number,
   ) {
+    // The caller's timeout covers the whole call, retry included.
+    const deadline = Date.now() + executionTimeoutMs;
     const grant = await resolveConnectionGrant(session, connection);
-    let credential: { kind: "api_key"; value: string } | undefined;
+    let credential: ConnectionCredential | undefined;
     if (connection.authKind === "api_key") {
       const ref = grant.credentialSecretRefs.find((candidate) => candidate.configPath.startsWith("credentials."));
       if (!ref) throw new ToolGatewayHttpError(409, "Reconnect this connection to add its credential.", "grant_credential_missing");
       credential = { kind: "api_key", value: await resolveGrantSecretValue(session, connection, grant, ref) };
     }
+    // The same refresh-then-bearer path every host-run OAuth connection uses.
+    const oauthCredential = async (forceRefresh: boolean) => {
+      const bearer = /^Bearer (.+)$/.exec((await resolveCredentialHeaders(session, connection, grant, { forceRefresh })).Authorization ?? "");
+      if (!bearer) throw new ToolGatewayHttpError(409, "Reconnect this connection to sign in again.", "grant_credential_missing");
+      return { kind: "oauth" as const, accessToken: bearer[1]! };
+    };
+    if (connection.authKind === "oauth") credential = await oauthCredential(false);
+    const call = (sent: typeof credential, timeoutMs: number) => executePluginConnectionWorkerTool(db, {
+      pluginKey: identity.pluginKey,
+      appSlug: identity.appSlug,
+      toolName,
+      parameters,
+      runContext: {
+        agentId: session.agentId ?? "",
+        runId: session.runId ?? "",
+        companyId: session.companyId,
+        projectId: session.projectId ?? "",
+        connection: {
+          id: connection.id,
+          appSlug: identity.appSlug,
+          methodKey: identity.methodKey,
+          grantId: grant.id,
+          settings: identity.settings,
+          ...(sent ? { credential: sent } : {}),
+        },
+      },
+      timeoutMs,
+    });
     let result: Awaited<ReturnType<typeof executePluginConnectionWorkerTool>>;
     try {
-      result = await executePluginConnectionWorkerTool(db, {
-        pluginKey: identity.pluginKey,
-        appSlug: identity.appSlug,
-        toolName,
-        parameters,
-        runContext: {
-          agentId: session.agentId ?? "",
-          runId: session.runId ?? "",
-          companyId: session.companyId,
-          projectId: session.projectId ?? "",
-          connection: {
-            id: connection.id,
-            appSlug: identity.appSlug,
-            methodKey: identity.methodKey,
-            grantId: grant.id,
-            settings: identity.settings,
-            ...(credential ? { credential } : {}),
-          },
-        },
-        timeoutMs: executionTimeoutMs,
-      });
+      result = await call(credential, executionTimeoutMs);
+      // The provider refused the token before its recorded expiry: renew it and retry once, as the remote transports do on a 401.
+      // No retry starts once the caller's time is up: it has already been told the call timed out.
+      if (result?.credentialRejected && credential?.kind === "oauth" && deadline > Date.now()) {
+        const renewed = await oauthCredential(true);
+        const remainingMs = deadline - Date.now();
+        if (remainingMs > 0) result = await call(renewed, remainingMs);
+      }
+      // Callers treat a result without an error as success, so a refusal that stands must carry one.
+      if (result?.credentialRejected && !result.error) {
+        result = { ...result, error: "The provider refused this connection's credential. Reconnect it to keep using it." };
+      }
     } catch (error) {
       const unavailable = findPluginWorkerUnavailableError(error);
       if (unavailable) {

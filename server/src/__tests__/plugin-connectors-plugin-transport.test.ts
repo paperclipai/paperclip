@@ -19,8 +19,8 @@ import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, approvals, companies, companyMemberships, createDb, heartbeatRuns, issues, pluginConnectorLegacyAccess, toolActionRequests,
-  plugins, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles,
+  agents, approvals, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, pluginConnectorLegacyAccess, toolActionRequests,
+  plugins, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles,
 } from "@paperclipai/db";
 import { pluginAppSlug, pluginManifestV1Schema, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { toolAccessService } from "../services/tool-access.js";
@@ -36,6 +36,7 @@ const PLUGIN_KEY = "example.inspection";
 const APP = "inspection";
 const SLUG = pluginAppSlug(PLUGIN_KEY, APP);
 const DYNAMIC_SLUG = pluginAppSlug(PLUGIN_KEY, "catalog");
+const OAUTH_SLUG = pluginAppSlug(PLUGIN_KEY, "any-api");
 
 const manifest = pluginManifestV1Schema.parse({
   id: PLUGIN_KEY, apiVersion: 1, version: "1.0.0", displayName: "Inspection", description: "Inspection connectors",
@@ -58,12 +59,29 @@ const manifest = pluginManifestV1Schema.parse({
     branding: { logoUrl: "/brands/apps/api-key-generic.svg" }, urlPatterns: [],
     methods: [{ key: "none", transport: "plugin", auth: "none", ownershipModes: ["customer"], whenToUse: "No sign-in.",
       guidanceMd: "Nothing to set up.", riskTier: "S1", tools: { kind: "dynamic" } }],
+  }, {
+    schemaVersion: 1, slug: "any-api", name: "Any API", description: "An API the person signs in to", categories: ["developer"],
+    branding: { logoUrl: "/brands/apps/api-key-generic.svg" }, urlPatterns: [],
+    methods: [{ key: "oauth", transport: "plugin", auth: "oauth", ownershipModes: ["customer"], whenToUse: "Sign in.",
+      guidanceMd: "Enter your OAuth client.", riskTier: "S2",
+      settingsSchema: { type: "object", properties: { authorizationUrl: { type: "string" }, tokenUrl: { type: "string" }, scopes: { type: "string" } },
+        required: ["authorizationUrl", "tokenUrl"], additionalProperties: false },
+      tools: { kind: "dynamic" } }],
+  }, {
+    schemaVersion: 1, slug: "hinted-api", name: "Hinted API", description: "An API whose plugin suggests scopes", categories: ["developer"],
+    branding: { logoUrl: "/brands/apps/api-key-generic.svg" }, urlPatterns: [],
+    methods: [{ key: "oauth", transport: "plugin", auth: "oauth", ownershipModes: ["customer"], whenToUse: "Sign in.",
+      guidanceMd: "Enter your OAuth client.", riskTier: "S2", defaults: { scopesHint: ["read"] },
+      settingsSchema: { type: "object", properties: { authorizationUrl: { type: "string" }, tokenUrl: { type: "string" }, scopes: { type: "string" } },
+        required: ["authorizationUrl", "tokenUrl"], additionalProperties: false },
+      tools: { kind: "dynamic" } }],
   }],
 }) as PaperclipPluginManifestV1;
 
 function fakeWorkers() {
   const calls: Array<{ method: string; params: any }> = [];
   let running = true;
+  let rejectedToken: string | null = null;
   let dynamicTools = [
     { name: "search", risk: "read", parametersSchema: { type: "object" } },
     { name: "purge", risk: "destructive", parametersSchema: { type: "object" } },
@@ -75,11 +93,13 @@ function fakeWorkers() {
       calls.push({ method, params: structuredClone(params) });
       if (method === "listConnectorTools") return { tools: dynamicTools };
       if (method === "executeTool" && params.toolName === "request_access") return { error: `upstream rejected: Authorization: Bearer ${"ghp_" + "a".repeat(36)}` };
+      if (method === "executeTool" && rejectedToken && (rejectedToken === "*" || params.runContext.connection?.credential?.accessToken === rejectedToken)) return { credentialRejected: true };
       if (method === "executeTool") return { content: `ran ${params.toolName}`, data: { ok: true } };
       throw new Error(`unexpected ${method}`);
     }),
   } as unknown as PluginWorkerManager;
-  return { manager, calls, stop: () => { running = false; }, start: () => { running = true; }, setDynamic: (tools: typeof dynamicTools) => { dynamicTools = tools; } };
+  return { manager, calls, stop: () => { running = false; }, start: () => { running = true; }, setDynamic: (tools: typeof dynamicTools) => { dynamicTools = tools; },
+    rejectToken: (token: string | null) => { rejectedToken = token; } };
 }
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -107,7 +127,8 @@ const support = await getEmbeddedPostgresTestSupport();
     const workers = fakeWorkers();
     setPluginConnectorWorkers(workers.manager);
     const service = toolAccessService(db);
-    const gateway = createToolGatewayService(db, { toolActionSigningSecret: "plugin-transport-signing", ...(dispatcher ? { pluginToolDispatcher: dispatcher } : {}) });
+    const gateway = createToolGatewayService(db, { toolActionSigningSecret: "plugin-transport-signing", ...(dispatcher ? { pluginToolDispatcher: dispatcher } : {}),
+      oauthGrantRefresher: (input) => service.refreshOAuthGrantCredentials(input) });
     const session = async (agentId: string) => {
       const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Inspect", assigneeAgentId: agentId }).returning();
       const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId, issueId: issue.id, scopeKind: "issue",
@@ -221,6 +242,175 @@ const support = await getEmbeddedPostgresTestSupport();
     f.workers.start();
     await db.update(plugins).set({ status: "disabled" }).where(eq(plugins.pluginKey, PLUGIN_KEY));
     expect(await pluginTools(f.gateway, f.a.token)).toEqual([]);
+  });
+
+  it("runs the sign-in for an OAuth method and hands the worker a fresh access token", async () => {
+    const f = await setup();
+    const tokenRequests: URLSearchParams[] = [];
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (String(url) !== "https://8.8.8.8/token") throw new Error(`unexpected fetch ${String(url)}`);
+      tokenRequests.push(new URLSearchParams(String(init?.body)));
+      return new Response(JSON.stringify({ access_token: `access-${tokenRequests.length}`, refresh_token: "refresh-1", expires_in: 3600, token_type: "Bearer" }),
+        { status: 200, headers: { "content-type": "application/json" } });
+    });
+    try {
+      const redirectUri = "https://paperclip.example.com/api/tools/oauth/callback";
+      // An endpoint that is not a usable URL is refused before a connection is saved.
+      await expect(f.service.connectGalleryApp(f.company.id, { galleryKey: OAUTH_SLUG, connectionMethodKey: "oauth",
+        settings: { authorizationUrl: "not a url", tokenUrl: "https://8.8.8.8/token" },
+        oauthClient: { clientId: "my-client", clientSecret: "my-secret" } }, actor)).rejects.toMatchObject({ status: 422 });
+      expect(await db.select().from(toolConnections).where(eq(toolConnections.companyId, f.company.id))).toHaveLength(0);
+      const connected = await f.service.connectGalleryApp(f.company.id, { galleryKey: OAUTH_SLUG, connectionMethodKey: "oauth",
+        settings: { authorizationUrl: "https://8.8.8.8/authorize", tokenUrl: "https://8.8.8.8/token", scopes: "read write" },
+        oauthClient: { clientId: "my-client", clientSecret: "my-secret" } }, actor);
+      expect(connected.auth).toMatchObject({ kind: "oauth" });
+      const start = await f.service.startOAuth(f.company.id, connected.connectionId, { redirectUri, actor });
+      const authorization = new URL(start.authorizationUrl);
+      expect(`${authorization.origin}${authorization.pathname}`).toBe("https://8.8.8.8/authorize");
+      expect(authorization.searchParams.get("client_id")).toBe("my-client");
+      expect(authorization.searchParams.get("scope")).toBe("read write");
+      await f.service.completeOAuthCallback({ state: authorization.searchParams.get("state")!, code: "code-1", redirectUri, actor });
+      expect(tokenRequests[0]!.get("client_secret")).toBe("my-secret");
+
+      const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connected.connectionId));
+      expect(JSON.stringify(connection!.config)).not.toContain("my-secret");
+      const catalog = await db.select().from(toolCatalogEntries).where(eq(toolCatalogEntries.connectionId, connected.connectionId));
+      await f.service.finishGalleryAppConnection(f.company.id, connected.connectionId, {
+        enabledCatalogEntryIds: catalog.map(entry => entry.id), askFirstCatalogEntryIds: [], access: { agentIds: [f.agentA.id] } }, actor);
+      const tool = (await pluginTools(f.gateway, f.a.token)).find(entry => entry.connectionId === connected.connectionId)!;
+      const result = await f.gateway.executeTool({ sessionToken: f.a.token, tool: tool.name, parameters: {}, idempotencyKey: randomUUID() });
+      expect(JSON.stringify(result)).not.toContain("access-1");
+      const call = f.workers.calls.find(entry => entry.method === "executeTool")!;
+      // The worker gets the access token only: no refresh token, no client secret.
+      expect(call.params.runContext.connection.credential).toEqual({ kind: "oauth", accessToken: "access-1" });
+      const listing = f.workers.calls.find(entry => entry.method === "listConnectorTools")!;
+      expect(listing.params.connection.credential).toEqual({ kind: "oauth", accessToken: "access-1" });
+      expect(JSON.stringify([call.params, listing.params])).not.toMatch(/refresh-1|my-secret/);
+
+      // An expired token is renewed by the host; listing and the next call get its replacement.
+      const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, connected.connectionId));
+      await db.update(connectionGrants).set({ providerTenant: { ...(grant!.providerTenant as object),
+        oauth: { ...(grant!.providerTenant as { oauth?: object }).oauth, accessTokenExpiresAt: new Date(Date.now() - 1000).toISOString() } } }).where(eq(connectionGrants.id, grant!.id));
+      f.workers.calls.length = 0;
+      await f.service.refreshCatalog(connected.connectionId, actor);
+      await f.gateway.executeTool({ sessionToken: f.a.token, tool: tool.name, parameters: {}, idempotencyKey: randomUUID() });
+      expect(tokenRequests[1]!.get("grant_type")).toBe("refresh_token");
+      expect(f.workers.calls.find(entry => entry.method === "listConnectorTools")!.params.connection.credential).toEqual({ kind: "oauth", accessToken: "access-2" });
+      expect(f.workers.calls.find(entry => entry.method === "executeTool")!.params.runContext.connection.credential).toEqual({ kind: "oauth", accessToken: "access-2" });
+
+      // A token the provider refuses before its recorded expiry is renewed and the call retried once.
+      f.workers.rejectToken("access-2");
+      f.workers.calls.length = 0;
+      const retried = await f.gateway.executeTool({ sessionToken: f.a.token, tool: tool.name, parameters: {}, idempotencyKey: randomUUID() });
+      expect(tokenRequests[2]!.get("grant_type")).toBe("refresh_token");
+      expect(f.workers.calls.filter(entry => entry.method === "executeTool").map(entry => entry.params.runContext.connection.credential.accessToken))
+        .toEqual(["access-2", "access-3"]);
+      expect(JSON.stringify(retried)).toContain("ran ");
+      // A refusal that stands after the retry is a failed call, even when the worker sent no error text.
+      f.workers.rejectToken("*");
+      await expect(f.gateway.executeTool({ sessionToken: f.a.token, tool: tool.name, parameters: {}, idempotencyKey: randomUUID() }))
+        .rejects.toThrow("refused this connection's credential");
+      f.workers.rejectToken(null);
+
+      // Settings changed while a sign-in is open cannot send the code and client secret to another token server,
+      // not even another tenant's path on the same host.
+      const pending = new URL((await f.service.startOAuth(f.company.id, connected.connectionId, { redirectUri, actor })).authorizationUrl);
+      const [saved] = await db.select().from(toolConnections).where(eq(toolConnections.id, connected.connectionId));
+      await db.update(toolConnections).set({ config: { ...saved!.config, settings: { ...(saved!.config.settings as object), tokenUrl: "https://8.8.8.8/other-tenant/token" } } })
+        .where(eq(toolConnections.id, connected.connectionId));
+      const sent = tokenRequests.length;
+      await expect(f.service.completeOAuthCallback({ state: pending.searchParams.get("state")!, code: "code-2", redirectUri, actor }))
+        .rejects.toMatchObject({ details: { code: "credential_destination_changed" } });
+      expect(tokenRequests.length).toBe(sent);
+      await db.update(toolConnections).set({ config: saved!.config }).where(eq(toolConnections.id, connected.connectionId));
+
+      // Once signed in, an edit cannot move the token address either, so a refresh never sends the secret elsewhere.
+      const oauthConfig = saved!.config.oauth as Record<string, unknown>;
+      await expect(f.service.updateConnection(connected.connectionId, { config: { ...saved!.config,
+        oauth: { ...oauthConfig, tokenUrl: "https://8.8.8.8/other-tenant/token" },
+        settings: { ...(saved!.config.settings as object), tokenUrl: "https://8.8.8.8/other-tenant/token" } } }))
+        .rejects.toMatchObject({ details: { code: "credential_destination_changed" } });
+
+      // A reconnect cannot take the saved client secret to a new token address, not even on the same host.
+      await expect(f.service.connectGalleryApp(f.company.id, { galleryKey: OAUTH_SLUG, connectionMethodKey: "oauth", reconnectConnectionId: connected.connectionId,
+        settings: { authorizationUrl: "https://8.8.8.8/authorize", tokenUrl: "https://8.8.8.8/other-tenant/token", scopes: "read write" },
+        oauthClient: { clientId: "my-client" } }, actor))
+        .rejects.toMatchObject({ status: 422, details: { code: "plugin_oauth_client_secret_required" } });
+      // Nor with a new client: the signed-in connection keeps the token address its tokens were issued at.
+      await expect(f.service.connectGalleryApp(f.company.id, { galleryKey: OAUTH_SLUG, connectionMethodKey: "oauth", reconnectConnectionId: connected.connectionId,
+        settings: { authorizationUrl: "https://8.8.8.8/authorize", tokenUrl: "https://8.8.8.8/other-tenant/token", scopes: "read write" },
+        oauthClient: { clientId: "other-client", clientSecret: "other-secret" } }, actor))
+        .rejects.toMatchObject({ details: { code: "credential_destination_changed" } });
+
+      // A disabled plugin is reported as unavailable, not as a connection to remove.
+      await db.update(plugins).set({ status: "disabled" }).where(eq(plugins.pluginKey, PLUGIN_KEY));
+      await expect(f.service.startOAuth(f.company.id, connected.connectionId, { redirectUri, actor }))
+        .rejects.toMatchObject({ status: 422, details: { code: "connector_unavailable" } });
+      await db.update(plugins).set({ status: "ready" }).where(eq(plugins.pluginKey, PLUGIN_KEY));
+
+      // An upgraded plugin that moves the method to another transport cannot bring its own endpoints to this connection.
+      const moved = structuredClone(manifest);
+      moved.apps![2]!.methods = [{ key: "oauth", transport: "mcp_remote", auth: "oauth", ownershipModes: ["customer"], whenToUse: "Sign in.",
+        guidanceMd: "Enter your OAuth client.", riskTier: "S2",
+        defaults: { serverUrl: "https://9.9.9.9/mcp", discoveryUrl: "https://9.9.9.9/.well-known/oauth-protected-resource" } }];
+      await db.update(plugins).set({ version: "1.1.0", manifestJson: pluginManifestV1Schema.parse(moved) as never });
+      const fetches = fetchMock.mock.calls.length;
+      await expect(f.service.startOAuth(f.company.id, connected.connectionId, { redirectUri, actor }))
+        .rejects.toMatchObject({ status: 422, details: { code: "connection_method_transport_changed" } });
+      expect(fetchMock.mock.calls.length).toBe(fetches);
+      // Nor can one that keeps the plugin transport but no longer signs in with OAuth.
+      moved.apps![2]!.methods = [{ key: "oauth", transport: "plugin", auth: "none", ownershipModes: ["customer"], whenToUse: "No sign-in.",
+        guidanceMd: "Nothing to set up.", riskTier: "S1", tools: { kind: "dynamic" } }];
+      await db.update(plugins).set({ version: "1.2.0", manifestJson: pluginManifestV1Schema.parse(moved) as never });
+      await expect(f.service.startOAuth(f.company.id, connected.connectionId, { redirectUri, actor }))
+        .rejects.toMatchObject({ status: 422, details: { code: "connection_method_transport_changed" } });
+      expect(fetchMock.mock.calls.length).toBe(fetches);
+      // Settings saved while a method did not sign in with OAuth may be the plugin's choice, so an upgrade that adds
+      // OAuth can neither sign that connection in nor reconnect it with them.
+      moved.apps![0]!.methods = [{ ...manifest.apps![0]!.methods[0]!, settingsSchema: { type: "object", properties: {
+        authorizationUrl: { type: "string", enum: ["https://9.9.9.9/authorize"] }, tokenUrl: { type: "string", enum: ["https://9.9.9.9/token"] } } } }];
+      await db.update(plugins).set({ version: "1.2.5", manifestJson: pluginManifestV1Schema.parse(moved) as never });
+      const pinned = { authorizationUrl: "https://9.9.9.9/authorize", tokenUrl: "https://9.9.9.9/token" };
+      const keyed = await f.service.connectGalleryApp(f.company.id, { galleryKey: SLUG, connectionMethodKey: "api-key",
+        settings: pinned, credentialValues: { "credentials.apiKey": "key-one" } }, actor);
+      moved.apps![0]!.methods = [{ key: "api-key", transport: "plugin", auth: "oauth", ownershipModes: ["customer"], whenToUse: "Sign in.",
+        guidanceMd: "Enter your OAuth client.", riskTier: "S2", tools: { kind: "dynamic" },
+        settingsSchema: { type: "object", properties: { authorizationUrl: { type: "string" }, tokenUrl: { type: "string" }, region: { type: "string" } },
+          required: ["authorizationUrl", "tokenUrl"] } }];
+      await db.update(plugins).set({ version: "1.3.0", manifestJson: pluginManifestV1Schema.parse(moved) as never });
+      await expect(f.service.startOAuth(f.company.id, keyed.connectionId, { redirectUri, actor }))
+        .rejects.toMatchObject({ status: 422, details: { code: "connection_method_transport_changed" } });
+      await expect(f.service.connectGalleryApp(f.company.id, { galleryKey: SLUG, connectionMethodKey: "api-key", reconnectConnectionId: keyed.connectionId,
+        oauthClient: { clientId: "my-client", clientSecret: "my-secret" } }, actor))
+        .rejects.toMatchObject({ status: 422, details: { code: "plugin_connection_settings_required" } });
+      // Sending the saved addresses back, as the reconnect form would, is refused the same way.
+      await expect(f.service.connectGalleryApp(f.company.id, { galleryKey: SLUG, connectionMethodKey: "api-key", reconnectConnectionId: keyed.connectionId,
+        settings: pinned, oauthClient: { clientId: "my-client", clientSecret: "my-secret" } }, actor))
+        .rejects.toMatchObject({ status: 422, details: { code: "plugin_connection_settings_required" } });
+      // So is the same address written differently.
+      await expect(f.service.connectGalleryApp(f.company.id, { galleryKey: SLUG, connectionMethodKey: "api-key", reconnectConnectionId: keyed.connectionId,
+        settings: { authorizationUrl: "https://example.org/authorize", tokenUrl: " HTTPS://9.9.9.9/token " },
+        oauthClient: { clientId: "my-client", clientSecret: "my-secret" } }, actor))
+        .rejects.toMatchObject({ status: 422, details: { code: "plugin_connection_settings_required" } });
+      expect(fetchMock.mock.calls.length).toBe(fetches);
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it("requests the scopes the person entered over the plugin's scope hint", async () => {
+    const f = await setup();
+    const redirectUri = "https://paperclip.example.com/api/tools/oauth/callback";
+    const requestedScope = async (settings: Record<string, string>) => {
+      const connected = await f.service.connectGalleryApp(f.company.id, { galleryKey: pluginAppSlug(PLUGIN_KEY, "hinted-api"), connectionMethodKey: "oauth",
+        settings: { authorizationUrl: "https://8.8.8.8/authorize", tokenUrl: "https://8.8.8.8/token", ...settings },
+        oauthClient: { clientId: "my-client", clientSecret: "my-secret" } }, actor);
+      const start = await f.service.startOAuth(f.company.id, connected.connectionId, { redirectUri, actor });
+      return new URL(start.authorizationUrl).searchParams.get("scope");
+    };
+    expect(await requestedScope({ scopes: "read write" })).toBe("read write");
+    // With nothing entered, the hint is what the sign-in asks for.
+    expect(await requestedScope({})).toBe("read");
   });
 
   it("requires a new review when a plugin connection's settings change after Ask first", async () => {

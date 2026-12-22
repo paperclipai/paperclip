@@ -4,6 +4,7 @@ import {
   getConnectableAppDefinition,
   GOOGLE_WORKSPACE_CONNECTOR_PROFILES,
   isGoogleWorkspaceConnectorProfileId,
+  isPluginAppSlug,
   isRemoteMcpConnectorMethod,
   resolveConnectionMethodServerUrl,
   type AppDefinition,
@@ -65,10 +66,13 @@ function hostSettings(config: Record<string, unknown>): Record<string, string> {
   }));
 }
 
-/** The origins that receive a credential under these settings. */
+/** The origins that receive a credential under these settings; a plugin connection's whole token address. */
 export function credentialDestinations(config: Record<string, unknown>): ConnectionCredentialDestinations {
   const endpoint = originOf(config.url ?? config.endpoint ?? config.remoteUrl);
-  const tokenEndpoint = originOf(asRecord(config.oauth).tokenUrl);
+  // A plugin-served method signs in only at the token address the person entered, held in its
+  // connection settings; other methods of a plugin's app (remote MCP) keep the origin.
+  const enteredTokenUrl = isPluginAppSlug(config.sourceTemplateKey) ? wholeAddress(asRecord(config.settings).tokenUrl) : undefined;
+  const tokenEndpoint = enteredTokenUrl ?? originOf(asRecord(config.oauth).tokenUrl);
   const broker = [...new Set(configuredTokenBrokerExchangeUrls(config).map((url) => originOf(url)!))].sort();
   const settings = hostSettings(config);
   return {
@@ -90,7 +94,8 @@ export async function destinationsAfterDiscovery(
   nextConfig: Record<string, unknown>,
 ): Promise<ConnectionCredentialDestinations | null> {
   const { tokenEndpoint } = credentialDestinations(nextConfig);
-  if (tokenEndpoint) await assertSignInServer(db, connection, tokenEndpoint);
+  const tokenUrl = asRecord(nextConfig.oauth).tokenUrl;
+  if (tokenEndpoint && typeof tokenUrl === "string") await assertSignInServer(db, connection, tokenUrl);
   if (!connection.credentialDestinations) return null;
   return { ...connection.credentialDestinations, ...(tokenEndpoint ? { tokenEndpoint } : {}) };
 }
@@ -285,7 +290,7 @@ async function addressChanged(db: DestinationDb, connection: Connection): Promis
 const CONNECTOR_KEYS = ["strategy", "connectorProfile"];
 
 /** Every setting that decides, directly or through discovery, where a credential goes. */
-function addressSettings(config: Record<string, unknown>): Map<string, string> {
+function addressSettings(config: Record<string, unknown>, transport: string): Map<string, string> {
   const settings = new Map<string, string>();
   const add = (key: string, value: unknown) => {
     if (typeof value === "string" && value.trim()) settings.set(key, value);
@@ -293,21 +298,28 @@ function addressSettings(config: Record<string, unknown>): Map<string, string> {
   add("endpoint", originOf(config.url ?? config.endpoint ?? config.remoteUrl));
   for (const key of ["sourceTemplateKey", "connectionMethodKey"]) add(key, config[key]);
   const oauth = asRecord(config.oauth);
-  for (const key of OAUTH_ADDRESS_KEYS) add(`oauth.${key}`, originOf(oauth[key]));
+  for (const key of OAUTH_ADDRESS_KEYS) {
+    add(`oauth.${key}`, key === "tokenUrl" || key === "authorizationUrl" ? signInServer(transport, oauth[key]) : originOf(oauth[key]));
+  }
+  // A plugin connection's sign-in addresses are the ones the person entered, whole, as sign-in compares them.
+  if (transport === "plugin") {
+    const entered = asRecord(config.settings);
+    for (const key of ["authorizationUrl", "tokenUrl"]) add(`entered.${key}`, entered[key]);
+  }
   for (const key of CONNECTOR_KEYS) add(`oauth.${key}`, oauth[key]);
   for (const [key, value] of Object.entries(hostSettings(config))) settings.set(`setting.${key}`, value);
   for (const origin of credentialDestinations(config).broker ?? []) settings.set(`broker.${origin}`, origin);
   return settings;
 }
 
-function keepsAddress(existing: Settings, next: Settings): boolean {
-  const saved = addressSettings(existing.config);
-  const savedTransport = addressSettings(existing.transportConfig ?? {});
-  const config = addressSettings(next.config);
+function keepsAddress(existing: Settings & Pick<Connection, "transport">, next: Settings): boolean {
+  const saved = addressSettings(existing.config, existing.transport);
+  const savedTransport = addressSettings(existing.transportConfig ?? {}, existing.transport);
+  const config = addressSettings(next.config, existing.transport);
   // Removing a setting moves the connection too: sign-in would look the address up again.
   if ([...saved.keys()].some((key) => !config.has(key) && !key.startsWith("broker."))) return false;
   if ([...config].some(([key, value]) => saved.get(key) !== value)) return false;
-  return [...addressSettings(next.transportConfig ?? {})]
+  return [...addressSettings(next.transportConfig ?? {}, existing.transport)]
     .every(([key, value]) => saved.get(key) === value || savedTransport.get(key) === value);
 }
 
@@ -397,8 +409,9 @@ export async function destinationsAfterReconnect(
  * tokens keep refreshing there and no other server receives them.
  */
 export async function assertSignInServer(db: DestinationDb, connection: Connection, tokenUrl: string): Promise<void> {
-  const saved = connection.credentialDestinations?.tokenEndpoint ?? credentialDestinations(connection.config).tokenEndpoint;
-  const found = originOf(tokenUrl);
+  const saved = connection.credentialDestinations?.tokenEndpoint
+    ?? signInServer(connection.transport, asRecord(connection.config.oauth).tokenUrl);
+  const found = signInServer(connection.transport, tokenUrl);
   if (!saved || saved === found || !await holdsSecret(db, connection)) return;
   // The app's own definition may name its provider's new sign-in server, as Asana's does.
   const app = await catalogApp(db, connection);
@@ -406,11 +419,26 @@ export async function assertSignInServer(db: DestinationDb, connection: Connecti
   throw addressInUse(connection, "sign-in server");
 }
 
+/**
+ * A plugin connection's token address is free text the person entered, and one host may serve many
+ * tenants by path, so its whole address is the sign-in server, not only its origin.
+ */
+function signInServer(transport: string, tokenUrl: unknown): string | undefined {
+  return transport === "plugin" ? wholeAddress(tokenUrl) : originOf(tokenUrl);
+}
+
+function wholeAddress(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  try { return new URL(value.trim()).toString(); } catch { return value.trim(); }
+}
+
 /** A sign-in that started before the sign-in server changed must not store its token. */
 export async function assertSignInServerUnchanged(db: DestinationDb, connection: Pick<Connection, "id">, tokenUrl: string): Promise<void> {
-  const [saved] = await db.select({ config: toolConnections.config }).from(toolConnections).where(eq(toolConnections.id, connection.id));
-  const { tokenEndpoint } = credentialDestinations(saved?.config ?? {});
-  if (tokenEndpoint && tokenEndpoint !== originOf(tokenUrl)) {
+  const [saved] = await db.select({ config: toolConnections.config, transport: toolConnections.transport })
+    .from(toolConnections).where(eq(toolConnections.id, connection.id));
+  const transport = saved?.transport ?? "";
+  const recorded = signInServer(transport, asRecord(asRecord(saved?.config).oauth).tokenUrl);
+  if (recorded && recorded !== signInServer(transport, tokenUrl)) {
     throw conflict("This app's sign-in page changed while you were signing in. Start the sign-in again.", { code: CREDENTIAL_DESTINATION_CHANGED, connectionId: connection.id });
   }
 }

@@ -49,6 +49,7 @@ export type OAuthConnectionSettings = {
   companyId: string;
   transport: ToolConnectionTransport;
   ownership: ToolConnectionOwnership;
+  authKind?: string;
 };
 
 export type OAuthTransport = {
