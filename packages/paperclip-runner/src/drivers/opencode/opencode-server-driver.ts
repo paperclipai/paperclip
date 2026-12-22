@@ -999,6 +999,26 @@ class OpenCodeHarnessSession implements HarnessSession {
             if (id) this.#priorTurnMessageIds.add(id);
           }
         }
+        if (this.#closed) {
+          throw new Error("OpenCode session closed before prompt submission");
+        }
+        if (this.#activeTurnId !== turnId || this.#interruptedTurnId === turnId) {
+          if (
+            this.#activeTurnId === turnId &&
+            this.#interruptedTurnId === turnId &&
+            !this.#terminalTurns.has(turnId)
+          ) {
+            this.#liveness.clear(turnId);
+            this.#terminalTurns.set(
+              turnId,
+              canonicalJson({ status: "cancelled", semanticResult: this.#resultFingerprint }),
+            );
+            this.#settlePendingRuntimeRequestsForTurn(turnId);
+            this.#emit("turn.cancelled", { status: "cancelled" }, { turnId });
+            this.#activeTurnId = null;
+          }
+          return { turnId };
+        }
       }
       await this.#submitPrompt(prompt);
     } finally {

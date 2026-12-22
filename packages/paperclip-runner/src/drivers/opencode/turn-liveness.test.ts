@@ -701,4 +701,72 @@ describe("OpenCodeServerDriver turn liveness reconciliation and stall recovery",
       await h.cleanup();
     }
   });
+
+  it("does not submit prompt_async if interrupt arrives while a recovered session seeds its message boundary", async () => {
+    const root = await mkdtemp(join(tmpdir(), "opencode-liveness-stop-race-"));
+    const command = join(root, "fake-opencode.mjs");
+    await copyFile(resolve("test/fixtures/fake-opencode-server.mjs"), command);
+    await chmod(command, 0o755);
+    let releaseBoundaryRead!: () => void;
+    let boundaryReadStarted!: () => void;
+    const boundaryStarted = new Promise<void>((resolveStarted) => {
+      boundaryReadStarted = resolveStarted;
+    });
+    const boundaryGate = new Promise<void>((resolveGate) => {
+      releaseBoundaryRead = resolveGate;
+    });
+    const submittedPrompts: string[] = [];
+    const driver = new OpenCodeServerDriver({
+      model: "openrouter/controlled-model",
+      runtimeDirectory: join(root, "runtime"),
+      command,
+      environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "controlled-fixture-key" },
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        if (url.pathname.endsWith("/message") && url.searchParams.get("limit") === "1") {
+          boundaryReadStarted();
+          await boundaryGate;
+          return Response.json([{ info: { id: "msg-prior-turn", role: "assistant" }, parts: [] }]);
+        }
+        if (url.pathname.endsWith("/prompt_async")) {
+          submittedPrompts.push(String(init?.body ?? ""));
+          return new Response(null, { status: 204 });
+        }
+        if (url.pathname.endsWith("/abort")) {
+          return Response.json(true);
+        }
+        return fetch(input, init);
+      },
+    });
+    const seed = await driver.openSession({
+      runId: "stop-race-seed",
+      normalizedSessionId: "stop-race-session",
+      workingDirectory: root,
+    });
+    const snapshot = await seed.snapshot();
+    await seed.close({ reason: "seed" });
+
+    const recovered = (await driver.recoverSession?.(snapshot))?.session;
+    expect(recovered).toBeDefined();
+    const observed: PrpEvent[] = [];
+    const collecting = (async () => {
+      for await (const event of recovered!.events()) observed.push(event);
+    })();
+    try {
+      const startPromise = recovered!.startTurn({ message: { role: "user", text: "Do work after recovery." } });
+      await boundaryStarted;
+      await recovered!.interrupt!({ reason: "User clicked Stop" });
+      releaseBoundaryRead();
+      const turn = await startPromise;
+
+      expect(submittedPrompts).toEqual([]);
+      expect(
+        observed.some((event) => event.eventType === "turn.cancelled" && event.turnId === turn.turnId),
+      ).toBe(true);
+    } finally {
+      await recovered!.close({ reason: "test" });
+      await collecting;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
