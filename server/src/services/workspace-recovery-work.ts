@@ -16,7 +16,7 @@ export function registerWorkspaceRecoveryWork(db: Db, coordinator: ReturnType<ty
   const schedule = executionControlSchedule(db);
   const worker = registerExecutionControlWork(coordinator, [{
     queue: DELIVERY_QUEUES.workspaceRecovery,
-    onSettled: () => { passiveSweep.restart = true; if (pending.size >= 2) wakeWhileBusy = true; },
+    onSettled: () => { passiveSweep.restart = true; passiveSweep.adoptedEmpty = false; if (pending.size >= 2) wakeWhileBusy = true; },
     run: () => scan = (async () => {
       const sweep = passiveSweep, cursor = sweep.cursor;
       const work = await reconcileRetainedWorkspaces(db, runtime, onRecovered, true, continueSweep => {

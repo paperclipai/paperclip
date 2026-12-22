@@ -764,7 +764,10 @@ function implicitIssueOwnerCondition(
   return sql<boolean>`coalesce(${match}, false)`;
 }
 
-function issuePrivacyPrincipalConditionForPrincipal(principal: PrivacyPrincipalSpec | null): SQL<boolean> {
+function issuePrivacyPrincipalConditionForPrincipal(
+  principal: PrivacyPrincipalSpec | null,
+  options: { joinedProject?: boolean } = {},
+): SQL<boolean> {
   const implicit = implicitIssueOwnerCondition({
     responsibleUserId: sql`n.responsible_user_id`,
     createdByUserId: sql`n.created_by_user_id`,
@@ -803,12 +806,18 @@ function issuePrivacyPrincipalConditionForPrincipal(principal: PrivacyPrincipalS
     assigneeUserId: sql`${issues.assigneeUserId}`,
     assigneeAgentId: sql`${issues.assigneeAgentId}`,
   }, principal);
+  const notPrivateProject = options.joinedProject
+    ? sql<boolean>`(${issues.projectId} is null or ${projects.id} is null or ${projects.companyId} <> ${issues.companyId} or ${projects.visibility} <> 'private')`
+    : sql<boolean>`(${issues.projectId} is null or not (
+      ${issues.projectId} = any(array(select pp.id from ${projects} pp where pp.visibility = 'private'))
+      and exists (
+        select 1 from ${projects} pp
+        where pp.id = ${issues.projectId} and pp.company_id = ${issues.companyId} and pp.visibility = 'private'
+      )
+    ))`;
   const openUnrestricted = sql<boolean>`coalesce(${issues.visibility} = 'open'
     and ${issues.privacyParentIssueId} is null
-    and (${issues.projectId} is null or not exists (
-      select 1 from ${projects} pp
-      where pp.id = ${issues.projectId} and pp.company_id = ${issues.companyId} and pp.visibility = 'private'
-    )), false)`;
+    and ${notPrivateProject}, false)`;
   return sql<boolean>`coalesce(${channelPrivacyGate} and (${openUnrestricted} or ${directImplicit} or exists (
     with recursive privacy_ancestors as (
       select p.id, p.company_id, p.privacy_parent_issue_id, p.visibility, p.project_id,
@@ -851,17 +860,20 @@ function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean>
   return issuePrivacyPrincipalConditionForPrincipal(issuePrivacyPrincipal(actor));
 }
 
-function issuePrivacyConditionForShape(shape: SingleActorPrivacyShape): SQL<boolean> {
-  if (shape === "none") return issuePrivacyPrincipalConditionForPrincipal(null);
+function issuePrivacyConditionForShape(
+  shape: SingleActorPrivacyShape,
+  options: { joinedProject?: boolean } = {},
+): SQL<boolean> {
+  if (shape === "none") return issuePrivacyPrincipalConditionForPrincipal(null, options);
   if (shape === "user") {
-    return issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: sql.placeholder("principalId") });
+    return issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: sql.placeholder("principalId") }, options);
   }
-  let condition = issuePrivacyPrincipalConditionForPrincipal({ type: "agent", id: sql.placeholder("principalId") });
+  let condition = issuePrivacyPrincipalConditionForPrincipal({ type: "agent", id: sql.placeholder("principalId") }, options);
   const userCount = shape === "agent:2" ? 2 : shape === "agent:1" ? 1 : 0;
   for (let index = 0; index < userCount; index += 1) {
     const userPlaceholder = sql.placeholder(`userId${index}`);
     condition = sql<boolean>`(${condition}
-      and ${issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: userPlaceholder })}
+      and ${issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: userPlaceholder }, options)}
       and exists (select 1 from ${companyMemberships} m where m.company_id = "issues"."company_id"
         and m.principal_type = 'user' and m.principal_id = ${privacyTextExpr(userPlaceholder)} and m.status = 'active'))`;
   }
@@ -1126,7 +1138,7 @@ const authorizationDecideSingleActorIssuesStatement = preparedStatements(
         status: issues.status, executionPolicy: issues.executionPolicy, originKind: issues.originKind, originId: issues.originId,
         visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
         responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
-        readable: issuePrivacyConditionForShape(shape),
+        readable: issuePrivacyConditionForShape(shape, { joinedProject: true }),
         projectCompanyId: projects.companyId,
         projectExecutionWorkspacePolicy: projects.executionWorkspacePolicy,
         projectVisibility: projects.visibility,
@@ -1149,7 +1161,7 @@ const authorizationDecideSingleAgentIssuesStatement = preparedStatements(
         status: issues.status, executionPolicy: issues.executionPolicy, originKind: issues.originKind, originId: issues.originId,
         visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
         responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
-        readable: issuePrivacyConditionForShape(shape),
+        readable: issuePrivacyConditionForShape(shape, { joinedProject: true }),
         projectCompanyId: projects.companyId,
         projectExecutionWorkspacePolicy: projects.executionWorkspacePolicy,
         projectVisibility: projects.visibility,
