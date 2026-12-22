@@ -592,7 +592,7 @@
     "packages/shared/src/portability-zip.ts": "6cd958dfb3cfe5b007ed21c3f2e7e4e1761704ba",
     "packages/shared/src/primary-agent.ts": "63d7841ed6228ff01f7639c8bb9648e10f5acae0",
     "packages/shared/src/project-mentions.test.ts": "2e93b5f7d1cfec09593f006eea1ef70586669487",
-    "packages/shared/src/project-mentions.ts": "6bbb5546f7fdb22e8543fcc6f9ffeac66c2c25ef",
+    "packages/shared/src/project-mentions.ts": "7aefa50a39d92830c8626387e59ce1f64cdbe530",
     "packages/shared/src/project-url-key.ts": "a367d41709f0bf80828da8dad585b2f5e2384de4",
     "packages/shared/src/prompt-injection-prevention.ts": "3aa87403de724425efe04471650615cac68a4351",
     "packages/shared/src/provider-activity-presentations.ts": "ae4b64d2afa3d9c0de13043d09a7ccc0441aafca",
