@@ -346,6 +346,9 @@ export function AgentChat() {
     ? `${effectiveCompanyId ?? ""}:${effectiveUserId ?? ""}:${effectiveAgent.id}`
     : null;
   const [engagedChatKey, setEngagedChatKey] = useState<string | null>(null);
+  useEffect(() => {
+    setEngagedChatKey((current) => (current === chatTargetKey ? current : null));
+  }, [chatTargetKey]);
   const composerEngaged = chatTargetKey !== null && engagedChatKey === chatTargetKey;
   const handleComposerEngage = useCallback((event: SyntheticEvent) => {
     if (!chatTargetKey || engagedChatKey === chatTargetKey) return;
