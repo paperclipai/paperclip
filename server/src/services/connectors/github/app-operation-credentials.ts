@@ -1,4 +1,4 @@
-import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { and, eq, or, sql } from "drizzle-orm";
 import {
   companyMemberships,
   connectionGrantMembers,
@@ -7,6 +7,7 @@ import {
   toolConnections,
   type Db,
 } from "@paperclipai/db";
+import { inUuidArray } from "../../../database-id-filter.js";
 import type { RunIdentityContext } from "../../run-identity.js";
 import { secretService } from "../../secrets.js";
 import { sharedAgentGrantIds } from "../../tool-access/connections/agent-grant.js";
@@ -97,27 +98,25 @@ export async function resolveAuthorizedGitHubAppCredentials(
   );
   if (appConnections.length === 0) return null;
   const appConnectionIds = appConnections.map((connection) => connection.id);
-  const installs = await db
-    .select({
-      connectionId: toolConnectionInstalls.connectionId,
-      targetType: toolConnectionInstalls.targetType,
-      targetId: toolConnectionInstalls.targetId,
-    })
-    .from(toolConnectionInstalls)
-    .where(
-      and(
-        eq(toolConnectionInstalls.companyId, run.companyId),
-        inArray(toolConnectionInstalls.connectionId, appConnectionIds),
+  const perAgentConnectionIds = appConnections
+    .filter((connection) => connection.credentialPolicy === "per_agent")
+    .map((connection) => connection.id);
+  const [installs, sharedGrants] = await Promise.all([
+    db
+      .select({
+        connectionId: toolConnectionInstalls.connectionId,
+        targetType: toolConnectionInstalls.targetType,
+        targetId: toolConnectionInstalls.targetId,
+      })
+      .from(toolConnectionInstalls)
+      .where(
+        and(
+          eq(toolConnectionInstalls.companyId, run.companyId),
+          inUuidArray(toolConnectionInstalls.connectionId, appConnectionIds),
+        ),
       ),
-    );
-  const sharedGrants = await sharedAgentGrantIds(
-    db,
-    run.companyId,
-    run.agentId,
-    appConnections
-      .filter((connection) => connection.credentialPolicy === "per_agent")
-      .map((connection) => connection.id),
-  );
+    sharedAgentGrantIds(db, run.companyId, run.agentId, perAgentConnectionIds),
+  ]);
   const sharedConnectionIds = new Set(sharedGrants.values());
   const eligibleConnections = appConnections.filter(
     (connection) =>
@@ -139,7 +138,7 @@ export async function resolveAuthorizedGitHubAppCredentials(
     .where(
       and(
         eq(connectionGrants.companyId, run.companyId),
-        inArray(
+        inUuidArray(
           connectionGrants.connectionId,
           eligibleConnections.map((connection) => connection.id),
         ),
@@ -203,31 +202,33 @@ export async function resolveAuthorizedGitHubAppCredentials(
     context.cause === "company_default" ? null : (context.responsibleUserId ?? null);
 
   if (grant.kind === "organization") {
-    const activeAudienceMember = responsibleUserId
-      ? await db
-          .select({ id: companyMemberships.id, role: companyMemberships.membershipRole })
-          .from(companyMemberships)
-          .where(
-            and(
-              eq(companyMemberships.companyId, run.companyId),
-              eq(companyMemberships.principalType, "user"),
-              eq(companyMemberships.principalId, responsibleUserId),
-              eq(companyMemberships.status, "active"),
-            ),
-          )
-          .limit(1)
-          .then((rows) => rows[0] ?? null)
-      : null;
-    const audience = await db
-      .select({ subjectId: connectionGrantMembers.subjectId })
-      .from(connectionGrantMembers)
-      .where(
-        and(
-          eq(connectionGrantMembers.companyId, run.companyId),
-          eq(connectionGrantMembers.grantId, grant.id),
-          eq(connectionGrantMembers.subjectType, "user"),
+    const [activeAudienceMember, audience] = await Promise.all([
+      responsibleUserId
+        ? db
+            .select({ id: companyMemberships.id, role: companyMemberships.membershipRole })
+            .from(companyMemberships)
+            .where(
+              and(
+                eq(companyMemberships.companyId, run.companyId),
+                eq(companyMemberships.principalType, "user"),
+                eq(companyMemberships.principalId, responsibleUserId),
+                eq(companyMemberships.status, "active"),
+              ),
+            )
+            .limit(1)
+            .then((rows) => rows[0] ?? null)
+        : Promise.resolve(null),
+      db
+        .select({ subjectId: connectionGrantMembers.subjectId })
+        .from(connectionGrantMembers)
+        .where(
+          and(
+            eq(connectionGrantMembers.companyId, run.companyId),
+            eq(connectionGrantMembers.grantId, grant.id),
+            eq(connectionGrantMembers.subjectType, "user"),
+          ),
         ),
-      );
+    ]);
     if (
       (responsibleUserId !== null &&
         (!activeAudienceMember || activeAudienceMember.role === "viewer")) ||

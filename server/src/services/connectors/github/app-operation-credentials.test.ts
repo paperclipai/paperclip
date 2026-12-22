@@ -101,16 +101,17 @@ describeEmbeddedPostgres("resolveAuthorizedGitHubAppCredentials", () => {
     await db.insert(toolApplications).values({
       id: applicationId,
       companyId,
+      applicationKey: `github-${applicationId}`,
       name: "GitHub",
-      slug: "github",
-      sourceType: "catalog",
+      type: "mcp_http",
+      status: "active",
       metadata: { sourceTemplateKey: "github" },
     });
 
     const secrets = secretService(db);
     const created = await secrets.create(
       companyId,
-      { name: "github-app-pem", value: TEST_PEM },
+      { name: "github-app-pem", provider: "local_encrypted", value: TEST_PEM },
       { userId: "member-allowed", agentId: null },
     );
     pemSecretId = created.id;
@@ -142,11 +143,13 @@ describeEmbeddedPostgres("resolveAuthorizedGitHubAppCredentials", () => {
       companyId,
       applicationId,
       name: "Shared GitHub App",
+      uid: `github/${connectionId}`,
       transport: "mcp_remote",
       authKind: "api_key",
       credentialPolicy: "shared",
       enabled: true,
       status: "active",
+      healthStatus: "ok",
       config: {
         sourceTemplateKey: "github",
         connectionMethodKey: "github-app",
