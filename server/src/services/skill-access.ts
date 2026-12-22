@@ -349,18 +349,21 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
     const readableProjectsByUserId = new Map<string, Set<string>>();
     if (boundProjectIds.length > 0) {
       const auth = authorizationService(db);
-      const projectResources = boundProjectIds.map(projectId => ({ type: 'project' as const, companyId, projectId }));
-      const entries = await Promise.all(
-        [...verifiedUserIds].map(async userId => {
-          const userActor: AuthorizationActor = userId === 'local-board'
-            ? { type: 'board', userId, companyIds: [companyId], source: 'local_implicit', isInstanceAdmin: true }
-            : { type: 'board', userId, companyIds: [companyId], source: 'session' };
-          const decisions = await auth.decideReads(userActor, projectResources);
-          return [userId, new Set(boundProjectIds.filter((_, index) => decisions[index]?.allowed))] as const;
-        }),
+      const orderedUserIds = [...verifiedUserIds];
+      const userActors: AuthorizationActor[] = orderedUserIds.map(userId =>
+        userId === 'local-board'
+          ? { type: 'board', userId, companyIds: [companyId], source: 'local_implicit', isInstanceAdmin: true }
+          : { type: 'board', userId, companyIds: [companyId], source: 'session' },
       );
-      for (const [userId, readable] of entries) {
-        readableProjectsByUserId.set(userId, readable);
+      const projectResources = boundProjectIds.map(projectId => ({ type: 'project' as const, companyId, projectId }));
+      const decisionsByActor = await auth.decideReadsForActors(userActors, projectResources);
+      for (let actorIndex = 0; actorIndex < orderedUserIds.length; actorIndex += 1) {
+        const userId = orderedUserIds[actorIndex]!;
+        const decisions = decisionsByActor[actorIndex] ?? [];
+        readableProjectsByUserId.set(
+          userId,
+          new Set(boundProjectIds.filter((_, projectIndex) => decisions[projectIndex]?.allowed)),
+        );
       }
     }
 
