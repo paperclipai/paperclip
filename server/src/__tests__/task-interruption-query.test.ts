@@ -1002,5 +1002,28 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     expect(presentations.get(fallbackIssue!.id)).toMatchObject({ state: "resolved", canRetry: false });
     expect(presentations.get(transientIssue!.id)).toMatchObject({ state: "resolved", canRetry: false });
     expect(presentations.get(unprovenIssue!.id)).toMatchObject({ state: "failed", canRetry: true });
+
+    // A saved Retry hold on the same run must stay visible ahead of preDispatchTaskWait suppression.
+    const [fallbackRun] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, fallbackIssue!.id))).limit(1);
+    await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "on_demand",
+      reason: "task_retry",
+      status: "deferred_issue_execution",
+      requestedByActorType: "user",
+      requestedAt: new Date(Date.now() - 30_000),
+      payload: {
+        issueId: fallbackIssue!.id,
+        taskRetry: { sourceRunId: fallbackRun!.id },
+        executionWait: { reason: "budget.blocked", message: "Company cannot start work because recorded usage has no reliable price." },
+      },
+    });
+    const heldRetry = (await taskInterruptionPresentations(db, companyId, [fallbackIssue!])).get(fallbackIssue!.id);
+    expect(heldRetry).toMatchObject({
+      state: "failed",
+      retryWait: { reason: "accounting.unpriced_usage", message: expect.stringContaining("has no price") },
+    });
   });
 });

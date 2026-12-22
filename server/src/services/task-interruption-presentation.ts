@@ -352,10 +352,11 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       retryWait: { reason: CLAUDE_CODE_VERSION_FAILURE, message: blocked ?? describeClaudeCodeVersionFailure(run) } };
   }
   // The task's existing dependency or response-wait UI owns this wait. Keep
-  // actual recovery and Retry preparation failures authoritative; this does
-  // not change admission.
+  // actual recovery and saved Retry holds/preparation failures authoritative;
+  // this does not change admission.
   if (!action && !retryWait?.preparationStatus
-    && (isQueuedDependencyWait(run) || isSuppressedDispositionRepairRun(run) || isVerifiedPreDispatchTaskWaitRun(run))) return base;
+    && (isQueuedDependencyWait(run) || isSuppressedDispositionRepairRun(run))) return base;
+  if (!action && !retryWait && isVerifiedPreDispatchTaskWaitRun(run)) return base;
   if (!wait && !action && isAcknowledgedLegacyUserStop(run)) return base;
   // Intentional Stop is not an unsuccessful attempt. This is presentation only;
   // physical containment and pending cleanup keep their execution-side gates.
