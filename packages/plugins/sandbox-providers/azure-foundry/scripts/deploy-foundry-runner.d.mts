@@ -7,9 +7,22 @@ export interface DeployFoundryRunnerArgs {
   cpu: string;
   memory: string;
   launcherSecret: string;
+  generatedLauncherSecret: boolean;
   trustFoundryHeaders: string | boolean;
   installAgentClis: string;
   dryRun: boolean;
+}
+
+export interface HostedAgentRegistrationPayload {
+  description?: string;
+  definition: {
+    kind: "hosted";
+    image: string;
+    cpu: string;
+    memory: string;
+    container_protocol_versions: Array<{ protocol: string; version: string }>;
+    environment_variables: Record<string, string>;
+  };
 }
 
 export function parseDeployArgs(argv: string[]): DeployFoundryRunnerArgs;
@@ -23,15 +36,12 @@ export function buildHostedAgentVersionPayload(opts: {
   cpu: string | number;
   memory: string;
   launcherSecret?: string;
-  trustFoundryHeaders: string | boolean;
+  trustFoundryHeaders?: string | boolean;
 }): {
   imageRef: string;
-  definition: {
-    kind: "hosted";
-    image: string;
-    cpu: string;
-    memory: string;
-    container_protocol_versions: Array<{ protocol: string; version: string }>;
-    environment_variables: Record<string, string>;
-  };
+  definition: HostedAgentRegistrationPayload["definition"];
 };
+
+export function redactHostedAgentPayloadForDisplay(
+  requestBody: HostedAgentRegistrationPayload,
+): HostedAgentRegistrationPayload;

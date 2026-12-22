@@ -19,9 +19,10 @@ const (
 )
 
 type Config struct {
-	HomeDir              string
-	LauncherSecret       string
-	TrustFoundryPlatform bool
+	HomeDir                   string
+	LauncherSecret            string
+	TrustFoundryPlatform      bool
+	AllowUnauthenticatedLocal bool
 }
 
 type Server struct {
@@ -30,7 +31,6 @@ type Server struct {
 	auth        *Authenticator
 	executor    *Executor
 	snapshotter *Snapshotter
-	runner      *RunnerSupervisor
 }
 
 func NewServer(cfg Config) *Server {
@@ -46,10 +46,9 @@ func NewServer(cfg Config) *Server {
 	return &Server{
 		homeDir:     home,
 		startedAt:   time.Now(),
-		auth:        NewAuthenticator(cfg.LauncherSecret, cfg.TrustFoundryPlatform),
+		auth:        NewAuthenticator(cfg.LauncherSecret, cfg.TrustFoundryPlatform, cfg.AllowUnauthenticatedLocal),
 		executor:    NewExecutor(home),
 		snapshotter: NewSnapshotter(home),
-		runner:      NewRunnerSupervisor(home),
 	}
 }
 
@@ -66,7 +65,6 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) Shutdown(grace time.Duration) {
-	s.runner.ShutdownAll()
 	s.executor.TerminateAll(grace / 2)
 	s.snapshotter.WaitInFlight(grace / 2)
 }
@@ -101,7 +99,7 @@ func (s *Server) handleReadiness(w http.ResponseWriter, r *http.Request) {
 
 // InvocationEnvelope is the universal :8088 /invocations JSON RPC envelope.
 type InvocationEnvelope struct {
-	Op            string          `json:"op"` // ping, describe, exec, sync_in, sync_out, runner_task, trigger_async_snapshot, snapshot_status, hydrate
+	Op            string          `json:"op"` // ping, describe, exec, sync_in, sync_out, trigger_async_snapshot, snapshot_status, hydrate
 	LauncherToken string          `json:"launcherToken,omitempty"`
 	Restore       *RestoreRequest `json:"restore,omitempty"`
 	Payload       json.RawMessage `json:"payload,omitempty"`
@@ -117,9 +115,16 @@ func (s *Server) handleInvocations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxInvocationBytes))
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxInvocationBytes+1))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "failed to read request body"})
+		return
+	}
+	if len(body) > maxInvocationBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]interface{}{
+			"ok":    false,
+			"error": "invocation request body exceeds 64 MiB limit",
+		})
 		return
 	}
 
@@ -252,24 +257,6 @@ func (s *Server) handleInvocations(w http.ResponseWriter, r *http.Request) {
 			"result":    res,
 		})
 
-	case "runner_task":
-		var req RunnerTaskRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "op": "runner_task", "error": "invalid runner_task payload: " + err.Error()})
-			return
-		}
-		res, err := s.runner.Handle(r.Context(), req)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "op": "runner_task", "error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"ok":        true,
-			"op":        "runner_task",
-			"hydration": hydration,
-			"result":    res,
-		})
-
 	case "trigger_async_snapshot":
 		var req SnapshotRequest
 		if err := json.Unmarshal(env.Payload, &req); err != nil {
@@ -309,7 +296,7 @@ func (s *Server) handleInvocations(w http.ResponseWriter, r *http.Request) {
 
 func needsHydration(op string) bool {
 	switch op {
-	case "exec", "sync_in", "sync_out", "runner_task":
+	case "exec", "sync_in", "sync_out":
 		return true
 	default:
 		return false
@@ -317,7 +304,7 @@ func needsHydration(op string) bool {
 }
 
 func (s *Server) buildDescribeResult(sessionID string) map[string]interface{} {
-	clis := []string{"node", "npm", "pnpm", "git", "gh", "tar", "zstd", "jq", "rg", "python3", "paperclip-runnerd", "codex", "claude", "acpx", "opencode"}
+	clis := []string{"node", "npm", "pnpm", "git", "gh", "tar", "zstd", "jq", "rg", "python3", "codex", "claude", "acpx", "opencode"}
 	available := make(map[string]bool, len(clis))
 	for _, bin := range clis {
 		_, err := exec.LookPath(bin)
@@ -349,11 +336,11 @@ func (s *Server) buildDescribeResult(sessionID string) map[string]interface{} {
 		"uptimeMs":        time.Since(s.startedAt).Milliseconds(),
 		"computeBackend":  computeBackend,
 		"byoAks": map[string]interface{}{
-			"detected":        isByoAks,
-			"kubernetesHost":  os.Getenv("KUBERNETES_SERVICE_HOST"),
-			"nodeName":        os.Getenv("NODE_NAME"),
-			"aksResourceId":   os.Getenv("AKS_RESOURCE_ID"),
-			"isolation":       "KataVmIsolation",
+			"detected":       isByoAks,
+			"kubernetesHost": os.Getenv("KUBERNETES_SERVICE_HOST"),
+			"nodeName":       os.Getenv("NODE_NAME"),
+			"aksResourceId":  os.Getenv("AKS_RESOURCE_ID"),
+			"isolation":      "KataVmIsolation",
 		},
 		"disk": map[string]uint64{
 			"homeTotalBytes": diskTotal,

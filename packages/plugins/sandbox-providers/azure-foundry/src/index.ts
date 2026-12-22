@@ -18,7 +18,9 @@ export {
 export {
   FOUNDRY_DATA_PLANE_API_VERSION,
   FoundryInvocationError,
+  MAX_INVOCATION_RESPONSE_BYTES,
   buildFoundryDeleteSessionUrl,
+  buildFoundryGetSessionUrl,
   buildFoundryInvocationsUrl,
   buildFoundryInvocationsWsUrl,
   buildFoundrySessionId,
@@ -28,8 +30,11 @@ export {
   type FoundryDescribeResult,
   type FoundryExecPayload,
   type FoundryExecResult,
+  type FoundrySessionObservation,
+  type FoundrySnapshotWaitResult,
 } from "./foundry-client.js";
 export {
+  MAX_SYNC_ARCHIVE_BYTES,
   assertConfinedHostPath,
   assertConfinedSandboxPath,
   performFoundrySyncIn,

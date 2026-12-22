@@ -46,13 +46,13 @@ const manifest: PaperclipPluginManifestV1 = {
             enum: ["computer", "sandbox"],
             default: "computer",
             description:
-              "Azure Foundry Computer (computer): persistent 100 GiB $HOME per agent (pc-agent-<id>). Azure Foundry Sandbox (sandbox): isolated microVM per task (pc-task-<id>) for horizontal burst concurrency.",
+              "Azure Foundry Computer (computer): persistent 100 GiB $HOME per agent (pc-agent-<id>). Azure Foundry Sandbox (sandbox): isolated microVM per run (pc-task-<runId>) for horizontal burst concurrency.",
           },
           connectionId: {
             type: "string",
             title: "Microsoft Foundry Connection ID",
             description:
-              "Optional UUID of a linked Microsoft Foundry Connector in Paperclip. Automatically supplies Project Endpoint, Entra credentials, Blob snapshot settings, and BYO AKS cluster ID when omitted below.",
+              "Optional UUID of a linked Microsoft Foundry Connector recorded for lineage. Explicit projectEndpoint and authentication credentials below are required unless pre-populated by the host.",
             "x-paperclip-advanced": true,
             "x-paperclip-group": "Authentication",
           },
@@ -60,7 +60,7 @@ const manifest: PaperclipPluginManifestV1 = {
             type: "string",
             title: "Foundry Project Endpoint",
             description:
-              "Microsoft Foundry Project endpoint (https://<account>.services.ai.azure.com/api/projects/<project>). Required unless supplied by a linked Microsoft Foundry Connection.",
+              "Microsoft Foundry Project endpoint (https://<account>.services.ai.azure.com/api/projects/<project>).",
           },
           hostedAgentName: {
             type: "string",
@@ -88,7 +88,7 @@ const manifest: PaperclipPluginManifestV1 = {
             type: "string",
             title: "Entra Tenant ID",
             description:
-              "Microsoft Entra tenant UUID for client_credentials authentication (optional when using a linked Microsoft Foundry Connection).",
+              "Microsoft Entra tenant UUID for client_credentials authentication (required when authMode is entra_service_principal).",
           },
           clientId: {
             type: "string",
@@ -103,12 +103,20 @@ const manifest: PaperclipPluginManifestV1 = {
             description:
               "Entra Service Principal client secret. Pasted values are stored as company secrets.",
           },
+          entraTokenEndpoint: {
+            type: "string",
+            title: "Custom Entra Token Endpoint",
+            description:
+              "Optional OAuth2 v2.0 token endpoint override for Sovereign/Government Azure clouds.",
+            "x-paperclip-advanced": true,
+            "x-paperclip-group": "Authentication",
+          },
           apiKey: {
             type: "string",
             format: "secret-ref",
             title: "Foundry API Key",
             description:
-              "Optional Foundry API key when authMode is api_key. Pasted values are stored as company secrets.",
+              "Foundry API key when authMode is api_key. Pasted values are stored as company secrets.",
             "x-paperclip-advanced": true,
             "x-paperclip-group": "Authentication",
           },
@@ -117,7 +125,7 @@ const manifest: PaperclipPluginManifestV1 = {
             format: "secret-ref",
             title: "Launcher Control Secret",
             description:
-              "Optional shared secret sent via X-Paperclip-Launcher-Token / HMAC-SHA256 to authenticate :8088 /invocations calls to paperclip-foundry-launcher.",
+              "Shared secret sent in the InvocationEnvelope (and HMAC-SHA256 headers) to authenticate :8088 /invocations calls to paperclip-foundry-launcher. Required when authMode is launcher_token and strongly recommended for all deployments.",
             "x-paperclip-advanced": true,
             "x-paperclip-group": "Authentication",
           },
@@ -132,7 +140,7 @@ const manifest: PaperclipPluginManifestV1 = {
             title: "Async Blob Snapshots (>30-day durability)",
             default: true,
             description:
-              "Asynchronously back up $HOME to Azure Blob Storage out-of-band after turn release (0ms turn latency) so sessions survive Foundry's 30-day inactivity eviction cliff.",
+              "When enabled and blobContainerUrl is configured, asynchronously backs up $HOME to Azure Blob Storage out-of-band after turn release (0ms turn latency) so sessions survive Foundry's 30-day inactivity eviction cliff.",
           },
           blobContainerUrl: {
             type: "string",
@@ -151,23 +159,12 @@ const manifest: PaperclipPluginManifestV1 = {
             "x-paperclip-advanced": true,
             "x-paperclip-group": "Async Blob Durability",
           },
-          idleTimeoutSeconds: {
-            type: "integer",
-            title: "Foundry Session Idle Timeout (seconds)",
-            minimum: 120,
-            maximum: 14400,
-            default: 900,
-            description:
-              "Foundry idle suspension window (120 to 14400 seconds; default 900s = 15 min). $HOME persists across idle suspension.",
-            "x-paperclip-advanced": true,
-            "x-paperclip-group": "Lifecycle & Billing",
-          },
           stopSessionOnTurnEnd: {
             type: "boolean",
             title: "Stop Foundry Session Immediately on Release",
             default: false,
             description:
-              "Call Foundry's explicit session :stop endpoint on lease release to stop Azure compute billing immediately while retaining $HOME. Always recommended for sandbox burst mode.",
+              "Call Foundry's explicit session :stop endpoint on lease release to stop Azure compute billing immediately while retaining $HOME. When false, Azure Foundry manages idle suspension automatically.",
             "x-paperclip-advanced": true,
             "x-paperclip-group": "Lifecycle & Billing",
           },
@@ -176,7 +173,7 @@ const manifest: PaperclipPluginManifestV1 = {
             title: "Reuse Lease Across Runs",
             default: true,
             description:
-              "Keep the Foundry session affinity across runs (enabled by default for persistent Agent Computers).",
+              "Keep the Foundry session affinity across runs (enabled by default for persistent Agent Computers; consumed by Paperclip lease lifecycle and release policy).",
             "x-paperclip-advanced": true,
             "x-paperclip-group": "Lifecycle & Billing",
           },
@@ -193,7 +190,7 @@ const manifest: PaperclipPluginManifestV1 = {
             enum: ["inherit", "per_turn", "warm"],
             default: "inherit",
             description:
-              "paperclip_runner lifecycle mode for this environment. Inherit checkpoints and suspends runnerd cleanly between turns so Foundry microVMs can idle-stop or scale to zero safely; warm keeps paperclip-runnerd alive between active turns.",
+              "Host-consumed paperclip_runner lifecycle mode for this environment. Inherit checkpoints and suspends runnerd cleanly between turns so Foundry microVMs can idle-stop or scale to zero safely; warm keeps paperclip-runnerd alive between active turns.",
             "x-paperclip-advanced": true,
             "x-paperclip-group": "Runner",
           },
@@ -202,7 +199,7 @@ const manifest: PaperclipPluginManifestV1 = {
             minimum: 1000,
             maximum: 86400000,
             default: 300000,
-            description: "Idle timeout for warm paperclip-runnerd processes in milliseconds.",
+            description: "Host-consumed idle timeout for warm paperclip-runnerd processes in milliseconds.",
             "x-paperclip-advanced": true,
             "x-paperclip-group": "Runner",
           },

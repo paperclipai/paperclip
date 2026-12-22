@@ -9,6 +9,7 @@ import {
 import { parseProjectEndpointUrl, type AzureFoundryDriverConfig } from "./config.js";
 
 export const FOUNDRY_DATA_PLANE_API_VERSION = "v1";
+export const MAX_INVOCATION_RESPONSE_BYTES = 64 * 1024 * 1024;
 
 export class FoundryInvocationError extends Error {
   readonly status: number;
@@ -36,7 +37,6 @@ export interface FoundryInvocationRequest<TPayload = unknown> {
     | "exec"
     | "sync_in"
     | "sync_out"
-    | "runner_task"
     | "trigger_async_snapshot"
     | "snapshot_status"
     | "hydrate";
@@ -105,10 +105,87 @@ export interface FoundryDescribeResult {
   snapshot?: Record<string, unknown> | null;
 }
 
+export interface FoundrySessionObservation {
+  exists: boolean;
+  status: number;
+  state: "active" | "destroyed";
+}
+
+export interface FoundrySnapshotWaitResult {
+  ok: boolean;
+  completed: boolean;
+  timedOut: boolean;
+  state?: string;
+}
+
 export interface FoundryClientOptions {
   config: AzureFoundryDriverConfig;
   tokenCache?: EntraTokenCache;
   fetchFn?: FetchLike;
+  maxResponseBytes?: number;
+}
+
+/**
+ * Reads an HTTP response body up to `maxBytes`, aborting the underlying stream
+ * immediately if the server sends more bytes than allowed so an untrusted or
+ * runaway sandbox response can never exhaust Paperclip host memory.
+ */
+async function readBoundedResponseText(
+  response: Response,
+  maxBytes: number,
+  controller: AbortController,
+  label: string,
+): Promise<string> {
+  const contentLengthRaw = response.headers?.get?.("content-length");
+  if (contentLengthRaw) {
+    const contentLength = Number.parseInt(contentLengthRaw, 10);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      controller.abort();
+      await response.body?.cancel().catch(() => undefined);
+      throw new FoundryInvocationError(
+        `Foundry ${label} response Content-Length (${contentLength} bytes) exceeds ${maxBytes}-byte limit.`,
+        response.status || 413,
+      );
+    }
+  }
+
+  if (!response.body || typeof response.body.getReader !== "function") {
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new FoundryInvocationError(
+        `Foundry ${label} response exceeded ${maxBytes}-byte limit.`,
+        response.status || 413,
+      );
+    }
+    return text;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  const chunks: string[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        controller.abort();
+        await reader.cancel().catch(() => undefined);
+        throw new FoundryInvocationError(
+          `Foundry ${label} response exceeded ${maxBytes}-byte limit.`,
+          response.status || 413,
+        );
+      }
+      chunks.push(decoder.decode(value, { stream: true }));
+    }
+    chunks.push(decoder.decode());
+    return chunks.join("");
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 /**
@@ -157,6 +234,23 @@ export function buildFoundryInvocationsWsUrl(
 }
 
 /**
+ * Builds the non-waking Foundry session metadata URL (`GET .../sessions/{sessionId}?api-version=v1`)
+ * used by `onEnvironmentInspectLease` so lease inspection never wakes a stopped microVM.
+ */
+export function buildFoundryGetSessionUrl(
+  config: Pick<AzureFoundryDriverConfig, "projectEndpoint" | "hostedAgentName" | "allowLoopbackHttpForTest">,
+  sessionId: string,
+): string {
+  const parsed = parseProjectEndpointUrl(config.projectEndpoint, config.allowLoopbackHttpForTest);
+  if (!parsed) {
+    throw new Error(`Invalid Microsoft Foundry projectEndpoint: ${config.projectEndpoint}`);
+  }
+  const agent = encodeURIComponent(config.hostedAgentName);
+  const encodedSession = encodeURIComponent(sessionId);
+  return `${parsed.projectEndpoint}/agents/${agent}/endpoint/sessions/${encodedSession}?api-version=${FOUNDRY_DATA_PLANE_API_VERSION}`;
+}
+
+/**
  * Builds the Foundry explicit stop-session URL so Sandbox mode (or
  * `stopSessionOnTurnEnd: true`) stops Azure compute billing immediately while
  * preserving the session's `/home/session` volume (returns HTTP 204 No Content).
@@ -182,19 +276,13 @@ export function buildFoundryDeleteSessionUrl(
   config: Pick<AzureFoundryDriverConfig, "projectEndpoint" | "hostedAgentName" | "allowLoopbackHttpForTest">,
   sessionId: string,
 ): string {
-  const parsed = parseProjectEndpointUrl(config.projectEndpoint, config.allowLoopbackHttpForTest);
-  if (!parsed) {
-    throw new Error(`Invalid Microsoft Foundry projectEndpoint: ${config.projectEndpoint}`);
-  }
-  const agent = encodeURIComponent(config.hostedAgentName);
-  const encodedSession = encodeURIComponent(sessionId);
-  return `${parsed.projectEndpoint}/agents/${agent}/endpoint/sessions/${encodedSession}?api-version=${FOUNDRY_DATA_PLANE_API_VERSION}`;
+  return buildFoundryGetSessionUrl(config, sessionId);
 }
 
 /**
  * Builds deterministic Foundry `agent_session_id` values:
  * - `mode: "computer"` -> `pc-agent-<agentId>` (persistent 100 GiB $HOME per agent)
- * - `mode: "sandbox"`  -> `pc-task-<taskOrLeaseId>` (isolated microVM per task)
+ * - `mode: "sandbox"`  -> `pc-task-<runId>` (isolated microVM per run/attempt)
  */
 export function buildFoundrySessionId(input: {
   mode: "computer" | "sandbox";
@@ -215,7 +303,7 @@ export function buildFoundrySessionId(input: {
     const key = sanitize(input.agentId || input.environmentId) || "default";
     return `pc-agent-${key}`;
   }
-  const key = sanitize(input.issueId || input.runId || input.environmentId) || "task";
+  const key = sanitize(input.runId || input.issueId || input.environmentId) || "task";
   return `pc-task-${key}`;
 }
 
@@ -223,6 +311,7 @@ export function createFoundryClient(options: FoundryClientOptions) {
   const { config } = options;
   const tokenCache = options.tokenCache ?? defaultEntraTokenCache;
   const fetchFn = options.fetchFn ?? fetch;
+  const maxResponseBytes = options.maxResponseBytes ?? MAX_INVOCATION_RESPONSE_BYTES;
 
   async function buildAuthHeaders(rawBody: string): Promise<Record<string, string>> {
     const headers: Record<string, string> = {
@@ -288,7 +377,7 @@ export function createFoundryClient(options: FoundryClientOptions) {
       opts?.includeRestoreHint && !request.restore ? await restoreHintFor(sessionId) : undefined;
     const bodyObj: FoundryInvocationRequest<TPayload> = {
       ...request,
-      ...(config.launcherSecret && !request.launcherToken ? { launcherToken: config.launcherSecret } : {}),
+      ...(config.launcherSecret ? { launcherToken: config.launcherSecret } : {}),
       ...(restoreHint ? { restore: restoreHint } : {}),
     };
     const rawBody = JSON.stringify(bodyObj);
@@ -306,7 +395,12 @@ export function createFoundryClient(options: FoundryClientOptions) {
         signal: controller.signal,
       });
 
-      const responseText = await response.text();
+      const responseText = await readBoundedResponseText(
+        response,
+        maxResponseBytes,
+        controller,
+        `invocation "${request.op}"`,
+      );
       if (!response.ok) {
         throw new FoundryInvocationError(
           `Foundry invocation "${request.op}" failed (HTTP ${response.status}): ${responseText.slice(0, 400)}`,
@@ -329,6 +423,56 @@ export function createFoundryClient(options: FoundryClientOptions) {
     }
   }
 
+  async function getSession(
+    sessionId: string,
+    opts?: { timeoutMs?: number },
+  ): Promise<FoundrySessionObservation> {
+    const url = buildFoundryGetSessionUrl(config, sessionId);
+    const headers = await buildAuthHeaders("");
+    delete headers["Content-Type"];
+    const controller = new AbortController();
+    const timeoutMs = opts?.timeoutMs ?? Math.min(config.timeoutMs, 15_000);
+    const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const response = await fetchFn(url, {
+        method: "GET",
+        headers,
+        signal: controller.signal,
+      });
+      if (response.status === 404 || response.status === 410) {
+        await response.body?.cancel().catch(() => undefined);
+        return { exists: false, status: response.status, state: "destroyed" };
+      }
+      const text = await readBoundedResponseText(
+        response,
+        64 * 1024,
+        controller,
+        `getSession "${sessionId}"`,
+      );
+      if (!response.ok) {
+        throw new FoundryInvocationError(
+          `Foundry get session "${sessionId}" failed (HTTP ${response.status}): ${text.slice(0, 300)}`,
+          response.status,
+          text,
+        );
+      }
+      if (text.trim().length > 0) {
+        try {
+          const body = JSON.parse(text) as { status?: unknown; state?: unknown };
+          const rawState = String(body.state ?? body.status ?? "").trim().toLowerCase();
+          if (rawState === "deleted" || rawState === "destroyed" || rawState === "expired") {
+            return { exists: false, status: response.status, state: "destroyed" };
+          }
+        } catch {
+          // Non-JSON or empty session metadata still indicates an existing session resource.
+        }
+      }
+      return { exists: true, status: response.status, state: "active" };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async function stopSession(sessionId: string, opts?: { timeoutMs?: number }): Promise<{ stopped: boolean; status: number }> {
     const url = buildFoundryStopSessionUrl(config, sessionId);
     const headers = await buildAuthHeaders("");
@@ -343,16 +487,23 @@ export function createFoundryClient(options: FoundryClientOptions) {
         signal: controller.signal,
       });
       if (response.status === 404 || response.status === 204) {
+        await response.body?.cancel().catch(() => undefined);
         return { stopped: true, status: response.status };
       }
       if (!response.ok) {
-        const text = await response.text().catch(() => "");
+        const text = await readBoundedResponseText(
+          response,
+          64 * 1024,
+          controller,
+          `stopSession "${sessionId}"`,
+        ).catch(() => "");
         throw new FoundryInvocationError(
           `Foundry stop session "${sessionId}" failed (HTTP ${response.status}): ${text.slice(0, 300)}`,
           response.status,
           text,
         );
       }
+      await response.body?.cancel().catch(() => undefined);
       return { stopped: true, status: response.status };
     } finally {
       if (timer) clearTimeout(timer);
@@ -372,16 +523,23 @@ export function createFoundryClient(options: FoundryClientOptions) {
         signal: controller.signal,
       });
       if (response.status === 404 || response.status === 204) {
+        await response.body?.cancel().catch(() => undefined);
         return { deleted: true, status: response.status };
       }
       if (!response.ok) {
-        const text = await response.text().catch(() => "");
+        const text = await readBoundedResponseText(
+          response,
+          64 * 1024,
+          controller,
+          `deleteSession "${sessionId}"`,
+        ).catch(() => "");
         throw new FoundryInvocationError(
           `Foundry delete session "${sessionId}" failed (HTTP ${response.status}): ${text.slice(0, 300)}`,
           response.status,
           text,
         );
       }
+      await response.body?.cancel().catch(() => undefined);
       return { deleted: true, status: response.status };
     } finally {
       if (timer) clearTimeout(timer);
@@ -401,11 +559,15 @@ export function createFoundryClient(options: FoundryClientOptions) {
     if (config.launcherSecret) {
       headers.push({ name: "X-Paperclip-Launcher-Token", value: config.launcherSecret });
     }
+    if (config.hostedAgentVersion) {
+      headers.push({ name: "x-ms-foundry-agent-version", value: config.hostedAgentVersion });
+    }
     return headers;
   }
 
   return {
     invoke,
+    getSession,
     stopSession,
     deleteSession,
     getWebSocketSecretHeaders,
@@ -439,8 +601,12 @@ export function createFoundryClient(options: FoundryClientOptions) {
         { timeoutMs: 10_000 },
       );
     },
-    waitForSnapshotBeforeStop: async (sessionId: string, maxWaitMs = 60_000) => {
+    waitForSnapshotBeforeStop: async (
+      sessionId: string,
+      maxWaitMs = Math.max(config.timeoutMs, 300_000),
+    ): Promise<FoundrySnapshotWaitResult> => {
       const deadline = Date.now() + maxWaitMs;
+      let lastState: string | undefined;
       while (Date.now() < deadline) {
         const statusResp = await invoke<{ state?: string }>(
           sessionId,
@@ -448,12 +614,23 @@ export function createFoundryClient(options: FoundryClientOptions) {
           { timeoutMs: 5_000 },
         );
         const state = statusResp.result?.state;
+        lastState = state;
         if (!state || (state !== "queued" && state !== "running")) {
-          return statusResp;
+          return {
+            ok: true,
+            completed: true,
+            timedOut: false,
+            state,
+          };
         }
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
-      return { ok: true };
+      return {
+        ok: false,
+        completed: false,
+        timedOut: true,
+        state: lastState,
+      };
     },
   };
 }

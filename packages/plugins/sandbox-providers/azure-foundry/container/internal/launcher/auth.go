@@ -22,26 +22,41 @@ const (
 	maxSignatureSkew = 5 * time.Minute
 )
 
-// Authenticator enforces control-plane authentication on /invocations and WS upgrades.
-// When secret is empty, authentication is skipped (local unauthenticated testing only).
+// Authenticator enforces fail-closed control-plane authentication on /invocations
+// and WebSocket upgrades.
+//
+// When secret is configured, ONLY cryptographic/secret credentials (header token,
+// Authorization bearer, HMAC signature, or in-body LauncherToken via VerifyToken)
+// are accepted — platform headers never bypass a configured secret.
+// When secret is empty, requests fail closed unless AllowUnauthenticatedLocal
+// (explicit local test mode) or TrustFoundryPlatform (explicit operator opt-in
+// for network-isolated Foundry ingress without a secret) is enabled.
 type Authenticator struct {
-	secret               string
-	trustFoundryPlatform bool
+	secret                    string
+	trustFoundryPlatform      bool
+	allowUnauthenticatedLocal bool
 }
 
-func NewAuthenticator(secret string, trustFoundryPlatform bool) *Authenticator {
+func NewAuthenticator(secret string, trustFoundryPlatform bool, allowUnauthenticatedLocal bool) *Authenticator {
 	return &Authenticator{
-		secret:               strings.TrimSpace(secret),
-		trustFoundryPlatform: trustFoundryPlatform,
+		secret:                    strings.TrimSpace(secret),
+		trustFoundryPlatform:      trustFoundryPlatform,
+		allowUnauthenticatedLocal: allowUnauthenticatedLocal,
 	}
 }
 
 func (a *Authenticator) VerifyHTTP(r *http.Request, body []byte) bool {
 	if a.secret == "" {
-		return true
+		if a.allowUnauthenticatedLocal {
+			return true
+		}
+		if a.trustFoundryPlatform {
+			return hasFoundryPlatformIdentityHeader(r)
+		}
+		return false
 	}
 
-	// 1. Direct token in dedicated header (preferred when Foundry consumes Authorization for Entra).
+	// 1. Direct token in dedicated header (when upstream preserves custom headers).
 	if token := strings.TrimSpace(r.Header.Get(HeaderLauncherToken)); token != "" {
 		if constantTimeEqual(token, a.secret) {
 			return true
@@ -78,34 +93,29 @@ func (a *Authenticator) VerifyHTTP(r *http.Request, body []byte) bool {
 		}
 	}
 
-	// 4. Optional explicit opt-in for Foundry ingress-verified requests when
-	// Azure Foundry strips custom headers (including Authorization and
-	// X-Paperclip-*) and forwards its own Entra/session identity headers.
-	if a.trustFoundryPlatform {
-		if strings.TrimSpace(r.Header.Get("x-agent-session-id")) != "" ||
-			strings.TrimSpace(r.Header.Get("x-ms-original-subject")) != "" ||
-			strings.TrimSpace(r.Header.Get("x-agent-user-id")) != "" ||
-			strings.TrimSpace(r.Header.Get("x-ms-foundry-baggage")) != "" ||
-			strings.TrimSpace(r.Header.Get("x-ms-agent-session-id")) != "" ||
-			strings.TrimSpace(r.Header.Get("x-ms-client-principal-id")) != "" {
-			return true
-		}
-	}
-
 	return false
 }
 
-// VerifyToken checks a direct shared secret token (e.g., carried inside the
-// JSON InvocationEnvelope when an upstream proxy strips custom HTTP headers).
+// VerifyToken checks a direct shared secret token carried inside the JSON
+// InvocationEnvelope (used when Azure Foundry's /invocations proxy strips custom
+// HTTP headers).
 func (a *Authenticator) VerifyToken(token string) bool {
 	if a.secret == "" {
-		return true
+		return a.allowUnauthenticatedLocal
 	}
 	trimmed := strings.TrimSpace(token)
 	if trimmed == "" {
 		return false
 	}
 	return constantTimeEqual(trimmed, a.secret)
+}
+
+func hasFoundryPlatformIdentityHeader(r *http.Request) bool {
+	return strings.TrimSpace(r.Header.Get("x-ms-client-principal-id")) != "" ||
+		strings.TrimSpace(r.Header.Get("x-ms-original-subject")) != "" ||
+		strings.TrimSpace(r.Header.Get("x-ms-foundry-baggage")) != "" ||
+		strings.TrimSpace(r.Header.Get("x-ms-agent-session-id")) != "" ||
+		strings.TrimSpace(r.Header.Get("x-agent-session-id")) != ""
 }
 
 func constantTimeEqual(a, b string) bool {

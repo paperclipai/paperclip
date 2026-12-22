@@ -14,6 +14,11 @@ import (
 	"github.com/paperclipai/paperclip-foundry-runner/internal/launcher"
 )
 
+func parseBoolEnv(key string) bool {
+	val := strings.TrimSpace(os.Getenv(key))
+	return strings.EqualFold(val, "1") || strings.EqualFold(val, "true")
+}
+
 func main() {
 	bootStart := time.Now()
 	addr := strings.TrimSpace(os.Getenv("PAPERCLIP_LAUNCHER_ADDR"))
@@ -26,13 +31,11 @@ func main() {
 		homeDir = "/home/paperclip"
 	}
 
-	trustFoundry := strings.EqualFold(strings.TrimSpace(os.Getenv("PAPERCLIP_TRUST_FOUNDRY_HEADERS")), "1") ||
-		strings.EqualFold(strings.TrimSpace(os.Getenv("PAPERCLIP_TRUST_FOUNDRY_HEADERS")), "true")
-
 	srv := launcher.NewServer(launcher.Config{
-		HomeDir:              homeDir,
-		LauncherSecret:       os.Getenv("PAPERCLIP_LAUNCHER_SECRET"),
-		TrustFoundryPlatform: trustFoundry,
+		HomeDir:                   homeDir,
+		LauncherSecret:            os.Getenv("PAPERCLIP_LAUNCHER_SECRET"),
+		TrustFoundryPlatform:      parseBoolEnv("PAPERCLIP_TRUST_FOUNDRY_HEADERS"),
+		AllowUnauthenticatedLocal: parseBoolEnv("PAPERCLIP_ALLOW_UNAUTHENTICATED_LOCAL"),
 	})
 
 	httpServer := &http.Server{
@@ -49,16 +52,27 @@ func main() {
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 
+	shutdownStarted := make(chan struct{})
+	shutdownDone := make(chan struct{})
+
 	go func() {
 		sig := <-sigCh
+		close(shutdownStarted)
 		log.Printf("[paperclip-foundry-runner] received %s, draining active work and in-flight snapshots", sig)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = httpServer.Shutdown(ctx)
 		srv.Shutdown(10 * time.Second)
+		close(shutdownDone)
 	}()
 
 	if err := httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("[paperclip-foundry-runner] server error: %v", err)
+	}
+
+	select {
+	case <-shutdownStarted:
+		<-shutdownDone
+	default:
 	}
 }

@@ -16,8 +16,6 @@ import type {
   PluginEnvironmentSyncInParams,
   PluginEnvironmentSyncOutParams,
   PluginEnvironmentSyncResult,
-  PluginEnvironmentTaskParams,
-  PluginEnvironmentTaskResult,
   PluginEnvironmentTerminationReceipt,
   PluginEnvironmentValidateConfigParams,
   PluginEnvironmentValidationResult,
@@ -130,7 +128,7 @@ const plugin = definePlugin({
         diagnostics: [
           {
             severity: "info",
-            message: `Mode: ${config.mode === "computer" ? "Azure Foundry Computer (persistent 100 GiB $HOME per agent)" : "Azure Foundry Sandbox (isolated microVM per task)"}`,
+            message: `Mode: ${config.mode === "computer" ? "Azure Foundry Computer (persistent 100 GiB $HOME per agent)" : "Azure Foundry Sandbox (isolated microVM per run)"}`,
           },
           {
             severity: "info",
@@ -140,6 +138,7 @@ const plugin = definePlugin({
         metadata: {
           provider: "azure-foundry",
           mode: config.mode,
+          connectionId: config.connectionId ?? null,
           hostedAgentName: config.hostedAgentName,
           computeBackend: runtimeBackend,
           topologyBadge: effectiveBadge,
@@ -148,6 +147,7 @@ const plugin = definePlugin({
           binaries: resp.result?.binaries ?? {},
           byoAks: resp.result?.byoAks ?? null,
           blobSnapshotEnabled: config.blobSnapshotEnabled,
+          reuseLease: config.reuseLease,
         },
       };
     } catch (error) {
@@ -164,6 +164,9 @@ const plugin = definePlugin({
           error: message,
         },
       };
+    } finally {
+      // Best-effort stop the probe session so operator probes do not leave idle compute running.
+      await client.stopSession(probeSessionId).catch(() => undefined);
     }
   },
 
@@ -192,10 +195,12 @@ const plugin = definePlugin({
       metadata: {
         provider: "azure-foundry",
         mode: config.mode,
+        connectionId: config.connectionId ?? null,
         sessionId,
         hostedAgentName: config.hostedAgentName,
         homeDir,
         remoteCwd,
+        reuseLease: config.reuseLease,
         computeBackend: described.result?.computeBackend ?? topology.kind,
         topologyBadge: topology.badge,
         aksResourceId: config.aksResourceId ?? null,
@@ -223,9 +228,11 @@ const plugin = definePlugin({
           ...(params.leaseMetadata ?? {}),
           provider: "azure-foundry",
           mode: config.mode,
+          connectionId: config.connectionId ?? null,
           sessionId,
           homeDir,
           remoteCwd,
+          reuseLease: config.reuseLease,
           resumedAt: new Date().toISOString(),
         },
       };
@@ -248,10 +255,14 @@ const plugin = definePlugin({
   ): Promise<PluginEnvironmentLeaseObservation> {
     const { config, client } = clientFor(params.config);
     try {
-      await client.ping(params.providerLeaseId, Math.min(config.timeoutMs, 15_000));
+      // Query Foundry's non-waking GET .../endpoint/sessions/{sessionId}?api-version=v1
+      // resource rather than POST /invocations so inspectLease never wakes a stopped microVM.
+      const obs = await client.getSession(params.providerLeaseId, {
+        timeoutMs: Math.min(config.timeoutMs, 15_000),
+      });
       return {
         providerLeaseId: params.providerLeaseId,
-        state: "active",
+        state: obs.state,
       };
     } catch (error) {
       if (isLostSessionError(error)) {
@@ -275,30 +286,46 @@ const plugin = definePlugin({
     const sessionId = params.providerLeaseId;
     const shouldStop =
       params.resourceDisposition === "stop_and_retain" ||
+      !config.reuseLease ||
       config.mode === "sandbox" ||
       config.stopSessionOnTurnEnd;
 
+    let snapshotStillRunning = false;
+
     // 1. Trigger 100% asynchronous out-of-band $HOME -> Azure Blob snapshot
     // (returns in <2ms before tar/zstd starts; 0ms turn latency penalty!).
-    if (config.blobSnapshotEnabled && config.blobContainerUrl) {
+    if (config.blobSnapshotEnabled && config.blobContainerUrl && !params.cancelActiveWork) {
       try {
         await client.triggerAsyncSnapshot(sessionId);
         // If we are about to immediately power off the microVM via :stop, let
         // the background Blob PUT finish first so hypervisor stop doesn't cut it off.
         if (shouldStop) {
-          await client.waitForSnapshotBeforeStop(sessionId);
+          const waitRes = await client.waitForSnapshotBeforeStop(sessionId);
+          if (waitRes.timedOut) {
+            snapshotStillRunning = true;
+            if (params.resourceDisposition === "stop_and_retain") {
+              throw new Error(
+                `Timed out waiting for in-flight Azure Blob snapshot before stopping session ${sessionId}.`,
+              );
+            }
+            pluginLogger?.warn(
+              `Azure Foundry snapshot for session ${sessionId} is still uploading; deferring explicit :stop so the backup completes cleanly.`,
+            );
+          }
         }
       } catch (error) {
+        if (params.resourceDisposition === "stop_and_retain" && snapshotStillRunning) {
+          throw error;
+        }
         pluginLogger?.warn(
           `Azure Foundry async snapshot trigger failed for session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
     }
 
-    // 2. For Sandbox burst mode (or explicit stopSessionOnTurnEnd / stop_and_retain),
-    // call Foundry's explicit :stop session endpoint to stop compute billing immediately
-    // while retaining the persistent $HOME volume.
-    if (shouldStop) {
+    // 2. For Sandbox burst mode (or explicit stopSessionOnTurnEnd / stop_and_retain / !reuseLease),
+    // call Foundry's explicit :stop session endpoint once any in-flight backup has finished.
+    if (shouldStop && !snapshotStillRunning) {
       await client.stopSession(sessionId);
     }
   },
@@ -309,9 +336,14 @@ const plugin = definePlugin({
     const sessionId = params.providerLeaseId ?? "";
     if (sessionId) {
       const { config, client } = clientFor(params.config);
-      if (config.blobSnapshotEnabled && config.blobContainerUrl) {
-        await client.triggerAsyncSnapshot(sessionId).catch(() => undefined);
-        await client.waitForSnapshotBeforeStop(sessionId).catch(() => undefined);
+      if (config.blobSnapshotEnabled && config.blobContainerUrl && !params.cancelActiveWork) {
+        await client.triggerAsyncSnapshot(sessionId);
+        const waitRes = await client.waitForSnapshotBeforeStop(sessionId);
+        if (waitRes.timedOut) {
+          throw new Error(
+            `Timed out waiting for in-flight Azure Blob snapshot before stopping session ${sessionId}.`,
+          );
+        }
       }
       await client.stopSession(sessionId);
     }
@@ -460,66 +492,6 @@ const plugin = definePlugin({
       operations: params.operations,
       timeoutMs: Math.max(config.timeoutMs, params.minimumTimeoutMs ?? 0),
     });
-  },
-
-  async onEnvironmentTask(
-    params: PluginEnvironmentTaskParams,
-  ): Promise<PluginEnvironmentTaskResult> {
-    const sessionId = params.lease.providerLeaseId;
-    if (!sessionId) {
-      throw new Error("Azure Foundry environmentTask requires an active provider lease ID.");
-    }
-    const { config, client } = clientFor(params.config);
-    const op = params.operation;
-    const remoteCwd = readLeaseRemoteCwd(params.lease) ?? DEFAULT_WORKSPACES_DIR;
-
-    const payload: Record<string, unknown> = {
-      taskId: params.taskId,
-      kind: op.kind,
-      cwd: remoteCwd,
-    };
-
-    if (op.kind === "prepare") {
-      payload.harness = op.requirements.provider;
-      payload.requirements = op.requirements;
-    } else if (op.kind === "submit") {
-      payload.harness = op.runner.harness;
-      payload.bootstrapTicket = op.bootstrapTicket;
-      if (op.configuredEnvironment) {
-        payload.configuredEnvironment = op.configuredEnvironment;
-      }
-      if (op.launch) {
-        payload.lifecycleMode = op.launch.lifecyclePolicy.mode;
-        payload.idleTimeoutMs = op.launch.lifecyclePolicy.idleTimeoutMs ?? undefined;
-        payload.runnerVersion = op.launch.runnerVersion;
-        payload.runnerDigest = op.launch.runnerDigest;
-      }
-    } else if (op.kind === "resume") {
-      payload.bootstrapTicket = op.bootstrapTicket;
-      if (op.configuredEnvironment) {
-        payload.configuredEnvironment = op.configuredEnvironment;
-      }
-    }
-
-    const resp = await client.invoke<PluginEnvironmentTaskResult>(
-      sessionId,
-      {
-        op: "runner_task",
-        payload,
-      },
-      { timeoutMs: config.timeoutMs, includeRestoreHint: true },
-    );
-
-    if (!resp.result) {
-      throw new Error(`Azure Foundry runner_task "${op.kind}" returned empty result.`);
-    }
-
-    // On task release, trigger async out-of-band Blob snapshot (0ms hot path).
-    if (op.kind === "release" && config.blobSnapshotEnabled && config.blobContainerUrl) {
-      void client.triggerAsyncSnapshot(sessionId).catch(() => undefined);
-    }
-
-    return resp.result;
   },
 });
 

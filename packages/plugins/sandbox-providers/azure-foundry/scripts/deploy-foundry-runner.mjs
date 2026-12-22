@@ -13,6 +13,7 @@
  *     [--cpu 2] \
  *     [--memory 4Gi] \
  *     [--launcher-secret <secret>] \
+ *     [--trust-foundry-headers false|true] \
  *     [--dry-run]
  *
  * Works identically for Serverless Foundry Managed MicroVMs AND customer
@@ -22,6 +23,7 @@
  */
 
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -38,7 +40,8 @@ export function parseDeployArgs(argv) {
     cpu: process.env.PAPERCLIP_FOUNDRY_CPU ?? "2",
     memory: process.env.PAPERCLIP_FOUNDRY_MEMORY ?? "4Gi",
     launcherSecret: process.env.PAPERCLIP_LAUNCHER_SECRET ?? "",
-    trustFoundryHeaders: process.env.PAPERCLIP_TRUST_FOUNDRY_HEADERS ?? "true",
+    generatedLauncherSecret: false,
+    trustFoundryHeaders: process.env.PAPERCLIP_TRUST_FOUNDRY_HEADERS ?? "false",
     installAgentClis: process.env.INSTALL_AGENT_CLIS ?? "1",
     dryRun: false,
   };
@@ -79,6 +82,10 @@ export function parseDeployArgs(argv) {
         args.launcherSecret = next ?? "";
         i += 1;
         break;
+      case "--trust-foundry-headers":
+        args.trustFoundryHeaders = next ?? "false";
+        i += 1;
+        break;
       case "--install-agent-clis":
         args.installAgentClis = next ?? "1";
         i += 1;
@@ -104,10 +111,19 @@ export function parseDeployArgs(argv) {
   if (args.buildMode !== "acr" && args.buildMode !== "docker") {
     throw new Error(`Invalid --build-mode "${args.buildMode}"; expected "acr" or "docker".`);
   }
+
+  // Always provision a strong 256-bit launcher secret when omitted so deployed
+  // Hosted Agents never expose an unauthenticated :8088 endpoint by default.
+  if (!args.launcherSecret.trim()) {
+    args.launcherSecret = randomBytes(32).toString("hex");
+    args.generatedLauncherSecret = true;
+  }
+
   return args;
 }
 
 const RESERVED_FOUNDRY_ENV_PREFIXES = ["FOUNDRY_", "AGENT_"];
+const SENSITIVE_ENV_KEY_PATTERN = /(?:SECRET|TOKEN|KEY|PASSWORD|SAS)/i;
 
 export function assertNoReservedFoundryEnvPrefixes(envVars) {
   for (const key of Object.keys(envVars)) {
@@ -122,9 +138,10 @@ export function assertNoReservedFoundryEnvPrefixes(envVars) {
 
 export function buildHostedAgentVersionPayload(opts) {
   const imageRef = `${opts.acr.replace(/\/+$/, "")}/${opts.agentName}:${opts.imageTag}`;
+  const trustFoundry = String(opts.trustFoundryHeaders ?? "false");
   const envVars = {
     PAPERCLIP_LAUNCHER_ADDR: "0.0.0.0:8088",
-    PAPERCLIP_TRUST_FOUNDRY_HEADERS: String(opts.trustFoundryHeaders),
+    PAPERCLIP_TRUST_FOUNDRY_HEADERS: trustFoundry,
   };
   if (opts.launcherSecret) {
     envVars.PAPERCLIP_LAUNCHER_SECRET = opts.launcherSecret;
@@ -142,6 +159,25 @@ export function buildHostedAgentVersionPayload(opts) {
         { protocol: "invocations", version: "1.0.0" },
       ],
       environment_variables: envVars,
+    },
+  };
+}
+
+/**
+ * Redacts sensitive environment variable values (such as PAPERCLIP_LAUNCHER_SECRET)
+ * before printing a Hosted Agent registration payload during `--dry-run`.
+ */
+export function redactHostedAgentPayloadForDisplay(requestBody) {
+  const envVars = requestBody?.definition?.environment_variables ?? {};
+  const redactedEnv = {};
+  for (const [key, value] of Object.entries(envVars)) {
+    redactedEnv[key] = SENSITIVE_ENV_KEY_PATTERN.test(key) && value ? "[REDACTED]" : value;
+  }
+  return {
+    ...requestBody,
+    definition: {
+      ...requestBody.definition,
+      environment_variables: redactedEnv,
     },
   };
 }
@@ -170,15 +206,22 @@ Options:
   --build-mode acr|docker              Use 'az acr build' (remote linux/amd64, default) or local 'docker buildx'
   --cpu <cores>                        CPU allocation (default: 2)
   --memory <mem>                       Memory allocation (default: 4Gi)
-  --launcher-secret <secret>           Optional PAPERCLIP_LAUNCHER_SECRET for /invocations HMAC/bearer verification
+  --launcher-secret <secret>           PAPERCLIP_LAUNCHER_SECRET for /invocations verification (auto-generated if omitted)
+  --trust-foundry-headers true|false   Explicit opt-in for Foundry ingress header trust when no secret is used (default: false)
   --install-agent-clis 1|0             Bake Codex/Claude/ACPX/OpenCode CLIs into image (default: 1)
-  --dry-run                            Print exact commands and Foundry registration payload without executing`);
+  --dry-run                            Print exact commands and redacted Foundry registration payload without executing`);
 }
 
 async function main() {
   const args = parseDeployArgs(process.argv.slice(2));
   const acrName = args.acr.replace(/\.azurecr\.io$/i, "");
   const { imageRef, definition } = buildHostedAgentVersionPayload(args);
+
+  if (args.generatedLauncherSecret && !args.dryRun) {
+    console.log(
+      "[notice] Generated a fresh 256-bit PAPERCLIP_LAUNCHER_SECRET for this deployment (pass --launcher-secret or PAPERCLIP_LAUNCHER_SECRET to pin your own secret from a vault).",
+    );
+  }
 
   console.log(`\n[1/2] Building linux/amd64 image ${imageRef} from ${CONTAINER_DIR}`);
   if (args.buildMode === "acr") {
@@ -231,7 +274,7 @@ async function main() {
   console.log(`\n[2/3] Registering Hosted Agent version at ${registerUrl}`);
   if (args.dryRun) {
     console.log("[dry-run] POST", registerUrl);
-    console.log(JSON.stringify(requestBody, null, 2));
+    console.log(JSON.stringify(redactHostedAgentPayloadForDisplay(requestBody), null, 2));
     console.log("[dry-run] Poll GET", `${baseEndpoint}/agents/${encodedAgent}/versions/<version>?api-version=v1 until status === "active"`);
     console.log("[dry-run] PATCH", patchAgentUrl, JSON.stringify({ agent_endpoint: { protocols: ["invocations"] } }));
     return;

@@ -99,14 +99,36 @@ func EnsurePersistentHomeDirs(homeDir string) error {
 	return nil
 }
 
+// isLauncherControlEnvKey reports whether an environment variable belongs to
+// the launcher's own control/auth boundary and must never be inherited by
+// untrusted sandbox child processes.
+func isLauncherControlEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if strings.HasPrefix(upper, "PAPERCLIP_LAUNCHER_") {
+		return true
+	}
+	switch upper {
+	case "PAPERCLIP_TRUST_FOUNDRY_HEADERS",
+		"PAPERCLIP_ALLOW_UNAUTHENTICATED_LOCAL":
+		return true
+	default:
+		return false
+	}
+}
+
 // MergeChildEnv constructs the complete env slice for child processes, layering
-// process env -> persistent $HOME defaults -> caller overrides while keeping
-// PATH anchored with $HOME user-space bins first.
+// sanitized process env -> persistent $HOME defaults -> caller overrides while
+// keeping PATH anchored with $HOME user-space bins first and stripping launcher
+// control secrets.
 func MergeChildEnv(homeDir string, overrides map[string]string) []string {
 	merged := make(map[string]string, 64)
 	for _, pair := range os.Environ() {
 		if idx := strings.IndexByte(pair, '='); idx > 0 {
-			merged[pair[:idx]] = pair[idx+1:]
+			key := pair[:idx]
+			if isLauncherControlEnvKey(key) {
+				continue
+			}
+			merged[key] = pair[idx+1:]
 		}
 	}
 	persistent := PersistentHomeEnv(homeDir)
@@ -115,6 +137,9 @@ func MergeChildEnv(homeDir string, overrides map[string]string) []string {
 	}
 	for k, v := range overrides {
 		if k == "" || strings.ContainsRune(k, 0) || strings.ContainsRune(v, 0) {
+			continue
+		}
+		if isLauncherControlEnvKey(k) {
 			continue
 		}
 		if k == "PATH" && v != "" {

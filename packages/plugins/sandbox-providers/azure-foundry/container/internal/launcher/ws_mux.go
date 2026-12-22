@@ -153,22 +153,6 @@ func (s *Server) dispatchMuxFrame(ctx context.Context, frame MuxFrame, send func
 		_ = send(MuxFrame{Channel: ChannelDevServer, Type: "capability", ID: frame.ID, Payload: info})
 
 	case ChannelPRPRelay:
-		// Echo ack / dispatch runner_task over multiplexed PRP channel for locked-down VNets.
-		if frame.Type == "runner_task" {
-			var req RunnerTaskRequest
-			if err := json.Unmarshal(frame.Payload, &req); err != nil {
-				_ = send(MuxFrame{Channel: ChannelPRPRelay, Type: "error", ID: frame.ID, Error: err.Error()})
-				return
-			}
-			res, err := s.runner.Handle(ctx, req)
-			if err != nil {
-				_ = send(MuxFrame{Channel: ChannelPRPRelay, Type: "error", ID: frame.ID, Error: err.Error()})
-				return
-			}
-			raw, _ := json.Marshal(res)
-			_ = send(MuxFrame{Channel: ChannelPRPRelay, Type: "data", ID: frame.ID, Payload: raw})
-			return
-		}
 		_ = send(MuxFrame{Channel: ChannelPRPRelay, Type: "data", ID: frame.ID, Payload: frame.Payload})
 
 	default:

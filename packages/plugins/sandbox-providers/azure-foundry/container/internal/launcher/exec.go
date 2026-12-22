@@ -82,6 +82,15 @@ func (e *Executor) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 	cmd.Dir = cwd
 	cmd.Env = MergeChildEnv(e.homeDir, req.Env)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// Kill the entire process group immediately when runCtx times out or cancels
+	// BEFORE cmd.Wait() blocks on grandchildren holding stdout/stderr pipes open.
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
 
 	if req.Stdin != "" {
 		cmd.Stdin = strings.NewReader(req.Stdin)
@@ -108,8 +117,7 @@ func (e *Executor) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 	e.mu.Unlock()
 
 	elapsed := time.Since(started).Milliseconds()
-	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-		// Ensure entire process group is terminated on timeout.
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 		return ExecResult{
 			ExitCode:   nil,
@@ -119,6 +127,20 @@ func (e *Executor) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 			Stderr:     stderrBuf.String(),
 			DurationMs: elapsed,
 		}, nil
+	}
+	if runCtx.Err() != nil {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			return ExecResult{
+				ExitCode:   nil,
+				Signal:     "SIGKILL",
+				TimedOut:   true,
+				Stdout:     stdoutBuf.String(),
+				Stderr:     stderrBuf.String(),
+				DurationMs: elapsed,
+			}, nil
+		}
+		return ExecResult{}, runCtx.Err()
 	}
 
 	if waitErr == nil {

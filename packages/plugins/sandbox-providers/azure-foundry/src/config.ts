@@ -20,8 +20,13 @@ export interface AzureFoundryDriverConfig {
   blobSnapshotEnabled: boolean;
   blobContainerUrl?: string;
   blobSasToken?: string;
-  idleTimeoutSeconds: number;
   stopSessionOnTurnEnd: boolean;
+  /**
+   * Host-consumed sandbox run-behavior flags (`reuseLease`, `runnerLifecycleMode`,
+   * `runnerIdleTimeoutMs`). Paperclip's `environment-config.ts` (`applyHostOwnedSandboxFlags`)
+   * owns these on the sandbox envelope and passes them through provider validation;
+   * `reuseLease` also governs whether `onEnvironmentReleaseLease` stops compute on release.
+   */
   reuseLease: boolean;
   timeoutMs: number;
   runnerLifecycleMode?: "inherit" | "per_turn" | "warm";
@@ -58,6 +63,12 @@ function readInt(value: unknown, fallback: number): number {
     if (Number.isFinite(parsed)) return parsed;
   }
   return fallback;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
 }
 
 export function isLoopbackHostname(hostname: string): boolean {
@@ -112,10 +123,14 @@ export function parseProjectEndpointUrl(
 }
 
 export function parseAzureFoundryDriverConfig(raw: Record<string, unknown>): AzureFoundryDriverConfig {
+  // Support optional host-expanded linked connection fields when supplied via
+  // `resolvedConnection` while requiring concrete resolved settings before execution.
+  const conn = asRecord(raw.resolvedConnection);
+
   const rawMode = trimString(raw.mode);
   const mode: AzureFoundryMode = rawMode === "sandbox" ? "sandbox" : "computer";
 
-  const rawAuthMode = trimString(raw.authMode);
+  const rawAuthMode = trimString(raw.authMode ?? conn?.authMode);
   const authMode: AzureFoundryAuthMode =
     rawAuthMode === "api_key" || rawAuthMode === "launcher_token"
       ? rawAuthMode
@@ -130,21 +145,20 @@ export function parseAzureFoundryDriverConfig(raw: Record<string, unknown>): Azu
   return {
     mode,
     connectionId: trimString(raw.connectionId),
-    projectEndpoint: trimString(raw.projectEndpoint) ?? "",
-    hostedAgentName: trimString(raw.hostedAgentName) ?? "paperclip-foundry-runner",
-    hostedAgentVersion: trimString(raw.hostedAgentVersion),
+    projectEndpoint: trimString(raw.projectEndpoint ?? conn?.projectEndpoint) ?? "",
+    hostedAgentName: trimString(raw.hostedAgentName ?? conn?.hostedAgentName) ?? "paperclip-foundry-runner",
+    hostedAgentVersion: trimString(raw.hostedAgentVersion ?? conn?.hostedAgentVersion),
     authMode,
-    tenantId: trimString(raw.tenantId),
-    clientId: trimString(raw.clientId),
-    clientSecret: trimString(raw.clientSecret),
-    apiKey: trimString(raw.apiKey),
-    launcherSecret: trimString(raw.launcherSecret),
-    entraTokenEndpoint: trimString(raw.entraTokenEndpoint),
-    aksResourceId: trimString(raw.aksResourceId),
+    tenantId: trimString(raw.tenantId ?? conn?.tenantId),
+    clientId: trimString(raw.clientId ?? conn?.clientId),
+    clientSecret: trimString(raw.clientSecret ?? conn?.clientSecret),
+    apiKey: trimString(raw.apiKey ?? conn?.apiKey),
+    launcherSecret: trimString(raw.launcherSecret ?? conn?.launcherSecret),
+    entraTokenEndpoint: trimString(raw.entraTokenEndpoint ?? conn?.entraTokenEndpoint),
+    aksResourceId: trimString(raw.aksResourceId ?? conn?.aksResourceId),
     blobSnapshotEnabled: readBoolean(raw.blobSnapshotEnabled, true),
-    blobContainerUrl: trimString(raw.blobContainerUrl),
-    blobSasToken: trimString(raw.blobSasToken),
-    idleTimeoutSeconds: readInt(raw.idleTimeoutSeconds, 900),
+    blobContainerUrl: trimString(raw.blobContainerUrl ?? conn?.blobContainerUrl),
+    blobSasToken: trimString(raw.blobSasToken ?? conn?.blobSasToken),
     stopSessionOnTurnEnd: readBoolean(raw.stopSessionOnTurnEnd, mode === "sandbox"),
     reuseLease: readBoolean(raw.reuseLease, mode === "computer"),
     timeoutMs: readInt(raw.timeoutMs, DEFAULT_AZURE_FOUNDRY_OPERATION_TIMEOUT_MS),
@@ -163,12 +177,13 @@ export function validateAzureFoundryDriverConfig(config: AzureFoundryDriverConfi
     errors.push("connectionId must be a valid UUID.");
   }
 
-  // Either connectionId OR explicit projectEndpoint must be present.
-  if (!config.connectionId && !config.projectEndpoint) {
-    errors.push("Either connectionId (linked Microsoft Foundry connection) or projectEndpoint is required.");
-  }
-
-  if (config.projectEndpoint) {
+  if (!config.projectEndpoint) {
+    errors.push(
+      config.connectionId
+        ? "projectEndpoint is required (linked connectionId must be accompanied by resolved projectEndpoint and credentials)."
+        : "projectEndpoint is required.",
+    );
+  } else {
     const parsed = parseProjectEndpointUrl(config.projectEndpoint, config.allowLoopbackHttpForTest);
     if (!parsed) {
       errors.push(
@@ -190,14 +205,34 @@ export function validateAzureFoundryDriverConfig(config: AzureFoundryDriverConfi
     errors.push("clientId must be a valid Microsoft Entra client UUID.");
   }
 
-  // Only enforce explicit credentials when not delegating to a linked Foundry connection.
-  if (!config.connectionId) {
-    if (config.authMode === "entra_service_principal") {
-      if (!config.tenantId) errors.push("tenantId is required for entra_service_principal authentication.");
-      if (!config.clientId) errors.push("clientId is required for entra_service_principal authentication.");
-    } else if (config.authMode === "api_key" && !config.apiKey) {
-      errors.push("apiKey is required when authMode is api_key.");
+  if (config.entraTokenEndpoint) {
+    let validTokenUrl = false;
+    try {
+      const parsed = new URL(config.entraTokenEndpoint);
+      const loopback = isLoopbackHostname(parsed.hostname);
+      validTokenUrl =
+        !parsed.username &&
+        !parsed.password &&
+        (parsed.protocol === "https:" ||
+          (loopback && config.allowLoopbackHttpForTest && parsed.protocol === "http:"));
+    } catch {
+      validTokenUrl = false;
     }
+    if (!validTokenUrl) {
+      errors.push(
+        "entraTokenEndpoint must be an https:// URL (or loopback HTTP when allowLoopbackHttpForTest is enabled).",
+      );
+    }
+  }
+
+  if (config.authMode === "entra_service_principal") {
+    if (!config.tenantId) errors.push("tenantId is required for entra_service_principal authentication.");
+    if (!config.clientId) errors.push("clientId is required for entra_service_principal authentication.");
+    if (!config.clientSecret) errors.push("clientSecret is required for entra_service_principal authentication.");
+  } else if (config.authMode === "api_key") {
+    if (!config.apiKey) errors.push("apiKey is required when authMode is api_key.");
+  } else if (config.authMode === "launcher_token") {
+    if (!config.launcherSecret) errors.push("launcherSecret is required when authMode is launcher_token.");
   }
 
   if (config.aksResourceId && !AKS_RESOURCE_ID_PATTERN.test(config.aksResourceId)) {
@@ -234,12 +269,15 @@ export function validateAzureFoundryDriverConfig(config: AzureFoundryDriverConfi
     }
   }
 
-  if (config.idleTimeoutSeconds < 120 || config.idleTimeoutSeconds > 14_400) {
-    errors.push("idleTimeoutSeconds must be between 120 and 14400 seconds.");
-  }
-
   if (config.timeoutMs < 1_000 || config.timeoutMs > 86_400_000) {
     errors.push("timeoutMs must be between 1000 and 86400000 milliseconds.");
+  }
+
+  if (
+    config.runnerIdleTimeoutMs !== undefined &&
+    (config.runnerIdleTimeoutMs < 1_000 || config.runnerIdleTimeoutMs > 86_400_000)
+  ) {
+    errors.push("runnerIdleTimeoutMs must be between 1000 and 86400000 milliseconds.");
   }
 
   return errors;
