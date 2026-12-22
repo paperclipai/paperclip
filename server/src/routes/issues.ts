@@ -7994,6 +7994,35 @@ export function issueRoutes(
     }
   }
 
+  // True when the run row is positively bound to a DIFFERENT issue (scope FK,
+  // native binding, or legacy context snapshot). That is a create-latch
+  // holder (spec THI-5037 T1): the creator's run holds ownership while it
+  // works its own issue. Runs with no binding info keep their legacy
+  // treatment — absence of binding is not proof of a foreign holder.
+  function runBoundToDifferentIssue(
+    run: {
+      issueId?: string | null;
+      nativeIssueId?: string | null;
+      contextSnapshot?: unknown;
+    } | null,
+    issueId: string,
+  ): boolean {
+    if (!run) return false;
+    const snapshotIssueId =
+      run.contextSnapshot &&
+      typeof run.contextSnapshot === "object" &&
+      !Array.isArray(run.contextSnapshot)
+        ? (run.contextSnapshot as Record<string, unknown>).issueId
+        : null;
+    return Boolean(
+      (run.issueId && run.issueId !== issueId) ||
+        (run.nativeIssueId && run.nativeIssueId !== issueId) ||
+        (typeof snapshotIssueId === "string" &&
+          snapshotIssueId &&
+          snapshotIssueId !== issueId),
+    );
+  }
+
   async function resolveActiveIssueRun(issue: {
     id: string;
     assigneeAgentId: string | null;
@@ -8004,6 +8033,16 @@ export function issueRoutes(
         ? await heartbeat.getRunIssueControl(issue.executionRunId)
         : await heartbeat.getRun(issue.executionRunId)
       : null;
+    // A create-time latch (spec THI-5037 T1) can point `executionRunId` at a
+    // live run of the same agent that is bound to a DIFFERENT issue (its
+    // parent task). That holder run is ownership bookkeeping, not work on
+    // this issue — interrupting or stopping it would cancel the agent's
+    // unrelated mainline run. Only a run provably bound elsewhere is skipped;
+    // the latch itself is released by the caller's mutation (reassignment or
+    // cancel clears the lock columns).
+    if (runBoundToDifferentIssue(runToInterrupt, issue.id)) {
+      runToInterrupt = null;
+    }
 
     if (
       (!runToInterrupt || runToInterrupt.status !== "running") &&
