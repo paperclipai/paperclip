@@ -176,10 +176,6 @@ export function toolActionDeliveryService(
       // combine their results into a wake that would publish to only one origin.
       const sourceOutcome = readyOutcomes.find((row) => row.request.id === source.actionRequestId);
       if (!sourceOutcome) return false;
-      // Hold the post-batch wakeup only while sibling tool-action reviews from
-      // the same issue/agent/run remain pending or non-terminal. Unrelated
-      // interactions (such as an old unanswered ask_user_questions card) must
-      // never stall tool-action delivery.
       const pendingSiblingWhere = [
         eq(toolActionRequests.companyId, source.companyId),
         eq(toolActionRequests.issueId, issue.id),

@@ -537,8 +537,16 @@ function durableInputLabel(
   ) {
     return interaction.title ?? "Review plan";
   }
-  if (interaction.payload.toolAction)
-    return interaction.title ?? interaction.payload.toolAction.toolDisplayName ?? "Approve tool action";
+  if (interaction.payload.toolAction) {
+    const { appDisplayName, toolDisplayName } = interaction.payload.toolAction;
+    const customTitle =
+      interaction.title && interaction.title !== "Approve tool action"
+        ? interaction.title
+        : null;
+    if (customTitle) return customTitle;
+    if (appDisplayName && toolDisplayName) return `${appDisplayName} · ${toolDisplayName}`;
+    return toolDisplayName || appDisplayName || "Approve tool action";
+  }
   if (interaction.payload.secretProposal)
     return interaction.title ?? "Review secret proposal";
   return interaction.title ?? "Confirmation";
@@ -3114,7 +3122,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     setSelectedPendingKey(key);
     setTakeoverMode("open");
   }, [pendingReminderInputs]);
-  const advanceAfterPendingResolution = useCallback((resolvedInteractionId: string) => {
+  const advanceAfterPendingResolution = useCallback((resolvedInteractionId: string, selectionVersion: number) => {
+    if (inputSelectionVersionRef.current !== selectionVersion) return;
     const resolvedKey = `interaction:${resolvedInteractionId}`;
     const currentIndex = pendingReminderInputs.findIndex((input) => input.key === resolvedKey);
     if (currentIndex === -1) return;
@@ -3128,15 +3137,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const handleTakeoverAcceptInteraction = useMemo(() => {
     if (!onAcceptInteraction) return undefined;
     return async (...args: Parameters<NonNullable<typeof onAcceptInteraction>>) => {
+      const selectionVersion = inputSelectionVersionRef.current;
       await onAcceptInteraction(...args);
-      advanceAfterPendingResolution(args[0].id);
+      advanceAfterPendingResolution(args[0].id, selectionVersion);
     };
   }, [onAcceptInteraction, advanceAfterPendingResolution]);
   const handleTakeoverRejectInteraction = useMemo(() => {
     if (!onRejectInteraction) return undefined;
     return async (...args: Parameters<NonNullable<typeof onRejectInteraction>>) => {
+      const selectionVersion = inputSelectionVersionRef.current;
       await onRejectInteraction(...args);
-      advanceAfterPendingResolution(args[0].id);
+      advanceAfterPendingResolution(args[0].id, selectionVersion);
     };
   }, [onRejectInteraction, advanceAfterPendingResolution]);
   const skipPendingInput = useCallback(
