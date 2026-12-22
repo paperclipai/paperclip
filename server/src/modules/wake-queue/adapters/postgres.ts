@@ -402,7 +402,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           ),
         )
         .limit(1);
-      const issueId = existing ? readNonEmptyString(parseObject(existing.payload).issueId) : null;
+      if (!existing) return false;
+      const issueId = readNonEmptyString(parseObject(existing.payload).issueId);
       await notifyStrandedAgentStatus(tx, { companyId, agentId });
       await notifyChatInboundWakeNotices(tx, { companyId, ...(issueId ? { issueId } : {}) });
       const rows = await tx
@@ -449,7 +450,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           ),
         )
         .limit(1);
-      const issueId = existing ? readNonEmptyString(parseObject(existing.payload).issueId) : null;
+      if (!existing) return false;
+      const issueId = readNonEmptyString(parseObject(existing.payload).issueId);
       await notifyStrandedAgentStatus(tx, { companyId, agentId });
       await notifyChatInboundWakeNotices(tx, { companyId, ...(issueId ? { issueId } : {}) });
       const rows = await tx
