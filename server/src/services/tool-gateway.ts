@@ -13302,8 +13302,12 @@ export function createToolGatewayService(
       return {
         matched: true as const,
         loadResult: async () => {
+          // Deliver the live result (it keeps upload tokens and transfer URLs the
+          // saved audit copy drops) and consume the saved copy so later repeats
+          // return the summary.
           const [executed] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, invocation.id)).limit(1);
-          return executed ? replayedInvocationResult(executed) : result;
+          if (executed) await takeToolInvocationResultArtifact(db, executed);
+          return result;
         },
         invocationId: invocation.id,
       };
