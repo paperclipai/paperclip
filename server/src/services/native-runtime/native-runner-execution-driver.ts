@@ -128,6 +128,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
   let activeSshRegistrations = 0;
   return {
     ...input.process,
+    ...(input.controllerPersistence && input.binding.issueId ? { externalPersistence: true } : {}),
     onStagedRunAttachment: input.controllerPersistence && input.binding.issueId
       ? async (authority, proof) => {
           // Both journals use the current business lease. Install persistence
@@ -140,6 +141,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
           const identities = authority.store?.state.stagedRunAttachment
             ? [proof.targetIdentity, proof.sourceIdentity] : [proof.sourceIdentity, proof.targetIdentity];
           for (const identity of identities) await register(authority, identity);
+          await authority.ensureExternalMarkerPersisted?.();
         }
       : undefined,
     controlPlaneRegistration: async (authority, attachmentIdentity) => {
@@ -164,6 +166,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
             await nativeRunnerCheckpointRegistration({ ...input.controllerPersistence,
               binding: { companyId: input.binding.companyId, issueId: input.binding.issueId, runId: input.binding.runId },
             })(authority, attachmentIdentity);
+            await authority.ensureExternalMarkerPersisted?.();
           }
         }, { parentName: "runner.session.startup" });
       const registerCheckpoint = async () => {

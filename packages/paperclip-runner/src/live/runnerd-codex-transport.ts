@@ -5301,6 +5301,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     identity?: DurableRecoveryIdentity,
   ): Promise<ControlPlaneRegistration> {
     const registration = await this.options.controlPlaneRegistration!(core, identity);
+    await core.ensureExternalMarkerPersisted();
     const quiesce = registration.quiesce;
     if (!quiesce) return registration;
     this.#controlPlaneQuiesces.add(quiesce);
@@ -5707,7 +5708,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           throw preparedLaunchResult.reason;
         }
         if (preparedLaunchResult?.status === "fulfilled") {
-          this.#commitPreparedOwnedProvider(runAttachTemplate, desired, attachLaunchRequirements, preparedLaunchResult.value);
+          await this.#commitPreparedOwnedProvider(runAttachTemplate, desired, attachLaunchRequirements, preparedLaunchResult.value);
         }
       }
       const connection: RunnerProcessConnection =
@@ -6887,17 +6888,17 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return prepared;
   }
 
-  #commitPreparedOwnedProvider(
+  async #commitPreparedOwnedProvider(
     template: Record<string, unknown>, identity: DurableRecoveryIdentity,
     requirements: RunnerProviderLaunchRequirements,
     prepared: PreparedRunnerProviderLaunch,
-  ): PreparedRunnerProviderLaunch {
+  ): Promise<PreparedRunnerProviderLaunch> {
     this.#recordPreparedWorkingDirectory(prepared);
     template.provider = prepared.provider;
     const sourceLaunch = this.options.recoveryLaunch
       && recoveryIdentityMatches(identity, this.options.recoveryLaunch.requirements.identity);
     if (!sourceLaunch) {
-      new RunnerLaunchPreparationStore(this.#root).save(requirements, prepared, this.#core!.store.state.identity);
+      await new RunnerLaunchPreparationStore(this.#root).saveAsync(requirements, prepared, this.#core!.store.state.identity);
       this.#core!.persistPreparedLaunchConfiguration(identity, prepared.configurationId);
     }
     return prepared;
@@ -7254,6 +7255,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       identity,
       expectedRunnerVersion: runnerArtifact.version,
       expectedRunnerDigest: runnerArtifact.digest,
+      externalPersistence: this.options.externalPersistence,
       onProtocolIntegrityError: (error) => this.#failTransport(error),
       // The runner process is up once it authenticates; provider work follows.
       onAuthenticatedConnection: () => this.#startupSteps?.advance("runner.process.launch", "provider.session.load"),
@@ -7303,7 +7305,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           : undefined,
       );
       if (preparedLaunch) {
-        new RunnerLaunchPreparationStore(this.#root).save(
+        await new RunnerLaunchPreparationStore(this.#root).saveAsync(
           preparedLaunch.requirements,
           preparedLaunch.prepared,
           core.store.state.identity,
@@ -7313,7 +7315,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#openingCommandId = core.store.state.commands[1]?.commandId ?? null;
     } else {
       if (preparedLaunch) {
-        new RunnerLaunchPreparationStore(this.#root).save(
+        await new RunnerLaunchPreparationStore(this.#root).saveAsync(
           preparedLaunch.requirements,
           preparedLaunch.prepared,
           core.store.state.identity,
@@ -7935,6 +7937,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       identity,
       expectedRunnerVersion: runnerArtifact.version,
       expectedRunnerDigest: runnerArtifact.digest,
+      externalPersistence: this.options.externalPersistence,
       onProtocolIntegrityError: (error) => this.#failTransport(error),
       // The runner process is up once it authenticates; provider work follows.
       onAuthenticatedConnection: () => this.#startupSteps?.advance("runner.process.launch", "provider.session.load"),
@@ -8042,7 +8045,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             throw registrationResult.reason;
           }
           try {
-            this.#commitPreparedOwnedProvider(prefetched.template, resumeDesiredIdentity, prefetched.requirements, prepareResult.value);
+            await this.#commitPreparedOwnedProvider(prefetched.template, resumeDesiredIdentity, prefetched.requirements, prepareResult.value);
           } catch (error) {
             await Promise.resolve().then(() => registrationResult.value.release()).catch(() => undefined);
             throw error;
@@ -8053,7 +8056,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#controlPlaneRelease = overlappedResumeRegistration.release;
         } else {
           const prepared = await prefetched.promise;
-          this.#commitPreparedOwnedProvider(prefetched.template, resumeDesiredIdentity, prefetched.requirements, prepared);
+          await this.#commitPreparedOwnedProvider(prefetched.template, resumeDesiredIdentity, prefetched.requirements, prepared);
           environmentPrepared = prepared;
         }
         this.#runAttachTemplate = structuredClone(prefetched.template);

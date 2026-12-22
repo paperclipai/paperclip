@@ -35,7 +35,7 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import { dirname, resolve } from "node:path";
 import type { Duplex } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { withStagedPrivateWrite } from "./staged-private-write.js";
+import { atomicPrivateWriteAsync, syncParentDirectoryAsync, withStagedPrivateWrite } from "./staged-private-write.js";
 import { verifyPrivateRegularFile } from "./private-state-file.js";
 
 import { NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
@@ -388,6 +388,7 @@ export interface DurablePrpControlPlaneOptions {
   /** Diagnostic only: called synchronously after each runner connection is authenticated. */
   onAuthenticatedConnection?: () => void;
   connectionLeaseTtlMs?: number;
+  externalPersistence?: boolean;
 }
 
 /**
@@ -2535,6 +2536,8 @@ class DurableCoreStore {
   #writeIndeterminate = false;
   #writeRevision = 0;
   #externallyPersisted = false;
+  #externalMarkerWrite: Promise<void> | null = null;
+  #externalMarkerPending: Promise<void> | null = null;
   #headerDirty = true;
   #commandsDirty = true;
   #eventsFullRebuild = true;
@@ -2549,7 +2552,7 @@ class DurableCoreStore {
     committed: boolean;
   } | null = null;
 
-  constructor(directory: string, identity: DurableRecoveryIdentity) {
+  constructor(directory: string, identity: DurableRecoveryIdentity, externalPersistence = false) {
     try {
       const metadata = lstatSync(directory);
       if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
@@ -2578,7 +2581,31 @@ class DurableCoreStore {
       this.#state = parsed;
     } else {
       this.#state = initialCoreState(identity);
-      this.save();
+      if (!externalPersistence) {
+        this.save();
+      }
+    }
+    if (externalPersistence) {
+      this.#state.checkpointEventPolicy = "control-v1";
+      this.#externallyPersisted = true;
+      const markerWrite = atomicPrivateWriteAsync(
+        this.path,
+        JSON.stringify({
+          schema: externalCoreStateSchema,
+          identity: this.#state.identity,
+        }),
+      ).then(
+        () => {
+          this.#externalMarkerPending = null;
+        },
+        (error) => {
+          this.#writeIndeterminate = true;
+          throw error;
+        },
+      );
+      void markerWrite.catch(() => undefined);
+      this.#externalMarkerWrite = markerWrite;
+      this.#externalMarkerPending = markerWrite;
     }
   }
 
@@ -2653,18 +2680,30 @@ class DurableCoreStore {
     return result;
   }
 
+  pendingExternalMarkerWrite(): Promise<void> | null {
+    return this.#externalMarkerPending;
+  }
+
+  async ensureExternalMarkerPersisted(): Promise<void> {
+    if (this.#externalMarkerPending !== null) {
+      await this.#externalMarkerPending;
+    }
+  }
+
   useExternalPersistence(): void {
     this.assertWritable();
     this.#pendingEvent = null;
     ++this.#writeRevision;
-    try {
-      atomicPrivateWrite(this.path, JSON.stringify({
-        schema: externalCoreStateSchema,
-        identity: this.#state.identity,
-      }));
-    } catch (error) {
-      this.#writeIndeterminate = true;
-      throw error;
+    if (this.#externalMarkerWrite === null) {
+      try {
+        atomicPrivateWrite(this.path, JSON.stringify({
+          schema: externalCoreStateSchema,
+          identity: this.#state.identity,
+        }));
+      } catch (error) {
+        this.#writeIndeterminate = true;
+        throw error;
+      }
     }
     this.#state.checkpointEventPolicy = "control-v1";
     this.#externallyPersisted = true;
@@ -2731,19 +2770,24 @@ class DurableCoreStore {
         this.onChange?.();
         return true;
       }
+      let renamed = false;
       await withStagedPrivateWrite(this.path, `${JSON.stringify(built.state)}\n`, (temporary) => {
         this.assertWritable();
         if (pending.committed || !isCurrentOwner() || this.#writeRevision !== revision) return;
         renameSync(temporary, this.path);
-        syncParentDirectory(this.path);
-        this.#state = built.state;
-        this.#syncCommittedEventIndex(built.state.committedEvents, built.delta);
-        ++this.#writeRevision;
-        pending.committed = true;
-        this.#recordEventDelta(built.delta);
-        if (checkpointRequired) this.revision += 1;
-        this.onChange?.();
+        renamed = true;
       });
+      if (!renamed) return pending.committed;
+      await syncParentDirectoryAsync(this.path);
+      this.assertWritable();
+      if (pending.committed || !isCurrentOwner() || this.#writeRevision !== revision) return pending.committed;
+      this.#state = built.state;
+      this.#syncCommittedEventIndex(built.state.committedEvents, built.delta);
+      ++this.#writeRevision;
+      pending.committed = true;
+      this.#recordEventDelta(built.delta);
+      if (checkpointRequired) this.revision += 1;
+      this.onChange?.();
       return pending.committed;
     } catch (error) {
       this.#writeIndeterminate = true;
@@ -3126,6 +3170,7 @@ export class DurablePrpControlPlane {
     this.#store = new DurableCoreStore(
       options.stateDirectory,
       options.identity,
+      options.externalPersistence,
     );
     this.#store.onChange = () => this.#readableStateChanged();
     this.#restoredToolInputEventIds = new Set(this.#store.state.committedEvents
@@ -3573,6 +3618,10 @@ export class DurablePrpControlPlane {
     return this.#recoveredCursor?.runId === this.#identity.runId ? this.#recoveredCursor.sourceSeq : 0;
   }
 
+  ensureExternalMarkerPersisted(): Promise<void> {
+    return this.#store.ensureExternalMarkerPersisted();
+  }
+
   setCheckpointPersistence(persist: (checkpoint: DurablePrpCheckpoint) => Promise<void>): void {
     if (this.#connections.size > 0 || this.#persistCheckpoint !== null) {
       throw new Error("runner_controller_persistence_already_active");
@@ -3609,6 +3658,8 @@ export class DurablePrpControlPlane {
       const checkpoint = buildCheckpointWithDelta(snapshot,
         this.#checkpointPersistenceFailed ? undefined : this.#lastCheckpointSnapshot);
       try {
+        const pendingMarker = this.#store.pendingExternalMarkerWrite();
+        if (pendingMarker !== null) await pendingMarker;
         await persist(checkpoint);
         this.#lastCheckpointSnapshot = snapshot;
         this.#publishedState = published;
@@ -3844,6 +3895,7 @@ export class DurablePrpControlPlane {
         server.close(() => resolveClose()),
       );
     }
+    await this.#store.ensureExternalMarkerPersisted().catch(() => undefined);
   }
 
   /** Join admitted wire work after ingress has stopped, including queued
