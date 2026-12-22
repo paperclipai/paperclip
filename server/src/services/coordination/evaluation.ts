@@ -421,13 +421,17 @@ export async function refreshRecordRequirementCacheInTx(params: {
   if (!wasStale && evaluated.isStaleReview) {
     const loaded = params.subjectView
       ? await tx
-          .select({ databaseId: records.databaseId })
+          .select({ databaseId: records.databaseId, sourceTrust: records.sourceTrust })
           .from(records)
           .where(and(eq(records.companyId, companyId), eq(records.id, recordRequirement.recordId)))
           .limit(1)
-          .then((rows) => (rows[0] ? { databaseId: rows[0].databaseId, view: params.subjectView! } : null))
+          .then((rows) =>
+            rows[0]
+              ? { databaseId: rows[0].databaseId, sourceTrust: rows[0].sourceTrust, view: params.subjectView! }
+              : null,
+          )
       : await loadCanonicalRecordViewInTx(tx, companyId, recordRequirement.recordId).then((res) =>
-          res ? { databaseId: res.row.databaseId, view: res.view } : null,
+          res ? { databaseId: res.row.databaseId, sourceTrust: res.row.sourceTrust, view: res.view } : null,
         );
     if (loaded) {
       await bufferMatchingReviewEventTriggersInTx({
@@ -439,6 +443,7 @@ export async function refreshRecordRequirementCacheInTx(params: {
         recordRequirementId: recordRequirement.id,
         reviewEventType: "stale",
         afterView: loaded.view,
+        recordSourceTrust: loaded.sourceTrust,
         note: null,
         now,
       });

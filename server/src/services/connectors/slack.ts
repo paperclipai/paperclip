@@ -24,6 +24,7 @@ import { badRequest, forbidden } from "../../errors.js";
 import {
   invalidateSlackPreparationAuthority,
   resolveSlackTaskAuthority,
+  resolveSlackTaskAuthorization,
   slackEndpointCandidates,
   type SlackTaskBinding,
 } from "./slack-authority.js";
@@ -56,6 +57,16 @@ async function slackAssignedEndpoint(
     } catch (error) {
       if (error && typeof error === "object" && "status" in error && error.status === 403) {
         cachedAuthority = null;
+        return null;
+      }
+      throw error;
+    }
+  };
+  const authorizeWithoutRevision = async () => {
+    try {
+      return await measureRunPhase("connectors.slack.authority", () => resolveSlackTaskAuthorization(db, binding as SlackTaskBinding));
+    } catch (error) {
+      if (error && typeof error === "object" && "status" in error && error.status === 403) {
         return null;
       }
       throw error;
@@ -100,13 +111,11 @@ async function slackAssignedEndpoint(
       ]);
   let enabledProfile = initialProfile;
   if (!catalogCurrent) {
-    const authority = await authorize();
-    if (!authority || authority.endpoint.connectionId !== endpoint.connectionId) return [];
+    const auth = await authorizeWithoutRevision();
+    if (!auth || auth.endpoint.connectionId !== endpoint.connectionId) return [];
     await measureRunTransaction(db, "connectors.slack.catalog", (tx) =>
-      syncSlackBotTools(tx, authority.endpoint, authority.userId, true),
+      syncSlackBotTools(tx, auth.endpoint, auth.userId, true),
     );
-    // Syncing the Slack bot catalog can update the authorization revision and
-    // create the default profile; re-resolve fresh authority afterwards.
     cachedAuthority = undefined;
     invalidateSlackPreparationAuthority(db, {
       companyId: binding.companyId,

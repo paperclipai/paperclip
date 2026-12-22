@@ -10,3 +10,5 @@ export function skillPublisher(db: Db, packageDb = db, storage?: StorageService,
   return publicationAdapter(db, packageDb, storage, (tx, skill) =>
     skillAccessService(tx as unknown as Db, actor).assertSkill(skill.companyId, skill.id));
 }
+
+export { currentSkillPackage, currentSkillVersion, runtimeSkillColumns, readInstalledSkills, type InstalledRuntimeSkill } from "./adapters/selection.js";

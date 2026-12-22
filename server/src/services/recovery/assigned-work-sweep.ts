@@ -330,7 +330,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             r.controller_boot_id as "controllerBootId", r.controller_lease_expires_at as "controllerLeaseExpiresAt",
             r.controller_process as "controllerProcess",
             jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType',
-              'executionRecovery', r.result_json->'executionRecovery') as "resultJson"
+              'executionRecovery', r.result_json->'executionRecovery',
+              'providerFailure', r.result_json->'providerFailure',
+              'workspaceProviderFailure', r.result_json->'workspaceProviderFailure',
+              'connectionFailure', r.result_json->'connectionFailure') as "resultJson"
           from heartbeat_runs r
           where r.company_id = ${companyId} and (r.context_snapshot->>'issueId') = requested.id
           order by r.created_at desc, r.id desc limit 1
@@ -458,7 +461,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson,
       executionRecovery: sql<StrandedHoldRun["executionRecovery"]>`${heartbeatRuns.resultJson}->'executionRecovery'`,
       providerFailure: sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'`,
-      configurationIncomplete: sql<unknown>`${heartbeatRuns.resultJson}->'configurationIncomplete'` })
+      configurationIncomplete: sql<unknown>`${heartbeatRuns.resultJson}->'configurationIncomplete'`,
+      workspaceProviderFailure: sql<unknown>`${heartbeatRuns.resultJson}->'workspaceProviderFailure'`,
+      connectionFailure: sql<unknown>`${heartbeatRuns.resultJson}->'connectionFailure'` })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, strandedRunIds))) : [])
       .map(({ id, ...run }) => [id, run]));
     const writerPending = (run: { errorCode: string | null; error: string | null } | null | undefined) =>
@@ -738,10 +743,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       // hold on a blocked task is re-continued by the hold's owner.
       sql`not exists (select 1 from issue_recovery_actions ra where ra.company_id = ${issues.companyId}
         and ra.source_issue_id = ${issues.id} and ra.status in ('active', 'escalated')
-        and (ra.cause in ('configuration_incomplete', 'ownership_owner_unprovable') or ${issues.status} = 'blocked')
+        and (ra.cause in ('configuration_incomplete', 'dot_remote_workspace_access_unavailable', 'ownership_owner_unprovable') or ${issues.status} = 'blocked')
         -- except a saved-work recovery the queue still owes: the predicate
         -- counts it pending for its bound and starts it once it is overdue
-        and not (${issues.status} = 'blocked' and ra.cause not in ('configuration_incomplete', 'ownership_owner_unprovable')
+        and not (${issues.status} = 'blocked' and ra.cause not in ('configuration_incomplete', 'dot_remote_workspace_access_unavailable', 'ownership_owner_unprovable')
           and coalesce(ra.evidence#>>'{systemRecovery,state}', '') in ('scheduled', 'running', 'awaiting_evidence'))
         -- except a recent board escalation, which the predicate judges by its failed run's cause
         and not (ra.kind = ${STRANDED_KIND} and ra.owner_type = 'board' and exists (select 1 from heartbeat_runs sr
@@ -749,7 +754,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             and (sr.finished_at > ${new Date(at.getTime() - STRANDED_CONTINUATION_MAX_AGE_MS).toISOString()}::timestamptz
               or (sr.finished_at > ${new Date(at.getTime() - STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS).toISOString()}::timestamptz
                 and ${setupFailureBeforeProviderWorkSql("sr")}))))
-        and not (${issues.status} = 'blocked' and ra.cause not in ('configuration_incomplete', 'ownership_owner_unprovable')
+        and not (${issues.status} = 'blocked' and ra.cause not in ('configuration_incomplete', 'dot_remote_workspace_access_unavailable', 'ownership_owner_unprovable')
           and ${latestRunRefusedAtDispatch(at)}))`,
       // An assignee that cannot take work (paused, being set up, held) is
       // its own wait; the predicate names it when anything else asks.

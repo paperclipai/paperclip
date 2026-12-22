@@ -42,11 +42,13 @@ The frontmatter and `.impeccable/design.json` describe the light defaults for de
 
 ## Colors
 
+The account menu’s **Appearance** submenu offers Light mode, Dark mode and System. Check the saved preference even when System resolves to the same colors as a manual choice. System follows device changes and clears the browser’s theme override.
+
 Use `--background` for the work area, `--sidebar` for the rail and `--border` for shared edges. In dark mode the rail is deeper than the work area. Keep the current sidebar destination on a neutral `--sidebar-accent`.
 
 **Interaction highlights.** In both themes, use `--selected` with `--foreground` for the highlighted command, menu option, picker item, tab or row. This token follows the warm gray `--muted-highlight`. When hover and selection can coexist, use `--muted` for hover or keep a distinct selection marker. The current checklist step uses a stronger gray. Use `--selection` for text ranges and search matches so they remain visible inside highlighted rows. Reserve `--info-surface` for informational content.
 
-**The Ownership Rule.** Only the viewer's messages get a solid `--liveness-blue` bubble with white text. That blue stays fixed across themes. Use `--ring` for carets and focus rings. It follows `--foreground` in both themes. Place the composer focus ring directly over its border. Use `--info` for small blue text and links.
+**The Ownership Rule.** Only the viewer's messages get a solid `--liveness-blue` bubble with white text. That blue stays fixed across themes. Use `--ring` for carets and focus rings. It follows `--foreground` in both themes. Place the composer focus ring directly over its border. In New task, show the ring only when the user tabs into the editor. Keep it above the project bar. Use `--info` for small blue text and links.
 
 Use [status-colors.ts](ui/src/lib/status-colors.ts) for labels, badges and glyphs. Pair color with text or a distinct shape.
 
@@ -137,6 +139,10 @@ Agents and humans modifying `ui/` treat this file as the source of truth for des
 
 Paperclip is an operational control plane: org charts, tasks, heartbeat runs, budgets, approvals, audit logs. The user is an operator scanning state and making decisions. Every screen should answer, in order: *what is happening, does it need me, what do I do about it.* Density in service of scanning beats whitespace in service of aesthetics — but density comes from information, never from chrome.
 
+## Style scope
+
+Keep frequent changes close to the elements that need them. For example, rotating sidebar icons should leave an unrelated task thread alone regardless of its length. When layout must cross component boundaries, identify who owns the state and why each region depends on it. Use the [style cost review guide](rules/ui-style-cost.mdc) to check uncertain cases locally with the built stylesheet.
+
 ## The token layer (where visual values live)
 
 The single token source is **`ui/src/index.css`** (Tailwind v4; there is no tailwind config file — tokens are CSS custom properties consumed via `@theme`). Do NOT create a parallel token source such as `ui/src/tokens/` — that would produce two sources of truth. If index.css grows unwieldy, extracted values may live in a `tokens.css` **imported by index.css** so the pipeline still has one root.
@@ -175,9 +181,10 @@ and on the completed connection page so automatic completion does not remove
 the way to use the bot. Omit Save & exit after the connection has been confirmed.
 The shared footer rule applies to its unfinished setup steps.
 
-The New task form opens immediately. Load its code with the board and fill
-agent and project choices in place as their requests finish. Keep text entered
-while those requests are pending.
+The New task form opens immediately. Warm its lazy chunk once the board settles
+after first paint (without blocking initial bundle parse) and fill agent and
+project choices in place as their requests finish. Keep text entered while those
+requests are pending.
 
 Submitting a new task closes and clears its composer immediately. Save the
 submitted text, settings, and files separately while the request runs in the

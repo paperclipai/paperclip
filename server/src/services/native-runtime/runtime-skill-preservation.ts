@@ -9,7 +9,8 @@ import type { StorageService } from "../../storage/types.js";
 import { getStorageService } from "../../storage/index.js";
 import { skillPackageStore, withSkillPackageReadScope } from "../skill-package-store.js";
 import { assertSkillSnapshotPath, snapshotFile, skillSnapshotHash } from "../skill-snapshot.js";
-import { ensureSkillCacheDirectory, skillRunNeedsFilesSql } from "../skill-version-cache.js";
+import { ensureSkillCacheDirectory } from "../skill-package-cache.js";
+import { skillRunNeedsFilesSql } from "../skill-version-pins.js";
 import { inspectFileManifest, verifyFileManifest } from "../file-manifest-cache.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { withRuntimeAssetUse } from "./runtime-asset-retention.js";
@@ -60,13 +61,27 @@ function preservedAssetRowDurable(asset: PreservedRuntimeSkill, row: PackageRow)
   try { manifestFiles(asset.bundle, asset.manifestText); } catch { return false; }
   return row?.storage?.provider === "s3" && row.storage.durable === true && row.contentHash === asset.packageContentHash;
 }
+async function loadPreservedAssetPackageRows(
+  db: Db,
+  companyId: string,
+  snapshotIds: readonly string[],
+): Promise<Map<string, NonNullable<PackageRow>>> {
+  const uniqueIds = [...new Set(snapshotIds)];
+  if (uniqueIds.length === 0) return new Map();
+  const rows = await db
+    .select({ id: snapshots.id, contentHash: snapshots.contentHash, storage: snapshots.storage })
+    .from(snapshots)
+    .where(and(eq(snapshots.companyId, companyId), inArray(snapshots.id, uniqueIds)));
+  return new Map(rows.map((row) => [row.id, { contentHash: row.contentHash, storage: row.storage }]));
+}
+
 async function preservedAssetDurable(store: ReturnType<typeof skillPackageStore>, companyId: string, asset: PreservedRuntimeSkill,
   verify: "metadata" | "object", signal?: AbortSignal) {
   const row = await store.descriptor(companyId, asset.packageSnapshotId).catch(() => undefined);
   if (!preservedAssetRowDurable(asset, row)) return false;
   return verify === "metadata" || await store.verifyDurable(companyId, asset.packageSnapshotId, signal);
 }
-async function readLocalManifest(asset: NativeRuntimeAssetReference) {
+export async function readLocalManifest(asset: NativeRuntimeAssetReference) {
   const root = path.join(resolvePaperclipInstanceRoot(), "runtime-context-assets");
   const expected = path.join(root, "bundles", asset.digest);
   if (asset.rootPath !== expected) throw new RuntimeSkillSourceAbsent("path_mismatch");
@@ -138,42 +153,76 @@ function rememberVerifiedPreservedSkill(
   map.set(key, entry);
 }
 
-async function captureSkills(
-  db: Db,
+function collectVerifiedPreservedSkills(
   companyId: string,
+  storage: StorageService,
   admitted: ReturnType<typeof admittedRuntimeSkills>,
-  storage?: StorageService,
-  signal?: AbortSignal,
-  options?: { allowVerifiedCache?: boolean },
-) {
-  const shared = storage ?? getStorageService();
-  const store = skillPackageStore(db, shared);
-  const allowCache = options?.allowVerifiedCache === true;
-  const cacheMap = allowCache ? verifiedPreservedSkillsMap(shared) : null;
+): Map<number, { cacheKey: string; candidate: PreservedRuntimeSkill }> {
+  const cacheMap = verifiedPreservedSkillsMap(storage);
   const now = Date.now();
-  return Promise.all(admitted.skills.map(async (skill): Promise<PreservedRuntimeSkill> => {
-    signal?.throwIfAborted();
-    const cacheKey = cacheMap ? verifiedPreservedSkillKey(companyId, shared, skill.bundle) : null;
-    if (cacheMap && cacheKey) {
-      const cached = cacheMap.get(cacheKey);
-      if (cached && now - cached.verifiedAt < VERIFIED_PRESERVED_SKILL_TTL_MS) {
-        const candidate: PreservedRuntimeSkill = {
+  const cachedBySkillIndex = new Map<number, { cacheKey: string; candidate: PreservedRuntimeSkill }>();
+  for (let index = 0; index < admitted.skills.length; index++) {
+    const skill = admitted.skills[index]!;
+    const cacheKey = verifiedPreservedSkillKey(companyId, storage, skill.bundle);
+    const cached = cacheMap.get(cacheKey);
+    if (cached && now - cached.verifiedAt < VERIFIED_PRESERVED_SKILL_TTL_MS) {
+      cachedBySkillIndex.set(index, {
+        cacheKey,
+        candidate: {
           key: skill.key,
           runtimeName: skill.runtimeName,
           bundle: skill.bundle,
           manifestText: cached.manifestText,
           packageSnapshotId: cached.packageSnapshotId,
           packageContentHash: cached.packageContentHash,
-        };
-        if (await preservedAssetDurable(store, companyId, candidate, "metadata")) {
-          return candidate;
-        }
-        cacheMap.delete(cacheKey);
-      } else if (cached) {
-        cacheMap.delete(cacheKey);
-      }
+        },
+      });
+    } else if (cached) {
+      cacheMap.delete(cacheKey);
     }
-    const captured = await withRuntimeAssetUse(skill.bundle.digest, () => readSource(skill.bundle), true);
+  }
+  return cachedBySkillIndex;
+}
+
+async function captureSkills(
+  db: Db,
+  companyId: string,
+  admitted: ReturnType<typeof admittedRuntimeSkills>,
+  storage?: StorageService,
+  signal?: AbortSignal,
+  options?: {
+    allowVerifiedCache?: boolean;
+    preloadedCache?: {
+      cachedBySkillIndex: Map<number, { cacheKey: string; candidate: PreservedRuntimeSkill }>;
+      batchedRows: Map<string, NonNullable<PackageRow>>;
+    };
+  },
+) {
+  const shared = storage ?? getStorageService();
+  const store = skillPackageStore(db, shared);
+  const allowCache = options?.allowVerifiedCache === true;
+  const cacheMap = allowCache ? verifiedPreservedSkillsMap(shared) : null;
+  const cachedBySkillIndex = cacheMap
+    ? options?.preloadedCache?.cachedBySkillIndex ?? collectVerifiedPreservedSkills(companyId, shared, admitted)
+    : new Map<number, { cacheKey: string; candidate: PreservedRuntimeSkill }>();
+  const batchedRows = cacheMap && cachedBySkillIndex.size > 0
+    ? options?.preloadedCache?.batchedRows ?? await loadPreservedAssetPackageRows(
+        db,
+        companyId,
+        [...cachedBySkillIndex.values()].map((entry) => entry.candidate.packageSnapshotId),
+      ).catch(() => new Map<string, NonNullable<PackageRow>>())
+    : new Map<string, NonNullable<PackageRow>>();
+  return Promise.all(admitted.skills.map(async (skill, index): Promise<PreservedRuntimeSkill> => {
+    signal?.throwIfAborted();
+    const cacheKey = cacheMap ? verifiedPreservedSkillKey(companyId, shared, skill.bundle) : null;
+    const cachedEntry = cachedBySkillIndex.get(index);
+    if (cacheMap && cachedEntry) {
+      if (preservedAssetRowDurable(cachedEntry.candidate, batchedRows.get(cachedEntry.candidate.packageSnapshotId))) {
+        return cachedEntry.candidate;
+      }
+      cacheMap.delete(cachedEntry.cacheKey);
+    }
+    const captured = await withRuntimeAssetUse(skill.bundle.digest, () => readSource(skill.bundle), "exclusive");
     const packageSnapshotId = await store.prepare(companyId, captured.files, true, signal);
     if (!await store.verifyDurable(companyId, packageSnapshotId, signal)) throw new Error("runtime_skill_package_not_durable");
     const packageContentHash = skillSnapshotHash(captured.files);
@@ -224,21 +273,46 @@ export async function stageNativeRuntimeSkillAssets(db: Db, input: Admission & {
   if (!admitted.skills.length) return null;
   const shared = storage ?? getStorageService();
   if (shared.provider !== "s3") return null;
-  const [current] = await db.select({ receipt: sql<unknown>`${heartbeatRuns.runnerProfileJson}->${RUNTIME_SKILL_PRESERVATION_KEY}` }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.id, input.runId)));
+  const cachedBySkillIndex = collectVerifiedPreservedSkills(input.companyId, shared, admitted);
+  // Overlap the run's existing-receipt check with the batched snapshot
+  // durability lookup for verified cached skills so warm staging takes 1 DB
+  // round-trip instead of 2 serial queries.
+  const [currentRows, preloadedCachedRows] = await Promise.all([
+    db.select({ receipt: sql<unknown>`${heartbeatRuns.runnerProfileJson}->${RUNTIME_SKILL_PRESERVATION_KEY}` }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.id, input.runId))),
+    cachedBySkillIndex.size > 0
+      ? loadPreservedAssetPackageRows(
+          db,
+          input.companyId,
+          [...cachedBySkillIndex.values()].map((entry) => entry.candidate.packageSnapshotId),
+        ).catch(() => new Map<string, NonNullable<PackageRow>>())
+      : Promise.resolve(new Map<string, NonNullable<PackageRow>>()),
+  ]);
+  const [current] = currentRows;
   if (!current) throw new Error("runtime_skill_source_unavailable");
   const previous = current.receipt;
   let receipt = previous == null ? null : readRuntimeSkillPreservation({ ...source,
     runnerProfileJson: { ...source.runnerProfileJson, [RUNTIME_SKILL_PRESERVATION_KEY]: previous } });
   if (previous != null && !receipt) throw new Error("runtime_skill_preservation_receipt_invalid");
   if (receipt) {
-    const store = skillPackageStore(db, shared);
-    const durableResults = await Promise.all(
-      receipt.assets.map((asset) => preservedAssetDurable(store, input.companyId, asset, "metadata")),
-    );
-    if (durableResults.some((durable) => !durable)) throw new Error("runtime_skill_package_not_durable");
+    const missingIds = receipt.assets
+      .map((asset) => asset.packageSnapshotId)
+      .filter((id) => !preloadedCachedRows.has(id));
+    const missingRows = missingIds.length > 0
+      ? await loadPreservedAssetPackageRows(db, input.companyId, missingIds)
+          .catch(() => new Map<string, NonNullable<PackageRow>>())
+      : new Map<string, NonNullable<PackageRow>>();
+    if (receipt.assets.some((asset) => !preservedAssetRowDurable(
+      asset,
+      preloadedCachedRows.get(asset.packageSnapshotId) ?? missingRows.get(asset.packageSnapshotId),
+    ))) {
+      throw new Error("runtime_skill_package_not_durable");
+    }
   } else receipt = { schema: RUNTIME_SKILL_PRESERVATION_SCHEMA, inputDigest: admitted.inputDigest,
-    bindingDigest: admitted.bindingDigest, assets: await captureSkills(db, input.companyId, admitted, shared, input.signal, { allowVerifiedCache: true }) };
+    bindingDigest: admitted.bindingDigest, assets: await captureSkills(db, input.companyId, admitted, shared, input.signal, {
+      allowVerifiedCache: true,
+      preloadedCache: { cachedBySkillIndex, batchedRows: preloadedCachedRows },
+    }) };
   return { inputDigest: admitted.inputDigest, receipt };
 }
 
