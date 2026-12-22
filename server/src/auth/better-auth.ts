@@ -1,4 +1,5 @@
 import type { Request, RequestHandler } from "express";
+import { createHash } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
 import { isIP } from "node:net";
 import { betterAuth, type Auth } from "better-auth";
@@ -51,6 +52,224 @@ type BetterAuthInstance = BetterAuthHandlerTarget & BetterAuthSessionResolver;
 const AUTH_COOKIE_PREFIX_FALLBACK = "default";
 const AUTH_COOKIE_PREFIX_INVALID_SEGMENTS_RE = /[^a-zA-Z0-9_-]+/g;
 export const PAPERCLIP_VERIFIED_CLIENT_IP_HEADER = "x-paperclip-verified-client-ip";
+const SESSION_CACHE_TTL_MS = 3_000;
+const SESSION_CACHE_MAX_ENTRIES = 1_024;
+const SESSION_CACHE_MAX_KEY_GENERATIONS = 4_096;
+
+type BetterAuthSessionCacheEntry = {
+  value: BetterAuthSessionResult;
+  cacheExpiresAt: number;
+  sessionExpiresAtMs: number | null;
+};
+
+type BetterAuthSessionInFlightEntry = {
+  generation: number;
+  keyGeneration: number;
+  promise: Promise<BetterAuthSessionResult | null>;
+};
+
+type BetterAuthSessionCacheStore = {
+  generation: number;
+  entries: Map<string, BetterAuthSessionCacheEntry>;
+  inFlight: Map<string, BetterAuthSessionInFlightEntry>;
+  keyGenerations: Map<string, number>;
+};
+
+const sessionCacheStores = new WeakMap<object, BetterAuthSessionCacheStore>();
+
+function getSessionCacheStore(auth: object): BetterAuthSessionCacheStore {
+  let store = sessionCacheStores.get(auth);
+  if (!store) {
+    store = {
+      generation: 0,
+      entries: new Map(),
+      inFlight: new Map(),
+      keyGenerations: new Map(),
+    };
+    sessionCacheStores.set(auth, store);
+  }
+  return store;
+}
+
+function extractSessionTokenCookies(rawCookieHeader: string | string[] | null | undefined): string[] {
+  const joined = Array.isArray(rawCookieHeader)
+    ? rawCookieHeader.join("; ")
+    : rawCookieHeader;
+  if (!joined) return [];
+  const pairs: string[] = [];
+  for (const segment of joined.split(";")) {
+    const eqIdx = segment.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const name = segment.slice(0, eqIdx).trim();
+    const value = segment.slice(eqIdx + 1).trim();
+    if (!value) continue;
+    if (name === "session_token" || name.endsWith(".session_token")) {
+      pairs.push(`${name}=${value}`);
+    }
+  }
+  pairs.sort();
+  return pairs;
+}
+
+function buildSessionCacheKey(isLoopback: boolean, sessionCookiePairs: readonly string[]): string {
+  const hash = createHash("sha256");
+  hash.update(isLoopback ? "loopback" : "default");
+  for (const pair of sessionCookiePairs) {
+    hash.update(`\0${Buffer.byteLength(pair)}:${pair}`);
+  }
+  return hash.digest("hex");
+}
+
+function cloneSessionResult(result: BetterAuthSessionResult): BetterAuthSessionResult {
+  return {
+    session: result.session
+      ? { id: result.session.id, userId: result.session.userId }
+      : null,
+    user: result.user
+      ? {
+          id: result.user.id,
+          email: result.user.email ?? null,
+          name: result.user.name ?? null,
+        }
+      : null,
+  };
+}
+
+function freezeSessionResult(result: BetterAuthSessionResult): BetterAuthSessionResult {
+  if (result.session) Object.freeze(result.session);
+  if (result.user) Object.freeze(result.user);
+  return Object.freeze(result);
+}
+
+function parseSessionExpiresAtMs(expiresAt: unknown): { value: number | null; valid: boolean } {
+  if (expiresAt === undefined || expiresAt === null) {
+    return { value: null, valid: true };
+  }
+  if (expiresAt instanceof Date) {
+    const ms = expiresAt.getTime();
+    return Number.isFinite(ms) ? { value: ms, valid: true } : { value: null, valid: false };
+  }
+  if (typeof expiresAt === "number") {
+    return Number.isFinite(expiresAt) ? { value: expiresAt, valid: true } : { value: null, valid: false };
+  }
+  if (typeof expiresAt === "string") {
+    const ms = Date.parse(expiresAt);
+    return Number.isFinite(ms) ? { value: ms, valid: true } : { value: null, valid: false };
+  }
+  return { value: null, valid: false };
+}
+
+function normalizeBetterAuthSessionValue(sessionValue: unknown): {
+  result: BetterAuthSessionResult;
+  sessionExpiresAtMs: number | null;
+  cacheable: boolean;
+} | null {
+  if (!sessionValue || typeof sessionValue !== "object") return null;
+
+  const value = sessionValue as {
+    session?: { id?: string; userId?: string; expiresAt?: unknown } | null;
+    user?: { id?: string; email?: string | null; name?: string | null } | null;
+  };
+  const session = value.session?.id && value.session.userId
+    ? { id: value.session.id, userId: value.session.userId }
+    : null;
+  const user = value.user?.id
+    ? {
+        id: value.user.id,
+        email: value.user.email ?? null,
+        name: value.user.name ?? null,
+      }
+    : null;
+
+  if (!session || !user) return null;
+  const parsedExpiry = parseSessionExpiresAtMs(value.session?.expiresAt);
+  return {
+    result: { session, user },
+    sessionExpiresAtMs: parsedExpiry.value,
+    cacheable: parsedExpiry.valid,
+  };
+}
+
+function pruneSessionCacheEntries(store: BetterAuthSessionCacheStore, now: number): void {
+  if (store.entries.size < SESSION_CACHE_MAX_ENTRIES) return;
+  for (const [entryKey, entry] of store.entries) {
+    if (
+      entry.cacheExpiresAt <= now ||
+      (entry.sessionExpiresAtMs !== null && entry.sessionExpiresAtMs <= now)
+    ) {
+      store.entries.delete(entryKey);
+    }
+  }
+  while (store.entries.size >= SESSION_CACHE_MAX_ENTRIES) {
+    const oldestKey = store.entries.keys().next().value;
+    if (oldestKey === undefined) break;
+    store.entries.delete(oldestKey);
+  }
+}
+
+function invalidateAllSessionCache(store: BetterAuthSessionCacheStore): void {
+  store.generation += 1;
+  store.entries.clear();
+  store.inFlight.clear();
+  store.keyGenerations.clear();
+}
+
+function invalidateSessionCacheForKey(store: BetterAuthSessionCacheStore, key: string): void {
+  store.entries.delete(key);
+  store.inFlight.delete(key);
+  if (!store.keyGenerations.has(key) && store.keyGenerations.size >= SESSION_CACHE_MAX_KEY_GENERATIONS) {
+    invalidateAllSessionCache(store);
+    return;
+  }
+  store.keyGenerations.set(key, (store.keyGenerations.get(key) ?? 0) + 1);
+}
+
+function normalizeAuthRequestPath(req: Request): string {
+  const rawUrl = req.originalUrl || req.url || req.path || "";
+  const queryIdx = rawUrl.indexOf("?");
+  const pathname = queryIdx >= 0 ? rawUrl.slice(0, queryIdx) : rawUrl;
+  return pathname.replace(/\/+/g, "/").replace(/\/+$/, "").toLowerCase() || "/";
+}
+
+function isMutatingAuthGetPath(pathname: string): boolean {
+  return /(?:^|\/)(?:callback|exchange|verify(?:-[^/]+)?)(?:\/|$)/.test(pathname);
+}
+
+function isSignOutAuthPath(pathname: string): boolean {
+  return pathname === "/api/auth/sign-out" || pathname === "/sign-out" || pathname.endsWith("/sign-out");
+}
+
+function createAuthMutationInvalidator(
+  auth: BetterAuthHandlerTarget,
+  req: Request,
+): (() => void) | null {
+  const method = (req.method ?? "GET").toUpperCase();
+  const isReadOnlyMethod = method === "GET" || method === "HEAD" || method === "OPTIONS";
+  const pathname = normalizeAuthRequestPath(req);
+  if (isReadOnlyMethod && !(method === "GET" && isMutatingAuthGetPath(pathname))) {
+    return null;
+  }
+
+  if (isSignOutAuthPath(pathname)) {
+    const sessionCookiePairs = extractSessionTokenCookies(req.headers.cookie);
+    if (sessionCookiePairs.length === 0) return null;
+    const keys = [
+      buildSessionCacheKey(false, sessionCookiePairs),
+      buildSessionCacheKey(true, sessionCookiePairs),
+    ];
+    return () => {
+      const store = getSessionCacheStore(auth);
+      for (const key of keys) {
+        invalidateSessionCacheForKey(store, key);
+      }
+    };
+  }
+
+  return () => {
+    const store = getSessionCacheStore(auth);
+    invalidateAllSessionCache(store);
+  };
+}
 
 export function normalizeClientIpForBetterAuth(rawIp: string | undefined | null): string | null {
   if (typeof rawIp !== "string") return null;
@@ -420,7 +639,23 @@ export function createBetterAuthHandler(auth: BetterAuthHandlerTarget): RequestH
     if (verifiedIp) {
       req.headers[PAPERCLIP_VERIFIED_CLIENT_IP_HEADER] = verifiedIp;
     }
-    void Promise.resolve(handler(req, res)).catch(next);
+    const invalidate = createAuthMutationInvalidator(auth, req);
+    if (invalidate) {
+      invalidate();
+    }
+    let handlerPromise: Promise<unknown>;
+    try {
+      handlerPromise = Promise.resolve(handler(req, res));
+    } catch (error) {
+      invalidate?.();
+      next(error);
+      return;
+    }
+    void handlerPromise
+      .finally(() => {
+        invalidate?.();
+      })
+      .catch(next);
   };
 }
 
@@ -429,30 +664,96 @@ export async function resolveBetterAuthSessionFromHeaders(
   headers: Headers,
 ): Promise<BetterAuthSessionResult | null> {
   const api = auth.api;
-  if (!api?.getSession) return null;
+  const getSession = api?.getSession;
+  if (!getSession) return null;
 
-  const sessionValue = await api.getSession({
-    headers,
-  });
-  if (!sessionValue || typeof sessionValue !== "object") return null;
+  const sessionCookiePairs = extractSessionTokenCookies(headers.get("cookie"));
+  if (sessionCookiePairs.length === 0) {
+    const sessionValue = await getSession({ headers });
+    const normalized = normalizeBetterAuthSessionValue(sessionValue);
+    return normalized ? cloneSessionResult(normalized.result) : null;
+  }
 
-  const value = sessionValue as {
-    session?: { id?: string; userId?: string } | null;
-    user?: { id?: string; email?: string | null; name?: string | null } | null;
-  };
-  const session = value.session?.id && value.session.userId
-    ? { id: value.session.id, userId: value.session.userId }
-    : null;
-  const user = value.user?.id
-    ? {
-        id: value.user.id,
-        email: value.user.email ?? null,
-        name: value.user.name ?? null,
+  const store = getSessionCacheStore(auth);
+  const key = buildSessionCacheKey(isHttpLoopbackUrl(requestUrlFromHeaders(headers)), sessionCookiePairs);
+  const readStartTime = Date.now();
+  const cached = store.entries.get(key);
+  if (cached) {
+    if (
+      cached.cacheExpiresAt > readStartTime &&
+      (cached.sessionExpiresAtMs === null || cached.sessionExpiresAtMs > readStartTime)
+    ) {
+      store.entries.delete(key);
+      store.entries.set(key, cached);
+      return cloneSessionResult(cached.value);
+    }
+    store.entries.delete(key);
+  }
+
+  const currentKeyGen = store.keyGenerations.get(key) ?? 0;
+  const pending = store.inFlight.get(key);
+  if (pending && pending.generation === store.generation && pending.keyGeneration === currentKeyGen) {
+    const result = await pending.promise;
+    return result ? cloneSessionResult(result) : null;
+  }
+
+  const startGeneration = store.generation;
+  const startKeyGeneration = currentKeyGen;
+  let rawPromise: Promise<unknown>;
+  try {
+    rawPromise = Promise.resolve(getSession({ headers }));
+  } catch (error) {
+    rawPromise = Promise.reject(error);
+  }
+
+  const promise = rawPromise.then(
+    (sessionValue) => {
+      if (store.inFlight.get(key)?.promise === promise) {
+        store.inFlight.delete(key);
       }
-    : null;
+      const normalized = normalizeBetterAuthSessionValue(sessionValue);
+      if (!normalized) return null;
 
-  if (!session || !user) return null;
-  return { session, user };
+      if (
+        normalized.cacheable &&
+        store.generation === startGeneration &&
+        (store.keyGenerations.get(key) ?? 0) === startKeyGeneration
+      ) {
+        const writeTime = Date.now();
+        const sessionExpiresAtMs = normalized.sessionExpiresAtMs;
+        if (sessionExpiresAtMs === null || sessionExpiresAtMs > writeTime) {
+          const cacheExpiresAt =
+            sessionExpiresAtMs !== null
+              ? Math.min(readStartTime + SESSION_CACHE_TTL_MS, sessionExpiresAtMs)
+              : readStartTime + SESSION_CACHE_TTL_MS;
+          if (cacheExpiresAt > writeTime) {
+            store.entries.delete(key);
+            pruneSessionCacheEntries(store, writeTime);
+            store.entries.set(key, {
+              value: freezeSessionResult(cloneSessionResult(normalized.result)),
+              cacheExpiresAt,
+              sessionExpiresAtMs,
+            });
+          }
+        }
+      }
+      return normalized.result;
+    },
+    (error) => {
+      if (store.inFlight.get(key)?.promise === promise) {
+        store.inFlight.delete(key);
+      }
+      throw error;
+    },
+  );
+
+  store.inFlight.set(key, {
+    generation: startGeneration,
+    keyGeneration: startKeyGeneration,
+    promise,
+  });
+  const result = await promise;
+  return result ? cloneSessionResult(result) : null;
 }
 
 export async function resolveBetterAuthSession(
