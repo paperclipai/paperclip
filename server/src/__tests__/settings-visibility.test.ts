@@ -24,25 +24,42 @@ function managedConfigWith(overrides: Record<string, unknown> = {}) {
 }
 
 function makeFakeSettingsDb(storedExperimental: Record<string, unknown> = {}) {
-  return {
+  const row = {
+    id: "settings-1",
+    defaultEnvironmentId: null,
+    general: {},
+    experimental: { ...storedExperimental } as Record<string, unknown>,
+    createdAt: new Date("2026-01-01T00:00:00.000Z"),
+    updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+  };
+  const persistedExperimental: Array<Record<string, unknown>> = [];
+  const db = {
+    execute: async () => [],
     select: () => ({
       from: () => ({
-        where: async () => [
-          {
-            id: "settings-1",
-            defaultEnvironmentId: null,
-            general: {},
-            experimental: storedExperimental,
-            createdAt: new Date("2026-01-01T00:00:00.000Z"),
-            updatedAt: new Date("2026-01-01T00:00:00.000Z"),
-          },
-        ],
+        where: async () => [row],
       }),
     }),
     insert: vi.fn(),
-    update: vi.fn(),
-    transaction: vi.fn(),
-  } as unknown as Parameters<typeof instanceSettingsService>[0];
+    update: () => ({
+      set: (values: Record<string, unknown>) => {
+        if (values.experimental && typeof values.experimental === "object") {
+          row.experimental = { ...(values.experimental as Record<string, unknown>) };
+          persistedExperimental.push({ ...row.experimental });
+        }
+        return {
+          where: () => ({
+            returning: async () => [{ ...row, ...values }],
+          }),
+        };
+      },
+    }),
+    transaction: (fn: (tx: unknown) => Promise<unknown>) => fn(db),
+  };
+  return Object.assign(db as unknown as Parameters<typeof instanceSettingsService>[0], {
+    row,
+    persistedExperimental,
+  });
 }
 
 describe("operator-driven visibleExperimentalSettings", () => {
@@ -176,5 +193,62 @@ describe("operator-driven visibleExperimentalSettings", () => {
     expect(stagingExperimental.managedKeys?.enableChatConnectors).toBeUndefined();
     expect(stagingExperimental.enableIsolatedWorkspaces).toBe(true);
     expect(stagingExperimental.managedKeys?.enableIsolatedWorkspaces).toBeUndefined();
+  });
+
+  it("preserves hidden stored experimental values when updating an unrelated visible toggle", async () => {
+    const db = makeFakeSettingsDb({
+      enableIsolatedWorkspaces: true,
+    });
+    const restrictedEnv = {
+      PAPERCLIP_PRIMARY_HOST: "team.paperclip.app",
+      [MANAGED_CONFIG_ENV_KEY]: managedConfigWith({
+        visibleExperimentalSettings: ["enableChatConnectors"],
+      }),
+    };
+
+    const svc = instanceSettingsService(db, { runtimeEnv: restrictedEnv });
+    const updated = await svc.updateExperimental({ enableChatConnectors: true });
+
+    // Returned view still enforces the managed false pin on enableIsolatedWorkspaces.
+    expect(updated.experimental.enableChatConnectors).toBe(true);
+    expect(updated.experimental.enableIsolatedWorkspaces).toBe(false);
+    expect(updated.experimental.managedKeys?.enableIsolatedWorkspaces).toMatchObject({ managed: true });
+
+    // Stored row must keep the tenant's original enableIsolatedWorkspaces: true untouched
+    // and must not freeze unrelated managed keys like enableEnvironments.
+    expect(db.persistedExperimental).toHaveLength(1);
+    expect(db.persistedExperimental[0]).toMatchObject({
+      enableChatConnectors: true,
+      enableIsolatedWorkspaces: true,
+    });
+    expect(db.persistedExperimental[0]).not.toHaveProperty("enableEnvironments");
+    expect(db.persistedExperimental[0]).not.toHaveProperty("managedKeys");
+
+    // A full-GET echo that includes the enforced managed value also preserves the stored value.
+    await svc.updateExperimental({
+      enableChatConnectors: false,
+      enableIsolatedWorkspaces: false,
+    });
+    expect(db.persistedExperimental[1]).toMatchObject({
+      enableChatConnectors: false,
+      enableIsolatedWorkspaces: true,
+    });
+
+    // Removing the managed pin restores the tenant's original saved choice.
+    const unpinnedSvc = instanceSettingsService(db, {
+      runtimeEnv: {
+        PAPERCLIP_PRIMARY_HOST: "team.paperclip.app",
+        [MANAGED_CONFIG_ENV_KEY]: managedConfigWith({
+          features: {
+            enableChatConnectors: false,
+            enableEnvironments: true,
+          },
+          visibleExperimentalSettings: ["enableChatConnectors"],
+        }),
+      },
+    });
+    const restored = await unpinnedSvc.getExperimental();
+    expect(restored.enableIsolatedWorkspaces).toBe(true);
+    expect(restored.managedKeys?.enableIsolatedWorkspaces).toBeUndefined();
   });
 });

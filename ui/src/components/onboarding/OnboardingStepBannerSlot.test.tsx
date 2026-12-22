@@ -54,6 +54,17 @@ const PLUGIN_SLOT = {
   pluginVersion: "1.0.0",
 };
 
+const SECOND_PLUGIN_SLOT = {
+  id: "secondary-onboarding-banner",
+  type: "onboardingStepBanner" as const,
+  displayName: "Secondary Onboarding Banner",
+  exportName: "SecondaryOnboardingBanner",
+  pluginId: "plugin-onboarding-secondary",
+  pluginKey: "example.secondary-onboarding-plugin",
+  pluginDisplayName: "Secondary Onboarding Plugin",
+  pluginVersion: "1.0.0",
+};
+
 describe("OnboardingStepBannerSlot", () => {
   let host: HTMLDivElement;
   let root: Root;
@@ -210,5 +221,55 @@ describe("OnboardingStepBannerSlot", () => {
     renderSlot();
     expect(host.querySelector('[data-testid="plugin-onboarding-banner-mobile-handoff-banner"]')).toBeNull();
     expect(host.querySelector('[data-testid="legacy-mobile-desktop-nudge"]')).not.toBeNull();
+  });
+
+  it("suppresses the legacy fallback when one of two registered banner slots fails and the second renders cleanly", () => {
+    mockFailingSlotIds.add(PLUGIN_SLOT.id);
+    mockUsePluginSlots.mockReturnValue({
+      slots: [PLUGIN_SLOT, SECOND_PLUGIN_SLOT],
+      isLoading: false,
+      hasDiscoveryFailure: false,
+      errorMessage: null,
+    });
+
+    renderSlot();
+
+    expect(host.querySelector('[data-testid="plugin-onboarding-banner-mobile-handoff-banner"]')).toBeNull();
+    expect(host.querySelector('[data-testid="plugin-onboarding-banner-secondary-onboarding-banner"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="legacy-mobile-desktop-nudge"]')).toBeNull();
+  });
+
+  it("renders the legacy fallback only when every registered banner slot fails and resets when activeSlots changes", () => {
+    mockFailingSlotIds.add(PLUGIN_SLOT.id);
+    mockFailingSlotIds.add(SECOND_PLUGIN_SLOT.id);
+    mockUsePluginSlots.mockReturnValue({
+      slots: [PLUGIN_SLOT, SECOND_PLUGIN_SLOT],
+      isLoading: false,
+      hasDiscoveryFailure: false,
+      errorMessage: null,
+    });
+
+    renderSlot();
+
+    expect(host.querySelector('[data-testid="plugin-onboarding-banner-mobile-handoff-banner"]')).toBeNull();
+    expect(host.querySelector('[data-testid="plugin-onboarding-banner-secondary-onboarding-banner"]')).toBeNull();
+    expect(host.querySelector('[data-testid="legacy-mobile-desktop-nudge"]')).not.toBeNull();
+
+    // When activeSlots updates to include a working slot, failed slot state resets and fallback is suppressed.
+    mockFailingSlotIds.delete(SECOND_PLUGIN_SLOT.id);
+    mockUsePluginSlots.mockReturnValue({
+      slots: [
+        PLUGIN_SLOT,
+        { ...SECOND_PLUGIN_SLOT, pluginVersion: "1.0.1" },
+      ],
+      isLoading: false,
+      hasDiscoveryFailure: false,
+      errorMessage: null,
+    });
+
+    renderSlot();
+
+    expect(host.querySelector('[data-testid="plugin-onboarding-banner-secondary-onboarding-banner"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="legacy-mobile-desktop-nudge"]')).toBeNull();
   });
 });

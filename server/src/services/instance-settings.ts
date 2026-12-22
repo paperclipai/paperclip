@@ -698,20 +698,43 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         }
       }
       const current = await getOrCreateRow();
-      // Guarded Cloud flags stay absent from the row unless chosen, so the
-      // read-time catalog default keeps applying (see stripCloudCatalogDefaultEchoes).
-      const nextExperimental = hasVisibleExperimentalOverrides
-        ? applyExperimentalSettingsPatch(toExperimentalView(current.experimental), patch, options)
+      const effectivePatch: PatchInstanceExperimentalSettings = { ...patch };
+      if (enforcedManagedConfig) {
+        for (const [key, managedValue] of Object.entries(enforcedManagedConfig.features) as Array<
+          [ManagedExperimentalFeatureKey, boolean]
+        >) {
+          if (
+            Object.prototype.hasOwnProperty.call(effectivePatch, key)
+            && effectivePatch[key] === managedValue
+          ) {
+            delete effectivePatch[key];
+          }
+        }
+      }
+      // Build from the raw stored record so enforced managed overlays never
+      // overwrite unrelated saved choices. Guarded Cloud flags stay absent from
+      // the row unless chosen, so the read-time catalog default keeps applying
+      // (see stripCloudCatalogDefaultEchoes).
+      const patchedExperimental = applyExperimentalSettingsPatch(
+        current.experimental,
+        effectivePatch,
+        options,
+      );
+      const nextExperimental: Partial<InstanceExperimentalSettings> = hasVisibleExperimentalOverrides
+        ? { ...patchedExperimental }
         : stripCloudCatalogDefaultEchoes(
           current.experimental,
-          patch,
-          applyExperimentalSettingsPatch(current.experimental, patch, options),
+          effectivePatch,
+          patchedExperimental,
           managedConfig,
         );
       if (hasVisibleExperimentalOverrides) {
-        const stored = current.experimental as Record<string, unknown> | null;
+        const stored =
+          current.experimental && typeof current.experimental === "object" && !Array.isArray(current.experimental)
+            ? (current.experimental as Record<string, unknown>)
+            : null;
         for (const key of Object.keys(INSTANCE_FEATURE_CATALOG) as ManagedExperimentalFeatureKey[]) {
-          if (typeof stored?.[key] !== "boolean" && !Object.prototype.hasOwnProperty.call(patch, key)) {
+          if (typeof stored?.[key] !== "boolean" && !Object.prototype.hasOwnProperty.call(effectivePatch, key)) {
             delete nextExperimental[key];
           }
         }
