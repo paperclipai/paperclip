@@ -16,6 +16,7 @@ import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { issueService } from "./issues.js";
+import { assertSelectedWorkspaceTrust } from "./task-repository-acquisition.js";
 import { forbidden, HttpError, notFound } from "../errors.js";
 import { isGitHubHttpsRemoteUrl, resolveManagedGitHubCredential } from "./git-credentials.js";
 import type { PluginHostCallRefusalReason } from "@paperclipai/plugin-sdk";
@@ -94,6 +95,8 @@ export function projectGitAuthorizationService(db: Db) {
       scope: { projectId: row.id },
     }).catch(() => null);
     if (decision?.allowed !== true) throw forbidden("Project is not authorized for this run");
+    // The source project's trust policy can change after admission; recheck it as referenced-repository attach does.
+    await assertSelectedWorkspaceTrust(db, { companyId: input.companyId, actor, issueId, sourceProjectId: row.id });
     if (!(await projectRepositoryIsPrivate(db, input.companyId, workspace))) return null;
     const result = await resolveGitHubWorkspacePrepareCredentials(db, {
       companyId: input.companyId, runId: task.runId, agentId: task.agentId, remoteUrl: workspace.repoUrl,
