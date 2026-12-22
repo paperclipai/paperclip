@@ -88,7 +88,7 @@ export interface McpBrokerClient {
   readonly processToken: symbol | null;
   readonly identity: McpBrokerIdentity;
   isAuthorityCurrent(): boolean;
-  getCurrentIdentity(): Promise<McpBrokerIdentity | null>;
+  getCurrentIdentity(companyId?: string | null): Promise<McpBrokerIdentity | null>;
   syncMcpClientMirror(values: { subject: string; companyId: string; serialized: string }): Promise<unknown>;
   syncMcpRevocationIndex(values: { subject: string; companyId: string; serialized: string }): Promise<unknown>;
   verifyMcpSubscriptionAuthority(values: { subject: string; companyId: string; serialized: string }): Promise<unknown>;
@@ -141,8 +141,10 @@ const ALLOWED_MCP_BROKER_REJECTION_REASONS = new Set([
 ]);
 
 const UNKNOWN_BROKER_REASON = "UNKNOWN_BROKER_ERROR";
+const INSTANCE_IDENTITY_SCOPE = "__instance__";
 
 type CachedIdentityEntry = {
+  pluginId: string;
   processToken: symbol | null;
   identity: McpBrokerIdentity | null;
   configured: boolean;
@@ -152,16 +154,36 @@ type CachedIdentityEntry = {
 };
 
 type InFlightIdentityProbe = {
+  pluginId: string;
   processToken: symbol | null;
   promise: Promise<McpBrokerIdentityResolution>;
 };
 
 const identityCache = new WeakMap<PluginWorkerManager, Map<string, CachedIdentityEntry>>();
 const inFlightIdentityProbes = new WeakMap<PluginWorkerManager, Map<string, InFlightIdentityProbe>>();
+const managerCacheEpochs = new WeakMap<PluginWorkerManager, number>();
 const latestVerifiedIdentity = new WeakMap<
   PluginWorkerManager,
   { pluginId: string; processToken: symbol | null; identity: McpBrokerIdentity }
 >();
+
+function normalizeIdentityCompanyId(companyId?: string | null): string | null {
+  const trimmed = companyId?.trim();
+  return trimmed ? trimmed : null;
+}
+
+function identityScopeCacheKey(pluginId: string, companyId?: string | null): string {
+  const normalized = normalizeIdentityCompanyId(companyId);
+  return normalized ? `${pluginId}:company:${normalized}` : `${pluginId}:${INSTANCE_IDENTITY_SCOPE}`;
+}
+
+function getManagerCacheEpoch(workerManager: PluginWorkerManager): number {
+  return managerCacheEpochs.get(workerManager) ?? 0;
+}
+
+function bumpManagerCacheEpoch(workerManager: PluginWorkerManager): void {
+  managerCacheEpochs.set(workerManager, getManagerCacheEpoch(workerManager) + 1);
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -213,18 +235,100 @@ export function invalidateMcpBrokerIdentityCache(
   workerManager: PluginWorkerManager,
   pluginId?: string,
 ): void {
+  bumpManagerCacheEpoch(workerManager);
   if (!pluginId) {
     identityCache.delete(workerManager);
     inFlightIdentityProbes.delete(workerManager);
     latestVerifiedIdentity.delete(workerManager);
     return;
   }
-  identityCache.get(workerManager)?.delete(pluginId);
-  inFlightIdentityProbes.get(workerManager)?.delete(pluginId);
+  const cached = identityCache.get(workerManager);
+  if (cached) {
+    for (const [key, entry] of cached) {
+      if (entry.pluginId === pluginId) cached.delete(key);
+    }
+  }
+  const inFlight = inFlightIdentityProbes.get(workerManager);
+  if (inFlight) {
+    for (const [key, entry] of inFlight) {
+      if (entry.pluginId === pluginId) inFlight.delete(key);
+    }
+  }
   const latest = latestVerifiedIdentity.get(workerManager);
   if (latest?.pluginId === pluginId) {
     latestVerifiedIdentity.delete(workerManager);
   }
+}
+
+export function isMcpBrokerWorker(
+  workerManager: PluginWorkerManager,
+  pluginId: string,
+  method?: McpBrokerMethodName,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const worker = workerManager.getWorker?.(pluginId) as
+    | { supportedMethods?: readonly string[]; manifest?: PaperclipPluginManifestV1 }
+    | undefined;
+  if (!worker) return false;
+  if (worker.manifest) {
+    if (!worker.manifest.capabilities?.includes("mcp.broker.provide")) return false;
+    if (worker.manifest.id && !isOperatorTrustedMcpBrokerPlugin(worker.manifest.id, env)) return false;
+  }
+  if (!Array.isArray(worker.supportedMethods)) return true;
+  if (method) return worker.supportedMethods.includes(method);
+  return (
+    worker.supportedMethods.includes("getMcpBrokerIdentity")
+    || worker.supportedMethods.includes("syncMcpClientMirror")
+    || worker.supportedMethods.includes("syncMcpRevocationIndex")
+    || worker.supportedMethods.includes("verifyMcpSubscriptionAuthority")
+  );
+}
+
+/**
+ * Subscribe to operator-trusted MCP broker plugin readiness and config updates.
+ * Invalidates cached broker identities before invoking `onReady` so woken sync
+ * workers immediately observe the newly ready or reconfigured broker worker.
+ */
+export function subscribeMcpBrokerReadiness(
+  db: Db,
+  onReady: () => void,
+  options: {
+    workerManager?: PluginWorkerManager | null;
+    method?: McpBrokerMethodName;
+    env?: NodeJS.ProcessEnv;
+  } = {},
+): () => void {
+  const workerManager = options.workerManager !== undefined
+    ? options.workerManager
+    : getRegisteredPluginWorkerManager(db);
+  if (!workerManager) return () => {};
+  const unsubscribes: Array<() => void> = [];
+  if (typeof workerManager.onWorkerReady === "function") {
+    unsubscribes.push(
+      workerManager.onWorkerReady((pluginId) => {
+        if (!isMcpBrokerWorker(workerManager, pluginId, options.method, options.env)) return;
+        invalidateMcpBrokerIdentityCache(workerManager, pluginId);
+        onReady();
+      }),
+    );
+  }
+  if (typeof workerManager.onConfigApplied === "function") {
+    unsubscribes.push(
+      workerManager.onConfigApplied(() => {
+        invalidateMcpBrokerIdentityCache(workerManager);
+        if (typeof workerManager.listRunningWorkers === "function") {
+          const hasBrokerWorker = workerManager
+            .listRunningWorkers()
+            .some((worker) => isMcpBrokerWorker(workerManager, worker.pluginId, options.method, options.env));
+          if (!hasBrokerWorker) return;
+        }
+        onReady();
+      }),
+    );
+  }
+  return () => {
+    for (const stop of unsubscribes.splice(0)) stop();
+  };
 }
 
 export function isOperatorTrustedMcpBrokerPlugin(
@@ -529,7 +633,9 @@ async function probePluginMcpBrokerIdentity(
   }
   const now = options.now ?? (() => new Date());
   const nowMs = now().getTime();
-  const cacheKey = plugin.pluginId;
+  const normalizedCompanyId = normalizeIdentityCompanyId(options.companyId);
+  const cacheKey = identityScopeCacheKey(plugin.pluginId, normalizedCompanyId);
+  const startEpoch = getManagerCacheEpoch(plugin.workerManager);
 
   if (!options.bypassCache) {
     const cached = identityCache.get(plugin.workerManager)?.get(cacheKey);
@@ -561,7 +667,7 @@ async function probePluginMcpBrokerIdentity(
       const raw = await callMcpBrokerWithTimeout(
         plugin,
         "getMcpBrokerIdentity",
-        options.companyId ? { companyId: options.companyId } : {},
+        normalizedCompanyId ? { companyId: normalizedCompanyId } : {},
         probeTimeoutMs,
         "mcp-identity",
       );
@@ -584,9 +690,13 @@ async function probePluginMcpBrokerIdentity(
     const finishedMs = Math.max(nowMs, now().getTime());
     const expiresAt = finishedMs + (identity || !transientFailure ? IDENTITY_CACHE_TTL_MS : IDENTITY_FAILURE_TTL_MS);
     const currentToken = plugin.workerManager.getWorker?.(plugin.pluginId)?.processToken ?? null;
-    const stillCurrent = currentToken === plugin.processToken && plugin.workerManager.isRunning(plugin.pluginId);
+    const stillCurrent =
+      currentToken === plugin.processToken
+      && plugin.workerManager.isRunning(plugin.pluginId)
+      && getManagerCacheEpoch(plugin.workerManager) === startEpoch;
     if (stillCurrent) {
       getCacheMap(identityCache, plugin.workerManager).set(cacheKey, {
+        pluginId: plugin.pluginId,
         processToken: plugin.processToken,
         identity,
         configured,
@@ -594,16 +704,18 @@ async function probePluginMcpBrokerIdentity(
         error,
         expiresAt,
       });
-      if (identity) {
-        latestVerifiedIdentity.set(plugin.workerManager, {
-          pluginId: plugin.pluginId,
-          processToken: plugin.processToken,
-          identity,
-        });
-      } else if (!transientFailure) {
-        const latest = latestVerifiedIdentity.get(plugin.workerManager);
-        if (latest?.pluginId === plugin.pluginId) {
-          latestVerifiedIdentity.delete(plugin.workerManager);
+      if (normalizedCompanyId === null) {
+        if (identity) {
+          latestVerifiedIdentity.set(plugin.workerManager, {
+            pluginId: plugin.pluginId,
+            processToken: plugin.processToken,
+            identity,
+          });
+        } else if (!transientFailure) {
+          const latest = latestVerifiedIdentity.get(plugin.workerManager);
+          if (latest?.pluginId === plugin.pluginId) {
+            latestVerifiedIdentity.delete(plugin.workerManager);
+          }
         }
       }
     }
@@ -621,7 +733,7 @@ async function probePluginMcpBrokerIdentity(
   });
 
   if (!options.bypassCache) {
-    inFlightMap.set(cacheKey, { processToken: plugin.processToken, promise: probePromise });
+    inFlightMap.set(cacheKey, { pluginId: plugin.pluginId, processToken: plugin.processToken, promise: probePromise });
   }
   return probePromise;
 }
@@ -636,9 +748,11 @@ function assertNonEmptyString(value: unknown, label: string): string {
 export function createMcpBrokerClientFromPlugin(
   plugin: AuthorizedMcpBrokerPlugin,
   identity: McpBrokerIdentity,
-  options: { timeoutMs?: number; now?: () => Date } = {},
+  options: { companyId?: string | null; timeoutMs?: number; now?: () => Date } = {},
 ): McpBrokerClient {
   const timeoutMs = clampTimeoutMs(options.timeoutMs);
+  const boundCompanyId = normalizeIdentityCompanyId(options.companyId);
+  const boundCacheKey = identityScopeCacheKey(plugin.pluginId, boundCompanyId);
 
   return {
     pluginId: plugin.pluginId,
@@ -649,17 +763,21 @@ export function createMcpBrokerClientFromPlugin(
       if (!plugin.workerManager.isRunning(plugin.pluginId)) return false;
       const currentToken = plugin.workerManager.getWorker?.(plugin.pluginId)?.processToken ?? null;
       if (currentToken !== plugin.processToken) return false;
-      const cached = identityCache.get(plugin.workerManager)?.get(plugin.pluginId);
+      const cached = identityCache.get(plugin.workerManager)?.get(boundCacheKey);
       if (cached && cached.processToken === plugin.processToken && !cached.transientFailure) {
         return sameMcpBrokerIdentity(identity, cached.identity);
       }
       return true;
     },
-    async getCurrentIdentity(): Promise<McpBrokerIdentity | null> {
+    async getCurrentIdentity(companyId?: string | null): Promise<McpBrokerIdentity | null> {
       if (!plugin.workerManager.isRunning(plugin.pluginId)) return null;
       const currentToken = plugin.workerManager.getWorker?.(plugin.pluginId)?.processToken ?? null;
       if (currentToken !== plugin.processToken) return null;
+      const effectiveCompanyId = companyId !== undefined
+        ? normalizeIdentityCompanyId(companyId)
+        : boundCompanyId;
       const resolution = await probePluginMcpBrokerIdentity(plugin, {
+        companyId: effectiveCompanyId,
         timeoutMs,
         now: options.now,
         bypassCache: true,
@@ -774,6 +892,7 @@ export async function resolveMcpBrokerClient(
   }
   return {
     client: createMcpBrokerClientFromPlugin(plugin, identityResolution.identity, {
+      companyId: options.companyId,
       timeoutMs: options.timeoutMs,
       now: options.now,
     }),

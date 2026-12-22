@@ -17,8 +17,10 @@ import {
   getCachedMcpBrokerIdentity,
   resolveMcpBrokerClient,
   sameMcpBrokerIdentity,
+  subscribeMcpBrokerReadiness,
   type McpBrokerClient,
 } from "../mcp-broker-plugin.js";
+import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -73,13 +75,13 @@ function nextClientMirrorRetryAt(consecutiveFailures: number, error: unknown, no
 }
 
 export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>,"register">,
-  originSource: LiveOrigin<string | undefined>, input: {authorizationOrigin?:string;instanceId?:string;publish?:(request:McpClientMirrorRequest)=>Promise<unknown>} = {}) {
+  originSource: LiveOrigin<string | undefined>, input: {authorizationOrigin?:string;instanceId?:string;publish?:(request:McpClientMirrorRequest)=>Promise<unknown>;workerManager?:PluginWorkerManager|null} = {}) {
   const startupConfig = cloudStackAuthConfigFromEnv();
   const startupStackClient = startupConfig ? createCloudStackJwsClient({ config: startupConfig }) : undefined;
-  let activeInstanceId: string | undefined = input.instanceId ?? getCachedMcpBrokerIdentity(db)?.instanceId ?? startupConfig?.instanceId;
+  let activeInstanceId: string | undefined = input.instanceId ?? getCachedMcpBrokerIdentity(db, { workerManager: input.workerManager })?.instanceId ?? startupConfig?.instanceId;
   const getInstanceId = () => {
     if (input.instanceId) return input.instanceId;
-    const cachedPlugin = getCachedMcpBrokerIdentity(db);
+    const cachedPlugin = getCachedMcpBrokerIdentity(db, { workerManager: input.workerManager });
     if (cachedPlugin) return cachedPlugin.instanceId;
     if (activeInstanceId) return activeInstanceId;
     try {
@@ -88,22 +90,24 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
       return startupConfig?.instanceId;
     }
   };
-  let pending = true,refreshPublished=true,fullRecovery=false,reserveFullRevision=false;
+  let pending = true,deferredUntilBrokerReady=false,refreshPublished=true,fullRecovery=false,reserveFullRevision=false;
   let consecutiveFailures=0,retryAt:number|null=null;
   let boundStackId=getCloudRuntimeIdentity()?.stackId;
   let unsubscribeIdentityChange: (() => void) | undefined;
+  let unsubscribeBrokerReady: (() => void) | undefined;
   const nextRunAt=()=>retryAt!==null?retryAt:pending?Date.now()+BASE_RETRY_MS:null;
   const registered=coordinator.register(DELIVERY_QUEUES.mcpClientMirror, {
     retryMs:BASE_RETRY_MS,pausePassiveMaintenance:true,onSettled:()=>{pending=true;},
-    onStop:()=>{unsubscribeIdentityChange?.();unsubscribeIdentityChange=undefined;},
+    onStop:()=>{unsubscribeIdentityChange?.();unsubscribeIdentityChange=undefined;unsubscribeBrokerReady?.();unsubscribeBrokerReady=undefined;},
     async run(signal) {
       const origin = resolveLiveOrigin(originSource);
       const managedIdentity=getCloudRuntimeIdentity();
       if(!managedIdentity||!origin){
-        pending=false;consecutiveFailures=0;retryAt=null;return;
+        pending=false;deferredUntilBrokerReady=false;consecutiveFailures=0;retryAt=null;return;
       }
       if(retryAt!==null&&Date.now()<retryAt)return;
       retryAt=null;
+      const hadPendingWork = pending || deferredUntilBrokerReady;
       pending=false;
       let enabled=false,publicationAttempted=false,beginAccepted=false;
       try {
@@ -112,7 +116,10 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
         let instanceId: string | undefined = input.instanceId;
         let publish: ((request: McpClientMirrorRequest) => Promise<unknown>) | undefined = input.publish;
         if (!publish) {
-          const pluginResolution = await resolveMcpBrokerClient(db, { method: "syncMcpClientMirror" });
+          const pluginResolution = await resolveMcpBrokerClient(db, {
+            method: "syncMcpClientMirror",
+            workerManager: input.workerManager,
+          });
           if (pluginResolution.client) {
             runPluginClient = pluginResolution.client;
             runConfig = null;
@@ -149,8 +156,10 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
           instanceId = input.instanceId ?? startupConfig?.instanceId;
         }
         if (!instanceId || !publish) {
+          if (hadPendingWork && !pending) deferredUntilBrokerReady = true;
           consecutiveFailures=0;retryAt=null;return;
         }
+        deferredUntilBrokerReady = false;
         activeInstanceId = instanceId;
         enabled=true;
         const feature = await instanceSettingsService(db).getExperimentalReadOnly();
@@ -302,11 +311,24 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
   if (registered) {
     unsubscribeIdentityChange = onCloudRuntimeIdentityChange(() => {
       pending = true;
+      deferredUntilBrokerReady = false;
       refreshPublished = true;
       retryAt = null;
       registered.wake();
     });
+    if (!input.publish) {
+      unsubscribeBrokerReady = subscribeMcpBrokerReadiness(
+        db,
+        () => {
+          pending = true;
+          deferredUntilBrokerReady = false;
+          retryAt = null;
+          registered.wake();
+        },
+        { workerManager: input.workerManager, method: "syncMcpClientMirror" },
+      );
+    }
   }
-  const worker=registered?{...registered,wake(){retryAt=null;registered.wake();}}:registered;
+  const worker=registered?{...registered,wake(){if(deferredUntilBrokerReady){pending=true;deferredUntilBrokerReady=false;}retryAt=null;registered.wake();}}:registered;
   return {worker,get instanceId(){return getInstanceId();},getInstanceId};
 }

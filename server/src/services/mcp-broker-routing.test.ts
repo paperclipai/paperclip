@@ -470,11 +470,19 @@ describe("mcp-broker-plugin caller routing and fallback", () => {
 
     let credGen = "gen-1";
     let rotateDuringVerify = false;
+    const identityProbeParams: unknown[] = [];
     const { manager, call } = createMockWorkerManager({
       runningIds: ["plugin-managed"],
       processTokens: { "plugin-managed": Symbol("dot-proc") },
-      callImpl: async (_id, method) => {
+      callImpl: async (_id, method, params) => {
         if (method === "getMcpBrokerIdentity") {
+          identityProbeParams.push(params);
+          const companyId = (params as { companyId?: string } | undefined)?.companyId;
+          // Return a distinct instance-wide answer to prove authorizeDotCloudEvent
+          // compares company-scoped before/after identities instead of mixing scopes.
+          if (companyId !== COMPANY_ID) {
+            return { configured: true, instanceId: "inst-global-different", environment: "test", credentialGeneration: "gen-global" };
+          }
           return { configured: true, instanceId: "inst-plugin-dot", environment: "test", credentialGeneration: credGen };
         }
         if (method === "verifyMcpSubscriptionAuthority") {
@@ -502,6 +510,7 @@ describe("mcp-broker-plugin caller routing and fallback", () => {
     try {
       await authorizeDotCloudEvent(oauth, principal, proof, vi.fn(), Date.now, { db });
       expect(oauth.authorizeGrant).toHaveBeenCalledTimes(1);
+      expect(identityProbeParams).toEqual([{ companyId: COMPANY_ID }, { companyId: COMPANY_ID }]);
       expect(call).toHaveBeenCalledWith(
         "plugin-managed",
         "verifyMcpSubscriptionAuthority",

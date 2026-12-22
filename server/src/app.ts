@@ -1480,7 +1480,7 @@ export async function createApp(
   agentLifecycle.setWake(agentLifecycleDelivery.wake);
   const clientMirror = startMcpClientMirrorSync(db, deliveryWork, () => mcpConfig?.origin, { authorizationOrigin: mcpConfig?.authorizationOrigin });
   const unregisterMcpOwners = registerIdleMcpOwners(db, { config: mcpConfig, personal: publicMcpEvents, dot: dotMcpEvents, clientMirrorInstanceId: () => clientMirror.getInstanceId() });
-  startMcpRevocationIndexSync(db, deliveryWork);
+  const revocationIndex = startMcpRevocationIndexSync(db, deliveryWork);
   startMcpIngressHandoffExpiry(db, deliveryWork);
   const computerUploadCleanupWorker = deliveryWork.register(
     DELIVERY_QUEUES.computerUploadCleanup,
@@ -1639,7 +1639,7 @@ export async function createApp(
   // environments bootstrap checks plugin entries against them.
   app.locals.managedBundledPluginKeys = managedBundledPluginKeys;
   app.locals.managedUninstalledPluginKeys = managedUninstall.pluginKeys;
-  void bundledPluginsStartup.then(() => { lifecyclePluginsReady = true; resourceLifecycleDelivery.wake(); agentLifecycleDelivery.wake(); }).catch(() => logger.warn("Agent lifecycle recovery failed; retrying."));
+  void bundledPluginsStartup.then(() => { lifecyclePluginsReady = true; resourceLifecycleDelivery.wake(); agentLifecycleDelivery.wake(); clientMirror.worker?.wake(); revocationIndex?.wake(); }).catch(() => logger.warn("Agent lifecycle recovery failed; retrying."));
   // Carry over legacy plugin tool access once plugin workers have started,
   // since a plugin connection is healthy only while its worker runs.
   void bundledPluginsStartup.then(() => completeLegacyPluginToolAccess(db))

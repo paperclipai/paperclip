@@ -46,7 +46,7 @@ export async function authorizeDotCloudEvent(oauth: Pick<PublicMcpOAuth, "config
         serialized,
       }));
       const current = getCloudRuntimeIdentity();
-      const afterIdentity = await broker.getCurrentIdentity();
+      const afterIdentity = await broker.getCurrentIdentity(principal.grant.companyId);
       if (!current || !sameMcpBrokerIdentity(beforeIdentity, afterIdentity) || current.stackId !== identity.stackId
         || current.claimId !== identity.claimId || current.canonicalOrigin !== identity.canonicalOrigin
         || value.stackId !== identity.stackId || value.instanceId !== beforeIdentity.instanceId

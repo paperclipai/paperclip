@@ -9,8 +9,10 @@ import {
 import {
   resolveMcpBrokerClient,
   sameMcpBrokerIdentity,
+  subscribeMcpBrokerReadiness,
   type McpBrokerClient,
 } from "../mcp-broker-plugin.js";
+import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -64,30 +66,40 @@ function nextRevocationIndexRetryAt(consecutiveFailures: number, error: unknown,
 }
 
 export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>, "register">,
-  input: { client?: { publish: (request: McpRevocationIndexRequest) => Promise<unknown> }; key?: string } = {}) {
+  input: { client?: { publish: (request: McpRevocationIndexRequest) => Promise<unknown> }; key?: string; workerManager?: PluginWorkerManager | null } = {}) {
   const startupConfig = cloudStackAuthConfigFromEnv();
   const startupStackClient = startupConfig ? createCloudStackJwsClient({ config: startupConfig }) : undefined;
   const requested = new Set<string>(["*"]);
+  const deferred = new Set<string>();
   let consecutiveFailures = 0;
   let retryAt: number | null = null;
+  let unsubscribeBrokerReady: (() => void) | undefined;
   const nextRunAt = () => retryAt !== null ? retryAt : requested.size ? Date.now() + BASE_RETRY_MS : null;
   const registered = coordinator.register(DELIVERY_QUEUES.mcpRevocationIndex, {
     retryMs: BASE_RETRY_MS, pausePassiveMaintenance: true,
     onSettled: hints => { for (const hint of hints ?? ["*"]) requested.add(hint); },
+    onStop: () => { unsubscribeBrokerReady?.(); unsubscribeBrokerReady = undefined; },
     async run(signal) {
       const managed = getCloudRuntimeIdentity();
-      if (!managed) { requested.clear(); consecutiveFailures = 0; retryAt = null; return; }
+      if (!managed) { requested.clear(); deferred.clear(); consecutiveFailures = 0; retryAt = null; return; }
       if (retryAt !== null && Date.now() < retryAt) return;
       retryAt = null;
       const resources = [managed.canonicalOrigin + "/mcp/paperclip", managed.canonicalOrigin + "/mcp/runner"];
       const hints = [...requested]; requested.clear();
+      for (const hint of deferred) {
+        if (!hints.includes(hint)) hints.push(hint);
+      }
+      deferred.clear();
       try {
         let runPluginClient: McpBrokerClient | null = null;
         let runConfig = startupConfig;
         let runInstanceId: string | undefined = startupConfig?.instanceId;
         let runClient: { publish: (request: McpRevocationIndexRequest) => Promise<unknown> } | undefined = input.client;
         if (!runClient) {
-          const pluginResolution = await resolveMcpBrokerClient(db, { method: "syncMcpRevocationIndex" });
+          const pluginResolution = await resolveMcpBrokerClient(db, {
+            method: "syncMcpRevocationIndex",
+            workerManager: input.workerManager,
+          });
           if (pluginResolution.client) {
             runPluginClient = pluginResolution.client;
             runConfig = null;
@@ -130,7 +142,13 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
             }
           }
         }
-        if (!runClient) { requested.clear(); consecutiveFailures = 0; retryAt = null; return; }
+        if (!runClient) {
+          for (const hint of hints) deferred.add(hint);
+          if (deferred.size === 0) deferred.add("*");
+          consecutiveFailures = 0;
+          retryAt = null;
+          return;
+        }
         const assertCurrentAuthority = () => {
           const current = getCloudRuntimeIdentity();
           if (!current || current.stackId !== managed.stackId || current.canonicalOrigin !== managed.canonicalOrigin) {
@@ -209,9 +227,24 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
     nextRunAt,
     retryAtOnError: () => retryAt,
   });
+  if (registered && !input.client) {
+    unsubscribeBrokerReady = subscribeMcpBrokerReadiness(
+      db,
+      () => {
+        for (const hint of deferred) requested.add(hint);
+        deferred.clear();
+        if (requested.size === 0) requested.add("*");
+        retryAt = null;
+        registered.wake();
+      },
+      { workerManager: input.workerManager, method: "syncMcpRevocationIndex" },
+    );
+  }
   return registered ? {
     ...registered,
     wake() {
+      for (const hint of deferred) requested.add(hint);
+      deferred.clear();
       retryAt = null;
       registered.wake();
     },

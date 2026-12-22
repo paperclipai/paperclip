@@ -354,4 +354,144 @@ describe("mcp-broker-plugin security, trust, caching, and error normalization", 
       }),
     ).rejects.toMatchObject({ code: "CONNECTOR_UNAVAILABLE" });
   });
+
+  it("isolates company-scoped and instance-wide identity caches, in-flight probes, client checks, and invalidation", async () => {
+    const COMPANY_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const COMPANY_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const token = Symbol("proc-scoped");
+    const db = createMockDb([
+      {
+        id: "plugin-managed",
+        pluginKey: MANAGED_PLUGIN_KEY,
+        manifestJson: { capabilities: ["mcp.broker.provide"] },
+      },
+    ]);
+
+    const gates = new Map<string, { promise: Promise<void>; resolve: () => void }>();
+    const newGate = (scope: string) => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((res) => {
+        resolve = res;
+      });
+      gates.set(scope, { promise, resolve });
+      return { promise, resolve };
+    };
+    let companyBGen = "gen-b-1";
+    const scopeCalls: string[] = [];
+
+    const { manager, call } = createMockWorkerManager({
+      runningIds: ["plugin-managed"],
+      processTokens: { "plugin-managed": token },
+      callImpl: async (_id, method, params) => {
+        if (method !== "getMcpBrokerIdentity") return null;
+        const companyId = (params as { companyId?: string } | undefined)?.companyId;
+        const scope = companyId ?? "__instance__";
+        scopeCalls.push(scope);
+        const gate = gates.get(scope);
+        if (gate) await gate.promise;
+        if (companyId === COMPANY_A) {
+          return { configured: false };
+        }
+        if (companyId === COMPANY_B) {
+          return {
+            configured: true,
+            instanceId: "inst-b",
+            environment: "production",
+            credentialGeneration: companyBGen,
+          };
+        }
+        return {
+          configured: true,
+          instanceId: "inst-global",
+          environment: "production",
+          credentialGeneration: "gen-global-1",
+        };
+      },
+    });
+    const env = managedEnv();
+
+    // Concurrent in-flight probes across distinct scopes must NOT coalesce with each other,
+    // while duplicate concurrent probes for the same scope DO coalesce.
+    const gateA = newGate(COMPANY_A);
+    const gateB = newGate(COMPANY_B);
+    const gateGlobal = newGate("__instance__");
+
+    const pA1 = resolveMcpBrokerIdentity(db, { workerManager: manager, env, companyId: COMPANY_A });
+    const pA2 = resolveMcpBrokerIdentity(db, { workerManager: manager, env, companyId: COMPANY_A });
+    const pB = resolveMcpBrokerIdentity(db, { workerManager: manager, env, companyId: COMPANY_B });
+    const pGlobal = resolveMcpBrokerIdentity(db, { workerManager: manager, env });
+
+    gateA.resolve();
+    gateB.resolve();
+    gateGlobal.resolve();
+
+    const [resA1, resA2, resB, resGlobal] = await Promise.all([pA1, pA2, pB, pGlobal]);
+    expect(scopeCalls).toEqual([COMPANY_A, COMPANY_B, "__instance__"]);
+    expect(resA1.configured).toBe(false);
+    expect(resA1.identity).toBeNull();
+    expect(resA2.configured).toBe(false);
+    expect(resB.configured).toBe(true);
+    expect(resB.identity?.instanceId).toBe("inst-b");
+    expect(resGlobal.configured).toBe(true);
+    expect(resGlobal.identity?.instanceId).toBe("inst-global");
+
+    // Instance-wide cached identity must retain "inst-global" and never be overwritten or cleared by company scopes.
+    expect(getCachedMcpBrokerIdentity(db, { workerManager: manager })?.instanceId).toBe("inst-global");
+
+    // Subsequent cached lookups return each scope's own answer without extra RPCs.
+    gates.clear();
+    const callsBeforeCachedReads = call.mock.calls.length;
+    expect((await resolveMcpBrokerIdentity(db, { workerManager: manager, env, companyId: COMPANY_A })).configured).toBe(false);
+    expect((await resolveMcpBrokerIdentity(db, { workerManager: manager, env, companyId: COMPANY_B })).identity?.instanceId).toBe("inst-b");
+    expect((await resolveMcpBrokerIdentity(db, { workerManager: manager, env })).identity?.instanceId).toBe("inst-global");
+    expect(call.mock.calls.length).toBe(callsBeforeCachedReads);
+
+    // Re-probing Company A (configured: false) must not clear instance-wide cached identity.
+    await resolveMcpBrokerIdentity(db, { workerManager: manager, env, companyId: COMPANY_A, bypassCache: true });
+    expect(getCachedMcpBrokerIdentity(db, { workerManager: manager })?.instanceId).toBe("inst-global");
+
+    // Company-scoped client uses its bound companyId for both isAuthorityCurrent() and getCurrentIdentity().
+    const { client: clientB } = await resolveMcpBrokerClient(db, { workerManager: manager, env, companyId: COMPANY_B });
+    expect(clientB).not.toBeNull();
+    expect(clientB!.isAuthorityCurrent()).toBe(true);
+    const liveB = await clientB!.getCurrentIdentity();
+    expect(liveB?.instanceId).toBe("inst-b");
+    expect(liveB?.credentialGeneration).toBe("gen-b-1");
+
+    // Explicit companyId override on getCurrentIdentity queries the requested scope without mixing caches.
+    const liveGlobalFromB = await clientB!.getCurrentIdentity(null);
+    expect(liveGlobalFromB?.instanceId).toBe("inst-global");
+    expect(clientB!.isAuthorityCurrent()).toBe(true);
+
+    // Company B credential rotation invalidates clientB authority without affecting instance-wide cache.
+    companyBGen = "gen-b-2";
+    const rotatedB = await clientB!.getCurrentIdentity(COMPANY_B);
+    expect(rotatedB?.credentialGeneration).toBe("gen-b-2");
+    expect(clientB!.isAuthorityCurrent()).toBe(false);
+    expect(getCachedMcpBrokerIdentity(db, { workerManager: manager })?.instanceId).toBe("inst-global");
+
+    // Invalidation clears all scoped cache entries and drops stale in-flight write-back.
+    let enteredStaleRpc!: () => void;
+    const staleRpcEntered = new Promise<void>((res) => {
+      enteredStaleRpc = res;
+    });
+    const staleGate = newGate(COMPANY_B);
+    invalidateMcpBrokerIdentityCache(manager, "plugin-managed");
+    expect(getCachedMcpBrokerIdentity(db, { workerManager: manager })).toBeNull();
+    call.mockImplementationOnce(async () => {
+      enteredStaleRpc();
+      await staleGate.promise;
+      return { configured: true, instanceId: "inst-b-stale", environment: "production" };
+    });
+    const staleProbe = resolveMcpBrokerIdentity(db, { workerManager: manager, env, companyId: COMPANY_B });
+    await staleRpcEntered;
+    invalidateMcpBrokerIdentityCache(manager, "plugin-managed");
+    staleGate.resolve();
+    await staleProbe;
+    gates.clear();
+    const callsAfterStale = call.mock.calls.length;
+    const freshAfterInvalidation = await resolveMcpBrokerIdentity(db, { workerManager: manager, env, companyId: COMPANY_B });
+    expect(freshAfterInvalidation.identity?.instanceId).toBe("inst-b");
+    expect(call.mock.calls.length).toBe(callsAfterStale + 1);
+  });
 });
