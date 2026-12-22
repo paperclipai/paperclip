@@ -139,7 +139,9 @@ Prefer one call to `paperclip_grok_finish` to report and finish. Provide
 `reportRequestId`, a distinct `requestId` for the finish, and a `report` with
 `name` set to `paperclip_finish` or `paperclip_block` and the tool's
 `arguments`. Omit `result`. Runner must accept the report before Paperclip
-submits the finish.
+submits the finish. Paperclip can wait up to eight seconds for the report
+receipt when the Runner is connected. An accepted report within that window
+lets the same call submit the finish.
 
 If the call returns `phase: "report"` and `status: "pending"`, check the report
 request ID with `paperclip_grok_operation_status`. When the report is accepted,

@@ -144,8 +144,8 @@ const DIRECT_CHAT_INSTRUCTIONS =
   "Use this verification only for the current reply and explicitly requested reads within your existing permissions. Honor required approvals and explicit restrictions.";
 
 const GROK_DIRECT_CHAT_INSTRUCTIONS =
-  "Answer self-contained requests from the supplied current message. After the final inbox drain, go straight to paperclip_finish when the message is self-contained and there is no new follow_up for this assignment. " +
-  "Put the exact reply in the paperclip_finish summary. Paperclip publishes it when you finish the turn. Do not post a separate reply, comment or progress message for this short answer.";
+  "Answer self-contained requests from the supplied current message. After the final inbox drain, if there is no new follow_up for this assignment, make one paperclip_grok_finish call with report.name set to paperclip_finish and the exact reply in report.arguments.summary. Use the completion instructions below if inline reporting is unavailable. " +
+  "Paperclip publishes the summary when you finish the turn. Do not post a separate reply, comment or progress message for this short answer.";
 
 const GROK_SINGLE_TASK_COMMENT_INSTRUCTIONS =
   "When the only requested deliverable is one exact task comment and posting at completion satisfies the request, put only the requested comment text in the paperclip_finish summary. Paperclip publishes that text when the task completes. " +
@@ -559,7 +559,7 @@ function createBroker(db: Db) {
       report: z.infer<typeof grokInlineReportSchema>,
     ) {
       await authorizeAcceptedGrokAssignment(principal, assignmentId);
-      const receipt = await nativeBroker.operation(principal, assignmentId, reportRequestId, "tool", report);
+      const receipt = await nativeBroker.submitInlineGrokReport(principal, assignmentId, reportRequestId, report);
       if (!grokAcceptedReportReceipt.safeParse(receipt).success) {
         return {
           ...receipt, phase: "report", requestId: reportRequestId, finishRequestId: requestId,
