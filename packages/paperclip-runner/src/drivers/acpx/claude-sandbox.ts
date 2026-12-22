@@ -71,8 +71,9 @@ function realOrSelf(path: string): string {
 function nestedBindArgs(read: readonly unknown[], write: readonly unknown[]): string[] {
   const modes = new Map<string, "--ro-bind" | "--bind">();
   for (const path of absoluteRoots(read)) modes.set(path, "--ro-bind");
-  for (const path of absoluteRoots(write)) modes.set(path, "--bind");
-  const writable = absoluteRoots(write).map((path) => [path, realOrSelf(path)] as const);
+  const writeRoots = absoluteRoots(write);
+  for (const path of writeRoots) modes.set(path, "--bind");
+  const writable = writeRoots.map((path) => [path, realOrSelf(path)] as const);
   for (const [path, flag] of [...modes]) {
     if (flag !== "--ro-bind") continue;
     const real = realOrSelf(path);
@@ -236,7 +237,6 @@ function sandboxBridgePid(pid: number): number | null {
   }
   return null;
 }
-
 
 /**
  * Bubblewrap forwards no signals. Stop signals go to the sandbox bridge, which
