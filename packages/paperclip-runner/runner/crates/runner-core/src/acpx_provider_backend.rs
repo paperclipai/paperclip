@@ -3408,16 +3408,8 @@ impl CommandExecutor for AcpxCommandExecutor {
         let Some(state) = self.state.as_ref() else {
             return Ok(false);
         };
-        if !state.descriptor.supports_host_parking()
+        if !self.host_parkable_settled_state(state)
             || self.session.is_none()
-            || state.lifecycle != "session_open"
-            || state.provider_exit_unconfirmed
-            || state.descriptor.run_id != self.context.run_id
-            || state.identity.is_none()
-            || state.active_turn_id.is_some()
-            || !state.pending_events.is_empty()
-            || !state.pending_runtime_requests.is_empty()
-            || (!state.goal_projection.is_null() && !goal_is_dormant(&state.goal_projection))
             || state.provider_turn_wait.is_some()
             || self.candidate_admission().is_some()
         {
