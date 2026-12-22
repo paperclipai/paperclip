@@ -576,10 +576,11 @@ func extractGzipTarConfined(archive []byte, destDir string) (int, int64, error) 
 			if err := mkdirAllOwnedInHome(destDir, filepath.Dir(destPath), 0o755); err != nil {
 				return 0, 0, err
 			}
-			if st, lerr := os.Lstat(destPath); lerr == nil && st.IsDir() {
-				return 0, 0, fmt.Errorf("refusing to overwrite directory %q with symlink", destPath)
+			if _, lerr := os.Lstat(destPath); lerr == nil {
+				if rmErr := os.Remove(destPath); rmErr != nil {
+					return 0, 0, fmt.Errorf("refusing to overwrite non-empty directory %q with symlink: %w", destPath, rmErr)
+				}
 			}
-			_ = os.Remove(destPath)
 			if err := os.Symlink(linkTarget, destPath); err != nil {
 				return 0, 0, err
 			}
