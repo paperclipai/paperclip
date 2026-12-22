@@ -125,7 +125,19 @@ test.describe("Announcement well (N-13)", () => {
     await createIssue(board, company.id, { title: "Draft a launch email", status: "backlog" });
     eligible.add(company.id);
 
-    const readOnboardingTask = (status: string) => page.waitForResponse(async response => {
+    const eventsPath = `/api/companies/${company.id}/events/ws`;
+    await page.addInitScript((path) => {
+      const sockets: WebSocket[] = [];
+      const browser = window as Window & { onboardingEventSockets?: WebSocket[] };
+      browser.onboardingEventSockets = sockets;
+      window.WebSocket = class extends window.WebSocket {
+        constructor(url: string | URL, protocols?: string | string[]) {
+          super(url, protocols);
+          if (new URL(this.url).pathname === path) sockets.push(this);
+        }
+      };
+    }, eventsPath);
+    const readOnboardingTask = (status: "todo" | "done") => page.waitForResponse(async response => {
       const url = new URL(response.url());
       if (!response.ok() || url.pathname !== `/api/companies/${company.id}/issues`
         || url.searchParams.get("originKind") !== "onboarding_first_task" || url.searchParams.get("view") !== "index") return false;
@@ -141,6 +153,15 @@ test.describe("Announcement well (N-13)", () => {
     await page.screenshot({ path: test.info().outputPath("onboarding-task.png") });
     const well = page.getByRole("complementary", { name: "Paperclip announcements" });
     await expect(well).toHaveCount(0);
+
+    // A status change from a different request is delivered through the
+    // company's live socket. Wait for its handshake before sending the update.
+    await page.bringToFront();
+    await page.waitForFunction(() => {
+      const browser = window as Window & { onboardingEventSockets?: WebSocket[] };
+      return document.visibilityState === "visible" &&
+        browser.onboardingEventSockets?.some((socket) => socket.readyState === WebSocket.OPEN);
+    }, undefined, { timeout: 10_000 });
 
     // Positive control on the same page: once onboarding finishes, the same
     // mocked announcement renders without a reload. This proves the absence
