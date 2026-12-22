@@ -266,7 +266,10 @@ function providerSetupState(
     await managementContext?.reauthorize();
     if ((input.provider as string) === "agentmail") throw badRequest("Use the email inbox setup API for AgentMail");
     if ((input.slackApp || input.slackSetupMethod) && input.provider !== "slack") throw unprocessable("Slack app details only apply to Slack connections");
-    if (input.slackSetupMethod === "managed" && options.slackRegistration.managerGrants.defaultMethod() !== "managed") throw conflict("Managed Slack setup is unavailable");
+    const defaultSlackMethod = input.provider === "slack"
+      ? await options.slackRegistration.managerGrants.defaultMethod(companyId)
+      : undefined;
+    if (input.slackSetupMethod === "managed" && defaultSlackMethod !== "managed") throw conflict("Managed Slack setup is unavailable");
     const agent = await db
       .select({ id: agents.id, name: agents.name, status: agents.status })
       .from(agents)
@@ -380,7 +383,7 @@ function providerSetupState(
           step: "provider_setup",
           ...(input.provider === "slack"
             ? { slackApp: input.slackApp ?? defaultSlackAppConfiguration(agent.name),
-                command: (input.slackApp ?? defaultSlackAppConfiguration(agent.name)).command, slackSetupMethod: input.slackSetupMethod ?? options.slackRegistration.managerGrants.defaultMethod() }
+                command: (input.slackApp ?? defaultSlackAppConfiguration(agent.name)).command, slackSetupMethod: input.slackSetupMethod ?? defaultSlackMethod! }
             : {}),
         },
       });
@@ -427,7 +430,7 @@ function providerSetupState(
           }
           values.communicationInstructions = input.communicationInstructions;
         }
-        if (input.slackSetupMethod === "managed" && options.slackRegistration.managerGrants.defaultMethod() !== "managed") throw conflict("Managed Slack setup is unavailable");
+        if (input.slackSetupMethod === "managed" && (await options.slackRegistration.managerGrants.defaultMethod(existing.endpoint.companyId)) !== "managed") throw conflict("Managed Slack setup is unavailable");
         if (input.slackSetupMethod && (existing.endpoint.provider !== "slack" || existing.endpoint.botExternalId || existing.endpoint.status !== "draft")) {
           throw conflict("Setup method can only change before connecting the app");
         }

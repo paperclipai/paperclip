@@ -79,7 +79,7 @@ async function nativeWire(port: number, path: string, closeGate?: Promise<void>)
   });
 }
 
-it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cache adoption", "acpx cache adoption", "acpx relaunched adoption", "acpx slow restart", "unavailable", "claim cancellation", "expired ticket", "late claim reply", "held past deadline", "release admission", "no cleanup callback", "adoption no cleanup callback", "resume no cleanup callback", "deferred turn after close", "late wire close", "empty goal snapshot", "early claim", "early claim abandoned", "early claim cancellation", "early claim expired", "early claim stale ticket", "relaunched same build", "relaunched incompatible build", "relaunched flush retry"] as const)(
+it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cache adoption", "adoption connection failure", "acpx cache adoption", "acpx relaunched adoption", "acpx slow restart", "unavailable", "claim cancellation", "expired ticket", "late claim reply", "held past deadline", "release admission", "no cleanup callback", "adoption no cleanup callback", "resume no cleanup callback", "deferred turn after close", "late wire close", "empty goal snapshot", "early claim", "early claim abandoned", "early claim cancellation", "early claim expired", "early claim stale ticket", "relaunched same build", "relaunched incompatible build", "relaunched flush retry"] as const)(
   "releases and resumes the native Codex source before attachment (%s)", async mode => {
     const root = await mkdtemp(join(tmpdir(), "runner-release-resume-"));
     const acpx = mode === "acpx cache adoption" || mode === "acpx relaunched adoption" || mode === "acpx slow restart";
@@ -131,6 +131,9 @@ it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cac
       return {
         connection: { mode: "listen" as const, listenAddress: "0.0.0.0" as const, listenPort: port, listenPath: `/api/runner/v1/connect/${source.runId}` },
         activate: async () => {
+          if (mode === "adoption connection failure" && adopting) {
+            throw new Error("Fixture adopted connection failed");
+          }
           const deadline = Date.now() + 5_000;
           while (Date.now() < deadline) {
             let candidate: PrpWireConnection;
@@ -347,7 +350,7 @@ it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cac
       await expect(bundle.transport.request("turn/start", { input: [] })).rejects.toThrow("release_resume_pending");
       await expect(bundle.transport.request("thread/resume", { threadId })).rejects.toThrow("release_resume_pending");
       claimantRunId = "claimant-run";
-      if (mode === "cache adoption" || mode === "acpx cache adoption" || mode === "acpx relaunched adoption" || mode === "adoption no cleanup callback") {
+      if (mode === "cache adoption" || mode === "adoption connection failure" || mode === "acpx cache adoption" || mode === "acpx relaunched adoption" || mode === "adoption no cleanup callback") {
         await bundle.transport.detachControllerForRestart!();
         adopting = true;
         bundle = createCapabilityRunnerdCodexTransport({ ...options, get authorityRunId() { return claimantRunId; },
@@ -373,6 +376,16 @@ it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cac
           await bundle.transport.close();
           expect(closeCheckpoint).toBe(0);
           expect(handle!.isExitConfirmed?.()).toBe(false);
+          return;
+        }
+        if (mode === "adoption connection failure") {
+          expect(recovered.recovered).toBe(false);
+          expect(recovered.reason).toContain("Fixture adopted connection failed");
+          expect(pair.resume).toHaveBeenCalledOnce();
+          const persisted = await read(join(root, "control-plane", "control-plane-state.json"));
+          expect(persisted.commands.some((command: { type?: string; status?: string }) =>
+            command.type === "runner.drain" && command.status === "pending")).toBe(false);
+          await bundle.transport.close();
           return;
         }
         expect(recovered.recovered, recovered.reason).toBe(true);

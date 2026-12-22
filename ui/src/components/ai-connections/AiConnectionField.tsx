@@ -3,6 +3,7 @@ import { AnimatePresence, MotionConfig, motion, useIsPresent, useReducedMotion }
 import { CARD_ENTER, CARD_EXIT } from "../onboarding/onboarding-motion";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  supportsYouComInference,
   aiConnectionBindingSchema,
   isAiConnectionCompatible,
   type AiRuntimeConnectionBinding,
@@ -92,6 +93,7 @@ export function AiConnectionField({
   legacy = false,
   readOnly = false,
   preferAdvanced = false,
+  pluginRunner = false,
   routerAdapterType,
   onUseHarnessAuth,
 }: {
@@ -106,9 +108,11 @@ export function AiConnectionField({
   legacy?: boolean;
   readOnly?: boolean;
   preferAdvanced?: boolean;
+  pluginRunner?: boolean;
   routerAdapterType?: string;
   onUseHarnessAuth?: () => void;
 }) {
+  const allowYouCom = supportsYouComInference(adapterType, pluginRunner);
   const multiProviderHarness = adapterType === "pi_local" || adapterType === "opencode_local";
   const supportedMultiProviders = adapterType === "opencode_local"
     ? ["anthropic", "openai", "google", "openrouter", "xai"]
@@ -202,6 +206,7 @@ export function AiConnectionField({
         {value?.mode === "router" && <span className="text-muted-foreground">New tasks rotate. Existing tasks keep their account.</span>}
       </label>}
       {value?.mode !== "router" && <AiConnectionSelect
+        allowYouCom={allowYouCom}
         adapterType={adapterType}
         model={model}
         onUseHarnessAuth={onUseHarnessAuth}
@@ -236,6 +241,7 @@ export function AiConnectionField({
             providerGrid
             hideProviderHeading
             companyId={companyId} agentId={agentId} environmentId={environmentId}
+            allowYouCom={allowYouCom}
             advancedOnly={preferAdvanced}
             initialProtocol={adapterType === "claude_local" ? "messages" : adapterType === "codex_local" ? "responses" : "chat"}
             onCancel={() => preferAdvanced ? closeConnection() : showSetup(false)}

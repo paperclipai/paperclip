@@ -719,10 +719,14 @@ export function aiConnectionService(db: Db) {
     const existingRouting = reconnect
       ? (reconnect.connection.config.ai as AiConnectionMetadata).routing
       : undefined;
+    const refreshCatalog = routing?.kind === "plugin" || routing?.kind === "youcom-inference";
     const routingMatchesReconnect =
       existingRouting?.kind === "plugin" && routing?.kind === "plugin"
         ? existingRouting.pluginKey === routing.pluginKey && existingRouting.protocol === routing.protocol
-        : isDeepStrictEqual(existingRouting, routing);
+        : existingRouting?.kind === "youcom-inference" && routing?.kind === "youcom-inference"
+          // The new key can have a different catalog. Keep every other routing field fixed.
+          ? isDeepStrictEqual({ ...existingRouting, models: [] }, { ...routing, models: [] })
+          : isDeepStrictEqual(existingRouting, routing);
     if (reconnect && !routingMatchesReconnect)
       throw unprocessable("Reconnect must retain this connection’s routing. Create another connection to change its destination.");
     if (
@@ -913,11 +917,11 @@ export function aiConnectionService(db: Db) {
             healthMessage: null,
             config: {
               ...reconnect.connection.config,
-              ...(routing?.kind === "plugin" || (isGoogleSubscription && effectiveUsePaidCredits !== undefined)
+              ...(refreshCatalog || (isGoogleSubscription && effectiveUsePaidCredits !== undefined)
                 ? {
                     ai: {
                       ...(reconnect.connection.config.ai as AiConnectionMetadata),
-                      ...(routing?.kind === "plugin" ? { routing } : {}),
+                      ...(refreshCatalog ? { routing } : {}),
                       ...(isGoogleSubscription && effectiveUsePaidCredits !== undefined
                         ? { usePaidCredits: effectiveUsePaidCredits }
                         : {}),

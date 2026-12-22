@@ -555,6 +555,115 @@ const nativeRunsDetachingForRestart = new Map<string, symbol>();
  * detaches it for another restart (its trace never finishes). */
 const nativeRunRecoveryFlushers = new Map<string, () => void>();
 
+const prefetchedPluginTaskDescriptions = new Map<
+  string,
+  { taskId: string; promise: Promise<PluginTaskDescription | undefined> }
+>();
+
+/** Pre-starts a read-only plugin task `describe` right after environment
+ * acquisition so it overlaps with `prepare_after_environment`, dispatch
+ * admission, and coordinator claim. Fail-closed: the consumer validates
+ * `taskId` and schema, and falls back to a fresh `describe` on any miss. */
+export function prefetchPluginTaskDescriptionForRun(
+  runId: string,
+  taskId: string,
+  promise: Promise<PluginTaskDescription | undefined>,
+): void {
+  const safePromise = promise.catch(() => undefined);
+  prefetchedPluginTaskDescriptions.set(runId, { taskId, promise: safePromise });
+}
+
+export function clearPrefetchedPluginTaskDescriptionForRun(runId: string): void {
+  prefetchedPluginTaskDescriptions.delete(runId);
+}
+
+function takePrefetchedPluginTaskDescriptionForRun(
+  runId: string,
+  expectedTaskId: string | undefined,
+): Promise<PluginTaskDescription | undefined> | undefined {
+  const entry = prefetchedPluginTaskDescriptions.get(runId);
+  if (!entry) return undefined;
+  prefetchedPluginTaskDescriptions.delete(runId);
+  if (!expectedTaskId || entry.taskId !== expectedTaskId) return undefined;
+  return entry.promise;
+}
+
+type PrefetchedLiveAppsTools = Awaited<ReturnType<typeof liveAppsForExecution>>;
+
+const prefetchedLiveAppsByRun = new Map<
+  string,
+  { digest: string; promise: Promise<PrefetchedLiveAppsTools> }
+>();
+
+function liveAppsPrefetchDigest(execution: NativeExecutionInput): string {
+  return [
+    execution.binding.companyId,
+    execution.binding.agentId,
+    execution.binding.issueId,
+    execution.binding.runId,
+    execution.provider.kind,
+    execution.task.workMode,
+    "runtimeContext" in execution ? execution.runtimeContext.aggregateDigest : "",
+    "homeMode" in execution ? String(execution.homeMode ?? "") : "",
+  ].join(":");
+}
+
+/** Pre-starts live-apps discovery (`liveAppsForExecution` + `discoverDirectTools`)
+ * once `runtime_selection` has finalized `nativeExecution`, overlapping catalog
+ * discovery with `dispatch_admission` and `native.coordinator.claim`. Any unused
+ * or mismatched entry is closed cleanly so gateway sessions never leak. */
+export function prefetchLiveAppsForRun(
+  runId: string,
+  db: Db,
+  execution: NativeExecutionInput,
+  options?: {
+    createTools?: (db: Db, execution: NativeExecutionInput) => Promise<PrefetchedLiveAppsTools>;
+  },
+): void {
+  if (!usesLiveApps(execution)) return;
+  clearPrefetchedLiveAppsForRun(runId);
+  const digest = liveAppsPrefetchDigest(execution);
+  const createTools = options?.createTools ?? liveAppsForExecution;
+  const promise = (async (): Promise<PrefetchedLiveAppsTools> => {
+    let tools: PrefetchedLiveAppsTools;
+    try {
+      tools = await createTools(db, execution);
+      if (!tools) return undefined;
+      await tools.discoverDirectTools?.();
+      return tools;
+    } catch {
+      tools?.close?.();
+      return undefined;
+    }
+  })();
+  prefetchedLiveAppsByRun.set(runId, { digest, promise });
+}
+
+export function clearPrefetchedLiveAppsForRun(runId: string): void {
+  const entry = prefetchedLiveAppsByRun.get(runId);
+  if (!entry) return;
+  prefetchedLiveAppsByRun.delete(runId);
+  void entry.promise.then((tools) => {
+    tools?.close?.();
+  }, () => undefined);
+}
+
+function takePrefetchedLiveAppsForRun(
+  runId: string,
+  execution: NativeExecutionInput,
+): Promise<PrefetchedLiveAppsTools> | undefined {
+  const entry = prefetchedLiveAppsByRun.get(runId);
+  if (!entry) return undefined;
+  prefetchedLiveAppsByRun.delete(runId);
+  if (entry.digest !== liveAppsPrefetchDigest(execution)) {
+    void entry.promise.then((tools) => {
+      tools?.close?.();
+    }, () => undefined);
+    return undefined;
+  }
+  return entry.promise;
+}
+
 // A restart must not cut authority rotation between archiving the previous
 // runner state and authenticating its replacement. Keep the startup owner
 // alive until onSession can detach it, or until startup itself has settled.
@@ -14545,15 +14654,15 @@ async function executePaperclipNativeSessionAttempt(
           await emitStartupReuse(input.onEvent, "provider_session", { state: "reused", reason: "verified_reuse" });
           trace.setBudgetStart("warm");
         }
-        const dotAssignmentOffered = input.execution.provider.kind === "openai_dot"
+        const externalBotAssignmentOffered = (input.execution.provider.kind === "openai_dot" || input.execution.provider.kind === "grok_bot")
           && event.eventType === "external_provider.dispatch_requested"
           && event.payload.kind !== "authority_revoked";
-        if ((event.eventType === "turn.submitted" || dotAssignmentOffered) && turnSubmittedAtMs === null) {
+        if ((event.eventType === "turn.submitted" || externalBotAssignmentOffered) && turnSubmittedAtMs === null) {
           turnSubmittedAtMs = milestoneAtMs;
           // A recovered provider session does not emit session.started again. In
-          // that case the first durable turn.submitted event is the earliest
-          // transport-neutral proof that runnerd reattached to the exact
-          // provider session and is ready for work. Keep that startup time out of
+          // that case the first durable turn submission or assignment offer
+          // proves that runnerd reattached to the exact provider session and
+          // is ready for work. Keep that startup time out of
           // runner.turn.submit so cold-resume latency is visible as its own span.
           if (sessionStartedAtMs === null) {
             await trace.record({
@@ -14837,7 +14946,12 @@ async function executePaperclipNativeSessionAttempt(
     const checkWarmAppCatalog = () =>
       timeController("warm_app_catalog", async () => {
         const run = async () => {
-          const nextApps = await liveAppsForExecution(input.db, input.execution);
+          const prefetched = !input.restartRecovery
+            ? takePrefetchedLiveAppsForRun(input.execution.binding.runId, input.execution)
+            : undefined;
+          const nextApps =
+            (prefetched ? await prefetched : undefined) ??
+            await liveAppsForExecution(input.db, input.execution);
           return warmApps.matches(previousWarmApps, nextApps);
         };
         return executionContext ? executionContext.wait(run) : run();
@@ -20554,6 +20668,21 @@ async function createRunnerdBackendWithinSessionClaim(
       (reason): PromiseSettledResult<T> => ({ status: "rejected", reason }),
     );
   let pluginTaskPrefetchCancelled = false;
+  const expectedSandboxTaskId =
+    remoteTarget?.transport === "sandbox"
+      ? remoteTarget.sandboxLeaseAcquisition?.providerLeaseId
+      : undefined;
+  const earlyPrefetchedPluginTaskDescription =
+    canPrefetchPluginTaskReads &&
+    pluginTask &&
+    !needsResumedStopBeforeDescribe &&
+    !hasMatchingPriorDescription &&
+    !input.restartRecovery
+      ? takePrefetchedPluginTaskDescriptionForRun(
+          input.execution.binding.runId,
+          expectedSandboxTaskId,
+        )
+      : undefined;
   const shouldPrefetchPluginTaskDescription = Boolean(
     canPrefetchPluginTaskReads && pluginTask && (needsResumedStopBeforeDescribe || !hasMatchingPriorDescription),
   );
@@ -20578,8 +20707,19 @@ async function createRunnerdBackendWithinSessionClaim(
           if (pluginTaskPrefetchCancelled || !stoppedCleanly) return undefined;
         }
         if (pluginTaskPrefetchCancelled) return undefined;
-        return timeController("plugin_task_describe", async () =>
-          environmentTaskResultSchema.parse(await pluginTask!({ kind: "describe" })));
+        return timeController("plugin_task_describe", async () => {
+          if (earlyPrefetchedPluginTaskDescription) {
+            const prefetched = await earlyPrefetchedPluginTaskDescription;
+            if (
+              prefetched &&
+              expectedSandboxTaskId &&
+              prefetched.taskId === expectedSandboxTaskId
+            ) {
+              return environmentTaskResultSchema.parse(prefetched);
+            }
+          }
+          return environmentTaskResultSchema.parse(await pluginTask!({ kind: "describe" }));
+        });
       }))
     : undefined;
   const pluginTaskResumeFromPromise = canPrefetchPluginResume && prefetchedPluginPrior && remoteTarget?.leaseId
@@ -20660,8 +20800,20 @@ async function createRunnerdBackendWithinSessionClaim(
         )),
     reviewRunPromise,
     Promise.resolve().then(() => usesLiveApps(input.execution)
-      ? input.takeWarmAppTools?.() ?? instructionRehydrate.then(() =>
-          timeController("assigned_mcp", () => liveAppsForExecution(input.db, input.execution)))
+      ? input.takeWarmAppTools?.() ?? (() => {
+          const prefetchedLiveApps = !input.restartRecovery
+            ? takePrefetchedLiveAppsForRun(input.execution.binding.runId, input.execution)
+            : undefined;
+          return instructionRehydrate.then(() =>
+            timeController("assigned_mcp", async () => {
+              if (prefetchedLiveApps) {
+                const prefetched = await prefetchedLiveApps;
+                if (prefetched) return prefetched;
+              }
+              return liveAppsForExecution(input.db, input.execution);
+            }),
+          );
+        })()
       : !firstPartyOnly && !museRuntime && assignedMcpUrl && assignedMcpToken
       ? timeController("assigned_mcp", () => withToolDiscoveryScope(
         input.db,

@@ -36,7 +36,7 @@ import type {
   PluginExecutionWorkspaceMetadata,
 } from "@paperclipai/plugin-sdk";
 import type { CreateIssueThreadInteraction, InviteJoinType, IssueDocumentSummary, IssueRelationIssueSummary, PermissionKey, PrincipalType } from "@paperclipai/shared";
-import { pluginOperationIssueOriginKind, RUN_STARTUP_STAGES, type RunStartupStage } from "@paperclipai/shared";
+import { normalizeRepositoryIdentity, pluginOperationIssueOriginKind, RUN_STARTUP_STAGES, type RepositoryIdentity, type RunStartupStage } from "@paperclipai/shared";
 import { reportPluginStartupStage } from "./run-startup-stage.js";
 import { companyService } from "./companies.js";
 import { agentService } from "./agents.js";
@@ -270,6 +270,14 @@ function sanitizeWorkspaceText(value: string): string {
   const trimmed = value.trim();
   if (!trimmed || UUID_PATTERN.test(trimmed)) return "";
   return trimmed;
+}
+
+/** Repository identity for a plugin-facing workspace; the host ID comes only from Core metadata. */
+function pluginWorkspaceRepository(
+  repoUrl: string | null | undefined,
+  metadata: Record<string, unknown> | null | undefined,
+): RepositoryIdentity | null {
+  return normalizeRepositoryIdentity(repoUrl, metadata?.githubRepositoryId);
 }
 
 function sanitizeWorkspacePath(cwd: string | null): string {
@@ -1896,6 +1904,7 @@ export function buildHostServices(
             repoRef: row.repoRef,
             defaultRef: row.defaultRef,
             isPrimary: row.isPrimary,
+            repository: pluginWorkspaceRepository(row.repoUrl, row.metadata),
             createdAt: row.createdAt.toISOString(),
             updatedAt: row.updatedAt.toISOString(),
           };
@@ -1918,6 +1927,9 @@ export function buildHostServices(
           repoRef: row?.repoRef ?? project.codebase.repoRef,
           defaultRef: row?.defaultRef ?? project.codebase.defaultRef,
           isPrimary: true,
+          repository: row
+            ? pluginWorkspaceRepository(row.repoUrl, row.metadata)
+            : pluginWorkspaceRepository(project.codebase.repoUrl, null),
           createdAt: (row?.createdAt ?? project.createdAt).toISOString(),
           updatedAt: (row?.updatedAt ?? project.updatedAt).toISOString(),
         };
@@ -1944,6 +1956,9 @@ export function buildHostServices(
           repoRef: row?.repoRef ?? project.codebase.repoRef,
           defaultRef: row?.defaultRef ?? project.codebase.defaultRef,
           isPrimary: true,
+          repository: row
+            ? pluginWorkspaceRepository(row.repoUrl, row.metadata)
+            : pluginWorkspaceRepository(project.codebase.repoUrl, null),
           createdAt: (row?.createdAt ?? project.createdAt).toISOString(),
           updatedAt: (row?.updatedAt ?? project.updatedAt).toISOString(),
         };

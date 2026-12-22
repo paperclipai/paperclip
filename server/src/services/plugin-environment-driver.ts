@@ -6,22 +6,28 @@ import type {
   PluginEnvironmentConfig,
   PluginEnvironmentDriverDeclaration,
 } from "@paperclipai/shared";
-import type {
-  PluginEnvironmentExecuteParams,
-  PluginEnvironmentExecuteResult,
-  PluginEnvironmentInteractiveSetupSession,
-  PluginEnvironmentStartInteractiveSetupParams,
-  PluginEnvironmentGetInteractiveSetupParams,
-  PluginEnvironmentCaptureTemplateParams,
-  PluginEnvironmentCaptureTemplateResult,
-  PluginEnvironmentCancelInteractiveSetupParams,
-  PluginEnvironmentCancelInteractiveSetupResult,
-  PluginEnvironmentDeleteTemplateParams,
-  PluginEnvironmentDeleteTemplateResult,
-  PluginEnvironmentLease,
-  PluginEnvironmentRealizeWorkspaceParams,
-  PluginEnvironmentRealizeWorkspaceResult,
+import {
+  parseEnvironmentTaskResult,
+  type PluginEnvironmentExecuteParams,
+  type PluginEnvironmentExecuteResult,
+  type PluginEnvironmentInteractiveSetupSession,
+  type PluginEnvironmentStartInteractiveSetupParams,
+  type PluginEnvironmentGetInteractiveSetupParams,
+  type PluginEnvironmentCaptureTemplateParams,
+  type PluginEnvironmentCaptureTemplateResult,
+  type PluginEnvironmentCancelInteractiveSetupParams,
+  type PluginEnvironmentCancelInteractiveSetupResult,
+  type PluginEnvironmentDeleteTemplateParams,
+  type PluginEnvironmentDeleteTemplateResult,
+  type PluginEnvironmentLease,
+  type PluginEnvironmentRealizeWorkspaceParams,
+  type PluginEnvironmentRealizeWorkspaceResult,
+  type PluginEnvironmentTaskResult,
 } from "@paperclipai/plugin-sdk";
+import {
+  defaultPluginTaskDescribeCache,
+  type PluginTaskDescribeCache,
+} from "./native-runtime/plugin-task-describe-cache.js";
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { ADAPTER_LOGIN_CREDENTIAL_SOURCE, adapterLoginCommandKey } from "@paperclipai/shared";
@@ -777,16 +783,100 @@ export async function resumePluginEnvironmentLease(input: {
       leaseMetadata: input.leaseMetadata,
       ...(input.requestedCwd !== undefined ? { requestedCwd: input.requestedCwd } : {}),
     };
-    return input.timeoutMs !== undefined || input.onWorkerSettled !== undefined
-      ? await input.workerManager.call(
-          plugin.id,
-          "environmentResumeLease",
-          payload,
-          input.timeoutMs,
-          undefined,
-          input.onWorkerSettled,
-        )
-      : await input.workerManager.call(plugin.id, "environmentResumeLease", payload);
+    const resumed =
+      input.timeoutMs !== undefined || input.onWorkerSettled !== undefined
+        ? await input.workerManager.call(
+            plugin.id,
+            "environmentResumeLease",
+            payload,
+            input.timeoutMs,
+            undefined,
+            input.onWorkerSettled,
+          )
+        : await input.workerManager.call(plugin.id, "environmentResumeLease", payload);
+    if (resumed?.providerLeaseId && resumed.providerLeaseId !== input.providerLeaseId) {
+      defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, input.providerLeaseId);
+    }
+    return resumed;
+  } catch (err) {
+    defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, input.providerLeaseId);
+    throw err;
+  } finally {
+    if (!forwardedToWorker) {
+      input.onWorkerSettled?.();
+    }
+  }
+}
+
+/**
+ * Read-only prewarm describe call for a retained reusable plugin environment
+ * task. Populates the short-TTL PluginTaskDescribeCache so the first turn's
+ * backend_setup skips a serial plugin_task_describe RPC.
+ */
+export async function describePluginEnvironmentTaskForPrewarm(input: {
+  db: Db;
+  workerManager: PluginWorkerManager;
+  companyId: string;
+  agentId: string;
+  environmentId: string;
+  projectId: string | null;
+  config: PluginEnvironmentConfig;
+  providerLeaseId: string;
+  leaseMetadata?: Record<string, unknown>;
+  timeoutMs?: number;
+  onWorkerSettled?: () => void;
+  describeCache?: PluginTaskDescribeCache;
+}): Promise<PluginEnvironmentTaskResult | null> {
+  const cache = input.describeCache ?? defaultPluginTaskDescribeCache;
+  let forwardedToWorker = false;
+  try {
+    const resolved = await lookupPluginEnvironmentDriver(input);
+    if (!resolved.ok) return null;
+    const { plugin } = resolved;
+    const worker = input.workerManager.getWorker(plugin.id);
+    if (!worker?.supportedMethods.includes("environmentTask")) return null;
+    const cacheKey = {
+      companyId: input.companyId,
+      agentId: input.agentId,
+      environmentId: input.environmentId,
+      providerLeaseId: input.providerLeaseId,
+      workerProcessToken: worker.processToken ?? null,
+    };
+    const cached = cache.get(cacheKey);
+    if (cached) return cached;
+    forwardedToWorker = true;
+    const raw = await input.workerManager.call(
+      plugin.id,
+      "environmentTask",
+      {
+        driverKey: input.config.driverKey,
+        companyId: input.companyId,
+        environmentId: input.environmentId,
+        issueId: null,
+        config: input.config.driverConfig,
+        taskId: input.providerLeaseId,
+        runId: null,
+        agentId: input.agentId,
+        projectIds: [],
+        lease: {
+          providerLeaseId: input.providerLeaseId,
+          metadata: input.leaseMetadata,
+        },
+        operation: { kind: "describe" },
+        executionContextSupported: 1 as const,
+      },
+      input.timeoutMs,
+      undefined,
+      input.onWorkerSettled,
+    );
+    const parsed = parseEnvironmentTaskResult({ kind: "describe" }, input.providerLeaseId, raw);
+    if (parsed.kind === "description") {
+      cache.set(cacheKey, parsed);
+    }
+    return parsed;
+  } catch (err) {
+    cache.invalidateByLease(input.companyId, input.providerLeaseId);
+    throw err;
   } finally {
     if (!forwardedToWorker) {
       input.onWorkerSettled?.();
@@ -804,6 +894,9 @@ export async function destroyPluginEnvironmentLease(input: {
   providerLeaseId: string | null;
   leaseMetadata?: Record<string, unknown>;
 }): Promise<void> {
+  if (input.providerLeaseId) {
+    defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, input.providerLeaseId);
+  }
   const { plugin } = await resolvePluginEnvironmentDriver(input);
   await input.workerManager.call(plugin.id, "environmentDestroyLease", {
     driverKey: input.config.driverKey,

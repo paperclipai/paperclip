@@ -8,7 +8,7 @@ import {
   createAiConnectionSchema,
   isAiConnectionCompatible,
 } from "@paperclipai/shared";
-import { validateAiApiKey } from "../services/ai-api-key-test.js";
+import { loadYouComModels, validateAiApiKey } from "../services/ai-api-key-test.js";
 import { managedProviderRouting } from "../services/ai-provider-routing.js";
 
 describe("provider routing", () => {
@@ -327,5 +327,50 @@ describe("provider routing", () => {
       redirect: "error",
       headers: { Authorization: "Bearer sk-boundless-eu" },
     }));
+  });
+});
+
+describe("You.com Inference Router", () => {
+  const route = { kind: "youcom-inference", protocol: "chat", auth: "bearer", models: [] } as const;
+  const key = "fixture-youcom-key";
+
+  it("only accepts a fixed destination with the matching API key binding", () => {
+    const input = { provider: "openai", method: "api_key", name: "You.com", ownership: "personal", routing: route, apiKey: key };
+    expect(createAiConnectionSchema.safeParse(input).success).toBe(true);
+    expect(createAiConnectionSchema.safeParse({ ...input, provider: "anthropic" }).success).toBe(false);
+    for (const override of [{ baseUrl: "https://example.com" }, { region: "eu" }, { auth: "none" }, { protocol: "messages" }]) {
+      expect(aiProviderRoutingSchema.safeParse({ ...route, ...override }).success).toBe(false);
+    }
+  });
+
+  it("discovers each key's models separately and never follows redirects", async () => {
+    const request = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ data: [{ id: "kimi-k3", display_name: "Kimi K3" }, { id: key }, null] }))
+      .mockResolvedValueOnce(Response.json({ data: [{ id: "other" }] }));
+    expect(await loadYouComModels(key, request)).toEqual([{ id: "kimi-k3", label: "Kimi K3" }]);
+    expect(request).toHaveBeenCalledWith("https://api.you.com/v1/models", expect.objectContaining({
+      headers: { Authorization: `Bearer ${key}` }, redirect: "error",
+    }));
+    expect(await loadYouComModels("second-key", request)).toEqual([{ id: "other", label: "other" }]);
+  });
+
+  it("rejects invalid credentials and empty or malformed catalogs", async () => {
+    for (const response of [new Response(key, { status: 401 }), Response.json({ data: [] }), new Response(key)]) {
+      await expect(loadYouComModels(key, async () => response)).rejects.toMatchObject({ status: 422, message: expect.not.stringContaining(key) });
+    }
+  });
+
+  it("projects the correct URL and model ID for each supported harness", () => {
+    const routing = aiProviderRoutingSchema.parse(route);
+    const account = { provider: "openai", method: "api_key", routing } as const;
+    for (const harness of ["codex_local", "claude_local", "opencode_local", "hermes_local"]) {
+      expect(isAiConnectionCompatible(account, harness, "kimi-k3")).toBe(true);
+    }
+    expect(isAiConnectionCompatible(account, "pi_local", "kimi-k3")).toBe(false);
+    const project = (harness: string) => managedProviderRouting(routing, harness, key, "kimi-k3");
+    expect(project("codex_local").codexConfig).toContain('base_url = "https://api.you.com/v1"');
+    expect(project("claude_local").env).toMatchObject({ ANTHROPIC_BASE_URL: "https://api.you.com", ANTHROPIC_AUTH_TOKEN: key });
+    expect(project("opencode_local").config.model).toBe("paperclip/kimi-k3");
+    expect(project("hermes_local").env.OPENAI_BASE_URL).toBe("https://api.you.com/v1");
   });
 });

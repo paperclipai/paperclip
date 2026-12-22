@@ -7,6 +7,18 @@ const settings = vi.hoisted(() => ({ uiRefresh: false }));
 vi.mock("@/lib/ui-refresh", () => settings);
 
 describe("agent mention avatars", () => {
+  it("leaves an unchanged chip alone during typing", () => {
+    const anchor = document.createElement("a");
+    const mention = { kind: "agent", agentId: "agent", icon: null } as const;
+    const observer = new MutationObserver(() => {});
+    observer.observe(anchor, { attributes: true });
+    applyMentionChipDecoration(anchor, mention);
+    expect(observer.takeRecords().length).toBeGreaterThan(0);
+    applyMentionChipDecoration(anchor, { ...mention });
+    expect(observer.takeRecords()).toHaveLength(0);
+    observer.disconnect();
+  });
+
   it("mirrors generated portraits in refreshed mentions and clears the flip for uploads", () => {
     settings.uiRefresh = true;
     try {

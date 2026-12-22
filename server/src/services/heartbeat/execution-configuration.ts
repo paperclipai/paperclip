@@ -525,6 +525,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
           wakeCommentIds,
           allowSyntheticPrewarmIssue: Boolean(input.task.prewarmSyntheticIssue),
           prewarmOriginKind: input.task.prewarmSyntheticIssue?.originKind,
+          prewarmProjectId: input.task.prewarmSyntheticIssue ? (taskProjectContext?.id ?? null) : null,
         })
       : Promise.resolve(null),
   ]);
@@ -968,6 +969,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
         prior: beforeFp?.ok ? { fingerprint: beforeFp.fingerprint, watermarks: beforeFp.watermarks } : undefined,
         allowSyntheticPrewarmIssue: Boolean(input.task.prewarmSyntheticIssue),
         prewarmOriginKind: input.task.prewarmSyntheticIssue?.originKind,
+        prewarmProjectId: input.task.prewarmSyntheticIssue ? (taskProjectContext?.id ?? null) : null,
       })
     : Promise.resolve(null);
   afterFpPromise.catch(() => null);
