@@ -478,30 +478,33 @@ describe.skipIf(!supported)("prepared authorization hot-loop queries", () => {
     expect(countByTable(assignCapture.queries, "issues")).toBe(2);
     expect(countByTable(assignCapture.queries, "agents")).toBe(3);
 
-    await authz.decide({
-      actor: agentActor,
-      action: "issue:read",
-      resource: { type: "issue", companyId, issueId: privateIssue!.id, projectId: privateProject!.id },
-    });
-    await authz.decide({
-      actor: agentActor,
-      action: "project:read",
-      resource: { type: "project", companyId, projectId: privateProject!.id },
-    });
-    await agentInteractionDenial(db, {
-      companyId,
-      actorAgentId: agentId,
-      operation: "edit",
-      issueId: otherIssue!.id,
-    });
-    await resolveActorSourceTrustStateForIssue({
-      db,
-      issue: { id: otherIssue!.id, companyId, projectId, executionPolicy: null },
-      actor: { actorType: "agent", actorId: agentId, agentId, runId },
-    });
-
     const selectSpy = vi.spyOn(db, "select");
     try {
+      await authz.decide({
+        actor: agentActor,
+        action: "issue:read",
+        resource: { type: "issue", companyId, issueId: privateIssue!.id, projectId: privateProject!.id },
+      });
+      await authz.decide({
+        actor: agentActor,
+        action: "project:read",
+        resource: { type: "project", companyId, projectId: privateProject!.id },
+      });
+      await agentInteractionDenial(db, {
+        companyId,
+        actorAgentId: agentId,
+        operation: "edit",
+        issueId: otherIssue!.id,
+      });
+      await resolveActorSourceTrustStateForIssue({
+        db,
+        issue: { id: otherIssue!.id, companyId, projectId, executionPolicy: null },
+        actor: { actorType: "agent", actorId: agentId, agentId, runId },
+      });
+
+      expect(selectSpy).toHaveBeenCalled();
+      selectSpy.mockClear();
+
       const readIssueDecision = await authz.decide({
         actor: agentActor,
         action: "issue:read",
