@@ -365,7 +365,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     title: "Personalized Decisions Prioritization",
     description:
       "Prioritize /decisions for each user using a daily learned preference profile and the company Decision Model. Requires a Decision Model in Settings → Connections.",
-    tier: "preference",
+    tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,
   },

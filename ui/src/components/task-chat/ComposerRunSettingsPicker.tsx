@@ -2,7 +2,8 @@ import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, Check, ChevronDown, Plus, RotateCcw, Search, X, Zap } from "lucide-react";
-import { aiRuntimeConnectionBindingSchema, agentHarnessType, type Agent, type IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
+import { aiRuntimeConnectionBindingSchema, type Agent, type IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
+import { agentDisplayAdapterType, getAdapterLabel } from "@/adapters/adapter-display-registry";
 import { agentsApi, type AdapterModel } from "@/api/agents";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
@@ -49,13 +50,11 @@ interface Props {
   initialAssigneeSearch?: string;
 }
 
-const HARNESS_LABELS: Record<string, string> = {
-  claude_local: "Claude Code", codex_local: "Codex", opencode_local: "OpenCode",
-  pi_local: "Pi", kimi_local: "Kimi Code", gemini_local: "Gemini CLI",
-  cursor: "Cursor", cursor_cloud: "Cursor Cloud", grok_local: "Grok CLI",
-  hermes_local: "Hermes CLI", paperclip_runner: "Paperclip Runner",
-  process: "Process", http: "HTTP", openclaw_gateway: "OpenClaw Gateway",
-  hermes_gateway: "Hermes Gateway",
+const PICKER_HARNESS_LABEL_OVERRIDES: Record<string, string> = {
+  antigravity_runtime: "Antigravity",
+  muse: "Muse",
+  claude_managed: "Claude Managed",
+  aws_agentcore: "AWS AgentCore",
 };
 
 const NO_ASSIGNEE_OPTION: InlineEntityOption = { id: "", label: "No assignee", searchText: "Unassigned" };
@@ -63,10 +62,12 @@ const RECENT_ASSIGNEE_LIMIT = 5;
 
 function harnessLabel(agent: Agent | undefined): string {
   if (!agent) return "Choose an agent";
-  const harness = HARNESS_LABELS[agentHarnessType(agent.adapterType, agent.adapterConfig)] ?? agent.adapterType;
+  const displayType = agentDisplayAdapterType(agent);
+  const providerKey = displayType === "paperclip_runner" && typeof agent.adapterConfig?.provider === "string"
+    ? agent.adapterConfig.provider
+    : displayType;
+  const harness = PICKER_HARNESS_LABEL_OVERRIDES[providerKey] ?? getAdapterLabel(displayType);
   const provider = composerCatalogProvider(agent);
-  const binding = aiRuntimeConnectionBindingSchema.safeParse(agent?.runtimeConfig?.aiConnection).data;
-  const poolId = binding?.mode === "router" ? binding.connectionId : undefined;
   return provider === "openrouter" ? `${harness} · OpenRouter` : harness;
 }
 

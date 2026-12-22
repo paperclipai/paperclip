@@ -40,6 +40,11 @@ import {
   gitHubRepositoryPageQuerySchema,
   toggleAllGitHubRepositoriesSchema,
   createAiConnectionSchema,
+  microsoftFoundryPreflightRequestSchema,
+  microsoftFoundryPreflightResultSchema,
+  microsoftFoundryConnectionSummarySchema,
+  microsoftFoundryDiscoveredModelSchema,
+  microsoftFoundryDiscoveredAgentSchema,
   updateDecisionModelSchema,
   updatePromptInjectionPreventionSchema,
   updateAgentObservabilitySchema,
@@ -1431,6 +1436,7 @@ const RUNTIME_TOOLS_OPERATIONS = new Set([
   "POST /mcp/runtime-tools",
   "POST /runtime-tools/connections/search",
   "POST /runtime-tools/connections/request",
+  "POST /api/mcp/foundry-runs/{runId}",
 ]);
 
 /** A person's own agent reports setup progress with the checklist's bearer token, not a Paperclip sign-in (routes/agent-setup-progress.ts). */
@@ -12509,6 +12515,11 @@ registerCurrentRoute({
 for (const route of [
   ["get", "/api/routines/{id}/revisions", "List routine revisions"],
   [
+    "get",
+    "/api/routines/{id}/revisions/{revisionId}/diff",
+    "Get routine revision diff and lookups",
+  ],
+  [
     "post",
     "/api/routines/{id}/revisions/{revisionId}/restore",
     "Restore a routine revision",
@@ -12864,6 +12875,97 @@ registerCurrentRoute({
   tags: ["ai-connections"],
   summary: "List active runs attributed to an AI connection",
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
+  path: "/api/companies/{companyId}/microsoft-foundry/connections",
+  tags: ["ai-connections"],
+  summary: "List Microsoft Foundry project connections visible to the responsible user",
+  responses: {
+    200: r.ok(z.object({
+      connections: z.array(microsoftFoundryConnectionSummarySchema.extend({ enabled: z.boolean() })),
+    })),
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/companies/{companyId}/microsoft-foundry/connections/preflight",
+  tags: ["ai-connections"],
+  summary: "Validate a Microsoft Foundry project connection and discover deployed models and agents",
+  body: microsoftFoundryPreflightRequestSchema,
+  responses: {
+    200: r.ok(microsoftFoundryPreflightResultSchema),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
+  path: "/api/companies/{companyId}/microsoft-foundry/connections/{connectionId}/models",
+  tags: ["ai-connections"],
+  summary: "Discover model deployments on a saved Microsoft Foundry project connection",
+  responses: {
+    200: r.ok(z.object({
+      connectionId: z.string().uuid(),
+      projectEndpoint: z.string(),
+      openAiBaseUrl: z.string(),
+      models: z.array(microsoftFoundryDiscoveredModelSchema),
+    })),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
+  path: "/api/companies/{companyId}/microsoft-foundry/connections/{connectionId}/agents",
+  tags: ["ai-connections"],
+  summary: "Discover deployed Hosted Agents on a saved Microsoft Foundry project connection",
+  responses: {
+    200: r.ok(z.object({
+      connectionId: z.string().uuid(),
+      projectEndpoint: z.string(),
+      portalUrl: z.string(),
+      agents: z.array(microsoftFoundryDiscoveredAgentSchema),
+    })),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/mcp/foundry-runs/{runId}",
+  tags: ["tool-gateway"],
+  summary: "Handle run-scoped Streamable HTTP MCP JSON-RPC calls from a hired Microsoft Foundry agent",
+  description:
+    "Authenticated exclusively with a run-scoped HMAC bearer token (`Authorization: Bearer <token>`) bound to `{runId}` and verified against the active `heartbeat_runs` row. Path contains only the run UUID, never secret material.",
+  body: z.record(z.string(), z.unknown()),
+  responses: {
+    200: r.ok(),
+    202: r.ok(),
+    401: r.unauthorized,
+  },
 });
 
 registerCurrentRoute({

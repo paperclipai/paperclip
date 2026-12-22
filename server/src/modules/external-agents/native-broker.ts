@@ -48,12 +48,12 @@ function isFutureAssignmentTime(value:unknown):boolean {
 export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:Identity<S>) {
   const store=STORES[provider];
   const bindingTable=sql.raw(store.binding),assignmentTable=sql.raw(store.assignment),operationTable=sql.raw(store.operation),mailboxTable=sql.raw(store.mailbox);
-  const ports=new Map<string,{token:symbol;generation:number;send:(command:ExternalProviderOperation)=>Promise<void>;revoke?:()=>Promise<void>}>();
+  const ports=new Map<string,{token:symbol;generation:number;send:(command:ExternalProviderOperation)=>Promise<void>;revoke?:()=>Promise<void>;isRunnerConnected?:()=>boolean}>();
   const bindingColumns=sql.raw(`id,company_id AS "companyId",agent_id AS "agentId",generation,operator_id AS "operatorId",status,revoked_at AS "revokedAt",grant_id AS "grantId",${provider==="muse"?"NULL::text":"provider_kind"} AS "providerKind"`);
   const assignmentColumns=sql.raw(`id,company_id AS "companyId",agent_id AS "agentId",binding_id AS "bindingId",binding_generation AS "bindingGeneration",run_id AS "runId",normalized_session_id AS "normalizedSessionId",turn_id AS "turnId",revision,controller_generation AS "controllerGeneration",status,accept_by AS "acceptBy",expires_at AS "expiresAt",created_at AS "createdAt",${provider==="muse"?"claimed_at":"accepted_at"} AS "claimedAt",projection`);
   const receiptColumns=sql.raw(`id,company_id AS "companyId",assignment_id AS "assignmentId",request_id AS "requestId",digest,command,status,outcome,${provider==="muse"?"continuation_receipt_id":"NULL::uuid"} AS "continuationReceiptId"`);
   async function assignment(database:Database,id:string) {return (await database.execute<Assignment>(sql`select ${assignmentColumns} from ${assignmentTable} where id=${id}::uuid`))[0];}
-  async function receipt(database:Database,id:string) {return (await database.execute<Receipt>(sql`select ${receiptColumns} from ${operationTable} where id=${id}::uuid`))[0];}
+  async function receipt(database:Database,id:string) {return (await database.execute<Pick<Receipt,"id"|"status"|"outcome">>(sql`select id,status,outcome from ${operationTable} where id=${id}::uuid`))[0];}
   async function currentBinding(database:Database,id:string,generation:number,allowFence=false) {
     const [b]=await database.execute<Binding>(sql`select ${bindingColumns} from ${bindingTable} where id=${id}::uuid and generation=${generation} and (${allowFence} or revoked_at is null) for update`);
     if(!b)throw forbidden("External binding generation is unavailable.");return b;
@@ -95,17 +95,68 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     }
     if(await budgetServiceInTransaction(database as Db).getInvocationBlock(b.companyId,b.agentId))throw forbidden("External execution budget is exhausted.");
   }
-  async function authorizeController(database:Database,a:Assignment,generation:number) {
-    const [owner]=await database.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId,a.runId),eq(nativeRunFinalizations.companyId,a.companyId),eq(nativeRunFinalizations.controllerGeneration,generation),gt(nativeRunFinalizations.leaseExpiresAt,new Date())));
-    const [run]=await database.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id,a.runId),eq(heartbeatRuns.companyId,a.companyId),eq(heartbeatRuns.agentId,a.agentId),eq(heartbeatRuns.status,"running"),eq(heartbeatRuns.runtimeMode,"native")));
-    if(!owner||!run||run.nativeSessionId!==a.normalizedSessionId||["terminal_failure","turn_stopping","turn_stopped"].includes(run.nativePhase??""))throw forbidden("Native controller no longer owns this exact assignment.");
-    const [binding]=await database.execute<Binding>(sql`select ${bindingColumns} from ${bindingTable} where id=${a.bindingId}::uuid`);
-    const [issue]=run.nativeIssueId?await database.select().from(issues).where(and(eq(issues.id,run.nativeIssueId),eq(issues.companyId,a.companyId),provider==="muse"?await issueReadSqlCondition(database,{type:"agent",agentId:a.agentId,companyId:a.companyId,authorizingUserId:binding?.operatorId,onBehalfOfUserId:run.responsibleUserId}):undefined)):[];
-    const reviewContext=readNativeReviewAssignmentContext(run.contextSnapshot);
-    const review=issue&&reviewContext?await getNativeReviewAssignment(database as Db,{companyId:a.companyId,issueId:issue.id,agentId:a.agentId,contextSnapshot:run.contextSnapshot,actingRunId:run.id,allowResolvedByRunId:run.id}):null;
-    if(!issue||(reviewContext? !review||(review.interaction.status==="pending"&&issue.executionRunId!==run.id): issue.assigneeAgentId!==a.agentId||![issue.checkoutRunId,issue.executionRunId].includes(run.id)))throw forbidden("Native run no longer owns this current task.");
+  async function authorizeController(database: Database, a: Assignment, generation: number) {
+    const validLease = and(
+      eq(nativeRunFinalizations.controllerGeneration, generation),
+      gt(nativeRunFinalizations.leaseExpiresAt, new Date()),
+    );
+    const activeRun = and(
+      eq(heartbeatRuns.id, a.runId),
+      eq(heartbeatRuns.companyId, a.companyId),
+      eq(heartbeatRuns.agentId, a.agentId),
+      eq(heartbeatRuns.status, "running"),
+      eq(heartbeatRuns.runtimeMode, "native"),
+    );
+    const requireCurrentRun = <T extends Pick<typeof heartbeatRuns.$inferSelect, "nativeSessionId" | "nativePhase">>(run: T | undefined): T => {
+      if (!run || run.nativeSessionId !== a.normalizedSessionId ||
+          ["terminal_failure", "turn_stopping", "turn_stopped"].includes(run.nativePhase ?? "")) {
+        throw forbidden("Native controller no longer owns this exact assignment.");
+      }
+      return run;
+    };
+    const readControllerTask = async () => {
+      if (provider === "muse") {
+        const [owner] = await database.select().from(nativeRunFinalizations).where(and(
+          eq(nativeRunFinalizations.runId, a.runId), eq(nativeRunFinalizations.companyId, a.companyId), validLease,
+        ));
+        const [candidate] = await database.select().from(heartbeatRuns).where(activeRun);
+        const run = requireCurrentRun(owner ? candidate : undefined);
+        const [binding] = await database.execute<Binding>(sql`select ${bindingColumns} from ${bindingTable} where id=${a.bindingId}::uuid`);
+        const [issue] = run.nativeIssueId ? await database.select().from(issues).where(and(
+          eq(issues.id, run.nativeIssueId), eq(issues.companyId, a.companyId),
+          await issueReadSqlCondition(database, {
+            type: "agent", agentId: a.agentId, companyId: a.companyId,
+            authorizingUserId: binding?.operatorId, onBehalfOfUserId: run.responsibleUserId,
+          }),
+        )) : [];
+        return { run, issue };
+      }
+
+      const [snapshot] = await database.select({
+        run: { id: heartbeatRuns.id, nativeSessionId: heartbeatRuns.nativeSessionId,
+          nativePhase: heartbeatRuns.nativePhase, contextSnapshot: heartbeatRuns.contextSnapshot },
+        issue: { id: issues.id, assigneeAgentId: issues.assigneeAgentId,
+          checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId },
+      }).from(heartbeatRuns)
+        .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+          eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), validLease))
+        .leftJoin(issues, and(eq(issues.id, heartbeatRuns.nativeIssueId), eq(issues.companyId, heartbeatRuns.companyId)))
+        .where(activeRun);
+      return { run: requireCurrentRun(snapshot?.run), issue: snapshot?.issue };
+    };
+    const { run, issue } = await readControllerTask();
+    const reviewContext = readNativeReviewAssignmentContext(run.contextSnapshot);
+    const review = issue && reviewContext ? await getNativeReviewAssignment(database as Db, {
+      companyId: a.companyId, issueId: issue.id, agentId: a.agentId,
+      contextSnapshot: run.contextSnapshot, actingRunId: run.id, allowResolvedByRunId: run.id,
+    }) : null;
+    if (!issue || (reviewContext
+      ? !review || (review.interaction.status === "pending" && issue.executionRunId !== run.id)
+      : issue.assigneeAgentId !== a.agentId || ![issue.checkoutRunId, issue.executionRunId].includes(run.id))) {
+      throw forbidden("Native run no longer owns this current task.");
+    }
   }
-  async function consumeHistory(row:Receipt) {
+  async function consumeHistory(row:Pick<Receipt,"id">) {
     if(provider==="openai_dot") {const [r]=await db.select().from(dotRunnerOperations).where(eq(dotRunnerOperations.id,row.id));if(r)await consumeDotHistoryReceipt(db,r);}
     else {const [r]=await db.select().from(museRunnerOperations).where(eq(museRunnerOperations.id,row.id));if(r)await consumeMuseHistoryReceipt(db,r);}
   }
@@ -182,7 +233,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       if(!created)throw conflict("Operation reservation failed.");return created;
     }));
   }
-  async function operation(subject:S,id:string,requestId:string,action:ExternalProviderOperation["action"],input:Record<string,unknown>,proof?:{continuationReceiptId:string;continuationPersisted:true}) {
+  async function operation(subject:S,id:string,requestId:string,action:ExternalProviderOperation["action"],input:Record<string,unknown>,proof?:{continuationReceiptId:string;continuationPersisted:true}, waitForInlineGrokReport=false) {
     const authority=await identity.authorize(subject,id),{binding:b,assignment:a}=authority;
     if(!z.uuid().safeParse(requestId).success||Buffer.byteLength(JSON.stringify(input))>256*1024)throw conflict("Use a UUID requestId and bounded arguments.");
     if(provider==="openai_dot"&&["request_user_input","consume_input"].includes(action))throw forbidden("Dot-family runtime questions remain disabled.");
@@ -191,12 +242,19 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     const command:ExternalProviderOperation={requestId,bindingId:b.id,bindingGeneration:b.generation,runId:a.runId,normalizedSessionId:a.normalizedSessionId,turnId:a.turnId,assignmentRevision:a.revision,action,input,digest:externalOperationDigest(action,input)};
     const reserved=await reserveNativeOperation(subject,authority,command,proof);
     if(store.replay.some(status=>status===reserved.status))void forward(reserved).catch(()=>{});
-    const deadline=Date.now()+1500;
-    while(Date.now()<deadline) {
+    const runnerConnected = () => ports.get(a.runId)?.isRunnerConnected?.() === true;
+    const extendedReportWait = waitForInlineGrokReport && runnerConnected();
+    const waitStartedAt = performance.now();
+    const deadline = waitStartedAt + (extendedReportWait ? 12_000 : 1_500);
+    for (;;) {
       const r=await receipt(db,reserved.id);
       if(r?.outcome){await identity.authorize(subject,id,true);if(provider==="openai_dot"){const [binding]=await db.select({providerKind:dotAgentBindings.providerKind}).from(dotAgentBindings).where(eq(dotAgentBindings.id,b.id));if(binding?.providerKind==="grok_bot")await db.update(dotRunnerOperations).set({observedAt:new Date()}).where(eq(dotRunnerOperations.id,r.id));}await consumeHistory(r);return r.outcome;}
       if(r?.status==="unknown"){await identity.authorize(subject,id,true);return {status:"unknown",assignmentId:id,requestId,canReplay:false};}
-      await new Promise(resolve=>setTimeout(resolve,50));
+      const now = performance.now();
+      if (now >= deadline || (extendedReportWait && !runnerConnected())) break;
+      const interval = extendedReportWait && now - waitStartedAt >= 400 ? 550 : 50;
+      await new Promise(resolve => setTimeout(resolve, Math.min(interval, deadline - now)));
+      if (!extendedReportWait && performance.now() >= deadline) break;
     }
     if(provider==="openai_dot"){const [binding]=await db.select({providerKind:dotAgentBindings.providerKind}).from(dotAgentBindings).where(eq(dotAgentBindings.id,b.id));if(binding?.providerKind==="grok_bot"){await db.update(dotRunnerOperations).set({pendingReturnedAt:new Date()}).where(eq(dotRunnerOperations.id,reserved.id));return {status:"pending",assignmentId:id,requestId,message:"Poll paperclip_grok_operation_status with this assignmentId and requestId until its receipt is terminal. Keep handling this routine; Paperclip will not start another routine for a tool result. Do not repeat the operation with a new request ID or perform dependent work before its receipt completes."};}}
     return {status:"pending",assignmentId:id,requestId,message:provider==="openai_dot"?"Use paperclip_dot_operation_status or retry with the same requestId. Do not create a new request ID.":"Read the durable receipt or retry with the same request ID and identical arguments."};
@@ -227,12 +285,12 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       return false;
     }
     return {
-      attach:async(send,revoke,checkpoint)=>{
+      attach:async(send,revoke,checkpoint,isRunnerConnected)=>{
         const [existing]=await db.execute<Assignment>(sql`select ${assignmentColumns} from ${assignmentTable} where run_id=${runId}::uuid`);
         if(existing&&checkpoint!==true)throw conflict(provider==="openai_dot"?"Dot bridge checkpoint missing; reconcile external work before continuing.":"Muse target-owned checkpoint missing; reconcile the original execution.");
         const [owner]=await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId,runId));
         if(!owner?.leaseExpiresAt||owner.leaseExpiresAt<=new Date()||ports.has(runId))throw conflict("Native run controller unavailable or already attached.");
-        const token=Symbol(runId);ports.set(runId,{token,generation:owner.controllerGeneration,send,revoke});
+        const token=Symbol(runId);ports.set(runId,{token,generation:owner.controllerGeneration,send,revoke,isRunnerConnected});
         try {
           await db.transaction(tx=>withExecutionAdmission(tx,execution.binding.companyId,execution.binding.agentId,runId,async()=>{
             const [binding]=await tx.execute<Binding>(sql`select ${bindingColumns} from ${bindingTable} where id=${ref.bindingId}::uuid for update`);
@@ -382,5 +440,10 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     const [row]=await db.execute<Receipt>(sql`select ${receiptColumns} from ${operationTable} where assignment_id=${assignmentId}::uuid and request_id=${requestId}::uuid`);
     if(!row)throw conflict("Operation does not exist.");if(provider==="openai_dot"&&row.outcome){const a=await assignment(db,assignmentId);const [binding]=a?await db.select({providerKind:dotAgentBindings.providerKind}).from(dotAgentBindings).where(eq(dotAgentBindings.id,a.bindingId)):[];if(binding?.providerKind==="grok_bot")await db.update(dotRunnerOperations).set({observedAt:new Date()}).where(eq(dotRunnerOperations.id,row.id));}await consumeHistory(row);return row.outcome??{status:row.status,requestId};
   }
-  return {operation,operationStatus,port,revokeRun:async(runId:string)=>{await ports.get(runId)?.revoke?.().catch(()=>{});}};
+  return {
+    operation, operationStatus, port,
+    submitInlineGrokReport: (subject:S, assignmentId:string, requestId:string, report:Record<string,unknown>) =>
+      operation(subject, assignmentId, requestId, "tool", report, undefined, true),
+    revokeRun:async(runId:string)=>{await ports.get(runId)?.revoke?.().catch(()=>{});},
+  };
 }

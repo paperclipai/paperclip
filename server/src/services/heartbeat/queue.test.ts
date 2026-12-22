@@ -1917,6 +1917,53 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(run.id);
   });
 
+  it("claims a ready agent's queued turn while another candidate's readiness read is slow", async () => {
+    const { company, agent, run } = await fixture("queued");
+    const [otherAgent] = await db.insert(agents).values({
+      companyId: company.id, name: "Another queue agent", adapterType: "process", status: "idle",
+    }).returning();
+    const [otherIssue] = await db.insert(issues).values({
+      companyId: company.id, title: "Another task", status: "todo", assigneeAgentId: otherAgent.id,
+    }).returning();
+    const [otherRun] = await db.insert(heartbeatRuns).values({
+      companyId: company.id, agentId: otherAgent.id, issueId: otherIssue.id, status: "queued",
+      invocationSource: "assignment", responsibleUserId: "queue-test-user", contextSnapshot: { issueId: otherIssue.id },
+    }).returning();
+    await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user" }).where(eq(heartbeatRuns.id, run.id));
+
+    const deps = callbacks(db);
+    deps.getAgent.mockImplementation(async (id) => {
+      const candidate = [agent, otherAgent].find(candidate => candidate.id === id);
+      if (!candidate) throw new Error(`Unexpected agent lookup: ${id}`);
+      return candidate;
+    });
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let slowAgentId: string | null = null;
+    deps.canStartNewExternalBotWork.mockImplementation(async (candidate) => {
+      if (slowAgentId === null) slowAgentId = candidate.id;
+      if (candidate.id === slowAgentId) {
+        await held;
+        return false;
+      }
+      return true;
+    });
+    const pass = createHeartbeatQueue(db, deps).resumeQueuedRunsAfterDrain({ companyId: company.id });
+    try {
+      await vi.waitFor(() => expect(deps.executeRun).toHaveBeenCalledTimes(1), { timeout: 2000 });
+      const readyRun = slowAgentId === agent.id ? otherRun : run;
+      const heldRun = slowAgentId === agent.id ? run : otherRun;
+      expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(readyRun.id);
+      const [heldRow] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, heldRun.id));
+      expect(heldRow?.status).toBe("queued");
+    } finally {
+      release();
+      await pass;
+    }
+    expect(deps.executeRun).toHaveBeenCalledTimes(1);
+  });
+
   it("starts each claimed run before claiming the next, within the agent's concurrency cap", async () => {
     // A claim commits a 60 s legacy controller lease that only the run's own
     // execution renews. A batch whose later claims are slow must not hold the
