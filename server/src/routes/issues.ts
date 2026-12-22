@@ -487,6 +487,7 @@ import {
   redactQuarantinedBodyForHigherTrust,
   resolveActorSourceTrustForIssue,
   LOW_TRUST_QUARANTINED_BODY,
+  redactQuarantinedActivityRowsForAgent,
   sanitizeQuarantinedCommentForHigherTrust,
   sanitizeQuarantinedDocumentForHigherTrust,
   sanitizeQuarantinedRevisionForHigherTrust,
@@ -9251,11 +9252,16 @@ export function issueRoutes(
       }
       const namedFlat = flatRows.length > 0
         ? await activitySvc.withActorNames(
-            await redactUnauthorizedRecordActivityRows(
+            await redactQuarantinedActivityRowsForAgent(
               db,
               req.actor,
               companyId,
-              await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, flatRows),
+              await redactUnauthorizedRecordActivityRows(
+                db,
+                req.actor,
+                companyId,
+                await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, flatRows),
+              ),
             ),
           )
         : [];
@@ -9515,11 +9521,13 @@ export function issueRoutes(
       if (typeof activitySvc.forIssueWithActorNames === "function") {
         const rows = await activitySvc.forIssueWithActorNames(issue.companyId, issue.id, 50);
         const filtered = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows);
-        return redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, filtered);
+        const recordRedacted = await redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, filtered);
+        return redactQuarantinedActivityRowsForAgent(db, req.actor, issue.companyId, recordRedacted);
       }
       const rows = await activitySvc.forIssue(issue.id, 50, issue.companyId);
       const filtered = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows);
-      const redacted = await redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, filtered);
+      const recordRedacted = await redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, filtered);
+      const redacted = await redactQuarantinedActivityRowsForAgent(db, req.actor, issue.companyId, recordRedacted);
       return activitySvc.withActorNames(redacted);
     };
     const conversationIssueIds = issue.conversationAgentId ? new Set([issue.id]) : new Set<string>();
@@ -14021,6 +14029,16 @@ export function issueRoutes(
         return;
       }
       const actor = getActorInfo(req);
+      if (
+        isLowTrustQuarantined(workProduct.sourceTrust) &&
+        req.actor.type === "agent" &&
+        (await shouldRedactLowTrustForHeartbeatContext(issue, actor))
+      ) {
+        res.status(403).json({
+          error: "Quarantined low-trust work products cannot be materialized by standard agents",
+        });
+        return;
+      }
       const result = await ensureArtifactReviewDocumentForWorkProduct({
         issue,
         workProduct,
@@ -14104,7 +14122,8 @@ export function issueRoutes(
                   eq(issueRows.id, req.body.sourceArtifactId),
                   eq(issueRows.sourceTrust, sourceTrust),
                 ),
-              );
+              )
+              .for("update");
             if (!targetIssueRow) {
               return { updatedSource: [], promotedIssue: null };
             }

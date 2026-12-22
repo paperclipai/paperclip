@@ -1,6 +1,6 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, heartbeatRuns, projects } from "@paperclipai/db";
+import { agents, heartbeatRuns, issueComments, issues, projects } from "@paperclipai/db";
 import {
   LOW_TRUST_REVIEW_PRESET,
   type SchemaBlock,
@@ -426,4 +426,126 @@ export async function isPositivelyLowTrustReaderForIssue(input: {
 }): Promise<boolean> {
   const resolved = await resolveActorSourceTrustStateForIssue(input);
   return resolved.kind === "low_trust_review";
+}
+
+export async function redactQuarantinedActivityRowsForAgent<
+  T extends { details?: Record<string, unknown> | null },
+>(
+  db: Db,
+  actor: { type: string; agentId?: string | null; runId?: string | null },
+  companyId: string,
+  rows: T[],
+): Promise<T[]> {
+  if (actor.type !== "agent" || rows.length === 0) return rows;
+  const candidateCommentIds = [
+    ...new Set(
+      rows
+        .map((row) => {
+          const details = readObject(row.details);
+          const commentId = typeof details?.commentId === "string" ? details.commentId : null;
+          const bodySnippet = typeof details?.bodySnippet === "string" ? details.bodySnippet : null;
+          return commentId && bodySnippet && bodySnippet !== LOW_TRUST_QUARANTINED_BODY ? commentId : null;
+        })
+        .filter((id): id is string => id !== null),
+    ),
+  ];
+  if (candidateCommentIds.length === 0) return rows;
+
+  const commentRows = await db
+    .select({
+      id: issueComments.id,
+      issueId: issueComments.issueId,
+      sourceTrust: issueComments.sourceTrust,
+      projectId: issues.projectId,
+    })
+    .from(issueComments)
+    .leftJoin(issues, and(eq(issues.id, issueComments.issueId), eq(issues.companyId, companyId)))
+    .where(and(eq(issueComments.companyId, companyId), inArray(issueComments.id, candidateCommentIds)));
+
+  const quarantinedCommentsById = new Map<string, string | null>();
+  for (const comment of commentRows) {
+    if (isLowTrustQuarantined(comment.sourceTrust)) {
+      quarantinedCommentsById.set(comment.id, comment.projectId ?? null);
+    }
+  }
+  if (quarantinedCommentsById.size === 0) return rows;
+
+  const actorAgentId = actor.agentId ?? null;
+  const actorRunId = actor.runId ?? null;
+  const distinctProjectIds = [
+    ...new Set(
+      [...quarantinedCommentsById.values()].filter(
+        (projectId): projectId is string => typeof projectId === "string" && projectId.length > 0,
+      ),
+    ),
+  ];
+  const [agentRow, runRow, projectRows] = await Promise.all([
+    actorAgentId
+      ? db
+          .select({ companyId: agents.companyId, permissions: agents.permissions })
+          .from(agents)
+          .where(and(eq(agents.id, actorAgentId), eq(agents.companyId, companyId)))
+          .then((result) => result[0] ?? null)
+      : Promise.resolve(null),
+    actorRunId
+      ? db
+          .select({
+            companyId: heartbeatRuns.companyId,
+            agentId: heartbeatRuns.agentId,
+            contextSnapshot: heartbeatRuns.contextSnapshot,
+          })
+          .from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, actorRunId), eq(heartbeatRuns.companyId, companyId)))
+          .then((result) => result[0] ?? null)
+      : Promise.resolve(null),
+    distinctProjectIds.length > 0
+      ? db
+          .select({
+            id: projects.id,
+            companyId: projects.companyId,
+            executionWorkspacePolicy: projects.executionWorkspacePolicy,
+          })
+          .from(projects)
+          .where(and(eq(projects.companyId, companyId), inArray(projects.id, distinctProjectIds)))
+      : Promise.resolve([]),
+  ]);
+  const runVerified = !actorRunId || (runRow !== null && runRow.agentId === actorAgentId);
+  const runSnapshot = readObject(runRow?.contextSnapshot);
+  const runExecutionPolicy = readObject(runSnapshot?.executionPolicy);
+  const projectsById = new Map(projectRows.map((project) => [project.id, project]));
+
+  const redactByProjectKey = new Map<string, boolean>();
+  for (const projectId of new Set(quarantinedCommentsById.values())) {
+    const key = projectId ?? "";
+    if (!actorAgentId || !runVerified) {
+      redactByProjectKey.set(key, true);
+      continue;
+    }
+    const projectRow = projectId ? (projectsById.get(projectId) ?? null) : null;
+    const resolution = resolveCoreTrustPreset({
+      companyId,
+      agent: agentRow,
+      project: projectRow,
+      run: runRow ? { companyId: runRow.companyId, executionPolicy: runExecutionPolicy } : null,
+    });
+    redactByProjectKey.set(key, resolution.kind !== "low_trust_review");
+  }
+
+  let changed = false;
+  const nextRows = rows.map((row) => {
+    const details = readObject(row.details);
+    const commentId = typeof details?.commentId === "string" ? details.commentId : null;
+    if (!commentId || !quarantinedCommentsById.has(commentId)) return row;
+    const projectKey = quarantinedCommentsById.get(commentId) ?? "";
+    if (!(redactByProjectKey.get(projectKey) ?? true)) return row;
+    changed = true;
+    return {
+      ...row,
+      details: {
+        ...details,
+        bodySnippet: LOW_TRUST_QUARANTINED_BODY,
+      },
+    };
+  });
+  return changed ? nextRows : rows;
 }
