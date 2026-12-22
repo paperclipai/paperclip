@@ -11120,35 +11120,37 @@ async function resolveReplacementWarmCheckpoint(input: {
   ) {
     return { checkpoint: null, refusal: null };
   }
-  const [priorRun] = await input.db
-    .select({
-      status: heartbeatRuns.status,
-      runnerProfileJson: heartbeatRuns.runnerProfileJson,
-    })
-    .from(heartbeatRuns)
-    .where(and(
-      eq(heartbeatRuns.id, priorIdentity.runId),
-      eq(heartbeatRuns.companyId, input.execution.binding.companyId),
-      eq(heartbeatRuns.agentId, input.execution.binding.agentId),
-      eq(heartbeatRuns.nativeIssueId, input.execution.binding.issueId),
-    ))
-    .limit(1);
-  const [priorOwner] = await input.db
-    .select({
-      phase: nativeRunFinalizations.phase,
-      resultId: nativeRunFinalizations.resultId,
-      leaseOwner: nativeRunFinalizations.leaseOwner,
-      controllerPid: nativeRunFinalizations.controllerPid,
-      controllerProcessStartedAt: nativeRunFinalizations.controllerProcessStartedAt,
-      controllerBootId: nativeRunFinalizations.controllerBootId,
-    })
-    .from(nativeRunFinalizations)
-    .where(and(
-      eq(nativeRunFinalizations.runId, priorIdentity.runId),
-      eq(nativeRunFinalizations.companyId, input.execution.binding.companyId),
-      eq(nativeRunFinalizations.issueId, input.execution.binding.issueId),
-    ))
-    .limit(1);
+  const [[priorRun], [priorOwner]] = await Promise.all([
+    input.db
+      .select({
+        status: heartbeatRuns.status,
+        runnerProfileJson: heartbeatRuns.runnerProfileJson,
+      })
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.id, priorIdentity.runId),
+        eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+        eq(heartbeatRuns.agentId, input.execution.binding.agentId),
+        eq(heartbeatRuns.nativeIssueId, input.execution.binding.issueId),
+      ))
+      .limit(1),
+    input.db
+      .select({
+        phase: nativeRunFinalizations.phase,
+        resultId: nativeRunFinalizations.resultId,
+        leaseOwner: nativeRunFinalizations.leaseOwner,
+        controllerPid: nativeRunFinalizations.controllerPid,
+        controllerProcessStartedAt: nativeRunFinalizations.controllerProcessStartedAt,
+        controllerBootId: nativeRunFinalizations.controllerBootId,
+      })
+      .from(nativeRunFinalizations)
+      .where(and(
+        eq(nativeRunFinalizations.runId, priorIdentity.runId),
+        eq(nativeRunFinalizations.companyId, input.execution.binding.companyId),
+        eq(nativeRunFinalizations.issueId, input.execution.binding.issueId),
+      ))
+      .limit(1),
+  ]);
   let controlSettled = false;
   try {
     const control = record(JSON.parse(readBoundedNativeFile(

@@ -35302,8 +35302,10 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
           })).resolves.toMatchObject({ exitCode: 0 });
           await closeIdleWarmNativeSessionsForRestart();
 
-          await fixture.pgDb.update(fixture.dbModule.heartbeatRuns).set({ status: "succeeded" })
-            .where(fixture.eq(fixture.dbModule.heartbeatRuns.id, fixture.run1Id));
+          await fixture.pgDb.update(fixture.dbModule.heartbeatRuns).set({
+            status: "succeeded",
+            finishedAt: new Date(Date.now() - 300_000),
+          }).where(fixture.eq(fixture.dbModule.heartbeatRuns.id, fixture.run1Id));
           await commitPriorRunFinalization(fixture);
           await fixture.pgDb.update(environmentLeases).set({
             status: "retained",
@@ -35868,8 +35870,10 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
           })).resolves.toMatchObject({ exitCode: 0 });
           await closeIdleWarmNativeSessionsForRestart();
 
-          await fixture.pgDb.update(fixture.dbModule.heartbeatRuns).set({ status: "succeeded" })
-            .where(fixture.eq(fixture.dbModule.heartbeatRuns.id, fixture.run1Id));
+          await fixture.pgDb.update(fixture.dbModule.heartbeatRuns).set({
+            status: "succeeded",
+            finishedAt: new Date(Date.now() - 300_000),
+          }).where(fixture.eq(fixture.dbModule.heartbeatRuns.id, fixture.run1Id));
           await commitPriorRunFinalization(fixture);
           await fixture.pgDb.update(environmentLeases).set({
             status: "retained",
@@ -36169,8 +36173,10 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
           })).resolves.toMatchObject({ exitCode: 0 });
           await closeIdleWarmNativeSessionsForRestart();
 
-          await fixture.pgDb.update(fixture.dbModule.heartbeatRuns).set({ status: "succeeded" })
-            .where(fixture.eq(fixture.dbModule.heartbeatRuns.id, fixture.run1Id));
+          await fixture.pgDb.update(fixture.dbModule.heartbeatRuns).set({
+            status: "succeeded",
+            finishedAt: new Date(Date.now() - 300_000),
+          }).where(fixture.eq(fixture.dbModule.heartbeatRuns.id, fixture.run1Id));
           await commitPriorRunFinalization(fixture);
           await fixture.pgDb.update(environmentLeases).set({
             status: "retained",
