@@ -737,7 +737,8 @@ describe("MCP broker revocation sync pagination, company isolation, and split-ro
 
       expect(proof.grantIds).toEqual([grantAId, grantBId]);
       expect(proof.admission.revocationAuthorities).toHaveLength(2);
-      // Strictly O(1) plugins query across multiple distinct companies.
+      // Mock-harness verification: readIdleMcpWakeProof reads the plugins table once for the pass
+      // (real Postgres statement/wait metering is enforced in mcp-broker-query-budget.test.ts).
       expect(harness.getPluginQueryCount()).toBe(1);
 
       // A stale / mismatched keyId within Company A must still fail readIdleMcpWakeProof.

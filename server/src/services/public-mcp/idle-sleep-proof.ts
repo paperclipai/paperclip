@@ -7,7 +7,12 @@ import type { Db } from "@paperclipai/db";
 import { instanceSettingsService } from "../instance-settings.js";
 import type { PublicMcpConfig } from "./oauth.js";
 import type { PublicMcpEvents } from "./events.js";
-import { readIdleMcpWakeProof, type IdleMcpWakeProof, type IdleMcpInspectionBudget } from "./idle-wake-proof.js";
+import {
+  readIdleMcpWakeProof,
+  type IdleMcpBrokerIdentitySnapshot,
+  type IdleMcpWakeProof,
+  type IdleMcpInspectionBudget,
+} from "./idle-wake-proof.js";
 import { readIdleMcpSubscriptionProof, type IdleMcpSubscriptionProof } from "./idle-subscription-proof.js";
 import { readIdleMcpEventSchedule, type IdleMcpEventScheduleProof } from "./idle-event-schedule.js";
 import { readIdleMcpTransferSchedule } from "./idle-transfer-schedule.js";
@@ -42,6 +47,7 @@ function reportFrontDoorHold(frontDoor: IdleDeadlineSnapshot) {
 }
 export async function readIdleMcpSleepProof(tx: Pick<Db, "select">, owner: object, context: {
   stackId: string; ownerId: string; capabilityGeneration: string; challenge: string; now: number; budget: IdleMcpInspectionBudget;
+  brokerIdentitySnapshot?: IdleMcpBrokerIdentitySnapshot;
 }) : Promise<IdleMcpSleepProof> {
   const services = owners.get(owner);
   await context.budget.beforeRead();

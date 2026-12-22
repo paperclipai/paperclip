@@ -2,6 +2,7 @@ import { readPhotonIdleIncomingProof } from "./chat-channels/imessage-photon/idl
 import { idleChatHistoryChecksForOwner } from "./chat-channels/idle-history-proof.js";
 import { readSlackIdleIncomingProof, slackHasRegisteredOptionsAtCurrentBuild } from "./chat-channels/slack/idle-incoming.js";
 import { readIdleMcpSleepProof, type IdleMcpSleepProof } from "./public-mcp/idle-sleep-proof.js";
+import type { IdleMcpBrokerIdentitySnapshot } from "./public-mcp/idle-wake-proof.js";
 import { idleMcpWorkQuery } from "./public-mcp/idle-work-query.js";
 import { idleExternalAgentIncomingWorkQuery } from "../modules/external-agents/index.js";
 import { apiWakeFingerprint, createApiWakeAdmission, type ApiWakeAdmission } from "./idle-api-wake-admission.js";
@@ -58,6 +59,7 @@ export async function readIdleIncomingWakeProof(
     receiverOwner: object;
     now?: () => number;
     inspectionNow?: number;
+    mcpBrokerIdentitySnapshot?: IdleMcpBrokerIdentitySnapshot;
   },
 ): Promise<IdleIncomingWakeProof | undefined> {
   const capability = input.capabilities?.incomingWake;
@@ -130,7 +132,9 @@ export async function readIdleIncomingWakeProof(
     const stackId = process.env.PAPERCLIP_CLOUD_STACK_ID;
     if (!stackId || !capability.mcpOAuthProof) throw new Error("MCP wake challenge is missing");
     proof.mcp = await readIdleMcpSleepProof(tx, input.receiverOwner, { stackId, ownerId: input.ownerId,
-      capabilityGeneration: capability.generation, challenge: capability.mcpOAuthProof.challenge, now: inspectionNow, budget: { beforeRead, check: () => { remaining(); } } });
+      capabilityGeneration: capability.generation, challenge: capability.mcpOAuthProof.challenge, now: inspectionNow,
+      brokerIdentitySnapshot: input.mcpBrokerIdentitySnapshot,
+      budget: { beforeRead, check: () => { remaining(); } } });
     remaining();
   }
   if (!capability.routes.includes("github-broker-events-v1")) {

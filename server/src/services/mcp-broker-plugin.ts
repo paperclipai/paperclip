@@ -109,6 +109,11 @@ export type McpBrokerClientResolution = {
 
 export interface McpBrokerScopedResolver {
   readonly hasCandidatePlugins: boolean;
+  readonly candidatePlugins: ReadonlyArray<{
+    readonly pluginId: string;
+    readonly pluginKey: string;
+    readonly processToken: symbol | null;
+  }>;
   /**
    * When non-null, every running operator-trusted candidate plugin has an
    * `enabledCompanies` allowlist; only these company IDs may be routed to a
@@ -158,6 +163,10 @@ function identityScopeCacheKey(pluginId: string, companyId?: string | null): str
 
 function getManagerCacheEpoch(workerManager: PluginWorkerManager): number {
   return managerCacheEpochs.get(workerManager) ?? 0;
+}
+
+export function getMcpBrokerCacheEpoch(workerManager: PluginWorkerManager): number {
+  return getManagerCacheEpoch(workerManager);
 }
 
 function bumpManagerCacheEpoch(workerManager: PluginWorkerManager): void {
@@ -765,6 +774,7 @@ export async function createMcpBrokerScopedResolver(
   if (!workerManager) {
     return {
       hasCandidatePlugins: false,
+      candidatePlugins: [],
       allowedCompanyIds: null,
       resolveClientForCompany: async () => ({ client: null, transientFailure: false }),
     };
@@ -860,8 +870,15 @@ export async function createMcpBrokerScopedResolver(
     return promise;
   };
 
+  const candidatePluginSummary = candidatePlugins.map((plugin) => ({
+    pluginId: plugin.id,
+    pluginKey: plugin.pluginKey,
+    processToken: workerManager.getWorker?.(plugin.id)?.processToken ?? null,
+  }));
+
   return {
     hasCandidatePlugins: candidatePlugins.length > 0,
+    candidatePlugins: candidatePluginSummary,
     allowedCompanyIds,
     resolveClientForCompany,
   };
