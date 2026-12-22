@@ -38,6 +38,8 @@ import {
 import { agentService } from "../services/agents.ts";
 import { companyService } from "../services/companies.ts";
 import { logActivity } from "../services/activity-log.js";
+import { routineService } from "../services/routines.ts";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.ts";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_CLEANUP_TEST_DATABASE_URL");
@@ -248,6 +250,43 @@ describeEmbeddedPostgres("cleanup removal services", () => {
     expect(latestRevision).toMatchObject({ revisionNumber: 2, changeSummary: "Default agent deleted" });
     expect(latestRevision!.snapshot).toMatchObject({ routine: { assigneeAgentId: null, status: "paused" } });
     expect(wakes.length).toBeGreaterThan(0);
+  });
+
+  it("releases a deleted agent's routines with the same number of statements for one routine or many", async () => {
+    const one = await seedFixture();
+    const many = await seedFixture();
+    const routineRows = (companyId: string, agentId: string, count: number) =>
+      Array.from({ length: count }, (_, index) => ({
+        id: randomUUID(), companyId, title: `Routine ${index + 1}`, assigneeAgentId: agentId, status: "active" as const,
+      }));
+    await db.insert(routines).values([
+      ...routineRows(one.companyId, one.agentId, 1),
+      ...routineRows(many.companyId, many.agentId, 5),
+    ]);
+
+    const meter = meterDatabaseStatements(db, external ?? tempDb!.connectionString);
+    try {
+      const release = async (companyId: string, agentId: string) => {
+        const before = meter.read().statements;
+        await db.transaction(async (tx) => {
+          await routineService(tx as unknown as typeof db).releaseDeletedAgentRoutines(tx as unknown as typeof db, companyId, agentId);
+        });
+        return meter.read().statements - before;
+      };
+      const forOne = await release(one.companyId, one.agentId);
+      const forMany = await release(many.companyId, many.agentId);
+      expect(forMany).toBe(forOne);
+    } finally {
+      meter.uninstall();
+    }
+
+    const released = await db.select().from(routines).where(eq(routines.companyId, many.companyId));
+    expect(released).toHaveLength(5);
+    for (const routine of released) {
+      expect(routine).toMatchObject({ assigneeAgentId: null, status: "paused", latestRevisionNumber: 1 });
+      const [revision] = await db.select().from(routineRevisions).where(eq(routineRevisions.id, routine.latestRevisionId!));
+      expect(revision).toMatchObject({ routineId: routine.id, revisionNumber: 1, changeSummary: "Default agent deleted" });
+    }
   });
 
   it("removes issue read states and activity rows before deleting the company", async () => {
