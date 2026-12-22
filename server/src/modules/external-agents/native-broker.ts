@@ -194,14 +194,14 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     const runnerConnected = () => ports.get(a.runId)?.isRunnerConnected?.() === true;
     const extendedReportWait = waitForInlineGrokReport && runnerConnected();
     const waitStartedAt = performance.now();
-    const deadline = waitStartedAt + (extendedReportWait ? 8_000 : 1_500);
+    const deadline = waitStartedAt + (extendedReportWait ? 12_000 : 1_500);
     for (;;) {
       const r=await receipt(db,reserved.id);
       if(r?.outcome){await identity.authorize(subject,id,true);if(provider==="openai_dot"){const [binding]=await db.select({providerKind:dotAgentBindings.providerKind}).from(dotAgentBindings).where(eq(dotAgentBindings.id,b.id));if(binding?.providerKind==="grok_bot")await db.update(dotRunnerOperations).set({observedAt:new Date()}).where(eq(dotRunnerOperations.id,r.id));}await consumeHistory(r);return r.outcome;}
       if(r?.status==="unknown"){await identity.authorize(subject,id,true);return {status:"unknown",assignmentId:id,requestId,canReplay:false};}
       const now = performance.now();
       if (now >= deadline || (extendedReportWait && !runnerConnected())) break;
-      const interval = extendedReportWait && now - waitStartedAt >= 400 ? 350 : 50;
+      const interval = extendedReportWait && now - waitStartedAt >= 400 ? 550 : 50;
       await new Promise(resolve => setTimeout(resolve, Math.min(interval, deadline - now)));
       if (!extendedReportWait && performance.now() >= deadline) break;
     }
