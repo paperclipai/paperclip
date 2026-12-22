@@ -2107,6 +2107,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       req?: Request;
       agentId?: string | null;
       newAgent?: boolean;
+      allowInstall?: boolean;
     },
   ): Promise<void> {
     if (adapterType !== "paperclip_runner") return;
@@ -2141,19 +2142,91 @@ function inlineAgentFileMimeType(filename: string): string | null {
     } else if (profile.provider === "azure_foundry") {
       const req = foundryAccess?.req;
       const userId = req ? responsibleUserForAiRequest(req) : null;
+      const mayInstall = Boolean(foundryAccess?.newAgent || foundryAccess?.allowInstall);
       const allowUninstalledShared = Boolean(
-        foundryAccess?.newAgent && req && (await canManageAiConnections(db, req, companyId)),
+        mayInstall &&
+          req &&
+          (await canInstallSharedFoundryConnection(req, companyId, profile.connectionId)),
       );
       await authorizeCompanyMicrosoftFoundryConnection(db, {
         companyId,
         connectionId: profile.connectionId,
         userId,
         agentId: foundryAccess?.agentId ?? null,
-        allowUninstalledPersonal: Boolean(foundryAccess?.newAgent),
+        allowUninstalledPersonal: Boolean(mayInstall && userId),
         allowUninstalledShared,
         allowSystemSharedWithoutUser: !req,
       });
     }
+  }
+
+  async function canInstallSharedFoundryConnection(
+    req: Request,
+    companyId: string,
+    connectionId: string,
+  ): Promise<boolean> {
+    if (await canManageAiConnections(db, req, companyId)) return true;
+    return canInstallSharedAiConnectionForNewAgent(db, req, companyId, {
+      provider: "openai",
+      method: "api_key",
+      mode: "shared",
+      connectionId,
+      grantId: "",
+    });
+  }
+
+  async function resolveAzureFoundryConnectionInstallForAgent(
+    req: Request,
+    companyId: string,
+    adapterType: string | null | undefined,
+    adapterConfig: Record<string, unknown>,
+    options: { agentId?: string | null; newAgent: boolean },
+  ): Promise<{ connectionId: string; createdByUserId: string | null } | undefined> {
+    if (adapterType !== "paperclip_runner" || adapterConfig.provider !== "azure_foundry") {
+      return undefined;
+    }
+    let profile;
+    try {
+      profile = resolvePaperclipRunnerProviderProfile(adapterConfig, { companyId });
+    } catch (error) {
+      if (error instanceof PaperclipRunnerProviderProfileError) {
+        throw unprocessable(error.message, { code: error.code });
+      }
+      throw error;
+    }
+    if (profile.provider !== "azure_foundry") return undefined;
+    if (req.actor.type === "agent") {
+      await connectionManagementService(db).authorize(req.actor, "connections:profiles", {
+        type: "connection_management",
+        companyId,
+        purpose: "ai",
+        targetAgentId: options.agentId ?? undefined,
+        connectionId: profile.connectionId,
+        operation: options.newAgent ? "agent.ai-binding.create" : "agent.ai-binding.update",
+      });
+    }
+    const userId = responsibleUserForAiRequest(req);
+    const allowUninstalledShared = await canInstallSharedFoundryConnection(
+      req,
+      companyId,
+      profile.connectionId,
+    );
+    const authorized = await authorizeCompanyMicrosoftFoundryConnection(db, {
+      companyId,
+      connectionId: profile.connectionId,
+      userId,
+      agentId: options.agentId ?? null,
+      allowUninstalledPersonal: Boolean(userId),
+      allowUninstalledShared,
+      allowSystemSharedWithoutUser: false,
+    });
+    if (authorized.ownership !== "personal" && !allowUninstalledShared) {
+      return undefined;
+    }
+    return {
+      connectionId: authorized.connectionId,
+      createdByUserId: userId,
+    };
   }
 
   function resolvePaperclipRunnerAdapterTransition(input: {
@@ -5102,7 +5175,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       companyId,
       hireInput.adapterType,
       rawHireAdapterConfig,
-      { req, newAgent: true },
+      { req, agentId: hiredAgentId, newAgent: true },
     );
     assertNoNewAgentLegacyPromptTemplate(
       hireInput.adapterType,
@@ -5214,6 +5287,15 @@ function inlineAgentFileMimeType(filename: string): string | null {
         await assertCloudTrialInferenceEligible(db, companyId);
       }
       const managedHireConnection = managedHireBinding ? await validateManagedAgentBinding(req, companyId, hiredAgentId, normalizedHireInput.adapterType, normalizedHireInput.adapterConfig, managedHireBinding, normalizedHireInput.defaultEnvironmentId, "none", true) : undefined;
+      const foundryHireInstall = !managedHireConnection
+        ? await resolveAzureFoundryConnectionInstallForAgent(
+            req,
+            companyId,
+            normalizedHireInput.adapterType,
+            normalizedHireInput.adapterConfig,
+            { agentId: hiredAgentId, newAgent: true },
+          )
+        : undefined;
       const createdAgent = await svcLifecycle.requestHire(
         companyId,
         {
@@ -5231,7 +5313,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
           ...(req.actor.type === "board" && req.body.budgetMonthlyCents > 0 ? { initialBudgetPolicyUserId: getActorInfo(req).actorId } : {}),
           runnerResolved: true,
           responsibleUserId: responsibleUserForAiRequest(req),
-          aiConnectionInstall: managedHireConnection ? { ...managedHireConnection, createdByUserId: responsibleUserForAiRequest(req) } : undefined,
+          aiConnectionInstall: managedHireConnection
+            ? { ...managedHireConnection, createdByUserId: responsibleUserForAiRequest(req) }
+            : foundryHireInstall,
           claudeLogin: {
             storedSessionId: hireStoredSessionId ?? null,
             ownerUserId: req.actor.type === "agent" ? null : (req.actor.userId ?? null),
@@ -5522,6 +5606,15 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
     const managedBinding = normalizedRuntimeConfig.aiConnection ? aiRuntimeConnectionBindingSchema.parse(normalizedRuntimeConfig.aiConnection) : undefined;
     const managedConnection = managedBinding && !setupId ? await validateManagedAgentBinding(req, companyId, agentId, createInput.adapterType, normalizedAdapterConfig, managedBinding, createInput.defaultEnvironmentId, "none", true) : undefined;
+    const foundryCreateInstall = !managedConnection && !setupId
+      ? await resolveAzureFoundryConnectionInstallForAgent(
+          req,
+          companyId,
+          createInput.adapterType,
+          normalizedAdapterConfig,
+          { agentId, newAgent: true },
+        )
+      : undefined;
     const createdAgent = await svcLifecycle.requestHire(
       companyId,
       {
@@ -5541,7 +5634,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
         ...(req.actor.type === "board" && req.body.budgetMonthlyCents > 0 ? { initialBudgetPolicyUserId: getActorInfo(req).actorId } : {}),
         runnerResolved: true,
         responsibleUserId: responsibleUserForAiRequest(req),
-        aiConnectionInstall: managedConnection ? { ...managedConnection, createdByUserId: responsibleUserForAiRequest(req) } : undefined,
+        aiConnectionInstall: managedConnection
+          ? { ...managedConnection, createdByUserId: responsibleUserForAiRequest(req) }
+          : foundryCreateInstall,
         claudeLogin: {
           storedSessionId: createStoredSessionId ?? null,
           ownerUserId: req.actor.type === "agent" ? null : (req.actor.userId ?? null),
@@ -6383,7 +6478,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           existing.companyId,
           requestedAdapterType,
           rawEffectiveAdapterConfig,
-          { req, agentId: existing.id, newAgent: isAgentSetupDraft(existing) },
+          { req, agentId: existing.id, newAgent: isAgentSetupDraft(existing), allowInstall: true },
         );
       }
       const effectiveAdapterConfig = applyCodexLocalKeyIsolation(
@@ -6458,6 +6553,19 @@ function inlineAgentFileMimeType(filename: string): string | null {
           !configuringSetup && (!runtimeSettings || changed) ? "legacy" : "none", configuringSetup, Boolean(runtimeSettings));
       }
     }
+    const foundryPatchInstall =
+      touchesAdapterConfiguration &&
+      !isAgentSetupDraft(existing) &&
+      requestedAdapterType === "paperclip_runner" &&
+      nextAiConfig.provider === "azure_foundry"
+        ? await resolveAzureFoundryConnectionInstallForAgent(
+            req,
+            existing.companyId,
+            requestedAdapterType,
+            nextAiConfig,
+            { agentId: existing.id, newAgent: false },
+          )
+        : undefined;
     if (requestedRuntimeConfig) patchData.runtimeConfig = requestedRuntimeConfig;
     if (touchesAdapterConfiguration || Object.prototype.hasOwnProperty.call(patchData, "defaultEnvironmentId")) {
       const nextDefaultEnvironmentId = Object.prototype.hasOwnProperty.call(patchData, "defaultEnvironmentId")
@@ -6523,6 +6631,18 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
       return;
+    }
+    if (foundryPatchInstall) {
+      await db
+        .insert(toolConnectionInstalls)
+        .values({
+          companyId: agent.companyId,
+          connectionId: foundryPatchInstall.connectionId,
+          targetType: "agent",
+          targetId: agent.id,
+          createdByUserId: foundryPatchInstall.createdByUserId,
+        })
+        .onConflictDoNothing();
     }
 
     await logActivity(db, {

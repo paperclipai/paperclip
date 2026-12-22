@@ -84,7 +84,10 @@ export function parseAzureFoundryProviderProfile(
     foundryAgentName: parsed.data.foundryAgentName,
     foundryAgentVersion: parsed.data.foundryAgentVersion,
     foundryProtocol: parsed.data.foundryProtocol,
-    enablePaperclipMcp: parsed.data.enablePaperclipMcp,
+    enablePaperclipMcp:
+      parsed.data.foundryProtocol === "responses"
+        ? parsed.data.enablePaperclipMcp
+        : false,
     foundryPortalUrl: parsed.data.foundryPortalUrl,
     companyContextInstructions: parsed.data.companyContextInstructions,
     maxEstimatedSessionCostUsd: parsed.data.maxEstimatedSessionCostUsd,
@@ -121,7 +124,10 @@ export function buildAzureFoundryNativeProviderInput(
           projectEndpoint: conn.projectEndpoint,
           agentName: profile.foundryAgentName,
         }),
-      enablePaperclipMcp: profile.enablePaperclipMcp,
+      enablePaperclipMcp:
+        profile.foundryProtocol === "responses"
+          ? profile.enablePaperclipMcp
+          : false,
       ...(profile.companyContextInstructions
         ? { companyContextInstructions: profile.companyContextInstructions }
         : {}),

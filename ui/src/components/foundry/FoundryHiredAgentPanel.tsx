@@ -113,9 +113,13 @@ export function FoundryHiredAgentPanel({
           </label>
           <Select
             value={foundryProtocol}
-            onValueChange={(val) =>
-              onChangeProtocol(val as MicrosoftFoundryProtocol)
-            }
+            onValueChange={(val) => {
+              const nextProto = val as MicrosoftFoundryProtocol;
+              onChangeProtocol(nextProto);
+              if (nextProto === "a2a" && enablePaperclipMcp) {
+                onChangeEnablePaperclipMcp(false);
+              }
+            }}
           >
             <SelectTrigger id="foundry-settings-protocol" className="w-full min-w-0">
               <SelectValue />
@@ -157,14 +161,15 @@ export function FoundryHiredAgentPanel({
             Paperclip MCP Tools
           </div>
           <p className="text-xs text-muted-foreground">
-            Mint a run-scoped MCP endpoint for every Paperclip-initiated run so
-            this Foundry agent can read/comment on tasks, create subtasks,
-            update status, and access company Record Databases.
+            {foundryProtocol === "a2a"
+              ? "Paperclip MCP tools require the Responses protocol."
+              : "Mint a run-scoped MCP endpoint for every Paperclip-initiated run so this Foundry agent can read/comment on tasks, create subtasks, update status, and access company Record Databases."}
           </p>
         </div>
         <ToggleSwitch
           aria-label="Paperclip MCP Tools"
-          checked={enablePaperclipMcp}
+          disabled={foundryProtocol === "a2a"}
+          checked={foundryProtocol === "responses" && enablePaperclipMcp}
           onCheckedChange={onChangeEnablePaperclipMcp}
         />
       </div>

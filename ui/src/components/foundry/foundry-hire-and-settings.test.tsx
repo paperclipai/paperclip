@@ -311,7 +311,7 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
           />
           <FoundrySkillsNotice
             foundryAgentName="triage-bot"
-            foundryPortalUrl="https://evil.example.com/phish"
+            foundryPortalUrl="https://evil.dev.azure.com/phish"
           />
         </div>,
       );
@@ -321,6 +321,39 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
       "https://ai.azure.com/foundryProject/p1/agents/triage-bot",
       "https://ai.azure.com/",
     ]);
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("disables and unchecks Paperclip MCP Tools when A2A protocol is selected", async () => {
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <FoundryHiredAgentPanel
+          foundryAgentName="a2a-bot"
+          foundryAgentVersion="2"
+          foundryProtocol="a2a"
+          enablePaperclipMcp={true}
+          maxEstimatedSessionCostUsd={5}
+          companyContextInstructions=""
+          foundryPortalUrl="https://ai.azure.com/foundryProject/p1/agents/a2a-bot"
+          onChangeProtocol={vi.fn()}
+          onChangeEnablePaperclipMcp={vi.fn()}
+          onChangeMaxSessionCostUsd={vi.fn()}
+          onChangeCompanyContextInstructions={vi.fn()}
+        />,
+      );
+    });
+    expect(container.textContent).toContain(
+      "Paperclip MCP tools require the Responses protocol.",
+    );
+    const mcpToggle = container.querySelector<HTMLButtonElement>(
+      '[aria-label="Paperclip MCP Tools"]',
+    );
+    expect(mcpToggle).not.toBeNull();
+    expect(mcpToggle?.disabled).toBe(true);
+    expect(mcpToggle?.getAttribute("aria-checked")).toBe("false");
     await act(async () => {
       root.unmount();
     });

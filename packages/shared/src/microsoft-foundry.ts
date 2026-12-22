@@ -29,8 +29,12 @@ const ACR_HOST_SUFFIX = ".azurecr.io";
 const BLOB_HOST_SUFFIX = ".blob.core.windows.net";
 const TRUSTED_AZURE_PORTAL_HOSTS = new Set([
   "ai.azure.com",
-  "portal.azure.com",
   "ml.azure.com",
+  "portal.azure.com",
+  "ms.portal.azure.com",
+  "portal.azure.us",
+  "ai.azure.us",
+  "portal.azure.cn",
 ]);
 const AKS_RESOURCE_ID_PATTERN =
   /^\/subscriptions\/[0-9a-f-]{36}\/resourceGroups\/[A-Za-z0-9._()-]{1,90}\/providers\/Microsoft\.ContainerService\/managedClusters\/[A-Za-z0-9_-]{1,63}$/i;
@@ -48,7 +52,7 @@ export function isValidMicrosoftFoundryPortalUrl(rawUrl: string): boolean {
     return false;
   }
   const host = parsed.hostname.toLowerCase();
-  return TRUSTED_AZURE_PORTAL_HOSTS.has(host) || host.endsWith(".azure.com");
+  return TRUSTED_AZURE_PORTAL_HOSTS.has(host);
 }
 
 export function sanitizeMicrosoftFoundryPortalUrl(
@@ -265,7 +269,7 @@ export const microsoftFoundryDiscoveredAgentSchema = z
       .max(2048)
       .refine(
         isValidMicrosoftFoundryPortalUrl,
-        "Foundry portal URL must be an https://*.azure.com URL",
+        "Foundry portal URL must be an official Azure AI or Azure Portal HTTPS URL",
       ),
     skills: z.array(z.string().trim().min(1).max(256)).max(64).default([]),
   })
@@ -289,7 +293,7 @@ export const azureFoundryRunnerAgentConfigSchema = z
       .max(2048)
       .refine(
         isValidMicrosoftFoundryPortalUrl,
-        "Foundry portal URL must be an https://*.azure.com URL",
+        "Foundry portal URL must be an official Azure AI or Azure Portal HTTPS URL",
       )
       .optional(),
     companyContextInstructions: z.string().max(65_536).optional(),
@@ -345,7 +349,7 @@ export const microsoftFoundryConnectionSummarySchema = z
       .max(2048)
       .refine(
         isValidMicrosoftFoundryPortalUrl,
-        "Foundry portal URL must be an https://*.azure.com URL",
+        "Foundry portal URL must be an official Azure AI or Azure Portal HTTPS URL",
       ),
     authMode: z.enum(MICROSOFT_FOUNDRY_AUTH_MODES),
     tenantId: z.string().trim().optional(),
@@ -405,7 +409,7 @@ export const microsoftFoundryPreflightResultSchema = z
       .max(2048)
       .refine(
         isValidMicrosoftFoundryPortalUrl,
-        "Foundry portal URL must be an https://*.azure.com URL",
+        "Foundry portal URL must be an official Azure AI or Azure Portal HTTPS URL",
       ),
     authMode: z.enum(MICROSOFT_FOUNDRY_AUTH_MODES),
     models: z.array(microsoftFoundryDiscoveredModelSchema),

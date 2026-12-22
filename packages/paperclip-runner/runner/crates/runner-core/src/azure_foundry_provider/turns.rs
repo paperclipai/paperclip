@@ -190,7 +190,7 @@ pub(super) fn compose_foundry_instructions(
     if !config.company_context_instructions.trim().is_empty() {
         parts.push(config.company_context_instructions.trim().to_owned());
     }
-    if config.enable_paperclip_mcp {
+    if config.protocol == "responses" && config.enable_paperclip_mcp {
         if let Some(binding) = mcp {
             if is_public_https_mcp_url(&binding.url) {
                 parts.push(format!(
@@ -275,10 +275,10 @@ pub(super) fn build_a2a_request_body(
     session_ref: &FoundrySessionRef,
     message: &str,
     turn_id: &str,
-    mcp: Option<&TransientMcpBinding>,
+    _mcp: Option<&TransientMcpBinding>,
 ) -> Value {
     let clean_message = extract_clean_foundry_turn_input(message);
-    let text = match compose_foundry_instructions(config, mcp) {
+    let text = match compose_foundry_instructions(config, None) {
         Some(instructions) if matches!(session_ref, FoundrySessionRef::Pending(_)) => {
             format!("{instructions}\n\n{clean_message}")
         }
@@ -606,8 +606,15 @@ fn classify_a2a_non_completed_state(raw_state: &str) -> Option<(&'static str, bo
     let state = normalized
         .strip_prefix("task-state-")
         .unwrap_or(normalized.as_str());
-    if state.is_empty() || state == "completed" {
+    if state == "completed" {
         return None;
+    }
+    if state.is_empty() {
+        return Some((
+            "azure_foundry_a2a_not_completed",
+            true,
+            "unspecified".to_owned(),
+        ));
     }
     let (code, retryable) = match state {
         "failed" => ("azure_foundry_a2a_task_failed", false),
@@ -742,33 +749,63 @@ fn process_sse_event_frame(
         }
         "response.completed" => {
             let resp = payload.get("response").unwrap_or(&payload);
-            if let Some(status) = resp.get("status").and_then(Value::as_str) {
-                if status == "incomplete" {
-                    let reason = resp
-                        .pointer("/incomplete_details/reason")
-                        .and_then(Value::as_str)
-                        .unwrap_or("incomplete");
-                    let _ = tx.send(WorkerEvent::Failed {
-                        turn_id: turn_id.to_owned(),
-                        code: "azure_foundry_response_incomplete".to_owned(),
-                        message: format!("Microsoft Foundry response ended incomplete ({reason})"),
-                        retryable: false,
-                    });
-                    return SseAction::TerminatedWithError;
+            match resp.get("status") {
+                Some(status_val) => {
+                    let Some(status) = status_val.as_str() else {
+                        let _ = tx.send(WorkerEvent::Failed {
+                            turn_id: turn_id.to_owned(),
+                            code: "azure_foundry_response_failed".to_owned(),
+                            message:
+                                "Microsoft Foundry response returned a non-string status field"
+                                    .to_owned(),
+                            retryable: false,
+                        });
+                        return SseAction::TerminatedWithError;
+                    };
+                    if status != "completed" {
+                        if status == "incomplete" {
+                            let reason = resp
+                                .pointer("/incomplete_details/reason")
+                                .and_then(Value::as_str)
+                                .unwrap_or("incomplete");
+                            let _ = tx.send(WorkerEvent::Failed {
+                                turn_id: turn_id.to_owned(),
+                                code: "azure_foundry_response_incomplete".to_owned(),
+                                message: format!(
+                                    "Microsoft Foundry response ended incomplete ({reason})"
+                                ),
+                                retryable: false,
+                            });
+                        } else if matches!(status, "in_progress" | "queued" | "requires_action") {
+                            let _ = tx.send(WorkerEvent::Failed {
+                                turn_id: turn_id.to_owned(),
+                                code: "azure_foundry_response_incomplete".to_owned(),
+                                message: format!(
+                                    "Microsoft Foundry response did not reach terminal completion (status '{status}')"
+                                ),
+                                retryable: true,
+                            });
+                        } else {
+                            let msg = resp
+                                .pointer("/error/message")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "Microsoft Foundry response ended with status '{status}'"
+                                    )
+                                });
+                            let _ = tx.send(WorkerEvent::Failed {
+                                turn_id: turn_id.to_owned(),
+                                code: "azure_foundry_response_failed".to_owned(),
+                                message: msg,
+                                retryable: false,
+                            });
+                        }
+                        return SseAction::TerminatedWithError;
+                    }
                 }
-                if matches!(status, "failed" | "cancelled" | "canceled") {
-                    let msg = resp
-                        .pointer("/error/message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Microsoft Foundry response did not complete successfully");
-                    let _ = tx.send(WorkerEvent::Failed {
-                        turn_id: turn_id.to_owned(),
-                        code: "azure_foundry_response_failed".to_owned(),
-                        message: msg.to_owned(),
-                        retryable: false,
-                    });
-                    return SseAction::TerminatedWithError;
-                }
+                None => {}
             }
             if let Some(session) = extract_responses_session_ref(resp) {
                 *new_session_ref = Some(session);
@@ -973,29 +1010,65 @@ pub(super) async fn run_responses_turn(
             });
             return;
         }
-        if let Some(resp_status) = parsed.get("status").and_then(Value::as_str) {
-            if resp_status == "incomplete" {
-                let reason = parsed
-                    .pointer("/incomplete_details/reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("incomplete");
-                let _ = tx.send(WorkerEvent::Failed {
-                    turn_id: turn_id.to_owned(),
-                    code: "azure_foundry_response_incomplete".to_owned(),
-                    message: format!("Microsoft Foundry response ended incomplete ({reason})"),
-                    retryable: false,
-                });
-                return;
+        let is_response_object = parsed.get("object").and_then(Value::as_str) == Some("response");
+        match parsed.get("status") {
+            Some(status_val) => {
+                let Some(resp_status) = status_val.as_str() else {
+                    let _ = tx.send(WorkerEvent::Failed {
+                        turn_id: turn_id.to_owned(),
+                        code: "azure_foundry_response_failed".to_owned(),
+                        message: "Microsoft Foundry response returned a non-string status"
+                            .to_owned(),
+                        retryable: false,
+                    });
+                    return;
+                };
+                if resp_status != "completed" {
+                    if resp_status == "incomplete" {
+                        let reason = parsed
+                            .pointer("/incomplete_details/reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("incomplete");
+                        let _ = tx.send(WorkerEvent::Failed {
+                            turn_id: turn_id.to_owned(),
+                            code: "azure_foundry_response_incomplete".to_owned(),
+                            message: format!(
+                                "Microsoft Foundry response ended incomplete ({reason})"
+                            ),
+                            retryable: false,
+                        });
+                    } else if matches!(resp_status, "in_progress" | "queued" | "requires_action") {
+                        let _ = tx.send(WorkerEvent::Failed {
+                            turn_id: turn_id.to_owned(),
+                            code: "azure_foundry_response_incomplete".to_owned(),
+                            message: format!(
+                                "Microsoft Foundry JSON response returned unfinished status '{resp_status}'"
+                            ),
+                            retryable: true,
+                        });
+                    } else {
+                        let _ = tx.send(WorkerEvent::Failed {
+                            turn_id: turn_id.to_owned(),
+                            code: "azure_foundry_response_failed".to_owned(),
+                            message: format!(
+                                "Microsoft Foundry response ended with status '{resp_status}'"
+                            ),
+                            retryable: false,
+                        });
+                    }
+                    return;
+                }
             }
-            if matches!(resp_status, "failed" | "cancelled" | "canceled") {
+            None if is_response_object => {
                 let _ = tx.send(WorkerEvent::Failed {
                     turn_id: turn_id.to_owned(),
                     code: "azure_foundry_response_failed".to_owned(),
-                    message: format!("Microsoft Foundry response ended with status {resp_status}"),
+                    message: "Microsoft Foundry response object omitted terminal status".to_owned(),
                     retryable: false,
                 });
                 return;
             }
+            None => {}
         }
         let text = extract_responses_text(&parsed);
         let (input_tokens, output_tokens, cache_read_tokens) = extract_responses_usage(&parsed);
@@ -1432,28 +1505,61 @@ pub(super) async fn run_a2a_turn(
 
     let result = parsed.get("result").unwrap_or(&parsed);
     let (text, context_id) = extract_a2a_text_and_context(&parsed);
-    if let Some(raw_state) = result
+    let raw_state_val = result
         .pointer("/status/state")
         .or_else(|| result.get("state"))
-        .and_then(Value::as_str)
-    {
-        if let Some((code, retryable, state_label)) = classify_a2a_non_completed_state(raw_state) {
-            let message = if text.trim().is_empty() {
-                format!("Microsoft Foundry A2A task ended in non-completed state '{state_label}'")
-            } else {
-                format!(
-                    "Microsoft Foundry A2A task ended in non-completed state '{state_label}': {}",
-                    text.trim()
-                )
+        .or_else(|| result.pointer("/task/status/state"));
+    let is_task_shaped = result.get("status").is_some()
+        || result.get("task").is_some()
+        || result
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k.eq_ignore_ascii_case("task"));
+    match raw_state_val {
+        Some(val) => {
+            let Some(raw_state) = val.as_str() else {
+                let _ = tx.send(WorkerEvent::Failed {
+                    turn_id: turn_id.to_owned(),
+                    code: "azure_foundry_a2a_not_completed".to_owned(),
+                    message: "Microsoft Foundry A2A task returned a non-string status.state"
+                        .to_owned(),
+                    retryable: false,
+                });
+                return;
             };
+            if let Some((code, retryable, state_label)) =
+                classify_a2a_non_completed_state(raw_state)
+            {
+                let message = if text.trim().is_empty() {
+                    format!(
+                        "Microsoft Foundry A2A task ended in non-completed state '{state_label}'"
+                    )
+                } else {
+                    format!(
+                        "Microsoft Foundry A2A task ended in non-completed state '{state_label}': {}",
+                        text.trim()
+                    )
+                };
+                let _ = tx.send(WorkerEvent::Failed {
+                    turn_id: turn_id.to_owned(),
+                    code: code.to_owned(),
+                    message,
+                    retryable,
+                });
+                return;
+            }
+        }
+        None if is_task_shaped => {
             let _ = tx.send(WorkerEvent::Failed {
                 turn_id: turn_id.to_owned(),
-                code: code.to_owned(),
-                message,
-                retryable,
+                code: "azure_foundry_a2a_not_completed".to_owned(),
+                message: "Microsoft Foundry A2A task response omitted terminal status.state"
+                    .to_owned(),
+                retryable: true,
             });
             return;
         }
+        None => {}
     }
 
     let (input_tokens, output_tokens, cache_read_tokens) = extract_a2a_usage(&parsed);

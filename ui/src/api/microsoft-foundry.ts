@@ -1,4 +1,3 @@
-import { queryOptions } from "@tanstack/react-query";
 import type {
   MicrosoftFoundryConnectionSummary,
   MicrosoftFoundryDiscoveredAgent,
@@ -7,8 +6,6 @@ import type {
   MicrosoftFoundryPreflightResult,
 } from "@paperclipai/shared";
 import { api, type RequestOptions } from "./client";
-
-export const MICROSOFT_FOUNDRY_CONNECTIONS_STALE_TIME_MS = 30_000;
 
 export interface MicrosoftFoundryConnectionsResponse {
   connections: Array<MicrosoftFoundryConnectionSummary & { enabled?: boolean }>;
@@ -74,13 +71,3 @@ export const microsoftFoundryApi = {
       { timeoutMs: 20_000, ...options },
     ),
 };
-
-export function microsoftFoundryConnectionsQuery(companyId: string) {
-  return queryOptions({
-    queryKey: ["microsoft-foundry", "connections", companyId] as const,
-    queryFn: ({ signal }) =>
-      microsoftFoundryApi.listConnections(companyId, { signal }),
-    staleTime: MICROSOFT_FOUNDRY_CONNECTIONS_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-  });
-}

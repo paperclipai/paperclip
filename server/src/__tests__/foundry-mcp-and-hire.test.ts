@@ -2,9 +2,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import express from "express";
 import request from "supertest";
 import { randomUUID } from "node:crypto";
-import type { Db } from "@paperclipai/db";
+import { toolConnectionInstalls, type Db } from "@paperclipai/db";
+import {
+  isValidMicrosoftFoundryPortalUrl,
+  sanitizeMicrosoftFoundryPortalUrl,
+} from "@paperclipai/shared";
 import { stripSecretBearingUrlParts } from "../credential-names.js";
 import { foundryMcpRoutes } from "../routes/foundry-mcp.js";
+import { prepareAzureFoundryRuntime } from "../services/native-runtime/azure-foundry-runtime.js";
+import { initializeAgentHire } from "../services/agent-hiring.js";
+import * as agentFileDurabilityModule from "../services/agent-file-durability.js";
+import * as agentIdentityModule from "../services/agent-identity.js";
+import * as agentCredentialsModule from "../services/agent-credentials.js";
 import {
   authenticateFoundryRunMcpToken,
   clearAllFoundryRunMcpTokensForTest,
@@ -706,6 +715,624 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
     );
     expect(await resolvedConn.getAccessToken()).toBe("entra-jwt-canonical");
     expect(fetcher).toHaveBeenCalledTimes(1);
+
+    // 7. Saved-environment Test (probeMode + actorUserId) and creation-recovery cleanup (heartbeatRunId)
+    //    succeed on personal connections, while anonymous runtime/cleanup without probe/runId fails closed!
+    grantKind = "user";
+    grantSubjectUserId = "owner-user";
+    installs = [];
+    const validRunId = randomUUID();
+    const makePersonalRuntimeDb = (withLiveRun: boolean) => {
+      let nonJoinCall = 0;
+      return {
+        select: () => ({
+          from: () => ({
+            innerJoin: () => ({
+              where: async () => [
+                {
+                  connection: {
+                    id: connId,
+                    companyId,
+                    name: "Owner Personal Foundry",
+                    connectionPurpose: "ai",
+                    enabled: true,
+                    status: "active",
+                    healthStatus: "ok",
+                    config: {
+                      ai: {
+                        provider: "openai",
+                        method: "api_key",
+                        routing: {
+                          kind: "microsoft-foundry",
+                          protocol: "responses",
+                          auth: "bearer",
+                          foundry: {
+                            projectEndpoint: canonicalEndpoint,
+                            authMode: "api_key",
+                          },
+                          models: [{ id: "gpt-5.4" }],
+                        },
+                      },
+                    },
+                  },
+                  grant: {
+                    id: grantId,
+                    companyId,
+                    connectionId: connId,
+                    kind: "user",
+                    subjectUserId: "owner-user",
+                    status: "active",
+                    credentialSecretRefs: [
+                      {
+                        secretId,
+                        configPath: "ai.credential",
+                        versionSelector: "latest",
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            where: () => {
+              nonJoinCall += 1;
+              const idx = nonJoinCall;
+              return Object.assign(Promise.resolve([] as unknown[]), {
+                limit: async () => {
+                  // First .limit(1) in runtime/cleanup is heartbeatRuns lookup; second is companySecrets
+                  if (idx === 1) {
+                    return withLiveRun
+                      ? [
+                          {
+                            id: validRunId,
+                            responsibleUserId: "owner-user",
+                            agentId: null,
+                          },
+                        ]
+                      : [];
+                  }
+                  return [{ latestVersion: 1, aiSessionEpoch: 1 }];
+                },
+              });
+            },
+          }),
+        }),
+      } as unknown as Db;
+    };
+
+    // Anonymous runtime call without probeMode or valid heartbeatRunId fails closed
+    await expect(
+      hydrateAzureFoundryLinkedConnectionConfig({
+        db: makePersonalRuntimeDb(false),
+        companyId,
+        provider: "azure-foundry",
+        mode: "runtime",
+        runtimeContext: { consumerId: "env-1" },
+        config: { connectionId: connId },
+      }),
+    ).rejects.toThrow("not shared with the acting user");
+
+    // Authenticated saved-environment Test button (probeMode: true + actorUserId: "owner-user") succeeds
+    const savedProbeHydrated = await hydrateAzureFoundryLinkedConnectionConfig({
+      db: makePersonalRuntimeDb(false),
+      companyId,
+      provider: "azure-foundry",
+      mode: "runtime",
+      runtimeContext: {
+        consumerId: "env-1",
+        actorUserId: "owner-user",
+        probeMode: true,
+      },
+      config: { connectionId: connId },
+    });
+    expect(savedProbeHydrated.projectEndpoint).toBe(canonicalEndpoint);
+    expect(savedProbeHydrated.apiKey).toBe("resolved-entra-client-secret");
+
+    // Creation-recovery cleanup with operation.runId (heartbeatRunId) resolves owner-user and succeeds
+    const recoveryCleanupHydrated =
+      await hydrateAzureFoundryLinkedConnectionConfig({
+        db: makePersonalRuntimeDb(true),
+        companyId,
+        provider: "azure-foundry",
+        mode: "cleanup",
+        runtimeContext: {
+          consumerId: "sandbox-cleanup",
+          heartbeatRunId: validRunId,
+        },
+        config: { connectionId: connId },
+      });
+    expect(recoveryCleanupHydrated.projectEndpoint).toBe(canonicalEndpoint);
+    expect(recoveryCleanupHydrated.apiKey).toBe("resolved-entra-client-secret");
+  });
+
+  it("persists toolConnectionInstalls when hiring Foundry agents on agent-restricted shared or personal connections so runtime authorization succeeds", async () => {
+    const companyId = randomUUID();
+    const sharedConnId = randomUUID();
+    const personalConnId = randomUUID();
+    const sharedGrantId = randomUUID();
+    const personalGrantId = randomUUID();
+    const secretId = randomUUID();
+    const existingOtherAgentId = randomUUID();
+    const ownerUserId = "board-owner-1";
+    const endpoint =
+      "https://contoso-prod.services.ai.azure.com/api/projects/core-proj";
+
+    // Both connections start installed ONLY on `existingOtherAgentId` (NO company-wide install!).
+    const persistedInstalls: Array<{
+      companyId: string;
+      connectionId: string;
+      targetType: string;
+      targetId: string;
+      createdByUserId: string | null;
+    }> = [
+      {
+        companyId,
+        connectionId: sharedConnId,
+        targetType: "agent",
+        targetId: existingOtherAgentId,
+        createdByUserId: ownerUserId,
+      },
+      {
+        companyId,
+        connectionId: personalConnId,
+        targetType: "agent",
+        targetId: existingOtherAgentId,
+        createdByUserId: ownerUserId,
+      },
+    ];
+
+    const connections = new Map([
+      [
+        sharedConnId,
+        {
+          connection: {
+            id: sharedConnId,
+            companyId,
+            name: "Restricted Shared Foundry",
+            connectionPurpose: "ai",
+            enabled: true,
+            status: "active",
+            healthStatus: "ok",
+            config: {
+              ai: {
+                provider: "openai",
+                method: "api_key",
+                routing: {
+                  kind: "microsoft-foundry",
+                  protocol: "responses",
+                  auth: "bearer",
+                  foundry: {
+                    projectEndpoint: endpoint,
+                    authMode: "api_key",
+                  },
+                  models: [],
+                },
+              },
+            },
+          },
+          grant: {
+            id: sharedGrantId,
+            companyId,
+            connectionId: sharedConnId,
+            kind: "organization",
+            subjectUserId: null,
+            status: "active",
+            credentialSecretRefs: [
+              {
+                secretId,
+                configPath: "ai.credential",
+                versionSelector: "latest",
+              },
+            ],
+          },
+        },
+      ],
+      [
+        personalConnId,
+        {
+          connection: {
+            id: personalConnId,
+            companyId,
+            name: "Owner Personal Foundry",
+            connectionPurpose: "ai",
+            enabled: true,
+            status: "active",
+            healthStatus: "ok",
+            config: {
+              ai: {
+                provider: "openai",
+                method: "api_key",
+                routing: {
+                  kind: "microsoft-foundry",
+                  protocol: "responses",
+                  auth: "bearer",
+                  foundry: {
+                    projectEndpoint: endpoint,
+                    authMode: "api_key",
+                  },
+                  models: [],
+                },
+              },
+            },
+          },
+          grant: {
+            id: personalGrantId,
+            companyId,
+            connectionId: personalConnId,
+            kind: "user",
+            subjectUserId: ownerUserId,
+            status: "active",
+            credentialSecretRefs: [
+              {
+                secretId,
+                configPath: "ai.credential",
+                versionSelector: "latest",
+              },
+            ],
+          },
+        },
+      ],
+    ]);
+
+    let activeConnFilterId = sharedConnId;
+    let activeRunResponsibleUserId: string | null = null;
+    const activeRunId = randomUUID();
+
+    const makeStatefulDb = () =>
+      ({
+        insert: () => ({
+          values: (rows: unknown) => ({
+            onConflictDoNothing: async () => {
+              const items = Array.isArray(rows) ? rows : [rows];
+              for (const item of items) {
+                const rec = item as {
+                  companyId?: string;
+                  connectionId?: string;
+                  targetType?: string;
+                  targetId?: string;
+                  createdByUserId?: string | null;
+                };
+                if (rec.connectionId && rec.targetType && rec.targetId) {
+                  const exists = persistedInstalls.some(
+                    (i) =>
+                      i.companyId === rec.companyId &&
+                      i.connectionId === rec.connectionId &&
+                      i.targetType === rec.targetType &&
+                      i.targetId === rec.targetId,
+                  );
+                  if (!exists) {
+                    persistedInstalls.push({
+                      companyId: rec.companyId ?? companyId,
+                      connectionId: rec.connectionId,
+                      targetType: rec.targetType,
+                      targetId: rec.targetId,
+                      createdByUserId: rec.createdByUserId ?? null,
+                    });
+                  }
+                }
+              }
+            },
+          }),
+        }),
+        select: () => ({
+          from: (table: unknown) => ({
+            innerJoin: () => ({
+              where: async () => {
+                const found = connections.get(activeConnFilterId);
+                return found ? [found] : [];
+              },
+            }),
+            where: () => {
+              const rows: unknown[] =
+                table === toolConnectionInstalls
+                  ? persistedInstalls.filter(
+                      (i) => i.connectionId === activeConnFilterId,
+                    )
+                  : [];
+              return Object.assign(Promise.resolve(rows), {
+                limit: async () => [
+                  {
+                    id: activeRunId,
+                    responsibleUserId: activeRunResponsibleUserId,
+                    latestVersion: 1,
+                    aiSessionEpoch: 1,
+                  },
+                ],
+              });
+            },
+          }),
+        }),
+      }) as unknown as Db;
+
+    vi.spyOn(aiConnectionsModule, "aiConnectionService").mockReturnValue({
+      credential: vi.fn().mockResolvedValue("foundry-api-key-secret"),
+    } as never);
+
+    // Before hiring/installing, a new agent ID is DENIED at runtime on both restricted connections!
+    const hiredSharedAgentId = randomUUID();
+    const hiredPersonalAgentId = randomUUID();
+
+    activeConnFilterId = sharedConnId;
+    await expect(
+      authorizeCompanyMicrosoftFoundryConnection(makeStatefulDb(), {
+        companyId,
+        connectionId: sharedConnId,
+        agentId: hiredSharedAgentId,
+        userId: null,
+        allowSystemSharedWithoutUser: true,
+      }),
+    ).rejects.toThrow("not permitted for this agent");
+
+    activeConnFilterId = personalConnId;
+    await expect(
+      authorizeCompanyMicrosoftFoundryConnection(makeStatefulDb(), {
+        companyId,
+        connectionId: personalConnId,
+        agentId: hiredPersonalAgentId,
+        userId: ownerUserId,
+      }),
+    ).rejects.toThrow("not permitted for this agent");
+
+    // Exercise the real initializeAgentHire(txDb, created, { aiConnectionInstall }) path
+    // wired by POST /companies/:companyId/agent-hires and POST /companies/:companyId/agents!
+    vi.spyOn(
+      agentFileDurabilityModule,
+      "initializeDurableAgentFiles",
+    ).mockResolvedValue(undefined as never);
+    vi.spyOn(agentIdentityModule, "agentIdentityService").mockReturnValue({
+      ensureAgentIdentity: vi.fn().mockResolvedValue(undefined),
+    } as never);
+    vi.spyOn(agentCredentialsModule, "agentCredentialService").mockReturnValue({
+      syncAgentSecretBindings: vi.fn().mockResolvedValue(undefined),
+    } as never);
+
+    const makeRuntimeContext = () => {
+      const base = {
+        prompt: {
+          revision: PAPERCLIP_EXECUTION_PROMPT_REVISION,
+          text: PAPERCLIP_EXECUTION_PROMPT,
+          digest: nativeRuntimePromptDigest(),
+        },
+        instructions: {
+          entryPath: "AGENTS.md",
+          bundle: {
+            schema: NATIVE_RUNTIME_ASSET_SCHEMA,
+            digest: "c".repeat(64),
+            manifestDigest: "e".repeat(64),
+            rootPath: "/tmp/inst",
+            fileCount: 1,
+            totalBytes: 10,
+          },
+        },
+        skills: [],
+        mcp: {
+          assignmentSetId: "set-1",
+          digest: "d".repeat(64),
+          bindingId: "bind-1",
+        },
+      };
+      return {
+        ...base,
+        aggregateDigest: canonicalNativeRuntimeContextDigest(base),
+      };
+    };
+
+    const makeHireRecord = (id: string, connectionId: string) =>
+      ({
+        id,
+        companyId,
+        name: "Foundry Triage",
+        role: "general",
+        status: "idle",
+        adapterType: "paperclip_runner",
+        adapterConfig: {
+          provider: "azure_foundry",
+          connectionId,
+          foundryAgentName: "triage-bot",
+          foundryProtocol: "responses",
+          enablePaperclipMcp: true,
+        },
+        runtimeConfig: {},
+        permissions: {},
+        metadata: null,
+        createdAt: new Date("2026-01-01T00:00:00.000Z"),
+      }) as Parameters<typeof initializeAgentHire>[1];
+
+    // (a) Hire with shared connection restricted to selected agents (NO company-wide install):
+    activeConnFilterId = sharedConnId;
+    const authSharedForHire = await authorizeCompanyMicrosoftFoundryConnection(
+      makeStatefulDb(),
+      {
+        companyId,
+        connectionId: sharedConnId,
+        userId: ownerUserId,
+        agentId: hiredSharedAgentId,
+        allowUninstalledPersonal: true,
+        allowUninstalledShared: true,
+      },
+    );
+    await initializeAgentHire(
+      makeStatefulDb(),
+      makeHireRecord(hiredSharedAgentId, sharedConnId),
+      {
+        setupOnly: true,
+        createdByUserId: ownerUserId,
+        aiConnectionInstall: {
+          connectionId: authSharedForHire.connectionId,
+          createdByUserId: ownerUserId,
+        },
+      },
+    );
+
+    // Runtime execution via prepareAzureFoundryRuntime with responsibleUserId: null + agentId: hiredSharedAgentId now SUCCEEDS!
+    activeRunResponsibleUserId = null;
+    const sharedProviderInput = resolvePaperclipRunnerNativeProviderInput({
+      companyId,
+      backend: "azure_foundry_agent_api",
+      adapterConfig: {
+        provider: "azure_foundry",
+        connectionId: sharedConnId,
+        foundryAgentName: "triage-bot",
+        foundryProtocol: "responses",
+        enablePaperclipMcp: true,
+      },
+      azureFoundryConnection: {
+        id: sharedConnId,
+        projectEndpoint: endpoint,
+      },
+    });
+    const sharedExec = buildNativeExecutionInput({
+      companyId,
+      runId: activeRunId,
+      agentId: hiredSharedAgentId,
+      issue: {
+        id: randomUUID(),
+        identifier: "PAP-101",
+        title: "Shared run",
+        description: null,
+        workMode: "standard",
+      },
+      taskPrompt: "Run shared check",
+      workspace: {
+        id: randomUUID(),
+        cwd: "/tmp/ws",
+        repoUrl: null,
+        repoRef: null,
+        branchName: null,
+      },
+      normalizedSessionId: null,
+      ...sharedProviderInput,
+      completionContract: {
+        id: "cc-1",
+        sha256: "a".repeat(64),
+        schemaVersion: "paperclip.completion-contract.v1",
+        contract: {
+          revision: "rev-1",
+          objective: "Done",
+          criteria: [{ id: "c1", requirement: "Done" }],
+        },
+      },
+      runtimeContext: makeRuntimeContext(),
+    });
+    if (sharedExec.provider.kind !== "azure_foundry") {
+      throw new Error("Expected azure_foundry provider");
+    }
+    const preparedShared = await prepareAzureFoundryRuntime({
+      db: makeStatefulDb(),
+      execution: sharedExec as Parameters<
+        typeof prepareAzureFoundryRuntime
+      >[0]["execution"],
+      environment: {},
+      runnerPublicUrl: "https://paperclip.example.com",
+    });
+    expect(preparedShared.environment.AZURE_FOUNDRY_BEARER_TOKEN).toBe(
+      "foundry-api-key-secret",
+    );
+    expect(preparedShared.environment.PAPERCLIP_FOUNDRY_MCP_URL).toContain(
+      `/api/mcp/foundry-runs/${activeRunId}`,
+    );
+    preparedShared.revoke();
+
+    // (b) Hire with personal connection that ALREADY had an install on existingOtherAgentId:
+    activeConnFilterId = personalConnId;
+    const authPersonalForHire =
+      await authorizeCompanyMicrosoftFoundryConnection(makeStatefulDb(), {
+        companyId,
+        connectionId: personalConnId,
+        userId: ownerUserId,
+        agentId: hiredPersonalAgentId,
+        allowUninstalledPersonal: true,
+        allowUninstalledShared: false,
+      });
+    await initializeAgentHire(
+      makeStatefulDb(),
+      makeHireRecord(hiredPersonalAgentId, personalConnId),
+      {
+        setupOnly: true,
+        createdByUserId: ownerUserId,
+        aiConnectionInstall: {
+          connectionId: authPersonalForHire.connectionId,
+          createdByUserId: ownerUserId,
+        },
+      },
+    );
+
+    // Runtime execution via prepareAzureFoundryRuntime for hiredPersonalAgentId + a2a protocol now SUCCEEDS
+    // AND forces enablePaperclipMcp=false so no unauthenticated MCP URL is minted!
+    activeRunResponsibleUserId = ownerUserId;
+    const nativeProvider = resolvePaperclipRunnerNativeProviderInput({
+      companyId,
+      backend: "azure_foundry_agent_api",
+      adapterConfig: {
+        provider: "azure_foundry",
+        connectionId: personalConnId,
+        foundryAgentName: "triage-bot",
+        foundryProtocol: "a2a",
+        enablePaperclipMcp: true, // must be forced false for a2a!
+      },
+      azureFoundryConnection: {
+        id: personalConnId,
+        projectEndpoint: endpoint,
+      },
+    });
+    expect(nativeProvider.provider).toBe("azure_foundry");
+    if (nativeProvider.provider === "azure_foundry") {
+      expect(nativeProvider.azureFoundryProfile.enablePaperclipMcp).toBe(false);
+    }
+    const personalExec = buildNativeExecutionInput({
+      companyId,
+      runId: activeRunId,
+      agentId: hiredPersonalAgentId,
+      issue: {
+        id: randomUUID(),
+        identifier: "PAP-102",
+        title: "Personal run",
+        description: null,
+        workMode: "standard",
+      },
+      taskPrompt: "Run personal check",
+      workspace: {
+        id: randomUUID(),
+        cwd: "/tmp/ws",
+        repoUrl: null,
+        repoRef: null,
+        branchName: null,
+      },
+      normalizedSessionId: null,
+      ...nativeProvider,
+      completionContract: {
+        id: "cc-2",
+        sha256: "a".repeat(64),
+        schemaVersion: "paperclip.completion-contract.v1",
+        contract: {
+          revision: "rev-1",
+          objective: "Done",
+          criteria: [{ id: "c1", requirement: "Done" }],
+        },
+      },
+      runtimeContext: makeRuntimeContext(),
+    });
+    const preparedPersonal = await prepareAzureFoundryRuntime({
+      db: makeStatefulDb(),
+      execution: personalExec as Parameters<
+        typeof prepareAzureFoundryRuntime
+      >[0]["execution"],
+      environment: {},
+      runnerPublicUrl: "https://paperclip.example.com",
+    });
+    expect(preparedPersonal.environment.AZURE_FOUNDRY_BEARER_TOKEN).toBe(
+      "foundry-api-key-secret",
+    );
+    expect(
+      preparedPersonal.environment.PAPERCLIP_FOUNDRY_MCP_URL,
+    ).toBeUndefined();
+
+    // Verify strict portal URL allowlist rejects *.dev.azure.com while allowing official portals
+    expect(isValidMicrosoftFoundryPortalUrl("https://ai.azure.com/foundryProject/p1")).toBe(true);
+    expect(isValidMicrosoftFoundryPortalUrl("https://portal.azure.com/#blade/foo")).toBe(true);
+    expect(isValidMicrosoftFoundryPortalUrl("https://evil.dev.azure.com/foo")).toBe(false);
+    expect(
+      sanitizeMicrosoftFoundryPortalUrl("https://evil.dev.azure.com/foo"),
+    ).toBe("https://ai.azure.com");
   });
 
   it("wires azure_foundry through provider-profile, runtime-mode, native-execution-input, and billing", () => {

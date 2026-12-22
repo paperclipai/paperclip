@@ -774,10 +774,10 @@ export async function resolveEnvironmentDriverConfigForRuntime(
   context?: {
     issueId?: string | null;
     heartbeatRunId?: string | null;
+    actorUserId?: string | null;
+    probeMode?: boolean;
     // Force applying the active custom-image template even without a run/issue
-    // context. Operator-initiated `Test` probes have no issueId/heartbeatRunId
-    // but must still resolve the active custom image as prepared runtime
-    // configuration and tooling so the test reflects what real agent runs use.
+    // context so operator Test probes reflect prepared runtime configuration.
     applyCustomImageTemplate?: boolean;
     readOnlyCustomImageTemplate?: boolean;
     readOnlyInspection?: boolean;
@@ -857,6 +857,8 @@ export async function resolveEnvironmentDriverConfigForRuntime(
           consumerId: environmentId!,
           issueId: context?.issueId ?? null,
           heartbeatRunId: context?.heartbeatRunId ?? null,
+          actorUserId: context?.actorUserId ?? null,
+          probeMode: context?.probeMode === true,
           readOnlyInspection: context?.readOnlyInspection,
         },
       })) as SandboxEnvironmentConfig;

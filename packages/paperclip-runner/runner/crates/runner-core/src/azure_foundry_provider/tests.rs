@@ -964,6 +964,146 @@ fn a2a_fails_on_non_completed_states_and_records_token_usage() {
 }
 
 #[test]
+fn non_sse_json_and_a2a_task_require_explicit_completed_status_and_gate_a2a_mcp() {
+    // 1. Non-SSE JSON /responses with unfinished "in_progress" or missing status on "object": "response" must fail.
+    let json_in_progress = json!({
+        "id": "resp_ip",
+        "object": "response",
+        "status": "in_progress",
+        "output": [{ "content": [{ "text": "Still working" }] }]
+    })
+    .to_string();
+    let json_missing_status = json!({
+        "id": "resp_no_status",
+        "object": "response",
+        "output": [{ "content": [{ "text": "No terminal status" }] }]
+    })
+    .to_string();
+    let (endpoint_json, _cap_json, handle_json) = spawn_fake_foundry(vec![
+        (
+            "application/json",
+            json!({ "id": "conv_json_1" }).to_string(),
+        ),
+        ("application/json", json_in_progress),
+        ("application/json", json_missing_status),
+    ]);
+    let cfg_json = base_config(endpoint_json, "responses");
+    let mut provider_json = AzureFoundryProvider::start_with_credentials(
+        &cfg_json,
+        SensitiveCredential("tok".to_owned()),
+        FoundryAuthMode::Bearer,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("start json");
+
+    provider_json
+        .start_turn("Check JSON in_progress", "", "turn-json-ip")
+        .expect("start json ip");
+    let ev_ip = drain_turn(&mut provider_json);
+    assert!(ev_ip.iter().any(|ev| matches!(
+        ev,
+        ProviderEvent::Notification { method, params }
+            if method == "turn/completed"
+                && params["turn"]["status"] == "failed"
+                && params["error"]["code"] == "azure_foundry_response_incomplete"
+    )));
+
+    provider_json
+        .start_turn("Check JSON missing status", "", "turn-json-nostat")
+        .expect("start json nostat");
+    let ev_nostat = drain_turn(&mut provider_json);
+    assert!(ev_nostat.iter().any(|ev| matches!(
+        ev,
+        ProviderEvent::Notification { method, params }
+            if method == "turn/completed"
+                && params["turn"]["status"] == "failed"
+                && params["error"]["code"] == "azure_foundry_response_failed"
+    )));
+    handle_json.join().expect("json server");
+
+    // 2. A2A "kind": "task" with "status": { "state": "working" } or missing state must fail,
+    //    and enable_paperclip_mcp must never inject MCP endpoint text into A2A prompts.
+    let a2a_working = json!({
+        "jsonrpc": "2.0",
+        "id": "turn-a2a-work",
+        "result": {
+            "kind": "task",
+            "contextId": "ctx-work",
+            "status": { "state": "working" }
+        }
+    })
+    .to_string();
+    let a2a_missing_state = json!({
+        "jsonrpc": "2.0",
+        "id": "turn-a2a-nostate",
+        "result": {
+            "kind": "task",
+            "contextId": "ctx-work",
+            "status": {}
+        }
+    })
+    .to_string();
+    let (endpoint_a2a, captured_a2a, handle_a2a) = spawn_fake_foundry(vec![
+        ("application/json", a2a_working),
+        ("application/json", a2a_missing_state),
+    ]);
+    let mut cfg_a2a = base_config(endpoint_a2a, "a2a");
+    cfg_a2a.enable_paperclip_mcp = true;
+    let public_mcp = TransientMcpBinding {
+        url: "https://paperclip.example.com/api/mcp/foundry-runs/11111111-1111-4111-8111-111111111111"
+            .to_owned(),
+        bearer_token: "secret-run-tok".to_owned(),
+    };
+    let mut provider_a2a = AzureFoundryProvider::start_with_credentials(
+        &cfg_a2a,
+        SensitiveCredential("tok".to_owned()),
+        FoundryAuthMode::Bearer,
+        Some(public_mcp),
+        None,
+        None,
+        true,
+    )
+    .expect("start a2a");
+
+    provider_a2a
+        .start_turn("Run task 1", "", "turn-a2a-work")
+        .expect("turn a2a work");
+    let ev_work = drain_turn(&mut provider_a2a);
+    assert!(ev_work.iter().any(|ev| matches!(
+        ev,
+        ProviderEvent::Notification { method, params }
+            if method == "turn/completed"
+                && params["turn"]["status"] == "failed"
+                && params["error"]["code"] == "azure_foundry_a2a_not_completed"
+    )));
+
+    provider_a2a
+        .start_turn("Run task 2", "", "turn-a2a-nostate")
+        .expect("turn a2a nostate");
+    let ev_missing = drain_turn(&mut provider_a2a);
+    assert!(ev_missing.iter().any(|ev| matches!(
+        ev,
+        ProviderEvent::Notification { method, params }
+            if method == "turn/completed"
+                && params["turn"]["status"] == "failed"
+                && params["error"]["code"] == "azure_foundry_a2a_not_completed"
+    )));
+    handle_a2a.join().expect("a2a server");
+
+    let reqs = captured_a2a.lock().unwrap();
+    let sent_text = reqs[0].body["params"]["message"]["parts"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        !sent_text.contains("PAPERCLIP_MCP_ENDPOINT"),
+        "A2A turns must never inject unauthenticated MCP endpoint instructions"
+    );
+}
+
+#[test]
 fn streaming_rejects_oversized_body_and_cancels_stalled_stream_promptly() {
     // Server 1: advertises/streams > MAX_RESPONSE_BODY_BYTES JSON body and stops as soon as client drops socket.
     let listener_big = TcpListener::bind("127.0.0.1:0").expect("bind big");

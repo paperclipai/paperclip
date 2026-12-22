@@ -98,7 +98,7 @@ export async function prepareAzureFoundryRuntime(input: {
     connectionId: profile.connectionId,
     userId: responsibleUserId,
     agentId: execution.binding.agentId,
-    allowSystemSharedWithoutUser: !responsibleUserId,
+    allowSystemSharedWithoutUser: Boolean(runRow) && !responsibleUserId,
     audit: {
       responsibleUserId,
       actorType: "agent",
@@ -119,7 +119,7 @@ export async function prepareAzureFoundryRuntime(input: {
   };
 
   let mintedForRun = false;
-  if (profile.enablePaperclipMcp) {
+  if (profile.enablePaperclipMcp && profile.protocol === "responses") {
     const baseUrl = resolvePublicPaperclipBaseUrl(input.runnerPublicUrl);
     if (baseUrl) {
       const minted = mintFoundryRunMcpToken({

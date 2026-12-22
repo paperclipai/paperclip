@@ -1505,11 +1505,20 @@ export function environmentRoutes(
         );
       }
     }
+    const probeActorUserId =
+      actor.actorType === "user"
+        ? actor.actorId
+        : req.actor.type === "agent"
+          ? (req.actor.onBehalfOfUserId ?? null)
+          : null;
     const probe = await probeEnvironment(db, environment, {
       companyId: companyIdForProbe,
       pluginWorkerManager: options.pluginWorkerManager,
       applyCustomImageTemplate: environment.driver === "sandbox",
       acquireSandboxRuntimeLease: environment.driver === "sandbox",
+      actorUserId: probeActorUserId,
+      heartbeatRunId: actor.runId ?? null,
+      probeMode: true,
     });
     await logInstanceEnvironmentActivity({
       actor,
@@ -1560,6 +1569,12 @@ export function environmentRoutes(
         createdAt: new Date(),
         updatedAt: new Date(),
       };
+      const draftProbeActorUserId =
+        actor.actorType === "user"
+          ? actor.actorId
+          : req.actor.type === "agent"
+            ? (req.actor.onBehalfOfUserId ?? null)
+            : null;
       const probe = await probeEnvironment(db, environment, {
         companyId,
         pluginWorkerManager: options.pluginWorkerManager,
@@ -1567,6 +1582,9 @@ export function environmentRoutes(
           driver: req.body.driver,
           config: normalizedConfig,
         } as ParsedEnvironmentConfig,
+        actorUserId: draftProbeActorUserId,
+        heartbeatRunId: actor.runId ?? null,
+        probeMode: true,
       });
       await logInstanceEnvironmentActivity({
         actor,

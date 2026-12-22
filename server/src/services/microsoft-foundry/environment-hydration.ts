@@ -27,6 +27,8 @@ export interface FoundryEnvironmentRuntimeContext {
   consumerId: string;
   issueId?: string | null;
   heartbeatRunId?: string | null;
+  actorUserId?: string | null;
+  probeMode?: boolean;
   readOnlyInspection?: boolean;
 }
 
@@ -83,12 +85,19 @@ async function resolveRunIdentity(
   db: Db,
   companyId: string,
   heartbeatRunId?: string | null,
-): Promise<{ responsibleUserId: string | null; agentId: string | null }> {
-  if (!heartbeatRunId) {
-    return { responsibleUserId: null, agentId: null };
+): Promise<{
+  foundRun: boolean;
+  responsibleUserId: string | null;
+  agentId: string | null;
+}> {
+  const trimmedRunId =
+    typeof heartbeatRunId === "string" ? heartbeatRunId.trim() : "";
+  if (!trimmedRunId) {
+    return { foundRun: false, responsibleUserId: null, agentId: null };
   }
   const [run] = await db
     .select({
+      id: heartbeatRuns.id,
       responsibleUserId: heartbeatRuns.responsibleUserId,
       agentId: heartbeatRuns.agentId,
     })
@@ -96,13 +105,17 @@ async function resolveRunIdentity(
     .where(
       and(
         eq(heartbeatRuns.companyId, companyId),
-        eq(heartbeatRuns.id, heartbeatRunId),
+        eq(heartbeatRuns.id, trimmedRunId),
       ),
     )
     .limit(1);
+  if (!run || run.id !== trimmedRunId) {
+    return { foundRun: false, responsibleUserId: null, agentId: null };
+  }
   return {
-    responsibleUserId: run?.responsibleUserId ?? null,
-    agentId: run?.agentId ?? null,
+    foundRun: true,
+    responsibleUserId: run.responsibleUserId ?? null,
+    agentId: run.agentId ?? null,
   };
 }
 
@@ -143,8 +156,14 @@ export async function hydrateAzureFoundryEnvironmentConfigForPersistence(input: 
   );
   if (!connectionId) return input.config;
 
-  const userId = input.actor?.userId ?? null;
-  const agentId = input.actor?.agentId ?? null;
+  const userId =
+    typeof input.actor?.userId === "string" && input.actor.userId.trim()
+      ? input.actor.userId.trim()
+      : null;
+  const agentId =
+    typeof input.actor?.agentId === "string" && input.actor.agentId.trim()
+      ? input.actor.agentId.trim()
+      : null;
   const authorized = await authorizeCompanyMicrosoftFoundryConnection(
     input.db,
     {
@@ -152,7 +171,7 @@ export async function hydrateAzureFoundryEnvironmentConfigForPersistence(input: 
       connectionId,
       userId,
       agentId,
-      allowSystemSharedWithoutUser: !userId,
+      allowSystemSharedWithoutUser: false,
     },
   );
 
@@ -166,11 +185,10 @@ export async function hydrateAzureFoundryEnvironmentConfigForPersistence(input: 
  * Authorizes and hydrates a linked Microsoft Foundry connection for sandbox
  * environment probes, runtime execution, and orphan lease cleanup.
  *
- * Connection-owned fields (`projectEndpoint`, `authMode`, `tenantId`,
- * `clientId`, `aksResourceId`, `blobContainerUrl`, and the active secret) are
- * authoritatively overwritten from the authorized connection so a caller can
- * never override `projectEndpoint` to exfiltrate credentials and stale fields
- * from a previously selected connection never survive.
+ * Security invariant: never grants anonymous access when neither an authorized
+ * operator probe (`mode === "probe"` with valid `accessContext`, or
+ * `runtimeContext.probeMode === true` with an authenticated `actorUserId`) nor
+ * a verified database `heartbeatRunId` is present.
  */
 export async function hydrateAzureFoundryLinkedConnectionConfig(input: {
   db: Db;
@@ -192,19 +210,25 @@ export async function hydrateAzureFoundryLinkedConnectionConfig(input: {
   let allowSystemSharedWithoutUser = false;
 
   if (input.mode === "probe") {
-    if (input.accessContext?.actorType === "user") {
-      userId = input.accessContext.actorId;
-    } else if (input.accessContext?.actorType === "agent") {
-      agentId = input.accessContext.actorId;
+    if (
+      input.accessContext?.actorType === "user" &&
+      input.accessContext.actorId.trim()
+    ) {
+      userId = input.accessContext.actorId.trim();
+    } else if (
+      input.accessContext?.actorType === "agent" &&
+      input.accessContext.actorId.trim()
+    ) {
+      agentId = input.accessContext.actorId.trim();
       const runIdentity = await resolveRunIdentity(
         input.db,
         input.companyId,
         input.accessContext.heartbeatRunId,
       );
-      userId = runIdentity.responsibleUserId;
-      allowSystemSharedWithoutUser = !userId;
-    } else {
-      allowSystemSharedWithoutUser = true;
+      if (runIdentity.foundRun) {
+        userId = runIdentity.responsibleUserId;
+        allowSystemSharedWithoutUser = !userId;
+      }
     }
   } else {
     const runIdentity = await resolveRunIdentity(
@@ -212,9 +236,21 @@ export async function hydrateAzureFoundryLinkedConnectionConfig(input: {
       input.companyId,
       input.runtimeContext?.heartbeatRunId,
     );
-    userId = runIdentity.responsibleUserId;
-    agentId = runIdentity.agentId;
-    allowSystemSharedWithoutUser = !userId;
+    const probeActorUserId =
+      input.runtimeContext?.probeMode === true &&
+      typeof input.runtimeContext.actorUserId === "string" &&
+      input.runtimeContext.actorUserId.trim().length > 0
+        ? input.runtimeContext.actorUserId.trim()
+        : null;
+
+    if (runIdentity.foundRun) {
+      userId = runIdentity.responsibleUserId;
+      agentId = runIdentity.agentId;
+      allowSystemSharedWithoutUser = !userId;
+    } else if (probeActorUserId) {
+      userId = probeActorUserId;
+      allowSystemSharedWithoutUser = false;
+    }
   }
 
   if (input.mode === "runtime" && input.runtimeContext?.readOnlyInspection) {
@@ -234,6 +270,9 @@ export async function hydrateAzureFoundryLinkedConnectionConfig(input: {
     return next;
   }
 
+  const isOperatorProbe =
+    input.mode === "probe" || input.runtimeContext?.probeMode === true;
+
   const resolved = await resolveCompanyMicrosoftFoundryConnection(input.db, {
     companyId: input.companyId,
     connectionId,
@@ -245,11 +284,15 @@ export async function hydrateAzureFoundryLinkedConnectionConfig(input: {
       actorType:
         input.mode === "probe"
           ? (input.accessContext?.actorType ?? "system")
-          : "system",
+          : isOperatorProbe && userId
+            ? "user"
+            : "system",
       actorId:
         input.mode === "probe"
           ? (input.accessContext?.actorId ?? "environment-probe-config")
-          : (input.runtimeContext?.consumerId ?? "environment"),
+          : isOperatorProbe && userId
+            ? userId
+            : (input.runtimeContext?.consumerId ?? "environment"),
       issueId: input.runtimeContext?.issueId ?? null,
       heartbeatRunId:
         input.mode === "probe"

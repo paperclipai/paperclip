@@ -70,7 +70,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { useToast } from "@/context/ToastContext";
 import { companyEnvironmentsQuery } from "@/lib/company-environments-query";
 import { describeAzureFoundryConfig, environmentConnectionDetail } from "@/lib/environment-connection-detail";
-import { microsoftFoundryConnectionsQuery } from "@/api/microsoft-foundry";
+import { microsoftFoundryConnectionsQuery } from "@/lib/microsoft-foundry-query";
 import { environmentDisplayLabel, isPlatformManagedEnvironment } from "@/lib/managed-sandbox-environment";
 import { queryKeys } from "@/lib/queryKeys";
 import { companySecretsQueryOptions } from "@/lib/secrets-queries";

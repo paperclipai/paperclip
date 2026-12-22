@@ -1480,6 +1480,8 @@ function createSandboxEnvironmentDriver(
   options: {
     pluginWorkerManager?: PluginWorkerManager;
     readOnlyInspection?: boolean;
+    probeActorUserId?: string | null;
+    probeMode?: boolean;
     pluginWorkerReadyTimeoutMs?: number;
     pluginWorkerReadyPollMs?: number;
     pluginWorkerResumeWaitMs?: number;
@@ -1764,7 +1766,12 @@ function createSandboxEnvironmentDriver(
         id: input.environment.id,
         driver: "sandbox",
         config: sandboxConfigForLeaseMetadata(metadataConfig),
-      }, { readOnlyInspection: options.readOnlyInspection });
+      }, {
+        heartbeatRunId: input.lease.heartbeatRunId,
+        actorUserId: options.probeActorUserId ?? null,
+        probeMode: options.probeMode === true,
+        readOnlyInspection: options.readOnlyInspection,
+      });
       if (parsed.driver === "sandbox") {
         return storeCached(dropInternalPluginSandboxConfigKeys(parsed.config as unknown as Record<string, unknown>));
       }
@@ -1776,7 +1783,12 @@ function createSandboxEnvironmentDriver(
           db,
           input.lease.companyId,
           input.environment,
-          { readOnlyInspection: options.readOnlyInspection },
+          {
+            heartbeatRunId: input.lease.heartbeatRunId,
+            actorUserId: options.probeActorUserId ?? null,
+            probeMode: options.probeMode === true,
+            readOnlyInspection: options.readOnlyInspection,
+          },
         );
         if (parsed.driver === "sandbox" && parsed.config.provider === input.provider) {
           return storeCached(dropInternalPluginSandboxConfigKeys(parsed.config as unknown as Record<string, unknown>));
@@ -1946,6 +1958,8 @@ function createSandboxEnvironmentDriver(
           resolveEnvironmentDriverConfigForRuntime(db, input.companyId, configuredEnvironment, {
             issueId: input.issueId,
             heartbeatRunId: input.heartbeatRunId,
+            actorUserId: options.probeActorUserId ?? null,
+            probeMode: options.probeMode === true,
             applyCustomImageTemplate: input.applyCustomImageTemplate ?? false,
             onResolvedCustomImageTemplate: identity => { selectedTemplate.value = identity; },
           }),
@@ -2762,13 +2776,18 @@ function createSandboxEnvironmentDriver(
         }
       }
 
+      const runtimeCtx = {
+        heartbeatRunId: input.lease.heartbeatRunId,
+        actorUserId: options.probeActorUserId ?? null,
+        probeMode: options.probeMode === true,
+      };
       const parsed = metadataConfig
         ? await resolveEnvironmentDriverConfigForRuntime(db, input.lease.companyId, {
             id: input.environment.id,
             driver: "sandbox",
             config: metadataConfig as unknown as Record<string, unknown>,
-          })
-        : await resolveEnvironmentDriverConfigForRuntime(db, input.lease.companyId, input.environment);
+          }, runtimeCtx)
+        : await resolveEnvironmentDriverConfigForRuntime(db, input.lease.companyId, input.environment, runtimeCtx);
       if (parsed.driver !== "sandbox") {
         throw new Error(`Expected sandbox environment config for lease "${input.lease.id}".`);
       }
@@ -3640,13 +3659,18 @@ function createSandboxEnvironmentDriver(
         }
       } else {
         const metadataConfig = sandboxConfigFromLeaseMetadata(input.lease);
+        const destroyCtx = {
+          heartbeatRunId: input.lease.heartbeatRunId,
+          actorUserId: options.probeActorUserId ?? null,
+          probeMode: options.probeMode === true,
+        };
         const parsed = metadataConfig
           ? await resolveEnvironmentDriverConfigForRuntime(db, input.lease.companyId, {
               id: input.environment.id,
               driver: "sandbox",
               config: metadataConfig as unknown as Record<string, unknown>,
-            })
-          : await resolveEnvironmentDriverConfigForRuntime(db, input.lease.companyId, input.environment);
+            }, destroyCtx)
+          : await resolveEnvironmentDriverConfigForRuntime(db, input.lease.companyId, input.environment, destroyCtx);
         if (parsed.driver !== "sandbox") {
           cleanupStatus = "failed";
         } else {
@@ -4470,6 +4494,8 @@ export function environmentRuntimeService(
     drivers?: EnvironmentRuntimeDriver[];
     pluginWorkerManager?: PluginWorkerManager;
     readOnlyInspection?: boolean;
+    probeActorUserId?: string | null;
+    probeMode?: boolean;
     pluginWorkerReadyTimeoutMs?: number;
     pluginWorkerReadyPollMs?: number;
     pluginWorkerResumeWaitMs?: number;
@@ -4489,6 +4515,8 @@ export function environmentRuntimeService(
     createSandboxEnvironmentDriver(db, {
       pluginWorkerManager,
       readOnlyInspection: options.readOnlyInspection,
+      probeActorUserId: options.probeActorUserId,
+      probeMode: options.probeMode,
       pluginWorkerReadyTimeoutMs: options.pluginWorkerReadyTimeoutMs,
       pluginWorkerReadyPollMs: options.pluginWorkerReadyPollMs,
       pluginWorkerResumeWaitMs: options.pluginWorkerResumeWaitMs,
@@ -5121,7 +5149,10 @@ export function environmentRuntimeService(
           let resolved: SandboxEnvironmentConfig;
           try {
             resolved = await resolveSandboxCleanupConfigSecrets(db, operation.companyId,
-              operation.config as SandboxEnvironmentConfig, { issueId: operation.issueId });
+              operation.config as SandboxEnvironmentConfig, {
+                issueId: operation.issueId,
+                heartbeatRunId: operation.runId,
+              });
           } catch (error) {
             // Missing or explicitly inactive saved credentials need an operator.
             // Temporary database/provider failures still retain retry ownership.
