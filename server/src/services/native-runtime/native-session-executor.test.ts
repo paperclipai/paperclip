@@ -1,3 +1,5 @@
+import os from "node:os";
+import { currentProcessSpaceHash } from "../controller-process-identity.js";
 import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
 import type { NativeSession } from "../../vendor/paperclip-runner/index.js";
 import { readNativeSupervisorBusyError } from "./native-supervisor-busy-diagnostics.js";
@@ -520,6 +522,7 @@ import {
   nativeProviderRecoveryEvidence,
   nativeFailedRunRetryStateIsSafe,
   verifyStoppedNativeSessionForContinuation,
+  verifyStoppedNativeSessionForCancellation,
   verifyStoppedNativeSessionForReplacement,
   nativePreProviderRetryAfterCleanupStateIsSafe,
   reconcileRetainedNativeSessionCleanup,
@@ -9141,10 +9144,10 @@ describe("retained native cleanup activation", () => {
 });
 
 describe("stopped native conversation physical cleanup", () => {
-  it.each(["codex", "acpx"].flatMap(provider => [
+  it.each(["codex", "acpx"].flatMap(provider => ["continuation", "cancellation", "cancel_api"].flatMap(purpose => [
     "stopped", "provider_alive", "worker_alive", "missing_receipt", "wrong_receipt", "new_launch",
-    "foreign_run", "foreign_company", "foreign_runner", "remote", "unreleased", "changed_state", "changed_pid", "symlink", "startup_intent", "pending_identity", "wrong_schema", "replacement", "replacement_alive", "agent_alive", "checkpoint_owner_alive", "diagnostic_owner_alive", "normalized_session_receipt",
-  ].map(mode => ({ provider, mode }))))("$provider $mode", async ({ provider, mode }) => {
+    "foreign_run", "foreign_company", "foreign_runner", "remote", "unreleased", "changed_state", "changed_pid", "symlink", "startup_intent", "pending_identity", "wrong_schema", "replacement", "replacement_alive", "agent_alive", "checkpoint_owner_alive", "diagnostic_owner_alive", "normalized_session_receipt", "live_lease", "controller_lease", "unknown_host", "eperm", "lease_changed", "missing_lease",
+  ].map(mode => ({ provider, purpose, mode })))))("$purpose $provider $mode", async ({ provider, purpose, mode }) => {
     const base = await mkdtemp(join(tmpdir(), "native-conversation-cleanup-"));
     const previous = process.env.PAPERCLIP_RUNNER_STATE_DIR;
     process.env.PAPERCLIP_RUNNER_STATE_DIR = base;
@@ -9189,16 +9192,24 @@ describe("stopped native conversation physical cleanup", () => {
       payload: { processPid: mode === "worker_alive" ? process.pid : 99_999_999, processGroupId: mode === "worker_alive" ? process.pid : 99_999_999 } };
     let queryIndex = 0;
     const db = { select() { const rows = [
-      [{ provider: mode === "remote" ? "daytona" : "local", releasedAt: mode === "unreleased" ? null : new Date() }],
+      ...(purpose !== "continuation" ? [[{ eventType: "native.process_identity_recorded", payload: {
+        targetKind: "local", hostname: os.hostname(), processPid: 99_999_999, processGroupId: 99_999_999,
+        processStartedAt: new Date(0).toISOString(),
+      } }]] : []),
+      [{ id: mode === "missing_lease" ? "foreign-lease" : "lease", provider: mode === "remote" ? "daytona" : "local", releasedAt: mode === "unreleased" ? null : new Date(0) }],
       [stop], mode === "missing_receipt" ? [] : [receipt, ...(mode.startsWith("replacement") ? [{ ...receipt,
         sourceEventId: normalizedReplacement.sourceEventId, sourceSeq: 2, eventType: normalizedReplacement.eventType,
         sourcePayloadSha256: hash(normalizedReplacement), payload: { prpEvent: normalizedReplacement } }] : [])],
-    ][queryIndex++] ?? [];
-      const q: any = { from: () => q, where: () => q, orderBy: () => q, limit: () => q,
+    ][queryIndex++ % (purpose === "continuation" ? 3 : 4)] ?? [];
+      const q: any = { from: () => q, where: () => q, for: () => q, orderBy: () => q, limit: () => q,
         then: Promise.resolve(rows).then.bind(Promise.resolve(rows)) }; return q;
     } } as unknown as Db;
     const run = { id: input.binding.runId, companyId: mode === "foreign_company" ? "foreign" : input.binding.companyId,
-      agentId: input.binding.agentId, nativeIssueId: input.binding.issueId, runtimeMode: "native", status: "failed", finishedAt: new Date(),
+      agentId: input.binding.agentId, nativeIssueId: input.binding.issueId, runtimeMode: "native", status: purpose !== "continuation" ? "running" : "failed", finishedAt: purpose !== "continuation" ? null : new Date(),
+      errorCode: "native_execution_ownership_unverified", nativePhase: "terminal_failure",
+      processPid: 99_999_999, processGroupId: 99_999_999, processStartedAt: new Date(0),
+      processHostHash: mode === "unknown_host" ? null : currentProcessSpaceHash(),
+      controllerLeaseExpiresAt: mode === "controller_lease" ? new Date(Date.now() + 60_000) : null,
       nativeSessionId: input.session.normalizedSessionId, runnerInstanceId: mode === "foreign_runner" ? "foreign" : identity.runnerInstanceId,
       runnerProfileJson: { sessionCheckpoint: { process: { codexPid: mode === "checkpoint_owner_alive" ? process.pid : null } }, nativeExecutionInput: input, nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("local") } } as unknown as typeof heartbeatRuns.$inferSelect;
     try {
@@ -9209,12 +9220,61 @@ describe("stopped native conversation physical cleanup", () => {
       await writeFile(runnerPath, JSON.stringify(durableRunnerState({ ...identity, ...(mode === "foreign_run" ? { runId: "foreign" } : {}) }, "ready")));
       await writeFile(join(root, `runner/${provider}-provider-state.json`), JSON.stringify(providerState));
       if (mode === "symlink") { await rename(runnerPath, join(base, "external")); await symlink(join(base, "external"), runnerPath); }
-      const proof = await verifyStoppedNativeSessionForContinuation(db, run);
-      if (["stopped", "changed_state", "changed_pid", "replacement", "normalized_session_receipt"].includes(mode)) {
+      let permission = mode === "eperm" ? vi.spyOn(process, "kill").mockImplementation(() => {
+        throw Object.assign(new Error("permission denied"), { code: "EPERM" });
+      }) : null;
+      let proof;
+      try {
+        if (purpose === "cancel_api") {
+          const apiCoordinator = { runId: run.id, companyId: run.companyId, issueId: run.nativeIssueId!, assessmentId: null,
+            leaseOwner: null, leaseExpiresAt: mode === "live_lease" ? new Date(Date.now() + 60_000) : null,
+            nextAttemptAt: null };
+          const fixture = cancellationDb({ ownershipHeld: true, run, coordinator: apiCoordinator });
+          const select = fixture.db.select.bind(fixture.db);
+          const routedSelect = (...args: any[]) => {
+            const ordinary = (select as any)(...args);
+            return { from(table: unknown) {
+              return table === environmentLeases || table === heartbeatRunEvents
+                ? (db.select() as any).from(table) : ordinary.from(table);
+            } };
+          };
+          (fixture.db as any).select = routedSelect;
+          (fixture.tx as any).select = routedSelect;
+          const accepted = ["stopped", "replacement", "normalized_session_receipt"].includes(mode);
+          let transaction = 0;
+          const transact = fixture.db.transaction.bind(fixture.db);
+          (fixture.db as any).transaction = async (operation: any) => {
+            ++transaction;
+            if (transaction === 2 && mode === "changed_state") await writeFile(runnerPath, "{}");
+            if (transaction === 2 && mode === "lease_changed") apiCoordinator.leaseExpiresAt = new Date(Date.now() + 60_000);
+            if (transaction === 2 && mode === "changed_pid") permission = vi.spyOn(process, "kill").mockReturnValue(true);
+            return transact(operation);
+          };
+          if (accepted) {
+            await expect(cancelNativeSession(run.id, "Operator stop", { db: fixture.db })).resolves.toMatchObject({ dispatched: false });
+            expect(fixture.getResultJson().nativeCancellation).toMatchObject({ dispatchState: "acknowledged",
+              stoppedOwnerEvidence: { runId: run.id, stateFingerprint: expect.any(String) }, acknowledgementAuditId: expect.any(String) });
+          } else {
+            await expect(cancelNativeSession(run.id, "Operator stop", { db: fixture.db })).rejects.toBeInstanceOf(NativeRunnerOwnershipUnverifiedError);
+            expect((fixture.getResultJson().nativeCancellation as any)?.dispatchState).not.toBe("acknowledged");
+          }
+          return;
+        }
+        proof = purpose === "continuation" ? await verifyStoppedNativeSessionForContinuation(db, run)
+          : await verifyStoppedNativeSessionForCancellation(db, run, {
+            runId: run.id, companyId: run.companyId, issueId: run.nativeIssueId,
+            leaseOwner: null, leaseExpiresAt: mode === "live_lease" ? new Date(Date.now() + 60_000) : null,
+            nextAttemptAt: null,
+          } as typeof nativeRunFinalizations.$inferSelect);
+      } finally { permission?.mockRestore(); }
+      if (["stopped", "changed_state", "changed_pid", "replacement", "normalized_session_receipt", "lease_changed", ...(purpose === "continuation" ? ["live_lease", "controller_lease", "unknown_host", "missing_lease"] : [])].includes(mode)) {
         expect(proof).not.toBeNull();
         if (mode === "changed_state") await writeFile(runnerPath, "{}");
         const kill = mode === "changed_pid" ? vi.spyOn(process, "kill").mockReturnValue(true) : null;
-        try { expect(proof!.retire()).toBe(["stopped", "replacement", "normalized_session_receipt"].includes(mode)); } finally { kill?.mockRestore(); }
+        try {
+          expect(proof!.revalidate()).toBe(!["changed_state", "changed_pid"].includes(mode));
+          if (purpose === "continuation") expect(proof!.retire()).toBe(["stopped", "replacement", "normalized_session_receipt", "live_lease", "controller_lease", "unknown_host", "lease_changed", "missing_lease"].includes(mode));
+        } finally { kill?.mockRestore(); }
         expect(await readFile(join(root, `runner/${provider}-provider-state.json`), "utf8")).toBe(JSON.stringify(providerState));
       } else expect(proof).toBeNull();
     } finally {
@@ -10177,6 +10237,7 @@ function cancellationDb(options?: {
   status?: string;
   failResultJsonUpdateAt?: number;
   ownershipHeld?: boolean;
+  run?: Partial<typeof heartbeatRuns.$inferSelect>;
   resultJson?: Record<string, unknown>;
 }) {
   const initialRun = {
@@ -10193,6 +10254,7 @@ function cancellationDb(options?: {
           errorCode: "native_execution_ownership_unverified",
         }
       : {}),
+    ...options?.run,
     contextSnapshot: { issueId: "untrusted-context-issue" },
     resultJson: { staleSnapshot: true },
   };
