@@ -149,8 +149,7 @@ result together. Paperclip does not resize an image. An image qualifies when it
 is PNG, JPEG, WebP or GIF, its header matches its declared type, and no side
 exceeds 8,000 pixels. Paperclip reads only the header and does not decode the
 pixels. Up to eight images qualify per result. If the images do not fit, or
-one does not qualify, the whole result uses the saved-result path above, so a
-tool must return an image that fits.
+one does not qualify, the whole result uses the saved-result path above.
 
 A sandbox that a plugin starts does not get images. A remote run gets images
 only when its provider pack was built with the server's current Runner
