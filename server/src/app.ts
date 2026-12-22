@@ -150,7 +150,7 @@ import {
 import { environmentService } from "./services/environments.js";
 import { environmentRuntimeService } from "./services/environment-runtime.js";
 import { projectRoutes } from "./routes/projects.js";
-import { issueRoutes } from "./routes/issues.js";
+import { issueDetailEtagMiddleware, issueRoutes } from "./routes/issues.js";
 import { headlessIdentityRoutes } from "./routes/headless-identity.js";
 import { headlessChannelsSchemasRoutes } from "./routes/headless-channels-schemas.js";
 import { headlessQueuesEventsRoutes } from "./routes/headless-queues-events.js";
@@ -846,7 +846,8 @@ export async function createApp(
   const api = Router();
   api.use(apiDefaultSecurityHeadersMiddleware());
   api.use(boardMutationGuard());
-  const apiDispatch = createPrefixDispatchRouter();
+  const apiDispatch = createPrefixDispatchRouter({ deepSplitPrefixes: ["companies", "issues"] });
+  app.locals.apiDispatch = apiDispatch;
   apiDispatch.use("/health", health);
   apiDispatch.use(openApiRoutes({ deploymentMode: opts.deploymentMode }));
   apiDispatch.use(cloudInferenceRoutes(db, cloudTrialInferenceController));
@@ -1102,6 +1103,7 @@ export async function createApp(
   // Issue routes are intentionally mounted after the gateway is constructed because
   // issue approval endpoints delegate to it. The intervening routers use distinct
   // route prefixes, so this dependency does not change issue-route precedence.
+  apiDispatch.use("/issues", issueDetailEtagMiddleware);
   apiDispatch.use(issueRoutes(db, opts.storageService, {
     chatRunRetries: chatChannels,
     pluginWorkerManager: workerManager,

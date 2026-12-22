@@ -46,21 +46,20 @@ export const skillAccessRequestContext: RequestHandler = (req, _res, next) => {
   }, next);
 };
 
-function ensureScopedCacheMap<K extends keyof SkillRequestReadCache, V>(
-  store: SkillAccessContext,
-  key: K,
+function ensureDbCacheMap<V>(
+  weakMap: WeakMap<object, Map<string, V>> | undefined,
+  assign: (created: WeakMap<object, Map<string, V>>) => void,
   db: object,
 ): Map<string, V> {
-  const readCache = (store.readCache ??= {});
-  let weakMap = readCache[key] as WeakMap<object, Map<string, V>> | undefined;
-  if (!weakMap) {
-    weakMap = new WeakMap();
-    (readCache as Record<string, unknown>)[key] = weakMap;
+  let target = weakMap;
+  if (!target) {
+    target = new WeakMap<object, Map<string, V>>();
+    assign(target);
   }
-  let map = weakMap.get(db);
+  let map = target.get(db);
   if (!map) {
-    map = new Map();
-    weakMap.set(db, map);
+    map = new Map<string, V>();
+    target.set(db, map);
   }
   return map;
 }
@@ -75,11 +74,17 @@ export function currentSkillRequestLookupCache(
   return {
     getById: (companyId, id) => store.readCache?.skillsById?.get(db)?.get(`${companyId}:${id}`),
     setById: (companyId, id, value) => {
-      ensureScopedCacheMap<'skillsById', CompanySkill>(store, 'skillsById', db).set(`${companyId}:${id}`, value);
+      const readCache = (store.readCache ??= {});
+      ensureDbCacheMap(readCache.skillsById, (created) => {
+        readCache.skillsById = created;
+      }, db).set(`${companyId}:${id}`, value);
     },
     getByRouteRef: (companyId, ref) => store.readCache?.skillsByRouteRef?.get(db)?.get(`${companyId}:${ref}`),
     setByRouteRef: (companyId, ref, value) => {
-      ensureScopedCacheMap<'skillsByRouteRef', CompanySkill>(store, 'skillsByRouteRef', db).set(`${companyId}:${ref}`, value);
+      const readCache = (store.readCache ??= {});
+      ensureDbCacheMap(readCache.skillsByRouteRef, (created) => {
+        readCache.skillsByRouteRef = created;
+      }, db).set(`${companyId}:${ref}`, value);
     },
   };
 }
@@ -147,11 +152,10 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
     if (!store?.readCacheEnabled || actor !== store.actor) {
       return loadVisibleSourceIds(companyId);
     }
-    const byCompany = ensureScopedCacheMap<'visibleSourceIds', Promise<string[] | null>>(
-      store,
-      'visibleSourceIds',
-      db,
-    );
+    const readCache = (store.readCache ??= {});
+    const byCompany = ensureDbCacheMap(readCache.visibleSourceIds, (created) => {
+      readCache.visibleSourceIds = created;
+    }, db);
     const existing = byCompany.get(companyId);
     if (existing) return existing;
     const pending = loadVisibleSourceIds(companyId).catch((error) => {

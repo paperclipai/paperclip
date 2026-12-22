@@ -119,7 +119,7 @@ import {
 } from "../services/execution-recovery-resolution.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { Router, type Request, type Response } from "express";
+import { Router, type Request, type RequestHandler, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
@@ -3902,6 +3902,17 @@ async function agentWakeHeldByWorkspace(db: Db, input: {
 /** How long a Retry answer waits for admission before it reports the saved request as accepted. */
 const TASK_RETRY_ANSWER_ADMISSION_WAIT_MS = 5_000;
 
+const sharedIssueDetailEtag = privateJsonEtag();
+
+export const issueDetailEtagMiddleware: RequestHandler = (req, res, next) => {
+  const path = req.baseUrl.endsWith("/issues") ? `/issues${req.path}` : req.path;
+  if (/^\/issues\/[^/]+(?:\/|$)/.test(path) && !/^\/issues\/[^/]+\/chat-bootstrap\/?$/.test(path)) {
+    sharedIssueDetailEtag(req, res, next);
+    return;
+  }
+  next();
+};
+
 export function issueRoutes(
   db: Db,
   storage: StorageService,
@@ -4182,15 +4193,7 @@ export function issueRoutes(
     return memoizeQueuedCommentsIssueContext(req, id, () => readQueuedCommentsIssueContext(db, id));
   }
 
-  const issueDetailEtag = privateJsonEtag();
-  router.use((req, res, next) => {
-    // The chat bootstrap is `no-store`: always a fresh body, never a 304.
-    if (/^\/issues\/[^/]+(?:\/|$)/.test(req.path) && !/^\/issues\/[^/]+\/chat-bootstrap\/?$/.test(req.path)) {
-      issueDetailEtag(req, res, next);
-      return;
-    }
-    next();
-  });
+  router.use(issueDetailEtagMiddleware);
 
   const taskWatchdogFactory: TaskWatchdogServiceFactory | undefined =
     Object.prototype.hasOwnProperty.call(serviceIndex, "taskWatchdogService")

@@ -1,6 +1,9 @@
-import { Router, type NextFunction, type Request, type RequestHandler, type Response } from "express";
+import { Router, type ErrorRequestHandler, type NextFunction, type Request, type RequestHandler, type Response } from "express";
 
 export type PrefixDispatchMountOptions = { scopeMiddlewareToRoutes?: boolean };
+export type PrefixDispatchRouterOptions = {
+  deepSplitPrefixes?: ReadonlySet<string> | readonly string[];
+};
 type DispatchStackLayer = { handle: RequestHandler & { stack?: unknown[] } };
 type DispatchEntry = { order: number; layer: DispatchStackLayer };
 type ExpressLayerLike = {
@@ -10,10 +13,44 @@ type ExpressLayerLike = {
   route?: { path?: unknown; stack?: ExpressLayerLike[] };
 };
 
+const recordedLayerMountPaths = new WeakMap<object, unknown>();
+const ROUTER_USE_PATCHED = Symbol.for("paperclip.prefixDispatch.routerUsePatched");
+
+function isExplicitMountPathArg(arg: unknown): boolean {
+  let head = arg;
+  while (Array.isArray(head) && head.length !== 0) {
+    head = head[0];
+  }
+  return typeof head !== "function" && (typeof arg === "string" || arg instanceof RegExp || Array.isArray(arg));
+}
+
+function installRouterUseMountRecorder(): void {
+  const proto = Router.prototype as unknown as {
+    use: ((...args: unknown[]) => unknown) & { [ROUTER_USE_PATCHED]?: boolean };
+  };
+  if (proto.use[ROUTER_USE_PATCHED]) return;
+  const originalUse = proto.use;
+  const wrappedUse = function (this: { stack?: object[] }, ...args: unknown[]) {
+    const stackBefore = Array.isArray(this?.stack) ? this.stack.length : 0;
+    const result = originalUse.apply(this, args);
+    const firstArg = args[0];
+    if (Array.isArray(this?.stack) && this.stack.length > stackBefore && isExplicitMountPathArg(firstArg)) {
+      for (let i = stackBefore; i < this.stack.length; i++) {
+        recordedLayerMountPaths.set(this.stack[i]!, firstArg);
+      }
+    }
+    return result;
+  } as typeof proto.use;
+  wrappedUse[ROUTER_USE_PATCHED] = true;
+  proto.use = wrappedUse;
+}
+
+installRouterUseMountRecorder();
+
 export type PrefixDispatchRouter = RequestHandler & {
   stack: DispatchStackLayer[];
   use: {
-    (handler: RequestHandler, options?: PrefixDispatchMountOptions): PrefixDispatchRouter;
+    (handler: RequestHandler | ErrorRequestHandler, options?: PrefixDispatchMountOptions): PrefixDispatchRouter;
     (path: string, handler: RequestHandler, options?: PrefixDispatchMountOptions): PrefixDispatchRouter;
   };
   inspect(): { totalMounts: number; indexedMounts: number; fallbackMounts: number; bucketCount: number };
@@ -29,7 +66,23 @@ function joinRoutePaths(prefix: string, suffix: string): string {
   return `${cleanPrefix}${cleanSuffix}` || "/";
 }
 
-function extractBucketKeysForPath(fullPath: string, isPrefixMiddleware: boolean): string[] | null {
+function normalizeDeepSplitPrefixes(
+  prefixes?: ReadonlySet<string> | readonly string[],
+): ReadonlySet<string> {
+  const normalized = new Set<string>();
+  if (!prefixes) return normalized;
+  for (const entry of prefixes) {
+    const cleaned = entry.trim().replace(/^\/+|\/+$/g, "").toLowerCase();
+    if (cleaned.length > 0) normalized.add(cleaned);
+  }
+  return normalized;
+}
+
+function extractBucketKeysForPath(
+  fullPath: string,
+  isPrefixMiddleware: boolean,
+  deepSplitPrefixes: ReadonlySet<string>,
+): string[] | null {
   const normalized = fullPath.length > 1 ? fullPath.replace(/\/+$/, "") : fullPath;
   if (normalized === "/") return isPrefixMiddleware ? null : ["__root__"];
   if (!normalized.startsWith("/")) return null;
@@ -38,7 +91,7 @@ function extractBucketKeysForPath(fullPath: string, isPrefixMiddleware: boolean)
   const seg1 = segments[0]!;
   if (!isStaticSegment(seg1)) return null;
   const s1 = seg1.toLowerCase();
-  if (s1 !== "companies" && s1 !== "issues") return [`seg1:${s1}`];
+  if (!deepSplitPrefixes.has(s1)) return [`seg1:${s1}`];
   if (segments.length === 1) return [isPrefixMiddleware ? `${s1}:*` : `${s1}:__root__`];
   const seg2 = segments[1]!;
   if (segments.length === 2) {
@@ -63,34 +116,49 @@ function collectRawPaths(rawPath: unknown): string[] | null {
   return out;
 }
 
+function addKeysForPath(
+  fullPath: string,
+  isMiddleware: boolean,
+  deepSplitPrefixes: ReadonlySet<string>,
+  keys: Set<string>,
+): boolean {
+  const bucketKeys = extractBucketKeysForPath(fullPath, isMiddleware, deepSplitPrefixes);
+  if (!bucketKeys) return false;
+  for (const key of bucketKeys) keys.add(key);
+  return true;
+}
+
 function analyzeRouterKeys(
   handler: Function & { stack?: ExpressLayerLike[] },
   prefix: string,
   scopeMiddlewareToRoutes: boolean,
+  deepSplitPrefixes: ReadonlySet<string>,
   keys: Set<string>,
 ): boolean {
   if (!Array.isArray(handler.stack)) return false;
   for (const layer of handler.stack) {
+    const recordedOrRawPath = recordedLayerMountPaths.get(layer) ?? layer.rawPath;
     if (layer.route || (!Array.isArray(layer.handle.stack) && !layer.slash && layer.handle.length !== 4)) {
       const isMiddleware = !layer.route;
-      const paths = collectRawPaths(layer.rawPath ?? layer.route?.path);
+      const rawLayerPath = layer.route
+        ? layer.route.path
+        : (recordedOrRawPath ?? (layer.slash ? "/" : undefined));
+      const paths = collectRawPaths(rawLayerPath);
       if (!paths || paths.length === 0) return false;
       for (const p of paths) {
-        const bucketKeys = extractBucketKeysForPath(joinRoutePaths(prefix, p), isMiddleware);
-        if (!bucketKeys) return false;
-        for (const key of bucketKeys) keys.add(key);
+        if (!addKeysForPath(joinRoutePaths(prefix, p), isMiddleware, deepSplitPrefixes, keys)) return false;
       }
       continue;
     }
     if (Array.isArray(layer.handle.stack)) {
       if (layer.slash) {
-        if (!analyzeRouterKeys(layer.handle, prefix, scopeMiddlewareToRoutes, keys)) return false;
+        if (!analyzeRouterKeys(layer.handle, prefix, scopeMiddlewareToRoutes, deepSplitPrefixes, keys)) return false;
         continue;
       }
-      const mountPaths = collectRawPaths(layer.rawPath);
+      const mountPaths = collectRawPaths(recordedOrRawPath ?? (layer.slash ? "/" : undefined));
       if (!mountPaths || mountPaths.length === 0) return false;
       for (const mountPath of mountPaths) {
-        if (!analyzeRouterKeys(layer.handle, joinRoutePaths(prefix, mountPath), scopeMiddlewareToRoutes, keys)) return false;
+        if (!analyzeRouterKeys(layer.handle, joinRoutePaths(prefix, mountPath), scopeMiddlewareToRoutes, deepSplitPrefixes, keys)) return false;
       }
       continue;
     }
@@ -136,6 +204,7 @@ function collectCandidateBuckets(
   path: string,
   buckets: Map<string, DispatchEntry[]>,
   fallback: DispatchEntry[],
+  deepSplitPrefixes: ReadonlySet<string>,
 ): DispatchEntry[] | null {
   const len = path.length;
   const effectiveEnd = len > 1 && path.charCodeAt(len - 1) === 47 ? len - 1 : len;
@@ -151,7 +220,7 @@ function collectCandidateBuckets(
     const seg1 = path.slice(1, seg1End);
     if (seg1.length > 0) {
       const s1 = seg1.toLowerCase();
-      if (s1 !== "companies" && s1 !== "issues") {
+      if (!deepSplitPrefixes.has(s1)) {
         b0 = buckets.get(`seg1:${s1}`);
       } else if (seg1End === effectiveEnd) {
         b0 = buckets.get(`${s1}:__root__`);
@@ -206,7 +275,8 @@ function invokeSafe(fn: () => unknown, next: NextFunction): void {
   }
 }
 
-export function createPrefixDispatchRouter(): PrefixDispatchRouter {
+export function createPrefixDispatchRouter(options?: PrefixDispatchRouterOptions): PrefixDispatchRouter {
+  const deepSplitPrefixes = normalizeDeepSplitPrefixes(options?.deepSplitPrefixes);
   const stack: DispatchStackLayer[] = [];
   const buckets = new Map<string, DispatchEntry[]>();
   const fallback: DispatchEntry[] = [];
@@ -216,7 +286,7 @@ export function createPrefixDispatchRouter(): PrefixDispatchRouter {
   let fallbackCount = 0;
 
   const dispatch: PrefixDispatchRouter = ((req: Request, res: Response, outNext: NextFunction) => {
-    const candidates = collectCandidateBuckets(extractRequestPath(req), buckets, fallback);
+    const candidates = collectCandidateBuckets(extractRequestPath(req), buckets, fallback, deepSplitPrefixes);
     if (!candidates || candidates.length === 0) { outNext(); return; }
     let idx = 0;
     let errorIdx = 0;
@@ -236,6 +306,7 @@ export function createPrefixDispatchRouter(): PrefixDispatchRouter {
         sync = 0;
         return;
       }
+      while (idx < candidates.length && candidates[idx]!.order <= lastOrder) idx++;
       if (idx >= candidates.length) { outNext(); return; }
       if (++sync > 100) { sync = 0; setImmediate(next); return; }
       const entry = candidates[idx++]!;
@@ -248,8 +319,8 @@ export function createPrefixDispatchRouter(): PrefixDispatchRouter {
 
   dispatch.stack = stack;
   dispatch.use = ((
-    pathOrHandler: string | RequestHandler,
-    handlerOrOptions?: RequestHandler | PrefixDispatchMountOptions,
+    pathOrHandler: string | RequestHandler | ErrorRequestHandler,
+    handlerOrOptions?: RequestHandler | ErrorRequestHandler | PrefixDispatchMountOptions,
     maybeOptions?: PrefixDispatchMountOptions,
   ) => {
     const hasPath = typeof pathOrHandler === "string";
@@ -283,7 +354,11 @@ export function createPrefixDispatchRouter(): PrefixDispatchRouter {
     stack.push(layer);
     const entry: DispatchEntry = { order, layer };
     const keys = new Set<string>();
-    const provable = validStaticMount && analyzeRouterKeys(handler, inspectPrefix, options?.scopeMiddlewareToRoutes === true, keys);
+    const provable = validStaticMount && (
+      Array.isArray(handler.stack)
+        ? analyzeRouterKeys(handler, inspectPrefix, options?.scopeMiddlewareToRoutes === true, deepSplitPrefixes, keys)
+        : (hasPath && mountPath !== "/" && handler.length !== 4 && addKeysForPath(inspectPrefix, true, deepSplitPrefixes, keys))
+    );
 
     if (!provable || keys.size === 0) {
       if (Array.isArray(handler.stack) && handler.stack.length === 0 && validStaticMount) {
