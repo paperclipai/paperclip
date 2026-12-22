@@ -2356,6 +2356,29 @@ export function toolAccessService(
     ) {
       retainedConnection = undefined;
     }
+    // Adding a new connection under an existing application with a different
+    // connection method (for example, adding a GitHub App bot connection under
+    // an app that has an archived personal OAuth connection) must create a new
+    // connection instead of reviving the incompatible archived/draft row.
+    if (!requestedResumeConnection && retainedConnection && method) {
+      const retainedMethodKey =
+        typeof asRecord(retainedConnection.config).connectionMethodKey === "string"
+          ? String(asRecord(retainedConnection.config).connectionMethodKey)
+          : null;
+      const retainedPolicyGrantKind: ConnectionGrantKind =
+        retainedConnection.credentialPolicy === "per_user"
+          ? "user"
+          : retainedConnection.credentialPolicy === "per_agent"
+            ? "agent"
+            : "organization";
+      if (
+        retainedConnection.authKind !== method.auth ||
+        (retainedMethodKey !== null && retainedMethodKey !== method.key) ||
+        (method.grantKinds && !method.grantKinds.includes(retainedPolicyGrantKind))
+      ) {
+        retainedConnection = undefined;
+      }
+    }
     let applicationName = existingApplication?.name ?? requestedName;
     let name = retainedConnection?.name ?? requestedName;
     if (!existingApplication) {

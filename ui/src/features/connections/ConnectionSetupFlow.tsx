@@ -1595,13 +1595,14 @@ function StandardConnectionSetupFlow({
     && (!entry || (selectedSetupMethod !== null && oauthConnectionMatchesMethod(resumeConnection, selectedSetupMethod)))
     ? resumeConnection
     : existingOAuthConnection;
-  const existingOAuthGrantKind: ConnectionGrantKind | null = existingOAuthConnection
-    ? existingOAuthConnection.credentialPolicy === "per_user"
-      ? "user"
-      : existingOAuthConnection.credentialPolicy === "per_agent"
-        ? "agent"
-      : "organization"
-    : null;
+  const existingOAuthGrantKind: ConnectionGrantKind | null =
+    selectedSetupMethod?.auth === "oauth" && existingOAuthConnection
+      ? existingOAuthConnection.credentialPolicy === "per_user"
+        ? "user"
+        : existingOAuthConnection.credentialPolicy === "per_agent"
+          ? "agent"
+        : "organization"
+      : null;
   const fixedGrantKind = reconnectGrantKind ?? existingOAuthGrantKind ?? (requiredAiOwnership === "shared" ? "organization" : null);
 
   useEffect(() => {
@@ -1780,7 +1781,7 @@ function StandardConnectionSetupFlow({
   const applyAccessInstalls = async (connectionId: string) => {
     // The task completion endpoint adds the requester atomically with resolution.
     if (connectionIntentId) return;
-    const dedicatedIdentity = (fixedGrantKind ?? grantKind) === "agent";
+    const dedicatedIdentity = effectiveGrantKind === "agent";
     const installState = !dedicatedIdentity && installChoice === "all"
       ? { onAll: true, agentIds: new Set<string>() }
       : { onAll: false, agentIds: installAgentIds };
@@ -1788,7 +1789,11 @@ function StandardConnectionSetupFlow({
     await toolsApi.putConnectionInstalls(connectionId, desired);
   };
 
-  const effectiveGrantKind = fixedGrantKind ?? grantKind;
+  const effectiveGrantKind =
+    fixedGrantKind ??
+    (selectedSetupMethod?.grantKinds && !selectedSetupMethod.grantKinds.includes(grantKind)
+      ? defaultGrantKindFor(selectedSetupMethod, Boolean(requestedAgentId))
+      : grantKind);
   const effectiveSubjectAgentId = effectiveGrantKind === "agent" ? ([...installAgentIds][0] ?? null) : null;
   // A dedicated agent identity is never "all agents": keep the picker on so
   // the connect request can name its one agent.
@@ -1818,7 +1823,7 @@ function StandardConnectionSetupFlow({
       const connectEntry = entryOverride ?? entry;
       let result: ConnectToolAppResult;
       if (connectEntry) {
-        const requestedGrantKind = fixedGrantKind ?? grantKind;
+        const requestedGrantKind = effectiveGrantKind;
         const selectedMethod = availableToolConnectionMethod(
           connectEntry,
           connectionMethodKey || null,
