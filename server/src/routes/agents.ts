@@ -3696,6 +3696,18 @@ function inlineAgentFileMimeType(filename: string): string | null {
         res.json({ adapterType: type, status: checks.some(c => c.level === "error") ? "fail" : checks.some(c => c.level === "warn") ? "warn" : "pass", testedAt: new Date().toISOString(), checks });
         return;
       }
+      const externalProvider = adapterConfigForTest.provider;
+      if (type === "paperclip_runner" && requestedEnvironment?.driver === "plugin"
+        && (externalProvider === "grok_bot" || externalProvider === "muse")) {
+        const driver = await pluginEnvironmentRunnerTaskDriver(db, requestedEnvironment, options.pluginWorkerManager);
+        const supported = driver?.supportedAdapters?.includes(externalProvider) === true;
+        const checks: AdapterEnvironmentCheck[] = [supported
+          ? { code: "external_runner_environment", level: "info", message: "The selected environment supports this external agent." }
+          : { code: "external_runner_environment", level: "error", message: "Choose an environment that supports this external agent." }];
+        if (supported) checks.push({ code: "external_runner_connection", level: "warn", message: "Send a message to verify the external connection." });
+        res.json({ adapterType: type, status: supported ? "warn" : "fail", testedAt: new Date().toISOString(), checks });
+        return;
+      }
       // A plugin Runner-task environment runs only managed AI connections in an isolated
       // home. Refuse before secret resolution or a computer allocation it cannot use.
       const preconfiguredTestHome = type === "paperclip_runner" && adapterConfigForTest.homeMode === "preconfigured";

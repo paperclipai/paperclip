@@ -63,6 +63,9 @@ const mockInstanceSettingsService = vi.hoisted(() => ({
   getExperimental: vi.fn(async (): Promise<{
     enableManagedSandboxOnly: boolean;
     enableOpenAiDot?: boolean;
+    enableNativeRunner?: boolean;
+    enableMuse?: boolean;
+    enableGrokBot?: boolean;
   }> => ({ enableManagedSandboxOnly: false })),
 }));
 
@@ -509,6 +512,23 @@ describe("agent test-environment route", () => {
       mockPluginRunnerTaskDriver.mockResolvedValue(undefined);
       vi.unstubAllEnvs();
     }
+  });
+
+  it.each(["muse", "grok_bot"])("checks the managed sandbox for %s without requiring an AI connection", async provider => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: false,
+      enableNativeRunner: true, enableMuse: true, enableGrokBot: true });
+    mockEnvironmentService.getById.mockResolvedValue({ id, companyId: "company-1", name: "Managed sandbox", driver: "plugin",
+      config: { pluginKey: "test.plugin", driverKey: "tasks", driverConfig: {} } });
+    mockPluginRunnerTaskDriver.mockResolvedValue({ driverKey: "tasks", supportedAdapters: [provider] });
+    try {
+      const res = await request(await createApp()).post("/api/companies/company-1/adapters/paperclip_runner/test-environment")
+        .send({ environmentId: id, adapterConfig: { provider } });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.checks).toContainEqual(expect.objectContaining({ code: "external_runner_environment", level: "info" }));
+      expect(res.body.checks).not.toContainEqual(expect.objectContaining({ code: "ai_connection_required" }));
+      expect(mockEnvironmentRuntime.acquireRunLease).not.toHaveBeenCalled();
+    } finally { mockPluginRunnerTaskDriver.mockResolvedValue(undefined); }
   });
 
   it("fails the Cloud Dot check without a managed sandbox instead of probing the host", async () => {
