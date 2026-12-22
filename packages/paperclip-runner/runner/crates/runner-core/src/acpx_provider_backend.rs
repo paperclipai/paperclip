@@ -495,6 +495,17 @@ impl AcpxProviderDescriptor {
         expected_identity: Option<AcpxProviderSessionIdentity>,
         launch_profile: Option<&AcpxLaunchProfile>,
     ) -> Result<AcpxProviderSessionConfig, DurableRunnerError> {
+        let transport = self.verified_transport(launch_profile)?;
+        self.session_config_with_transport(tool_set, expected_identity, launch_profile, transport)
+    }
+
+    fn session_config_with_transport(
+        &self,
+        tool_set: AuthorizedToolSet,
+        expected_identity: Option<AcpxProviderSessionIdentity>,
+        launch_profile: Option<&AcpxLaunchProfile>,
+        transport: AcpxSidecarTransportConfig,
+    ) -> Result<AcpxProviderSessionConfig, DurableRunnerError> {
         let candidate_admission =
             launch_profile.and_then(|profile| profile.candidate_admission.clone());
         if let Some(admission) = &candidate_admission {
@@ -508,7 +519,6 @@ impl AcpxProviderDescriptor {
                 .map_err(|error| DurableRunnerError::invalid(error.to_string()))?;
         }
         secure_directory(&self.runtime_directory, "ACPX runtime")?;
-        let transport = self.verified_transport(launch_profile)?;
         let provider_tool_set = Self::provider_tool_set(&tool_set)?;
         Ok(AcpxProviderSessionConfig {
             candidate_admission,
@@ -1094,6 +1104,7 @@ fn attested_pending_runtime_requests(
 struct PrefetchedSidecar {
     agent: String,
     launch_profile_digest: String,
+    transport_config: AcpxSidecarTransportConfig,
     transport: AcpxSidecarTransport,
 }
 
@@ -1684,13 +1695,13 @@ impl AcpxCommandExecutor {
         agent: &str,
         launch_profile_digest: &str,
         recovering: bool,
-    ) -> Option<AcpxSidecarTransport> {
+    ) -> Option<(AcpxSidecarTransportConfig, AcpxSidecarTransport)> {
         let mut prefetched = self.prefetched_sidecar.take()?;
         if !recovering
             && prefetched.agent == agent
             && prefetched.launch_profile_digest == launch_profile_digest
         {
-            return Some(prefetched.transport);
+            return Some((prefetched.transport_config, prefetched.transport));
         }
         let _ = prefetched.transport.shutdown();
         None
@@ -1721,23 +1732,34 @@ impl AcpxCommandExecutor {
         &self,
         state: &AcpxDurableState,
         recovering: bool,
-        mut prefetched: Option<AcpxSidecarTransport>,
+        prefetched: Option<(AcpxSidecarTransportConfig, AcpxSidecarTransport)>,
     ) -> Result<AcpxProviderSession, DurableRunnerError> {
         let expected = recovering.then(|| state.identity.clone()).flatten();
-        let config = match state.descriptor.session_config(
-            state.tool_set.clone(),
-            expected,
-            self.launch_profile.as_ref(),
-        ) {
-            Ok(config) => config,
-            Err(error) => {
-                if let Some(mut transport) = prefetched.take() {
-                    let _ = transport.shutdown();
+        let (config, prefetched_transport) = match prefetched {
+            Some((transport_config, mut transport)) => {
+                match state.descriptor.session_config_with_transport(
+                    state.tool_set.clone(),
+                    expected,
+                    self.launch_profile.as_ref(),
+                    transport_config,
+                ) {
+                    Ok(config) => (config, Some(transport)),
+                    Err(error) => {
+                        let _ = transport.shutdown();
+                        return Err(error);
+                    }
                 }
-                return Err(error);
             }
+            None => (
+                state.descriptor.session_config(
+                    state.tool_set.clone(),
+                    expected,
+                    self.launch_profile.as_ref(),
+                )?,
+                None,
+            ),
         };
-        let started = match prefetched {
+        let started = match prefetched_transport {
             Some(transport) => AcpxProviderSession::start_with_transport(&config, transport),
             None => AcpxProviderSession::start(&config),
         };
@@ -1946,6 +1968,7 @@ impl AcpxCommandExecutor {
                     self.prefetched_sidecar = Some(PrefetchedSidecar {
                         agent: prefetch_agent,
                         launch_profile_digest,
+                        transport_config,
                         transport,
                     });
                 }
