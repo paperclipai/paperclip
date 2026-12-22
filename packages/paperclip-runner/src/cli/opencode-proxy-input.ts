@@ -1,6 +1,7 @@
 export { enqueueSerialInput as enqueueOpenCodeProxyInput } from "./serial-input-queue.js";
 
 import type { OpenCodeCompletionFeedback } from "../drivers/opencode/opencode-server-driver.js";
+import { isOpenCodeStoppedToolReply, OpenCodeStoppedToolError } from "../drivers/opencode/stopped-tool-result.js";
 
 /** Preserve the exact call binding and the controller's acceptance/rejection. */
 export function openCodeProxyCompletionFeedback(
@@ -18,6 +19,8 @@ export function openCodeProxyCompletionFeedback(
       const entry = item as Record<string, unknown>;
       return entry.type === "inputText" && typeof entry.text === "string" ? [entry.text] : [];
     }).join("\n");
+    if (isOpenCodeStoppedToolReply(value))
+      throw new OpenCodeStoppedToolError(feedback || "Completion report rejected by the controller");
     if (value.success === false) throw new Error(feedback || "Completion report rejected by the controller");
     if (value.success !== true || !feedback.trim())
       throw new Error("Completion controller omitted accepted feedback");

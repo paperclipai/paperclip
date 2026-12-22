@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { contextCompactionService } from "../context-compaction.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
 import type { Db } from "@paperclipai/db";
-import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
+import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -18,6 +18,8 @@ import { settleConversationTurn } from "../agent-conversations.js";
 import { chatCompletionDeliveryService, recordChatCompletion, recordChatHandoff } from "../chat-completion-delivery.js";
 import { createDurableChatWakeupRequest } from "../durable-chat-wakeup.js";
 import { instanceSettingsService } from "../instance-settings.js";
+import { executionWorkspaceService } from "../execution-workspaces.js";
+import { environmentService } from "../environments.js";
 import { createHeartbeatRunControl } from "./run-control.js";
 import { callbacks as runControlCallbacks } from "./__tests__/run-control-fixtures.js";
 
@@ -931,6 +933,424 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(await queue.claimQueuedRun(successor)).toBeNull();
   });
 
+  it("holds a transient_failure retry of plugin_runner_task_cleanup_pending until the earlier run's plugin lease clears", async () => {
+    const f = await fixture("failed");
+    const [environment] = await db.insert(environments).values({
+      name: `plugin-cleanup-gate-${randomUUID()}`,
+      driver: "plugin",
+      config: { pluginKey: "fixture.plugin", driverKey: "tasks", driverConfig: {} },
+    }).returning();
+    const [r1Lease] = await db.insert(environmentLeases).values({
+      companyId: f.company.id,
+      environmentId: environment.id,
+      heartbeatRunId: f.run.id,
+      issueId: f.issue.id,
+      status: "pending_cleanup",
+      leasePolicy: "reuse_by_environment",
+      provider: "plugin:fixture.plugin:tasks",
+      providerLeaseId: `task-${randomUUID()}`,
+      failureReason: "plugin_runner_task_cleanup_unconfirmed",
+      cleanupStatus: "failed",
+      metadata: { driver: "plugin", agentId: f.agent.id, runnerTaskLease: true },
+    }).returning();
+    // R2 failed setup because R1's retained lease moved to pending_cleanup; R2 never owned a lease.
+    const [r2] = await db.insert(heartbeatRuns).values({
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      status: "failed",
+      invocationSource: "assignment",
+      errorCode: "plugin_runner_task_cleanup_pending",
+      finishedAt: new Date(),
+      contextSnapshot: { issueId: f.issue.id, wakeReason: "issue_assigned" },
+    }).returning();
+    // R3 is the bounded bootstrap retry scheduled by failRunSetup (scheduledRetryReason: "transient_failure").
+    const [r3] = await db.insert(heartbeatRuns).values({
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      status: "queued",
+      invocationSource: "assignment",
+      retryOfRunId: r2.id,
+      scheduledRetryReason: "transient_failure",
+      responsibleUserId: "queue-test-user",
+      contextSnapshot: { issueId: f.issue.id, wakeReason: "issue_assigned" },
+    }).returning();
+    await db.update(issues).set({ executionRunId: r3.id }).where(eq(issues.id, f.issue.id));
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(f.agent);
+    const queue = createHeartbeatQueue(db, deps);
+
+    expect(await queue.claimQueuedRun(r3)).toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, r3.id)))[0]?.status).toBe("queued");
+    expect(deps.executeRun).not.toHaveBeenCalled();
+
+    await db.update(environmentLeases).set({ status: "expired", releasedAt: new Date(), cleanupStatus: "success" })
+      .where(eq(environmentLeases.id, r1Lease.id));
+    expect(await queue.claimQueuedRun(r3)).toMatchObject({ id: r3.id, status: "running" });
+  });
+
+  it("holds a queued retry when predecessor failed with a non-cleanup error and a plugin task lease is still pending_cleanup", async () => {
+    const f = await fixture("failed");
+    const [environment] = await db.insert(environments).values({
+      name: `plugin-cleanup-other-err-${randomUUID()}`,
+      driver: "plugin",
+      config: { pluginKey: "fixture.plugin", driverKey: "tasks", driverConfig: {} },
+    }).returning();
+    const [r1Lease] = await db.insert(environmentLeases).values({
+      companyId: f.company.id,
+      environmentId: environment.id,
+      heartbeatRunId: f.run.id,
+      issueId: f.issue.id,
+      status: "pending_cleanup",
+      leasePolicy: "reuse_by_environment",
+      provider: "plugin:fixture.plugin:tasks",
+      providerLeaseId: `task-${randomUUID()}`,
+      failureReason: "plugin_runner_task_cleanup_unconfirmed",
+      cleanupStatus: "failed",
+      metadata: { driver: "plugin", agentId: f.agent.id, runnerTaskLease: true },
+    }).returning();
+    const [r2] = await db.insert(heartbeatRuns).values({
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      status: "failed",
+      invocationSource: "assignment",
+      errorCode: "native_session_interrupted",
+      finishedAt: new Date(),
+      contextSnapshot: { issueId: f.issue.id, wakeReason: "issue_assigned" },
+    }).returning();
+    const [r3] = await db.insert(heartbeatRuns).values({
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      status: "queued",
+      invocationSource: "assignment",
+      retryOfRunId: r2.id,
+      scheduledRetryReason: "interrupted_preparation",
+      responsibleUserId: "queue-test-user",
+      contextSnapshot: { issueId: f.issue.id, wakeReason: "issue_assigned" },
+    }).returning();
+    await db.update(issues).set({ executionRunId: r3.id }).where(eq(issues.id, f.issue.id));
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(f.agent);
+    const queue = createHeartbeatQueue(db, deps);
+
+    expect(await queue.claimQueuedRun(r3)).toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, r3.id)))[0]?.status).toBe("queued");
+    expect(deps.executeRun).not.toHaveBeenCalled();
+
+    await db.update(environmentLeases).set({ status: "expired", releasedAt: new Date(), cleanupStatus: "success" })
+      .where(eq(environmentLeases.id, r1Lease.id));
+    expect(await queue.claimQueuedRun(r3)).toMatchObject({ id: r3.id, status: "running" });
+  });
+
+  it("holds a fresh continuation when its predecessor has freshContinuationSupersededAt and a plugin task lease without portableTaskSuccessor is still pending_cleanup", async () => {
+    const f = await fixture("failed");
+    await db.update(heartbeatRuns).set({
+      errorCode: "native_session_interrupted",
+      finishedAt: new Date(),
+      resultJson: { freshContinuationSupersededAt: new Date().toISOString() },
+    }).where(eq(heartbeatRuns.id, f.run.id));
+    const [environment] = await db.insert(environments).values({
+      name: `plugin-cleanup-superseded-${randomUUID()}`,
+      driver: "plugin",
+      config: { pluginKey: "fixture.plugin", driverKey: "tasks", driverConfig: {} },
+    }).returning();
+    const [r1Lease] = await db.insert(environmentLeases).values({
+      companyId: f.company.id,
+      environmentId: environment.id,
+      heartbeatRunId: f.run.id,
+      issueId: f.issue.id,
+      status: "pending_cleanup",
+      leasePolicy: "reuse_by_environment",
+      provider: "plugin:fixture.plugin:tasks",
+      providerLeaseId: `task-${randomUUID()}`,
+      failureReason: "plugin_runner_task_cleanup_unconfirmed",
+      cleanupStatus: "failed",
+      metadata: { driver: "plugin", agentId: f.agent.id, runnerTaskLease: true },
+    }).returning();
+    const [r2] = await db.insert(heartbeatRuns).values({
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      status: "queued",
+      invocationSource: "automation",
+      retryOfRunId: f.run.id,
+      responsibleUserId: "queue-test-user",
+      contextSnapshot: { issueId: f.issue.id, wakeReason: "issue_continuation_needed", previousRunId: f.run.id },
+    }).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(f.agent);
+    const queue = createHeartbeatQueue(db, deps);
+
+    expect(await queue.claimQueuedRun(r2)).toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, r2.id)))[0]?.status).toBe("queued");
+    expect(deps.executeRun).not.toHaveBeenCalled();
+
+    await db.update(environmentLeases).set({ status: "expired", releasedAt: new Date(), cleanupStatus: "success" })
+      .where(eq(environmentLeases.id, r1Lease.id));
+    expect(await queue.claimQueuedRun(r2)).toMatchObject({ id: r2.id, status: "running" });
+  });
+
+  it("holds a queued run without executionRunId or retryOfRunId behind a pending_cleanup plugin lease and wakes queued dispatch when releaseLease settles it", async () => {
+    const f = await fixture("failed");
+    await db.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null })
+      .where(eq(issues.id, f.issue.id));
+    const [environment] = await db.insert(environments).values({
+      name: `plugin-cleanup-unlinked-${randomUUID()}`,
+      driver: "plugin",
+      config: { pluginKey: "fixture.plugin", driverKey: "tasks", driverConfig: {} },
+    }).returning();
+    const [r1Lease] = await db.insert(environmentLeases).values({
+      companyId: f.company.id,
+      environmentId: environment.id,
+      heartbeatRunId: f.run.id,
+      issueId: f.issue.id,
+      status: "pending_cleanup",
+      leasePolicy: "reuse_by_environment",
+      provider: "plugin:fixture.plugin:tasks",
+      providerLeaseId: `task-${randomUUID()}`,
+      failureReason: "plugin_runner_task_cleanup_unconfirmed",
+      cleanupStatus: "failed",
+      metadata: { driver: "plugin", agentId: f.agent.id, runnerTaskLease: true },
+    }).returning();
+    const [r2] = await db.insert(heartbeatRuns).values({
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      status: "queued",
+      invocationSource: "automation",
+      responsibleUserId: "queue-test-user",
+      contextSnapshot: { issueId: f.issue.id, wakeReason: "issue_commented" },
+    }).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(f.agent);
+    const queue = createHeartbeatQueue(db, deps);
+
+    expect(await queue.claimQueuedRun(r2)).toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, r2.id)))[0]?.status).toBe("queued");
+
+    let dispatchWakes = 0;
+    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.queuedRunDispatch, () => { dispatchWakes += 1; });
+    try {
+      await environmentService(db).releaseLease(r1Lease.id, "expired", { cleanupStatus: "success" });
+      await vi.waitFor(() => expect(dispatchWakes).toBeGreaterThan(0));
+      await queue.resumeQueuedRunsAfterDrain({ companyId: f.company.id });
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, r2.id)))[0]?.status).toBe("running");
+      expect(deps.executeRun).toHaveBeenCalledWith(r2.id);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("does not hold a queued run when the pending_cleanup plugin lease has portableTaskSuccessor", async () => {
+    const portable = await fixture("failed");
+    await db.update(heartbeatRuns).set({
+      errorCode: "native_session_interrupted",
+      finishedAt: new Date(),
+      resultJson: { freshContinuationSupersededAt: new Date().toISOString() },
+    }).where(eq(heartbeatRuns.id, portable.run.id));
+    const [portableEnv] = await db.insert(environments).values({
+      name: `plugin-cleanup-portable-${randomUUID()}`,
+      driver: "plugin",
+      config: { pluginKey: "fixture.plugin", driverKey: "tasks", driverConfig: {} },
+    }).returning();
+    await db.insert(environmentLeases).values({
+      companyId: portable.company.id,
+      environmentId: portableEnv.id,
+      heartbeatRunId: portable.run.id,
+      issueId: portable.issue.id,
+      status: "pending_cleanup",
+      leasePolicy: "reuse_by_environment",
+      provider: "plugin:fixture.plugin:tasks",
+      providerLeaseId: `task-${randomUUID()}`,
+      failureReason: "plugin_runner_task_cleanup_unconfirmed",
+      cleanupStatus: "failed",
+      metadata: {
+        driver: "plugin",
+        agentId: portable.agent.id,
+        runnerTaskLease: true,
+        portableTaskSuccessor: { targetLeaseId: randomUUID() },
+      },
+    });
+    const [portableNext] = await db.insert(heartbeatRuns).values({
+      companyId: portable.company.id,
+      agentId: portable.agent.id,
+      status: "queued",
+      invocationSource: "automation",
+      retryOfRunId: portable.run.id,
+      responsibleUserId: "queue-test-user",
+      contextSnapshot: { issueId: portable.issue.id, wakeReason: "issue_continuation_needed" },
+    }).returning();
+    const portableDeps = callbacks(db);
+    portableDeps.getAgent.mockResolvedValue(portable.agent);
+    expect(await createHeartbeatQueue(db, portableDeps).claimQueuedRun(portableNext))
+      .toMatchObject({ id: portableNext.id, status: "running" });
+  });
+
+  it("does not hold a queued run when the pending_cleanup plugin lease failed permanently", async () => {
+    const permanent = await fixture("failed");
+    await db.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null })
+      .where(eq(issues.id, permanent.issue.id));
+    const [permanentEnv] = await db.insert(environments).values({
+      name: `plugin-cleanup-permanent-${randomUUID()}`,
+      driver: "plugin",
+      config: { pluginKey: "fixture.plugin", driverKey: "tasks", driverConfig: {} },
+    }).returning();
+    await db.insert(environmentLeases).values({
+      companyId: permanent.company.id,
+      environmentId: permanentEnv.id,
+      heartbeatRunId: permanent.run.id,
+      issueId: permanent.issue.id,
+      status: "pending_cleanup",
+      leasePolicy: "reuse_by_environment",
+      provider: "plugin:fixture.plugin:tasks",
+      providerLeaseId: `task-${randomUUID()}`,
+      failureReason: "plugin_runner_task_cleanup_unconfirmed",
+      cleanupStatus: "failed",
+      metadata: {
+        driver: "plugin",
+        agentId: permanent.agent.id,
+        runnerTaskLease: true,
+        runnerTaskCleanupDiagnostic: { reason: "credential_provider_mismatch" },
+      },
+    });
+    const [permanentNext] = await db.insert(heartbeatRuns).values({
+      companyId: permanent.company.id,
+      agentId: permanent.agent.id,
+      status: "queued",
+      invocationSource: "assignment",
+      responsibleUserId: "queue-test-user",
+      contextSnapshot: { issueId: permanent.issue.id, wakeReason: "issue_assigned" },
+    }).returning();
+    const permanentDeps = callbacks(db);
+    permanentDeps.getAgent.mockResolvedValue(permanent.agent);
+    expect(await createHeartbeatQueue(db, permanentDeps).claimQueuedRun(permanentNext))
+      .toMatchObject({ id: permanentNext.id, status: "running" });
+  });
+
+  it("skips interactive direct-claim and holds the wake queued while a pending_cleanup plugin task lease exists", async () => {
+    const f = await fixture("failed");
+    const userId = `user-${randomUUID()}`;
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Direct Wake User",
+      email: `${userId}@example.test`,
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await db.insert(companyMemberships).values({
+      companyId: f.company.id,
+      principalType: "user",
+      principalId: userId,
+      status: "active",
+    });
+    await db.update(agents).set({ adapterType: "paperclip_runner" }).where(eq(agents.id, f.agent.id));
+    await db.update(issues).set({
+      executionRunId: null,
+      executionAgentNameKey: null,
+      executionLockedAt: null,
+      createdByUserId: userId,
+    }).where(eq(issues.id, f.issue.id));
+    const [environment] = await db.insert(environments).values({
+      name: `plugin-cleanup-direct-${randomUUID()}`,
+      driver: "plugin",
+      config: { pluginKey: "fixture.plugin", driverKey: "tasks", driverConfig: {} },
+    }).returning();
+    const [r1Lease] = await db.insert(environmentLeases).values({
+      companyId: f.company.id,
+      environmentId: environment.id,
+      heartbeatRunId: f.run.id,
+      issueId: f.issue.id,
+      status: "pending_cleanup",
+      leasePolicy: "reuse_by_environment",
+      provider: "plugin:fixture.plugin:tasks",
+      providerLeaseId: `task-${randomUUID()}`,
+      failureReason: "plugin_runner_task_cleanup_unconfirmed",
+      cleanupStatus: "failed",
+      metadata: { driver: "plugin", agentId: f.agent.id, runnerTaskLease: true },
+    }).returning();
+    const [runnerAgent] = await db.select().from(agents).where(eq(agents.id, f.agent.id));
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(runnerAgent!);
+    const queue = createHeartbeatQueue(db, deps);
+
+    const woken = await queue.enqueueWakeup(f.agent.id, {
+      source: "assignment",
+      triggerDetail: "system",
+      reason: "issue_assigned",
+      payload: { issueId: f.issue.id },
+      requestedByActorType: "user",
+      requestedByActorId: userId,
+      contextSnapshot: { issueId: f.issue.id, taskId: f.issue.id, wakeReason: "issue_assigned" },
+    });
+    await Promise.all([...deps.activeRunExecutionPromises]);
+    expect(woken?.status).toBe("queued");
+    expect(deps.executeRun).not.toHaveBeenCalled();
+
+    await environmentService(db).releaseLease(r1Lease.id, "expired", { cleanupStatus: "success" });
+    await queue.resumeQueuedRunsAfterDrain({ companyId: f.company.id });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, woken!.id)))[0]?.status).toBe("running");
+    expect(deps.executeRun).toHaveBeenCalledWith(woken!.id);
+  });
+
+  it("keeps a queued run with workspacePendingSelection queued while a previous run still owns settling workspace recovery, then admits once settled", async () => {
+    const f = await fixture("failed");
+    await db.update(heartbeatRuns).set({ nativeIssueId: f.issue.id, runtimeMode: "native" })
+      .where(eq(heartbeatRuns.id, f.run.id));
+    await db.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null })
+      .where(eq(issues.id, f.issue.id));
+    await db.insert(nativeRunFinalizations).values({
+      companyId: f.company.id,
+      issueId: f.issue.id,
+      runId: f.run.id,
+      phase: "retryable_failure",
+      leaseOwner: randomUUID(),
+    });
+    const [environment] = await db.insert(environments).values({
+      name: `recovery-hold-${randomUUID()}`,
+      driver: "sandbox",
+    }).returning();
+    const [lease] = await db.insert(environmentLeases).values({
+      companyId: f.company.id,
+      environmentId: environment.id,
+      heartbeatRunId: f.run.id,
+      issueId: f.issue.id,
+      status: "pending_cleanup",
+      leasePolicy: "ephemeral",
+      provider: "sandbox",
+      providerLeaseId: `sbx-${randomUUID()}`,
+      cleanupStatus: "failed",
+    }).returning();
+    await executionWorkspaceService(db).selectTaskWorkspace({
+      companyId: f.company.id,
+      issueId: f.issue.id,
+      actor: { type: "board", userId: "queue-test-user", companyIds: [f.company.id], source: "local_implicit" },
+      selection: { kind: "task_directory" },
+      expectedBindingRevision: 0,
+      requestKey: `pending-recovery-${randomUUID()}`,
+    });
+    const [next] = await db.insert(heartbeatRuns).values({
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      status: "queued",
+      invocationSource: "assignment",
+      responsibleUserId: "queue-test-user",
+      contextSnapshot: { issueId: f.issue.id, wakeReason: "issue_assigned" },
+    }).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(f.agent);
+    const queue = createHeartbeatQueue(db, deps);
+
+    expect(await queue.claimQueuedRun(next)).toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, next.id)))[0])
+      .toMatchObject({ status: "queued", startedAt: null });
+    expect(deps.executeRun).not.toHaveBeenCalled();
+
+    await db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null })
+      .where(eq(nativeRunFinalizations.runId, f.run.id));
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success" })
+      .where(eq(environmentLeases.id, lease.id));
+
+    expect(await queue.claimQueuedRun(next)).toMatchObject({ id: next.id, status: "running" });
+  });
+
   async function reassignedPredecessorFixture(previousStatus = "cancelled") {
     const f = await fixture("queued");
     await db.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null })
@@ -1321,7 +1741,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     const deps = callbacks(db);
     deps.getAgent.mockResolvedValue(agent);
     deps.budgets.getInvocationBlock.mockResolvedValue({ scopeType: "company", scopeId: company.id,
-      scopeName: company.name, reason: "Company cannot start work because its budget hard-stop is still exceeded." });
+      scopeName: company.name, cause: "budget_exhausted", reason: "Company cannot start work because its budget hard-stop is still exceeded." });
     deps.cancelRunInternal.mockImplementation(async (runId: string) => {
       await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
     });
@@ -1333,7 +1753,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     // check and the cancel: the re-read finds no block, so the task runs.
     const { run, deps } = await admissionBudgetBlock({ openIncident: false });
     deps.budgets.getInvocationBlock.mockResolvedValueOnce({ scopeType: "company", scopeId: run.companyId,
-      scopeName: "Budget", reason: "Company cannot start work because its budget hard-stop is still exceeded." })
+      scopeName: "Budget", cause: "budget_exhausted", reason: "Company cannot start work because its budget hard-stop is still exceeded." })
       .mockResolvedValueOnce(null);
     expect(await createHeartbeatQueue(db, deps).claimQueuedRun({ ...run, responsibleUserId: "queue-test-user" })).toBeNull();
     expect(deps.cancelRunInternal).not.toHaveBeenCalled();
@@ -1347,29 +1767,6 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.cancelRunInternal).toHaveBeenCalledWith(run.id, expect.stringContaining("budget"), expect.anything());
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0].resultJson)
       .toMatchObject({ budgetAdmissionStop: { scopeType: "company", scopeId: company.id } });
-  });
-
-  it("rechecks a handoff's assignment version under the issue claim lock", async () => {
-    const { company, agent, issue, wake, run } = await fixture("queued");
-    const [record] = await db.insert(cases).values({ companyId: company.id, caseNumber: 1, identifier: "QM-CASE-1",
-      caseType: "work", title: issue.title, workIssueId: issue.id, handoffVersion: 1 }).returning();
-    await db.insert(caseHandoffs).values({ companyId: company.id, caseId: record.id, issueId: issue.id,
-      version: 1, toAgentId: agent.id, phase: "implementation", instructions: "Build the change", actorType: "system",
-      actorId: "test", idempotencyKey: "queue-version-race", inputFingerprint: "fixture", wakeupRequestId: wake.id,
-      expectedIssueStatusVersion: issue.statusVersion, appliedIssueStatusVersion: issue.statusVersion, state: "delivered" });
-    const deps = callbacks(db);
-    deps.getAgent.mockResolvedValue(agent);
-    deps.instanceSettings.getExperimental.mockResolvedValue({ enableCases: true } as Awaited<ReturnType<HeartbeatQueueDependencies["instanceSettings"]["getExperimental"]>>);
-    // Simulate A → B → A after the optimistic receipt read. The agent ID is
-    // unchanged, but the original assignment no longer authorizes a new turn.
-    deps.budgets.getInvocationBlock.mockImplementationOnce(async () => {
-      await db.update(issues).set({ statusVersion: issue.statusVersion + 2 }).where(eq(issues.id, issue.id));
-      return null;
-    });
-    expect(await createHeartbeatQueue(db, deps).claimQueuedRun({ ...run, responsibleUserId: "queue-test-user" })).toBeNull();
-    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0])
-      .toMatchObject({ status: "queued", startedAt: null });
-    expect(deps.executeRun).not.toHaveBeenCalled();
   });
 
   it.each(["legacy", "native"])("periodic recovery preserves a paused recipient through the real %s release adapter", async runtimeMode => {

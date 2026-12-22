@@ -316,16 +316,19 @@ export function createCursorNotificationNormalizer(input: { workspacePath: strin
       return events;
     }
     if (method === "cursor/task") {
-      const subtype = typeof request.subagentType === "string" ? request.subagentType : object(request.subagentType).custom;
       const durationMs = request.durationMs;
       if (durationMs !== undefined && (!Number.isSafeInteger(durationMs) || Number(durationMs) < 0)) throw new Error("Cursor task duration must be a nonnegative integer");
       return [{ eventType: "delegation.completed", itemId, payload: {
         schema: "paperclip.delegation.v1", delegationId: itemId, action: "spawn", status: "completed",
-        children: [{ childId: stableId(optionalText(request.agentId, "agentId", 1_000) ?? toolCallId),
-          role: optionalText(subtype, "subagentType", 160) ?? null,
-          model: optionalText(request.model, "model", 240) ?? null, status: "completed",
+        children: [{
+          childId: itemId,
+          role: cursorTaskSubagentRole(request.subagentType),
+          model: cursorShortText(request.model, 240),
+          status: "completed",
           summary: requiredText(request.description, "description", 4_000),
-          activitySummary: [requiredText(request.prompt, "prompt", 3_800), durationMs === undefined ? undefined : `Duration: ${durationMs} ms`].filter(Boolean).join("\n"),
+          activitySummary: durationMs === undefined ? null : `Duration: ${durationMs} ms`,
+          prompt: cursorShortText(request.prompt, 4_000),
+          result: null,
         }],
       } }];
     }
@@ -443,6 +446,172 @@ export function createCursorSubagentNormalizer() {
     const normalized = normalizeCursorSubagentUpdate(merged);
     children.set(id, merged);
     return normalized;
+  };
+}
+
+/**
+ * Canonical delegation/item id for a Cursor subagent tool call.
+ * Shared across `tool_call` (`_toolName: "task"`), `cursor/task`, and
+ * `cursor/subagent_update` so live "Running" cards settle cleanly to "Done".
+ */
+export function cursorDelegationId(toolCallId: string): string {
+  return stableId(toolCallId);
+}
+
+type TrackedCursorTaskSubagent = {
+  role: string | null;
+  model: string | null;
+  summary: string | null;
+  prompt: string | null;
+};
+
+function cursorShortText(value: unknown, max: number): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed && !trimmed.includes("\0") ? trimmed.slice(0, max) : null;
+}
+
+const GENERIC_CURSOR_TASK_TITLES = new Set([
+  "tool",
+  "tool call",
+  "tool_call",
+  "acp_tool",
+]);
+
+function isGenericCursorTaskTitle(value: string): boolean {
+  const normalized = value
+    .trim()
+    .toLowerCase()
+    .replace(
+      /\s*\((?:pending|in[_ -]?progress|completed|failed|cancelled|canceled)\)$/,
+      "",
+    );
+  return !normalized || GENERIC_CURSOR_TASK_TITLES.has(normalized);
+}
+
+function cursorTaskSummaryFromTitle(title: unknown): string | null {
+  const raw = cursorShortText(title, 4_000);
+  if (!raw || isGenericCursorTaskTitle(raw)) return null;
+  const stripped = raw.replace(/^Task:\s*/i, "").trim();
+  if (!stripped || isGenericCursorTaskTitle(stripped)) return null;
+  return stripped;
+}
+
+function cursorTaskSubagentRole(value: unknown, depth = 0): string | null {
+  if (depth > 3) return null;
+  if (typeof value === "string") {
+    const text = cursorShortText(value, 160);
+    return text && text.toLowerCase() !== "unspecified" ? text : null;
+  }
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    if (record.custom !== undefined) {
+      return cursorTaskSubagentRole(record.custom, depth + 1);
+    }
+    for (const key of ["name", "type", "role"] as const) {
+      if (typeof record[key] === "string") {
+        const named = cursorTaskSubagentRole(record[key], depth + 1);
+        if (named) return named;
+      }
+    }
+    for (const key of Object.keys(record)) {
+      if (key === "custom" || key.toLowerCase() === "unspecified") continue;
+      const role = cursorShortText(key, 160);
+      if (role) return role;
+    }
+  }
+  return null;
+}
+
+function cursorTaskDurationMs(rawOutput: unknown): number | undefined {
+  if (rawOutput === null || typeof rawOutput !== "object" || Array.isArray(rawOutput)) return undefined;
+  const duration = (rawOutput as Record<string, unknown>).durationMs;
+  return typeof duration === "number" && Number.isSafeInteger(duration) && duration >= 0 ? duration : undefined;
+}
+
+function cursorTaskIsBackground(rawOutput: unknown): boolean {
+  return rawOutput !== null && typeof rawOutput === "object" && !Array.isArray(rawOutput)
+    && (rawOutput as Record<string, unknown>).isBackground === true;
+}
+
+function cursorTaskStatus(status: unknown): "running" | "completed" | "failed" | "interrupted" {
+  const normalized = typeof status === "string" ? status.toLowerCase() : "";
+  if (normalized === "completed") return "completed";
+  if (normalized === "failed" || normalized === "error") return "failed";
+  if (normalized === "cancelled" || normalized === "canceled" || normalized === "interrupted") return "interrupted";
+  return "running";
+}
+
+/**
+ * Tracks Cursor's live `session/update: tool_call` / `tool_call_update` frames
+ * for `_toolName === "task"` and projects them into canonical `delegation.*`
+ * events keyed by `cursorDelegationId(toolCallId)` — matching `cursor/task`.
+ */
+export function createCursorTaskSubagentTracker() {
+  const tracked = new Map<string, TrackedCursorTaskSubagent>();
+  return (event: {
+    type?: string;
+    tag?: string;
+    toolCallId?: string;
+    kind?: unknown;
+    title?: unknown;
+    status?: unknown;
+    rawInput?: unknown;
+    rawOutput?: unknown;
+  }): CanonicalProviderEvent | null => {
+    if (event.type !== "tool_call" || typeof event.toolCallId !== "string" || !event.toolCallId || event.toolCallId.length > 1_000 || event.toolCallId.includes("\0")) {
+      return null;
+    }
+    const rawInput = event.rawInput !== null && typeof event.rawInput === "object" && !Array.isArray(event.rawInput)
+      ? (event.rawInput as Record<string, unknown>)
+      : {};
+    const toolName = typeof rawInput._toolName === "string" ? rawInput._toolName.toLowerCase() : "";
+    const existing = tracked.get(event.toolCallId);
+    if (!existing && toolName !== "task") return null;
+
+    const next: TrackedCursorTaskSubagent = {
+      role: cursorTaskSubagentRole(rawInput.subagentType) ?? existing?.role ?? null,
+      model: cursorShortText(rawInput.model, 240) ?? existing?.model ?? null,
+      summary: cursorShortText(rawInput.description, 4_000) ?? cursorTaskSummaryFromTitle(event.title) ?? existing?.summary ?? null,
+      prompt: cursorShortText(rawInput.prompt, 4_000) ?? existing?.prompt ?? null,
+    };
+    if (!existing && tracked.size >= 256) {
+      const oldest = tracked.keys().next().value;
+      if (oldest !== undefined) tracked.delete(oldest);
+    }
+    tracked.set(event.toolCallId, next);
+
+    const rawStatus = cursorTaskStatus(event.status);
+    const background = cursorTaskIsBackground(event.rawOutput);
+    const status = rawStatus === "completed" && background ? "running" : rawStatus;
+    const durationMs = status === "running" ? undefined : cursorTaskDurationMs(event.rawOutput);
+    const itemId = stableId(event.toolCallId);
+    const eventType = status === "running"
+      ? !existing && event.tag === "tool_call"
+        ? "delegation.started"
+        : "delegation.updated"
+      : "delegation.completed";
+    const activitySummary = durationMs === undefined ? null : `Duration: ${durationMs} ms`;
+    return {
+      eventType,
+      itemId,
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: itemId,
+        action: "spawn",
+        status,
+        children: [{
+          childId: itemId,
+          role: next.role,
+          model: next.model,
+          status,
+          summary: next.summary,
+          activitySummary,
+          prompt: next.prompt,
+          result: null,
+        }],
+      },
+    };
   };
 }
 

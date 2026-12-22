@@ -1,0 +1,183 @@
+{
+  "schemaVersion": 1,
+  "slug": "twenty",
+  "name": "Twenty",
+  "description": "Search and manage CRM companies, people, opportunities, views, dashboards, and workflows through Twenty's official hosted MCP server.",
+  "categories": [
+    "productivity",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/twenty.png"
+  },
+  "urlPatterns": [
+    "https://*.twenty.com/*",
+    "https://api.twenty.com/*"
+  ],
+  "docsUrl": "https://docs.twenty.com/developers/extend/api",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://api.twenty.com/mcp",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "compute_step_output_schema",
+      "find_campaign_suppressions",
+      "find_connected_accounts",
+      "find_records",
+      "get_dashboard",
+      "get_field_metadata",
+      "get_object_metadata",
+      "get_page_layout_widget",
+      "get_validation_rules",
+      "get_view_fields",
+      "get_view_filters",
+      "get_view_query_parameters",
+      "get_view_sorts",
+      "get_views",
+      "get_workflow_current_version",
+      "get_workflow_run",
+      "get_workspace_schema",
+      "group_records",
+      "list_dashboards",
+      "list_logic_function_tools",
+      "list_navigation_menu_items",
+      "list_object_metadata_names",
+      "list_record_page_layouts",
+      "list_roles",
+      "list_skills",
+      "list_webhooks",
+      "list_workflow_runs",
+      "list_workflows",
+      "load_skills",
+      "search_help_center",
+      "search_records",
+      "validate_validation_rule_expression",
+      "validate_workflow"
+    ],
+    "write": [
+      "activate_workflow_version",
+      "add_page_layout_tab",
+      "add_page_layout_widget",
+      "complete_file_upload",
+      "create_calendar_event",
+      "create_complete_dashboard",
+      "create_complete_workflow",
+      "create_draft_from_workflow_version",
+      "create_field_metadata",
+      "create_file_upload",
+      "create_many_field_metadata",
+      "create_many_object_metadata",
+      "create_many_relation_fields",
+      "create_many_view_fields",
+      "create_many_view_filters",
+      "create_many_view_sorts",
+      "create_navigation_menu_item",
+      "create_object_metadata",
+      "create_records",
+      "create_role",
+      "create_validation_rule",
+      "create_view",
+      "create_view_field",
+      "create_view_filter",
+      "create_view_sort",
+      "create_webhook",
+      "create_workflow_version_edge",
+      "create_workflow_version_step",
+      "draft_email",
+      "place_front_component",
+      "run_workflow_version",
+      "save_campaign",
+      "send_campaign_test",
+      "send_email",
+      "share_record",
+      "update_field_metadata",
+      "update_many_field_metadata",
+      "update_many_object_metadata",
+      "update_many_view_fields",
+      "update_navigation_menu_item",
+      "update_object_metadata",
+      "update_page_layout_widget",
+      "update_record",
+      "update_records",
+      "update_role",
+      "update_validation_rule",
+      "update_view",
+      "update_view_field",
+      "update_view_filter",
+      "update_view_sort",
+      "update_webhook",
+      "update_workflow_version_step",
+      "update_workflow_version_trigger",
+      "upsert_complete_view",
+      "upsert_object_permissions",
+      "upsert_records",
+      "upsert_row_level_permission_rules"
+    ],
+    "destructive": [
+      "deactivate_workflow_version",
+      "delete_field_metadata",
+      "delete_navigation_menu_item",
+      "delete_object_metadata",
+      "delete_page_layout_widget",
+      "delete_records",
+      "delete_role",
+      "delete_view",
+      "delete_view_field",
+      "delete_view_filter",
+      "delete_view_sort",
+      "delete_webhook",
+      "delete_workflow",
+      "delete_workflow_version_edge",
+      "delete_workflow_version_step",
+      "merge_records"
+    ]
+  },
+  "agentInstructions": {
+    "id": "twenty-default-v1",
+    "version": 1,
+    "title": "Twenty CRM guidance",
+    "text": "Inspect the workspace schema and existing CRM records before creating, updating, merging, or deleting records. Never send outbound emails or trigger bulk record updates/deletes unless explicitly requested, and re-read affected records before retrying any ambiguous write."
+  },
+  "methods": [
+    {
+      "key": "mcp-api-key",
+      "label": "Connect Twenty",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect headlessly to Twenty's official hosted MCP server using a workspace API key.",
+      "defaults": {
+        "serverUrl": "https://api.twenty.com/mcp"
+      },
+      "guidanceMd": "Create an API key in Twenty under Settings → APIs & Webhooks → API keys (https://app.twenty.com/settings/apis) and paste it here. Paperclip stores the key in its encrypted vault.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Twenty API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Twenty API key",
+          "secret": true,
+          "helperMd": "Create an API key in Twenty under Settings → APIs & Webhooks → API keys (https://app.twenty.com/settings/apis)."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://app.twenty.com/settings/apis",
+        "docs": "https://docs.twenty.com/developers/extend/api"
+      }
+    }
+  ]
+}

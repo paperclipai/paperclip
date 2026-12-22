@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
-import { afterVisibleConversationPaint } from "./onboarding-chat";
+import { afterVisibleConversationPaint, isOverviewVerificationPlaceholder } from "./onboarding-chat";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -35,4 +35,12 @@ it("does not start after unmount, including a pending second frame", () => {
   cancel();
   frames.shift()!(1);
   expect(start).not.toHaveBeenCalled();
+});
+
+it("recognizes an empty overview verification while keeping named checks and blockers", () => {
+  const empty = { commandOrCheck: "verification-1", reasonCode: "other", detail: "Conversational overview; nothing to verify." };
+  expect(isOverviewVerificationPlaceholder(empty)).toBe(true);
+  expect(isOverviewVerificationPlaceholder({ ...empty, commandOrCheck: "pnpm test" })).toBe(false);
+  expect(isOverviewVerificationPlaceholder({ ...empty, reasonCode: "permission_denied" })).toBe(false);
+  expect(isOverviewVerificationPlaceholder({ ...empty, detail: "Missing test input" })).toBe(false);
 });

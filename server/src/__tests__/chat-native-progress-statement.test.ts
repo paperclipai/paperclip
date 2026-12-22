@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq, fillPlaceholders } from "drizzle-orm";
+import { eq, fillPlaceholders, sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { chatConversations, chatPublications, createDb, heartbeatRunEvents, heartbeatRuns } from "@paperclipai/db";
@@ -142,5 +142,190 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(sent).toHaveBeenCalledTimes(3);
     expect(new Set(sent.mock.calls.map(call => call[0])).size).toBe(1);
     expect(written).not.toHaveBeenCalled();
+  });
+
+  it("excludes runs whose latest progress event is older than since even when an earlier progress event is newer", async () => {
+    const chat = await fixtures.create();
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: chat.companyId,
+      agentId: chat.agentId,
+      nativeIssueId: chat.issueId,
+      runtimeMode: "native",
+      status: "running",
+      contextSnapshot: { issueId: chat.issueId },
+    });
+    await db.insert(chatPublications).values({
+      companyId: chat.companyId,
+      endpointId: chat.endpointId,
+      conversationId: chat.conversationId,
+      issueId: chat.issueId,
+      idempotencyKey: `run:${runId}:working:${chat.endpointId}`,
+      payload: { text: "Maya is working…", progressState: "working" },
+      state: "published",
+      createdAt: new Date(Date.now() - 600_000),
+    });
+    await db.insert(heartbeatRunEvents).values([
+      {
+        companyId: chat.companyId,
+        agentId: chat.agentId,
+        runId,
+        seq: 1,
+        eventType: "tool.execution.started",
+        createdAt: new Date(since.getTime() + 60_000),
+      },
+      {
+        companyId: chat.companyId,
+        agentId: chat.agentId,
+        runId,
+        seq: 2,
+        eventType: "item.completed",
+        createdAt: new Date(since.getTime() - 60_000),
+      },
+      {
+        companyId: chat.companyId,
+        agentId: chat.agentId,
+        runId,
+        seq: 3,
+        eventType: "adapter.output",
+        createdAt: new Date(since.getTime() + 120_000),
+      },
+    ]);
+
+    const { statement, values } = nativeProgressPageStatement(db, {
+      since,
+      scope: { companyId: chat.companyId, issueId: chat.issueId },
+      cursor: null,
+      pageSize: 200,
+    });
+    expect(await statement.execute(values)).toEqual([]);
+  });
+
+  it("keeps generic prepared plans indexed with backward run_seq_uq lateral probes and no anti-join", async () => {
+    const chat = await fixtures.create();
+    const now = Date.now();
+    const historicalRuns: Array<typeof heartbeatRuns.$inferInsert> = [];
+    const historicalPubs: Array<typeof chatPublications.$inferInsert> = [];
+    const historicalEvents: Array<typeof heartbeatRunEvents.$inferInsert> = [];
+    for (let i = 0; i < 600; i++) {
+      const id = randomUUID();
+      historicalRuns.push({
+        id,
+        companyId: chat.companyId,
+        agentId: chat.agentId,
+        nativeIssueId: chat.issueId,
+        runtimeMode: "native",
+        status: "succeeded",
+        createdAt: new Date(now - (600 - i) * 60_000),
+        finishedAt: new Date(now - (600 - i) * 60_000 + 5_000),
+        contextSnapshot: { issueId: chat.issueId },
+      });
+      historicalPubs.push({
+        companyId: chat.companyId,
+        endpointId: chat.endpointId,
+        conversationId: chat.conversationId,
+        issueId: chat.issueId,
+        idempotencyKey: `run:${id}:working:${chat.endpointId}`,
+        payload: { text: "Working…", progressState: "working" },
+        state: "published",
+        createdAt: new Date(now - (600 - i) * 60_000),
+      });
+      for (let seq = 1; seq <= 12; seq++) {
+        historicalEvents.push({
+          companyId: chat.companyId,
+          agentId: chat.agentId,
+          runId: id,
+          seq,
+          eventType: seq % 3 === 0 ? "item.completed" : "adapter.output",
+          createdAt: new Date(now - (600 - i) * 60_000 + seq * 100),
+        });
+      }
+    }
+    await db.insert(heartbeatRuns).values(historicalRuns);
+    await db.insert(chatPublications).values(historicalPubs);
+    for (let i = 0; i < historicalEvents.length; i += 2000) {
+      await db.insert(heartbeatRunEvents).values(historicalEvents.slice(i, i + 2000));
+    }
+
+    const runningRunId = await progressRun(
+      chat,
+      Array.from({ length: 300 }, (_, index) => ({
+        eventType: index % 3 === 0 ? "tool.execution.started" : index % 3 === 1 ? "item.completed" : "adapter.output",
+      })),
+    );
+    await db.execute(sql`ANALYZE`);
+
+    type PlanNode = {
+      "Node Type"?: string;
+      "Join Type"?: string;
+      "Relation Name"?: string;
+      "Index Name"?: string;
+      "Scan Direction"?: string;
+      "Rows Removed by Filter"?: number;
+      Plans?: PlanNode[];
+    };
+    const flatten = (node: PlanNode): PlanNode[] => [node, ...(node.Plans ?? []).flatMap(flatten)];
+    const sqlLiteral = (value: unknown): string => {
+      if (value === null || value === undefined) return "NULL";
+      if (typeof value === "number") return String(value);
+      if (typeof value === "boolean") return value ? "TRUE" : "FALSE";
+      if (value instanceof Date) return `'${value.toISOString().replaceAll("'", "''")}'`;
+      return `'${String(value).replaceAll("'", "''")}'`;
+    };
+
+    const shapesToCheck: PageInput[] = [
+      { since, scope: undefined, cursor: null, pageSize: 200 },
+      { since, scope: { companyId: chat.companyId }, cursor: null, pageSize: 200 },
+      { since, scope: { companyId: chat.companyId, issueId: chat.issueId }, cursor: null, pageSize: 200 },
+    ];
+
+    const conn = await db.$client.reserve();
+    try {
+      await conn.unsafe("SET plan_cache_mode = force_generic_plan");
+      for (const input of shapesToCheck) {
+        const built = builderQuery(input).toSQL();
+        const stmtName = `native_progress_plan_${randomUUID().replaceAll("-", "")}`;
+        await conn.unsafe(`PREPARE ${stmtName} AS ${built.sql}`);
+        try {
+          const [row] = await conn.unsafe(
+            `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE ${stmtName}(${built.params.map(sqlLiteral).join(", ")})`,
+          );
+          const root = (row?.["QUERY PLAN"] as Array<{ Plan: PlanNode }>)[0]!.Plan;
+          const nodes = flatten(root);
+
+          expect(nodes.some(node => node["Join Type"] === "Anti")).toBe(false);
+          const eventNodes = nodes.filter(node => node["Relation Name"] === "heartbeat_run_events");
+          expect(eventNodes).toContainEqual(expect.objectContaining({
+            "Relation Name": "heartbeat_run_events",
+            "Index Name": "heartbeat_run_events_run_seq_uq",
+            "Scan Direction": "Backward",
+          }));
+          const runNodes = nodes.filter(node => node["Relation Name"] === "heartbeat_runs");
+          expect(runNodes.length).toBeGreaterThan(0);
+          expect(runNodes.every(node =>
+            node["Node Type"] !== "Seq Scan"
+            && (node["Rows Removed by Filter"] ?? 0) === 0)).toBe(true);
+          expect(nodes.some(node =>
+            node["Relation Name"] === "chat_publications"
+            && node["Index Name"] === "chat_publications_idempotency_uq")).toBe(true);
+        } finally {
+          await conn.unsafe(`DEALLOCATE ${stmtName}`);
+        }
+      }
+    } finally {
+      await conn.unsafe("RESET plan_cache_mode");
+      conn.release();
+    }
+
+    const { statement, values } = nativeProgressPageStatement(db, {
+      since,
+      scope: { companyId: chat.companyId, issueId: chat.issueId },
+      cursor: null,
+      pageSize: 200,
+    });
+    const rows = await statement.execute(values);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ runId: runningRunId, eventSeq: 299, eventType: "item.completed" });
   });
 });

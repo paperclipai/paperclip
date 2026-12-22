@@ -901,5 +901,3 @@ export function createRetryFixtures(h: ChatChannelHarness, gh: GitHubHarness) {
 
   return { failedChatRetryFixture, currentGitHubTaskRetryFixture, busyChatRetryHttpFixture, successfulGitHubQueuedInputFixture, deferredFailedRetryNoticeFixture, failedReviewedGitHubRetryFixture, safeNativeProgressFixture, committedChatResponseRecoveryFixture, githubOmissionFixture, linkedCommittedResponseFailure, deferredChatQueueFixture };
 }
-
-export type RetryFixtures = ReturnType<typeof createRetryFixtures>;

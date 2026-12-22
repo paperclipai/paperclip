@@ -37,18 +37,29 @@ export class RunnerLaunchPreparationStore {
     return this.#read().find(entry => sameIdentity(entry.requirements.identity, identity));
   }
 
-  save(requirements: RunnerProviderLaunchRequirements, prepared: PreparedRunnerProviderLaunch, activeIdentity: DurableRecoveryIdentity): void {
+  save(
+    requirements: RunnerProviderLaunchRequirements,
+    prepared: PreparedRunnerProviderLaunch,
+    activeIdentity: DurableRecoveryIdentity,
+    options?: { replaceExisting?: boolean },
+  ): void {
     validatePreparedRunnerLaunch(requirements, prepared);
     const entries = this.#read();
     const existing = entries.find(entry => sameIdentity(entry.requirements.identity, requirements.identity));
-    if (existing && (runnerLaunchRequirementsDigest(existing.requirements) !== runnerLaunchRequirementsDigest(requirements)
-      || existing.prepared.configurationId !== prepared.configurationId
-      || durableRecoveryInternals.canonicalJson(existing.prepared) !== durableRecoveryInternals.canonicalJson(prepared))) {
+    const changed = Boolean(
+      existing && (runnerLaunchRequirementsDigest(existing.requirements) !== runnerLaunchRequirementsDigest(requirements)
+        || existing.prepared.configurationId !== prepared.configurationId
+        || durableRecoveryInternals.canonicalJson(existing.prepared) !== durableRecoveryInternals.canonicalJson(prepared)),
+    );
+    if (changed && options?.replaceExisting !== true) {
       throw new Error("runner_prepared_launch_recovery_changed");
     }
-    const active = entries.find(entry => sameIdentity(entry.requirements.identity, activeIdentity));
+    if (existing && !changed) return;
+    const active = entries.find(entry =>
+      sameIdentity(entry.requirements.identity, activeIdentity) &&
+      !sameIdentity(entry.requirements.identity, requirements.identity));
     atomicPrivateWrite(this.#path, JSON.stringify({ schema,
-      entries: existing ? entries : [{ requirements, prepared }, ...(active ? [active] : [])],
+      entries: [{ requirements, prepared }, ...(active ? [active] : [])],
     }));
   }
 }

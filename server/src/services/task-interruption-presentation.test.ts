@@ -1,5 +1,8 @@
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { projectTaskInterruption } from "./task-interruption-presentation.js";
+import { taskAttemptCondition } from "./task-retry-eligibility.js";
 
 const issue = { id: "task", companyId: "11111111-1111-4111-8111-111111111111", status: "blocked", assigneeAgentId: "agent", projectId: "22222222-2222-4222-8222-222222222222" };
 const run = { id: "run", agentId: "agent", status: "failed", scheduledRetryAt: null,
@@ -35,7 +38,7 @@ describe("pending question presentation", () => {
   });
   it("preserves live work and terminal task states", () => {
     expect(projectTaskInterruption(issue, { ...input, run: { ...run, status: "running", errorCode: null } }))
-      .toMatchObject({ state: "working" });
+      .toMatchObject({ state: "working", observedRunId: run.id, observedRunStatus: "running" });
     expect(projectTaskInterruption({ ...issue, status: "done" }, input)).toMatchObject({ state: "resolved" });
   });
 });
@@ -97,6 +100,88 @@ describe("queued dependency wait presentation", () => {
     expect(projectTaskInterruption(issue, { run: waitingRun, agent, paused: false, approval: false,
       retryWait: { id: "retry", sourceRunId: waitingRun.id, requestedAt: new Date(), preparationStatus: "failed" } }))
       .toMatchObject({ state: "failed", canRetry: true });
+  });
+});
+
+describe("suppressed disposition-repair cancellation presentation", () => {
+  const suppressedLegacyRun = {
+    ...run,
+    status: "cancelled",
+    runtimeMode: "legacy" as const,
+    startedAt: new Date("2026-12-01T10:00:00Z"),
+    finishedAt: new Date("2026-12-01T10:00:01Z"),
+    errorCode: "legacy_disposition_repair_suppressed",
+    error: "Disposition repair suppressed: recorded_disposition",
+    resultJson: null,
+  };
+  const supersededRetryRun = {
+    ...run,
+    status: "cancelled",
+    runtimeMode: "legacy" as const,
+    startedAt: null,
+    finishedAt: new Date("2026-12-01T10:00:01Z"),
+    errorCode: "issue_disposition_repair_superseded",
+    error: "Scheduled disposition repair suppressed because the source state changed or gained a durable path",
+    resultJson: null,
+  };
+
+  it("keeps suppressed legacy and unstarted superseded disposition-repair cancellations neutral", () => {
+    for (const cancelledRun of [suppressedLegacyRun, supersededRetryRun]) {
+      for (const wait of [undefined, { id: "saved-input", requestedAt: new Date(0) }]) {
+        expect(projectTaskInterruption(issue, { run: cancelledRun, agent, wait, paused: false, approval: false }))
+          .toMatchObject({ state: "resolved", canRetry: false });
+      }
+    }
+  });
+
+  it("preserves failure presentation if superseded repair somehow started or has active recovery/retry failures", () => {
+    expect(projectTaskInterruption(issue, {
+      run: { ...supersededRetryRun, startedAt: new Date() },
+      agent,
+      paused: false,
+      approval: false,
+    })).toMatchObject({ state: "failed", canRetry: true });
+    expect(projectTaskInterruption(issue, {
+      run: suppressedLegacyRun,
+      agent,
+      paused: false,
+      approval: false,
+      action: { evidence: {}, status: "active" } as never,
+    })).toMatchObject({ state: "failed", canRetry: true });
+    expect(projectTaskInterruption(issue, {
+      run: suppressedLegacyRun,
+      agent,
+      paused: false,
+      approval: false,
+      retryWait: { id: "retry", sourceRunId: suppressedLegacyRun.id, requestedAt: new Date(), preparationStatus: "failed" },
+    })).toMatchObject({ state: "failed", canRetry: true });
+  });
+
+  it("excludes suppressed and unstarted superseded disposition-repair runs in taskAttemptCondition", () => {
+    const query = new PgDialect().sqlToQuery(taskAttemptCondition());
+    const boundParams: Array<string | number | bigint | null> = [];
+    const sqliteSql = query.sql.replace(/\$(\d+)/g, (_m, idx) => {
+      const value = query.params[Number(idx) - 1];
+      boundParams.push(value == null ? null : String(value));
+      return "?";
+    });
+    const mem = new DatabaseSync(":memory:");
+    try {
+      mem.exec('CREATE TABLE "heartbeat_runs" ("id" TEXT, "status" TEXT, "started_at" TEXT, "error_code" TEXT)');
+      const insert = mem.prepare('INSERT INTO "heartbeat_runs" ("id", "status", "started_at", "error_code") VALUES (?, ?, ?, ?)');
+      insert.run("r1", "succeeded", "2026-12-01T10:00:00Z", null);
+      insert.run("r2", "cancelled", null, "issue_disposition_repair_superseded");
+      insert.run("r3", "cancelled", "2026-12-01T10:01:00Z", "legacy_disposition_repair_suppressed");
+      insert.run("r4", "cancelled", null, "recovery_no_longer_needed");
+      insert.run("r5", "cancelled", "2026-12-01T10:02:00Z", "recovery_no_longer_needed");
+      insert.run("r6", "cancelled", "2026-12-01T10:03:00Z", "issue_disposition_repair_superseded");
+      const rows = mem
+        .prepare(`SELECT "id" FROM "heartbeat_runs" WHERE ${sqliteSql} ORDER BY "id" ASC`)
+        .all(...boundParams) as Array<{ id: string }>;
+      expect(rows.map((row) => row.id)).toEqual(["r1", "r5", "r6"]);
+    } finally {
+      mem.close();
+    }
   });
 });
 
@@ -235,6 +320,13 @@ it("preserves the actual workspace preparation error without changing retry auth
     { run: failedRun, agent, paused: false, approval: false })).not.toHaveProperty("workspaceFailure");
   expect(projectTaskInterruption(issue, { run: { ...failedRun, errorCode: "unrelated_failure" }, agent, paused: false, approval: false }))
     .not.toHaveProperty("workspaceFailure");
+});
+
+it("says in the task that its saved commits could not be restored", () => {
+  const failedRun = { ...run, errorCode: "setup_failed", error: "made-up private text", resultJson: { savedCommitsNotRestored: true } };
+  const shown = projectTaskInterruption(issue, { run: failedRun, agent, paused: false, approval: false });
+  expect(shown?.workspaceFailure?.message).toBe("Paperclip could not restore the saved commits of this task, so the agent did not start. Paperclip keeps the save.");
+  expect(projectTaskInterruption(issue, { run: { ...failedRun, resultJson: { savedCommitsNotRestored: false } }, agent, paused: false, approval: false })).not.toHaveProperty("workspaceFailure");
 });
 
 describe("setup command failure presentation (CF1)", () => {
@@ -396,6 +488,41 @@ it("asks for billing action for an exhausted provider quota without inventing a 
   } } } })).not.toMatchObject({ userAction: "provider_billing" });
 });
 
+it("projects uncarded authentication and permission failures as user-owned without automatic retry", () => {
+  const providerFailure = {
+    schema: "paperclip.provider-failure.v1",
+    provider: "anthropic",
+    phase: "turn",
+    category: "authentication",
+    message: "Not logged in · Please run /login",
+    retryability: "requires_action",
+  };
+  const failed = { ...run, errorCode: "adapter_failed", livenessState: "failed", resultJson: { providerFailure } };
+  const input = { run: failed, agent, paused: false, approval: false };
+  expect(projectTaskInterruption(issue, input)).toMatchObject({
+    state: "waiting_for_user",
+    responsibility: "user",
+    userAction: "reconnect",
+    canRetry: true,
+    nextRetryAt: null,
+    providerFailure,
+  });
+  expect(projectTaskInterruption(issue, { ...input, paused: true })).toMatchObject({ userAction: "resume" });
+  expect(projectTaskInterruption(issue, { ...input, approval: true })).toMatchObject({ userAction: "approval" });
+  // When an inline connection card owns recovery (livenessState === "blocked"), manual Retry stays off.
+  expect(projectTaskInterruption(issue, { ...input, run: { ...failed, livenessState: "blocked" } }))
+    .toMatchObject({ state: "waiting_for_user", responsibility: "user", userAction: "reconnect", canRetry: false });
+  // Non-AI-signin refusals (403 permission denials and sandbox credentials) keep Retry without prescribing AI account reconnect.
+  expect(projectTaskInterruption(issue, {
+    ...input,
+    run: { ...failed, resultJson: { providerFailure: { ...providerFailure, category: "permission", message: "403 Forbidden" } } },
+  })).toMatchObject({ state: "failed", userAction: null, canRetry: true, nextRetryAt: null });
+  expect(projectTaskInterruption(issue, {
+    ...input,
+    run: { ...failed, resultJson: { providerFailure: { ...providerFailure, provider: "sandbox", message: "Sandbox credentials rejected" } } },
+  })).toMatchObject({ state: "failed", userAction: null, canRetry: true, nextRetryAt: null });
+});
+
 describe("task project-access interruption", () => {
   it("explains a project denial without offering a futile retry", () => {
     expect(projectTaskInterruption(issue, { run, agent, paused: false, approval: false })).toMatchObject({
@@ -426,8 +553,15 @@ describe("task project-access interruption", () => {
   });
 
   it("does not reinterpret unrelated failures or an old assignee's denial", () => {
-    for (const otherRun of [{ ...run, errorCode: "setup_failed", error: "Disk full", resultJson: null },
-      { ...run, agentId: "previous-agent" }]) {
+    for (const otherRun of [
+      { ...run, errorCode: "setup_failed", error: "Disk full", resultJson: null },
+      { ...run, agentId: "previous-agent" },
+      {
+        ...run,
+        error: "Project is private and the actor is not an access member.",
+        resultJson: { projectAccessDenied: { projectId: issue.projectId, reason: "private_project" } },
+      },
+    ]) {
       expect(projectTaskInterruption(issue, { run: otherRun, agent, paused: false, approval: false }))
         .not.toHaveProperty("projectAccess");
     }
@@ -656,11 +790,15 @@ describe("automatic scheduled retry", () => {
 
 describe("hand-off of a run that failed before any provider work", () => {
   const now = Date.parse("2026-11-13T15:08:12Z");
+  const failedWithErrorCode = { ...run, runtimeMode: "native" as const, errorCode: "native_predecessor_retirement_unproven", finishedAt: new Date(now - 3_000),
+    resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } };
   const failed = { ...run, runtimeMode: "native" as const, errorCode: "adapter_failed", finishedAt: new Date(now - 3_000),
     resultJson: { failureCause: "native_predecessor_retirement_unproven", executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } };
   const inProgress = { ...issue, status: "in_progress" };
 
   it("shows the task as working while its fresh-sandbox continuation is being queued", () => {
+    expect(projectTaskInterruption(inProgress, { run: failedWithErrorCode, agent, paused: false, approval: false }, now))
+      .toMatchObject({ state: "working", canRetry: false });
     for (const failureCause of ["native_predecessor_retirement_unproven", "native_failed_before_provider_turn"]) {
       expect(projectTaskInterruption(inProgress, { run: { ...failed, resultJson: { ...failed.resultJson, failureCause } },
         agent, paused: false, approval: false }, now)).toMatchObject({ state: "working", canRetry: false });
@@ -668,17 +806,189 @@ describe("hand-off of a run that failed before any provider work", () => {
   });
 
   it("keeps the task working after the fallback is recorded while its continuation is still being scheduled", () => {
-    const recorded = { ...failed, resultJson: { ...failed.resultJson, predecessorRetirementFallback: { version: 1, providerWorkStarted: false } } };
+    const recorded = { ...failedWithErrorCode, resultJson: { ...failedWithErrorCode.resultJson, predecessorRetirementFallback: { version: 1, providerWorkStarted: false } } };
     expect(projectTaskInterruption(inProgress, { run: recorded, agent, paused: false, approval: false }, now))
       .toMatchObject({ state: "working", canRetry: false });
   });
 
   it("offers Retry when the continuation was refused or never queued", () => {
-    const refused = { ...failed, resultJson: { ...failed.resultJson, predecessorRetirementFallback: { version: 1, providerWorkStarted: false },
+    const refused = { ...failedWithErrorCode, resultJson: { ...failedWithErrorCode.resultJson, predecessorRetirementFallback: { version: 1, providerWorkStarted: false },
       continuationScheduling: "refused" } };
     expect(projectTaskInterruption(inProgress, { run: refused, agent, paused: false, approval: false }, now))
       .toMatchObject({ state: "failed", canRetry: true });
-    expect(projectTaskInterruption(inProgress, { run: { ...failed, finishedAt: new Date(now - 31_000) }, agent, paused: false, approval: false }, now))
+    expect(projectTaskInterruption(inProgress, { run: { ...failedWithErrorCode, finishedAt: new Date(now - 31_000) }, agent, paused: false, approval: false }, now))
       .toMatchObject({ state: "failed", canRetry: true });
+  });
+});
+
+describe("missing low-trust boundary setup failure", () => {
+  it.each([
+    ["typed error code", { errorCode: "missing_low_trust_boundary_scope", error: "Low-trust review requires a concrete project, root issue, or issue-id boundary." }],
+    ["historical setup_failed", { errorCode: "setup_failed", error: "Low-trust review requires a concrete project, root issue, or issue-id boundary." }],
+  ])("surfaces actionable agent-settings guidance for %s", (_label, failure) => {
+    const presentation = projectTaskInterruption(issue, {
+      run: { ...run, status: "failed", ...failure },
+      agent,
+      paused: false,
+      approval: false,
+    });
+    expect(presentation).toMatchObject({
+      state: "failed",
+      canRetry: true,
+      retryWait: {
+        reason: "missing_low_trust_boundary_scope",
+      },
+    });
+    expect(presentation?.retryWait?.message).toMatch(/low-trust review/i);
+    expect(presentation?.retryWait?.message).toMatch(/boundary|Standard/i);
+  });
+
+  it("preserves pending Retry working state after a missing-boundary failure", () => {
+    const now = Date.parse("2026-12-08T20:15:00Z");
+    const presentation = projectTaskInterruption(issue, {
+      run: {
+        ...run,
+        status: "failed",
+        errorCode: "missing_low_trust_boundary_scope",
+        error: "Low-trust review requires a concrete project, root issue, or issue-id boundary.",
+      },
+      agent,
+      wait: { id: "retry-1", requestedAt: new Date(now - 2_000), sourceRunId: run.id },
+      paused: false,
+      approval: false,
+    }, now);
+    expect(presentation).toMatchObject({ state: "working", canRetry: false });
+  });
+});
+
+describe("repaired AI authentication failure presentation", () => {
+  const providerFailure = {
+    schema: "paperclip.provider-failure.v1",
+    provider: "anthropic",
+    phase: "turn",
+    category: "authentication",
+    retryability: "requires_action",
+    message: "Not logged in · Please run /login",
+  };
+  const authFailedRun = {
+    ...run,
+    status: "failed",
+    errorCode: "native_provider_terminal_failed",
+    livenessState: "blocked",
+    resultJson: { providerFailure },
+  };
+
+  it("dismisses stale provider authentication warnings once the AI connection intent for the run is accepted", () => {
+    expect(projectTaskInterruption(issue, {
+      run: authFailedRun,
+      agent,
+      paused: false,
+      approval: false,
+    })).toMatchObject({
+      responsibility: "user",
+      state: "waiting_for_user",
+      userAction: "reconnect",
+      providerFailure,
+    });
+
+    const repaired = projectTaskInterruption(issue, {
+      run: authFailedRun,
+      agent,
+      paused: false,
+      approval: false,
+      aiAuthenticationRepaired: true,
+    } as never);
+    expect(repaired).toMatchObject({
+      responsibility: "system",
+      state: "resolved",
+      canRetry: false,
+      userAction: null,
+    });
+    expect(repaired?.providerFailure).toBeUndefined();
+  });
+
+  it("keeps current pause, budget, approval, and question gates authoritative without the stale auth banner", () => {
+    for (const [extra, expectedAction] of [
+      [{ paused: true }, "resume"],
+      [{ agent: { status: "paused", pauseReason: "budget" } }, "budget"],
+      [{ approval: true }, "approval"],
+      [{ question: true }, "question"],
+    ] as const) {
+      const presentation = projectTaskInterruption(issue, {
+        run: authFailedRun,
+        agent,
+        paused: false,
+        approval: false,
+        aiAuthenticationRepaired: true,
+        ...extra,
+      } as never);
+      expect(presentation).toMatchObject({
+        responsibility: "user",
+        state: "waiting_for_user",
+        userAction: expectedAction,
+      });
+      expect(presentation?.providerFailure).toBeUndefined();
+    }
+  });
+
+  it("keeps unfinished file recovery and Retry visible without the stale auth warning", () => {
+    const now = Date.parse("2026-01-01T12:00:00Z");
+    const retainedFilesRun = {
+      ...authFailedRun,
+      resultJson: {
+        providerFailure,
+        workspaceRestoreFailure: "restore_failed",
+        workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1" },
+      },
+    };
+    const system = (state: string, nextAttemptAt: number | null) => ({
+      schema: "paperclip.system-recovery.v1",
+      policyVersion: 1,
+      sourceRunId: "33333333-3333-4333-8333-333333333333",
+      revision: 1,
+      generationId: "44444444-4444-4444-8444-444444444444",
+      intentId: null,
+      phase: "preserve_files",
+      state,
+      attemptId: null,
+      attempts: 1,
+      retriesUsed: 0,
+      firstFailureAt: now - 30_000,
+      nextAttemptAt,
+      deadlineAt: now + 600_000,
+      providerCooldownAt: null,
+      failure: null,
+      preservationOperationIds: [],
+      freshAttemptRunId: null,
+    });
+
+    const retainedOnly = projectTaskInterruption(issue, {
+      run: retainedFilesRun, agent, paused: false, approval: false, aiAuthenticationRepaired: true,
+    } as never, now);
+    expect(retainedOnly).toMatchObject({ responsibility: "system", state: "failed", canRetry: true, userAction: null });
+    expect(retainedOnly?.providerFailure).toBeUndefined();
+
+    const runningRecovery = projectTaskInterruption(issue, {
+      run: retainedFilesRun, agent, paused: false, approval: false, aiAuthenticationRepaired: true,
+      action: { evidence: { systemRecovery: system("running", null), systemRecoveryActiveAt: now - 1_000 } } as never,
+    } as never, now);
+    expect(runningRecovery).toMatchObject({ responsibility: "system", state: "working", recoveryStep: "saving_previous_files" });
+    expect(runningRecovery?.providerFailure).toBeUndefined();
+
+    const scheduledRecovery = projectTaskInterruption(issue, {
+      run: retainedFilesRun, agent, paused: false, approval: false, aiAuthenticationRepaired: true,
+      action: { evidence: { systemRecovery: system("scheduled", now + 30_000) } } as never,
+    } as never, now);
+    expect(scheduledRecovery).toMatchObject({
+      responsibility: "system", state: "retry_scheduled", recoveryStep: "saving_previous_files", canRetry: true,
+    });
+    expect(scheduledRecovery?.providerFailure).toBeUndefined();
+
+    const exhaustedRecovery = projectTaskInterruption(issue, {
+      run: authFailedRun, agent, paused: false, approval: false, aiAuthenticationRepaired: true,
+      action: { evidence: { systemRecovery: system("exhausted", null) } } as never,
+    } as never, now);
+    expect(exhaustedRecovery).toMatchObject({ responsibility: "system", state: "failed", canRetry: true });
+    expect(exhaustedRecovery?.providerFailure).toBeUndefined();
   });
 });

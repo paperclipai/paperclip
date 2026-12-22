@@ -5,6 +5,7 @@ import {
   ANALYTICS_MASK_CLASS,
   ANALYTICS_MASK_TEXT_SELECTOR,
   ANALYTICS_NO_CAPTURE_CLASS,
+  chatReplayContent,
   maskReplayAttribute,
   redactAnalyticsUrl,
 } from "./privacy";
@@ -13,6 +14,18 @@ function render(html: string) {
   document.body.innerHTML = html;
   return (id: string) => document.getElementById(id) as HTMLElement;
 }
+
+describe("chat replay content", () => {
+  it("treats whole chat text as work content", () => {
+    expect(chatReplayContent({})).toBe("work");
+    expect(chatReplayContent({ sourceChannel: null, partial: false })).toBe("work");
+  });
+
+  it("treats external-channel messages and text that is not whole as customer content", () => {
+    expect(chatReplayContent({ sourceChannel: "imessage-photon" })).toBe("customer");
+    expect(chatReplayContent({ partial: true })).toBe("customer");
+  });
+});
 
 describe("session replay text mask selector", () => {
   afterEach(() => {

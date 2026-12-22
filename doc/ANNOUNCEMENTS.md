@@ -257,12 +257,19 @@ period. A hidden tab clears the card; becoming visible fetches fresh dismissal
 state before showing anything, even if that lookup takes longer than three
 seconds.
 
-The Connectors promotion (`2026-09-14-connectors`) also waits for
-the user's second visit. In this browser, returning to Paperclip or interacting
-with it after 30 minutes of inactivity starts that visit. The board records
-first-visit activity per account across tabs and companies, including time in
-the onboarding wizard and the agent chat. Once eligible, the browser remembers
-that the account has returned. Clearing site data starts the visit history over.
+Connector promotions use `/apps` as their primary route. They wait until the
+user has both returned after at least 30 minutes of inactivity and created a
+real task in the selected company. A task created by the user directly or by
+their acceptance of a proposal counts. Welcome chats, seeded onboarding tasks,
+agent-created work and routine runs do not. The board sends the company ID
+with its normal announcement lookup only after the first qualifying return;
+the server checks the caller’s task eligibility. Switching companies checks
+the new company. Plugins and direct connection requests remain available.
+
+The board records first-visit activity per account across tabs and companies,
+including time in the onboarding wizard and the agent chat. The browser
+remembers that the account has returned; clearing site data starts the visit
+history over.
 
 The instance caches the feed for an hour, deduplicates concurrent fetches, and
 uses conditional requests. Failed requests have a fifteen-minute cooldown; no

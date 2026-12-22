@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { parseNativeRuntimeContext, retargetNativeSystemInstructions } from "../contracts/runtime-context.js";
-import { resolve } from "node:path";
+import { resolve, sep } from "node:path";
 import { codexExecutableReadOnlyRoots } from "../drivers/codex/codex-security-config.js";
 import { createIsolatedCodexAppServerArgs } from "../drivers/codex/codex-app-server-driver.js";
 import { validatePreparedLaunchWorkingDirectory } from "../drivers/codex/codex-boundaries.js";
@@ -10,6 +10,7 @@ import { resolveAcpxProviderMode } from "../drivers/acpx/provider-mode.js";
 import type { DurableRecoveryIdentity } from "../contracts/durable-recovery.js";
 import type { NativeRuntimeContextSnapshot } from "../contracts/runtime-context.js";
 import type { CapabilityRunnerdCodexTransportOptions } from "./runnerd-codex-transport.js";
+import type { ExternalBotProviderKind } from "../contracts/external-provider.js";
 
 // Environment plugins may advertise managed GitHub commands only with the
 // matching Runner source that preserves helper selectors through Claude ACPX.
@@ -19,7 +20,7 @@ export const RUNNER_GITHUB_LAUNCHER_VERSION = 1;
 export interface RunnerProviderLaunchRequirements {
   schema: "paperclip.runner.launch-requirements.v1";
   identity: DurableRecoveryIdentity;
-  provider: NonNullable<CapabilityRunnerdCodexTransportOptions["provider"]>;
+  provider: NonNullable<CapabilityRunnerdCodexTransportOptions["provider"]> | ExternalBotProviderKind | "muse";
   model: string | null;
   approvalPolicy: "never" | "on-request" | "untrusted";
   readOnly: boolean;
@@ -161,6 +162,12 @@ export function validatePreparedRunnerLaunch(
     || prepared.requirementsDigest !== runnerLaunchRequirementsDigest(requirements)
     || !prepared.provider || typeof prepared.provider !== "object") reject();
   const descriptor = prepared.provider;
+  if (requirements.provider === "openai_dot" || requirements.provider === "grok_bot" || requirements.provider === "muse") {
+    if (descriptor.kind !== requirements.provider || descriptor.model !== null || Object.keys(descriptor).length !== 2
+      || requirements.model !== null || requirements.runtimeContext !== null || requirements.instructions !== ""
+      || requirements.approvalPolicy !== "never" || !requirements.readOnly || Object.keys(requirements.settings).length) reject();
+    return;
+  }
   if (!requirements.runtimeContext && descriptor.runtimeContext != null) reject();
   if (descriptor.kind !== requirements.provider || descriptor.model !== requirements.model) reject();
   if (requirements.provider === "codex" && (descriptor.approvalPolicy !== requirements.approvalPolicy
@@ -224,7 +231,7 @@ export function preparedRunnerLaunchWorkingDirectory(
 /** Locations and provider settings resolved by the built-in execution environment. */
 export interface RunnerProviderLaunchEnvironment {
   options: Pick<CapabilityRunnerdCodexTransportOptions,
-    "acpxRuntimeDirectory" | "homeMode" | "environment" | "codexArgs" |
+    "acpxRuntimeDirectory" | "harnessStateDirectory" | "homeMode" | "environment" | "codexArgs" |
     "runnerFilesystemRoot" | "disableCodexProjectInstructions" | "externallySandboxed">;
   root: string;
   cwd: string;
@@ -241,6 +248,7 @@ export function createRunnerProviderLaunch(
   input: RunnerProviderLaunchEnvironment,
 ): Record<string, unknown> {
   const { identity, instructions: baseInstructions, runtimeContext, settings, provider } = requirements;
+  if (provider === "openai_dot" || provider === "grok_bot" || provider === "muse") return { kind: provider, model: null };
   if (provider === "cursor_cloud") {
     if (input.options.runnerFilesystemRoot || !requirements.model || requirements.readOnly) {
       throw new Error("cursor_cloud_local_controller_required: experimental Cursor Cloud supports standard tasks with a local controller");
@@ -308,6 +316,9 @@ export function createRunnerProviderLaunch(
               runtimeDirectory:
                 input.options.acpxRuntimeDirectory ??
                 resolve(input.root, "acpx"),
+              ...(input.options.harnessStateDirectory === undefined
+                ? {}
+                : { harnessStateDirectory: input.options.harnessStateDirectory }),
               normalizedSessionId: identity.normalizedSessionId,
               runId: identity.runId,
               cwd: input.cwd,
@@ -398,15 +409,11 @@ export function createRunnerProviderLaunch(
                             ...trustedRuntimeReadOnlyRoots(
                               input.options.environment,
                             ),
-                            ...(runtimeContext
-                              ? [
-                                  resolve(codexHome, "skills"),
-                                  runtimeContext.instructions.bundle.rootPath,
-                                  ...runtimeContext.skills.map(
-                                    (skill) => skill.bundle.rootPath,
-                                  ),
-                                ]
-                              : []),
+                            ...codexRuntimeContextReadOnlyRoots(
+                              codexHome,
+                              runtimeContext,
+                              input.options.runnerFilesystemRoot,
+                            ),
                           ],
                         }),
                   cwd: input.cwd,
@@ -460,6 +467,35 @@ export function resolveRunnerdAcpxPermissionMode(
   configured: CapabilityRunnerdCodexTransportOptions["acpxPermissionMode"],
 ): NonNullable<CapabilityRunnerdCodexTransportOptions["acpxPermissionMode"]> {
   return configured ?? "approve-all";
+}
+
+export function codexRuntimeContextReadOnlyRoots(
+  codexHome: string,
+  runtimeContext: NativeRuntimeContextSnapshot | null,
+  runnerFilesystemRoot?: string,
+): string[] {
+  if (!runtimeContext) return [];
+  const sessionSkillsRoot = runnerFilesystemRoot
+    ? resolve(runnerFilesystemRoot, "context", "skills")
+    : null;
+  const sessionSkillsPrefix = sessionSkillsRoot ? `${sessionSkillsRoot}${sep}` : null;
+  const roots = new Set<string>([
+    resolve(codexHome, "skills"),
+    runtimeContext.instructions.bundle.rootPath,
+  ]);
+  for (const skill of runtimeContext.skills) {
+    const skillRoot = resolve(skill.bundle.rootPath);
+    if (
+      sessionSkillsRoot &&
+      sessionSkillsPrefix &&
+      (skillRoot === sessionSkillsRoot || skillRoot.startsWith(sessionSkillsPrefix))
+    ) {
+      roots.add(sessionSkillsRoot);
+    } else {
+      roots.add(skill.bundle.rootPath);
+    }
+  }
+  return [...roots];
 }
 
 export function trustedRuntimeReadOnlyRoots(

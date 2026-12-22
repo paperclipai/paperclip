@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { antigravitySwarmWorkModeAllows, SWARM_REQUEST_MAX_CHARS } from "@paperclipai/shared";
 import { activityLog, agentWakeupRequests, agents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { logActivity } from "./activity-log.js";
@@ -50,7 +50,6 @@ export function antigravitySwarmRefusal(input: {
   if (input.workMode !== undefined && !antigravitySwarmWorkModeAllows(input.workMode)) {
     return "Swarm works only in a standard task: helpers change files, and this task's mode does not allow changes. Switch the task to Standard, then send /swarm.";
   }
-  if (input.remote) return "Swarm is not available for this agent: it runs only on this computer, not in a cloud or remote environment.";
   return null;
 }
 
@@ -106,10 +105,22 @@ export async function antigravitySwarmCommentRefusal(db: Db, issue: { companyId:
  *   a swarm request that no successful swarm run has fulfilled.
  * The record check in resolveAntigravitySwarmRun still applies to the result.
  */
-async function inheritedSwarmCommentId(db: Db, companyId: string, issueId: string, runId: string, context: unknown): Promise<string | null> {
-  const [current] = await db.select({ retryOfRunId: heartbeatRuns.retryOfRunId }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
-  let retryOf: unknown = current?.retryOfRunId ?? record(context).retryOfRunId;
+async function inheritedSwarmCommentId(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  runId: string,
+  context: unknown,
+  knownRetryOfRunId?: string | null,
+): Promise<string | null> {
+  let retryOf: unknown = knownRetryOfRunId !== undefined
+    ? (knownRetryOfRunId ?? record(context).retryOfRunId)
+    : undefined;
+  if (knownRetryOfRunId === undefined) {
+    const [current] = await db.select({ retryOfRunId: heartbeatRuns.retryOfRunId }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
+    retryOf = current?.retryOfRunId ?? record(context).retryOfRunId;
+  }
   for (let hop = 0; hop < 8 && typeof retryOf === "string" && /^[0-9a-f-]{36}$/i.test(retryOf); hop++) {
     const [source] = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot, retryOfRunId: heartbeatRuns.retryOfRunId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, retryOf), eq(heartbeatRuns.companyId, companyId),
@@ -131,19 +142,90 @@ async function pendingSwarmCommentId(db: Db, companyId: string, issueId: string)
   return latest && !latest.deletedAt ? latest.id : null;
 }
 
-/**
- * Read-only `nativeCommand: "swarm"` on the comments that are recorded /swarm
- * requests: the server's own activity record for that user and comment, never
- * the comment's client-writable metadata or its text.
- */
+export async function loadAntigravitySwarmCommentMarkers(
+  db: Db,
+  companyId: string,
+  issueId: string,
+): Promise<ReadonlySet<string>> {
+  const byIssue = await loadAntigravitySwarmCommentMarkersForIssues(db, companyId, [issueId]);
+  return byIssue.get(issueId) ?? new Set<string>();
+}
+
+export async function loadAntigravitySwarmCommentMarkersForIssues(
+  db: Db,
+  companyId: string,
+  issueIds: readonly string[],
+  options: {
+    actorIds?: readonly string[];
+    minCreatedAt?: Date | null;
+  } = {},
+): Promise<Map<string, ReadonlySet<string>>> {
+  const uniqueIssueIds = [...new Set(issueIds.filter(Boolean))];
+  const byIssue = new Map<string, Set<string>>();
+  if (uniqueIssueIds.length === 0) return byIssue;
+  const uniqueActorIds = options.actorIds ? [...new Set(options.actorIds.filter(Boolean))] : null;
+  if (uniqueActorIds && uniqueActorIds.length === 0) return byIssue;
+  const rows = await db
+    .select({
+      issueId: activityLog.entityId,
+      actorId: activityLog.actorId,
+      commentId: sql<string | null>`${activityLog.details} ->> 'commentId'`,
+    })
+    .from(activityLog)
+    .where(
+      and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.entityType, "issue"),
+        uniqueIssueIds.length === 1
+          ? eq(activityLog.entityId, uniqueIssueIds[0]!)
+          : inArray(activityLog.entityId, uniqueIssueIds),
+        eq(activityLog.action, ANTIGRAVITY_SWARM_REQUESTED_ACTION),
+        eq(activityLog.actorType, "user"),
+        ...(uniqueActorIds
+          ? [
+              uniqueActorIds.length === 1
+                ? eq(activityLog.actorId, uniqueActorIds[0]!)
+                : inArray(activityLog.actorId, uniqueActorIds),
+            ]
+          : []),
+        ...(options.minCreatedAt ? [gte(activityLog.createdAt, options.minCreatedAt)] : []),
+      ),
+    );
+  for (const row of rows) {
+    if (!row.commentId) continue;
+    let markers = byIssue.get(row.issueId);
+    if (!markers) {
+      markers = new Set<string>();
+      byIssue.set(row.issueId, markers);
+    }
+    markers.add(`${row.actorId}\0${row.commentId}`);
+  }
+  return byIssue;
+}
+
+export function applyAntigravitySwarmMarkers<
+  T extends { id: string; authorUserId: string | null; authorAgentId: string | null },
+>(
+  comments: readonly T[],
+  markers: ReadonlySet<string>,
+): Array<T & { nativeCommand?: typeof ANTIGRAVITY_SWARM_COMMAND }> {
+  if (markers.size === 0) return [...comments];
+  return comments.map((comment) =>
+    comment.authorUserId
+    && !comment.authorAgentId
+    && markers.has(`${comment.authorUserId}\0${comment.id}`)
+      ? { ...comment, nativeCommand: ANTIGRAVITY_SWARM_COMMAND }
+      : comment,
+  );
+}
+
 export async function withAntigravitySwarmMarkers<T extends { id: string; authorUserId: string | null; authorAgentId: string | null }>(
   db: Db, companyId: string, issueId: string, comments: readonly T[],
 ): Promise<Array<T & { nativeCommand?: typeof ANTIGRAVITY_SWARM_COMMAND }>> {
-  const candidates = comments.filter(comment => comment.authorUserId && !comment.authorAgentId).map(comment => comment.id);
-  if (candidates.length === 0) return [...comments];
-  // The one definition of a recorded request (recordedSwarmRequestSql), read from the stored rows.
-  const requests = new Set(await recordedSwarmRequestIds(db, companyId, issueId, candidates));
-  return comments.map(comment => requests.has(comment.id) ? { ...comment, nativeCommand: ANTIGRAVITY_SWARM_COMMAND } : comment);
+  const hasCandidate = comments.some((comment) => Boolean(comment.authorUserId && !comment.authorAgentId));
+  if (!hasCandidate) return [...comments];
+  const markers = await loadAntigravitySwarmCommentMarkers(db, companyId, issueId);
+  return applyAntigravitySwarmMarkers(comments, markers);
 }
 
 export async function recordAntigravitySwarmRequest(db: Db, input: { companyId: string; issueId: string; commentId: string; userId: string }): Promise<void> {
@@ -163,6 +245,7 @@ export async function resolveAntigravitySwarmRun(db: Db, input: {
   companyId: string;
   issueId: string;
   runId: string;
+  retryOfRunId?: string | null;
   agent: { id: string; adapterType: string; adapterConfig: unknown };
   context: unknown;
   remote: boolean;
@@ -214,23 +297,32 @@ async function requestFulfilled(db: Db, companyId: string, commentId: string): P
   return Boolean(fulfilled);
 }
 
+export function buildRecordedSwarmRequestQuery(
+  db: Db,
+  input: { companyId: string; issueId: string; commentId: string },
+) {
+  return db.select({ id: activityLog.id, body: issueComments.body }).from(activityLog)
+    .innerJoin(issueComments, and(eq(issueComments.id, input.commentId), eq(issueComments.issueId, input.issueId), eq(issueComments.companyId, input.companyId),
+      isNotNull(issueComments.authorUserId), isNull(issueComments.authorAgentId), isNull(issueComments.deletedAt)))
+    .where(and(eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.action, ANTIGRAVITY_SWARM_REQUESTED_ACTION),
+      eq(activityLog.entityId, input.issueId), eq(activityLog.actorType, "user"), eq(activityLog.actorId, issueComments.authorUserId),
+      sql`${activityLog.details}->>'commentId' = ${input.commentId}`))
+    .limit(1);
+}
+
 /** The recorded user /swarm request this run serves, if any (before any replacement). */
 async function recordedRequest(db: Db, input: Parameters<typeof resolveAntigravitySwarmRun>[1]): Promise<{ commentId: string; body: string } | null> {
   const marked = requestedAntigravitySwarmCommentId(input.context);
-  const explicit = marked ?? await inheritedSwarmCommentId(db, input.companyId, input.issueId, input.runId, input.context);
+  const explicit = marked ?? await inheritedSwarmCommentId(db, input.companyId, input.issueId, input.runId, input.context, input.retryOfRunId);
   // Only an explicit request (a fresh /swarm or its retry chain) is refused for
   // a non-Antigravity assignee; a task reassigned since then runs ordinary work.
   const commentId = explicit ?? (isAntigravityAgent(input.agent) ? await pendingSwarmCommentId(db, input.companyId, input.issueId) : null);
   if (!commentId) return null;
-  const [requested] = await db.select({ id: activityLog.id, body: issueComments.body }).from(activityLog)
-    // A deleted request is withdrawn: no swarm and no failure, so the run is ordinary work.
-    // The prompt therefore never comes from text the user has since deleted.
-    .innerJoin(issueComments, and(eq(issueComments.id, commentId), eq(issueComments.issueId, input.issueId), eq(issueComments.companyId, input.companyId),
-      isNotNull(issueComments.authorUserId), isNull(issueComments.authorAgentId), isNull(issueComments.deletedAt)))
-    .where(and(eq(activityLog.companyId, input.companyId), eq(activityLog.action, ANTIGRAVITY_SWARM_REQUESTED_ACTION),
-      eq(activityLog.entityId, input.issueId), eq(activityLog.actorType, "user"), eq(activityLog.actorId, issueComments.authorUserId),
-      sql`${activityLog.details}->>'commentId' = ${commentId}`))
-    .limit(1);
+  const [requested] = await buildRecordedSwarmRequestQuery(db, {
+    companyId: input.companyId,
+    issueId: input.issueId,
+    commentId,
+  });
   return requested ? { commentId, body: requested.body } : null;
 }
 

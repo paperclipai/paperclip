@@ -3,45 +3,178 @@ import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { environmentTaskOperationSchema, environmentTaskResultSchema, parseEnvironmentTaskResult, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskResult, type PluginEnvironmentTaskCredential } from "@paperclipai/plugin-sdk";
 import type { RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
-import { RUNNER_PRP_PROTOCOL_MIN, RUNNER_PRP_PROTOCOL_MAX, runnerLaunchPreparationDigest, runnerLaunchRunDigest, type RunnerProcessHandle, type RunnerProcessLaunchSpec,
+import { RUNNER_PRP_PROTOCOL_MIN, RUNNER_PRP_PROTOCOL_MAX, acpxProfileSupportsHostParking, runnerHarnessSupportsHostParking, runnerLaunchPreparationDigest, runnerLaunchRunDigest, type AcpxHostParkingProfileInput, type RunnerProcessHandle, type RunnerProcessLaunchSpec,
   type DurablePrpControlPlane, type RunnerExecutionDriver, type RunnerReleaseResumeOutcome, type RunnerLaunchPreparer, type DurableRecoveryIdentity, type PrpEvent,
 } from "../../vendor/paperclip-runner/index.js";
 import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
+import { redactSensitiveText } from "../../redaction.js";
 import type { NativeExecutionContext } from "./native-execution-context.js";
+import {
+  RemoteRunnerRecoveryError,
+  attachRemoteRunnerRecoveryDiagnostic,
+  describeExitedRemoteRunner,
+  describeExitedRemoteRunnerReason,
+  diagnosticMatchesSettledRunnerExit,
+  readRemoteRunnerRecoveryError,
+  runnerStateMatchesSettledExitPolicy,
+  type RemoteRunnerRecoveryDiagnostic,
+  type SettledRemoteRunnerExitPolicy,
+} from "./remote-runner-recovery-diagnostics.js";
+
+import {
+  pluginRunnerStateMatchesIdentity,
+  recordSettledPluginRunnerTaskExitState,
+} from "./predecessor-retirement.js";
 
 const RELAUNCH_TICKET_TTL_MS = 60_000;
 
+type PluginRunnerExitedStateRead = "read" | "not_retained" | "not_state" | "identity_mismatch" | "read_failed";
+
+function describeStoppedPluginRunnerTask(
+  status: Extract<PluginEnvironmentTaskResult, { kind: "status" }>,
+  durableState: PluginRunnerExitedStateRead,
+): string {
+  return [
+    "== plugin task status",
+    `phase=${status.phase}`,
+    `exitCode=${status.exitCode ?? "unreported"}`,
+    `sessionStateAvailable=${status.sessionStateAvailable ?? "unreported"}`,
+    `durableState=${durableState}`,
+  ].join("\n");
+}
+
+async function createStoppedPluginRunnerTaskError(
+  task: (operation: unknown) => Promise<unknown>,
+  identity: unknown,
+  status: Extract<PluginEnvironmentTaskResult, { kind: "status" }>,
+  mapError?: (error: unknown) => unknown,
+  settledExitPolicy?: SettledRemoteRunnerExitPolicy,
+): Promise<unknown> {
+  const operation = environmentTaskOperationSchema.parse({ kind: "read_state", identity });
+  let exitedDiagnostics: Partial<RemoteRunnerRecoveryDiagnostic> = {};
+  let durableState: PluginRunnerExitedStateRead = "not_retained";
+  let readStateRecord: Record<string, unknown> | undefined;
+  if (status.sessionStateAvailable === true && operation.kind === "read_state") {
+    try {
+      const result = environmentTaskResultSchema.parse(await task(operation));
+      if (result.kind !== "state") {
+        durableState = "not_state";
+      } else if (!pluginRunnerStateMatchesIdentity(result.state, operation.identity)) {
+        durableState = "identity_mismatch";
+      } else {
+        durableState = "read";
+        readStateRecord = result.state;
+        exitedDiagnostics = {
+          ...describeExitedRemoteRunner(result.state),
+          ...describeExitedRemoteRunnerReason(result.state, redactSensitiveText),
+        };
+      }
+    } catch {
+      // Best-effort diagnostics: keep process_not_running even if state read fails.
+      durableState = "read_failed";
+    }
+  }
+  const error = new RemoteRunnerRecoveryError({
+    stage: "process_verification",
+    reason: "process_not_running",
+    ...exitedDiagnostics,
+    runnerExitEvidence: describeStoppedPluginRunnerTask(status, durableState),
+  });
+  if (
+    settledExitPolicy &&
+    readStateRecord &&
+    diagnosticMatchesSettledRunnerExit(error.remoteRunnerRecovery, settledExitPolicy) &&
+    runnerStateMatchesSettledExitPolicy(readStateRecord, settledExitPolicy)
+  ) {
+    recordSettledPluginRunnerTaskExitState(error, readStateRecord);
+  }
+  return mapError ? mapError(error) : error;
+}
+
 export async function verifyPluginRunnerTaskReattachment(
-  task: (operation: unknown) => Promise<unknown>, identity: unknown,
+  task: (operation: unknown) => Promise<unknown>,
+  identity: unknown,
+  settledExitPolicy?: SettledRemoteRunnerExitPolicy,
 ): Promise<void> {
   const operation = environmentTaskOperationSchema.parse({ kind: "read_state", identity });
   if (operation.kind !== "read_state") throw new Error("Plugin Runner recovery identity unavailable");
-  const status = environmentTaskResultSchema.parse(await task({ kind: "status" }));
-  if (status.kind !== "status" || status.executionStopped || status.phase !== "running") {
-    throw new Error("Plugin Runner is not running");
+  let rawStatus: unknown;
+  try {
+    rawStatus = await task({ kind: "status" });
+  } catch (error) {
+    if (readRemoteRunnerRecoveryError(error)) throw error;
+    throw attachRemoteRunnerRecoveryDiagnostic(error, {
+      stage: "process_verification",
+      reason: "probe_transport_failed",
+    });
   }
-  const result = environmentTaskResultSchema.parse(await task(operation));
-  if (result.kind !== "state" || result.state.schema !== "paperclip.runner.durable.state.v1"
-    || Object.entries(operation.identity).some(([key, value]) => result.state[key] !== value)) {
-    throw new Error("Plugin Runner adoption identity mismatch");
+  const parsedStatus = environmentTaskResultSchema.safeParse(rawStatus);
+  if (!parsedStatus.success || parsedStatus.data.kind !== "status") {
+    throw new RemoteRunnerRecoveryError({ stage: "process_verification", reason: "probe_failed" });
   }
+  const status = parsedStatus.data;
+  if (status.executionStopped === true) {
+    throw await createStoppedPluginRunnerTaskError(task, identity, status, undefined, settledExitPolicy);
+  }
+  if (status.phase !== "running") {
+    throw new RemoteRunnerRecoveryError({ stage: "process_verification", reason: "probe_failed" });
+  }
+  let rawState: unknown;
+  try {
+    rawState = await task(operation);
+  } catch (error) {
+    if (readRemoteRunnerRecoveryError(error)) throw error;
+    throw attachRemoteRunnerRecoveryDiagnostic(error, {
+      stage: "runner_state",
+      reason: "state_read_failed",
+    });
+  }
+  const parsedState = environmentTaskResultSchema.safeParse(rawState);
+  if (!parsedState.success || parsedState.data.kind !== "state") {
+    throw new RemoteRunnerRecoveryError({
+      stage: "runner_state",
+      reason: "state_invalid",
+    });
+  }
+  if (!pluginRunnerStateMatchesIdentity(parsedState.data.state, operation.identity)) {
+    throw attachRemoteRunnerRecoveryDiagnostic(
+      new Error("Plugin Runner adoption identity mismatch"),
+      {
+        stage: "process_verification",
+        reason: "process_identity_changed",
+      },
+    );
+  }
+}
+
+export function pluginRunnerHarnessSupportsReleaseResume(
+  harness: string,
+  acpxProfile?: AcpxHostParkingProfileInput | null,
+): boolean {
+  if (acpxProfile !== undefined) {
+    return acpxProfileSupportsHostParking(harness, acpxProfile);
+  }
+  return runnerHarnessSupportsHostParking(harness);
 }
 
 /** Adapts a lease-bound task provider to the existing native process owner.
  * No provider pid is treated as a local pid. Only executionStopped settles it.
  */
+const DEFAULT_STATUS_POLL_BACKOFF_MS = [50, 100, 200, 350, 500] as const;
+const DEFAULT_STARTUP_STATUS_POLL_BACKOFF_MS = [20, 40, 75, 100, 150, 200] as const;
+
 export function createPluginRunnerTaskOwner(input: {
   executionContext?: NativeExecutionContext;
   taskId: string;
   task: (operation: unknown, options?: { expectedTaskId?: string }) => Promise<unknown>;
   projectIds: readonly string[];
   harness: string;
+  acpxProfile?: AcpxHostParkingProfileInput | null;
   projectAuthCheckVersion?: 1;
   resumeFrom?: string;
   priorIdentity?: DurableRecoveryIdentity;
   /** Current authenticated lease owner; the restored PRP identity may belong to its predecessor. */
   authorityRunId?: string;
-  codexSourceRecoveryVersion?: 1;
   credentialIdentity?: string;
   accountIdentity?: string;
   credential?: PluginEnvironmentTaskCredential;
@@ -65,10 +198,16 @@ export function createPluginRunnerTaskOwner(input: {
   configuredEnvironmentVersion?: 1;
   configuredEnvironment?: Readonly<Record<string, string>>;
   adoptIdentity?: DurableRecoveryIdentity;
+  settledExitPolicy?: SettledRemoteRunnerExitPolicy;
+  mapReattachmentError?: (error: unknown) => unknown;
 }) {
   const taskId = input.taskId;
   if (!taskId) throw new Error("Plugin Runner physical task unavailable");
-  const pollMs = input.pollMs ?? 500;
+  const explicitPollMs = input.pollMs;
+  const pollDelayMs = (attempt: number) =>
+    explicitPollMs ?? DEFAULT_STATUS_POLL_BACKOFF_MS[Math.min(attempt, DEFAULT_STATUS_POLL_BACKOFF_MS.length - 1)]!;
+  const startupPollDelayMs = (attempt: number) =>
+    explicitPollMs ?? DEFAULT_STARTUP_STATUS_POLL_BACKOFF_MS[Math.min(attempt, DEFAULT_STARTUP_STATUS_POLL_BACKOFF_MS.length - 1)]!;
   let registrationGeneration = 0;
   let registeredAuthority: DurablePrpControlPlane | null = null;
   let relaunchProgress: "none" | "sent" | "refused" = "none";
@@ -79,12 +218,32 @@ export function createPluginRunnerTaskOwner(input: {
   let launched = !!(input.adoptIdentity ?? relaunchedTask);
   let launchIdentity = input.adoptIdentity ?? relaunchedTask;
   let stopRequested = false;
+  let stopSent = false;
+  let stopRequestInFlight: Promise<void> | null = null;
+  let stopInFlight: Promise<void> | null = null;
   let released = false;
   let submitted = launched;
   let detached = false;
+  let prpAuthenticated = false;
   let adoptionVerified = false;
+  let reattachmentInFlight: Promise<void> | null = null;
+  let reattachmentExited = false;
+  let reattachmentFailed = false;
+  let adoptedExitErrorPromise: Promise<Error | null> | null = null;
   let markReady!: () => void;
   let failReady!: (error: unknown) => void;
+  let submitAcceptedSettled = launched;
+  let markSubmitAccepted!: () => void;
+  let failSubmitAccepted!: (error: unknown) => void;
+  const submitAccepted = new Promise<void>((resolve, reject) => {
+    markSubmitAccepted = () => {
+      submitAcceptedSettled = true;
+      resolve();
+    };
+    failSubmitAccepted = reject;
+  });
+  void submitAccepted.catch(() => undefined);
+  if (launched) markSubmitAccepted();
   let confirmStopped: (code: number, error?: Error) => void = () => {};
   let stoppedState: Extract<PluginEnvironmentTaskResult, { kind: "status" }> | undefined;
   let completed = false;
@@ -108,6 +267,17 @@ export function createPluginRunnerTaskOwner(input: {
     return parseEnvironmentTaskResult(operation, taskId, await (phase
       ? measureRunPhase(phase, () => input.task(operation, { expectedTaskId: taskId })) : input.task(operation, { expectedTaskId: taskId })));
   };
+  const sendStopOnce = (): Promise<void> => {
+    if (stopSent) return Promise.resolve();
+    stopRequestInFlight ??= call({ kind: "stop" })
+      .then(() => {
+        stopSent = true;
+      })
+      .finally(() => {
+        stopRequestInFlight = null;
+      });
+    return stopRequestInFlight;
+  };
   let removeStartupAbort = () => {};
   const bindStartupAbort = () => {
     removeStartupAbort();
@@ -116,7 +286,7 @@ export function createPluginRunnerTaskOwner(input: {
     const abort = () => {
       if (input.executionContext !== context || !context.active) return;
       stopRequested = true;
-      void call({ kind: "stop" }).catch(rejectFailure);
+      void sendStopOnce().catch(rejectFailure);
     };
     context.signal.addEventListener("abort", abort, { once: true });
     removeStartupAbort = () => context.signal.removeEventListener("abort", abort);
@@ -147,26 +317,29 @@ export function createPluginRunnerTaskOwner(input: {
       return recovery;
     }
     const authorityRunId = input.authorityRunId ?? input.executionContext?.execution.binding.runId;
-    const sourceRecovery = !!authorityRunId && requirements.identity.runId !== authorityRunId;
-    if (sourceRecovery && (input.codexSourceRecoveryVersion !== 1 || !input.resumeFrom || !input.priorIdentity || !input.accountIdentity ||
-        input.harness !== "codex" || input.adoptIdentity || Object.entries(input.priorIdentity).some(([key, value]) =>
-          requirements.identity[key as keyof DurableRecoveryIdentity] !== value))) {
+    if (authorityRunId && requirements.identity.runId !== authorityRunId) {
       throw new Error("Plugin Runner source reconciliation unavailable");
     }
     if (input.githubBroker && input.githubCredentialBrokerVersion !== 1) {
       throw new Error("Update the environment plugin to support the GitHub credential broker v1");
     }
     const preparationDigest = input.launchDigestVersion === 1 ? runnerLaunchPreparationDigest(requirements) : undefined;
-    const result = await call(environmentTaskOperationSchema.parse({ kind: "prepare", requirements,
-      ...(preparationDigest ? { preparationDigest, runDigest: runnerLaunchRunDigest(preparationDigest, requirements) } : {}),
-      ...(input.githubBroker ? { githubBroker: input.githubBroker } : {}),
-      projectIds: [...input.projectIds], ...(recovery ? { recovery } : {}),
-      ...(input.resumeFrom && (!authorityRunId || !launchIdentity || launchIdentity.runId === authorityRunId || sourceRecovery)
-        ? { resumeFrom: input.resumeFrom } : {}),
-      ...(input.accountIdentity ? { accountIdentity: input.accountIdentity } : {}),
-      ...(launched && preparedIdentity && requirements.identity.runId !== preparedIdentity.runId
-        ? { priorIdentity: preparedIdentity } : {}),
-    }));
+    let result: PluginEnvironmentTaskResult;
+    try {
+      result = await call(environmentTaskOperationSchema.parse({ kind: "prepare", requirements,
+        ...(preparationDigest ? { preparationDigest, runDigest: runnerLaunchRunDigest(preparationDigest, requirements) } : {}),
+        ...(input.githubBroker ? { githubBroker: input.githubBroker } : {}),
+        projectIds: [...input.projectIds], ...(recovery ? { recovery } : {}),
+        ...(input.resumeFrom && (!authorityRunId || !launchIdentity || launchIdentity.runId === authorityRunId)
+          ? { resumeFrom: input.resumeFrom } : {}),
+        ...(input.accountIdentity ? { accountIdentity: input.accountIdentity } : {}),
+        ...(launched && preparedIdentity && requirements.identity.runId !== preparedIdentity.runId
+          ? { priorIdentity: preparedIdentity } : {}),
+      }));
+    } catch (error) {
+      if (released || stopRequested) throw new Error("Plugin Runner preparation cancelled");
+      throw error;
+    }
     if (released || stopRequested) throw new Error("Plugin Runner preparation cancelled");
     if (result.kind !== "prepared") throw new Error("Plugin Runner preparation unavailable");
     if (input.projectAuthCheckVersion !== 1) throw new Error("Plugin Runner managed project authentication validation unavailable");
@@ -184,32 +357,57 @@ export function createPluginRunnerTaskOwner(input: {
     if (result.kind !== "state") throw new Error("Plugin Runner state unavailable");
     return result.state;
   };
-  const readStatus = async (deadline = Date.now() + 15_000) => {
+  const recordStatusState = (state: Extract<PluginEnvironmentTaskResult, { kind: "status" }>) => {
+    if (state.executionStopped === true && !stoppedState) {
+      stoppedState = state;
+      confirmStopped(state.exitCode ?? (state.phase === "completed" ? 0 : 1));
+    }
+    return state;
+  };
+  const probeStatusOnce = async (shouldRecord = () => true) => {
+    if (stoppedState) return stoppedState;
+    try {
+      const state = await call({ kind: "status" });
+      if (state.kind === "status" && shouldRecord()) return recordStatusState(state);
+    } catch { /* A failed read is not proof that execution stopped. */ }
+    return stoppedState;
+  };
+  const readStatus = async (deadline = Date.now() + 15_000, stopEarly?: () => boolean) => {
+    let attempt = 0;
     for (;;) {
-      if (stoppedState) return stoppedState;
-      try {
-        const state = await call({ kind: "status" });
-        if (state.kind === "status") {
-          if (state.executionStopped === true) {
-            stoppedState = state;
-            confirmStopped(state.exitCode ?? (state.phase === "completed" ? 0 : 1));
-          }
-          return state;
-        }
-      } catch { /* A failed read is not proof that execution stopped. */ }
+      if (stopEarly?.()) return undefined;
+      const state = await probeStatusOnce();
+      if (state) return state;
+      if (stopEarly?.()) return undefined;
       if (Date.now() >= deadline) throw new Error("Plugin Runner status unavailable; reconcile the saved task");
-      await delay(pollMs);
+      await delay(pollDelayMs(attempt++));
     }
   };
-  const stopAndConfirm = async () => {
-    await call({ kind: "stop" });
-    const deadline = Date.now() + 15_000;
-    do {
-      const state = await readStatus(deadline);
-      if (state.executionStopped === true) return;
-      await delay(pollMs);
-    } while (Date.now() < deadline);
-    throw new Error("Plugin Runner termination is unconfirmed; retain the lease for cleanup");
+  const pollUntilStopped = async (deadline: number, shouldContinue = () => true) => {
+    let observedStatus = Boolean(stoppedState);
+    let attempt = 0;
+    while (!stoppedState && shouldContinue()) {
+      const state = await probeStatusOnce(shouldContinue);
+      if (state) observedStatus = true;
+      if (state?.executionStopped === true) return { stopped: true, observedStatus };
+      if (!shouldContinue() || Date.now() >= deadline) break;
+      await delay(pollDelayMs(attempt++));
+    }
+    return { stopped: Boolean(stoppedState), observedStatus };
+  };
+  const stopAndConfirm = () => {
+    if (stopSent && stoppedState?.executionStopped === true) return Promise.resolve();
+    stopInFlight ??= (async () => {
+      await sendStopOnce();
+      const { stopped, observedStatus } = await pollUntilStopped(Date.now() + 15_000);
+      if (stopped) return;
+      throw new Error(observedStatus
+        ? "Plugin Runner termination is unconfirmed; retain the lease for cleanup"
+        : "Plugin Runner status unavailable; reconcile the saved task");
+    })().finally(() => {
+      stopInFlight = null;
+    });
+    return stopInFlight;
   };
   const relaunchStopped = (spec: RunnerProcessLaunchSpec, relaunch: NonNullable<typeof input.relaunch>): RunnerProcessHandle => {
     const native = spec.nativeRunner;
@@ -230,7 +428,7 @@ export function createPluginRunnerTaskOwner(input: {
     launchIdentity = native.identity;
     configuredEnvironmentDelivered = "configuredEnvironment" in operation;
     const child: RunnerProcessHandle["child"] = { exitCode: null, signalCode: null,
-      kill: () => { stopRequested = true; void stopAndConfirm().catch(rejectFailure); return true; } };
+      kill: () => { stopRequested = true; if (!stoppedState && !detached) void stopAndConfirm().catch(rejectFailure); return true; } };
     const completion = new Promise<Awaited<RunnerProcessHandle["completion"]>>(resolve => {
       confirmStopped = (code, error) => {
         if (child.exitCode !== null) return;
@@ -304,7 +502,7 @@ export function createPluginRunnerTaskOwner(input: {
     const child: RunnerProcessHandle["child"] = { exitCode: null, signalCode: null,
       kill: () => {
         stopRequested = true;
-        if (native.lifecyclePolicy?.mode === "warm" && submitted) void stopAndConfirm().catch(rejectFailure);
+        if (submitted && !stoppedState && !detached) void stopAndConfirm().catch(rejectFailure);
         return true;
       } };
     const completion = new Promise<Awaited<RunnerProcessHandle["completion"]>>(resolve => {
@@ -317,7 +515,9 @@ export function createPluginRunnerTaskOwner(input: {
     });
     void (async () => {
       if (released || stopRequested) {
-        failReady(new Error("Plugin Runner startup cancelled"));
+        const cancelError = new Error("Plugin Runner startup cancelled");
+        failSubmitAccepted(cancelError);
+        failReady(cancelError);
         confirmStopped(1);
         return;
       }
@@ -326,7 +526,9 @@ export function createPluginRunnerTaskOwner(input: {
       // must reconcile this attempt and must never launch another task.
       await input.onDispatched?.();
       if (released || stopRequested) {
-        failReady(new Error("Plugin Runner startup cancelled"));
+        const cancelError = new Error("Plugin Runner startup cancelled");
+        failSubmitAccepted(cancelError);
+        failReady(cancelError);
         confirmStopped(1);
         return;
       }
@@ -339,25 +541,30 @@ export function createPluginRunnerTaskOwner(input: {
         submitted = false;
         removeStartupAbort();
         const error = new Error(`runner_task_admission_rejected: ${result.reason}`);
+        failSubmitAccepted(error);
         rejectFailure(error);
         confirmStopped(1, error);
         return;
       }
-      let stopSent = false;
+      markSubmitAccepted();
+      let pollAttempt = 0;
       while (child.exitCode === null) {
-        if (detached) return;
-        if (stopRequested && !stopSent) { await call({ kind: "stop" }); stopSent = true; }
-        const state = await readStatus();
+        if (detached || prpAuthenticated) return;
+        if (stopRequested) { await stopAndConfirm(); return; }
+        const state = await readStatus(undefined, () => detached || prpAuthenticated);
+        if (!state || prpAuthenticated) return;
         if (state.phase === "running" && !stopRequested) {
           markReady();
-          // PRP owns live failure detection; warm idle tasks must not keep polling Launcher.
-          if (native.lifecyclePolicy?.mode === "warm") return;
+          // PRP owns live failure detection; active and warm idle tasks must not keep polling Launcher.
+          return;
         }
         if (state.executionStopped === true) return;
-        await delay(pollMs);
+        const waitMs = startupPollDelayMs(pollAttempt++);
+        await delay(waitMs);
       }
     })().catch(error => {
-      if (stoppedState) return;
+      failSubmitAccepted(error);
+      if (stoppedState || prpAuthenticated) return;
       failReady(error);
       rejectFailure(new Error("Plugin Runner operation failed; reconcile the saved task"));
       if (!submitted) confirmStopped(1);
@@ -371,36 +578,162 @@ export function createPluginRunnerTaskOwner(input: {
     let registrationReleased = false;
     let outbound: ReturnType<typeof connectRunnerPrpIngress> | null = null;
     let activation: Promise<void> | null = null;
+    let prefetchedEndpoint: Promise<RunnerIngressEndpoint> | null = null;
+    let quiesceExitProbe: Promise<void> | null = null;
     const endpoint = async (): Promise<RunnerIngressEndpoint> => {
-      const result = await call({ kind: "connection" });
-      if (result.kind !== "connection") throw new Error("Plugin Runner connection unavailable");
+      let raw: unknown;
+      try {
+        raw = await measureRunPhase("execution.plugin_connection", () =>
+          input.task({ kind: "connection" }, { expectedTaskId: taskId }),
+        );
+      } catch (error) {
+        if (input.adoptIdentity && !readRemoteRunnerRecoveryError(error)) {
+          throw attachRemoteRunnerRecoveryDiagnostic(error, {
+            stage: "process_verification",
+            reason: "probe_transport_failed",
+          });
+        }
+        throw error;
+      }
+      let result: PluginEnvironmentTaskResult;
+      try {
+        result = parseEnvironmentTaskResult({ kind: "connection" }, taskId, raw);
+      } catch (error) {
+        if (input.adoptIdentity && !readRemoteRunnerRecoveryError(error)) {
+          throw attachRemoteRunnerRecoveryDiagnostic(error, {
+            stage: "process_verification",
+            reason: "probe_failed",
+          });
+        }
+        throw error;
+      }
+      if (result.kind !== "connection") {
+        const error = new Error("Plugin Runner connection unavailable");
+        if (input.adoptIdentity) {
+          throw attachRemoteRunnerRecoveryDiagnostic(error, {
+            stage: "process_verification",
+            reason: "probe_failed",
+          });
+        }
+        throw error;
+      }
       return { ...result.endpoint, refresh: endpoint, close: async () => {} };
     };
     return {
       connection: { mode: "external" as const },
       startupFailureCode: "runner_ingress_unavailable" as const,
+      prefetchEndpoint: () => {
+        if (registrationReleased || signal?.aborted || prefetchedEndpoint) return;
+        // On a fresh launch, wait until submit is accepted before prefetching the
+        // ingress endpoint so connection never races ahead of submit and fails prematurely,
+        // while still overlapping with status polling before running settles.
+        prefetchedEndpoint = submitAcceptedSettled
+          ? endpoint()
+          : submitAccepted.then(() => {
+              if (registrationReleased || signal?.aborted) {
+                throw new Error("Plugin Runner startup cancelled");
+              }
+              return endpoint();
+            });
+        void prefetchedEndpoint.catch(() => undefined);
+      },
       activate: () => {
         activation = (async () => {
+          const pendingEndpoint = prefetchedEndpoint;
+          prefetchedEndpoint = null;
+          const canOverlapStartup = Boolean(pendingEndpoint) && !input.adoptIdentity && !relaunchedTask && !input.relaunch;
+          const assertActive = () => {
+            if (released || registrationReleased || stopRequested || signal?.aborted) throw new Error("Plugin Runner startup cancelled");
+          };
+          let ingress: RunnerIngressEndpoint;
           if (input.adoptIdentity) {
-            if (!desired || runId === input.adoptIdentity.runId) {
-              if (desired && Object.entries(input.adoptIdentity).some(([key, value]) => desired[key as keyof DurableRecoveryIdentity] !== value)) {
-                throw new Error("Plugin Runner adoption identity mismatch");
+            const verify = (async () => {
+              if (!desired || runId === input.adoptIdentity!.runId) {
+                if (desired && Object.entries(input.adoptIdentity!).some(([key, value]) => desired[key as keyof DurableRecoveryIdentity] !== value)) {
+                  if (generation === registrationGeneration) reattachmentFailed = true;
+                  throw attachRemoteRunnerRecoveryDiagnostic(
+                    new Error("Plugin Runner adoption identity mismatch"),
+                    { stage: "process_verification", reason: "process_identity_changed" },
+                  );
+                }
+                try {
+                  await verifyPluginRunnerTaskReattachment(input.task, input.adoptIdentity, input.settledExitPolicy);
+                } catch (error) {
+                  const mapped = input.mapReattachmentError ? input.mapReattachmentError(error) : error;
+                  if (generation === registrationGeneration) {
+                    if (readRemoteRunnerRecoveryError(mapped)?.reason === "process_not_running") {
+                      reattachmentExited = true;
+                      adoptedExitErrorPromise = Promise.resolve(mapped instanceof Error ? mapped : new Error(String(mapped)));
+                    } else {
+                      reattachmentFailed = true;
+                    }
+                  }
+                  throw mapped;
+                }
+              } else if (!preparedIdentity || Object.entries(preparedIdentity).some(([key, value]) => desired[key as keyof DurableRecoveryIdentity] !== value)
+                || ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId"].some(key => desired[key as keyof DurableRecoveryIdentity] !== input.adoptIdentity![key as keyof DurableRecoveryIdentity])) {
+                if (generation === registrationGeneration) reattachmentFailed = true;
+                throw attachRemoteRunnerRecoveryDiagnostic(
+                  new Error("Plugin Runner adoption identity mismatch"),
+                  { stage: "process_verification", reason: "process_identity_changed" },
+                );
               }
-              await verifyPluginRunnerTaskReattachment(input.task, input.adoptIdentity);
-            } else if (!preparedIdentity || Object.entries(preparedIdentity).some(([key, value]) => desired[key as keyof DurableRecoveryIdentity] !== value)
-              || ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId"].some(key => desired[key as keyof DurableRecoveryIdentity] !== input.adoptIdentity![key as keyof DurableRecoveryIdentity])) {
-              throw new Error("Plugin Runner adoption identity mismatch");
-            }
-          } else await running;
+            })();
+            reattachmentInFlight = verify;
+            try { await verify; } finally { if (reattachmentInFlight === verify) reattachmentInFlight = null; }
+            if (registrationReleased || signal?.aborted) throw new Error("Plugin Runner startup cancelled");
+            ingress = await (pendingEndpoint ? pendingEndpoint.catch(() => endpoint()) : endpoint());
+          } else if (canOverlapStartup) {
+            // Overlap ingress dial with status polling once submit is accepted; fall back to `running` if early `connection` fails.
+            await submitAccepted;
+            if (stoppedState) await running;
+            assertActive();
+            ingress = await pendingEndpoint!.catch(async () => {
+              assertActive();
+              await running;
+              assertActive();
+              return endpoint();
+            });
+            if (stoppedState) await running;
+          } else {
+            await running;
+            if (registrationReleased || signal?.aborted) throw new Error("Plugin Runner startup cancelled");
+            ingress = await (pendingEndpoint ? pendingEndpoint.catch(() => endpoint()) : endpoint());
+          }
           if (registrationReleased || signal?.aborted) throw new Error("Plugin Runner startup cancelled");
-          const ingress = await endpoint();
-          if (registrationReleased || signal?.aborted) throw new Error("Plugin Runner startup cancelled");
-          await activeOutbound?.close();
-          if (registrationReleased || signal?.aborted) throw new Error("Plugin Runner startup cancelled");
-          outbound = connectRunnerPrpIngress({ authority, endpoint: ingress });
+          const previousClose = activeOutbound ? activeOutbound.close() : null;
+          let authenticatedOnce = false;
+          let reconnectStatusCheckInFlight = false;
+          const canRecord = () => !released && !registrationReleased && !detached && generation === registrationGeneration;
+          outbound = connectRunnerPrpIngress({
+            authority,
+            endpoint: ingress,
+            onStateChange: state => {
+              if (state === "authenticated") {
+                authenticatedOnce = true;
+                if (canOverlapStartup && canRecord()) { prpAuthenticated = true; markReady(); }
+                return;
+              }
+              const isReconnectAttempt = state === "reconnecting" || (state === "connecting" && authenticatedOnce);
+              if (!isReconnectAttempt || reconnectStatusCheckInFlight || stoppedState || stopRequested || !canRecord()) return;
+              reconnectStatusCheckInFlight = true;
+              void probeStatusOnce(canRecord).finally(() => { reconnectStatusCheckInFlight = false; });
+            },
+          });
           activeOutbound = outbound;
           void outbound.failure?.catch(rejectFailure);
-          await outbound.ready;
+          const readyPromise = canOverlapStartup
+            ? new Promise<void>((resolve, reject) => {
+                let settled = false;
+                const finish = (fn: () => void) => { if (!settled) { settled = true; fn(); } };
+                void outbound!.ready.then(() => finish(resolve), err => finish(() => reject(err)));
+                void running.then(() => undefined, err => finish(() => { void outbound?.close().catch(() => undefined); reject(err); }));
+              })
+            : outbound.ready;
+          const [readyResult, closeResult] = await Promise.allSettled([readyPromise, previousClose ?? Promise.resolve()]);
+          if (readyResult.status === "rejected") throw readyResult.reason;
+          if (closeResult.status === "rejected") throw closeResult.reason;
+          if (canOverlapStartup && canRecord()) { prpAuthenticated = true; markReady(); }
         })();
         void activation.catch(() => undefined);
       },
@@ -427,9 +760,17 @@ export function createPluginRunnerTaskOwner(input: {
         }
       },
       // The Runner is about to exit (its close suspend completed), as on release.
-      quiesce: () => { outbound?.quiesce(); },
+      quiesce: () => {
+        outbound?.quiesce?.();
+        const canProbe = () => submitted && !stopRequested && !released && !registrationReleased && !detached && generation === registrationGeneration;
+        if (stoppedState || !canProbe()) return;
+        quiesceExitProbe ??= pollUntilStopped(Date.now() + 15_000, canProbe).then(() => undefined).finally(() => {
+          quiesceExitProbe = null;
+        });
+      },
       release: async (reason?: "detach") => {
         registrationReleased = true;
+        prefetchedEndpoint = null;
         if (generation === registrationGeneration) released = true;
         if (reason === "detach") { released = true; detached = true; }
         // Closing WSS does not retire the provider process or release its lease.
@@ -437,26 +778,67 @@ export function createPluginRunnerTaskOwner(input: {
       },
     };
   };
+  const captureAdoptedExitError = (
+    status: Extract<PluginEnvironmentTaskResult, { kind: "status" }>,
+  ): Promise<Error | null> => {
+    adoptedExitErrorPromise ??= createStoppedPluginRunnerTaskError(
+      input.task,
+      input.adoptIdentity!,
+      status,
+      input.mapReattachmentError,
+      input.settledExitPolicy,
+    ).then(
+      error => (error instanceof Error ? error : new Error(String(error))),
+      () => null,
+    );
+    return adoptedExitErrorPromise;
+  };
   const adoptedRunner: NonNullable<RunnerExecutionDriver["adoptExistingRunner"]> = {
     // Provider ownership is attested by Launcher, never by a controller-local PID.
     pid: null, processGroupId: null, startedAt: null,
     isAlive: async () => {
-      if (!adoptionVerified) { if ((await readStatus()).executionStopped === true) return false; adoptionVerified = true; }
+      if (reattachmentInFlight) await reattachmentInFlight.catch(() => undefined);
+      if (reattachmentExited) return false;
+      if (reattachmentFailed) return true;
+      if (!adoptionVerified) {
+        const status = await readStatus();
+        if (status?.executionStopped === true) {
+          if (input.adoptIdentity) await captureAdoptedExitError(status);
+          return false;
+        }
+        adoptionVerified = true;
+      }
       // Authenticated PRP detects disconnects; this cache never asserts termination.
-      return stoppedState === undefined;
+      if (stoppedState !== undefined) {
+        if (input.adoptIdentity) await captureAdoptedExitError(stoppedState);
+        return false;
+      }
+      return true;
+    },
+    readExitError: async () => {
+      if (adoptedExitErrorPromise) return adoptedExitErrorPromise;
+      if (stoppedState !== undefined && input.adoptIdentity) {
+        return captureAdoptedExitError(stoppedState);
+      }
+      return null;
     },
     signal: async () => { stopRequested = true; await stopAndConfirm(); return true; },
   };
+  const supportsReleaseResume = () =>
+    input.releaseResumeVersion === 1 &&
+    input.warmTaskVersion === 1 &&
+    Boolean(input.accountIdentity) &&
+    pluginRunnerHarnessSupportsReleaseResume(input.harness, input.acpxProfile);
   const driver: RunnerExecutionDriver = {
     get releaseResume() {
-      if (input.releaseResumeVersion !== 1 || input.warmTaskVersion !== 1 || !input.accountIdentity) return undefined;
+      if (!supportsReleaseResume()) return undefined;
       return {
         releasedSource: input.releasedSource,
         releasedSourceRunner: input.releasedSourceRunner,
         release: async (identity: DurableRecoveryIdentity) => {
           requireReleaseResume();
           const outbound = activeOutbound;
-          outbound?.quiesce();
+          outbound?.quiesce?.();
           await release(identity);
           await outbound?.close();
           if (activeOutbound === outbound) activeOutbound = null;
@@ -468,7 +850,6 @@ export function createPluginRunnerTaskOwner(input: {
     },
     get authorityRunId() { return input.authorityRunId ?? input.executionContext?.execution.binding.runId; },
     get relaunchReleasedRunner() { return launched && input.resumeIdentityVersion === 1 ? input.relaunch?.source : undefined; },
-    get codexSourceRecoveryVersion() { return input.codexSourceRecoveryVersion; },
     prepareLaunch, authorizeRunnerAdoption, readRunnerState, runnerProcessLauncher: launcher,
     // The provider resolves the authorized retained task before each state operation.
     prepareExternalRunnerState: async () => {},
@@ -491,9 +872,37 @@ export function createPluginRunnerTaskOwner(input: {
         createHash("sha256").update(bytes).digest("hex") !== result.sha256) throw new Error("Plugin Runner file integrity check failed");
     return bytes;
   };
+  /**
+   * Create one verified file through the plugin's task-scoped workspace channel. The
+   * outcome is returned as reported; callers map conflicts and unknown outcomes.
+   */
+  // One write per path at a time from this owner: a verify must not overtake a create
+  // still in flight here. The provider contract fences writes that outlive their call.
+  const pathWrites = new Map<string, Promise<unknown>>();
+  const writeWorkspaceFile = async (file: { path: string; bytes: Buffer; byteSize: number; sha256: string; mode: "create" | "verify" }) => {
+    if (!submitted || !preparedIdentity || released || stopRequested) throw new Error("Plugin Runner file access unavailable");
+    if (file.bytes.length !== file.byteSize || createHash("sha256").update(file.bytes).digest("hex") !== file.sha256) {
+      throw new Error("Plugin Runner file integrity check failed");
+    }
+    const previous = pathWrites.get(file.path);
+    const current = (previous ? previous.catch(() => undefined) : Promise.resolve()).then(() => sendWorkspaceFile(file));
+    pathWrites.set(file.path, current);
+    try { return await current; } finally { if (pathWrites.get(file.path) === current) pathWrites.delete(file.path); }
+  };
+  const sendWorkspaceFile = async (file: { path: string; bytes: Buffer; byteSize: number; sha256: string; mode: "create" | "verify" }) => {
+    if (!submitted || !preparedIdentity || released || stopRequested) throw new Error("Plugin Runner file access unavailable");
+    const result = await call(environmentTaskOperationSchema.parse({ kind: "write_file", identity: preparedIdentity,
+      projectIds: [...input.projectIds], path: file.path, mode: file.mode, base64: file.bytes.toString("base64"),
+      byteSize: file.byteSize, sha256: file.sha256 }));
+    if (released || stopRequested || result.kind !== "file_write") throw new Error("Plugin Runner file access unavailable");
+    if ((result.outcome === "created" || result.outcome === "identical")
+      && (result.byteSize !== file.byteSize || result.sha256 !== file.sha256)) throw new Error("Plugin Runner file integrity check failed");
+    if (file.mode === "verify" && result.outcome === "created") throw new Error("Plugin Runner file integrity check failed");
+    return result.outcome;
+  };
   const requireReleaseResume = () => {
     if (released || stopRequested || detached) throw new Error("Plugin Runner lifecycle operation cancelled");
-    if (input.releaseResumeVersion !== 1 || input.warmTaskVersion !== 1 || !input.accountIdentity) {
+    if (!supportsReleaseResume()) {
       throw new Error("Plugin Runner release/resume unavailable");
     }
   };
@@ -548,7 +957,7 @@ export function createPluginRunnerTaskOwner(input: {
     }
     return stoppedState?.executionStopped === true && completed && !detached;
   };
-  return { launcher, registration, driver, readWorkspaceFile, release, resume, retireSupersededTask,
+  return { launcher, registration, driver, readWorkspaceFile, writeWorkspaceFile, release, resume, retireSupersededTask,
     // A warm transport outlives its first lease and invocation's private home.
     credentialsUpdated: async (event: PrpEvent) => { await input.onCredentialsUpdated?.(event); },
     // This is a lease-bound Launcher receipt, not a terminal phase or a sent
@@ -564,6 +973,11 @@ export function createPluginRunnerTaskOwner(input: {
       input = next;
       released = false;
       relaunchProgress = "none";
+      adoptionVerified = false;
+      reattachmentInFlight = null;
+      reattachmentExited = false;
+      reattachmentFailed = false;
+      adoptedExitErrorPromise = null;
       bindStartupAbort();
     },
   };
