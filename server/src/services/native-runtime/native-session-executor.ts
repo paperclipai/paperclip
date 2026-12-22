@@ -99,10 +99,6 @@ import {
   createPluginRunnerTaskOwner,
   verifyPluginRunnerTaskReattachment,
 } from "./plugin-runner-task.js";
-import {
-  computePrewarmSkillDigest,
-  defaultPrewarmPluginReadinessCache,
-} from "./prewarm-plugin-readiness-cache.js";
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
@@ -14990,35 +14986,7 @@ async function executePaperclipNativeSessionAttempt(
           ? entry.warmAttachState?.pluginTaskDescription : undefined;
         const priorDescription = pluginTaskDescription?.taskId === taskTarget.sandboxLeaseAcquisition?.providerLeaseId
           ? pluginTaskDescription : (usedCachedEntryDescription = cachedEntryDescription !== undefined, cachedEntryDescription);
-        const prewarmReadinessProjectId =
-          (taskTarget.runnerTaskProjectIds?.length ?? 0) <= 1
-            ? (taskTarget.runnerTaskProjectIds?.[0] ?? null)
-            : undefined;
-        const prewarmedDescription =
-          !priorDescription &&
-          !input.restartRecovery &&
-          taskTarget.environmentId &&
-          taskTarget.sandboxLeaseAcquisition?.providerLeaseId &&
-          prewarmReadinessProjectId !== undefined
-            ? defaultPrewarmPluginReadinessCache.take({
-                companyId: input.execution.binding.companyId,
-                agentId: input.execution.binding.agentId,
-                environmentId: taskTarget.environmentId,
-                projectId: prewarmReadinessProjectId,
-                skillDigest: computePrewarmSkillDigest(
-                  "runtimeContext" in input.execution
-                    ? input.execution.runtimeContext.skills.map((skill) => skill.key)
-                    : [],
-                ),
-                providerLeaseId: taskTarget.sandboxLeaseAcquisition.providerLeaseId,
-              })
-            : null;
-        const matchedPrewarmDescription =
-          prewarmedDescription &&
-          prewarmedDescription.taskId === taskTarget.sandboxLeaseAcquisition?.providerLeaseId
-            ? environmentTaskResultSchema.parse(prewarmedDescription)
-            : undefined;
-        const describePluginTask = async () => priorDescription ?? matchedPrewarmDescription ?? environmentTaskResultSchema.parse(await timeController("plugin_task_describe", () => (executionContext
+        const describePluginTask = async () => priorDescription ?? environmentTaskResultSchema.parse(await timeController("plugin_task_describe", () => (executionContext
           ? executionContext.wait(() => taskTarget.runnerTask!({ kind: "describe" }, { executionContext }))
           : taskTarget.runnerTask!({ kind: "describe" }))));
         const shouldOverlapWarmApps = !priorDescription && needsWarmAppCheck && (!entry?.busy || entry.instructionPreparationRunId === input.execution.binding.runId);
@@ -20724,39 +20692,11 @@ async function createRunnerdBackendWithinSessionClaim(
           expectedSandboxTaskId,
         )
       : undefined;
-  const prewarmReadinessProjectId =
-    remoteTarget?.transport === "sandbox" &&
-    (remoteTarget.runnerTaskProjectIds?.length ?? 0) <= 1
-      ? (remoteTarget.runnerTaskProjectIds?.[0] ?? null)
-      : undefined;
-  const prewarmReadinessDescription =
-    canPrefetchPluginTaskReads &&
-    pluginTask &&
-    !needsResumedStopBeforeDescribe &&
-    !hasMatchingPriorDescription &&
-    !input.restartRecovery &&
-    !earlyPrefetchedPluginTaskDescription &&
-    expectedSandboxTaskId &&
-    remoteTarget?.transport === "sandbox" &&
-    remoteTarget.environmentId &&
-    prewarmReadinessProjectId !== undefined
-      ? defaultPrewarmPluginReadinessCache.take({
-          companyId: input.execution.binding.companyId,
-          agentId: input.execution.binding.agentId,
-          environmentId: remoteTarget.environmentId,
-          projectId: prewarmReadinessProjectId,
-          skillDigest: computePrewarmSkillDigest([...pinnedSkills]),
-          providerLeaseId: expectedSandboxTaskId,
-        })
-      : null;
   const shouldPrefetchPluginTaskDescription = Boolean(
     canPrefetchPluginTaskReads && pluginTask && (needsResumedStopBeforeDescribe || !hasMatchingPriorDescription),
   );
   const runReadOnlyPluginTaskDescribe = () =>
     timeController("plugin_task_describe", async () => {
-      if (prewarmReadinessDescription && expectedSandboxTaskId && prewarmReadinessDescription.taskId === expectedSandboxTaskId) {
-        return environmentTaskResultSchema.parse(prewarmReadinessDescription);
-      }
       if (earlyPrefetchedPluginTaskDescription) {
         const prefetched = await earlyPrefetchedPluginTaskDescription;
         if (

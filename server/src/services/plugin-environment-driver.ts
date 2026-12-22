@@ -28,10 +28,6 @@ import {
   defaultPluginTaskDescribeCache,
   type PluginTaskDescribeCache,
 } from "./native-runtime/plugin-task-describe-cache.js";
-import {
-  defaultPrewarmPluginReadinessCache,
-  type PrewarmPluginReadinessCache,
-} from "./native-runtime/prewarm-plugin-readiness-cache.js";
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { ADAPTER_LOGIN_CREDENTIAL_SOURCE, adapterLoginCommandKey } from "@paperclipai/shared";
@@ -800,12 +796,10 @@ export async function resumePluginEnvironmentLease(input: {
         : await input.workerManager.call(plugin.id, "environmentResumeLease", payload);
     if (resumed?.providerLeaseId && resumed.providerLeaseId !== input.providerLeaseId) {
       defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, input.providerLeaseId);
-      defaultPrewarmPluginReadinessCache.invalidateByLease(input.companyId, input.providerLeaseId);
     }
     return resumed;
   } catch (err) {
     defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, input.providerLeaseId);
-    defaultPrewarmPluginReadinessCache.invalidateByLease(input.companyId, input.providerLeaseId);
     throw err;
   } finally {
     if (!forwardedToWorker) {
@@ -826,17 +820,14 @@ export async function describePluginEnvironmentTaskForPrewarm(input: {
   agentId: string;
   environmentId: string;
   projectId: string | null;
-  skillDigest?: string | null;
   config: PluginEnvironmentConfig;
   providerLeaseId: string;
   leaseMetadata?: Record<string, unknown>;
   timeoutMs?: number;
   onWorkerSettled?: () => void;
   describeCache?: PluginTaskDescribeCache;
-  readinessCache?: PrewarmPluginReadinessCache;
 }): Promise<PluginEnvironmentTaskResult | null> {
   const cache = input.describeCache ?? defaultPluginTaskDescribeCache;
-  const readinessCache = input.readinessCache ?? defaultPrewarmPluginReadinessCache;
   let forwardedToWorker = false;
   try {
     const resolved = await lookupPluginEnvironmentDriver(input);
@@ -844,40 +835,15 @@ export async function describePluginEnvironmentTaskForPrewarm(input: {
     const { plugin } = resolved;
     const worker = input.workerManager.getWorker(plugin.id);
     if (!worker?.supportedMethods.includes("environmentTask")) return null;
-    const workerProcessToken = worker.processToken ?? null;
-    const recordReadiness = (description: Extract<PluginEnvironmentTaskResult, { kind: "description" }>) => {
-      if (!input.skillDigest) return;
-      readinessCache.set(
-        {
-          companyId: input.companyId,
-          agentId: input.agentId,
-          environmentId: input.environmentId,
-          projectId: input.projectId,
-          skillDigest: input.skillDigest,
-          providerLeaseId: input.providerLeaseId,
-          workerProcessToken,
-        },
-        {
-          description,
-          isWorkerCurrent: () =>
-            (input.workerManager.getWorker(plugin.id)?.processToken ?? null) === workerProcessToken,
-        },
-      );
-    };
     const cacheKey = {
       companyId: input.companyId,
       agentId: input.agentId,
       environmentId: input.environmentId,
       providerLeaseId: input.providerLeaseId,
-      workerProcessToken,
+      workerProcessToken: worker.processToken ?? null,
     };
     const cached = cache.get(cacheKey);
-    if (cached) {
-      if (cached.kind === "description") {
-        recordReadiness(cached);
-      }
-      return cached;
-    }
+    if (cached) return cached;
     forwardedToWorker = true;
     const raw = await input.workerManager.call(
       plugin.id,
@@ -906,12 +872,10 @@ export async function describePluginEnvironmentTaskForPrewarm(input: {
     const parsed = parseEnvironmentTaskResult({ kind: "describe" }, input.providerLeaseId, raw);
     if (parsed.kind === "description") {
       cache.set(cacheKey, parsed);
-      recordReadiness(parsed);
     }
     return parsed;
   } catch (err) {
     cache.invalidateByLease(input.companyId, input.providerLeaseId);
-    readinessCache.invalidateByLease(input.companyId, input.providerLeaseId);
     throw err;
   } finally {
     if (!forwardedToWorker) {
@@ -932,7 +896,6 @@ export async function destroyPluginEnvironmentLease(input: {
 }): Promise<void> {
   if (input.providerLeaseId) {
     defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, input.providerLeaseId);
-    defaultPrewarmPluginReadinessCache.invalidateByLease(input.companyId, input.providerLeaseId);
   }
   const { plugin } = await resolvePluginEnvironmentDriver(input);
   await input.workerManager.call(plugin.id, "environmentDestroyLease", {

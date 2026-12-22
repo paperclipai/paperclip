@@ -7,7 +7,6 @@ import {
   type PluginEnvironmentConfig,
 } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
-import { mapWithConcurrency } from "../../lib/map-with-concurrency.js";
 import { logger } from "../../middleware/logger.js";
 import { companySkillService } from "../company-skills.js";
 import { environmentService } from "../environments.js";
@@ -26,11 +25,6 @@ import {
   defaultPluginTaskDescribeCache,
   type PluginTaskDescribeCache,
 } from "../native-runtime/plugin-task-describe-cache.js";
-import {
-  computePrewarmSkillDigest,
-  defaultPrewarmPluginReadinessCache,
-  type PrewarmPluginReadinessCache,
-} from "../native-runtime/prewarm-plugin-readiness-cache.js";
 import { materializeSkillAsset } from "../native-runtime/runtime-context.js";
 import { prepareHeartbeatExecutionConfiguration } from "./execution-configuration.js";
 import {
@@ -591,7 +585,6 @@ export interface AgentPrewarmRuntimeDeps {
   pluginWorkerManager?: PluginWorkerManager;
   warmPrepareCache?: WarmTurnPrepareCache;
   pluginTaskDescribeCache?: PluginTaskDescribeCache;
-  prewarmPluginReadinessCache?: PrewarmPluginReadinessCache;
   envWakeTimeoutMs?: number;
   resumePluginEnvironmentLease?: typeof resumePluginEnvironmentLease;
   probePluginEnvironmentDriver?: typeof probePluginEnvironmentDriver;
@@ -688,166 +681,145 @@ export async function runAgentPrewarmWork(
   };
 
   const tasks: Array<Promise<unknown>> = [];
-  const normalizedMentionedSkillKeys = normalizeMentionedSkillKeys(input.mentionedSkillKeys);
-  const mentionedSkillKeySet = new Set(normalizedMentionedSkillKeys);
-  const materializeAsset = deps.materializeSkillAsset ?? materializeSkillAsset;
-  let resolvedSkillDigest: string | null = null;
-  let resolveSkillDigestReady!: (digest: string | null) => void;
-  const skillDigestReady = new Promise<string | null>((resolve) => {
-    resolveSkillDigestReady = resolve;
-  });
 
-  if (normalizedMentionedSkillKeys.length > 0 && trustPreset.kind === "standard") {
-    tasks.push(
-      (async () => {
-        if (input.signal.aborted) return;
-        const scopedSkills = companySkillService(db, {
-          actor: { type: "agent", agentId: agent.id, companyId: agent.companyId },
-        });
-        const entries = await scopedSkills.listRuntimeSkillEntries(agent.companyId, {
-          onlyKeys: new Set(normalizedMentionedSkillKeys),
-          materializeMissing: true,
-        });
-        for (const entry of entries) {
+  if (input.mentionedSkillKeys.length > 0 && trustPreset.kind === "standard") {
+    const skillKeys = normalizeMentionedSkillKeys(input.mentionedSkillKeys);
+    if (skillKeys.length > 0) {
+      const materializeAsset = deps.materializeSkillAsset ?? materializeSkillAsset;
+      tasks.push(
+        (async () => {
           if (input.signal.aborted) return;
-          if (!entry.source) continue;
-          await materializeAsset(entry.source).catch(() => undefined);
-        }
-      })(),
-    );
+          const scopedSkills = companySkillService(db, {
+            actor: { type: "agent", agentId: agent.id, companyId: agent.companyId },
+          });
+          const entries = await scopedSkills.listRuntimeSkillEntries(agent.companyId, {
+            onlyKeys: new Set(skillKeys),
+            materializeMissing: true,
+          });
+          for (const entry of entries) {
+            if (input.signal.aborted) return;
+            if (!entry.source) continue;
+            await materializeAsset(entry.source).catch(() => undefined);
+          }
+        })(),
+      );
+    }
   }
 
   if (trustPreset.kind === "standard" && !warmCache.hasAgentSnapshot(agentSnapshotKey)) {
     tasks.push(
       (async () => {
-        let computedDigest: string | null = null;
-        try {
-          if (input.signal.aborted) return;
-          const sourceWorkspaceConfig = parseObject(agent.adapterConfig);
-          const preconfiguredHome =
-            agent.adapterType === "paperclip_runner" && sourceWorkspaceConfig.homeMode === "preconfigured";
-          const parsedAiBinding =
-            !preconfiguredHome && agent.runtimeConfig?.aiConnection
-              ? aiRuntimeConnectionBindingSchema.safeParse(agent.runtimeConfig.aiConnection)
-              : null;
-          const requestedAiBinding = parsedAiBinding?.success ? parsedAiBinding.data : undefined;
-          const aiBinding = requestedAiBinding?.mode === "router" ? undefined : requestedAiBinding;
-          const now = new Date();
-          const syntheticRun = {
-            id: randomUUID(), companyId: agent.companyId, agentId: agent.id,
-            invocationSource: "on_demand", triggerDetail: "prewarm", status: "running",
-            startedAt: now, finishedAt: null, error: null, wakeupRequestId: null,
-            exitCode: null, signal: null, usageJson: null, resultJson: null,
-            sessionIdBefore: null, sessionIdAfter: null, logStore: null, logRef: null,
-            logBytes: null, logSha256: null, logCompressed: false, stdoutExcerpt: null,
-            stderrExcerpt: null, errorCode: null, externalRunId: null, processPid: null,
-            processStartedAt: null, retryOfRunId: null, processLossRetryCount: 0,
-            runnerInstanceId: null, environmentLeaseId: null,
-            contextSnapshot: { prewarmSource: input.source }, createdAt: now, updatedAt: now,
-          } as unknown as typeof heartbeatRuns.$inferSelect;
+        if (input.signal.aborted) return;
+        const sourceWorkspaceConfig = parseObject(agent.adapterConfig);
+        const preconfiguredHome =
+          agent.adapterType === "paperclip_runner" && sourceWorkspaceConfig.homeMode === "preconfigured";
+        const parsedAiBinding =
+          !preconfiguredHome && agent.runtimeConfig?.aiConnection
+            ? aiRuntimeConnectionBindingSchema.safeParse(agent.runtimeConfig.aiConnection)
+            : null;
+        const requestedAiBinding = parsedAiBinding?.success ? parsedAiBinding.data : undefined;
+        const aiBinding = requestedAiBinding?.mode === "router" ? undefined : requestedAiBinding;
+        const now = new Date();
+        const syntheticRun = {
+          id: randomUUID(),
+          companyId: agent.companyId,
+          agentId: agent.id,
+          invocationSource: "on_demand",
+          triggerDetail: "prewarm",
+          status: "running",
+          startedAt: now,
+          finishedAt: null,
+          error: null,
+          wakeupRequestId: null,
+          exitCode: null,
+          signal: null,
+          usageJson: null,
+          resultJson: null,
+          sessionIdBefore: null,
+          sessionIdAfter: null,
+          logStore: null,
+          logRef: null,
+          logBytes: null,
+          logSha256: null,
+          logCompressed: false,
+          stdoutExcerpt: null,
+          stderrExcerpt: null,
+          errorCode: null,
+          externalRunId: null,
+          processPid: null,
+          processStartedAt: null,
+          retryOfRunId: null,
+          processLossRetryCount: 0,
+          runnerInstanceId: null,
+          environmentLeaseId: null,
+          contextSnapshot: { prewarmSource: input.source },
+          createdAt: now,
+          updatedAt: now,
+        } as unknown as typeof heartbeatRuns.$inferSelect;
 
-          let acquiredManagedAi: { cleanup: () => Promise<void> } | undefined;
-          let preparedRuntimeSkillEntries:
-            | Array<{ key: string; source?: string | null }>
-            | undefined;
-          try {
-            const prepared = await prepareHeartbeatExecutionConfiguration(db, {
-              run: syntheticRun,
-              agent,
-              task: {
-                issueId: PREWARM_SYNTHETIC_ISSUE_ID,
-                context: { prewarmSource: input.source },
-                responsibleUserId: input.userId,
-                acceptedPlanContinuationWake: false,
-                acceptedPlanWakeRoutingDecision: null,
-                taskProjectContext: resolvedProject
-                  ? { id: resolvedProject.id, env: resolvedProject.env }
-                  : null,
-                routineEnvContext: {
-                  routineId: null,
-                  env: null,
-                  responsibleUserId: null,
-                },
-                pinnedSkillTest: null,
-                adoptingLiveRunner: false,
-                prewarmSyntheticIssue: {
-                  originKind: input.source === "onboarding" ? "onboarding_first_task" : "manual",
-                  signal: input.signal,
-                },
+        let acquiredManagedAi: { cleanup: () => Promise<void> } | undefined;
+        try {
+          await prepareHeartbeatExecutionConfiguration(db, {
+            run: syntheticRun,
+            agent,
+            task: {
+              issueId: PREWARM_SYNTHETIC_ISSUE_ID,
+              context: { prewarmSource: input.source },
+              responsibleUserId: input.userId,
+              acceptedPlanContinuationWake: false,
+              acceptedPlanWakeRoutingDecision: null,
+              taskProjectContext: resolvedProject
+                ? { id: resolvedProject.id, env: resolvedProject.env }
+                : null,
+              routineEnvContext: {
+                routineId: null,
+                env: null,
+                responsibleUserId: null,
               },
-              config: {
-                sourceWorkspaceConfig,
-                aiBinding,
+              pinnedSkillTest: null,
+              adoptingLiveRunner: false,
+              prewarmSyntheticIssue: {
+                originKind: input.source === "onboarding" ? "onboarding_first_task" : "manual",
+                signal: input.signal,
               },
-              policy: {
-                trustPreset,
-                useIsolatedTaskDirectory: false,
-                explicitTaskDirectory: false,
-                requestedExecutionWorkspaceMode: "shared_workspace",
-              },
-              environment: {
-                selectedEnvironmentId,
-                selectedEnvironmentForConfig,
-                resolvedInstanceSettings,
-                persistedNativeExecutionInput: null,
-              },
-              services: {
-                secretsSvc,
-                companySkills,
-                appendRunEvent: async () => undefined,
-                finalizeAiConnectionBusyDeferral: async () => undefined,
-                pluginWorkerManager: deps.pluginWorkerManager,
-                warmPrepareCache: warmCache,
-              },
-              onManagedAiRuntimeAcquired: (runtime) => {
-                acquiredManagedAi = runtime;
-              },
-              onFailureSecretsResolved: () => undefined,
-              onIdentityRedactorPrepared: () => undefined,
-            });
-            if (prepared.prepared) {
-              preparedRuntimeSkillEntries = prepared.runtimeSkillEntries;
-              computedDigest = computePrewarmSkillDigest([
-                ...prepared.runtimeSkillEntries.map((entry) => entry.key),
-                ...normalizedMentionedSkillKeys,
-              ]);
-              resolvedSkillDigest = computedDigest;
-            }
-          } finally {
-            if (acquiredManagedAi) {
-              await acquiredManagedAi.cleanup().catch(() => undefined);
-            }
-          }
-          resolveSkillDigestReady(computedDigest);
-          if (!input.signal.aborted && preparedRuntimeSkillEntries && preparedRuntimeSkillEntries.length > 0) {
-            const remainingKeys = preparedRuntimeSkillEntries
-              .map((entry) => entry.key)
-              .filter((key) => !mentionedSkillKeySet.has(key));
-            if (remainingKeys.length > 0) {
-              const scopedSkills = companySkillService(db, {
-                actor: { type: "agent", agentId: agent.id, companyId: agent.companyId },
-              });
-              const materializedEntries = await scopedSkills
-                .listRuntimeSkillEntries(agent.companyId, {
-                  onlyKeys: new Set(remainingKeys),
-                  materializeMissing: true,
-                })
-                .catch(() => []);
-              if (!input.signal.aborted && materializedEntries.length > 0) {
-                await mapWithConcurrency(materializedEntries, 4, async (entry) => {
-                  if (input.signal.aborted || !entry.source) return;
-                  await materializeAsset(entry.source).catch(() => undefined);
-                });
-              }
-            }
-          }
+            },
+            config: {
+              sourceWorkspaceConfig,
+              aiBinding,
+            },
+            policy: {
+              trustPreset,
+              useIsolatedTaskDirectory: false,
+              explicitTaskDirectory: false,
+              requestedExecutionWorkspaceMode: "shared_workspace",
+            },
+            environment: {
+              selectedEnvironmentId,
+              selectedEnvironmentForConfig,
+              resolvedInstanceSettings,
+              persistedNativeExecutionInput: null,
+            },
+            services: {
+              secretsSvc,
+              companySkills,
+              appendRunEvent: async () => undefined,
+              finalizeAiConnectionBusyDeferral: async () => undefined,
+              pluginWorkerManager: deps.pluginWorkerManager,
+              warmPrepareCache: warmCache,
+            },
+            onManagedAiRuntimeAcquired: (runtime) => {
+              acquiredManagedAi = runtime;
+            },
+            onFailureSecretsResolved: () => undefined,
+            onIdentityRedactorPrepared: () => undefined,
+          });
         } finally {
-          resolveSkillDigestReady(computedDigest);
+          if (acquiredManagedAi) {
+            await acquiredManagedAi.cleanup().catch(() => undefined);
+          }
         }
       })(),
     );
-  } else {
-    resolveSkillDigestReady(null);
   }
 
   if (
@@ -914,46 +886,29 @@ export async function runAgentPrewarmWork(
             const describeTask =
               deps.describePluginEnvironmentTaskForPrewarm ??
               describePluginEnvironmentTaskForPrewarm;
-            const describeCache = deps.pluginTaskDescribeCache ?? defaultPluginTaskDescribeCache;
-            const readinessCache =
-              deps.prewarmPluginReadinessCache ?? defaultPrewarmPluginReadinessCache;
-            const initialSkillDigest = resolvedSkillDigest;
             let resolveDescribeSettled: (() => void) | undefined;
             const describeSettled = useRealDescribe
               ? new Promise<void>((resolve) => {
                   resolveDescribeSettled = resolve;
                 })
               : Promise.resolve();
-            const describeBaseArgs = {
-              db, workerManager, companyId: agent.companyId, agentId: agent.id,
-              environmentId: envId, projectId: resolvedProject?.id ?? null,
-              config: envConfig, providerLeaseId: activeProviderLeaseId,
-              leaseMetadata: activeLeaseMetadata, timeoutMs, describeCache, readinessCache,
-            };
-            const describeOutcome = await Promise.allSettled([
+            await Promise.allSettled([
               describeTask({
-                ...describeBaseArgs,
-                skillDigest: initialSkillDigest,
+                db,
+                workerManager,
+                companyId: agent.companyId,
+                agentId: agent.id,
+                environmentId: envId,
+                projectId: resolvedProject?.id ?? null,
+                config: envConfig,
+                providerLeaseId: activeProviderLeaseId,
+                leaseMetadata: activeLeaseMetadata,
+                timeoutMs,
                 onWorkerSettled: resolveDescribeSettled,
+                describeCache: deps.pluginTaskDescribeCache ?? defaultPluginTaskDescribeCache,
               }),
               describeSettled,
             ]);
-            // If prepareHeartbeatExecutionConfiguration resolved the skillDigest after describe
-            // already completed, record the readiness cache entry from the cached describe with 0 RPCs.
-            if (
-              !input.signal.aborted &&
-              !initialSkillDigest &&
-              describeOutcome[0]?.status === "fulfilled" &&
-              describeOutcome[0].value?.kind === "description"
-            ) {
-              const finalSkillDigest = await skillDigestReady;
-              if (!input.signal.aborted && finalSkillDigest && useRealDescribe) {
-                await describeTask({
-                  ...describeBaseArgs,
-                  skillDigest: finalSkillDigest,
-                }).catch(() => undefined);
-              }
-            }
           }
         } else {
           const useRealDriver = !deps.probePluginEnvironmentDriver;
