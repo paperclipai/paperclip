@@ -174,7 +174,9 @@ describe("SidebarAccountMenu plugin slots", () => {
     });
 
     expect(container.querySelector('[data-testid="plugin-slot-slack-feedback"]')?.textContent).toBe("Slack feedback (plugin)");
-    expect(document.body.querySelector('[data-testid="plugin-slot-account-invite"]')?.textContent).toBe("Invite (plugin)");
+    const accountAction = document.body.querySelector('[data-testid="plugin-slot-account-invite"]');
+    expect(accountAction?.textContent).toBe("Invite (plugin)");
+    expect(accountAction?.nextElementSibling?.getAttribute("href")).toBe("/company/settings");
 
     await act(async () => root.unmount());
   });

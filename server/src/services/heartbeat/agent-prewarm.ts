@@ -12,6 +12,7 @@ import { companySkillService } from "../company-skills.js";
 import { environmentService } from "../environments.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import {
+  acquireStandbyPluginEnvironmentLease,
   describePluginEnvironmentTaskForPrewarm,
   probePluginEnvironmentDriver,
   resumePluginEnvironmentLease,
@@ -21,10 +22,15 @@ import { abandonedWorkspaceFilesParked } from "../remote-workspace-abandoned-fil
 import { secretService } from "../secrets.js";
 import { isIdleTaskDrainActive, trackIdleWork } from "../task-admission.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
+import { resolveRunnerEnvironmentForRun } from "../runner-environment-lifecycle.js";
 import {
   defaultPluginTaskDescribeCache,
   type PluginTaskDescribeCache,
 } from "../native-runtime/plugin-task-describe-cache.js";
+import {
+  defaultPrewarmStandbyLeaseRegistry,
+  type PrewarmStandbyLeaseRegistry,
+} from "../native-runtime/prewarm-standby-lease-registry.js";
 import { materializeSkillAsset } from "../native-runtime/runtime-context.js";
 import { prepareHeartbeatExecutionConfiguration } from "./execution-configuration.js";
 import {
@@ -100,6 +106,7 @@ export type AgentPrewarmRunner = (input: AgentPrewarmRunnerInput) => Promise<voi
 
 export interface AgentPrewarmCoordinatorOptions {
   runner: AgentPrewarmRunner;
+  standbyLeaseRegistry?: PrewarmStandbyLeaseRegistry;
   now?: () => number;
   debounceMs?: number;
   maxActivePerUser?: number;
@@ -138,6 +145,7 @@ export function isAgentPrewarmEligibleStatus(status: string | null | undefined):
 
 export class AgentPrewarmCoordinator {
   private readonly runner: AgentPrewarmRunner;
+  private readonly standbyLeaseRegistry: PrewarmStandbyLeaseRegistry;
   private readonly now: () => number;
   private readonly debounceMs: number;
   private readonly maxActivePerUser: number;
@@ -152,6 +160,7 @@ export class AgentPrewarmCoordinator {
 
   constructor(options: AgentPrewarmCoordinatorOptions) {
     this.runner = options.runner;
+    this.standbyLeaseRegistry = options.standbyLeaseRegistry ?? defaultPrewarmStandbyLeaseRegistry;
     this.now = options.now ?? (() => Date.now());
     this.debounceMs = options.debounceMs ?? PREWARM_DEBOUNCE_MS;
     this.maxActivePerUser = options.maxActivePerUser ?? PREWARM_MAX_ACTIVE_PER_USER;
@@ -170,10 +179,14 @@ export class AgentPrewarmCoordinator {
   private pruneExpired(userKey: string, nowMs: number): void {
     const userMap = this.activeByUser.get(userKey);
     if (!userMap) return;
+    const [companyId, userId] = userKey.split(":");
     for (const [agentId, entry] of userMap.entries()) {
       if (entry.expiresAtMs <= nowMs) {
         clearTimeout(entry.idleTimer);
         entry.controller.abort();
+        if (companyId && userId) {
+          void this.standbyLeaseRegistry.cancelForUserAgent(companyId, userId, agentId);
+        }
         userMap.delete(agentId);
       }
     }
@@ -230,6 +243,7 @@ export class AgentPrewarmCoordinator {
 
   cancel(companyId: string, userId: string, agentId: string): boolean {
     const userKey = this.userScopeKey(companyId, userId);
+    void this.standbyLeaseRegistry.cancelForUserAgent(companyId, userId, agentId);
     const inFlightEntry = this.inFlightByUser.get(userKey)?.get(agentId);
     let cancelled = false;
     if (inFlightEntry?.pendingRestart) {
@@ -301,6 +315,7 @@ export class AgentPrewarmCoordinator {
         clearTimeout(oldest.idleTimer);
         oldest.controller.abort();
       }
+      void this.standbyLeaseRegistry.cancelForUserAgent(input.companyId, input.userId, oldestAgentId);
       userMap.delete(oldestAgentId);
       evictedAgentId = oldestAgentId;
     }
@@ -321,6 +336,7 @@ export class AgentPrewarmCoordinator {
       const current = currentMap?.get(input.agentId);
       if (current && current.controller === controller) {
         controller.abort();
+        void this.standbyLeaseRegistry.cancelForUserAgent(input.companyId, input.userId, input.agentId);
         currentMap?.delete(input.agentId);
         if (currentMap && currentMap.size === 0) {
           this.activeByUser.delete(userKey);
@@ -574,6 +590,7 @@ export class AgentPrewarmCoordinator {
     if (pending.length > 0) {
       await Promise.allSettled(pending);
     }
+    await this.standbyLeaseRegistry.shutdown();
   }
 
   dispose(): void {
@@ -585,10 +602,12 @@ export interface AgentPrewarmRuntimeDeps {
   pluginWorkerManager?: PluginWorkerManager;
   warmPrepareCache?: WarmTurnPrepareCache;
   pluginTaskDescribeCache?: PluginTaskDescribeCache;
+  standbyLeaseRegistry?: PrewarmStandbyLeaseRegistry;
   envWakeTimeoutMs?: number;
   resumePluginEnvironmentLease?: typeof resumePluginEnvironmentLease;
   probePluginEnvironmentDriver?: typeof probePluginEnvironmentDriver;
   describePluginEnvironmentTaskForPrewarm?: typeof describePluginEnvironmentTaskForPrewarm;
+  acquireStandbyPluginEnvironmentLease?: typeof acquireStandbyPluginEnvironmentLease;
   materializeSkillAsset?: typeof materializeSkillAsset;
 }
 
@@ -721,40 +740,16 @@ export async function runAgentPrewarmWork(
         const aiBinding = requestedAiBinding?.mode === "router" ? undefined : requestedAiBinding;
         const now = new Date();
         const syntheticRun = {
-          id: randomUUID(),
-          companyId: agent.companyId,
-          agentId: agent.id,
-          invocationSource: "on_demand",
-          triggerDetail: "prewarm",
-          status: "running",
-          startedAt: now,
-          finishedAt: null,
-          error: null,
-          wakeupRequestId: null,
-          exitCode: null,
-          signal: null,
-          usageJson: null,
-          resultJson: null,
-          sessionIdBefore: null,
-          sessionIdAfter: null,
-          logStore: null,
-          logRef: null,
-          logBytes: null,
-          logSha256: null,
-          logCompressed: false,
-          stdoutExcerpt: null,
-          stderrExcerpt: null,
-          errorCode: null,
-          externalRunId: null,
-          processPid: null,
-          processStartedAt: null,
-          retryOfRunId: null,
-          processLossRetryCount: 0,
-          runnerInstanceId: null,
-          environmentLeaseId: null,
-          contextSnapshot: { prewarmSource: input.source },
-          createdAt: now,
-          updatedAt: now,
+          id: randomUUID(), companyId: agent.companyId, agentId: agent.id,
+          invocationSource: "on_demand", triggerDetail: "prewarm", status: "running",
+          startedAt: now, finishedAt: null, error: null, wakeupRequestId: null,
+          exitCode: null, signal: null, usageJson: null, resultJson: null,
+          sessionIdBefore: null, sessionIdAfter: null, logStore: null, logRef: null,
+          logBytes: null, logSha256: null, logCompressed: false, stdoutExcerpt: null,
+          stderrExcerpt: null, errorCode: null, externalRunId: null, processPid: null,
+          processStartedAt: null, retryOfRunId: null, processLossRetryCount: 0,
+          runnerInstanceId: null, environmentLeaseId: null,
+          contextSnapshot: { prewarmSource: input.source }, createdAt: now, updatedAt: now,
         } as unknown as typeof heartbeatRuns.$inferSelect;
 
         let acquiredManagedAi: { cleanup: () => Promise<void> } | undefined;
@@ -851,6 +846,42 @@ export async function runAgentPrewarmWork(
           ) ?? null;
 
         if (input.signal.aborted) return;
+        const standbyRegistry = deps.standbyLeaseRegistry ?? defaultPrewarmStandbyLeaseRegistry;
+        const sourceAdapterConfig = parseObject(agent.adapterConfig);
+        const preconfiguredHome =
+          agent.adapterType === "paperclip_runner" && sourceAdapterConfig.homeMode === "preconfigured";
+        const hasManagedAiBinding =
+          !preconfiguredHome && Boolean(agent.runtimeConfig?.aiConnection);
+        const resolvedEnvForStandby = resolveRunnerEnvironmentForRun(
+          selectedEnvironmentForConfig,
+          agent.adapterType,
+          sourceAdapterConfig,
+          undefined,
+          hasManagedAiBinding ? "prewarm-managed" : undefined,
+          { reusableLeaseSupported: true },
+        );
+        const standbyEnvConfig = resolvedEnvForStandby.config as unknown as PluginEnvironmentConfig;
+        const acquireStandby = async () => {
+          if (input.signal.aborted || agent.adapterType !== "paperclip_runner") return null;
+          const acquireFn = deps.acquireStandbyPluginEnvironmentLease ?? acquireStandbyPluginEnvironmentLease;
+          const result = await acquireFn({
+            db, workerManager, companyId: agent.companyId, userId: input.userId,
+            agentId: agent.id, environmentId: envId, config: standbyEnvConfig,
+            ttlMs: PREWARM_IDLE_TTL_MS, timeoutMs, signal: input.signal,
+            standbyRegistry,
+          }).catch(() => null);
+          if (!input.signal.aborted && result?.status === "acquired" && result.providerLease.providerLeaseId) {
+            const describeTask = deps.describePluginEnvironmentTaskForPrewarm ?? describePluginEnvironmentTaskForPrewarm;
+            await describeTask({
+              db, workerManager, companyId: agent.companyId, agentId: agent.id,
+              environmentId: envId, projectId: resolvedProject?.id ?? null,
+              config: standbyEnvConfig, providerLeaseId: result.providerLease.providerLeaseId,
+              leaseMetadata: parseObject(result.providerLease.metadata), timeoutMs,
+              describeCache: deps.pluginTaskDescribeCache ?? defaultPluginTaskDescribeCache,
+            }).catch(() => undefined);
+          }
+          return result;
+        };
         if (reusableLease?.providerLeaseId) {
           const useRealDriver = !deps.resumePluginEnvironmentLease;
           const resumeLease = deps.resumePluginEnvironmentLease ?? resumePluginEnvironmentLease;
@@ -911,26 +942,29 @@ export async function runAgentPrewarmWork(
             ]);
           }
         } else {
-          const useRealDriver = !deps.probePluginEnvironmentDriver;
-          const probeDriver = deps.probePluginEnvironmentDriver ?? probePluginEnvironmentDriver;
-          let resolveWorkerSettled: (() => void) | undefined;
-          const workerSettled = useRealDriver
-            ? new Promise<void>((resolve) => {
-                resolveWorkerSettled = resolve;
-              })
-            : Promise.resolve();
-          await Promise.allSettled([
-            probeDriver({
-              db,
-              workerManager,
-              companyId: agent.companyId,
-              environmentId: envId,
-              config: envConfig,
-              timeoutMs,
-              onWorkerSettled: resolveWorkerSettled,
-            }),
-            workerSettled,
-          ]);
+          const acquiredStandby = await acquireStandby().catch(() => null);
+          if (!acquiredStandby && !input.signal.aborted) {
+            const useRealDriver = !deps.probePluginEnvironmentDriver;
+            const probeDriver = deps.probePluginEnvironmentDriver ?? probePluginEnvironmentDriver;
+            let resolveWorkerSettled: (() => void) | undefined;
+            const workerSettled = useRealDriver
+              ? new Promise<void>((resolve) => {
+                  resolveWorkerSettled = resolve;
+                })
+              : Promise.resolve();
+            await Promise.allSettled([
+              probeDriver({
+                db,
+                workerManager,
+                companyId: agent.companyId,
+                environmentId: envId,
+                config: envConfig,
+                timeoutMs,
+                onWorkerSettled: resolveWorkerSettled,
+              }),
+              workerSettled,
+            ]);
+          }
         }
       })(),
     );
@@ -947,5 +981,6 @@ export function createAgentPrewarmCoordinator(
 ): AgentPrewarmCoordinator {
   return new AgentPrewarmCoordinator({
     runner: (input) => runAgentPrewarmWork(db, deps, input),
+    standbyLeaseRegistry: deps.standbyLeaseRegistry,
   });
 }

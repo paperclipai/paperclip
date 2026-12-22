@@ -1121,6 +1121,10 @@ export function adapterStartsNoHostProcess(type: string): boolean {
   return adapter !== null && shippedAdapters.has(adapter) && adapter.startsNoHostProcess === true;
 }
 
+export function isShippedServerAdapter(adapter: ServerAdapterModule): boolean {
+  return shippedAdapters.has(adapter);
+}
+
 export function adapterNeedsNoManagedSandbox(type: string): boolean {
   const adapter = findActiveServerAdapter(type);
   return adapter !== null && shippedAdapters.has(adapter) && adapter.needsNoManagedSandbox === true;

@@ -14,7 +14,7 @@ import { aiConnectionsApi } from "@/api/ai-connections";
 import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { agentsApi } from "@/api/agents";
-import { describeError } from "@/api/errors";
+import { describeError, errorCodes, errorDetail } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ConnectionChoiceList } from "@/features/connections/ConnectionChoiceList";
 import { ConnectionAccessDefaults, connectionDefaultSummarySentence } from "@/features/connections/ConnectionSetupFlow";
@@ -31,9 +31,108 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { AiConnectionCredentialStep } from "./AiConnectionCredentialStep";
-import { isHiddenManagedPluginProvider } from "./managed-harness";
+import { isHiddenFromProviderPicker } from "./managed-harness";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
+
+const BOUNDLESS_API_KEYS_URL = "https://inference.boundless.network/settings/api-keys";
+const BOUNDLESS_BILLING_URL = "https://inference.boundless.network/billing";
+
+const BOUNDLESS_BILLING_HEADINGS: Record<string, string> = {
+  boundless_key_budget_exhausted: "This Boundless key has reached its spending limit",
+  boundless_credits_exhausted: "This Boundless key has no remaining credit",
+  boundless_team_credits_empty: "This Boundless key has no available budget",
+};
+
+function BoundlessGuidanceLinks() {
+  return (
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+      <a
+        href={BOUNDLESS_API_KEYS_URL}
+        target="_blank"
+        rel="noreferrer"
+        className="font-medium text-foreground underline underline-offset-4 hover:text-foreground/80"
+      >
+        Open Boundless API keys
+      </a>
+      <a
+        href={BOUNDLESS_BILLING_URL}
+        target="_blank"
+        rel="noreferrer"
+        className="font-medium text-foreground underline underline-offset-4 hover:text-foreground/80"
+      >
+        Open Boundless Billing
+      </a>
+    </div>
+  );
+}
+
+function AiProviderSaveFeedback({
+  error,
+  provider,
+}: {
+  error: unknown;
+  provider: ProviderChoice | undefined;
+}) {
+  if (error instanceof Error && error.name === "ZodError") {
+    return (
+      <p role="alert" className="text-sm text-destructive">
+        Check the URL, API format, and authentication fields.
+      </p>
+    );
+  }
+
+  const codes = errorCodes(error);
+  const reason = errorDetail(error, "reason");
+  const isBoundless = provider === "boundless";
+  const body = describeError(error).body;
+
+  if (codes.includes("ai_connection_billing_required")) {
+    if (isBoundless) {
+      const heading =
+        (reason && BOUNDLESS_BILLING_HEADINGS[reason]) ??
+        BOUNDLESS_BILLING_HEADINGS.boundless_team_credits_empty;
+      return (
+        <div role="alert" className="rounded-lg border border-border bg-muted/40 p-3 space-y-2">
+          <p className="text-sm font-medium text-foreground">{heading}</p>
+          <p className="text-xs text-muted-foreground">{body}</p>
+          <BoundlessGuidanceLinks />
+        </div>
+      );
+    }
+
+    return (
+      <div role="alert" className="rounded-lg border border-border bg-muted/40 p-3 space-y-1.5">
+        <p className="text-sm font-medium text-foreground">This API key has no available credit</p>
+        <p className="text-xs text-muted-foreground">{body}</p>
+      </div>
+    );
+  }
+
+  if (isBoundless && codes.includes("ai_connection_api_key_rejected")) {
+    return (
+      <div className="space-y-2">
+        <p role="alert" className="text-sm text-destructive">
+          {body}
+        </p>
+        <div className="rounded-lg border border-border bg-muted/40 p-3 space-y-2">
+          <p className="text-xs font-medium text-foreground">Using a Boundless Team key?</p>
+          <p className="text-xs text-muted-foreground">
+            Team keys are blocked when Team credits are $0 and won’t draw from a personal seat plan.
+            Check your key and region (US vs. EU), add Team credits in Billing, or create a Member key to use your seat plan.
+          </p>
+          <BoundlessGuidanceLinks />
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <p role="alert" className="text-sm text-destructive">
+      {body}
+    </p>
+  );
+}
 
 const providers = [
   {
@@ -90,6 +189,7 @@ type ProviderChoice = (typeof providers)[number]["id"] | "github";
 export function AiProviderSetup({
   companyId,
   agentId,
+  initialAgentIds,
   environmentId,
   initialProvider,
   initialProtocol,
@@ -107,6 +207,7 @@ export function AiProviderSetup({
 }: {
   companyId: string;
   agentId?: string;
+  initialAgentIds?: string[];
   environmentId?: string;
   initialProvider?: ProviderChoice;
   initialProtocol?: AiProviderRouting["protocol"];
@@ -145,7 +246,9 @@ export function AiProviderSetup({
   );
   const [ownershipChoice, setOwnership] = useState<"personal" | "shared">();
   const [allAgentsChoice, setAllAgents] = useState<boolean>();
-  const [agentIds, setAgentIds] = useState(new Set(agentId ? [agentId] : []));
+  const [agentIds, setAgentIds] = useState(
+    new Set(initialAgentIds?.length ? initialAgentIds : agentId ? [agentId] : []),
+  );
   const [protocol, setProtocol] = useState<AiProviderRouting["protocol"]>(
     reconnect?.routing?.protocol ?? initialProtocol ?? "responses",
   );
@@ -164,8 +267,9 @@ export function AiProviderSetup({
   const accounts = useQuery(aiConnectionsQueryOptions(companyId, { agentId }));
   const accountsView = useQueryView(accounts);
   const canManageConnections = accounts.data?.canManageConnections ?? false;
+  const hasPreselectedAgents = Boolean(agentId || initialAgentIds?.length);
   const ownership = reconnect?.ownership ?? ownershipChoice ?? (!agentId && canManageConnections ? "shared" : "personal");
-  const allAgents = allAgentsChoice ?? (!agentId && canManageConnections);
+  const allAgents = allAgentsChoice ?? (!hasPreselectedAgents && canManageConnections);
   const agents = useQuery({
     queryKey: ["agents", companyId, "provider-access"],
     queryFn: () => agentsApi.list(companyId),
@@ -293,7 +397,7 @@ export function AiProviderSetup({
     const pluginOptions = advancedFilter === true
       ? []
       : pluginProviders
-          .filter((p) => p.available && !isHiddenManagedPluginProvider(p))
+          .filter((p) => p.available && !isHiddenFromProviderPicker(p))
           .map((p) => ({
             id: `plugin:${p.pluginKey}`,
             name: p.name,
@@ -616,11 +720,7 @@ export function AiProviderSetup({
             environment after connecting.
           </p>
           {save.error && (
-            <p role="alert" className="text-sm text-destructive">
-              {save.error instanceof Error && save.error.name === "ZodError"
-                ? "Check the URL, API format, and authentication fields."
-                : describeError(save.error).body}
-            </p>
+            <AiProviderSaveFeedback error={save.error} provider={provider} />
           )}
           {accessDefaults}
           <div className={cn("flex items-center gap-3", providerGrid ? "justify-end" : "justify-between")}>

@@ -57,10 +57,15 @@ export async function stageManagedAntigravityCredential(input: {
     additionalCleanupPaths: [cliToken, legacyToken, cliLog],
   });
   try {
-    await settleAllOrThrow([cliToken, legacyToken, cliLog, refresh, `${refresh}.tmp`].map(filename => rm(filename, { force: true })));
-    if (canonical) {
-      await writeFile(cliToken, antigravityCliStoredTokenFromCanonical(canonical), { flag: "wx", mode: 0o600 });
-    }
+    // cliToken, legacyToken, and cliLog were already scrubbed durably above;
+    // overlap clearing stale refresh handoffs with writing the new CLI token.
+    await settleAllOrThrow([
+      rm(refresh, { force: true }),
+      rm(`${refresh}.tmp`, { force: true }),
+      ...(canonical
+        ? [writeFile(cliToken, antigravityCliStoredTokenFromCanonical(canonical), { flag: "wx", mode: 0o600 })]
+        : []),
+    ]);
   } catch (error) {
     await rm(cliToken, { force: true });
     await lease.close();

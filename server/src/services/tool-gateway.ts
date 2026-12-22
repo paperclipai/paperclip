@@ -12,6 +12,12 @@ import {
   sharedAwsMcpCredentialMinter,
   type AwsMcpClients,
 } from "./connectors/aws/mcp-credentials.js";
+import {
+  GitHubAppCredentialError,
+  isGitHubAppConnection,
+  resolveGitHubAppAuthorization,
+  sharedGitHubAppCredentialMinter,
+} from "./connectors/github/app-credentials.js";
 import { workloadIdentityService } from "./workload-identity.js";
 import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { isNewHumanIntentAfterToolRejection } from "./tool-action-replay-intent.js";
@@ -584,6 +590,21 @@ export class ToolGatewayHttpError extends Error {
     public readonly details: Record<string, unknown> = {},
   ) {
     super(message);
+  }
+}
+
+// Keep the authenticated identity and failure stage out of public error details.
+class RunToolUnavailable extends ToolGatewayHttpError {
+  readonly #audit: { referencedCatalogEntryId: string; denialCause: string };
+
+  constructor(referencedCatalogEntryId: string, denialCause:
+    "candidate_unavailable" | "policy_denied_after_change" | "name_mismatch" | "binding_mismatch") {
+    super(403, "Action unavailable for this run. Use paperclip_search_assigned_tools to find permitted actions. Only retry with the exact name and ref from the same fresh result.", "run_tool_unavailable");
+    this.#audit = { referencedCatalogEntryId, denialCause };
+  }
+
+  auditDetails() {
+    return this.#audit;
   }
 }
 
@@ -3018,6 +3039,7 @@ export function createToolGatewayService(
     actorId?: string;
     action: string;
     details: Record<string, unknown>;
+    accessAuditOnly?: Record<string, unknown>;
   }) {
     const dedicatedAuditAction =
       input.action === "tool_gateway.discovery"
@@ -3114,6 +3136,7 @@ export function createToolGatewayService(
           gatewayName: input.session?.gatewayName ?? null,
           gatewayTokenId: input.session?.gatewayTokenId ?? null,
           ...input.details,
+          ...input.accessAuditOnly,
         },
       });
     } catch (error) {
@@ -5061,18 +5084,18 @@ export function createToolGatewayService(
     const reference = readRunToolReference(referenceCodec(session), target.ref);
     if (!reference) throw new ToolGatewayHttpError(400, "Search again for this action", "run_tool_reference_invalid");
     const [tool] = await resolveRunCandidates(session, target, [reference.catalogEntryId], call ? "invocation" : "discovery", signal, verified);
-    if (!tool) throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
+    if (!tool) throw new RunToolUnavailable(reference.catalogEntryId, "candidate_unavailable");
     if (operationDigest(tool) !== reference.digest) {
       if (call) {
         const parameters = await governedToolArguments(session, tool, call.parameters ?? {});
         const decision = await policyService.decide(policyInputForTool({ session, tool, parameters, consumeRateLimit: false }));
         if (!decision.allowed && decision.decision !== "require_approval") {
-          throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
+          throw new RunToolUnavailable(reference.catalogEntryId, "policy_denied_after_change");
         }
       }
       throw new ToolGatewayHttpError(409, "Action changed. Search again before calling it.", "tool_definition_changed");
     }
-    return { tool, digest: reference.digest };
+    return { tool, digest: reference.digest, referencedCatalogEntryId: reference.catalogEntryId };
   }
 
   async function buildToolsForContext(
@@ -6390,6 +6413,9 @@ export function createToolGatewayService(
     if (isAwsMcpConnection(connection)) {
       return resolveAwsMcpHeaders(session, connection, grant, resolveOptions);
     }
+    if (isGitHubAppConnection(connection)) {
+      return resolveGitHubAppHeaders(session, connection, grant, resolveOptions);
+    }
     const oauth = asRecord(asRecord(connection.config)?.oauth);
     if (
       isPaperclipCloudConnectorStrategy(oauth?.strategy) &&
@@ -6505,6 +6531,50 @@ export function createToolGatewayService(
   }
 
   /** AWS's Authorization header is minted per connection at call time and never stored. */
+  async function resolveGitHubAppHeaders(
+    session: ToolGatewaySession,
+    connection: typeof toolConnections.$inferSelect,
+    grant: typeof connectionGrants.$inferSelect,
+    resolveOptions: { forceRefresh?: boolean },
+  ): Promise<Record<string, string>> {
+    try {
+      const authorized = await resolveGitHubAppAuthorization({
+        minter: sharedGitHubAppCredentialMinter,
+        connection: {
+          id: connection.id,
+          companyId: connection.companyId,
+          transport: connection.transport,
+          config: (connection.config ?? {}) as Record<string, unknown>,
+          credentialSecretRefs: connection.credentialSecretRefs,
+        },
+        grant: {
+          id: grant.id,
+          credentialSecretRefs: grant.credentialSecretRefs,
+        },
+        forceRefresh: resolveOptions.forceRefresh,
+        readRef: (ref) => resolveGrantSecretValue(session, connection, grant, ref),
+      });
+      return authorized.headers;
+    } catch (error) {
+      if (error instanceof ToolGatewayHttpError) {
+        await markRemoteConnectionHealth(connection, "missing_secret", "A configured credential secret could not be resolved.");
+        throw error;
+      }
+      const known = error instanceof GitHubAppCredentialError
+        ? error
+        : new GitHubAppCredentialError("github_app_unavailable", 503, "GitHub App credentials could not be prepared. Try again.");
+      await markRemoteConnectionHealth(
+        connection,
+        known.code === "github_app_unavailable" ? "degraded" : "error",
+        known.message,
+      );
+      throw new ToolGatewayHttpError(known.status, known.message, known.code, {
+        connectionId: connection.id,
+        grantId: grant.id,
+      });
+    }
+  }
+
   async function resolveAwsMcpHeaders(
     session: ToolGatewaySession,
     connection: typeof toolConnections.$inferSelect,
@@ -10065,8 +10135,8 @@ export function createToolGatewayService(
             refreshedResponse.headers.get("x-request-id") ??
             refreshedResponse.headers.get("traceparent"),
         };
-        // AWS credentials are minted, not OAuth tokens: say what actually happened.
-        const minted = isAwsMcpConnection(connection);
+        // Minted credentials are not OAuth tokens: say what actually happened.
+        const minted = isAwsMcpConnection(connection) || isGitHubAppConnection(connection);
         throw new ToolGatewayHttpError(
           409,
           minted
@@ -10196,7 +10266,7 @@ export function createToolGatewayService(
         try {
           requestHeaders = await openSession();
         } catch (error) {
-          if (!(error instanceof McpHttpInitializationError && error.status === 401 && isAwsMcpConnection(connection))) throw error;
+          if (!(error instanceof McpHttpInitializationError && error.status === 401 && (isAwsMcpConnection(connection) || isGitHubAppConnection(connection)))) throw error;
           // AWS refused the cached token while opening the session. No tool ran,
           // so mint a fresh token and open the session once more.
           await remintAwsCredentials();
@@ -10470,7 +10540,7 @@ export function createToolGatewayService(
         headerSummary = builtHeaders.summary;
         await requireExplicitRetryAfterOAuthRefresh(response);
       }
-      if (response.status === 401 && isAwsMcpConnection(connection)) {
+      if (response.status === 401 && (isAwsMcpConnection(connection) || isGitHubAppConnection(connection))) {
         // The cached AWS token was refused: mint a fresh one, never replay the call.
         await remintAwsCredentials();
         await requireExplicitRetryAfterOAuthRefresh(response);
@@ -15504,7 +15574,7 @@ export function createToolGatewayService(
       let runDigest: string | undefined;
       if (input.runTarget) {
         try {
-          const { tool: verifiedTool, digest } = await verifyRunTool(session, input.runTarget, input.signal, input);
+          const { tool: verifiedTool, digest, referencedCatalogEntryId } = await verifyRunTool(session, input.runTarget, input.signal, input);
           runDigest = digest;
           const required = verifiedTool.requiredInstructions;
           if (required && !deliveredConnectionInstructions(input.runTarget.deliveredInstructions ?? "", required)) {
@@ -15512,17 +15582,18 @@ export function createToolGatewayService(
               "connection_instructions_changed", { digest: hashToolValue(required) });
           }
           if (input.tool !== undefined && verifiedTool.name !== input.tool) {
-            throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
+            throw new RunToolUnavailable(referencedCatalogEntryId, "name_mismatch");
           }
           tool = await findToolForSession(session, verifiedTool.name, verifiedTool);
           input.runTarget.onResolved?.(tool);
           if (tool.connectionId !== verifiedTool.connectionId || tool.catalogEntryId !== verifiedTool.catalogEntryId) {
-            throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
+            throw new RunToolUnavailable(referencedCatalogEntryId, "binding_mismatch");
           }
         } catch (error) {
           if (error instanceof ToolGatewayHttpError) await writeAudit({
             session, companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId,
             action: "tool_gateway.call_denied", details: { decision: "deny", reasonCode: error.reasonCode },
+            accessAuditOnly: error instanceof RunToolUnavailable ? error.auditDetails() : undefined,
           });
           throw error;
         }

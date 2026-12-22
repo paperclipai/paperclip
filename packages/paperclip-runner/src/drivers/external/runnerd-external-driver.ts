@@ -235,7 +235,7 @@ class RunnerdExternalSession implements HarnessSession {
     // Rehydrate the projection from the authenticated transport journal. Broker
     // persistence happens before ACK, so these events have durable projections.
     this.#events = core.store.state.committedEvents.map(e => e.envelope.payload as unknown as PrpEvent);
-    const registration = o.controlPlaneRegistration ? await o.controlPlaneRegistration(core, o.identity) : null;
+    const registration = o.controlPlaneRegistration ? await o.controlPlaneRegistration(core, o.identity, signal) : null;
     this.#release = registration?.release ?? null;
     if (!registration) await core.start();
     signal?.throwIfAborted();
@@ -251,6 +251,7 @@ class RunnerdExternalSession implements HarnessSession {
         // A managed controller rollout can outlast a minute. Task authority
         // remains gated by the current controller lease throughout the gap.
         maxRuntimeMs: 0, reconnectGraceMs: o.runnerReconnectGraceMs ?? (o.runnerProcessLauncher ? 300_000 : 60_000),
+        lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
         // No agent, OAuth, ChatGPT or provider API credentials are inherited.
         environment: { PATH: process.env.PATH },
       });

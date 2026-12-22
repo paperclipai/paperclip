@@ -138,21 +138,25 @@ function DropdownMenuRadioGroup({
 function DropdownMenuRadioItem({
   className,
   children,
+  trailingCheck = false,
   ...props
-}: React.ComponentProps<typeof DropdownMenuPrimitive.RadioItem>) {
+}: React.ComponentProps<typeof DropdownMenuPrimitive.RadioItem> & {
+  trailingCheck?: boolean
+}) {
   const appearance = useFlyoutAppearance()
   return (
     <DropdownMenuPrimitive.RadioItem
       data-slot="dropdown-menu-radio-item"
       className={cn(
         `${uiStyle("focus:bg-accent focus:text-accent-foreground", "focus:bg-selected focus:text-foreground")} relative flex cursor-default items-center gap-2 rounded-sm py-1.5 pr-2 pl-8 text-sm outline-hidden select-none data-[disabled]:pointer-events-none data-[disabled]:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4`,
+        trailingCheck && "pl-2 pr-8",
         className
       )}
       {...props}
     >
-      <span className="pointer-events-none absolute left-2 flex size-3.5 items-center justify-center">
+      <span className={cn("pointer-events-none absolute flex size-3.5 items-center justify-center", trailingCheck ? "right-2.5" : "left-2")}>
         <DropdownMenuPrimitive.ItemIndicator>
-          {appearance === "refreshed" ? <CheckIcon className="size-4" /> : <CircleIcon className="size-2 fill-current" />}
+          {trailingCheck || appearance === "refreshed" ? <CheckIcon className="size-4" /> : <CircleIcon className="size-2 fill-current" />}
         </DropdownMenuPrimitive.ItemIndicator>
       </span>
       {children}

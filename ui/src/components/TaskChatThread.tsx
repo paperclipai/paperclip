@@ -4054,6 +4054,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       {!conversationMode ? queuedMessages : null}
                       <div className="relative z-10">
                         <TaskChatComposer
+                          currentIssueId={issueId}
                           onAdd={handleThreadAdd}
                           confirmedSubmissionIds={new Set(comments.filter((comment) =>
                             comment.authorUserId === currentUserId && comment.clientRequestId &&
