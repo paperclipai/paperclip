@@ -1145,6 +1145,20 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       });
     });
 
+    it("persists the closed predecessor status behind an unconfirmed exact-resume checkpoint", async () => {
+      const f = await fixture({ runtimeMode: "native" });
+      const err = Object.assign(
+        new Error("Plugin Runner retained session is not authorized (reason: checkpoint_status_unconfirmed)"),
+        { pluginTaskCheckpointStatus: { executionStopped: false, phase: "running", detail: "private worker text" } },
+      );
+      await f.completion.failRun(f.failure(err));
+      const failed = await read(f.run.id);
+      expect(failed).toMatchObject({ status: "failed", errorCode: "native_session_interrupted" });
+      expect((failed.resultJson as Record<string, unknown>).pluginTaskCheckpointStatus)
+        .toEqual({ executionStopped: false, phase: "running" });
+      expect(JSON.stringify(failed.resultJson)).not.toContain("private worker text");
+    });
+
     it("persists safe closed-enum pluginTaskError metadata on setup failures without leaking worker text", async () => {
       const f = await fixture();
       f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null });

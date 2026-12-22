@@ -43,6 +43,7 @@ import { runnerLaunchPreparationDigest, runnerLaunchRunDigest } from "../vendor/
 import { assertPluginTaskOwnershipDispatch, PluginTaskOwnershipPendingError, readyPortableTaskSource, reconcilePluginTaskAdmission, withoutPortableTaskHandoff } from "./plugin-task-ownership.js";
 import { withoutReusableLeaseHandoff } from "./environment-lease-handoff.js";
 import { openPluginStartupWindow } from "./run-startup-stage.js";
+import { readPluginTaskCheckpointStatus, type PluginTaskCheckpointStatusMetadata } from "./plugin-checkpoint-status-diagnostics.js";
 
 import {
   classifyPluginTaskRpcError,
@@ -70,10 +71,7 @@ export {
 
 export type PluginTaskDescription = Extract<PluginEnvironmentTaskResult, { kind: "description" }>;
 
-export interface PluginTaskCheckpointStatusMetadata {
-  executionStopped: boolean;
-  sessionStateAvailable?: boolean;
-}
+export type { PluginTaskCheckpointStatusMetadata } from "./plugin-checkpoint-status-diagnostics.js";
 
 export type PluginTaskCleanupStage = "status" | "stop" | "drain_startup" | "complete";
 
@@ -95,12 +93,9 @@ export interface PluginTaskCleanupDiagnostic {
 const unconfirmedPluginCheckpointStatuses = new WeakMap<Error, PluginTaskCheckpointStatusMetadata>();
 
 export function createUnconfirmedPluginCheckpointError(status: PluginTaskCheckpointStatusMetadata): Error {
-  const metadata: PluginTaskCheckpointStatusMetadata = {
-    executionStopped: status.executionStopped === true,
-    ...(typeof status.sessionStateAvailable === "boolean"
-      ? { sessionStateAvailable: status.sessionStateAvailable }
-      : {}),
-  };
+  const metadata: PluginTaskCheckpointStatusMetadata = readPluginTaskCheckpointStatus({
+    ...status, executionStopped: status.executionStopped === true,
+  }) ?? { executionStopped: false };
   const error = Object.assign(pluginTaskResumeRefused("checkpoint_status_unconfirmed"), {
     pluginTaskCheckpointStatus: metadata,
   });
@@ -330,6 +325,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
           ...(status.kind === "status" && typeof status.sessionStateAvailable === "boolean"
             ? { sessionStateAvailable: status.sessionStateAvailable }
             : {}),
+          ...(status.kind === "status" ? { phase: status.phase } : {}),
         });
       }
       if (resumeFrom !== await resolvePluginTaskResume(db, { companyId: input.companyId, leaseId: lease.id,

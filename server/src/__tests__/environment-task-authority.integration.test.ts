@@ -327,13 +327,13 @@ databaseSuite("environment task lease authority", () => {
     const unconfirmed = await inspect().catch(caught => caught);
     expect(unconfirmed).toBeInstanceOf(Error);
     expect(unconfirmed.message).toContain(refused("checkpoint_status_unconfirmed"));
-    expect(unconfirmed.pluginTaskCheckpointStatus).toEqual({ executionStopped: true, sessionStateAvailable: false });
+    expect(unconfirmed.pluginTaskCheckpointStatus).toEqual({ executionStopped: true, sessionStateAvailable: false, phase: "completed" });
     expect(isConfirmedStoppedUnavailablePluginCheckpoint(unconfirmed)).toBe(true);
     sessionStateAvailable = undefined;
     const unknownAvailability = await inspect().catch(caught => caught);
     expect(unknownAvailability).toBeInstanceOf(Error);
     expect(unknownAvailability.message).toContain(refused("checkpoint_status_unconfirmed"));
-    expect(unknownAvailability.pluginTaskCheckpointStatus).toEqual({ executionStopped: true });
+    expect(unknownAvailability.pluginTaskCheckpointStatus).toEqual({ executionStopped: true, phase: "completed" });
     expect(isConfirmedStoppedUnavailablePluginCheckpoint(unknownAvailability)).toBe(false);
     sessionStateAvailable = false;
     await expect(authorize()).rejects.toThrow(refused("predecessor_candidate_missing"));
