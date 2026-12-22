@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { agents, companies, companyMemberships, heartbeatRuns, issueComments, issues, createDb, applyPendingMigrations, closeRegisteredClients, type Db } from "@paperclipai/db";
+import { activityLog, agents, companies, companyMemberships, heartbeatRuns, issueComments, issues, createDb, applyPendingMigrations, closeRegisteredClients, type Db } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
@@ -608,6 +608,20 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(commentsAfterPause[0]!.body).toContain(pausedAgent.lifecycleError!);
     expect(commentsAfterPause[0]!.body).not.toContain("sk-secret-provider-token-123");
 
+    // Records issue.comment_added activity for live UI refresh and auditability.
+    const noticeActivities = await db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, companyId),
+      eq(activityLog.entityId, waitingIssue!.id),
+      eq(activityLog.action, "issue.comment_added"),
+    ));
+    expect(noticeActivities).toHaveLength(1);
+    expect(noticeActivities[0]).toMatchObject({
+      actorType: "system",
+      entityType: "issue",
+      entityId: waitingIssue!.id,
+      details: expect.objectContaining({ commentId: commentsAfterPause[0]!.id, agentId: hired.id }),
+    });
+
     // Queued run and waiting issue stay queued/open so Retry Now can resume them.
     const [runAfterPause] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queuedRun!.id));
     expect(runAfterPause?.status).toBe("queued");
@@ -619,6 +633,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await db.select().from(issueComments).where(eq(issueComments.issueId, otherIssue!.id))).toHaveLength(0);
 
     // 3. Repeated sweeps and direct replays at the same lifecycleVersion + error do NOT duplicate.
+    expect(pausedAgent.lifecycleOperation).not.toHaveProperty("verificationPauseNoticePending");
+    expect(pausedAgent.lifecycleOperation).not.toHaveProperty("retryAt");
     await work.sweep();
     await baseDriver.onVerificationPaused?.(pausedAgent);
     expect(await db.select().from(issueComments).where(eq(issueComments.issueId, waitingIssue!.id))).toHaveLength(1);
@@ -630,5 +646,75 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const commentsAfterNewError = await db.select().from(issueComments).where(eq(issueComments.issueId, waitingIssue!.id));
     expect(commentsAfterNewError).toHaveLength(2);
     expect(commentsAfterNewError[1]!.body).toContain("selected model is unavailable");
+
+    // 5. If the agent is repaired before a stale onVerificationPaused call runs, no stale warning is posted.
+    const staleSnapshot = await current(hired.id);
+    await createAgentLifecycle(db).retry(hired.id);
+    await baseDriver.onVerificationPaused?.(staleSnapshot);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, waitingIssue!.id))).toHaveLength(2);
+  });
+
+  it("retries failed paused-verification notice delivery without rerunning verification", async () => {
+    const baseDriver = createLifecycleDriver(db, {} as never);
+    let failNoticeOnce = true;
+    const runHost = vi.fn(async (agent: LifecycleAgent) => {
+      if (agent.lifecycleState === "verifying") {
+        throw Object.assign(new Error("auth failed"), { code: "harness_auth_failed" });
+      }
+      return "complete" as const;
+    });
+    const driver = {
+      requiredPluginIds: async () => [],
+      runPlugin: async () => "complete" as const,
+      runHost,
+      onVerificationPaused: vi.fn(async (agent: LifecycleAgent) => {
+        if (failNoticeOnce) {
+          failNoticeOnce = false;
+          throw new Error("transient comment write error");
+        }
+        await baseDriver.onVerificationPaused?.(agent);
+      }),
+    };
+    const work = configureAgentLifecycle(db, driver); workers.push(work);
+    const hired = await createAgentLifecycle(db).requestHire(companyId, {
+      name: "Retry Notice Agent",
+      adapterType: "process",
+    });
+    const [waitingIssue] = await db.insert(issues).values({
+      companyId,
+      title: "Waiting on Retry Notice Agent",
+      status: "todo",
+      assigneeAgentId: hired.id,
+    }).returning();
+    await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: hired.id,
+      scopeKind: "issue",
+      issueId: waitingIssue!.id,
+      status: "queued",
+    });
+
+    await work.process(hired.id);
+    const afterFailedNotice = await current(hired.id);
+    expect(afterFailedNotice.lifecycleOperation).toMatchObject({
+      retryRequired: true,
+      verificationPauseNoticePending: true,
+    });
+    expect(afterFailedNotice.lifecycleOperation?.retryAt).toBeTruthy();
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, waitingIssue!.id))).toHaveLength(0);
+
+    // Expire backoff and sweep: retries only the notice without rerunning runHost.
+    const hostCallsBeforeRetry = runHost.mock.calls.length;
+    await db.update(agents).set({
+      lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt'`,
+    }).where(eq(agents.id, hired.id));
+    await work.sweep();
+
+    expect(runHost).toHaveBeenCalledTimes(hostCallsBeforeRetry);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, waitingIssue!.id))).toHaveLength(1);
+    const settled = await current(hired.id);
+    expect(settled.lifecycleOperation).toMatchObject({ retryRequired: true });
+    expect(settled.lifecycleOperation).not.toHaveProperty("verificationPauseNoticePending");
+    expect(settled.lifecycleOperation).not.toHaveProperty("retryAt");
   });
 });

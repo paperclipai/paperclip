@@ -1,14 +1,18 @@
 import { createHash } from "node:crypto";
-import { and, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import { pendingFailedNativeRetryCancellationCondition } from "./native-runtime/native-cancellation-request.js";
 import { CANCELLABLE_HEARTBEAT_RUN_STATUSES } from "./heartbeat/recovery.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { agents, companies, environments, heartbeatRuns, issueComments, issues, plugins, pluginCompanySettings, type Db } from "@paperclipai/db";
 import type { IssueCommentPresentation } from "@paperclipai/shared";
+import { inUuidArray } from "../database-id-filter.js";
+import { redactCurrentUserText } from "../log-redaction.js";
+import { logActivitiesBatch, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { pluginHasAgentEnvironments, pluginServesAgentEnvironment } from "./plugin-environment-driver.js";
 import { heartbeatService } from "./heartbeat.js";
-import { issueService } from "./issues.js";
 import { listInvalidOrgChainDescendantIds } from "./agent-invokability.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import type { LifecycleAgent, LifecycleDriver } from "../modules/agent-lifecycle/index.js";
@@ -18,6 +22,7 @@ import { RUNNER_PROBE_INTERRUPTED_CODE } from "./native-runtime/setup-probe-fail
 import { logger } from "../middleware/logger.js";
 import { agentInstanceSecretService } from "./agent-instance-secrets.js";
 import { AGENT_LIFECYCLE_STOP_REASON, COMPANY_ARCHIVED_STOP_REASON } from "./governance-pause-stop.js";
+import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 
 const INTERRUPTED_TESTS_BEFORE_NOTICE = 3;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -49,14 +54,8 @@ function truncateNoticeTitle(title: string): string {
 }
 
 async function notifyQueuedIssuesOfPausedVerification(db: Db, agent: LifecycleAgent): Promise<void> {
-  const [agentRow] = await db
-    .select({ name: agents.name })
-    .from(agents)
-    .where(and(eq(agents.id, agent.id), eq(agents.companyId, agent.companyId)))
-    .limit(1);
-  if (!agentRow) return;
-
-  const queuedRuns = await db
+  // Fast path: skip locking when no queued runs are waiting on this agent.
+  const initialQueuedRuns = await db
     .select({
       issueId: heartbeatRuns.issueId,
       nativeIssueId: heartbeatRuns.nativeIssueId,
@@ -69,101 +68,161 @@ async function notifyQueuedIssuesOfPausedVerification(db: Db, agent: LifecycleAg
       eq(heartbeatRuns.status, "queued"),
       isNull(heartbeatRuns.startedAt),
     ));
+  if (!initialQueuedRuns.some(run => extractQueuedRunIssueId(run) !== null)) return;
 
-  const candidateIssueIds = [...new Set(
-    queuedRuns
-      .map(extractQueuedRunIssueId)
-      .filter((issueId): issueId is string => issueId !== null),
-  )];
-  if (candidateIssueIds.length === 0) return;
+  const instanceSettings = instanceSettingsService(db);
+  const publications: ActivityPublication[] = [];
 
-  const waitingIssues = await db
-    .select({ id: issues.id })
-    .from(issues)
-    .where(and(
-      eq(issues.companyId, agent.companyId),
-      inArray(issues.id, candidateIssueIds),
-      isNull(issues.hiddenAt),
-      notInArray(issues.status, ["done", "cancelled"]),
-    ));
-  const waitingIssueIds = waitingIssues.map(row => row.id);
-  if (waitingIssueIds.length === 0) return;
-
-  const reason = agent.lifecycleError?.trim() || DEFAULT_VERIFICATION_PAUSED_REASON;
-  const errorHash = createHash("sha256").update(reason).digest("hex").slice(0, 16);
-  const dedupeKey = `agent-lifecycle-verification-paused:${agent.id}:v${agent.lifecycleVersion}:${errorHash}`;
-
-  const existingNotices = await db
-    .select({ issueId: issueComments.issueId })
-    .from(issueComments)
-    .where(and(
-      eq(issueComments.companyId, agent.companyId),
-      inArray(issueComments.issueId, waitingIssueIds),
-      eq(issueComments.authorType, "system"),
-      isNull(issueComments.deletedAt),
-      eq(issueComments.clientRequestId, dedupeKey),
-    ));
-  const alreadyNotified = new Set(existingNotices.map(row => row.issueId));
-  const targetIssueIds = waitingIssueIds.filter(issueId => !alreadyNotified.has(issueId));
-  if (targetIssueIds.length === 0) return;
-
-  const agentName = agentRow.name.trim() || "This agent";
-  const body = `**${agentName}** could not finish setup, so this task is waiting until its configuration is updated and verification is retried.\n\n${reason}`;
-  const presentation: IssueCommentPresentation = {
-    kind: "system_notice",
-    tone: "warning",
-    title: truncateNoticeTitle(`${agentName} setup needs attention`),
-    density: "compact",
-    detailsDefaultOpen: false,
-  };
-  const issuesSvc = issueService(db);
-
-  for (const issueId of targetIssueIds) {
-    try {
-      await db.transaction(async (tx) => {
-        const [lockedIssue] = await tx
-          .select({ id: issues.id })
-          .from(issues)
-          .where(and(
-            eq(issues.id, issueId),
-            eq(issues.companyId, agent.companyId),
-            isNull(issues.hiddenAt),
-            notInArray(issues.status, ["done", "cancelled"]),
-          ))
-          .for("update");
-        if (!lockedIssue) return;
-
-        const [existing] = await tx
-          .select({ id: issueComments.id })
-          .from(issueComments)
-          .where(and(
-            eq(issueComments.companyId, agent.companyId),
-            eq(issueComments.issueId, issueId),
-            eq(issueComments.authorType, "system"),
-            isNull(issueComments.deletedAt),
-            eq(issueComments.clientRequestId, dedupeKey),
-          ))
-          .limit(1);
-        if (existing) return;
-
-        await issuesSvc.addComment(
-          issueId,
-          body,
-          {},
-          {
-            authorType: "system",
-            presentation,
-            clientRequestId: dedupeKey,
-          },
-          tx,
-        );
-      });
-    } catch (err) {
-      logger.warn(
-        { err, companyId: agent.companyId, agentId: agent.id, issueId },
-        "failed to post verification-paused notice on waiting issue",
-      );
+  await db.transaction(async (tx) => {
+    // Hold key share on the agent row so a concurrent repair/retry cannot clear
+    // retryRequired between our check and the batched comment insert.
+    const [currentAgent] = await tx
+      .select({
+        id: agents.id,
+        name: agents.name,
+        lifecycleState: agents.lifecycleState,
+        lifecycleVersion: agents.lifecycleVersion,
+        lifecycleError: agents.lifecycleError,
+        lifecycleOperation: agents.lifecycleOperation,
+      })
+      .from(agents)
+      .where(and(eq(agents.id, agent.id), eq(agents.companyId, agent.companyId)))
+      .for("key share");
+    if (
+      !currentAgent
+      || !["verifying", "resuming"].includes(currentAgent.lifecycleState)
+      || currentAgent.lifecycleVersion !== agent.lifecycleVersion
+      || currentAgent.lifecycleOperation?.retryRequired !== true
+    ) {
+      return;
     }
+
+    const activeQueuedRuns = await tx
+      .select({
+        issueId: heartbeatRuns.issueId,
+        nativeIssueId: heartbeatRuns.nativeIssueId,
+        contextSnapshot: heartbeatRuns.contextSnapshot,
+      })
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.companyId, agent.companyId),
+        eq(heartbeatRuns.agentId, agent.id),
+        eq(heartbeatRuns.status, "queued"),
+        isNull(heartbeatRuns.startedAt),
+      ));
+
+    const activeCandidateIds = [...new Set(
+      activeQueuedRuns
+        .map(extractQueuedRunIssueId)
+        .filter((issueId): issueId is string => issueId !== null),
+    )];
+    if (activeCandidateIds.length === 0) return;
+
+    // Lock waiting issues in deterministic ID order so concurrent writers cannot deadlock.
+    const lockedIssues = await tx
+      .select({
+        id: issues.id,
+        identifier: issues.identifier,
+      })
+      .from(issues)
+      .where(and(
+        eq(issues.companyId, agent.companyId),
+        inUuidArray(issues.id, activeCandidateIds),
+        isNull(issues.hiddenAt),
+        notInArray(issues.status, ["done", "cancelled"]),
+      ))
+      .orderBy(asc(issues.id))
+      .for("update");
+    if (lockedIssues.length === 0) return;
+
+    const reason = currentAgent.lifecycleError?.trim() || DEFAULT_VERIFICATION_PAUSED_REASON;
+    const errorHash = createHash("sha256").update(reason).digest("hex").slice(0, 16);
+    const dedupeKey = `agent-lifecycle-verification-paused:${agent.id}:v${currentAgent.lifecycleVersion}:${errorHash}`;
+    const lockedIssueIds = lockedIssues.map(row => row.id);
+
+    const existingNotices = await tx
+      .select({ issueId: issueComments.issueId })
+      .from(issueComments)
+      .where(and(
+        eq(issueComments.companyId, agent.companyId),
+        inUuidArray(issueComments.issueId, lockedIssueIds),
+        eq(issueComments.authorType, "system"),
+        isNull(issueComments.deletedAt),
+        eq(issueComments.clientRequestId, dedupeKey),
+      ));
+    const alreadyNotified = new Set(existingNotices.map(row => row.issueId));
+    const targetIssues = lockedIssues.filter(issue => !alreadyNotified.has(issue.id));
+    if (targetIssues.length === 0) return;
+
+    const agentName = currentAgent.name.trim() || "This agent";
+    const rawBody = `**${agentName}** could not finish setup, so this task is waiting until its configuration is updated and verification is retried.\n\n${reason}`;
+    const censorUsernameInLogs = (await instanceSettings.getGeneral({ db: tx as unknown as Db })).censorUsernameInLogs;
+    const redactedBody = redactCurrentUserText(rawBody, { enabled: censorUsernameInLogs });
+    const presentation: IssueCommentPresentation = {
+      kind: "system_notice",
+      tone: "warning",
+      title: truncateNoticeTitle(`${agentName} setup needs attention`),
+      density: "compact",
+      detailsDefaultOpen: false,
+    };
+
+    await notifyStatusCardIssueChange(tx, agent.companyId);
+    await notifyIssueRecovery(tx, { companyId: agent.companyId });
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `company:${agent.companyId}`);
+
+    const insertedComments = await tx
+      .insert(issueComments)
+      .values(targetIssues.map(issue => ({
+        companyId: agent.companyId,
+        issueId: issue.id,
+        authorAgentId: null,
+        authorUserId: null,
+        onBehalfOfUserId: null,
+        authorType: "system" as const,
+        createdByRunId: null,
+        body: redactedBody,
+        clientRequestId: dedupeKey,
+        presentation,
+        metadata: null,
+        sourceTrust: null,
+        createdAt: sql`statement_timestamp()`,
+        updatedAt: sql`statement_timestamp()`,
+      })))
+      .returning({
+        id: issueComments.id,
+        issueId: issueComments.issueId,
+      });
+
+    const targetIssueIds = targetIssues.map(issue => issue.id);
+    await tx
+      .update(issues)
+      .set({ updatedAt: sql`statement_timestamp()` })
+      .where(and(
+        eq(issues.companyId, agent.companyId),
+        inUuidArray(issues.id, targetIssueIds),
+      ));
+
+    const issueById = new Map(targetIssues.map(issue => [issue.id, issue]));
+    const activityInputs: LogActivityInput[] = insertedComments.map(comment => ({
+      companyId: agent.companyId,
+      actorType: "system",
+      actorId: "agent-lifecycle",
+      action: "issue.comment_added",
+      entityType: "issue",
+      entityId: comment.issueId,
+      issueId: comment.issueId,
+      details: {
+        commentId: comment.id,
+        identifier: issueById.get(comment.issueId)?.identifier ?? comment.issueId,
+        agentId: agent.id,
+        lifecycleVersion: currentAgent.lifecycleVersion,
+      },
+    }));
+    await logActivitiesBatch(tx as unknown as Db, activityInputs, publications);
+  });
+
+  for (const publication of publications) {
+    publishActivity(publication);
   }
 }
 
