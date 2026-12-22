@@ -1,13 +1,13 @@
+import { randomUUID } from "node:crypto";
 import { chmod, copyFile, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { builtinModules } from "node:module";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { build } from "esbuild";
 
-import { stagedBuildOutputName } from "./build-inputs.mjs";
-
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const stagingRoot = join(packageRoot, ".build-staging");
 
 export const verifiedProviderEntrypoints = Object.freeze([
   Object.freeze({
@@ -89,8 +89,10 @@ function assertSelfContainedBundle(entrypoint, result) {
 }
 
 async function replaceFile(destination, stage) {
-  await mkdir(dirname(destination), { recursive: true });
-  const staged = join(dirname(destination), stagedBuildOutputName(basename(destination)));
+  const outputDirectory = dirname(destination);
+  const stagingDirectory = destination.startsWith(packageRoot + sep) ? stagingRoot : outputDirectory;
+  await Promise.all([mkdir(outputDirectory, { recursive: true }), mkdir(stagingDirectory, { recursive: true })]);
+  const staged = join(stagingDirectory, `.${basename(destination)}.${randomUUID()}.tmp`);
   try {
     const value = await stage(staged);
     await renameIntoPlace(staged, destination);

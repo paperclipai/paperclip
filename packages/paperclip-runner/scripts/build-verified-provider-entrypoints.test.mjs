@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { watch } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -108,6 +109,19 @@ test("overlapping builds into one output tree all succeed and leave only complet
       }
     }
   }
+});
+
+test("a package build never stages files inside the dist tree the server copies", async (t) => {
+  const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const cli = join(packageRoot, "dist/cli");
+  await mkdir(cli, { recursive: true });
+  const seen = new Set();
+  const watcher = watch(cli, (_event, name) => seen.add(name));
+  t.after(() => watcher.close());
+  await bundleVerifiedProviderEntrypoints();
+  await new Promise((resolveDelay) => setTimeout(resolveDelay, 200));
+  assert.equal(seen.has("provision-pi.cjs"), true);
+  assert.deepEqual([...seen].filter((name) => name.endsWith(".tmp")), []);
 });
 
 // Package-layout regression runs in the existing verified-entrypoint test lane.

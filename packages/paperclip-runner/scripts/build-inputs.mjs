@@ -48,7 +48,7 @@
 // of them present; a helper such as dist/cli/acpx-runtime-sidecar.cjs is
 // opened by path at runtime, so a tree that lost it must not count as current.
 
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -237,27 +237,16 @@ export function computeBuildInputsDigest(repoRoot) {
 
 /**
  * Every file the build left under dist (the tree the server vendors), as
- * package-relative POSIX paths with the size lstat reports, sorted. Only files
- * a build is still staging (see stagedBuildOutputName) are skipped: the server
- * copies everything else.
+ * package-relative POSIX paths with the size lstat reports, sorted. Nothing
+ * under dist is skipped: the server copies all of it.
  */
 export function collectBuildOutputFiles(packageRoot) {
   const files = [];
   walk(packageRoot, OUTPUT_DIRECTORY_RELATIVE, { skipNames: new Set(), skippedDirectories: new Set(), skipDotDirectories: false }, files);
-  return files.filter((relative) => !isStagedBuildOutputName(path.posix.basename(relative))).sort().map((relative) => ({
+  return files.sort().map((relative) => ({
     path: relative,
     size: lstatSync(path.join(packageRoot, ...relative.split("/"))).size,
   }));
-}
-
-const STAGED_BUILD_OUTPUT_NAME = /^\..+\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
-
-export function stagedBuildOutputName(name) {
-  return `.${name}.${randomUUID()}.tmp`;
-}
-
-export function isStagedBuildOutputName(name) {
-  return STAGED_BUILD_OUTPUT_NAME.test(name);
 }
 
 /** The first recorded output that is gone or has changed size, or null when all are intact. */
