@@ -5,9 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const require = createRequire(path.join(root, "ui/package.json"));
-const storybookRequire = createRequire(require.resolve("storybook/internal/csf-tools"));
-const { parse } = storybookRequire("@babel/parser");
-const traverse = storybookRequire("@babel/traverse").default;
+const { parseSync } = require("oxc-parser");
 
 function canonicalImport(source, file) {
   if (source === "@/components/ui/button") return true;
@@ -21,29 +19,94 @@ function propValue(attributes, name, fallback) {
   // A subsequent spread may override even an explicit literal.
   if (attributes.slice(attributes.indexOf(explicit) + 1).some(attribute => attribute.type === "JSXSpreadAttribute")) return "dynamic / spread";
   const value = explicit.value?.type === "JSXExpressionContainer" ? explicit.value.expression : explicit.value;
-  return value?.type === "StringLiteral" ? value.value : "dynamic";
+  return value?.type === "Literal" && typeof value.value === "string" ? value.value : "dynamic";
+}
+
+function patternNames(pattern, names = []) {
+  if (!pattern) return names;
+  if (pattern.type === "Identifier") names.push(pattern.name);
+  else if (pattern.type === "ObjectPattern") pattern.properties.forEach(property => patternNames(property.type === "RestElement" ? property.argument : property.value, names));
+  else if (pattern.type === "ArrayPattern") pattern.elements.forEach(element => patternNames(element, names));
+  else if (pattern.type === "RestElement") patternNames(pattern.argument, names);
+  else if (pattern.type === "AssignmentPattern") patternNames(pattern.left, names);
+  else if (pattern.type === "TSParameterProperty") patternNames(pattern.parameter, names);
+  return names;
+}
+
+/** Value names a statement list declares in its own scope (enough to detect a shadowed import). */
+function declaredNames(statements) {
+  return statements.flatMap(statement => {
+    const node = statement?.type === "ExportNamedDeclaration" || statement?.type === "ExportDefaultDeclaration" ? statement.declaration : statement;
+    if (node?.type === "VariableDeclaration") return node.declarations.flatMap(declaration => patternNames(declaration.id));
+    if ((node?.type === "FunctionDeclaration" || node?.type === "ClassDeclaration") && node.id) return [node.id.name];
+    return [];
+  });
+}
+
+function scopeNames(node) {
+  switch (node.type) {
+    case "FunctionDeclaration": case "FunctionExpression": case "ArrowFunctionExpression":
+      return [...node.params.flatMap(param => patternNames(param)), ...(node.type === "FunctionExpression" && node.id ? [node.id.name] : [])];
+    case "BlockStatement": case "StaticBlock": return declaredNames(node.body);
+    case "SwitchStatement": return declaredNames(node.cases.flatMap(entry => entry.consequent));
+    case "CatchClause": return patternNames(node.param);
+    case "ForStatement": return node.init?.type === "VariableDeclaration" ? declaredNames([node.init]) : [];
+    case "ForInStatement": case "ForOfStatement": return node.left?.type === "VariableDeclaration" ? declaredNames([node.left]) : [];
+    case "ClassExpression": return node.id ? [node.id.name] : [];
+    default: return null;
+  }
+}
+
+function lineStarts(source) {
+  const starts = [0];
+  for (let index = source.indexOf("\n"); index !== -1; index = source.indexOf("\n", index + 1)) starts.push(index + 1);
+  return starts;
+}
+
+function lineAt(starts, offset) {
+  let low = 0, high = starts.length - 1;
+  while (low < high) {
+    const middle = (low + high + 1) >> 1;
+    if (starts[middle] <= offset) low = middle; else high = middle - 1;
+  }
+  return low + 1;
 }
 
 /** Count source call sites, never rendered instances or user activity. */
 export function buttonReferences(source, file, scope) {
-  const ast = parse(source, { sourceType: "module", plugins: ["typescript", "jsx"] });
+  const { program, errors } = parseSync(file, source, { lang: "tsx", sourceType: "module" });
+  if (errors.length) throw new Error(`${file}: ${errors[0].message}`);
+  const imports = new Map();
+  for (const statement of program.body) {
+    if (statement.type !== "ImportDeclaration" || !canonicalImport(statement.source.value, file)) continue;
+    for (const specifier of statement.specifiers) imports.set(specifier.local.name, specifier);
+  }
+  if (!imports.size) return [];
+  const starts = lineStarts(source);
   const entries = [];
-  traverse(ast, {
-    JSXOpeningElement(element) {
-      const name = element.node.name;
+  // Names declared by enclosing non-module scopes; a hit means the import is shadowed.
+  const shadows = [new Set(declaredNames(program.body).filter(name => !imports.has(name)))];
+  const shadowed = name => shadows.some(names => names.has(name));
+  const visit = node => {
+    if (Array.isArray(node)) { node.forEach(visit); return; }
+    if (!node || typeof node.type !== "string") return;
+    if (node.type === "JSXOpeningElement") {
+      const name = node.name;
       const local = name.type === "JSXIdentifier" ? name.name : name.type === "JSXMemberExpression" && name.object.type === "JSXIdentifier" ? name.object.name : null;
-      if (!local) return;
-      const binding = element.scope.getBinding(local);
-      if (!binding || !canonicalImport(binding.path.parent.source?.value ?? "", file)) return;
-      const importedButton = binding.path.isImportSpecifier() && (binding.path.node.imported.name ?? binding.path.node.imported.value) === "Button" && name.type === "JSXIdentifier";
-      const namespaceButton = binding.path.isImportNamespaceSpecifier() && name.type === "JSXMemberExpression" && name.property.name === "Button";
-      if (!importedButton && !namespaceButton) return;
-      entries.push({ file, line: element.node.loc.start.line, scope,
-        variant: propValue(element.node.attributes, "variant", "default"),
-        size: propValue(element.node.attributes, "size", "default"),
+      const specifier = local && !shadowed(local) ? imports.get(local) : undefined;
+      const importedButton = specifier?.type === "ImportSpecifier" && (specifier.imported.name ?? specifier.imported.value) === "Button" && name.type === "JSXIdentifier";
+      const namespaceButton = specifier?.type === "ImportNamespaceSpecifier" && name.type === "JSXMemberExpression" && name.property.name === "Button";
+      if (importedButton || namespaceButton) entries.push({ file, line: lineAt(starts, node.start), scope,
+        variant: propValue(node.attributes, "variant", "default"),
+        size: propValue(node.attributes, "size", "default"),
       });
-    },
-  });
+    }
+    const names = scopeNames(node);
+    if (names) shadows.push(new Set(names));
+    for (const key in node) if (key !== "type" && node[key] && typeof node[key] === "object") visit(node[key]);
+    if (names) shadows.pop();
+  };
+  visit(program.body);
   return entries;
 }
 
