@@ -1,24 +1,54 @@
-import { eq } from "drizzle-orm";
-import { companies, type Db } from "@paperclipai/db";
+import { eq, is } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
+import { accountingDb, companies, type Db } from "@paperclipai/db";
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
 import { HttpError, notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { withBudgetSpan } from "./budget-tracing.js";
 
+const companyAccountingQueues = new WeakMap<object, Map<string, Promise<unknown>>>();
+
+function enqueueCompanyAccounting<T>(targetDb: Db, companyId: string, fn: () => Promise<T>): Promise<T> {
+  let queues = companyAccountingQueues.get(targetDb);
+  if (!queues) {
+    queues = new Map();
+    companyAccountingQueues.set(targetDb, queues);
+  }
+  const previous = queues.get(companyId) ?? Promise.resolve();
+  const current = previous.catch(() => undefined).then(fn);
+  const tracked = current.then(
+    () => undefined,
+    () => undefined,
+  ).finally(() => {
+    if (queues.get(companyId) === tracked) queues.delete(companyId);
+  });
+  queues.set(companyId, tracked);
+  return current;
+}
+
+export function pendingCompanyAccountingQueueCount(db: Db): number {
+  return companyAccountingQueues.get(accountingDb(db))?.size ?? 0;
+}
+
 /** Serialize ledger and budget mutations in one company. Always acquire this
  * before locking a run or a policy, so concurrent writers use one lock order.
  * NO KEY UPDATE permits FK KEY SHARE locks held by recovery callers. */
 export async function withAccountingTransaction<T>(db: Db, companyId: string, work: (tx: Db, publications: ActivityPublication[]) => Promise<T>): Promise<T> {
-  const publications: ActivityPublication[] = [];
-  const result = await withBudgetSpan("budget.accounting.transaction", () => db.transaction(async (transaction) => {
-    const tx = transaction as unknown as Db;
-    const [company] = await withBudgetSpan("budget.accounting.lock_wait", () => tx.select({ id: companies.id }).from(companies)
-      .where(eq(companies.id, companyId)).for("no key update"));
-    if (!company) throw notFound("Company not found");
-    return work(tx, publications);
-  }));
-  publishAccountingActivities(companyId, publications);
-  return result;
+  const isNested = is(db, PgTransaction);
+  const targetDb = isNested ? db : accountingDb(db);
+  const run = async () => {
+    const publications: ActivityPublication[] = [];
+    const result = await withBudgetSpan("budget.accounting.transaction", () => targetDb.transaction(async (transaction) => {
+      const tx = transaction as unknown as Db;
+      const [company] = await withBudgetSpan("budget.accounting.lock_wait", () => tx.select({ id: companies.id }).from(companies)
+        .where(eq(companies.id, companyId)).for("no key update"));
+      if (!company) throw notFound("Company not found");
+      return work(tx, publications);
+    }));
+    publishAccountingActivities(companyId, publications);
+    return result;
+  };
+  return isNested ? run() : enqueueCompanyAccounting(targetDb, companyId, run);
 }
 
 /** Independent paid operations share a consistent snapshot, never a company
@@ -68,10 +98,11 @@ async function withAccountingTransactionRetry<T>(
   runInTx: (tx: Db, publications: ActivityPublication[]) => Promise<T>,
   options: { isolationLevel?: "read committed" } = {},
 ): Promise<T> {
+  const targetDb = is(db, PgTransaction) ? db : accountingDb(db);
   for (let attempt = 0; ; attempt++) {
     const publications: ActivityPublication[] = [];
     try {
-      const result = await withBudgetSpan("budget.accounting.transaction", () => db.transaction(async transaction => {
+      const result = await withBudgetSpan("budget.accounting.transaction", () => targetDb.transaction(async transaction => {
         const tx = transaction as unknown as Db;
         return runInTx(tx, publications);
       }, { isolationLevel: options.isolationLevel ?? "repeatable read" }));

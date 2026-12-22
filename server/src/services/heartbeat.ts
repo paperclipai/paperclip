@@ -409,6 +409,7 @@ import {
   isEnvironmentDriverSupportedForAdapter,
 } from "@paperclipai/shared";
 import {
+  accountingDb,
   agents,
   agentWakeupRequests,
   chatActions,
@@ -1074,11 +1075,12 @@ export function heartbeatService(
     recoverLegacyProcessSettlement(db, companyId, runId, id =>
       !activeRunExecutions.has(id) && !runningProcesses.has(id) && !adapterExecutionControls.has(id)
       && !processRunCancellationSettlements.has(id) && !failedProcessRunCancellations.has(id));
-  const reconcileCostAccounting = createCostAccountingReconciler(db, budgetHooks, async () => {
+  const accountingRecoveryDb = accountingDb(db);
+  const reconcileCostAccounting = createCostAccountingReconciler(accountingRecoveryDb, budgetHooks, async () => {
     const outcomes = await Promise.allSettled([
-      decisionModelService(db, { budgetHooks }).recoverInterrupted(),
-      promptInjectionPreventionService(db, { budgetHooks }).recoverInterrupted(),
-      responsibilitySummaryModelGenerator(db).recoverInterrupted(),
+      decisionModelService(accountingRecoveryDb, { budgetHooks }).recoverInterrupted(),
+      promptInjectionPreventionService(accountingRecoveryDb, { budgetHooks }).recoverInterrupted(),
+      responsibilitySummaryModelGenerator(accountingRecoveryDb).recoverInterrupted(),
     ]);
     const failed = outcomes.find(outcome => outcome.status === "rejected");
     if (failed?.status === "rejected") throw failed.reason;
