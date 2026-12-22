@@ -113,9 +113,16 @@ describe("Capability semantic catalog and authorization", () => {
   it("publishes a stable narrow catalog without credentials or control-plane-owned tools", () => {
     const names = CAPABILITY_SEMANTIC_TOOL_CATALOG.map((tool) => tool.operationId);
     expect(new Set(names).size).toBe(names.length);
-    expect(names).toHaveLength(72);
+    expect(names).toHaveLength(77);
+    expect(names).toEqual(
+      expect.arrayContaining([
+        "upsert_requirement",
+        "set_record_requirements",
+        "inspect_work_frontier",
+        "create_coordinated_tasks",
+      ]),
+    );
     expect(names).toContain("send_chat_message");
-    expect(names).toEqual(expect.arrayContaining(["list_workflows", "read_workflow", "create_workflow", "update_workflow"]));
     expect(names).toContain("set_task_monitor");
     expect(names).toEqual(expect.arrayContaining(["submit_complaint", "submit_suggestion"]));
     expect(names).toContain("get_task_context");
@@ -189,7 +196,7 @@ describe("Capability semantic catalog and authorization", () => {
     expect(found.operations).toEqual([]);
     expect(JSON.stringify(found.operations)).not.toMatch(/create_task|approval|secret|administer_company/);
     const before = adapter.snapshot().revision;
-    for (const operationId of ["create_project", "list_project_repositories", "list_projects", "get_workspace", "list_workspaces", "select_workspace", "prepare_repository", "handoff_case", "create_case", "read_case", "update_case"] as const) {
+    for (const operationId of ["create_project", "list_project_repositories", "list_projects", "get_workspace", "list_workspaces", "select_workspace", "prepare_repository"] as const) {
       expect(dispatcher.listTools(OPEN.identity.runId).map((tool) => tool.name)).not.toContain(operationId);
       expect(await dispatcher.dispatch({
         runId: OPEN.identity.runId, callId: `unbound-${operationId}`, operationId,
@@ -372,6 +379,41 @@ describe("Capability semantic catalog and authorization", () => {
     expect(JSON.stringify(result)).toContain("[REDACTED]");
   });
 
+  it("preserves short-lived transfer capabilities on live semantic reads while redacting authorization records and login JWTs", async () => {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const expiringJwt = [
+      Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+      Buffer.from(JSON.stringify({ url: "receipts/r-1.pdf", iat: nowSeconds, exp: nowSeconds + 900 })).toString("base64url"),
+      "signed_payload_signature_value_012345",
+    ].join(".");
+    const loginJwt = [
+      Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+      Buffer.from(JSON.stringify({ sub: "user-123", iat: nowSeconds, exp: nowSeconds + 365 * 86400 })).toString("base64url"),
+      "login_payload_signature_value_012345",
+    ].join(".");
+    const supabaseUrl = `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${expiringJwt}&download=1`;
+    const genericLoginUrl = `https://example.com/files?token=${loginJwt}`;
+    const adapter = await running([], {
+      comments: [{
+        id: "comment-transfer",
+        taskId: "task-1",
+        authorActorId: "actor-1",
+        body: `Download link: ${supabaseUrl} Login link: ${genericLoginUrl}`,
+        createdAt: "2026-08-09T00:00:00.000Z",
+      }],
+    });
+    const dispatcher = new CapabilitySemanticDispatcher(adapter);
+    const result = await dispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "history-transfer",
+      operationId: "get_task_history",
+      input: {},
+    });
+    expect(JSON.stringify(result)).toContain(supabaseUrl);
+    expect(JSON.stringify(result)).not.toContain(loginJwt);
+    expect(JSON.stringify(dispatcher.authorizationRecords())).not.toContain(expiringJwt);
+  });
+
   it("applies always-tool commands and records authorization for every invocation", async () => {
     const adapter = await running();
     const dispatcher = new CapabilitySemanticDispatcher(adapter);
@@ -400,5 +442,134 @@ describe("Capability semantic catalog and authorization", () => {
     expect(live.contracts.map((tool) => tool.name)).toEqual(
       CAPABILITY_SEMANTIC_TOOL_CATALOG.map((tool) => tool.operationId),
     );
+  });
+
+  it("dispatches finish_task with output, data/dataJson schemaBlocks, and preserves legacy commands", async () => {
+    const legacyAdapter = await running();
+    const legacyDispatcher = new CapabilitySemanticDispatcher(legacyAdapter);
+    const legacyResult = await legacyDispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "finish-legacy",
+      operationId: "finish_task",
+      input: { idempotencyKey: "finish-legacy-key", summary: "Completed legacy." },
+    });
+    expect(legacyResult).toMatchObject({ ok: true });
+    expect(legacyAdapter.snapshot().tasks[0]?.status).toBe("done");
+    expect(legacyAdapter.snapshot().tasks[0]?.schemaBlocks).toBeUndefined();
+
+    const adapter = await running([], {
+      tasks: [{
+        id: "task-1",
+        companyId: "company-1",
+        identifier: "MCK-1",
+        title: "Structured semantic dispatch",
+        description: null,
+        status: "todo",
+        priority: "medium",
+        workMode: "standard",
+        resultSchemaRef: "finding@1",
+        parentId: null,
+        assigneeActorId: "actor-1",
+        checkoutRunId: null,
+        executionRunId: null,
+        startedAt: null,
+        completedAt: null,
+      }],
+    });
+    const dispatcher = new CapabilitySemanticDispatcher(adapter);
+    const badJson = await dispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "finish-bad-json",
+      operationId: "finish_task",
+      input: {
+        idempotencyKey: "finish-bad-json",
+        summary: "Invalid JSON",
+        schemaBlocks: [{ schema: "finding", version: 1, dataJson: "[]" }],
+      },
+    });
+    expect(badJson).toMatchObject({ ok: false, denial: { code: "input_invalid" } });
+    expect(adapter.snapshot().tasks[0]?.status).toBe("in_progress");
+
+    const okResult = await dispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "finish-ok",
+      operationId: "finish_task",
+      input: {
+        idempotencyKey: "finish-ok",
+        summary: "Structured dispatch complete",
+        output: { severity: "low", title: "Dispatch finding" },
+        schemaBlocks: [{ schema: "test-report", version: 1, dataJson: '{"passed":true}' }],
+      },
+    });
+    expect(okResult).toMatchObject({ ok: true });
+    expect(adapter.snapshot().tasks[0]).toMatchObject({
+      status: "done",
+      schemaBlocks: [
+        { schema: "test-report", version: 1, data: { passed: true } },
+        { schema: "finding", version: 1, data: { severity: "low", title: "Dispatch finding" } },
+      ],
+    });
+  });
+
+  it("gates request_human_input interactionKind=decision_view behind enableInteractiveDecisionViews", async () => {
+    const adapter = await running();
+    const disabledDispatcher = new CapabilitySemanticDispatcher(adapter);
+    const disabledTool = disabledDispatcher.listTools(OPEN.identity.runId).find((tool) => tool.name === "request_human_input")!;
+    const disabledEnum = (disabledTool.inputSchema.properties?.interactionKind as { enum?: string[] } | undefined)?.enum ?? [];
+    expect(disabledEnum).not.toContain("decision_view");
+    expect(disabledTool.description).not.toContain("decision_view");
+
+    const denied = await disabledDispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "dv-denied",
+      operationId: "request_human_input",
+      input: {
+        idempotencyKey: "dv-1",
+        interactionKind: "decision_view",
+        title: "Review replies",
+        prompt: "Review drafted customer replies",
+        continuationPolicy: "wake_assignee",
+        payload: { html: "<div>Replies</div>" },
+      },
+    });
+    expect(denied).toMatchObject({ ok: false, denial: { code: "interaction_kind_denied" } });
+
+    const enabledDispatcher = new CapabilitySemanticDispatcher(adapter, {
+      scenario: { id: "decision-views-on", enableInteractiveDecisionViews: true },
+    });
+    const enabledTool = enabledDispatcher.listTools(OPEN.identity.runId).find((tool) => tool.name === "request_human_input")!;
+    const enabledEnum = (enabledTool.inputSchema.properties?.interactionKind as { enum?: string[] } | undefined)?.enum ?? [];
+    expect(enabledEnum).toContain("decision_view");
+    expect(enabledTool.description).toContain("decision_view");
+
+    const missingHtml = await enabledDispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "dv-missing-html",
+      operationId: "request_human_input",
+      input: {
+        idempotencyKey: "dv-missing-html",
+        interactionKind: "decision_view",
+        title: "Review replies",
+        prompt: "Review drafted customer replies",
+        continuationPolicy: "wake_assignee",
+        payload: {},
+      },
+    });
+    expect(missingHtml).toMatchObject({ ok: false, denial: { code: "input_invalid" } });
+
+    const allowed = await enabledDispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "dv-allowed",
+      operationId: "request_human_input",
+      input: {
+        idempotencyKey: "dv-allowed",
+        interactionKind: "decision_view",
+        title: "Review replies",
+        prompt: "Review drafted customer replies",
+        continuationPolicy: "wake_assignee",
+        payload: { html: "<div>Replies</div>", submitLabel: "Approve all" },
+      },
+    });
+    expect(allowed).toMatchObject({ ok: true, result: { disposition: "applied" } });
   });
 });

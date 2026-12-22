@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import {
   forwardRef,
   useImperativeHandle,
@@ -11,6 +12,7 @@ import {
 } from "react";
 import { AlertTriangle, Check, Loader2, Paperclip, Send } from "lucide-react";
 import { cn } from "../lib/utils";
+import { applyTextareaListKeyDown } from "../lib/textarea-list-editing";
 
 /**
  * Shared chat composer (PAP-95a / PAP-96).
@@ -164,14 +166,44 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
   }
 
   function handleKeyDown(evt: ReactKeyboardEvent<HTMLTextAreaElement>) {
-    if (evt.key !== "Enter") return;
-    const wantsSubmit =
-      submitKey === "mod-enter"
-        ? evt.metaKey || evt.ctrlKey
-        : !evt.shiftKey && !evt.metaKey && !evt.ctrlKey;
-    if (!wantsSubmit) return;
+    if (evt.nativeEvent.isComposing || evt.keyCode === 229) return;
+    if (evt.key === "Enter") {
+      const wantsSubmit =
+        !evt.altKey &&
+        (submitKey === "mod-enter"
+          ? evt.metaKey || evt.ctrlKey
+          : !evt.shiftKey && !evt.metaKey && !evt.ctrlKey);
+      if (wantsSubmit) {
+        evt.preventDefault();
+        if (canSend) onSubmit();
+        return;
+      }
+    }
+    if (disabled || singleLine) return;
+    const textarea = evt.currentTarget;
+    const next = applyTextareaListKeyDown(
+      {
+        value,
+        selectionStart: textarea.selectionStart ?? value.length,
+        selectionEnd: textarea.selectionEnd ?? value.length,
+      },
+      {
+        key: evt.key,
+        shiftKey: evt.shiftKey,
+        metaKey: evt.metaKey,
+        ctrlKey: evt.ctrlKey,
+        altKey: evt.altKey,
+        isComposing: evt.nativeEvent.isComposing,
+        keyCode: evt.keyCode,
+      },
+      { submitKey, singleLine },
+    );
+    if (!next) return;
     evt.preventDefault();
-    if (canSend) onSubmit();
+    onChange(next.value);
+    requestAnimationFrame(() => {
+      textareaRef.current?.setSelectionRange(next.selectionStart, next.selectionEnd);
+    });
   }
 
   function triggerFilePicker() {
@@ -235,9 +267,9 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
           : "border-border bg-card",
         // No blue focus ring — neutral border darkening only.
         isAsk &&
-          "border-sky-500/55 bg-sky-50/50 focus-within:border-sky-500/70 dark:border-sky-500/50 dark:bg-sky-500/[0.07]",
+          uiStyle("border-sky-500/55 bg-sky-50/50 focus-within:border-sky-500/70 dark:border-sky-500/50 dark:bg-sky-500/[0.07]", "border-info/30 bg-info-surface focus-within:border-info/70"),
         isPlanning &&
-          "border-amber-500/55 bg-amber-50/50 focus-within:border-amber-500/70 dark:border-amber-500/50 dark:bg-amber-500/[0.07]",
+          uiStyle("border-amber-500/55 bg-amber-50/50 focus-within:border-amber-500/70 dark:border-amber-500/50 dark:bg-amber-500/[0.07]", "border-warning/30 bg-warning-surface focus-within:border-warning/70"),
         isDragOver && canAttach && "border-muted-foreground/50 bg-accent/20",
         disabled && "opacity-60",
         className,
@@ -307,7 +339,7 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
                 {attachment.status === "uploading" ? (
                   <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
                 ) : attachment.status === "attached" ? (
-                  <Check className="h-3.5 w-3.5 shrink-0 text-green-600 dark:text-green-400" />
+                  <Check className={uiStyle("h-3.5 w-3.5 shrink-0 text-green-600 dark:text-green-400", "h-3.5 w-3.5 shrink-0 text-success")} />
                 ) : (
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 )}

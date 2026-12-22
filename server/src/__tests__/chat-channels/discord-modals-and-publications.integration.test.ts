@@ -722,12 +722,13 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
         endpoint.id,
         principal.id,
         1_800,
+        null,
       );
       const linkToken = new URL(intent.confirmationUrl).searchParams.get(
         "token",
       );
       if (!linkToken) throw new Error("Discord identity token was absent");
-      await service.confirmIdentityLink(linkToken, linkedUserId);
+      await service.confirmIdentityLink(linkToken, linkedUserId, null);
 
       const configuration = runtime.configurations.get(endpoint.id)!;
       const onAction = vi.fn(callbacks.onAction);
@@ -1111,11 +1112,12 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
           endpoint.id,
           principal.id,
           1800,
+          null,
         );
         const linkToken = new URL(intent.confirmationUrl).searchParams.get(
           "token",
         )!;
-        await service.confirmIdentityLink(linkToken, linkedUserId);
+        await service.confirmIdentityLink(linkToken, linkedUserId, null);
         const onAction = vi.fn(callbacks.onAction);
         const onModalSubmit = vi.fn(callbacks.onModalSubmit);
         const configuration = runtime.configurations.get(endpoint.id)!;
@@ -1194,6 +1196,7 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
                     prompt: "Environment",
                     required: true,
                     answerMode: "single_select",
+                    customAnswer: { enabled: false },
                     options: [
                       { id: "staging", label: "Staging" },
                       { id: "production", label: "Production" },

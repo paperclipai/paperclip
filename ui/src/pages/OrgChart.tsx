@@ -18,15 +18,18 @@ import { layoutOrganization, routeReportingEdges, type LayoutNode } from "./org-
 import { collectChartTasks } from "./org-chart/tasks";
 import { createTaskPreview } from "./org-chart/task-preview";
 import { agentsApi, type OrgNode } from "../api/agents";
+import { companyAgentsQuery } from "../lib/company-agents-query";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { queryKeys } from "../lib/queryKeys";
-import { agentUrl } from "../lib/utils";
+import { agentUrl, cn } from "../lib/utils";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
-import { QueryErrorState, useQueryView } from "../components/QueryView";
+import { QueryErrorState, isQueryViewSettled, useQueryView } from "../components/QueryView";
 import { Download, Network, Upload, Layers, Paperclip } from "lucide-react";
 import { AGENT_ROLE_LABELS, type Agent } from "@paperclipai/shared";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
@@ -150,13 +153,21 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
     queryKey: queryKeys.org(selectedCompanyId!),
     queryFn: () => agentsApi.org(selectedCompanyId!),
     enabled: !!selectedCompanyId && providedOrgTree === undefined,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const { data: queriedOrgTree, isLoading } = orgTreeQuery;
   const orgTreeView = useQueryView(orgTreeQuery);
+  usePageContentReady(
+    !selectedCompanyId ||
+      providedOrgTree !== undefined ||
+      isQueryViewSettled(orgTreeView.kind),
+    null,
+    { enabled: !embedded && Boolean(selectedCompanyId) },
+  );
 
   const { data: queriedAgents } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId && providedAgents === undefined,
   });
   const orgTree = providedOrgTree ?? queriedOrgTree;
@@ -186,14 +197,16 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
   const taskIds = useMemo(() => [...new Set((taskRunsQuery.data ?? []).filter(run => run.status === "running" && run.issueId).map(run => run.issueId!))].sort(), [taskRunsQuery.data]);
   const taskTitlesQuery = useQuery({
     queryKey: ["org-chart-task-titles", selectedCompanyId, taskIds],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const titles = [];
       for (let start = 0; start < taskIds.length; start += ISSUE_SUMMARIES_MAX_IDS) {
-        titles.push(...await issuesApi.summaries(selectedCompanyId!, taskIds.slice(start, start + ISSUE_SUMMARIES_MAX_IDS)));
+        titles.push(...await issuesApi.summaries(selectedCompanyId!, taskIds.slice(start, start + ISSUE_SUMMARIES_MAX_IDS), { signal }));
       }
       return titles;
     },
     enabled: Boolean(selectedCompanyId && showTasks && taskIds.length && !simulateTasks),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const taskRunsView = useQueryView(taskRunsQuery);
   const taskTitlesView = useQueryView(taskTitlesQuery);
@@ -715,7 +728,7 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
                     title: `${simulateTasks ? "Simulated task" : task.identifier ?? "Task"} · ${task.title} · Working: ${task.agentIds.map(id => agentMap.get(id)?.name ?? "Agent").join(", ")}`,
                     className: "org-task-label absolute flex items-center gap-1.5 rounded px-2 text-xs text-muted-foreground no-underline hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
                     style: { left: taskStartX + index * (taskWidth + taskGap), width: taskWidth, height: geometry.taskHeight },
-                    children: <><Paperclip className="size-3 shrink-0" /><span className="truncate">{task.title}</span></>,
+                    children: <><Paperclip className="size-3 shrink-0" /><span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span></>,
                   };
                   return simulateTasks ? <span key={task.id} {...labelProps} /> : <Link key={task.id} to={`/issues/${task.identifier ?? task.id}`} {...labelProps} />;
                 })}

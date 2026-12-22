@@ -6,11 +6,13 @@ import { eq, sql } from "drizzle-orm";
 import { agents, companies, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   environments, environmentLeases, executionWorkspaces, heartbeatRuns, plugins, type Db } from "@paperclipai/db";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { requireServerAdapter } from "../adapters/index.js";
+import type { AdapterEnvironmentTestContext } from "@paperclipai/adapter-utils";
+import { registerServerAdapter, requireServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
 import { agentHarnessVerificationService } from "../services/agent-harness-verification.js";
 import { createAgentLifecycle, configureAgentLifecycle } from "../services/agent-lifecycle.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
 import { environmentService } from "../services/environments.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
@@ -115,16 +117,17 @@ describe.skipIf(!support.supported)("Cursor Cloud API controller activation", ()
     await noComputerWork();
   });
 
-  it("keeps native Computer-backed setup preparation and warm-task defaults", async () => {
+  it.each([undefined, 7, 20])("applies Computer hire defaults with explicit concurrency %s", async maxConcurrentRuns => {
     const pluginId = randomUUID();
     await db.insert(plugins).values({ id: pluginId, pluginKey: pluginId, packageName: "required-computer", version: "1.0.0", status: "ready",
-      manifestJson: { capabilities: ["environment.drivers.register"], environmentDrivers: [{ driverKey: "tasks", requiresAgent: true, supportsTasks: true, warmTaskVersion: 1 }] } as never });
+      manifestJson: { capabilities: ["environment.drivers.register"], environmentDrivers: [{ driverKey: "tasks", requiresAgent: true, supportsTasks: true, warmTaskVersion: 1, defaultMaxConcurrentRuns: 2 }] } as never });
     const [computer] = await db.insert(environments).values({ name: "Required Computer", driver: "plugin", status: "active",
       config: { pluginKey: pluginId, driverKey: "tasks", driverConfig: {} } }).returning();
     await instanceSettingsService(db).update({ defaultEnvironmentId: computer.id });
-    const draft = await createAgentLifecycle(db).requestHire(companyId, { name: "Codex setup", adapterType: "paperclip_runner",
+    const draft = await createAgentLifecycle(db).requestHire(companyId, { name: "Codex setup", adapterType: "paperclip_runner", runtimeConfig: { heartbeat: { maxConcurrentRuns } },
       adapterConfig: { provider: "codex", model: "gpt-5.6-luna", lifecycleMode: "per_turn" } }, { setupOnly: true, runnerResolved: true });
     expect(draft).toMatchObject({ status: "paused", lifecycleState: "preparing", lifecycleHolds: ["setup"], adapterConfig: { lifecycleMode: "warm" } });
+    expect(draft.runtimeConfig.heartbeat).toMatchObject({ maxConcurrentRuns: maxConcurrentRuns ?? 2 });
     expect(fetch).not.toHaveBeenCalled();
     await noComputerWork();
   });
@@ -134,6 +137,18 @@ describe.skipIf(!support.supported)("Cursor Cloud API controller activation", ()
     await expect(agentHarnessVerificationService(db, {} as never).verify(agent)).resolves.toBe("complete");
     expect(fetch).toHaveBeenCalledTimes(2);
     await noComputerWork();
+  });
+
+  it.each([true, false])("verifies with a saved outside folder only when the managed sandbox is not required (required=%s)", async required => {
+    await instanceSettingsService(db).updateExperimental({ enableManagedSandboxOnly: false });
+    const probe = vi.fn(async (input: AdapterEnvironmentTestContext) => ({ adapterType: input.adapterType, status: "pass" as const,
+      testedAt: new Date().toISOString(), checks: [{ code: "example_hello_probe_passed", level: "info" as const, message: "ok" }] }));
+    registerServerAdapter({ type: "example_probe", execute: vi.fn(), testEnvironment: probe });
+    const agent = await saved("example_probe", { model: "m", cwd: "/srv/outside" } as never);
+    const restore = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: required }) });
+    try { await expect(agentHarnessVerificationService(db, {} as never).verify(agent)).resolves.toBe("complete"); }
+    finally { restore(); unregisterServerAdapter("example_probe"); }
+    expect(probe.mock.calls[0]![0].config.cwd).toBe(required ? undefined : "/srv/outside");
   });
 
   it("rejects Kubernetes-only activation before any provider probe", async () => {

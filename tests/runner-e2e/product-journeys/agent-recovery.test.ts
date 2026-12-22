@@ -18,6 +18,57 @@ function snapshot() {
 }
 afterEach(() => vi.useRealTimers());
 
+it.each(["retry_scheduled", "reconnecting"])("reports an owned pre-provider outage with a %s successor first", phase => {
+  const state = snapshot();
+  const source = {
+    id: "bootstrap", companyId: "company", agentId: "agent", issueId: "task",
+    status: "failed", runtimeMode: "legacy", runtimeModeResolvedAt: null,
+    errorCode: "environment_provider_unavailable",
+    contextSnapshot: { issueId: "task" },
+    resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+  };
+  const retry = {
+    id: "retry", companyId: "company", agentId: "agent", issueId: "task",
+    status: "scheduled_retry", runtimeMode: "legacy", runtimeModeResolvedAt: null,
+    startedAt: null, finishedAt: null, retryOfRunId: source.id,
+    contextSnapshot: { issueId: "task", retryOfRunId: source.id },
+    scheduledRetryAt: "2026-12-09T11:32:03.551Z",
+    execution: { phase, predecessorRunId: source.id },
+  };
+  state.taskRuns = [retry, source];
+  expect(() => validateAgentTaskState(context, "task", state, 3)).toThrow("environment_provider_unavailable");
+  expect(agentTaskSettled(state, 3)).toBe(false);
+  expect(() => validateAgentTaskState(context, "task", state, 1)).toThrow("agent_task_binding_mismatch");
+
+  retry.agentId = "another-agent";
+  expect(() => validateAgentTaskState(context, "task", state, 3)).toThrow("agent_run_binding_mismatch");
+  retry.agentId = "agent";
+  retry.contextSnapshot.retryOfRunId = "another-run";
+  expect(() => validateAgentTaskState(context, "task", state, 3)).toThrow("agent_run_binding_mismatch");
+});
+
+it.each([
+  ["failed acquisition in a different environment", {
+    environmentProvider: { environmentId: "wrong-environment" },
+  }, {}],
+  ["resolved environment differing from the fixture", {}, {
+    contextSnapshot: { issueId: "task", paperclipEnvironment: { id: "wrong-environment" } },
+  }],
+  ["provider session already selected", {}, { nativeSessionId: "provider-session" }],
+  ["provider work already started", { executionRecovery: { kind: "bootstrap", providerWorkStarted: true } }, {}],
+])("keeps a binding mismatch with %s", (_name, result, run) => {
+  const state = snapshot();
+  state.taskRuns = [{
+    id: "bootstrap", companyId: "company", agentId: "agent", issueId: "task",
+    status: "failed", runtimeMode: "legacy", runtimeModeResolvedAt: null,
+    errorCode: "environment_provider_unavailable",
+    contextSnapshot: { issueId: "task" },
+    resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false }, ...result },
+    ...run,
+  }];
+  expect(() => validateAgentTaskState(context, "task", state, 3)).toThrow("agent_run_binding_mismatch");
+});
+
 it("observes a scheduled exact-run recovery through success within the original deadline and run limit", async () => {
   vi.useFakeTimers();
   const state = snapshot(), deadline = Date.now() + 5_000;

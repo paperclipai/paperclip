@@ -34,10 +34,12 @@ export async function readRemoteRunnerRecoveryProbe(input: {
   deadline: number;
   readOnly: boolean;
   stall?: RemoteRunnerPluginStall;
+  attemptTimeoutMs?: number;
 }) {
   let lastError: unknown = new RemoteRunnerRecoveryError({
     stage: input.stage, reason: "probe_timeout",
   });
+  const attemptCapMs = input.attemptTimeoutMs ?? 10_000;
   const deadline = () => input.readOnly && input.stall?.observed
     ? Math.max(input.deadline, input.stall.deadline)
     : input.deadline;
@@ -47,7 +49,7 @@ export async function readRemoteRunnerRecoveryProbe(input: {
     try {
       const result = await input.runner.execute({
         ...input.request,
-        timeoutMs: Math.min(10_000, remaining),
+        timeoutMs: Math.min(attemptCapMs, remaining),
       });
       if (!result.timedOut) return result;
       lastError = new RemoteRunnerRecoveryError({ stage: input.stage, reason: "probe_timeout" });

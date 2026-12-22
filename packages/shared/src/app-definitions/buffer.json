@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 1,
+  "slug": "buffer",
+  "name": "Buffer",
+  "description": "Inspect connected social channels, draft and schedule posts, capture ideas, manage post templates, and review post performance in Buffer.",
+  "categories": [
+    "content",
+    "communication"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/buffer.svg",
+    "darkLogoUrl": "/brands/apps/buffer-dark.svg"
+  },
+  "urlPatterns": [
+    "https://mcp.buffer.com/*",
+    "https://publish.buffer.com/*",
+    "https://api.buffer.com/*",
+    "https://buffer.com/*"
+  ],
+  "docsUrl": "https://developers.buffer.com/guides/integrations/mcp.html",
+  "redirectConstraints": "https-or-loopback-http",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-08",
+    "sourceUrl": "https://developers.buffer.com/guides/integrations/mcp.html",
+    "read": [
+      "get_account",
+      "list_channels",
+      "get_channel",
+      "list_posts",
+      "get_post",
+      "get_aggregated_post_metrics",
+      "list_ideas",
+      "list_idea_groups",
+      "list_post_templates",
+      "get_post_template",
+      "list_tags",
+      "get_tag",
+      "list_assets"
+    ],
+    "write": [
+      "create_post",
+      "edit_post",
+      "create_idea",
+      "create_post_template",
+      "update_post_template",
+      "create_tag",
+      "update_tag",
+      "upload_asset"
+    ],
+    "destructive": [
+      "delete_post",
+      "delete_post_template",
+      "delete_tag"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "buffer-default-v1",
+    "version": 1,
+    "text": "When using Buffer, fetch get_account and list_channels once per session and reuse the organization ID, channel IDs, and account timezone rather than re-fetching them. Never invent a Buffer ID or substitute a social-network post ID for a Buffer ID. Filter list_posts by status and date range one page at a time, default to drafts (saveToDraft: true) or the queue (addToQueue) unless explicitly asked to publish immediately (shareNow), and never blindly retry a timed-out write — check list_posts first because create_post has no idempotency key. Watch the remaining quota reported in successful tool responses, warn the user if a window drops below 10%, and stop and report Retry-After on a 429."
+  },
+  "methods": [
+    {
+      "key": "mcp-api-key",
+      "label": "Use a Buffer API key",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect to Buffer's official MCP server with a personal Buffer API key from Settings → API (includes all 24 tools and post analytics).",
+      "defaults": {
+        "serverUrl": "https://mcp.buffer.com/mcp"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Buffer API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Buffer API key",
+          "secret": true,
+          "helperMd": "Create a personal API key in Buffer under Settings → API (https://publish.buffer.com/settings/api). Personal API keys act across every organization and channel in your Buffer account and include post metrics access."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Create a personal API key in Buffer under Settings → API (https://publish.buffer.com/settings/api), then paste it here. Paperclip sends it as a Bearer token to https://mcp.buffer.com/mcp. Personal API keys work on hosted and self-hosted Paperclip deployments and include post metrics access.",
+      "warnings": [
+        "Personal API keys reach every organization and channel in your Buffer account and share one rate-limit bucket with all other Buffer API keys and MCP connections.",
+        "create_post can publish immediately (shareNow) and delete_post, delete_post_template, or delete_tag cannot be undone. Discovered read, write, and delete actions start Allowed; switch any action to Ask first or Off on the Permissions screen, and newly added tools are quarantined on refresh until reviewed."
+      ],
+      "consoleLinks": {
+        "keys": "https://publish.buffer.com/settings/api",
+        "docs": "https://developers.buffer.com/guides/integrations/other-ai-tools.html"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read, draft, and schedule",
+        "description": "Inspect channels, queue, drafts, ideas, templates, and aggregated metrics, and create, edit, or delete posts, ideas, and templates."
+      }
+    }
+  ]
+}

@@ -13,7 +13,7 @@ The default mode. Optimized for single-operator local use.
 - **Bind**: `loopback`
 - **Authentication**: no login required
 - **Use case**: local development, solo experimentation
-- **Board identity**: auto-created local board user
+- **User identity**: auto-created local user user
 
 ```sh
 # Set during onboard
@@ -59,7 +59,7 @@ pnpm paperclipai onboard
 # Choose "authenticated" -> "public"
 ```
 
-## Board Claim Flow
+## Instance ownership claim
 
 When migrating from `local_trusted` to `authenticated`, Paperclip emits a one-time claim URL at startup:
 
@@ -67,10 +67,10 @@ When migrating from `local_trusted` to `authenticated`, Paperclip emits a one-ti
 /board-claim/<token>?code=<code>
 ```
 
-A signed-in user visits this URL to claim board ownership. This:
+A signed-in user visits this URL to claim instance ownership. This:
 
 - Promotes the current user to instance admin
-- Demotes the auto-created local board admin
+- Demotes the auto-created local administrator
 - Ensures active company membership for the claiming user
 
 ## Changing Modes

@@ -1,0 +1,102 @@
+{
+  "schemaVersion": 1,
+  "slug": "prismic",
+  "name": "Prismic",
+  "description": "Inspect and manage Prismic headless CMS repositories, custom types, slices, documents, and releases from your Paperclip agents.",
+  "categories": [
+    "content"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/prismic.svg",
+    "darkLogoUrl": "/brands/apps/prismic-dark.svg"
+  },
+  "urlPatterns": [
+    "https://*.prismic.io/*",
+    "https://prismic.io/*",
+    "https://mcp.prismic.io/*"
+  ],
+  "docsUrl": "https://prismic.io/docs/ai",
+  "agentInstructions": {
+    "id": "prismic-default-v1",
+    "version": 1,
+    "summary": "Tell agents how to inspect Prismic repositories, custom types, slices, and documents safely.",
+    "text": "Use Prismic when inspecting or managing Prismic headless CMS repositories, custom types, slices, documents, or media assets.\n\n- Start with read-only tools to list repositories, custom types, slices, or documents before proposing or making content changes.\n- Always confirm the target Prismic repository name and document ID/locale before creating, updating, or publishing content.\n- Prefer saving drafts or staging changes unless explicitly asked to publish live."
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Connect Prismic",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "oauthClientRegistration": "dcr",
+      "whenToUse": "Sign in with your Prismic account to connect the official Prismic hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.prismic.io/mcp"
+      },
+      "guidanceMd": "Connect your Prismic account in the browser using OAuth 2.0 DCR against Prismic's official hosted MCP server (`https://mcp.prismic.io/mcp`). Paperclip stores your OAuth tokens in its encrypted vault and lets you manage individual tool permissions.",
+      "riskTier": "S3",
+      "consoleLinks": {
+        "docs": "https://prismic.io/docs/ai"
+      }
+    }
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-12",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "app_get_release_publication",
+      "app_track_next_step",
+      "diff_documents",
+      "diff_release",
+      "get_custom_type",
+      "get_document",
+      "get_document_publication",
+      "get_documents",
+      "get_field_shapes",
+      "get_shared_slice",
+      "list_asset_tags",
+      "list_content_checks",
+      "list_custom_types",
+      "list_document_publications",
+      "list_document_versions",
+      "list_locales",
+      "list_releases",
+      "list_repositories",
+      "list_shared_slices",
+      "present_release",
+      "query_documents",
+      "search_assets",
+      "search_documents",
+      "suggest_next_steps"
+    ],
+    "write": [
+      "create_document",
+      "create_release",
+      "restore_document_version",
+      "submit_feedback",
+      "update_release",
+      "upload_asset",
+      "upload_assets"
+    ],
+    "destructive": [
+      "app_confirm_publish_release",
+      "archive_documents",
+      "delete_releases",
+      "publish_release",
+      "replace_document",
+      "update_asset_tags",
+      "update_assets",
+      "update_document",
+      "update_documents",
+      "update_draft_document"
+    ]
+  }
+}

@@ -153,6 +153,33 @@ describe("adapter routes", () => {
       expect(typeof adapter.capabilities.supportsAcp).toBe("boolean");
     }
   });
+
+  it("exposes Claude catalog refresh only when the active adapter can discover models", async () => {
+    const app = createApp();
+    const refreshable = async () => {
+      const response = await request(app).get("/api/adapters").expect(200);
+      return response.body.find((adapter: { type: string }) => adapter.type === "claude_local").modelCatalogRefreshable;
+    };
+    try {
+      vi.stubEnv("PAPERCLIP_ADAPTER_MODELS", undefined);
+      vi.stubEnv("ANTHROPIC_BEDROCK_BASE_URL", undefined);
+      vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", undefined);
+      vi.stubEnv("ANTHROPIC_API_KEY", undefined);
+      unregisterServerAdapter("claude_local");
+      expect(await refreshable()).toBe(false);
+      vi.stubEnv("ANTHROPIC_API_KEY", "fixture");
+      expect(await refreshable()).toBe(true);
+      vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "1");
+      expect(await refreshable()).toBe(false);
+      registerServerAdapter({ ...overridingConfigSchemaAdapter, listModels: async () => [] });
+      expect(await refreshable()).toBe(true);
+      vi.stubEnv("PAPERCLIP_ADAPTER_MODELS", JSON.stringify({ claude_local: [{ id: "declared" }] }));
+      expect(await refreshable()).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("omits candidateHarnesses when no candidate grant is active", async () => {
     const local = createApp({}, { resolveRunnerTarget: async () => ({ driver: "local" }) });
     const scoped = await request(local).get("/api/adapters?companyId=company-1");
@@ -197,6 +224,17 @@ describe("adapter routes", () => {
     expect(pluginRunner.supportedRunners.length).toBeGreaterThan(0);
     expect(pluginRunner.candidateHarnesses).toBeUndefined();
     expect(pluginRunner.supportedAdapters).toBeUndefined();
+  });
+  it.each([
+    [{ warmTaskVersion: 1 as const }, ["claude_local", "codex_local"]],
+    [{ warmTaskVersion: 1 as const, warmAdapters: ["antigravity_runtime"] }, ["claude_local", "codex_local", "antigravity_runtime"]],
+    [{}, []],
+  ])("names the harnesses a plugin environment keeps warm (%j)", async (declared, expected) => {
+    const response = await request(createApp({}, { resolveRunnerTarget: async () => ({ driver: "plugin", runnerTasks: true, ...declared }) }))
+      .get("/api/adapters?companyId=company-1&environmentId=plugin-tasks");
+    expect(response.status).toBe(200);
+    expect(response.body.find((adapter: any) => adapter.type === "paperclip_runner").warmAdapters).toEqual(expected);
+    expect(response.body.find((adapter: any) => adapter.type === "claude_local").warmAdapters).toBeUndefined();
   });
   it("offers paperclip_runner with the driver's list when it lists only a wrapper choice", async () => {
     const response = await request(createApp({}, { resolveRunnerTarget: async () => ({ driver: "plugin", runnerTasks: true, supportedAdapters: ["copilot_runtime"] }) }))
@@ -783,5 +821,44 @@ describe("adapter routes", () => {
     unregisterServerAdapter("codex_local");
     expect(findServerAdapter("codex_local")).toBe(builtin);
     setOverridePaused("codex_local", false);
+  });
+
+  it("projects needsNoManagedSandbox from the active adapter when an outbound external override is paused", async () => {
+    const builtin = findServerAdapter("hermes_gateway");
+    expect(builtin).toBeTruthy();
+
+    const externalOverride: ServerAdapterModule = {
+      type: "hermes_gateway",
+      needsNoManagedSandbox: true,
+      execute: async () => ({ exitCode: 0, signal: null, timedOut: false }),
+      testEnvironment: async () => ({
+        adapterType: "hermes_gateway",
+        status: "pass",
+        checks: [],
+        testedAt: new Date(0).toISOString(),
+      }),
+      models: [],
+    };
+
+    registerServerAdapter(externalOverride);
+    try {
+      const app = createApp({ isInstanceAdmin: true });
+      const activeRes = await request(app).get("/api/adapters");
+      expect(activeRes.status, JSON.stringify(activeRes.body)).toBe(200);
+      const activeHermes = activeRes.body.find((entry: { type: string }) => entry.type === "hermes_gateway");
+      expect(activeHermes?.overridePaused).toBe(false);
+      expect(activeHermes?.capabilities?.needsNoManagedSandbox).toBe(false);
+
+      setOverridePaused("hermes_gateway", true);
+      const pausedRes = await request(app).get("/api/adapters");
+      expect(pausedRes.status, JSON.stringify(pausedRes.body)).toBe(200);
+      const pausedHermes = pausedRes.body.find((entry: { type: string }) => entry.type === "hermes_gateway");
+      expect(pausedHermes?.overridePaused).toBe(true);
+      expect(pausedHermes?.capabilities?.needsNoManagedSandbox).toBe(true);
+    } finally {
+      setOverridePaused("hermes_gateway", false);
+      unregisterServerAdapter("hermes_gateway");
+    }
+    expect(findServerAdapter("hermes_gateway")).toBe(builtin);
   });
 });

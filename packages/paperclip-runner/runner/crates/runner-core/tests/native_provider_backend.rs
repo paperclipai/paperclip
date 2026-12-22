@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 const CODEX_ACPX_DIGEST: &str =
     "sha256:443491f4e814501a5dc47347e4510e84faeec9c9382e2d4e53bfe69386d5aabc";
 const PI_ACPX_DIGEST: &str =
-    "sha256:42e186b921f36accf3087cf64986a88346dcdb0bdf78c2ef44a2c4f8abd3453a";
+    "sha256:7ae4ee8a0428c609c529c731aff30ca51c77d4ec2f4f02629a4dfb14ee77aaab";
 
 fn temporary_directory(label: &str) -> PathBuf {
     let nonce = SystemTime::now()
@@ -508,7 +508,7 @@ fn prepare_payload(directory: &Path, agent: &str) -> Value {
 fn prepare_payload_with_mode(directory: &Path, agent: &str, mode: &str) -> Value {
     let operations = Vec::new();
     let (runtime_package, runtime_version) = if agent == "codex" {
-        (json!("@openai/codex"), json!("0.170.0"))
+        (json!("@openai/codex"), json!("0.177.4"))
     } else {
         (Value::Null, Value::Null)
     };
@@ -557,7 +557,7 @@ fn pi_prepare_payload(directory: &Path, mode: &str) -> Value {
     provider["agentServerPackage"] = json!("pi-acp");
     provider["agentServerVersion"] = json!("0.0.33");
     provider["agentRuntimePackage"] = json!("@earendil-works/pi-coding-agent");
-    provider["agentRuntimeVersion"] = json!("1.0.0");
+    provider["agentRuntimeVersion"] = json!("1.7.0");
     provider["commandDigest"] = json!(PI_ACPX_DIGEST);
     provider["sidecarArgs"][3] = json!(PI_ACPX_DIGEST);
     provider["providerPolicy"] = json!({"readOnly":true});
@@ -591,7 +591,7 @@ fn pending_acpx_runtime_request(
         provider["agentServerPackage"] = json!("@agentclientprotocol/claude-agent-acp");
         provider["agentServerVersion"] = json!("0.73.0");
         provider["agentRuntimePackage"] = json!("@anthropic-ai/claude-agent-sdk");
-        provider["agentRuntimeVersion"] = json!("0.3.328");
+        provider["agentRuntimeVersion"] = json!("0.3.354");
         provider["commandDigest"] = json!(digest);
         provider["sidecarArgs"][3] = json!(digest);
     } else {
@@ -2614,6 +2614,61 @@ fn settled_opencode_session_continues_after_a_controller_proxy_rebuild() {
 
 #[test]
 #[cfg_attr(windows, ignore = "verified launch is not supported on Windows yet")]
+fn settled_opencode_session_rebinds_across_moved_launch_profile_paths() {
+    let directory = temporary_directory("opencode-settled-moved-paths");
+    let config = opencode_config(&directory);
+    let mut first = NativeProviderCommandExecutor::with_runner_config(&directory, &config);
+    first
+        .execute(&command(
+            1,
+            "run.prepare",
+            opencode_prepare_payload(&directory),
+        ))
+        .unwrap();
+    first
+        .execute(&command(2, "session.open", json!({})))
+        .unwrap();
+    acknowledge_delivered_events(&mut first);
+    drop(first);
+
+    // Next run stages the same OpenCode release under a new pack/artifact root path.
+    let moved_dir = directory.join("moved-pack");
+    fs::create_dir_all(&moved_dir).unwrap();
+    let moved_cmd = moved_dir.join("qualified-opencode-proxy-command");
+    let moved_proxy = moved_dir.join("qualified-opencode-proxy-script");
+    fs::copy(
+        directory.join("qualified-opencode-proxy-command"),
+        &moved_cmd,
+    )
+    .unwrap();
+    fs::copy(
+        directory.join("qualified-opencode-proxy-script"),
+        &moved_proxy,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    for path in [&moved_cmd, &moved_proxy] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o500)).unwrap();
+    }
+    let mut moved = config.clone();
+    let moved_profile = moved.opencode_launch_profile.as_mut().unwrap();
+    moved_profile.command = qualified_artifact(moved_cmd.clone());
+    moved_profile.proxy_script = qualified_artifact(moved_proxy.clone());
+
+    let mut attach_payload = opencode_prepare_payload(&directory);
+    attach_payload["provider"]["command"] = json!(moved_cmd);
+    attach_payload["provider"]["args"] = json!([moved_proxy]);
+
+    let mut recovered = NativeProviderCommandExecutor::with_runner_config(&directory, &moved);
+    recovered
+        .execute(&command(3, "run.attach", attach_payload))
+        .expect("settled OpenCode session should rebind when launch profile paths move with the same release");
+    recovered.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "verified launch is not supported on Windows yet")]
 fn opencode_release_change_still_refuses_a_settled_session() {
     let directory = temporary_directory("opencode-settled-release-change");
     let config = opencode_config(&directory);
@@ -3007,6 +3062,9 @@ fn pi_thinking_change_cannot_attach_to_an_existing_provider_identity() {
                 .contains("requires the same settled ACPX provider profile and session"),
             "unexpected thinking identity rejection: {error}"
         );
+        // The saved conversation is settled, so the controller may continue
+        // the task in a fresh provider session.
+        assert_eq!(error.classification(), Some(PROVIDER_STATE_INCOMPATIBLE));
         assert_eq!(fs::read(&state_path).unwrap(), prior);
     }
     executor

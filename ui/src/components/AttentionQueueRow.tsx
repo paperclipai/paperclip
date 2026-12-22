@@ -44,6 +44,7 @@ import { StatusGlyph } from "./StatusGlyph";
 import { Button } from "./ui/button";
 import { Collapsible, CollapsibleContent } from "./ui/collapsible";
 import { Textarea } from "./ui/textarea";
+import type { CompanyUserProfile } from "../lib/company-members";
 import { AttentionCloseMenu, AttentionForOtherGate, AttentionHiddenChip, AttentionStaleChip } from "./AttentionCloseMenu";
 import { BudgetAlertActions, FailedRunActions } from "./AttentionInlineVerbs";
 import { AttentionInteractionResolver } from "./AttentionInteractionResolver";
@@ -89,6 +90,7 @@ interface AttentionQueueRowProps {
   showTriage?: boolean;
   currentUserId?: string | null;
   userLabelMap?: ReadonlyMap<string, string> | null;
+  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   /** Claim an ownerless card (PAP-749). Pass one stable callback for every row. */
   onClaim?: (item: AttentionItem) => void;
   claiming?: boolean;
@@ -123,6 +125,7 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
   showTriage = false,
   currentUserId,
   userLabelMap,
+  userProfileMap,
   onClaim,
   claiming = false,
   selected = false,
@@ -236,7 +239,7 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
   return (
     <div
       className={cn(
-        "@container relative flex flex-col gap-4 overflow-hidden rounded-xl border border-border bg-card px-4 pt-3 pb-4",
+        "@container relative flex min-w-0 flex-col gap-4 overflow-hidden wrap-anywhere rounded-xl border border-border bg-card px-4 pt-3 pb-4",
         // The feed is uncapped, so off-screen rows must not cost layout/paint
         // while scrolling. The intrinsic-size estimate only matters before a
         // row's first paint; `auto` keeps the real measured height afterwards.
@@ -307,6 +310,7 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
             item={item}
             currentUserId={currentUserId}
             userLabelMap={userLabelMap}
+            userProfileMap={userProfileMap}
             onWithdraw={onWithdraw}
             onArchive={onDismiss}
             onSnooze={onSnooze}
@@ -727,6 +731,7 @@ function InlineResolver({
           companyId={companyId}
           issueId={issueId}
           interactionId={item.subject.id}
+          initialInteraction={item.interaction}
           agentMap={agentMap}
           currentUserId={currentUserId}
           userLabelMap={userLabelMap}
@@ -779,10 +784,12 @@ function ResolverFooter({ toggle, children }: { toggle: ReactNode; children: Rea
 }
 
 /** Approve, reject or send back an approval in place (PAP-775, UX1: also on coordinator Needs You). */
-export function ApprovalResolver({ item, companyId, toggle, onResolved, shareDraft = false, presentation = "panel", artifactRow, onViewDetails, footerContext }: {
+export function ApprovalResolver({ item, companyId, toggle, onResolving, onResolveFailed, onResolved, shareDraft = false, presentation = "panel", artifactRow, onViewDetails, footerContext }: {
   item: AttentionItem;
   companyId: string;
   toggle: ReactNode;
+  onResolving?: (optimistic?: { label?: string; outcome?: string }) => void;
+  onResolveFailed?: (error?: unknown) => void;
   onResolved?: () => void;
   /** Another view shows this same approval (PAP-775): share the decision note
    * and the in-flight action with it, so typing mirrors and nothing sends twice. */
@@ -802,7 +809,10 @@ export function ApprovalResolver({ item, companyId, toggle, onResolved, shareDra
 }) {
   const queryClient = useQueryClient();
   const [actionError, setActionError] = useState<string | null>(null);
-  const onError = (error: unknown) => setActionError(error instanceof Error ? error.message : "The decision could not be saved.");
+  const onError = (error: unknown) => {
+    setActionError(error instanceof Error ? error.message : "The decision could not be saved.");
+    onResolveFailed?.(error);
+  };
   // Keyed by the request's last (re)submission: a revised request starts clean.
   const draftKey = shareDraft ? reviseDraftKey(`approval:${item.subject.id}`, item.updatedAt) : null;
   const [sharedDraft, updateSharedDraft] = useReviseDraft(draftKey);
@@ -822,19 +832,28 @@ export function ApprovalResolver({ item, companyId, toggle, onResolved, shareDra
   const approve = useMutation({
     mutationFn: send("accept", (decisionNote) => approvalsApi.approve(item.subject.id, decisionNote)),
     onSuccess: invalidate,
-    onMutate: () => setActionError(null),
+    onMutate: () => {
+      setActionError(null);
+      onResolving?.({ label: "Approved", outcome: "approved" });
+    },
     onError,
   });
   const reject = useMutation({
     mutationFn: send("reject", (decisionNote) => approvalsApi.reject(item.subject.id, decisionNote)),
     onSuccess: invalidate,
-    onMutate: () => setActionError(null),
+    onMutate: () => {
+      setActionError(null);
+      onResolving?.({ label: "Rejected", outcome: "rejected" });
+    },
     onError,
   });
   const revise = useMutation({
     mutationFn: send("revise", (decisionNote) => approvalsApi.requestRevision(item.subject.id, decisionNote)),
     onSuccess: invalidate,
-    onMutate: () => setActionError(null),
+    onMutate: () => {
+      setActionError(null);
+      onResolving?.({ label: "Revision requested", outcome: "revision_requested" });
+    },
     onError,
   });
   // Either view sending disables both.
@@ -892,28 +911,39 @@ export function ApprovalResolver({ item, companyId, toggle, onResolved, shareDra
 }
 
 /** Approve or reject a join request in place (PAP-775, UX1). */
-export function JoinRequestResolver({ item, companyId, toggle, onResolved, presentation = "panel" }: {
+export function JoinRequestResolver({ item, companyId, toggle, onResolving, onResolveFailed, onResolved, presentation = "panel" }: {
   item: AttentionItem;
   companyId: string;
   toggle: ReactNode;
+  onResolving?: (optimistic?: { label?: string; outcome?: string }) => void;
+  onResolveFailed?: (error?: unknown) => void;
   onResolved?: () => void;
   /** "card": the Needs You card (who is asking, then Decline · Approve access); "panel" (default): Reject · Approve. */
   presentation?: "card" | "panel";
 }) {
   const queryClient = useQueryClient();
   const [actionError, setActionError] = useState<string | null>(null);
-  const onError = (error: unknown) => setActionError(error instanceof Error ? error.message : "The join request could not be saved.");
+  const onError = (error: unknown) => {
+    setActionError(error instanceof Error ? error.message : "The join request could not be saved.");
+    onResolveFailed?.(error);
+  };
   const invalidate = () => { invalidateAttentionRecordViews(queryClient, companyId, item); onResolved?.(); };
   const approve = useMutation({
     mutationFn: () => accessApi.approveJoinRequest(companyId, item.subject.id),
     onSuccess: invalidate,
-    onMutate: () => setActionError(null),
+    onMutate: () => {
+      setActionError(null);
+      onResolving?.({ label: "Access approved", outcome: "approved" });
+    },
     onError,
   });
   const reject = useMutation({
     mutationFn: () => accessApi.rejectJoinRequest(companyId, item.subject.id),
     onSuccess: invalidate,
-    onMutate: () => setActionError(null),
+    onMutate: () => {
+      setActionError(null);
+      onResolving?.({ label: "Declined", outcome: "rejected" });
+    },
     onError,
   });
   const pending = approve.isPending || reject.isPending;

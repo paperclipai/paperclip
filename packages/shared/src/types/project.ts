@@ -9,7 +9,8 @@ import type { AgentEnvConfig } from "./secrets.js";
 export interface ProjectGitAuthorization {
   grantId: string | null;
   authorizedByUserId: string | null;
-  options: Array<{ grantId: string; connectionName: string; login: string }>;
+  authorizedRepositoryIds?: string[];
+  options: Array<{ grantId: string; connectionName: string; login: string; repositoryIds?: string[] }>;
 }
 
 export type ProjectWorkspaceSourceType = "local_path" | "git_repo" | "remote_managed" | "non_git_path";
@@ -110,6 +111,7 @@ export interface ProjectDiscoveryPage {
 export interface ProjectEnvironmentOptions {
   groups: Array<{
     storageProviderPluginId: string | null;
+    requiresGitAuthorization?: boolean;
     environments: Array<{ id: string; name: string }>;
   }>;
   defaultEnvironmentId: string | null;
@@ -120,6 +122,7 @@ export interface ProjectWorkspaceProviderConfiguration {
   source: "project" | "core";
   pluginId: string | null;
   displayName: string;
+  requiresGitAuthorization?: boolean;
   providers: Array<{ id: string; displayName: string; isDefault: boolean }>;
   effectivePolicy: ProjectExecutionWorkspacePolicy | null;
   error: string | null;

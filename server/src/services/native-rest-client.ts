@@ -1,7 +1,7 @@
 import Ajv, { type ValidateFunction } from "ajv";
 import addFormats from "ajv-formats";
 import { HttpError } from "../errors.js";
-import { redactSensitiveText } from "../redaction.js";
+import { redactConnectorResponseValue } from "../redaction.js";
 import { descriptorHash, stableHash } from "./tool-catalog-hash.js";
 
 /** Shared transport for native provider catalogs (Daytona, Unikraft). Each
@@ -57,10 +57,7 @@ export function nativeRestSender(options: {
     } finally { signal.removeEventListener("abort", abort); }
   }
   function sanitize(value: unknown): unknown {
-    if (typeof value === "string") return redactSensitiveText(value.split(secret).join("[REDACTED]"));
-    if (Array.isArray(value)) return value.map(sanitize);
-    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, sanitize(item)]));
-    return value;
+    return redactConnectorResponseValue(value, secret);
   }
 
   /** `expectedStatuses` maps a provider-documented non-2xx outcome (for

@@ -62,7 +62,7 @@ export function AiConnectionDesignExamples() {
       <LocalProviderLoginInstructions
         adapterType="claude_local"
         login={{ isolated: true, preparing: false, status: "sign_in_required", error: null,
-          command: "CLAUDE_CONFIG_DIR='/example/connection-login' claude auth login", retry: () => {} }}
+          authorizationUrl: "https://claude.ai/oauth/authorize?example=1", retry: () => {} }}
       />
     </div>
   );

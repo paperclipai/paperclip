@@ -19,6 +19,8 @@ vi.mock("../adapters/registry.js", () => ({
   listServerAdapters: () => [{ type: "codex_local" }, { type: "claude_local" }, { type: "paperclip_runner" }, ...legacy.extraTypes.map(type => ({ type }))],
   findServerAdapter: (type: string) => ({ type }),
   findActiveServerAdapter: (type: string) => ({ type }),
+  isShippedServerAdapter: () => false,
+  canRefreshAdapterModels: () => false,
   isOverridePaused: () => false,
   hasActiveAdapterOverride: () => false,
   waitForExternalAdapters: async () => {},

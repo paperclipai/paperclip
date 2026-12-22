@@ -15,6 +15,7 @@ describe("task workspace admission authority", () => {
     { admittedInput: { schema: "paperclip.native-execution-input.v3", binding: { executionWorkspaceId: "old-projectless-run" } }, restarting: false, hasLeaseOwner: false },
     { admittedInput: null, restarting: true, hasLeaseOwner: false },
     { admittedInput: null, restarting: false, hasLeaseOwner: true },
+    { admittedInput: null, restarting: false, hasLeaseOwner: false, nativeReview: true },
   ])("defers pending root changes while immutable execution/recovery owns the root", admission => {
     expect(canApplyTaskWorkspaceSelectionAtAdmission(admission)).toBe(false);
   });

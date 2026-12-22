@@ -15,15 +15,10 @@ export function useAnnouncementAnimation(announcement: Announcement, previewSrc?
     const timeout = setTimeout(() => controller.abort(), 5000);
     void (async () => {
       try {
-        const response = await fetch(src, {
-          credentials: "same-origin", cache: "no-store", redirect: "error",
-          referrerPolicy: "no-referrer", signal: controller.signal,
-        });
-        if (!response.ok || response.headers.get("content-type")?.split(";")[0] !== "text/html") return;
-        const html = await response.text();
-        if (!controller.signal.aborted) {
-          // srcdoc does not inherit the fetch response's CSP. Apply its
-          // resource restrictions again, alongside the iframe's empty sandbox.
+        const html = await readAnimationHtml(src, controller.signal);
+        if (html !== null && !controller.signal.aborted) {
+          // The frame does not inherit the fetch response's CSP. Apply its
+          // resource restrictions again; the frame also sends them as a header.
           setLoaded({ key, document: `<meta http-equiv="Content-Security-Policy" content="${ANNOUNCEMENT_ANIMATION_CSP}">${html}` });
         }
       } catch { /* The static image stays visible, with no error popup. */ }
@@ -33,4 +28,20 @@ export function useAnnouncementAnimation(announcement: Announcement, previewSrc?
   }, [enabled, key, src]);
 
   return enabled && loaded?.key === key ? loaded.document : null;
+}
+
+const DATA_HTML_PREFIX = "data:text/html;charset=utf-8,";
+
+/**
+ * The animation document, or null when it is unavailable. Design-guide
+ * previews pass an inline `data:` document, read here without a request.
+ */
+async function readAnimationHtml(src: string, signal: AbortSignal): Promise<string | null> {
+  if (src.startsWith(DATA_HTML_PREFIX)) return decodeURIComponent(src.slice(DATA_HTML_PREFIX.length));
+  const response = await fetch(src, {
+    credentials: "same-origin", cache: "no-store", redirect: "error",
+    referrerPolicy: "no-referrer", signal,
+  });
+  if (!response.ok || response.headers.get("content-type")?.split(";")[0] !== "text/html") return null;
+  return response.text();
 }

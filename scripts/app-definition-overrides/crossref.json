@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "slug": "crossref",
+  "name": "Crossref",
+  "description": "Search scholarly DOIs, academic publications, citation counts, journals, and research funders via Crossref's open REST API with zero API keys required.",
+  "categories": [
+    "data",
+    "content"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/crossref.svg"
+  },
+  "urlPatterns": [
+    "https://www.crossref.org/*",
+    "https://api.crossref.org/*",
+    "https://doi.org/*"
+  ],
+  "docsUrl": "https://api.crossref.org/swagger-ui/index.html",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "crossref_get_work",
+      "crossref_search_funders",
+      "crossref_search_journals",
+      "crossref_search_works"
+    ]
+  },
+  "agentInstructions": {
+    "id": "crossref-default-v1",
+    "version": 1,
+    "text": "When working with Crossref: use read-only scholarly searches, DOI lookups, and journal or funder queries to verify citations, publication dates, and research metadata, keeping row limits small; no write actions are supported. Send only public DOIs, paper titles, author names, journal names, or funder queries—never private user data, credentials, or internal secrets. If a DOI returns not found or a query fails, verify the DOI format or broaden the search terms rather than retrying the same failing request in a tight loop."
+  },
+  "methods": [
+    {
+      "key": "public-rest",
+      "label": "Connect Crossref",
+      "transport": "rest_api",
+      "auth": "none",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect directly to Crossref's open scholarly metadata REST API with no API key required.",
+      "defaults": {
+        "serverUrl": "https://api.crossref.org"
+      },
+      "guidanceMd": "Crossref provides a free, public read-only REST API at `https://api.crossref.org` for scholarly DOIs, journals, and funders with no account or API key required. Click Connect to enable scholarly metadata and citation lookups for your agents.",
+      "riskTier": "S1",
+      "consoleLinks": {
+        "docs": "https://api.crossref.org/swagger-ui/index.html"
+      }
+    }
+  ]
+}

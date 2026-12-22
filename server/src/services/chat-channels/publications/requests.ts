@@ -1,4 +1,5 @@
 import { publicationTransportOrderKey } from "./order.js";
+import { chatConversationColumnsWithoutGuidance } from "../conversation-columns.js";
 import { publicationSummary } from "../activity.js";
 import { fileTransferProjectionColumns } from "../microsoft-teams/file-transfer-projection.js";
 import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
@@ -106,7 +107,7 @@ export function createChatPublicationRequests(db: Db, options: RequestOptions) {
     if (emailBoundary?.endpoint.publicationMode === "explicit")
       throw badRequest("Use an explicit email send action");
     const conversation = await db
-      .select()
+      .select(chatConversationColumnsWithoutGuidance)
       .from(chatConversations)
       .where(
         and(
@@ -273,7 +274,7 @@ export function createChatPublicationRequests(db: Db, options: RequestOptions) {
           rejected.result?.code !== rejectionCode ||
           !validRejectedIds(payload.attachmentIds)
         ) {
-          throw conflict("Board send rejection receipt is unavailable");
+          throw conflict("Message rejection receipt is unavailable");
         }
         // The negative receipt is immutable, including when the caller retries
         // with different content or the previous owner comment was deleted.

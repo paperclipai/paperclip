@@ -88,6 +88,7 @@ export const PageLoad: Story = {
   parameters: { paperclip: { notes: "Production page registry reads a batch of saved status, then resolves missing previews after document load and core queries settle. Duplicate mounted links share one query. Cache/provider responses are fixtures; database behavior has separate integration tests." } },
 };
 export const Open: Story = {};
+export const Queued: Story = { args: { state: "queued" } };
 export const Merged: Story = { args: { state: "merged" } };
 export const Conflicts: Story = { args: { state: "conflicts" } };
 export const Draft: Story = { args: { state: "draft" } };

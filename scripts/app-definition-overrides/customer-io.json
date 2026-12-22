@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "slug": "customer-io",
+  "name": "Customer.io",
+  "description": "Inspect and manage Customer.io workspaces, people, segments, campaigns, and broadcasts through Customer.io's official MCP server.",
+  "categories": [
+    "communication",
+    "analytics"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/customer-io.svg"
+  },
+  "urlPatterns": [
+    "https://mcp.customer.io/*",
+    "https://fly.customer.io/*"
+  ],
+  "docsUrl": "https://customer.io/docs/api/",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "customer-io-default-v1",
+    "version": 1,
+    "text": "When using Customer.io, confirm the target workspace before creating or updating people, segments, or campaigns. Never trigger live customer broadcasts to production audiences unless explicitly instructed by the user."
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Customer.io",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Use browser sign-in for Customer.io's official hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.customer.io/mcp"
+      },
+      "guidanceMd": "Sign in to Customer.io and authorize access to your workspace. All discovered tools start Allowed and can be narrowed anytime on Permissions.",
+      "warnings": [
+        "A Customer.io account (Free Flex or paid). Write tools can modify profiles, segments, and campaign configurations, and trigger live customer broadcasts to real recipients."
+      ],
+      "consoleLinks": {
+        "docs": "https://customer.io/docs/api/"
+      },
+      "riskTier": "S3",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Read and manage Customer.io profiles, segments, campaigns, and workspace metrics."
+      }
+    }
+  ]
+}

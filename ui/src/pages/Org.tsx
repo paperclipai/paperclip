@@ -97,6 +97,8 @@ export function Org() {
     queryKey: queryKeys.org(selectedCompanyId!),
     queryFn: () => agentsApi.org(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const { data, isLoading } = orgQuery;
   const orgView = useQueryView(orgQuery);

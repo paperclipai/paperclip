@@ -67,8 +67,7 @@ test("legacy adoption and inline account cancellation preserve the agent configu
   await expect(page.getByRole("button", { name: "Connect another account", exact: true })).toBeFocused();
   await page.screenshot({ path: testInfo.outputPath("agent-ai-connection.png"), fullPage: true });
   await page.getByRole("button", { name: /Responsible user’s connection/ }).click();
-  await expect(page.getByRole("dialog")).toContainText(`Adopt Connections for ${agent.name}`);
-  await page.getByRole("dialog").getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
   const after = await (await request.get(`/api/agents/${agent.id}`)).json();
   expect(after.adapterType).toBe(agent.adapterType);
   expect(after.adapterConfig).toEqual(agent.adapterConfig);

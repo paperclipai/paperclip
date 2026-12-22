@@ -408,8 +408,13 @@ Cloud still stores no provider token.
   `gave_up`) and an activity entry `tool_connection.google_access_ended` or
   `tool_connection.google_access_not_ended`. A row whose company was deleted
   writes only a server log line.
-- Company deletion queues every managed Google refresh token of the company in
-  the delete transaction (`reason = company_deleted`), before the secrets go.
+- Company deletion queues every managed and customer-owned Google OAuth token of
+  the company in the delete transaction (`reason = company_deleted`), before the
+  secrets go.
+- Removing or suspending a company member queues any personal Google OAuth token
+  owned by that member whose secret is not still in live use elsewhere
+  (`reason = grant_revoked`) before deleting the member's user-scoped secrets,
+  then wakes the `google-pending-revocation` worker on commit.
 - When an instance admin's Cloud connection status check gets a signed answer
   that the instance is `removed` (a `401` alone does not count), the app, in
   in one transaction for all companies (so the work is saved before any token
@@ -427,7 +432,11 @@ grant sent one at a time, but two different Google accounts can return it too.
 Grants record no Google account identity (none of the 14 scopes returns one),
 so the app cannot report `ended` for it.
 
-Connections on a customer-owned Google OAuth client are removed locally only.
+Connections on a customer-owned (`direct_oauth`) Google OAuth client revoke
+their refresh token (or access token when no refresh token is stored) directly
+at `https://oauth2.googleapis.com/revoke` over guarded HTTPS (`200` and `400
+invalid_token` settle as ended; `5xx` and network timeouts retry through
+`google_pending_revocations` under `profile = direct_oauth`).
 
 | App | Read profile | Write profile |
 | --- | --- | --- |

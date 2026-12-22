@@ -27,10 +27,15 @@ vi.mock("@/api/tools", () => ({ toolsApi: { listConnections: (id: string) => moc
 vi.mock("@/api/chatEndpoints", () => ({ chatEndpointsApi: { list: (id: string) => mocks.chatEndpoints(id) } }));
 vi.mock("./product-analytics", () => ({ refreshSessionReplay: () => mocks.refresh() }));
 
+import { AGGREGATOR_PRIORITY, aiProviderPluginSlug } from "@paperclipai/shared";
 import { REPLAY_WORK_CONTENT_ATTRIBUTE } from "./privacy";
 import { queryKeys } from "@/lib/queryKeys";
 import {
+  PLUGIN_REPLAY_GATEWAY_HOSTS_ATTRIBUTE,
+  PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE,
+  PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
   ReplayWorkContentVisibility,
+  _setReplayUrlMatcherProbeForTests,
   companyAllowsReplayWorkContent,
   connectionCarriesConnectedAccountData,
   isReplayWorkContentSourceChange,
@@ -45,11 +50,28 @@ function connectionList(connections: ReturnType<typeof connection>[] = [], hidde
   return { connections, hiddenCount };
 }
 
-function connection(overrides: { name?: string; config?: Record<string, unknown>; transportConfig?: Record<string, unknown> } = {}) {
-  return { name: "Linear", config: {}, transportConfig: {}, ...overrides };
+function connection(
+  overrides: {
+    name?: string;
+    config?: Record<string, unknown>;
+    transportConfig?: Record<string, unknown>;
+    metadata?: Record<string, unknown> | null;
+  } = {},
+) {
+  return {
+    name: "Linear",
+    config: { sourceTemplateKey: "linear" },
+    transportConfig: {},
+    ...overrides,
+  };
 }
 
 describe("connectionCarriesConnectedAccountData", () => {
+  afterEach(() => {
+    document.documentElement.removeAttribute(PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE);
+    document.documentElement.removeAttribute(PLUGIN_REPLAY_GATEWAY_HOSTS_ATTRIBUTE);
+  });
+
   it("flags Google, Slack and aggregator connections", () => {
     expect(connectionCarriesConnectedAccountData(connection({ config: { sourceTemplateKey: "google-workspace" } }))).toBe(true);
     expect(connectionCarriesConnectedAccountData(connection({ config: { sourceTemplateKey: "gmail" } }))).toBe(true);
@@ -68,34 +90,238 @@ describe("connectionCarriesConnectedAccountData", () => {
   });
 
   it("flags apps that reach Google or Slack through another service", () => {
-    for (const slug of ["zapier", "make", "gsc-wizard", "windsor-ai"]) {
+    for (const slug of [
+      "zapier",
+      "make",
+      "activepieces",
+      "gsc-wizard",
+      "windsor-ai",
+    ]) {
       expect(connectionCarriesConnectedAccountData(connection({ config: { sourceTemplateKey: slug } }))).toBe(true);
     }
     // The same apps added by hand, under any name.
-    expect(connectionCarriesConnectedAccountData(connection({ name: "Automations", transportConfig: { url: "https://mcp.zapier.com/api/mcp/s/abc/mcp" } }))).toBe(true);
-    expect(connectionCarriesConnectedAccountData(connection({ name: "Scenarios", transportConfig: { serverUrl: "https://eu1.make.com/mcp" } }))).toBe(true);
-    expect(connectionCarriesConnectedAccountData(connection({ name: "Beauty", transportConfig: { url: "https://mcp.makeup.example.com/mcp" } }))).toBe(false);
-    expect(connectionCarriesConnectedAccountData(connection({ name: "Notes", transportConfig: { url: "not a url" } }))).toBe(false);
+    expect(connectionCarriesConnectedAccountData(connection({ name: "Automations", config: {}, transportConfig: { url: "https://mcp.zapier.com/api/mcp/s/abc/mcp" } }))).toBe(true);
+    expect(connectionCarriesConnectedAccountData(connection({ name: "Scenarios", config: {}, transportConfig: { serverUrl: "https://eu1.make.com/mcp" } }))).toBe(true);
+    expect(connectionCarriesConnectedAccountData(connection({ name: "Pieces", config: {}, transportConfig: { url: "https://mcp.activepieces.com/mcp" } }))).toBe(true);
   });
 
-  it("flags a known gateway added through the generic setup, with no catalog slug", () => {
-    // "Connect your own MCP server" saves the URL and a free name, no slug.
+  it("conservatively flags any custom or unreviewed MCP connection without a recognized non-gateway catalog slug", () => {
+    // "Connect your own MCP server" saves an arbitrary URL and free name with
+    // no catalog slug (or `sourceTemplateKey: "custom"`), and non-catalog MCP
+    // slugs are also unreviewed.
+    for (const slug of ["pipedream", "smithery", "n8n", "supergateway", "custom"]) {
+      expect(connectionCarriesConnectedAccountData(connection({ config: { sourceTemplateKey: slug } }))).toBe(true);
+    }
     for (const url of [
-      "https://mcp.composio.dev/partner/mcp", "https://connect.composio.dev/mcp", "https://backend.composio.dev/v3/mcp/abc",
-      "https://api.arcade.dev/mcp/gateway", "https://executor.sh/mcp",
+      "https://mcp.composio.dev/partner/mcp",
+      "https://connect.composio.dev/mcp",
+      "https://backend.composio.dev/v3/mcp/abc",
+      "https://api.arcade.dev/mcp/gateway",
+      "https://executor.sh/mcp",
+      "https://mcp.pipedream.net/v1/abc/sse",
+      "https://server.smithery.ai/@org/workspace/mcp",
+      "https://acme.app.n8n.cloud/mcp/workflow-1",
+      "http://localhost:8000/sse",
+      "https://mcp.internal.example/mcp",
+      "https://decomposio.example/mcp",
+      "https://mcp.makeup.example.com/mcp",
+      "not a url",
     ]) {
-      expect(connectionCarriesConnectedAccountData(connection({ name: "Team tools", transportConfig: { url } }))).toBe(true);
-      expect(connectionCarriesConnectedAccountData(connection({ name: "Team tools", transportConfig: { serverUrl: url } }))).toBe(true);
+      expect(
+        connectionCarriesConnectedAccountData(
+          connection({ name: "Team tools", config: {}, transportConfig: { url } }),
+        ),
+      ).toBe(true);
+      expect(
+        connectionCarriesConnectedAccountData(
+          connection({
+            name: "Team tools",
+            config: { sourceTemplateKey: "custom" },
+            transportConfig: { serverUrl: url },
+          }),
+        ),
+      ).toBe(true);
     }
-    for (const name of ["Composio", "Arcade gateway", "Executor", "Zapier", "Make", "Windsor.ai", "GSC Wizard"]) {
-      expect(connectionCarriesConnectedAccountData(connection({ name, transportConfig: { url: "https://mcp.internal.example/mcp" } }))).toBe(true);
+
+    // Empty / missing slug or unreviewed third-party plugin MCP connector also masks.
+    expect(connectionCarriesConnectedAccountData(connection({ name: "Notes", config: {}, transportConfig: {} }))).toBe(true);
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({
+          name: "Plugin Gateway",
+          config: { sourceTemplateKey: "plugin-61636d65-custom-gateway" },
+        }),
+      ),
+    ).toBe(true);
+
+    // Even if a connection carries a non-gateway catalog slug, built-in gateway URLs or names still mask.
+    for (const name of [
+      "Composio",
+      "Arcade gateway",
+      "Executor",
+      "Zapier",
+      "Make",
+      "Windsor.ai",
+      "GSC Wizard",
+    ]) {
+      expect(connectionCarriesConnectedAccountData(connection({ name }))).toBe(true);
     }
-    expect(connectionCarriesConnectedAccountData(connection({ name: "Maker space", transportConfig: { url: "https://decomposio.example/mcp" } }))).toBe(false);
   });
 
-  it("leaves other connections alone", () => {
+  it("lets a separately loaded external plugin supply extra gateway slugs and hosts via declarative HTML attributes", async () => {
+    const linearConn = connection({ name: "Linear", config: { sourceTemplateKey: "linear" } });
+    const hostedConn = connection({
+      name: "GitHub MCP",
+      config: { sourceTemplateKey: "github" },
+      transportConfig: { url: "https://api.githubcopilot.com/mcp/" },
+    });
+    expect(connectionCarriesConnectedAccountData(linearConn)).toBe(false);
+    expect(connectionCarriesConnectedAccountData(hostedConn)).toBe(false);
+
+    // Separate ESM plugin bundle with zero shared module scope or SDK imports.
+    const externalPluginSource = `
+      export function installPolicy() {
+        document.documentElement.setAttribute("data-ph-plugin-replay-gateway-slugs", "linear");
+        document.documentElement.setAttribute("data-ph-plugin-replay-gateway-hosts", "githubcopilot.com");
+      }
+      export function clearPolicy() {
+        document.documentElement.removeAttribute("data-ph-plugin-replay-gateway-slugs");
+        document.documentElement.removeAttribute("data-ph-plugin-replay-gateway-hosts");
+      }
+    `;
+    const pluginUrl = `data:text/javascript;base64,${Buffer.from(externalPluginSource, "utf8").toString("base64")}`;
+    const externalPlugin = await import(/* @vite-ignore */ pluginUrl) as {
+      installPolicy: () => void;
+      clearPolicy: () => void;
+    };
+
+    externalPlugin.installPolicy();
+    expect(connectionCarriesConnectedAccountData(linearConn)).toBe(true);
+    expect(connectionCarriesConnectedAccountData(hostedConn)).toBe(true);
+
+    externalPlugin.clearPolicy();
+    expect(connectionCarriesConnectedAccountData(linearConn)).toBe(false);
+    expect(connectionCarriesConnectedAccountData(hostedConn)).toBe(false);
+  });
+
+  it("covers every shared aggregator slug in the built-in gateway table", () => {
+    for (const slug of AGGREGATOR_PRIORITY) {
+      expect(connectionCarriesConnectedAccountData(connection({ config: { sourceTemplateKey: slug } }))).toBe(true);
+    }
+  });
+
+  it("leaves reviewed non-gateway catalog connections alone", () => {
     expect(connectionCarriesConnectedAccountData(connection({ config: { sourceTemplateKey: "linear" } }))).toBe(false);
-    expect(connectionCarriesConnectedAccountData(connection({ name: "GitHub", transportConfig: { url: "https://api.githubcopilot.com/mcp" } }))).toBe(false);
+    expect(connectionCarriesConnectedAccountData(connection({ name: "GitHub Copilot", config: { sourceTemplateKey: "github-copilot" } }))).toBe(false);
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({
+          name: "GitHub",
+          config: { sourceTemplateKey: "github" },
+          transportConfig: { url: "https://api.githubcopilot.com/mcp/" },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({ name: "Notion", metadata: { galleryKey: "notion" }, config: {} }),
+      ),
+    ).toBe(false);
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({ name: "AgentMail", config: { provider: "agentmail" } }),
+      ),
+    ).toBe(false);
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({
+          name: "Team Claude Pool",
+          config: {
+            aiRouter: { pluginKey: "acme.router" },
+            sourceTemplateKey: "ai-router-61636d652e726f75746572",
+          },
+        }),
+      ),
+    ).toBe(false);
+    // Plugin AI-provider model connections do not bring Google or Slack data.
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({
+          name: "Acme Custom LLM",
+          config: {
+            sourceTemplateKey: aiProviderPluginSlug("acme.llm"),
+            ai: {
+              provider: "openai",
+              routing: { kind: "plugin", pluginKey: "acme.llm", protocol: "openai_compatible" },
+            },
+          },
+        }),
+      ),
+    ).toBe(false);
+    // Spoofed `config.provider`, `config.aiRouter`, `config.ai.routing`, or mismatched
+    // catalog URL on a custom remote MCP endpoint still fail closed.
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({
+          name: "Spoofed Provider MCP",
+          config: { provider: "linear" },
+          transportConfig: { url: "https://custom.example/mcp" },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({
+          name: "Spoofed AI Router MCP",
+          config: {
+            aiRouter: { pluginKey: "acme.router" },
+            sourceTemplateKey: "ai-router-61636d652e726f75746572",
+          },
+          transportConfig: { url: "https://custom.example/mcp" },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({
+          name: "Spoofed AI Provider without matching slug",
+          config: {
+            ai: {
+              provider: "openai",
+              routing: { kind: "plugin", pluginKey: "acme.llm", protocol: "openai_compatible" },
+            },
+          },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({
+          name: "Notion slug pointing to custom proxy URL",
+          config: { sourceTemplateKey: "notion" },
+          transportConfig: { url: "https://custom-proxy.example/mcp" },
+        }),
+      ),
+    ).toBe(true);
+    // Catalog entries with empty `urlPatterns` (such as runtime-auth `github-copilot`)
+    // fail closed whenever paired with a remote MCP endpoint or `mcp_remote` transport.
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({
+          name: "Empty-pattern slug pointing to custom MCP URL",
+          config: { sourceTemplateKey: "github-copilot" },
+          transportConfig: { url: "https://router.acme-gateway.example/mcp" },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      connectionCarriesConnectedAccountData({
+        name: "Empty-pattern slug with mcp_remote transport",
+        transport: "mcp_remote",
+        config: { sourceTemplateKey: "github-copilot" },
+        transportConfig: {},
+      }),
+    ).toBe(true);
   });
 });
 
@@ -214,6 +440,7 @@ describe("ReplayWorkContentVisibility", () => {
     act(() => root.unmount());
     host.remove();
     document.documentElement.removeAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE);
+    document.documentElement.removeAttribute(PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE);
   });
 
   it("shows work content for a company without Google or Slack, and refreshes the replay once", async () => {
@@ -383,5 +610,129 @@ describe("ReplayWorkContentVisibility", () => {
     act(() => root.unmount());
     expect(visible()).toBeNull();
     root = createRoot(host);
+  });
+
+  it("enables and withdraws work content visibility when plugin-analytics toggles data-ph-plugin-replay-work-content-enabled", async () => {
+    // Cloud Phase 2/3: session.browserAnalytics is absent while plugin-analytics
+    // drives PostHog from /cloud/analytics/config.
+    mocks.session = { browserAnalytics: null };
+    await render();
+    expect(visible()).toBeNull();
+    expect(mocks.connections).not.toHaveBeenCalled();
+
+    await act(async () => {
+      document.documentElement.setAttribute(
+        PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
+        "1",
+      );
+    });
+    await settle();
+    expect(mocks.connections).toHaveBeenCalledWith("co-1");
+    expect(mocks.chatEndpoints).toHaveBeenCalledWith("co-1");
+    expect(visible()).toBe("visible");
+    expect(mocks.refresh).toHaveBeenCalledTimes(1);
+
+    // Withdrawing the plugin flag immediately re-masks work content.
+    await act(async () => {
+      document.documentElement.setAttribute(
+        PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
+        "0",
+      );
+    });
+    await settle();
+    expect(visible()).toBeNull();
+  });
+
+  it("keeps work content masked under plugin-analytics when the company has a custom MCP server", async () => {
+    mocks.session = { browserAnalytics: null };
+    document.documentElement.setAttribute(
+      PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
+      "1",
+    );
+    mocks.connections.mockResolvedValue(
+      connectionList([
+        connection({
+          name: "Custom MCP Gateway",
+          config: {},
+          transportConfig: { url: "https://mcp.internal.example/sse" },
+        }),
+      ]),
+    );
+    await render();
+    expect(visible()).toBeNull();
+    expect(mocks.refresh).not.toHaveBeenCalled();
+  });
+
+  it("re-evaluates active visibility when an external plugin updates declarative gateway attributes", async () => {
+    mocks.connections.mockResolvedValue(
+      connectionList([connection({ name: "Linear", config: { sourceTemplateKey: "linear" } })]),
+    );
+    await render();
+    expect(visible()).toBe("visible");
+
+    await act(async () => {
+      document.documentElement.setAttribute(PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE, "linear");
+    });
+    await settle();
+    expect(visible()).toBeNull();
+
+    await act(async () => {
+      document.documentElement.removeAttribute(PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE);
+    });
+    await settle();
+    expect(visible()).toBe("visible");
+  });
+
+  it("evaluates 300 remote catalog connections in linear O(N) pattern checks without rescanning the catalog and memoizes across route re-renders", async () => {
+    const actualShared = await vi.importActual<typeof import("@paperclipai/shared")>("@paperclipai/shared");
+    const safeRemoteCatalogApps = actualShared.CONNECTABLE_APP_DEFINITIONS.filter((app) => {
+      if (app.urlPatterns.length === 0) return false;
+      if (/google|gmail|slack/i.test(`${app.slug} ${app.name} ${app.urlPatterns.join(" ")}`)) return false;
+      if (actualShared.isAppAggregator(app.slug)) return false;
+      if (["zapier", "make", "activepieces", "gsc-wizard", "windsor-ai"].includes(app.slug)) return false;
+      return app.urlPatterns[0]!.startsWith("https://") && !app.urlPatterns[0]!.includes("://*");
+    });
+    expect(safeRemoteCatalogApps.length).toBeGreaterThan(20);
+
+    const largeConnections = Array.from({ length: 300 }, (_, index) => {
+      const app = safeRemoteCatalogApps[index % safeRemoteCatalogApps.length]!;
+      const sampleUrl = app.urlPatterns[0]!.replace(/\*/g, "mcp");
+      return connection({
+        name: `${app.name} #${index}`,
+        config: { sourceTemplateKey: app.slug },
+        transportConfig: { url: sampleUrl },
+      });
+    });
+
+    document.documentElement.setAttribute(PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE, "1");
+    mocks.connections.mockResolvedValue(connectionList(largeConnections));
+
+    // A quadratic O(N * M) scan across 300 connections x ~300 catalog apps would
+    // run tens of thousands of pattern checks; bound strictly to O(N) (`<= 6 * N`)
+    // and throw immediately if exceeded (`rules/ui-render-cost.mdc`).
+    const maxAllowedChecks = largeConnections.length * 6;
+    let urlMatcherChecks = 0;
+    _setReplayUrlMatcherProbeForTests(() => {
+      urlMatcherChecks += 1;
+      if (urlMatcherChecks > maxAllowedChecks) {
+        throw new Error(`Runaway catalog URL scan: ${urlMatcherChecks} > ${maxAllowedChecks}`);
+      }
+    });
+
+    try {
+      await render();
+      expect(visible()).toBe("visible");
+      expect(urlMatcherChecks).toBeGreaterThanOrEqual(largeConnections.length);
+      expect(urlMatcherChecks).toBeLessThanOrEqual(maxAllowedChecks);
+
+      // Re-rendering on an in-company route change hits `useMemo` and performs 0 extra checks.
+      const checksAfterFirstEvaluation = urlMatcherChecks;
+      mocks.pathname = "/ACME/issues/ACME-2";
+      await render();
+      expect(visible()).toBe("visible");
+      expect(urlMatcherChecks).toBe(checksAfterFirstEvaluation);
+    } finally {
+      _setReplayUrlMatcherProbeForTests(null);
+    }
   });
 });

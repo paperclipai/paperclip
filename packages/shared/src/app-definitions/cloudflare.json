@@ -72,12 +72,42 @@
         "prefix": "Bearer "
       },
       "consoleLinks": {
-        "keys": "https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/",
+        "keys": "https://dash.cloudflare.com/profile/api-tokens",
         "docs": "https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/"
       },
       "warnings": [
         "A Cloudflare account with access to the resources being connected."
       ]
     }
-  ]
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/",
+    "read": [
+      "d1_studio",
+      "docs",
+      "search",
+      "usage_alert",
+      "whoami",
+      "workers_diagram"
+    ],
+    "write": [
+      "alerting_policies_create",
+      "d1_raw",
+      "submit_feedback"
+    ],
+    "destructive": [
+      "alerting_policies_delete",
+      "alerting_policies_update",
+      "execute"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "cloudflare-default-v1",
+    "version": 1,
+    "label": "Cloudflare agent workflow guidance",
+    "text": "When working with Cloudflare MCP, call `whoami` first to confirm the authenticated user and authorized account(s), and use `search` or `docs` to look up API endpoints and schemas before executing calls. Use `execute` only for explicitly requested Cloudflare API operations scoped to the authorized account, and confirm existing state before retrying an uncertain create or update (`alerting_policies_create`, `alerting_policies_update`, `execute`) to avoid duplicates or unintended production changes."
+  }
 }

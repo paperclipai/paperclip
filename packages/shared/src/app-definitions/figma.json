@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "slug": "figma",
+  "name": "Figma",
+  "description": "Inspect Figma files, nodes, versions, rendered images, and comments from your Paperclip agents.",
+  "categories": [
+    "content",
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/figma.svg"
+  },
+  "urlPatterns": [
+    "https://www.figma.com/*",
+    "https://api.figma.com/*"
+  ],
+  "docsUrl": "https://www.figma.com/developers/api",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Figma",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Figma files, nodes, images, and comments with a Figma Personal Access Token.",
+      "defaults": {
+        "serverUrl": "https://api.figma.com/v1"
+      },
+      "guidanceMd": "In Figma Settings → Security → Personal access tokens, generate a token (`figd_...`) with `current_user:read`, File content (`file_content:read`), File comments (`file_comments:read`, `file_comments:write`), and Folders (`folders:read`) scopes. Paperclip stores the token in its encrypted vault.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Figma Personal Access Token",
+          "type": "password",
+          "required": true,
+          "placeholder": "figd_...",
+          "secret": true,
+          "helperMd": "Generate a Figma Personal Access Token (figd_...) in Settings -> Security -> Personal access tokens with current_user:read, file_content:read, file_comments:read/write, and folders:read scopes."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://www.figma.com/settings",
+        "docs": "https://www.figma.com/developers/api#access-tokens"
+      }
+    }
+  ]
+}

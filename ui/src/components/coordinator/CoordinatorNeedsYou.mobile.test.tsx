@@ -76,6 +76,7 @@ vi.mock("@/api/attention", () => ({
   },
 }));
 vi.mock("motion/react", () => ({
+  AnimatePresence: ({ children }: { children: ReactNode }) => children,
   LayoutGroup: ({ children }: { children: ReactNode }) => children,
   useReducedMotion: () => true,
   motion: {
@@ -232,11 +233,19 @@ describe("CoordinatorNeedsYou mobile review sheet", () => {
 
     await renderInbox();
 
-    const openArtifactButton = container.querySelector<HTMLButtonElement>('button[aria-label="Open Plan"]');
-    expect(openArtifactButton).not.toBeNull();
+    const ownership = container.querySelector("[data-attention-context]");
+    const action = container.querySelector("[data-attention-type-label]");
+    expect(ownership?.querySelector("[data-attention-audience]")?.textContent).toBe("For you");
+    expect(ownership?.firstElementChild?.textContent).toBe("For you");
+    expect(ownership && action && (ownership.compareDocumentPosition(action) & Node.DOCUMENT_POSITION_FOLLOWING)).toBeTruthy();
+    expect(ownership?.querySelector("[data-attention-close-menu]")?.classList.contains("size-11")).toBe(true);
+
+    const openArtifactLink = container.querySelector<HTMLAnchorElement>('a[aria-label="Open Plan"]');
+    expect(openArtifactLink).not.toBeNull();
+    expect(openArtifactLink?.getAttribute("href")).toBe("/PAP/issues/PAP-102#document-plan");
 
     await act(async () => {
-      openArtifactButton!.click();
+      openArtifactLink!.click();
     });
 
     const sheet = document.querySelector('[data-testid="mobile-coordinator-review-sheet"]');

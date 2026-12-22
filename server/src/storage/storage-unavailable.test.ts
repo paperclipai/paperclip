@@ -57,9 +57,37 @@ describe("storage unavailability", () => {
     expect(isStorageUnavailableError(await recorded(sdkAbort(), deadline))).toBe(true);
   });
 
+  it("treats a direct DOMException TimeoutError from a storage call as unavailable", async () => {
+    const deadline = AbortSignal.timeout(1);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(isStorageUnavailableError(await recorded(deadline.reason, deadline))).toBe(true);
+  });
+
+  it("treats a download body aborted by an AbortSignal.timeout deadline as unavailable", async () => {
+    const deadline = AbortSignal.timeout(1);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const aborted = Object.assign(new Error("The operation was aborted", { cause: deadline.reason }), {
+      name: "AbortError",
+      code: "ABORT_ERR",
+    });
+    recordS3BodyFailure(aborted, { $metadata: { httpStatusCode: 200, requestId: "req-timeout-1" } }, deadline);
+    expect(isStorageUnavailableError(aborted)).toBe(true);
+  });
+
+  it("does not treat a download body aborted by a user Stop signal as unavailable", () => {
+    const stop = new AbortController();
+    stop.abort(new Error("Cancelled by a user"));
+    const aborted = Object.assign(new Error("The operation was aborted", { cause: stop.signal.reason }), {
+      name: "AbortError",
+      code: "ABORT_ERR",
+    });
+    recordS3BodyFailure(aborted, { $metadata: { httpStatusCode: 200, requestId: "req-stop-1" } }, stop.signal);
+    expect(isStorageUnavailableError(aborted)).toBe(false);
+  });
+
   it("does not treat a run's own Stop abort as a storage outage", async () => {
     const stop = new AbortController();
-    stop.abort(new Error("Cancelled by a board operator"));
+    stop.abort(new Error("Cancelled by a user"));
     expect(isStorageUnavailableError(await recorded(sdkAbort(), stop.signal))).toBe(false);
     expect(isStorageUnavailableError(await recorded(sdkAbort()))).toBe(false);
   });

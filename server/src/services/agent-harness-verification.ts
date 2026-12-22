@@ -1,3 +1,5 @@
+import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
+import { managedSandboxRequired, permittedWorkingFolderConfig } from "./managed-sandbox-host-floor.js";
 import { connectionIntentService } from "./connection-intents.js";
 import { readAiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
 import { logger } from "../middleware/logger.js";
@@ -30,6 +32,7 @@ import { environmentService } from "./environments.js";
 import { secretService } from "./secrets.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
+import { RUNNER_PROBE_INTERRUPTED_CODE } from "./native-runtime/setup-probe-failure.js";
 import { museRunnerBroker } from "./muse-runner-broker.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { dotRunnerBroker } from "./dot-runner-broker.js";
@@ -71,6 +74,7 @@ export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
     const has = (suffix: string) => result.checks.some(check => check.code.endsWith(suffix));
     const code = result.checks.some(check => check.code === PLUGIN_RUNNER_AI_CONNECTION_REQUIRED) ? PLUGIN_RUNNER_AI_CONNECTION_REQUIRED
       : result.checks.some(check => check.code === RUNNER_REVISION_MISMATCH_CODE) ? RUNNER_REVISION_MISMATCH_CODE
+      : result.checks.some(check => check.code === RUNNER_PROBE_INTERRUPTED_CODE) ? RUNNER_PROBE_INTERRUPTED_CODE
       : result.checks.some(check => check.level === "error" && check.retryable === true) ? "test_environment_unavailable"
       : authenticationFailed ? "harness_auth_failed"
       : has("_hello_probe_model_unavailable") || has("_model_invalid") ? "harness_model_unavailable"
@@ -119,7 +123,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     if (binding || usesCloudTrial) config = { ...config, env: stripAiAuthBindings(config.env) };
     config = (await secrets.resolveAdapterConfigForRuntime(agent.companyId, config, context, { adapterType: agent.adapterType })).config;
     let runner: Record<string, unknown> | null = providerApi ? { kind: "provider_api" } : { kind: "local", version: serverVersion };
-    const environmentId = providerApi ? null : await tests.resolveAdapterTestEnvironmentId(agent.companyId, agent.defaultEnvironmentId, agent.adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "copilot");
+    const environmentId = providerApi ? null : await tests.resolveAdapterTestEnvironmentId(agent.companyId, agent.defaultEnvironmentId, agent.adapterType, agent.adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "copilot");
     if (environmentId) {
       await tests.assertAdapterTestEnvironmentForCompany(agent.companyId, environmentId, agent.adapterType);
       const environment = await environments.getById(environmentId);
@@ -129,7 +133,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
         // name may be re-pointed without the allocation pinning it, so it never counts.
         const immutable = image && "image" in image;
         runner = immutable ? { kind: "sandbox", environmentId, ...image } : null;
-      } else if (environment && (await instanceSettingsService(db).getExperimental()).enableManagedSandboxOnly === true) {
+      } else if (environment && managedSandboxRequired(await instanceSettingsService(db).getExperimental())) {
         // The test runs in the managed sandbox instead, whose image is not named here.
         runner = null;
       }
@@ -229,15 +233,16 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     const probed: { account: { connectionId: string; grantId: string } | null } = { account: null };
     try {
       if (target.fallbackChecks.length) throw Object.assign(new Error("The test environment is unavailable"), { code: "test_environment_unavailable" });
-      const input = { companyId: agent.companyId, adapterType: agent.adapterType, config,
+      const input = { companyId: agent.companyId, adapterType: agent.adapterType,
+        config: await permittedWorkingFolderConfig(config, { companyId: agent.companyId, agentId: agent.id }),
         executionTarget: target.executionTarget, environmentName: target.environmentName };
-      const result = binding ? await withManagedAiProbe(db, { ...input, agentId: agent.id, responsibleUserId, binding },
+      const result = binding ? await withManagedAiProbe(db, { ...input, agentId: agent.id, responsibleUserId, binding, pluginWorkerManager: manager },
         managed => {
           // The account this probe actually uses; the recorded digest must describe it.
           probed.account = { connectionId: managed.attribution.connectionId, grantId: managed.attribution.grantId };
           return tests.testManagedEnvironment(agent.adapterType, { ...input, config: managed.config }, binding!, managed, agent.id);
         })
-        : await requireServerAdapter(agent.adapterType).testEnvironment(input);
+        : await withRemoteCommandAdapter(agent.adapterType, () => requireServerAdapter(agent.adapterType).testEnvironment(input));
       assertHarnessTestPassed(result);
       status = "released";
       // A passing subscription probe can save the credential it refreshed, which

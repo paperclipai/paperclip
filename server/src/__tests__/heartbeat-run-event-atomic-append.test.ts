@@ -8,6 +8,10 @@ import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues,
 import { DATABASE_WORK_CHANNEL, enableDatabaseWorkNotifications } from "@paperclipai/db/work-signals";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch } from "../services/heartbeat-run-events.js";
+import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "../services/heartbeat/run-lifecycle.js";
+import { createHeartbeatRunOutput } from "../services/heartbeat/run-output.js";
+import { createAgentIdentityRedactor } from "../services/agent-identity-redaction.js";
+import { createNativeRunTrace, isNativeRunRootHistoricalSpan } from "../services/native-runtime/native-run-trace.js";
 import { nativeSha256 } from "../services/native-runtime/canonical.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -87,6 +91,70 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     const events = await readEvents(runId);
     expect(events.map(event => event.seq)).toEqual(Array.from({ length: 147 }, (_, index) => index + 1));
     expect((await readRun(runId)).nextEventSeq).toBe(148);
+  });
+
+  it("persists deferred native run trace spans in one batched SQL statement via heartbeat lifecycle and falls back for waking batches", async () => {
+    const runId = await makeRun();
+    const run = await readRun(runId);
+    const statements: string[] = [];
+    const recorded = drizzle(db.$client, { schema: db._.fullSchema, logger: { logQuery: query => statements.push(query) } }) as typeof db;
+    const lifecycle = createHeartbeatLifecycle(recorded, {
+      getCurrentUserRedactionOptions: async () => ({ enabled: false }),
+    } as unknown as HeartbeatLifecycleDependencies);
+    const runOutput = createHeartbeatRunOutput(recorded, {
+      run,
+      runId,
+      issueId: null,
+      runLogStore: {
+        begin: async () => ({ store: "local_file" as const, logRef: "test.log" }),
+        append: async () => 0,
+        enqueue: undefined,
+        flush: async () => undefined,
+      },
+      identityRedactor: createAgentIdentityRedactor(),
+      secretKeys: new Set(),
+      appendRunEvent: lifecycle.appendRunEvent,
+      appendRunEventBatch: lifecycle.appendRunEventBatch,
+      getCurrentUserRedactionOptions: async () => ({ enabled: false }),
+    });
+    const handlers = await runOutput.begin(run);
+    statements.length = 0;
+
+    const baseMs = 10_000;
+    const trace = createNativeRunTrace({
+      runId,
+      startedAtMs: baseMs,
+      onEvent: handlers.onAdapterEvent,
+      onEventBatch: handlers.onAdapterEventBatch,
+    });
+    const spanNames = Array.from({ length: 25 }, (_, i) => (i === 0 ? "heartbeat.queue" : `preparation.step_${i}`));
+    for (const [index, name] of spanNames.entries()) {
+      await trace.record({
+        name,
+        parentName: isNativeRunRootHistoricalSpan(name) ? "task.provider_session" : "task.prepare",
+        startedAtMs: baseMs + index * 10,
+        endedAtMs: baseMs + index * 10 + 5,
+      }, { deferRunLog: true });
+    }
+    await trace.finish("ok");
+
+    expect(statements).toHaveLength(2);
+    const events = await readEvents(runId);
+    expect(events).toHaveLength(26);
+    expect(events.map(event => event.seq)).toEqual(Array.from({ length: 26 }, (_, i) => i + 1));
+    expect(events.slice(0, 25).map(event => (event.payload as Record<string, unknown>)?.span)).toEqual(spanNames);
+    expect((events[25]?.payload as Record<string, unknown>)?.span).toBe("task.provider_session.measured");
+
+    await lifecycle.appendRunEventBatch(run, [
+      { eventType: "run.performance.span", stream: "system", level: "info", message: "after" },
+      { eventType: "native.process_start_requested", stream: "system", level: "info", message: "wake" },
+    ]);
+    const afterFallback = await readEvents(runId);
+    expect(afterFallback).toHaveLength(28);
+    expect(afterFallback.slice(26).map(event => event.eventType)).toEqual([
+      "run.performance.span",
+      "native.process_start_requested",
+    ]);
   });
 
   it("refuses ordinary batches with mixed bindings or special event effects before writing", async () => {

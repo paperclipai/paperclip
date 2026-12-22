@@ -24,10 +24,10 @@ const manifestTypes = ["application/vnd.oci.image.manifest.v1+json", "applicatio
 // How long a master push waits for a merge-queue build that is still running.
 // Capped at 3 minutes so a master push falls back to building from source
 // instead of stalling behind a slower merge-group leg; callers on fast AWS
-// release runners pass MERGE_GROUP_FIND_WAIT_MS=0 to promote completed builds
-// immediately with zero wait penalty.
+// release runners may pass a shorter MERGE_GROUP_FIND_WAIT_MS (e.g. 90000) to
+// catch nearly-finished builds while bounding worst-case wait.
 const findWaitMs = 3 * 60_000;
-const findPollMs = 15_000;
+const findPollMs = 10_000;
 
 export function resolveFindWaitMs(env = process.env) {
   const raw = env?.MERGE_GROUP_FIND_WAIT_MS;

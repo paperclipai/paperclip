@@ -1,3 +1,6 @@
+import { mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { antigravitySwarmEvent, createAntigravityTerminalHintFilter, stripAntigravityTerminalHints } from "./antigravity-swarm-presentation.js";
 
@@ -55,5 +58,108 @@ describe("Antigravity swarm activity, in plain language", () => {
       expect(filtered(chunks)).toBe("Launched.\n\n\nDone. Run the tests (npm test).");
     }
     expect(filtered(["Run", " the build. R", "eady."])).toBe("Run the build. Ready.");
+  });
+
+  it("redacts symlinked realpaths before the workspace alias (macOS /private/tmp -> /tmp)", () => {
+    const root = mkdtempSync(join(tmpdir(), "agy-ws-redact-"));
+    try {
+      const targetDir = mkdtempSync(join(root, "private-ws-"));
+      const linkPath = join(root, "ws-link");
+      symlinkSync(targetDir, linkPath);
+      const resolved = realpathSync(linkPath);
+      expect(resolved).not.toBe(linkPath);
+
+      const event = antigravitySwarmEvent(
+        tool("swarm", {
+          action: "add",
+          name: "reader",
+          brief: `Read ${resolved}/alpha.txt and compare with ${linkPath}/beta.txt.`,
+        }),
+        linkPath,
+      ) as { title?: string; paperclipAntigravitySwarm?: { prompt?: string } } | null;
+
+      expect(event?.title).toBe("Started helper reader: Read the task folder/alpha.txt and compare with the task folder/beta.txt");
+      expect(event?.paperclipAntigravitySwarm?.prompt).toBe("Read the task folder/alpha.txt and compare with the task folder/beta.txt.");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("passes usage_update through with _meta.antigravity.turnUsage breakdown", () => {
+    const event = antigravitySwarmEvent(
+      {
+        sessionUpdate: "usage_update",
+        used: 1200,
+        size: 1000000,
+        _meta: {
+          antigravity: {
+            turnUsage: {
+              inputTokens: 900,
+              outputTokens: 300,
+              cachedReadTokens: 400,
+              thoughtTokens: 50,
+              totalTokens: 1200,
+            },
+          },
+        },
+      },
+      WORKSPACE,
+    );
+    expect(event).toMatchObject({
+      type: "status",
+      tag: "usage_update",
+      used: 1200,
+      size: 1000000,
+      breakdown: {
+        inputTokens: 900,
+        outputTokens: 300,
+        cachedReadTokens: 400,
+        thoughtTokens: 50,
+        totalTokens: 1200,
+      },
+    });
+  });
+
+  it("maps update_steps to a plan event instead of a generic edit tool call", () => {
+    const event = antigravitySwarmEvent(
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_steps_1",
+        name: "update_steps",
+        kind: "edit",
+        status: "in_progress",
+        title: "Run update_steps",
+        rawInput: {
+          steps: [
+            { title: "Inspect files", status: "done" },
+            { title: "Run tests", status: "in_progress" },
+            { title: "Open PR", status: "pending" },
+          ],
+        },
+      },
+      WORKSPACE,
+    );
+    expect(event).toMatchObject({
+      type: "status",
+      tag: "plan",
+      entries: [
+        { content: "Inspect files", status: "completed" },
+        { content: "Run tests", status: "in_progress" },
+        { content: "Open PR", status: "pending" },
+      ],
+    });
+    expect(
+      antigravitySwarmEvent(
+        {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_steps_1",
+          name: "update_steps",
+          kind: "edit",
+          status: "completed",
+          title: "Run update_steps",
+        },
+        WORKSPACE,
+      ),
+    ).toBeNull();
   });
 });

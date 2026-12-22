@@ -16,6 +16,39 @@ export function omitUndefinedEntries(value: Record<string, unknown>) {
   );
 }
 
+export function pickAdapterAgnosticConfig(
+  existingAdapterConfig: Record<string, unknown> | null | undefined,
+): Record<string, unknown> {
+  const existing = (existingAdapterConfig ?? {}) as Record<string, unknown>;
+  return Object.fromEntries(
+    ADAPTER_AGNOSTIC_KEYS
+      .filter((key) => existing[key] !== undefined)
+      .map((key) => [key, existing[key]]),
+  );
+}
+
+export function buildEffectiveAdapterConfig(
+  existingAdapterConfig: Record<string, unknown> | null | undefined,
+  overlay: Pick<AgentConfigOverlay, "adapterType" | "adapterConfig">,
+  patch?: Record<string, unknown>,
+): Record<string, unknown> {
+  const existing = (existingAdapterConfig ?? {}) as Record<string, unknown>;
+  const nextAdapterConfig =
+    overlay.adapterType !== undefined
+      ? {
+          ...pickAdapterAgnosticConfig(existing),
+          ...overlay.adapterConfig,
+        }
+      : {
+          ...existing,
+          ...overlay.adapterConfig,
+        };
+  if (patch) {
+    Object.assign(nextAdapterConfig, patch);
+  }
+  return omitUndefinedEntries(nextAdapterConfig);
+}
+
 export function buildAgentUpdatePatch(agent: Agent, overlay: AgentConfigOverlay) {
   const patch: Record<string, unknown> = {};
   if (overlay.runner !== undefined) patch.runner = overlay.runner;
@@ -29,23 +62,7 @@ export function buildAgentUpdatePatch(agent: Agent, overlay: AgentConfigOverlay)
   }
 
   if (overlay.adapterType !== undefined || Object.keys(overlay.adapterConfig).length > 0) {
-    const existing = (agent.adapterConfig ?? {}) as Record<string, unknown>;
-    const nextAdapterConfig =
-      overlay.adapterType !== undefined
-        ? {
-            ...Object.fromEntries(
-              ADAPTER_AGNOSTIC_KEYS
-                .filter((key) => existing[key] !== undefined)
-                .map((key) => [key, existing[key]]),
-            ),
-            ...overlay.adapterConfig,
-          }
-        : {
-            ...existing,
-            ...overlay.adapterConfig,
-          };
-
-    patch.adapterConfig = omitUndefinedEntries(nextAdapterConfig);
+    patch.adapterConfig = buildEffectiveAdapterConfig(agent.adapterConfig, overlay);
     patch.replaceAdapterConfig = true;
   }
 

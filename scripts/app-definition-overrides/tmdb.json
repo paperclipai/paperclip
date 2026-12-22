@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 1,
+  "slug": "tmdb",
+  "name": "TMDB",
+  "description": "Search movies, TV shows, and cast/crew, inspect detailed title metadata, and fetch daily or weekly trending media via The Movie Database (TMDB) REST API.",
+  "categories": [
+    "content",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/tmdb.svg"
+  },
+  "urlPatterns": [
+    "https://themoviedb.org/*",
+    "https://www.themoviedb.org/*",
+    "https://api.themoviedb.org/*"
+  ],
+  "docsUrl": "https://developer.themoviedb.org/docs/getting-started",
+  "agentInstructions": {
+    "id": "tmdb-default-v1",
+    "version": 1,
+    "text": "Use TMDB for read-only lookups of movies, TV shows, people, and trending media (no write actions are exposed): search by title or name first to resolve exact numeric TMDB IDs before fetching full details, send only public search queries, language codes, and TMDB IDs (never user secrets or private data), and if a call returns 404 or rate-limits, surface the error clearly rather than retrying blindly or fabricating metadata."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://api.themoviedb.org/3",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "tmdb_search_movies",
+      "tmdb_search_tv",
+      "tmdb_search_people",
+      "tmdb_get_movie",
+      "tmdb_get_tv_show",
+      "tmdb_get_person",
+      "tmdb_get_trending"
+    ],
+    "write": []
+  },
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect TMDB",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect headlessly to The Movie Database (TMDB) v3 REST API using a TMDB API Read Access Token.",
+      "defaults": {
+        "serverUrl": "https://api.themoviedb.org/3"
+      },
+      "guidanceMd": "Copy your API Read Access Token (v4 auth Bearer token) from TMDB Settings -> API. Paperclip stores the token in its encrypted vault and sends it as a Bearer token to https://api.themoviedb.org/3.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "TMDB Read Access Token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your TMDB API Read Access Token",
+          "secret": true,
+          "helperMd": "Copy your API Read Access Token from TMDB Settings -> API. Paperclip stores the token in its encrypted vault and sends it as a Bearer token to https://api.themoviedb.org/3."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://www.themoviedb.org/settings/api",
+        "docs": "https://developer.themoviedb.org/docs/getting-started"
+      }
+    }
+  ]
+}

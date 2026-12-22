@@ -447,12 +447,12 @@ pnpm test:e2e:runner -- --id everyday-workflows.runner-codex-mini.local.agentmai
 - `provider-native`: Jira is supported natively and by aggregators. Require the
   Jira connection card directly, decline it in the browser, and verify no provider
   question, connection creation, or repeated request.
-- `provider-decline`: HubSpot has no built-in connector in this fixture. Require
+- `provider-decline`: Salesforce has no built-in connector in this fixture. Require
   Composio, Arcade, Zapier, and None in that order with external-service disclosure.
   Restart the controller, reload the question, choose None through the UI, and
   verify one saved answer, no connection changes, and no fabricated result.
 - `provider-second`: Install a deterministic Arcade gateway with a read-only
-  HubSpot action through public APIs. Choose Arcade in the browser after restart.
+  Salesforce action through public APIs. Choose Arcade in the browser after restart.
   Require no calls before selection, exactly one call afterwards, the independently
   generated contact marker in the agent response, and no duplicate connection.
 

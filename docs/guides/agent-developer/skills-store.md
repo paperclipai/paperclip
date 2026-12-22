@@ -313,6 +313,11 @@ import them into the company library, reporting any conflicts or skips.
 
 - API: `POST /companies/:companyId/skills/scan-projects`
 
+Project skills only use files from their own project. If a symbolic link replaces a
+file or folder of an imported skill, Paperclip leaves the file out, and the run log
+names it. Replace the link with a real file to use it again.
+An import stops if the skill already contains a symbolic link, and names the link.
+
 ## Living with installed skills
 
 Once a skill is in your library, the Store treats it like a small product with a
@@ -405,7 +410,7 @@ All endpoints are under the company-skills router.
 
 **Company library**
 
-- `GET /companies/:companyId/skills` — list (supports `q`, `sort`, `categories`, `scope`)
+- `GET /companies/:companyId/skills` — list (supports `q`, `sort`, `categories`, `scope`, or `view=autocomplete` for lightweight `{ id, key, name, slug, description }` slash-command items; returns `Cache-Control: private, no-cache` and weak `ETag` / `304`)
 - `GET /companies/:companyId/skills/categories` — category counts
 - `GET /companies/:companyId/skills/:skillId` — detail
 - `GET /companies/:companyId/skills/:skillId/files` — file inventory + content

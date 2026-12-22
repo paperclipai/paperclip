@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useMemo, useRef, type ReactNode }
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { McpAppViewSummary } from "@paperclipai/shared";
 import { mcpAppsApi } from "@/api/mcpApps";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { queryKeys } from "@/lib/queryKeys";
 import { mcpAppViewIndexFor } from "./mcp-app-matching";
 
@@ -60,11 +61,12 @@ export function useMcpAppViewsForRun(runId: string | null | undefined, freshness
 } {
   const issueId = useMcpAppIssueId();
   const queryClient = useQueryClient();
-  const enabled = Boolean(issueId && runId);
+  const chatChromeReady = useChatInitialLoadSettled();
+  const enabled = Boolean(issueId && runId && chatChromeReady);
   const queryKey = queryKeys.mcpApps.views(issueId ?? "");
   const { data, dataUpdatedAt, isFetching } = useQuery({
     queryKey,
-    queryFn: () => mcpAppsApi.list(issueId!),
+    queryFn: ({ signal }) => mcpAppsApi.list(issueId!, { signal }),
     enabled,
     staleTime: 30_000,
   });

@@ -1523,6 +1523,63 @@ describe("edit diffs", () => {
   });
 });
 
+describe("assistant progress messages that share one streamed item", () => {
+  const ITEM = "acpx-assistant-turn-1";
+  const delta = (seq: number, messageId: string, text: string) =>
+    itemEvent(seq, "item.delta", ITEM, {
+      kind: "agentMessage",
+      channel: "unknown",
+      text,
+      update: { kind: "agentMessage", channel: "progress", providerItemId: messageId, text, delta: text },
+    });
+  const toolStarted = (seq: number) =>
+    event(seq, "tool.execution.started", {
+      schema: "paperclip.tool.execution.v1",
+      executionId: `exec-${seq}`,
+      transport: "process",
+      operation: "execute",
+      name: "rg wars",
+      status: "running",
+      output: null,
+      outputBytes: 0,
+      outputTruncated: false,
+      outputDigest: null,
+    });
+  const messages = (events: HeartbeatRunEvent[]) =>
+    transcriptToTaskChatItems(nativeRunEventsToTranscript(events), {
+      runId: RUN_ID,
+      agentName: "Engineer",
+      running: true,
+    }).flatMap((item) => (item.kind === "message" ? [item.text] : []));
+
+  it("starts each provider message on a new paragraph in the conversation-only view", () => {
+    expect(messages([
+      delta(1, "msg_a", "Reading the cor"),
+      delta(2, "msg_a", "p lists."),
+      delta(3, "msg_b", "Still reading:"),
+      delta(4, "msg_b", " next is the registry."),
+      delta(5, "msg_c", "\nContext gathered."),
+    ])).toEqual([
+      "Reading the corp lists.\n\nStill reading: next is the registry.\nContext gathered.",
+    ]);
+  });
+
+  it("keeps messages that a tool call separates as their own rows without extra breaks", () => {
+    expect(messages([
+      delta(1, "msg_a", "Reading the corp lists."),
+      toolStarted(2),
+      delta(3, "msg_b", "Still reading."),
+    ])).toEqual(["Reading the corp lists.", "Still reading."]);
+  });
+
+  it("joins deltas without a provider message id as before", () => {
+    expect(messages([
+      itemEvent(1, "item.delta", ITEM, { kind: "agentMessage", channel: "progress", text: "Reading" }),
+      itemEvent(2, "item.delta", ITEM, { kind: "agentMessage", channel: "progress", text: " the code." }),
+    ])).toEqual(["Reading the code."]);
+  });
+});
+
 describe("an OpenCode reply settled from an answer and a closing line", () => {
   it("shows the saved reply once, without the answer repeated as progress", () => {
     const answer = "Two inbox items need you: [COM-2](/COM/issues/COM-2) and [COM-1](/COM/issues/COM-1).";
@@ -1538,5 +1595,175 @@ describe("an OpenCode reply settled from an answer and a closing line", () => {
     expect(response?.text).toBe(`${answer}\n\n${coda}`);
     const timeline = omitProgressRepeatedByResponse(paperclipRunnerTimelineItems(items), response?.text);
     expect(JSON.stringify(timeline)).not.toContain("Two inbox items need you");
+  });
+});
+
+describe("truncated progress completion snapshots", () => {
+  it("retains full saved item.delta text instead of dropping it for a truncated progress snapshot", () => {
+    const part1 = "A".repeat(20_000);
+    const part2 = "B".repeat(15_000);
+    const truncatedSnapshot = `${part1}${"B".repeat(11_988)}…[truncated]`;
+    const transcript = nativeRunEventsToTranscript([
+      itemEvent(1, "item.delta", "acpx-seg-0", { kind: "agentMessage", channel: "unknown", text: part1 }),
+      itemEvent(2, "item.delta", "acpx-seg-0", { kind: "agentMessage", channel: "unknown", text: part2 }),
+      itemEvent(3, "item.completed", "acpx-seg-0", {
+        kind: "agentMessage",
+        channel: "progress",
+        providerPhase: "commentary",
+        text: truncatedSnapshot,
+      }),
+      itemEvent(4, "item.completed", "acpx-seg-1", {
+        kind: "agentMessage",
+        channel: "final",
+        text: "Final answer.",
+      }),
+    ]);
+
+    const seg0Entries = transcript.filter(
+      (entry): entry is Extract<typeof entry, { kind: "assistant" }> =>
+        entry.kind === "assistant" && entry.itemId === "acpx-seg-0",
+    );
+    expect(seg0Entries.map((entry) => entry.text).join("")).toBe(`${part1}${part2}`);
+    expect(seg0Entries.some((entry) => entry.text.endsWith("…[truncated]"))).toBe(false);
+    expect(
+      transcript.find(
+        (entry): entry is Extract<typeof entry, { kind: "assistant" }> =>
+          entry.kind === "assistant" && entry.itemId === "acpx-seg-1",
+      )?.text,
+    ).toBe("Final answer.");
+  });
+
+  it("prefers a later untruncated final completion over both deltas and an earlier truncated progress snapshot with the same itemId", () => {
+    const part1 = "X".repeat(3_000);
+    const part2 = "Y".repeat(3_000);
+    const fullText = `${part1}${part2}`;
+    const truncatedProgress = `${fullText.slice(0, 4_096)}…[truncated]`;
+    const transcript = nativeRunEventsToTranscript([
+      itemEvent(1, "item.delta", "acpx-seg-0", { kind: "agentMessage", channel: "unknown", text: part1 }),
+      itemEvent(2, "item.delta", "acpx-seg-0", { kind: "agentMessage", channel: "unknown", text: part2 }),
+      itemEvent(3, "item.completed", "acpx-seg-0", {
+        kind: "agentMessage",
+        channel: "progress",
+        providerPhase: "commentary",
+        text: truncatedProgress,
+      }),
+      itemEvent(4, "item.completed", "acpx-seg-0", {
+        kind: "agentMessage",
+        channel: "final",
+        text: fullText,
+      }),
+    ]);
+
+    const assistantEntries = transcript.filter(
+      (entry): entry is Extract<typeof entry, { kind: "assistant" }> => entry.kind === "assistant",
+    );
+    expect(assistantEntries).toHaveLength(1);
+    expect(assistantEntries[0]?.channel).toBe("final");
+    expect(assistantEntries[0]?.text).toBe(fullText);
+  });
+
+  it("retains the final channel when a final completion over 32,000 chars is truncated and saved deltas survive", () => {
+    const part1 = "F".repeat(20_000);
+    const part2 = "G".repeat(15_000);
+    const fullAnswer = `${part1}${part2}`;
+    const truncatedFinal = `${part1}${"G".repeat(11_988)}…[truncated]`;
+    const transcript = nativeRunEventsToTranscript([
+      itemEvent(1, "item.delta", "acpx-seg-1", {
+        kind: "agentMessage",
+        channel: "unknown",
+        update: { channel: "progress" },
+        text: part1,
+      }),
+      itemEvent(2, "item.delta", "acpx-seg-1", {
+        kind: "agentMessage",
+        channel: "unknown",
+        update: { channel: "progress" },
+        text: part2,
+      }),
+      itemEvent(3, "item.completed", "acpx-seg-1", {
+        kind: "agentMessage",
+        channel: "final",
+        text: truncatedFinal,
+      }),
+      event(4, "run.result.accepted", {
+        result: runResult("Short run summary."),
+      }),
+    ]);
+
+    const assistantEntries = transcript.filter(
+      (entry): entry is Extract<typeof entry, { kind: "assistant" }> =>
+        entry.kind === "assistant" && entry.itemId === "acpx-seg-1",
+    );
+    expect(assistantEntries.length).toBeGreaterThan(0);
+    expect(assistantEntries.every((entry) => entry.channel === "final")).toBe(true);
+    expect(assistantEntries.map((entry) => entry.text).join("")).toBe(fullAnswer);
+
+    const items = transcriptToTaskChatItems(transcript, { runId: RUN_ID, running: false });
+    const finalResponse = paperclipRunnerFinalResponse(items, {
+      runId: RUN_ID,
+      fallbackSummary: "Short run summary.",
+    });
+    expect(finalResponse?.channel).toBe("final");
+    expect(finalResponse?.text).toBe(fullAnswer);
+  });
+
+  it("retains the final channel when a truncated final shares its itemId with a non-truncated progress completion", () => {
+    const seg1Text = "H".repeat(20_000);
+    const truncatedFinal = `${"P".repeat(20_000)}${"H".repeat(11_988)}…[truncated]`;
+    const transcript = nativeRunEventsToTranscript([
+      itemEvent(1, "item.delta", "acpx-seg-1", {
+        kind: "agentMessage",
+        channel: "unknown",
+        update: { channel: "progress" },
+        text: seg1Text,
+      }),
+      itemEvent(2, "item.completed", "acpx-seg-1", {
+        kind: "agentMessage",
+        channel: "progress",
+        providerPhase: "commentary",
+        text: seg1Text,
+      }),
+      itemEvent(3, "item.completed", "acpx-seg-1", {
+        kind: "agentMessage",
+        channel: "final",
+        text: truncatedFinal,
+      }),
+      event(4, "run.result.accepted", {
+        result: runResult("Short run summary."),
+      }),
+    ]);
+
+    const assistantEntries = transcript.filter(
+      (entry): entry is Extract<typeof entry, { kind: "assistant" }> =>
+        entry.kind === "assistant" && entry.itemId === "acpx-seg-1",
+    );
+    expect(assistantEntries).toHaveLength(1);
+    expect(assistantEntries[0]?.channel).toBe("final");
+    expect(assistantEntries[0]?.text).toBe(seg1Text);
+
+    const items = transcriptToTaskChatItems(transcript, { runId: RUN_ID, running: false });
+    const finalResponse = paperclipRunnerFinalResponse(items, {
+      runId: RUN_ID,
+      fallbackSummary: "Short run summary.",
+    });
+    expect(finalResponse?.channel).toBe("final");
+    expect(finalResponse?.text).toBe(seg1Text);
+  });
+
+  it("still renders a standalone truncated completion when no saved deltas exist", () => {
+    const truncatedOnly = `${"Z".repeat(4_096)}…[truncated]`;
+    const transcript = nativeRunEventsToTranscript([
+      itemEvent(1, "item.completed", "standalone-1", {
+        kind: "agentMessage",
+        channel: "progress",
+        text: truncatedOnly,
+      }),
+    ]);
+
+    const assistantEntries = transcript.filter(
+      (entry): entry is Extract<typeof entry, { kind: "assistant" }> => entry.kind === "assistant",
+    );
+    expect(assistantEntries).toHaveLength(1);
+    expect(assistantEntries[0]?.text).toBe(truncatedOnly);
   });
 });

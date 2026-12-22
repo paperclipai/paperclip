@@ -7,7 +7,6 @@ import { useCompany } from "@/context/CompanyContext";
 import { ProfilesIndex } from "./profiles/ProfilesIndex";
 import { GatewaysTab } from "./GatewaysTab";
 import { PasteConfigTab } from "./PasteConfigTab";
-import { SmokeLabTab } from "./SmokeLabTab";
 import {
   ADVANCED_TABS,
   TOOL_TABS,
@@ -22,8 +21,6 @@ function renderTab(tab: ToolTabKey, companyId: string) {
       return <ProfilesIndex companyId={companyId} />;
     case "gateways":
       return <GatewaysTab companyId={companyId} />;
-    case "smoke-lab":
-      return <SmokeLabTab companyId={companyId} />;
     case "paste-config":
     default:
       return <PasteConfigTab companyId={companyId} />;

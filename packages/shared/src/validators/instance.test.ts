@@ -221,4 +221,16 @@ describe("instance experimental settings validators", () => {
       enableApps: true,
     });
   });
+
+  it("defaults Code Mode off and accepts explicit boolean patches", () => {
+    expect(instanceExperimentalSettingsSchema.parse({}).enableCodeMode).toBe(false);
+    expect(patchInstanceExperimentalSettingsSchema.parse({})).not.toHaveProperty("enableCodeMode");
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableCodeMode: true })).toEqual({
+      enableCodeMode: true,
+    });
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableCodeMode: false })).toEqual({
+      enableCodeMode: false,
+    });
+    expect(patchInstanceExperimentalSettingsSchema.safeParse({ enableCodeMode: "true" }).success).toBe(false);
+  });
 });

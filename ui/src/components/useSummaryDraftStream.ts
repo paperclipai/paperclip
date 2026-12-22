@@ -137,7 +137,7 @@ export function useSummaryDraftStream(
   // has surfaced the run id yet (e.g. a page refresh mid-generation).
   const activeRunQuery = useQuery({
     queryKey: queryKeys.issues.activeRun(issueId ?? "__none__"),
-    queryFn: () => heartbeatsApi.activeRunForIssue(issueId!),
+    queryFn: ({ signal }) => heartbeatsApi.activeRunForIssue(issueId!, { signal }),
     enabled: visible && Boolean(companyId) && Boolean(issueId) && !runId,
     retry: retryTransientOnly(0),
     refetchInterval: runId ? false : 4000,

@@ -3,10 +3,11 @@ import type { ProjectRepository } from "@paperclipai/shared";
 import { GitBranch, LockKeyhole, Plus, X } from "lucide-react";
 import { GithubIcon } from "./icons/github-icon";
 import { SearchableSelect } from "./SearchableSelect";
+import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
 
-function RepoRow({ repo, onRemove }: { repo: ProjectRepository; onRemove: () => void }) {
+function RepoRow({ repo, onRemove, isDefault, onMakeDefault }: { repo: ProjectRepository; onRemove: () => void; isDefault?: boolean; onMakeDefault?: () => void }) {
   return (
     <div className="flex min-w-0 items-center gap-3 rounded-md border border-border px-3 py-2">
       <GithubIcon className="size-4 shrink-0 text-muted-foreground" />
@@ -17,14 +18,19 @@ function RepoRow({ repo, onRemove }: { repo: ProjectRepository; onRemove: () => 
         </span>}
       </div>
       {repo.private && <LockKeyhole className="size-3 shrink-0 text-muted-foreground" aria-label="Private repository" />}
+      {isDefault && <Badge variant="secondary">Default</Badge>}
+      {onMakeDefault && <Button type="button" variant="ghost" size="sm" aria-label={`Make ${repo.fullName} the default repo`} onClick={onMakeDefault}>Make default</Button>}
       <Button type="button" variant="ghost" size="icon-sm" aria-label={`Remove ${repo.fullName}`} onClick={onRemove}><X className="size-4" /></Button>
     </div>
   );
 }
 
 /** Shared by both review surfaces, ready to extract after design approval. */
-export function RepositoryEditor({ selected, onChange, state = "ready", available = [], onRetry, onConnect, disabled = false }: {
+export function RepositoryEditor({ selected, onChange, state = "ready", available = [], onRetry, onConnect, disabled = false, defaultId, onDefaultChange }: {
   selected: ProjectRepository[];
+  /** The repo that gets the task worktree by default; badge and button show only with 2+ repos. */
+  defaultId?: string;
+  onDefaultChange?: (id: string) => void;
   onChange: (repos: ProjectRepository[]) => void;
   state?: "ready" | "loading" | "disconnected" | "empty" | "error";
   available?: ProjectRepository[];
@@ -46,7 +52,11 @@ export function RepositoryEditor({ selected, onChange, state = "ready", availabl
   return (
     <fieldset disabled={disabled} className="flex min-w-0 flex-col gap-3">
       <div className="flex items-baseline gap-2"><span className="text-sm font-medium">Source repos</span><span className="text-xs text-muted-foreground">optional</span></div>
-      {selected.map((repo) => <RepoRow key={repo.id} repo={repo} onRemove={() => onChange(selected.filter((item) => item.id !== repo.id))} />)}
+      {selected.map((repo) => {
+        const pickDefault = onDefaultChange && selected.length > 1;
+        return <RepoRow key={repo.id} repo={repo} onRemove={() => onChange(selected.filter((item) => item.id !== repo.id))}
+          isDefault={pickDefault && repo.id === defaultId} onMakeDefault={pickDefault && repo.id !== defaultId ? () => onDefaultChange(repo.id) : undefined} />;
+      })}
       {state === "disconnected" ? (
         <Popover>
           <PopoverTrigger asChild><Button type="button" variant="outline" className={addClassName}><GithubIcon className="size-4" />{addLabel}</Button></PopoverTrigger>

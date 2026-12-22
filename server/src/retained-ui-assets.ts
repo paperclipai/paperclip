@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { pipeline } from "node:stream/promises";
 import type { Readable } from "node:stream";
 import type { RequestHandler } from "express";
+import { pipelineToResponse } from "./http/response-pipeline.js";
 import type { StorageProvider } from "./storage/types.js";
 
 const prefix = "ui-assets/v1/";
@@ -151,7 +151,7 @@ export function retainedUiAssets(provider: StorageProvider, options: { sleep?: (
       if (object.etag) res.set("ETag", object.etag);
       if (object.contentLength !== undefined) res.set("Content-Length", String(object.contentLength));
       if (req.method === "HEAD") { object.stream.destroy(); res.end(); return; }
-      await pipeline(object.stream, res, { signal });
+      await pipelineToResponse(object.stream, res, { signal });
     } catch (error) {
       if (controller.signal.aborted) return;
       if ((error as { status?: number }).status === 404) { res.status(404).end(); return; }

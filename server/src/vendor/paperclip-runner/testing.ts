@@ -14,6 +14,7 @@ export type {
   CapabilityCommandResult,
   CapabilityFixtureState,
   CapabilityRunContext,
+  CapabilitySchemaBlock,
   CapabilitySemanticCommand,
   SemanticConformanceAdapter,
   SemanticConformanceObservation,

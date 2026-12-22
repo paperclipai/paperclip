@@ -150,7 +150,7 @@ async function physicalPath(path: string): Promise<string> {
   }
 }
 
-/** Match the pinned Pi 1.0.0 tools/path-utils.js before authorizing a path.
+/** Match the pinned Pi 1.7.0 tools/path-utils.js (unchanged since 1.0.0) before authorizing a path.
  * Read may select any of its filename fallbacks; validate all of them so an
  * alternate spelling cannot select an unchecked symlink after approval.
  */

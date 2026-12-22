@@ -13,7 +13,6 @@ import { isImmutableDaytonaImage } from "./catalog.js";
 import { TASK_TITLE_BUDGET_CENTS } from "./task-titles.js";
 import { CHAT_FEATURE_SUITE, CHAT_FEATURE_BUDGET_CENTS } from "./chat-feature-cases.js";
 import { codexSubscriptionAgentConfig, stageCodexSubscriptionFixture } from "./codex-subscription-fixture.js";
-import { caseReceiptTask, CASE_RECEIPT_BUDGET_CENTS, CASE_RECEIPT_RUN_TIMEOUT_MS } from "./case-receipt-cases.js";
 import { stageGrokSubscriptionFixture } from "./grok-subscription-fixture.js";
 import { pollUntil, RunnerApiHttpError, type RunnerApi } from "./api.js";
 import { assertCursorCloudQualificationBudgetOptIn, configureCursorCloudQualificationBudget, type CursorCloudQualificationBudget } from "./cursor-cloud-budget.js";
@@ -197,7 +196,6 @@ export async function setupLiveFixtures(input: {
   const cursorCloudQualification = execution.suite.id === "cursor-cloud" && execution.profile.provider === "cursor_cloud";
   if (cursorCloudQualification) assertCursorCloudQualificationBudgetOptIn();
   let qualificationBudget: CursorCloudQualificationBudget | undefined;
-  const receiptSmoke = execution.suite.id === "case-handoffs" && execution.task.id === caseReceiptTask.id;
   const registry = new FixtureRegistry();
   let setupProbe: LiveFixtureValues["setupProbe"];
 
@@ -222,12 +220,11 @@ export async function setupLiveFixtures(input: {
         name: `Company ${neutralFixtureSuffix(execution.id, input.executionNonce)}`,
         description: "Operations company",
         budgetMonthlyCents: [CHAT_FEATURE_SUITE, CHAT_SETUP_HEALTH_SUITE].includes(execution.suite.id) ? CHAT_FEATURE_BUDGET_CENTS
-          : receiptSmoke ? CASE_RECEIPT_BUDGET_CENTS
           : ["native-completion", "native-instruction-consolidation", "native-connection-guidance"].includes(execution.suite.id)
           || (execution.suite.id === "everyday-workflows" && (["hire-reuse", "delegate-feedback"].includes(execution.task.id)
             || isEverydayReliabilityCase(execution.task.id))) ? NATIVE_COMPLETION_BUDGET_CENTS
           : execution.suite.id === "task-titles" ? TASK_TITLE_BUDGET_CENTS
-          : ["cursor-cloud", "stock-harness", "task-workspaces", "case-handoffs", "feedback-persistence", "daytona-restart-continuity", "remote-workspace-storage", "rolling-web-deployment"].includes(execution.suite.id) ? 1_000 : 0,
+          : ["cursor-cloud", "stock-harness", "task-workspaces", "feedback-persistence", "daytona-restart-continuity", "remote-workspace-storage", "rolling-web-deployment"].includes(execution.suite.id) ? 1_000 : 0,
       });
       await input.onCompanyCreated?.(company.id);
       return company;
@@ -428,15 +425,6 @@ export async function setupLiveFixtures(input: {
         || (execution.suite.id === "everyday-workflows" && (["hire-reuse", "delegate-feedback"].includes(execution.task.id)
           || isEverydayReliabilityCase(execution.task.id)))) {
         agent.budgetMonthlyCents = 1_000;
-      }
-      if (receiptSmoke) {
-        agent.budgetMonthlyCents = CASE_RECEIPT_BUDGET_CENTS;
-        agent.adapterConfig = { ...(agent.adapterConfig as Record<string, unknown>),
-          timeoutSec: CASE_RECEIPT_RUN_TIMEOUT_MS / 1_000, modelReasoningEffort: "low" };
-        const runtimeConfig = (agent.runtimeConfig ?? {}) as Record<string, unknown>;
-        agent.runtimeConfig = { ...runtimeConfig,
-          heartbeat: { ...((runtimeConfig.heartbeat ?? {}) as Record<string, unknown>),
-            enabled: false, maxConcurrentRuns: 1, maxDailyRuns: 1, maxDailyCostCents: CASE_RECEIPT_BUDGET_CENTS } };
       }
       if (managedHiring || savedCopilot || budgetedGateway) {
         const account = value<ManagedAccountFixture>(resolved, "ai-connection");

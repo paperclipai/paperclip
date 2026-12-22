@@ -31,9 +31,9 @@ export async function addAllowedHostname(host: string, opts: { config?: string }
     );
   }
 
-  if (!(config.server.deploymentMode === "authenticated" && config.server.exposure === "private")) {
+  if (config.server.deploymentMode === "authenticated" && config.server.exposure === "public") {
     p.log.message(
-      pc.dim("Note: allowed hostnames are enforced only in authenticated/private mode."),
+      pc.dim("Note: Allowed hostnames are not enforced in authenticated/public mode."),
     );
   }
 }

@@ -17,6 +17,27 @@ describe("cloudLinks", () => {
     },
   );
 
+  it.each(["/.//evil.test", "/a/..//evil.test", "/%2e%2e//evil.test", "/./\\evil.test"])(
+    "rejects targets whose normalized path would leave the tenant: %j", (path) => {
+      const result = tenantSignInReturnPath(path);
+      expect(result).toBe("/");
+      expect(new URL(result, "https://tenant.example.test").origin).toBe("https://tenant.example.test");
+    },
+  );
+
+  it.each([
+    ["/a/./b", "/a/b"],
+    ["/a/../b?x=1#y", "/b?x=1#y"],
+    ["/TEST/issues/TEST-1", "/TEST/issues/TEST-1"],
+  ])("keeps normalized in-tenant targets: %j", (path, expected) => {
+    expect(tenantSignInReturnPath(path)).toBe(expected);
+  });
+
+  it("never sends a normalized off-tenant target to Cloud", () => {
+    const url = new URL(cloudStackEntryUrl("https://cloud.example.test", "team", "/.//evil.test")!);
+    expect(url.searchParams.get("returnTo")).toBe("/");
+  });
+
   it("requires complete Cloud metadata", () => {
     expect(cloudStackEntryUrl(null, "team", "/")).toBeNull();
     expect(cloudStackEntryUrl("https://my.paperclip.app", null, "/")).toBeNull();

@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "slug": "pixabay",
+  "name": "Pixabay",
+  "description": "Search and fetch royalty-free stock photos, illustrations, vectors, and videos via the Pixabay REST API.",
+  "categories": [
+    "content",
+    "other"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/pixabay.png"
+  },
+  "urlPatterns": [
+    "https://pixabay.com/*"
+  ],
+  "docsUrl": "https://pixabay.com/api/docs/",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://pixabay.com/api/docs/",
+    "read": [
+      "pixabay_search_images",
+      "pixabay_get_image",
+      "pixabay_search_videos",
+      "pixabay_get_video"
+    ],
+    "write": [],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "pixabay-default-v1",
+    "version": 1,
+    "text": "Use Pixabay read tools to search stock images (pixabay_search_images), fetch a specific image by ID (pixabay_get_image), search stock videos (pixabay_search_videos), or fetch a specific video by ID (pixabay_get_video); this connector is read-only and never modifies external accounts or media. Keep search queries concise (under 100 characters), use per_page between 3 and 200 (default 10), prefer safesearch true unless explicitly asked otherwise, and if a call fails or hits rate limits, report the exact status and error without retrying in a tight loop."
+  },
+  "methods": [
+    {
+      "key": "api-key",
+      "label": "Connect Pixabay",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Pixabay using your Pixabay API key to search and retrieve royalty-free stock images and videos.",
+      "defaults": {
+        "serverUrl": "https://pixabay.com/api"
+      },
+      "guidanceMd": "Sign in to Pixabay and open the API documentation page (https://pixabay.com/api/docs/) to copy your personal API key, then paste it here. Paperclip stores the key in its encrypted vault.",
+      "riskTier": "S1",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Pixabay API Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Pixabay API key",
+          "secret": true,
+          "helperMd": "Find your API key on https://pixabay.com/api/docs/ while signed in."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://pixabay.com/api/docs/",
+        "docs": "https://pixabay.com/api/docs/"
+      }
+    }
+  ]
+}

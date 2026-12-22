@@ -27,10 +27,13 @@ const signal = (pid: number | null | undefined, name: NodeJS.Signals) => {
 async function unreachableRemoteRunnerClose(input: {
   retainUnsettledRemoteRunner?: boolean;
   recoveryPurpose?: "execution" | "stop_cleanup";
+  endRunnerEarly?: "while open" | "while closing";
 }) {
   const directory = await mkdtemp(join(tmpdir(), "runnerd-remote-retention-"));
   const children: ReturnType<typeof spawn>[] = [];
   const launch = vi.fn((spec: durableControlPlane.RunnerProcessLaunchSpec) => {
+    // The transport restarts a lost Runner once. Here that restart is refused as well.
+    if (input.endRunnerEarly && children.length > 0) throw new Error("no Runner can start");
     const child = spawn(spec.command, [...spec.args], { cwd: spec.cwd, env: spec.environment, stdio: "ignore" });
     children.push(child);
     return {
@@ -46,7 +49,8 @@ async function unreachableRemoteRunnerClose(input: {
   const bundle = createCapabilityRunnerdCodexTransport({
     runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodex,
     codexArgs: fakeCodexArgs(directory, "--linger-after-turn-start"), stateDirectory: directory,
-    runnerReconnectGraceMs: 60_000, runnerProcessLauncher: launch, closeGraceMs: 600,
+    runnerReconnectGraceMs: 60_000, runnerProcessLauncher: launch,
+    closeGraceMs: input.endRunnerEarly ? 10_000 : 600,
     onDiagnostic: message => diagnostics.push(message),
     ...(input.recoveryPurpose ? { recoveryPurpose: input.recoveryPurpose } : {}),
   });
@@ -59,15 +63,21 @@ async function unreachableRemoteRunnerClose(input: {
     await expectTurnStarted(bundle.transport.notifications()[Symbol.asyncIterator]());
     providerPid = bundle.evidence().codexPid;
     const runner = children[0]!;
-    signal(runner.pid, "SIGSTOP");
-    const closed = await bundle.transport.close("native session execution complete",
+    if (input.endRunnerEarly !== "while closing") signal(runner.pid, input.endRunnerEarly ? "SIGKILL" : "SIGSTOP");
+    if (input.endRunnerEarly === "while open") await vi.waitFor(() => expect(launch).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+    const closeStartedAt = Date.now();
+    const closing = bundle.transport.close("native session execution complete",
       input.retainUnsettledRemoteRunner === undefined ? undefined
         : { retainUnsettledRemoteRunner: input.retainUnsettledRemoteRunner })
       .then(() => null, (error: unknown) => error);
+    if (input.endRunnerEarly === "while closing") signal(runner.pid, "SIGKILL");
+    const closed = await closing;
+    const closeMs = Date.now() - closeStartedAt;
     const runnerState = processState(runner.pid!);
     signal(runner.pid, "SIGCONT");
     const runnerJournal = JSON.parse(await readFile(join(directory, "runner", "runner-state.json"), "utf8")) as Record<string, unknown>;
-    return { closed, runnerState, runnerJournal, launch, diagnostics };
+    const controlPlane = await readFile(join(directory, "control-plane", "control-plane-state.json"), "utf8");
+    return { closed, closeMs, runnerState, runnerJournal, controlPlane, launch, diagnostics };
   } finally {
     for (const child of children) { signal(child.pid, "SIGCONT"); signal(child.pid, "SIGKILL"); }
     signal(providerPid, "SIGKILL");
@@ -94,6 +104,23 @@ it.each([
   const result = await unreachableRemoteRunnerClose(options);
   expect(result.closed).toBeInstanceOf(Error);
   expect(result.runnerState).toBe("gone");
+}, 30_000);
+
+it.each([
+  { endRunnerEarly: "while open", retainUnsettledRemoteRunner: true },
+  { endRunnerEarly: "while open" },
+  { endRunnerEarly: "while closing", retainUnsettledRemoteRunner: true },
+  { endRunnerEarly: "while closing" },
+] as const)("never settles a remote Runner that ended early, and keeps its files: %j", async input => {
+  const result = await unreachableRemoteRunnerClose(input);
+  expect(result.closed).toBeInstanceOf(NativeSessionCloseUnrecoverableError);
+  expect((result.closed as NativeSessionCloseUnrecoverableError).settlement)
+    .toMatchObject({ runnerSuspended: false, runnerRetained: false });
+  expect(result.closeMs).toBeLessThan(5_000);
+  expect(result.runnerState).toBe("gone");
+  // The saved state stays as the Runner left it, without a suspend for the next Runner to obey.
+  expect(result.runnerJournal.lifecycle).toBe("ready");
+  if (input.endRunnerEarly === "while open") expect(JSON.parse(result.controlPlane).commands.some((command: { type: string }) => command.type === "runner.suspend")).toBe(false);
 }, 30_000);
 
 it("keeps a retained remote Runner for the reattaching controller, which continues it without the failed close's suspend", async () => {
@@ -425,3 +452,109 @@ it("still stops the adopted Runner and its provider when the provider recovery d
   expect(result.runnerState).toBe("gone");
   expect(result.providerState).toBe("gone");
 }, 60_000);
+
+it("does not queue a stale pending runner.suspend when closing an adopted remote Runner that already exited", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runnerd-remote-adopted-exited-"));
+  const server = createServer();
+  let authority: DurablePrpControlPlane | null = null;
+  server.on("upgrade", (request, socket, head) => {
+    if (!authority) { socket.destroy(); return; }
+    authority.handleUpgrade(request, socket, "/runner", head);
+  });
+  await new Promise<void>(resolveListen => server.listen(0, "127.0.0.1", resolveListen));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Missing adopted-exit test listener");
+  const registration = async (next: DurablePrpControlPlane) => {
+    authority = next;
+    return { connectUrl: `ws://127.0.0.1:${address.port}/runner`, release: () => { if (authority === next) authority = null; } };
+  };
+  const children: ReturnType<typeof spawn>[] = [];
+  const launch = vi.fn((spec: durableControlPlane.RunnerProcessLaunchSpec) => {
+    const child = spawn(spec.command, [...spec.args], { cwd: spec.cwd, env: spec.environment, stdio: "ignore", detached: true });
+    children.push(child);
+    return {
+      child,
+      completion: new Promise<durableControlPlane.RunnerProcessResult>((resolveExit, rejectExit) => {
+        child.once("error", rejectExit);
+        child.once("exit", (code, exitSignal) => resolveExit({ code, signal: exitSignal, stdout: "", stderr: "" }));
+      }),
+      isExitConfirmed: () => child.exitCode !== null || child.signalCode !== null,
+    };
+  });
+  const shared = {
+    runnerBinary: defaultCapabilityRunnerdBinary(),
+    codexCommand: resolve(import.meta.dirname, "../../runner/target/debug/fake-codex-app-server"),
+    codexArgs: ["--state-file", join(root, "provider-state.json"), "--hold-first-durable-turn"],
+    stateDirectory: root,
+    prpIdentity: {
+      runnerInstanceId: "runner-adopted-exit",
+      environmentLeaseId: "lease-adopted-exit",
+      runId: "run-adopted-exit",
+      normalizedSessionId: "session-adopted-exit",
+      turnId: "turn-adopted-exit",
+      itemId: "item-adopted-exit",
+    },
+    runnerReconnectGraceMs: 5_000,
+    runnerProcessReconnectGraceMs: null,
+    controlPlaneRegistration: registration,
+  };
+  const first = createCapabilityRunnerdCodexTransport({ ...shared, runnerProcessLauncher: launch, closeGraceMs: 600 });
+  let adopted: ReturnType<typeof createCapabilityRunnerdCodexTransport> | undefined;
+  let pid: number | null = null;
+  let providerPid: number | null = null;
+  try {
+    const opened = await first.transport.request("thread/start", { cwd: root, dynamicTools: codexSemanticToolSpecs() });
+    await first.transport.request("turn/start", { input: [{ type: "text", text: "Keep this task active." }] });
+    for await (const notification of first.transport.notifications()) {
+      if (notification.method === "turn/started") break;
+    }
+    pid = children[0]!.pid!;
+    providerPid = first.evidence().codexPid;
+    await first.transport.detachControllerForRestart!();
+    expect(processState(pid)).toBe("alive");
+
+    const thread = opened.thread as Record<string, unknown>;
+    const adoptedPid = pid;
+    adopted = createCapabilityRunnerdCodexTransport({
+      ...shared,
+      closeGraceMs: 10_000,
+      resumeDynamicTools: codexSemanticToolSpecs(),
+      resumeProviderSession: { driverSessionId: String(thread.id), providerSessionId: String(thread.sessionId) },
+      runnerProcessLauncher: vi.fn(() => { throw new Error("Must adopt the existing runner"); }),
+      adoptExistingRunner: {
+        pid: adoptedPid,
+        processGroupId: adoptedPid,
+        startedAt: new Date().toISOString(),
+        isAlive: () => processState(adoptedPid) === "alive",
+        signal: name => { try { process.kill(-adoptedPid, name); return true; } catch { return false; } },
+      },
+    });
+    adopted.transport.setServerRequestHandler(async () => ({ success: true, contentItems: [] }));
+    await expect(adopted.transport.request("thread/read", {})).resolves.toEqual(
+      expect.objectContaining({ thread: expect.objectContaining({ id: thread.id }) }),
+    );
+
+    // Simulate external sandbox lease teardown stopping the adopted Runner before close().
+    signal(-adoptedPid, "SIGKILL");
+    signal(providerPid, "SIGKILL");
+    await vi.waitFor(() => expect(processState(adoptedPid)).toBe("gone"), { timeout: 5_000 });
+
+    const closeStartedAt = Date.now();
+    await expect(adopted.transport.close("warm native session configuration changed"))
+      .rejects.toBeInstanceOf(NativeSessionCloseUnrecoverableError);
+    const closeMs = Date.now() - closeStartedAt;
+
+    expect(closeMs).toBeLessThan(5_000);
+    const controlPlane = JSON.parse(await readFile(join(root, "control-plane", "control-plane-state.json"), "utf8")) as {
+      commands: Array<{ type: string; status: string }>;
+    };
+    expect(controlPlane.commands.some(command => command.type === "runner.suspend")).toBe(false);
+  } finally {
+    await adopted?.transport.close().catch(() => undefined);
+    for (const child of children) { signal(child.pid, "SIGCONT"); signal(child.pid ? -child.pid : null, "SIGKILL"); }
+    signal(providerPid, "SIGKILL");
+    server.closeAllConnections();
+    if (server.listening) await new Promise<void>(resolveClose => server.close(() => resolveClose()));
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);

@@ -260,6 +260,38 @@ describe("GitHub external object provider", () => {
     expect(JSON.stringify(result)).not.toContain("authorization");
   });
 
+  it("resolves a queued pull request snapshot when GraphQL reports a merge queue entry", async () => {
+    const fetch = vi.fn(async (url: string) => {
+      if (url === "https://api.github.com/graphql") {
+        return response({ data: { repository: { pullRequest: { mergeQueueEntry: { state: "AWAITING_CHECKS" } } } } });
+      }
+      return response({ state: "open", draft: false, merged: false, title: "Queued PR", updated_at: "2026-04-24T01:02:03Z" });
+    });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => "ghp_secret" });
+    const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
+
+    const result = await resolver.resolve({
+      companyId: "company-1",
+      object: githubObject("pull/42", "pull_request"),
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      snapshot: expect.objectContaining({
+        statusKey: "queued",
+        statusLabel: "Queued",
+        statusIconKey: "git-merge-queue",
+        statusCategory: "waiting",
+        statusTone: "warning",
+        isTerminal: false,
+        data: expect.objectContaining({
+          inMergeQueue: true,
+          mergeQueueState: "AWAITING_CHECKS",
+        }),
+      }),
+    });
+  });
+
   it.each([
     [
       "open",

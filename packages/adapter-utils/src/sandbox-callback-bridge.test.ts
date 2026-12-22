@@ -500,6 +500,43 @@ describe("sandbox callback bridge", () => {
     expect(forwarded).toEqual(["GET /api/openapi.json"]);
   });
 
+  it.each([
+    { method: "GET", suffix: "", query: "?scopeId=project-1", body: "" },
+    { method: "GET", suffix: "/revisions", query: "?scopeId=project-1", body: "" },
+    { method: "PUT", suffix: "", query: "", body: JSON.stringify({ markdown: "# Summary", scopeId: "project-1" }) },
+  ])("relays summary slot $method $suffix and preserves controller denials", async ({ method, suffix, query, body }) => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-summary-"));
+    cleanupDirs.push(rootDir);
+    const queueDir = path.join(rootDir, "queue");
+    const directories = sandboxCallbackBridgeDirectories(queueDir);
+    const handleRequest = vi.fn()
+      .mockResolvedValueOnce({ status: 200, body: JSON.stringify({ ok: true }) })
+      .mockResolvedValueOnce({ status: 403, body: JSON.stringify({ error: "Actor denied" }) });
+    const worker = await startSandboxCallbackBridgeWorker({
+      client: createFileSystemSandboxCallbackBridgeQueueClient(), queueDir, handleRequest,
+    });
+    cleanupFns.push(() => worker.stop());
+    const request = {
+      method, path: `/api/companies/co-1/summary-slots/project/header${suffix}`,
+      query, headers: { "content-type": "application/json" }, body,
+    };
+    for (const [index, status] of [200, 403].entries()) {
+      const id = `summary-${index}`;
+      await publishBridgeRequest(path.join(directories.requestsDir, `${id}.json`), JSON.stringify({
+        id, ...request, createdAt: new Date().toISOString(),
+      }));
+      await vi.waitFor(async () => {
+        expect(await createFileSystemSandboxCallbackBridgeQueueClient().listJsonFiles(directories.responsesDir))
+          .toContain(`${id}.json`);
+      }, { timeout: 5_000 });
+      const response = JSON.parse(await readFile(path.join(directories.responsesDir, `${id}.json`), "utf8"));
+      expect(response.status, response.body).toBe(status);
+      expect(JSON.parse(response.body)).toEqual(index === 0 ? { ok: true } : { error: "Actor denied" });
+      expect(handleRequest.mock.calls[index][0]).toMatchObject(request);
+      expect(handleRequest).toHaveBeenCalledTimes(index + 1);
+    }
+  });
+
   it("denies non-allowlisted requests by default", async () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-default-policy-"));
     cleanupDirs.push(rootDir);
@@ -1596,6 +1633,9 @@ describe("sandbox callback bridge", () => {
       { method: "GET", path: "/api/companies/co-1/approvals" },
       { method: "GET", path: "/api/companies/co-1/routines" },
       { method: "GET", path: "/api/companies/co-1/skills" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots/workspaces_overview/header" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots/project/header/revisions" },
+      { method: "PUT", path: "/api/companies/co-1/summary-slots/execution_workspace/header" },
       { method: "GET", path: "/api/agents/me/mcp-skills/skill-1/files" },
       { method: "GET", path: "/api/companies/co-1/email/inboxes" },
       { method: "GET", path: "/api/companies/co-1/email/tasks/issue-1" },
@@ -1653,12 +1693,51 @@ describe("sandbox callback bridge", () => {
       { method: "POST", path: "/api/routines/r-1/triggers" },
       { method: "PATCH", path: "/api/routine-triggers/t-1" },
       { method: "DELETE", path: "/api/routine-triggers/t-1" },
+      { method: "GET", path: "/api/companies/co-1/record-databases" },
+      { method: "POST", path: "/api/companies/co-1/record-databases" },
+      { method: "POST", path: "/api/companies/co-1/record-databases/folders/rename" },
+      { method: "GET", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors" },
+      { method: "PATCH", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors" },
+      { method: "POST", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/columns" },
+      { method: "PATCH", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/columns/status" },
+      { method: "GET", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/views" },
+      { method: "POST", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/views" },
+      { method: "PATCH", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/views/view-1" },
+      { method: "DELETE", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/views/view-1" },
+      { method: "GET", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/permissions" },
+      { method: "PUT", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/permissions" },
+      { method: "GET", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/records" },
+      { method: "POST", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/records/query" },
+      { method: "POST", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/records" },
+      { method: "POST", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/records/upsert" },
+      { method: "GET", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/records/langgraph" },
+      { method: "GET", path: "/api/companies/co-1/records/rec-1" },
+      { method: "PATCH", path: "/api/companies/co-1/records/rec-1" },
+      { method: "PUT", path: "/api/companies/co-1/records/rec-1/document" },
+      { method: "POST", path: "/api/companies/co-1/records/rec-1/relations" },
+      { method: "DELETE", path: "/api/companies/co-1/records/rec-1/relations" },
+      { method: "POST", path: "/api/companies/co-1/records/rec-1/issues" },
+      { method: "DELETE", path: "/api/companies/co-1/records/rec-1/issues/issue-1" },
+      { method: "POST", path: "/api/companies/co-1/records/rec-1/attachments" },
+      { method: "DELETE", path: "/api/companies/co-1/records/rec-1/attachments/asset-1" },
+      { method: "GET", path: "/api/issues/issue-1/records" },
     ];
     for (const request of allowed) {
       expect(authorizeSandboxCallbackBridgeRequestWithRoutes(request)).toBeNull();
     }
 
     const denied: Array<{ method: string; path: string }> = [
+      { method: "POST", path: "/api/companies/co-1/summary-slots/project/header" },
+      { method: "PATCH", path: "/api/companies/co-1/summary-slots/project/header" },
+      { method: "DELETE", path: "/api/companies/co-1/summary-slots/project/header" },
+      { method: "PUT", path: "/api/companies/co-1/summary-slots/project/header/revisions" },
+      { method: "POST", path: "/api/companies/co-1/summary-slots/project/header/generate" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots/project" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots/project/header/extra" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots/project/header/revisions/extra" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots/project/header/" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots-extra/project/header" },
       { method: "POST", path: "/api/issues/issue-1/activity" },
       { method: "GET", path: "/api/issues/issue-1/activity/extra" },
       { method: "GET", path: "/api/companies/co-1/activity" },
@@ -1698,6 +1777,10 @@ describe("sandbox callback bridge", () => {
       { method: "POST", path: "/api/companies/co-1/logo" },
       { method: "GET", path: "/api/companies/co-1/secrets" },
       { method: "PATCH", path: "/api/secrets/secret-1" },
+      { method: "DELETE", path: "/api/companies/co-1/record-databases" },
+      { method: "DELETE", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors" },
+      { method: "DELETE", path: "/api/companies/co-1/records/rec-1" },
+      { method: "POST", path: "/api/issues/issue-1/records" },
     ];
     for (const request of denied) {
       expect(authorizeSandboxCallbackBridgeRequestWithRoutes(request)).toBe(
@@ -1707,6 +1790,9 @@ describe("sandbox callback bridge", () => {
 
     // Both transports admit the full attachment workflow.
     const http2Allowed: Array<{ method: string; path: string }> = [
+      { method: "GET", path: "/api/companies/co-1/summary-slots/workspaces_overview/header" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots/project/header/revisions" },
+      { method: "PUT", path: "/api/companies/co-1/summary-slots/execution_workspace/header" },
       { method: "GET", path: "/api/issues/issue-1/attachments" },
       { method: "POST", path: "/api/companies/co-1/issues/issue-1/attachments" },
       { method: "GET", path: "/api/attachments/att-1/content" },

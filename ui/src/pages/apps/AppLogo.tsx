@@ -113,6 +113,8 @@ export function AppLogo({
                 alt=""
                 width={size}
                 height={size}
+                loading="lazy"
+                decoding="async"
                 className={cn("h-full w-full object-contain dark:hidden", compact ? "p-0.5" : "p-1.5")}
                 onError={() => markLogoFailed(lightLogoUrlForRender)}
               />
@@ -133,6 +135,8 @@ export function AppLogo({
                 alt=""
                 width={size}
                 height={size}
+                loading="lazy"
+                decoding="async"
                 className={cn("hidden h-full w-full object-contain dark:block", compact ? "p-0.5" : "p-1.5")}
                 onError={() => markLogoFailed(darkLogoUrlForRender)}
               />
@@ -154,6 +158,8 @@ export function AppLogo({
             alt=""
             width={size}
             height={size}
+            loading="lazy"
+            decoding="async"
             className={cn("h-full w-full object-contain", compact ? "p-0.5" : "p-1.5")}
             onError={() => markLogoFailed(fallbackLogoUrl)}
           />

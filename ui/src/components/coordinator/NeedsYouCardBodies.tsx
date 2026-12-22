@@ -1,7 +1,7 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import type { ReactNode } from "react";
 import { FileText, TriangleAlert } from "lucide-react";
 import type { Agent, AttentionItem } from "@paperclipai/shared";
-import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { readIssueReviewPolicyMetadata } from "@/lib/review-policy";
@@ -9,7 +9,7 @@ import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { StalledReviewActions } from "@/components/StalledReviewActions";
 import { Button } from "@/components/ui/button";
 import { IssueReferencePill } from "@/components/IssueReferencePill";
-import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "./NeedsYouCardKit";
+import { NeedsYouAnchor, NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "./NeedsYouCardKit";
 import { UnblockAskNotice } from "./UnblockAskNotice";
 
 /**
@@ -28,6 +28,8 @@ export interface NeedsYouCardBodyProps {
   /** The task link at the left of the footer. */
   leading?: ReactNode;
   footerContext?: ReactNode;
+  onResolving?: (optimistic?: { label?: string; outcome?: string }) => void;
+  onResolveFailed?: () => void;
   onResolved?: () => void;
   /** In-app navigation (react-router `navigate`); a plain link without it. */
   onOpen?: (href: string) => void;
@@ -50,10 +52,15 @@ function assigneeName(item: AttentionItem, agentMap?: ReadonlyMap<string, Agent>
   return userId ? userLabelMap?.get(userId) ?? null : null;
 }
 
-/** The primary "Open …" action: in-app navigation when given, else a link. */
+/** The primary "Open …" action: always a real anchor link so right-click / Cmd-click open in a new tab. */
 function OpenButton({ href, onOpen, variant = "default", children }: { href: string; onOpen?: (href: string) => void; variant?: "default" | "outline"; children: ReactNode }) {
-  if (onOpen) return <Button type="button" size="sm" variant={variant} onClick={() => onOpen(href)}>{children}</Button>;
-  return <Button asChild size="sm" variant={variant}><Link to={href}>{children}</Link></Button>;
+  return (
+    <Button asChild size="sm" variant={variant}>
+      <NeedsYouAnchor href={href} onPlainClick={onOpen ? (event) => { event.preventDefault(); onOpen(href); } : undefined}>
+        {children}
+      </NeedsYouAnchor>
+    </Button>
+  );
 }
 
 /**
@@ -125,7 +132,7 @@ export function BlockedTaskCardBody(props: NeedsYouCardBodyProps) {
   return <StalledBlockerCardBody {...props} />;
 }
 
-function StalledBlockerCardBody({ item, companyId, agentMap, userLabelMap, leading, footerContext, onResolved, onOpen }: NeedsYouCardBodyProps) {
+function StalledBlockerCardBody({ item, companyId, agentMap, userLabelMap, leading, footerContext, onResolving, onResolveFailed, onResolved, onOpen }: NeedsYouCardBodyProps) {
   const assignee = assigneeName(item, agentMap, userLabelMap);
   const stalledReview = item.sourceKind === "review";
   const blocking = item.detail?.kind === "blocker" ? item.detail.blockingIssue : null;
@@ -148,14 +155,14 @@ function StalledBlockerCardBody({ item, companyId, agentMap, userLabelMap, leadi
   const panel = <NeedsYouPanel>
     {/* Without a separate blocker the task is the footer's, so the row only says its state (IA4). */}
     {blocking ? <NeedsYouPanelRow icon={<FileText />} title={taskLine(blocking)} meta={meta}
-      onOpen={href && onOpen ? () => onOpen(href) : undefined} /> : <NeedsYouPanelRow icon={<FileText />} title={meta ?? "Blocked"} />}
+      href={href ?? undefined} onOpen={href && onOpen ? () => onOpen(href) : undefined} /> : <NeedsYouPanelRow icon={<FileText />} title={meta ?? "Blocked"} />}
     {note ? <NeedsYouPanelNote>{note}</NeedsYouPanelNote> : null}
   </NeedsYouPanel>;
   if (stalledReview) {
     return <>
       {panel}
       <StalledReviewActions presentation="card" footerSlot={leading} issueId={item.subject.id} companyId={companyId}
-        reviewPolicy={readIssueReviewPolicyMetadata(item.subject.metadata)} approveLabel="Mark task done" onResolved={() => onResolved?.()} />
+        reviewPolicy={readIssueReviewPolicyMetadata(item.subject.metadata)} approveLabel="Mark task done" onResolving={onResolving} onResolveFailed={onResolveFailed} onResolved={() => onResolved?.()} />
     </>;
   }
   return <>
@@ -191,7 +198,7 @@ export function RecoveryCardBody({ item, leading, footerContext, onOpen }: Needs
   const href = item.subject.href;
   return <>
     <NeedsYouPanel>
-      <NeedsYouPanelRow icon={<TriangleAlert className="text-amber-600 dark:text-amber-300" />} title={title} />
+      <NeedsYouPanelRow icon={<TriangleAlert className={uiStyle("text-amber-600 dark:text-amber-300", "text-warning")} />} title={title} />
       {/* The ask above is the recovery's next action; this says where it is done. */}
       <NeedsYouPanelNote>Resolve, reassign or cancel it in the recovery control on the task.</NeedsYouPanelNote>
     </NeedsYouPanel>

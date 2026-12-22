@@ -1,0 +1,36 @@
+---
+description: Keep connectors zero-dependency, distinguish authenticated live proof from unauthenticated OAuth probes, prefer MCP auth codes and dual-transport REST fallbacks when needed, and preserve REST adapter security and sub-registry boundaries.
+globs: "packages/shared/src/app-definitions/**,scripts/app-definition-overrides/**,server/src/services/connectors/**,doc/connections/**"
+alwaysApply: false
+---
+
+# Connector authoring
+
+This rule applies to Paperclip app definitions, connector overrides, reviewed REST adapters, and connector documentation.
+
+## Required behavior
+
+1. **Truthful live-proof classification:** Distinguish **account-bound live proof** (authenticated login + real non-simulated read/write tool execution) from **protocol-only probes** (unauthenticated OAuth RFC 9728/8414/7591 discovery or DCR `200`/`201`). Never report protocol probes or mocked/simulated responses as end-to-end tool execution. When signup is blocked by a human gate (KYC review, SMS verification, paid plan/card), state that explicitly in the PR evidence matrix.
+2. **Zero new runtime npm dependencies:** Standard Track A (remote MCP) and Track B (native REST) connectors must use built-in `fetch`, `crypto`, `zod`, and shared connector helpers rather than adding vendor SDKs or new npm packages, unless the PR explicitly justifies why a dependency is unavoidable.
+3. **Depth and track judgment before wrapping:** Before shipping a thin Track A/B wrapper for a platform that mirrors a first-class deep integration (for example, GitLab or Bitbucket compared to GitHub), or wrapping an official MCP server that omits core write/API-key jobs, confirm the track up front — or pair a Track B REST method alongside Track A on the same `AppDefinition` rather than shipping an incomplete wrapper.
+4. **Auth and manifest hygiene:**
+   - Prefer MCP auth/device codes over redirect URLs when the provider supports them, to avoid HTTPS/callback plumbing on local and self-hosted instances.
+   - Never combine `"customer"` and `"dcr"` in `ownershipModes` without a pinned `defaults.tokenEndpoint` (enforced by `client-settings.test.ts`).
+   - Keep `guidanceMd` aligned with `recommendedDefaultsForApp` and `reviewedTools.quarantineNewEntries`: do not claim reviewed tools default to "Ask first" when they start Allowed.
+   - Assign at least one valid `/apps` discovery category and verify native slugs suppress duplicate Composio/Arcade cards (except the explicit Google Workspace exception).
+5. **Track B REST adapter security and scaling:**
+   - Sanitize **both** success and error payloads through `transport.sanitize` / redaction helpers, preserve `Retry-After` on `429` responses, strip trailing dots on validated hostnames, and reject malformed upstream container shapes (such as `{}` or `[{}]`).
+   - Classify destructive tools (`delete`, `remove`, `destroy`, `drop`, `purge`, arbitrary `mutate`) as `destructive` in `risk(name)` and `annotations`, use `oneOf` for mutually exclusive inputs, and enforce `.strict()` schemas.
+   - Register new adapters in a cohesive sub-registry module (`rest-registry-*.ts`) rather than growing `rest-registry.ts` past 1,000 lines.
+
+## Exceptions
+
+- Legacy Google Workspace aggregator coexistence remains explicitly allowlisted in `aggregator-app-catalog.ts` and `aggregator-app-catalog.test.ts`.
+- Non-destructive operations whose names contain a destructive-looking verb (such as CDN cache invalidation `purge`) may stay `write` when explicitly allowlisted in `rest-registry.contract.test.ts`.
+
+## Review criteria
+
+- Flag any PR that claims "live tested" using only unauthenticated OAuth discovery/DCR probes or mocked fixtures.
+- Flag new npm dependencies added solely for a single connector without a concrete protocol justification.
+- Flag Track B adapters missing `.strict()` schema rejection tests, `transport.sanitize` on success responses, `Retry-After` handling, or `destructive` risk classification on delete/mutate tools.
+- Flag `/apps` Playwright e2e tests that click `Connect <Name>` without locating the card via `findConnectorBySearch`.

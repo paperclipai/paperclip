@@ -53,7 +53,9 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
           }
           if (host === "pending" || typeof host === "object") {
             const pendingReason = typeof host === "object" ? host.pending : "host_step_pending";
-            if (!await runStep("defer", () => store.defer(agent, owner, null, new Date(), { pendingReason }))) continue;
+            const problem = typeof host === "object" && host.problem
+              ? lifecycleFailureMessage({ ...context, stage: "host" }, { code: host.problem }) : null;
+            if (!await runStep("defer", () => store.defer(agent, owner, problem, new Date(), { pendingReason }))) continue;
             return;
           }
           if (!await runStep("complete_host", () => store.completeHost(agent, owner))) continue;

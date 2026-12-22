@@ -3,11 +3,13 @@ import { describe, expect, it, vi } from "vitest";
 import {
   closeHttpListenerForShutdown,
   coordinateHeartbeatSchedulerShutdown,
+  createPostDrainShutdownBudget,
   createPreDrainShutdownBudget,
   drainRunExecutionFinalizersForShutdown,
   finalizeServerShutdown,
   finishServiceShutdown,
   loadWithoutCoordinatedShutdownSignalHooks,
+  POST_DRAIN_SHUTDOWN_BUDGET_MS,
   runBoundedShutdownStep,
 } from "./shutdown.js";
 
@@ -234,8 +236,8 @@ describe("finalizeServerShutdown", () => {
 
     expect(closeDatabase).toHaveBeenCalledOnce();
     expect(log.error).toHaveBeenCalledWith(
-      expect.objectContaining({ err: drainError, signal: "SIGTERM" }),
-      "run-failure report drain failed",
+      expect.objectContaining({ err: drainError, signal: "SIGTERM", step: "run_failure_report_drain" }),
+      "shutdown step failed; continuing shutdown",
     );
   });
 
@@ -256,7 +258,73 @@ describe("finalizeServerShutdown", () => {
 
     expect(shutdownAppServices).toHaveBeenCalledOnce();
     expect(shutdownInstrumentation).toHaveBeenCalledOnce();
-    expect(log.info).not.toHaveBeenCalled();
+    expect(log.info).not.toHaveBeenCalledWith(expect.anything(), "Stopping embedded PostgreSQL");
+  });
+
+  // PAPERCLIP-CLOUD-BACKEND-8Y: an idle stack's teardown went silent after
+  // the run drain and held its deployment until the platform's SIGKILL, so
+  // the Cloud's bounded automatic stop ran out of time waiting for it.
+  it("exits within the post-drain budget when the app service teardown never settles", async () => {
+    vi.useFakeTimers();
+    try {
+      const log = stubLogger();
+      const order: string[] = [];
+      const finalize = finalizeServerShutdown({
+        signal: "SIGTERM",
+        postDrain: createPostDrainShutdownBudget({ signal: "SIGTERM", budgetMs: 1_000, log }),
+        shutdownAppServices: () => new Promise<void>(() => undefined),
+        drainPendingRunFailureReports: async () => { order.push("reports:drain"); },
+        closeDatabase: async () => { order.push("database:close"); },
+        stopEmbeddedPostgres: async () => { order.push("postgres:stop"); },
+        shutdownInstrumentation: async () => { order.push("instrumentation:flush"); },
+        shutdownSentry: async () => { order.push("sentry:flush"); },
+        log,
+      }).then(() => { order.push("exit"); });
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      await finalize;
+
+      expect(order).toEqual(["reports:drain", "database:close", "postgres:stop", "instrumentation:flush", "sentry:flush", "exit"]);
+      expect(log.info).toHaveBeenCalledWith(
+        expect.objectContaining({ step: "app_services_shutdown", timeoutMs: 1_000 }),
+        expect.stringContaining("timed out"),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds the run-failure report drain and the span flush, so neither can hold the exit", async () => {
+    vi.useFakeTimers();
+    try {
+      const log = stubLogger();
+      const order: string[] = [];
+      const hang = () => new Promise<void>(() => undefined);
+      const finalize = finalizeServerShutdown({
+        signal: "SIGTERM",
+        boundedStepTimeoutMs: 100,
+        shutdownAppServices: async () => { order.push("appServices"); },
+        drainPendingRunFailureReports: hang,
+        closeDatabase: async () => { order.push("database:close"); },
+        stopEmbeddedPostgres: null,
+        shutdownInstrumentation: hang,
+        shutdownSentry: async () => { order.push("sentry:flush"); },
+        log,
+      }).then(() => { order.push("exit"); });
+
+      await vi.advanceTimersByTimeAsync(200);
+      await finalize;
+
+      expect(order).toEqual(["appServices", "database:close", "sentry:flush", "exit"]);
+      for (const step of ["run_failure_report_drain", "instrumentation_shutdown"]) {
+        expect(log.info).toHaveBeenCalledWith(
+          expect.objectContaining({ step, timeoutMs: 100 }),
+          expect.stringContaining("timed out"),
+        );
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -506,6 +574,30 @@ describe("createPreDrainShutdownBudget", () => {
       await expect(shutdown).resolves.toEqual({ interrupted: 1 });
       expect(drain).toHaveBeenCalledOnce();
       expect(Date.now() - startedAt).toBeLessThan(1_010);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("createPostDrainShutdownBudget", () => {
+  it("shares one deadline across the teardown steps that follow the run drain", async () => {
+    vi.useFakeTimers();
+    try {
+      const log = stubLogger();
+      const budget = createPostDrainShutdownBudget({ signal: "SIGTERM", log });
+      const first = budget.run("delivery_work_final_stop", () =>
+        new Promise<void>((resolve) => setTimeout(resolve, POST_DRAIN_SHUTDOWN_BUDGET_MS - 1_000)));
+      await vi.advanceTimersByTimeAsync(POST_DRAIN_SHUTDOWN_BUDGET_MS - 1_000);
+      await expect(first).resolves.toMatchObject({ outcome: "completed" });
+
+      const second = budget.run("app_services_shutdown", () => new Promise<void>(() => undefined));
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(second).resolves.toMatchObject({ outcome: "timed_out" });
+      expect(log.info).toHaveBeenCalledWith(
+        expect.objectContaining({ step: "app_services_shutdown", timeoutMs: 1_000 }),
+        expect.stringContaining("timed out"),
+      );
     } finally {
       vi.useRealTimers();
     }

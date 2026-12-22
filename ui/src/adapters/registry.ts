@@ -76,6 +76,11 @@ function registerBuiltInUIAdapters() {
   }
 }
 
+import {
+  clearAdapterTranscriptMaxVisibleEntries,
+  setAdapterTranscriptMaxVisibleEntries,
+} from "./transcript-presentation";
+
 export function registerUIAdapter(adapter: UIAdapterModule): void {
   const existingIndex = uiAdapters.findIndex((entry) => entry.type === adapter.type);
   if (existingIndex >= 0) {
@@ -84,6 +89,10 @@ export function registerUIAdapter(adapter: UIAdapterModule): void {
     uiAdapters.push(adapter);
   }
   adaptersByType.set(adapter.type, adapter);
+  setAdapterTranscriptMaxVisibleEntries(
+    adapter.type,
+    adapter.transcriptPresentation?.maxVisibleEntries,
+  );
   notifyAdapterChange();
 }
 
@@ -94,6 +103,7 @@ export function unregisterUIAdapter(type: string): void {
     uiAdapters.splice(existingIndex, 1);
   }
   adaptersByType.delete(type);
+  clearAdapterTranscriptMaxVisibleEntries(type);
 }
 
 export function findUIAdapter(type: string): UIAdapterModule | null {

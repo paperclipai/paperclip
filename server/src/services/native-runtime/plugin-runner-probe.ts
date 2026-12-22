@@ -14,6 +14,9 @@ import { resolveAcpxQualification } from "./acpx-qualification.js";
 import { antigravityConnectionRefusal } from "./antigravity-connection-policy.js";
 import { antigravityReleasePending } from "./antigravity-release.js";
 import { isRunnerRevisionMismatch, runnerRevisionMismatchTestResult } from "../runner-revision-mismatch.js";
+import { setupProbeFailure } from "./setup-probe-failure.js";
+import { readProbeShutdownFacts } from "./probe-shutdown-facts.js";
+import { logger } from "../../middleware/logger.js";
 
 /** Core verifies a real Runner; providers only implement their task API. */
 export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTestContext,
@@ -74,6 +77,11 @@ export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTe
       environment: {},
       transportOptions: {
         ...owner.driver, runnerArtifact: description.runner,
+        onDiagnostic: message => {
+          const facts = readProbeShutdownFacts(message);
+          if (facts) logger.warn({ provider: profile.provider, environmentLeaseId: target.leaseId, probeRunId: binding.runId, ...facts },
+            "native account test has not confirmed its shutdown");
+        },
         ...(profile.provider === "opencode" ? { opencodePermissionMode: "deny" } : {}),
         ...(profile.provider === "acpx" ? { acpxAgent: profile.acpxAgent, acpxPermissionMode: "deny-all", acpxPermissionModePinned: true,
           ...(profile.acpxAgent === "pi" ? { piThinkingLevel: resolvePaperclipRunnerPiThinkingLevel("acpx", "pi", context.config.piThinkingLevel) } : {}),
@@ -101,7 +109,7 @@ export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTe
     if (isRunnerRevisionMismatch(error)) return runnerRevisionMismatchTestResult("paperclip_runner", testedAt);
     // Provider failures may contain credentials or private addressing.
     return { adapterType: "paperclip_runner", status: "fail", testedAt,
-      checks: [{ code: "runner_hello_probe_failed", level: "error", message: "The selected plugin environment did not complete the Runner hello probe and confirmed cleanup. Check its runtime, account, and model access." }] };
+      checks: [setupProbeFailure(error)] };
   } finally {
     if (!probeStarted || cleanupConfirmed) rmSync(root, { recursive: true, force: true });
   }

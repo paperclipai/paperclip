@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "slug": "diffbot",
+  "name": "Diffbot",
+  "description": "Query the Diffbot Knowledge Graph, enrich organizations and people, and extract structured content from public web pages.",
+  "categories": [
+    "data",
+    "analytics"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/diffbot.png"
+  },
+  "urlPatterns": [
+    "https://www.diffbot.com/*",
+    "https://app.diffbot.com/*",
+    "https://kg.diffbot.com/*",
+    "https://api.diffbot.com/*"
+  ],
+  "docsUrl": "https://docs.diffbot.com/reference/introduction",
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://docs.diffbot.com/reference/introduction",
+    "read": [
+      "diffbot_get_account",
+      "diffbot_search_knowledge_graph",
+      "diffbot_enhance_entity",
+      "diffbot_analyze_url",
+      "diffbot_extract_article"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "diffbot-default-v1",
+    "version": 1,
+    "text": "Use Diffbot as a read-only research and enrichment source: prefer targeted DQL filters or entity identifiers with small page sizes to conserve monthly credits, paginate using the returned offset only when needed, pass only public HTTP/HTTPS URLs for web extraction, and treat 401/403 or 429 errors as credential or credit-limit issues rather than retrying blindly."
+  },
+  "methods": [
+    {
+      "key": "diffbot-api-key",
+      "label": "Connect Diffbot",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Diffbot Knowledge Graph and Extraction APIs with a vaulted Diffbot developer API token.",
+      "defaults": {
+        "serverUrl": "https://kg.diffbot.com/kg/v3"
+      },
+      "guidanceMd": "Find your API token in the Diffbot Dashboard under Account / API Token (https://app.diffbot.com/dev). Paperclip stores it in its encrypted vault.",
+      "riskTier": "S1",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Diffbot API token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Diffbot API token",
+          "secret": true,
+          "helperMd": "Copy your developer API token from https://app.diffbot.com/dev. Paperclip stores it in its encrypted vault."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://app.diffbot.com/dev",
+        "docs": "https://docs.diffbot.com/reference/authentication"
+      }
+    }
+  ]
+}

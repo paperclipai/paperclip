@@ -1,0 +1,100 @@
+{
+  "schemaVersion": 1,
+  "slug": "checkly",
+  "name": "Checkly",
+  "description": "Inspect synthetic API and browser checks, review run results, alert channels, groups, and dashboards, and create or update Checkly API checks.",
+  "categories": [
+    "developer",
+    "analytics"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/checkly.png"
+  },
+  "urlPatterns": [
+    "https://app.checklyhq.com/*",
+    "https://api.checklyhq.com/*"
+  ],
+  "docsUrl": "https://developers.checklyhq.com/reference/getting-started",
+  "agentInstructions": {
+    "id": "checkly-default-v1",
+    "version": 1,
+    "text": "Use Checkly to monitor synthetic API/browser checks, inspect run results, and manage checks:\n- Start with read-only tools (`checkly_list_checks`, `checkly_get_check`, `checkly_list_check_results`, `checkly_list_check_groups`, `checkly_list_alert_channels`, `checkly_list_dashboards`) before creating or updating checks.\n- Confirm target URLs, frequency, and region locations before calling `checkly_create_api_check` or `checkly_update_check`.\n- If a write fails or returns `checkly_outcome_unknown`, call `checkly_list_checks` before retrying to avoid duplicate checks."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://developers.checklyhq.com/reference/getting-started",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "checkly_list_checks",
+      "checkly_get_check",
+      "checkly_list_check_results",
+      "checkly_list_check_groups",
+      "checkly_list_alert_channels",
+      "checkly_list_dashboards"
+    ],
+    "write": [
+      "checkly_create_api_check",
+      "checkly_update_check"
+    ]
+  },
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Checkly",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Checkly synthetic monitoring using a Checkly API key and Account ID UUID.",
+      "defaults": {
+        "serverUrl": "https://api.checklyhq.com/v1"
+      },
+      "guidanceMd": "Create a Checkly API key in Account Settings -> API Keys and copy your Account ID UUID from Account Settings -> General. Paperclip scopes every call to that Account ID and excludes destructive deletion in v1.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Checkly API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "cu_...",
+          "secret": true,
+          "helperMd": "Create a Checkly API key in Account Settings -> API Keys and copy your Account ID UUID from Account Settings -> General. Paperclip scopes every call to that Account ID and excludes destructive deletion in v1."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "tenantFields": [
+        {
+          "key": "accountId",
+          "label": "Checkly Account ID",
+          "type": "text",
+          "required": true,
+          "placeholder": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+          "helperMd": "Copy your Account ID UUID from Checkly Account Settings -> General. Every action stays scoped to this account.",
+          "validation": {
+            "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+            "maxLength": 64
+          }
+        }
+      ],
+      "consoleLinks": {
+        "keys": "https://app.checklyhq.com/settings/user/api-keys",
+        "docs": "https://developers.checklyhq.com/reference/getting-started"
+      }
+    }
+  ]
+}

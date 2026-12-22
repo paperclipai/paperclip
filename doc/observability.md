@@ -151,6 +151,10 @@ for this workload; everything else from
 
 ## Other diagnostic switches
 
+- **OpenCode company traces.** When output capture is enabled, the Runner
+  masks values of serialized token fields before exporting tool output and
+  assistant responses. For GitHub diagnostics, report whether the operation
+  connected or failed and include its exit status.
 - **OpenCode performance diagnostics.** Set
   `PAPERCLIP_OPENCODE_PERFORMANCE_DIAGNOSTICS=1` as an agent or environment
   variable. It defaults off, and setting the OTLP endpoint alone does not turn it
@@ -163,6 +167,12 @@ for this workload; everything else from
 - **Browser product analytics** (PostHog) on Paperclip Cloud needs
   `PAPERCLIP_POSTHOG_PROJECT_TOKEN` and `PAPERCLIP_POSTHOG_BROWSER_ENABLED=1`.
   See [Cloud browser product analytics](cloud-browser-analytics.md).
+- **Slow native tool calls.** A native tool call that takes at least
+  `PAPERCLIP_SLOW_TOOL_MS` (default `1000`; `0` turns it off) writes a
+  `slow native tool call` server warning. It never includes tool arguments,
+  results, or errors. Board users can read per-operation tool timing at
+  `GET /api/companies/{companyId}/telemetry/tool-timings`, or run
+  `node scripts/tool-timing-report.mjs --company <id>`.
 
 ## Sentry Error Monitoring
 

@@ -8,6 +8,7 @@ import {
   issues,
   projects,
   responsibilities,
+  responsibilityDatabaseLinks,
   responsibilityLinks,
   routineRuns,
   routines,
@@ -86,6 +87,8 @@ import {
 import { issueService } from "./issues.js";
 import { responsibilityAreaService } from "./responsibility-areas.js";
 import { archivePrimaryMirror, recordPrimaryReading, type MetricActor } from "./responsibility-metric-store.js";
+import { assertDatabasePermission, type RecordServiceActor } from "./records/common.js";
+import { resolveDatabaseOrThrow } from "./records/databases.js";
 import { routineService } from "./routines.js";
 
 type ResponsibilityRow = typeof responsibilities.$inferSelect;
@@ -110,6 +113,10 @@ export type ResponsibilityLinkTarget =
   | { kind: "issue"; id: string }
   | { kind: "routine"; id: string }
   | { kind: "skill"; id: string };
+
+export type ResponsibilityLookupTarget =
+  | ResponsibilityLinkTarget
+  | { kind: "record_database"; id: string };
 
 /** The link column that holds a target of this kind. */
 function linkColumn(kind: ResponsibilityLinkTarget["kind"]) {
@@ -688,79 +695,179 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
       .then((rows) => rows.length > 0);
   }
 
-  /**
-   * (responsibility, task) pairs: a task is under a responsibility when it is
-   * linked to it or its project is. Each pair appears once.
-   */
   function memberIssues(ids: readonly string[], scope: ResponsibilityReadScope) {
-    return db.selectDistinct({ responsibilityId: responsibilityLinks.responsibilityId, issueId: issues.id })
+    const direct = db.select({ responsibilityId: responsibilityLinks.responsibilityId, issueId: issues.id })
       .from(responsibilityLinks)
-      .innerJoin(issues, and(
-        eq(issues.companyId, responsibilityLinks.companyId),
-        or(eq(issues.id, responsibilityLinks.issueId), eq(issues.projectId, responsibilityLinks.projectId)),
-      ))
-      .where(and(inArray(responsibilityLinks.responsibilityId, [...ids]), isNull(issues.hiddenAt), scope.issueReadCondition))
-      .as("member_issues");
+      .innerJoin(issues, and(eq(issues.id, responsibilityLinks.issueId), eq(issues.companyId, responsibilityLinks.companyId)))
+      .where(and(inArray(responsibilityLinks.responsibilityId, [...ids]), isNotNull(responsibilityLinks.issueId), isNull(issues.hiddenAt), scope.issueReadCondition));
+    const viaProject = db.select({ responsibilityId: responsibilityLinks.responsibilityId, issueId: issues.id })
+      .from(responsibilityLinks)
+      .innerJoin(issues, and(eq(issues.projectId, responsibilityLinks.projectId), eq(issues.companyId, responsibilityLinks.companyId)))
+      .where(and(inArray(responsibilityLinks.responsibilityId, [...ids]), isNotNull(responsibilityLinks.projectId), isNull(issues.hiddenAt), scope.issueReadCondition));
+    return direct.union(viaProject).as("member_issues");
   }
 
-  /** (responsibility, routine) pairs, linked directly or through a linked project. */
   function memberRoutines(ids: readonly string[]) {
-    return db.selectDistinct({ responsibilityId: responsibilityLinks.responsibilityId, routineId: routines.id })
+    const direct = db.select({ responsibilityId: responsibilityLinks.responsibilityId, routineId: routines.id })
       .from(responsibilityLinks)
-      .innerJoin(routines, and(
-        eq(routines.companyId, responsibilityLinks.companyId),
-        or(eq(routines.id, responsibilityLinks.routineId), eq(routines.projectId, responsibilityLinks.projectId)),
-      ))
-      .where(inArray(responsibilityLinks.responsibilityId, [...ids]))
-      .as("member_routines");
+      .innerJoin(routines, and(eq(routines.id, responsibilityLinks.routineId), eq(routines.companyId, responsibilityLinks.companyId)))
+      .where(and(inArray(responsibilityLinks.responsibilityId, [...ids]), isNotNull(responsibilityLinks.routineId)));
+    const viaProject = db.select({ responsibilityId: responsibilityLinks.responsibilityId, routineId: routines.id })
+      .from(responsibilityLinks)
+      .innerJoin(routines, and(eq(routines.projectId, responsibilityLinks.projectId), eq(routines.companyId, responsibilityLinks.companyId)))
+      .where(and(inArray(responsibilityLinks.responsibilityId, [...ids]), isNotNull(responsibilityLinks.projectId)));
+    return direct.union(viaProject).as("member_routines");
   }
 
-  const lastRunStatus = sql<string | null>`(select rr.status from ${routineRuns} rr where rr.routine_id = ${routines.id} order by rr.triggered_at desc limit 1)`;
-  const lastRunAt = sql<string | null>`(select rr.triggered_at from ${routineRuns} rr where rr.routine_id = ${routines.id} order by rr.triggered_at desc limit 1)`;
-  const nextRunAt = sql<string | null>`(select min(rt.next_run_at) from ${routineTriggers} rt where rt.routine_id = ${routines.id} and rt.enabled and not rt.archived)`;
+  type RollupTaskSummaryPayload = {
+    taskCounts: Array<{
+      responsibilityId: string;
+      totalTasks: number;
+      openTasks: number;
+      blockedTasks: number;
+      agentTasks: number;
+      userTasks: number;
+      doneTasks: number;
+      completedRecently: number;
+    }>;
+    openByAssignee: Array<{
+      responsibilityId: string;
+      agentId: string | null;
+      userId: string | null;
+      agentName: string | null;
+      userName: string | null;
+      count: number;
+    }>;
+    blocked: Array<{
+      responsibilityId: string;
+      id: string;
+      title: string;
+    }>;
+    distinctTotals: {
+      openTasks: number;
+      agentTasks: number;
+      userTasks: number;
+      blockedTasks: number;
+    } | null;
+  };
 
-  /** Rollups for many responsibilities in a fixed number of aggregate queries. */
-  async function computeRollups(
+  type RollupRoutineRow = {
+    responsibilityId: string;
+    id: string;
+    title: string;
+    status: string;
+    assigneeAgentId: string | null;
+    lastRunStatus: string | null;
+    lastRunAt: string | Date | null;
+    nextRunAt: string | Date | null;
+  };
+
+  async function computeRollupsWithTotals(
     rows: ReadonlyArray<ResponsibilityRow>,
     scope: ResponsibilityReadScope,
-  ): Promise<Map<string, ResponsibilityRollup>> {
+    activeIds?: readonly string[],
+  ): Promise<{
+    rollups: Map<string, ResponsibilityRollup>;
+    distinctTasks: { openTasks: number; agentTasks: number; userTasks: number; blockedTasks: number };
+    distinctProjects: { projects: number; lateProjects: number };
+  }> {
     const result = new Map<string, ResponsibilityRollup>();
-    if (rows.length === 0) return result;
+    const emptyDistinctTasks = { openTasks: 0, agentTasks: 0, userTasks: 0, blockedTasks: 0 };
+    const emptyDistinctProjects = { projects: 0, lateProjects: 0 };
+    if (rows.length === 0) {
+      return { rollups: result, distinctTasks: emptyDistinctTasks, distinctProjects: emptyDistinctProjects };
+    }
     const ids = rows.map((row) => row.id);
-    const tasks = memberIssues(ids, scope);
-    const memberRoutineRows = memberRoutines(ids);
+    const activeIdSet = activeIds ? new Set(activeIds) : null;
+    const distinctTotalsSql = activeIds && activeIds.length > 0
+      ? sql`(
+          select json_build_object(
+            'openTasks', (count(distinct id) filter (where status not in ('done', 'cancelled')))::int,
+            'blockedTasks', (count(distinct id) filter (where status = 'blocked'))::int,
+            'agentTasks', (count(distinct id) filter (where status not in ('done', 'cancelled') and assignee_agent_id is not null))::int,
+            'userTasks', (count(distinct id) filter (where status not in ('done', 'cancelled') and assignee_agent_id is null))::int
+          )
+          from member_issues
+          where responsibility_id in (${sql.join(activeIds.map((id) => sql`${id}::uuid`), sql`, `)})
+        )`
+      : sql`null::json`;
 
-    const [taskCounts, openByAssignee, blocked, projectRows, routineRows] = await Promise.all([
-      db.select({
-        responsibilityId: tasks.responsibilityId,
-        totalTasks: sql<number>`count(*)::int`,
-        openTasks: sql<number>`(count(*) filter (where ${OPEN_TASK}))::int`,
-        blockedTasks: sql<number>`(count(*) filter (where ${issues.status} = 'blocked'))::int`,
-        agentTasks: sql<number>`(count(*) filter (where ${OPEN_TASK} and ${issues.assigneeAgentId} is not null))::int`,
-        userTasks: sql<number>`(count(*) filter (where ${OPEN_TASK} and ${issues.assigneeAgentId} is null))::int`,
-        doneTasks: sql<number>`(count(*) filter (where ${issues.status} = 'done'))::int`,
-        completedRecently: sql<number>`(count(*) filter (where ${issues.status} = 'done' and ${issues.completedAt} >= now() - make_interval(days => ${RESPONSIBILITY_RECENTLY_COMPLETED_DAYS})))::int`,
-      }).from(tasks)
-        .innerJoin(issues, eq(issues.id, tasks.issueId))
-        .groupBy(tasks.responsibilityId),
-      db.select({
-        responsibilityId: tasks.responsibilityId,
-        agentId: issues.assigneeAgentId,
-        userId: sql<string | null>`case when ${issues.assigneeAgentId} is null then ${issues.assigneeUserId} end`,
-        agentName: agents.name,
-        userName: authUsers.name,
-        count: sql<number>`count(*)::int`,
-      }).from(tasks)
-        .innerJoin(issues, eq(issues.id, tasks.issueId))
-        .leftJoin(agents, eq(agents.id, issues.assigneeAgentId))
-        .leftJoin(authUsers, sql`${authUsers.id} = ${issues.assigneeUserId} and ${issues.assigneeAgentId} is null`)
-        .where(OPEN_TASK)
-        .groupBy(tasks.responsibilityId, issues.assigneeAgentId, sql`case when ${issues.assigneeAgentId} is null then ${issues.assigneeUserId} end`, agents.name, authUsers.name),
-      db.select({ responsibilityId: tasks.responsibilityId, id: issues.id, title: issues.title })
-        .from(tasks)
-        .innerJoin(issues, eq(issues.id, tasks.issueId))
-        .where(eq(issues.status, "blocked"))
-        .orderBy(desc(issues.updatedAt), asc(issues.id)),
+    const [taskSummaryRows, projectRows, routineRows] = await Promise.all([
+      db.execute<RollupTaskSummaryPayload>(sql`
+        with member_issues as materialized (
+          select
+            ${responsibilityLinks.responsibilityId} as responsibility_id,
+            ${issues.id} as id,
+            ${issues.title} as title,
+            ${issues.status} as status,
+            ${issues.assigneeAgentId} as assignee_agent_id,
+            ${issues.assigneeUserId} as assignee_user_id,
+            ${issues.completedAt} as completed_at,
+            ${issues.updatedAt} as updated_at
+          from ${responsibilityLinks}
+          inner join ${issues}
+            on ${issues.id} = ${responsibilityLinks.issueId}
+            and ${issues.companyId} = ${responsibilityLinks.companyId}
+          where ${inArray(responsibilityLinks.responsibilityId, ids)}
+            and ${responsibilityLinks.issueId} is not null
+            and ${issues.hiddenAt} is null
+            and ${scope.issueReadCondition}
+          union
+          select
+            ${responsibilityLinks.responsibilityId} as responsibility_id,
+            ${issues.id} as id,
+            ${issues.title} as title,
+            ${issues.status} as status,
+            ${issues.assigneeAgentId} as assignee_agent_id,
+            ${issues.assigneeUserId} as assignee_user_id,
+            ${issues.completedAt} as completed_at,
+            ${issues.updatedAt} as updated_at
+          from ${responsibilityLinks}
+          inner join ${issues}
+            on ${issues.projectId} = ${responsibilityLinks.projectId}
+            and ${issues.companyId} = ${responsibilityLinks.companyId}
+          where ${inArray(responsibilityLinks.responsibilityId, ids)}
+            and ${responsibilityLinks.projectId} is not null
+            and ${issues.hiddenAt} is null
+            and ${scope.issueReadCondition}
+        )
+        select
+          (select coalesce(json_agg(t), '[]'::json) from (
+            select
+              responsibility_id as "responsibilityId",
+              count(*)::int as "totalTasks",
+              (count(*) filter (where status not in ('done', 'cancelled')))::int as "openTasks",
+              (count(*) filter (where status = 'blocked'))::int as "blockedTasks",
+              (count(*) filter (where status not in ('done', 'cancelled') and assignee_agent_id is not null))::int as "agentTasks",
+              (count(*) filter (where status not in ('done', 'cancelled') and assignee_agent_id is null))::int as "userTasks",
+              (count(*) filter (where status = 'done'))::int as "doneTasks",
+              (count(*) filter (where status = 'done' and completed_at >= now() - make_interval(days => ${RESPONSIBILITY_RECENTLY_COMPLETED_DAYS})))::int as "completedRecently"
+            from member_issues
+            group by responsibility_id
+          ) t) as "taskCounts",
+          (select coalesce(json_agg(t), '[]'::json) from (
+            select
+              mi.responsibility_id as "responsibilityId",
+              mi.assignee_agent_id as "agentId",
+              case when mi.assignee_agent_id is null then mi.assignee_user_id end as "userId",
+              a.name as "agentName",
+              u.name as "userName",
+              count(*)::int as "count"
+            from member_issues mi
+            left join ${agents} a on a.id = mi.assignee_agent_id
+            left join ${authUsers} u on u.id = mi.assignee_user_id and mi.assignee_agent_id is null
+            where mi.status not in ('done', 'cancelled')
+            group by mi.responsibility_id, mi.assignee_agent_id, case when mi.assignee_agent_id is null then mi.assignee_user_id end, a.name, u.name
+          ) t) as "openByAssignee",
+          (select coalesce(
+            json_agg(
+              json_build_object('responsibilityId', responsibility_id, 'id', id, 'title', title)
+              order by updated_at desc, id asc
+            ),
+            '[]'::json
+          ) from member_issues where status = 'blocked') as "blocked",
+          ${distinctTotalsSql} as "distinctTotals"
+      `),
       db.select({
         responsibilityId: responsibilityLinks.responsibilityId,
         id: projects.id,
@@ -771,23 +878,80 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
         archivedAt: projects.archivedAt,
       }).from(responsibilityLinks)
         .innerJoin(projects, and(eq(projects.id, responsibilityLinks.projectId), eq(projects.companyId, responsibilityLinks.companyId)))
-        .where(and(inArray(responsibilityLinks.responsibilityId, ids), scope.projectReadCondition))
+        .where(and(inArray(responsibilityLinks.responsibilityId, ids), isNotNull(responsibilityLinks.projectId), scope.projectReadCondition))
         .orderBy(asc(projects.name)),
-      db.select({
-        responsibilityId: memberRoutineRows.responsibilityId,
-        id: routines.id,
-        title: routines.title,
-        status: routines.status,
-        assigneeAgentId: routines.assigneeAgentId,
-        lastRunStatus,
-        lastRunAt,
-        nextRunAt,
-      }).from(memberRoutineRows)
-        .innerJoin(routines, eq(routines.id, memberRoutineRows.routineId))
-        .where(sql`${routines.status} <> 'archived'`)
-        .orderBy(asc(routines.title), asc(routines.id)),
+      db.execute<RollupRoutineRow>(sql`
+        with member_routines as materialized (
+          select
+            ${responsibilityLinks.responsibilityId} as responsibility_id,
+            ${routines.id} as id,
+            ${routines.title} as title,
+            ${routines.status} as status,
+            ${routines.assigneeAgentId} as assignee_agent_id
+          from ${responsibilityLinks}
+          inner join ${routines}
+            on ${routines.id} = ${responsibilityLinks.routineId}
+            and ${routines.companyId} = ${responsibilityLinks.companyId}
+          where ${inArray(responsibilityLinks.responsibilityId, ids)}
+            and ${responsibilityLinks.routineId} is not null
+            and ${routines.status} <> 'archived'
+          union
+          select
+            ${responsibilityLinks.responsibilityId} as responsibility_id,
+            ${routines.id} as id,
+            ${routines.title} as title,
+            ${routines.status} as status,
+            ${routines.assigneeAgentId} as assignee_agent_id
+          from ${responsibilityLinks}
+          inner join ${routines}
+            on ${routines.projectId} = ${responsibilityLinks.projectId}
+            and ${routines.companyId} = ${responsibilityLinks.companyId}
+          where ${inArray(responsibilityLinks.responsibilityId, ids)}
+            and ${responsibilityLinks.projectId} is not null
+            and ${routines.status} <> 'archived'
+        ),
+        unique_routines as (
+          select distinct id from member_routines
+        ),
+        routine_facts as (
+          select
+            ur.id,
+            lr.status as last_run_status,
+            lr.triggered_at as last_run_at,
+            nt.next_run_at as next_run_at
+          from unique_routines ur
+          left join lateral (
+            select rr.status, rr.triggered_at
+            from ${routineRuns} rr
+            where rr.routine_id = ur.id
+            order by rr.triggered_at desc
+            limit 1
+          ) lr on true
+          left join lateral (
+            select min(rt.next_run_at) as next_run_at
+            from ${routineTriggers} rt
+            where rt.routine_id = ur.id and rt.enabled and not rt.archived
+          ) nt on true
+        )
+        select
+          mr.responsibility_id as "responsibilityId",
+          mr.id,
+          mr.title,
+          mr.status,
+          mr.assignee_agent_id as "assigneeAgentId",
+          rf.last_run_status as "lastRunStatus",
+          rf.last_run_at as "lastRunAt",
+          rf.next_run_at as "nextRunAt"
+        from member_routines mr
+        inner join routine_facts rf on rf.id = mr.id
+        order by mr.title asc, mr.id asc
+      `),
     ]);
 
+    const summary = taskSummaryRows[0];
+    const taskCounts = summary?.taskCounts ?? [];
+    const openByAssignee = summary?.openByAssignee ?? [];
+    const blocked = summary?.blocked ?? [];
     const counts = new Map<string, RollupCounts>();
     const work = new Map<string, ResponsibilityWorkInput>();
     const workFor = (id: string) => {
@@ -817,15 +981,24 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
       });
     }
     for (const row of blocked) workFor(row.responsibilityId).blockedTasks.push({ id: row.id, title: row.title });
+    const activeProjectIds = new Set<string>();
+    const activeLateProjectIds = new Set<string>();
     for (const row of projectRows) {
-      workFor(row.responsibilityId).projects.push({
+      const daysUntil = row.daysUntil === null ? null : Number(row.daysUntil);
+      const archived = row.archivedAt !== null;
+      const project: ResponsibilityWorkProject = {
         id: row.id,
         name: row.name,
         status: row.status,
         targetDate: row.targetDate,
-        daysUntil: row.daysUntil === null ? null : Number(row.daysUntil),
-        archived: row.archivedAt !== null,
-      });
+        daysUntil,
+        archived,
+      };
+      workFor(row.responsibilityId).projects.push(project);
+      if (activeIdSet?.has(row.responsibilityId) && isUnfinishedProject(project)) {
+        activeProjectIds.add(project.id);
+        if (daysUntil !== null && daysUntil < 0) activeLateProjectIds.add(project.id);
+      }
     }
     for (const row of routineRows) {
       workFor(row.responsibilityId).routines.push({
@@ -859,51 +1032,36 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
         now,
       }));
     }
-    return result;
-  }
-
-  async function withRollups(rows: ResponsibilityRow[], scope: ResponsibilityReadScope): Promise<ResponsibilityWithRollup[]> {
-    const rollups = await computeRollups(rows, scope);
-    return rows.map((row) => ({ ...toResponsibility(row), rollup: rollups.get(row.id)! }));
-  }
-
-  /** Distinct open tasks across responsibilities: a task under two counts once. */
-  async function distinctTaskTotals(ids: readonly string[], scope: ResponsibilityReadScope) {
-    if (ids.length === 0) return { openTasks: 0, agentTasks: 0, userTasks: 0, blockedTasks: 0 };
-    const tasks = memberIssues(ids, scope);
-    const [row] = await db.select({
-      openTasks: sql<number>`(count(distinct ${issues.id}) filter (where ${OPEN_TASK}))::int`,
-      blockedTasks: sql<number>`(count(distinct ${issues.id}) filter (where ${issues.status} = 'blocked'))::int`,
-      agentTasks: sql<number>`(count(distinct ${issues.id}) filter (where ${OPEN_TASK} and ${issues.assigneeAgentId} is not null))::int`,
-      userTasks: sql<number>`(count(distinct ${issues.id}) filter (where ${OPEN_TASK} and ${issues.assigneeAgentId} is null))::int`,
-    }).from(tasks).innerJoin(issues, eq(issues.id, tasks.issueId));
+    const distinctTotals = summary?.distinctTotals;
     return {
-      openTasks: Number(row?.openTasks ?? 0),
-      agentTasks: Number(row?.agentTasks ?? 0),
-      userTasks: Number(row?.userTasks ?? 0),
-      blockedTasks: Number(row?.blockedTasks ?? 0),
+      rollups: result,
+      distinctTasks: distinctTotals
+        ? {
+            openTasks: Number(distinctTotals.openTasks ?? 0),
+            agentTasks: Number(distinctTotals.agentTasks ?? 0),
+            userTasks: Number(distinctTotals.userTasks ?? 0),
+            blockedTasks: Number(distinctTotals.blockedTasks ?? 0),
+          }
+        : emptyDistinctTasks,
+      distinctProjects: {
+        projects: activeProjectIds.size,
+        lateProjects: activeLateProjectIds.size,
+      },
     };
   }
 
-  /** Distinct unfinished projects linked under responsibilities: a project under two counts once. */
-  async function distinctProjectTotals(ids: readonly string[], scope: ResponsibilityReadScope) {
-    if (ids.length === 0) return { projects: 0, lateProjects: 0 };
-    const [row] = await db.select({
-      projects: sql<number>`(count(distinct ${projects.id}))::int`,
-      lateProjects: sql<number>`(count(distinct ${projects.id}) filter (where ${projects.targetDate} < current_date))::int`,
-    })
-      .from(responsibilityLinks)
-      .innerJoin(projects, eq(projects.id, responsibilityLinks.projectId))
-      .where(and(inArray(responsibilityLinks.responsibilityId, [...ids]), UNFINISHED_PROJECT, scope.projectReadCondition));
-    return { projects: Number(row?.projects ?? 0), lateProjects: Number(row?.lateProjects ?? 0) };
+  async function computeRollups(
+    rows: ReadonlyArray<ResponsibilityRow>,
+    scope: ResponsibilityReadScope,
+  ): Promise<Map<string, ResponsibilityRollup>> {
+    return (await computeRollupsWithTotals(rows, scope)).rollups;
   }
 
-  /** Company-wide unfinished projects, open tasks and active routines under no live responsibility. */
   async function looseWork(companyId: string, ownerUserId: string, scope: ResponsibilityReadScope): Promise<ResponsibilityLooseWork> {
     const liveLink = (column: SQL) => sql`exists (
       select 1 from ${responsibilityLinks} ll
       join ${responsibilities} lr on lr.id = ll.responsibility_id
-      where ${column} and lr.owner_user_id = ${ownerUserId} and lr.status in ${LIVE_STATUS_SQL})`;
+      where ${column} and lr.company_id = ${companyId} and lr.owner_user_id = ${ownerUserId} and lr.status in ${LIVE_STATUS_SQL})`;
     const projectLoose = sql`not ${liveLink(sql`ll.project_id = ${projects.id}`)}`;
     const issueLoose = sql`not ${liveLink(sql`ll.issue_id = ${issues.id}`)}
       and (${issues.projectId} is null or not ${liveLink(sql`ll.project_id = ${issues.projectId}`)})`;
@@ -912,8 +1070,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
     const projectWhere = and(eq(projects.companyId, companyId), UNFINISHED_PROJECT, scope.projectReadCondition, projectLoose);
     const issueWhere = and(eq(issues.companyId, companyId), OPEN_TASK, isNull(issues.hiddenAt), scope.issueReadCondition, issueLoose);
     const routineWhere = and(eq(routines.companyId, companyId), eq(routines.status, "active"), routineLoose);
-    const [projectCount, projectList, taskCount, taskList, routineCount, routineList] = await Promise.all([
-      db.select({ count: sql<number>`count(*)::int` }).from(projects).where(projectWhere),
+    const [projectList, taskList, routineList] = await Promise.all([
       db.select({
         id: projects.id,
         name: projects.name,
@@ -921,10 +1078,10 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
         targetDate: projects.targetDate,
         leadAgentId: projects.leadAgentId,
         archivedAt: projects.archivedAt,
+        totalCount: sql<number>`count(*) over()::int`,
       }).from(projects).where(projectWhere)
         .orderBy(sql`${projects.targetDate} asc nulls last`, asc(projects.name), asc(projects.id))
         .limit(RESPONSIBILITY_LOOSE_LIST_LIMIT),
-      db.select({ count: sql<number>`count(*)::int` }).from(issues).where(issueWhere),
       db.select({
         id: issues.id,
         identifier: issues.identifier,
@@ -934,27 +1091,28 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
         assigneeUserId: issues.assigneeUserId,
         projectId: issues.projectId,
         updatedAt: issues.updatedAt,
+        totalCount: sql<number>`count(*) over()::int`,
       }).from(issues).where(issueWhere)
         .orderBy(desc(issues.updatedAt), asc(issues.id))
         .limit(RESPONSIBILITY_LOOSE_TASK_LIMIT),
-      db.select({ count: sql<number>`count(*)::int` }).from(routines).where(routineWhere),
       db.select({
         id: routines.id,
         title: routines.title,
         status: routines.status,
         assigneeAgentId: routines.assigneeAgentId,
         projectId: routines.projectId,
+        totalCount: sql<number>`count(*) over()::int`,
       }).from(routines).where(routineWhere)
         .orderBy(asc(routines.title), asc(routines.id))
         .limit(RESPONSIBILITY_LOOSE_LIST_LIMIT),
     ]);
     return {
-      projectCount: Number(projectCount[0]?.count ?? 0),
-      openTaskCount: Number(taskCount[0]?.count ?? 0),
-      routineCount: Number(routineCount[0]?.count ?? 0),
-      projects: projectList.map((project) => ({ ...project, status: project.status as ProjectStatus })),
-      tasks: taskList.map((task) => ({ ...task, status: task.status as IssueStatus })),
-      routines: routineList.map((routine) => ({ ...routine, status: routine.status as RoutineStatus })),
+      projectCount: Number(projectList[0]?.totalCount ?? 0),
+      openTaskCount: Number(taskList[0]?.totalCount ?? 0),
+      routineCount: Number(routineList[0]?.totalCount ?? 0),
+      projects: projectList.map(({ totalCount: _totalCount, ...project }) => ({ ...project, status: project.status as ProjectStatus })),
+      tasks: taskList.map(({ totalCount: _totalCount, ...task }) => ({ ...task, status: task.status as IssueStatus })),
+      routines: routineList.map(({ totalCount: _totalCount, ...routine }) => ({ ...routine, status: routine.status as RoutineStatus })),
     };
   }
 
@@ -1209,6 +1367,8 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
       const statuses: ResponsibilityStatus[] = opts.includeLetGo
         ? ["active", "proposed", "let_go"]
         : ["active", "proposed"];
+      const loosePromise = looseWork(companyId, ownerUserId, opts.scope);
+      loosePromise.catch(() => undefined);
       const rows = await db.select().from(responsibilities)
         .where(and(
           eq(responsibilities.companyId, companyId),
@@ -1218,13 +1378,12 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
         .orderBy(asc(responsibilities.sortOrder), asc(responsibilities.createdAt), asc(responsibilities.id));
       const activeIds = rows.filter((row) => row.status === "active").map((row) => row.id);
       const referencedAreaIds = [...new Set(rows.map((row) => row.areaId).filter((id): id is string => id !== null))];
-      const [all, distinct, distinctProjects, loose, areaRows] = await Promise.all([
-        withRollups(rows, opts.scope),
-        distinctTaskTotals(activeIds, opts.scope),
-        distinctProjectTotals(activeIds, opts.scope),
-        looseWork(companyId, ownerUserId, opts.scope),
+      const [{ rollups, distinctTasks, distinctProjects }, loose, areaRows] = await Promise.all([
+        computeRollupsWithTotals(rows, opts.scope, activeIds),
+        loosePromise,
         areasSvc.listActiveAnd(companyId, ownerUserId, referencedAreaIds),
       ]);
+      const all: ResponsibilityWithRollup[] = rows.map((row) => ({ ...toResponsibility(row), rollup: rollups.get(row.id)! }));
       const responsibilitiesList = all.filter((row) => row.status !== "proposed");
       const proposed = all.filter((row) => row.status === "proposed");
       const active = all.filter((row) => row.status === "active");
@@ -1249,7 +1408,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
         areas,
         responsibilities: responsibilitiesList,
         proposed,
-        totals: { byHealth, ...distinct, ...distinctProjects },
+        totals: { byHealth, ...distinctTasks, ...distinctProjects },
         loose,
       };
     },
@@ -1386,7 +1545,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
        * with the same title (any case) instead of making a copy, checked under
        * a lock so concurrent agent retries cannot both create one.
        */
-      opts: { reuseLiveTitle?: boolean } = {},
+      opts: { reuseLiveTitle?: boolean; barOptional?: boolean } = {},
     ): Promise<{ responsibility: ResponsibilityRow; activatedArea: ResponsibilityArea | null; created: boolean }> {
       if (actor.type === "agent") {
         // The route validates agents against `proposeResponsibilitySchema`; this keeps the rule for any other caller.
@@ -1398,7 +1557,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
           metricTarget: input.metricTarget ?? null,
           metricLow: input.metricLow ?? null,
           metricHigh: input.metricHigh ?? null,
-        });
+        }, { barOptional: opts.barOptional });
       }
       if (input.areaId) await assertAreaUsable(companyId, ownerUserId, input.areaId);
       if (input.runByAgentId) await assertAgentInCompany(companyId, input.runByAgentId);
@@ -1751,9 +1910,43 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
     async lookup(
       companyId: string,
       ownerUserId: string,
-      target: ResponsibilityLinkTarget,
+      target: ResponsibilityLookupTarget,
       scope: ResponsibilityReadScope,
+      opts: { recordActor?: RecordServiceActor } = {},
     ): Promise<ResponsibilityLinkLookupEntry[]> {
+      if (target.kind === "record_database") {
+        const dbRow = await resolveDatabaseOrThrow(db, companyId, target.id);
+        await assertDatabasePermission(db, dbRow, opts.recordActor, "read");
+        const rows = await db
+          .select({
+            id: responsibilities.id,
+            title: responsibilities.title,
+            areaId: responsibilities.areaId,
+            ownerUserId: responsibilities.ownerUserId,
+          })
+          .from(responsibilityDatabaseLinks)
+          .innerJoin(
+            responsibilities,
+            eq(responsibilities.id, responsibilityDatabaseLinks.responsibilityId),
+          )
+          .where(
+            and(
+              eq(responsibilityDatabaseLinks.companyId, companyId),
+              eq(responsibilityDatabaseLinks.databaseId, dbRow.id),
+              eq(responsibilities.companyId, companyId),
+              eq(responsibilities.ownerUserId, ownerUserId),
+              inArray(responsibilities.status, [...LIVE_STATUSES]),
+            ),
+          )
+          .orderBy(asc(responsibilities.title), asc(responsibilities.id));
+        return rows.map((row) => ({
+          id: row.id,
+          title: row.title,
+          areaId: row.areaId,
+          ownerUserId: row.ownerUserId,
+          via: "direct" as const,
+        }));
+      }
       const found: { id: string; projectId?: string | null } = await assertTargetInCompany(companyId, target, scope);
       const projectId: string | null = target.kind === "project" ? null : found.projectId ?? null;
       const column = linkColumn(target.kind);

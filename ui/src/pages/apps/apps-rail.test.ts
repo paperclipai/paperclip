@@ -15,7 +15,7 @@ describe("appsRouteHasRail", () => {
   });
 
   it("shows the developer rail only while a developer tab is on", () => {
-    for (const segments of [["apps", "advanced", "smoke-lab"], ["apps", "gateways"], ["tools"]]) {
+    for (const segments of [["apps", "advanced", "profiles"], ["apps", "gateways"], ["tools"]]) {
       expect(appsRouteHasRail(segments, true)).toBe(true);
       expect(appsRouteHasRail(segments, false)).toBe(false);
     }

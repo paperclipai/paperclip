@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "slug": "browserbase",
+  "name": "Browserbase",
+  "description": "Inspect Browserbase projects, usage, and headless browser sessions, and launch or release remote browser sessions via the Browserbase REST API.",
+  "categories": [
+    "developer",
+    "ai"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/browserbase.svg"
+  },
+  "urlPatterns": [
+    "https://browserbase.com/*",
+    "https://www.browserbase.com/*",
+    "https://api.browserbase.com/*"
+  ],
+  "docsUrl": "https://docs.browserbase.com/reference/api/overview",
+  "agentInstructions": {
+    "id": "browserbase-default-v1",
+    "version": 1,
+    "text": "When using Browserbase REST API tools, start with browserbase_list_projects to discover valid project IDs and concurrency limits before inspecting usage (browserbase_get_project_usage) or listing sessions (browserbase_list_sessions). Use browserbase_get_project, browserbase_get_session, browserbase_get_session_logs, and browserbase_get_session_debug for read-only inspection. Only call browserbase_create_session when explicitly asked to launch a billable remote browser session, and release finished sessions with browserbase_update_session (status: REQUEST_RELEASE) so concurrency slots are not leaked. If a call fails with 401/403, report that the Browserbase API key is invalid or lacks access; if browserbase_create_session fails with browserbase_outcome_unknown or a timeout, inspect browserbase_list_sessions before retrying so you do not leak duplicate running sessions."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Browserbase",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Browserbase projects and remote browser sessions using a Browserbase API key (bb_live_...).",
+      "defaults": {
+        "serverUrl": "https://api.browserbase.com/v1"
+      },
+      "guidanceMd": "Open your Browserbase Dashboard, navigate to Settings -> API Keys, and copy your API key (`bb_live_...`). Paperclip stores the key in its encrypted vault and authenticates requests with the `X-BB-API-Key` header.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Browserbase API Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "bb_live_...",
+          "secret": true,
+          "helperMd": "Copy your Browserbase API key from Dashboard -> Settings -> API Keys. The key stays encrypted in the Paperclip vault."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "X-BB-API-Key"
+      },
+      "consoleLinks": {
+        "keys": "https://www.browserbase.com/settings",
+        "docs": "https://docs.browserbase.com/reference/api/overview"
+      }
+    }
+  ]
+}
