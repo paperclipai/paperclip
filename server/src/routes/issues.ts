@@ -384,6 +384,7 @@ import {
   getActorInfo,
   hasCompanyAccess,
   issueNotFoundBody,
+  resolveBoardFormalApprovalAuthority,
 } from "./authz.js";
 import {
   assertNoAgentHostWorkspaceCommandMutation,
@@ -3928,7 +3929,11 @@ export function issueRoutes(
       interactionId?: string;
       actionRequestId: string;
       reason?: string;
-      actor: { agentId?: string | null; userId?: string | null };
+      actor: {
+        agentId?: string | null;
+        userId?: string | null;
+        canApproveFormalApproval?: boolean;
+      };
     }) => Promise<unknown>;
     approveToolActionRequest?: (input: {
       rememberAction?: boolean;
@@ -3936,7 +3941,12 @@ export function issueRoutes(
       issueId: string;
       interactionId: string;
       actionRequestId: string;
-      actor: { agentId?: string | null; userId?: string | null; supportSession?: boolean };
+      actor: {
+        agentId?: string | null;
+        userId?: string | null;
+        supportSession?: boolean;
+        canApproveFormalApproval?: boolean;
+      };
     }) => Promise<unknown>;
     approveSecretProposal?: (input: {
       companyId: string;
@@ -20089,6 +20099,10 @@ export function issueRoutes(
       ) {
         if (!opts.approveToolActionRequest)
           throw unprocessable("Tool review resolution is unavailable");
+        const canApproveFormalApproval = resolveBoardFormalApprovalAuthority(
+          req,
+          issue.companyId,
+        );
         await opts.approveToolActionRequest({
           companyId: issue.companyId,
           issueId: issue.id,
@@ -20099,6 +20113,9 @@ export function issueRoutes(
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
             ...(isCloudSupportSession(req.actor) ? { supportSession: true } : {}),
+            ...(canApproveFormalApproval !== undefined
+              ? { canApproveFormalApproval }
+              : {}),
           },
         });
         res.json(await interactionSvc.getById(current.id));
@@ -20148,6 +20165,10 @@ export function issueRoutes(
         typeof toolAction?.actionRequestId === "string" &&
         opts.approveToolActionRequest
       ) {
+        const canApproveFormalApproval = resolveBoardFormalApprovalAuthority(
+          req,
+          issue.companyId,
+        );
         const approvalResult = await opts.approveToolActionRequest({
           companyId: issue.companyId,
           issueId: issue.id,
@@ -20157,6 +20178,9 @@ export function issueRoutes(
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
             ...(isCloudSupportSession(req.actor) ? { supportSession: true } : {}),
+            ...(canApproveFormalApproval !== undefined
+              ? { canApproveFormalApproval }
+              : {}),
           },
         });
         const approval = readObject(approvalResult);
@@ -20429,6 +20453,10 @@ export function issueRoutes(
         if ((await withoutGoogleReviewsForSupportSession(req, issue.companyId, [current])).length === 0) {
           throw supportSessionGoogleDataRestricted();
         }
+        const canApproveFormalApproval = resolveBoardFormalApprovalAuthority(
+          req,
+          issue.companyId,
+        );
         await opts.declineToolActionRequest({
           companyId: issue.companyId,
           issueId: issue.id,
@@ -20438,6 +20466,9 @@ export function issueRoutes(
           actor: {
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
+            ...(canApproveFormalApproval !== undefined
+              ? { canApproveFormalApproval }
+              : {}),
           },
         });
         res.json(await interactionSvc.getById(current.id));

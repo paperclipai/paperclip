@@ -319,6 +319,27 @@ export function hasCompanyAccess(req: Request, companyId: string): boolean {
 }
 
 /**
+ * Whether the HTTP board actor already has verified formal-approval authority
+ * for `companyId` (matches `approvals.ts`: `local_implicit`, `isInstanceAdmin`,
+ * or an active non-viewer company membership). Returns `undefined` when
+ * `req.actor.memberships` is not populated so the service falls back to DB.
+ */
+export function resolveBoardFormalApprovalAuthority(
+  req: Request,
+  companyId: string,
+): boolean | undefined {
+  if (req.actor.type !== "board") return false;
+  if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return true;
+  if (!(req.actor.companyIds ?? []).includes(companyId)) return false;
+  if (Array.isArray(req.actor.memberships)) {
+    const membership = req.actor.memberships.find((item) => item.companyId === companyId);
+    if (!membership || membership.status !== "active") return false;
+    return Boolean(membership.membershipRole && membership.membershipRole !== "viewer");
+  }
+  return undefined;
+}
+
+/**
  * Preferred way to fetch a company-scoped resource by id inside a route
  * handler. Wraps the two-step pattern described on `hasCompanyAccess` so
  * new routes cannot accidentally reintroduce the existence oracle:

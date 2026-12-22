@@ -29,7 +29,8 @@ import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { McpSkillVerificationError, mcpSkillContentBytes, mcpSkillManifestFile, mcpSkillsService, verifyMcpSkillFileBytes, verifyMcpSkillFrontmatter, type McpSkillRow } from "./mcp-skills.js";
 import { writeToolConnectionHealthChange } from "./tool-connection-health-notifications.js";
 import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "./assigned-mcp-invalidation-guard.js";
-import { writeApprovalChange } from "./approval-work-notifications.js";
+import { notifyApprovalWork, writeApprovalChange } from "./approval-work-notifications.js";
+import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { toolReviewProjectionService } from "./tool-review-projection.js";
 import { toolReviewInterruptionService } from "./tool-review-interruption.js";
 import { bindVerifiedToolApprovalArguments, claimToolTestApproval, releaseToolApproval, persistToolTestOutcome, startToolInvocation, type ToolApprovalClaim } from "./tool-approval-execution.js";
@@ -158,6 +159,7 @@ import {
   connectionGrants,
   documents,
   heartbeatRuns,
+  instanceUserRoles,
   issueApprovals,
   issueComments,
   issueDocuments,
@@ -2883,6 +2885,69 @@ export function createToolGatewayService(
     if (!decision.allowed) {
       throw new ToolGatewayHttpError(decision.status, decision.message, decision.code);
     }
+  }
+
+  async function assertHumanMayResolveFormalApproval(input: {
+    companyId: string;
+    actor: {
+      agentId?: string | null;
+      userId?: string | null;
+      canApproveFormalApproval?: boolean;
+    };
+  }) {
+    if (input.actor.agentId || !input.actor.userId) {
+      throw new ToolGatewayHttpError(
+        403,
+        "Only an authorized human can approve this destructive action",
+        "human_review_required",
+      );
+    }
+    if (input.actor.canApproveFormalApproval === true) return;
+    if (input.actor.canApproveFormalApproval === false) {
+      throw new ToolGatewayHttpError(
+        403,
+        "You do not have permission to approve this destructive action",
+        "formal_approval_forbidden",
+      );
+    }
+    const [membership] = await db
+      .select({ role: companyMemberships.membershipRole })
+      .from(companyMemberships)
+      .where(
+        and(
+          eq(companyMemberships.companyId, input.companyId),
+          eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, input.actor.userId),
+          eq(companyMemberships.status, "active"),
+        ),
+      )
+      .limit(1);
+    if (membership) {
+      if (membership.role === "viewer") {
+        throw new ToolGatewayHttpError(
+          403,
+          "You do not have permission to approve this destructive action",
+          "formal_approval_forbidden",
+        );
+      }
+      return;
+    }
+    const [adminRole] = await db
+      .select({ id: instanceUserRoles.id })
+      .from(instanceUserRoles)
+      .where(
+        and(
+          eq(instanceUserRoles.userId, input.actor.userId),
+          eq(instanceUserRoles.role, "instance_admin"),
+        ),
+      )
+      .limit(1);
+    if (adminRole) return;
+    throw new ToolGatewayHttpError(
+      403,
+      "You do not have permission to approve this destructive action",
+      "formal_approval_forbidden",
+    );
   }
 
   async function resolveRunContext(input: {
@@ -15172,7 +15237,12 @@ export function createToolGatewayService(
       interactionId?: string;
       actionRequestId: string;
       /** `supportSession`: a Paperclip support session, which never runs Google Workspace calls. */
-      actor: { agentId?: string | null; userId?: string | null; supportSession?: boolean };
+      actor: {
+        agentId?: string | null;
+        userId?: string | null;
+        supportSession?: boolean;
+        canApproveFormalApproval?: boolean;
+      };
     }) {
       if (input.actor.agentId)
         throw new ToolGatewayHttpError(
@@ -15302,7 +15372,12 @@ export function createToolGatewayService(
       }
       if (actionRequest.approvalId) {
         const [formalApproval] = await db
-          .select({ status: approvals.status })
+          .select({
+            id: approvals.id,
+            status: approvals.status,
+            type: approvals.type,
+            requestedByAgentId: approvals.requestedByAgentId,
+          })
           .from(approvals)
           .where(
             and(
@@ -15311,13 +15386,105 @@ export function createToolGatewayService(
             ),
           )
           .limit(1);
-        if (!formalApproval || formalApproval.status !== "approved") {
+        if (!formalApproval) {
           throw new ToolGatewayHttpError(
             409,
             "Tool action request requires formal approval before execution",
             "formal_approval_required",
             { approvalId: actionRequest.approvalId },
           );
+        }
+        if (formalApproval.status !== "approved") {
+          if (input.recoveringApprovedReview) {
+            throw new ToolGatewayHttpError(
+              409,
+              "Tool action request requires formal approval before execution",
+              "formal_approval_required",
+              { approvalId: actionRequest.approvalId },
+            );
+          }
+          if (!(resolvableApprovalStatuses as readonly string[]).includes(formalApproval.status)) {
+            throw new ToolGatewayHttpError(
+              409,
+              "Linked formal approval is no longer approvable",
+              "formal_approval_unavailable",
+              { approvalId: actionRequest.approvalId, approvalStatus: formalApproval.status },
+            );
+          }
+          await assertHumanMayResolveFormalApproval({
+            companyId: input.companyId,
+            actor: input.actor,
+          });
+          if (actionRequest.status === "approved") {
+            const now = new Date();
+            const userId = input.actor.userId!;
+            const publications: ActivityPublication[] = [];
+            const applied = await db.transaction(async (tx) => {
+              const [locked] = await tx
+                .select()
+                .from(approvals)
+                .where(
+                  and(
+                    eq(approvals.id, formalApproval.id),
+                    eq(approvals.companyId, input.companyId),
+                  ),
+                )
+                .for("update");
+              if (!locked) return "missing" as const;
+              if (locked.status === "approved") return "already_approved" as const;
+              if (!(resolvableApprovalStatuses as readonly string[]).includes(locked.status)) {
+                return "unavailable" as const;
+              }
+              await notifyApprovalWork(tx, input.companyId, { approvalId: locked.id });
+              await tx
+                .update(approvals)
+                .set({
+                  status: "approved",
+                  decidedByUserId: userId,
+                  decisionNote: "Approved from tool action review",
+                  decidedAt: now,
+                  updatedAt: now,
+                })
+                .where(eq(approvals.id, locked.id));
+              await logActivity(
+                tx as unknown as Db,
+                {
+                  companyId: input.companyId,
+                  actorType: "user",
+                  actorId: userId,
+                  action: "approval.approved",
+                  entityType: "approval",
+                  entityId: locked.id,
+                  details: {
+                    type: locked.type,
+                    requestedByAgentId: locked.requestedByAgentId,
+                    actionRequestId: actionRequest.id,
+                    issueId: actionRequest.issueId ?? null,
+                    source: "tool_action_review",
+                  },
+                },
+                publications,
+              );
+              return "approved" as const;
+            });
+            for (const publication of publications) publishActivity(publication);
+            if (applied === "missing") {
+              throw new ToolGatewayHttpError(
+                409,
+                "Tool action request requires formal approval before execution",
+                "formal_approval_required",
+                { approvalId: actionRequest.approvalId },
+              );
+            }
+            if (applied === "unavailable") {
+              throw new ToolGatewayHttpError(
+                409,
+                "Linked formal approval is no longer approvable",
+                "formal_approval_unavailable",
+                { approvalId: actionRequest.approvalId },
+              );
+            }
+          }
         }
       }
       if (actionRequest.status === "approved") {
@@ -15475,7 +15642,11 @@ export function createToolGatewayService(
       interactionId?: string;
       actionRequestId: string;
       reason?: string;
-      actor: { agentId?: string | null; userId?: string | null };
+      actor: {
+        agentId?: string | null;
+        userId?: string | null;
+        canApproveFormalApproval?: boolean;
+      };
     }) {
       if (!input.actor.agentId) {
         const [actionRequest] = await db
@@ -15483,7 +15654,15 @@ export function createToolGatewayService(
           .from(toolActionRequests)
           .where(and(eq(toolActionRequests.id, input.actionRequestId), eq(toolActionRequests.companyId, input.companyId)))
           .limit(1);
-        if (actionRequest) await assertHumanMayActOnToolReview(actionRequest, input.actor.userId);
+        if (actionRequest) {
+          await assertHumanMayActOnToolReview(actionRequest, input.actor.userId);
+          if (actionRequest.approvalId) {
+            await assertHumanMayResolveFormalApproval({
+              companyId: input.companyId,
+              actor: input.actor,
+            });
+          }
+        }
       }
       const updated = await commitToolActionReview(db, {
         ...input,
