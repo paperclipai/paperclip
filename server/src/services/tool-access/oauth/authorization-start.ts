@@ -6,7 +6,7 @@ import { assertOAuthClientBindingUnchanged, createOAuthClientRegistration } from
 import type { ActorInfo } from "../types.js";
 import { createOAuthEndpointPolicy } from "./endpoint-policy.js";
 import { createOAuthDiscovery } from "./discovery.js";
-import { asRecord, isSmokeLabOAuthFixture, oauthConfig, normalizeOauthScopes, originOf } from "./metadata.js";
+import { asRecord, oauthConfig, normalizeOauthScopes, originOf } from "./metadata.js";
 import { encodeCloudConnectorCodeVerifier, encodeRelayedOAuthCodeVerifier } from "./relay-state.js";
 import { connectionMethodForConnection } from "../connection-methods.js";
 import { GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE, googleWorkspaceDraftRequestedScopes, googleWorkspaceSelectedScopes, type GoogleWorkspaceServiceSelection, isGoogleWorkspaceScopeGrant, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
@@ -542,7 +542,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
         storedOAuth.clientRedirectUri !== input.redirectUri);
     let advertisedRelay: PaperclipCloudMcpOAuthRelayConfig | null = null;
     let relayConnector: PaperclipCloudConnector | null = null;
-    if (!galleryEntry && !isSmokeLabOAuthFixture(connection) && manualEligibleForRelay) {
+    if (!galleryEntry && manualEligibleForRelay) {
       try {
         if (currentMcpOAuthRelay) {
           advertisedRelay = await currentMcpOAuthRelay(companyId);
