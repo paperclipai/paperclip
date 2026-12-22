@@ -444,7 +444,9 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
   let managedDefaultId: string | undefined;
   if (input.defaultEnvironmentId === undefined && input.runner !== "legacy") {
     if (input.adapterType === "paperclip_runner" && (harnessType === "openai_dot" || harnessType === "grok_bot" || harnessType === "muse")) {
-      managedDefaultId = await resolveExternalRunnerEnvironmentId(db, companyId, harnessType, input.pluginWorkers);
+      if (getManagedInstanceConfig()?.pluginEnvironments.length) {
+        managedDefaultId = await resolveExternalRunnerEnvironmentId(db, companyId, harnessType, input.pluginWorkers);
+      }
     } else if (runnerProfile && !cursor) {
       managedDefaultId = await resolveManagedRunnerDefaultForNewAgent(db, companyId, agentHarnessName(input.adapterType ?? "process", input.adapterConfig), input.pluginWorkers);
     }
