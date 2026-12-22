@@ -402,12 +402,12 @@ import { verifyRetainedMaintenanceNoLaunch } from "./native-maintenance-no-launc
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { emitTerminalRunFailure, isNewTerminalRunFailure } from "../run-failure-report.js";
 import {
-  REMOTE_RECOVERY_MARKER_READ_SCRIPT, REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT,
+  REMOTE_RECOVERY_MARKER_READ_SCRIPT, REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT, REMOTE_RUNNER_RECOVERY_ERROR_CODE,
   REMOTE_RUNNER_EXIT_EVIDENCE_SCRIPT, RemoteRunnerRecoveryError, attachRemoteRunnerRecoveryDiagnostic, boundRemoteRunnerExitEvidence,
   describeExitedRemoteRunner, describeExitedRemoteRunnerReason, diagnosticMatchesSettledRunnerExit,
-  exitedRunnerRequestedFreshBootstrap, readRemoteRunnerRecoveryError, remoteRecoveryProbeReason,
+  exitedRunnerRequestedFreshBootstrap, formatRemoteRunnerRecoveryLabel, readRemoteRunnerRecoveryError, remoteRecoveryProbeReason,
   runnerStateAllowsFreshStart, runnerStateMatchesSettledExitPolicy, runnerStateRequestsFreshBootstrap,
-  type SettledRemoteRunnerExitPolicy,
+  type RemoteRunnerRecoveryDiagnostic, type SettledRemoteRunnerExitPolicy,
 } from "./remote-runner-recovery-diagnostics.js";
 import {
   classifyNativeAttachmentStagingRefusal,
@@ -7587,6 +7587,63 @@ function copySafeDirectoryFiles(sourceDir: string, targetDir: string): void {
   }
 }
 
+function readUnconnectedSameRunContinuationControl(
+  root: string,
+  execution: NativeExecutionInput,
+): {
+  expectedIdentity: {
+    runId: string;
+    normalizedSessionId: string;
+    runnerInstanceId: string;
+    environmentLeaseId: string;
+    turnId: string;
+    itemId: string;
+  };
+  replacementBootstrap: boolean;
+} | null {
+  try {
+    if (!existsSync(root) || !isSafeNativeStateDirectory(root)) return null;
+    if (existsSync(resolve(root, "runner", "runner-state.json"))) return null;
+    if (readPluginRunnerReceiptRunId(root) === execution.binding.runId) return null;
+    const control = readSafeRunnerdControlPlaneState(root);
+    if (!control) return null;
+    const identity = record(control.identity);
+    if (!durableIdentityMatchesExecution(identity, execution)) return null;
+    const requiredFields = ["runId", "normalizedSessionId", "runnerInstanceId", "environmentLeaseId", "turnId", "itemId"] as const;
+    if (requiredFields.some(key => typeof identity[key] !== "string" || !identity[key])) return null;
+    const expectedIdentity = {
+      runId: String(identity.runId),
+      normalizedSessionId: String(identity.normalizedSessionId),
+      runnerInstanceId: String(identity.runnerInstanceId),
+      environmentLeaseId: String(identity.environmentLeaseId),
+      turnId: String(identity.turnId),
+      itemId: String(identity.itemId),
+    };
+    if (!runnerdStateIsUnconnectedAuthority(control, expectedIdentity)) return null;
+    if (Object.keys(record(control.commandDeliveryCounts)).length !== 0
+      || control.replayDeliveries !== 0
+      || control.duplicateCommandResults !== 0) return null;
+    const commands = Array.isArray(control.commands) ? control.commands.map(record) : [];
+    const replacementBootstrap = commands.length === 2
+      && commands[0]?.type === "run.prepare"
+      && commands[1]?.type === "session.open";
+    const allowedCommands = commands.length === 0
+      || (commands.length === 1 && commands[0]?.type === "run.attach")
+      || replacementBootstrap;
+    if (!allowedCommands || commands.some(command => command.status !== "pending" || (command.result !== null && command.result !== undefined))) {
+      return null;
+    }
+    const runnerDir = resolve(root, "runner");
+    if (lstatSync(runnerDir, { throwIfNoEntry: false })) {
+      if (!isSafeNativeStateDirectory(runnerDir)) return null;
+      if (replacementBootstrap && readdirSync(runnerDir).length > 0) return null;
+    }
+    return { expectedIdentity, replacementBootstrap };
+  } catch {
+    return null;
+  }
+}
+
 async function rollBackUnconnectedContinuationRotation(input: {
   db: Db;
   root: string;
@@ -7599,53 +7656,65 @@ async function rollBackUnconnectedContinuationRotation(input: {
   const { root, execution } = input;
   let diskEpoch: string | null = null;
   let localTarget = true;
+  let retiredPriorArchive = false;
+  let retiredPriorPluginReceipt = false;
   let recovered: Awaited<ReturnType<typeof resolveNativeControllerRecovery>> | null = null;
   try {
-    if (!existsSync(root) || !isSafeNativeStateDirectory(root)) return false;
-    if (existsSync(resolve(root, "runner", "runner-state.json"))) return false;
-    if (readPluginRunnerReceiptRunId(root) === execution.binding.runId) return false;
-    if (!existsSync(resolve(root, "control-plane", "control-plane-state.json"))) return false;
-    const control = readRunnerdControlPlaneState(root);
-    const identity = record(control.identity);
-    if (!durableIdentityMatchesExecution(identity, execution)) return false;
-    const requiredFields = ["runId", "normalizedSessionId", "runnerInstanceId", "environmentLeaseId", "turnId", "itemId"] as const;
-    if (requiredFields.some(key => typeof identity[key] !== "string" || !identity[key])) return false;
-    const expectedIdentity = {
-      runId: String(identity.runId),
-      normalizedSessionId: String(identity.normalizedSessionId),
-      runnerInstanceId: String(identity.runnerInstanceId),
-      environmentLeaseId: String(identity.environmentLeaseId),
-      turnId: String(identity.turnId),
-      itemId: String(identity.itemId),
-    };
-    if (!runnerdStateIsUnconnectedAuthority(control, expectedIdentity)) return false;
-    if (Object.keys(record(control.commandDeliveryCounts)).length !== 0
-      || control.replayDeliveries !== 0
-      || control.duplicateCommandResults !== 0) return false;
-    const commands = Array.isArray(control.commands) ? control.commands.map(record) : [];
-    const allowedCommands = commands.length === 0
-      || (commands.length === 1 && commands[0]?.type === "run.attach");
-    if (!allowedCommands || commands.some(command => command.status !== "pending" || (command.result !== null && command.result !== undefined))) {
-      return false;
-    }
+    const unconnected = readUnconnectedSameRunContinuationControl(root, execution);
+    if (!unconnected) return false;
+    const { expectedIdentity, replacementBootstrap } = unconnected;
 
     localTarget = !input.runnerExecutionTarget || input.runnerExecutionTarget.kind === "local";
-    if (localTarget && lstatSync(resolve(root, "runner"), { throwIfNoEntry: false })
-      && !isSafeNativeStateDirectory(resolve(root, "runner"))) {
-      return false;
-    }
-    diskEpoch = latestArchivedEpoch(root, prior => prior.runId !== identity.runId
-      && ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId"].every(key => prior[key] === identity[key]),
+    diskEpoch = latestArchivedEpoch(root, prior => prior.runId !== expectedIdentity.runId
+      && ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId"].every(key => prior[key] === expectedIdentity[key as keyof typeof expectedIdentity]),
     { requireRunnerState: localTarget });
-    if (!diskEpoch && localTarget) return false;
-    recovered = diskEpoch
+    const retiredPriorIdentities = !diskEpoch && replacementBootstrap
+      ? retiredPriorArchiveIdentities(root, execution)
+      : new Map<string, RunnerdDurableIdentity[]>();
+    retiredPriorArchive = retiredPriorIdentities.size > 0;
+    if (retiredPriorArchive) {
+      const pluginReceiptPath = resolve(root, "plugin-runner-state.json");
+      const pluginReceiptStats = lstatSync(pluginReceiptPath, { throwIfNoEntry: false });
+      if (pluginReceiptStats) {
+        if (pluginReceiptStats.isSymbolicLink() || !pluginReceiptStats.isFile()) return false;
+        const pluginState = record(JSON.parse(
+          readBoundedNativeFile(pluginReceiptPath, NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8"),
+        ));
+        const matchingArchived = typeof pluginState.runId === "string"
+          ? retiredPriorIdentities.get(pluginState.runId) ?? []
+          : [];
+        if (pluginState.schema !== RUNNERD_STATE_SCHEMA
+          || pluginState.lifecycle !== "suspended"
+          || !durableIdentityMatchesSession(pluginState, execution)
+          || !matchingArchived.some(archived =>
+            ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId"].every(key => pluginState[key] === archived[key]))) {
+          return false;
+        }
+        retiredPriorPluginReceipt = true;
+      }
+      const allowedReplacementEntries = new Set([
+        ...NATIVE_SESSION_ROOT_RETIRED_ENTRIES,
+        "control-plane",
+        "runner",
+        "codex-home",
+        "opencode",
+        "acpx",
+        "launch-preparation.json",
+        ...(retiredPriorPluginReceipt ? ["plugin-runner-state.json"] : []),
+      ]);
+      if (readdirSync(root).some(entry => !allowedReplacementEntries.has(entry))) {
+        return false;
+      }
+    }
+    if (!diskEpoch && !retiredPriorArchive && localTarget) return false;
+    recovered = diskEpoch || retiredPriorArchive
       ? null
       : await resolveNativeControllerRecovery(input.db, {
           ...execution.binding,
           currentRunId: execution.binding.runId,
           normalizedSessionId: nativeSessionKey(execution),
         });
-    if (!diskEpoch && recovered?.kind !== "recoverable") return false;
+    if (!diskEpoch && !retiredPriorArchive && recovered?.kind !== "recoverable") return false;
 
     const admitted = await admitUnconnectedContinuationRetry({
       db: input.db,
@@ -7704,6 +7773,12 @@ async function rollBackUnconnectedContinuationRotation(input: {
         // takes the idempotent archived-control-plane path instead of expecting
         // live runner-state.json to still be outside authority-epochs on sandbox.
         renameSync(stagedControlPlane, liveControlPlane);
+      } else if (retiredPriorArchive) {
+        moveNativeContinuityState(
+          root,
+          breakRoot,
+          retiredPriorPluginReceipt ? ["plugin-runner-state.json"] : [],
+        );
       }
     } catch (swapError) {
       if (movedLocalRunnerState && diskEpoch && existsSync(liveRunnerState) && !existsSync(resolve(diskEpoch, "runner-state.json"))) {
@@ -9646,25 +9721,33 @@ function hasRetiredSessionContinuityBreak(
   return hasRetiredPriorRunArchive(root, execution);
 }
 
-/** True when `continuity-breaks/` archives a retired prior run of this session. */
-function hasRetiredPriorRunArchive(root: string, execution: NativeExecutionInput): boolean {
+/** Returns archived prior identities in `continuity-breaks/` for this session, keyed by runId. */
+function retiredPriorArchiveIdentities(root: string, execution: NativeExecutionInput): Map<string, RunnerdDurableIdentity[]> {
+  const byRunId = new Map<string, RunnerdDurableIdentity[]>();
   const archiveRoot = resolve(root, "continuity-breaks");
-  if (!isSafeNativeStateDirectory(archiveRoot)) return false;
+  if (!isSafeNativeStateDirectory(archiveRoot)) return byRunId;
   let archiveEntries: string[];
   try {
     archiveEntries = readdirSync(archiveRoot);
   } catch {
-    return false;
+    return byRunId;
   }
   for (const entry of archiveEntries) {
     const archiveDir = resolve(archiveRoot, entry);
     if (!isSafeNativeStateDirectory(archiveDir)) continue;
     const identity = readRunnerdDurableIdentity(archiveDir) ?? readRunnerdDurableIdentity(archiveDir, true);
     if (identity && durableIdentityMatchesSession(identity, execution) && identity.runId !== execution.binding.runId) {
-      return true;
+      const list = byRunId.get(identity.runId);
+      if (list) list.push(identity);
+      else byRunId.set(identity.runId, [identity]);
     }
   }
-  return false;
+  return byRunId;
+}
+
+/** True when `continuity-breaks/` archives a retired prior run of this session. */
+function hasRetiredPriorRunArchive(root: string, execution: NativeExecutionInput): boolean {
+  return retiredPriorArchiveIdentities(root, execution).size > 0;
 }
 
 /**
@@ -9759,6 +9842,28 @@ export function shouldFastPathWarmControllerRestore(input: {
     && input.existingIdentity.runId === input.retainedRunId;
 }
 
+export function shouldFastPathBrandNewWarmControllerRestore(input: {
+  brandNewNativeSession?: boolean;
+  runnerExecutionTarget?: AdapterExecutionTarget | null;
+  retiredContinuityBreak: boolean;
+  retainedRunId: string | undefined;
+  unconnected: unknown;
+  existingIdentity: Record<string, unknown> | null;
+  existingBackupIdentity: Record<string, unknown> | null;
+  hasLocalCheckpoint: boolean;
+}): boolean {
+  return (
+    input.brandNewNativeSession === true &&
+    input.runnerExecutionTarget?.kind === "remote" &&
+    !input.retiredContinuityBreak &&
+    !input.retainedRunId &&
+    !input.unconnected &&
+    input.existingIdentity === null &&
+    input.existingBackupIdentity === null &&
+    !input.hasLocalCheckpoint
+  );
+}
+
 /** Materialize opaque controller state before ordinary warm admission reads it.
  * A retained owner or server checkpoint identifies the last completed run;
  * the original external marker can precede several in-process warm turns. */
@@ -9767,11 +9872,14 @@ async function restoreWarmRunnerdController(input: {
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   restartRecovery?: NativeRestartRecoveryClaim;
   ignoreWarmOwner?: boolean;
+  brandNewNativeSession?: boolean;
 }): Promise<void> {
   if (input.restartRecovery || input.runnerExecutionTarget?.kind !== "remote" ||
       input.execution.session.lifecyclePolicy.mode !== "warm") return;
   const root = scopedRunnerdStateRoot(input.execution);
   const retiredContinuityBreak = hasRetiredSessionContinuityBreak(root, input.execution);
+  const initialRetainedRunId = idleWarmNativeSessionOwnerRunId(input);
+  const existingIdentity = readRunnerdDurableIdentity(root);
   // Fast-path an active in-memory warm owner reusing a proven resumed sandbox
   // when the durable identity on disk already matches that owner. Retaining
   // that owner makes the checkpoint restore steps below no-ops; if a resumed
@@ -9781,15 +9889,40 @@ async function restoreWarmRunnerdController(input: {
     execution: input.execution,
     runnerExecutionTarget: input.runnerExecutionTarget,
     retiredContinuityBreak,
-    retainedRunId: idleWarmNativeSessionOwnerRunId(input),
-    existingIdentity: readRunnerdDurableIdentity(root),
+    retainedRunId: initialRetainedRunId,
+    existingIdentity,
   })) {
     return;
   }
-  if (!retiredContinuityBreak) {
+  const unconnected = readUnconnectedSameRunContinuationControl(root, input.execution);
+  // A freshly minted session ID with no prior run, no retained owner, and no
+  // local identity/checkpoint cannot have a durable harness backup or prior
+  // controller projection; skip the two no-op DB/S3 restore round-trips.
+  if (shouldFastPathBrandNewWarmControllerRestore({
+    brandNewNativeSession: input.brandNewNativeSession,
+    runnerExecutionTarget: input.runnerExecutionTarget,
+    retiredContinuityBreak,
+    retainedRunId: initialRetainedRunId,
+    unconnected,
+    existingIdentity,
+    existingBackupIdentity: existingIdentity ? null : readRunnerdDurableIdentity(root, true),
+    hasLocalCheckpoint: existsSync(nativeSessionCheckpointPath(input.execution)),
+  })) {
+    return;
+  }
+  // Preserve an unconnected same-run continuation or replacement-bootstrap root
+  // until rollBackUnconnectedContinuationRotation rolls it back. Only skip the
+  // harness download when retiring an unconnected replacement bootstrap; for
+  // [] / [run.attach] continuation rollbacks and connected same-run warm
+  // retries, download the durable harness backup first and then return before
+  // predecessor controller projections can overwrite current-run state.
+  if (!retiredContinuityBreak && !unconnected?.replacementBootstrap) {
     await restoreDurableHarnessForExecution(input.db, input.execution, root);
   }
   const identity = readRunnerdDurableIdentity(root);
+  if (unconnected || identity?.runId === input.execution.binding.runId) {
+    return;
+  }
   const reference = identity ?? readRunnerdDurableIdentity(root, true);
   if (!idleWarmNativeSessionOwnerRunId(input) && (!reference || !existsSync(nativeSessionCheckpointPath(input.execution)))) {
     if (await restoreNativeControllerProjections(input.db, input.execution, root, {
@@ -11165,6 +11298,60 @@ const RUNNER_PROVIDER_SESSION_CLOSED = "provider_session_closed";
 
 export const NATIVE_HARNESS_STATE_MISMATCH = "runner_harness_state_mismatch";
 
+function formatRemoteRunnerRecoverySummary(diagnostic: RemoteRunnerRecoveryDiagnostic): string {
+  const parts = [formatRemoteRunnerRecoveryLabel(diagnostic)];
+  const lastDiagnostic = diagnostic.runnerDiagnostics?.at(-1)?.trim();
+  if (lastDiagnostic) {
+    parts.push(redactSensitiveText(lastDiagnostic).replaceAll(/[\r\n]+/g, " ").slice(0, 200));
+  }
+  return parts.join(" ");
+}
+
+function collectUnprovenCauseMessages(cause: unknown, reason: string | undefined): string {
+  const seen = new Set<object>();
+  const messages: string[] = [];
+  let cursor = cause;
+  for (let depth = 0; depth < 5 && cursor !== undefined && cursor !== null; depth++) {
+    const raw =
+      cursor instanceof Error
+        ? cursor.message
+        : typeof cursor === "string"
+          ? cursor
+          : "";
+    const cleaned = redactSensitiveText(raw).replaceAll(/[\r\n]+/g, " ").trim();
+    if (cleaned && cleaned !== REMOTE_RUNNER_RECOVERY_ERROR_CODE && !messages.some(entry => entry.includes(cleaned))) {
+      messages.push(cleaned);
+    }
+    if (typeof cursor !== "object" || seen.has(cursor)) break;
+    seen.add(cursor);
+    cursor = (cursor as { cause?: unknown }).cause;
+  }
+  const fallbackReason = typeof reason === "string"
+    ? redactSensitiveText(reason).replaceAll(/[\r\n]+/g, " ").trim()
+    : "";
+  if (
+    messages.length === 0 &&
+    fallbackReason &&
+    fallbackReason !== REMOTE_RUNNER_RECOVERY_ERROR_CODE
+  ) {
+    messages.push(fallbackReason);
+  }
+  return messages.join("; ").slice(0, 400);
+}
+
+function formatRemoteWarmSessionUnprovenDetail(
+  cause: unknown,
+  reason: string | undefined,
+  diagnostic: RemoteRunnerRecoveryDiagnostic | null,
+): string {
+  const diagnosticSummary = diagnostic ? formatRemoteRunnerRecoverySummary(diagnostic) : "";
+  const causeText = collectUnprovenCauseMessages(cause, reason);
+  const parts: string[] = [];
+  if (diagnosticSummary) parts.push(`[${diagnosticSummary}]`);
+  if (causeText) parts.push(causeText);
+  return redactSensitiveText(parts.join(" ")).trim();
+}
+
 /**
  * Builds the error thrown when `remoteWarmRecovery` fails to adopt the idle
  * warm Runner (`recoverSession` returned `{ recovered: false }`).
@@ -11185,21 +11372,28 @@ export function createRemoteWarmSessionUnprovenError(
     : typeof recovered?.reason === "string" && recovered.reason.trim()
       ? new Error(recovered.reason.trim())
       : undefined;
+  const diagnostic = readRemoteRunnerRecoveryError(cause);
+  const detail = formatRemoteWarmSessionUnprovenDetail(cause, recovered?.reason, diagnostic);
   const refusal = new Error(
-    "runner_state_identity_mismatch: remote_warm_session_unproven",
+    detail
+      ? `runner_state_identity_mismatch: remote_warm_session_unproven: ${detail}`
+      : "runner_state_identity_mismatch: remote_warm_session_unproven",
     cause !== undefined ? { cause } : undefined,
   );
+  let result: Error;
   if (!recovery.portableSourceTaskId && recovery.remote.providerLeaseId) {
-    return new NativePredecessorRetirementUnprovenError(
+    result = new NativePredecessorRetirementUnprovenError(
       recovery.identity.runId ?? null,
       recovery.remote.providerLeaseId,
       refusal,
     );
+  } else if (recovered?.failureClass === "provider_state_incompatible") {
+    result = new NativeProviderStateIncompatibleError(refusal.message, { cause: refusal });
+  } else {
+    result = refusal;
   }
-  if (recovered?.failureClass === "provider_state_incompatible") {
-    return new NativeProviderStateIncompatibleError(refusal.message, { cause: refusal });
-  }
-  return refusal;
+  if (diagnostic) attachRemoteRunnerRecoveryDiagnostic(result, diagnostic);
+  return result;
 }
 const PERMANENT_HARNESS_STATE_MISMATCH_REASONS = new Set([
   "backup_without_reusable_lease",
@@ -11574,7 +11768,8 @@ function classifyNativeSessionFailure(
     return "native_event_replay_conflict";
   }
   if (
-    /native_runner_process_exited|runnerd exited|runner process failed/i.test(
+    !/\brunner_process_termination_unconfirmed\b/i.test(message) &&
+    /native_runner_process_exited|runnerd exited|runnerd? process failed/i.test(
       message,
     )
   ) {
@@ -12828,6 +13023,8 @@ export async function executePaperclipNativeSession(input: {
   /** Private server preparation proof; never persisted or accepted from a tool. */
   preparedExecutionAdmission?: NativePreparedExecutionAdmission;
   runnerInstanceId: string;
+  /** True when runtime selection minted a brand-new native session with no prior run. */
+  brandNewNativeSession?: boolean;
   /** Trusted task identity from the heartbeat orchestration. */
   conversationMode?: boolean;
   /** Configured total turn bound; zero/unset is unlimited. */
@@ -13279,6 +13476,8 @@ export function partitionProviderPerformanceSpans(
 const ACPX_BOOTSTRAP_TIMING_SPAN_NAMES = new Set([
   "acpx.verify_installation",
   "acpx.sandbox",
+  "acpx.credential",
+  "acpx.configuration",
   "acpx.command_and_bridge",
   "acpx.spawn",
   "acpx.initialize",

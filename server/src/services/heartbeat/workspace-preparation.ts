@@ -865,6 +865,7 @@ async function prepareHeartbeatWorkspaceLocked(
     issueId: issueId ?? null,
     heartbeatRunId: run.id,
     agentId: agent.id,
+    actingUserId: responsibleUserId ?? null,
     persistedExecutionWorkspace,
     ...(priorVerificationLease && persistedExecutionWorkspace && persistedExecutionWorkspace.id !== refusedWorkspaceId
       ? { replacementWorkspaceCreation: persistedExecutionWorkspace.id } : {}),

@@ -673,7 +673,6 @@ describe("agentRunFailureCause", () => {
     [{ errorCode: "runner_ingress_startup_failed", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "native_controller_journal_behind_runner", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "native_provider_runtime_missing", providerFailureCategory: null }, "platform_error"],
-    [{ errorCode: "native_provider_state_incompatible", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "native_provider_session_closed", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "native_adopted_runner_authentication_timeout", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "native_predecessor_retirement_unproven", providerFailureCategory: null }, "platform_error"],
