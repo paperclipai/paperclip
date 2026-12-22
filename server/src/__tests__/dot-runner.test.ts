@@ -55,6 +55,7 @@ import { createReleaseIssueExecution } from "../modules/wake-queue/application/u
 import { classifyAdapterFailureForRecovery, classifyContinuationFailure } from "../services/recovery/service.js";
 import { continuesAutomatically } from "../services/continuation-cause.js";
 import { assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
+import { meterDatabaseStatements, type MeteredStatement } from "./helpers/database-statement-meter.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_DOT_RUNNER_TEST_DATABASE_URL");
 
@@ -1360,7 +1361,24 @@ describe("durable Dot Runner integration", () => {
     await db.update(issues).set({ lastStatusDecisionId: decision!.id, executionRunId: run.id, checkoutRunId: source!.id }).where(eq(issues.id, issueId));
     await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId, issueId, phase: "observed", controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000) });
     await expect(f.broker.read(f.principal, assignment.id)).resolves.toMatchObject({ assignmentId: assignment.id });
-    await expect(f.broker.operation(f.principal, assignment.id, randomUUID(), "accept", {})).resolves.toMatchObject({ status: "pending" });
+    const databaseUrl = externalUrl ?? temporary.connectionString;
+    const meteredDb = createDb(databaseUrl);
+    const meter = meterDatabaseStatements(meteredDb, databaseUrl);
+    let statements: MeteredStatement[];
+    meter.startLog();
+    try {
+      await expect(dotRunnerBroker(meteredDb).operation(f.principal, assignment.id, randomUUID(), "accept", {})).resolves.toMatchObject({ status: "pending" });
+    } finally {
+      statements = meter.stopLog();
+      meter.uninstall();
+      await meteredDb.$client.end({ timeout: 1 });
+    }
+    const admissionStatements = statements.filter(statement => statement.inTransaction);
+    const grantRead = admissionStatements.findIndex(statement => statement.sql.includes('from "mcp_oauth_grants"'));
+    expect(grantRead).toBeGreaterThan(0);
+    const authorityReads = admissionStatements.slice(0, grantRead).filter(statement =>
+      /\bfrom "(?:agents|companies|user|company_memberships)"/.test(statement.sql));
+    expect(authorityReads).toHaveLength(1);
     await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
     await expect(f.broker.read(f.principal, assignment.id)).rejects.toThrow("execution authority");
     await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, issueId));

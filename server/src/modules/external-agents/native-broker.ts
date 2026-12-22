@@ -61,11 +61,26 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     if(allowFence)return;
     const actualProvider=provider==="muse"?"muse":b.providerKind;
     if(!actualProvider||!["openai_dot","grok_bot","muse"].includes(actualProvider)||!await identity.enabled(database,actualProvider==="muse"?undefined:actualProvider)||b.status!=="ready"||b.revokedAt)throw forbidden("External binding is unavailable for new effects.");
-    const [agent]=await database.select().from(agents).where(and(eq(agents.id,b.agentId),eq(agents.companyId,b.companyId)));
-    const [company]=await database.select().from(companies).where(eq(companies.id,b.companyId));
-    const [user]=await database.select({id:authUsers.id}).from(authUsers).where(eq(authUsers.id,b.operatorId));
-    const [membership]=await database.select().from(companyMemberships).where(and(eq(companyMemberships.companyId,b.companyId),eq(companyMemberships.principalType,"user"),eq(companyMemberships.principalId,b.operatorId),eq(companyMemberships.status,"active")));
-    if(!agent||["paused","terminated","pending_approval"].includes(agent.status)||agent.adapterType!=="paperclip_runner"||agent.adapterConfig.provider!==actualProvider||agent.adapterConfig[actualProvider==="muse"?"museBindingId":actualProvider==="grok_bot"?"externalBindingId":"dotBindingId"]!==b.id||company?.status!=="active"||!user||!membership||membership.membershipRole==="viewer")throw forbidden("Current external agent or authorizer authority is unavailable.");
+    const [agent] = await database.select({
+      status: agents.status,
+      adapterType: agents.adapterType,
+      adapterConfig: agents.adapterConfig,
+    }).from(agents)
+      .innerJoin(companies, and(eq(companies.id, agents.companyId), eq(companies.status, "active")))
+      .innerJoin(companyMemberships, and(
+        eq(companyMemberships.companyId, agents.companyId),
+        eq(companyMemberships.principalType, "user"),
+        eq(companyMemberships.principalId, b.operatorId),
+        eq(companyMemberships.status, "active"),
+        sql`${companyMemberships.membershipRole} is distinct from 'viewer'`,
+      ))
+      .innerJoin(authUsers, eq(authUsers.id, companyMemberships.principalId))
+      .where(and(eq(agents.id, b.agentId), eq(agents.companyId, b.companyId)));
+    if (!agent || ["paused", "terminated", "pending_approval"].includes(agent.status) ||
+      agent.adapterType !== "paperclip_runner" || agent.adapterConfig.provider !== actualProvider ||
+      agent.adapterConfig[actualProvider === "muse" ? "museBindingId" : actualProvider === "grok_bot" ? "externalBindingId" : "dotBindingId"] !== b.id) {
+      throw forbidden("Current external agent or authorizer authority is unavailable.");
+    }
     if(provider==="muse") {
       const [member]=await database.select({id:companyMemberships.id}).from(companyMemberships).where(and(eq(companyMemberships.companyId,b.companyId),eq(companyMemberships.principalType,"agent"),eq(companyMemberships.principalId,b.agentId),eq(companyMemberships.status,"active")));
       const [binding]=await database.select().from(museAgentBindings).where(and(eq(museAgentBindings.id,b.id),eq(museAgentBindings.generation,b.generation),eq(museAgentBindings.companyId,b.companyId),eq(museAgentBindings.agentId,b.agentId),eq(museAgentBindings.operatorId,b.operatorId)));
