@@ -8,8 +8,13 @@ import {
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
   CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
   isAgentUsingCloudTrialInference,
+  resolveCloudTrialModel,
   type AiConnectionMetadata,
 } from "@paperclipai/shared";
+import type {
+  TrialInferenceResolveCredentialsParams,
+  TrialInferenceStatusResult,
+} from "@paperclipai/plugin-sdk";
 import { OPENROUTER_ATTRIBUTION_HEADERS } from "@paperclipai/shared/openrouter-attribution";
 import { unprocessable } from "../errors.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "./ai-billing-policy.js";
@@ -26,11 +31,43 @@ import {
   resolveEffectiveOnboardingConfig,
   resolveHeldTrialIssues,
 } from "./cloud-trial-status.js";
+import { publishLiveEvent } from "./live-events.js";
+import type {
+  TrialInferenceMethodName,
+  ValidatedTrialInferenceCredentials,
+} from "./trial-inference-plugin.js";
 
 const PROXY_REQUEST_TIMEOUT_MS = 180_000;
 const MAX_PROXY_REQUEST_BYTES = 16 * 1024 * 1024;
 const RUN_TOKEN_PREFIX = "pctrial_";
 const SIGNED_TOKEN_PREFIX = "pctrial_v1.";
+
+export interface CloudTrialProxyPluginHooks {
+  hasActivePlugin(
+    db: Db,
+    companyId: string,
+    method?: TrialInferenceMethodName,
+  ): Promise<boolean>;
+  getPluginStatus(
+    db: Db,
+    companyId: string,
+    refreshUsage?: boolean,
+  ): Promise<TrialInferenceStatusResult | null>;
+  resolvePluginCredentials(
+    db: Db,
+    params: TrialInferenceResolveCredentialsParams,
+  ): Promise<ValidatedTrialInferenceCredentials | null>;
+  markPluginExhausted(
+    db: Db | undefined,
+    params: {
+      companyId: string;
+      reason: string;
+      statusCode?: number;
+      agentId?: string;
+      runId?: string;
+    },
+  ): Promise<boolean>;
+}
 
 interface RunProxyTokenRecord {
   token: string;
@@ -38,6 +75,8 @@ interface RunProxyTokenRecord {
   agentId: string;
   runId: string;
   allowedModel: string;
+  pluginUpstream?: ValidatedTrialInferenceCredentials;
+  pluginMarkExhausted?: (reason: string, statusCode?: number) => Promise<void>;
 }
 
 export interface PreparedCloudTrialRuntime {
@@ -89,13 +128,70 @@ function deriveProxyTokenSigningKey(env: CloudTrialKeyStore["env"]): Buffer {
  * without failing on a deleted single-run token. Tokens fail closed immediately
  * on `work_requires_model`, `$1` budget exhaustion, wrong model, or migration.
  */
-export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
-  const { env, fetchImpl } = keyStore;
+export function createCloudTrialProxy(
+  keyStore: CloudTrialKeyStore,
+  pluginHooks?: CloudTrialProxyPluginHooks,
+) {
+  const { env, fetchImpl, now } = keyStore;
   const signingKey = deriveProxyTokenSigningKey(env);
   const activeRunTokens = new Map<string, RunProxyTokenRecord>();
   const revokedAgents = new Set<string>();
+  const pluginExhaustedCompanies = new Set<string>();
 
   const agentRevocationKey = (companyId: string, agentId: string) => `${companyId}:${agentId}`;
+
+  function clearCompanyTokens(companyId: string): void {
+    for (const [stored, record] of activeRunTokens) {
+      if (record.companyId === companyId) {
+        activeRunTokens.delete(stored);
+      }
+    }
+  }
+
+  function isCredentialUnexpired(creds: ValidatedTrialInferenceCredentials | undefined): boolean {
+    if (!creds) return false;
+    if (!creds.expiresAt) return true;
+    const expiresAtMs = Date.parse(creds.expiresAt);
+    return Number.isFinite(expiresAtMs) && expiresAtMs > now();
+  }
+
+  async function notifyPluginExhaustedAndBroadcast(
+    db: Db | undefined,
+    params: {
+      companyId: string;
+      reason: string;
+      statusCode?: number;
+      agentId?: string;
+      runId?: string;
+      fallbackMarkExhausted?: (reason: string, statusCode?: number) => Promise<void>;
+    },
+  ): Promise<void> {
+    pluginExhaustedCompanies.add(params.companyId);
+    clearCompanyTokens(params.companyId);
+    if (params.fallbackMarkExhausted) {
+      await params.fallbackMarkExhausted(params.reason, params.statusCode).catch(() => undefined);
+    } else if (pluginHooks) {
+      await pluginHooks.markPluginExhausted(db, {
+        companyId: params.companyId,
+        reason: params.reason,
+        statusCode: params.statusCode,
+        agentId: params.agentId,
+        runId: params.runId,
+      }).catch(() => false);
+    }
+    const heldIssues = keyStore.getHeldIssues(params.companyId);
+    publishLiveEvent({
+      companyId: params.companyId,
+      type: "cloud_trial.status.updated",
+      payload: {
+        status: "exhausted",
+        gateReason: "exhausted",
+        llmBlocked: true,
+        heldIssueCount: heldIssues.length,
+        reason: params.reason,
+      },
+    });
+  }
 
   keyStore.setOnExhausted(() => {
     activeRunTokens.clear();
@@ -182,6 +278,112 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
       probeOnly?: boolean;
     },
   ): Promise<PreparedCloudTrialRuntime> {
+    const usePlugin = pluginHooks
+      ? await pluginHooks.hasActivePlugin(db, input.companyId, "resolveTrialInferenceCredentials")
+      : false;
+
+    if (usePlugin && pluginHooks) {
+      const heldIssues =
+        keyStore.getGateReason(input.companyId) === "work_requires_model"
+          ? keyStore.getHeldIssues(input.companyId)
+          : await resolveHeldTrialIssues(db, input.companyId, keyStore, true);
+      if (heldIssues.length > 0) {
+        throw new CloudTrialWorkRequiresModelError(undefined, {
+          companyId: input.companyId,
+          agentId: input.agentId,
+          runId: input.runId,
+          heldIssueIds: heldIssues.map((h) => h.id),
+        });
+      }
+
+      const pluginStatus = await pluginHooks.getPluginStatus(db, input.companyId, false);
+      if (pluginStatus) {
+        if (!pluginStatus.enabled) {
+          throw unprocessable("Cloud starter inference is not enabled on this instance.", {
+            code: "cloud_trial_disabled",
+          });
+        }
+        if (pluginStatus.exhausted) {
+          pluginExhaustedCompanies.add(input.companyId);
+          throw new CloudTrialExhaustedError(undefined, {
+            companyId: input.companyId,
+            agentId: input.agentId,
+            runId: input.runId,
+          });
+        }
+        pluginExhaustedCompanies.delete(input.companyId);
+      } else if (pluginExhaustedCompanies.has(input.companyId)) {
+        throw new CloudTrialExhaustedError(undefined, {
+          companyId: input.companyId,
+          agentId: input.agentId,
+          runId: input.runId,
+        });
+      }
+
+      const creds = await pluginHooks.resolvePluginCredentials(db, {
+        companyId: input.companyId,
+        agentId: input.agentId,
+        runId: input.runId,
+        purpose: "runtime",
+      });
+      if (!creds) {
+        throw new CloudTrialExhaustedError(undefined, {
+          companyId: input.companyId,
+          agentId: input.agentId,
+          runId: input.runId,
+        });
+      }
+
+      const defaultModel = resolveCloudTrialModel(creds.model);
+      const allowedModel = stripOpenRouterPrefix(creds.model);
+      if (input.model?.trim() && stripOpenRouterPrefix(input.model) !== allowedModel) {
+        throw unprocessable(
+          `Starter inference is limited to ${defaultModel}. Connect a model provider to use other models.`,
+          {
+            code: "cloud_trial_model_not_allowed",
+            allowedModel: defaultModel,
+            requestedModel: input.model.trim(),
+          },
+        );
+      }
+
+      const serverOrigin = (env.PAPERCLIP_API_URL?.trim() || "http://127.0.0.1:3100").replace(/\/+$/, "");
+      const proxyUrl = `${serverOrigin}/api/internal/cloud-inference/v1`;
+      const token = signProxyToken(input.companyId, input.agentId, allowedModel);
+      if (!input.probeOnly) {
+        revokedAgents.delete(agentRevocationKey(input.companyId, input.agentId));
+        keyStore.recordRunPrepared();
+        activeRunTokens.set(token, {
+          token,
+          companyId: input.companyId,
+          agentId: input.agentId,
+          runId: input.runId,
+          allowedModel,
+          pluginUpstream: creds,
+          pluginMarkExhausted: async (reason, statusCode) => {
+            await pluginHooks.markPluginExhausted(db, {
+              companyId: input.companyId,
+              agentId: input.agentId,
+              runId: input.runId,
+              reason,
+              statusCode,
+            });
+          },
+        });
+      }
+
+      return {
+        env: {
+          OPENROUTER_API_KEY: "",
+          PAPERCLIP_OPENROUTER_PROXY_URL: proxyUrl,
+          PAPERCLIP_OPENROUTER_PROXY_TOKEN: token,
+        },
+        secretValues: [token, creds.apiKey],
+        defaultModel,
+        cleanup: async () => {},
+      };
+    }
+
     const effective = await resolveEffectiveOnboardingConfig(db, keyStore);
     if (!effective.trialInferenceEnabled) {
       throw unprocessable("Cloud starter inference is not enabled on this instance.", {
@@ -350,28 +552,103 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
       return;
     }
 
-    const state = keyStore.getCached() ?? (await keyStore.fetchKeyFromCloudOrLocal(false));
-    if (state.status === "exhausted" || !state.apiKey || state.remainingUsdCents <= 0) {
-      await keyStore.markExhausted({
-        companyId: tokenRecord.companyId,
-        agentId: tokenRecord.agentId,
-        runId: tokenRecord.runId,
-        reason: "budget_exhausted",
-      });
-      res.statusCode = 402;
-      res.setHeader("content-type", "application/json");
-      res.end(
-        JSON.stringify({
-          error: {
-            code: CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
-            message: "You need to connect a model provider to continue.",
-          },
-        }),
-      );
-      return;
+    let upstreamBaseUrl: string;
+    let upstreamApiKey: string;
+    let currentAllowedModel: string;
+    let extraUpstreamHeaders: Record<string, string> | undefined;
+    let usingPluginUpstream = false;
+
+    const pluginActiveForProxy = Boolean(
+      tokenRecord.pluginUpstream
+      || (db && pluginHooks && (await pluginHooks.hasActivePlugin(db, tokenRecord.companyId, "resolveTrialInferenceCredentials"))),
+    );
+
+    if (pluginActiveForProxy) {
+      if (pluginExhaustedCompanies.has(tokenRecord.companyId)) {
+        res.statusCode = 402;
+        res.setHeader("content-type", "application/json");
+        res.end(
+          JSON.stringify({
+            error: {
+              code: CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
+              message: "You need to connect a model provider to continue.",
+            },
+          }),
+        );
+        return;
+      }
+
+      let resolvedCreds: ValidatedTrialInferenceCredentials | null = isCredentialUnexpired(
+        tokenRecord.pluginUpstream,
+      )
+        ? tokenRecord.pluginUpstream!
+        : null;
+
+      if (!resolvedCreds && db && pluginHooks) {
+        try {
+          resolvedCreds = await pluginHooks.resolvePluginCredentials(db, {
+            companyId: tokenRecord.companyId,
+            agentId: tokenRecord.agentId,
+            runId: tokenRecord.runId,
+            purpose: "runtime",
+          });
+        } catch {
+          resolvedCreds = null;
+        }
+        if (resolvedCreds && activeRunTokens.has(tokenRecord.token)) {
+          activeRunTokens.set(tokenRecord.token, {
+            ...tokenRecord,
+            pluginUpstream: resolvedCreds,
+          });
+        }
+      }
+
+      if (!resolvedCreds) {
+        res.statusCode = 402;
+        res.setHeader("content-type", "application/json");
+        res.end(
+          JSON.stringify({
+            error: {
+              code: CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
+              message: "You need to connect a model provider to continue.",
+            },
+          }),
+        );
+        return;
+      }
+
+      upstreamBaseUrl = resolvedCreds.baseUrl;
+      upstreamApiKey = resolvedCreds.apiKey;
+      currentAllowedModel = stripOpenRouterPrefix(resolvedCreds.model);
+      extraUpstreamHeaders = resolvedCreds.headers;
+      usingPluginUpstream = true;
+    } else {
+      const state = keyStore.getCached() ?? (await keyStore.fetchKeyFromCloudOrLocal(false));
+      if (state.status === "exhausted" || !state.apiKey || state.remainingUsdCents <= 0) {
+        await keyStore.markExhausted({
+          companyId: tokenRecord.companyId,
+          agentId: tokenRecord.agentId,
+          runId: tokenRecord.runId,
+          reason: "budget_exhausted",
+        });
+        res.statusCode = 402;
+        res.setHeader("content-type", "application/json");
+        res.end(
+          JSON.stringify({
+            error: {
+              code: CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
+              message: "You need to connect a model provider to continue.",
+            },
+          }),
+        );
+        return;
+      }
+
+      upstreamBaseUrl = keyStore.upstreamBaseUrl();
+      upstreamApiKey = state.apiKey;
+      currentAllowedModel = stripOpenRouterPrefix(state.defaultModel);
     }
 
-    const currentAllowedModel = stripOpenRouterPrefix(state.defaultModel);
     if (tokenRecord.allowedModel !== currentAllowedModel) {
       res.statusCode = 403;
       res.setHeader("content-type", "application/json");
@@ -481,15 +758,16 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
     res.on("close", onClientClose);
 
     try {
-      const upstreamUrl = `${keyStore.upstreamBaseUrl()}/${normalizedSubpath}`;
+      const upstreamUrl = `${upstreamBaseUrl}/${normalizedSubpath}`;
       let upstream: Response;
       try {
         upstream = await fetchImpl(upstreamUrl, {
           method,
           headers: {
             ...OPENROUTER_ATTRIBUTION_HEADERS,
+            ...(extraUpstreamHeaders ?? {}),
             accept: typeof req.headers.accept === "string" ? req.headers.accept : "application/json",
-            authorization: `Bearer ${state.apiKey}`,
+            authorization: `Bearer ${upstreamApiKey}`,
             ...(forwardBody ? { "content-type": "application/json" } : {}),
           },
           ...(forwardBody ? { body: new Uint8Array(forwardBody) } : {}),
@@ -513,12 +791,23 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
       if (upstream.status === 402 || upstream.status === 403 || upstream.status === 429) {
         const text = await upstream.text().catch(() => "");
         if (looksLikeOpenRouterLimitExhausted(upstream.status, text)) {
-          await keyStore.markExhausted({
-            companyId: tokenRecord.companyId,
-            agentId: tokenRecord.agentId,
-            runId: tokenRecord.runId,
-            reason: `openrouter_http_${upstream.status}`,
-          });
+          if (usingPluginUpstream) {
+            await notifyPluginExhaustedAndBroadcast(db, {
+              companyId: tokenRecord.companyId,
+              agentId: tokenRecord.agentId,
+              runId: tokenRecord.runId,
+              reason: `openrouter_http_${upstream.status}`,
+              statusCode: upstream.status,
+              fallbackMarkExhausted: tokenRecord.pluginMarkExhausted,
+            });
+          } else {
+            await keyStore.markExhausted({
+              companyId: tokenRecord.companyId,
+              agentId: tokenRecord.agentId,
+              runId: tokenRecord.runId,
+              reason: `openrouter_http_${upstream.status}`,
+            });
+          }
           res.statusCode = 402;
           res.setHeader("content-type", "application/json");
           res.end(
@@ -556,7 +845,9 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
       }
 
       // Background usage probe (throttled) so UI stays current without blocking stream completion.
-      void keyStore.probeOpenRouterUsage(tokenRecord.companyId, false);
+      if (!usingPluginUpstream) {
+        void keyStore.probeOpenRouterUsage(tokenRecord.companyId, false);
+      }
     } finally {
       res.off("close", onClientClose);
     }
@@ -575,6 +866,25 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
     companyId: string,
     options: { checkHeldIssues?: boolean; allowRemoteFetch?: boolean } = {},
   ): Promise<boolean> {
+    if (pluginHooks && (await pluginHooks.hasActivePlugin(db, companyId, "resolveTrialInferenceCredentials"))) {
+      const { trialOnly } = await isCompanyOnTrialOnlyInference(db, companyId);
+      if (!trialOnly) return false;
+      if (pluginExhaustedCompanies.has(companyId) || keyStore.getGateReason(companyId) !== null) {
+        return false;
+      }
+      if (options.checkHeldIssues) {
+        const heldIssues = await resolveHeldTrialIssues(db, companyId, keyStore, true);
+        if (heldIssues.length > 0) return false;
+      }
+      if (options.allowRemoteFetch) {
+        const pluginStatus = await pluginHooks.getPluginStatus(db, companyId, false);
+        if (pluginStatus && (!pluginStatus.enabled || pluginStatus.exhausted)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
     const effective = await resolveEffectiveOnboardingConfig(db, keyStore, {
       allowRemoteFetch: options.allowRemoteFetch === true,
     });
@@ -620,6 +930,101 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
       { method: "api_key", provider: "openrouter" },
       { forRunAdmission: true },
     );
+
+    if (pluginHooks && (await pluginHooks.hasActivePlugin(db, input.companyId, "resolveTrialInferenceCredentials"))) {
+      const { trialOnly } = await isCompanyOnTrialOnlyInference(db, input.companyId);
+      if (!trialOnly) {
+        throw unprocessable("Cloud starter inference is not active for this company.", {
+          code: "cloud_trial_disabled",
+        });
+      }
+
+      const heldIssues =
+        keyStore.getGateReason(input.companyId) === "work_requires_model"
+          ? keyStore.getHeldIssues(input.companyId)
+          : await resolveHeldTrialIssues(db, input.companyId, keyStore, true);
+      if (heldIssues.length > 0) {
+        throw new CloudTrialWorkRequiresModelError(undefined, {
+          companyId: input.companyId,
+          agentId: input.agentId ?? undefined,
+          runId: `fast-response:${input.requestId}`,
+          heldIssueIds: heldIssues.map((h) => h.id),
+        });
+      }
+
+      if (pluginExhaustedCompanies.has(input.companyId)) {
+        throw new CloudTrialExhaustedError(undefined, {
+          companyId: input.companyId,
+          agentId: input.agentId ?? undefined,
+          runId: `fast-response:${input.requestId}`,
+        });
+      }
+
+      const creds = await pluginHooks.resolvePluginCredentials(db, {
+        companyId: input.companyId,
+        agentId: input.agentId ?? null,
+        runId: `fast-response:${input.requestId}`,
+        purpose: "fast_response",
+      });
+      if (!creds) {
+        throw new CloudTrialExhaustedError(undefined, {
+          companyId: input.companyId,
+          agentId: input.agentId ?? undefined,
+          runId: `fast-response:${input.requestId}`,
+        });
+      }
+
+      const upstreamBase = creds.baseUrl;
+      const defaultOpenRouterBase = "https://openrouter.ai/api/v1";
+      const guardedFetch: typeof fetch = async (url, init) => {
+        const rawUrl =
+          typeof url === "string"
+            ? url
+            : url instanceof URL
+              ? url.toString()
+              : url.url;
+        const targetUrl = rawUrl.startsWith(defaultOpenRouterBase)
+          ? `${upstreamBase}${rawUrl.slice(defaultOpenRouterBase.length)}`
+          : url;
+        let nextInit = init;
+        if (creds.headers) {
+          const mergedHeaders = new Headers(init?.headers);
+          for (const [key, value] of Object.entries(creds.headers)) {
+            if (!mergedHeaders.has(key)) mergedHeaders.set(key, value);
+          }
+          nextInit = { ...init, headers: mergedHeaders };
+        }
+        const response = await fetchImpl(targetUrl, nextInit);
+        if (
+          !response.ok &&
+          (response.status === 402 || response.status === 403 || response.status === 429)
+        ) {
+          const clonedText = await response.clone().text().catch(() => "");
+          if (looksLikeOpenRouterLimitExhausted(response.status, clonedText)) {
+            await notifyPluginExhaustedAndBroadcast(db, {
+              companyId: input.companyId,
+              agentId: input.agentId ?? undefined,
+              runId: `fast-response:${input.requestId}`,
+              reason: `openrouter_http_${response.status}`,
+              statusCode: response.status,
+            });
+          }
+        }
+        return response;
+      };
+
+      return {
+        metadata: {
+          provider: "openrouter",
+          method: "api_key",
+        },
+        credential: creds.apiKey,
+        model: stripOpenRouterPrefix(creds.model),
+        fetch: guardedFetch,
+        cleanup: async () => {},
+      };
+    }
+
     const effective = await resolveEffectiveOnboardingConfig(db, keyStore);
     if (!effective.trialInferenceEnabled) {
       throw unprocessable("Cloud starter inference is not enabled on this instance.", {
@@ -720,9 +1125,18 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
     getFastResponseModel: keyStore.configuredFastResponseModel,
     proxyOpenRouterRequest,
     revokeAgentTokens,
+    clearCompanyTokens,
+    clearPluginExhausted: (companyId: string) => {
+      pluginExhaustedCompanies.delete(companyId);
+    },
+    markCompanyPluginExhausted: (companyId: string) => {
+      pluginExhaustedCompanies.add(companyId);
+      clearCompanyTokens(companyId);
+    },
     clearTokens: () => {
       activeRunTokens.clear();
       revokedAgents.clear();
+      pluginExhaustedCompanies.clear();
     },
   };
 }

@@ -1,0 +1,548 @@
+import { and, asc, eq, inArray, type SQLWrapper } from "drizzle-orm";
+import { pluginCompanySettings, plugins, type Db } from "@paperclipai/db";
+import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import {
+  JsonRpcCallError,
+  PLUGIN_RPC_ERROR_CODES,
+  type HostToWorkerMethodName,
+  type HostToWorkerMethods,
+  type TrialInferenceAckResult,
+  type TrialInferenceCredentialsResult,
+  type TrialInferenceGetStatusParams,
+  type TrialInferenceMarkExhaustedParams,
+  type TrialInferenceOnAgentsMigratedParams,
+  type TrialInferenceResolveCredentialsParams,
+  type TrialInferenceStatusResult,
+} from "@paperclipai/plugin-sdk";
+import { inUuidArray, isCanonicalUuid } from "../database-id-filter.js";
+import { logger } from "../middleware/logger.js";
+import { isLoopbackHost } from "../url-utils.js";
+import {
+  hasManagedPluginEnabledCompaniesScope,
+  isManagedAutoInstalledPlugin,
+  managedPluginEnabledCompanies,
+} from "./managed-plugin-worker-env.js";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
+
+export const TRIAL_INFERENCE_CAPABILITY = "ai.trial.provide" as const;
+export const TRIAL_INFERENCE_DEFAULT_TIMEOUT_MS = 5_000;
+export const TRIAL_INFERENCE_MIN_TIMEOUT_MS = 500;
+export const TRIAL_INFERENCE_MAX_TIMEOUT_MS = 15_000;
+
+export type TrialInferenceMethodName =
+  | "getTrialInferenceStatus"
+  | "resolveTrialInferenceCredentials"
+  | "markTrialInferenceExhausted"
+  | "notifyTrialAgentsMigrated";
+
+export interface AuthorizedTrialInferencePlugin {
+  pluginId: string;
+  pluginKey: string;
+  manifest: PaperclipPluginManifestV1;
+  workerManager: PluginWorkerManager;
+  processToken: symbol | null;
+  managed: true;
+}
+
+export interface ResolveTrialInferencePluginOptions {
+  companyId?: string | null;
+  pluginKey?: string;
+  method?: TrialInferenceMethodName;
+  workerManager?: PluginWorkerManager | null;
+  env?: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+  now?: () => number;
+}
+
+export interface ValidatedTrialInferenceCredentials {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  expiresAt: string | null;
+  headers?: Record<string, string>;
+}
+
+export interface TrialInferencePluginClient {
+  readonly pluginId: string;
+  readonly pluginKey: string;
+  readonly processToken: symbol | null;
+  getStatus(params: TrialInferenceGetStatusParams): Promise<TrialInferenceStatusResult | null>;
+  resolveCredentials(
+    params: TrialInferenceResolveCredentialsParams,
+  ): Promise<ValidatedTrialInferenceCredentials | null>;
+  markExhausted(params: TrialInferenceMarkExhaustedParams): Promise<TrialInferenceAckResult>;
+  onAgentsMigrated(params: TrialInferenceOnAgentsMigratedParams): Promise<TrialInferenceAckResult>;
+}
+
+type ReadyTrialInferencePluginRow = {
+  id: string;
+  pluginKey: string;
+  manifestJson: PaperclipPluginManifestV1 | null;
+};
+
+const FORBIDDEN_TRIAL_UPSTREAM_HEADERS = new Set([
+  "authorization",
+  "x-api-key",
+  "host",
+  "content-length",
+  "content-type",
+  "transfer-encoding",
+  "connection",
+]);
+
+function uuidSetFilter(column: SQLWrapper, ids: readonly string[]) {
+  if (ids.length === 1) return eq(column as never, ids[0]!);
+  if (ids.every(isCanonicalUuid)) return inUuidArray(column, ids);
+  return inArray(column as never, ids as string[]);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+export function clampTrialInferenceTimeoutMs(timeoutMs?: number): number {
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs)) {
+    return TRIAL_INFERENCE_DEFAULT_TIMEOUT_MS;
+  }
+  return Math.min(
+    TRIAL_INFERENCE_MAX_TIMEOUT_MS,
+    Math.max(TRIAL_INFERENCE_MIN_TIMEOUT_MS, Math.trunc(timeoutMs)),
+  );
+}
+
+/**
+ * Operator-trust check for `ai.trial.provide` plugins.
+ * Strictly limited to auto-installed plugins declared in
+ * `PAPERCLIP_MANAGED_CONFIG.plugins.autoInstall` (fail-closed on any error).
+ */
+export function isOperatorTrustedTrialInferencePlugin(
+  pluginKey: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  try {
+    return isManagedAutoInstalledPlugin(pluginKey, env);
+  } catch {
+    return false;
+  }
+}
+
+export function isTrialInferenceManagedScopeAllowedForCompany(
+  pluginKey: string,
+  companyId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  try {
+    if (
+      hasManagedPluginEnabledCompaniesScope(pluginKey, env)
+      && !managedPluginEnabledCompanies(pluginKey, env).includes(companyId)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function trialInferenceWorkerSupportsMethod(
+  workerManager: PluginWorkerManager,
+  pluginId: string,
+  method?: TrialInferenceMethodName,
+): boolean {
+  if (!method) return true;
+  const worker = workerManager.getWorker?.(pluginId) as { supportedMethods?: readonly string[] } | undefined;
+  if (!worker || !Array.isArray(worker.supportedMethods)) return true;
+  return worker.supportedMethods.includes(method);
+}
+
+/**
+ * Validates that a plugin-returned trial inference `baseUrl` uses HTTPS (or
+ * loopback HTTP for local development/tests) and carries no embedded
+ * credentials, query string, or fragment.
+ */
+export function validateTrialInferenceBaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("Trial inference plugin returned an invalid baseUrl");
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error(
+      "Trial inference plugin baseUrl must not contain credentials, query parameters, or fragments",
+    );
+  }
+  const isHttps = parsed.protocol === "https:";
+  const isLoopbackHttp = parsed.protocol === "http:" && isLoopbackHost(parsed.hostname);
+  if (!isHttps && !isLoopbackHttp) {
+    throw new Error(
+      "Trial inference plugin baseUrl must use HTTPS (or loopback HTTP in tests/local dev)",
+    );
+  }
+  return parsed.toString().replace(/\/+$/, "");
+}
+
+export function validateTrialInferenceHeaders(
+  rawHeaders: unknown,
+): Record<string, string> | undefined {
+  if (rawHeaders === undefined || rawHeaders === null) return undefined;
+  if (!isRecord(rawHeaders)) {
+    throw new Error("Trial inference plugin returned invalid headers");
+  }
+  const normalized: Record<string, string> = {};
+  const validator = new Headers();
+  for (const [rawKey, value] of Object.entries(rawHeaders)) {
+    const key = rawKey.trim();
+    if (!key || /[\r\n:]/.test(key) || FORBIDDEN_TRIAL_UPSTREAM_HEADERS.has(key.toLowerCase())) {
+      throw new Error(`Trial inference plugin returned disallowed header "${key || rawKey}"`);
+    }
+    if (typeof value !== "string" || /[\r\n]/.test(value)) {
+      throw new Error(`Trial inference plugin returned invalid value for header "${key}"`);
+    }
+    try {
+      validator.set(key, value);
+    } catch {
+      throw new Error(`Trial inference plugin returned invalid header "${key}"`);
+    }
+    normalized[key] = value;
+  }
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+
+export function validateTrialInferenceCredentials(
+  raw: unknown,
+  nowMs: number = Date.now(),
+): ValidatedTrialInferenceCredentials | null {
+  if (raw === null || raw === undefined) return null;
+  if (!isRecord(raw)) {
+    throw new Error("Trial inference plugin returned an invalid credentials payload");
+  }
+  const rawBaseUrl = typeof raw.baseUrl === "string" ? raw.baseUrl : "";
+  const baseUrl = validateTrialInferenceBaseUrl(rawBaseUrl);
+
+  const apiKey = typeof raw.apiKey === "string" ? raw.apiKey.trim() : "";
+  if (!apiKey) {
+    throw new Error("Trial inference plugin returned an empty credential");
+  }
+
+  const model = typeof raw.model === "string" ? raw.model.trim() : "";
+  if (!model) {
+    throw new Error("Trial inference plugin returned an empty model");
+  }
+
+  let expiresAt: string | null = null;
+  if (raw.expiresAt !== undefined && raw.expiresAt !== null) {
+    if (typeof raw.expiresAt !== "string" || !raw.expiresAt.trim()) {
+      throw new Error("Trial inference plugin returned an invalid expiresAt");
+    }
+    const parsedMs = Date.parse(raw.expiresAt);
+    if (!Number.isFinite(parsedMs) || parsedMs <= nowMs) {
+      throw new Error("Trial inference plugin returned an expired credential");
+    }
+    expiresAt = raw.expiresAt.trim();
+  }
+
+  const headers = validateTrialInferenceHeaders(raw.headers);
+
+  return {
+    baseUrl,
+    apiKey,
+    model,
+    expiresAt,
+    ...(headers ? { headers } : {}),
+  };
+}
+
+function readOptionalNullableString(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  return typeof value === "string" ? value : undefined;
+}
+
+function readOptionalNullableFiniteNumber(value: unknown): number | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+export function validateTrialInferenceStatusResult(
+  raw: unknown,
+): TrialInferenceStatusResult | null {
+  if (raw === null || raw === undefined) return null;
+  if (!isRecord(raw) || typeof raw.enabled !== "boolean" || typeof raw.exhausted !== "boolean") {
+    throw new Error("Trial inference plugin returned an invalid status payload");
+  }
+  const exhaustReason = readOptionalNullableString(raw.exhaustReason);
+  const model = readOptionalNullableString(raw.model);
+  const fastResponseModel = readOptionalNullableString(raw.fastResponseModel);
+  const remainingBudgetUsd = readOptionalNullableFiniteNumber(raw.remainingBudgetUsd);
+  const limitUsd = readOptionalNullableFiniteNumber(raw.limitUsd);
+  const usageUsd = readOptionalNullableFiniteNumber(raw.usageUsd);
+  const resetAt = readOptionalNullableString(raw.resetAt);
+  const requiresModelForWork =
+    typeof raw.requiresModelForWork === "boolean" ? raw.requiresModelForWork : undefined;
+  const providerLabel = readOptionalNullableString(raw.providerLabel);
+
+  return {
+    enabled: raw.enabled,
+    exhausted: raw.exhausted,
+    ...(exhaustReason !== undefined ? { exhaustReason } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(fastResponseModel !== undefined ? { fastResponseModel } : {}),
+    ...(remainingBudgetUsd !== undefined ? { remainingBudgetUsd } : {}),
+    ...(limitUsd !== undefined ? { limitUsd } : {}),
+    ...(usageUsd !== undefined ? { usageUsd } : {}),
+    ...(resetAt !== undefined ? { resetAt } : {}),
+    ...(requiresModelForWork !== undefined ? { requiresModelForWork } : {}),
+    ...(providerLabel !== undefined ? { providerLabel } : {}),
+  };
+}
+
+async function loadReadyTrialInferencePluginRows(db: Db): Promise<ReadyTrialInferencePluginRow[]> {
+  return db
+    .select({
+      id: plugins.id,
+      pluginKey: plugins.pluginKey,
+      manifestJson: plugins.manifestJson,
+    })
+    .from(plugins)
+    .where(eq(plugins.status, "ready"))
+    .orderBy(asc(plugins.pluginKey), asc(plugins.id));
+}
+
+async function loadDisabledTrialInferencePluginsForCompany(
+  db: Db,
+  candidateIds: readonly string[],
+  companyId: string,
+): Promise<Set<string>> {
+  const disabled = new Set<string>();
+  if (candidateIds.length === 0) return disabled;
+
+  const rows = await db
+    .select({
+      pluginId: pluginCompanySettings.pluginId,
+      enabled: pluginCompanySettings.enabled,
+    })
+    .from(pluginCompanySettings)
+    .where(
+      and(
+        uuidSetFilter(pluginCompanySettings.pluginId, candidateIds),
+        eq(pluginCompanySettings.companyId, companyId),
+        eq(pluginCompanySettings.enabled, false),
+      ),
+    );
+
+  for (const row of rows) {
+    if (row.enabled !== false) continue;
+    const pluginId = typeof row.pluginId === "string" && row.pluginId.length > 0
+      ? row.pluginId
+      : candidateIds.length === 1
+        ? candidateIds[0]!
+        : "";
+    if (pluginId) disabled.add(pluginId);
+  }
+  return disabled;
+}
+
+/**
+ * Resolve an operator-trusted `ai.trial.provide` plugin.
+ *
+ * Security invariant (fail-closed):
+ * - Zero DB reads when no `PluginWorkerManager` is registered.
+ * - Plugin must have `plugins.status = 'ready'`, declare `"ai.trial.provide"`,
+ *   and have a running worker supporting the requested RPC method.
+ * - Selection is strictly limited to operator-managed auto-installed plugins
+ *   declared in `PAPERCLIP_MANAGED_CONFIG.plugins.autoInstall`. Third-party
+ *   plugins are always rejected.
+ * - For company-scoped calls, `pluginCompanySettings.enabled === false` or an
+ *   `enabledCompanies` allowlist mismatch excludes the plugin (fail-closed).
+ */
+export async function resolveAuthorizedTrialInferencePlugin(
+  db: Db,
+  options: ResolveTrialInferencePluginOptions = {},
+): Promise<AuthorizedTrialInferencePlugin | null> {
+  const workerManager = options.workerManager !== undefined
+    ? options.workerManager
+    : getRegisteredPluginWorkerManager(db);
+  if (!workerManager) return null;
+  if (typeof (db as { select?: unknown })?.select !== "function") return null;
+
+  const env = options.env ?? process.env;
+  const readyPlugins = await loadReadyTrialInferencePluginRows(db);
+  const candidates = readyPlugins.filter((plugin) => {
+    if (options.pluginKey && plugin.pluginKey !== options.pluginKey) return false;
+    const manifest = plugin.manifestJson;
+    if (!manifest?.capabilities?.includes(TRIAL_INFERENCE_CAPABILITY)) return false;
+    if (!workerManager.isRunning(plugin.id)) return false;
+    if (!trialInferenceWorkerSupportsMethod(workerManager, plugin.id, options.method)) return false;
+    if (!isOperatorTrustedTrialInferencePlugin(plugin.pluginKey, env)) return false;
+    return true;
+  });
+  if (candidates.length === 0) return null;
+
+  const companyId = options.companyId?.trim() || null;
+  if (!companyId) {
+    const selected = candidates[0]!;
+    return {
+      pluginId: selected.id,
+      pluginKey: selected.pluginKey,
+      manifest: selected.manifestJson!,
+      workerManager,
+      processToken: workerManager.getWorker?.(selected.id)?.processToken ?? null,
+      managed: true,
+    };
+  }
+
+  const scopeEligible = candidates.filter((plugin) =>
+    isTrialInferenceManagedScopeAllowedForCompany(plugin.pluginKey, companyId, env),
+  );
+  if (scopeEligible.length === 0) return null;
+
+  const disabledForCompany = await loadDisabledTrialInferencePluginsForCompany(
+    db,
+    scopeEligible.map((plugin) => plugin.id),
+    companyId,
+  );
+
+  for (const plugin of scopeEligible) {
+    if (disabledForCompany.has(plugin.id)) continue;
+    return {
+      pluginId: plugin.id,
+      pluginKey: plugin.pluginKey,
+      manifest: plugin.manifestJson!,
+      workerManager,
+      processToken: workerManager.getWorker?.(plugin.id)?.processToken ?? null,
+      managed: true,
+    };
+  }
+  return null;
+}
+
+async function callTrialInferenceWithTimeout<M extends HostToWorkerMethodName & TrialInferenceMethodName>(
+  plugin: AuthorizedTrialInferencePlugin,
+  method: M,
+  params: HostToWorkerMethods[M][0],
+  timeoutMs: number,
+): Promise<HostToWorkerMethods[M][1]> {
+  const boundedTimeoutMs = clampTrialInferenceTimeoutMs(timeoutMs);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      plugin.workerManager.call(plugin.pluginId, method, params, boundedTimeoutMs),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            new JsonRpcCallError({
+              code: PLUGIN_RPC_ERROR_CODES.TIMEOUT,
+              message: `Trial inference RPC "${method}" timed out after ${boundedTimeoutMs}ms`,
+            }),
+          );
+        }, boundedTimeoutMs);
+      }),
+    ]);
+  } catch (error) {
+    const code =
+      error instanceof JsonRpcCallError
+        ? error.code
+        : typeof (error as { code?: unknown })?.code === "number"
+          ? (error as { code: number }).code
+          : undefined;
+    // Never log raw error messages or payloads for credential resolution RPCs.
+    logger.warn(
+      {
+        pluginId: plugin.pluginId,
+        pluginKey: plugin.pluginKey,
+        method,
+        ...(code !== undefined ? { code } : {}),
+        ...(method !== "resolveTrialInferenceCredentials" && error instanceof Error
+          ? { errorMessage: error.message }
+          : {}),
+      },
+      "Trial inference plugin RPC failed",
+    );
+    if (method === "resolveTrialInferenceCredentials") {
+      throw new JsonRpcCallError({
+        code: code ?? PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+        message:
+          code === PLUGIN_RPC_ERROR_CODES.TIMEOUT
+            ? `Trial inference RPC "${method}" timed out after ${boundedTimeoutMs}ms`
+            : `Trial inference RPC "${method}" failed`,
+      });
+    }
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function createTrialInferencePluginClient(
+  plugin: AuthorizedTrialInferencePlugin,
+  options: { timeoutMs?: number; now?: () => number } = {},
+): TrialInferencePluginClient {
+  const timeoutMs = clampTrialInferenceTimeoutMs(options.timeoutMs);
+  const now = options.now ?? Date.now;
+
+  return {
+    pluginId: plugin.pluginId,
+    pluginKey: plugin.pluginKey,
+    processToken: plugin.processToken,
+
+    async getStatus(params: TrialInferenceGetStatusParams): Promise<TrialInferenceStatusResult | null> {
+      const raw = await callTrialInferenceWithTimeout(
+        plugin,
+        "getTrialInferenceStatus",
+        params,
+        timeoutMs,
+      );
+      return validateTrialInferenceStatusResult(raw);
+    },
+
+    async resolveCredentials(
+      params: TrialInferenceResolveCredentialsParams,
+    ): Promise<ValidatedTrialInferenceCredentials | null> {
+      const raw: TrialInferenceCredentialsResult | null = await callTrialInferenceWithTimeout(
+        plugin,
+        "resolveTrialInferenceCredentials",
+        params,
+        timeoutMs,
+      );
+      return validateTrialInferenceCredentials(raw, now());
+    },
+
+    async markExhausted(params: TrialInferenceMarkExhaustedParams): Promise<TrialInferenceAckResult> {
+      const raw = await callTrialInferenceWithTimeout(
+        plugin,
+        "markTrialInferenceExhausted",
+        params,
+        timeoutMs,
+      );
+      return { acknowledged: Boolean(isRecord(raw) && raw.acknowledged === true) };
+    },
+
+    async onAgentsMigrated(
+      params: TrialInferenceOnAgentsMigratedParams,
+    ): Promise<TrialInferenceAckResult> {
+      const raw = await callTrialInferenceWithTimeout(
+        plugin,
+        "notifyTrialAgentsMigrated",
+        params,
+        timeoutMs,
+      );
+      return { acknowledged: Boolean(isRecord(raw) && raw.acknowledged === true) };
+    },
+  };
+}
+
+export async function resolveTrialInferencePluginClient(
+  db: Db,
+  options: ResolveTrialInferencePluginOptions = {},
+): Promise<TrialInferencePluginClient | null> {
+  const plugin = await resolveAuthorizedTrialInferencePlugin(db, options);
+  if (!plugin) return null;
+  return createTrialInferencePluginClient(plugin, {
+    timeoutMs: options.timeoutMs,
+    now: options.now,
+  });
+}

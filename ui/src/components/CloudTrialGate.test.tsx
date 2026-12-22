@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
 
-import type { ReactElement } from "react";
+import { act, Component, type ReactElement, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { PluginTrialGateOverlayProps } from "@paperclipai/plugin-sdk/ui";
 import { CloudTrialBlockedBanner } from "./CloudTrialBlockedBanner";
 import { CloudTrialExhaustedModal } from "./CloudTrialExhaustedModal";
+import { CloudTrialGate } from "./CloudTrialGate";
 import {
   getCloudTrialGateReason,
   isCloudTrialLlmBlocked,
@@ -31,6 +33,96 @@ vi.mock("@/api/cloud-inference", () => ({
   cloudInferenceApi: {
     trackTelemetry: vi.fn().mockResolvedValue(undefined),
     migrate: vi.fn(),
+  },
+}));
+
+const gateMocks = vi.hoisted(() => ({
+  selectedCompanyId: "company-1" as string | null,
+  selectedCompany: { id: "company-1", issuePrefix: "ACM" } as { id: string; issuePrefix: string } | null,
+  cloudTrialStatus: {
+    status: null as CloudTrialInferenceStatusCompat | null,
+    gateReason: null as "exhausted" | "work_requires_model" | null,
+    heldIssueIds: [] as string[],
+    llmBlocked: false,
+  },
+  usePluginSlots: vi.fn(),
+  throwingSlotIds: new Set<string>(),
+  capturedOverlayProps: [] as Array<{
+    slotId: string;
+    context: { companyId: string | null; companyPrefix: string | null };
+    overlayProps?: PluginTrialGateOverlayProps;
+  }>,
+}));
+
+class TestOverlayErrorBoundary extends Component<
+  { fallback?: ReactNode; children: ReactNode },
+  { hasError: boolean }
+> {
+  override state = { hasError: false };
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+  override componentDidCatch() {}
+  override render() {
+    if (this.state.hasError) return <>{this.props.fallback ?? null}</>;
+    return this.props.children;
+  }
+}
+
+function ThrowingOrValidOverlay({
+  slot,
+  overlayProps,
+}: {
+  slot: { id: string; displayName: string };
+  overlayProps?: PluginTrialGateOverlayProps;
+}) {
+  if (gateMocks.throwingSlotIds.has(slot.id)) {
+    throw new Error("Simulated plugin gate overlay crash");
+  }
+  return (
+    <div
+      data-testid={`plugin-trial-gate-overlay-${slot.id}`}
+      data-open={String(Boolean(overlayProps?.open))}
+    >
+      {slot.displayName}
+    </div>
+  );
+}
+
+vi.mock("@/context/CompanyContext", () => ({
+  useCompany: () => ({
+    selectedCompanyId: gateMocks.selectedCompanyId,
+    selectedCompany: gateMocks.selectedCompany,
+  }),
+}));
+
+vi.mock("@/hooks/useCloudTrialStatus", () => ({
+  useCloudTrialStatus: () => gateMocks.cloudTrialStatus,
+}));
+
+vi.mock("@/plugins/slots", () => ({
+  usePluginSlots: (...args: unknown[]) => gateMocks.usePluginSlots(...args),
+  PluginSlotMount: ({
+    slot,
+    context,
+    componentProps,
+    fallback,
+  }: {
+    slot: { id: string; displayName: string };
+    context: { companyId: string | null; companyPrefix: string | null };
+    componentProps?: { trialGateOverlay?: PluginTrialGateOverlayProps };
+    fallback?: ReactNode;
+  }) => {
+    gateMocks.capturedOverlayProps.push({
+      slotId: slot.id,
+      context,
+      overlayProps: componentProps?.trialGateOverlay,
+    });
+    return (
+      <TestOverlayErrorBoundary fallback={fallback}>
+        <ThrowingOrValidOverlay slot={slot} overlayProps={componentProps?.trialGateOverlay} />
+      </TestOverlayErrorBoundary>
+    );
   },
 }));
 
@@ -257,5 +349,159 @@ describe("CloudTrialExhaustedModal", () => {
     );
     expect(document.body.textContent).not.toContain("automatically started");
     expect(document.body.textContent).toContain("could not be started automatically");
+  });
+});
+
+const OVERLAY_PLUGIN_SLOT = {
+  id: "trial-gate-overlay",
+  type: "trialGateOverlay" as const,
+  displayName: "Managed Trial Gate Overlay",
+  exportName: "TrialGateOverlay",
+  pluginId: "plugin-managed-trial",
+  pluginKey: "example.managed-trial-provider",
+  pluginDisplayName: "Managed Trial Provider",
+  pluginVersion: "0.2.0",
+};
+
+describe("CloudTrialGate trialGateOverlay plugin slot", () => {
+  beforeEach(() => {
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    gateMocks.selectedCompanyId = "company-1";
+    gateMocks.selectedCompany = { id: "company-1", issuePrefix: "ACM" };
+    gateMocks.cloudTrialStatus = {
+      status: baseStatus,
+      gateReason: "work_requires_model",
+      heldIssueIds: ["issue-1"],
+      llmBlocked: true,
+    };
+    gateMocks.usePluginSlots.mockReset();
+    gateMocks.throwingSlotIds.clear();
+    gateMocks.capturedOverlayProps.length = 0;
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function mountGate() {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    activeContainer = document.createElement("div");
+    document.body.appendChild(activeContainer);
+    activeRoot = createRoot(activeContainer);
+    await act(async () => {
+      activeRoot!.render(
+        <QueryClientProvider client={client}>
+          <CloudTrialGate />
+        </QueryClientProvider>,
+      );
+    });
+    return activeContainer;
+  }
+
+  it("mounts the registered trialGateOverlay plugin slot and suppresses legacy CloudTrialExhaustedModal", async () => {
+    gateMocks.usePluginSlots.mockReturnValue({
+      slots: [OVERLAY_PLUGIN_SLOT],
+      isLoading: false,
+      hasDiscoveryFailure: false,
+      errorMessage: null,
+    });
+
+    await mountGate();
+
+    expect(gateMocks.usePluginSlots).toHaveBeenCalledWith({
+      slotTypes: ["trialGateOverlay"],
+      companyId: "company-1",
+      enabled: true,
+    });
+    const overlay = document.body.querySelector('[data-testid="plugin-trial-gate-overlay-trial-gate-overlay"]');
+    expect(overlay).not.toBeNull();
+    expect(overlay?.getAttribute("data-open")).toBe("true");
+    expect(document.body.textContent).not.toContain("Connect a model to run tasks");
+
+    const latest = gateMocks.capturedOverlayProps.at(-1)!;
+    expect(latest).toMatchObject({
+      slotId: "trial-gate-overlay",
+      context: { companyId: "company-1", companyPrefix: "ACM" },
+      overlayProps: {
+        companyId: "company-1",
+        open: true,
+        reason: "work_requires_model",
+        canMigrate: true,
+      },
+    });
+
+    // Closing via plugin callback unmounts the overlay cleanly.
+    await act(async () => {
+      latest.overlayProps!.onClose();
+    });
+    expect(document.body.querySelector('[data-testid="plugin-trial-gate-overlay-trial-gate-overlay"]')).toBeNull();
+  });
+
+  it("defers the legacy CloudTrialExhaustedModal while trialGateOverlay discovery is loading", async () => {
+    gateMocks.usePluginSlots.mockReturnValue({
+      slots: [],
+      isLoading: true,
+      hasDiscoveryFailure: false,
+      errorMessage: null,
+    });
+
+    await mountGate();
+
+    expect(document.body.querySelector('[data-testid="plugin-trial-gate-overlay-trial-gate-overlay"]')).toBeNull();
+    expect(document.body.textContent).not.toContain("Connect a model to run tasks");
+  });
+
+  it("falls back to legacy CloudTrialExhaustedModal when the plugin overlay throws inside ErrorBoundary", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    gateMocks.throwingSlotIds.add(OVERLAY_PLUGIN_SLOT.id);
+    gateMocks.usePluginSlots.mockReturnValue({
+      slots: [OVERLAY_PLUGIN_SLOT],
+      isLoading: false,
+      hasDiscoveryFailure: false,
+      errorMessage: null,
+    });
+
+    await mountGate();
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Connect a model to run tasks");
+    });
+    expect(document.body.querySelector('[data-testid="plugin-trial-gate-overlay-trial-gate-overlay"]')).toBeNull();
+  });
+
+  it("renders legacy CloudTrialExhaustedModal when no plugin registers trialGateOverlay or discovery fails", async () => {
+    gateMocks.usePluginSlots.mockReturnValue({
+      slots: [],
+      isLoading: false,
+      hasDiscoveryFailure: false,
+      errorMessage: null,
+    });
+
+    await mountGate();
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Connect a model to run tasks");
+    });
+
+    if (activeRoot) {
+      await act(async () => activeRoot?.unmount());
+      activeRoot = null;
+    }
+    activeContainer?.remove();
+    activeContainer = null;
+    document.body.innerHTML = "";
+
+    gateMocks.usePluginSlots.mockReturnValue({
+      slots: [],
+      isLoading: false,
+      hasDiscoveryFailure: true,
+      errorMessage: "discovery failed",
+    });
+
+    await mountGate();
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Connect a model to run tasks");
+    });
   });
 });

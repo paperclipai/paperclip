@@ -1,0 +1,737 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import express from "express";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { agents, pluginCompanySettings, plugins, type Db } from "@paperclipai/db";
+import { PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
+import { CLOUD_TRIAL_EXHAUSTED_ERROR_CODE } from "@paperclipai/shared";
+import { cloudInferenceInternalProxyRoutes } from "../routes/cloud-inference.js";
+import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "./bundled-plugins.js";
+import { createCloudTrialInferenceController } from "./cloud-trial-inference.js";
+import { distributionBundleDigest } from "./distribution-plugin-catalog.js";
+import { MANAGED_CONFIG_ENV_KEY } from "./managed-config.js";
+import {
+  isSensitivePluginRpcMethod,
+  sanitizeSensitiveRpcError,
+  type PluginWorkerManager,
+} from "./plugin-worker-manager.js";
+import {
+  clampTrialInferenceTimeoutMs,
+  createTrialInferencePluginClient,
+  isOperatorTrustedTrialInferencePlugin,
+  resolveAuthorizedTrialInferencePlugin,
+  resolveTrialInferencePluginClient,
+  TRIAL_INFERENCE_DEFAULT_TIMEOUT_MS,
+  TRIAL_INFERENCE_MAX_TIMEOUT_MS,
+  TRIAL_INFERENCE_MIN_TIMEOUT_MS,
+  validateTrialInferenceBaseUrl,
+  validateTrialInferenceCredentials,
+  validateTrialInferenceStatusResult,
+} from "./trial-inference-plugin.js";
+
+const MANAGED_CATALOG_KEY = "managed-trial-provider";
+const MANAGED_PLUGIN_KEY = "example.managed-trial-provider";
+const THIRD_PARTY_PLUGIN_KEY = "thirdparty.trial-imposter";
+
+type FakePluginRow = {
+  id: string;
+  pluginKey: string;
+  status: string;
+  manifestJson: { capabilities?: string[] } | null;
+};
+
+type FakeCompanySettingRow = {
+  pluginId: string;
+  companyId: string;
+  enabled: boolean;
+};
+
+function createFakeDb(options: {
+  pluginRows?: FakePluginRow[];
+  companySettingRows?: FakeCompanySettingRow[];
+  onSelect?: () => void;
+}) {
+  const pluginRows = options.pluginRows ?? [];
+  const companySettingRows = options.companySettingRows ?? [];
+
+  return {
+    select: vi.fn(() => ({
+      from: (table: unknown) => {
+        options.onSelect?.();
+        if (table === plugins) {
+          const ready = pluginRows
+            .filter((row) => row.status === "ready")
+            .sort((a, b) => a.pluginKey.localeCompare(b.pluginKey) || a.id.localeCompare(b.id));
+          return {
+            where: () => ({
+              orderBy: async () => ready,
+            }),
+          };
+        }
+        if (table === pluginCompanySettings) {
+          return {
+            where: async () =>
+              companySettingRows.filter((row) => row.enabled === false),
+          };
+        }
+        if (table === agents) {
+          return {
+            where: async () => [],
+          };
+        }
+        return {
+          where: () => ({
+            orderBy: async () => [],
+            limit: async () => [],
+          }),
+        };
+      },
+    })),
+  } as unknown as Db;
+}
+
+function createFakeWorkerManager(options: {
+  runningIds?: readonly string[];
+  supportedMethodsByPlugin?: Record<string, readonly string[]>;
+  onCall?: (pluginId: string, method: string, params: unknown, timeoutMs?: number) => Promise<unknown>;
+}) {
+  const running = new Set(options.runningIds ?? []);
+  const tokenByPlugin = new Map<string, symbol>();
+  for (const id of running) {
+    tokenByPlugin.set(id, Symbol(id));
+  }
+  const call = vi.fn(
+    async (pluginId: string, method: string, params: unknown, timeoutMs?: number) => {
+      if (options.onCall) return options.onCall(pluginId, method, params, timeoutMs);
+      return null;
+    },
+  );
+  return {
+    isRunning: vi.fn((pluginId: string) => running.has(pluginId)),
+    getWorker: vi.fn((pluginId: string) => {
+      if (!running.has(pluginId)) return undefined;
+      return {
+        processToken: tokenByPlugin.get(pluginId) ?? null,
+        supportedMethods: options.supportedMethodsByPlugin?.[pluginId],
+      };
+    }),
+    call,
+  } as unknown as PluginWorkerManager & { call: ReturnType<typeof vi.fn> };
+}
+
+async function listenExpress(
+  app: express.Express,
+): Promise<{ baseUrl: string; close: () => Promise<void> }> {
+  const server: Server = createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  if (!addr || typeof addr !== "object") throw new Error("Failed to bind test server");
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    close: () =>
+      new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+  };
+}
+
+describe("trial-inference-plugin", () => {
+  const closers: Array<() => Promise<void>> = [];
+  let root: string;
+
+  async function writeManagedDistributionPlugin(key: string, pluginKey: string) {
+    const directory = path.join(root, "distribution", key);
+    await mkdir(path.join(directory, "dist"), { recursive: true });
+    await writeFile(
+      path.join(directory, "package.json"),
+      JSON.stringify({
+        version: "0.2.0",
+        paperclipPlugin: { manifest: "./dist/manifest.js", worker: "./dist/worker.js" },
+      }),
+    );
+    await writeFile(path.join(directory, "dist/manifest.js"), "export default {};");
+    await writeFile(path.join(directory, "dist/worker.js"), "export {};");
+    await writeFile(
+      path.join(root, "distribution/catalog.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          {
+            key,
+            pluginKey,
+            version: "0.2.0",
+            directory: key,
+            digest: distributionBundleDigest(directory),
+          },
+        ],
+      }),
+    );
+  }
+
+  function managedEnv(options: { enabledCompanies?: string[] } = {}): NodeJS.ProcessEnv {
+    return {
+      [BUNDLED_CATALOG_ROOT_ENV_VAR]: root,
+      [MANAGED_CONFIG_ENV_KEY]: JSON.stringify({
+        v: 1,
+        mode: "cloud",
+        catalogVersion: "1",
+        features: {},
+        plugins: {
+          autoInstall: [MANAGED_CATALOG_KEY],
+          ...(options.enabledCompanies
+            ? { enabledCompanies: { [MANAGED_CATALOG_KEY]: options.enabledCompanies } }
+            : {}),
+        },
+      }),
+    };
+  }
+
+  beforeEach(async () => {
+    root = await mkdtemp(path.join(tmpdir(), "trial-inference-trust-"));
+    await writeManagedDistributionPlugin(MANAGED_CATALOG_KEY, MANAGED_PLUGIN_KEY);
+  });
+
+  afterEach(async () => {
+    while (closers.length > 0) {
+      await closers.pop()!();
+    }
+    vi.restoreAllMocks();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  describe("operator-managed authorization & per-company fail-closed checks", () => {
+    it("performs zero DB reads when no PluginWorkerManager is registered", async () => {
+      const onSelect = vi.fn();
+      const db = createFakeDb({ onSelect });
+
+      const resolved = await resolveAuthorizedTrialInferencePlugin(db, {
+        companyId: "company-1",
+        workerManager: null,
+        env: managedEnv(),
+      });
+
+      expect(resolved).toBeNull();
+      expect(onSelect).not.toHaveBeenCalled();
+    });
+
+    it("selects an authorized operator-managed plugin declaring ai.trial.provide", async () => {
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-managed",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+      });
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+        supportedMethodsByPlugin: {
+          "plugin-managed": [
+            "getTrialInferenceStatus",
+            "resolveTrialInferenceCredentials",
+            "markTrialInferenceExhausted",
+            "notifyTrialAgentsMigrated",
+          ],
+        },
+      });
+
+      const resolved = await resolveAuthorizedTrialInferencePlugin(db, {
+        companyId: "company-1",
+        method: "resolveTrialInferenceCredentials",
+        workerManager,
+        env: managedEnv(),
+      });
+
+      expect(resolved).not.toBeNull();
+      expect(resolved?.pluginId).toBe("plugin-managed");
+      expect(resolved?.pluginKey).toBe(MANAGED_PLUGIN_KEY);
+      expect(resolved?.managed).toBe(true);
+    });
+
+    it("rejects unauthorized third-party plugins declaring ai.trial.provide (fail-closed)", async () => {
+      expect(isOperatorTrustedTrialInferencePlugin(THIRD_PARTY_PLUGIN_KEY, managedEnv())).toBe(false);
+      expect(isOperatorTrustedTrialInferencePlugin(MANAGED_PLUGIN_KEY, {})).toBe(false);
+
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-third-party",
+            pluginKey: THIRD_PARTY_PLUGIN_KEY,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+      });
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-third-party"],
+      });
+
+      const resolved = await resolveAuthorizedTrialInferencePlugin(db, {
+        companyId: "company-1",
+        workerManager,
+        env: managedEnv(),
+      });
+
+      expect(resolved).toBeNull();
+    });
+
+    it("fails closed when pluginCompanySettings.enabled === false for the company", async () => {
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-managed",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+        companySettingRows: [
+          {
+            pluginId: "plugin-managed",
+            companyId: "company-disabled",
+            enabled: false,
+          },
+        ],
+      });
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+      });
+
+      const resolved = await resolveAuthorizedTrialInferencePlugin(db, {
+        companyId: "company-disabled",
+        workerManager,
+        env: managedEnv(),
+      });
+
+      expect(resolved).toBeNull();
+      expect(workerManager.call).not.toHaveBeenCalled();
+    });
+
+    it("fails closed when companyId is outside managed enabledCompanies allowlist", async () => {
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-managed",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+      });
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+      });
+      const allowedCompanyId = "11111111-1111-4111-8111-111111111111";
+      const otherCompanyId = "22222222-2222-4222-8222-222222222222";
+      const env = managedEnv({ enabledCompanies: [allowedCompanyId] });
+
+      expect(
+        await resolveAuthorizedTrialInferencePlugin(db, {
+          companyId: otherCompanyId,
+          workerManager,
+          env,
+        }),
+      ).toBeNull();
+
+      expect(
+        await resolveAuthorizedTrialInferencePlugin(db, {
+          companyId: allowedCompanyId,
+          workerManager,
+          env,
+        }),
+      ).not.toBeNull();
+    });
+
+    it("skips a plugin whose worker does not advertise the requested RPC method", async () => {
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-managed",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+      });
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+        supportedMethodsByPlugin: {
+          "plugin-managed": ["getTrialInferenceStatus"],
+        },
+      });
+
+      expect(
+        await resolveAuthorizedTrialInferencePlugin(db, {
+          companyId: "company-1",
+          method: "resolveTrialInferenceCredentials",
+          workerManager,
+          env: managedEnv(),
+        }),
+      ).toBeNull();
+
+      expect(
+        await resolveAuthorizedTrialInferencePlugin(db, {
+          companyId: "company-1",
+          method: "getTrialInferenceStatus",
+          workerManager,
+          env: managedEnv(),
+        }),
+      ).not.toBeNull();
+    });
+  });
+
+  describe("URL, credential, and status validation", () => {
+    it("accepts HTTPS and loopback HTTP URLs and rejects insecure or malformed URLs", () => {
+      expect(validateTrialInferenceBaseUrl("https://openrouter.ai/api/v1/")).toBe(
+        "https://openrouter.ai/api/v1",
+      );
+      expect(validateTrialInferenceBaseUrl("http://127.0.0.1:4321/api/v1/")).toBe(
+        "http://127.0.0.1:4321/api/v1",
+      );
+      expect(validateTrialInferenceBaseUrl("http://localhost:8080/v1")).toBe(
+        "http://localhost:8080/v1",
+      );
+      expect(validateTrialInferenceBaseUrl("http://[::1]:8080/v1")).toBe(
+        "http://[::1]:8080/v1",
+      );
+
+      expect(() => validateTrialInferenceBaseUrl("http://openrouter.ai/api/v1")).toThrow(/HTTPS/i);
+      expect(() => validateTrialInferenceBaseUrl("http://169.254.169.254/latest")).toThrow(/HTTPS/i);
+      expect(() => validateTrialInferenceBaseUrl("file:///etc/passwd")).toThrow(/HTTPS/i);
+      expect(() => validateTrialInferenceBaseUrl("https://user:pass@openrouter.ai/api/v1")).toThrow(
+        /credentials/i,
+      );
+      expect(() => validateTrialInferenceBaseUrl("https://openrouter.ai/api/v1?foo=bar")).toThrow(
+        /query/i,
+      );
+      expect(() => validateTrialInferenceBaseUrl("not-a-url")).toThrow(/invalid baseUrl/i);
+    });
+
+    it("validates credentials, rejects expired tokens and forbidden headers, and never leaks apiKey", () => {
+      const valid = validateTrialInferenceCredentials(
+        {
+          baseUrl: "https://openrouter.ai/api/v1/",
+          apiKey: "sk-or-v1-secret-value",
+          model: "openrouter/openai/gpt-6-luna",
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          headers: { "x-custom-routing": "starter" },
+        },
+        1_700_000_000_000,
+      );
+      expect(valid).toEqual({
+        baseUrl: "https://openrouter.ai/api/v1",
+        apiKey: "sk-or-v1-secret-value",
+        model: "openrouter/openai/gpt-6-luna",
+        expiresAt: "2099-01-01T00:00:00.000Z",
+        headers: { "x-custom-routing": "starter" },
+      });
+
+      expect(() =>
+        validateTrialInferenceCredentials(
+          {
+            baseUrl: "https://openrouter.ai/api/v1",
+            apiKey: "sk-or-v1-secret-value",
+            model: "openrouter/openai/gpt-6-luna",
+            expiresAt: "2020-01-01T00:00:00.000Z",
+          },
+          1_700_000_000_000,
+        ),
+      ).toThrow(/expired/i);
+
+      expect(() =>
+        validateTrialInferenceCredentials({
+          baseUrl: "https://openrouter.ai/api/v1",
+          apiKey: "sk-or-v1-secret-value",
+          model: "openrouter/openai/gpt-6-luna",
+          headers: { Authorization: "Bearer spoofed" },
+        }),
+      ).toThrow(/disallowed header/i);
+
+      expect(validateTrialInferenceCredentials(null)).toBeNull();
+    });
+
+    it("validates status payloads cleanly", () => {
+      expect(validateTrialInferenceStatusResult(null)).toBeNull();
+      expect(
+        validateTrialInferenceStatusResult({
+          enabled: true,
+          exhausted: false,
+          model: "openrouter/openai/gpt-6-luna",
+          remainingBudgetUsd: 0.75,
+          limitUsd: 1,
+          usageUsd: 0.25,
+        }),
+      ).toEqual({
+        enabled: true,
+        exhausted: false,
+        model: "openrouter/openai/gpt-6-luna",
+        remainingBudgetUsd: 0.75,
+        limitUsd: 1,
+        usageUsd: 0.25,
+      });
+      expect(() => validateTrialInferenceStatusResult({ enabled: "yes" })).toThrow(/invalid status/i);
+    });
+  });
+
+  describe("bounded RPC timeout and sensitive error redaction", () => {
+    it("clamps timeout bounds and rejects with TIMEOUT when the worker hangs", async () => {
+      expect(clampTrialInferenceTimeoutMs(undefined)).toBe(TRIAL_INFERENCE_DEFAULT_TIMEOUT_MS);
+      expect(clampTrialInferenceTimeoutMs(10)).toBe(TRIAL_INFERENCE_MIN_TIMEOUT_MS);
+      expect(clampTrialInferenceTimeoutMs(999_999)).toBe(TRIAL_INFERENCE_MAX_TIMEOUT_MS);
+
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+        onCall: () => new Promise(() => {}),
+      });
+      const client = createTrialInferencePluginClient(
+        {
+          pluginId: "plugin-managed",
+          pluginKey: MANAGED_PLUGIN_KEY,
+          manifest: { capabilities: ["ai.trial.provide"] } as never,
+          workerManager,
+          processToken: null,
+          managed: true,
+        },
+        { timeoutMs: 500 },
+      );
+
+      await expect(client.getStatus({ companyId: "company-1" })).rejects.toMatchObject({
+        code: PLUGIN_RPC_ERROR_CODES.TIMEOUT,
+      });
+    });
+
+    it("marks resolveTrialInferenceCredentials sensitive and strips apiKey from errors", async () => {
+      expect(isSensitivePluginRpcMethod("resolveTrialInferenceCredentials")).toBe(true);
+      const sanitized = sanitizeSensitiveRpcError("resolveTrialInferenceCredentials", {
+        code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+        message: "upstream failed apiKey=sk-or-v1-never-leak",
+        data: { apiKey: "sk-or-v1-never-leak" },
+      });
+      expect(sanitized.message).toBe('Trial inference RPC "resolveTrialInferenceCredentials" failed');
+      expect(sanitized.message).not.toContain("sk-or-v1-never-leak");
+      expect(sanitized.data).toBeUndefined();
+
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+        onCall: async () => {
+          throw new Error("raw worker error leaking sk-or-v1-never-leak");
+        },
+      });
+      const client = createTrialInferencePluginClient({
+        pluginId: "plugin-managed",
+        pluginKey: MANAGED_PLUGIN_KEY,
+        manifest: { capabilities: ["ai.trial.provide"] } as never,
+        workerManager,
+        processToken: null,
+        managed: true,
+      });
+
+      let caught: unknown;
+      try {
+        await client.resolveCredentials({ companyId: "company-1", purpose: "runtime" });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).not.toContain("sk-or-v1-never-leak");
+    });
+  });
+
+  describe("CloudTrialInferenceController delegation and legacy fallback", () => {
+    it("delegates status, credentials, proxy forwarding, and 402 exhaustion to an active authorized ai.trial.provide plugin", async () => {
+      const seenAuthHeaders: string[] = [];
+      const seenCustomHeaders: Array<string | undefined> = [];
+      let return402 = false;
+
+      const mockUpstream = express();
+      mockUpstream.use(express.json());
+      mockUpstream.post("/api/v1/chat/completions", (req, res) => {
+        seenAuthHeaders.push(String(req.headers.authorization ?? ""));
+        seenCustomHeaders.push(
+          typeof req.headers["x-trial-plugin"] === "string" ? req.headers["x-trial-plugin"] : undefined,
+        );
+        if (return402) {
+          res.status(402).json({ error: { code: 402, message: "Key limit exceeded" } });
+          return;
+        }
+        res.status(200).json({
+          id: "chatcmpl-plugin",
+          choices: [{ message: { role: "assistant", content: "Hello from plugin!" } }],
+        });
+      });
+      const upstream = await listenExpress(mockUpstream);
+      closers.push(upstream.close);
+
+      const rpcCalls: Array<{ method: string; params: unknown }> = [];
+      let exhaustedInPlugin = false;
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+        supportedMethodsByPlugin: {
+          "plugin-managed": [
+            "getTrialInferenceStatus",
+            "resolveTrialInferenceCredentials",
+            "markTrialInferenceExhausted",
+            "notifyTrialAgentsMigrated",
+          ],
+        },
+        onCall: async (_pluginId, method, params) => {
+          rpcCalls.push({ method, params });
+          if (method === "getTrialInferenceStatus") {
+            return {
+              enabled: true,
+              exhausted: exhaustedInPlugin,
+              exhaustReason: exhaustedInPlugin ? "openrouter_http_402" : null,
+              model: "openrouter/openai/gpt-6-luna",
+              remainingBudgetUsd: exhaustedInPlugin ? 0 : 0.8,
+              limitUsd: 1.0,
+              usageUsd: exhaustedInPlugin ? 1.0 : 0.2,
+            };
+          }
+          if (method === "resolveTrialInferenceCredentials") {
+            return {
+              baseUrl: `${upstream.baseUrl}/api/v1`,
+              apiKey: "sk-or-v1-plugin-secret-never-exposed",
+              model: "openrouter/openai/gpt-6-luna",
+              expiresAt: "2099-01-01T00:00:00.000Z",
+              headers: { "x-trial-plugin": "managed-trial" },
+            };
+          }
+          if (method === "markTrialInferenceExhausted") {
+            exhaustedInPlugin = true;
+            return { acknowledged: true };
+          }
+          if (method === "notifyTrialAgentsMigrated") {
+            return { acknowledged: true };
+          }
+          return null;
+        },
+      });
+
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-managed",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+      });
+
+      const controller = createCloudTrialInferenceController({
+        env: {
+          ...managedEnv(),
+          PAPERCLIP_API_URL: "http://127.0.0.1:3100",
+        },
+        workerManager,
+        pluginTimeoutMs: 5_000,
+      });
+
+      // 1. Status delegates to plugin
+      const status = await controller.getCompanyStatus(db, "comp-1", { refreshUsage: true });
+      expect(status.enabled).toBe(true);
+      expect(status.status).toBe("active");
+      expect(status.limitUsdCents).toBe(100);
+      expect(status.spentUsdCents).toBe(20);
+      expect(status.remainingUsdCents).toBe(80);
+      expect(status.defaultModel).toBe("openrouter/openai/gpt-6-luna");
+
+      // 2. Runtime preparation resolves credentials from plugin and never exposes apiKey in env
+      const runtime = await controller.prepareCloudTrialRuntime(db, {
+        companyId: "comp-1",
+        agentId: "agent-1",
+        runId: "run-1",
+        model: "openrouter/openai/gpt-6-luna",
+      });
+      expect(runtime.env.OPENROUTER_API_KEY).toBe("");
+      expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toMatch(/^pctrial_/);
+      expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).not.toContain("sk-or-v1-plugin-secret");
+      expect(runtime.secretValues).toContain("sk-or-v1-plugin-secret-never-exposed");
+
+      // 3. Proxy forwards through Core's ephemeral bearer proxy to plugin baseUrl with plugin apiKey & safe headers
+      const proxyApp = express();
+      proxyApp.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(controller));
+      const proxy = await listenExpress(proxyApp);
+      closers.push(proxy.close);
+
+      const token = runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!;
+      const okRes = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [{ role: "user", content: "Hi" }] }),
+      });
+      expect(okRes.status).toBe(200);
+      expect(seenAuthHeaders[0]).toBe("Bearer sk-or-v1-plugin-secret-never-exposed");
+      expect(seenCustomHeaders[0]).toBe("managed-trial");
+
+      // 4. Upstream 402 notifies plugin via markTrialInferenceExhausted and fails closed
+      return402 = true;
+      const exhaustedRes = await fetch(
+        `${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),
+        },
+      );
+      expect(exhaustedRes.status).toBe(402);
+      expect(((await exhaustedRes.json()) as { error: { code: string } }).error.code).toBe(
+        CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
+      );
+      expect(exhaustedInPlugin).toBe(true);
+      expect(rpcCalls.some((c) => c.method === "markTrialInferenceExhausted")).toBe(true);
+    });
+
+    it("falls back seamlessly to legacy key-store when no authorized ai.trial.provide plugin is present", async () => {
+      const mockUpstream = express();
+      mockUpstream.use(express.json());
+      mockUpstream.post("/api/v1/chat/completions", (_req, res) => {
+        res.status(200).json({
+          id: "chatcmpl-legacy",
+          choices: [{ message: { role: "assistant", content: "Hello from legacy!" } }],
+        });
+      });
+      const upstream = await listenExpress(mockUpstream);
+      closers.push(upstream.close);
+
+      const db = {
+        select: () => ({
+          from: () => ({
+            where: () => ({
+              orderBy: async () => [],
+              limit: async () => [],
+            }),
+          }),
+        }),
+      } as unknown as Db;
+
+      const controller = createCloudTrialInferenceController({
+        env: {
+          PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+          PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-legacy-local-key",
+          PAPERCLIP_CLOUD_TRIAL_OPENROUTER_BASE_URL: `${upstream.baseUrl}/api/v1`,
+          PAPERCLIP_API_URL: "http://127.0.0.1:3100",
+        },
+        workerManager: null,
+      });
+
+      const client = await resolveTrialInferencePluginClient(db, {
+        companyId: "comp-1",
+        workerManager: null,
+      });
+      expect(client).toBeNull();
+
+      const runtime = await controller.prepareCloudTrialRuntime(db, {
+        companyId: "comp-1",
+        agentId: "agent-1",
+        runId: "run-legacy",
+        model: "openrouter/openai/gpt-6-luna",
+      });
+      expect(runtime.env.OPENROUTER_API_KEY).toBe("");
+      expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toMatch(/^pctrial_/);
+      expect(runtime.secretValues).toContain("sk-or-v1-legacy-local-key");
+    });
+  });
+});

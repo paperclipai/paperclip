@@ -67,7 +67,7 @@ const LazyEmailTaskActivity = lazy(() =>
   })),
 );
 import { TaskChatScrollNavigation, taskChatScrollEntry } from "@/components/task-chat/scroll-navigation";
-import { CloudTrialBlockedBanner } from "@/components/CloudTrialBlockedBanner";
+import { TrialBlockedBannerSlot } from "@/components/TrialBlockedBannerSlot";
 import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
 import { requestCloudTrialConnectModal } from "@/lib/cloud-trial-gate";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
@@ -9633,8 +9633,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                           />
                         </Suspense>
                       ) : null}
-                      {cloudTrial.llmBlocked ? (
-                        <CloudTrialBlockedBanner
+                      {cloudTrial.llmBlocked && (issue?.companyId ?? selectedCompanyId) ? (
+                        <TrialBlockedBannerSlot
+                          companyId={issue?.companyId ?? selectedCompanyId ?? ""}
+                          companyPrefix={
+                            companies.find((c) => c.id === (issue?.companyId ?? selectedCompanyId))
+                              ?.issuePrefix ?? null
+                          }
                           gateReason={cloudTrial.gateReason}
                           heldIssues={cloudTrial.heldIssues}
                           canMigrate={cloudTrial.status?.canMigrate !== false}

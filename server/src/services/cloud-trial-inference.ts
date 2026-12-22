@@ -1,5 +1,19 @@
-import type { Db } from "@paperclipai/db";
-import type { MigrateCloudTrialAgentsInput } from "@paperclipai/shared";
+import { and, eq, ne } from "drizzle-orm";
+import { agents, toolConnections, type Db } from "@paperclipai/db";
+import {
+  DEFAULT_ONBOARDING_VARIANT,
+  FREE_INFERENCE_ONBOARDING_VARIANT,
+  isAgentUsingCloudTrialInference,
+  resolveCloudTrialModel,
+  type CloudTrialGateReason,
+  type CloudTrialHeldIssueSummary,
+  type CloudTrialInferenceState,
+  type CloudTrialInferenceStatus,
+  type MigrateCloudTrialAgentsInput,
+} from "@paperclipai/shared";
+import { unprocessable } from "../errors.js";
+import { logger } from "../middleware/logger.js";
+import { accessService } from "./access.js";
 import type { AuthorizationActor } from "./authorization.js";
 import type { CloudInstanceEnv } from "./cloud-instance.js";
 import {
@@ -16,19 +30,31 @@ import {
 } from "./cloud-trial-migration.js";
 import {
   createCloudTrialProxy,
+  type CloudTrialProxyPluginHooks,
   type PreparedCloudTrialFastResponse,
   type PreparedCloudTrialRuntime,
 } from "./cloud-trial-proxy.js";
 import {
   assertCloudTrialInferenceEligible as assertCloudTrialInferenceEligibleWithKeyStore,
   assertCompanyTrialLlmNotBlocked,
+  canActorConfigureTrialAgent,
+  filterReadableHeldIssues,
+  findLatestExhaustedTrialRun,
   getCompanyCloudTrialStatus,
   holdIssueForCloudTrialWorkGate,
   isCloudTrialWorkGateExecutableStatus,
   isCloudTrialWorkGateExemptOriginKind,
   isCompanyOnTrialOnlyInference,
   resolveEffectiveOnboardingConfig,
+  resolveHeldTrialIssues,
 } from "./cloud-trial-status.js";
+import { publishLiveEvent } from "./live-events.js";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+import {
+  resolveAuthorizedTrialInferencePlugin,
+  resolveTrialInferencePluginClient,
+  TRIAL_INFERENCE_DEFAULT_TIMEOUT_MS,
+} from "./trial-inference-plugin.js";
 
 export {
   CloudTrialExhaustedError,
@@ -50,11 +76,270 @@ export interface CloudTrialInferenceOptions {
   env?: CloudInstanceEnv;
   fetchImpl?: typeof fetch;
   now?: () => number;
+  workerManager?: PluginWorkerManager | null;
+  pluginTimeoutMs?: number;
 }
 
 export function createCloudTrialInferenceController(opts: CloudTrialInferenceOptions = {}) {
   const keyStore = createCloudTrialKeyStore(opts);
-  const proxy = createCloudTrialProxy(keyStore);
+  const pluginEnv = (opts.env ?? process.env) as NodeJS.ProcessEnv;
+  const pluginTimeoutMs = opts.pluginTimeoutMs ?? TRIAL_INFERENCE_DEFAULT_TIMEOUT_MS;
+  const now = opts.now ?? Date.now;
+
+  const pluginHooks: CloudTrialProxyPluginHooks = {
+    async hasActivePlugin(db, companyId, method) {
+      const plugin = await resolveAuthorizedTrialInferencePlugin(db, {
+        companyId,
+        method,
+        workerManager: opts.workerManager,
+        env: pluginEnv,
+      });
+      return plugin !== null;
+    },
+    async getPluginStatus(db, companyId, refreshUsage = false) {
+      const client = await resolveTrialInferencePluginClient(db, {
+        companyId,
+        method: "getTrialInferenceStatus",
+        workerManager: opts.workerManager,
+        env: pluginEnv,
+        timeoutMs: pluginTimeoutMs,
+        now,
+      });
+      if (!client) return null;
+      try {
+        return await client.getStatus({ companyId, refreshUsage });
+      } catch (err) {
+        logger.warn(
+          { companyId, pluginKey: client.pluginKey, err: err instanceof Error ? err.message : String(err) },
+          "Trial inference plugin getStatus failed",
+        );
+        return null;
+      }
+    },
+    async resolvePluginCredentials(db, params) {
+      const client = await resolveTrialInferencePluginClient(db, {
+        companyId: params.companyId,
+        method: "resolveTrialInferenceCredentials",
+        workerManager: opts.workerManager,
+        env: pluginEnv,
+        timeoutMs: pluginTimeoutMs,
+        now,
+      });
+      if (!client) return null;
+      return client.resolveCredentials(params);
+    },
+    async markPluginExhausted(db, params) {
+      if (!db) return false;
+      const client = await resolveTrialInferencePluginClient(db, {
+        companyId: params.companyId,
+        method: "markTrialInferenceExhausted",
+        workerManager: opts.workerManager,
+        env: pluginEnv,
+        timeoutMs: pluginTimeoutMs,
+        now,
+      });
+      if (!client) return false;
+      try {
+        const res = await client.markExhausted({
+          companyId: params.companyId,
+          reason: params.reason,
+          ...(params.statusCode !== undefined ? { statusCode: params.statusCode } : {}),
+        });
+        return res.acknowledged;
+      } catch (err) {
+        logger.warn(
+          {
+            companyId: params.companyId,
+            pluginKey: client.pluginKey,
+            err: err instanceof Error ? err.message : String(err),
+          },
+          "Trial inference plugin markExhausted failed",
+        );
+        return false;
+      }
+    },
+  };
+
+  const proxy = createCloudTrialProxy(keyStore, pluginHooks);
+
+  async function getCompanyStatusFromPlugin(
+    db: Db,
+    companyId: string,
+    client: NonNullable<Awaited<ReturnType<typeof resolveTrialInferencePluginClient>>>,
+    options: { refreshUsage?: boolean; actor?: AuthorizationActor },
+  ): Promise<CloudTrialInferenceStatus> {
+    const [pluginStatusResult, companyAgents] = await Promise.all([
+      client
+        .getStatus({ companyId, refreshUsage: Boolean(options.refreshUsage) })
+        .then((status) => ({ status, failed: false }))
+        .catch((err) => {
+          logger.warn(
+            { companyId, pluginKey: client.pluginKey, err: err instanceof Error ? err.message : String(err) },
+            "Failed to read trial inference status from plugin",
+          );
+          return { status: null, failed: true };
+        }),
+      db
+        .select({
+          id: agents.id,
+          companyId: agents.companyId,
+          name: agents.name,
+          role: agents.role,
+          title: agents.title,
+          runtimeConfig: agents.runtimeConfig,
+          createdByUserId: agents.createdByUserId,
+          lifecycleState: agents.lifecycleState,
+          pauseReason: agents.pauseReason,
+        })
+        .from(agents)
+        .where(
+          and(
+            eq(agents.companyId, companyId),
+            ne(agents.status, "terminated"),
+            ne(agents.status, "pending_approval"),
+          ),
+        ),
+    ]);
+
+    const pluginStatus = pluginStatusResult.status;
+    const enabled = Boolean(pluginStatus?.enabled);
+    const onboardingVariant = enabled
+      ? FREE_INFERENCE_ONBOARDING_VARIANT
+      : DEFAULT_ONBOARDING_VARIANT;
+
+    if (pluginStatus && !pluginStatus.exhausted && options.refreshUsage) {
+      proxy.clearPluginExhausted(companyId);
+    }
+
+    const trialAgentRows = companyAgents.filter((a) => isAgentUsingCloudTrialInference(a.runtimeConfig));
+    const trialAgents = trialAgentRows.map((a) => ({
+      id: a.id,
+      name: a.name,
+      role: a.role,
+      title: a.title,
+    }));
+    const trialAgentIds = trialAgents.map((a) => a.id);
+
+    const canMigratePromise = (async (): Promise<boolean> => {
+      if (!options.actor) return true;
+      if (options.actor.type !== "board" || !options.actor.userId) return false;
+      if (options.actor.isInstanceAdmin) return true;
+      const membership = options.actor.memberships?.find(
+        (m) => m.companyId === companyId && m.status === "active",
+      );
+      if (membership?.membershipRole === "viewer") return false;
+      if (trialAgentRows.length > 0) {
+        const checks = await Promise.all(
+          trialAgentRows.map((agent) => canActorConfigureTrialAgent(db, options.actor!, agent)),
+        );
+        return checks.every(Boolean);
+      }
+      const decision = await accessService(db).decide({
+        actor: options.actor,
+        action: "agent_config:update",
+        resource: { type: "company", companyId },
+      });
+      return decision.allowed;
+    })();
+
+    const heldIssuesPromise =
+      trialAgentIds.length > 0
+        ? (async () => {
+            const allHeldIssues = await resolveHeldTrialIssues(db, companyId, keyStore, true);
+            if (!enabled) {
+              return { allHeldIssues, heldIssues: [] as CloudTrialHeldIssueSummary[] };
+            }
+            const heldIssues = await filterReadableHeldIssues(db, companyId, allHeldIssues, options.actor);
+            return { allHeldIssues, heldIssues };
+          })()
+        : Promise.resolve({
+            allHeldIssues: [] as CloudTrialHeldIssueSummary[],
+            heldIssues: [] as CloudTrialHeldIssueSummary[],
+          });
+
+    const [canMigrate, blockedRun, { allHeldIssues, heldIssues }] = await Promise.all([
+      canMigratePromise,
+      findLatestExhaustedTrialRun(db, companyId, trialAgentIds),
+      heldIssuesPromise,
+    ]);
+    const heldIssueIds = heldIssues.map((h) => h.id);
+
+    const defaultModel = resolveCloudTrialModel(pluginStatus?.model ?? undefined);
+
+    if (!pluginStatus || !enabled) {
+      return {
+        enabled: false,
+        onboardingVariant,
+        provider: "openrouter",
+        status: pluginStatusResult.failed ? "unavailable" : pluginStatus ? "disabled" : "unavailable",
+        reason: pluginStatusResult.failed
+          ? "plugin_unavailable"
+          : pluginStatus?.exhaustReason ?? "feature_disabled",
+        gateReason: null,
+        llmBlocked: false,
+        heldIssueIds: [],
+        heldIssues: [],
+        limitUsdCents: 0,
+        spentUsdCents: 0,
+        remainingUsdCents: 0,
+        defaultModel,
+        canMigrate,
+        trialAgentIds,
+        trialAgents,
+        blockedRun,
+      };
+    }
+
+    const limitUsdCents =
+      typeof pluginStatus.limitUsd === "number" && Number.isFinite(pluginStatus.limitUsd)
+        ? Math.max(0, Math.round(pluginStatus.limitUsd * 100))
+        : 0;
+    const spentUsdCents =
+      typeof pluginStatus.usageUsd === "number" && Number.isFinite(pluginStatus.usageUsd)
+        ? Math.max(0, Math.round(pluginStatus.usageUsd * 100))
+        : 0;
+    const rawRemainingCents =
+      typeof pluginStatus.remainingBudgetUsd === "number" && Number.isFinite(pluginStatus.remainingBudgetUsd)
+        ? Math.max(0, Math.round(pluginStatus.remainingBudgetUsd * 100))
+        : Math.max(0, limitUsdCents - spentUsdCents);
+
+    const baseStatus: CloudTrialInferenceState = pluginStatus.exhausted ? "exhausted" : "active";
+    const effectiveStatus: CloudTrialInferenceState =
+      baseStatus === "exhausted" && trialAgentIds.length === 0 && companyAgents.length > 0
+        ? "migrated"
+        : blockedRun && baseStatus === "active"
+          ? "exhausted"
+          : baseStatus;
+
+    const gateReason: CloudTrialGateReason | null =
+      trialAgentIds.length === 0
+        ? null
+        : effectiveStatus === "exhausted"
+          ? "exhausted"
+          : allHeldIssues.length > 0 || pluginStatus.requiresModelForWork === true
+            ? "work_requires_model"
+            : null;
+
+    return {
+      enabled: true,
+      onboardingVariant,
+      provider: "openrouter",
+      status: effectiveStatus,
+      ...(pluginStatus.exhaustReason ? { reason: pluginStatus.exhaustReason } : {}),
+      gateReason,
+      llmBlocked: gateReason !== null,
+      heldIssueIds,
+      heldIssues,
+      limitUsdCents,
+      spentUsdCents,
+      remainingUsdCents: effectiveStatus === "exhausted" ? 0 : rawRemainingCents,
+      defaultModel,
+      canMigrate,
+      trialAgentIds,
+      trialAgents,
+      blockedRun,
+    };
+  }
 
   return {
     prepareCloudTrialRuntime: proxy.prepareCloudTrialRuntime,
@@ -62,10 +347,88 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
     prepareCloudTrialFastResponse: proxy.prepareCloudTrialFastResponse,
     getFastResponseModel: proxy.getFastResponseModel,
     proxyOpenRouterRequest: proxy.proxyOpenRouterRequest,
-    resolveOnboardingConfig: (db: Db, options: { forceRefresh?: boolean } = {}) =>
-      resolveEffectiveOnboardingConfig(db, keyStore, options),
-    assertEligible: (db: Db, companyId: string) =>
-      assertCloudTrialInferenceEligibleWithKeyStore(db, companyId, keyStore),
+    resolveOnboardingConfig: async (
+      db: Db,
+      options: { forceRefresh?: boolean; companyId?: string } = {},
+    ) => {
+      if (options.companyId) {
+        const client = await resolveTrialInferencePluginClient(db, {
+          companyId: options.companyId,
+          method: "getTrialInferenceStatus",
+          workerManager: opts.workerManager,
+          env: pluginEnv,
+          timeoutMs: pluginTimeoutMs,
+          now,
+        });
+        if (client) {
+          try {
+            const status = await client.getStatus({
+              companyId: options.companyId,
+              refreshUsage: Boolean(options.forceRefresh),
+            });
+            const trialInferenceEnabled = Boolean(status?.enabled);
+            return {
+              onboardingVariant: trialInferenceEnabled
+                ? FREE_INFERENCE_ONBOARDING_VARIANT
+                : DEFAULT_ONBOARDING_VARIANT,
+              trialInferenceEnabled,
+            };
+          } catch (err) {
+            logger.warn(
+              {
+                companyId: options.companyId,
+                pluginKey: client.pluginKey,
+                err: err instanceof Error ? err.message : String(err),
+              },
+              "Trial inference plugin getStatus failed during resolveOnboardingConfig",
+            );
+            return {
+              onboardingVariant: DEFAULT_ONBOARDING_VARIANT,
+              trialInferenceEnabled: false,
+            };
+          }
+        }
+      }
+      return resolveEffectiveOnboardingConfig(db, keyStore, options);
+    },
+    assertEligible: async (db: Db, companyId: string) => {
+      const client = await resolveTrialInferencePluginClient(db, {
+        companyId,
+        method: "getTrialInferenceStatus",
+        workerManager: opts.workerManager,
+        env: pluginEnv,
+        timeoutMs: pluginTimeoutMs,
+        now,
+      });
+      if (client) {
+        const status = await client.getStatus({ companyId }).catch(() => null);
+        if (!status?.enabled) {
+          throw unprocessable("Cloud starter inference is not enabled on this instance.", {
+            code: "cloud_trial_disabled",
+          });
+        }
+        const [existingAiConnection] = await db
+          .select({ id: toolConnections.id })
+          .from(toolConnections)
+          .where(
+            and(
+              eq(toolConnections.companyId, companyId),
+              eq(toolConnections.connectionPurpose, "ai"),
+              eq(toolConnections.enabled, true),
+              eq(toolConnections.status, "active"),
+            ),
+          )
+          .limit(1);
+        if (existingAiConnection) {
+          throw unprocessable(
+            "Cloud starter inference is only available before a model provider is connected.",
+            { code: "cloud_trial_ineligible_existing_connection" },
+          );
+        }
+        return;
+      }
+      return assertCloudTrialInferenceEligibleWithKeyStore(db, companyId, keyStore);
+    },
     isCompanyOnTrialOnlyInference: (db: Db, companyId: string) =>
       isCompanyOnTrialOnlyInference(db, companyId),
     holdIssueForWorkGate: (
@@ -80,11 +443,24 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
     ) => holdIssueForCloudTrialWorkGate(db, companyId, issue, keyStore),
     assertTrialLlmNotBlocked: (db: Db, companyId: string, agentId: string) =>
       assertCompanyTrialLlmNotBlocked(db, companyId, agentId, keyStore),
-    getCompanyStatus: (
+    getCompanyStatus: async (
       db: Db,
       companyId: string,
       options: { refreshUsage?: boolean; actor?: AuthorizationActor } = {},
-    ) => getCompanyCloudTrialStatus(db, companyId, keyStore, options),
+    ) => {
+      const client = await resolveTrialInferencePluginClient(db, {
+        companyId,
+        method: "getTrialInferenceStatus",
+        workerManager: opts.workerManager,
+        env: pluginEnv,
+        timeoutMs: pluginTimeoutMs,
+        now,
+      });
+      if (client) {
+        return getCompanyStatusFromPlugin(db, companyId, client, options);
+      }
+      return getCompanyCloudTrialStatus(db, companyId, keyStore, options);
+    },
     migrateTrialAgents: async (
       db: Db,
       companyId: string,
@@ -95,11 +471,90 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
       const migratedAgentIds = result.agents.map((a) => a.agentId);
       if (migratedAgentIds.length > 0) {
         proxy.revokeAgentTokens(companyId, migratedAgentIds);
+        proxy.clearPluginExhausted(companyId);
+        const client = await resolveTrialInferencePluginClient(db, {
+          companyId,
+          method: "notifyTrialAgentsMigrated",
+          workerManager: opts.workerManager,
+          env: pluginEnv,
+          timeoutMs: pluginTimeoutMs,
+          now,
+        });
+        if (client) {
+          try {
+            await client.onAgentsMigrated({ companyId, agentIds: migratedAgentIds });
+          } catch (err) {
+            logger.warn(
+              {
+                companyId,
+                pluginKey: client.pluginKey,
+                migratedCount: migratedAgentIds.length,
+                err: err instanceof Error ? err.message : String(err),
+              },
+              "Trial inference plugin notifyTrialAgentsMigrated failed after migration",
+            );
+          }
+        }
       }
       return result;
     },
     revokeAgentTokens: proxy.revokeAgentTokens,
-    markExhausted: keyStore.markExhausted,
+    markExhausted: async (
+      input: {
+        companyId?: string;
+        agentId?: string;
+        runId?: string;
+        spentUsdCents?: number;
+        reason?: string;
+        statusCode?: number;
+      },
+      db?: Db,
+    ) => {
+      if (db && input.companyId) {
+        const client = await resolveTrialInferencePluginClient(db, {
+          companyId: input.companyId,
+          method: "markTrialInferenceExhausted",
+          workerManager: opts.workerManager,
+          env: pluginEnv,
+          timeoutMs: pluginTimeoutMs,
+          now,
+        });
+        if (client) {
+          const reason = input.reason ?? "budget_exhausted";
+          proxy.markCompanyPluginExhausted(input.companyId);
+          try {
+            await client.markExhausted({
+              companyId: input.companyId,
+              reason,
+              ...(input.statusCode !== undefined ? { statusCode: input.statusCode } : {}),
+            });
+          } catch (err) {
+            logger.warn(
+              {
+                companyId: input.companyId,
+                pluginKey: client.pluginKey,
+                err: err instanceof Error ? err.message : String(err),
+              },
+              "Trial inference plugin markTrialInferenceExhausted failed",
+            );
+          }
+          const heldIssues = keyStore.getHeldIssues(input.companyId);
+          publishLiveEvent({
+            companyId: input.companyId,
+            type: "cloud_trial.status.updated",
+            payload: {
+              status: "exhausted",
+              gateReason: "exhausted",
+              llmBlocked: true,
+              heldIssueCount: heldIssues.length,
+              reason,
+            },
+          });
+          return;
+        }
+      }
+      return keyStore.markExhausted(input);
+    },
     probeOpenRouterUsage: keyStore.probeOpenRouterUsage,
     _resetForTests: () => {
       proxy.clearTokens();

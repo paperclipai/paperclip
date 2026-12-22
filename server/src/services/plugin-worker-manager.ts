@@ -335,6 +335,7 @@ export const SENSITIVE_PLUGIN_RPC_METHODS: ReadonlySet<string> = new Set([
   "syncMcpClientMirror",
   "syncMcpRevocationIndex",
   "verifyMcpSubscriptionAuthority",
+  "resolveTrialInferenceCredentials",
 ]);
 
 const MCP_BROKER_SENSITIVE_RPC_METHODS: ReadonlySet<string> = new Set([
@@ -343,7 +344,11 @@ const MCP_BROKER_SENSITIVE_RPC_METHODS: ReadonlySet<string> = new Set([
   "verifyMcpSubscriptionAuthority",
 ]);
 
-const SENSITIVE_RAW_LINE_PATTERN = /"(?:accessToken|refreshToken|token|code|state|returnState|redemptionId|session|claimId|deviceKey|proof)"\s*:/i;
+const TRIAL_INFERENCE_SENSITIVE_RPC_METHODS: ReadonlySet<string> = new Set([
+  "resolveTrialInferenceCredentials",
+]);
+
+const SENSITIVE_RAW_LINE_PATTERN = /"(?:accessToken|refreshToken|apiKey|token|code|state|returnState|redemptionId|session|claimId|deviceKey|proof)"\s*:/i;
 
 export function isSensitivePluginRpcMethod(method: string): boolean {
   return SENSITIVE_PLUGIN_RPC_METHODS.has(method);
@@ -354,6 +359,12 @@ export function sanitizeSensitiveRpcError(
   error: { code: number; message: string; data?: unknown },
 ): { code: number; message: string; data?: unknown } {
   if (!isSensitivePluginRpcMethod(method)) return error;
+  if (TRIAL_INFERENCE_SENSITIVE_RPC_METHODS.has(method)) {
+    return {
+      code: error.code,
+      message: `Trial inference RPC "${method}" failed`,
+    };
+  }
   if (MCP_BROKER_SENSITIVE_RPC_METHODS.has(method)) {
     const brokerData = mcpBrokerErrorData(error.data);
     return {
