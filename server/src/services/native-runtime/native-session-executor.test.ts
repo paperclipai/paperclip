@@ -35633,7 +35633,7 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
 
           await fixture.pgDb.update(fixture.dbModule.heartbeatRuns).set({
             status: "succeeded",
-            finishedAt: new Date(Date.now() - 120_000),
+            finishedAt: new Date(Date.now() - 300_000),
           }).where(fixture.eq(fixture.dbModule.heartbeatRuns.id, fixture.run1Id));
           await commitPriorRunFinalization(fixture);
           await fixture.pgDb.update(environmentLeases).set({
@@ -36480,7 +36480,7 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
 
           await fixture.pgDb.update(fixture.dbModule.heartbeatRuns).set({
             status: "succeeded",
-            finishedAt: new Date(Date.now() - 120_000),
+            finishedAt: new Date(Date.now() - 300_000),
           }).where(fixture.eq(fixture.dbModule.heartbeatRuns.id, fixture.run1Id));
           await commitPriorRunFinalization(fixture);
           await fixture.pgDb.update(environmentLeases).set({

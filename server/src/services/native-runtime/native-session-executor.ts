@@ -7023,8 +7023,9 @@ export async function recoverPluginRunnerCheckpoint(input: {
   /** The caller already described this run's plugin task. */
   pluginTaskDescribed?: boolean;
   onPluginTaskDescribed?: (description: PluginTaskDescription) => void;
+  onCheckpointVerified?: () => void;
   loadPriorRun?: TerminalPriorRunLoader;
-}, scoped: string): Promise<{ checkpointUnavailable?: true; quarantinedOwnerRetired?: true; checkpointVerified?: true } | void> {
+}, scoped: string): Promise<{ checkpointUnavailable?: true; quarantinedOwnerRetired?: true } | void> {
   const target = input.runnerExecutionTarget;
   if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runnerTask || !target.leaseId ||
       target.sandboxLeaseAcquisition?.outcome === "resumed") return;
@@ -7112,7 +7113,7 @@ export async function recoverPluginRunnerCheckpoint(input: {
     if (existsSync(scoped)) return deny("quarantine_destination_exists");
     renameSync(root, scoped);
   }
-  return { checkpointVerified: true };
+  input.onCheckpointVerified?.();
 }
 
 function moveNativeContinuityState(root: string, archiveRoot: string, extraEntries: readonly string[] = []): void {
@@ -11119,28 +11120,33 @@ async function resolveReplacementWarmCheckpoint(input: {
   ) {
     return { checkpoint: null, refusal: null };
   }
-  const [prior] = await input.db
+  const [priorRun] = await input.db
     .select({
-      run: {
-        status: heartbeatRuns.status,
-        runnerProfileJson: heartbeatRuns.runnerProfileJson,
-      },
-      owner: {
-        phase: nativeRunFinalizations.phase,
-        resultId: nativeRunFinalizations.resultId,
-        leaseOwner: nativeRunFinalizations.leaseOwner,
-        controllerPid: nativeRunFinalizations.controllerPid,
-        controllerProcessStartedAt: nativeRunFinalizations.controllerProcessStartedAt,
-        controllerBootId: nativeRunFinalizations.controllerBootId,
-      },
+      status: heartbeatRuns.status,
+      runnerProfileJson: heartbeatRuns.runnerProfileJson,
     })
     .from(heartbeatRuns)
-    .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
     .where(and(
       eq(heartbeatRuns.id, priorIdentity.runId),
       eq(heartbeatRuns.companyId, input.execution.binding.companyId),
       eq(heartbeatRuns.agentId, input.execution.binding.agentId),
       eq(heartbeatRuns.nativeIssueId, input.execution.binding.issueId),
+    ))
+    .limit(1);
+  const [priorOwner] = await input.db
+    .select({
+      phase: nativeRunFinalizations.phase,
+      resultId: nativeRunFinalizations.resultId,
+      leaseOwner: nativeRunFinalizations.leaseOwner,
+      controllerPid: nativeRunFinalizations.controllerPid,
+      controllerProcessStartedAt: nativeRunFinalizations.controllerProcessStartedAt,
+      controllerBootId: nativeRunFinalizations.controllerBootId,
+    })
+    .from(nativeRunFinalizations)
+    .where(and(
+      eq(nativeRunFinalizations.runId, priorIdentity.runId),
+      eq(nativeRunFinalizations.companyId, input.execution.binding.companyId),
+      eq(nativeRunFinalizations.issueId, input.execution.binding.issueId),
     ))
     .limit(1);
   let controlSettled = false;
@@ -11156,17 +11162,17 @@ async function resolveReplacementWarmCheckpoint(input: {
   }
   if (!controlSettled) return { checkpoint: null, refusal: "journal_not_settled" };
   if (
-    prior?.run.status !== "succeeded" ||
-    prior.owner.phase !== "committed" ||
-    prior.owner.leaseOwner ||
-    !prior.owner.resultId ||
-    !prior.owner.controllerPid ||
-    !prior.owner.controllerProcessStartedAt ||
-    !prior.owner.controllerBootId
+    priorRun?.status !== "succeeded" ||
+    priorOwner?.phase !== "committed" ||
+    priorOwner.leaseOwner ||
+    !priorOwner.resultId ||
+    !priorOwner.controllerPid ||
+    !priorOwner.controllerProcessStartedAt ||
+    !priorOwner.controllerBootId
   ) {
     return { checkpoint: null, refusal: "owner_unsettled" };
   }
-  const previousProfile = prior.run.runnerProfileJson ?? undefined;
+  const previousProfile = priorRun.runnerProfileJson ?? undefined;
   const previous = parseNativeExecutionInput(previousProfile?.nativeExecutionInput);
   const recordedFingerprint = recordedToolContractFingerprintFromProfile(previousProfile);
   if (
@@ -14152,10 +14158,13 @@ async function executePaperclipNativeSessionAttempt(
       }
       if (taskTarget.sandboxLeaseAcquisition?.outcome !== "resumed" && !portableSource) {
         pluginCheckpointRecoveryAttempted = true;
-        const recovered = await recoverPluginRunnerCheckpoint({ ...input, pluginTaskDescribed: true }, root);
+        const recovered = await recoverPluginRunnerCheckpoint({
+          ...input,
+          pluginTaskDescribed: true,
+          onCheckpointVerified: () => { pluginCheckpointSettlementVerified = true; },
+        }, root);
         if (recovered?.checkpointUnavailable) pluginCheckpointUnavailableConfirmed = true;
         if (recovered?.quarantinedOwnerRetired) priorOwnerRetired = true;
-        if (recovered?.checkpointVerified) pluginCheckpointSettlementVerified = true;
       }
     }
     if (durableIdentityMatchesSession(identity, input.execution) && identity.runId !== input.execution.binding.runId) {
