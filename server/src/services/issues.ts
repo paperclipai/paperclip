@@ -13004,9 +13004,16 @@ export function issueService(db: Db) {
             .where(and(eq(heartbeatRuns.id, actorRunId), eq(heartbeatRuns.companyId, companyId)))
             .limit(1);
           if (creatorRun) {
+            // Latch checkout ownership ONLY. `executionRunId` must stay null:
+            // downstream bookkeeping keys on it as "this run executed the
+            // issue" — wake-run coalescing would attach the assignment to the
+            // creator's live conversation run, and the missing-issue-comment
+            // sweeper would fabricate a retry whose continuation lineage
+            // points at the creator run, failing execution setup with
+            // `continuation_source_context_missing` (e2e: split handoff).
+            // The creator-mutation 409 that T1 exists to provide comes from
+            // `sameRunLock` on `checkoutRunId` alone.
             values.checkoutRunId = actorRunId;
-            values.executionRunId = actorRunId;
-            values.executionLockedAt = new Date();
           }
         }
         Object.assign(
