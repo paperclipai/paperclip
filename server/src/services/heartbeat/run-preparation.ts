@@ -790,6 +790,10 @@ export async function resolveRunScopedMentionedSkills(input: {
   const mentionedSkillIds = extractMentionedSkillIdsFromSources(sources);
   if (mentionedSkillIds.length === 0) return { skillKeys: [], userAuthorizedSkillIds: [] };
 
+  // Evaluate the agent's standing skill access without any saved grant on the current run so
+  // restart recovery re-verifies human comment invocations instead of mistaking the saved grant
+  // for ordinary agent access and clearing it.
+  const actorWithoutRunGrant = input.actor ? { ...input.actor, runId: null } : undefined;
   const [skillRows, agentReadableRows] = await Promise.all([
     input.db
       .select({
@@ -810,7 +814,7 @@ export async function resolveRunScopedMentionedSkills(input: {
         and(
           eq(companySkillsTable.companyId, input.companyId),
           inUuidArray(companySkillsTable.id, mentionedSkillIds),
-          await skillAccessService(input.db, input.actor).condition(input.companyId),
+          await skillAccessService(input.db, actorWithoutRunGrant).condition(input.companyId),
         ),
       ),
   ]);

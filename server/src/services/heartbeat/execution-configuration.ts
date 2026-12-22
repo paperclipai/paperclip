@@ -275,7 +275,13 @@ async function prepareHeartbeatExecutionConfigurationInner(
     policy: input.policy,
     environment: input.environment,
   });
-  if (!warmEligible && warmCacheKey) {
+  const hasInheritedUserAuthorizedSkills =
+    Object.prototype.hasOwnProperty.call(context, "userAuthorizedSkillIds") ||
+    (run.contextSnapshot !== null &&
+      typeof run.contextSnapshot === "object" &&
+      Object.prototype.hasOwnProperty.call(run.contextSnapshot, "userAuthorizedSkillIds"));
+  const effectiveWarmEligible = warmEligible && !hasInheritedUserAuthorizedSkills;
+  if (!effectiveWarmEligible && warmCacheKey) {
     warmCache.invalidate(warmCacheKey);
     if (
       warmIneligibilityReason === "force_fresh_session" ||
@@ -287,7 +293,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
     }
   }
   const reusablePrefetch =
-    warmEligible && warmCacheKey && input.prefetchedWarm && input.prefetchedWarm.inputDigest === warmInputDigest
+    effectiveWarmEligible && warmCacheKey && input.prefetchedWarm && input.prefetchedWarm.inputDigest === warmInputDigest
       ? input.prefetchedWarm
       : null;
   if (input.prefetchedWarm && !reusablePrefetch) {
@@ -307,11 +313,12 @@ async function prepareHeartbeatExecutionConfigurationInner(
       });
   };
   const warmCacheSpans: NativeRunHistoricalSpan[] = [];
-  if (!warmEligible) {
+  if (!effectiveWarmEligible) {
     const nowMs = Date.now();
     warmCacheSpans.push(recordWarmPrepareCacheLookupTelemetry({
       runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
-      startedAtMs: nowMs, endedAtMs: nowMs, outcome: "miss", reason: `ineligible:${warmIneligibilityReason}`,
+      startedAtMs: nowMs, endedAtMs: nowMs, outcome: "miss",
+      reason: hasInheritedUserAuthorizedSkills ? "ineligible:inherited_user_authorized_skills" : `ineligible:${warmIneligibilityReason}`,
     }));
   } else if (warmCacheKey && !isSyntheticPrewarm) {
     const speculation = reusablePrefetch ?? startWarmPrepareSpeculation({
@@ -352,7 +359,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
       changedFields: lookup.hit ? undefined : lookup.changedFields,
       detail: lookup.hit ? undefined : lookup.detail,
     }));
-    if (lookup.hit) {
+    if (lookup.hit && lookup.snapshot.runScopedMentionedSkillKeys.length === 0) {
       const cached = lookup.snapshot;
       const identityRedactor = createAgentIdentityRedactor();
       identityRedactor.values.push(...cached.identityRedactorValues);
@@ -514,26 +521,13 @@ async function prepareHeartbeatExecutionConfigurationInner(
       if (cached.shadowedSkills.length > 0) {
         context.shadowedSkills = cached.shadowedSkills;
       }
-      const hasInheritedUserAuthorizedSkills =
-        Object.prototype.hasOwnProperty.call(context, "userAuthorizedSkillIds") ||
-        (run.contextSnapshot !== null &&
-          typeof run.contextSnapshot === "object" &&
-          Object.prototype.hasOwnProperty.call(run.contextSnapshot, "userAuthorizedSkillIds"));
-      if (hasInheritedUserAuthorizedSkills) {
-        delete context.userAuthorizedSkillIds;
-      }
       const mergedContextSnapshotPatch = {
         ...(aiConnectionSnapshotPatch ?? {}),
         ...(skillSnapshotPatchToApply ?? {}),
       };
-      if (Object.keys(mergedContextSnapshotPatch).length > 0 || hasInheritedUserAuthorizedSkills) {
-        const baseSnapshot = hasInheritedUserAuthorizedSkills
-          ? sql`(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - 'userAuthorizedSkillIds')`
-          : sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb)`;
+      if (Object.keys(mergedContextSnapshotPatch).length > 0) {
         await db.update(heartbeatRuns).set({
-          contextSnapshot: Object.keys(mergedContextSnapshotPatch).length > 0
-            ? sql`${baseSnapshot} || ${JSON.stringify(mergedContextSnapshotPatch)}::jsonb`
-            : baseSnapshot,
+          contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify(mergedContextSnapshotPatch)}::jsonb`,
         }).where(eq(heartbeatRuns.id, run.id));
       }
       return {
@@ -572,7 +566,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
     time("configuration_github_identity", () => resolveManagedGitHubIdentitySelection(db, agent.companyId, {
       agentId: agent.id, responsibleUserId, allowStandingDelegation: false,
     })),
-    warmEligible && warmCacheKey
+    effectiveWarmEligible && warmCacheKey
       ? readWarmTurnPrepareRevisionFingerprintDetailed(db, {
           ...warmCacheKey,
           selectedEnvironmentId,
@@ -597,11 +591,6 @@ async function prepareHeartbeatExecutionConfigurationInner(
   if (mentionedSkills.status === "rejected") throw mentionedSkills.reason;
   if (githubIdentity.status === "rejected") throw githubIdentity.reason;
   const { skillKeys: runScopedMentionedSkillKeys, userAuthorizedSkillIds } = mentionedSkills.value;
-  const hasInheritedUserAuthorizedSkills =
-    Object.prototype.hasOwnProperty.call(context, "userAuthorizedSkillIds") ||
-    (run.contextSnapshot !== null &&
-      typeof run.contextSnapshot === "object" &&
-      Object.prototype.hasOwnProperty.call(run.contextSnapshot, "userAuthorizedSkillIds"));
   if (userAuthorizedSkillIds.length > 0) {
     context.userAuthorizedSkillIds = userAuthorizedSkillIds;
     await db

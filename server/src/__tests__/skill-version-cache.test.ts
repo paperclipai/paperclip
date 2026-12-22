@@ -775,6 +775,10 @@ describePostgres("immutable skill version cache", () => {
 
     await db.update(heartbeatRuns).set({ contextSnapshot: { userAuthorizedSkillIds: resolved.userAuthorizedSkillIds } }).where(eq(heartbeatRuns.id, run!.id));
 
+    // Restart recovery re-preparing the same run still re-verifies and preserves the grant.
+    const rePrepared = await resolveRunScopedMentionedSkills({ db, companyId, issueId: authIssue!.id, actor: activeJwtActor });
+    expect(rePrepared).toEqual({ skillKeys: [invokedKey], userAuthorizedSkillIds: [invokedSkillId] });
+
     // Active agent_jwt run can read the invoked skill via getById AND readInstalledSkills, but not the sibling.
     await withSkillActor(activeJwtActor, async () => {
       expect((await companySkillService(db).getById(companyId, invokedSkillId))?.id).toBe(invokedSkillId);
