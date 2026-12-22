@@ -34,7 +34,10 @@ vi.mock("ws", async importOriginal => {
 });
 const ingress = vi.hoisted(() => ({ connect: vi.fn() }));
 vi.mock("../../realtime/runner-prp-outbound.js", () => ({ connectRunnerPrpIngress: ingress.connect }));
-const timerDelays = vi.hoisted(() => ({ capture: null as number[] | null }));
+const timerDelays = vi.hoisted(() => ({
+  capture: null as number[] | null,
+  onDelay: null as ((ms: number) => Promise<void> | void) | null,
+}));
 vi.mock("node:timers/promises", async importOriginal => {
   const actual = await importOriginal<typeof import("node:timers/promises")>();
   return {
@@ -42,7 +45,8 @@ vi.mock("node:timers/promises", async importOriginal => {
     setTimeout: (ms?: number, value?: unknown, options?: unknown) => {
       if (timerDelays.capture && typeof ms === "number") {
         timerDelays.capture.push(ms);
-        return Promise.resolve(value);
+        const hook = timerDelays.onDelay?.(ms);
+        return hook ? hook.then(() => value) : Promise.resolve(value);
       }
       return actual.setTimeout(ms, value as never, options as never);
     },
@@ -2312,7 +2316,7 @@ describe("sendStopOnce retry behavior", () => {
 
   it.each([
     {
-      label: "capability_denied",
+      label: "capability_denied with retryable: false",
       pluginTaskError: {
         operation: "stop" as const,
         rpcErrorCode: "capability_denied" as const,
@@ -2321,21 +2325,33 @@ describe("sendStopOnce retry behavior", () => {
       },
     },
     {
-      label: "invalid_request",
+      label: "capability_denied inferred from rpcErrorCode",
+      pluginTaskError: {
+        operation: "stop" as const,
+        rpcErrorCode: "capability_denied" as const,
+      },
+    },
+    {
+      label: "invalid_request inferred from cause",
       pluginTaskError: {
         operation: "stop" as const,
         rpcErrorCode: "worker_error" as const,
         cause: "invalid_request" as const,
-        retryable: false,
       },
     },
-  ])("fails closed without retrying non-retryable stop error ($label)", async ({ pluginTaskError }) => {
+    {
+      label: "plain error without pluginTaskError metadata",
+      pluginTaskError: undefined,
+    },
+  ])("fails closed without retrying non-retryable or unclassified stop error ($label)", async ({ pluginTaskError }) => {
     const recordedDelays: number[] = [];
     timerDelays.capture = recordedDelays;
     try {
       const { task } = provider();
       const perform = task.getMockImplementation()!;
-      const fatalError = Object.assign(new Error("non-retryable stop failure"), { pluginTaskError });
+      const fatalError = pluginTaskError
+        ? Object.assign(new Error("non-retryable stop failure"), { pluginTaskError })
+        : new Error("non-retryable stop failure");
       task.mockImplementation(async operation => {
         if (operation.kind === "stop") throw fatalError;
         return perform(operation);
@@ -2415,7 +2431,53 @@ describe("sendStopOnce retry behavior", () => {
     }
   });
 
-  it("stops retrying stop when the owner detaches before retry", async () => {
+  it("stops retrying stop when the wall-clock retry window is exhausted", async () => {
+    const recordedDelays: number[] = [];
+    timerDelays.capture = recordedDelays;
+    let clock = 1_000_000;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+    try {
+      const { task } = provider();
+      const perform = task.getMockImplementation()!;
+      let stopAttempts = 0;
+      task.mockImplementation(async operation => {
+        if (operation.kind === "stop") {
+          stopAttempts += 1;
+          clock += 15_000;
+          throw retryableStopError();
+        }
+        return perform(operation);
+      });
+      ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        projectAuthCheckVersion: 1,
+        task,
+        projectIds: [],
+        harness: "codex",
+        warmTaskVersion: 1,
+        accountIdentity: "account",
+      });
+      await prepare(owner);
+      const registration = await owner.registration({} as never, "run");
+      const spec = launchSpec();
+      spec.nativeRunner!.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 300_000 };
+      owner.launcher(spec);
+      registration.activate();
+      await registration.ready();
+      await registration.release();
+
+      await expect(registration.checkpoint("settled")).rejects.toThrow("reconcile the same task before retrying");
+      expect(stopAttempts).toBe(1);
+      expect(recordedDelays).toEqual([]);
+      expect(owner.isRetired()).toBe(false);
+    } finally {
+      now.mockRestore();
+      timerDelays.capture = null;
+    }
+  });
+
+  it("stops retrying stop when the owner detaches while stop is in flight", async () => {
     const { task } = provider();
     const perform = task.getMockImplementation()!;
     let rejectFirstStop!: (error: Error) => void;
@@ -2453,8 +2515,64 @@ describe("sendStopOnce retry behavior", () => {
     await registration.release("detach");
     rejectFirstStop(retryableStopError());
 
-    await expect(checkpointPromise).rejects.toThrow();
+    await expect(checkpointPromise).rejects.toThrow("Plugin Runner termination cancelled");
     expect(stopAttempts).toBe(1);
     expect(owner.isRetired()).toBe(false);
+  });
+
+  it("stops retrying stop when the owner detaches during the retry backoff delay", async () => {
+    const recordedDelays: number[] = [];
+    let delayEntered!: () => void;
+    let releaseDelay!: () => void;
+    const delayStarted = new Promise<void>(resolve => { delayEntered = resolve; });
+    const delayGate = new Promise<void>(resolve => { releaseDelay = resolve; });
+    timerDelays.capture = recordedDelays;
+    timerDelays.onDelay = () => {
+      delayEntered();
+      return delayGate;
+    };
+    try {
+      const { task } = provider();
+      const perform = task.getMockImplementation()!;
+      let stopAttempts = 0;
+      task.mockImplementation(async operation => {
+        if (operation.kind === "stop") {
+          stopAttempts += 1;
+          if (stopAttempts === 1) throw retryableStopError();
+        }
+        return perform(operation);
+      });
+      ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        projectAuthCheckVersion: 1,
+        task,
+        projectIds: [],
+        harness: "codex",
+        warmTaskVersion: 1,
+        accountIdentity: "account",
+        pollMs: 1,
+      });
+      await prepare(owner);
+      const registration = await owner.registration({} as never, "run");
+      const spec = launchSpec();
+      spec.nativeRunner!.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 300_000 };
+      owner.launcher(spec);
+      registration.activate();
+      await registration.ready();
+
+      const checkpointPromise = registration.checkpoint("unsettled");
+      await delayStarted;
+      await registration.release("detach");
+      releaseDelay();
+
+      await expect(checkpointPromise).rejects.toThrow("Plugin Runner termination cancelled");
+      expect(stopAttempts).toBe(1);
+      expect(recordedDelays).toEqual([1]);
+      expect(owner.isRetired()).toBe(false);
+    } finally {
+      timerDelays.onDelay = null;
+      timerDelays.capture = null;
+    }
   });
 });

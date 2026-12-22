@@ -163,7 +163,7 @@ export function pluginRunnerHarnessSupportsReleaseResume(
  */
 const DEFAULT_STATUS_POLL_BACKOFF_MS = [50, 100, 200, 350, 500] as const;
 const DEFAULT_STARTUP_STATUS_POLL_BACKOFF_MS = [20, 40, 75, 100, 150, 200] as const;
-const MAX_STOP_ATTEMPTS = 5;
+const MAX_STOP_ATTEMPTS = 5, STOP_RETRY_WINDOW_MS = 2_000;
 
 export function createPluginRunnerTaskOwner(input: {
   executionContext?: NativeExecutionContext;
@@ -272,18 +272,21 @@ export function createPluginRunnerTaskOwner(input: {
   const sendStopOnce = (): Promise<void> => {
     if (stopSent) return Promise.resolve();
     stopRequestInFlight ??= (async () => {
+      const deadline = Date.now() + STOP_RETRY_WINDOW_MS;
       for (let attempt = 0; ; attempt++) {
         try {
           await call({ kind: "stop" });
           stopSent = true;
           return;
         } catch (error) {
-          if (detached || isNonRetryablePluginTaskError(readPluginTaskError(error)) || attempt + 1 >= MAX_STOP_ATTEMPTS) {
+          if (detached) throw new Error("Plugin Runner termination cancelled");
+          const pluginTaskError = readPluginTaskError(error), backoffMs = pollDelayMs(attempt);
+          if (!pluginTaskError || isNonRetryablePluginTaskError(pluginTaskError) || attempt + 1 >= MAX_STOP_ATTEMPTS || Date.now() + backoffMs > deadline) {
             throw error;
           }
+          await delay(backoffMs);
+          if (detached) throw new Error("Plugin Runner termination cancelled");
         }
-        await delay(pollDelayMs(attempt));
-        if (detached) throw new Error("Plugin Runner termination cancelled");
       }
     })().finally(() => {
       stopRequestInFlight = null;
