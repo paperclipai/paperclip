@@ -2740,6 +2740,10 @@ class DurableCoreStore {
     }
   }
 
+  get writeIndeterminate(): boolean {
+    return this.#writeIndeterminate;
+  }
+
   assertWritable(): void {
     if (this.#writeIndeterminate)
       throw new Error(
@@ -3848,6 +3852,11 @@ export class DurablePrpControlPlane {
       await Promise.allSettled([...this.#connectionProcessing.values()]);
       assertIngressStopped();
     }
+    // Events committed without their own durable write (non-checkpoint
+    // streaming) owe the state file one final write before a retiring
+    // controller hands the directory to a successor. An indeterminate writer
+    // has nothing new it can durably assert.
+    if (!this.#store.writeIndeterminate) this.#store.save();
   }
 
   /** Retire this journal writer after stopped ingress is fully joined. A late
@@ -5449,10 +5458,10 @@ export class DurablePrpControlPlane {
       }
     }
     // The authenticated peer's durable ACK covers only events this authority
-    // previously released. Every control event was checkpointed before that ACK;
-    // only display/usage streaming may be absent from the restored event window.
+    // previously released. Every checkpoint-required event was durable before
+    // that ACK; only display/usage streaming may be absent from the restored
+    // event window, which the runner's dedupe contract already tolerates.
     if (pending.acknowledgedSourceSeq !== undefined
-      && (this.#persistCheckpoint !== null || this.#store.state.checkpointEventPolicy === "control-v1")
       && canonicalJson(requestedIdentity) === canonicalJson(this.#store.state.identity)) {
       const cursor = Math.max(this.#store.state.ackedSourceSeq, pending.acknowledgedSourceSeq);
       this.#store.state.ackedSourceSeq = cursor;

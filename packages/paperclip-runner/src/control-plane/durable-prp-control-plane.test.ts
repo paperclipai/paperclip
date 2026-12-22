@@ -1307,7 +1307,7 @@ it("does not rewrite the state file for non-checkpoint streamed events", async (
     };
     const statePath = resolve(root, "control-plane-state.json");
     const existedAtStart = nodeFs.existsSync(statePath);
-    const before = existedAtStart ? nodeFs.statSync(statePath).mtimeMs : 0;
+    const before = existedAtStart ? nodeFs.readFileSync(statePath, "utf8") : null;
     const deltaEvent = storedTurnEvent(1, "item.delta", { text: "streamed" }, 2);
     expect(await journal.commitEvent(
       (state) => ({
@@ -1318,7 +1318,7 @@ it("does not rewrite the state file for non-checkpoint streamed events", async (
       false,
     )).toBe(true);
     expect(core.store.state.committedEvents).toHaveLength(1);
-    if (existedAtStart) expect(nodeFs.statSync(statePath).mtimeMs).toBe(before);
+    if (before !== null) expect(nodeFs.readFileSync(statePath, "utf8")).toBe(before);
     else expect(nodeFs.existsSync(statePath)).toBe(false);
     const checkpointEvent = storedTurnEvent(2, "turn.completed", { ok: true });
     expect(await journal.commitEvent(
@@ -1329,11 +1329,41 @@ it("does not rewrite the state file for non-checkpoint streamed events", async (
       () => true,
       true,
     )).toBe(true);
-    if (existedAtStart) expect(nodeFs.statSync(statePath).mtimeMs).toBeGreaterThan(before);
-    else expect(nodeFs.existsSync(statePath)).toBe(true);
     const persisted = JSON.parse(nodeFs.readFileSync(statePath, "utf8")) as { committedEvents: unknown[] };
     expect(persisted.committedEvents).toHaveLength(2);
   } finally {
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("adopts a reconnecting runner's acknowledged cursor after losing memory-only streamed commits", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-cursor-recovery-"));
+  const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest };
+  const core = new DurablePrpControlPlane(options);
+  let restored: DurablePrpControlPlane | undefined;
+  try {
+    await core.start();
+    const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    sendSecure(client, ordinaryOutput(1));
+    expect(await receiveSecure(client)).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: 1 } });
+    // The streamed event committed in memory only; an abrupt stop leaves the
+    // state file one cursor behind the runner's durable view.
+    expect(JSON.parse(readFileSync(core.store.path, "utf8")).ackedSourceSeq).toBe(0);
+    const token = client.leaseToken!;
+    client.socket.destroy();
+    await core.stop();
+    restored = new DurablePrpControlPlane(options);
+    await restored.start();
+    const replacement = (await authenticate(restored, token, identity, expectedRunnerDigest, undefined, false, 1, 1))!;
+    expect(replacement.welcome.payload).toMatchObject({ ackedSourceSeq: 1 });
+    expect(restored.recoveredSourceSeq).toBe(1);
+    sendSecure(replacement, ordinaryOutput(2));
+    expect(await receiveSecure(replacement)).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: 2 } });
+    replacement.socket.destroy();
+  } finally {
+    await restored?.stop();
+    await restored?.drainPendingConnectionProcessing();
     await core.stop();
     rmSync(root, { recursive: true, force: true });
   }
@@ -2093,14 +2123,18 @@ it.each(["event", "progress", "lifecycle", "lifecycle_priority_one", "usage", "c
       const event = semanticInputEvent();
       const payload = event.payload as Record<string, unknown>;
       if (mode !== "semantic_replacement") {
-        payload.eventType = "item.delta";
-        payload.priority = 2;
-        payload.payload = { delta: "output while the volume is slow" };
-        if (mode === "progress") {
-          payload.eventType = "tool.execution.progressed";
-          payload.payload = { schema: "paperclip.tool.execution.v1", executionId: "progress-1",
-            transport: "process", operation: "execute", status: "running", output: "working",
-            outputBytes: 7, outputTruncated: false, outputDigest: null };
+        // Modes exercising the held durable-write path need a checkpointed
+        // event: streamed events commit without a staged write, so only
+        // "event"/"usage" mode families keep streaming payloads.
+        payload.eventType = "tool.execution.progressed";
+        payload.priority = 1;
+        payload.payload = { schema: "paperclip.tool.execution.v1", executionId: "progress-1",
+          transport: "process", operation: "execute", status: "running", output: "working",
+          outputBytes: 7, outputTruncated: false, outputDigest: null };
+        if (mode === "event") {
+          payload.eventType = "item.delta";
+          payload.priority = 2;
+          payload.payload = { delta: "output while the volume is slow" };
         } else if (mode === "lifecycle" || mode === "lifecycle_priority_one") {
           payload.eventType = "turn.completed";
           // Direct TypeScript producers can label turn.completed as P1.
@@ -2139,16 +2173,42 @@ it.each(["event", "progress", "lifecycle", "lifecycle_priority_one", "usage", "c
         expect(await (await fetch(`http://127.0.0.1:${address.port}`)).text()).toBe("responsive");
         expect(await receiveSecure(client)).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: 1 } });
         release();
-        if (mode === "command_failure") {
+        if (mode === "usage_write_failure") {
+          // The streamed event never armed a staged write; the next durable
+          // write (the command journal's synchronous path) is where a disk
+          // failure can surface.
           const originalSync = nodeFs.fsyncSync;
-          const failDirectorySync = vi.spyOn(nodeFs, "fsyncSync").mockImplementation(fd => {
-            if (nodeFs.fstatSync(fd).isDirectory()) throw new Error("controlled directory sync failure");
+          const failFileSync = vi.spyOn(nodeFs, "fsyncSync").mockImplementation(fd => {
+            if (!nodeFs.fstatSync(fd).isDirectory()) throw new Error("controlled disk failure");
             originalSync(fd);
           });
           syncBuiltinESMExports();
-          restoreCommandSync = () => { failDirectorySync.mockRestore(); syncBuiltinESMExports(); };
-          expect(() => core.queueCommand("session.snapshot", {}, "command_after_stream")).toThrow("controlled directory sync failure");
+          restoreCommandSync = () => { failFileSync.mockRestore(); syncBuiltinESMExports(); };
+          expect(() => core.queueCommand("session.snapshot", {}, "command_after_stream")).toThrow("controlled disk failure");
           expect(() => core.queueCommand("session.snapshot")).toThrow("indeterminate");
+        } else if (mode === "usage_drain") {
+          // Retirement joins admitted work and persists the memory-only
+          // streamed event for the successor controller.
+          await core.stop();
+          expect(await receiveSecure(client)).toBeNull();
+          await core.drainPendingConnectionProcessing();
+          expect(JSON.parse(readFileSync(core.store.path, "utf8")).ackedSourceSeq).toBe(1);
+          const restored = new DurablePrpControlPlane({ stateDirectory: root, identity,
+            expectedRunnerVersion, expectedRunnerDigest, onCommittedEvent: commit });
+          expect(restored.store.state.ackedSourceSeq).toBe(1);
+          expect(restored.store.state.committedEvents).toHaveLength(1);
+          await restored.start();
+          try {
+            replacement = (await authenticate(restored, client.leaseToken!))!;
+            sendSecure(replacement, event);
+            expect(await receiveSecure(replacement)).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: 1 } });
+            expect(commit).toHaveBeenCalledTimes(2);
+            expect(effects.size).toBe(1);
+          } finally {
+            replacement?.socket.destroy();
+            await restored.stop();
+            await restored.drainPendingConnectionProcessing();
+          }
         } else {
           core.queueCommand("session.snapshot", {}, "command_after_stream");
           expect(JSON.parse(readFileSync(core.store.path, "utf8")).ackedSourceSeq).toBe(1);
@@ -4543,16 +4603,20 @@ it.each(["committed", "rejected"] as const)(
       releases[1]!();
       await retirement;
       expect(retired).toHaveBeenCalledOnce();
-      // Non-checkpoint streaming events commit in memory only; the file still
-      // holds the state from the last durable write.
       expect(core.store.state.ackedSourceSeq).toBe(
         suffixOutcome === "committed" ? 2 : 1,
       );
+      // The drain's closing write persists the streamed commits that skipped
+      // their own durable write, so a successor sees the settled window.
       const stored = JSON.parse(
         readFileSync(resolve(root, "control-plane-state.json"), "utf8"),
       );
-      expect(stored.ackedSourceSeq).toBe(0);
-      expect(stored.committedEvents).toEqual([]);
+      expect(stored.ackedSourceSeq).toBe(suffixOutcome === "committed" ? 2 : 1);
+      expect(
+        stored.committedEvents.map(
+          (event: { sourceSeq: number }) => event.sourceSeq,
+        ),
+      ).toEqual(suffixOutcome === "committed" ? [1, 2] : [1]);
       expect(stored.commands).toEqual([]);
     } finally {
       releases.forEach((release) => release());
