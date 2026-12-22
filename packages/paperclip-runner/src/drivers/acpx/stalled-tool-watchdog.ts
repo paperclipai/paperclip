@@ -29,6 +29,7 @@ export interface AcpxStalledToolWatchdog {
     toolCallId?: unknown;
     kind?: unknown;
     status?: unknown;
+    [key: string]: unknown;
   }): void;
   observeProgress(): void;
   dispose(): void;
@@ -49,18 +50,11 @@ function normalizeToolKind(kind: unknown): string {
 
 /**
  * Resolve how long a turn with a pending tool call may remain completely silent
- * before the sidecar cancels it. `PAPERCLIP_ACPX_STALLED_TOOL_TIMEOUT_MS`
- * overrides the default (0 or negative disables). Otherwise keep at least
- * `DEFAULT_ACPX_STALLED_TOOL_MARGIN_MS` above configured bash/MCP tool bounds.
+ * before the sidecar cancels it. Keeps at least `DEFAULT_ACPX_STALLED_TOOL_MARGIN_MS`
+ * above any configured `MCP_TOOL_TIMEOUT` or `BASH_MAX_TIMEOUT_MS` in the
+ * effective provider environment (such as Claude's 60-minute MCP timeout).
  */
 export function resolveAcpxStalledToolTimeoutMs(env: NodeJS.ProcessEnv): number {
-  const rawOverride = env.PAPERCLIP_ACPX_STALLED_TOOL_TIMEOUT_MS;
-  if (typeof rawOverride === "string" && rawOverride.trim() !== "") {
-    const parsed = Number(rawOverride);
-    if (Number.isFinite(parsed)) {
-      return parsed > 0 ? Math.round(parsed) : 0;
-    }
-  }
   const toolBounds = [env.MCP_TOOL_TIMEOUT, env.BASH_MAX_TIMEOUT_MS]
     .map((value) => (typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN))
     .filter((value) => Number.isFinite(value) && value > 0);

@@ -17,15 +17,6 @@ describe("resolveAcpxStalledToolTimeoutMs", () => {
     expect(resolveAcpxStalledToolTimeoutMs({ BASH_MAX_TIMEOUT_MS: "7200000", MCP_TOOL_TIMEOUT: "bad" }))
       .toBe(7_200_000 + DEFAULT_ACPX_STALLED_TOOL_MARGIN_MS);
   });
-
-  it("allows explicit override or disabling via PAPERCLIP_ACPX_STALLED_TOOL_TIMEOUT_MS", () => {
-    expect(resolveAcpxStalledToolTimeoutMs({ PAPERCLIP_ACPX_STALLED_TOOL_TIMEOUT_MS: "5000", BASH_MAX_TIMEOUT_MS: "7200000" }))
-      .toBe(5_000);
-    expect(resolveAcpxStalledToolTimeoutMs({ PAPERCLIP_ACPX_STALLED_TOOL_TIMEOUT_MS: "0" })).toBe(0);
-    expect(resolveAcpxStalledToolTimeoutMs({ PAPERCLIP_ACPX_STALLED_TOOL_TIMEOUT_MS: "-1" })).toBe(0);
-    expect(resolveAcpxStalledToolTimeoutMs({ PAPERCLIP_ACPX_STALLED_TOOL_TIMEOUT_MS: "not-a-number" }))
-      .toBe(DEFAULT_ACPX_STALLED_TOOL_TIMEOUT_MS);
-  });
 });
 
 describe("createAcpxStalledToolWatchdog", () => {

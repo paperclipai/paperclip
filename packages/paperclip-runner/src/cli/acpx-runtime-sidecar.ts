@@ -202,6 +202,7 @@ let host: AcpxRuntimeHost | null = null;
 let activeHostCleanup: Promise<void> | null = null;
 let failedAdmissionCleanup: Promise<void> | null = null;
 let openParams: AcpxSidecarOpenParams | null = null;
+let openEnvironment: NodeJS.ProcessEnv | null = null;
 /** Claude compaction banners seen by this sidecar; pairs start and end notices. */
 let claudeCompactionCount = 0;
 let runId: string | null = null;
@@ -376,6 +377,13 @@ async function dispatch(
     ) {
       throw new Error("ACPX session profile differs from its initialization");
     }
+    const sessionEnvironment: NodeJS.ProcessEnv = params.agent === "claude" ? {
+      ...createAcpxSidecarHostEnvironment(process.env, params.agent, params.normalizedSessionId),
+      // Claude's HTTP MCP client otherwise aborts at 60s, before the
+      // native Runner connection lease. Cancellation and Runner shutdown
+      // still revoke the pending call; this is not a new authority lease.
+      MCP_TOOL_TIMEOUT: String(60 * 60 * 1_000),
+    } : createAcpxSidecarHostEnvironment(process.env, params.agent, params.normalizedSessionId);
     const openedHost = await AcpxRuntimeHost.open(
       {
         candidateAdmission: params.candidateAdmission,
@@ -394,13 +402,7 @@ async function dispatch(
         providerPolicy: params.providerPolicy,
         systemInstructions: params.systemInstructions,
         runtimeContext: params.runtimeContext,
-        environment: params.agent === "claude" ? {
-          ...createAcpxSidecarHostEnvironment(process.env, params.agent, params.normalizedSessionId),
-          // Claude's HTTP MCP client otherwise aborts at 60s, before the
-          // native Runner connection lease. Cancellation and Runner shutdown
-          // still revoke the pending call; this is not a new authority lease.
-          MCP_TOOL_TIMEOUT: String(60 * 60 * 1_000),
-        } : createAcpxSidecarHostEnvironment(process.env, params.agent, params.normalizedSessionId),
+        environment: sessionEnvironment,
         expectedIdentity: params.expectedIdentity,
         managedCredentialSourcePath: acpxCredentialFileSourcePath(process.env),
         assignedMcpTransport: "prp",
@@ -438,6 +440,7 @@ async function dispatch(
     );
     host = openedHost;
     openParams = params;
+    openEnvironment = sessionEnvironment;
     if (params.agent === "claude") {
       const cycles = openedHost.providerCycles?.() ?? null;
       providerCycles = cycles;
@@ -766,6 +769,7 @@ async function dispatch(
     );
     host = null;
     openParams = null;
+    openEnvironment = null;
     runId = null;
     return { suspended: true, identity };
   }
@@ -789,6 +793,7 @@ async function dispatch(
     }
     host = null;
     openParams = null;
+    openEnvironment = null;
     runId = null;
     turnId = null;
     return { closed: true, discarded: false };
@@ -1041,7 +1046,7 @@ async function pumpTurn(
   const compactionGuard = openParams?.agent === "claude" ? createClaudeCompactionLoopGuard() : null;
   const compactionState = { interrupted: false };
   const stalledToolWatchdog = createAcpxStalledToolWatchdog({
-    timeoutMs: resolveAcpxStalledToolTimeoutMs(process.env),
+    timeoutMs: resolveAcpxStalledToolTimeoutMs(openEnvironment ?? process.env),
     isWaitingForUser: () => permissions.size > 0 || inputs.size > 0,
     onStall: (trip) => {
       diagnostic(trip.code, trip.message);
@@ -1197,7 +1202,7 @@ async function adoptProviderCycle(activeHost: AcpxRuntimeHost, cycles: AcpxProvi
   providerTurnId = currentTurnId;
   toolUseAdmission?.beginTurn(currentTurnId);
   const adopted = cycles.adopt({
-    onPermissionRequest: (request, context) => waitForPermission(currentTurnId, "claude", request, context),
+    onPermissionRequest: (request, context) => waitForPermission(currentTurnId, "claude", request, context).finally(() => activeStalledToolWatchdog?.observeProgress()),
     onPlanProposal: (proposal) => publishPlanProposal(currentTurnId, activeHost, proposal),
     busy: () => turnId === currentTurnId && (tools.size > 0 || normalizingTools.size > 0 || permissions.size > 0 || inputs.size > 0),
   });
@@ -1228,7 +1233,7 @@ async function pumpProviderTurn(currentTurnId: string, cycles: AcpxProviderCycle
   const compactionGuard = openParams?.agent === "claude" ? createClaudeCompactionLoopGuard() : null;
   const compactionState = { interrupted: false };
   const stalledToolWatchdog = createAcpxStalledToolWatchdog({
-    timeoutMs: resolveAcpxStalledToolTimeoutMs(process.env),
+    timeoutMs: resolveAcpxStalledToolTimeoutMs(openEnvironment ?? process.env),
     isWaitingForUser: () => permissions.size > 0 || inputs.size > 0,
     onStall: (trip) => {
       diagnostic(trip.code, trip.message);
