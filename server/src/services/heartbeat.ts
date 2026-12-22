@@ -4752,7 +4752,7 @@ export function heartbeatService(
         nativeOwnershipHeld ||
         Boolean(latestRun && isNativeRunnerOwnershipHeld(latestRun));
       const preserveLivePluginAiLease = shouldPreserveLivePluginAiLease({
-        nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
+        currentAttemptDispatched: nativeDispatchStarted || dispatchGateEntered,
         nativeSessionResumeScheduled,
         nativeOwnershipHeld,
         shutdownHandedOff: shutdownHandedOff(),

@@ -805,7 +805,7 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
 
     expect(
       shouldPreserveLivePluginAiLease({
-        nativeDispatchMayHaveStarted: true,
+        currentAttemptDispatched: true,
         nativeSessionResumeScheduled: true,
         nativeOwnershipHeld: false,
         shutdownHandedOff: false,
@@ -814,7 +814,7 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
     ).toBe(true);
     expect(
       shouldPreserveLivePluginAiLease({
-        nativeDispatchMayHaveStarted: true,
+        currentAttemptDispatched: true,
         nativeSessionResumeScheduled: false,
         nativeOwnershipHeld: true,
         shutdownHandedOff: false,
@@ -823,7 +823,7 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
     ).toBe(true);
     expect(
       shouldPreserveLivePluginAiLease({
-        nativeDispatchMayHaveStarted: true,
+        currentAttemptDispatched: true,
         nativeSessionResumeScheduled: false,
         nativeOwnershipHeld: false,
         shutdownHandedOff: true,
@@ -833,7 +833,7 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
     // Pre-dispatch handoff never gave the lease to a runner: revoke immediately.
     expect(
       shouldPreserveLivePluginAiLease({
-        nativeDispatchMayHaveStarted: false,
+        currentAttemptDispatched: false,
         nativeSessionResumeScheduled: true,
         nativeOwnershipHeld: true,
         shutdownHandedOff: true,
@@ -843,7 +843,7 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
     // Terminal runs (completed, failed, cancelled) always revoke immediately.
     expect(
       shouldPreserveLivePluginAiLease({
-        nativeDispatchMayHaveStarted: true,
+        currentAttemptDispatched: true,
         nativeSessionResumeScheduled: true,
         nativeOwnershipHeld: true,
         shutdownHandedOff: true,
@@ -853,7 +853,7 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
     // Unexpected teardown without handover/ownership revokes before forced terminalization.
     expect(
       shouldPreserveLivePluginAiLease({
-        nativeDispatchMayHaveStarted: true,
+        currentAttemptDispatched: true,
         nativeSessionResumeScheduled: false,
         nativeOwnershipHeld: false,
         shutdownHandedOff: false,
