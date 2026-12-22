@@ -470,7 +470,8 @@ describe("mcp-broker-plugin security, trust, caching, and error normalization", 
     expect(clientB!.isAuthorityCurrent()).toBe(false);
     expect(getCachedMcpBrokerIdentity(db, { workerManager: manager })?.instanceId).toBe("inst-global");
 
-    // Invalidation clears all scoped cache entries and drops stale in-flight write-back.
+    // Invalidation clears all scoped cache entries, drops stale in-flight write-back,
+    // and fails closed (returning null identity + transientFailure) instead of returning stale data.
     let enteredStaleRpc!: () => void;
     const staleRpcEntered = new Promise<void>((res) => {
       enteredStaleRpc = res;
@@ -487,11 +488,36 @@ describe("mcp-broker-plugin security, trust, caching, and error normalization", 
     await staleRpcEntered;
     invalidateMcpBrokerIdentityCache(manager, "plugin-managed");
     staleGate.resolve();
-    await staleProbe;
+    const staleResolution = await staleProbe;
+    expect(staleResolution.identity).toBeNull();
+    expect(staleResolution.configured).toBe(false);
+    expect(staleResolution.transientFailure).toBe(true);
     gates.clear();
     const callsAfterStale = call.mock.calls.length;
     const freshAfterInvalidation = await resolveMcpBrokerIdentity(db, { workerManager: manager, env, companyId: COMPANY_B });
     expect(freshAfterInvalidation.identity?.instanceId).toBe("inst-b");
     expect(call.mock.calls.length).toBe(callsAfterStale + 1);
+
+    // Client getCurrentIdentity() also fails closed (returns null) when invalidated mid-probe,
+    // and isAuthorityCurrent() immediately reflects cache epoch invalidation.
+    const { client: liveClient } = await resolveMcpBrokerClient(db, { workerManager: manager, env, companyId: COMPANY_B });
+    expect(liveClient).not.toBeNull();
+    expect(liveClient!.isAuthorityCurrent()).toBe(true);
+    let enteredClientProbe!: () => void;
+    const clientProbeEntered = new Promise<void>((res) => {
+      enteredClientProbe = res;
+    });
+    const clientGate = newGate(COMPANY_B);
+    call.mockImplementationOnce(async () => {
+      enteredClientProbe();
+      await clientGate.promise;
+      return { configured: true, instanceId: "inst-b", environment: "production", credentialGeneration: companyBGen };
+    });
+    const inFlightCurrent = liveClient!.getCurrentIdentity(COMPANY_B);
+    await clientProbeEntered;
+    invalidateMcpBrokerIdentityCache(manager, "plugin-managed");
+    clientGate.resolve();
+    expect(await inFlightCurrent).toBeNull();
+    expect(liveClient!.isAuthorityCurrent()).toBe(false);
   });
 });

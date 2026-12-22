@@ -4,7 +4,6 @@ import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import {
   JsonRpcCallError,
   PLUGIN_RPC_ERROR_CODES,
-  mcpBrokerErrorData,
   type HostToWorkerMethodName,
   type HostToWorkerMethods,
 } from "@paperclipai/plugin-sdk";
@@ -12,23 +11,40 @@ import { logger } from "../middleware/logger.js";
 import {
   cloudStackAuthConfigFromEnv,
   CloudStackJwsError,
-  type CloudStackEnvironment,
 } from "./cloud-stack-jws.js";
 import {
   hasManagedPluginEnabledCompaniesScope,
   isManagedAutoInstalledPlugin,
   managedPluginEnabledCompanies,
 } from "./managed-plugin-worker-env.js";
+import {
+  assertNonEmptyString,
+  badBrokerResponse,
+  clampTimeoutMs,
+  isPermanentIdentityUnsupportedError,
+  isRecord,
+  MCP_BROKER_DEFAULT_TIMEOUT_MS,
+  MCP_BROKER_MAX_TIMEOUT_MS,
+  MCP_BROKER_MIN_TIMEOUT_MS,
+  MCP_REVOCATION_MAX_BINDING_BYTES,
+  MCP_SUBSCRIPTION_AUTHORITY_MAX_BINDING_BYTES,
+  normalizeMcpBrokerError,
+  parseMcpBrokerIdentityResult,
+  type McpBrokerIdentity,
+} from "./mcp-broker-plugin-protocol.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
-import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { MCP_MIRROR_MAX_BINDING_BYTES } from "./public-mcp/client-mirror-wire.js";
 
-export const MCP_BROKER_DEFAULT_TIMEOUT_MS = 15_000;
-export const MCP_BROKER_MIN_TIMEOUT_MS = 100;
-export const MCP_BROKER_MAX_TIMEOUT_MS = 30_000;
-export const MCP_REVOCATION_MAX_BINDING_BYTES = 256 * 1024;
-export const MCP_SUBSCRIPTION_AUTHORITY_MAX_BINDING_BYTES = 28_000;
+export {
+  MCP_BROKER_DEFAULT_TIMEOUT_MS,
+  MCP_BROKER_MAX_TIMEOUT_MS,
+  MCP_BROKER_MIN_TIMEOUT_MS,
+  MCP_REVOCATION_MAX_BINDING_BYTES,
+  MCP_SUBSCRIPTION_AUTHORITY_MAX_BINDING_BYTES,
+  normalizeMcpBrokerError,
+  type McpBrokerIdentity,
+};
 
 export type McpBrokerMethodName =
   | "getMcpBrokerIdentity"
@@ -44,16 +60,6 @@ export interface AuthorizedMcpBrokerPlugin {
   processToken: symbol | null;
   managed: true;
 }
-
-export type McpBrokerIdentity = Readonly<{
-  instanceId: string;
-  environment: CloudStackEnvironment;
-  brokerBaseUrl: string | null;
-  credentialGeneration: string | null;
-  pluginId: string;
-  pluginKey: string;
-  processToken: symbol | null;
-}>;
 
 export type McpBrokerIdentityResolution = {
   identity: McpBrokerIdentity | null;
@@ -100,47 +106,19 @@ export type McpBrokerClientResolution = {
   error?: unknown;
 };
 
-const VALID_ENVIRONMENTS = new Set<CloudStackEnvironment>(["development", "test", "staging", "production"]);
+export interface McpBrokerScopedResolver {
+  readonly hasCandidatePlugins: boolean;
+  /**
+   * When non-null, every running operator-trusted candidate plugin has an
+   * `enabledCompanies` allowlist; only these company IDs may be routed to a
+   * plugin. When null, at least one candidate plugin is unscoped (or none exist).
+   */
+  readonly allowedCompanyIds: readonly string[] | null;
+  resolveClientForCompany(companyId: string): Promise<McpBrokerClientResolution>;
+}
+
 const IDENTITY_CACHE_TTL_MS = 60_000;
 const IDENTITY_FAILURE_TTL_MS = 15_000;
-const PERMANENT_UNSUPPORTED_STATUSES = new Set([404, 405, 501]);
-
-const ALLOWED_MCP_BROKER_ERROR_CODES = new Set([
-  "CONNECTOR_UNAVAILABLE",
-  "CONNECTOR_REQUEST_FAILED",
-  "CONNECTOR_BAD_RESPONSE",
-  "REAUTHORIZATION_REQUIRED",
-  "CONNECTOR_CONFIG_INVALID",
-  "CONNECTOR_CONFIG_INCOMPLETE",
-]);
-
-const ALLOWED_MCP_BROKER_REJECTION_REASONS = new Set([
-  "RETURN_ORIGIN_NOT_ENROLLED",
-  "INVALID_RETURN_URI",
-  "INVALID_REQUEST",
-  "UNKNOWN_INSTANCE",
-  "INSTANCE_APPROVAL_REQUIRED",
-  "INSTANCE_SUSPENDED",
-  "ENVIRONMENT_MISMATCH",
-  "PROFILE_NOT_AVAILABLE",
-  "PROFILE_NOT_ELIGIBLE",
-  "CLAIM_NOT_AVAILABLE",
-  "REQUEST_EXPIRED",
-  "REQUEST_REPLAYED",
-  "SIGNATURE_REJECTED",
-  "AUDIENCE_MISMATCH",
-  "OPERATION_MISMATCH",
-  "PAYLOAD_MISMATCH",
-  "MALFORMED_REQUEST",
-  "UNSUPPORTED_ALGORITHM",
-  "RATE_LIMITED",
-  "PROVIDER_OPERATION_FAILED",
-  "PROVIDER_REAUTHORIZATION_REQUIRED",
-  "REVOCATION_NOT_AVAILABLE",
-  "PROVIDER_CLOUD_ONLY",
-]);
-
-const UNKNOWN_BROKER_REASON = "UNKNOWN_BROKER_ERROR";
 const INSTANCE_IDENTITY_SCOPE = "__instance__";
 
 type CachedIdentityEntry = {
@@ -185,31 +163,6 @@ function bumpManagerCacheEpoch(workerManager: PluginWorkerManager): void {
   managerCacheEpochs.set(workerManager, getManagerCacheEpoch(workerManager) + 1);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-function isLoopback(hostname: string): boolean {
-  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1" || hostname === "[::1]";
-}
-
-function clampTimeoutMs(timeoutMs?: number): number {
-  if (timeoutMs === undefined || !Number.isFinite(timeoutMs)) {
-    return MCP_BROKER_DEFAULT_TIMEOUT_MS;
-  }
-  return Math.min(
-    MCP_BROKER_MAX_TIMEOUT_MS,
-    Math.max(MCP_BROKER_MIN_TIMEOUT_MS, Math.trunc(timeoutMs)),
-  );
-}
-
-function badBrokerResponse(): CloudStackJwsError {
-  return new CloudStackJwsError(
-    "MCP broker plugin returned an invalid response",
-    "CONNECTOR_BAD_RESPONSE",
-  );
-}
-
 function getCacheMap<T>(
   store: WeakMap<PluginWorkerManager, Map<string, T>>,
   workerManager: PluginWorkerManager,
@@ -220,15 +173,6 @@ function getCacheMap<T>(
     store.set(workerManager, map);
   }
   return map;
-}
-
-function isPermanentIdentityUnsupportedError(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  if (error instanceof JsonRpcCallError && error.code === PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED) {
-    return true;
-  }
-  const status = (error as { status?: unknown }).status;
-  return typeof status === "number" && PERMANENT_UNSUPPORTED_STATUSES.has(status);
 }
 
 export function invalidateMcpBrokerIdentityCache(
@@ -390,129 +334,6 @@ export function getCachedMcpBrokerIdentity(
   return latest.identity;
 }
 
-/**
- * Convert an MCP broker plugin RPC failure into a fixed-code, secret-free
- * `CloudStackJwsError`. Never echoes raw worker messages, keys, or tokens.
- */
-export function normalizeMcpBrokerError(
-  error: unknown,
-  operation: string,
-): CloudStackJwsError {
-  if (error instanceof CloudStackJwsError) return error;
-  if (error instanceof PluginWorkerUnavailableError) {
-    return new CloudStackJwsError(
-      `MCP broker plugin is unavailable (operation=${operation})`,
-      "CONNECTOR_UNAVAILABLE",
-    );
-  }
-  if (error instanceof JsonRpcCallError) {
-    if (
-      error.code === PLUGIN_RPC_ERROR_CODES.TIMEOUT
-      || error.code === PLUGIN_RPC_ERROR_CODES.WORKER_UNAVAILABLE
-    ) {
-      return new CloudStackJwsError(
-        `MCP broker plugin is unavailable (operation=${operation})`,
-        "CONNECTOR_UNAVAILABLE",
-      );
-    }
-    const parsed = mcpBrokerErrorData(error.data);
-    const rawStatus = parsed?.status;
-    const rawRetryAt = parsed?.retryAt;
-    const rawReason = parsed?.brokerReason && ALLOWED_MCP_BROKER_REJECTION_REASONS.has(parsed.brokerReason)
-      ? parsed.brokerReason
-      : UNKNOWN_BROKER_REASON;
-    const rawCode = parsed?.brokerErrorCode && ALLOWED_MCP_BROKER_ERROR_CODES.has(parsed.brokerErrorCode)
-      ? parsed.brokerErrorCode
-      : rawStatus === 409
-        ? "REAUTHORIZATION_REQUIRED"
-        : rawStatus !== undefined
-          ? "CONNECTOR_REQUEST_FAILED"
-          : "CONNECTOR_UNAVAILABLE";
-    return new CloudStackJwsError(
-      `MCP broker plugin rejected the request (operation=${operation}, status=${rawStatus ?? "unknown"}, reason=${rawReason})`,
-      rawCode,
-      rawStatus,
-      rawRetryAt,
-      rawStatus !== undefined ? rawReason : undefined,
-    );
-  }
-  return new CloudStackJwsError(
-    `MCP broker plugin is unavailable (operation=${operation})`,
-    "CONNECTOR_UNAVAILABLE",
-  );
-}
-
-function parseBrokerBaseUrl(value: unknown): string | null {
-  if (value === undefined || value === null) return null;
-  if (typeof value !== "string" || value.length === 0 || value.length > 2048) {
-    throw badBrokerResponse();
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(value);
-  } catch {
-    throw badBrokerResponse();
-  }
-  if (
-    (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback(parsed.hostname)))
-    || parsed.username
-    || parsed.password
-    || parsed.search
-    || parsed.hash
-  ) {
-    throw badBrokerResponse();
-  }
-  parsed.pathname = parsed.pathname.replace(/\/$/, "");
-  return parsed.toString().replace(/\/$/, "");
-}
-
-function parseMcpBrokerIdentityResult(
-  raw: unknown,
-  plugin: AuthorizedMcpBrokerPlugin,
-): { configured: boolean; identity: McpBrokerIdentity | null } {
-  if (!isRecord(raw) || typeof raw.configured !== "boolean") {
-    throw badBrokerResponse();
-  }
-  if (!raw.configured) {
-    return { configured: false, identity: null };
-  }
-  const instanceId = raw.instanceId;
-  const environment = raw.environment;
-  if (
-    typeof instanceId !== "string"
-    || instanceId.length === 0
-    || instanceId.length > 200
-    || typeof environment !== "string"
-    || !VALID_ENVIRONMENTS.has(environment as CloudStackEnvironment)
-  ) {
-    throw badBrokerResponse();
-  }
-  const brokerBaseUrl = parseBrokerBaseUrl(raw.brokerBaseUrl);
-  let credentialGeneration: string | null = null;
-  if (raw.credentialGeneration !== undefined && raw.credentialGeneration !== null) {
-    if (
-      typeof raw.credentialGeneration !== "string"
-      || raw.credentialGeneration.length === 0
-      || raw.credentialGeneration.length > 256
-    ) {
-      throw badBrokerResponse();
-    }
-    credentialGeneration = raw.credentialGeneration;
-  }
-  return {
-    configured: true,
-    identity: Object.freeze({
-      instanceId,
-      environment: environment as CloudStackEnvironment,
-      brokerBaseUrl,
-      credentialGeneration,
-      pluginId: plugin.pluginId,
-      pluginKey: plugin.pluginKey,
-      processToken: plugin.processToken,
-    }),
-  };
-}
-
 async function callMcpBrokerWithTimeout<M extends HostToWorkerMethodName & McpBrokerMethodName>(
   plugin: AuthorizedMcpBrokerPlugin,
   method: M,
@@ -556,6 +377,54 @@ async function callMcpBrokerWithTimeout<M extends HostToWorkerMethodName & McpBr
   }
 }
 
+type ReadyMcpBrokerPluginRow = {
+  id: string;
+  pluginKey: string;
+  manifestJson: PaperclipPluginManifestV1 | null;
+};
+
+function selectAuthorizedMcpBrokerPlugin(
+  readyPlugins: readonly ReadyMcpBrokerPluginRow[],
+  workerManager: PluginWorkerManager,
+  options: {
+    companyId?: string | null;
+    pluginKey?: string;
+    method?: McpBrokerMethodName;
+    env: NodeJS.ProcessEnv;
+  },
+): AuthorizedMcpBrokerPlugin | null {
+  const companyId = options.companyId?.trim() || null;
+  for (const plugin of readyPlugins) {
+    if (options.pluginKey && plugin.pluginKey !== options.pluginKey) continue;
+    const manifest = plugin.manifestJson;
+    if (!manifest?.capabilities?.includes("mcp.broker.provide")) continue;
+    if (!workerManager.isRunning(plugin.id)) continue;
+    if (!mcpBrokerWorkerSupportsMethod(workerManager, plugin.id, options.method)) continue;
+    if (!isOperatorTrustedMcpBrokerPlugin(plugin.pluginKey, options.env)) continue;
+    if (companyId) {
+      try {
+        if (
+          hasManagedPluginEnabledCompaniesScope(plugin.pluginKey, options.env)
+          && !managedPluginEnabledCompanies(plugin.pluginKey, options.env).includes(companyId)
+        ) {
+          continue;
+        }
+      } catch {
+        continue;
+      }
+    }
+    return {
+      pluginId: plugin.id,
+      pluginKey: plugin.pluginKey,
+      manifest,
+      workerManager,
+      processToken: workerManager.getWorker?.(plugin.id)?.processToken ?? null,
+      managed: true,
+    };
+  }
+  return null;
+}
+
 /**
  * Resolve an operator-trusted `mcp.broker.provide` plugin.
  *
@@ -576,8 +445,6 @@ export async function resolveAuthorizedMcpBrokerPlugin(
   if (!workerManager) return null;
 
   const env = options.env ?? process.env;
-  const companyId = options.companyId?.trim() || null;
-
   const readyPlugins = await db
     .select({
       id: plugins.id,
@@ -588,35 +455,12 @@ export async function resolveAuthorizedMcpBrokerPlugin(
     .where(eq(plugins.status, "ready"))
     .orderBy(asc(plugins.pluginKey), asc(plugins.id));
 
-  for (const plugin of readyPlugins) {
-    if (options.pluginKey && plugin.pluginKey !== options.pluginKey) continue;
-    const manifest = plugin.manifestJson;
-    if (!manifest?.capabilities?.includes("mcp.broker.provide")) continue;
-    if (!workerManager.isRunning(plugin.id)) continue;
-    if (!mcpBrokerWorkerSupportsMethod(workerManager, plugin.id, options.method)) continue;
-    if (!isOperatorTrustedMcpBrokerPlugin(plugin.pluginKey, env)) continue;
-    if (companyId) {
-      try {
-        if (
-          hasManagedPluginEnabledCompaniesScope(plugin.pluginKey, env)
-          && !managedPluginEnabledCompanies(plugin.pluginKey, env).includes(companyId)
-        ) {
-          continue;
-        }
-      } catch {
-        continue;
-      }
-    }
-    return {
-      pluginId: plugin.id,
-      pluginKey: plugin.pluginKey,
-      manifest,
-      workerManager,
-      processToken: workerManager.getWorker?.(plugin.id)?.processToken ?? null,
-      managed: true,
-    };
-  }
-  return null;
+  return selectAuthorizedMcpBrokerPlugin(readyPlugins, workerManager, {
+    companyId: options.companyId,
+    pluginKey: options.pluginKey,
+    method: options.method,
+    env,
+  });
 }
 
 async function probePluginMcpBrokerIdentity(
@@ -694,28 +538,37 @@ async function probePluginMcpBrokerIdentity(
       currentToken === plugin.processToken
       && plugin.workerManager.isRunning(plugin.pluginId)
       && getManagerCacheEpoch(plugin.workerManager) === startEpoch;
-    if (stillCurrent) {
-      getCacheMap(identityCache, plugin.workerManager).set(cacheKey, {
-        pluginId: plugin.pluginId,
-        processToken: plugin.processToken,
-        identity,
-        configured,
-        transientFailure,
-        error,
-        expiresAt,
-      });
-      if (normalizedCompanyId === null) {
-        if (identity) {
-          latestVerifiedIdentity.set(plugin.workerManager, {
-            pluginId: plugin.pluginId,
-            processToken: plugin.processToken,
-            identity,
-          });
-        } else if (!transientFailure) {
-          const latest = latestVerifiedIdentity.get(plugin.workerManager);
-          if (latest?.pluginId === plugin.pluginId) {
-            latestVerifiedIdentity.delete(plugin.workerManager);
-          }
+    if (!stillCurrent) {
+      return {
+        identity: null,
+        configured: false,
+        transientFailure: true,
+        error: new CloudStackJwsError(
+          "MCP broker plugin identity changed while request was in flight",
+          "CONNECTOR_UNAVAILABLE",
+        ),
+      };
+    }
+    getCacheMap(identityCache, plugin.workerManager).set(cacheKey, {
+      pluginId: plugin.pluginId,
+      processToken: plugin.processToken,
+      identity,
+      configured,
+      transientFailure,
+      error,
+      expiresAt,
+    });
+    if (normalizedCompanyId === null) {
+      if (identity) {
+        latestVerifiedIdentity.set(plugin.workerManager, {
+          pluginId: plugin.pluginId,
+          processToken: plugin.processToken,
+          identity,
+        });
+      } else if (!transientFailure) {
+        const latest = latestVerifiedIdentity.get(plugin.workerManager);
+        if (latest?.pluginId === plugin.pluginId) {
+          latestVerifiedIdentity.delete(plugin.workerManager);
         }
       }
     }
@@ -738,13 +591,6 @@ async function probePluginMcpBrokerIdentity(
   return probePromise;
 }
 
-function assertNonEmptyString(value: unknown, label: string): string {
-  if (typeof value !== "string" || value.length === 0) {
-    throw new CloudStackJwsError(`Invalid ${label}`, "CONNECTOR_CONFIG_INVALID");
-  }
-  return value;
-}
-
 export function createMcpBrokerClientFromPlugin(
   plugin: AuthorizedMcpBrokerPlugin,
   identity: McpBrokerIdentity,
@@ -753,6 +599,7 @@ export function createMcpBrokerClientFromPlugin(
   const timeoutMs = clampTimeoutMs(options.timeoutMs);
   const boundCompanyId = normalizeIdentityCompanyId(options.companyId);
   const boundCacheKey = identityScopeCacheKey(plugin.pluginId, boundCompanyId);
+  const createdEpoch = getManagerCacheEpoch(plugin.workerManager);
 
   return {
     pluginId: plugin.pluginId,
@@ -763,6 +610,7 @@ export function createMcpBrokerClientFromPlugin(
       if (!plugin.workerManager.isRunning(plugin.pluginId)) return false;
       const currentToken = plugin.workerManager.getWorker?.(plugin.pluginId)?.processToken ?? null;
       if (currentToken !== plugin.processToken) return false;
+      if (getManagerCacheEpoch(plugin.workerManager) !== createdEpoch) return false;
       const cached = identityCache.get(plugin.workerManager)?.get(boundCacheKey);
       if (cached && cached.processToken === plugin.processToken && !cached.transientFailure) {
         return sameMcpBrokerIdentity(identity, cached.identity);
@@ -897,6 +745,122 @@ export async function resolveMcpBrokerClient(
       now: options.now,
     }),
     transientFailure: false,
+  };
+}
+
+/**
+ * Load ready MCP broker plugin candidates once per pass (O(1) DB query) and
+ * resolve/memoize company-scoped broker clients on demand while enforcing each
+ * plugin's `enabledCompanies` allowlist.
+ */
+export async function createMcpBrokerScopedResolver(
+  db: Db,
+  options: Omit<ResolveMcpBrokerOptions, "companyId"> = {},
+): Promise<McpBrokerScopedResolver> {
+  const workerManager = options.workerManager !== undefined
+    ? options.workerManager
+    : getRegisteredPluginWorkerManager(db);
+  if (!workerManager) {
+    return {
+      hasCandidatePlugins: false,
+      allowedCompanyIds: null,
+      resolveClientForCompany: async () => ({ client: null, transientFailure: false }),
+    };
+  }
+
+  const env = options.env ?? process.env;
+  const readyPlugins = await db
+    .select({
+      id: plugins.id,
+      pluginKey: plugins.pluginKey,
+      manifestJson: plugins.manifestJson,
+    })
+    .from(plugins)
+    .where(eq(plugins.status, "ready"))
+    .orderBy(asc(plugins.pluginKey), asc(plugins.id));
+
+  const candidatePlugins = readyPlugins.filter((plugin) => {
+    if (options.pluginKey && plugin.pluginKey !== options.pluginKey) return false;
+    const manifest = plugin.manifestJson;
+    if (!manifest?.capabilities?.includes("mcp.broker.provide")) return false;
+    if (!workerManager.isRunning(plugin.id)) return false;
+    if (!mcpBrokerWorkerSupportsMethod(workerManager, plugin.id, options.method)) return false;
+    if (!isOperatorTrustedMcpBrokerPlugin(plugin.pluginKey, env)) return false;
+    return true;
+  });
+
+  let allowedCompanyIds: string[] | null = null;
+  if (candidatePlugins.length > 0) {
+    let hasUnscopedCandidate = false;
+    const allowedSet = new Set<string>();
+    for (const plugin of candidatePlugins) {
+      try {
+        if (!hasManagedPluginEnabledCompaniesScope(plugin.pluginKey, env)) {
+          hasUnscopedCandidate = true;
+          break;
+        }
+        for (const companyId of managedPluginEnabledCompanies(plugin.pluginKey, env)) {
+          const trimmed = companyId.trim();
+          if (trimmed) allowedSet.add(trimmed);
+        }
+      } catch {
+        // Fail closed for this candidate plugin.
+      }
+    }
+    if (!hasUnscopedCandidate) {
+      allowedCompanyIds = [...allowedSet];
+    }
+  }
+
+  const resolutionByCompany = new Map<string, Promise<McpBrokerClientResolution>>();
+  const resolveClientForCompany = (companyId: string): Promise<McpBrokerClientResolution> => {
+    const normalized = normalizeIdentityCompanyId(companyId);
+    if (!normalized || candidatePlugins.length === 0) {
+      return Promise.resolve({ client: null, transientFailure: false });
+    }
+    const existing = resolutionByCompany.get(normalized);
+    if (existing) return existing;
+
+    const promise = (async (): Promise<McpBrokerClientResolution> => {
+      const plugin = selectAuthorizedMcpBrokerPlugin(candidatePlugins, workerManager, {
+        companyId: normalized,
+        pluginKey: options.pluginKey,
+        method: options.method,
+        env,
+      });
+      if (!plugin) {
+        return { client: null, transientFailure: false };
+      }
+      const identityResolution = await probePluginMcpBrokerIdentity(plugin, {
+        companyId: normalized,
+        timeoutMs: options.timeoutMs,
+        now: options.now,
+        bypassCache: options.bypassCache,
+      });
+      if (!identityResolution.identity) {
+        return {
+          client: null,
+          transientFailure: identityResolution.transientFailure,
+          ...(identityResolution.error !== undefined ? { error: identityResolution.error } : {}),
+        };
+      }
+      return {
+        client: createMcpBrokerClientFromPlugin(plugin, identityResolution.identity, {
+          companyId: normalized,
+          timeoutMs: options.timeoutMs,
+          now: options.now,
+        }),
+        transientFailure: false,
+      };
+    })();
+    resolutionByCompany.set(normalized, promise);
+    return promise;
+  };
+
+  return {
+    hasCandidatePlugins: candidatePlugins.length > 0,
+    allowedCompanyIds,
+    resolveClientForCompany,
   };
 }
 

@@ -45,7 +45,7 @@ describe("one-time managed device cutover",()=>{
     current.identity={stackId:"stack",canonicalOrigin:"https://tenant.example.test"};const f=fixture({stackId:null,at:null});
     expect(await requiresMcpDeviceBroker(f.tx,resource)).toBe(false);
     expect(await requiresMcpDeviceBroker(f.tx,"https://tenant.example.test/mcp/runner")).toBe(false);
-    expect(await requiresMcpDeviceBroker(f.tx,"https://old.example.test/mcp/paperclip")).toBe(false);expect(f.reads()).toBe(1);
+    expect(await requiresMcpDeviceBroker(f.tx,"https://old.example.test/mcp/paperclip")).toBe(false);expect(f.reads()).toBe(2);
   });
   it("same-stack origin replacement and identity rotation during inspection cannot inherit cutover",async()=>{
     current.identity={stackId:"stack",canonicalOrigin:"https://replacement.example.test"};
@@ -70,6 +70,25 @@ describe("one-time managed device cutover",()=>{
     const dotResource = `${identity.origin}/mcp/runner`;
     expect(await requiresMcpDeviceBroker(fixture({ latch: cutover }).tx, dotResource)).toBe(true);
     expect(await requiresMcpDeviceBroker(fixture({ latch: { ...cutover, stackId: "foreign" } }).tx, dotResource)).toBe(false);
+  });
+
+  it("keeps Dot device cutover fail-closed when broker identity is temporarily unavailable during restart", async () => {
+    current.identity = { stackId: "stack", canonicalOrigin: identity.origin };
+    current.connectorInstanceId = undefined;
+    const cutover = { version: 1, profile: "hosted-dot-v1", stackId: "stack", instanceId: "inst-plugin-1", origin: identity.origin };
+    const dotResource = `${identity.origin}/mcp/runner`;
+
+    // Broker stopped/restarting -> resolveMcpBrokerInstanceId returns null,
+    // yet stored cutover latch for this stack+origin MUST keep tenant ingress closed.
+    expect(await requiresMcpDeviceBroker(fixture({ latch: cutover }).tx, dotResource)).toBe(true);
+    // Foreign stack or replaced origin still cannot inherit the latch while broker is unavailable.
+    expect(await requiresMcpDeviceBroker(fixture({ latch: { ...cutover, stackId: "foreign" } }).tx, dotResource)).toBe(false);
+    expect(await requiresMcpDeviceBroker(fixture({ latch: { ...cutover, origin: "https://old.example.test" } }).tx, dotResource)).toBe(false);
+    // Missing latch stays open.
+    expect(await requiresMcpDeviceBroker(fixture({ latch: null }).tx, dotResource)).toBe(false);
+    // Live replacement broker instance that has not cut over yet returns false.
+    current.connectorInstanceId = "inst-replacement";
+    expect(await requiresMcpDeviceBroker(fixture({ latch: cutover }).tx, dotResource)).toBe(false);
   });
 
 });

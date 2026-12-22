@@ -20,13 +20,36 @@ export async function installMcpDeviceCutover(tx:Db,receipt:McpClientMirrorRecei
   await tx.update(state).set({deviceCutoverStackId:stackId,deviceCutoverAt:row.deviceCutoverAt??sql`clock_timestamp()`}).where(eq(state.id,"public"));
 }
 export async function requiresMcpDeviceBroker(tx:Pick<Db,"select">,resource:string){
-  const dot = await currentDotDeviceNamespace(tx, resource);
-  if (dot) {
+  const identity = getCloudRuntimeIdentity();
+  if (identity && resource === identity.canonicalOrigin + "/mcp/runner") {
     const [row] = await tx.select({ latch: state.dotDeviceCutover }).from(state).where(eq(state.id, "public"));
-    const current = await currentDotDeviceNamespace(tx, resource), latch = row?.latch;
-    return Boolean(current && latch?.version === 1 && latch.profile === "hosted-dot-v1"
-      && latch.stackId === current.stackId && latch.instanceId === current.instanceId && latch.origin === current.origin
-      && current.stackId === dot.stackId && current.instanceId === dot.instanceId && current.origin === dot.origin);
+    const currentIdentity = getCloudRuntimeIdentity();
+    const latch = row?.latch;
+    if (
+      !currentIdentity
+      || currentIdentity.stackId !== identity.stackId
+      || currentIdentity.canonicalOrigin !== identity.canonicalOrigin
+      || latch?.version !== 1
+      || latch.profile !== "hosted-dot-v1"
+      || latch.stackId !== currentIdentity.stackId
+      || latch.origin !== currentIdentity.canonicalOrigin
+      || typeof latch.instanceId !== "string"
+      || latch.instanceId.length === 0
+    ) {
+      return false;
+    }
+    const instanceId = await resolveMcpBrokerInstanceId(tx as Db);
+    const finalIdentity = getCloudRuntimeIdentity();
+    if (
+      !finalIdentity
+      || finalIdentity.stackId !== identity.stackId
+      || finalIdentity.canonicalOrigin !== identity.canonicalOrigin
+    ) {
+      return false;
+    }
+    // Fail closed when a cutover latch is stored for this verified stack/origin
+    // while the broker identity is temporarily unavailable (e.g. plugin restart).
+    return !instanceId || latch.instanceId === instanceId;
   }
   const stackId=currentMcpDeviceCutoverStack(resource);if(!stackId)return false;
   const[row]=await tx.select({stackId:state.deviceCutoverStackId,at:state.deviceCutoverAt,receipt:state.receipt}).from(state).where(eq(state.id,"public"));

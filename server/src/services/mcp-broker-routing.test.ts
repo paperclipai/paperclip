@@ -25,7 +25,7 @@ import {
 } from "./cloud-runtime-identity.js";
 import { distributionBundleDigest } from "./distribution-plugin-catalog.js";
 import { MANAGED_CONFIG_ENV_KEY } from "./managed-config.js";
-import { resolveMcpBrokerInstanceId } from "./mcp-broker-plugin.js";
+import { invalidateMcpBrokerIdentityCache, resolveMcpBrokerInstanceId } from "./mcp-broker-plugin.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import {
   registerDbPluginWorkerManager,
@@ -121,7 +121,7 @@ function createMockWorkerManager(options: {
         : undefined,
     call,
   } as unknown as PluginWorkerManager;
-  return { manager, call };
+  return { manager, call, running };
 }
 
 describe("mcp-broker-plugin caller routing and fallback", () => {
@@ -153,7 +153,7 @@ describe("mcp-broker-plugin caller routing and fallback", () => {
     );
   }
 
-  function stubManagedProcessEnv() {
+  function stubManagedProcessEnv(options: { enabledCompanies?: string[] } = {}) {
     vi.stubEnv(BUNDLED_CATALOG_ROOT_ENV_VAR, root);
     vi.stubEnv(
       MANAGED_CONFIG_ENV_KEY,
@@ -162,7 +162,10 @@ describe("mcp-broker-plugin caller routing and fallback", () => {
         mode: "cloud",
         catalogVersion: "1",
         features: {},
-        plugins: { autoInstall: [MANAGED_CATALOG_KEY] },
+        plugins: {
+          autoInstall: [MANAGED_CATALOG_KEY],
+          ...(options.enabledCompanies ? { enabledCompanies: { [MANAGED_CATALOG_KEY]: options.enabledCompanies } } : {}),
+        },
       }),
     );
   }
@@ -427,6 +430,152 @@ describe("mcp-broker-plugin caller routing and fallback", () => {
     expect(runtimeState.fallbackSyncRevocation).toHaveBeenCalledTimes(1);
   });
 
+  it("enforces enabledCompanies per grant in startMcpRevocationIndexSync without leaking unauthorized company keys", async () => {
+    const companyA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const companyB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const grantRows = [
+      {
+        id: "33333333-3333-4333-8333-333333333331",
+        companyId: companyA,
+        userId: "operator-a",
+        clientId: "client-a",
+        resource: `${ORIGIN}/mcp/paperclip`,
+        revokedAt: null as Date | null,
+        revocationRevision: 0,
+        revocationIndexReceipt: null as { version: 1; authorityId: string; keyId: string; revision: number; generation: string } | null,
+      },
+      {
+        id: "33333333-3333-4333-8333-333333333332",
+        companyId: companyB,
+        userId: "operator-b",
+        clientId: "client-b",
+        resource: `${ORIGIN}/mcp/paperclip`,
+        revokedAt: null as Date | null,
+        revocationRevision: 0,
+        revocationIndexReceipt: null as { version: 1; authorityId: string; keyId: string; revision: number; generation: string } | null,
+      },
+    ];
+    let pluginTableQueries = 0;
+    const db = {
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === pluginsTable) {
+            return {
+              where: () => ({
+                orderBy: async () => {
+                  pluginTableQueries++;
+                  return [
+                    {
+                      id: "plugin-managed",
+                      pluginKey: MANAGED_PLUGIN_KEY,
+                      manifestJson: { capabilities: ["mcp.broker.provide"] },
+                    },
+                  ];
+                },
+              }),
+            };
+          }
+          if (table === oauthGrants) {
+            return {
+              where: () => ({
+                limit: async () => [{ id: grantRows[0]!.id }],
+                orderBy: () => ({
+                  limit: async () => grantRows.map((grant) => ({ grant: { ...grant } })),
+                }),
+              }),
+            };
+          }
+          if (table === oauthTokens) {
+            return { where: () => ({ orderBy: () => ({ limit: async () => [] }) }) };
+          }
+          return { where: () => ({ limit: async () => [] }) };
+        },
+      }),
+      update: () => ({
+        set: (patch: { revocationIndexReceipt?: { version: 1; authorityId: string; keyId: string; revision: number; generation: string } | null }) => ({
+          where: async () => {
+            if (patch.revocationIndexReceipt) {
+              const target = grantRows.find((g) => g.revocationIndexReceipt === null);
+              if (target) target.revocationIndexReceipt = patch.revocationIndexReceipt;
+            }
+            return [];
+          },
+        }),
+      }),
+    } as unknown as Db;
+
+    const completeRevocation = (req: McpRevocationIndexRequest) => ({
+      complete: true,
+      receipt: {
+        version: 1 as const,
+        authorityId: req.authorityId,
+        keyId: req.keyId,
+        revision: req.revision,
+        generation: createHash("sha256").update(`${req.authorityId}:${req.revision}`).digest("hex"),
+      },
+    });
+    const pluginIdentityCalls: unknown[] = [];
+    const pluginRevocationCalls: McpRevocationIndexRequest[] = [];
+    const { manager } = createMockWorkerManager({
+      runningIds: ["plugin-managed"],
+      processTokens: { "plugin-managed": Symbol("rev-scoped-proc") },
+      callImpl: async (_id, method, params) => {
+        if (method === "getMcpBrokerIdentity") {
+          pluginIdentityCalls.push(params);
+          return { configured: true, instanceId: "inst-plugin-scoped", environment: "test" };
+        }
+        if (method === "syncMcpRevocationIndex") {
+          const parsed = JSON.parse((params as { serialized: string }).serialized) as McpRevocationIndexRequest;
+          pluginRevocationCalls.push(parsed);
+          return { mcpRevocationIndex: completeRevocation(parsed) };
+        }
+        return null;
+      },
+    });
+    stubManagedProcessEnv({ enabledCompanies: [companyA] });
+    registerDbPluginWorkerManager(db, manager);
+    try {
+      // 1. Plugin-only (no legacy fallback): companyA publishes through plugin,
+      //    companyB is NEVER sent to the plugin and does not trigger extra plugins queries.
+      const register = vi.fn();
+      startMcpRevocationIndexSync(db, { register }, { key: Buffer.alloc(32, 7).toString("base64url") });
+      await register.mock.calls[0]![1].run(new AbortController().signal);
+      expect(pluginTableQueries).toBe(1);
+      expect(pluginRevocationCalls).toHaveLength(1);
+      expect(pluginRevocationCalls[0]!.companyId).toBe(companyA);
+      expect(pluginIdentityCalls.every((p) => (p as { companyId?: string })?.companyId === companyA)).toBe(true);
+      expect(grantRows[0]!.revocationIndexReceipt).not.toBeNull();
+      expect(grantRows[1]!.revocationIndexReceipt).toBeNull();
+      expect(runtimeState.fallbackSyncRevocation).not.toHaveBeenCalled();
+
+      // 2. With legacy fallback configured: companyA still uses plugin, companyB falls back to legacy
+      //    and is STILL never sent to the plugin.
+      grantRows[0]!.revocationIndexReceipt = null;
+      grantRows[1]!.revocationIndexReceipt = null;
+      pluginRevocationCalls.length = 0;
+      pluginIdentityCalls.length = 0;
+      runtimeState.envConfig = {
+        baseUrl: "https://broker.example.test",
+        instanceId: "inst-env-fallback",
+        environment: "test",
+        signPrivateKey: "k1",
+        sealPrivateKey: "k2",
+      };
+      const legacyCompanies: string[] = [];
+      runtimeState.fallbackSyncRevocation.mockImplementation(async ({ companyId, serialized }: { companyId: string; serialized: string }) => {
+        legacyCompanies.push(companyId);
+        return completeRevocation(JSON.parse(serialized) as McpRevocationIndexRequest);
+      });
+      await register.mock.calls[0]![1].run(new AbortController().signal);
+      expect(pluginRevocationCalls).toHaveLength(1);
+      expect(pluginRevocationCalls[0]!.companyId).toBe(companyA);
+      expect(pluginIdentityCalls.every((p) => (p as { companyId?: string })?.companyId === companyA)).toBe(true);
+      expect(legacyCompanies).toEqual([companyB]);
+    } finally {
+      unregisterDbPluginWorkerManager(db);
+    }
+  });
+
   it("routes authorizeDotCloudEvent through operator-trusted plugin, fences rotation, and falls back when absent", async () => {
     const resource = `${ORIGIN}/mcp/runner`;
     const principal: McpPrincipal = {
@@ -470,6 +619,9 @@ describe("mcp-broker-plugin caller routing and fallback", () => {
 
     let credGen = "gen-1";
     let rotateDuringVerify = false;
+    let invalidateDuringFinalIdentity = false;
+    let finalIdentityGate: Promise<void> | null = null;
+    let releaseFinalIdentity: (() => void) | null = null;
     const identityProbeParams: unknown[] = [];
     const { manager, call } = createMockWorkerManager({
       runningIds: ["plugin-managed"],
@@ -483,10 +635,20 @@ describe("mcp-broker-plugin caller routing and fallback", () => {
           if (companyId !== COMPANY_ID) {
             return { configured: true, instanceId: "inst-global-different", environment: "test", credentialGeneration: "gen-global" };
           }
-          return { configured: true, instanceId: "inst-plugin-dot", environment: "test", credentialGeneration: credGen };
+          const preInvalidationReply = { configured: true, instanceId: "inst-plugin-dot", environment: "test", credentialGeneration: credGen };
+          if (invalidateDuringFinalIdentity && finalIdentityGate) {
+            invalidateMcpBrokerIdentityCache(manager, "plugin-managed");
+            await finalIdentityGate;
+          }
+          return preInvalidationReply;
         }
         if (method === "verifyMcpSubscriptionAuthority") {
           if (rotateDuringVerify) credGen = "gen-rotated";
+          if (invalidateDuringFinalIdentity) {
+            finalIdentityGate = new Promise<void>((res) => {
+              releaseFinalIdentity = res;
+            });
+          }
           return {
             authority: {
               version: 1,
@@ -527,6 +689,18 @@ describe("mcp-broker-plugin caller routing and fallback", () => {
       await expect(authorizeDotCloudEvent(oauth, principal, proof, vi.fn(), Date.now, { db })).rejects.toMatchObject({
         code: -32602,
       });
+      expect(oauth.authorizeGrant).toHaveBeenCalledTimes(1);
+
+      // Invalidation while the final identity check is in flight MUST fail closed
+      // even when the worker resolves with the old pre-invalidation identity.
+      rotateDuringVerify = false;
+      invalidateDuringFinalIdentity = true;
+      const pendingAuth = authorizeDotCloudEvent(oauth, principal, proof, vi.fn(), Date.now, { db });
+      await vi.waitFor(() => {
+        expect(releaseFinalIdentity).not.toBeNull();
+      });
+      releaseFinalIdentity!();
+      await expect(pendingAuth).rejects.toMatchObject({ code: -32602 });
       expect(oauth.authorizeGrant).toHaveBeenCalledTimes(1);
     } finally {
       unregisterDbPluginWorkerManager(db);
@@ -613,7 +787,7 @@ describe("mcp-broker-plugin caller routing and fallback", () => {
     } as unknown as Db;
 
     let credGen = "gen-principal-1";
-    const { manager } = createMockWorkerManager({
+    const { manager, running } = createMockWorkerManager({
       runningIds: ["plugin-managed"],
       processTokens: { "plugin-managed": Symbol("id-proc") },
       callImpl: async (_id, method) => {
@@ -641,6 +815,13 @@ describe("mcp-broker-plugin caller routing and fallback", () => {
       );
       expect(validationOrigin).toBe(ORIGIN);
       expect(await requiresMcpDeviceBroker(db, `${ORIGIN}/mcp/runner`)).toBe(true);
+
+      // Stopping the broker plugin (restart window) makes resolveMcpBrokerInstanceId return null,
+      // yet requiresMcpDeviceBroker MUST stay true to keep tenant device ingress closed.
+      running.delete("plugin-managed");
+      expect(await resolveMcpBrokerInstanceId(db)).toBeNull();
+      expect(await requiresMcpDeviceBroker(db, `${ORIGIN}/mcp/runner`)).toBe(true);
+      running.add("plugin-managed");
 
       const resolvedId = await resolveMcpBrokerInstanceId(db);
       expect(resolvedId).toBe("inst-plugin-id");
