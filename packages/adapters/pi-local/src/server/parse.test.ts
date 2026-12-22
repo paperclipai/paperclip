@@ -271,3 +271,58 @@ describe("isPiUnknownSessionError", () => {
     expect(isPiUnknownSessionError("working fine", "no errors")).toBe(false);
   });
 });
+
+describe("terminal provider failures", () => {
+  it.each([
+    {
+      name: "retains an assistant error after successful Pi auto-retry without a terminal failure",
+      events: [
+        { type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 503" } },
+        { type: "auto_retry_end", success: true },
+        { type: "message_end", message: { role: "assistant", stopReason: "stop" } },
+      ],
+      errors: ["HTTP 503"],
+      terminalError: null,
+    },
+    {
+      name: "retains both errors when Pi exhausts auto-retry",
+      events: [
+        { type: "error", message: "HTTP 503" },
+        { type: "auto_retry_end", success: false, finalError: "HTTP 503 again" },
+      ],
+      errors: ["HTTP 503", "HTTP 503 again"],
+      terminalError: { message: "HTTP 503 again", category: "provider_unavailable" },
+    },
+    {
+      name: "classifies an abort without adding it to errors",
+      events: [{ type: "message_end", message: { role: "assistant", stopReason: "aborted" } }],
+      errors: [],
+      terminalError: { message: "Pi request aborted.", category: "abort" },
+    },
+    {
+      name: "retains standalone errors in order but classifies only the last one",
+      events: [{ type: "error", message: "first" }, { type: "error", message: "second" }],
+      errors: ["first", "second"],
+      terminalError: { message: "second", category: "unknown" },
+    },
+  ])("$name", ({ events, errors, terminalError }) => {
+    const parsed = parsePiJsonl(events.map((event) => JSON.stringify(event)).join("\n"), { includeAssistantErrors: true });
+    expect(parsed.errors).toEqual(errors);
+    expect(parsed.terminalError).toEqual(terminalError);
+  });
+
+  it("surfaces and deduplicates errors from Pi assistant messages", () => {
+    const message = { role: "assistant", content: [], stopReason: "error", errorMessage: "400 Context limit exceeded" };
+    const parsed = parsePiJsonl([
+      { type: "message_end", message },
+      { type: "turn_end", message },
+      { type: "agent_end", messages: [message] },
+    ].map(event => JSON.stringify(event)).join("\n"), { includeAssistantErrors: true });
+    expect(parsed.errors).toEqual(["400 Context limit exceeded"]);
+  });
+  it("reports an error even when the provider omitted its message", () => {
+    const stdout = JSON.stringify({ type: "turn_end", message: { role: "assistant", stopReason: "error" } });
+    expect(parsePiJsonl(stdout, { includeAssistantErrors: true }).errors).toEqual(["Pi provider request failed."]);
+    expect(parsePiJsonl(stdout).errors).toEqual([]);
+  });
+});
