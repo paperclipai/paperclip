@@ -2206,3 +2206,255 @@ describe("verifyPluginRunnerTaskReattachment", () => {
     },
   );
 });
+
+describe("sendStopOnce retry behavior", () => {
+  const retryableStopError = () =>
+    Object.assign(
+      new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+      {
+        pluginTaskError: {
+          operation: "stop" as const,
+          rpcErrorCode: "worker_error" as const,
+          cause: "worker_exception" as const,
+          retryable: true,
+        },
+      },
+    );
+
+  it("retries transient retryable worker_exception stop failures during checkpoint and proves retirement", async () => {
+    const recordedDelays: number[] = [];
+    timerDelays.capture = recordedDelays;
+    try {
+      const { task } = provider();
+      const perform = task.getMockImplementation()!;
+      let stopAttempts = 0;
+      task.mockImplementation(async operation => {
+        if (operation.kind === "stop") {
+          stopAttempts += 1;
+          if (stopAttempts <= 2) throw retryableStopError();
+        }
+        return perform(operation);
+      });
+      ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+      const retained = vi.fn(async () => {});
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        projectAuthCheckVersion: 1,
+        task,
+        projectIds: [],
+        harness: "codex",
+        warmTaskVersion: 1,
+        accountIdentity: "account",
+        onSessionRetained: retained,
+      });
+      await prepare(owner);
+      const registration = await owner.registration({} as never, "run");
+      const spec = launchSpec();
+      spec.nativeRunner!.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 300_000 };
+      const handle = owner.launcher(spec);
+      registration.activate();
+      await registration.ready();
+      await registration.release();
+
+      await registration.checkpoint("settled");
+      await handle.completion;
+
+      expect(stopAttempts).toBe(3);
+      expect(recordedDelays).toEqual([50, 100]);
+      expect(owner.isRetired()).toBe(true);
+      expect(retained).toHaveBeenCalledTimes(1);
+      expect(await owner.retireSupersededTask()).toBe(true);
+      expect(task.mock.calls.filter(([op]) => op.kind === "stop")).toHaveLength(3);
+    } finally {
+      timerDelays.capture = null;
+    }
+  });
+
+  it("retries transient worker_exception during retireSupersededTask without resending stop once confirmed", async () => {
+    const { task } = provider();
+    const perform = task.getMockImplementation()!;
+    let stopAttempts = 0;
+    task.mockImplementation(async operation => {
+      if (operation.kind === "stop") {
+        stopAttempts += 1;
+        if (stopAttempts === 1) throw retryableStopError();
+      }
+      return perform(operation);
+    });
+    ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectAuthCheckVersion: 1,
+      task,
+      projectIds: [],
+      harness: "codex",
+      warmTaskVersion: 1,
+      accountIdentity: "account",
+      pollMs: 1,
+    });
+    await prepare(owner);
+    const registration = await owner.registration({} as never, "run");
+    const spec = launchSpec();
+    spec.nativeRunner!.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 300_000 };
+    const handle = owner.launcher(spec);
+    registration.activate();
+    await registration.ready();
+    await registration.release();
+
+    await expect(owner.retireSupersededTask()).resolves.toBe(true);
+    await handle.completion;
+    expect(stopAttempts).toBe(2);
+    expect(owner.isRetired()).toBe(true);
+
+    await registration.checkpoint("unsettled");
+    expect(task.mock.calls.filter(([op]) => op.kind === "stop")).toHaveLength(2);
+  });
+
+  it.each([
+    {
+      label: "capability_denied",
+      pluginTaskError: {
+        operation: "stop" as const,
+        rpcErrorCode: "capability_denied" as const,
+        cause: "capability_denied" as const,
+        retryable: false,
+      },
+    },
+    {
+      label: "invalid_request",
+      pluginTaskError: {
+        operation: "stop" as const,
+        rpcErrorCode: "worker_error" as const,
+        cause: "invalid_request" as const,
+        retryable: false,
+      },
+    },
+  ])("fails closed without retrying non-retryable stop error ($label)", async ({ pluginTaskError }) => {
+    const recordedDelays: number[] = [];
+    timerDelays.capture = recordedDelays;
+    try {
+      const { task } = provider();
+      const perform = task.getMockImplementation()!;
+      const fatalError = Object.assign(new Error("non-retryable stop failure"), { pluginTaskError });
+      task.mockImplementation(async operation => {
+        if (operation.kind === "stop") throw fatalError;
+        return perform(operation);
+      });
+      ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        projectAuthCheckVersion: 1,
+        task,
+        projectIds: [],
+        harness: "codex",
+        warmTaskVersion: 1,
+        accountIdentity: "account",
+      });
+      await prepare(owner);
+      const registration = await owner.registration({} as never, "run");
+      const spec = launchSpec();
+      spec.nativeRunner!.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 300_000 };
+      owner.launcher(spec);
+      registration.activate();
+      await registration.ready();
+      await registration.release();
+
+      await expect(registration.checkpoint("settled")).rejects.toThrow("non-retryable stop failure");
+      expect(task.mock.calls.filter(([op]) => op.kind === "stop")).toHaveLength(1);
+      expect(recordedDelays).toEqual([]);
+      expect(owner.isRetired()).toBe(false);
+    } finally {
+      timerDelays.capture = null;
+    }
+  });
+
+  it("bounds stop retries on persistent transient failures and allows later retirement recovery", async () => {
+    const recordedDelays: number[] = [];
+    timerDelays.capture = recordedDelays;
+    try {
+      const { task } = provider();
+      const perform = task.getMockImplementation()!;
+      let stopAttempts = 0;
+      task.mockImplementation(async operation => {
+        if (operation.kind === "stop") {
+          stopAttempts += 1;
+          if (stopAttempts <= 5) throw retryableStopError();
+        }
+        return perform(operation);
+      });
+      ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        projectAuthCheckVersion: 1,
+        task,
+        projectIds: [],
+        harness: "codex",
+        warmTaskVersion: 1,
+        accountIdentity: "account",
+      });
+      await prepare(owner);
+      const registration = await owner.registration({} as never, "run");
+      const spec = launchSpec();
+      spec.nativeRunner!.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 300_000 };
+      const handle = owner.launcher(spec);
+      registration.activate();
+      await registration.ready();
+      await registration.release();
+
+      await expect(registration.checkpoint("settled")).rejects.toThrow("reconcile the same task before retrying");
+      expect(stopAttempts).toBe(5);
+      expect(recordedDelays).toEqual([50, 100, 200, 350]);
+      expect(owner.isRetired()).toBe(false);
+
+      await expect(owner.retireSupersededTask()).resolves.toBe(true);
+      await handle.completion;
+      expect(stopAttempts).toBe(6);
+      expect(owner.isRetired()).toBe(true);
+    } finally {
+      timerDelays.capture = null;
+    }
+  });
+
+  it("stops retrying stop when the owner detaches before retry", async () => {
+    const { task } = provider();
+    const perform = task.getMockImplementation()!;
+    let rejectFirstStop!: (error: Error) => void;
+    let stopAttempts = 0;
+    task.mockImplementation(async operation => {
+      if (operation.kind === "stop") {
+        stopAttempts += 1;
+        if (stopAttempts === 1) {
+          return new Promise((_resolve, reject) => { rejectFirstStop = reject; });
+        }
+      }
+      return perform(operation);
+    });
+    ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectAuthCheckVersion: 1,
+      task,
+      projectIds: [],
+      harness: "codex",
+      warmTaskVersion: 1,
+      accountIdentity: "account",
+      pollMs: 1,
+    });
+    await prepare(owner);
+    const registration = await owner.registration({} as never, "run");
+    const spec = launchSpec();
+    spec.nativeRunner!.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 300_000 };
+    owner.launcher(spec);
+    registration.activate();
+    await registration.ready();
+
+    const checkpointPromise = registration.checkpoint("unsettled");
+    await vi.waitFor(() => expect(stopAttempts).toBe(1));
+    await registration.release("detach");
+    rejectFirstStop(retryableStopError());
+
+    await expect(checkpointPromise).rejects.toThrow();
+    expect(stopAttempts).toBe(1);
+    expect(owner.isRetired()).toBe(false);
+  });
+});

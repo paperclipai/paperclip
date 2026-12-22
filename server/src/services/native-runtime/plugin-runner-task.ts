@@ -1,6 +1,7 @@
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { isNonRetryablePluginTaskError, readPluginTaskError } from "../plugin-task-error.js";
 import { environmentTaskOperationSchema, environmentTaskResultSchema, parseEnvironmentTaskResult, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskResult, type PluginEnvironmentTaskCredential } from "@paperclipai/plugin-sdk";
 import type { RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
 import { RUNNER_PRP_PROTOCOL_MIN, RUNNER_PRP_PROTOCOL_MAX, acpxProfileSupportsHostParking, runnerHarnessSupportsHostParking, runnerLaunchPreparationDigest, runnerLaunchRunDigest, type AcpxHostParkingProfileInput, type RunnerProcessHandle, type RunnerProcessLaunchSpec,
@@ -162,6 +163,7 @@ export function pluginRunnerHarnessSupportsReleaseResume(
  */
 const DEFAULT_STATUS_POLL_BACKOFF_MS = [50, 100, 200, 350, 500] as const;
 const DEFAULT_STARTUP_STATUS_POLL_BACKOFF_MS = [20, 40, 75, 100, 150, 200] as const;
+const MAX_STOP_ATTEMPTS = 5;
 
 export function createPluginRunnerTaskOwner(input: {
   executionContext?: NativeExecutionContext;
@@ -269,13 +271,23 @@ export function createPluginRunnerTaskOwner(input: {
   };
   const sendStopOnce = (): Promise<void> => {
     if (stopSent) return Promise.resolve();
-    stopRequestInFlight ??= call({ kind: "stop" })
-      .then(() => {
-        stopSent = true;
-      })
-      .finally(() => {
-        stopRequestInFlight = null;
-      });
+    stopRequestInFlight ??= (async () => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await call({ kind: "stop" });
+          stopSent = true;
+          return;
+        } catch (error) {
+          if (detached || isNonRetryablePluginTaskError(readPluginTaskError(error)) || attempt + 1 >= MAX_STOP_ATTEMPTS) {
+            throw error;
+          }
+        }
+        await delay(pollDelayMs(attempt));
+        if (detached) throw new Error("Plugin Runner termination cancelled");
+      }
+    })().finally(() => {
+      stopRequestInFlight = null;
+    });
     return stopRequestInFlight;
   };
   let removeStartupAbort = () => {};
