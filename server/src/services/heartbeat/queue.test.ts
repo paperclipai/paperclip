@@ -2005,7 +2005,9 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
         repairSourceRunId: run.id },
       issueStateGuard: { statuses: ["in_progress", "in_review"], assigneeAgentId: agent.id },
     });
-    expect(queued?.status).toBe("queued");
+    // Interactive user wakes are claimed inline at admission (#26604); the run
+    // is already dispatched by the time enqueueWakeup returns.
+    expect(queued?.status).toBe("running");
     await queue.startNextQueuedRunForAgent(agent.id);
     expect(deps.executeRun).toHaveBeenCalledWith(queued!.id);
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued!.id)))[0].status).toBe("running");
