@@ -36,13 +36,13 @@ test("docker.yml pre-warms tiny base probe image, inspects pushed OCI entrypoint
   const probe = step("Verify PID 1 reaps orphaned processes");
   assert.doesNotMatch(probe, /docker pull/);
   assert.match(probe, /bash scripts\/docker-pid1-prewarm\.sh stop 15/);
-  assert.match(probe, /docker buildx imagetools inspect "\$IMAGE_NAME@\$IMAGE_DIGEST" --format '\{\{json \.Image\}\}'/);
+  assert.match(probe, /bash scripts\/docker-pid1-prewarm\.sh verify-entrypoint/);
   assert.match(probe, /bash scripts\/docker-pid1-prewarm\.sh ensure "\$probe_image"/);
   assert.match(probe, /docker run --rm -i --pull never --platform "\$PLATFORM"/);
   assert.match(probe, /--entrypoint \/usr\/bin\/tini/);
   assert.match(probe, /"\$probe_image" -s -- docker-entrypoint\.sh sh -s < scripts\/assert-orphan-reaping\.sh/);
-  assert.ok(probe.indexOf("docker-pid1-prewarm.sh stop") < probe.indexOf("docker buildx imagetools inspect"));
-  assert.ok(probe.indexOf("docker buildx imagetools inspect") < probe.indexOf("docker-pid1-prewarm.sh ensure"));
+  assert.ok(probe.indexOf("docker-pid1-prewarm.sh stop") < probe.indexOf("docker-pid1-prewarm.sh verify-entrypoint"));
+  assert.ok(probe.indexOf("docker-pid1-prewarm.sh verify-entrypoint") < probe.indexOf("docker-pid1-prewarm.sh ensure"));
   assert.ok(probe.indexOf("docker-pid1-prewarm.sh ensure") < probe.indexOf("docker run --rm -i --pull never"));
 
   const cleanup = step("Stop background base-layer pre-warm if still running");

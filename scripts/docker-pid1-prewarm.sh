@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Pre-warm and ensure the tiny `base` stage (~75 MB, with node + tini + gosu)
-# in the local Docker daemon so the post-push PID 1 orphan-reaping probe runs
-# in ~2-5s without pulling 4.12 GB of production image layers from GHCR.
+# in the local Docker daemon, and inspect the pushed remote OCI Entrypoint so
+# the post-push PID 1 orphan-reaping probe runs in ~2-5s without pulling
+# 4.12 GB of production image layers from GHCR.
 set -euo pipefail
 
 is_docker_pid() {
@@ -47,6 +48,54 @@ case "${1:-}" in
     nohup docker buildx build --quiet --platform "$PLATFORM" --target base "${cache_args[@]}" --load --tag "$probe_image" . >"$LOG_FILE" 2>&1 </dev/null &
     echo "$!" > "$PID_FILE"
     ;;
+  verify-entrypoint)
+    : "${IMAGE_NAME:?IMAGE_NAME is required}"
+    : "${IMAGE_DIGEST:?IMAGE_DIGEST is required}"
+    : "${PLATFORM:?PLATFORM is required}"
+    echo "Verifying pushed OCI entrypoint in $IMAGE_NAME@$IMAGE_DIGEST ($PLATFORM)"
+    inspect_json=""
+    for attempt in 1 2 3 4 5 6; do
+      if inspect_output="$(docker buildx imagetools inspect "$IMAGE_NAME@$IMAGE_DIGEST" --format '{{json .Image}}' 2>&1)"; then
+        inspect_json="$inspect_output"
+        break
+      else
+        inspect_status=$?
+        printf '%s\n' "$inspect_output" >&2
+      fi
+      if [ "$attempt" -eq 6 ] || { [[ "$inspect_output" != *"manifest unknown"* ]] && [[ "$inspect_output" != *"not found"* ]]; }; then
+        exit "$inspect_status"
+      fi
+      echo "Published manifest is not visible yet (attempt $attempt/6); retrying in 5s." >&2
+      sleep 5
+    done
+    printf '%s' "$inspect_json" | node -e '
+      const fs = require("node:fs");
+      const raw = fs.readFileSync(0, "utf8");
+      const platform = process.env.PLATFORM ?? "";
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") {
+        throw new Error("Empty OCI image config response");
+      }
+      let entry = null;
+      if (platform && parsed[platform] && typeof parsed[platform] === "object") {
+        entry = parsed[platform];
+      } else if (typeof parsed.os === "string" && typeof parsed.architecture === "string") {
+        const actual = parsed.variant ? `${parsed.os}/${parsed.architecture}/${parsed.variant}` : `${parsed.os}/${parsed.architecture}`;
+        if (actual !== platform && `${parsed.os}/${parsed.architecture}` !== platform) {
+          throw new Error(`OCI config platform mismatch: expected ${platform}, got ${actual}`);
+        }
+        entry = parsed;
+      } else {
+        throw new Error(`Missing OCI config entry for platform ${platform}`);
+      }
+      const entrypoint = entry?.config?.Entrypoint ?? entry?.Config?.Entrypoint;
+      const expected = ["/usr/bin/tini", "-s", "--", "docker-entrypoint.sh"];
+      if (!Array.isArray(entrypoint) || expected.some((part, index) => entrypoint[index] !== part)) {
+        throw new Error(`Unexpected Entrypoint for ${platform}: ${JSON.stringify(entrypoint)}`);
+      }
+      console.log(`Verified ${platform} OCI Entrypoint: ${JSON.stringify(entrypoint)}`);
+    '
+    ;;
   ensure)
     : "${PLATFORM:?PLATFORM is required}"
     probe_image="$(resolve_probe_image "${2:-}")"
@@ -87,7 +136,7 @@ case "${1:-}" in
     fi
     ;;
   *)
-    echo "Usage: $0 start | ensure [probe_image] | stop [wait_seconds]" >&2
+    echo "Usage: $0 start | verify-entrypoint | ensure [probe_image] | stop [wait_seconds]" >&2
     exit 2
     ;;
 esac
