@@ -30,7 +30,7 @@ function harness(respond: (body: URLSearchParams) => Response = () => Response.j
   const minter = createWorkloadGrantMinter({ signWorkloadGrant: sign, now: () => clock });
   const mint = (agentId: string | null, forceRefresh = false) =>
     minter.authorization({ companyId: "c1", connectionId: "x", agentId, settings, postTokenRequest, forceRefresh });
-  return { minter, mint, sign, sent, postTokenRequest, advance: (ms: number) => { clock += ms; } };
+  return { mint, sign, sent, postTokenRequest, advance: (ms: number) => { clock += ms; } };
 }
 
 describe("workload grant minter", () => {
@@ -64,14 +64,11 @@ describe("workload grant minter", () => {
   });
 
   it("shares one exchange between concurrent callers and refreshes on demand", async () => {
-    const { mint, sign, minter } = harness();
+    const { mint, sign } = harness();
     await Promise.all([mint("agent-1"), mint("agent-1"), mint("agent-1")]);
     expect(sign).toHaveBeenCalledTimes(1);
     await mint("agent-1", true);
     expect(sign).toHaveBeenCalledTimes(2);
-    minter.evict("c1", "x");
-    await mint("agent-1");
-    expect(sign).toHaveBeenCalledTimes(3);
   });
 
   it("explains refusals without echoing the server's text", async () => {
@@ -90,6 +87,21 @@ describe("workload grant minter", () => {
     const failure = (error: string) => harness(() => Response.json({ error }, { status: 400 })).mint("agent-1").catch((caught) => caught);
     expect(await failure("invalid_client")).toMatchObject({ code: "workload_grant_unavailable", oauthError: "invalid_client" });
     expect((await failure("bad assertion eyJhbGciOi.secret")).oauthError).toBeUndefined();
+  });
+
+  it("does not reuse a refused token when its replacement cannot be issued", async () => {
+    let available = true;
+    const { mint, sign } = harness(() => available
+      ? Response.json({ access_token: "token", token_type: "Bearer", expires_in: 600 })
+      : new Response(null, { status: 503 }));
+    await mint("agent-1");
+    await mint("agent-2");
+    available = false;
+    await expect(mint("agent-1", true)).rejects.toMatchObject({ code: "workload_grant_unavailable" });
+    await expect(mint("agent-1")).rejects.toMatchObject({ code: "workload_grant_unavailable" });
+    const signed = sign.mock.calls.length;
+    await mint("agent-2");
+    expect(sign).toHaveBeenCalledTimes(signed);
   });
 
   it("rejects a response that is not a bearer token, and keeps no refresh token", async () => {

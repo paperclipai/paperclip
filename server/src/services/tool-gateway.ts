@@ -21,7 +21,6 @@ import {
 import { workloadIdentityService } from "./workload-identity.js";
 import {
   WorkloadGrantError,
-  isWorkloadGrantCallerRefusal,
   isWorkloadGrantConnection,
   sharedWorkloadGrantMinter,
   workloadGrantSettings,
@@ -6635,17 +6634,13 @@ export function createToolGatewayService(
     } catch (error) {
       const details = { connectionId: connection.id, grantId: grant.id };
       if (error instanceof WorkloadGrantError) {
-        if (!isWorkloadGrantCallerRefusal(error)) await markRemoteConnectionHealth(connection, error.health, error.message);
         throw new ToolGatewayHttpError(error.status, error.message, error.code, details);
       }
       if (error instanceof HttpError) {
         const code = String(asRecord(error.details)?.code ?? "workload_grant_unavailable");
-        await markRemoteConnectionHealth(connection, "error", error.message);
         throw new ToolGatewayHttpError(error.status, error.message, code, details);
       }
-      const message = "The workload token could not be prepared. Try again.";
-      await markRemoteConnectionHealth(connection, "degraded", message);
-      throw new ToolGatewayHttpError(503, message, "workload_grant_unavailable", details);
+      throw new ToolGatewayHttpError(503, "The workload token could not be prepared. Try again.", "workload_grant_unavailable", details);
     }
   }
 
@@ -8052,16 +8047,14 @@ export function createToolGatewayService(
       input.connection,
       grant,
     );
-    const resolvedCredentials = await resolveCredentialHeaders(input.session, input.connection, grant);
-    const credentialHeaders = {
-      ...projectedConnectionHeaders(input.connection), ...resolvedCredentials,
-    };
-    const { headers } = buildRemoteHeaders({
+    let resolvedCredentials = await resolveCredentialHeaders(input.session, input.connection, grant);
+    const buildHeaders = () => buildRemoteHeaders({
       session: input.session,
       connection: input.connection,
-      credentialHeaders,
+      credentialHeaders: { ...projectedConnectionHeaders(input.connection), ...resolvedCredentials },
       callerHeaders: input.callerHeaders,
-    });
+    }).headers;
+    let headers = buildHeaders();
     const requestId = `paperclip-context-${randomUUID()}`;
     const dispatch = (init: RequestInit) => options.remoteHttpRequest
       ? options.remoteHttpRequest(endpoint, init)
@@ -8079,7 +8072,7 @@ export function createToolGatewayService(
     const cacheable = MCP_CACHEABLE_CONTEXT_METHODS.has(input.method)
       && input.params.inputResponses === undefined && input.params.requestState === undefined;
     const cacheKey = (scope: string) => `${eraKey}:${input.method}:${JSON.stringify(input.params)}:${scope}`;
-    const privateScope = mcpCredentialFingerprint(headers);
+    let privateScope = mcpCredentialFingerprint(headers);
     if (cacheable && isModernMcpProtocolVersion(protocolVersion)) {
       const cached = mcpContextCache.get(cacheKey(privateScope)) ?? mcpContextCache.get(cacheKey("public"));
       if (cached !== undefined) return structuredClone(cached);
@@ -8115,7 +8108,22 @@ export function createToolGatewayService(
         redirect: "manual",
       });
     };
-    let response = await send(false);
+    const usesWorkloadGrant = isWorkloadGrantConnection(input.connection);
+    const sendWithCurrentToken = async () => {
+      try {
+        const first = await send(false);
+        if (first.status !== 401 || !usesWorkloadGrant) return first;
+        await first.body?.cancel().catch(() => undefined);
+      } catch (error) {
+        const tokenRefused = error instanceof McpHttpInitializationError && error.status === 401;
+        if (!tokenRefused || !usesWorkloadGrant) throw error;
+      }
+      resolvedCredentials = await resolveCredentialHeaders(input.session, input.connection, grant, { forceRefresh: true });
+      headers = buildHeaders();
+      privateScope = mcpCredentialFingerprint(headers);
+      return send(true);
+    };
+    let response = await sendWithCurrentToken();
     // Context reads are read-only, so a request a stateless server rejected for
     // its version or shape is retried once with a negotiated version.
     const modernRejection = await readMcpModernError(response);
@@ -8147,7 +8155,7 @@ export function createToolGatewayService(
     }
     const body = await readBoundedRemoteResponse(response, undefined, input.maxResponseBytes);
     if (!response.ok) {
-      const callerRefused = isWorkloadGrantConnection(input.connection) && (response.status === 401 || response.status === 403);
+      const callerRefused = usesWorkloadGrant && (response.status === 401 || response.status === 403 || response.status === 429);
       if (input.markHealth !== false && !callerRefused) await markRemoteConnectionHealth(
         input.connection,
         "error",
@@ -10163,7 +10171,6 @@ export function createToolGatewayService(
       // AWS refused the minted token: drop it everywhere and rebuild this call's headers with a fresh one.
       const remintAwsCredentials = async () => {
         awsMcpMinter.evict(connection.companyId, connection.id);
-        workloadGrantMinter.evict(connection.companyId, connection.id);
         resolvedCredentials = await resolveCredentialHeaders(session, connection, grant, { forceRefresh: true });
         credentialHeaders = { ...projectedConnectionHeaders(connection), ...resolvedCredentials };
         builtHeaders = buildRemoteHeaders({ session, connection, credentialHeaders, callerHeaders });

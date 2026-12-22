@@ -81,10 +81,11 @@ subject, audience and expiry. The grant itself is never stored or logged.
 - The gateway caches one token per connection and subject until shortly before
   `expires_in` (default 5 minutes when the server omits it). The cache is in
   memory and bounded.
-- A 401 from the MCP server drops the connection's cached tokens and exchanges a
-  new grant. A tool call is never replayed: the caller gets
-  `credentials_refreshed_retry_required` and retries. Opening an MCP session or
-  listing tools retries once, because neither has side effects.
+- A 401 from the MCP server drops the calling agent's cached token and exchanges
+  a new grant. A tool call is never replayed: the caller gets
+  `credentials_refreshed_retry_required` and retries. Opening an MCP session,
+  listing tools, and reading resources or prompts retry once, because they have
+  no side effects.
 - Authorization server refusals are shown in plain words. The server's own error
   text is not shown:
   - `invalid_grant` becomes `workload_grant_not_trusted`. Servers use it both
@@ -93,10 +94,10 @@ subject, audience and expiry. The grant itself is never stored or logged.
     `workload_grant_refused`.
   - `unsupported_grant_type` becomes `workload_grant_unsupported`.
   - Other failures become `workload_grant_unavailable`.
-- A refusal of one agent, by either server, does not change the connection's
-  health, so other agents keep their tools. Health checks and tool discovery
-  always sign in as the connection, whoever starts them, and report a refusal
-  of the whole connection.
+- A failed token request or a refusal for one agent does not change the
+  connection's health, so other agents keep their tools. Health checks and tool
+  discovery always sign in as the connection, whoever starts them, and report a
+  problem with the whole connection.
 - If the instance's public address changes after setup, signing stops with
   `workload_identity_issuer_changed`. Set the connection up again so the
   authorization server trusts the new issuer.

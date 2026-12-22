@@ -1,3 +1,4 @@
+import { HttpError } from "../../../errors.js";
 import { canonicalResourceIndicator } from "../../tool-access/oauth/metadata.js";
 
 export const JWT_BEARER_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:jwt-bearer";
@@ -25,7 +26,6 @@ export class WorkloadGrantError extends Error {
     readonly code: WorkloadGrantErrorCode,
     readonly status: number,
     message: string,
-    readonly health: "degraded" | "error",
     readonly oauthError?: string,
   ) {
     super(message);
@@ -77,10 +77,6 @@ function readHttpsUrl(value: unknown): string | null {
   }
 }
 
-export function isWorkloadGrantCallerRefusal(error: WorkloadGrantError): boolean {
-  return error.code === "workload_grant_not_trusted" || error.code === "workload_grant_refused";
-}
-
 export const WORKLOAD_GRANT_CONFIG_KEY = "workloadGrant";
 
 export function isWorkloadGrantConnection(connection: { transport: string; config: unknown }): boolean {
@@ -106,7 +102,7 @@ export function workloadGrantSettings(connection: { config: unknown; credentialP
   if (!authorizationServerIssuer || !tokenEndpoint || !boundToThisServer) {
     throw new WorkloadGrantError(
       "workload_grant_settings_invalid", 422,
-      "This connection's workload identity settings are incomplete. Reconnect the server.", "error",
+      "This connection's workload identity settings are incomplete. Reconnect the server.",
     );
   }
   const trustedIssuer = typeof saved.trustedIssuer === "string" ? saved.trustedIssuer : null;
@@ -118,24 +114,31 @@ function errorForOAuthResponse(status: number, oauthError: string | undefined): 
     return new WorkloadGrantError(
       "workload_grant_not_trusted", 403,
       "The authorization server did not accept this workload identity. Check that it trusts the Paperclip issuer and allows this workload, then try again.",
-      "error", oauthError,
+      oauthError,
     );
   }
   if (oauthError === "invalid_target" || oauthError === "invalid_scope" || oauthError === "unauthorized_client") {
     return new WorkloadGrantError(
       "workload_grant_refused", 403,
-      "The authorization server does not allow this workload to use this server.", "error", oauthError,
+      "The authorization server does not allow this workload to use this server.", oauthError,
     );
   }
   if (oauthError === "unsupported_grant_type") {
     return new WorkloadGrantError(
       "workload_grant_unsupported", 422,
-      "The authorization server does not accept workload authorization grants.", "error", oauthError,
+      "The authorization server does not accept workload authorization grants.", oauthError,
     );
   }
   return new WorkloadGrantError(
     "workload_grant_unavailable", status >= 500 ? 503 : 502,
-    "The authorization server could not issue a token. Try again.", "degraded", oauthError,
+    "The authorization server could not issue a token. Try again.", oauthError,
+  );
+}
+
+function rethrowUnreachable(error: unknown): never {
+  if (error instanceof HttpError) throw error;
+  throw new WorkloadGrantError(
+    "workload_grant_unavailable", 503, "Paperclip couldn't reach the authorization server. Try again.",
   );
 }
 
@@ -183,7 +186,7 @@ export function createWorkloadGrantMinter(options: WorkloadGrantMinterOptions) {
       resource: input.settings.resource,
     });
     const { accessToken, expiresInSeconds } = await readTokenResponse(
-      await input.postTokenRequest(input.settings.tokenEndpoint, body),
+      await input.postTokenRequest(input.settings.tokenEndpoint, body).catch(rethrowUnreachable),
     );
     const lifetimeMs = expiresInSeconds * 1000;
     const refreshMarginMs = Math.min(MAX_REFRESH_MARGIN_MS, lifetimeMs / 5);
@@ -193,8 +196,9 @@ export function createWorkloadGrantMinter(options: WorkloadGrantMinterOptions) {
   return {
     async authorization(input: WorkloadGrantMintInput): Promise<Record<string, string>> {
       const subjectKey = cacheKey(input, input.agentId ? `agent:${input.agentId}` : "connection");
+      if (input.forceRefresh) tokens.delete(subjectKey);
       const cached = tokens.get(subjectKey);
-      if (cached && !input.forceRefresh && cached.refreshAt > now()) {
+      if (cached && cached.refreshAt > now()) {
         return { Authorization: `Bearer ${cached.accessToken}` };
       }
       let pending = inFlight.get(subjectKey);
@@ -209,11 +213,6 @@ export function createWorkloadGrantMinter(options: WorkloadGrantMinterOptions) {
         pending = exchanged;
       }
       return { Authorization: `Bearer ${await pending}` };
-    },
-
-    evict(companyId: string, connectionId: string) {
-      const prefix = JSON.stringify([companyId, connectionId]).slice(0, -1);
-      for (const key of tokens.keys()) if (key.startsWith(prefix)) tokens.delete(key);
     },
   };
 }

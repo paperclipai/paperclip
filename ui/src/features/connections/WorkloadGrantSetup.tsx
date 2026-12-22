@@ -7,6 +7,7 @@ import type {
   WorkloadGrantStatus,
 } from "@paperclipai/shared";
 import { toolsApi } from "@/api/tools";
+import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
 import { InlineBanner } from "@/components/InlineBanner";
 import { Button } from "@/components/ui/button";
@@ -71,20 +72,32 @@ export function WorkloadGrantSetup({
   const [busy, setBusy] = useState<"creating" | "testing" | null>(null);
   const storageKey = draftStorageKey(companyId, applicationId, link);
   const [restoring, setRestoring] = useState(() => !initialStatus && Boolean(readDraftId(storageKey)));
+  const [restoreFailed, setRestoreFailed] = useState(false);
+  const [restoreAttempt, setRestoreAttempt] = useState(0);
 
   useEffect(() => {
     if (initialStatus) return;
+    setRestoreFailed(false);
     const draftId = readDraftId(storageKey);
     if (!draftId) return;
     let cancelled = false;
     setRestoring(true);
+    setError(null);
     client.status(draftId).then((restored) => {
       if (!cancelled) setStatus(restored);
-    }, () => writeDraftId(storageKey, null)).finally(() => {
+    }, (caught: unknown) => {
+      if (caught instanceof ApiError && (caught.status === 404 || caught.status === 422)) {
+        writeDraftId(storageKey, null);
+        return;
+      }
+      if (cancelled) return;
+      setRestoreFailed(true);
+      setError(describeError(caught, { action: "load your saved setup" }).body);
+    }).finally(() => {
       if (!cancelled) setRestoring(false);
     });
     return () => { cancelled = true; };
-  }, [client, initialStatus, storageKey]);
+  }, [client, initialStatus, storageKey, restoreAttempt]);
 
   useEffect(() => {
     onBusyChange?.(busy !== null);
@@ -133,6 +146,7 @@ export function WorkloadGrantSetup({
   function startOver() {
     writeDraftId(storageKey, null);
     setStatus(null);
+    setRestoreFailed(false);
     setError(null);
   }
 
@@ -149,7 +163,7 @@ export function WorkloadGrantSetup({
 
       {error ? <InlineBanner tone="warning" title="Workload identity didn’t work">{error}</InlineBanner> : null}
 
-      {!status ? (
+      {restoreFailed || (restoring && restoreAttempt > 0) ? null : !status ? (
         <Field
           id="workload-grant-authorization-server"
           label="Authorization server"
@@ -196,9 +210,11 @@ export function WorkloadGrantSetup({
       <div className="flex items-center justify-between pt-3">
         <div className="flex items-center gap-2">
           <Button variant="ghost" onClick={onBack} disabled={busy !== null}>Back</Button>
-          {status ? <Button variant="ghost" onClick={startOver} disabled={busy !== null}>Start over</Button> : null}
+          {status || restoreFailed ? <Button variant="ghost" onClick={startOver} disabled={busy !== null}>Start over</Button> : null}
         </div>
-        {!status ? (
+        {restoreFailed ? (
+          <Button onClick={() => setRestoreAttempt((attempt) => attempt + 1)}>Try again</Button>
+        ) : !status ? (
           <Button onClick={() => void createDraft()} disabled={busy !== null || restoring}>
             {busy === "creating" && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
             {busy === "creating" ? "Finding server…" : "Continue"}

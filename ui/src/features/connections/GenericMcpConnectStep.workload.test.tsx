@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConnectToolAppResult, WorkloadGrantStatus } from "@paperclipai/shared";
+import { ApiError } from "@/api/client";
 import { newCustomHeaderRow } from "@/pages/apps/generic-mcp-connect";
 import { GenericMcpConnectStep } from "./GenericMcpConnectStep";
 import { WorkloadGrantSetup, type WorkloadGrantClient } from "./WorkloadGrantSetup";
@@ -167,5 +168,35 @@ describe("Workload identity in the custom server step", () => {
     await act(async () => { root.render(null); });
     await act(async () => { finish({ connectionId: "connection-1" } as ConnectToolAppResult); });
     expect(onConnected).not.toHaveBeenCalled();
+  });
+
+  describe("with a saved draft", () => {
+    const link = "https://mcp.example/mcp";
+    const draftKey = `paperclip.workload-grant-draft.v1:company-1:new:${link}`;
+    const renderSetup = async (client: WorkloadGrantClient) => {
+      sessionStorage.setItem(draftKey, "connection-1");
+      await act(async () => {
+        root.render(<WorkloadGrantSetup companyId="company-1" link={link} client={client} onBack={() => undefined} onConnected={() => undefined} />);
+      });
+    };
+
+    it("keeps the draft and offers a retry after a short failure", async () => {
+      const client: WorkloadGrantClient = {
+        create: vi.fn(), test: vi.fn(),
+        status: vi.fn().mockRejectedValueOnce(new ApiError("Unavailable", 503, null)).mockResolvedValue(status),
+      };
+      await renderSetup(client);
+      expect(sessionStorage.getItem(draftKey)).toBe("connection-1");
+      expect(button("Continue")).toBeUndefined();
+      await act(async () => { button("Try again")!.click(); });
+      expect(button("Test connection")).toBeDefined();
+      expect(client.create).not.toHaveBeenCalled();
+    });
+
+    it.each([404, 422])("forgets a draft the server reports as unusable (%i)", async (code) => {
+      await renderSetup({ create: vi.fn(), test: vi.fn(), status: vi.fn().mockRejectedValue(new ApiError("Gone", code, null)) });
+      expect(sessionStorage.getItem(draftKey)).toBeNull();
+      expect(button("Continue")!.disabled).toBe(false);
+    });
   });
 });

@@ -6,13 +6,14 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, companies, companyMemberships, createDb, toolAccessAuditEvents, toolConnections } from "@paperclipai/db";
+import { agents, companies, companyMemberships, createDb, toolAccessAuditEvents, toolConnections, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { resetWorkloadIdentityKeyCacheForTests, workloadIdentityService } from "../services/workload-identity.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
+import { toolGatewayRoutes } from "../routes/tool-gateway.js";
 import { errorHandler } from "../middleware/error-handler.js";
 
 const actor = { actorType: "user" as const, actorId: "wag-test-user", actorSource: "local_implicit" as const };
@@ -51,7 +52,7 @@ describe("workload identity sign-in for remote MCP servers", () => {
     return { org: row!, agent: agent! };
   }
 
-  function harness(options: { asMetadata?: Record<string, unknown>; trusted?: () => string | null; refusedSubject?: () => string | null; onListTools?: () => Promise<void> } = {}) {
+  function harness(options: { asMetadata?: Record<string, unknown>; trusted?: () => string | null; refusedSubject?: () => string | null; onListTools?: () => Promise<void>; tokenFailure?: (subject: string) => Response | null } = {}) {
     const issued: Array<{ subject: string; claims: Record<string, unknown> }> = [];
     const usedJti = new Set<string>();
     const rejected = new Set<string>();
@@ -75,6 +76,8 @@ describe("workload identity sign-in for remote MCP servers", () => {
       const lifetime = Number(claims.exp) - Number(claims.iat);
       if (!signedBy || claims.aud !== AS_ISSUER || lifetime > 60 || usedJti.has(String(claims.jti))) return tokenError("invalid_grant");
       if (body.get("resource") !== MCP_URL || body.has("scope")) return tokenError("invalid_target");
+      const failure = options.tokenFailure?.(String(claims.sub));
+      if (failure) return failure;
       if (claims.sub === options.refusedSubject?.()) return tokenError("invalid_grant");
       usedJti.add(String(claims.jti));
       issued.push({ subject: String(claims.sub), claims });
@@ -110,6 +113,7 @@ describe("workload identity sign-in for remote MCP servers", () => {
       if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
       if (body.method === "tools/list") await options.onListTools?.();
       if (body.method === "tools/list") return Response.json({ id: body.id, jsonrpc: "2.0", result: { tools: [tool("search_docs")] } });
+      if (body.method === "resources/list") return Response.json({ id: body.id, jsonrpc: "2.0", result: { resources: [{ uri: "note://one", name: "Note one" }] } });
       return Response.json({ id: body.id, jsonrpc: "2.0", result: { content: [{ type: "text", text: "found" }] } });
     };
     const common = {
@@ -315,6 +319,78 @@ describe("workload identity sign-in for remote MCP servers", () => {
     expect(response.status, JSON.stringify(response.body)).toBe(409);
     const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
     expect(connection!.enabled).toBe(false);
+  });
+
+  async function connectedServer(options: Parameters<typeof harness>[0] = {}) {
+    await instanceSettingsService(db).updateExperimental({ enableWorkloadAuthorizationGrant: true });
+    const { org, agent } = await company();
+    const [otherAgent] = await db.insert(agents).values({ companyId: org.id, name: "Support agent", role: "engineer", adapterType: "process", adapterConfig: {}, runtimeConfig: {} }).returning();
+    const server = harness(options);
+    const created = await request(server.app).post(`/api/companies/${org.id}/tools/workload-grant`).send({ link: MCP_URL }).expect(201);
+    const connectionId = created.body.connectionId as string;
+    const tested = await request(server.app).post(`/api/tool-connections/${connectionId}/workload-grant/test`).send({}).expect(200);
+    await server.service.finishGalleryAppConnection(org.id, connectionId, {
+      enabledCatalogEntryIds: tested.body.catalog.map((entry: { id: string }) => entry.id), askFirstCatalogEntryIds: [], access: "all_agents",
+    }, actor);
+    const call = (agentId: string) => server.gateway.executeTestCall({ companyId: org.id, connectionId, agentId, userId: actor.actorId, toolName: "search_docs", parameters: {} });
+    return { ...server, org, agent, otherAgent: otherAgent!, connectionId, call };
+  }
+
+  it.each([
+    ["times out", () => { throw new DOMException("The operation timed out.", "TimeoutError"); }],
+    ["is rate limited", () => new Response(null, { status: 429 })],
+    ["returns an unknown error", () => Response.json({ error: "access_denied" }, { status: 400 })],
+  ])("keeps other agents working when one agent's token request %s", async (_label, fail) => {
+    let failingSubject: string | null = null;
+    const { agent, otherAgent, connectionId, call } = await connectedServer({ tokenFailure: (subject) => subject === failingSubject ? fail() : null });
+    failingSubject = `agent:${agent.id}`;
+    expect(await call(agent.id)).toMatchObject({ error: { reasonCode: "workload_grant_unavailable" } });
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    expect(connection!.healthStatus).toBe("ok");
+    expect(await call(otherAgent.id)).toMatchObject({ result: { data: { isError: false } } });
+  });
+
+  it("requests a new token only for the agent whose token was refused", async () => {
+    const { agent, otherAgent, call, issued, rejected, mcpRequests } = await connectedServer();
+    await call(otherAgent.id);
+    await call(agent.id);
+    rejected.add(mcpRequests.at(-1)!.authorization!);
+    expect(await call(agent.id)).toMatchObject({ error: { reasonCode: "credentials_refreshed_retry_required" } });
+    const grantsBefore = issued.length;
+    expect(await call(otherAgent.id)).toMatchObject({ result: { data: { isError: false } } });
+    expect(issued.length).toBe(grantsBefore);
+  });
+
+  it("retries a read once with a new token after the server refuses the cached one", async () => {
+    const { org, connectionId, gateway, issued, rejected, mcpRequests } = await connectedServer();
+    const [profile] = await db.insert(toolProfiles).values({ companyId: org.id, profileKey: `reads-${randomUUID()}`, name: "Reads", defaultAction: "deny" }).returning();
+    await db.insert(toolProfileEntries).values({ companyId: org.id, profileId: profile!.id, selectorType: "connection", effect: "include", connectionId });
+    const named = await gateway.createNamedGateway({ companyId: org.id, body: { name: "Reads", profileId: profile!.id } });
+    const token = await gateway.createNamedGatewayToken({ companyId: org.id, gatewayId: named.id, body: { name: "Reader", clientLabel: "Reader", ownerNote: "" } });
+    const gatewayApp = express();
+    gatewayApp.use(express.json());
+    gatewayApp.use("/api", toolGatewayRoutes(db, gateway));
+    gatewayApp.use(errorHandler);
+    const list = () => request(gatewayApp).post(`/api/tool-gateway/gateways/${named.id}/mcp`)
+      .set("authorization", `Bearer ${token.token}`).send({ jsonrpc: "2.0", id: 1, method: "resources/list" });
+    expect((await list()).body.result?.resources).toHaveLength(1);
+    rejected.add(mcpRequests.filter((sent) => sent.method === "resources/list").at(-1)!.authorization!);
+    const grantsBefore = issued.length;
+    expect((await list()).body.result?.resources).toHaveLength(1);
+    expect(issued.length).toBe(grantsBefore + 1);
+  });
+
+  it.each([
+    ["a timeout", () => { throw new DOMException("The operation timed out.", "TimeoutError"); }],
+    ["a refused connection", () => { throw new TypeError("fetch failed"); }],
+  ])("says the authorization server can't be reached after %s", async (_label, fail) => {
+    await instanceSettingsService(db).updateExperimental({ enableWorkloadAuthorizationGrant: true });
+    const { org } = await company();
+    const { app } = harness({ tokenFailure: fail });
+    const created = await request(app).post(`/api/companies/${org.id}/tools/workload-grant`).send({ link: MCP_URL }).expect(201);
+    const response = await request(app).post(`/api/tool-connections/${created.body.connectionId}/workload-grant/test`).send({});
+    expect(response.status, JSON.stringify(response.body)).toBe(503);
+    expect(response.body.error).toContain("couldn't reach the authorization server");
   });
 
   it("never signs for another company's agent", async () => {
