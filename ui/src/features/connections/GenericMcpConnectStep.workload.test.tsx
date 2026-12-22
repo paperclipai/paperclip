@@ -142,4 +142,30 @@ describe("Workload identity in the custom server step", () => {
     await act(async () => { finish(new Error("Not found")); });
     expect((radio("Machine sign-in") as HTMLButtonElement).disabled).toBe(false);
   });
+
+  it("frees the sign-in choices when setup is removed during a request", async () => {
+    toolsApi.createWorkloadGrant.mockReturnValue(new Promise(() => undefined));
+    await renderStep({ companyId: "company-1", onConnected: () => undefined });
+    await act(async () => { radio("Workload identity")!.click(); });
+    await act(async () => { button("Continue")!.click(); });
+    await renderStep(null);
+    expect((radio("Machine sign-in") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("does not finish a connection after its setup is removed", async () => {
+    let finish: (result: ConnectToolAppResult) => void = () => undefined;
+    const client: WorkloadGrantClient = {
+      create: vi.fn(),
+      test: vi.fn(() => new Promise<ConnectToolAppResult>((resolve) => { finish = resolve; })),
+      status: vi.fn(),
+    };
+    const onConnected = vi.fn();
+    await act(async () => {
+      root.render(<WorkloadGrantSetup companyId="company-1" link="https://mcp.example/mcp" client={client} initialStatus={status} onBack={() => undefined} onConnected={onConnected} />);
+    });
+    await act(async () => { button("Test connection")!.click(); });
+    await act(async () => { root.render(null); });
+    await act(async () => { finish({ connectionId: "connection-1" } as ConnectToolAppResult); });
+    expect(onConnected).not.toHaveBeenCalled();
+  });
 });
