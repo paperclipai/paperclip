@@ -6,7 +6,7 @@ import { Router } from "express";
 import { onboardingModels } from "../services/onboarding-models.js";
 import type { Db } from "@paperclipai/db";
 import { and, count, eq, gt, isNull, sql } from "drizzle-orm";
-import { heartbeatRuns, instanceUserRoles, invites } from "@paperclipai/db";
+import { heartbeatRuns, instanceUserRoles, invites, livenessDb } from "@paperclipai/db";
 import { preparedStatement } from "../services/prepared-statements.js";
 import type { DeploymentExposure, DeploymentMode } from "@paperclipai/shared";
 import {
@@ -367,7 +367,12 @@ export function healthRoutes(
     const hasSelect = typeof (db as { select?: unknown }).select === "function";
     const persistedDevServerStatus = readPersistedDevServerStatus();
 
-    const probePromise = measureCloudBootstrapPhase("health.database_probe", () => db.execute(sql`SELECT 1`));
+    // Route liveness probes onto the private liveness pool so `/api/health`
+    // cannot queue behind bursty run transactions on the primary pool.
+    // `livenessDb(db)` returns test doubles unchanged and fails closed if
+    // Postgres is unreachable.
+    const probeDb = livenessDb(db);
+    const probePromise = measureCloudBootstrapPhase("health.database_probe", () => probeDb.execute(sql`SELECT 1`));
     const workspaceReadinessPromise = exposeWorkspaceReadiness
       ? measureCloudBootstrapPhase("health.details", () => resolveWorkspaceReadiness({ db, handoffSubject })).catch((error) => {
           logger.warn({ err: error }, "workspace readiness probe failed");
@@ -435,7 +440,7 @@ export function healthRoutes(
     databaseBackupPromise.catch(() => {});
 
     const nativeRecoveryPromise = exposeFullDetails
-      ? measureCloudBootstrapPhase("health.details", () => nativeRestartRecoverySummary(db)).catch((error) => {
+      ? measureCloudBootstrapPhase("health.details", () => nativeRestartRecoverySummary(probeDb)).catch((error) => {
           logger.warn({ err: error }, "native recovery health summary failed");
           return {};
         })

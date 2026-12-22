@@ -183,6 +183,14 @@ export interface DatabaseClientOptions {
 }
 
 /**
+ * Default primary connection pool size unless `DATABASE_POOL_MAX` overrides it.
+ * postgres.js defaults to 10, which saturates under 10–12 concurrent active runs
+ * (each issuing parallel preparation waves, transactions, and event writes) and
+ * causes head-of-line pipelining delays on `/api/health` and startup queries.
+ * Idle connections still reap after `DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS`.
+ */
+export const DEFAULT_DATABASE_POOL_MAX = 25;
+/**
  * Idle pooled connections close after this many seconds unless
  * `DATABASE_IDLE_TIMEOUT_SECONDS` says otherwise. The driver default keeps an
  * idle connection open forever, so a process that stops issuing queries still
@@ -268,16 +276,20 @@ export function databaseClientOptionsFromEnv(env: NodeJS.ProcessEnv = process.en
 }
 
 /**
- * Fills in Paperclip's defaults for the options the caller left unset: idle
- * connections are reaped after `DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS`, each
- * address of the database host gets `DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS`,
- * and the pool identifies itself as `DEFAULT_DATABASE_APPLICATION_NAME`.
- * Everything else stays at the driver default. An explicit value (including
- * `idleTimeoutSeconds: 0`) always wins over the default.
+ * Fills in Paperclip's defaults for the options the caller left unset: the
+ * primary pool defaults to `DEFAULT_DATABASE_POOL_MAX` connections so
+ * concurrent runs do not starve each other or `/api/health` behind postgres.js's
+ * 10-connection driver default, idle connections are reaped after
+ * `DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS`, each address of the database host
+ * gets `DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS`, and the pool identifies
+ * itself as `DEFAULT_DATABASE_APPLICATION_NAME`. Everything else stays at the
+ * driver default. An explicit value (including `idleTimeoutSeconds: 0`) always
+ * wins over the default.
  */
 export function resolveDatabaseClientOptions(options: DatabaseClientOptions): DatabaseClientOptions {
   return {
     ...options,
+    maxConnections: options.maxConnections ?? DEFAULT_DATABASE_POOL_MAX,
     idleTimeoutSeconds: options.idleTimeoutSeconds ?? DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
     connectAttemptTimeoutMs: options.connectAttemptTimeoutMs ?? DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
     applicationName: options.applicationName ?? DEFAULT_DATABASE_APPLICATION_NAME,
@@ -438,7 +450,7 @@ export const PRIVATE_POOL_MAX_CONNECTIONS = {
 export const DATABASE_LISTENER_CONNECTIONS = 2;
 
 export function databaseConnectionBudget(options: DatabaseClientOptions = {}) {
-  const main = options.maxConnections ?? DRIVER_DEFAULT_POOL_MAX_CONNECTIONS;
+  const main = options.maxConnections ?? DEFAULT_DATABASE_POOL_MAX;
   const privatePools = Object.values(PRIVATE_POOL_MAX_CONNECTIONS).reduce((sum, value) => sum + value, 0);
   const dedicatedLimit = options.dedicatedConnectionMax ?? DEFAULT_DEDICATED_CONNECTION_MAX;
   const dedicated = 2 * dedicatedLimit + DEDICATED_CONNECTION_IDLE_MAX;
@@ -679,7 +691,10 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
       ...resolved, maxConnections: 1, applicationName: "paperclip-workspace-finalization-lock",
     }, db, set), resolved);
     dedicatedConnectionSets.set(db, set);
-    trackClientEnd(db, timeoutSeconds => closeDedicatedDbConnections(db, timeoutSeconds ?? 1));
+    trackClientEnd(db, timeoutSeconds => Promise.all([
+      closeDedicatedDbConnections(db, timeoutSeconds ?? 1),
+      closeLivenessDb(db, timeoutSeconds ?? 1),
+    ]).then(() => undefined));
   }
   ownedDatabaseListenerFactories.set(db, () => createDbClient(url, {
     ...resolved, maxConnections: 1,

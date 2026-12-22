@@ -1,5 +1,6 @@
 export {
   createDb,
+  DEFAULT_DATABASE_POOL_MAX,
   databaseClientOptionsFromEnv,
   type DatabaseClientOptions,
   withDedicatedDbConnection,

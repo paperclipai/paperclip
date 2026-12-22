@@ -5,6 +5,7 @@ import {
   DEFAULT_DATABASE_APPLICATION_NAME,
   DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
   DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
+  DEFAULT_DATABASE_POOL_MAX,
   databaseClientOptionsFromEnv,
   livenessDb,
   PRIVATE_POOL_MAX_CONNECTIONS,
@@ -150,13 +151,15 @@ describe("databaseClientOptionsFromEnv", () => {
 });
 
 describe("resolveDatabaseClientOptions", () => {
-  it("reaps idle connections, bounds each address attempt and names the pool when the environment sets nothing", () => {
+  it("sizes the default pool, reaps idle connections, bounds each address attempt and names the pool when the environment sets nothing", () => {
     expect(resolveDatabaseClientOptions({})).toEqual({
+      maxConnections: DEFAULT_DATABASE_POOL_MAX,
       idleTimeoutSeconds: DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
       connectAttemptTimeoutMs: DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
       applicationName: DEFAULT_DATABASE_APPLICATION_NAME,
     });
     expect(postgresJsOptions(resolveDatabaseClientOptions(databaseClientOptionsFromEnv({})))).toEqual({
+      max: DEFAULT_DATABASE_POOL_MAX,
       idle_timeout: DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
       auto_select_family_attempt_timeout: DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
       connection: { application_name: DEFAULT_DATABASE_APPLICATION_NAME },
