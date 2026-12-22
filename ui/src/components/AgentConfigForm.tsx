@@ -11,7 +11,6 @@ import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, antigravityModelGroup, isA
 import { resolveModelForAiConnectionChange, useConnectionModels } from "./ai-connections/useConnectionModels";
 import { agentHarnessName, agentHarnessType, agentRunner, paperclipRunnerProfileForHarness, normalizeClaudeRunnerOptions, type AgentRunnerChoice } from "@paperclipai/shared";
 import { adaptersApi } from "../api/adapters";
-import { healthApi } from "../api/health";
 import { canQualifyRunnerEnvironment, qualifyRunnerEnvironment } from "../lib/qualify-claude-setup";
 import { aiRoutingHarness } from "@paperclipai/shared";
 import { AiConnectionField } from "./ai-connections/AiConnectionField";
@@ -125,7 +124,7 @@ import { useProposalReview } from "../pages/secrets/proposal-review";
 import { AGENT_ACCESS_CONFIG_PATH_PREFIX } from "../lib/secret-delivery";
 import { shouldShowLegacyWorkingDirectoryField } from "../lib/legacy-agent-config";
 import { listAdapterOptions, listVisibleAdapterTypes } from "../adapters/metadata";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { useCloudInstance, useCloudInstanceStatus } from "@/hooks/useCloudInstance";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { getAdapterDisplay, getAdapterLabel } from "../adapters/adapter-display-registry";
 import { useDisabledAdaptersSync } from "../adapters/use-disabled-adapters";
@@ -1211,12 +1210,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const modelProvider = adapterType === "opencode_local" && aiConnectionBindingSchema.safeParse(currentAiConnection).data?.provider === "openrouter" ? "openrouter" : runnerProvider;
   const runnerAcpxAgent = adapterType === "paperclip_runner" && runnerProvider === "acpx"
     ? String(isCreate ? props.values.adapterSchemaValues?.acpxAgent ?? "claude" : eff("adapterConfig", "acpxAgent", config.acpxAgent ?? "claude")) : undefined;
-  const cloud = Boolean(useCloudInstance());
-  const dotHealthQuery = useQuery({
-    queryKey: queryKeys.health,
-    queryFn: () => healthApi.get(),
-    enabled: isDotRunner,
-  });
+  const cloudStatus = useCloudInstanceStatus();
+  const cloud = Boolean(cloudStatus.cloud);
   const effectiveDotEnvironmentId =
     (rawCurrentDefaultEnvironmentId || null) ?? instanceSettings?.defaultEnvironmentId ?? null;
   const effectiveDotEnvironment = effectiveDotEnvironmentId
@@ -1231,9 +1226,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     forcedKubernetes ||
     instanceSettings === undefined ||
     instanceSettingsQuery.isError ||
-    (isDotRunner && (dotHealthQuery.data === undefined || dotHealthQuery.isError)) ||
+    !cloudStatus.isReady ||
     cloud ||
-    Boolean(dotHealthQuery.data?.cloud) ||
     (Boolean(effectiveDotEnvironmentId) && (
       environmentsQuery.data === undefined ||
       environmentsQuery.isError ||

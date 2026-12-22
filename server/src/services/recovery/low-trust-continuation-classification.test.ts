@@ -3,6 +3,7 @@ import { continuesAutomatically, isPersonOwnedFailureCode } from "../continuatio
 import { isConfigurationIncompleteFailedRun } from "../../modules/wake-queue/domain/values.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../heartbeat/run-lifecycle.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
+import { evaluateAssignedWork } from "./assigned-work-invariant.js";
 import { classifyAdapterFailureForRecovery, classifyContinuationFailure } from "./service.js";
 import { buildStrandedRecoveryEscalationNotice } from "./stranded-notice.js";
 
@@ -86,5 +87,46 @@ describe("low-trust preflight denial continuation", () => {
       kind: "configuration_incomplete",
     });
     expect(isConfigurationIncompleteFailedRun({ errorCode: code })).toBe(true);
+    expect(evaluateAssignedWork({
+      issue: {
+        status: "blocked",
+        assigneeAgentId: "agent-1",
+        assigneeUserId: null,
+        hidden: false,
+        blockedTransitionAt: new Date(1000),
+        updatedAt: new Date(1000),
+        createdAt: new Date(0),
+        unblockOwner: null,
+        monitorNextCheckAt: null,
+        isConversation: false,
+        awaitingFirstMessage: false,
+      },
+      activeRuns: [],
+      latestRun: {
+        id: "run-1",
+        agentId: "agent-1",
+        status: "failed",
+        runtimeMode: "native",
+        errorCode: code,
+        finishedAt: new Date(1000),
+        settlingUntil: null,
+        operatorStopped: false,
+      },
+      pendingWakes: 0,
+      nativeRecoveryPending: false,
+      sessionGoal: null,
+      interruption: null,
+      pendingInteractions: 0,
+      pendingApprovals: 0,
+      openBlockers: 0,
+      openChildren: 0,
+      reviewPending: false,
+      activeRecoveryAction: { cause: code, ownerType: "board", resumeAt: null },
+      agent: { status: "idle", invokable: true },
+      companyPaused: false,
+      pauseHold: false,
+      budgetStop: false,
+      blockedBy: "system",
+    }, new Date(10_000_000))).toEqual({ kind: "ok", clause: "waiting", reason: "credential" });
   });
 });

@@ -627,6 +627,7 @@ export type StrandedRecoveryCause =
   | "codex_output_inactivity_monitor"
   | "workspace_validation_failed"
   | "configuration_incomplete"
+  | "dot_remote_workspace_access_unavailable"
   | "native_session_interrupted"
   | "native_runner_process_exited"
   | "provider_transport_failed"
@@ -686,6 +687,8 @@ function recoveryCauseTitle(cause: StrandedRecoveryCause) {
       return "workspace validation failed";
     case "configuration_incomplete":
       return "configuration incomplete";
+    case "dot_remote_workspace_access_unavailable":
+      return "dot workspace access unavailable";
     case "execution_review_participant_recovery":
       return "reviewer recovery failed";
     case "provider_quota":

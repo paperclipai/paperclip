@@ -27,8 +27,8 @@ export interface ManagedSandboxFloorSettings {
 }
 
 export interface DotWorkspaceTargetSettings extends ManagedSandboxFloorSettings {
-  get?: () => Promise<{ defaultEnvironmentId?: string | null }>;
-  getGeneral?: () => Promise<{ executionMode?: string | null }>;
+  get: () => Promise<{ defaultEnvironmentId?: string | null }>;
+  getGeneral: () => Promise<{ executionMode?: string | null }>;
 }
 
 export async function isDotWorkspaceAccessUnsupportedForTarget(deps: {
@@ -37,15 +37,11 @@ export async function isDotWorkspaceAccessUnsupportedForTarget(deps: {
   defaultEnvironmentId?: string | null;
 }): Promise<boolean> {
   if (await managedSandboxFloorActive(deps.instanceSettings)) return true;
-  const general = typeof deps.instanceSettings.getGeneral === "function"
-    ? await deps.instanceSettings.getGeneral().catch(() => null)
-    : null;
+  const general = await deps.instanceSettings.getGeneral();
   if (general?.executionMode === "kubernetes") return true;
   const effectiveEnvironmentId =
     deps.defaultEnvironmentId
-    ?? (typeof deps.instanceSettings.get === "function"
-      ? (await deps.instanceSettings.get().catch(() => null))?.defaultEnvironmentId
-      : null)
+    ?? (await deps.instanceSettings.get())?.defaultEnvironmentId
     ?? null;
   if (!effectiveEnvironmentId) return false;
   const environment = await deps.environments.getById(effectiveEnvironmentId);

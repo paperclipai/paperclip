@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Environment } from "@paperclipai/shared";
 import { getEnvironmentCapabilities } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { queryKeys } from "../lib/queryKeys";
 import { ToastProvider } from "../context/ToastContext";
 import { AgentConfigForm } from "./AgentConfigForm";
 import { CodexLocalConfigFields } from "../adapters/codex-local/config-fields";
@@ -214,6 +215,7 @@ describe("AgentConfigForm Dot workspace access draft environment", () => {
     const root = createRoot(container);
     roots.push(root);
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(queryKeys.health, { status: "ok" });
 
     const createValues = {
       adapterType: "paperclip_runner",
@@ -363,15 +365,15 @@ describe("AgentConfigForm Dot workspace access draft environment", () => {
     } as never;
 
     const renderForm = async (
-      setupMocks: () => void,
+      setupMocks: (client: QueryClient) => void | Promise<void>,
       values = createValues,
     ) => {
-      setupMocks();
       const container = document.createElement("div");
       document.body.appendChild(container);
       const root = createRoot(container);
       roots.push(root);
       const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      await setupMocks(client);
       await act(async () => {
         root.render(
           <QueryClientProvider client={client}>
@@ -387,21 +389,23 @@ describe("AgentConfigForm Dot workspace access draft environment", () => {
       return container.textContent ?? "";
     };
 
-    // 1. Loading: unresolved health/settings fail closed without flashing the toggle.
-    const loadingText = await renderForm(() => {
-      mockHealthApi.get.mockReturnValue(new Promise(() => {}));
-    });
+    // 1. Loading: uncached health fails closed without firing an extra /api/health request.
+    const loadingText = await renderForm(() => {});
     expect(loadingText).not.toContain("Workspace files and commands");
+    expect(mockHealthApi.get).not.toHaveBeenCalled();
 
-    // 2. Error: failed health check fails closed.
-    const errorText = await renderForm(() => {
-      mockHealthApi.get.mockRejectedValue(new Error("health unavailable"));
+    // 2. Error: failed health query state fails closed.
+    const errorText = await renderForm(async (client) => {
+      await client.fetchQuery({
+        queryKey: queryKeys.health,
+        queryFn: () => Promise.reject(new Error("health unavailable")),
+      }).catch(() => {});
     });
     expect(errorText).not.toContain("Workspace files and commands");
 
     // 3. Cloud deployment hides the toggle even when settings are otherwise local.
-    const cloudText = await renderForm(() => {
-      mockHealthApi.get.mockResolvedValue({
+    const cloudText = await renderForm((client) => {
+      client.setQueryData(queryKeys.health, {
         status: "ok",
         cloud: { managed: true, managedBy: "paperclip-cloud", stackSlug: "demo", cloudBaseUrl: null },
       });
@@ -409,29 +413,30 @@ describe("AgentConfigForm Dot workspace access draft environment", () => {
     expect(cloudText).not.toContain("Workspace files and commands");
 
     // 4. Kubernetes-forced execution mode hides the toggle.
-    const k8sText = await renderForm(() => {
-      mockHealthApi.get.mockResolvedValue({ status: "ok" });
+    const k8sText = await renderForm((client) => {
+      client.setQueryData(queryKeys.health, { status: "ok" });
       mockInstanceSettingsApi.getGeneral.mockResolvedValue({ executionMode: "kubernetes" });
     });
     expect(k8sText).not.toContain("Workspace files and commands");
 
     // 5. Instance-default sandbox hides the toggle when agent inherits defaultEnvironmentId="".
-    const inheritedSandboxText = await renderForm(() => {
-      mockHealthApi.get.mockResolvedValue({ status: "ok" });
+    const inheritedSandboxText = await renderForm((client) => {
+      client.setQueryData(queryKeys.health, { status: "ok" });
       mockInstanceSettingsApi.getGeneral.mockResolvedValue({ executionMode: "local" });
       mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: "sandbox-1" });
     });
     expect(inheritedSandboxText).not.toContain("Workspace files and commands");
 
-    // Overriding agent defaultEnvironmentId to explicit local re-enables it.
+    // Overriding agent defaultEnvironmentId to explicit local re-enables it without triggering /api/health.
     const localOverrideText = await renderForm(
-      () => {
-        mockHealthApi.get.mockResolvedValue({ status: "ok" });
+      (client) => {
+        client.setQueryData(queryKeys.health, { status: "ok" });
         mockInstanceSettingsApi.getGeneral.mockResolvedValue({ executionMode: "local" });
         mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: "sandbox-1" });
       },
       { ...(createValues as Record<string, unknown>), defaultEnvironmentId: "local-1" } as never,
     );
     expect(localOverrideText).toContain("Workspace files and commands");
+    expect(mockHealthApi.get).not.toHaveBeenCalled();
   });
 });
