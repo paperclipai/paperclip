@@ -7,12 +7,16 @@ import {
   authUsers,
   companies,
   createDb,
+  fastResponseRequests,
   heartbeatRuns,
+  issueComments,
   issues,
 } from "@paperclipai/db";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { activityService } from "../services/activity.js";
+import { loadAntigravitySwarmCommentMarkersForIssues } from "../services/antigravity-swarm.js";
+import { readRecentCommentWindowsWithSidecarsForIssues } from "../services/issue-chat-bootstrap.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -540,5 +544,252 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
     expect(redact(legacyIssue!.id, { text: `${ctxSecret} / ${legacySecret}` })).toEqual({
       text: `${ctxSecret} / ${REDACTED_EVENT_VALUE}`,
     });
+  }, 60_000);
+
+  it("avoids activity_log Seq Scan in inputFactsForIssues and redundant self-joins / fast_response_requests queries in cb_comments under force_generic_plan", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const userId = "perf-comments-user-1";
+    await db.insert(companies).values({ id: companyId, name: "CommentsPerfCo", issuePrefix: "CMP" });
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Comments User",
+      email: "comments-perf@example.com",
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "ChatAgent",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const [convIssue, secondIssue, noiseIssue] = await db.insert(issues).values([
+      {
+        companyId,
+        title: "Long-lived conversation",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+        conversationAgentId: agentId,
+        conversationUserId: userId,
+        conversationState: "active",
+      },
+      {
+        companyId,
+        title: "Second thread",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+      },
+      { companyId, title: "Noise issue", status: "in_progress", assigneeAgentId: agentId },
+    ]).returning();
+
+    const bodyBlob = makeIncompressibleBlob(10);
+    const detailsBlob = makeIncompressibleBlob(8);
+
+    await db.execute(sql`
+      insert into issue_comments (company_id, issue_id, author_user_id, author_agent_id, author_type, body, created_at, updated_at)
+      select
+        ${companyId}::uuid,
+        ${convIssue!.id}::uuid,
+        case when n % 2 = 0 then ${userId}::text else null end,
+        case when n % 2 = 1 then ${agentId}::uuid else null end,
+        case when n % 2 = 0 then 'user' else 'agent' end,
+        'Comment #' || n::text || ' ' || ${bodyBlob}::text,
+        '2026-02-01T00:00:00Z'::timestamptz + n * interval '2 minutes',
+        '2026-02-01T00:00:00Z'::timestamptz + n * interval '2 minutes'
+      from generate_series(1, 360) n
+    `);
+
+    // Add a fast-response request + reply at the newest end of convIssue to verify piggybacked join parity.
+    const latestHumanRows = await db.execute<{ id: string; created_at: Date }>(sql`
+      select id, created_at from issue_comments
+      where company_id = ${companyId}::uuid and issue_id = ${convIssue!.id}::uuid and author_user_id = ${userId}
+      order by created_at desc, id desc limit 1
+    `);
+    const sourceCommentId = latestHumanRows[0]!.id;
+    const [fastReq] = await db.insert(fastResponseRequests).values({
+      companyId,
+      sourceKey: `comment:${sourceCommentId}`,
+      issueId: convIssue!.id,
+      agentId,
+      sourceCommentId,
+      status: "succeeded",
+      expiresAt: new Date("2026-02-02T01:00:00Z"),
+    }).returning();
+    const [fastReply] = await db.insert(issueComments).values({
+      companyId,
+      issueId: convIssue!.id,
+      authorAgentId: agentId,
+      authorType: "agent",
+      origin: "fast_response",
+      fastResponseRequestId: fastReq!.id,
+      body: "Fast ack",
+      createdAt: new Date("2026-02-02T00:00:00Z"),
+      updatedAt: new Date("2026-02-02T00:00:00Z"),
+    }).returning();
+
+    const [secondComment] = await db.insert(issueComments).values({
+      companyId,
+      issueId: secondIssue!.id,
+      authorUserId: userId,
+      authorType: "user",
+      body: "Second thread message",
+      createdAt: new Date("2026-02-02T00:01:00Z"),
+      updatedAt: new Date("2026-02-02T00:01:00Z"),
+    }).returning();
+
+    await db.execute(sql`
+      insert into issue_comments (company_id, issue_id, author_agent_id, author_type, body, created_at, updated_at)
+      select
+        ${companyId}::uuid,
+        ${noiseIssue!.id}::uuid,
+        ${agentId}::uuid,
+        'agent',
+        'Noise comment ' || n::text,
+        '2026-01-01T00:00:00Z'::timestamptz + n * interval '10 seconds',
+        '2026-01-01T00:00:00Z'::timestamptz + n * interval '10 seconds'
+      from generate_series(1, 5000) n
+    `);
+
+    await db.execute(sql`
+      insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, details, created_at)
+      select
+        ${companyId}::uuid,
+        case when ic.author_user_id is not null then 'user' else 'agent' end,
+        coalesce(ic.author_user_id, ic.author_agent_id::text),
+        'issue.comment_added',
+        'issue',
+        ic.issue_id::text,
+        jsonb_build_object('commentId', ic.id::text, 'payload', ${detailsBlob}::text),
+        ic.created_at
+      from issue_comments ic
+      where ic.company_id = ${companyId}::uuid and ic.issue_id in (${convIssue!.id}::uuid, ${secondIssue!.id}::uuid)
+    `);
+    await db.execute(sql`
+      insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, details, created_at)
+      select
+        ${companyId}::uuid,
+        'agent',
+        ${agentId}::text,
+        'issue.updated',
+        'issue',
+        ${convIssue!.id}::text,
+        jsonb_build_object('step', n, 'payload', ${detailsBlob}::text),
+        '2026-02-01T00:00:00Z'::timestamptz + n * interval '20 seconds'
+      from generate_series(1, 1500) n
+    `);
+    await db.execute(sql`
+      insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, details, created_at)
+      select
+        ${companyId}::uuid,
+        'agent',
+        ${agentId}::text,
+        'issue.updated',
+        'issue',
+        ${noiseIssue!.id}::text,
+        '{"ok":true}'::jsonb,
+        '2026-01-01T00:00:00Z'::timestamptz + n * interval '10 seconds'
+      from generate_series(1, 5000) n
+    `);
+
+    await db.execute(sql`analyze`);
+
+    const actSvc = activityService(db);
+    const runRedactions = createRunSecretRedactionRegistry(db);
+
+    queries.length = 0;
+    capture = true;
+    const singleResult = await readRecentCommentWindowsWithSidecarsForIssues(db, companyId, [convIssue!], {
+      loadSwarmMarkers: (inputs) =>
+        loadAntigravitySwarmCommentMarkersForIssues(db, companyId, inputs.swarmCandidateIssueIds, {
+          actorIds: inputs.swarmCandidateActorIds,
+          minCreatedAt: inputs.minSwarmCandidateCreatedAt,
+        }),
+      prepareRedactor: (inputs) => runRedactions.prepareRedactorForIssues(companyId, inputs.redactionIssueIds),
+      loadInputFacts: (inputs) =>
+        actSvc.inputFactsForIssues(companyId, inputs.commentIdsByIssue, {
+          minCreatedAtByIssue: inputs.minCreatedAtByIssue,
+        }),
+    });
+    capture = false;
+
+    const convWindow = singleResult.commentWindowsByIssue.get(convIssue!.id)!;
+    expect(convWindow.hasMore).toBe(true);
+    expect(convWindow.comments.length).toBeGreaterThanOrEqual(20);
+    const loadedFastReply = convWindow.comments.find((c) => c.id === fastReply!.id);
+    expect(loadedFastReply?.fastResponseSourceCommentId).toBe(sourceCommentId);
+    const singleFacts = singleResult.inputFacts.get(convIssue!.id) ?? [];
+    expect(singleFacts.length).toBeGreaterThanOrEqual(20);
+
+    // No standalone fast_response_requests query (piggybacked on comments.raw).
+    expect(queries.some(({ query }) => /^\s*select[\s\S]*from "fast_response_requests"/i.test(query))).toBe(false);
+
+    const rawCommentQuery = queries.find(({ query }) => /from "issue_comments"/i.test(query));
+    expect(rawCommentQuery).toBeDefined();
+    const inputFactsQuery = queries.find(({ query }) => /select distinct on/i.test(query));
+    expect(inputFactsQuery).toBeDefined();
+
+    for (const mode of ["auto", "force_generic_plan"] as const) {
+      const rawPlan = await explainJson(rawCommentQuery!.query, rawCommentQuery!.parameters, mode);
+      const rawNodes = collectPlanNodes(rawPlan);
+      expect(
+        rawNodes.some((node) => node["Node Type"] === "WindowAgg"),
+        `unexpected WindowAgg in single-conversation comments.raw under ${mode}`,
+      ).toBe(false);
+      expect(
+        rawNodes.some((node) => node["Index Name"] === "issue_comments_pkey"),
+        `unexpected issue_comments_pkey self-join under ${mode}`,
+      ).toBe(false);
+
+      const factsPlan = await explainJson(inputFactsQuery!.query, inputFactsQuery!.parameters, mode);
+      const factsNodes = collectPlanNodes(factsPlan);
+      expect(
+        factsNodes.some((node) => node["Node Type"] === "Seq Scan" && node["Relation Name"] === "activity_log"),
+        `unexpected Seq Scan on activity_log in single-issue inputFactsForIssues under ${mode}`,
+      ).toBe(false);
+      const factsBuffers = (factsPlan["Shared Hit Blocks"] ?? 0) + (factsPlan["Shared Read Blocks"] ?? 0);
+      expect(
+        factsBuffers,
+        `expected indexed activity_log reads (< 350 buffers vs 3,400+ Seq Scan) in single-issue inputFactsForIssues under ${mode}, got ${factsBuffers}`,
+      ).toBeLessThan(350);
+    }
+
+    // Also verify multi-issue inputFactsForIssues avoids Seq Scan on activity_log under force_generic_plan.
+    const multiCommentIds = new Map<string, string[]>([
+      [convIssue!.id, convWindow.comments.map((c) => c.id)],
+      [secondIssue!.id, [secondComment!.id]],
+    ]);
+    const multiFloors = new Map<string, Date>([
+      [convIssue!.id, new Date("2026-02-01T11:00:00Z")],
+      [secondIssue!.id, new Date("2026-02-02T00:00:00Z")],
+    ]);
+    queries.length = 0;
+    capture = true;
+    const multiFacts = await actSvc.inputFactsForIssues(companyId, multiCommentIds, {
+      minCreatedAtByIssue: multiFloors,
+    });
+    capture = false;
+    expect(multiFacts.get(convIssue!.id)?.length).toBeGreaterThanOrEqual(20);
+    expect(multiFacts.get(secondIssue!.id)?.length).toBe(1);
+    expect(queries).toHaveLength(1);
+    for (const mode of ["auto", "force_generic_plan"] as const) {
+      const multiPlan = await explainJson(queries[0]!.query, queries[0]!.parameters, mode);
+      const multiNodes = collectPlanNodes(multiPlan);
+      expect(
+        multiNodes.some((node) => node["Node Type"] === "Seq Scan" && node["Relation Name"] === "activity_log"),
+        `unexpected Seq Scan on activity_log in multi-issue inputFactsForIssues under ${mode}`,
+      ).toBe(false);
+      const multiBuffers = (multiPlan["Shared Hit Blocks"] ?? 0) + (multiPlan["Shared Read Blocks"] ?? 0);
+      expect(
+        multiBuffers,
+        `expected indexed activity_log reads (< 600 buffers vs 3,400+ Seq Scan) in multi-issue inputFactsForIssues under ${mode}, got ${multiBuffers}`,
+      ).toBeLessThan(600);
+    }
   }, 60_000);
 });

@@ -723,7 +723,9 @@ export const FORCED_STOP_COOLDOWN_MS = 10 * 60_000;
 // caller has just restarted. The entry outlives its liveness timeout until
 // the SDK request itself settles.
 const MAX_FORCED_SANDBOX_STOPS = 512;
-const forcedSandboxStops = new Map<string, { issuedAt: number; pending: Promise<void> | null }>();
+// `compensating` marks a stop that recovery sent after the lease closed (see
+// `sendCompensatingStop`); resume refuses to reopen the lease until it settles.
+const forcedSandboxStops = new Map<string, { issuedAt: number; pending: Promise<void> | null; compensating?: true }>();
 
 function forcedStopInFlight(key: string): Promise<void> | null {
   return forcedSandboxStops.get(key)?.pending ?? null;
@@ -2141,6 +2143,85 @@ function evictSandboxHandle(scope: SandboxScope): void {
   sandboxHandleCache.clear(scope);
 }
 
+// Daytona's toolbox proxy answers a request for a stopped sandbox with this
+// 400 ("failed to resolve container IP ... Is the Sandbox started?") before the
+// request reaches any container, so the requested operation did not run.
+const STOPPED_SANDBOX_TOOLBOX_ERROR = /failed to resolve container IP|Is the Sandbox started\?/i;
+
+function isStoppedSandboxToolboxError(error: unknown): boolean {
+  return error instanceof Error && STOPPED_SANDBOX_TOOLBOX_ERROR.test(error.message);
+}
+
+// The cached handle's freshness window assumes our own operations keep Daytona's
+// idle clock running. A handle confirmed "started" just before the provider's
+// auto-stop deadline (for example by a lease resume after a long host-side
+// pause) can still be stopped moments later, while the cached snapshot says
+// "started" for the rest of the window. When a request then fails with the
+// stopped-sandbox signature, re-read the live state. Restart only when the
+// provider confirms the sandbox is no longer started; otherwise keep the
+// original error. Returns true when the sandbox was restarted and the caller
+// may resend an operation that the provider never delivered.
+async function restartAfterProviderStop(
+  sandbox: Sandbox,
+  scope: SandboxScope,
+  timeoutSeconds: number,
+  error: unknown,
+): Promise<boolean> {
+  if (!isStoppedSandboxToolboxError(error)) return false;
+  // A release or stop closes admission before it stops the sandbox. A stop
+  // that the host requested is not a provider auto-stop: never undo it.
+  const leaseClosed = () => sandboxHandleLeaseAdmissionStates.isClosed(scope)
+    || sandboxHandleTeardownGates.current(scope) !== null;
+  if (leaseClosed()) return false;
+  try {
+    await withLivenessTimeout("sandbox.refreshData", scope.config.livenessTimeoutMs, () => sandbox.refreshData());
+  } catch {
+    evictSandboxHandle(scope);
+    return false;
+  }
+  if (sandbox.state === "started") return false;
+  // A stopped sandbox loses its session shell and pseudo-terminals. Drop the
+  // dead session id and duplex channels before the restart, as resume does.
+  sandboxHandleSessionStore.clear(scope);
+  await closeDaytonaDuplexChannelsForLease(scope.providerLeaseId);
+  if (leaseClosed()) return false;
+  await ensureSandboxStarted(sandbox, timeoutSeconds, scope);
+  if (leaseClosed()) {
+    // The lease closed while the start was in flight. Its teardown has already
+    // reported the sandbox stopped, so put it back in that state and do not
+    // resend the command.
+    await sendCompensatingStop(sandbox, scope, Math.min(timeoutSeconds, 30));
+    return false;
+  }
+  return true;
+}
+
+// Stop a sandbox that recovery restarted after its lease closed. The stop is
+// registered with the forced-stop registry until the SDK request itself
+// settles, even past the liveness bound. Every start path waits on that
+// registry, so a later resume cannot start the sandbox and then lose it to this
+// late stop. The entry is removed when the request settles, so it does not
+// start a forced-stop cooldown. A caller that finds a stop already in flight
+// joins it instead of sending another, with the same liveness bound: no caller
+// waits on a hung provider request without limit.
+async function sendCompensatingStop(sandbox: Sandbox, scope: SandboxScope, stopSeconds: number): Promise<void> {
+  const key = sandboxHandleCacheKey(scope);
+  let pending = forcedStopInFlight(key);
+  if (!pending) {
+    const entry: { issuedAt: number; pending: Promise<void> | null; compensating: true } = {
+      issuedAt: Date.now(), pending: null, compensating: true,
+    };
+    forcedSandboxStops.set(key, entry);
+    const request = Promise.resolve().then(() => sandbox.stop(stopSeconds));
+    pending = request.then(() => undefined, () => undefined)
+      .finally(() => { if (forcedSandboxStops.get(key) === entry) forcedSandboxStops.delete(key); });
+    entry.pending = pending;
+  }
+  const stopping = pending;
+  await withLivenessTimeout("sandbox.stop", stopSeconds * 1_000 + LIVENESS_START_TIMEOUT_MARGIN_MS, () => stopping)
+    .catch(() => undefined);
+}
+
 // Return the persistent session id for a lease, and open one session on a cache
 // miss. The exec hook calls this once per command. The first call opens the
 // session through `createSession` and records its id; every later call returns
@@ -2761,6 +2842,9 @@ async function executeInSession(
   sessionId: string,
   params: PluginEnvironmentExecuteParams,
   config: DaytonaDriverConfig,
+  // Called once the provider accepts the command. After that point the command
+  // may have run, so the caller must not replay it.
+  onDispatched?: () => void,
 ): Promise<PluginEnvironmentExecuteResult> {
   const gitNet = isGitNetworkCommand(params.command, params.args ?? []);
   const timeoutMs = resolveTimeoutMs(params.timeoutMs, config);
@@ -2799,6 +2883,7 @@ async function executeInSession(
       { command, runAsync: true },
       timeoutSeconds,
     ));
+    onDispatched?.();
     const commandId = dispatched.cmdId;
     let initialExitCode: number | null = null;
     try {
@@ -3452,6 +3537,12 @@ const plugin = definePlugin(trackDaytonaHooks({
     if (sandboxHandleLeaseAdmissionStates.isClosed(scope) && sandboxHandleActivityGates.isActive(scope)) {
       throw new Error("The stopped Daytona sandbox is still settling cancelled work. Retry shortly.");
     }
+    // A compensating stop whose request outlived its liveness bound can still
+    // land. Do not reopen the lease until that request settles.
+    const pendingStop = forcedSandboxStops.get(sandboxHandleCacheKey(scope));
+    if (pendingStop?.compensating && pendingStop.pending) {
+      throw new Error("The stopped Daytona sandbox is still settling cancelled work. Retry shortly.");
+    }
     return await withSandboxActivityGate(scope, async () => {
       const sandbox = await traceLeaseStep("lease.lookup", () => getSandboxOrNull(scope, { bypassTeardownGate: true }));
       if (!sandbox) {
@@ -4055,7 +4146,8 @@ const plugin = definePlugin(trackDaytonaHooks({
       // A provider restart destroys Daytona process sessions; the start helper
       // drops the stale session id so runnerd recovery opens a new session
       // instead of retrying a dead one for its whole grace.
-      await ensureSandboxStarted(sandbox, toTimeoutSeconds(resolveTimeoutMs(params.timeoutMs, config)), scope);
+      const startTimeoutSeconds = toTimeoutSeconds(resolveTimeoutMs(params.timeoutMs, config));
+      await ensureSandboxStarted(sandbox, startTimeoutSeconds, scope);
       // Dispatch the command. A normal command runs in the persistent session:
       // the provider opens the one session on a cache miss and runs every command
       // in it. The provider never falls back to a one-shot command to open a
@@ -4067,12 +4159,20 @@ const plugin = definePlugin(trackDaytonaHooks({
       // session there would emit a `session.open` span with no run parent, and
       // the span backend would drop it. With the bypass the session opens on the
       // first in-run command, whose open span parents to the run trace.
-      let result: PluginEnvironmentExecuteResult;
-      if (!params.bypassSession) {
+      let dispatched = false;
+      const dispatch = async (): Promise<PluginEnvironmentExecuteResult> => {
+        if (params.bypassSession) return await executeOneShot(sandbox, params, config);
         const sessionId = await getOrCreateSession(sandbox, scope);
-        result = await executeInSession(sandbox, sessionId, params, config);
-      } else {
-        result = await executeOneShot(sandbox, params, config);
+        return await executeInSession(sandbox, sessionId, params, config, () => { dispatched = true; });
+      };
+      let result: PluginEnvironmentExecuteResult;
+      try {
+        result = await dispatch();
+      } catch (error) {
+        // Resend only a command the provider never accepted. A one-shot command
+        // is a single request, so its stopped-sandbox rejection means it never ran.
+        if (dispatched || !(await restartAfterProviderStop(sandbox, scope, startTimeoutSeconds, error))) throw error;
+        result = await dispatch();
       }
       if (!result.timedOut) {
         sandboxHandleCache.markFresh(scope);

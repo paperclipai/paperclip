@@ -4,7 +4,6 @@ import {
   preparedSkillSource,
 } from "../native-runtime/skill-asset-cache.js";
 import { createHash } from "node:crypto";
-import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import type { AgentObservabilityUnavailableReason, AiConnectionBinding, ConnectionInstructionsSnapshot } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
@@ -12,13 +11,31 @@ import type { agentIdentityService } from "../agent-identity.js";
 import type { agentObservabilityLaunch } from "../agent-observability-launch.js";
 import type { companySkillService } from "../company-skills.js";
 import type { resolveManagedGitHubIdentitySelection } from "../git-credentials.js";
-import {
-  VOLATILE_GITHUB_TENANT_KEYS,
-  VOLATILE_OAUTH_TENANT_KEYS,
-  VOLATILE_VERCEL_CONNECT_CREDENTIAL_KEYS,
-} from "../tool-approval-target.js";
 import type { resolveExecutionRunAdapterConfig } from "./run-preparation.js";
 import type { buildExecutionWorkspaceConfigSnapshot } from "./workspaces.js";
+import {
+  diffFingerprints,
+  diffToolAuthPoliciesSubParts,
+  fingerprintsEqual,
+  readWarmTurnPrepareRevisionFingerprint,
+  readWarmTurnPrepareRevisionFingerprintDetailed,
+  type WarmTurnFingerprintReadResult,
+  type WarmTurnHeavyTableWatermarks,
+  type WarmTurnIssueSnapshotOverrides,
+  type WarmTurnPrepareRevisionFingerprint,
+} from "./warm-turn-prepare-fingerprint.js";
+
+export {
+  diffFingerprints,
+  diffToolAuthPoliciesSubParts,
+  fingerprintsEqual,
+  readWarmTurnPrepareRevisionFingerprint,
+  readWarmTurnPrepareRevisionFingerprintDetailed,
+  type WarmTurnFingerprintReadResult,
+  type WarmTurnHeavyTableWatermarks,
+  type WarmTurnIssueSnapshotOverrides,
+  type WarmTurnPrepareRevisionFingerprint,
+};
 
 type ManagedGitHubIdentitySelection = Awaited<ReturnType<typeof resolveManagedGitHubIdentitySelection>>;
 type ResolvedAgentIdentity = Awaited<ReturnType<ReturnType<typeof agentIdentityService>["ensureAgentIdentity"]>>;
@@ -36,29 +53,12 @@ export interface WarmTurnPrepareCacheKey {
   issueId: string;
 }
 
-export interface WarmTurnPrepareRevisionFingerprint {
-  agentConfigDigest: string;
-  agentConfigRev: string;
-  skillsRev: string;
-  skillPoliciesRev: string;
-  skillSourcesRev: string;
-  projectAccessRev: string;
-  secretsRev: string;
-  toolConnectionsRev: string;
-  connectionGrantsRev: string;
-  connectionGrantAccessRev: string;
-  toolProfileBindingsRev: string;
-  toolAuthPoliciesRev: string;
-  toolMcpSkillsRev: string;
-  companyMembershipsRev: string;
-  chatEndpointsRev: string;
-  instructionHeadRev: string;
-  instanceSettingsRev: string;
-  issueConfigRev: string;
-  observabilityRev: string;
-  mcpAppViewsRev: string;
-  environmentRev: string;
-  pluginSettingsRev: string;
+export interface WarmTurnAgentSnapshotKey {
+  companyId: string;
+  agentId: string;
+  actingUserId: string | null;
+  adapterType: string;
+  workspacePolicyScope: string;
 }
 
 export type WarmTurnObservabilityCacheMode = "disabled" | "enabled" | "unavailable_deterministic";
@@ -96,14 +96,9 @@ export interface WarmTurnExecutionConfigurationSnapshot {
   hasAiBinding: boolean;
 }
 
-export interface WarmTurnHeavyTableWatermarks {
-  toolConnections: string;
-  connectionGrants: string;
-  companySecrets: string;
-}
-
 interface CacheEntry {
   key: string;
+  entryVersion: number;
   inputDigest: string;
   fingerprint: WarmTurnPrepareRevisionFingerprint;
   watermarks?: WarmTurnHeavyTableWatermarks;
@@ -111,8 +106,44 @@ interface CacheEntry {
   cachedAtMs: number;
 }
 
+interface AgentSnapshotCacheEntry extends CacheEntry {
+  companyId: string;
+  agentId: string;
+  agentScopedIssueConfigRev: string;
+}
+
 export function formatWarmTurnPrepareCacheKey(key: WarmTurnPrepareCacheKey): string {
   return `${key.companyId}:${key.agentId}:${key.issueId}`;
+}
+
+export function formatWarmTurnAgentSnapshotKey(key: WarmTurnAgentSnapshotKey): string {
+  return JSON.stringify([
+    key.companyId,
+    key.agentId,
+    key.actingUserId ?? null,
+    key.adapterType,
+    key.workspacePolicyScope,
+  ]);
+}
+
+export function computeWarmTurnWorkspacePolicyScope(input: {
+  projectId: string | null;
+  selectedEnvironmentId: string | null;
+  trustPreset: unknown;
+  requestedExecutionWorkspaceMode: string;
+  useIsolatedTaskDirectory: boolean;
+  explicitTaskDirectory: boolean;
+  routineId?: string | null;
+}): string {
+  return createHash("sha256").update(JSON.stringify({
+    projectId: input.projectId ?? null,
+    selectedEnvironmentId: input.selectedEnvironmentId ?? null,
+    trustPreset: input.trustPreset ?? null,
+    requestedExecutionWorkspaceMode: input.requestedExecutionWorkspaceMode,
+    useIsolatedTaskDirectory: input.useIsolatedTaskDirectory,
+    explicitTaskDirectory: input.explicitTaskDirectory,
+    routineId: input.routineId ?? null,
+  })).digest("hex");
 }
 
 function normalizeEnvironmentForDigest(env: unknown): unknown {
@@ -160,322 +191,6 @@ export function computeWarmTurnPrepareInputDigest(input: {
     routineEnv: input.routineEnv ?? null,
     selectedEnvironmentForConfig: normalizeEnvironmentForDigest(input.selectedEnvironmentForConfig),
   })).digest("hex");
-}
-
-function asString(value: unknown): string {
-  return typeof value === "string" ? value : value == null ? "" : String(value);
-}
-
-const FINGERPRINT_KEYS: ReadonlyArray<keyof WarmTurnPrepareRevisionFingerprint> = [
-  "agentConfigDigest",
-  "agentConfigRev",
-  "skillsRev",
-  "skillPoliciesRev",
-  "skillSourcesRev",
-  "projectAccessRev",
-  "secretsRev",
-  "toolConnectionsRev",
-  "connectionGrantsRev",
-  "connectionGrantAccessRev",
-  "toolProfileBindingsRev",
-  "toolAuthPoliciesRev",
-  "toolMcpSkillsRev",
-  "companyMembershipsRev",
-  "chatEndpointsRev",
-  "instructionHeadRev",
-  "instanceSettingsRev",
-  "issueConfigRev",
-  "observabilityRev",
-  "mcpAppViewsRev",
-  "environmentRev",
-  "pluginSettingsRev",
-];
-
-export function diffFingerprints(
-  a: WarmTurnPrepareRevisionFingerprint,
-  b: WarmTurnPrepareRevisionFingerprint,
-): string[] {
-  const changed: string[] = [];
-  for (const key of FINGERPRINT_KEYS) {
-    if (a[key] !== b[key]) changed.push(key);
-  }
-  return changed;
-}
-
-export function fingerprintsEqual(
-  a: WarmTurnPrepareRevisionFingerprint,
-  b: WarmTurnPrepareRevisionFingerprint,
-): boolean {
-  return diffFingerprints(a, b).length === 0;
-}
-
-export type WarmTurnFingerprintReadResult =
-  | {
-      ok: true;
-      fingerprint: WarmTurnPrepareRevisionFingerprint;
-      watermarks: WarmTurnHeavyTableWatermarks;
-      wakeCommentSkillMentions: number;
-    }
-  | { ok: false; reason: "empty_row" | "agent_inactive" | "missing_agent_or_issue" | "sql_error"; errorMessage?: string; errorCode?: string };
-
-function splitSecretsHead(secretsRev: string): string {
-  const idx = secretsRev.indexOf("|");
-  return idx < 0 ? secretsRev : secretsRev.slice(0, idx);
-}
-
-function buildRowWatermarkExpr(alias?: string) {
-  const prefix = alias ? `${alias}.` : "";
-  const idCol = sql.raw(`${prefix}id`);
-  const updatedAtCol = sql.raw(`${prefix}updated_at`);
-  const xminCol = sql.raw(`${prefix}xmin`);
-  const ctidCol = sql.raw(`${prefix}ctid`);
-  return sql`count(*)::text || ':' || coalesce(max(${updatedAtCol})::text, '') || ':' || coalesce(sum(${xminCol}::text::bigint)::text, '0') || ':' || coalesce(sum(hashtext(${idCol}::text || ':' || ${ctidCol}::text)::bigint)::text, '0')`;
-}
-
-const VOLATILE_TOOL_CONNECTION_CONFIG_KEYS = [
-  "mcpProtocolVersion",
-  "mcpSessionRequired",
-] as const;
-
-function buildHeavyDigestExpressions(companyId: string, agentId: string) {
-  const volatileOAuthKeysSql = sql.join(
-    VOLATILE_OAUTH_TENANT_KEYS.filter((key) => key !== "scopeSource").map((key) => sql`${key}`),
-    sql`, `,
-  );
-  const volatileGithubKeysSql = sql.join(
-    VOLATILE_GITHUB_TENANT_KEYS.map((key) => sql`${key}`),
-    sql`, `,
-  );
-  const volatileVercelConnectKeysSql = sql.join(
-    VOLATILE_VERCEL_CONNECT_CREDENTIAL_KEYS.map((key) => sql`${key}`),
-    sql`, `,
-  );
-  const volatileConnectionConfigKeysSql = sql.join(
-    VOLATILE_TOOL_CONNECTION_CONFIG_KEYS.map((key) => sql`${key}`),
-    sql`, `,
-  );
-  const buildNormalizedOAuthObjExpr = (oauthObj: ReturnType<typeof sql>) =>
-    sql`jsonb_set(jsonb_set((${oauthObj}) - ARRAY[${volatileOAuthKeysSql}], '{scopes}', CASE WHEN jsonb_typeof((${oauthObj})->'scopes') = 'array' THEN (SELECT coalesce(jsonb_agg(DISTINCT elem ORDER BY elem), '[]'::jsonb) FROM jsonb_array_elements((${oauthObj})->'scopes') elem) ELSE coalesce((${oauthObj})->'scopes', 'null'::jsonb) END, false), '{requestedScopes}', CASE WHEN jsonb_typeof((${oauthObj})->'requestedScopes') = 'array' THEN (SELECT coalesce(jsonb_agg(DISTINCT elem ORDER BY elem), '[]'::jsonb) FROM jsonb_array_elements((${oauthObj})->'requestedScopes') elem) ELSE coalesce((${oauthObj})->'requestedScopes', 'null'::jsonb) END, false)`;
-  const buildNormalizedConnectionConfigExpr = (col: ReturnType<typeof sql>) => {
-    const strippedTop = sql`(${col} - ARRAY[${volatileConnectionConfigKeysSql}])`;
-    const withOAuth = sql`CASE WHEN jsonb_typeof(${col}->'oauth') = 'object' THEN jsonb_set(${strippedTop}, '{oauth}', ${buildNormalizedOAuthObjExpr(sql`${col}->'oauth'`)}, false) ELSE ${strippedTop} END`;
-    const withProviderMetadataOAuth = sql`CASE WHEN jsonb_typeof(${col}->'providerMetadata'->'oauth') = 'object' THEN jsonb_set(${withOAuth}, '{providerMetadata,oauth}', ${buildNormalizedOAuthObjExpr(sql`${col}->'providerMetadata'->'oauth'`)}, false) ELSE ${withOAuth} END`;
-    return sql`CASE WHEN jsonb_typeof(${col}->'github') = 'object' THEN jsonb_set(${withProviderMetadataOAuth}, '{github}', (${col}->'github') - ARRAY[${volatileGithubKeysSql}], false) ELSE ${withProviderMetadataOAuth} END`;
-  };
-  const normalizedOAuthTenantExpr = sql`CASE WHEN jsonb_typeof(cg.provider_tenant->'oauth') = 'object' THEN ${buildNormalizedOAuthObjExpr(sql`cg.provider_tenant->'oauth'`)} ELSE coalesce(cg.provider_tenant->'oauth', 'null'::jsonb) END`;
-  const normalizedGithubTenantExpr = sql`CASE WHEN jsonb_typeof(cg.provider_tenant->'github') = 'object' THEN (cg.provider_tenant->'github') - ARRAY[${volatileGithubKeysSql}] ELSE coalesce(cg.provider_tenant->'github', 'null'::jsonb) END`;
-  const normalizedExternalCredentialExpr = sql`CASE WHEN jsonb_typeof(cg.external_credential) = 'object' AND cg.external_credential->>'provider' = 'vercel_connect' THEN (cg.external_credential - ARRAY[${volatileVercelConnectKeysSql}]) ELSE cg.external_credential END`;
-  const normalizedConnConfigExpr = buildNormalizedConnectionConfigExpr(sql`tc.config`);
-  const normalizedConnTransportConfigExpr = buildNormalizedConnectionConfigExpr(sql`tc.transport_config`);
-  const normalizedConnExternalCredentialExpr = sql`CASE WHEN jsonb_typeof(tc.external_credential) = 'object' AND tc.external_credential->>'provider' = 'vercel_connect' THEN (tc.external_credential - ARRAY[${volatileVercelConnectKeysSql}]) ELSE tc.external_credential END`;
-  const companySecretsDigestExpr = sql`coalesce(md5(string_agg(id::text || ':' || status || ':' || ai_session_epoch::text || ':' || coalesce(deleted_at::text, '') || ':' || coalesce(external_ref, '') || ':' || coalesce(key, ''), ',' ORDER BY id)), '') || ':' || count(*)::text`;
-  const toolConnectionsDigestExpr = sql`coalesce(md5(string_agg(tc.id::text || ':' || tc.application_id::text || ':' || tc.name || ':' || tc.uid || ':' || tc.connection_kind || ':' || tc.connection_purpose || ':' || tc.ownership || ':' || tc.transport || ':' || tc.auth_kind || ':' || tc.credential_source || ':' || tc.credential_policy || ':' || tc.status || ':' || tc.health_status || ':' || tc.enabled::text || ':' || coalesce(tc.agent_instructions::text, '') || ':' || coalesce((${normalizedConnConfigExpr})::text, '') || ':' || coalesce((${normalizedConnTransportConfigExpr})::text, '') || ':' || coalesce(tc.credential_refs::text, '') || ':' || coalesce(tc.credential_secret_refs::text, '') || ':' || coalesce((${normalizedConnExternalCredentialExpr})::text, '') || ':' || coalesce(tc.credential_destinations::text, ''), ',' ORDER BY tc.id)), '') || ':' || count(*)::text`;
-  const connectionGrantsDigestExpr = sql`coalesce(md5(string_agg(cg.id::text || ':' || cg.connection_id::text || ':' || cg.kind || ':' || coalesce(cg.subject_user_id, '') || ':' || coalesce(cg.subject_agent_id::text, '') || ':' || cg.status || ':' || cg.is_default::text || ':' || coalesce(cg.revoked_at::text, '') || ':' || coalesce(cg.credential_secret_refs::text, '') || ':' || coalesce((${normalizedExternalCredentialExpr})::text, '') || ':' || coalesce(jsonb_set(jsonb_set(coalesce(cg.provider_tenant, '{}'::jsonb), '{oauth}', ${normalizedOAuthTenantExpr}, false), '{github}', ${normalizedGithubTenantExpr}, false)::text, ''), ',' ORDER BY cg.id)), '') || ':' || count(*)::text`;
-  const companySecretsWhere = sql`company_id = ${companyId}::uuid AND system_purpose IS NULL AND (owner_agent_id IS NULL OR owner_agent_id = ${agentId}::uuid)`;
-  const connectionInBoundProfileExpr = sql`EXISTS (SELECT 1 FROM tool_profile_entries tpe INNER JOIN bound_profiles bp ON bp.profile_id = tpe.profile_id WHERE tpe.company_id = tc.company_id AND (tpe.connection_id = tc.id OR tpe.application_id = tc.application_id OR (tpe.catalog_entry_id IS NOT NULL AND EXISTS (SELECT 1 FROM tool_catalog_entries tce WHERE tce.id = tpe.catalog_entry_id AND tce.connection_id = tc.id))))`;
-  const connectionHasAgentInstallExpr = sql`EXISTS (SELECT 1 FROM tool_connection_installs tci WHERE tci.company_id = tc.company_id AND tci.connection_id = tc.id AND (tci.target_type != 'agent' OR tci.target_id = ${agentId}::text))`;
-  const connectionHasAgentChatEndpointExpr = sql`EXISTS (SELECT 1 FROM chat_endpoints ce WHERE ce.company_id = tc.company_id AND ce.connection_id = tc.id AND (ce.assigned_agent_id IS NULL OR ce.assigned_agent_id = ${agentId}::uuid))`;
-  const toolConnectionsWhere = sql`tc.company_id = ${companyId}::uuid AND tc.connection_purpose != 'ai' AND (tc.connection_purpose != 'channel' OR NOT EXISTS (SELECT 1 FROM chat_endpoints ce WHERE ce.company_id = tc.company_id AND ce.connection_id = tc.id) OR ${connectionHasAgentChatEndpointExpr} OR ${connectionHasAgentInstallExpr} OR ${connectionInBoundProfileExpr})`;
-  const connectionGrantsWhere = sql`cg.company_id = ${companyId}::uuid AND (cg.kind != 'agent' OR cg.subject_agent_id = ${agentId}::uuid OR EXISTS (SELECT 1 FROM agent_delegated_grants adg WHERE adg.grant_id = cg.id))`;
-  return {
-    companySecretsDigestExpr,
-    toolConnectionsDigestExpr,
-    connectionGrantsDigestExpr,
-    companySecretsWhere,
-    toolConnectionsWhere,
-    connectionGrantsWhere,
-  };
-}
-
-export async function readWarmTurnPrepareRevisionFingerprintDetailed(
-  db: Db,
-  params: {
-    companyId: string;
-    agentId: string;
-    issueId: string;
-    selectedEnvironmentId?: string | null;
-    wakeCommentIds?: readonly string[];
-    prior?: {
-      fingerprint: WarmTurnPrepareRevisionFingerprint;
-      watermarks: WarmTurnHeavyTableWatermarks;
-    };
-  },
-): Promise<WarmTurnFingerprintReadResult> {
-  try {
-    const wakeCommentIds = (params.wakeCommentIds ?? []).filter(
-      (id) => typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id),
-    );
-    const wakeMentionsExpr = wakeCommentIds.length > 0
-      ? sql`(SELECT count(*)::int FROM issue_comments WHERE company_id = ${params.companyId}::uuid AND issue_id = ${params.issueId}::uuid AND id IN (${sql.join(wakeCommentIds.map((id) => sql`${id}::uuid`), sql`, `)}) AND body LIKE '%skill://%')`
-      : sql`0::int`;
-    const environmentExpr = params.selectedEnvironmentId && /^[0-9a-f-]{36}$/i.test(params.selectedEnvironmentId)
-      ? sql`(SELECT coalesce(status, '') || ':' || coalesce(driver, '') || ':' || md5(coalesce(config::text, '') || ':' || coalesce(env_vars::text, '') || ':' || coalesce(metadata::text, '')) FROM environments WHERE id = ${params.selectedEnvironmentId}::uuid)`
-      : sql`''::text`;
-    const bindingAppliesToAgent = sql`(target_type != 'agent' OR target_id = ${params.agentId}::text)`;
-    const heavy = buildHeavyDigestExpressions(params.companyId, params.agentId);
-    const priorCompanySecretsWm = params.prior?.watermarks.companySecrets ?? null;
-    const priorCompanySecretsDigest = params.prior ? splitSecretsHead(params.prior.fingerprint.secretsRev) : null;
-    const priorToolConnectionsWm = params.prior?.watermarks.toolConnections ?? null;
-    const priorToolConnectionsDigest = params.prior?.fingerprint.toolConnectionsRev ?? null;
-    const priorConnectionGrantsWm = params.prior?.watermarks.connectionGrants ?? null;
-    const priorConnectionGrantsDigest = params.prior?.fingerprint.connectionGrantsRev ?? null;
-
-    const rows = await db.execute<Record<string, unknown>>(sql`
-      WITH
-        all_profile_bindings AS MATERIALIZED (
-          SELECT profile_id, target_type, target_id, updated_at
-          FROM tool_profile_bindings
-          WHERE company_id = ${params.companyId}::uuid
-        ),
-        bound_profiles AS MATERIALIZED (
-          SELECT DISTINCT profile_id
-          FROM all_profile_bindings
-          WHERE target_type != 'agent' OR target_id = ${params.agentId}::text
-        ),
-        any_bound_profiles AS MATERIALIZED (
-          SELECT DISTINCT profile_id
-          FROM all_profile_bindings
-        ),
-        agent_delegated_grants AS MATERIALIZED (
-          SELECT id, grant_id, agent_id
-          FROM connection_grant_delegations
-          WHERE company_id = ${params.companyId}::uuid AND agent_id = ${params.agentId}::uuid
-        ),
-        agent_row AS (
-          SELECT
-            status,
-            md5(coalesce(name, '') || ':' || coalesce(role, '') || ':' || coalesce(title, '') || ':' || coalesce(adapter_type, '') || ':' || coalesce(adapter_config::text, '') || ':' || coalesce(runtime_config::text, '') || ':' || coalesce(default_environment_id::text, '') || ':' || coalesce(permissions::text, '') || ':' || coalesce(metadata::text, '') || ':' || coalesce(lifecycle_state, '') || ':' || coalesce(lifecycle_holds::text, '')) AS config_digest
-          FROM agents
-          WHERE id = ${params.agentId}::uuid AND company_id = ${params.companyId}::uuid
-        ),
-        company_secrets_wm AS MATERIALIZED (
-          SELECT ${buildRowWatermarkExpr()} AS wm
-          FROM company_secrets
-          WHERE ${heavy.companySecretsWhere}
-        ),
-        tool_connections_wm AS MATERIALIZED (
-          SELECT ${buildRowWatermarkExpr("tc")} AS wm
-          FROM tool_connections tc
-          WHERE ${heavy.toolConnectionsWhere}
-        ),
-        connection_grants_wm AS MATERIALIZED (
-          SELECT ${buildRowWatermarkExpr("cg")} AS wm
-          FROM connection_grants cg
-          WHERE ${heavy.connectionGrantsWhere}
-        )
-      SELECT
-        (SELECT status FROM agent_row) AS agent_status,
-        (SELECT config_digest FROM agent_row) AS agent_config_digest,
-        (SELECT coalesce(max(created_at)::text, '') || ':' || count(*)::text FROM agent_config_revisions WHERE agent_id = ${params.agentId}::uuid AND company_id = ${params.companyId}::uuid) AS agent_config_rev,
-        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM company_skills WHERE company_id = ${params.companyId}::uuid) AS skills_rev,
-        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM company_skill_policies WHERE company_id = ${params.companyId}::uuid) AS skill_policies_rev,
-        (SELECT coalesce(md5(string_agg(id::text || ':' || access_scope || ':' || enabled::text || ':' || revision::text || ':' || coalesce(removed_at::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM company_skill_sources WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(id::text || ':' || project_id::text || ':' || coalesce(source_id::text, '') || ':' || active::text, ',' ORDER BY id)), '') || ':' || count(*)::text FROM project_skill_sources WHERE company_id = ${params.companyId}::uuid) AS skill_sources_rev,
-        (SELECT coalesce(md5(string_agg(project_id::text || ':' || subject_type || ':' || subject_id, ',' ORDER BY project_id, subject_type, subject_id)), '') || ':' || count(*)::text FROM project_access_members WHERE company_id = ${params.companyId}::uuid AND (subject_type != 'agent' OR subject_id = ${params.agentId}::text)) || '|' || (SELECT coalesce(md5(string_agg(id::text || ':' || visibility || ':' || coalesce(privacy_owner_user_id, '') || ':' || coalesce(personal_owner_user_id, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM projects WHERE company_id = ${params.companyId}::uuid) AS project_access_rev,
-        (SELECT wm FROM company_secrets_wm) AS company_secrets_wm,
-        CASE
-          WHEN ${priorCompanySecretsWm}::text IS NOT NULL AND (SELECT wm FROM company_secrets_wm) = ${priorCompanySecretsWm}::text
-            THEN ${priorCompanySecretsDigest}::text
-          ELSE (SELECT ${heavy.companySecretsDigestExpr} FROM company_secrets WHERE ${heavy.companySecretsWhere})
-        END || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM user_secret_definitions WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM company_secret_bindings WHERE company_id = ${params.companyId}::uuid AND ${bindingAppliesToAgent}) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM user_secret_declarations WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(id::text || ':' || provider || ':' || status || ':' || is_default::text || ':' || coalesce(disabled_at::text, '') || ':' || coalesce(config::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM company_secret_provider_configs WHERE company_id = ${params.companyId}::uuid) AS secrets_rev,
-        (SELECT wm FROM tool_connections_wm) AS tool_connections_wm,
-        CASE
-          WHEN ${priorToolConnectionsWm}::text IS NOT NULL AND (SELECT wm FROM tool_connections_wm) = ${priorToolConnectionsWm}::text
-            THEN ${priorToolConnectionsDigest}::text
-          ELSE (SELECT ${heavy.toolConnectionsDigestExpr} FROM tool_connections tc WHERE ${heavy.toolConnectionsWhere})
-        END AS tool_connections_rev,
-        (SELECT wm FROM connection_grants_wm) AS connection_grants_wm,
-        CASE
-          WHEN ${priorConnectionGrantsWm}::text IS NOT NULL AND (SELECT wm FROM connection_grants_wm) = ${priorConnectionGrantsWm}::text
-            THEN ${priorConnectionGrantsDigest}::text
-          ELSE (SELECT ${heavy.connectionGrantsDigestExpr} FROM connection_grants cg WHERE ${heavy.connectionGrantsWhere})
-        END AS connection_grants_rev,
-        (SELECT coalesce(md5(string_agg(grant_id::text || ':' || subject_type || ':' || subject_id, ',' ORDER BY id)), '') || ':' || count(*)::text FROM connection_grant_members WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(grant_id::text || ':' || agent_id::text, ',' ORDER BY id)), '') || ':' || count(*)::text FROM agent_delegated_grants) AS connection_grant_access_rev,
-        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM all_profile_bindings WHERE ${bindingAppliesToAgent}) AS tool_profile_bindings_rev,
-        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_policies WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(tp.updated_at)::text, '') || ':' || count(*)::text FROM tool_profiles tp INNER JOIN bound_profiles bp ON bp.profile_id = tp.id WHERE tp.company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(tp.id::text || ':' || tp.status || ':' || coalesce(tp.profile_key, '') || ':' || coalesce(tp.metadata::text, '') || ':' || (mb.profile_id IS NOT NULL)::text, ',' ORDER BY tp.id)), '') FROM tool_profiles tp LEFT JOIN any_bound_profiles mb ON mb.profile_id = tp.id WHERE tp.company_id = ${params.companyId}::uuid AND (tp.profile_key LIKE 'app:%' OR tp.metadata->>'source' = 'connection_intent')) || '|' || (SELECT coalesce(max(tpe.updated_at)::text, '') || ':' || count(*)::text FROM tool_profile_entries tpe INNER JOIN bound_profiles bp ON bp.profile_id = tpe.profile_id WHERE tpe.company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(connection_id::text || ':' || target_type || ':' || target_id, ',' ORDER BY id)), '') || ':' || count(*)::text FROM tool_connection_installs WHERE company_id = ${params.companyId}::uuid AND ${bindingAppliesToAgent}) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_catalog_entries WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_mcp_gateways WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_applications WHERE company_id = ${params.companyId}::uuid) AS tool_auth_policies_rev,
-        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_mcp_skills WHERE company_id = ${params.companyId}::uuid) AS tool_mcp_skills_rev,
-        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text || ':' || coalesce(md5(string_agg(principal_type || ':' || principal_id || ':' || status || ':' || coalesce(membership_role, ''), ',' ORDER BY id)), '') FROM company_memberships WHERE company_id = ${params.companyId}::uuid) AS company_memberships_rev,
-        (SELECT coalesce(md5(string_agg(id::text || ':' || coalesce(connection_id::text, '') || ':' || coalesce(provider, '') || ':' || coalesce(status, '') || ':' || coalesce(assigned_agent_id::text, '') || ':' || coalesce(sponsor_user_id, '') || ':' || coalesce(publication_mode, '') || ':' || coalesce(external_execution_policy, '') || ':' || coalesce(communication_instructions, '') || ':' || coalesce(execution_defaults::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM chat_endpoints WHERE company_id = ${params.companyId}::uuid AND assigned_agent_id = ${params.agentId}::uuid) AS chat_endpoints_rev,
-        (SELECT coalesce(max(updated_at)::text, '') || ':' || coalesce(max(revision_id::text), '') || ':' || count(*)::text FROM agent_instruction_heads WHERE agent_id = ${params.agentId}::uuid AND company_id = ${params.companyId}::uuid) AS instruction_head_rev,
-        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM instance_settings) AS instance_settings_rev,
-        (SELECT coalesce(project_id::text, '') || ':' || coalesce(work_mode, '') || ':' || coalesce(assignee_agent_id::text, '') || ':' || coalesce(md5(coalesce(description, '')), '') || ':' || coalesce(md5(coalesce(assignee_adapter_overrides::text, '')), '') FROM issues WHERE id = ${params.issueId}::uuid AND company_id = ${params.companyId}::uuid) AS issue_config_rev,
-        (SELECT coalesce(revision::text, '') || ':' || coalesce(enabled::text, '') || ':' || coalesce(updated_at::text, '') FROM company_observability WHERE company_id = ${params.companyId}::uuid) AS observability_rev,
-        (SELECT count(*)::text || ':' || coalesce(max(model_context_updated_at)::text, '') FROM tool_mcp_app_views WHERE company_id = ${params.companyId}::uuid AND issue_id = ${params.issueId}::uuid) AS mcp_app_views_rev,
-        ${environmentExpr} AS environment_rev,
-        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM plugin_company_settings WHERE company_id = ${params.companyId}::uuid) AS plugin_settings_rev,
-        ${wakeMentionsExpr} AS wake_comment_skill_mentions
-    `);
-    const row = Array.isArray(rows) ? rows[0] : (rows as { rows?: Record<string, unknown>[] })?.rows?.[0];
-    if (!row) return { ok: false, reason: "empty_row" };
-    const agentStatus = typeof row.agent_status === "string" ? row.agent_status : null;
-    if (!agentStatus || agentStatus === "paused" || agentStatus === "terminated") {
-      return { ok: false, reason: "agent_inactive" };
-    }
-    if (row.agent_config_digest == null || row.issue_config_rev == null) {
-      return { ok: false, reason: "missing_agent_or_issue" };
-    }
-
-    const watermarks: WarmTurnHeavyTableWatermarks = {
-      companySecrets: asString(row.company_secrets_wm),
-      toolConnections: asString(row.tool_connections_wm),
-      connectionGrants: asString(row.connection_grants_wm),
-    };
-
-    const fingerprint: WarmTurnPrepareRevisionFingerprint = {
-      agentConfigDigest: asString(row.agent_config_digest),
-      agentConfigRev: asString(row.agent_config_rev),
-      skillsRev: asString(row.skills_rev),
-      skillPoliciesRev: asString(row.skill_policies_rev),
-      skillSourcesRev: asString(row.skill_sources_rev),
-      projectAccessRev: asString(row.project_access_rev),
-      secretsRev: asString(row.secrets_rev),
-      toolConnectionsRev: asString(row.tool_connections_rev),
-      connectionGrantsRev: asString(row.connection_grants_rev),
-      connectionGrantAccessRev: asString(row.connection_grant_access_rev),
-      toolProfileBindingsRev: asString(row.tool_profile_bindings_rev),
-      toolAuthPoliciesRev: asString(row.tool_auth_policies_rev),
-      toolMcpSkillsRev: asString(row.tool_mcp_skills_rev),
-      companyMembershipsRev: asString(row.company_memberships_rev),
-      chatEndpointsRev: asString(row.chat_endpoints_rev),
-      instructionHeadRev: asString(row.instruction_head_rev),
-      instanceSettingsRev: asString(row.instance_settings_rev),
-      issueConfigRev: asString(row.issue_config_rev),
-      observabilityRev: asString(row.observability_rev),
-      mcpAppViewsRev: asString(row.mcp_app_views_rev),
-      environmentRev: asString(row.environment_rev),
-      pluginSettingsRev: asString(row.plugin_settings_rev),
-    };
-    const wakeCommentSkillMentions = Number(row.wake_comment_skill_mentions ?? 0);
-    return {
-      ok: true,
-      fingerprint,
-      watermarks,
-      wakeCommentSkillMentions: Number.isFinite(wakeCommentSkillMentions) ? wakeCommentSkillMentions : 1,
-    };
-  } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    const errorCode = error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
-      ? (error as { code: string }).code
-      : undefined;
-    logger.warn(
-      { companyId: params.companyId, agentId: params.agentId, issueId: params.issueId, errorCode, errorMessage },
-      "WarmTurnPrepareCache fingerprint query failed",
-    );
-    return { ok: false, reason: "sql_error", errorMessage, errorCode };
-  }
-}
-
-export async function readWarmTurnPrepareRevisionFingerprint(
-  db: Db,
-  params: {
-    companyId: string;
-    agentId: string;
-    issueId: string;
-    selectedEnvironmentId?: string | null;
-    wakeCommentIds?: readonly string[];
-  },
-): Promise<{ fingerprint: WarmTurnPrepareRevisionFingerprint; wakeCommentSkillMentions: number } | null> {
-  const result = await readWarmTurnPrepareRevisionFingerprintDetailed(db, params);
-  return result.ok ? { fingerprint: result.fingerprint, wakeCommentSkillMentions: result.wakeCommentSkillMentions } : null;
 }
 
 export function cloneRuntimeConfigWithPreparedSkills(
@@ -531,7 +246,7 @@ export function cloneWarmTurnExecutionConfigurationSnapshot(
 }
 
 export type WarmTurnPrepareCacheLookupResult =
-  | { hit: true; snapshot: WarmTurnExecutionConfigurationSnapshot }
+  | { hit: true; snapshot: WarmTurnExecutionConfigurationSnapshot; entryVersion: number; scope?: "issue" | "agent" }
   | {
       hit: false;
       reason:
@@ -541,6 +256,7 @@ export type WarmTurnPrepareCacheLookupResult =
         | "skill_versions_changed"
         | "fingerprint_read_failed"
         | "wake_comment_skill_mentions"
+        | "agent_snapshot_issue_override"
         | "fingerprint_changed";
       changedFields?: string[];
       detail?: string;
@@ -548,9 +264,11 @@ export type WarmTurnPrepareCacheLookupResult =
 
 export class WarmTurnPrepareCache {
   private readonly entries = new Map<string, CacheEntry>();
+  private readonly agentEntries = new Map<string, AgentSnapshotCacheEntry>();
   private readonly ttlMs: number;
   private readonly maxEntries: number;
   private readonly now: () => number;
+  private nextEntryVersion = 0;
 
   constructor(options?: { ttlMs?: number; maxEntries?: number; now?: () => number }) {
     this.ttlMs = options?.ttlMs ?? DEFAULT_WARM_TURN_PREPARE_CACHE_TTL_MS;
@@ -562,8 +280,86 @@ export class WarmTurnPrepareCache {
     return this.entries.size;
   }
 
-  has(key: WarmTurnPrepareCacheKey): boolean {
-    return this.entries.has(formatWarmTurnPrepareCacheKey(key));
+  get agentSnapshotSize(): number {
+    return this.agentEntries.size;
+  }
+
+  private isMatchingAgentKey(
+    key: WarmTurnPrepareCacheKey,
+    agentKey?: WarmTurnAgentSnapshotKey,
+  ): agentKey is WarmTurnAgentSnapshotKey {
+    return Boolean(agentKey && agentKey.companyId === key.companyId && agentKey.agentId === key.agentId);
+  }
+
+  private checkEntryPreconditions(
+    entry: CacheEntry,
+    inputDigest: string,
+    options?: {
+      storedSkillVersions?: Record<string, string | null> | null;
+      savedShadowedSkills?: ReadonlyArray<{ key: string; shadowedBy: string }>;
+    },
+  ): "ttl_expired" | "input_digest_changed" | "skill_versions_changed" | null {
+    if (this.now() - entry.cachedAtMs > this.ttlMs) return "ttl_expired";
+    if (entry.inputDigest !== inputDigest) return "input_digest_changed";
+    if (options?.storedSkillVersions) {
+      const cachedVersions = entry.snapshot.resolvedSkillVersions;
+      if (
+        !cachedVersions ||
+        canonicalSkillVersionsKey(options.storedSkillVersions) !== canonicalSkillVersionsKey(cachedVersions) ||
+        canonicalShadowedSkillsKey(options.savedShadowedSkills) !== canonicalShadowedSkillsKey(entry.snapshot.shadowedSkills)
+      ) {
+        return "skill_versions_changed";
+      }
+    }
+    return null;
+  }
+
+  has(key: WarmTurnPrepareCacheKey, options?: { agentKey?: WarmTurnAgentSnapshotKey }): boolean {
+    if (this.entries.has(formatWarmTurnPrepareCacheKey(key))) return true;
+    return this.isMatchingAgentKey(key, options?.agentKey)
+      ? this.agentEntries.has(formatWarmTurnAgentSnapshotKey(options.agentKey))
+      : false;
+  }
+
+  hasAgent(companyId: string, agentId: string): boolean {
+    for (const entry of this.agentEntries.values()) {
+      if (entry.companyId === companyId && entry.agentId === agentId) return true;
+    }
+    return false;
+  }
+
+  hasAgentSnapshot(agentKey: WarmTurnAgentSnapshotKey): boolean {
+    const formatted = formatWarmTurnAgentSnapshotKey(agentKey);
+    const entry = this.agentEntries.get(formatted);
+    if (!entry) return false;
+    if (this.now() - entry.cachedAtMs > this.ttlMs) {
+      this.agentEntries.delete(formatted);
+      return false;
+    }
+    return true;
+  }
+
+  peekCandidate(
+    key: WarmTurnPrepareCacheKey,
+    inputDigest: string,
+    options?: {
+      storedSkillVersions?: Record<string, string | null> | null;
+      savedShadowedSkills?: ReadonlyArray<{ key: string; shadowedBy: string }>;
+      agentKey?: WarmTurnAgentSnapshotKey;
+    },
+  ): { entryVersion: number; resolvedConfig: Record<string, unknown>; observabilityCache: WarmTurnObservabilityCacheState } | null {
+    const entry =
+      this.entries.get(formatWarmTurnPrepareCacheKey(key)) ??
+      (this.isMatchingAgentKey(key, options?.agentKey)
+        ? this.agentEntries.get(formatWarmTurnAgentSnapshotKey(options.agentKey))
+        : undefined);
+    if (!entry) return null;
+    if (this.checkEntryPreconditions(entry, inputDigest, options) !== null) return null;
+    return {
+      entryVersion: entry.entryVersion,
+      resolvedConfig: structuredClone(entry.snapshot.resolvedConfig),
+      observabilityCache: entry.snapshot.observabilityCache,
+    };
   }
 
   set(
@@ -572,21 +368,60 @@ export class WarmTurnPrepareCache {
     fingerprint: WarmTurnPrepareRevisionFingerprint,
     snapshot: WarmTurnExecutionConfigurationSnapshot,
     watermarks?: WarmTurnHeavyTableWatermarks,
+    options?: {
+      agentKey?: WarmTurnAgentSnapshotKey;
+      agentSnapshotEligible?: boolean;
+      agentScopedIssueConfigRev?: string;
+      agentOnly?: boolean;
+    },
   ): void {
-    const formatted = formatWarmTurnPrepareCacheKey(key);
-    this.entries.delete(formatted);
-    if (this.entries.size >= this.maxEntries) {
-      const oldestKey = this.entries.keys().next().value;
-      if (oldestKey !== undefined) this.entries.delete(oldestKey);
+    const cachedAtMs = this.now();
+    if (!options?.agentOnly) {
+      const formatted = formatWarmTurnPrepareCacheKey(key);
+      this.entries.delete(formatted);
+      if (this.entries.size >= this.maxEntries) {
+        const oldestKey = this.entries.keys().next().value;
+        if (oldestKey !== undefined) this.entries.delete(oldestKey);
+      }
+      const clonedSnapshot = cloneWarmTurnExecutionConfigurationSnapshot(snapshot);
+      this.nextEntryVersion += 1;
+      this.entries.set(formatted, {
+        key: formatted,
+        entryVersion: this.nextEntryVersion,
+        inputDigest,
+        fingerprint: { ...fingerprint },
+        ...(watermarks ? { watermarks: { ...watermarks } } : {}),
+        snapshot: clonedSnapshot,
+        cachedAtMs,
+      });
     }
-    this.entries.set(formatted, {
-      key: formatted,
-      inputDigest,
-      fingerprint: { ...fingerprint },
-      ...(watermarks ? { watermarks: { ...watermarks } } : {}),
-      snapshot: cloneWarmTurnExecutionConfigurationSnapshot(snapshot),
-      cachedAtMs: this.now(),
-    });
+    if (
+      options?.agentKey &&
+      options.agentSnapshotEligible &&
+      options.agentScopedIssueConfigRev &&
+      snapshot.runScopedMentionedSkillKeys.length === 0 &&
+      fingerprint.mcpAppViewsRev === "0:"
+    ) {
+      const formattedAgentKey = formatWarmTurnAgentSnapshotKey(options.agentKey);
+      this.agentEntries.delete(formattedAgentKey);
+      if (this.agentEntries.size >= this.maxEntries) {
+        const oldestAgentKey = this.agentEntries.keys().next().value;
+        if (oldestAgentKey !== undefined) this.agentEntries.delete(oldestAgentKey);
+      }
+      this.nextEntryVersion += 1;
+      this.agentEntries.set(formattedAgentKey, {
+        key: formattedAgentKey,
+        companyId: options.agentKey.companyId,
+        agentId: options.agentKey.agentId,
+        agentScopedIssueConfigRev: options.agentScopedIssueConfigRev,
+        entryVersion: this.nextEntryVersion,
+        inputDigest,
+        fingerprint: { ...fingerprint },
+        ...(watermarks ? { watermarks: { ...watermarks } } : {}),
+        snapshot: cloneWarmTurnExecutionConfigurationSnapshot(snapshot),
+        cachedAtMs,
+      });
+    }
   }
 
   async getValidatedDetailed(
@@ -598,30 +433,24 @@ export class WarmTurnPrepareCache {
       selectedEnvironmentId?: string | null;
       storedSkillVersions?: Record<string, string | null> | null;
       savedShadowedSkills?: ReadonlyArray<{ key: string; shadowedBy: string }>;
+      agentKey?: WarmTurnAgentSnapshotKey;
     },
   ): Promise<WarmTurnPrepareCacheLookupResult> {
     const formatted = formatWarmTurnPrepareCacheKey(key);
     const entry = this.entries.get(formatted);
-    if (!entry) return { hit: false, reason: "no_entry" };
-    if (this.now() - entry.cachedAtMs > this.ttlMs) {
+    if (!entry) {
+      if (!options?.agentKey) return { hit: false, reason: "no_entry" };
+      return this.getValidatedAgentSnapshotDetailed(db, key, options.agentKey, inputDigest, options);
+    }
+    const preconditionMiss = this.checkEntryPreconditions(entry, inputDigest, options);
+    if (preconditionMiss !== null) {
       this.entries.delete(formatted);
-      return { hit: false, reason: "ttl_expired" };
+      return { hit: false, reason: preconditionMiss };
     }
-    if (entry.inputDigest !== inputDigest) {
-      this.entries.delete(formatted);
-      return { hit: false, reason: "input_digest_changed" };
-    }
-    if (options?.storedSkillVersions) {
-      const cachedVersions = entry.snapshot.resolvedSkillVersions;
-      if (
-        !cachedVersions ||
-        canonicalSkillVersionsKey(options.storedSkillVersions) !== canonicalSkillVersionsKey(cachedVersions) ||
-        canonicalShadowedSkillsKey(options.savedShadowedSkills) !== canonicalShadowedSkillsKey(entry.snapshot.shadowedSkills)
-      ) {
-        this.entries.delete(formatted);
-        return { hit: false, reason: "skill_versions_changed" };
-      }
-    }
+    // Overlap local skill-bundle availability checks with the DB fingerprint
+    // validation round-trip so cache hits pay max(db, stat) instead of db + stat.
+    const availablePromise = Promise.all(entry.snapshot.runtimeSkillEntries.map(preparedSkillAvailable))
+      .catch(() => [] as boolean[]);
     const validation = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
       ...key,
       selectedEnvironmentId: options?.selectedEnvironmentId,
@@ -645,19 +474,145 @@ export class WarmTurnPrepareCache {
     const changedFields = diffFingerprints(entry.fingerprint, validation.fingerprint);
     if (changedFields.length > 0) {
       this.entries.delete(formatted);
-      return { hit: false, reason: "fingerprint_changed", changedFields };
+      const subParts = changedFields.includes("toolAuthPoliciesRev")
+        ? diffToolAuthPoliciesSubParts(entry.fingerprint.toolAuthPoliciesRev, validation.fingerprint.toolAuthPoliciesRev)
+        : [];
+      return {
+        hit: false,
+        reason: "fingerprint_changed",
+        changedFields,
+        ...(subParts.length > 0 ? { detail: `toolAuthPoliciesRev:${subParts.join(",")}` } : {}),
+      };
     }
     // A cached configuration outlives a single preparation. A lost or
     // damaged bundle must go through authorized selection and publication again.
-    const available = await Promise.all(entry.snapshot.runtimeSkillEntries.map(preparedSkillAvailable));
-    if (available.includes(false)) {
+    const available = await availablePromise;
+    if (available.length !== entry.snapshot.runtimeSkillEntries.length || available.includes(false)) {
       this.entries.delete(formatted);
       return { hit: false, reason: "skill_versions_changed" };
     }
     entry.watermarks = { ...validation.watermarks };
     this.entries.delete(formatted);
     this.entries.set(formatted, entry);
-    return { hit: true, snapshot: cloneWarmTurnExecutionConfigurationSnapshot(entry.snapshot) };
+    return { hit: true, snapshot: cloneWarmTurnExecutionConfigurationSnapshot(entry.snapshot), entryVersion: entry.entryVersion, scope: "issue" };
+  }
+
+  private async getValidatedAgentSnapshotDetailed(
+    db: Db,
+    key: WarmTurnPrepareCacheKey,
+    agentKey: WarmTurnAgentSnapshotKey,
+    inputDigest: string,
+    options?: {
+      wakeCommentIds?: readonly string[];
+      selectedEnvironmentId?: string | null;
+      storedSkillVersions?: Record<string, string | null> | null;
+      savedShadowedSkills?: ReadonlyArray<{ key: string; shadowedBy: string }>;
+    },
+  ): Promise<WarmTurnPrepareCacheLookupResult> {
+    if (!this.isMatchingAgentKey(key, agentKey)) {
+      return { hit: false, reason: "no_entry" };
+    }
+    const formattedAgentKey = formatWarmTurnAgentSnapshotKey(agentKey);
+    const agentEntry = this.agentEntries.get(formattedAgentKey);
+    if (!agentEntry) return { hit: false, reason: "no_entry" };
+    const preconditionMiss = this.checkEntryPreconditions(agentEntry, inputDigest, options);
+    if (preconditionMiss !== null) {
+      if (preconditionMiss === "ttl_expired") {
+        this.agentEntries.delete(formattedAgentKey);
+      }
+      return { hit: false, reason: preconditionMiss };
+    }
+    // Overlap local skill-bundle availability checks with the DB fingerprint
+    // validation round-trip.
+    const availablePromise = Promise.all(agentEntry.snapshot.runtimeSkillEntries.map(preparedSkillAvailable))
+      .catch(() => [] as boolean[]);
+    const validation = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+      ...key,
+      selectedEnvironmentId: options?.selectedEnvironmentId,
+      wakeCommentIds: options?.wakeCommentIds,
+      prior: agentEntry.watermarks
+        ? { fingerprint: agentEntry.fingerprint, watermarks: agentEntry.watermarks }
+        : undefined,
+    });
+    if (!validation.ok) {
+      return {
+        hit: false,
+        reason: "fingerprint_read_failed",
+        detail: validation.errorCode ? `${validation.reason}:${validation.errorCode}` : validation.reason,
+      };
+    }
+    if (validation.wakeCommentSkillMentions > 0) {
+      return { hit: false, reason: "wake_comment_skill_mentions" };
+    }
+    const overrides = validation.issueSnapshotOverrides;
+    if (overrides.issueHasSkillMentions) {
+      return { hit: false, reason: "agent_snapshot_issue_override", detail: "issue_skill_mentions" };
+    }
+    if (overrides.hasIssueProfileBindings) {
+      return { hit: false, reason: "agent_snapshot_issue_override", detail: "issue_profile_bindings" };
+    }
+    if (overrides.hasIssueMcpGateways) {
+      return { hit: false, reason: "agent_snapshot_issue_override", detail: "issue_mcp_gateways" };
+    }
+    if (overrides.hasIssueChatConversation) {
+      return { hit: false, reason: "agent_snapshot_issue_override", detail: "issue_chat_conversation" };
+    }
+    if (overrides.hasIssueScopedToolPolicies) {
+      return { hit: false, reason: "agent_snapshot_issue_override", detail: "issue_scoped_tool_policies" };
+    }
+    if (validation.fingerprint.mcpAppViewsRev !== "0:") {
+      return { hit: false, reason: "agent_snapshot_issue_override", detail: "issue_mcp_app_views" };
+    }
+    const nonIssueChangedFields = diffFingerprints(agentEntry.fingerprint, validation.fingerprint).filter(
+      (field) => field !== "issueConfigRev",
+    );
+    if (nonIssueChangedFields.length > 0) {
+      this.agentEntries.delete(formattedAgentKey);
+      const subParts = nonIssueChangedFields.includes("toolAuthPoliciesRev")
+        ? diffToolAuthPoliciesSubParts(agentEntry.fingerprint.toolAuthPoliciesRev, validation.fingerprint.toolAuthPoliciesRev)
+        : [];
+      return {
+        hit: false,
+        reason: "fingerprint_changed",
+        changedFields: nonIssueChangedFields,
+        ...(subParts.length > 0 ? { detail: `toolAuthPoliciesRev:${subParts.join(",")}` } : {}),
+      };
+    }
+    if (agentEntry.agentScopedIssueConfigRev !== overrides.agentScopedIssueConfigRev) {
+      return { hit: false, reason: "agent_snapshot_issue_override", detail: "issue_scope_mismatch" };
+    }
+    const available = await availablePromise;
+    if (available.length !== agentEntry.snapshot.runtimeSkillEntries.length || available.includes(false)) {
+      this.agentEntries.delete(formattedAgentKey);
+      return { hit: false, reason: "skill_versions_changed" };
+    }
+    agentEntry.watermarks = { ...validation.watermarks };
+    this.agentEntries.delete(formattedAgentKey);
+    this.agentEntries.set(formattedAgentKey, agentEntry);
+    const formattedIssueKey = formatWarmTurnPrepareCacheKey(key);
+    this.entries.delete(formattedIssueKey);
+    if (this.entries.size >= this.maxEntries) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey !== undefined) this.entries.delete(oldestKey);
+    }
+    // `agentEntry.snapshot` is immutable once stored, and `getValidatedDetailed`
+    // always clones on return, so promotion shares the immutable reference and
+    // clones only once for the caller.
+    this.entries.set(formattedIssueKey, {
+      key: formattedIssueKey,
+      entryVersion: agentEntry.entryVersion,
+      inputDigest,
+      fingerprint: { ...validation.fingerprint },
+      watermarks: { ...validation.watermarks },
+      snapshot: agentEntry.snapshot,
+      cachedAtMs: this.now(),
+    });
+    return {
+      hit: true,
+      snapshot: cloneWarmTurnExecutionConfigurationSnapshot(agentEntry.snapshot),
+      entryVersion: agentEntry.entryVersion,
+      scope: "agent",
+    };
   }
 
   async getValidated(
@@ -668,12 +623,14 @@ export class WarmTurnPrepareCache {
     selectedEnvironmentId?: string | null,
     storedSkillVersions?: Record<string, string | null> | null,
     savedShadowedSkills?: ReadonlyArray<{ key: string; shadowedBy: string }>,
+    agentKey?: WarmTurnAgentSnapshotKey,
   ): Promise<WarmTurnExecutionConfigurationSnapshot | null> {
     const result = await this.getValidatedDetailed(db, key, inputDigest, {
       wakeCommentIds,
       selectedEnvironmentId,
       storedSkillVersions,
       savedShadowedSkills,
+      agentKey,
     });
     return result.hit ? result.snapshot : null;
   }
@@ -682,10 +639,17 @@ export class WarmTurnPrepareCache {
     this.entries.delete(formatWarmTurnPrepareCacheKey(key));
   }
 
+  invalidateAgentSnapshot(agentKey: WarmTurnAgentSnapshotKey): void {
+    this.agentEntries.delete(formatWarmTurnAgentSnapshotKey(agentKey));
+  }
+
   invalidateCompany(companyId: string): void {
     const prefix = `${companyId}:`;
     for (const k of this.entries.keys()) {
       if (k.startsWith(prefix)) this.entries.delete(k);
+    }
+    for (const [k, entry] of this.agentEntries.entries()) {
+      if (entry.companyId === companyId) this.agentEntries.delete(k);
     }
   }
 
@@ -694,10 +658,14 @@ export class WarmTurnPrepareCache {
     for (const k of this.entries.keys()) {
       if (k.startsWith(prefix)) this.entries.delete(k);
     }
+    for (const [k, entry] of this.agentEntries.entries()) {
+      if (entry.companyId === companyId && entry.agentId === agentId) this.agentEntries.delete(k);
+    }
   }
 
   clear(): void {
     this.entries.clear();
+    this.agentEntries.clear();
   }
 }
 
@@ -796,7 +764,13 @@ export function resolveWarmPrepareCacheStoreSkipReason(
     };
   }
   if (afterFp.wakeCommentSkillMentions > 0) return { reason: "wake_comment_skill_mentions" };
-  return { reason: "before_after_fingerprint_changed" };
+  const subParts = beforeFp.fingerprint.toolAuthPoliciesRev !== afterFp.fingerprint.toolAuthPoliciesRev
+    ? diffToolAuthPoliciesSubParts(beforeFp.fingerprint.toolAuthPoliciesRev, afterFp.fingerprint.toolAuthPoliciesRev)
+    : [];
+  return {
+    reason: "before_after_fingerprint_changed",
+    ...(subParts.length > 0 ? { detail: `toolAuthPoliciesRev:${subParts.join(",")}` } : {}),
+  };
 }
 
 export function recordWarmPrepareCacheStoreTelemetry(params: {

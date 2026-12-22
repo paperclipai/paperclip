@@ -1037,7 +1037,7 @@ test('native provider packs and the image use the same exact Node version', () =
 test('native dependency caches are target-bound and unmerged master callers cannot save them', () => {
   const producer = nativeProducer();
   const cache = producer.split('      - name: Cache native Rust dependencies\n')[1].split('\n      - ')[0];
-  assert.match(cache, /Swatinem\/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6/);
+  assert.match(cache, /^\s+uses: Swatinem\/rust-cache@[0-9a-f]{40}(?:\s+#.*)?$/m);
   assert.match(cache, /workspaces: \$\{\{ steps.native_rust_workspace.outputs.path \}\} -> target/);
   const key = cache.match(/^\s*shared-key: (.+)$/m)?.[1];
   assert.ok(key?.startsWith("release-native-v2-${{ hashFiles('packages/paperclip-runner/runner/Cargo.toml', "));
@@ -1857,7 +1857,6 @@ test("cancellation reaps a config process and its descendant that ignore SIGTERM
 });
 
 test("release verification workflows mint read-only GitHub App tokens on canonical master with github.token fallback", () => {
-  const pinnedAction = "uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0";
   const cases = [
     { file: "cloud-readiness.yml", job: "admission", next: "verify", splitWrite: false, checksRead: false },
     { file: "cloud-readiness.yml", job: "source_verified", next: null, splitWrite: false, checksRead: false },
@@ -1867,6 +1866,7 @@ test("release verification workflows mint read-only GitHub App tokens on canonic
     { file: "docker.yml", job: "merge-and-push", next: "promote_canary_channel", splitWrite: false, checksRead: false },
     { file: "release.yml", job: "verify_canary", next: "release_runner_source", splitWrite: true, checksRead: true },
   ];
+  const pinnedShas = new Set();
 
   for (const { file, job, next, splitWrite, checksRead } of cases) {
     const workflow = readWorkflow(file);
@@ -1874,7 +1874,24 @@ test("release verification workflows mint read-only GitHub App tokens on canonic
     const afterJob = workflow.split(`  ${job}:\n`)[1];
     assert.ok(afterJob, `missing job ${job} in ${file}`);
     const block = next ? afterJob.split(`\n  ${next}:\n`)[0] : afterJob;
-    assert.ok(block.includes(pinnedAction), `${file}/${job} must use pinned create-github-app-token`);
+    const tokenUses = [...block.matchAll(/^\s+uses: actions\/create-github-app-token@(\S+)(.*)$/gm)];
+    assert.ok(
+      tokenUses.length > 0,
+      `${file}/${job} must use a full-SHA pinned create-github-app-token action`,
+    );
+    for (const [, ref, trailing] of tokenUses) {
+      assert.match(
+        ref,
+        /^[0-9a-f]{40}$/,
+        `${file}/${job} must pin create-github-app-token to a full 40-char commit SHA (got ${ref})`,
+      );
+      assert.match(
+        trailing,
+        /^(?:\s+#.*)?\s*$/,
+        `${file}/${job} has unexpected trailing content on create-github-app-token pin`,
+      );
+      pinnedShas.add(ref);
+    }
     assert.match(block, /id: release_reader_config\n\s+if: .*github\.repository == 'paperclipai\/paperclip' && github\.repository_id == '1170821064' && github\.ref == 'refs\/heads\/master'/);
     assert.match(block, /app-id: \$\{\{ secrets\.RELEASE_CI_READER_APP_ID \}\}/);
     assert.match(block, /private-key: \$\{\{ secrets\.RELEASE_CI_READER_APP_PRIVATE_KEY \}\}/);
@@ -1889,4 +1906,9 @@ test("release verification workflows mint read-only GitHub App tokens on canonic
       assert.match(block, /GITHUB_TOKEN: \$\{\{ steps\.release_reader_token\.outputs\.token \|\| github\.token \}\}/);
     }
   }
+  assert.equal(
+    pinnedShas.size,
+    1,
+    `all release verification workflows must pin the same create-github-app-token SHA, found: ${[...pinnedShas].join(", ")}`,
+  );
 });

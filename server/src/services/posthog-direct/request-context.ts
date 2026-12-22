@@ -77,13 +77,32 @@ export function postHogRequestContextMiddleware(): RequestHandler {
 
 /**
  * The request-context middleware for this process, or null when direct
- * delivery is off (every self-hosted install, a Cloud stack without a token
+ * delivery is off and no dynamic plugin-activity predicate is provided (every
+ * self-hosted install without telemetry plugins, a Cloud stack without a token
  * or environment, or the PAPERCLIP_POSTHOG_DIRECT=0 kill switch).
+ *
+ * When `options.isPluginActive` is supplied, direct-off processes still mount
+ * a zero-overhead gated wrapper that opens the AsyncLocalStorage context only
+ * while a server telemetry plugin subscriber is active and telemetry is not
+ * opted out.
  */
 export function postHogRequestContextMiddlewareForEnv(
   env: Record<string, string | undefined> = process.env,
+  options?: { isPluginActive?: () => boolean },
 ): RequestHandler | null {
-  return isPostHogDirectDeliveryEnabled(resolveCloudPostHogConfig(env)) ? postHogRequestContextMiddleware() : null;
+  if (isPostHogDirectDeliveryEnabled(resolveCloudPostHogConfig(env))) {
+    return postHogRequestContextMiddleware();
+  }
+  const isPluginActive = options?.isPluginActive;
+  if (!isPluginActive) return null;
+  const inner = postHogRequestContextMiddleware();
+  return (req, res, next) => {
+    if (!isPluginActive()) {
+      next();
+      return;
+    }
+    inner(req, res, next);
+  };
 }
 
 function actingUserId(req: Request): string | undefined {

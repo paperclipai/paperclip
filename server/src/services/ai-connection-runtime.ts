@@ -13,7 +13,7 @@ import { and, eq } from "drizzle-orm";
 import { type Db, aiProviderDefaults, companySecrets, connectionGrants } from "@paperclipai/db";
 import {
   AI_CONNECTION_CAPABILITIES,
-  aiConnectionMetadataSchema, aiRoutingHarness,
+  aiConnectionMetadataSchema, aiRoutingHarness, supportsYouComInference,
   type AiConnectionBinding,
 } from "@paperclipai/shared";
 import { managedProviderRouting } from "./ai-provider-routing.js";
@@ -71,6 +71,7 @@ export const AI_AUTH_ENV_KEYS = [
   "CODEX_API_KEY",
   "OPENROUTER_API_KEY",
   "BOUNDLESS_API_KEY",
+  "YDC_API_KEY",
   "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT",
   "XAI_API_KEY",
   "GROK_API_KEY",
@@ -145,6 +146,12 @@ export async function assertManagedAiProjectAuth(
   const pattern =
     "apiKeyHelper|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|model_provider[[:space:]]*=|env_key[[:space:]]*=|experimental_bearer_token|cli_auth_credentials_store";
   if (target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask && files.length) {
+    const routing = config.managedAiRouting as { kind?: unknown } | undefined;
+    if (routing?.kind === "youcom-inference" &&
+        !supportsYouComInference(aiRoutingHarness("paperclip_runner", config.provider, config.acpxAgent), true)) {
+      throw unprocessable("You.com requires OpenCode in this plugin environment. Select OpenCode or change the environment.",
+        { code: "ai_connection_incompatible" });
+    }
     if (options.deferRunnerTaskCapabilityCheck) return;
     const description = environmentTaskResultSchema.parse(await target.runnerTask({ kind: "describe" }));
     if (description.kind !== "description" || description.projectAuthCheckVersion !== 1) {

@@ -5,8 +5,11 @@ import {
   agents,
   chatEndpoints,
   toolApplications,
+  toolCatalogEntries,
   toolConnectionInstalls,
   toolConnections,
+  toolMcpGateways,
+  toolPolicies,
   toolProfileBindings,
   toolProfileEntries,
   toolProfiles,
@@ -16,6 +19,7 @@ import { saveMcpNegotiation } from "../services/tool-access/mcp-protocol-config.
 import {
   WarmTurnPrepareCache,
   diffFingerprints,
+  diffToolAuthPoliciesSubParts,
   readWarmTurnPrepareRevisionFingerprintDetailed,
 } from "../services/heartbeat/warm-turn-prepare-cache.js";
 import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
@@ -368,5 +372,360 @@ describeEmbedded("WarmTurnPrepareCache toolConnectionsRev scoping and volatile c
     expect(diffFingerprints(beforeProfileChannelChange, await readFp())).toEqual(["toolConnectionsRev"]);
     expect((await harness.runPrepare(f, profileCache)).prepared.prepared).toBe(true);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
+
+    const [profileApp] = await db.insert(toolApplications).values({
+      companyId: f.companyId,
+      name: "Profile Bound Channel App",
+      type: "mcp_http",
+    }).returning();
+    const [appBoundChannelConn] = await db.insert(toolConnections).values({
+      companyId: f.companyId,
+      applicationId: profileApp!.id,
+      name: "Other Bot Channel Bound By Application",
+      uid: `other-app-ch-${randomUUID().slice(0, 8)}`,
+      connectionPurpose: "channel",
+      transport: "chat_sdk",
+      status: "active",
+      enabled: true,
+      healthStatus: "healthy",
+      config: { provider: "discord" },
+      transportConfig: { provider: "discord" },
+    }).returning();
+    await db.insert(chatEndpoints).values({
+      companyId: f.companyId,
+      connectionId: appBoundChannelConn!.id,
+      provider: "discord",
+      publicId: `ep-${randomUUID().slice(0, 8)}`,
+      status: "active",
+      assignedAgentId: otherAgentId,
+    });
+    await db.insert(toolProfileEntries).values({
+      companyId: f.companyId,
+      profileId: agentProfile!.id,
+      selectorType: "application",
+      applicationId: profileApp!.id,
+    });
+    const beforeAppBoundChannelChange = await readFp();
+    await db.update(toolConnections).set({
+      status: "disabled",
+      enabled: false,
+      updatedAt: new Date(Date.now() + 15_000),
+    }).where(eq(toolConnections.id, appBoundChannelConn!.id));
+    expect(diffFingerprints(beforeAppBoundChannelChange, await readFp())).toEqual(["toolConnectionsRev"]);
+
+    const [catalogBoundChannelConn] = await db.insert(toolConnections).values({
+      companyId: f.companyId,
+      applicationId: channelApp!.id,
+      name: "Other Bot Channel Bound By Catalog Entry",
+      uid: `other-cat-ch-${randomUUID().slice(0, 8)}`,
+      connectionPurpose: "channel",
+      transport: "chat_sdk",
+      status: "active",
+      enabled: true,
+      healthStatus: "healthy",
+      config: { provider: "discord" },
+      transportConfig: { provider: "discord" },
+    }).returning();
+    await db.insert(chatEndpoints).values({
+      companyId: f.companyId,
+      connectionId: catalogBoundChannelConn!.id,
+      provider: "discord",
+      publicId: `ep-${randomUUID().slice(0, 8)}`,
+      status: "active",
+      assignedAgentId: otherAgentId,
+    });
+    const [channelCatalogEntry] = await db.insert(toolCatalogEntries).values({
+      companyId: f.companyId,
+      connectionId: catalogBoundChannelConn!.id,
+      name: `channel_post_message_${randomUUID().slice(0, 8)}`,
+      toolName: "channel_post_message",
+      versionHash: `vh-${randomUUID().slice(0, 8)}`,
+      status: "active",
+    }).returning();
+    await db.insert(toolProfileEntries).values({
+      companyId: f.companyId,
+      profileId: agentProfile!.id,
+      selectorType: "catalog_entry",
+      catalogEntryId: channelCatalogEntry!.id,
+    });
+    const beforeCatalogBoundChannelChange = await readFp();
+    await db.update(toolConnections).set({
+      status: "disabled",
+      enabled: false,
+      updatedAt: new Date(Date.now() + 16_000),
+    }).where(eq(toolConnections.id, catalogBoundChannelConn!.id));
+    expect(diffFingerprints(beforeCatalogBoundChannelChange, await readFp())).toEqual(["toolConnectionsRev"]);
+  });
+
+  it("stabilizes toolAuthPoliciesRev against trust-rule hitCount, unchanged catalog refresh, native runtime gateways, and unrelated gateway/issue bindings while invalidating on real changes", async () => {
+    const f = await harness.seedFixture();
+    const { db } = harness;
+    const otherAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: otherAgentId,
+      companyId: f.companyId,
+      name: "Other Runner Agent",
+      adapterType: "paperclip_runner",
+      status: "idle",
+      adapterConfig: { provider: "codex" },
+      runtimeConfig: {},
+    });
+
+    const [app] = await db.insert(toolApplications).values({
+      companyId: f.companyId,
+      name: "Policy Test App",
+      type: "mcp_http",
+    }).returning();
+    const [toolConn] = await db.insert(toolConnections).values({
+      companyId: f.companyId,
+      applicationId: app!.id,
+      name: "Policy Tool Conn",
+      uid: `pol-tool-${randomUUID().slice(0, 8)}`,
+      connectionPurpose: "tool",
+      transport: "mcp_remote",
+      status: "active",
+      enabled: true,
+      healthStatus: "healthy",
+    }).returning();
+    const [aiConn] = await db.insert(toolConnections).values({
+      companyId: f.companyId,
+      applicationId: app!.id,
+      name: "Policy AI Conn",
+      uid: `pol-ai-${randomUUID().slice(0, 8)}`,
+      connectionPurpose: "ai",
+      transport: "runtime_auth",
+      status: "active",
+      enabled: true,
+      healthStatus: "healthy",
+    }).returning();
+    const [otherChannelConn] = await db.insert(toolConnections).values({
+      companyId: f.companyId,
+      applicationId: app!.id,
+      name: "Other Bot Channel Conn",
+      uid: `pol-other-ch-${randomUUID().slice(0, 8)}`,
+      connectionPurpose: "channel",
+      transport: "chat_sdk",
+      status: "active",
+      enabled: true,
+      healthStatus: "healthy",
+    }).returning();
+    await db.insert(chatEndpoints).values({
+      companyId: f.companyId,
+      connectionId: otherChannelConn!.id,
+      provider: "discord",
+      publicId: `ep-${randomUUID().slice(0, 8)}`,
+      status: "active",
+      assignedAgentId: otherAgentId,
+    });
+
+    const [catalogEntry] = await db.insert(toolCatalogEntries).values({
+      companyId: f.companyId,
+      applicationId: app!.id,
+      connectionId: toolConn!.id,
+      name: "search_docs",
+      toolName: "search_docs",
+      versionHash: "vh-1",
+      schemaHash: "sh-1",
+      status: "active",
+    }).returning();
+
+    const [trustPolicy] = await db.insert(toolPolicies).values({
+      companyId: f.companyId,
+      name: `trust-rule-${randomUUID().slice(0, 8)}`,
+      policyType: "trust_rule",
+      priority: 50,
+      enabled: true,
+      selectors: { connectionId: toolConn!.id },
+      config: {
+        trustRule: {
+          action: "allow",
+          hitCount: 1,
+          lastHitAt: "2026-12-19T10:00:00Z",
+        },
+      },
+    }).returning();
+
+    const [boundProfile] = await db.insert(toolProfiles).values({
+      companyId: f.companyId,
+      name: "Agent Bound Profile",
+      profileKey: `agent-bound-${randomUUID().slice(0, 8)}`,
+      status: "active",
+    }).returning();
+    await db.insert(toolProfileBindings).values({
+      companyId: f.companyId,
+      profileId: boundProfile!.id,
+      targetType: "agent",
+      targetId: f.agentId,
+    });
+
+    const readFp = async () => {
+      const res = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+        companyId: f.companyId,
+        agentId: f.agentId,
+        issueId: f.issueId,
+      });
+      expect(res.ok).toBe(true);
+      if (!res.ok) throw new Error(res.reason);
+      return res;
+    };
+
+    const cache = new WarmTurnPrepareCache();
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
+    expect((await harness.runPrepare(f, cache)).prepared.prepared).toBe(true);
+    expect(cache.size).toBe(1);
+    connectorSpy.mockClear();
+
+    const base = await readFp();
+
+    await db.update(toolPolicies).set({
+      config: {
+        trustRule: {
+          action: "allow",
+          hitCount: 42,
+          lastHitAt: "2026-12-19T14:00:00Z",
+        },
+      },
+      updatedAt: new Date(Date.now() + 5_000),
+    }).where(eq(toolPolicies.id, trustPolicy!.id));
+
+    await db.update(toolCatalogEntries).set({
+      lastSeenAt: new Date(Date.now() + 5_000),
+      updatedAt: new Date(Date.now() + 5_000),
+    }).where(eq(toolCatalogEntries.id, catalogEntry!.id));
+
+    await db.insert(toolCatalogEntries).values([
+      {
+        companyId: f.companyId,
+        applicationId: app!.id,
+        connectionId: aiConn!.id,
+        name: "ai_internal_tool",
+        toolName: "ai_internal_tool",
+        versionHash: "vh-ai-1",
+        status: "active",
+      },
+      {
+        companyId: f.companyId,
+        applicationId: app!.id,
+        connectionId: otherChannelConn!.id,
+        name: "other_bot_discord_tool",
+        toolName: "other_bot_discord_tool",
+        versionHash: "vh-ch-1",
+        status: "active",
+      },
+    ]);
+
+    const [nativeKeyProfile] = await db.insert(toolProfiles).values({
+      companyId: f.companyId,
+      name: `Native Key ${randomUUID().slice(0, 8)}`,
+      profileKey: `native:${f.agentId}:abc123`,
+      status: "active",
+    }).returning();
+    const [nativeSourceProfile] = await db.insert(toolProfiles).values({
+      companyId: f.companyId,
+      name: `Native Source ${randomUUID().slice(0, 8)}`,
+      profileKey: `legacy-runner-${randomUUID().slice(0, 8)}`,
+      metadata: { source: "paperclip_runner" },
+      status: "active",
+    }).returning();
+    const [nativeGw] = await db.insert(toolMcpGateways).values([
+      {
+        companyId: f.companyId,
+        name: `Native GW 1 ${randomUUID().slice(0, 8)}`,
+        slug: `native-${randomUUID().slice(0, 8)}`,
+        profileId: nativeKeyProfile!.id,
+        agentId: f.agentId,
+        status: "active",
+      },
+      {
+        companyId: f.companyId,
+        name: `Native GW 2 ${randomUUID().slice(0, 8)}`,
+        slug: `native-src-${randomUUID().slice(0, 8)}`,
+        profileId: nativeSourceProfile!.id,
+        agentId: otherAgentId,
+        status: "active",
+      },
+    ]).returning();
+
+    const [otherExplicitProfile] = await db.insert(toolProfiles).values({
+      companyId: f.companyId,
+      name: `Other Explicit Profile ${randomUUID().slice(0, 8)}`,
+      profileKey: `explicit-other-${randomUUID().slice(0, 8)}`,
+      status: "active",
+    }).returning();
+    await db.insert(toolMcpGateways).values({
+      companyId: f.companyId,
+      name: `Other Agent Explicit GW ${randomUUID().slice(0, 8)}`,
+      slug: `other-explicit-${randomUUID().slice(0, 8)}`,
+      profileId: otherExplicitProfile!.id,
+      agentId: otherAgentId,
+      status: "active",
+    });
+
+    await db.insert(toolProfileBindings).values([
+      {
+        companyId: f.companyId,
+        profileId: nativeKeyProfile!.id,
+        targetType: "gateway",
+        targetId: nativeGw!.id,
+      },
+      {
+        companyId: f.companyId,
+        profileId: otherExplicitProfile!.id,
+        targetType: "issue",
+        targetId: randomUUID(),
+      },
+    ]);
+
+    await db.update(toolProfiles).set({
+      updatedAt: new Date(Date.now() + 6_000),
+    }).where(eq(toolProfiles.id, boundProfile!.id));
+
+    const afterHarmlessChurn = await readFp();
+    expect(diffFingerprints(base.fingerprint, afterHarmlessChurn.fingerprint)).toEqual([]);
+    expect((await harness.runPrepare(f, cache)).prepared.prepared).toBe(true);
+    expect(connectorSpy).not.toHaveBeenCalled();
+
+    await db.update(toolPolicies).set({
+      config: {
+        trustRule: {
+          action: "allow",
+          hitCount: 42,
+          lastHitAt: "2026-12-19T14:00:00Z",
+          revokedAt: "2026-12-19T14:05:00Z",
+        },
+      },
+      updatedAt: new Date(Date.now() + 10_000),
+    }).where(eq(toolPolicies.id, trustPolicy!.id));
+    const afterPolicyRevoke = await readFp();
+    expect(diffFingerprints(afterHarmlessChurn.fingerprint, afterPolicyRevoke.fingerprint)).toEqual(["toolAuthPoliciesRev"]);
+    expect(diffToolAuthPoliciesSubParts(afterHarmlessChurn.fingerprint.toolAuthPoliciesRev, afterPolicyRevoke.fingerprint.toolAuthPoliciesRev)).toEqual(["policies"]);
+
+    await db.update(toolCatalogEntries).set({
+      status: "quarantined",
+      quarantinedAt: new Date(Date.now() + 11_000),
+      updatedAt: new Date(Date.now() + 11_000),
+    }).where(eq(toolCatalogEntries.id, catalogEntry!.id));
+    const afterCatalogQuarantine = await readFp();
+    expect(diffFingerprints(afterPolicyRevoke.fingerprint, afterCatalogQuarantine.fingerprint)).toEqual(["toolAuthPoliciesRev"]);
+    expect(diffToolAuthPoliciesSubParts(afterPolicyRevoke.fingerprint.toolAuthPoliciesRev, afterCatalogQuarantine.fingerprint.toolAuthPoliciesRev)).toEqual(["catalog"]);
+
+    await db.insert(toolMcpGateways).values({
+      companyId: f.companyId,
+      name: `Shared Explicit GW ${randomUUID().slice(0, 8)}`,
+      slug: `shared-explicit-${randomUUID().slice(0, 8)}`,
+      profileId: boundProfile!.id,
+      status: "active",
+    });
+    const afterSharedGateway = await readFp();
+    expect(diffFingerprints(afterCatalogQuarantine.fingerprint, afterSharedGateway.fingerprint)).toEqual(["toolAuthPoliciesRev"]);
+    expect(diffToolAuthPoliciesSubParts(afterCatalogQuarantine.fingerprint.toolAuthPoliciesRev, afterSharedGateway.fingerprint.toolAuthPoliciesRev)).toEqual(["gateways"]);
+
+    await db.update(toolProfiles).set({
+      status: "archived",
+      updatedAt: new Date(Date.now() + 12_000),
+    }).where(eq(toolProfiles.id, boundProfile!.id));
+    const afterBoundProfileArchive = await readFp();
+    expect(diffFingerprints(afterSharedGateway.fingerprint, afterBoundProfileArchive.fingerprint)).toEqual(["toolAuthPoliciesRev"]);
+    expect(diffToolAuthPoliciesSubParts(afterSharedGateway.fingerprint.toolAuthPoliciesRev, afterBoundProfileArchive.fingerprint.toolAuthPoliciesRev)).toEqual(["boundProfiles"]);
   });
 });

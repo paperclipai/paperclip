@@ -5,6 +5,7 @@ import {
   hasActiveEarlyAgentChatBootstrap,
 } from "@/lib/early-agent-chat-bootstrap";
 import { whenPageSettles } from "@/lib/when-page-settles";
+import { hasAgentChatPainted, whenAgentChatPainted } from "@/hooks/useChatInitialLoadSettled";
 
 /**
  * Post-settle grace window for background chat-bootstrap warmups on `/chats`
@@ -19,6 +20,7 @@ export type BackgroundWarmupSource<TTarget> = {
   companyId: string;
   priority: BackgroundBootstrapPriority;
   deferMs?: number;
+  waitForAgentChatPaint?: boolean;
   getTargets: () => readonly TTarget[];
 };
 
@@ -27,6 +29,7 @@ type BackgroundWarmupState<TTarget> = {
   cancelSettle: (() => void) | null;
   controllers: Set<AbortController>;
   stalledEarlyPromise: Promise<unknown> | null;
+  agentChatPaintSettled: boolean;
 };
 
 export function createBackgroundWarmupScheduler<TTarget>(options: {
@@ -54,6 +57,7 @@ export function createBackgroundWarmupScheduler<TTarget>(options: {
         cancelSettle: null,
         controllers: new Set(),
         stalledEarlyPromise: null,
+        agentChatPaintSettled: false,
       };
       byCompany.set(source.companyId, state);
       activeStates.add(state);
@@ -81,6 +85,19 @@ export function createBackgroundWarmupScheduler<TTarget>(options: {
       const armSettle = () => {
         if (currentState.sources.size === 0) {
           currentState.cancelSettle = null;
+          return;
+        }
+        const needsAgentChatPaint =
+          !currentState.agentChatPaintSettled &&
+          !hasAgentChatPainted() &&
+          Array.from(currentState.sources).some((registered) => registered.waitForAgentChatPaint);
+        if (needsAgentChatPaint) {
+          currentState.cancelSettle = whenAgentChatPainted(() => {
+            currentState.agentChatPaintSettled = true;
+            currentState.cancelSettle = null;
+            if (currentState.sources.size === 0) return;
+            armSettle();
+          });
           return;
         }
         const inFlightEarly = getPendingEarly();

@@ -2,7 +2,15 @@ import type { RequestHandler, Router } from "express";
 import { dotPrincipalControlBodyParser, dotPrincipalControlRoutes, isDotPrincipalControlPost } from "./cloud-principal-http.js";
 
 export { museExternalAgents } from "./muse.js";
-export { withExternalAdmissionGuard, withExternalExecutionAdmission, assertNoExternalOverlap, type ExternalAdmissionTransaction } from "./admission.js";
+export {
+  withExternalAdmissionGuard,
+  withExternalExecutionAdmission,
+  assertNoExternalOverlap,
+  externalOverlapSubqueriesSql,
+  extractSingleSqlRow,
+  resolveExternalOverlapCheck,
+  type ExternalAdmissionTransaction,
+} from "./admission.js";
 
 export { dotRunnerBroker, createDotRunnerMcpTools, isDotBindingUnavailableReason, type DotBindingUnavailableReason } from "./dot.js";
 

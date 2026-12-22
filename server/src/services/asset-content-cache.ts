@@ -366,6 +366,7 @@ function readBoundedStreamOrOverflow(
       if (settled) return;
       settled = true;
       cleanup();
+      stream.on("error", () => {});
       if (!stream.destroyed) {
         stream.destroy();
       }
@@ -379,11 +380,6 @@ function readBoundedStreamOrOverflow(
           : new AssetCacheClientAbortedError(),
       );
     };
-
-    if (signal?.aborted) {
-      onAbort();
-      return;
-    }
 
     const onData = (chunk: Buffer | string) => {
       if (settled) return;
@@ -423,6 +419,21 @@ function readBoundedStreamOrOverflow(
         fail(new Error("Asset stream closed before completion"));
       }
     };
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+
+    if (stream.errored) {
+      fail(stream.errored);
+      return;
+    }
+
+    if (stream.destroyed) {
+      fail(new Error("Asset stream closed before completion"));
+      return;
+    }
 
     signal?.addEventListener("abort", onAbort, { once: true });
     stream.on("data", onData);
