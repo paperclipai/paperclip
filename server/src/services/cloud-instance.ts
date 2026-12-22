@@ -23,7 +23,6 @@ const CLOUD_STAGING_EXPERIMENTAL_KEYS: ReadonlySet<string> = new Set([
   "enableDreamdataConnector",
   "enableGoogleWorkspaceSelfManagedConnector",
   "enableAwsConnector",
-  "enableAzureFoundry",
   "enableGoalsSidebarLink",
   "enableGrokBot",
   "enableInteractiveDecisionViews",
