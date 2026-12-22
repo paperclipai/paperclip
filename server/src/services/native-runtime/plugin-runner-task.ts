@@ -43,6 +43,43 @@ function describeStoppedPluginRunnerTask(
   ].join("\n");
 }
 
+async function createStoppedPluginRunnerTaskError(
+  task: (operation: unknown) => Promise<unknown>,
+  identity: unknown,
+  status: Extract<PluginEnvironmentTaskResult, { kind: "status" }>,
+  mapError?: (error: unknown) => unknown,
+): Promise<unknown> {
+  const operation = environmentTaskOperationSchema.parse({ kind: "read_state", identity });
+  let exitedDiagnostics: Partial<RemoteRunnerRecoveryDiagnostic> = {};
+  let durableState: PluginRunnerExitedStateRead = "not_retained";
+  if (status.sessionStateAvailable === true && operation.kind === "read_state") {
+    try {
+      const result = environmentTaskResultSchema.parse(await task(operation));
+      if (result.kind !== "state") {
+        durableState = "not_state";
+      } else if (!pluginRunnerStateMatchesIdentity(result.state, operation.identity)) {
+        durableState = "identity_mismatch";
+      } else {
+        durableState = "read";
+        exitedDiagnostics = {
+          ...describeExitedRemoteRunner(result.state),
+          ...describeExitedRemoteRunnerReason(result.state, redactSensitiveText),
+        };
+      }
+    } catch {
+      // Best-effort diagnostics: keep process_not_running even if state read fails.
+      durableState = "read_failed";
+    }
+  }
+  const error = new RemoteRunnerRecoveryError({
+    stage: "process_verification",
+    reason: "process_not_running",
+    ...exitedDiagnostics,
+    runnerExitEvidence: describeStoppedPluginRunnerTask(status, durableState),
+  });
+  return mapError ? mapError(error) : error;
+}
+
 export async function verifyPluginRunnerTaskReattachment(
   task: (operation: unknown) => Promise<unknown>, identity: unknown,
 ): Promise<void> {
@@ -64,40 +101,36 @@ export async function verifyPluginRunnerTaskReattachment(
   }
   const status = parsedStatus.data;
   if (status.executionStopped === true) {
-    let exitedDiagnostics: Partial<RemoteRunnerRecoveryDiagnostic> = {};
-    let durableState: PluginRunnerExitedStateRead = "not_retained";
-    if (status.sessionStateAvailable === true) {
-      try {
-        const result = environmentTaskResultSchema.parse(await task(operation));
-        if (result.kind !== "state") {
-          durableState = "not_state";
-        } else if (!pluginRunnerStateMatchesIdentity(result.state, operation.identity)) {
-          durableState = "identity_mismatch";
-        } else {
-          durableState = "read";
-          exitedDiagnostics = {
-            ...describeExitedRemoteRunner(result.state),
-            ...describeExitedRemoteRunnerReason(result.state, redactSensitiveText),
-          };
-        }
-      } catch {
-        // Best-effort diagnostics: keep process_not_running even if state read fails.
-        durableState = "read_failed";
-      }
-    }
-    throw new RemoteRunnerRecoveryError({
-      stage: "process_verification",
-      reason: "process_not_running",
-      ...exitedDiagnostics,
-      runnerExitEvidence: describeStoppedPluginRunnerTask(status, durableState),
-    });
+    throw await createStoppedPluginRunnerTaskError(task, identity, status);
   }
   if (status.phase !== "running") {
     throw new RemoteRunnerRecoveryError({ stage: "process_verification", reason: "probe_failed" });
   }
-  const result = environmentTaskResultSchema.parse(await task(operation));
-  if (result.kind !== "state" || !pluginRunnerStateMatchesIdentity(result.state, operation.identity)) {
-    throw new Error("Plugin Runner adoption identity mismatch");
+  let rawState: unknown;
+  try {
+    rawState = await task(operation);
+  } catch (error) {
+    if (readRemoteRunnerRecoveryError(error)) throw error;
+    throw attachRemoteRunnerRecoveryDiagnostic(error, {
+      stage: "runner_state",
+      reason: "state_read_failed",
+    });
+  }
+  const parsedState = environmentTaskResultSchema.safeParse(rawState);
+  if (!parsedState.success || parsedState.data.kind !== "state") {
+    throw new RemoteRunnerRecoveryError({
+      stage: "runner_state",
+      reason: "state_invalid",
+    });
+  }
+  if (!pluginRunnerStateMatchesIdentity(parsedState.data.state, operation.identity)) {
+    throw attachRemoteRunnerRecoveryDiagnostic(
+      new Error("Plugin Runner adoption identity mismatch"),
+      {
+        stage: "process_verification",
+        reason: "process_identity_changed",
+      },
+    );
   }
 }
 
@@ -178,6 +211,10 @@ export function createPluginRunnerTaskOwner(input: {
   let submitted = launched;
   let detached = false;
   let adoptionVerified = false;
+  let reattachmentInFlight: Promise<void> | null = null;
+  let reattachmentExited = false;
+  let reattachmentFailed = false;
+  let adoptedExitErrorPromise: Promise<Error | null> | null = null;
   let markReady!: () => void;
   let failReady!: (error: unknown) => void;
   let submitAcceptedSettled = launched;
@@ -526,8 +563,42 @@ export function createPluginRunnerTaskOwner(input: {
     let prefetchedEndpoint: Promise<RunnerIngressEndpoint> | null = null;
     let quiesceExitProbe: Promise<void> | null = null;
     const endpoint = async (): Promise<RunnerIngressEndpoint> => {
-      const result = await call({ kind: "connection" });
-      if (result.kind !== "connection") throw new Error("Plugin Runner connection unavailable");
+      let raw: unknown;
+      try {
+        raw = await measureRunPhase("execution.plugin_connection", () =>
+          input.task({ kind: "connection" }, { expectedTaskId: taskId }),
+        );
+      } catch (error) {
+        if (input.adoptIdentity && !readRemoteRunnerRecoveryError(error)) {
+          throw attachRemoteRunnerRecoveryDiagnostic(error, {
+            stage: "process_verification",
+            reason: "probe_transport_failed",
+          });
+        }
+        throw error;
+      }
+      let result: PluginEnvironmentTaskResult;
+      try {
+        result = parseEnvironmentTaskResult({ kind: "connection" }, taskId, raw);
+      } catch (error) {
+        if (input.adoptIdentity && !readRemoteRunnerRecoveryError(error)) {
+          throw attachRemoteRunnerRecoveryDiagnostic(error, {
+            stage: "process_verification",
+            reason: "probe_failed",
+          });
+        }
+        throw error;
+      }
+      if (result.kind !== "connection") {
+        const error = new Error("Plugin Runner connection unavailable");
+        if (input.adoptIdentity) {
+          throw attachRemoteRunnerRecoveryDiagnostic(error, {
+            stage: "process_verification",
+            reason: "probe_failed",
+          });
+        }
+        throw error;
+      }
       return { ...result.endpoint, refresh: endpoint, close: async () => {} };
     };
     return {
@@ -551,18 +622,41 @@ export function createPluginRunnerTaskOwner(input: {
       activate: () => {
         activation = (async () => {
           if (input.adoptIdentity) {
-            if (!desired || runId === input.adoptIdentity.runId) {
-              if (desired && Object.entries(input.adoptIdentity).some(([key, value]) => desired[key as keyof DurableRecoveryIdentity] !== value)) {
-                throw new Error("Plugin Runner adoption identity mismatch");
+            const verify = (async () => {
+              if (!desired || runId === input.adoptIdentity!.runId) {
+                if (desired && Object.entries(input.adoptIdentity!).some(([key, value]) => desired[key as keyof DurableRecoveryIdentity] !== value)) {
+                  reattachmentFailed = true;
+                  throw attachRemoteRunnerRecoveryDiagnostic(
+                    new Error("Plugin Runner adoption identity mismatch"),
+                    { stage: "process_verification", reason: "process_identity_changed" },
+                  );
+                }
+                try {
+                  await verifyPluginRunnerTaskReattachment(input.task, input.adoptIdentity);
+                } catch (error) {
+                  const mapped = input.mapReattachmentError ? input.mapReattachmentError(error) : error;
+                  if (readRemoteRunnerRecoveryError(mapped)?.reason === "process_not_running") {
+                    reattachmentExited = true;
+                    adoptedExitErrorPromise = Promise.resolve(mapped instanceof Error ? mapped : new Error(String(mapped)));
+                  } else {
+                    reattachmentFailed = true;
+                  }
+                  throw mapped;
+                }
+              } else if (!preparedIdentity || Object.entries(preparedIdentity).some(([key, value]) => desired[key as keyof DurableRecoveryIdentity] !== value)
+                || ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId"].some(key => desired[key as keyof DurableRecoveryIdentity] !== input.adoptIdentity![key as keyof DurableRecoveryIdentity])) {
+                reattachmentFailed = true;
+                throw attachRemoteRunnerRecoveryDiagnostic(
+                  new Error("Plugin Runner adoption identity mismatch"),
+                  { stage: "process_verification", reason: "process_identity_changed" },
+                );
               }
-              try {
-                await verifyPluginRunnerTaskReattachment(input.task, input.adoptIdentity);
-              } catch (error) {
-                throw input.mapReattachmentError ? input.mapReattachmentError(error) : error;
-              }
-            } else if (!preparedIdentity || Object.entries(preparedIdentity).some(([key, value]) => desired[key as keyof DurableRecoveryIdentity] !== value)
-              || ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId"].some(key => desired[key as keyof DurableRecoveryIdentity] !== input.adoptIdentity![key as keyof DurableRecoveryIdentity])) {
-              throw new Error("Plugin Runner adoption identity mismatch");
+            })();
+            reattachmentInFlight = verify;
+            try {
+              await verify;
+            } finally {
+              if (reattachmentInFlight === verify) reattachmentInFlight = null;
             }
           } else await running;
           if (registrationReleased || signal?.aborted) throw new Error("Plugin Runner startup cancelled");
@@ -640,13 +734,48 @@ export function createPluginRunnerTaskOwner(input: {
       },
     };
   };
+  const captureAdoptedExitError = (
+    status: Extract<PluginEnvironmentTaskResult, { kind: "status" }>,
+  ): Promise<Error | null> => {
+    adoptedExitErrorPromise ??= createStoppedPluginRunnerTaskError(
+      input.task,
+      input.adoptIdentity!,
+      status,
+      input.mapReattachmentError,
+    ).then(
+      error => (error instanceof Error ? error : new Error(String(error))),
+      () => null,
+    );
+    return adoptedExitErrorPromise;
+  };
   const adoptedRunner: NonNullable<RunnerExecutionDriver["adoptExistingRunner"]> = {
     // Provider ownership is attested by Launcher, never by a controller-local PID.
     pid: null, processGroupId: null, startedAt: null,
     isAlive: async () => {
-      if (!adoptionVerified) { if ((await readStatus()).executionStopped === true) return false; adoptionVerified = true; }
+      if (reattachmentInFlight) await reattachmentInFlight.catch(() => undefined);
+      if (reattachmentExited) return false;
+      if (reattachmentFailed) return true;
+      if (!adoptionVerified) {
+        const status = await readStatus();
+        if (status.executionStopped === true) {
+          if (input.adoptIdentity) await captureAdoptedExitError(status);
+          return false;
+        }
+        adoptionVerified = true;
+      }
       // Authenticated PRP detects disconnects; this cache never asserts termination.
-      return stoppedState === undefined;
+      if (stoppedState !== undefined) {
+        if (input.adoptIdentity) await captureAdoptedExitError(stoppedState);
+        return false;
+      }
+      return true;
+    },
+    readExitError: async () => {
+      if (adoptedExitErrorPromise) return adoptedExitErrorPromise;
+      if (stoppedState !== undefined && input.adoptIdentity) {
+        return captureAdoptedExitError(stoppedState);
+      }
+      return null;
     },
     signal: async () => { stopRequested = true; await stopAndConfirm(); return true; },
   };
@@ -799,6 +928,11 @@ export function createPluginRunnerTaskOwner(input: {
       input = next;
       released = false;
       relaunchProgress = "none";
+      adoptionVerified = false;
+      reattachmentInFlight = null;
+      reattachmentExited = false;
+      reattachmentFailed = false;
+      adoptedExitErrorPromise = null;
       bindStartupAbort();
     },
   };

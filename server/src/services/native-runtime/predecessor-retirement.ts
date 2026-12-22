@@ -1,3 +1,6 @@
+import { redactSensitiveText } from "../../redaction.js";
+import { readRemoteRunnerRecoveryError } from "./remote-runner-recovery-diagnostics.js";
+
 /**
  * A new run on a reused sandbox must first retire the previous run's warm
  * Runner there. When that retirement stays unproven (its close failed, or its
@@ -12,6 +15,21 @@ export const NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE = "native_predecessor_r
 export const REPLACE_BEFORE_REUSE_KEY = "replaceBeforeReuse";
 export const REPLACE_BEFORE_REUSE_SCHEMA = "paperclip.replace-before-reuse.v1";
 
+function formatPredecessorRetirementCause(cause: unknown): string {
+  const raw = cause instanceof Error ? cause.message : String(cause);
+  const redacted = redactSensitiveText(raw).replaceAll(/[\r\n]+/g, " ").trim();
+  const diagnostic = readRemoteRunnerRecoveryError(cause);
+  if (diagnostic) {
+    const label = `${diagnostic.stage}/${diagnostic.reason}` +
+      `${diagnostic.runnerLifecycle ? `/${diagnostic.runnerLifecycle}` : ""}` +
+      `${diagnostic.runnerRecoverableFailure ? `:${diagnostic.runnerRecoverableFailure}` : ""}`;
+    if (!redacted.includes(label)) {
+      return redacted ? `${redacted} [${label}]` : `[${label}]`;
+    }
+  }
+  return redacted;
+}
+
 export class NativePredecessorRetirementUnprovenError extends Error {
   readonly code = NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
   constructor(
@@ -20,8 +38,7 @@ export class NativePredecessorRetirementUnprovenError extends Error {
     readonly providerLeaseId: string | null,
     cause: unknown,
   ) {
-    super(`The previous run's session on this sandbox could not be retired (${
-      cause instanceof Error ? cause.message : String(cause)}).`, { cause });
+    super(`The previous run's session on this sandbox could not be retired (${formatPredecessorRetirementCause(cause)}).`, { cause });
     this.name = "NativePredecessorRetirementUnprovenError";
   }
 }

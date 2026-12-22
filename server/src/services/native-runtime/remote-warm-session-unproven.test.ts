@@ -90,4 +90,37 @@ describe("plugin Runner identity mismatch and remote warm session unproven class
     expect(unsettled).not.toBe(NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE);
     expect(unsettled).not.toBe(NATIVE_HARNESS_STATE_MISMATCH);
   });
+
+  it("exposes redacted diagnostic cause and RemoteRunnerRecoveryDiagnostic across deep cause chains", async () => {
+    const { RemoteRunnerRecoveryError, readRemoteRunnerRecoveryError } = await import("./remote-runner-recovery-diagnostics.js");
+    const recoveryError = new RemoteRunnerRecoveryError({
+      stage: "process_verification",
+      reason: "process_not_running",
+      runnerLifecycle: "recoverable_failure",
+      runnerSettled: true,
+      runnerRecoverableFailure: "transport_reconnect_grace_exceeded",
+      providerTurnIssued: false,
+    });
+    const adoptedExited = Object.assign(
+      new Error("native_adopted_runner_exited: Authorization: Bearer sk-secret-token-value-1234", { cause: recoveryError }),
+      {
+        code: "runner_remote_process_identity_unavailable",
+        remoteRunnerRecovery: recoveryError.remoteRunnerRecovery,
+      },
+    );
+    const wrappedCause = new Error("transport wrapper", { cause: adoptedExited });
+    const err = createRemoteWarmSessionUnprovenError(
+      {
+        identity: { runId: "prior-run-3" },
+        remote: { providerLeaseId: "sandbox-lease-3", remoteCwd: "/workspace" },
+      },
+      { recovered: false, reason: "Authorization: Bearer sk-secret-token-value-1234", cause: wrappedCause } as never,
+    );
+    expect(err).toBeInstanceOf(NativePredecessorRetirementUnprovenError);
+    expect(err.message).toContain("runner_state_identity_mismatch: remote_warm_session_unproven");
+    expect(err.message).toContain("process_verification/process_not_running/recoverable_failure:transport_reconnect_grace_exceeded");
+    expect(err.message).toContain("native_adopted_runner_exited");
+    expect(err.message).not.toContain("sk-secret-token-value-1234");
+    expect(readRemoteRunnerRecoveryError(err)).toEqual(recoveryError.remoteRunnerRecovery);
+  });
 });
