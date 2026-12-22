@@ -2477,6 +2477,55 @@ describe("sendStopOnce retry behavior", () => {
     }
   });
 
+  it("stops retrying stop when the wall-clock retry window expires during the backoff delay", async () => {
+    const recordedDelays: number[] = [];
+    let clock = 1_000_000;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+    timerDelays.capture = recordedDelays;
+    timerDelays.onDelay = () => {
+      clock += 2_500;
+    };
+    try {
+      const { task } = provider();
+      const perform = task.getMockImplementation()!;
+      let stopAttempts = 0;
+      task.mockImplementation(async operation => {
+        if (operation.kind === "stop") {
+          stopAttempts += 1;
+          throw retryableStopError();
+        }
+        return perform(operation);
+      });
+      ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        projectAuthCheckVersion: 1,
+        task,
+        projectIds: [],
+        harness: "codex",
+        warmTaskVersion: 1,
+        accountIdentity: "account",
+      });
+      await prepare(owner);
+      const registration = await owner.registration({} as never, "run");
+      const spec = launchSpec();
+      spec.nativeRunner!.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 300_000 };
+      owner.launcher(spec);
+      registration.activate();
+      await registration.ready();
+      await registration.release();
+
+      await expect(registration.checkpoint("settled")).rejects.toThrow("reconcile the same task before retrying");
+      expect(stopAttempts).toBe(1);
+      expect(recordedDelays).toEqual([50]);
+      expect(owner.isRetired()).toBe(false);
+    } finally {
+      now.mockRestore();
+      timerDelays.onDelay = null;
+      timerDelays.capture = null;
+    }
+  });
+
   it("stops retrying stop when the owner detaches while stop is in flight", async () => {
     const { task } = provider();
     const perform = task.getMockImplementation()!;

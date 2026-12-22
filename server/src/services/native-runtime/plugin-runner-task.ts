@@ -286,11 +286,10 @@ export function createPluginRunnerTaskOwner(input: {
           }
           await delay(backoffMs);
           if (detached) throw new Error("Plugin Runner termination cancelled");
+          if (Date.now() >= deadline) throw error;
         }
       }
-    })().finally(() => {
-      stopRequestInFlight = null;
-    });
+    })().finally(() => { stopRequestInFlight = null; });
     return stopRequestInFlight;
   };
   let removeStartupAbort = () => {};
