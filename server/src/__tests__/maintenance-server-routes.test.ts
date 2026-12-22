@@ -7,6 +7,7 @@ import { access, mkdir, readdir, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { beforeAll } from "vitest";
+import { ATTENTION_RETENTION_PASS_INTERVAL_MS } from "../services/attention-retention.js";
 import { CLOUD_RUNTIME_IDENTITY_AUDIENCE, CLOUD_RUNTIME_IDENTITY_ISSUER, CLOUD_RUNTIME_IDENTITY_JWS_TYPE } from "../services/cloud-runtime-identity.js";
 import { prepareMaintenanceRuntime } from "./helpers/maintenance/runtime-build.js";
 import { createMaintenanceS3Boundary } from "./helpers/maintenance/s3-boundary.js";
@@ -196,7 +197,9 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
       const health = await server.api<{ status: string; startupRecovery: { phase: string } }>("GET", "/health");
       expect(health).toMatchObject({ status: "ok", startupRecovery: { phase: "ready" } });
       await reserved`select pg_advisory_unlock(913703)`; reserved.release(); reserved = undefined;
-      await server.settled();
+      // Archiving invalidates this decision. The next retention pass has to
+      // reconcile that write before the full quiet window can begin.
+      await server.settled(500, 0, { retentionPassMs: ATTENTION_RETENTION_PASS_INTERVAL_MS });
       const [archived] = await fixture.$client`select archived_reason, archived_at is not null as archived from decision_retention where source_id=${interactionId}`;
       expect(archived).toMatchObject({ archived_reason: "idle_ttl", archived: true });
       await writeFile(path.join(server.directory, "readiness-measurement.json"), JSON.stringify({ phase: "real-housekeeping-held-after-readiness",
