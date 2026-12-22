@@ -1,12 +1,13 @@
 import { armCrashPointForTest } from "@paperclipai/shared/crash-points";
 import { NativeControllerRecoveryWaitingError } from "../native-runtime/native-controller-recovery.js";
 import { finalizeNativeRun } from "../native-runtime/native-run-finalizer.js";
+import { WorkspaceProviderFailureError } from "../workspace-provider-failure.js";
 import { scheduledIssueMonitorWait } from "../issue-monitors.js";
 import { createNativeUsageDelivery } from "../native-runtime/native-usage-delivery.js";
 import { flushBudgetEvaluationWork } from "../budgets.js";
 import { NativeSessionCloseUnrecoverableError, type PrpEvent } from "../../vendor/paperclip-runner/index.js";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agents, budgetPolicies, companies, completionContracts, nativeRunResults, costEvents, agentWakeupRequests, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, issueRecoveryActions, issues, executionWorkspaces, nativeRunFinalizations, plugins, runUsageReceipts, statusDecisions, workspaceOperations, type Db } from "@paperclipai/db";
@@ -35,7 +36,7 @@ import { buildNativeExecutionInput } from "../native-runtime/native-execution-in
 import { nativeRuntimeContextFixture } from "../native-runtime/runtime-context.test-fixture.js";
 import { createHeartbeatRunState } from "./run-state.js";
 import { buildEffectiveRunSessionConfigMetadata } from "./workspaces.js";
-import { revokeHeartbeatRunGatewayTokens } from "./run-preparation.js";
+import { buildPaperclipRuntimeMcpServers, revokeHeartbeatRunGatewayTokens } from "./run-preparation.js";
 import { executeHeartbeatRuntime, type HeartbeatRuntimeExecutionInput } from "./runtime-execution.js";
 import { liveNativeFinalizationReserved } from "../native-runtime/live-native-finalization.js";
 import { onNativeWorkspaceFinalizationRelease } from "../native-workspace-finalization-notifications.js";
@@ -619,24 +620,39 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
       pricingProvenance: { source: "rate_card" }, usage: { inputTokens: 1000, outputTokens: 100000 } });
   });
 
-  it.each(["expected", "wrong"])("finalizes a plugin worktree through its owner (branch: %s)", async branch => {
+  it.each(["expected", "renamed", "detached", "pinned-mismatch"] as const)("finalizes a plugin worktree through its owner (branch: %s)", async branch => {
     const { input } = await fixture(true);
     const [workspace] = await db.insert(executionWorkspaces).values({ companyId: input.agent.companyId,
       name: "Plugin worktree", providerType: "plugin", providerRef: "provider:opaque-worktree", cwd: "/workspaces/plugin-only",
-      mode: "isolated_workspace", strategyType: "git_worktree", branchName: "task-branch" }).returning();
+      mode: "isolated_workspace", strategyType: "git_worktree", branchName: "task-branch",
+      ...(branch === "pinned-mismatch" ? { metadata: { workspaceProviderBranchMode: "existing" } } : {}) }).returning();
     input.workspace.persistedExecutionWorkspace = workspace;
     const plan = vi.spyOn(pluginWorkspaces, "resolvePluginWorkspaceFinalization").mockResolvedValue({ kind: "inspect" });
+    const inspectedBranchName = branch === "expected" ? "task-branch"
+      : branch === "renamed" ? "fix/descriptive-branch"
+        : branch === "detached" ? null : "other-branch";
     const inspect = vi.spyOn(pluginWorkspaces, "finalizePluginWorkspace").mockResolvedValue({ kind: "inspection",
-      branchName: branch === "expected" ? "task-branch" : "other-branch", headSha: "a".repeat(40),
+      branchName: inspectedBranchName, headSha: "a".repeat(40),
       hasDirtyTrackedFiles: true, hasUntrackedFiles: false, hasLocalOnlyData: true, isMergedIntoBase: false, remotelyRecoverable: false });
     try {
       const result = executeHeartbeatRuntime(db, input);
-      if (branch === "expected") {
+      if (branch === "expected" || branch === "renamed") {
         await expect(result).resolves.toMatchObject({ dispatched: true });
         expect(await finalizations()).toMatchObject([{ status: "succeeded" }]);
       } else {
         await expect(result).rejects.toThrow("plugin_workspace_branch_mismatch");
-        expect((await finalizations()).some(row => row.status === "succeeded")).toBe(false);
+        expect(await finalizations()).toMatchObject([{
+          status: "failed",
+          stderrExcerpt: "plugin_workspace_branch_mismatch\n",
+          metadata: {
+            pluginWorkspaceFailure: {
+              code: "plugin_workspace_branch_mismatch",
+              expectedBranchName: "task-branch",
+              actualBranchName: inspectedBranchName,
+              pinnedBranch: branch === "pinned-mismatch",
+            },
+          },
+        }]);
       }
       expect(inspect).toHaveBeenCalledWith(db, undefined, expect.objectContaining({ id: workspace.id, providerRef: workspace.providerRef }),
         expect.objectContaining({ agentId: input.agent.id, runId: input.run.id }));
@@ -748,7 +764,10 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     const binding = { pluginId: storage.pluginId, projectId: storage.input.projectId, executionWorkspaceId: workspaceId, projectWorkspaceId: storage.input.projectWorkspaceId, sourceRevision: "revision", workspaceRef: "provider:remote-vm-worktree" };
     const [workspace] = await db.insert(executionWorkspaces).values({ id: workspaceId, companyId: input.agent.companyId, projectId: binding.projectId, projectWorkspaceId: binding.projectWorkspaceId, sourceIssueId: issue.id,
       name: "Remote VM plugin worktree", providerType: runnerTaskOwned ? "adapter_managed" : "plugin", providerRef: runnerTaskOwned ? null : binding.workspaceRef, cwd: runnerTaskOwned ? home : null,
-      mode: "isolated_workspace", strategyType: "git_worktree", branchName: "task-branch", metadata: runnerTaskOwned ? { runnerTaskWorkspaceOwner: { agentId: input.agent.id, pluginId: storage.pluginId } } : { workspaceProvider: binding } }).returning();
+      mode: "isolated_workspace", strategyType: "git_worktree", branchName: "task-branch",
+      metadata: runnerTaskOwned
+        ? { runnerTaskWorkspaceOwner: { agentId: input.agent.id, pluginId: storage.pluginId } }
+        : { workspaceProvider: binding, ...(mode === "plugin-branch-mismatch" ? { workspaceProviderBranchMode: "existing" } : {}) } }).returning();
     input.workspace.persistedExecutionWorkspace = workspace;
     await input.workspace.workspaceOperationRecorder.attachExecutionWorkspaceId(workspace.id);
     const [run] = await db.update(heartbeatRuns).set({ nativeIssueId: issue.id, contextSnapshot: { issueId: issue.id }, costAccountingPending: true,
@@ -839,6 +858,26 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     expect(input.effects.onNativeSessionResumeScheduled).toHaveBeenCalledOnce();
     expect(input.effects.onProviderResourceDisposition).not.toHaveBeenCalledWith("stop_and_retain");
     expect(await finalizations()).toHaveLength(0);
+  });
+
+  it("starts Dot gateway preparation before usage startup finishes and waits for both before dispatch", async () => {
+    const { input } = await fixture(true, "openai_dot");
+    let accountingReadyWhenGatewayStarted: boolean | undefined;
+    let releaseGateway = () => {};
+    vi.mocked(buildPaperclipRuntimeMcpServers).mockImplementationOnce(() => {
+      accountingReadyWhenGatewayStarted = vi.mocked(input.effects.onUsageCaptureReady).mock.calls.length > 0;
+      return new Promise(resolve => { releaseGateway = () => resolve([]); });
+    });
+    const execution = executeHeartbeatRuntime(db, input);
+    try {
+      await vi.waitFor(() => expect(input.effects.onUsageCaptureReady).toHaveBeenCalledOnce());
+      expect(accountingReadyWhenGatewayStarted).toBe(false);
+      expect(executePaperclipNativeSession).not.toHaveBeenCalled();
+    } finally {
+      releaseGateway();
+      await execution;
+    }
+    expect(executePaperclipNativeSession).toHaveBeenCalledOnce();
   });
 
   it("records native restoration inside the workspace finalization operation", async () => {
@@ -993,4 +1032,244 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     expect(await executeHeartbeatRuntime(db, input)).toMatchObject({ dispatched: true });
     expectCleanup(input);
   });
+
+  it.each([false, true] as const)(
+    "forwards context.paperclipCodeModeEnabled (%s) to executePaperclipNativeSession",
+    async (expected) => {
+      const { input } = await fixture(true);
+      input.task.context = expected ? { paperclipCodeModeEnabled: true } : {};
+      vi.mocked(executePaperclipNativeSession).mockResolvedValueOnce({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+      });
+      await executeHeartbeatRuntime(db, input);
+      expect(vi.mocked(executePaperclipNativeSession)).toHaveBeenLastCalledWith(
+        expect.objectContaining({ codeModeEnabled: expected }),
+      );
+    },
+  );
+
+  it("fails closed with codex_auth_required before entering executePaperclipNativeSession when plugin-task Codex auth.json is missing", async () => {
+    const { input } = await fixture(true);
+    const emptyHome = await mkdtemp(join(tmpdir(), "paperclip-codex-missing-auth-"));
+    try {
+      await mkdir(join(emptyHome, "provider"), { mode: 0o700 });
+      input.runtime.nativeExecution!.provider = { kind: "codex" } as never;
+      input.workspace.executionTarget = {
+        kind: "remote",
+        transport: "sandbox",
+        runnerTask: true,
+        remoteCwd: "/workspace",
+      } as never;
+      input.config.managedAiRuntime = {
+        identity: "grant-rev-1",
+        sessionIdentity: "account-1",
+        home: emptyHome,
+        config: { env: { OPENROUTER_API_KEY: "fixture-openrouter" } },
+        attribution: { provider: "openrouter", method: "api_key" },
+      } as never;
+      vi.mocked(executePaperclipNativeSession).mockClear();
+      const rejection = executeHeartbeatRuntime(db, input);
+      await expect(rejection).rejects.toMatchObject({
+        status: 422,
+        details: { code: "codex_auth_required" },
+      });
+      await rejection.catch((error: Error) => {
+        expect(error.message).not.toContain("/proc/self/fd");
+        expect(error.message).not.toContain(emptyHome);
+        expect(error.message).not.toContain("ENOENT");
+      });
+      expect(executePaperclipNativeSession).not.toHaveBeenCalled();
+    } finally {
+      await rm(emptyHome, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["remote-authority-missing-lease", "plugin-branch-mismatch", "plugin-provider-failure"] as const)(
+    "records redacted failureCause on live workspace finalization failures (%s)",
+    async mode => {
+      const { input } = await fixture(true);
+      const issue = input.task.issueRef!;
+      const workspaceId = randomUUID();
+      const [environment] = await db.insert(environments).values({
+        name: `Live env ${mode}`,
+        driver: mode === "remote-authority-missing-lease" ? "sandbox" : "plugin",
+        config: mode === "remote-authority-missing-lease" ? { provider: "daytona" } : {},
+      }).returning();
+
+      let storagePluginId: string | undefined;
+      let restorePlanSpy: (() => void) | undefined;
+      if (mode === "remote-authority-missing-lease") {
+        await db.insert(executionWorkspaces).values({
+          id: workspaceId,
+          companyId: input.agent.companyId,
+          projectId: issue.projectId,
+          sourceIssueId: issue.id,
+          name: "Remote authority live workspace",
+          mode: "isolated_workspace",
+          strategyType: "project_primary",
+          providerType: "local_fs",
+          metadata: {
+            remoteWorkspace: {
+              schema: "paperclip.remote-workspace.v1",
+              epoch: 1,
+              snapshotId: null,
+              dirty: true,
+              writerRunId: input.run.id,
+              source: { kind: "empty" },
+              location: {
+                environmentId: environment.id,
+                leaseId: randomUUID(),
+                providerLeaseId: `sbx-${randomUUID().slice(0, 8)}`,
+                remoteCwd: "/workspace",
+              },
+            },
+          },
+        });
+        input.workspace.executionTarget = {
+          kind: "remote",
+          transport: "sandbox",
+          remoteCwd: "/workspace",
+          runner: { execute: vi.fn() },
+        } as never;
+      } else {
+        const storage = await createPluginWorkspaceFixture(db, input.agent.companyId);
+        storagePluginId = storage.pluginId;
+        const [plugin] = await db.select().from(plugins).where(eq(plugins.id, storage.pluginId));
+        await db.update(plugins).set({
+          manifestJson: {
+            ...plugin.manifestJson,
+            workspaceProvider: { ...plugin.manifestJson.workspaceProvider!, finalizationVersion: 1 },
+          },
+        }).where(eq(plugins.id, storage.pluginId));
+        const binding = {
+          pluginId: storage.pluginId,
+          projectId: storage.input.projectId,
+          executionWorkspaceId: workspaceId,
+          projectWorkspaceId: storage.input.projectWorkspaceId,
+          sourceRevision: "revision",
+          workspaceRef: "provider:live-plugin-worktree",
+        };
+        await db.insert(executionWorkspaces).values({
+          id: workspaceId,
+          companyId: input.agent.companyId,
+          projectId: binding.projectId,
+          projectWorkspaceId: binding.projectWorkspaceId,
+          sourceIssueId: issue.id,
+          name: "Live plugin worktree",
+          providerType: "plugin",
+          providerRef: binding.workspaceRef,
+          mode: "isolated_workspace",
+          strategyType: "git_worktree",
+          branchName: "task-branch",
+          metadata: {
+            workspaceProvider: binding,
+            ...(mode === "plugin-branch-mismatch" ? { workspaceProviderBranchMode: "existing" } : {}),
+          },
+        });
+      }
+
+      const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
+      input.workspace.persistedExecutionWorkspace = workspace!;
+      await input.workspace.workspaceOperationRecorder.attachExecutionWorkspaceId(workspace!.id);
+      const [run] = await db.update(heartbeatRuns).set({
+        nativeIssueId: issue.id,
+        contextSnapshot: { issueId: issue.id },
+        costAccountingPending: true,
+      }).where(eq(heartbeatRuns.id, input.run.id)).returning();
+      input.run = run!;
+      await db.update(issues).set({
+        status: "in_progress",
+        executionWorkspaceId: workspace!.id,
+        executionRunId: run!.id,
+        checkoutRunId: run!.id,
+      }).where(eq(issues.id, issue.id));
+
+      const prepared = await prepareNativeHeartbeatRun({ db, run: run!, issue, environmentLeaseId: randomUUID() });
+      const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issue.id));
+      const completion = buildNativeCompletionContract(issue, { revision: contract!.revision });
+      await db.insert(nativeRunFinalizations).values({
+        runId: run!.id,
+        companyId: run!.companyId,
+        issueId: issue.id,
+        phase: "observed",
+      });
+      input.runtime.nativeExecution = {
+        schema: "paperclip.native-execution-input.v1",
+        interactionResponses: [],
+        credentialBindings: [],
+        binding: { companyId: run!.companyId, agentId: run!.agentId, issueId: issue.id, runId: run!.id, executionWorkspaceId: workspace!.id },
+        completionContract: { id: contract!.id, sha256: contract!.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1", contract: completion },
+        provider: { kind: "codex", model: "test-model" },
+        task: { identifier: issue.id, title: issue.title, description: null, prompt: "Live finalization cause", workMode: "standard" },
+        workspace: { cwd: "/workspaces/live", repoUrl: null, repoRef: null, branchName: "task-branch" },
+        session: { normalizedSessionId: prepared.normalizedSessionId, driverKind: "codex_app_server", protocolVersion: 1, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+      } satisfies NativeExecutionInputV1;
+      input.runtime.nativeRunnerInstanceId = prepared.runnerInstanceId;
+
+      vi.mocked(executePaperclipNativeSession).mockImplementationOnce(async () => {
+        const resultId = randomUUID();
+        await db.insert(nativeRunResults).values({
+          id: resultId,
+          companyId: run!.companyId,
+          issueId: issue.id,
+          runId: run!.id,
+          completionContractId: contract!.id,
+          serverFingerprint: `live-result-${resultId}`,
+          schemaStatus: "accepted",
+          resultJson: CONTROL_PLANE_CONFORMANCE_RESULT,
+          canonicalSha256: `live-sha-${resultId}`,
+        });
+        await db.update(nativeRunFinalizations).set({
+          phase: "result_accepted",
+          resultId,
+        }).where(eq(nativeRunFinalizations.runId, run!.id));
+        return { exitCode: 0, signal: null, timedOut: false };
+      });
+
+      if (mode === "plugin-branch-mismatch") {
+        input.options.pluginWorkerManager = {
+          getWorker: () => ({ status: "running", supportedMethods: ["workspaceOperation"] }),
+          call: vi.fn(async (_pluginId: string, _method: string, params: PluginWorkspaceParams) =>
+            params.operation.kind === "finalize"
+              ? { kind: "finalized", branchName: "wrong-branch", headSha: "a".repeat(40) }
+              : { kind: "inspection", branchName: "wrong-branch", headSha: "a".repeat(40), hasDirtyTrackedFiles: false, hasUntrackedFiles: false, hasLocalOnlyData: false, isMergedIntoBase: false, remotelyRecoverable: true }),
+        } as unknown as NonNullable<HeartbeatRuntimeExecutionInput["options"]["pluginWorkerManager"]>;
+      } else if (mode === "plugin-provider-failure") {
+        const planSpy = vi.spyOn(pluginWorkspaces, "resolvePluginWorkspaceFinalization").mockRejectedValue(
+          new WorkspaceProviderFailureError({
+            kind: "provider",
+            reason: "storage_pending",
+            retryable: true,
+            message: "Project storage is still being prepared",
+          }),
+        );
+        restorePlanSpy = () => planSpy.mockRestore();
+        void storagePluginId;
+      }
+
+      try {
+        await expect(executeHeartbeatRuntime(db, input)).rejects.toMatchObject({
+          name: "NativeWorkspaceFinalizeScheduledError",
+          terminalFailure: mode === "remote-authority-missing-lease",
+          reasonCode: mode === "remote-authority-missing-lease" ? "workspace_sync_out_unrecoverable" : "workspace_sync_out_failed",
+        });
+        const expectedCause = mode === "remote-authority-missing-lease"
+          ? "remote_workspace_sync_unrecoverable"
+          : mode === "plugin-branch-mismatch"
+            ? "plugin_workspace_branch_mismatch"
+            : "plugin_workspace_inspection_failed: kind=provider reason=storage_pending";
+        const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run!.id));
+        expect(coordinator).toMatchObject({
+          phase: mode === "remote-authority-missing-lease" ? "terminal_failure" : "retryable_failure",
+          failureDetail: expect.objectContaining({ failureCause: expectedCause }),
+        });
+        const savedRun = await read(run!.id);
+        expect(savedRun.resultJson).toMatchObject({ failureCause: expectedCause });
+      } finally {
+        restorePlanSpy?.();
+      }
+    },
+  );
 });

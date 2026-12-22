@@ -34,16 +34,39 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: 24
+      - name: Check release CI reader app credentials
+        id: release_reader_config
+        if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
+        env:
+          APP_ID: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create read-only GitHub App token for release CI reads
+        id: release_reader_token
+        if: steps.release_reader_config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: read
+          permission-metadata: read
       - id: admission
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ steps.release_reader_token.outputs.token || github.token }}
+          GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
         run: node scripts/cloud-release-admission.mjs
       - name: Check exact-SHA merge-queue verification receipt
         id: merge_group
         if: steps.admission.outputs.admitted == 'true' && github.event_name == 'push'
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN_SOURCE: github.token
+          GITHUB_TOKEN: ${{ steps.release_reader_token.outputs.token || github.token }}
+          GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
         run: node scripts/cloud-merge-group-receipt.mjs
 
   verify:
@@ -107,11 +130,33 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 24
+      - name: Check release CI reader app credentials
+        id: release_reader_config
+        if: needs.verify.result == 'skipped' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
+        env:
+          APP_ID: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create read-only GitHub App token for release CI reads
+        id: release_reader_token
+        if: steps.release_reader_config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: read
+          permission-metadata: read
       - name: Re-verify exact-SHA merge-queue receipt when full verification was skipped
         if: needs.verify.result == 'skipped'
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN_SOURCE: github.token
+          GITHUB_TOKEN: ${{ steps.release_reader_token.outputs.token || github.token }}
+          GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
         run: node scripts/cloud-merge-group-receipt.mjs --require
       - name: Check the source verification consumer and release-only evalbook contract
         run: node --test scripts/cloud-source-verification.test.mjs scripts/cloud-merge-group-receipt.test.mjs scripts/github-actions-rate-limit.test.mjs scripts/docker-image-metadata.test.mjs packages/paperclip-runner/scripts/render-runner-workflow-evalbook.test.mjs

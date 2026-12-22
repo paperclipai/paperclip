@@ -85,5 +85,29 @@ export const issueRecoveryActions = pgTable(
       .on(table.companyId, table.sourceIssueId, table.updatedAt.desc().nullsFirst(), table.id.desc().nullsFirst())
       .where(sql`${table.cause} IN ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted') OR (${table.evidence} ->> 'workspaceRestoreFailure') = 'restore_unsafe_archive' OR ((${table.evidence} -> 'workspaceRestoreRecovery') ->> 'schema') = 'paperclip.workspace-restore-recovery.v1'`)
       .concurrently(),
+    heldFreshContinuationIdx: index("issue_recovery_actions_held_fresh_continuation_idx")
+      .on(table.companyId, table.sourceIssueId, table.id)
+      .where(sql`${table.evidence}->'executionReconciliation' is null and ${table.evidence}->'freshContinuation' is null and ${table.ownerUserId} is null and (${table.status} in ('active', 'escalated') or ${table.evidence}->'automaticRecovery'->>'replay' = 'blocked' or ${table.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence'))`)
+      .concurrently(),
+    legacyReconciliationHoldIdx: index("issue_recovery_actions_legacy_reconciliation_hold_idx")
+      .on(table.id)
+      .where(sql`${table.cause} = 'legacy_execution_requires_reconciliation' and not (${table.evidence} ? 'systemRecovery') and (${table.status} in ('active', 'escalated') or ${table.evidence}->'automaticRecovery'->>'replay' = 'blocked')`)
+      .concurrently(),
+    pendingContinuationDeliveryIdx: index("issue_recovery_actions_pending_continuation_delivery_idx")
+      .on(table.id)
+      .where(sql`${table.status} = 'resolved' and ${table.evidence}->>'continuationDelivery' = 'pending'`)
+      .concurrently(),
+    pendingRecoveryWakeIdx: index("issue_recovery_actions_pending_recovery_wake_idx")
+      .on(table.companyId, table.sourceIssueId, table.id)
+      .where(sql`${table.status} = 'resolved' and ((${table.evidence}#>>'{legacyWorkspaceRehome,wake}') = 'pending' or (${table.evidence}#>>'{releasedWorkspaceWriter,wake}') = 'pending')`)
+      .concurrently(),
+    nonTerminalIdIdx: index("issue_recovery_actions_non_terminal_id_idx")
+      .on(table.id)
+      .where(sql`${table.status} not in ('resolved', 'cancelled')`)
+      .concurrently(),
+    ownershipActiveIdIdx: index("issue_recovery_actions_ownership_active_id_idx")
+      .on(table.id)
+      .where(sql`(${table.resolvedAt} is null and ((${table.evidence}->'systemRecovery'->>'state') in ('scheduled', 'running', 'awaiting_evidence') or (${table.evidence}->'workspaceOwnerRecovery'->>'state') = 'operator_required')) or (${table.evidence}->'observedWorkspacePreservation'->>'state') = 'stop_pending'`)
+      .concurrently(),
   }),
 );

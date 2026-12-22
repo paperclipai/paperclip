@@ -1,13 +1,18 @@
 import { JsonRpcCallError, environmentResumeErrorData } from "@paperclipai/plugin-sdk";
 import { collectRunFailureDiagnostics } from "../services/run-failure-diagnostics.js";
-import { readTransientLeaseAcquisitionFailure } from "../services/environment-provider-unavailable-error.js";
+import { findEnvironmentProviderUnavailableError, readTransientLeaseAcquisitionFailure } from "../services/environment-provider-unavailable-error.js";
 import { PluginWorkerUnavailableError } from "../services/plugin-worker-unavailable-error.js";
+import {
+  findPendingPluginTaskLeaseCleanup,
+  findPluginRunnerTaskCleanupPendingError,
+} from "../services/plugin-runner-task-cleanup-pending-error.js";
 import { createSandboxOrphanCleanupSpool } from "../services/sandbox-orphan-cleanup-spool.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -479,6 +484,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
         issueId: null, heartbeatRunId, persistedExecutionWorkspace: null, adapterType: "paperclip_runner" }).catch((error: Error) => error);
       expect(failure).toBeInstanceOf(Error);
       expect((failure as Error).message).toContain("sandbox_snapshot_qualification_required");
+      expect((failure as Error & { code?: unknown }).code).toBe("sandbox_snapshot_qualification_required");
       expect((failure as Error).message).toContain("The check sandbox could not start.");
       expect((failure as Error).message).not.toContain("sk-live-secret-value");
     }
@@ -1394,6 +1400,58 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     );
   });
 
+  const antigravity = { provider: "acpx", acpxAgent: "antigravity", model: "gemini-4-neon-medium" };
+  it.each([
+    { name: "Antigravity saved as warm", adapterConfig: { ...antigravity, lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: undefined, warm: false },
+    { name: "Antigravity without a saved lifecycle", adapterConfig: antigravity, environmentMode: undefined, warmAdapters: undefined, warm: false },
+    { name: "Antigravity in an environment saved as warm", adapterConfig: antigravity, environmentMode: "warm", warmAdapters: undefined, warm: false },
+    { name: "Antigravity where the driver declares it", adapterConfig: { ...antigravity, lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: ["antigravity_runtime"], warm: true },
+    { name: "OpenCode saved as warm", adapterConfig: { provider: "opencode", model: "openrouter/x/y", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: ["antigravity_runtime"], warm: false },
+    { name: "Claude", adapterConfig: { provider: "acpx", acpxAgent: "claude", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: undefined, warm: true },
+    { name: "Codex", adapterConfig: { provider: "codex", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: undefined, warm: true },
+    { name: "Grok", adapterConfig: { provider: "acpx", acpxAgent: "grok", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: undefined, warm: false },
+    { name: "Copilot where the driver declares it", adapterConfig: { provider: "acpx", acpxAgent: "copilot", model: "gpt-5", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: ["copilot_runtime"], warm: true },
+  ])("resolves the plugin task lifecycle and any kept warm task for $name", async ({ adapterConfig, environmentMode, warmAdapters, warm }) => {
+    const pluginId = randomUUID(), pluginKey = "paperclip.test-driver-warm";
+    const seeded = await seedEnvironment({ driver: "plugin", config: { pluginKey, driverKey: "tasks",
+      ...(environmentMode ? { runnerLifecycleMode: environmentMode } : {}) } });
+    await insertSandboxProviderPlugin(pluginId, { pluginKey, environmentDrivers: [{
+      driverKey: "tasks", kind: "environment_driver", supportsTasks: true, warmTaskVersion: 1, ...(warmAdapters ? { warmAdapters } : {}),
+    }] });
+    const issueId = randomUUID(), keptRunId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId: seeded.companyId, title: "Saved warm", status: "in_progress" });
+    await db.insert(heartbeatRuns).values({ id: keptRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "running" });
+    let acquisitions = 0;
+    const call = vi.fn(async (_plugin: string, method: string, params?: { providerLeaseId?: string }) => {
+      if (method === "environmentAcquireLease") return { providerLeaseId: `task-${++acquisitions}`, metadata: {} };
+      if (method === "environmentResumeLease") return { providerLeaseId: params!.providerLeaseId!, metadata: {} };
+      if (method === "environmentReleaseLease") return { providerLeaseId: params!.providerLeaseId!, state: "stopped" };
+      throw new Error(`Unexpected plugin method: ${method}`);
+    });
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: {
+      isRunning: () => true, call, getWorker: () => ({ supportedMethods: ["environmentResumeLease"] }),
+    } as unknown as PluginWorkerManager });
+    const orchestrator = environmentRunOrchestrator(db, { environmentRuntime: runtime });
+    const input = { companyId: seeded.companyId, selectedEnvironmentId: seeded.environment.id, localEnvironmentId: randomUUID(),
+      adapterType: "paperclip_runner", adapterConfig, managedAiCredentialIdentity: "account:generation", issueId, agentId: seeded.agentId,
+      persistedExecutionWorkspace: null, executionWorkspaceSettings: null };
+    const policy = warm ? { mode: "warm", idleTimeoutMs: 1_800_000 } : { mode: "per_turn", idleTimeoutMs: null };
+
+    // A run admitted as warm before the upgrade keeps its policy and leaves a kept warm task.
+    const kept = await orchestrator.acquireForRun({ ...input, heartbeatRunId: keptRunId, admittedLifecycleMode: "warm" });
+    expect(kept.lease.metadata?.runnerTaskLifecyclePolicy).toEqual({ mode: "warm", idleTimeoutMs: 1_800_000 });
+    await db.update(environmentLeases).set({ status: "retained" }).where(eq(environmentLeases.id, kept.lease.id));
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, keptRunId));
+
+    const next = await orchestrator.acquireForRun({ ...input, heartbeatRunId: seeded.runId });
+    expect(next.lease.metadata?.runnerTaskLifecyclePolicy).toEqual(policy);
+    expect(call.mock.calls.map(([, method]) => method)).toEqual(warm
+      ? ["environmentAcquireLease", "environmentResumeLease"]
+      : ["environmentAcquireLease", "environmentReleaseLease", "environmentAcquireLease"]);
+    const [settled] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, kept.lease.id));
+    if (!warm) expect(settled).toMatchObject({ status: "released", cleanupStatus: "success" });
+  });
+
   it.each(["handoff", "fresh", "legacy resume"] as const)("preserves the portable task placement on a run retry (%s)", async mode => {
     const resumeSession = mode !== "fresh";
     const pluginId = randomUUID();
@@ -1423,8 +1481,8 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
       admittedLifecycleMode: "warm" as const, executionWorkspaceSettings: null };
     const first = await orchestrator.acquireForRun({ ...acquisitionInput, heartbeatRunId: seeded.runId });
     expect(call.mock.calls.find(([, method]) => method === "environmentAcquireLease")?.[2])
-      .toMatchObject({ runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } });
-    expect(first.lease.metadata?.runnerTaskLifecyclePolicy).toEqual({ mode: "warm", idleTimeoutMs: 300_000 });
+      .toMatchObject({ runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 1_800_000 } });
+    expect(first.lease.metadata?.runnerTaskLifecyclePolicy).toEqual({ mode: "warm", idleTimeoutMs: 1_800_000 });
     await db.update(environmentLeases).set({ status: "retained", metadata: {
       ...first.lease.metadata, runnerTaskIdentity: { sessionId },
       ...(mode === "legacy resume" ? {} : { runnerTaskAccountIdentity: "test-account" }),
@@ -1511,6 +1569,128 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     expect(next.lease.metadata?.portableTaskPredecessor).toBeUndefined();
     expect(next.lease.metadata?.portableTaskOwnershipReady).toBeUndefined();
     expect(next.lease.metadata?.portableTaskCheckpointUnavailable).toBeUndefined();
+  });
+
+  it("refuses to allocate a replacement plugin Runner task while a prior run's lease is pending_cleanup, and admits once cleanup succeeds", async () => {
+    const pluginId = randomUUID();
+    const pluginKey = "paperclip.test-pending-cleanup-blocks-retry";
+    const seeded = await seedEnvironment({ driver: "plugin", config: { pluginKey, driverKey: "tasks", runnerLifecycleMode: "warm" } });
+    await insertSandboxProviderPlugin(pluginId, { pluginKey, environmentDrivers: [{
+      driverKey: "tasks", kind: "sandbox_provider", supportsTasks: true, warmTaskVersion: 1, sessionHandoffVersion: 1,
+    }] });
+    const issueId = randomUUID(), sessionId = randomUUID(), secondRunId = randomUUID(), thirdRunId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId: seeded.companyId, title: "Pending cleanup gate", status: "in_progress" });
+    await db.insert(heartbeatRuns).values([
+      { id: secondRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "running" },
+      { id: thirdRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "running" },
+    ]);
+    let acquireCount = 0;
+    const call = vi.fn(async (_plugin: string, method: string) => {
+      if (method === "environmentAcquireLease") {
+        acquireCount += 1;
+        return { providerLeaseId: `sandbox-${acquireCount}`, metadata: { ownershipGeneration: `gen-${acquireCount}` } };
+      }
+      if (method === "environmentReleaseLease") {
+        throw new Error("transient provider timeout");
+      }
+      throw new Error(`Unexpected plugin method: ${method}`);
+    });
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: {
+      isRunning: () => true, call, getWorker: () => ({ supportedMethods: ["environmentResumeLease"] }),
+    } as unknown as PluginWorkerManager });
+    const orchestrator = environmentRunOrchestrator(db, { environmentRuntime: runtime });
+    const acquisitionInput = { companyId: seeded.companyId, environment: seeded.environment, issueId, agentId: seeded.agentId,
+      persistedExecutionWorkspace: null, adapterType: "paperclip_runner", selectedEnvironmentId: seeded.environment.id,
+      localEnvironmentId: randomUUID(), admittedLifecycleMode: "warm" as const, executionWorkspaceSettings: null };
+
+    // R1 acquires and retains a plugin task lease.
+    const first = await orchestrator.acquireForRun({ ...acquisitionInput, heartbeatRunId: seeded.runId });
+    await db.update(environmentLeases).set({ status: "retained", metadata: {
+      ...first.lease.metadata,
+      runnerTaskIdentity: { sessionId },
+    } }).where(eq(environmentLeases.id, first.lease.id));
+
+    // R2 starts a fresh session, forcing release of R1's lease, which fails transiently and moves R1's lease to pending_cleanup.
+    const r2Err = await orchestrator.acquireForRun({
+      ...acquisitionInput,
+      heartbeatRunId: secondRunId,
+      runnerTaskResumeSessionId: null,
+    }).catch((err: unknown) => err);
+    expect(findPluginRunnerTaskCleanupPendingError(r2Err)).not.toBeNull();
+    expect(acquireCount).toBe(1);
+    expect(await findPendingPluginTaskLeaseCleanup(db, seeded.companyId, issueId, seeded.agentId)).toEqual({
+      leaseId: first.lease.id,
+      heartbeatRunId: seeded.runId,
+    });
+
+    // R3 (scheduled retry) must not allocate a second plugin task while R1's lease is still pending_cleanup.
+    const r3Err = await orchestrator.acquireForRun({
+      ...acquisitionInput,
+      heartbeatRunId: thirdRunId,
+      runnerTaskResumeSessionId: null,
+    }).catch((err: unknown) => err);
+    expect(findPluginRunnerTaskCleanupPendingError(r3Err)).not.toBeNull();
+    expect(acquireCount).toBe(1);
+
+    // Once R1's pending_cleanup lease settles, the claim gate clears and R3 allocates cleanly.
+    await db.update(environmentLeases).set({ status: "expired", cleanupStatus: "success" }).where(eq(environmentLeases.id, first.lease.id));
+    expect(await findPendingPluginTaskLeaseCleanup(db, seeded.companyId, issueId, seeded.agentId)).toBeNull();
+    const third = await orchestrator.acquireForRun({
+      ...acquisitionInput,
+      heartbeatRunId: thirdRunId,
+      runnerTaskResumeSessionId: null,
+    });
+    expect(third.lease.providerLeaseId).toBe("sandbox-2");
+    expect(acquireCount).toBe(2);
+  });
+
+  it("gives a permanent pending_cleanup refusal its own error code without making it retryable", async () => {
+    const pluginId = randomUUID();
+    const pluginKey = "paperclip.test-permanent-pending-cleanup";
+    const seeded = await seedEnvironment({ driver: "plugin", config: { pluginKey, driverKey: "tasks", runnerLifecycleMode: "warm" } });
+    await insertSandboxProviderPlugin(pluginId, { pluginKey, environmentDrivers: [{
+      driverKey: "tasks", kind: "sandbox_provider", supportsTasks: true, warmTaskVersion: 1, sessionHandoffVersion: 1,
+    }] });
+    const issueId = randomUUID(), sessionId = randomUUID(), secondRunId = randomUUID(), thirdRunId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId: seeded.companyId, title: "Permanent cleanup gate", status: "in_progress" });
+    await db.insert(heartbeatRuns).values([
+      { id: secondRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "running" },
+      { id: thirdRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "running" },
+    ]);
+    let acquireCount = 0;
+    const call = vi.fn(async (_plugin: string, method: string) => {
+      if (method === "environmentAcquireLease") {
+        acquireCount += 1;
+        return { providerLeaseId: `sandbox-${acquireCount}`, metadata: { ownershipGeneration: `gen-${acquireCount}` } };
+      }
+      if (method === "environmentReleaseLease") throw new Error("transient provider timeout");
+      throw new Error(`Unexpected plugin method: ${method}`);
+    });
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: {
+      isRunning: () => true, call, getWorker: () => ({ supportedMethods: ["environmentResumeLease"] }),
+    } as unknown as PluginWorkerManager });
+    const orchestrator = environmentRunOrchestrator(db, { environmentRuntime: runtime });
+    const acquisitionInput = { companyId: seeded.companyId, environment: seeded.environment, issueId, agentId: seeded.agentId,
+      persistedExecutionWorkspace: null, adapterType: "paperclip_runner", selectedEnvironmentId: seeded.environment.id,
+      localEnvironmentId: randomUUID(), admittedLifecycleMode: "warm" as const, executionWorkspaceSettings: null };
+    const first = await orchestrator.acquireForRun({ ...acquisitionInput, heartbeatRunId: seeded.runId });
+    await db.update(environmentLeases).set({ status: "retained", metadata: { ...first.lease.metadata, runnerTaskIdentity: { sessionId } } })
+      .where(eq(environmentLeases.id, first.lease.id));
+    await orchestrator.acquireForRun({ ...acquisitionInput, heartbeatRunId: secondRunId, runnerTaskResumeSessionId: null }).catch(() => null);
+    const [pending] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, first.lease.id));
+    expect(pending?.status).toBe("pending_cleanup");
+    await db.update(environmentLeases).set({ metadata: { ...pending!.metadata,
+      runnerTaskCleanupDiagnostic: { stage: "complete", terminationConfirmed: true, reason: "credential_provider_mismatch" } } })
+      .where(eq(environmentLeases.id, first.lease.id));
+
+    const refused = await orchestrator.acquireForRun({ ...acquisitionInput, heartbeatRunId: thirdRunId, runnerTaskResumeSessionId: null })
+      .catch((err: unknown) => err);
+    expect(findPluginRunnerTaskCleanupPendingError(refused)).toBeNull();
+    const root = (refused as { cause?: unknown }).cause as Error & { code?: unknown; cleanupDiagnostic?: unknown };
+    expect(root.message).toBe("Plugin Runner termination is unconfirmed; the saved lease requires cleanup");
+    expect(root.code).toBe("plugin_runner_task_cleanup_failed");
+    expect(root.cleanupDiagnostic).toMatchObject({ reason: "credential_provider_mismatch" });
+    expect(acquireCount).toBe(1);
   });
 
   it.each(["same task", "different task", "different agent", "no task"])(
@@ -2115,6 +2295,96 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     } finally {
     }
   });
+
+  // Staging run fc7ccb71: the SSH host did not answer the workspace probe and
+  // the local ssh client exited 255. The probe ran before any agent work.
+  it("retries an SSH host that cannot be reached during lease acquisition as a provider outage", async () => {
+    const closedPort = await new Promise<number>((resolve, reject) => {
+      const server = createServer();
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        const address = server.address();
+        server.close(() => typeof address === "object" && address ? resolve(address.port) : reject(new Error("no port")));
+      });
+    });
+    const { companyId, agentId, environment, runId } = await seedEnvironment({
+      driver: "ssh",
+      name: "Offline SSH host",
+      config: {
+        host: "127.0.0.1",
+        port: closedPort,
+        username: "paperclip",
+        remoteWorkspacePath: "/srv/paperclip/workspace",
+        privateKey: null,
+        knownHosts: null,
+        strictHostKeyChecking: false,
+      },
+    });
+    const orchestrator = environmentRunOrchestrator(db, { environmentRuntime: runtime });
+    const error = await orchestrator.acquireLease({ companyId, environment, issueId: null, agentId,
+      heartbeatRunId: runId, persistedExecutionWorkspace: null, executionWorkspaceSettings: null, adapterType: null })
+      .then(() => { throw new Error("expected the offline SSH host to refuse the lease"); }, (err: unknown) => err);
+
+    expect(error).toMatchObject({ code: "lease_acquire_failed", driver: "ssh" });
+    expect((error as Error).message).toContain("Connection refused");
+    expect(findEnvironmentProviderUnavailableError(error)).toMatchObject({
+      errorCode: "CONNECTION_FAILED",
+      providerFailure: { provider: "ssh", phase: "startup", retryability: "transient", providerCode: "CONNECTION_FAILED" },
+    });
+    expect(await db.select().from(environmentLeases).where(eq(environmentLeases.environmentId, environment.id)))
+      .toHaveLength(0);
+  });
+
+  // Staging run 4e4e5067: the SSH user could not create
+  // the configured remote workspace path, so every retry repeats the refusal.
+  it.skipIf(typeof process.getuid === "function" && process.getuid() === 0)(
+    "stops an SSH workspace path the SSH user cannot create as an owner configuration gap", async () => {
+      // A stand-in `ssh` runs the real workspace probe in a local shell.
+      const fixtureDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-ssh-workspace-path-"));
+      const locked = path.join(fixtureDir, "locked");
+      const originalPath = process.env.PATH;
+      try {
+        await writeFile(path.join(fixtureDir, "ssh"), "#!/bin/sh\nfor last; do :; done\nexec sh -c \"$last\"\n");
+        await chmod(path.join(fixtureDir, "ssh"), 0o755);
+        await mkdir(locked);
+        await chmod(locked, 0o555);
+        process.env.PATH = `${fixtureDir}${path.delimiter}${originalPath ?? ""}`;
+        const remoteWorkspacePath = path.join(locked, "coder", "Paperclip");
+        const { companyId, agentId, environment, runId } = await seedEnvironment({
+          driver: "ssh",
+          name: "Operator SSH host",
+          config: {
+            host: "127.0.0.1",
+            port: 22,
+            username: "paperclip",
+            remoteWorkspacePath,
+            privateKey: null,
+            knownHosts: null,
+            strictHostKeyChecking: false,
+          },
+        });
+        const orchestrator = environmentRunOrchestrator(db, { environmentRuntime: runtime });
+        const error = await orchestrator.acquireLease({ companyId, environment, issueId: null, agentId,
+          heartbeatRunId: runId, persistedExecutionWorkspace: null, executionWorkspaceSettings: null, adapterType: null })
+          .then(() => { throw new Error("expected the SSH workspace path to be refused"); }, (err: unknown) => err);
+
+        expect(error).toMatchObject({
+          code: "configuration_incomplete",
+          resultJson: { configurationIncomplete: { reason: "ssh_workspace_path_unavailable", companyId, agentId,
+            environmentId: environment.id, environmentDriver: "ssh" } },
+        });
+        expect((error as Error).message).toContain(remoteWorkspacePath);
+        expect((error as Error).message).toMatch(/mkdir: .*Permission denied/);
+        expect((error as Error).message).not.toContain("paperclip:ssh-workspace-path-unavailable");
+        expect(findEnvironmentProviderUnavailableError(error)).toBeNull();
+        expect(await db.select().from(environmentLeases).where(eq(environmentLeases.environmentId, environment.id)))
+          .toHaveLength(0);
+      } finally {
+        process.env.PATH = originalPath;
+        await chmod(locked, 0o755).catch(() => undefined);
+        await rm(fixtureDir, { recursive: true, force: true });
+      }
+    });
 
   it("acquires and releases a fake sandbox run lease through the runtime seam", async () => {
     const { companyId, environment, runId } = await seedEnvironment({

@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Request } from "express";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import {
-  agents,
   companyMemberships,
   recordDatabasePermissions,
   recordDatabases,
@@ -39,6 +38,12 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, forbidden, unprocessable } from "../../errors.js";
 import { authorizationService, type AuthorizationActor } from "../authorization.js";
+import {
+  buildAgentRecordServiceActor,
+  evaluateLowTrustRecordDatabasePermissions,
+  isLowTrustRecordActor,
+  isLowTrustRecordScopeAllowed,
+} from "./trust-policy.js";
 
 export type DbOrTx = Db;
 
@@ -53,27 +58,27 @@ export interface RecordServiceActor {
   membershipRole?: string | null;
   agentRole?: string | null;
   authActor?: AuthorizationActor;
+  trustPreset?: "standard" | "low_trust_review";
+  isPositivelyLowTrust?: boolean;
+  unverifiedRun?: boolean;
+  sourceIssueId?: string | null;
+  trustDeniedDetail?: string | null;
 }
 
 const RECORD_RUN_ID_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function sanitizeAuthorizationActorForRecords(authActor: AuthorizationActor): AuthorizationActor {
+  if (authActor.type === "agent" && authActor.runId && !RECORD_RUN_ID_UUID_RE.test(authActor.runId)) {
+    return { ...authActor, runId: undefined };
+  }
+  return authActor;
+}
 
 export function toAuthorizationActorForRecords(
   actor: RecordServiceActor,
   companyId: string,
 ): AuthorizationActor {
-  if (actor.authActor) {
-    if (
-      actor.authActor.type === "agent" &&
-      actor.authActor.runId &&
-      !RECORD_RUN_ID_UUID_RE.test(actor.authActor.runId)
-    ) {
-      return {
-        ...actor.authActor,
-        runId: undefined,
-      };
-    }
-    return actor.authActor;
-  }
+  if (actor.authActor) return sanitizeAuthorizationActorForRecords(actor.authActor);
   if (actor.actorType === "agent") {
     return {
       type: "agent",
@@ -103,6 +108,12 @@ export function toAuthorizationActorForRecords(
 }
 
 export function assertCanCreateRecordDatabase(actor: RecordServiceActor | undefined): void {
+  if (isLowTrustRecordActor(actor)) {
+    throw forbidden("Permission denied: low-trust agents cannot create record databases", {
+      code: "record_database_permission_denied",
+      action: "create",
+    });
+  }
   if (
     actor?.actorType === "user" &&
     actor.membershipRole === "viewer" &&
@@ -562,6 +573,7 @@ export function mapDocumentSummary(docRow: {
   latestBody: string;
   latestRevisionId: string | null;
   latestRevisionNumber: number;
+  sourceTrust?: import("@paperclipai/shared").SourceTrustMetadata | null;
   updatedAt: Date;
   updatedByUserId: string | null;
   updatedByAgentId: string | null;
@@ -572,6 +584,7 @@ export function mapDocumentSummary(docRow: {
     body: docRow.latestBody,
     latestRevisionId: docRow.latestRevisionId ?? null,
     latestRevisionNumber: docRow.latestRevisionNumber,
+    ...(docRow.sourceTrust !== undefined ? { sourceTrust: docRow.sourceTrust ?? null } : {}),
     updatedAt: docRow.updatedAt.toISOString(),
     updatedByUserId: docRow.updatedByUserId ?? null,
     updatedByAgentId: docRow.updatedByAgentId ?? null,
@@ -584,25 +597,7 @@ export async function resolveRecordServiceActorFromAuthorizationActor(
   companyId: string,
 ): Promise<RecordServiceActor> {
   if (authActor.type === "agent") {
-    const agentId = authActor.agentId ?? null;
-    let agentRole: string | null = null;
-    if (agentId) {
-      const [agent] = await db
-        .select({ role: agents.role })
-        .from(agents)
-        .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)))
-        .limit(1);
-      agentRole = agent?.role ?? null;
-    }
-    return {
-      actorType: "agent",
-      actorId: agentId ?? "unknown-agent",
-      userId: null,
-      agentId,
-      runId: authActor.runId ?? null,
-      agentRole,
-      authActor,
-    };
+    return buildAgentRecordServiceActor(db, authActor, companyId);
   }
 
   const isLocalImplicit = authActor.type === "board" && authActor.source === "local_implicit";
@@ -650,6 +645,7 @@ export async function resolveRecordServiceActor(
   db: DbOrTx,
   req: Request,
   companyId: string,
+  options?: { allowLowTrustRecordBoundary?: boolean },
 ): Promise<RecordServiceActor> {
   if (
     req.actor.type === "agent" &&
@@ -660,13 +656,15 @@ export async function resolveRecordServiceActor(
       code: "record_scope_denied",
     });
   }
-  const resolved = await resolveRecordServiceActorFromAuthorizationActor(db, req.actor, companyId);
-  const scopeDecision = await authorizationService(db as Db).decide({
-    actor: toAuthorizationActorForRecords(resolved, companyId),
-    action: "company_scope:read",
-    resource: { type: "company", companyId },
-  });
-  if (!scopeDecision.allowed) {
+  const [resolved, scopeDecision] = await Promise.all([
+    resolveRecordServiceActorFromAuthorizationActor(db, req.actor, companyId),
+    authorizationService(db as Db).decide({
+      actor: sanitizeAuthorizationActorForRecords(req.actor),
+      action: "company_scope:read",
+      resource: { type: "company", companyId },
+    }),
+  ]);
+  if (!(options?.allowLowTrustRecordBoundary ? isLowTrustRecordScopeAllowed(resolved, scopeDecision) : scopeDecision.allowed)) {
     throw forbidden(
       scopeDecision.explanation || "Record databases are outside this actor's authorization boundary",
       {
@@ -737,6 +735,10 @@ export function evaluateEffectivePermissions(
   if (!actor) return { ...ALL_PERMS };
   if (actor.authActor?.type === "agent" && actor.authActor.keyScope && actor.authActor.keyScope.kind !== "standard") {
     return { ...NO_PERMS };
+  }
+
+  if (isLowTrustRecordActor(actor)) {
+    return evaluateLowTrustRecordDatabasePermissions(actor, permissionRows);
   }
 
   const isPrivilegedBoardOwner =
@@ -839,24 +841,26 @@ export function evaluateEffectivePermissions(
   };
 }
 
-export async function loadDatabasePermissionRows(
+export async function loadDatabasePermissionRows(tx: DbOrTx, companyId: string, databaseId: string): Promise<RecordDatabasePermissionRow[]> {
+  return tx.select().from(recordDatabasePermissions)
+    .where(and(eq(recordDatabasePermissions.companyId, companyId), eq(recordDatabasePermissions.databaseId, databaseId)))
+    .orderBy(asc(recordDatabasePermissions.principalType), asc(recordDatabasePermissions.principalId));
+}
+
+export async function loadDatabasePermissionRowsByDatabaseIds(
   tx: DbOrTx,
   companyId: string,
-  databaseId: string,
-): Promise<RecordDatabasePermissionRow[]> {
-  return tx
-    .select()
-    .from(recordDatabasePermissions)
-    .where(
-      and(
-        eq(recordDatabasePermissions.companyId, companyId),
-        eq(recordDatabasePermissions.databaseId, databaseId),
-      ),
-    )
-    .orderBy(
-      asc(recordDatabasePermissions.principalType),
-      asc(recordDatabasePermissions.principalId),
-    );
+  databaseIds: readonly string[],
+): Promise<Map<string, RecordDatabasePermissionRow[]>> {
+  const rowsByDatabaseId = new Map<string, RecordDatabasePermissionRow[]>();
+  const uniqueIds = [...new Set(databaseIds)];
+  if (uniqueIds.length === 0) return rowsByDatabaseId;
+  for (const id of uniqueIds) rowsByDatabaseId.set(id, []);
+  const rows = await tx.select().from(recordDatabasePermissions)
+    .where(and(eq(recordDatabasePermissions.companyId, companyId), inArray(recordDatabasePermissions.databaseId, uniqueIds)))
+    .orderBy(asc(recordDatabasePermissions.principalType), asc(recordDatabasePermissions.principalId));
+  for (const row of rows) rowsByDatabaseId.get(row.databaseId)?.push(row);
+  return rowsByDatabaseId;
 }
 
 export async function assertDatabasePermission(

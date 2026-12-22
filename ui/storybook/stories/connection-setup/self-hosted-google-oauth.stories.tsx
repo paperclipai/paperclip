@@ -7,6 +7,7 @@ import {
   getAppStoreDefinition,
 } from "@paperclipai/shared";
 import { ConnectionSetupFlow } from "@/features/connections/ConnectionSetupFlow";
+import { clearAgentSetupHandoffs } from "@/lib/agent-setup-handoff-storage";
 import { queryKeys } from "@/lib/queryKeys";
 import { useNavigate } from "@/lib/router";
 
@@ -66,7 +67,18 @@ function SelfHostedGoogleStory({
       enableGoogleWorkspaceSelfManagedConnector: true,
     });
 
-    const progressId = "7d1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b";
+    // Isolate each Storybook story from any handoff cached in sessionStorage or React Query by a previous story.
+    clearAgentSetupHandoffs();
+    queryClient.removeQueries({ queryKey: ["agent-setup-progress-handoff"] });
+    queryClient.removeQueries({ queryKey: ["agent-setup-progress"] });
+
+    const progressIdSuffix = {
+      waiting: "0c1d2e3f4a5a",
+      in_progress: "0c1d2e3f4a5b",
+      done: "0c1d2e3f4a5c",
+      failed: "0c1d2e3f4a5d",
+    }[progressStatus];
+    const progressId = `7d1f2a3b-4c5d-4e6f-8a9b-${progressIdSuffix}`;
     const nowIso = new Date().toISOString();
     const progressRecord = {
       id: progressId,

@@ -1,10 +1,13 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useDesignSandbox } from "@/context/DesignSandboxContext";
-import { DesignSandboxSidebar } from "./DesignSandboxSidebar";
 import { BoardDialogs } from "./BoardDialogs";
 import { CloudTrialGate } from "./CloudTrialGate";
+import { AiProviderConnectHostDialog } from "./ai-connections/AiProviderConnectHostDialog";
 import { ChatSetupSidebarProvider } from "@/context/ChatSetupSidebarContext";
 import { PluginAppShellOverlays } from "./PluginAppShellOverlays";
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -26,11 +29,9 @@ import { CompanySettingsSidebar } from "./CompanySettingsSidebar.production";
 import { CompanySettingsNav } from "./access/CompanySettingsNav";
 import { AppsSidebar } from "./AppsSidebar.production";
 import { appsRouteHasRail } from "../pages/apps/apps-rail";
-import { AppDetailSidebar } from "./AppConnectionSidebar.production";
 import { BreadcrumbBar } from "./BreadcrumbBar.production";
 import { PropertiesPanel } from "./PropertiesPanel";
-import { CommandPalette } from "./CommandPalette";
-import { KeyboardShortcutsCheatsheet } from "./KeyboardShortcutsCheatsheet";
+import { DeferredCommandPalette } from "./DeferredCommandPalette";
 import { ToastViewport } from "./ToastViewport";
 import { MobileBottomNav } from "./MobileBottomNav";
 import { WorktreeBanner } from "./WorktreeBanner";
@@ -50,6 +51,7 @@ import { useMobileNavVisibility } from "../hooks/useMobileNavVisibility";
 import { useMobileVisualViewport } from "../hooks/useMobileVisualViewport";
 import { useMobileDrawerFocusAndEscape } from "../hooks/useMobileDrawerFocusAndEscape";
 import { healthApi } from "../api/health";
+import { healthQueryRefetchInterval, healthQueryStaleTime } from "../lib/root-shell-query-defaults";
 import {
   resolveArchivedCompanyBounce,
   shouldSyncCompanySelectionFromRoute,
@@ -73,6 +75,16 @@ import {
   usePluginSlots,
 } from "../plugins/slots";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+
+const DesignSandboxSidebar = lazy(() =>
+  import("./DesignSandboxSidebar").then((module) => ({ default: module.DesignSandboxSidebar })),
+);
+const KeyboardShortcutsCheatsheet = lazy(() =>
+  import("./KeyboardShortcutsCheatsheet").then((module) => ({ default: module.KeyboardShortcutsCheatsheet })),
+);
+const AppDetailSidebar = lazy(() =>
+  import("./AppConnectionSidebar.production").then((module) => ({ default: module.AppDetailSidebar })),
+);
 
 function getCompanyRouteSegment(
   pathname: string,
@@ -211,10 +223,12 @@ export function Layout() {
   const secondarySidebar = isCompanySettingsRoute ? (
     <CompanySettingsSidebar />
   ) : appDetailApplicationId ? (
-    <AppDetailSidebar
-      kind="application"
-      applicationId={appDetailApplicationId}
-    />
+    <Suspense fallback={null}>
+      <AppDetailSidebar
+        kind="application"
+        applicationId={appDetailApplicationId}
+      />
+    </Suspense>
   ) : appsRouteHasRail(companyPathSegments, true) ? (
     <AppsSidebar />
   ) : routeSidebarSlot ? (
@@ -229,11 +243,8 @@ export function Layout() {
   const { data: health } = useQuery({
     queryKey: queryKeys.health,
     queryFn: () => healthApi.get(),
-    refetchInterval: (query) => {
-      const data = query.state.data as
-        { devServer?: { enabled?: boolean } } | undefined;
-      return data?.devServer?.enabled ? 2000 : false;
-    },
+    staleTime: healthQueryStaleTime,
+    refetchInterval: healthQueryRefetchInterval,
     refetchIntervalInBackground: false,
   });
 
@@ -496,7 +507,7 @@ export function Layout() {
             <button
               type="button"
               data-slot="mobile-drawer-backdrop"
-              className="fixed inset-0 z-40 bg-black/50"
+              className={uiStyle("fixed inset-0 z-40 bg-black/50", "fixed inset-0 z-40 bg-scrim")}
               onClick={() => setSidebarOpen(false)}
               aria-label="Close sidebar"
             />
@@ -525,7 +536,7 @@ export function Layout() {
               resizable
               storageKey={designSandbox ? DEVICE_STORAGE_KEYS.designSandboxSidebarWidth : undefined}
             >
-              {designSandbox ? <DesignSandboxSidebar /> : <>
+              {designSandbox ? <Suspense fallback={null}><DesignSandboxSidebar /></Suspense> : <>
                 <div className="flex flex-1 min-h-0">
                   <Sidebar />
                 </div>
@@ -586,7 +597,7 @@ export function Layout() {
                     : undefined
                 }
                 className={cn(
-                  "flex-1 p-4 outline-none md:p-6",
+                  "flex-1 p-(--main-content-gutter) outline-none",
                   // Reserve the scrollbar gutter on desktop so pages whose height
                   // changes (e.g. switching skill-detail tabs) don't widen/shift
                   // when the vertical scrollbar appears or disappears (PAP-10907).
@@ -615,13 +626,19 @@ export function Layout() {
           </div>
         </div>
         {isMobile && <MobileBottomNav visible={mobileNavVisible} />}
-        <CommandPalette />
+        <DeferredCommandPalette />
         <BoardDialogs />
         <CloudTrialGate />
-        <KeyboardShortcutsCheatsheet
-          open={shortcutsOpen}
-          onOpenChange={setShortcutsOpen}
-        />
+        <AiProviderConnectHostDialog />
+        {shortcutsOpen ? (
+          <Suspense fallback={null}>
+            <KeyboardShortcutsCheatsheet
+              open={shortcutsOpen}
+              onOpenChange={setShortcutsOpen}
+              coordinatorDecisions={false}
+            />
+          </Suspense>
+        ) : null}
         <ToastViewport />
         <PluginAppShellOverlays localTrusted={health?.deploymentMode === "local_trusted"} />
       </div>

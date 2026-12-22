@@ -1,8 +1,16 @@
+import { createHash } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { Router, type Request, type Response } from "express";
 import { and, eq } from "drizzle-orm";
 import multer from "multer";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import {
+  batchHydrateCompanyRecordsSchema,
   createCompanyRecordSchema,
   createRecordColumnSchema,
   createRecordDatabaseSchema,
@@ -26,10 +34,15 @@ import {
   formatAttachmentSize,
   isAllowedContentType,
   MAX_ATTACHMENT_BYTES,
+  MAX_RECORD_ATTACHMENT_BYTES,
   normalizeUploadAttachmentContentType,
   SVG_CONTENT_TYPE,
 } from "../attachment-types.js";
-import { badRequest, notFound, unprocessable } from "../errors.js";
+import { badRequest, HttpError, notFound, unprocessable } from "../errors.js";
+import {
+  recordUploadSpoolLimiter,
+  type RecordUploadSpoolLease,
+} from "../services/record-upload-spool-limiter.js";
 import type { StorageService } from "../storage/types.js";
 import {
   assetService,
@@ -40,7 +53,10 @@ import {
   recordsService,
   resolveRecordServiceActor,
 } from "../services/index.js";
+import { RecordRequirementBlockedError } from "../services/coordination/index.js";
 import { sanitizeSvgBuffer } from "./assets.js";
+import { registerRecordHistoryRoutes } from "./records-history.js";
+import { registerRecordTrustRoutes } from "./records-trust.js";
 import {
   assertAuthenticated,
   assertCompanyAccess,
@@ -68,6 +84,15 @@ function respondDomainError(res: Response, err: unknown): boolean {
     });
     return true;
   }
+  if (err instanceof RecordRequirementBlockedError) {
+    res.status(409).json({
+      error: err.message,
+      code: "record_requirement_blocked",
+      blockers: err.blockers,
+      details: { code: "record_requirement_blocked", blockers: err.blockers },
+    });
+    return true;
+  }
   if (err instanceof RecordPropertiesValidationError) {
     res.status(400).json({
       error: "invalid_record_properties",
@@ -81,17 +106,78 @@ function respondDomainError(res: Response, err: unknown): boolean {
   return false;
 }
 
+type SpooledUploadedFile = Express.Multer.File & { sha256?: string };
+
+function createSpoolStorage(
+  uploadDir: string,
+  spoolLease: RecordUploadSpoolLease,
+): multer.StorageEngine {
+  return {
+    _handleFile(_req, file, callback) {
+      const destPath = path.join(uploadDir, "upload.bin");
+      const hash = createHash("sha256");
+      let byteSize = 0;
+
+      const meter = new Transform({
+        transform(chunk, _encoding, next) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          byteSize += buf.length;
+          try {
+            spoolLease.recordBytes(buf.length);
+          } catch (error) {
+            next(error instanceof Error ? error : new Error(String(error)));
+            return;
+          }
+          hash.update(buf);
+          next(null, buf);
+        },
+      });
+
+      pipeline(file.stream, meter, createWriteStream(destPath, { flags: "wx", mode: 0o600 }))
+        .then(() => {
+          callback(null, {
+            destination: uploadDir,
+            filename: "upload.bin",
+            path: destPath,
+            size: byteSize,
+            sha256: hash.digest("hex"),
+          } as Partial<SpooledUploadedFile>);
+        })
+        .catch((error) => {
+          rm(destPath, { force: true })
+            .catch(() => undefined)
+            .finally(() => callback(error instanceof Error ? error : new Error(String(error))));
+        });
+    },
+    _removeFile(_req, file, callback) {
+      const target = file.path;
+      if (!target) {
+        callback(null);
+        return;
+      }
+      rm(target, { force: true })
+        .then(() => callback(null))
+        .catch((error) => callback(error instanceof Error ? error : new Error(String(error))));
+    },
+  };
+}
+
 export function recordRoutes(db: Db, storage?: StorageService) {
   const router = Router();
   const service = recordsService(db);
   const assets = assetService(db);
   const authz = authorizationService(db);
-  const attachmentUpload = multer({
-    storage: multer.memoryStorage(),
-    limits: { fileSize: MAX_ATTACHMENT_BYTES, files: 1 },
-  });
 
-  async function runSingleFileUpload(req: Request, res: Response) {
+  async function runSingleFileUpload(
+    req: Request,
+    res: Response,
+    uploadDir: string,
+    spoolLease: RecordUploadSpoolLease,
+  ) {
+    const attachmentUpload = multer({
+      storage: createSpoolStorage(uploadDir, spoolLease),
+      limits: { fileSize: MAX_RECORD_ATTACHMENT_BYTES, files: 1 },
+    });
     await new Promise<void>((resolve, reject) => {
       attachmentUpload.single("file")(req, res, (err: unknown) => {
         if (err) reject(err);
@@ -112,9 +198,13 @@ export function recordRoutes(db: Db, storage?: StorageService) {
   ) {
     const actor = getActorInfo(req);
     let verifiedRunId: string | null = null;
+    let sourceIssueId: string | null = null;
     if (actor.runId && RUN_UUID_RE.test(actor.runId)) {
       const [existingRun] = await db
-        .select({ id: heartbeatRuns.id })
+        .select({
+          id: heartbeatRuns.id,
+          contextSnapshot: heartbeatRuns.contextSnapshot,
+        })
         .from(heartbeatRuns)
         .where(
           and(
@@ -125,7 +215,20 @@ export function recordRoutes(db: Db, storage?: StorageService) {
         )
         .limit(1);
       verifiedRunId = existingRun?.id ?? null;
+      const snapshotIssueId =
+        existingRun?.contextSnapshot &&
+        typeof existingRun.contextSnapshot === "object" &&
+        typeof (existingRun.contextSnapshot as Record<string, unknown>).issueId === "string"
+          ? ((existingRun.contextSnapshot as Record<string, unknown>).issueId as string)
+          : null;
+      if (snapshotIssueId && RUN_UUID_RE.test(snapshotIssueId)) {
+        sourceIssueId = snapshotIssueId;
+      }
     }
+    const enrichedDetails =
+      sourceIssueId !== null
+        ? { ...(details ?? {}), sourceIssueId }
+        : details;
     await logActivity(db, {
       companyId,
       actorType: actor.actorType,
@@ -135,19 +238,22 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       entityId,
       agentId: actor.agentId,
       runId: verifiedRunId,
-      details,
+      issueId: sourceIssueId,
+      details: enrichedDetails,
     });
   }
 
   // -------------------------------------------------------------------------
   // Databases & Lazy Folders
   // -------------------------------------------------------------------------
+  const resolveRecordActor = (req: Request, companyId: string) =>
+    resolveRecordServiceActor(db, req, companyId, { allowLowTrustRecordBoundary: true });
 
   router.get("/companies/:companyId/record-databases", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const query = listRecordDatabasesQuerySchema.parse(req.query);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     res.json(await service.listDatabases(companyId, query, actor));
   });
 
@@ -155,7 +261,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const body = createRecordDatabaseSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     const created = await service.createDatabase(companyId, body, actor);
     await logMutation(req, companyId, "record_database.created", "record_database", created.id, {
       path: created.path,
@@ -170,7 +276,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const body = renameRecordDatabaseFolderSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     const result = await service.renameFolder(companyId, body, actor);
     await logMutation(
       req,
@@ -192,7 +298,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
     const query = getRecordDatabaseQuerySchema.parse(req.query);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     res.json(await service.getDatabase(companyId, dbRef, query, actor));
   });
 
@@ -201,7 +307,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
     const body = updateRecordDatabaseSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     const updated = await service.updateDatabase(companyId, dbRef, body, actor);
     await logMutation(req, companyId, "record_database.updated", "record_database", updated.id, {
       path: updated.path,
@@ -220,7 +326,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
     const body = createRecordColumnSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     const result = await service.addColumn(companyId, dbRef, body, actor);
     await logMutation(req, companyId, "record_column.created", "record_column", result.column.id, {
       databaseId: result.database.id,
@@ -240,7 +346,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       const colRef = req.params.colRef as string;
       assertCompanyAccess(req, companyId);
       const body = updateRecordColumnSchema.parse(req.body);
-      const actor = await resolveRecordServiceActor(db, req, companyId);
+      const actor = await resolveRecordActor(req, companyId);
       const result = await service.updateColumn(companyId, dbRef, colRef, body, actor);
       await logMutation(
         req,
@@ -268,7 +374,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const companyId = req.params.companyId as string;
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     res.json(await service.listViews(companyId, dbRef, actor));
   });
 
@@ -277,7 +383,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
     const body = createRecordViewSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     const created = await service.createView(companyId, dbRef, body, actor);
     await logMutation(req, companyId, "record_view.created", "record_view", created.id, {
       databaseId: created.databaseId,
@@ -293,7 +399,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const viewId = req.params.viewId as string;
     assertCompanyAccess(req, companyId);
     const body = updateRecordViewSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     const updated = await service.updateView(companyId, dbRef, viewId, body, actor);
     await logMutation(req, companyId, "record_view.updated", "record_view", updated.id, {
       databaseId: updated.databaseId,
@@ -309,7 +415,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       const dbRef = req.params.dbRef as string;
       const viewId = req.params.viewId as string;
       assertCompanyAccess(req, companyId);
-      const actor = await resolveRecordServiceActor(db, req, companyId);
+      const actor = await resolveRecordActor(req, companyId);
       const deleted = await service.deleteView(companyId, dbRef, viewId, actor);
       await logMutation(req, companyId, "record_view.deleted", "record_view", deleted.id, {
         dbRef,
@@ -326,7 +432,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const companyId = req.params.companyId as string;
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     res.json(await service.getPermissions(companyId, dbRef, actor));
   });
 
@@ -335,7 +441,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
     const body = putRecordDatabasePermissionsSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     const updated = await service.putPermissions(companyId, dbRef, body, actor);
     await logMutation(
       req,
@@ -360,7 +466,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
     const query = listCompanyRecordsQuerySchema.parse(req.query);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     res.json(await service.listRecords(companyId, dbRef, query, actor));
   });
 
@@ -369,7 +475,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
     const body = queryCompanyRecordsSchema.parse(req.body ?? {});
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     res.json(await service.queryRecords(companyId, dbRef, body, actor));
   });
 
@@ -378,7 +484,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
     const body = createCompanyRecordSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     try {
       const created = await service.createRecord(companyId, dbRef, body, actor);
       await logMutation(req, companyId, "record.created", "record", created.id, {
@@ -399,7 +505,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
     const body = upsertCompanyRecordSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     try {
       const result = await service.upsertRecord(companyId, dbRef, body, actor);
       await logMutation(
@@ -432,7 +538,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       assertCompanyAccess(req, companyId);
       const includeArchived =
         req.query.includeArchived === "true" || req.query.includeArchived === "1";
-      const actor = await resolveRecordServiceActor(db, req, companyId);
+      const actor = await resolveRecordActor(req, companyId);
       res.json(
         await service.getRecordByDatabaseRef(companyId, dbRef, recordRef, actor, {
           includeArchived,
@@ -445,13 +551,22 @@ export function recordRoutes(db: Db, storage?: StorageService) {
   // Direct Record Detail, Update, Document Body, Relations & Task Links
   // -------------------------------------------------------------------------
 
+  // Register BEFORE /:recordId so "batch-hydrate" never matches /:recordId
+  router.post("/companies/:companyId/records/batch-hydrate", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const body = batchHydrateCompanyRecordsSchema.parse(req.body);
+    const actor = await resolveRecordActor(req, companyId);
+    res.json(await service.batchHydrateRecords(companyId, body, actor));
+  });
+
   router.get("/companies/:companyId/records/:recordId", async (req, res) => {
     const companyId = req.params.companyId as string;
     const recordId = req.params.recordId as string;
     assertCompanyAccess(req, companyId);
     const includeArchived =
       req.query.includeArchived === "true" || req.query.includeArchived === "1";
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     res.json(await service.getRecordById(companyId, recordId, actor, { includeArchived }));
   });
 
@@ -460,12 +575,18 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const recordId = req.params.recordId as string;
     assertCompanyAccess(req, companyId);
     const body = updateCompanyRecordSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     try {
       const updated = await service.updateRecord(companyId, recordId, body, actor);
+      const propertyKeys =
+        body.properties && typeof body.properties === "object"
+          ? Object.keys(body.properties)
+          : undefined;
       await logMutation(req, companyId, "record.updated", "record", updated.id, {
         databaseId: updated.databaseId,
+        databasePath: updated.databasePath,
         fields: Object.keys(body),
+        ...(propertyKeys && propertyKeys.length > 0 ? { propertyKeys } : {}),
         generation: updated.generation,
         archived: Boolean(updated.archivedAt),
       });
@@ -476,16 +597,19 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     }
   });
 
+  registerRecordTrustRoutes({ router, db, service, logMutation, respondDomainError });
+
   router.put("/companies/:companyId/records/:recordId/document", async (req, res) => {
     const companyId = req.params.companyId as string;
     const recordId = req.params.recordId as string;
     assertCompanyAccess(req, companyId);
     const body = putRecordDocumentBodySchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     try {
       const result = await service.putRecordDocumentBody(companyId, recordId, body, actor);
       await logMutation(req, companyId, "record.document_updated", "record", result.record.id, {
         databaseId: result.record.databaseId,
+        databasePath: result.record.databasePath,
         documentId: result.document.documentId,
         revisionNumber: result.document.latestRevisionNumber,
         generation: result.record.generation,
@@ -497,16 +621,25 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     }
   });
 
+  registerRecordHistoryRoutes({
+    router,
+    db,
+    service,
+    logMutation,
+    respondDomainError,
+  });
+
   router.post("/companies/:companyId/records/:recordId/relations", async (req, res) => {
     const companyId = req.params.companyId as string;
     const recordId = req.params.recordId as string;
     assertCompanyAccess(req, companyId);
     const body = modifyRecordRelationsSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     try {
       const updated = await service.addRecordRelations(companyId, recordId, body, actor);
       await logMutation(req, companyId, "record.relations_linked", "record", updated.id, {
         databaseId: updated.databaseId,
+        databasePath: updated.databasePath,
         column: body.column,
         targetCount: body.targetRecords.length,
         generation: updated.generation,
@@ -523,11 +656,12 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const recordId = req.params.recordId as string;
     assertCompanyAccess(req, companyId);
     const body = modifyRecordRelationsSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     try {
       const updated = await service.removeRecordRelations(companyId, recordId, body, actor);
       await logMutation(req, companyId, "record.relations_unlinked", "record", updated.id, {
         databaseId: updated.databaseId,
+        databasePath: updated.databasePath,
         column: body.column,
         targetCount: body.targetRecords.length,
         generation: updated.generation,
@@ -544,7 +678,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const recordId = req.params.recordId as string;
     assertCompanyAccess(req, companyId);
     const body = linkRecordIssueSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     const updated = await service.linkRecordIssue(companyId, recordId, body, actor);
     await logMutation(req, companyId, "record.issue_linked", "record", updated.id, {
       databaseId: updated.databaseId,
@@ -559,7 +693,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const recordId = req.params.recordId as string;
     const issueId = req.params.issueId as string;
     assertCompanyAccess(req, companyId);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     const updated = await service.unlinkRecordIssue(companyId, recordId, issueId, actor);
     await logMutation(req, companyId, "record.issue_unlinked", "record", updated.id, {
       databaseId: updated.databaseId,
@@ -572,126 +706,203 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const companyId = req.params.companyId as string;
     const recordId = req.params.recordId as string;
     assertCompanyAccess(req, companyId);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     if (!storage) {
-      throw unprocessable("File storage is not configured on this server");
+      throw unprocessable("File storage is not configured on this server", {
+        code: "storage_not_configured",
+      });
     }
 
+    // Authorize record existence and database write permission BEFORE spooling
+    // any multipart bytes to disk.
     try {
-      await runSingleFileUpload(req, res);
+      await service.assertCanUploadToRecord({
+        companyId,
+        recordId,
+        contentType: "application/octet-stream",
+        columnRef: null,
+        actor,
+      });
     } catch (err) {
-      if (err instanceof multer.MulterError) {
-        if (err.code === "LIMIT_FILE_SIZE") {
-          res.status(422).json({
-            error: `File is larger than the ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} limit`,
-          });
-          return;
-        }
-        res.status(400).json({ error: err.message });
+      if (respondDomainError(res, err)) return;
+      throw err;
+    }
+
+    let spoolLease: RecordUploadSpoolLease;
+    try {
+      spoolLease = recordUploadSpoolLimiter.acquire(
+        companyId,
+        req.header("x-paperclip-spool-lease"),
+      );
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 429) {
+        res.setHeader("Retry-After", "5");
+        res.status(429).json({
+          error: err.message,
+          code: "record_upload_spool_busy",
+        });
         return;
       }
       throw err;
     }
 
-    const file = (
-      req as Request & {
-        file?: { mimetype: string; buffer: Buffer; originalname: string };
-      }
-    ).file;
-    if (!file) {
-      throw badRequest("Missing file field 'file'");
-    }
-
-    const contentType = normalizeUploadAttachmentContentType({
-      contentType: file.mimetype,
-      originalFilename: file.originalname,
-      isAllowedContentType,
-    });
-    if (contentType !== SVG_CONTENT_TYPE && !isAllowedContentType(contentType)) {
-      throw unprocessable(`Unsupported file type: ${contentType || "unknown"}`);
-    }
-
-    let fileBody = file.buffer;
-    if (contentType === SVG_CONTENT_TYPE) {
-      const sanitized = sanitizeSvgBuffer(file.buffer);
-      if (!sanitized || sanitized.length <= 0) {
-        throw unprocessable("SVG could not be sanitized");
-      }
-      fileBody = sanitized;
-    }
-    if (fileBody.length <= 0) {
-      throw unprocessable("Uploaded file is empty");
-    }
-
-    const rawBody = (req.body ?? {}) as Record<string, unknown>;
-    const columnRef =
-      typeof rawBody.column === "string" && rawBody.column.trim().length > 0
-        ? rawBody.column.trim()
-        : null;
-    let expectedGeneration: number | undefined;
-    if (rawBody.expectedGeneration !== undefined && rawBody.expectedGeneration !== "") {
-      const parsed = Number(rawBody.expectedGeneration);
-      if (!Number.isInteger(parsed) || parsed < 1) {
-        throw badRequest("expectedGeneration must be a positive integer");
-      }
-      expectedGeneration = parsed;
-    }
-
+    let tempDir: string | null = null;
     try {
-      await service.assertCanUploadToRecord({
-        companyId,
-        recordId,
-        contentType,
-        columnRef,
-        expectedGeneration,
-        actor,
-      });
+      tempDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-record-upload-"));
+      try {
+        await runSingleFileUpload(req, res, tempDir, spoolLease);
+      } catch (err) {
+        if (err instanceof HttpError && err.status === 429) {
+          res.setHeader("Retry-After", "5");
+          res.status(429).json({
+            error: err.message,
+            code: "record_upload_spool_busy",
+          });
+          return;
+        }
+        if (err instanceof multer.MulterError) {
+          if (err.code === "LIMIT_FILE_SIZE") {
+            res.status(422).json({
+              error: `File is larger than the ${formatAttachmentSize(MAX_RECORD_ATTACHMENT_BYTES)} limit`,
+              code: "record_attachment_too_large",
+            });
+            return;
+          }
+          res.status(400).json({ error: err.message, code: "invalid_multipart_upload" });
+          return;
+        }
+        throw err;
+      }
 
-      const actorInfo = getActorInfo(req);
-      const stored = await storage.putFile({
-        companyId,
-        namespace: `assets/records/${recordId}`,
-        originalFilename: file.originalname || null,
-        contentType,
-        body: fileBody,
-      });
+      const file = (
+        req as Request & {
+          file?: { mimetype: string; path: string; size: number; originalname: string; sha256?: string };
+        }
+      ).file;
+      if (!file) {
+        throw badRequest("Missing file field 'file'", { code: "missing_attachment_file" });
+      }
 
-      const assetRow = await assets.create(companyId, {
-        provider: stored.provider,
-        objectKey: stored.objectKey,
-        contentType: stored.contentType,
-        byteSize: stored.byteSize,
-        sha256: stored.sha256,
-        originalFilename: stored.originalFilename,
-        createdByAgentId: actorInfo.agentId,
-        createdByUserId:
-          actorInfo.actorType === "user"
-            ? actorInfo.actorId
-            : (req.actor.onBehalfOfUserId ?? null),
+      const contentType = normalizeUploadAttachmentContentType({
+        contentType: file.mimetype,
+        originalFilename: file.originalname,
+        isAllowedContentType,
       });
+      if (contentType !== SVG_CONTENT_TYPE && !isAllowedContentType(contentType)) {
+        throw unprocessable(`Unsupported file type: ${contentType || "unknown"}`, {
+          code: "unsupported_attachment_type",
+        });
+      }
 
-      const result = await service.attachAssetToRecord({
-        companyId,
-        recordId,
-        assetRow,
-        columnRef,
-        expectedGeneration,
-        actor,
-      });
+      if (file.size <= 0) {
+        throw unprocessable("Uploaded file is empty", { code: "empty_attachment_file" });
+      }
 
-      await logMutation(req, companyId, "record.attachment_uploaded", "record", result.record.id, {
-        databaseId: result.record.databaseId,
-        assetId: assetRow.id,
-        columnId: result.attachment.columnId,
-        filename: result.attachment.filename,
-        contentType: result.attachment.contentType,
-        byteSize: result.attachment.byteSize,
-      });
+      let sanitizedSvgBody: Buffer | null = null;
+      if (contentType === SVG_CONTENT_TYPE) {
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          throw unprocessable(
+            `SVG file is larger than the ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} sanitization limit`,
+            { code: "record_attachment_too_large" },
+          );
+        }
+        const rawSvg = await readFile(file.path);
+        const sanitized = sanitizeSvgBuffer(rawSvg);
+        if (!sanitized || sanitized.length <= 0) {
+          throw unprocessable("SVG could not be sanitized", { code: "invalid_svg_attachment" });
+        }
+        sanitizedSvgBody = sanitized;
+      }
 
-      res.status(201).json(result);
-    } catch (err) {
-      if (respondDomainError(res, err)) return;
-      throw err;
+      const rawBody = (req.body ?? {}) as Record<string, unknown>;
+      const columnRef =
+        typeof rawBody.column === "string" && rawBody.column.trim().length > 0
+          ? rawBody.column.trim()
+          : null;
+      let expectedGeneration: number | undefined;
+      if (rawBody.expectedGeneration !== undefined && rawBody.expectedGeneration !== "") {
+        const parsed = Number(rawBody.expectedGeneration);
+        if (!Number.isInteger(parsed) || parsed < 1) {
+          throw badRequest("expectedGeneration must be a positive integer", {
+            code: "invalid_expected_generation",
+          });
+        }
+        expectedGeneration = parsed;
+      }
+
+      try {
+        await service.assertCanUploadToRecord({
+          companyId,
+          recordId,
+          contentType,
+          columnRef,
+          expectedGeneration,
+          actor,
+        });
+
+        const actorInfo = getActorInfo(req);
+        const stored = sanitizedSvgBody
+          ? await storage.putFile({
+              companyId,
+              namespace: `assets/records/${recordId}`,
+              originalFilename: file.originalname || null,
+              contentType,
+              body: sanitizedSvgBody,
+            })
+          : await storage.putFile({
+              companyId,
+              namespace: `assets/records/${recordId}`,
+              originalFilename: file.originalname || null,
+              contentType,
+              body: createReadStream(file.path),
+              byteSize: file.size,
+              sha256: file.sha256!,
+              sourceFile: file.path,
+            });
+
+        const assetRow = await assets.create(companyId, {
+          provider: stored.provider,
+          objectKey: stored.objectKey,
+          contentType: stored.contentType,
+          byteSize: stored.byteSize,
+          sha256: stored.sha256,
+          originalFilename: stored.originalFilename,
+          createdByAgentId: actorInfo.agentId,
+          createdByUserId:
+            actorInfo.actorType === "user"
+              ? actorInfo.actorId
+              : (req.actor.onBehalfOfUserId ?? null),
+        });
+
+        const result = await service.attachAssetToRecord({
+          companyId,
+          recordId,
+          assetRow,
+          columnRef,
+          expectedGeneration,
+          actor,
+        });
+
+        await logMutation(req, companyId, "record.attachment_uploaded", "record", result.record.id, {
+          databaseId: result.record.databaseId,
+          databasePath: result.record.databasePath,
+          assetId: assetRow.id,
+          columnId: result.attachment.columnId,
+          filename: result.attachment.filename,
+          contentType: result.attachment.contentType,
+          byteSize: result.attachment.byteSize,
+        });
+
+        res.status(201).json(result);
+      } catch (err) {
+        if (respondDomainError(res, err)) return;
+        throw err;
+      }
+    } finally {
+      if (tempDir) {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+      spoolLease.release();
     }
   });
 
@@ -722,7 +933,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
         expectedGeneration = parsed;
       }
 
-      const actor = await resolveRecordServiceActor(db, req, companyId);
+      const actor = await resolveRecordActor(req, companyId);
       try {
         const updated = await service.removeAttachmentFromRecord({
           companyId,
@@ -769,7 +980,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     if (!decision.allowed) {
       throw notFound("Issue not found");
     }
-    const actor = await resolveRecordServiceActor(db, req, issue.companyId);
+    const actor = await resolveRecordActor(req, issue.companyId);
     res.json(await service.listRecordsForIssue(issue.companyId, issue.id, actor));
   });
 

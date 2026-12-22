@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { activityLog, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
@@ -15,41 +15,70 @@ export const EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION = "chat_message_received";
 export async function undeliveredLegacyUserCommentIds(
   db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[],
 ): Promise<string[]> {
+  return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, signedInAuthorSql());
+}
+
+export async function undeliveredPersonCommentIds(
+  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[],
+): Promise<string[]> {
+  return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, sql`(${signedInAuthorSql()}
+    or (${issueComments.authorType} = 'system' and exists (select 1 from chat_actions inbound
+      where inbound.company_id = ${companyId} and inbound.kind = 'inbound_wakeup'
+        and inbound.payload->>'issueId' = ${issueId} and inbound.payload->>'commentId' = ${issueComments.id}::text)))`);
+}
+
+function signedInAuthorSql() {
+  return sql`(${issueComments.authorType} = 'user' and nullif(trim(${issueComments.authorUserId}), '') is not null)`;
+}
+
+async function undeliveredCommentIds(
+  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[], author: SQL,
+): Promise<string[]> {
   if (!commentIds.length) return [];
   const comments = await db.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
-    inArray(issueComments.id, commentIds), eq(issueComments.authorType, "user"),
+    inArray(issueComments.id, commentIds), author,
     isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
     sql`nullif(trim(${issueComments.body}), '') is not null`,
-    sql`nullif(trim(${issueComments.authorUserId}), '') is not null`,
   ));
   const valid = new Set(comments.map(comment => comment.id));
-  const previous = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
-    sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
-    // A queued turn cancelled before dispatch has not consumed input, whatever
-    // cancelled it (pause, stale assignment, or rejected admission). Reserved
-    // native identity/process metadata is not proof that its prompt was sent.
-    // Admission separately verifies process termination before a new turn.
-    sql`not (${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null)`,
-    // A claimed turn parked for a busy workspace stopped before provider
-    // dispatch; the host records that it sent no prompt.
-    sql`not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.errorCode} = 'workspace_busy'
-      and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'workspace_wait'
-      and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb, false)`,
-    sql`not coalesce(${agentDirectoryPreparationWaitPredicate()}, false)`,
-    or(...commentIds.map(id => or(
-      sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${id}`,
-      sql`${heartbeatRuns.contextSnapshot}->'wakeCommentIds' @> ${JSON.stringify([id])}::jsonb`,
-    ))),
-  ));
-  for (const { context } of previous) {
-    if (typeof context?.wakeCommentId === "string") valid.delete(context.wakeCommentId);
-    if (Array.isArray(context?.wakeCommentIds)) {
-      for (const id of context.wakeCommentIds) if (typeof id === "string") valid.delete(id);
+  if (valid.size === 0) return [];
+  const validIdsCsv = [...valid].join(",");
+  const previous = await db.execute<{ wakeCommentId: string | null; wakeCommentIds: unknown }>(sql`
+    with candidate_runs as materialized (
+      select
+        company_id, agent_id, runtime_mode, status, started_at, error_code, result_json, context_snapshot
+      from ${heartbeatRuns}
+      where company_id = ${companyId}::uuid
+        and (context_snapshot->>'wakeCommentId') = any(string_to_array(${validIdsCsv}, ','))
+      union all
+      select
+        company_id, agent_id, runtime_mode, status, started_at, error_code, result_json, context_snapshot
+      from ${heartbeatRuns}
+      where company_id = ${companyId}::uuid
+        and jsonb_typeof(context_snapshot->'wakeCommentIds') = 'array'
+        and (context_snapshot->'wakeCommentIds') ?| string_to_array(${validIdsCsv}, ',')
+    )
+    select
+      ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' as "wakeCommentId",
+      ${heartbeatRuns.contextSnapshot}->'wakeCommentIds' as "wakeCommentIds"
+    from candidate_runs as heartbeat_runs
+    where ${heartbeatRuns.companyId} = ${companyId}::uuid
+      and ${heartbeatRuns.agentId} = ${agentId}::uuid
+      and ${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}
+      and not (${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null)
+      and not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.errorCode} = 'workspace_busy'
+        and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'workspace_wait'
+        and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb, false)
+      and not coalesce(${agentDirectoryPreparationWaitPredicate()}, false)
+  `);
+  for (const row of previous) {
+    if (typeof row.wakeCommentId === "string") valid.delete(row.wakeCommentId);
+    if (Array.isArray(row.wakeCommentIds)) {
+      for (const id of row.wakeCommentIds) if (typeof id === "string") valid.delete(id);
     }
   }
-  // An accepted first turn that took a queued message consumed it too.
+  if (valid.size === 0) return [];
   const firstTurn = await firstTurnDeliveredCommentIds(db, { companyId, issueId, agentId, commentIds: [...valid] });
   const historyRead = await historyReadDeliveredCommentIds(db, { companyId, issueId, agentId,
     commentIds: [...valid].filter(id => !firstTurn.has(id)) });
@@ -130,7 +159,8 @@ function swarmRunDeliversOnlyItsRequest(run: SQL) {
 export function recordedSwarmRequestSql(companyId: string, comment: SQL) {
   return sql`(${comment}.author_user_id is not null and ${comment}.author_agent_id is null
     and exists (select 1 from ${activityLog} swarm_record
-      where swarm_record.company_id = ${companyId} and swarm_record.action = ${ANTIGRAVITY_SWARM_REQUESTED_ACTION}
+      where swarm_record.company_id = ${companyId} and swarm_record.entity_type = 'issue'
+        and swarm_record.action = ${ANTIGRAVITY_SWARM_REQUESTED_ACTION}
         and swarm_record.entity_id = ${comment}.issue_id::text and swarm_record.actor_type = 'user'
         and swarm_record.actor_id = ${comment}.author_user_id
         and swarm_record.details->>'commentId' = ${comment}.id::text))`;

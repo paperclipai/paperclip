@@ -51,6 +51,7 @@ export const verifiedProviderEntrypoints = Object.freeze([
     source: resolve(packageRoot, "src/cli/acpx-runtime-sidecar.ts"),
     output: resolve(packageRoot, "dist/cli/acpx-runtime-sidecar.js"),
     verifiedOutput: resolve(packageRoot, "dist/cli/acpx-runtime-sidecar.cjs"),
+    preserveUnminifiedLayout: true,
   }),
   Object.freeze({
     name: "opencode-app-server-proxy",
@@ -149,47 +150,53 @@ export async function bundleVerifiedProviderEntrypoints({ write = true } = {}) {
     await copyFileAtomic(resolve(packageRoot, "antigravity-cli-distributions.json"), resolve(packageRoot, "dist/antigravity-cli-distributions.json"));
     await copyFileAtomic(resolve(packageRoot, "scripts/patch-antigravity-runtime.admission.py"), resolve(packageRoot, "dist/cli/patch-antigravity-runtime.admission.py"));
   }
-  const results = [];
-  for (const entrypoint of verifiedProviderEntrypoints) {
-    const buildBundle = (outfile, format) => buildOutput({
-        entryPoints: [entrypoint.source],
-        outfile,
-        bundle: true,
-        platform: "node",
-        format,
-        target: "node24",
-        absWorkingDir: entrypoint.name === "kimi-metadata-probe" ? packageRoot : undefined,
-        packages: "bundle",
-        splitting: false,
-        sourcemap: false,
-        legalComments: "none",
-        metafile: true,
-        treeShaking: true,
-        logLevel: "silent",
-        banner:
-          format === "cjs"
-            ? {
-                js: 'const __paperclipVerifiedEntrypointUrl = require("node:url").pathToFileURL(__filename).href;',
-              }
-            : undefined,
-        define:
-          format === "cjs"
-            ? {
-                "import.meta.dirname": "__dirname",
-                "import.meta.url": "__paperclipVerifiedEntrypointUrl",
-              }
-            : undefined,
-      }, write, async (staged) => {
-        if (process.platform !== "win32") await chmod(staged, 0o755);
-      });
-    const result = await buildBundle(entrypoint.output, "esm");
-    assertSelfContainedBundle(entrypoint, result);
-    const verifiedResult = await buildBundle(entrypoint.verifiedOutput, "cjs");
-    assertSelfContainedBundle(entrypoint, verifiedResult);
-    results.push({ entrypoint, result, verifiedResult });
-  }
-  await bundlePiProvisioner({ write });
-  await bundleKimiProvisioner({ write });
+  const results = await Promise.all(
+    verifiedProviderEntrypoints.map(async (entrypoint) => {
+      const buildBundle = async (outfile, format) => {
+        const result = await buildOutput({
+          entryPoints: [entrypoint.source],
+          outfile,
+          bundle: true,
+          platform: "node",
+          format,
+          target: "node24",
+          absWorkingDir: entrypoint.name === "kimi-metadata-probe" ? packageRoot : undefined,
+          packages: "bundle",
+          splitting: false,
+          sourcemap: false,
+          legalComments: "none",
+          minifyWhitespace: !entrypoint.preserveUnminifiedLayout,
+          minifySyntax: !entrypoint.preserveUnminifiedLayout,
+          metafile: true,
+          treeShaking: true,
+          logLevel: "silent",
+          banner:
+            format === "cjs"
+              ? {
+                  js: 'const __paperclipVerifiedEntrypointUrl = require("node:url").pathToFileURL(__filename).href;',
+                }
+              : undefined,
+          define:
+            format === "cjs"
+              ? {
+                  "import.meta.dirname": "__dirname",
+                  "import.meta.url": "__paperclipVerifiedEntrypointUrl",
+                }
+              : undefined,
+        }, write, async (staged) => {
+          if (process.platform !== "win32") await chmod(staged, 0o755);
+        });
+        assertSelfContainedBundle(entrypoint, result);
+        return result;
+      };
+      const [result, verifiedResult] = await Promise.all([
+        buildBundle(entrypoint.output, "esm"),
+        buildBundle(entrypoint.verifiedOutput, "cjs"),
+      ]);
+      return { entrypoint, result, verifiedResult };
+    }),
+  );
+  await Promise.all([bundlePiProvisioner({ write }), bundleKimiProvisioner({ write })]);
   return results;
 }
 

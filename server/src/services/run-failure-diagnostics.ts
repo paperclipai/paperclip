@@ -22,6 +22,9 @@ import { storageFailureDiagnosticsFor } from "../storage/failure-diagnostics.js"
 import { redactSensitiveText, REDACTED_EVENT_VALUE } from "../redaction.js";
 import { readNativeModelRejectionDiagnostic, readNativeTurnFailureDiagnostic } from "./native-runtime/native-provider-failure.js";
 import { readRemoteRunnerRecoveryDiagnostic, readRemoteRunnerRecoveryError } from "./native-runtime/remote-runner-recovery-diagnostics.js";
+import { readNativeSupervisorBusyError } from "./native-runtime/native-supervisor-busy-diagnostics.js";
+import { readNativeStagedAttachmentError } from "./native-runtime/native-staged-attachment-diagnostics.js";
+import { readNativeHarnessRestoreError } from "./native-runtime/native-harness-restore-diagnostics.js";
 import { MANAGED_GIT_WORKTREE_REASON_CODES, PERSISTED_WORKSPACE_SOURCE_REASON_CODES, readManagedGitInspectionDiagnostic } from "./workspace-validation-diagnostics.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -59,11 +62,24 @@ export interface RunFailureReportOptions {
   workspaceStorageRetry?: "pending" | "scheduled" | "not_scheduled";
   repositoryCatalogRetry?: "pending" | "scheduled" | "not_scheduled";
   /**
+   * The bounded retry decision for a remote project authentication check that
+   * could not finish before dispatch, with the same `pending` handshake.
+   */
+  projectAuthCheckRetry?: "pending" | "scheduled" | "not_scheduled";
+  pluginTaskCleanupRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
    * The `runner_revision_wait` decision for a typed `runner_revision_mismatch`
    * (the remote Runner host is still updating), from setup or a pre-turn native
    * failure, with the same `pending` handshake.
    */
   runnerRevisionRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The fresh-sandbox retry decision for a native run that failed only because
+   * its predecessor on a reused sandbox could not be retired
+   * (`native_predecessor_retirement_unproven`), with the same `pending`
+   * handshake. No provider work ran; a scheduled retry owns recovery.
+   */
+  predecessorRetirementRetry?: "pending" | "scheduled" | "not_scheduled";
 }
 
 export interface RunFailureException {
@@ -73,6 +89,12 @@ export interface RunFailureException {
   code?: string;
   status?: number;
   requestId?: string;
+  /**
+   * The error opted in with `groupsUncodedCause: true`: its own code names the
+   * failure when the deepest cause carries no code. Reporting then groups by
+   * this code instead of the cause's bare class name.
+   */
+  groupsUncodedCause?: true;
 }
 
 export interface RunFailureDiagnostics {
@@ -266,6 +288,28 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     execution.remoteRunnerRecoveryReason = remoteRunnerRecovery.reason;
     if (remoteRunnerRecovery.runnerLifecycle) execution.remoteRunnerLifecycle = remoteRunnerRecovery.runnerLifecycle;
     if (remoteRunnerRecovery.runnerSettled !== undefined) execution.remoteRunnerSettled = remoteRunnerRecovery.runnerSettled;
+    const relaunchRefusals = readRemoteRunnerRecoveryDiagnostic(remoteRunnerRecovery)?.freshRelaunchRefusedBy;
+    if (relaunchRefusals) execution.remoteRunnerFreshRelaunchRefusedBy = relaunchRefusals.join(",");
+  }
+  const supervisorBusy = readNativeSupervisorBusyError(options.error);
+  if (supervisorBusy) {
+    execution.nativeSupervisorBusyStage = supervisorBusy.stage;
+    execution.nativeSupervisorBusyOwner = supervisorBusy.owner;
+    if (supervisorBusy.reasons.length) execution.nativeSupervisorBusyReasons = supervisorBusy.reasons.join(",");
+  }
+  const stagedAttachment = readNativeStagedAttachmentError(options.error) ??
+    readNativeStagedAttachmentError(options.nativeCloseFailure);
+  if (stagedAttachment) {
+    execution.nativeStagedAttachmentCheck = stagedAttachment.check;
+    if (stagedAttachment.refusedBy.length) execution.nativeStagedAttachmentRefusedBy = stagedAttachment.refusedBy.join(",");
+  }
+  const harnessRestore = readNativeHarnessRestoreError(options.error) ??
+    readNativeHarnessRestoreError(options.nativeCloseFailure);
+  if (harnessRestore) {
+    execution.nativeHarnessRestoreLimit = harnessRestore.limit;
+    execution.nativeHarnessRestorePhase = harnessRestore.phase;
+    execution.nativeHarnessRestoreReceivedBytes = harnessRestore.receivedBytes;
+    if (harnessRestore.byteSize !== null) execution.nativeHarnessRestoreByteSize = harnessRestore.byteSize;
   }
   const configuration = read(result, "configurationIncomplete");
   if (run.errorCode === "configuration_incomplete" && read(configuration, "reason") === "workspace_base_ref_unresolved") {
@@ -442,6 +486,7 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     if (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599) entry.status = status;
     const requestId = read(error, "requestId") ?? read(error, "request_id");
     if (typeof requestId === "string") entry.requestId = requestId;
+    if (entry.code !== undefined && read(error, "groupsUncodedCause") === true) entry.groupsUncodedCause = true;
     if (Object.keys(entry).length > 0) exceptions.push(entry);
     else break;
     error = read(error, "cause");
@@ -477,7 +522,7 @@ export function sanitizeRunFailureDiagnostics(raw: RunFailureDiagnostics): RunFa
       typeof value === "string" ? text(value, `${prefix}.${key}`, limits[key] ?? 200) : value,
     ]));
   return {
-    execution: context(raw.execution, "execution"),
+    execution: context(raw.execution, "execution", { remoteRunnerFreshRelaunchRefusedBy: 1024, nativeStagedAttachmentRefusedBy: 1024 }),
     adapter: context(raw.adapter, "adapter", { causeMessage: 2048, stackPreview: 8192 }),
     provider: context(raw.provider, "provider", { title: 4096, details: 12288 }),
     exceptions: raw.exceptions.map((entry, i) => context(entry as Context, `exceptions.${i}`, { message: 2048, stack: 8192 })),

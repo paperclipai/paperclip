@@ -133,15 +133,24 @@ describe("iMessage Photon channel control plane", () => {
     );
   }, 30_000);
   afterEach(async () => {
-    await Promise.all(connectionEventWorkers.splice(0).map(worker => worker.stop()));
-    await Promise.all(coordinators.splice(0).map(coordinator => coordinator.stop()));
-    await Promise.all(services.splice(0).map((service) => service.shutdown()));
-    for (const id of companyIds.splice(0))
-      await db
-        .update(chatEndpoints)
-        .set({ status: "archived" })
-        .where(eq(chatEndpoints.companyId, id));
-    vi.restoreAllMocks();
+    try {
+      const results = [
+        ...(await Promise.allSettled(connectionEventWorkers.splice(0).map(worker => worker.stop()))),
+        ...(await Promise.allSettled(coordinators.splice(0).map(coordinator => coordinator.stop()))),
+        ...(await Promise.allSettled(services.splice(0).map((service) => service.shutdown()))),
+      ];
+      for (const id of companyIds.splice(0))
+        await db
+          .update(chatEndpoints)
+          .set({ status: "archived" })
+          .where(eq(chatEndpoints.companyId, id));
+      const firstRejection = results.find(
+        (result): result is PromiseRejectedResult => result.status === "rejected",
+      );
+      if (firstRejection) throw firstRejection.reason;
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
   afterAll(async () => {
     await db?.$client.end({ timeout: 1 });
@@ -329,10 +338,12 @@ describe("iMessage Photon channel control plane", () => {
         endpoint.id,
         principal.principalId,
         1800,
+        null,
       );
       await service.confirmIdentityLink(
         new URL(intent.confirmationUrl).searchParams.get("token")!,
         person,
+        null,
       );
     };
     const start = async () => {
@@ -1483,6 +1494,10 @@ describe("iMessage Photon channel control plane", () => {
           version: 1, binding: recovered.binding, sequence, previousSequence, acceptedAt, rawFrame } } };
     };
     const wakeups = t.wakeup.mock.calls.length;
+    const deliverOneWakeup = () => vi.waitFor(async () => {
+      await t.service.processPendingDeliveries();
+      expect(t.wakeup).toHaveBeenCalledTimes(wakeups + 1);
+    }, { timeout: 10_000, interval: 250 });
     const previous = queuedReconnect === "lost-enroll-reply" ? recovered.initialSequence : recovered.acceptedSequence;
     if (!handoffCommitReplyLost && !queuedReconnect) {
       const oldInput = packet((previous ?? 0) + 1, previous, cutoff - 1);
@@ -1550,8 +1565,7 @@ describe("iMessage Photon channel control plane", () => {
       expect(drained, "queued current-authority messages must enter useful admission and ordinary ACK before reconnect retires App ownership")
         .toMatchObject({ leased: 1, processed: 1, failed: 0 });
       expect(usefulEntered).toBe(true);
-      await t.service.processPendingDeliveries();
-      expect(t.wakeup).toHaveBeenCalledTimes(wakeups + 1);
+      await deliverOneWakeup();
       expect(acknowledgments).toBe(1);
       expect(queued).toBe(false);
       expect(readPhotonExternalState(await state.read(PHOTON_EXTERNAL_STATE)))
@@ -1595,8 +1609,7 @@ describe("iMessage Photon channel control plane", () => {
       }
     } finally { release(); }
     expect((await observed).error).toBeNull();
-    await t.service.processPendingDeliveries();
-    expect(t.wakeup).toHaveBeenCalledTimes(wakeups + 1);
+    await deliverOneWakeup();
     expect(await receiverLeases()).toEqual([]);
     await photonExternalRuntime.dispatchPhotonCloudEvent(db, freshInput);
     expect(t.wakeup).toHaveBeenCalledTimes(wakeups + 1);
@@ -1713,8 +1726,8 @@ describe("iMessage Photon channel control plane", () => {
     const [connectionBefore] = await db.select().from(toolConnections).where(eq(toolConnections.id, t.endpoint.connectionId));
     if (!before || !connectionBefore) throw new Error("Missing configured Photon endpoint");
     const wakeups = t.wakeup.mock.calls.length;
-    const deliveredBefore = await db.select({ id: chatDeliveries.id }).from(chatDeliveries)
-      .where(eq(chatDeliveries.endpointId, t.endpoint.id));
+    const deliveredBefore = (await db.select({ id: chatDeliveries.id }).from(chatDeliveries)
+      .where(eq(chatDeliveries.endpointId, t.endpoint.id))).map((row) => row.id).sort();
     await t.service.configure(t.endpoint.id, { action: "pause" }, t.userId);
     const [paused] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, t.endpoint.id));
     if (!paused) throw new Error("Missing paused Photon endpoint");
@@ -1738,8 +1751,8 @@ describe("iMessage Photon channel control plane", () => {
     // local receiver's catch-up cutoff is deliberately not the tested boundary.
     await t.deliver(duringPause);
     expect(t.wakeup.mock.calls.length, "pause-window input must not create useful work after resume").toBe(wakeups);
-    expect(await db.select({ id: chatDeliveries.id }).from(chatDeliveries)
-      .where(eq(chatDeliveries.endpointId, t.endpoint.id))).toEqual(deliveredBefore);
+    expect((await db.select({ id: chatDeliveries.id }).from(chatDeliveries)
+      .where(eq(chatDeliveries.endpointId, t.endpoint.id))).map((row) => row.id).sort()).toEqual(deliveredBefore);
     expect(t.f.client.chats.get).toHaveBeenCalledTimes(providerReads);
     const boundary = { ...photonEvent(4, t.f.chat, "Exactly at the resumed boundary"), occurredAt: new Date(cutoff) };
     await t.deliver(boundary);

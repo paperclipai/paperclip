@@ -76,5 +76,24 @@ export const activityLog = pgTable(
       .on(table.companyId, table.agentId, table.entityId)
       .where(sql`${table.entityType} = 'issue' AND ${table.agentId} IS NOT NULL`)
       .concurrently(),
+    companyAgentFilesUpdatedIdx: index("activity_log_company_agent_files_updated_idx")
+      .on(table.companyId, table.entityId, table.createdAt.desc().nullsFirst(), table.id.desc().nullsFirst())
+      .where(
+        sql`${table.entityType} = 'agent' AND ${table.action} IN ('agent.files_updated', 'agent.instructions_file_updated')`,
+      )
+      .concurrently(),
+    companyAttentionTransferredIdx: index("activity_log_company_attention_transferred_idx")
+      .on(table.companyId, table.entityId, table.createdAt.desc().nullsFirst())
+      .where(sql`${table.entityType} = 'issue' AND ${table.action} = 'attention.transferred'`)
+      .concurrently(),
+    companySourceIssueCreatedIdx: index("activity_log_company_source_issue_created_idx")
+      .on(
+        table.companyId,
+        sql`(${table.details} ->> 'sourceIssueId')`,
+        table.createdAt.desc().nullsFirst(),
+        table.id.desc().nullsFirst(),
+      )
+      .where(sql`(${table.details} ->> 'sourceIssueId') IS NOT NULL`)
+      .concurrently(),
   }),
 );

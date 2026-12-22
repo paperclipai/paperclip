@@ -5,6 +5,7 @@ import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
 import { CONTROLLER_LEASE_RENEW_MS } from "../controller-instance-lease.js";
 import { currentControllerProcessStamp, UNKNOWN_PROCESS_SPACE } from "../controller-process-identity.js";
 import { readNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
+import { getNativeReviewAssignment } from "./native-review-participant.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT } from "./native-controller-recovery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
@@ -42,6 +43,7 @@ import {
 import { REMOTE_CONTROLLER_LEASE_MS } from "./native-runner-recovery-contract.js";
 import { PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT, providerAttemptChargesBudget, providerAttemptWindowStart, readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { readProcessStartedAt } from "../hot-restart.js";
+import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
 import { currentProcessProbe, proveOwnerGone, type ProcessProbe } from "../owner-proof.js";
 import { persistActivity } from "../activity-log.js";
 import { OPERATOR_ATTESTED_CONTROLLER_HOST, requestNativeControllerStopConfirmation } from "./native-controller-host-recovery.js";
@@ -899,6 +901,33 @@ export async function carriesSettledPredecessorSession(
   return predecessor !== undefined;
 }
 
+export async function carriesSettledPredecessorSessionLineage(
+  tx: Pick<Db, "select">,
+  run: { companyId: string; id: string; nativeSessionId: string | null; createdAt: Date },
+  providerSessionId: unknown,
+  sessionIdBefore: string | null,
+): Promise<boolean> {
+  if (typeof providerSessionId !== "string" || !providerSessionId || !sessionIdBefore || !run.nativeSessionId) return false;
+  const [predecessor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
+    ne(heartbeatRuns.id, run.id), lt(heartbeatRuns.createdAt, run.createdAt), isNotNull(heartbeatRuns.finishedAt),
+    inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"]),
+    sql`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}' = ${providerSessionId}`,
+    or(eq(heartbeatRuns.sessionIdBefore, sessionIdBefore), eq(heartbeatRuns.sessionIdAfter, sessionIdBefore)),
+  )).limit(1);
+  return predecessor !== undefined;
+}
+
+async function carriesInheritedContinuedSession(
+  tx: Pick<Db, "select">,
+  run: { companyId: string; id: string; nativeSessionId: string | null; createdAt: Date; sessionIdBefore: string | null },
+  providerSessionId: unknown,
+): Promise<boolean> {
+  return providerSessionId === run.sessionIdBefore
+    ? carriesSettledPredecessorSession(tx, run, providerSessionId)
+    : carriesSettledPredecessorSessionLineage(tx, run, providerSessionId, run.sessionIdBefore);
+}
+
 async function hasNativeRunEvent(
   tx: Pick<Db, "select">, run: { companyId: string; id: string }, eventType: string,
 ): Promise<boolean> {
@@ -1496,6 +1525,7 @@ export async function claimNativeRestartRecoveries(input: {
             )),
             or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id),
               sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
+            sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
           )).limit(1);
         if (newer) {
           if (lockLostBootstrapRetry) {
@@ -1833,7 +1863,7 @@ export async function claimNativeRestartRecoveries(input: {
       // to this run. Before any executor claims the run, both are inherited,
       // not this run's provider work.
       const unclaimedContinuedSessionCandidate = Boolean(row.run.sessionIdBefore) && continuedSessionOnly
-        && inheritedCheckpointOnly && checkpointRecord.providerSessionId === row.run.sessionIdBefore;
+        && inheritedCheckpointOnly && typeof checkpointRecord.providerSessionId === "string";
       let unclaimedBootstrap =
         remoteWorkspace?.state === "prepared" &&
         row.run.runnerProfileJson?.nativePreparationFencingVersion === NATIVE_PREPARATION_FENCING_VERSION &&
@@ -1857,7 +1887,7 @@ export async function claimNativeRestartRecoveries(input: {
       // Only a session that a settled earlier run of this session saved is
       // inherited; any other carried session keeps its existing recovery decision.
       if (unclaimedBootstrap && row.run.sessionIdBefore) {
-        unclaimedBootstrap = await carriesSettledPredecessorSession(tx, row.run, checkpointRecord.providerSessionId);
+        unclaimedBootstrap = await carriesInheritedContinuedSession(tx, row.run, checkpointRecord.providerSessionId);
       }
       if (unclaimedBootstrap) {
         if (activeNativeExecutionRunIds.has(row.run.id) &&
@@ -1880,7 +1910,7 @@ export async function claimNativeRestartRecoveries(input: {
         !(await hasNativeExecutionStartEvidence(tx, row.run));
       const unlaunchedContinuedSession = row.coordinator.attempt === 0
         && unclaimedContinuedSessionCandidate
-        && await carriesSettledPredecessorSession(tx, row.run, checkpointRecord.providerSessionId);
+        && await carriesInheritedContinuedSession(tx, row.run, checkpointRecord.providerSessionId);
       const remoteRunnerNeverLaunched = !unclaimedBootstrap && remoteWorkspace?.state === "prepared" && !pluginTask
         && !durableAuthority && stagedAttachment === null
         && row.run.runnerProfileJson?.nativePreparationFencingVersion === NATIVE_PREPARATION_FENCING_VERSION
@@ -2072,9 +2102,18 @@ export async function claimNativeRestartRecoveries(input: {
       if (stopCleanup && classification.claimKind !== "reattach_remote_runner") {
         return { kind: "blocked", runId: row.run.id, reason: "native_stop_requires_existing_remote_session" } as const;
       }
+      const taskClosed = ["done", "cancelled"].includes(row.issueStatus);
+      // A completion reviewer runs on the worker's task, so the task's assignee
+      // is never the reviewer. Its still-open review assignment is what lets it
+      // run there, as in ordinary session resumption. Only a review the task
+      // has moved past counts as an ownership change.
+      const reviewStillAssigned = !taskClosed && row.issueAssigneeAgentId !== row.run.agentId
+        && await getNativeReviewAssignment(tx as unknown as Db, {
+          companyId: row.run.companyId, issueId: row.coordinator.issueId, agentId: row.run.agentId,
+          contextSnapshot: row.run.contextSnapshot,
+        }) !== null;
       const ownershipChanged =
-        row.issueAssigneeAgentId !== row.run.agentId ||
-        ["done", "cancelled"].includes(row.issueStatus);
+        (row.issueAssigneeAgentId !== row.run.agentId && !reviewStillAssigned) || taskClosed;
       if (needsResumptionAdmission && (!durableAuthority || ownershipChanged || classification.claimKind !== "reattach_remote_runner")) {
         if (!admission.exhausted) {
           const deferred = await deferRemoteRetry("native_retry_remote_authority_unverified");

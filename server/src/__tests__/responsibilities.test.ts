@@ -31,7 +31,11 @@ import {
   routines,
   routineTriggers,
 } from "@paperclipai/db";
-import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
+import {
+  ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
+  RESPONSIBILITY_LOOSE_LIST_LIMIT,
+  RESPONSIBILITY_LOOSE_TASK_LIMIT,
+} from "@paperclipai/shared";
 import { errorHandler } from "../middleware/index.js";
 import { responsibilityRoutes } from "../routes/responsibilities.js";
 import { responsibilityAreaRoutes } from "../routes/responsibility-areas.js";
@@ -1382,6 +1386,124 @@ describeEmbeddedPostgres("responsibility routes", () => {
         routines: 0,
         routineAgentIds: [],
       });
+    });
+
+    it("keeps overview within a bounded query budget without skill-source reads or OR issue joins", async () => {
+      await enable();
+      const company = await seedCompany();
+      const agentA = await seedAgent(company.id, "Alpha");
+      const board = createApp(db, localBoardActor());
+      const first = await createResponsibility(board, company.id, { title: "First" });
+      const second = await createResponsibility(board, company.id, { title: "Second" });
+      const [sharedProject] = await db.insert(projects).values({
+        companyId: company.id,
+        name: "Shared Late Project",
+        status: "in_progress",
+        targetDate: isoDaysFromNow(-3),
+      }).returning();
+      await db.insert(projects).values(
+        Array.from({ length: RESPONSIBILITY_LOOSE_LIST_LIMIT + 2 }, (_, idx) => ({
+          companyId: company.id,
+          name: `Loose Project ${String(idx).padStart(2, "0")}`,
+          status: "in_progress",
+        })),
+      );
+      const [sharedTask] = await db.insert(issues).values({
+        companyId: company.id,
+        title: "Shared blocked task",
+        status: "blocked",
+        priority: "medium",
+        projectId: sharedProject!.id,
+        assigneeAgentId: agentA.id,
+      }).returning();
+      const [directBlocked] = await db.insert(issues).values({
+        companyId: company.id,
+        title: "Direct blocked task",
+        status: "blocked",
+        priority: "medium",
+        updatedAt: new Date(Date.now() + 10_000),
+      }).returning();
+      await db.insert(issues).values(
+        Array.from({ length: RESPONSIBILITY_LOOSE_TASK_LIMIT + 2 }, (_, idx) => ({
+          companyId: company.id,
+          title: `Loose open task ${idx}`,
+          status: "todo",
+          priority: "medium",
+        })),
+      );
+      const [sharedRoutine] = await db.insert(routines).values({
+        companyId: company.id,
+        title: "Daily check",
+        status: "active",
+        assigneeAgentId: agentA.id,
+        projectId: sharedProject!.id,
+      }).returning();
+      await db.insert(routines).values(
+        Array.from({ length: RESPONSIBILITY_LOOSE_LIST_LIMIT + 2 }, (_, idx) => ({
+          companyId: company.id,
+          title: `Loose routine ${String(idx).padStart(2, "0")}`,
+          status: "active",
+          assigneeAgentId: agentA.id,
+        })),
+      );
+      await db.insert(routineRuns).values({
+        companyId: company.id,
+        routineId: sharedRoutine!.id,
+        source: "schedule",
+        status: "failed",
+        triggeredAt: new Date(Date.now() - 3_600_000),
+      });
+      await db.insert(routineTriggers).values({
+        companyId: company.id,
+        routineId: sharedRoutine!.id,
+        kind: "schedule",
+        enabled: true,
+        archived: false,
+        nextRunAt: new Date(Date.now() + 3_600_000),
+      });
+      await db.insert(responsibilityLinks).values([
+        { companyId: company.id, responsibilityId: first.id, projectId: sharedProject!.id },
+        { companyId: company.id, responsibilityId: first.id, issueId: sharedTask!.id },
+        { companyId: company.id, responsibilityId: first.id, issueId: directBlocked!.id },
+        { companyId: company.id, responsibilityId: second.id, projectId: sharedProject!.id },
+        { companyId: company.id, responsibilityId: second.id, routineId: sharedRoutine!.id },
+      ]);
+
+      const queries: string[] = [];
+      const tracedDb = drizzle(db.$client, {
+        schema: db._.fullSchema,
+        logger: { logQuery: (query) => queries.push(query) },
+      }) as unknown as Db;
+      const tracedBoard = createApp(tracedDb, localBoardActor());
+
+      await request(tracedBoard).get(`/api/companies/${company.id}/responsibilities`);
+      queries.length = 0;
+
+      const overview = await request(tracedBoard).get(`/api/companies/${company.id}/responsibilities`);
+      expect(overview.status).toBe(200);
+      expect(overview.body.totals).toMatchObject({
+        openTasks: 2,
+        blockedTasks: 2,
+        agentTasks: 1,
+        userTasks: 1,
+        projects: 1,
+        lateProjects: 1,
+      });
+      expect(overview.body.loose).toMatchObject({
+        projectCount: RESPONSIBILITY_LOOSE_LIST_LIMIT + 2,
+        openTaskCount: RESPONSIBILITY_LOOSE_TASK_LIMIT + 2,
+        routineCount: RESPONSIBILITY_LOOSE_LIST_LIMIT + 2,
+      });
+      expect(overview.body.loose.projects).toHaveLength(RESPONSIBILITY_LOOSE_LIST_LIMIT);
+      expect(overview.body.loose.tasks).toHaveLength(RESPONSIBILITY_LOOSE_TASK_LIMIT);
+      expect(overview.body.loose.routines).toHaveLength(RESPONSIBILITY_LOOSE_LIST_LIMIT);
+      const firstRollup = (overview.body.responsibilities as Array<{ id: string; rollup: { workSummary: Array<{ kind: string; refId: string | null }> } }>)
+        .find((item) => item.id === first.id)?.rollup;
+      const blockedOrder = firstRollup?.workSummary.filter((s) => s.kind === "task_blocked").map((s) => s.refId);
+      expect(blockedOrder).toEqual([directBlocked!.id, sharedTask!.id]);
+      expect(queries.length).toBeLessThanOrEqual(8);
+      expect(queries.some((q) => q.includes("company_skill_sources"))).toBe(false);
+      expect(queries.some((q) => /"issues"\."id"\s*=\s*"responsibility_links"\."issue_id"\s+or\s+"issues"\."project_id"\s*=\s*"responsibility_links"\."project_id"/i.test(q))).toBe(false);
     });
   });
 });

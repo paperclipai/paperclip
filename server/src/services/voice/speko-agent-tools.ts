@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { forbidden, HttpError } from "../../errors.js";
 import { authorizationService } from "../authorization.js";
 import { captureRunIdentity } from "../run-identity.js";
@@ -249,13 +249,14 @@ export async function syncSpekoVoiceTools(
     .onConflictDoNothing();
 }
 
-async function spekoToolsForEndpoint(db: Db, session: SpekoTaskSession, endpointId: string): Promise<ToolGatewayDescriptor[]> {
+async function spekoToolsForEndpoint(db: Db, session: SpekoTaskSession, endpointId: string, entryIds?: readonly string[]): Promise<ToolGatewayDescriptor[]> {
   let authority;
   try { authority = await resolveAuthority(db, session, endpointId); }
   catch (error) { if (error instanceof HttpError && [403, 404, 409].includes(error.status)) return []; throw error; }
   const entries = await db.select({ entry: toolCatalogEntries, applicationId: toolConnections.applicationId }).from(toolCatalogEntries)
     .innerJoin(toolConnections, eq(toolConnections.id, toolCatalogEntries.connectionId))
-    .where(and(eq(toolCatalogEntries.companyId, session.companyId), eq(toolCatalogEntries.connectionId, authority.endpoint.connectionId), eq(toolCatalogEntries.status, "active"), isNull(toolCatalogEntries.quarantinedAt), eq(toolConnections.enabled, true), eq(toolConnections.status, "active")));
+    .where(and(eq(toolCatalogEntries.companyId, session.companyId), eq(toolCatalogEntries.connectionId, authority.endpoint.connectionId),
+      entryIds && inArray(toolCatalogEntries.id, [...entryIds]), eq(toolCatalogEntries.status, "active"), isNull(toolCatalogEntries.quarantinedAt), eq(toolConnections.enabled, true), eq(toolConnections.status, "active")));
   return entries.filter(({entry}) => entry.toolName === "call_my_phone").map(({entry, applicationId}) => ({
     name: `speko-voice.${endpointId}:call_my_phone`, displayName: "Call my phone", description: entry.description ?? "", parametersSchema: entry.inputSchema,
     pluginId: `speko-voice:${endpointId}`, providerType: "paperclip_speko_voice", risk: "write", applicationId, applicationKey: "speko-voice",
@@ -263,12 +264,24 @@ async function spekoToolsForEndpoint(db: Db, session: SpekoTaskSession, endpoint
     upstreamToolName: "call_my_phone", providerMetadata: { endpointId },
   }));
 }
-export async function spekoToolsForSession(db: Db, session: SpekoTaskSession): Promise<ToolGatewayDescriptor[]> {
+export async function spekoToolsForSession(
+  db: Db,
+  session: SpekoTaskSession,
+  candidateConnectionIds?: ReadonlySet<string>,
+  entryIds?: readonly string[],
+): Promise<ToolGatewayDescriptor[]> {
   if (!session.agentId || !session.runId || !session.issueId || !runtimes.has(db)) return [];
-  const endpoints = await db.select({ id: chatEndpoints.id }).from(chatEndpoints).where(and(eq(chatEndpoints.companyId, session.companyId), eq(chatEndpoints.assignedAgentId, session.agentId), eq(chatEndpoints.provider, "speko"), eq(chatEndpoints.status, "active")));
-  const tools: ToolGatewayDescriptor[] = [];
-  for (const endpoint of endpoints) tools.push(...await spekoToolsForEndpoint(db, session, endpoint.id));
-  return tools;
+  if (candidateConnectionIds?.size === 0) return [];
+  const endpoints = await db.select({ id: chatEndpoints.id }).from(chatEndpoints).where(and(
+    eq(chatEndpoints.companyId, session.companyId),
+    eq(chatEndpoints.assignedAgentId, session.agentId),
+    eq(chatEndpoints.provider, "speko"),
+    eq(chatEndpoints.status, "active"),
+    ...(candidateConnectionIds ? [inArray(chatEndpoints.connectionId, [...candidateConnectionIds])] : []),
+  ));
+  if (!endpoints.length) return [];
+  const results = await Promise.all(endpoints.map((endpoint) => spekoToolsForEndpoint(db, session, endpoint.id, entryIds)));
+  return results.flat();
 }
 
 /** Instructions are assigned for browser voice as well as phone callbacks.

@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "slug": "toggl",
+  "name": "Toggl Track",
+  "description": "Inspect Toggl Track organizations, workspaces, projects, tags, and clients, and create projects or tags via Toggl's scoped REST API.",
+  "categories": [
+    "productivity",
+    "analytics"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/toggl.svg"
+  },
+  "urlPatterns": [
+    "https://track.toggl.com/*",
+    "https://app.toggl.com/*"
+  ],
+  "docsUrl": "https://engineering.toggl.com/docs/",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect with Toggl API token",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Toggl Track directly with a vaulted scoped Bearer API token (`toggl_sk_...`).",
+      "defaults": {
+        "serverUrl": "https://app.toggl.com/api"
+      },
+      "guidanceMd": "Create a scoped Toggl Track API token (`toggl_sk_...`) in your Toggl profile settings (https://track.toggl.com/profile) and paste it here. Paperclip stores the token in its encrypted vault and sends it as `Authorization: Bearer <token>` against `https://app.toggl.com/api`.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Toggl Track API token",
+          "type": "password",
+          "required": true,
+          "placeholder": "toggl_sk_...",
+          "secret": true,
+          "helperMd": "Create a scoped Toggl Track API token (`toggl_sk_...`) in Profile Settings. Paperclip invokes only reviewed organization/workspace/project/tag/client reads and project/tag creation writes; destructive deletions are excluded in v1."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://track.toggl.com/profile",
+        "docs": "https://engineering.toggl.com/docs/"
+      }
+    }
+  ],
+  "agentInstructions": {
+    "id": "toggl-default-v1",
+    "version": 1,
+    "text": "Use Toggl Track to inspect organizations, workspace settings, projects, tags, and clients, or create projects and tags:\n- Start with `toggl_get_user_settings` and `toggl_list_organizations` to discover the numeric `workspaceId` and `organizationId` before calling workspace- or org-scoped tools.\n- Prefer read-only tools (`toggl_get_workspace_settings`, `toggl_list_projects`, `toggl_get_project`, `toggl_list_tags`, `toggl_list_clients`) before creating new resources.\n- If `toggl_create_project` or `toggl_create_tag` fails or returns `toggl_outcome_unknown`, check `toggl_list_projects` or `toggl_list_tags` before retrying to avoid duplicate entries."
+  }
+}

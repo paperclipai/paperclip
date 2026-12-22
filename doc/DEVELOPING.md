@@ -534,6 +534,15 @@ lock, and the Runner crate's absolute-path dependency records would make one
 worktree's freshness check read another's files. The preflight disables the cache
 when `CARGO_TARGET_DIR` is set.
 
+### Grok Bot integration checks
+
+After full worktree preflight, run `node scripts/test-grok-bot.mjs` for the local
+two-way integration and UI checks. Run `node scripts/test-grok-bot.mjs --chaos`
+to repeat the delivery and Runner suites in three shuffled orders, each on a
+fresh PostgreSQL test server. Both commands use a local Rust Runner and a
+simulated Grok client. See the [Grok Bot qualification plan](plans/2026-12-21-grok-bot-production-qualification.md)
+for live acceptance and the limits of these checks.
+
 ### Incremental local verification
 
 Use the local verification entry point for ordinary issue work:

@@ -1,10 +1,12 @@
+import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
 import { connectionContinuationPendingResponse, satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
+import { responseDrivenIssueWait } from "../services/idle-work-proof.js";
 import { materializeNativeInteractionResponses } from "../services/native-runtime/native-interaction-bridge.js";
 import { updateAgentConfigurationInTransaction } from "../services/agent-configuration-transaction.js";
-import { approvals, issueApprovals } from "@paperclipai/db";
+import { approvals, issueApprovals, issueComments } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
 import { clearMembershipReadCacheForDb } from "../services/membership-read-cache.js";
@@ -1754,7 +1756,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, saved.grantId));
     await expect(service.select({ ...input, binding: selected, userId: "alice", adapterType: "codex_local", model: "openai/gpt-5.4" })).rejects.toThrow("Reconnect");
   });
-  it.each(["openrouter", "gateway"] as const)("preserves Claude custom headers for managed %s connections", async (kind) => {
+  it.each([["openrouter", false], ["gateway", false], ["openrouter", true], ["gateway", true]] as const)("preserves Claude custom headers for managed %s connections (restricted instance %s)", async (kind, restricted) => {
     const provider = kind === "openrouter" ? "openrouter" : "anthropic";
     const routing = { kind, protocol: "messages", auth: "bearer", ...(kind === "gateway" ? { baseUrl: "https://gateway.example/v1" } : {}), models: [] } as const;
     const saved = await service.save(companyId, "alice", { provider, method: "api_key", name: `Headers ${kind}`, ownership: "personal", allAgents: true, agentIds: [], routing: { ...routing, models: [] } }, "fixture-credential");
@@ -1763,13 +1765,14 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     const reference = { type: "secret_ref", secretId: randomUUID(), version: "latest" };
     const inherited = process.env.ANTHROPIC_CUSTOM_HEADERS;
     process.env.ANTHROPIC_CUSTOM_HEADERS = "X-Gateway-Route: inherited-route";
+    const restoreRestriction = setHostProcessRestriction(() => restricted);
     try {
       for (const adapterType of ["claude_local", "paperclip_runner"]) {
         for (const configured of [customHeaders, reference, undefined]) {
           const runtime = await prepareManagedAiRuntime(db, { companyId, agentId, responsibleUserId: "alice", binding: selected, adapterType,
             config: { provider: "acpx", acpxAgent: "claude", env: configured === undefined ? {} : { ANTHROPIC_CUSTOM_HEADERS: configured } } });
           try {
-            const effective = configured ?? process.env.ANTHROPIC_CUSTOM_HEADERS;
+            const effective = configured ?? (restricted ? "" : process.env.ANTHROPIC_CUSTOM_HEADERS);
             const expected = kind === "openrouter" && typeof effective === "string"
               ? openRouterClaudeHeaders(effective)
               : configured;
@@ -1778,6 +1781,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
         }
       }
     } finally {
+      restoreRestriction();
       if (inherited === undefined) delete process.env.ANTHROPIC_CUSTOM_HEADERS;
       else process.env.ANTHROPIC_CUSTOM_HEADERS = inherited;
     }
@@ -1789,6 +1793,22 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     expect(stored!.config.sourceTemplateKey).toBe("github-copilot");
     const [application] = await db.select().from(toolApplications).where(eq(toolApplications.id, stored!.applicationId));
     expect(application).toMatchObject({ applicationKey: "app-gallery:github-copilot", name: "GitHub Copilot", metadata: { sourceTemplateKey: "github-copilot" } });
+  });
+
+  it("refreshes the You.com catalog on reconnect but rejects a switch to another provider", async () => {
+    const intent = { provider: "openai", method: "api_key", name: "You.com", ownership: "personal", allAgents: true } as const;
+    const route = { kind: "youcom-inference", protocol: "chat", auth: "bearer" } as const;
+    const saved = await service.save(companyId, "alice", {
+      ...intent, agentIds: [], routing: { ...route, models: [{ id: "first" }] },
+    }, "first-key");
+    const reconnect = { ...intent, agentIds: [], connectionId: saved.connectionId };
+    const routing = { ...route, models: [{ id: "second" }] };
+    expect(await service.save(companyId, "alice", { ...reconnect, routing }, "second-key")).toEqual(saved);
+    await expect(service.save(companyId, "alice", {
+      ...reconnect, routing: { ...routing, kind: "boundless" },
+    }, "wrong-key")).rejects.toThrow("retain");
+    const [stored] = await db.select().from(toolConnections).where(eq(toolConnections.id, saved.connectionId));
+    expect(stored!.config).toMatchObject({ sourceTemplateKey: route.kind, ai: { routing } });
   });
 
   it("reconnects JSONB routing without changing its identity or access", async () => {
@@ -3469,6 +3489,119 @@ describe("AI connection recovery delivery", () => {
     expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBe(kind === "question" ? "interaction" : "approval");
     expect(wakeup).not.toHaveBeenCalledWith(f.id, expect.anything());
   });
+
+  it.each(["dismissed_question", "historical_question", "suggest_routine"] as const)(
+    "ignores %s when resuming after automatic AI repair",
+    async kind => {
+      const f = await staleRepairFixture();
+      const createdAt = new Date("2026-01-01T00:00:00.000Z");
+      if (kind === "dismissed_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          dismissedAt: new Date("2026-01-01T00:05:00.000Z"),
+          dismissedByUserId: f.userId,
+          payload: { version: 1, questions: [] },
+          createdAt,
+        });
+      } else if (kind === "historical_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, questions: [] },
+          createdAt,
+        });
+        await db.insert(issueComments).values({
+          companyId,
+          issueId: f.issueId,
+          authorUserId: f.userId,
+          authorType: "user",
+          body: "Go ahead.",
+          createdAt: new Date("2026-01-01T00:05:00.000Z"),
+        });
+      } else {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "suggest_routine",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, prompt: "Repeat this task weekly?" },
+          createdAt,
+        });
+      }
+      const wakeup = vi.fn();
+      await connectionIntentDeliveryService(db, { wakeup } as never).sweepPending();
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("expired");
+      const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBeNull();
+      expect(wakeup).toHaveBeenCalledWith(f.id, expect.anything());
+    },
+  );
+
+  it.each(["dismissed_question", "suggest_routine"] as const)(
+    "keeps an active question waiting when a %s is also present after automatic AI repair",
+    async inactiveKind => {
+      const f = await staleRepairFixture();
+      const createdAt = new Date("2026-01-01T00:00:00.000Z");
+      await db.insert(issueThreadInteractions).values({
+        companyId,
+        issueId: f.issueId,
+        kind: "ask_user_questions",
+        status: "pending",
+        addresseeUserId: f.userId,
+        effectiveResolverPolicySource: "requested",
+        payload: { version: 1, questions: [] },
+        createdAt,
+      });
+      if (inactiveKind === "dismissed_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          dismissedAt: new Date("2026-01-01T00:05:00.000Z"),
+          dismissedByUserId: f.userId,
+          payload: { version: 1, questions: [] },
+          createdAt,
+        });
+      } else {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "suggest_routine",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, prompt: "Repeat this task weekly?" },
+          createdAt,
+        });
+      }
+      const wakeup = vi.fn();
+      await connectionIntentDeliveryService(db, { wakeup } as never).sweepPending();
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("expired");
+      const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBe("interaction");
+      expect(wakeup).not.toHaveBeenCalledWith(f.id, expect.anything());
+      const [passive] = await db.execute<{ waiting: boolean }>(sql`
+        SELECT (${sql.raw(responseDrivenIssueWait("i"))}) IS TRUE AS waiting
+        FROM issues i
+        WHERE i.id = ${f.issueId} AND i.company_id = ${companyId}
+      `);
+      expect(passive?.waiting).toBe(true);
+    },
+  );
 
   it.each(["ai_connection_unavailable", "secret_binding_missing"].flatMap(reason =>
     ["restored", "newer failure", "different blocker", "revoked again", "closed task"].map(scenario => [reason, scenario]),

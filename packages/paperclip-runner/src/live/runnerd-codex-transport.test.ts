@@ -2,9 +2,10 @@ import {
   bindRunnerLaunchResources,
   createRunnerProviderLaunch,
   runnerLaunchRequirementsDigest,
+  type PreparedRunnerProviderLaunch,
   type RunnerProviderLaunchRequirements,
 } from "./runner-provider-launch.js";
-import { coldAdmissionTimeoutMs, describeRunnerCommandStall, revertUnattachedRelaunchRotation, RUNNER_MAX_STOPPED_CREDIT_MS, RUNNER_POST_STOP_GRACE_MS, RunnerStallLedger, waitForRunnerCommand } from "./runnerd-codex-transport.js";
+import { coldAdmissionTimeoutMs, describeRunnerCommandStall, releasedResumeAdmissionTimeoutMs, revertUnattachedRelaunchRotation, RUNNER_MAX_STOPPED_CREDIT_MS, RUNNER_POST_STOP_GRACE_MS, RunnerStallLedger, waitForRunnerCommand } from "./runnerd-codex-transport.js";
 import { runnerRecoveryFailureClass } from "../contracts/harness-driver.js";
 import { configuredEnvironmentProjection } from "../configured-environment.js";
 import { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, truncate, writeFile } from "node:fs/promises";
@@ -3732,7 +3733,11 @@ it.each(["reuse", "large-instructions", "rotated-recovery", "removed-context", "
         await authority.start();
         registered.add(authority);
       }
-      return { release: releaseRoute, checkpoint };
+      return {
+        release: releaseRoute,
+        checkpoint,
+        activate: () => { configuration = authority.store.state.runAttachTemplate; },
+      };
     },
     runnerProcessLauncher: spec => {
       const child = spawn(binary, [...spec.args], { env: spec.environment, stdio: "ignore" });
@@ -3853,6 +3858,128 @@ it.each(["reuse", "large-instructions", "rotated-recovery", "removed-context", "
   // Up to three closes run under the 10s production close budget. Keep a close
   // regression visible as its settlement error, not as a bare test timeout.
 }, 60_000);
+
+it.each(["restored-checkpoint", "missing-binding", "policy-mismatch"] as const)(
+  "recovers exact-authority environment-prepared launch without local launch-preparation.json (%s)",
+  async mode => {
+    const root = await mkdtemp(join(tmpdir(), "runner-environment-fresh-recovery-"));
+    const binary = defaultCapabilityRunnerdBinary();
+    const artifact = { version: "0.3.0", digest: `sha256:${createHash("sha256").update(await readFile(binary)).digest("hex")}` };
+    const context = assignedRuntimeContext("/controller-only/skill", "/controller-only/instructions");
+    const coreInstructions = composeNativeSystemInstructions(context, "Agent instructions");
+    const resolved = structuredClone(context);
+    resolved.instructions.bundle.rootPath = "/guest/.agents";
+    resolved.skills[0]!.bundle.rootPath = "/guest/.agents/skills/assigned";
+    const materialize = vi.spyOn(runtimeMaterializer, "prepareIsolatedCodexHome").mockRejectedValue(new Error("unexpected Core materialization"));
+    const discover = vi.spyOn(codexCommandRuntime, "resolveCodexCommand").mockImplementation(() => { throw new Error("unexpected Core discovery"); });
+    const registered = new WeakSet<object>();
+    const prepareLaunch = vi.fn(async (requirements: RunnerProviderLaunchRequirements, recovery?: PreparedRunnerProviderLaunch) => {
+      if (recovery) return recovery;
+      return {
+        configurationId: `owned-${requirements.identity.runId}`,
+        requirementsDigest: runnerLaunchRequirementsDigest(requirements),
+        provider: createRunnerProviderLaunch(
+          requirements.runtimeContext === null ? requirements : bindRunnerLaunchResources(requirements, resolved),
+          {
+            options: { codexArgs: fakeCodexArgs(root) }, root, cwd: root, codexHome: "/guest/.codex",
+            codexCommand: fakeCodex, providerNodeCommand: process.execPath,
+            opencodeProxyPath: "", acpxSidecarPath: "",
+          },
+        ),
+      };
+    });
+    const create = (overrides: Partial<Parameters<typeof createCapabilityRunnerdCodexTransport>[0]> = {}) =>
+      createCapabilityRunnerdCodexTransport({
+        provider: "codex",
+        runnerArtifact: artifact,
+        stateDirectory: root,
+        runtimeContext: context,
+        prpIdentity: {
+          runnerInstanceId: "runner-prepared",
+          environmentLeaseId: "lease-prepared",
+          runId: "run-prepared",
+          normalizedSessionId: "session-prepared",
+          turnId: "turn-prepared",
+          itemId: "item-prepared",
+        },
+        prepareLaunch,
+        controlPlaneRegistration: async authority => {
+          if (!registered.has(authority)) {
+            await authority.start();
+            registered.add(authority);
+          }
+          return { release: vi.fn(), checkpoint: vi.fn() };
+        },
+        runnerProcessLauncher: spec => {
+          const child = spawn(binary, [...spec.args], { env: spec.environment, stdio: "ignore" });
+          return {
+            child,
+            completion: new Promise((resolveExit, reject) => {
+              child.once("error", reject);
+              child.once("exit", (code, signal) => resolveExit({ code, signal, stdout: "", stderr: "" }));
+            }),
+          };
+        },
+        ...overrides,
+      });
+
+    const initial = create();
+    try {
+      const opened = await initial.transport.request("thread/start", {
+        cwd: "/controller-only/workspace",
+        model: "selected-model",
+        baseInstructions: coreInstructions,
+        dynamicTools: codexSemanticToolSpecs(),
+      });
+      expect(opened.thread).toHaveProperty("id");
+      await initial.transport.close();
+
+      // Simulate a fresh server container that restored control-plane-state.json
+      // from Postgres without the controller-local launch-preparation.json file.
+      await rm(join(root, "launch-preparation.json"));
+      if (mode === "missing-binding") {
+        const statePath = join(root, "control-plane", "control-plane-state.json");
+        const state = JSON.parse(await readFile(statePath, "utf8"));
+        delete state.preparedLaunchConfigurations;
+        await writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+      }
+      prepareLaunch.mockClear();
+
+      const recovered = create(mode === "policy-mismatch" ? { disableCodexWebSearch: true } : {});
+      try {
+        if (mode === "missing-binding") {
+          await expect(recovered.transport.request("thread/read", { threadId: (opened.thread as { id: string }).id }))
+            .rejects.toThrow("runner_launch_recovery_requirements_unavailable");
+          expect(prepareLaunch).not.toHaveBeenCalled();
+          return;
+        }
+        if (mode === "policy-mismatch") {
+          await expect(recovered.transport.request("thread/read", { threadId: (opened.thread as { id: string }).id }))
+            .rejects.toThrow("runner_prepared_launch_requirements_mismatch");
+          expect(prepareLaunch).not.toHaveBeenCalled();
+          return;
+        }
+        await recovered.transport.request("thread/read", { threadId: (opened.thread as { id: string }).id });
+        expect(prepareLaunch).toHaveBeenCalledTimes(1);
+        expect(prepareLaunch.mock.calls[0]![1]).toMatchObject({
+          configurationId: "owned-run-prepared",
+        });
+        const rehydrated = JSON.parse(await readFile(join(root, "launch-preparation.json"), "utf8"));
+        expect(rehydrated.entries[0]).toMatchObject({
+          prepared: { configurationId: "owned-run-prepared" },
+        });
+      } finally {
+        await recovered.transport.close().catch(() => undefined);
+      }
+    } finally {
+      await initial.transport.close().catch(() => undefined);
+      materialize.mockRestore();
+      discover.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  60_000,
+);
 
 it("rejects an environment-prepared policy change before registration or process launch", async () => {
   const root = await mkdtemp(join(tmpdir(), "runner-environment-policy-"));
@@ -6000,6 +6127,56 @@ it("surfaces a runner exit while provider-ingress readiness is still pending", a
   }
 });
 
+it("confirms runner exit and closes cleanly when pre-dispatch staging rejects before launch", async () => {
+  const neverReady = new Promise<void>(() => undefined);
+  const stagingTimeout = new DOMException("The operation was aborted due to timeout", "TimeoutError");
+  const bundle = createCapabilityRunnerdCodexTransport({
+    runnerBinary: resolve(import.meta.dirname, "../../package.json"),
+    runnerProcessLauncher: () => ({
+      child: {
+        pid: undefined,
+        exitCode: null,
+        signalCode: null,
+        kill: () => true,
+      },
+      completion: Promise.reject(stagingTimeout),
+      isExitConfirmed: () => true,
+    }),
+    controlPlaneRegistration: async () => ({
+      connection: {
+        mode: "listen",
+        listenAddress: "0.0.0.0",
+        listenPort: 43_128,
+        listenPath: "/api/runner/v1/connect/run-ingress-pre-dispatch-timeout",
+      },
+      ready: () => neverReady,
+      startupFailureCode: "runner_ingress_unavailable",
+      release: () => undefined,
+    }),
+  });
+  bundle.transport.setServerRequestHandler(async () => ({
+    success: true,
+    contentItems: [],
+  }));
+  let closedCleanly = false;
+  try {
+    await expect(
+      bundle.transport.request("thread/start", {
+        cwd: tmpdir(),
+        dynamicTools: [],
+      }),
+    ).rejects.toThrow(
+      "runner_ingress_unavailable: runnerd process failed: The operation was aborted due to timeout",
+    );
+  } finally {
+    await bundle.transport.close();
+    closedCleanly = true;
+  }
+  expect(closedCleanly).toBe(true);
+  expect(bundle.evidence().runnerExited).toBe(true);
+  expect(bundle.transport.runnerExitConfirmed?.()).toBe(true);
+});
+
 function processAlive(pid: number | null | undefined): boolean {
   if (!pid) return false;
   try {
@@ -6081,6 +6258,9 @@ it.each([
     expect(recorded.members.map((member: [number, number]) => member[0])).toContain(jobPid);
     if (!journal) await rm(lineage, { recursive: true, force: true });
     process.kill(runnerPid!, "SIGKILL");
+    const runnerStatePath = join(stateDirectory, "runner", "runner-state.json");
+    const saved = JSON.parse(await readFile(runnerStatePath, "utf8"));
+    await writeFile(runnerStatePath, JSON.stringify({ ...saved, diagnostics: [...saved.diagnostics, "transport reconnect scheduled"] }), { mode: 0o600 });
     await expect(
       Promise.race([
         notifications.next(),
@@ -6138,6 +6318,13 @@ it.each([
       // Nothing was signalled without proof.
       expect(processAlive(jobPid)).toBe(true);
     }
+    // The close says how the Runner ended and what its own saved state holds.
+    const suspension = "runner did not prove durable suspension before checkpoint: ";
+    const unanswered = diagnostics.find((message) => message.startsWith(suspension));
+    expect(JSON.parse(unanswered!.slice(suspension.length))).toMatchObject({
+      runnerExited: true, runnerSignal: "SIGKILL", failureCode: "native_runner_process_exited",
+      runnerNotes: expect.arrayContaining(["transport reconnect scheduled"]),
+    });
   } finally {
     for (const pid of [jobPid, providerPid, orphanPid]) {
       if (pid && processAlive(pid)) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
@@ -6563,5 +6750,16 @@ describe("a Runner command that gets no answer", () => {
     expect(describeRunnerCommandStall({ now, connectedRunners: 0, disconnectedForMs: 125_400, commandId: "command-1",
       commands: [command(1, "session.snapshot", "pending", "2026-11-12T07:13:00.000Z")], committedEvents: [] }))
       .toBe("runner disconnected 125s; pending ahead 0; last runner event none");
+  });
+});
+
+describe("releasedResumeAdmissionTimeoutMs", () => {
+  it("combines bootstrap ticket TTL with cold provider admission while keeping live warm attach at 30s", () => {
+    expect(releasedResumeAdmissionTimeoutMs("codex", undefined)).toBe(90_000);
+    expect(releasedResumeAdmissionTimeoutMs("acpx", "claude")).toBe(120_000);
+    expect(releasedResumeAdmissionTimeoutMs("acpx", "antigravity")).toBe(120_000);
+    expect(releasedResumeAdmissionTimeoutMs("acpx", "pi")).toBe(120_000);
+    expect(releasedResumeAdmissionTimeoutMs("opencode", undefined)).toBe(120_000);
+    expect(coldAdmissionTimeoutMs("codex", undefined, false)).toBe(30_000);
   });
 });

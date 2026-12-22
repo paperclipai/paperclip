@@ -22,6 +22,7 @@ import { loadNativeRunnerCheckpoint, nativeRunnerCheckpointWriter } from "./nati
 import { NativeProviderArtifactTransferTimeoutError, nativeProviderArtifactTransferBounds, restoreNativeProviderArtifacts,
   readyNativeProviderArtifactCandidates, retainNativeProviderArtifacts, retainReadyNativeProviderArtifacts } from "./native-provider-artifacts.js";
 import * as backupArchive from "./native-harness-backup-archive.js";
+import { readNativeHarnessRestoreError } from "./native-harness-restore-diagnostics.js";
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
 
 vi.mock("node:fs/promises", async importOriginal => {
@@ -548,6 +549,77 @@ describeEmbeddedPostgres("durable native provider backups", () => {
       .toEqual({ retained: "original checkpoint" });
     expect(await f.db.select().from(nativeProviderArtifactReferences).where(eq(nativeProviderArtifactReferences.runId, f.runId))).toHaveLength(1);
   });
+  it.each(["missing", "damaged"] as const)("replaces a local backup with a %s file only after the stored copy is complete", async fault => {
+    const f = await fixture(), request = { ...f, backupRoot: join(f.home, "failover-backups") };
+    await persistNativeHarnessBackup(f);
+    const state = join(f.root, "runner", "runner-state.json"), saved = await readFile(state, "utf8");
+    if (fault === "missing") await fs.rm(state); else await writeFile(state, "damaged");
+    const local = () => readFile(state, "utf8").catch(() => "missing");
+    expect(await restoreDurableNativeHarnessBackup(request)).toBe(true);
+    expect(await local()).toBe(fault);
+    const get = vi.spyOn(f.storage, "getObject").mockRejectedValue(new Error("storage unavailable"));
+    await expect(restoreDurableNativeHarnessBackup({ ...request, replaceLocal: true })).rejects.toThrow("storage unavailable");
+    expect(await local()).toBe(fault);
+    expect(await readFile(join(f.root, "manifest.json"), "utf8")).toContain("native-harness-backup");
+    get.mockRestore();
+    expect(await restoreDurableNativeHarnessBackup({ ...request, replaceLocal: true })).toBe(true);
+    expect(await local()).toBe(saved);
+  });
+
+  // Hold the restore's outer deadline timer so a test fires it at an exact
+  // step instead of racing a short real bound on a loaded machine.
+  function holdRestoreDeadline(restoreMaxMs: number) {
+    const realSetTimeout = globalThis.setTimeout;
+    let fire: (() => void) | undefined;
+    const timers = vi.spyOn(globalThis, "setTimeout").mockImplementation((callback, ms, ...args) => {
+      if (ms !== restoreMaxMs) return realSetTimeout(callback, ms, ...args);
+      fire = () => { Reflect.apply(callback, undefined, args); };
+      return realSetTimeout(() => undefined, 2_000_000_000);
+    });
+    return {
+      fire() { if (!fire) throw new Error("restore deadline timer was not armed"); fire(); },
+      restore() { timers.mockRestore(); },
+    };
+  }
+
+  it("names the restore phase and received bytes when the restore deadline fires", async () => {
+    const f = await fixture(); await persistNativeHarnessBackup(f);
+    const [row] = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
+    const replacement = join(environment.current.runtimeRoot, randomUUID(), "failover-backups");
+    ownedHomes.push(replacement);
+    const restoreMaxMs = 987_654;
+    const deadline = holdRestoreDeadline(restoreMaxMs);
+    const unpack = vi.spyOn(backupArchive, "restoreNativeHarnessArchive").mockImplementation(
+      async (_archive, _target, signal) => { deadline.fire(); signal?.throwIfAborted(); throw new Error("deadline did not abort"); });
+    try {
+      const failure = restoreDurableNativeHarnessBackup({ ...f, backupRoot: replacement, downloadIdleTimeoutMs: 60_000, restoreMaxMs });
+      await expect(failure).rejects.toThrow("native_harness_storage_restore_deadline_exceeded");
+      await expect(failure).rejects.toMatchObject({ nativeHarnessRestore: {
+        phase: "unpack", receivedBytes: row.reference.byteSize, byteSize: row.reference.byteSize } });
+      expect(readNativeHarnessRestoreError(new Error("runner_harness_state_mismatch: resumed_unavailable",
+        { cause: await failure.catch(error => error) }))).toEqual({ limit: "native_harness_storage_restore_deadline_exceeded",
+        phase: "unpack", receivedBytes: row.reference.byteSize, byteSize: row.reference.byteSize });
+    } finally { unpack.mockRestore(); deadline.restore(); }
+  });
+
+  it("keeps the phase that was running when the deadline fired even if that step finishes afterwards", async () => {
+    const f = await fixture(); await persistNativeHarnessBackup(f);
+    const replacement = join(environment.current.runtimeRoot, randomUUID(), "failover-backups");
+    ownedHomes.push(replacement);
+    const restoreMaxMs = 987_653;
+    const deadline = holdRestoreDeadline(restoreMaxMs);
+    const realUnpack = backupArchive.restoreNativeHarnessArchive;
+    // The unpack ignores the abort and completes, so the restore moves on to
+    // later steps before it next checks the signal.
+    const unpack = vi.spyOn(backupArchive, "restoreNativeHarnessArchive").mockImplementation(
+      async (archive, target) => { deadline.fire(); return realUnpack(archive, target); });
+    try {
+      const failure = restoreDurableNativeHarnessBackup({ ...f, backupRoot: replacement, downloadIdleTimeoutMs: 60_000, restoreMaxMs });
+      await expect(failure).rejects.toThrow("native_harness_storage_restore_deadline_exceeded");
+      await expect(failure).rejects.toMatchObject({ nativeHarnessRestore: { phase: "unpack" } });
+    } finally { unpack.mockRestore(); deadline.restore(); }
+  });
+
   it("keeps the last published backup when object storage fails", async () => {
     const f = await fixture(); await persistNativeHarnessBackup(f);
     const [before] = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));

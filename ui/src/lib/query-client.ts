@@ -30,6 +30,7 @@ import {
 } from "@tanstack/react-query";
 import { classifyError, describeError, errorRetryAfterMs, isExpectedRemoteMcpAppError, isTransientError } from "@/api/errors";
 import { MAX_PROBE_DELAY_MS, PROBE_BACKOFF_MS, type ConnectivityStore } from "./connectivity";
+import { isLiveReconciledQuery } from "./live-reconcile";
 
 export interface AppMutationMeta extends Record<string, unknown> {
   /**
@@ -255,7 +256,7 @@ export function bindConnectivity(queryClient: QueryClient, store: ConnectivitySt
     return store.subscribe(() => setOnline(isOnline()));
   });
   const stopRecover = store.onRecover(() => {
-    void queryClient.invalidateQueries({ type: "active" }, { cancelRefetch: false });
+    void queryClient.invalidateQueries({ type: "active", predicate: isLiveReconciledQuery }, { cancelRefetch: false });
   });
   const mutationCache = queryClient.getMutationCache();
   const reportPausedMutations = () => {

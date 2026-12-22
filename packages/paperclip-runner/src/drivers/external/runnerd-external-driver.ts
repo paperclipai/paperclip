@@ -45,6 +45,7 @@ export interface ExternalProviderCodec {
   checkpointSchema: string;
   commandPrefix: "dot" | "muse";
   completionGuidance: string;
+  acceptedReportInstructions?: string;
   runtimeRequestResolution: boolean;
 }
 export const DOT_EXTERNAL_CODEC: ExternalProviderCodec = {
@@ -56,6 +57,7 @@ export const GROK_EXTERNAL_CODEC: ExternalProviderCodec = {
   provider: "grok_bot", driverKind: "grok_bot_mcp", displayName: "Grok Bot", revision: "grok-bot-mcp-v1",
   checkpointFile: "dot-provider-state.json", checkpointSchema: "paperclip.runner.dot-provider-state.v1", commandPrefix: "dot",
   completionGuidance: "paperclip_grok_finish", runtimeRequestResolution: false,
+  acceptedReportInstructions: "Before replying, call paperclip_grok_finish. Set reportRequestId to the accepted report tool requestId when supported, or pass the exact completionReport as result. Use one stable finish requestId distinct from the report requestId. If you already sent the finish, check paperclip_grok_operation_status with that finish requestId before retrying.",
 };
 export const MUSE_EXTERNAL_CODEC: ExternalProviderCodec = {
   provider: "muse", driverKind: "muse_external", displayName: "Muse", revision: "muse-v1",
@@ -192,8 +194,17 @@ class RunnerdExternalSession implements HarnessSession {
         if (!result.ok || (call.operationId === "paperclip_block") !== (result.ok && result.result.reportedWorkDisposition === "blocked")) {
           return { result: { error: "Invalid completion report. Use the admitted completion contract and the correct completion tool." }, isError: true };
         }
-        try { return { result: { accepted: true, completionReport: result.result, feedback: await o.completionFeedback?.(result.result) ?? "Completion accepted; finish the external turn." } }; }
-        catch (error) { return { result: { error: error instanceof Error ? error.message : "Completion rejected" }, isError: true }; }
+        try {
+          const feedback = await o.completionFeedback?.(result.result) ?? "Completion accepted; finish the external turn.";
+          const instructions = this.codec.acceptedReportInstructions;
+          return { result: {
+            accepted: true,
+            completionReport: result.result,
+            feedback: instructions ? `${instructions} ${feedback}` : feedback,
+          } };
+        } catch (error) {
+          return { result: { error: error instanceof Error ? error.message : "Completion rejected" }, isError: true };
+        }
       }
       if (!o.dynamicToolHandler) throw new Error("dot_semantic_authority_unavailable");
       const result = await o.dynamicToolHandler({ tool: call.operationId, callId: call.callId,
@@ -224,7 +235,7 @@ class RunnerdExternalSession implements HarnessSession {
     // Rehydrate the projection from the authenticated transport journal. Broker
     // persistence happens before ACK, so these events have durable projections.
     this.#events = core.store.state.committedEvents.map(e => e.envelope.payload as unknown as PrpEvent);
-    const registration = o.controlPlaneRegistration ? await o.controlPlaneRegistration(core, o.identity) : null;
+    const registration = o.controlPlaneRegistration ? await o.controlPlaneRegistration(core, o.identity, signal) : null;
     this.#release = registration?.release ?? null;
     if (!registration) await core.start();
     signal?.throwIfAborted();
@@ -240,6 +251,7 @@ class RunnerdExternalSession implements HarnessSession {
         // A managed controller rollout can outlast a minute. Task authority
         // remains gated by the current controller lease throughout the gap.
         maxRuntimeMs: 0, reconnectGraceMs: o.runnerReconnectGraceMs ?? (o.runnerProcessLauncher ? 300_000 : 60_000),
+        lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
         // No agent, OAuth, ChatGPT or provider API credentials are inherited.
         environment: { PATH: process.env.PATH },
       });
