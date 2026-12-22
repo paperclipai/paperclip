@@ -130,8 +130,6 @@ export function buildUserMentionHref(userId: string): string {
 export function parseUserMentionHref(href: string): ParsedUserMention | null {
   if (!href.startsWith(USER_MENTION_SCHEME)) return null;
 
-  // The colon in a namespaced ID (e.g. paperclip-id:AbC123) belongs to
-  // the ID. URL would reject the suffix or silently drop it as a port.
   const namespacedId = /^([\w.~-]+(?::[\w.~-]+)+)(?:[?#]|$)/.exec(href.slice(USER_MENTION_SCHEME.length));
   if (namespacedId) return { userId: namespacedId[1] };
 
