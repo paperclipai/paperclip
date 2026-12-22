@@ -12682,7 +12682,6 @@ export function createToolGatewayService(
   async function executeApprovedAgentInvocation(input: {
     actionRequest: typeof toolActionRequests.$inferSelect;
     invocation: typeof toolInvocations.$inferSelect;
-    consumeResultArtifact?: boolean;
   }) {
     const { actionRequest, invocation } = input;
     if (
@@ -12715,9 +12714,7 @@ export function createToolGatewayService(
         .where(eq(toolInvocations.id, invocation.id))
         .limit(1);
       if (settled?.status === "executed" && settledInvocation) {
-        return input.consumeResultArtifact
-          ? replayedInvocationResult(settledInvocation)
-          : storedInvocationResult(settledInvocation);
+        return storedInvocationResult(settledInvocation);
       }
       if (settled?.status === "failed") {
         throw new ToolGatewayHttpError(
@@ -12987,13 +12984,11 @@ export function createToolGatewayService(
           connectedToolErrorDetails(connectedMcpExecution, resultRecord),
         );
       }
-      const resultArtifactId = input.consumeResultArtifact
-        ? null
-        : await saveToolInvocationResultArtifact(db, {
-          companyId: invocation.companyId,
-          invocationId: invocation.id,
-          value: resultValidation.value,
-        });
+      const resultArtifactId = await saveToolInvocationResultArtifact(db, {
+        companyId: invocation.companyId,
+        invocationId: invocation.id,
+        value: resultValidation.value,
+      });
       const now = new Date();
       await db
         .update(toolInvocations)
@@ -13301,12 +13296,17 @@ export function createToolGatewayService(
       );
     }
     if (actionRequest.status === "approved" && actionRequest.decidedAt) {
-      const result = await executeApprovedAgentInvocation({
-        actionRequest,
-        invocation,
-        consumeResultArtifact: true,
-      });
-      return { matched: true as const, loadResult: async () => result, invocationId: invocation.id };
+      const result = await executeApprovedAgentInvocation({ actionRequest, invocation });
+      // The caller's access check runs before loadResult, so the saved full
+      // result is consumed only once access is confirmed.
+      return {
+        matched: true as const,
+        loadResult: async () => {
+          const [executed] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, invocation.id)).limit(1);
+          return executed ? replayedInvocationResult(executed) : result;
+        },
+        invocationId: invocation.id,
+      };
     }
     return null;
   }
