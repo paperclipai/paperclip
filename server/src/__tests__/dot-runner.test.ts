@@ -1695,7 +1695,7 @@ describe("durable Dot Runner integration", () => {
   }
 
   function holdGrokOperation(requestId: string) {
-    const reached = Promise.withResolvers<void>();
+    let forwarded = false;
     const release = Promise.withResolvers<void>();
     const realBroker = dotBrokerModule.dotRunnerBroker;
     const barrier = vi.spyOn(dotBrokerModule, "dotRunnerBroker").mockImplementation((...args) => {
@@ -1704,14 +1704,15 @@ describe("durable Dot Runner integration", () => {
         const port = broker.port(execution);
         return { ...port, attach: async (send, revoke, checkpoint) => port.attach(async operation => {
           if (operation.requestId === requestId) {
-            reached.resolve();
+            forwarded = true;
             await release.promise;
           }
           return send(operation);
         }, revoke, checkpoint) };
       } };
     });
-    return { reached: reached.promise, release: release.resolve, close: () => {
+    return { waitForForward: () => vi.waitFor(() => expect(forwarded).toBe(true), { timeout: 4_000 }),
+      release: release.resolve, close: () => {
       release.resolve();
       barrier.mockRestore();
     } };
@@ -1879,8 +1880,8 @@ describe("durable Dot Runner integration", () => {
         }),
         (async () => {
           try {
-            await Promise.race([heldReport.reached, delay(4_000).then(() => { throw new Error("Runner report was not forwarded"); })]);
-            await delay(2_000);
+            await heldReport.waitForForward();
+            await delay(2_000); // test-budget:allow-sleep: Cross the old real broker deadline while the Runner report stays in flight.
             expect(await comments()).toEqual([]);
             expect((await issueService(db).getById(issueId))?.status).not.toBe("done");
           } finally {
