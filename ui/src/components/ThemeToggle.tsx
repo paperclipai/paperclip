@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronRight, Contrast, Monitor, Moon, Sun } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -39,6 +39,22 @@ function menuOffsets(compact: boolean, refreshed: boolean, mobile: boolean) {
   };
 }
 
+function isOnSubmenuPath(x: number, y: number, row: DOMRect, menu: DOMRect) {
+  if (menu.bottom <= row.top || menu.top >= row.bottom) {
+    return x >= Math.min(row.left, menu.left) && x <= Math.max(row.right, menu.right)
+      && y >= Math.min(row.bottom, menu.bottom) && y <= Math.max(row.top, menu.top);
+  }
+
+  const opensRight = menu.left >= row.right;
+  const start = opensRight ? row.left : row.right;
+  const end = opensRight ? menu.left : menu.right;
+  const progress = (x - start) / (end - start);
+  if (progress < 0 || progress > 1) return false;
+  const top = row.top + Math.min(0, menu.top - row.top) * progress;
+  const bottom = row.bottom + Math.max(0, menu.bottom - row.bottom) * progress;
+  return y >= top && y <= bottom;
+}
+
 function AppearanceMenu({ className, variant, onAfterToggle }: ThemeToggleProps) {
   const { preference, setTheme } = useTheme();
   const { isMobile } = useSidebar();
@@ -47,24 +63,47 @@ function AppearanceMenu({ className, variant, onAfterToggle }: ThemeToggleProps)
   const [openedBy, setOpenedBy] = useState<"hover" | "activation" | null>(null);
   const open = openedBy !== null;
   const trigger = useRef<HTMLButtonElement>(null);
-  const closeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const content = useRef<HTMLDivElement>(null);
 
-  function cancelClose() {
-    clearTimeout(closeTimer.current);
-  }
+  useEffect(() => {
+    if (openedBy !== "hover") return;
+    const button = trigger.current;
+    if (!button) return;
+    const doc = button.ownerDocument;
+    const delay = Number.parseFloat(getComputedStyle(button).getPropertyValue("--profile-popover-close-delay"));
+    let timer: ReturnType<typeof setTimeout> | undefined;
 
-  useEffect(() => cancelClose, []);
+    function scheduleClose() {
+      timer ??= setTimeout(() => setOpenedBy(null), delay);
+    }
+
+    const trackPointer = (event: PointerEvent) => {
+      if (event.pointerType !== "mouse") return;
+      const panel = content.current;
+      const target = event.target as Node;
+      if (
+        button.contains(target) ||
+        panel?.contains(target) ||
+        (panel && isOnSubmenuPath(event.clientX, event.clientY, button.getBoundingClientRect(), panel.getBoundingClientRect()))
+      ) {
+        clearTimeout(timer);
+        timer = undefined;
+      } else {
+        scheduleClose();
+      }
+    };
+
+    doc.addEventListener("pointermove", trackPointer, true);
+    doc.addEventListener("pointerleave", scheduleClose);
+    return () => {
+      clearTimeout(timer);
+      doc.removeEventListener("pointermove", trackPointer, true);
+      doc.removeEventListener("pointerleave", scheduleClose);
+    };
+  }, [openedBy]);
 
   function setOpen(next: boolean) {
-    cancelClose();
     setOpenedBy(next ? "activation" : null);
-  }
-
-  function scheduleClose(event: PointerEvent) {
-    if (event.pointerType !== "mouse" || openedBy !== "hover") return;
-    cancelClose();
-    const delay = getComputedStyle(event.currentTarget).getPropertyValue("--profile-popover-close-delay");
-    closeTimer.current = setTimeout(() => setOpenedBy(null), Number.parseFloat(delay));
   }
 
   return (
@@ -80,10 +119,8 @@ function AppearanceMenu({ className, variant, onAfterToggle }: ThemeToggleProps)
           className,
         )}
         onPointerEnter={(event) => {
-          cancelClose();
           if (!open && event.pointerType === "mouse") setOpenedBy("hover");
         }}
-        onPointerLeave={scheduleClose}
         onPointerDown={(event) => {
           if (open && event.pointerType === "mouse") {
             event.preventDefault();
@@ -114,13 +151,12 @@ function AppearanceMenu({ className, variant, onAfterToggle }: ThemeToggleProps)
         <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
       </DropdownMenuTrigger>
       <DropdownMenuContent
+        ref={content}
         aria-label="Appearance"
         side={isMobile ? "top" : "right"}
         align="start"
         {...(open && menuOffsets(compact, refreshed, isMobile))}
         className="w-(--flyout-width) rounded-xl border-border p-0 shadow-(--shadow-profile-popover)"
-        onPointerEnter={cancelClose}
-        onPointerLeave={scheduleClose}
         onPointerDownOutside={(event) => {
           if (trigger.current?.contains(event.target as Node)) event.preventDefault();
         }}

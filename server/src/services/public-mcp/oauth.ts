@@ -1,6 +1,7 @@
 import { isCloudSupportSession, SUPPORT_SESSION_CREDENTIALS_MESSAGE } from "../cloud-support-session.js";
 import { consumeMcpDeviceMintContext,assertCurrentMcpDeviceMint,type McpDeviceMintContext } from "./device-mint-authority.js";
 import { assertDotDeviceProfileAck,requiresMcpDeviceBroker } from "./device-cutover.js";
+import { resolveMcpBrokerInstanceId } from "../mcp-broker-plugin.js";
 import { prepareMcpClientMutation, recordMcpClientChange } from "./client-mirror-mutations.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { authorizeExternalBotOperator, externalBotEnabled, requireGrokRefreshScope } from "../external-bot-authority.js";
@@ -484,7 +485,8 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       await db.transaction(async tx => {
         await tx.execute(sql`SELECT pg_advisory_xact_lock(736721042)`);
         if(mintAuthority){
-          assertCurrentMcpDeviceMint(mintAuthority,config.resource);
+          const currentInstanceId = mintAuthority.instanceId ? await resolveMcpBrokerInstanceId(tx as unknown as Db) : undefined;
+          assertCurrentMcpDeviceMint(mintAuthority,config.resource,currentInstanceId!==undefined?{instanceId:currentInstanceId}:undefined);
           if(dotAgentConnection){
             try{await assertDotDeviceProfileAck(tx,config.resource,mintAuthority.instanceId);}
             catch(error){
@@ -501,7 +503,10 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         const [count] = await tx.select({ total: sql<number>`count(*)::int`, source: sql<number>`(count(*) FILTER (WHERE ${mcpOauthDeviceRequests.sourceHash} = ${sourceHash}))::int` }).from(mcpOauthDeviceRequests);
         if (!count || count.total >= 1000 || count.source >= 10) throw new McpOAuthError("temporarily_unavailable", "Too many device connection attempts. Try again later.", 429);
         await retainMetadataClient(tx as unknown as Db, client, source);
-        if(mintAuthority)assertCurrentMcpDeviceMint(mintAuthority,config.resource);
+        if(mintAuthority){
+          const currentInstanceId = mintAuthority.instanceId ? await resolveMcpBrokerInstanceId(tx as unknown as Db) : undefined;
+          assertCurrentMcpDeviceMint(mintAuthority,config.resource,currentInstanceId!==undefined?{instanceId:currentInstanceId}:undefined);
+        }
         await tx.insert(mcpOauthDeviceRequests).values({ clientId: client.id, ingressOwner:mintAuthority?"cloud":"tenant",deviceCodeHash: hashMcpSecret(deviceCode), userCodeHash: deviceHash(userCode),
           resource: config.resource, scopes, requestedCompanyId: p.data.company_id ?? null, sourceHash, expiresAt: new Date(now.getTime() + 10 * minute) });
       });
@@ -818,6 +823,9 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       });
       await fenceAgentGrant(grant);
       if(grant)await logActivity(db,{companyId:grant.companyId,actorType:"user",actorId:userId,action:"mcp.connection_revoked",entityType:"mcp_connection",entityId:grant.id,details:{clientId:grant.clientId}});
+    },
+    resolveBrokerInstanceId(): Promise<string | null> {
+      return resolveMcpBrokerInstanceId(db);
     },
   };
 }

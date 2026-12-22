@@ -226,12 +226,12 @@ export function createChatInboundAuthority(db: Db, options: InboundAuthorityOpti
     }
     const githubAccess = await githubChatPrincipalAccess(tx, endpoint, principalId);
     if (githubAccess) return githubAccess;
-    // Link confirmation already uses this transaction-scoped identity key.
-    // Taking it at the final task mutation boundary prevents a newly confirmed
-    // identity from racing the authorization snapshot. Row locks below also
-    // serialize revocation and membership changes that do not use this key.
+    // Link confirmation already uses this transaction-scoped identity key with
+    // an exclusive advisory lock. Taking a shared lock at the read-only
+    // authorization boundary serializes against link mutations without
+    // serializing concurrent steady-state messages from the same principal.
     await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtextextended(${`chat-identity:${endpoint.companyId}:${principalId}`}, 0))`,
+      sql`select pg_advisory_xact_lock_shared(hashtextextended(${`chat-identity:${endpoint.companyId}:${principalId}`}, 0))`,
     );
     const link = await tx
       .select({
