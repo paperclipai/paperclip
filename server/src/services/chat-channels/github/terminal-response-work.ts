@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, isNotNull, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, sql } from "drizzle-orm";
 import { chatActions, chatConversations, chatDeliveries, chatEndpointLeases, chatEndpointResources,
   chatEndpoints, chatMessageLinks, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
@@ -56,6 +56,33 @@ export function registerGitHubTerminalResponseWork(
   const waitKey = sql<string>`${GITHUB_TERMINAL_RESPONSE_DECISION_VERSION} || '|' || coalesce(${latestIssueRun.version}, 'none')
     || '|' || ${issues.status} || '|' || ${actionVersion} || '|' || ${latestPublication}`;
   async function page(scope?: Scope, cursor?: string, actionId?: string) {
+    let issueConversationIds: string[] | undefined;
+    if (scope?.issueId && !actionId) {
+      // Short-circuit run-milestone wakes for issues with no GitHub
+      // conversations before scanning open github_response_comment actions
+      // and joining chat_deliveries/chat_message_links/heartbeat_runs.
+      const conversations = await db
+        .select({ id: chatConversations.id })
+        .from(chatConversations)
+        .innerJoin(
+          chatEndpoints,
+          and(
+            eq(chatEndpoints.id, chatConversations.endpointId),
+            eq(chatEndpoints.companyId, chatConversations.companyId),
+          ),
+        )
+        .where(
+          and(
+            eq(chatConversations.companyId, scope.companyId),
+            eq(chatConversations.issueId, scope.issueId),
+            sql`${chatEndpoints.provider} = 'github'`,
+            scope.endpointId ? eq(chatConversations.endpointId, scope.endpointId) : undefined,
+            scope.conversationId ? eq(chatConversations.id, scope.conversationId) : undefined,
+          ),
+        );
+      if (conversations.length === 0) return [];
+      issueConversationIds = conversations.map((c) => c.id);
+    }
     return db.select({
       id: chatActions.id, companyId: chatActions.companyId, endpointId: chatActions.endpointId,
       deliveryId: chatActions.deliveryId, conversationId: chatConversations.id, issueId: issues.id,
@@ -82,6 +109,7 @@ export function registerGitHubTerminalResponseWork(
         broad(scope) && !actionId ? sql`${chatActions.result}->>'terminalWaitKey' is distinct from ${waitKey}` : undefined,
         scope ? eq(chatActions.companyId, scope.companyId) : undefined,
         scope?.issueId ? eq(issues.id, scope.issueId) : undefined,
+        issueConversationIds ? inArray(chatActions.conversationId, issueConversationIds) : undefined,
         scope?.conversationId ? eq(chatActions.conversationId, scope.conversationId) : undefined,
         scope?.deliveryId ? eq(chatActions.deliveryId, scope.deliveryId) : undefined,
         scope?.endpointId ? eq(chatActions.endpointId, scope.endpointId) : undefined,
