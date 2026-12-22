@@ -9145,6 +9145,8 @@ export function issueService(db: Db) {
     actorAgentId: string;
     actorRunId: string;
     expectedCheckoutRunId: string;
+    /** Tighter status re-assertion when the caller has one (svc.checkout). */
+    expectedStatuses?: string[];
   }) {
     return db.transaction(async (tx) => {
       const lockedIssue = await tx
@@ -9165,7 +9167,7 @@ export function issueService(db: Db) {
       }
 
       if (
-        lockedIssue.status !== "in_progress" ||
+        ISSUE_TERMINAL_STATUSES.has(lockedIssue.status) ||
         lockedIssue.assigneeAgentId !== input.actorAgentId ||
         lockedIssue.checkoutRunId !== input.expectedCheckoutRunId
       ) {
@@ -9221,12 +9223,19 @@ export function issueService(db: Db) {
           checkoutRunId: input.actorRunId,
           executionRunId: input.actorRunId,
           executionLockedAt: now,
+          status: "in_progress",
           updatedAt: now,
+          ...(lockedIssue.status !== "in_progress" ? { startedAt: now } : {}),
+          unblockDescriptor: sql`case when ${issues.status} = 'blocked' then null else ${issues.unblockDescriptor} end`,
+          blockedTransitionAt: sql`case when ${issues.status} = 'blocked' then null else ${issues.blockedTransitionAt} end`,
+          blockedOwnerNotifiedAt: sql`case when ${issues.status} = 'blocked' then null else ${issues.blockedOwnerNotifiedAt} end`,
         })
         .where(
           and(
             eq(issues.id, input.issueId),
-            eq(issues.status, "in_progress"),
+            input.expectedStatuses
+              ? inArray(issues.status, input.expectedStatuses)
+              : notInArray(issues.status, [...ISSUE_TERMINAL_STATUSES]),
             eq(issues.assigneeAgentId, input.actorAgentId),
             eq(issues.checkoutRunId, input.expectedCheckoutRunId),
           ),
@@ -9277,12 +9286,23 @@ export function issueService(db: Db) {
       await tx.execute(
         sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${input.actorRunId} for no key update`,
       );
-      const actorRun = await tx
-        .select({ status: heartbeatRuns.status, companyId: heartbeatRuns.companyId })
-        .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, input.actorRunId))
-        .then((rows) => rows[0] ?? null);
+      const [actorRun, lockedIssue] = await Promise.all([
+        tx
+          .select({ status: heartbeatRuns.status, companyId: heartbeatRuns.companyId })
+          .from(heartbeatRuns)
+          .where(eq(heartbeatRuns.id, input.actorRunId))
+          .then((rows) => rows[0] ?? null),
+        tx
+          .select({ status: issues.status })
+          .from(issues)
+          .where(eq(issues.id, input.issueId))
+          .then((rows) => rows[0] ?? null),
+      ]);
       if (!actorRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(actorRun.status))
+        return null;
+      // Stale-holder recovery applies at every non-terminal status (T4); a
+      // terminal issue keeps its assignment history untouched.
+      if (lockedIssue && ISSUE_TERMINAL_STATUSES.has(lockedIssue.status))
         return null;
 
       await notifyStatusCardIssueChange(tx, actorRun.companyId);
@@ -9293,12 +9313,17 @@ export function issueService(db: Db) {
           checkoutRunId: input.actorRunId,
           executionRunId: input.actorRunId,
           executionLockedAt: now,
+          status: "in_progress",
           updatedAt: now,
+          ...(!lockedIssue || lockedIssue.status !== "in_progress" ? { startedAt: now } : {}),
+          unblockDescriptor: sql`case when ${issues.status} = 'blocked' then null else ${issues.unblockDescriptor} end`,
+          blockedTransitionAt: sql`case when ${issues.status} = 'blocked' then null else ${issues.blockedTransitionAt} end`,
+          blockedOwnerNotifiedAt: sql`case when ${issues.status} = 'blocked' then null else ${issues.blockedOwnerNotifiedAt} end`,
         })
         .where(
           and(
             eq(issues.id, input.issueId),
-            eq(issues.status, "in_progress"),
+            notInArray(issues.status, [...ISSUE_TERMINAL_STATUSES]),
             eq(issues.assigneeAgentId, input.actorAgentId),
             isNull(issues.checkoutRunId),
             or(
@@ -15147,6 +15172,7 @@ export function issueService(db: Db) {
           actorAgentId: agentId,
           actorRunId: checkoutRunId,
           expectedCheckoutRunId: current.checkoutRunId,
+          expectedStatuses,
         });
         if (staleAdoption.adopted) {
           const row = await db
@@ -15279,7 +15305,7 @@ export function issueService(db: Db) {
         executionRunId: string | null;
       }) => {
         if (
-          candidate.status === "in_progress" &&
+          !ISSUE_TERMINAL_STATUSES.has(candidate.status) &&
           candidate.assigneeAgentId === actorAgentId &&
           sameRunLock(candidate.checkoutRunId, actorRunId)
         ) {
@@ -15295,7 +15321,7 @@ export function issueService(db: Db) {
         executionRunId: string | null;
       }) =>
         actorRunId &&
-        candidate.status === "in_progress" &&
+        !ISSUE_TERMINAL_STATUSES.has(candidate.status) &&
         candidate.assigneeAgentId === actorAgentId &&
         candidate.checkoutRunId == null &&
         (candidate.executionRunId == null ||
@@ -15332,7 +15358,7 @@ export function issueService(db: Db) {
 
         if (
           actorRunId &&
-          candidate.status === "in_progress" &&
+          !ISSUE_TERMINAL_STATUSES.has(candidate.status) &&
           candidate.assigneeAgentId === actorAgentId &&
           candidate.checkoutRunId &&
           candidate.checkoutRunId !== actorRunId
@@ -15427,11 +15453,13 @@ export function issueService(db: Db) {
         }
         if (
           actorAgentId &&
-          existing.status === "in_progress" &&
           existing.assigneeAgentId === actorAgentId &&
           existing.checkoutRunId &&
           !sameRunLock(existing.checkoutRunId, actorRunId ?? null)
         ) {
+          // Stale-holders-only at every status (T4): a live foreign holder is
+          // never silently cleared by an assignee release, at any issue
+          // status. Terminal/missing holders stay recoverable everywhere.
           const stale = await isTerminalOrMissingHeartbeatRun(
             existing.checkoutRunId,
             tx,
