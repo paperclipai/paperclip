@@ -2189,7 +2189,14 @@ function RequestToolActionCard({
           <CompactDecisionNote note={compactDecisionNote(interaction, [ask, payload.previewMarkdown])} />
           <DecisionPanel>
             <NeedsYouPanelRow icon={<Lock />} title={appName ? `${appName} · ${payload.toolDisplayName}` : payload.toolDisplayName} meta={previewIsLine ? preview.replace(/[*_`]/g, "") : toolArgumentsLine(payload.argumentsSummaryJson)} />
-            {preview && !previewIsLine ? <DecisionPanelMarkdown markdown={preview} lead={false} externalReferences={externalReferences} /> : null}
+            {preview && !previewIsLine ? (
+              <div
+                data-testid="tool-action-preview"
+                className="max-h-56 overflow-auto border-t border-border/60 pt-2 text-sm text-foreground"
+              >
+                <MarkdownBody className="paperclip-markdown-on-accent" externalReferences={externalReferences}>{preview}</MarkdownBody>
+              </div>
+            ) : null}
             {isPending ? inspectableArguments ? <details>
               <summary className="cursor-pointer text-xs font-medium text-muted-foreground">Arguments</summary>
               <pre className={cn("mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>{payload.argumentsSummaryJson}</pre>
@@ -2239,8 +2246,10 @@ function RequestToolActionCard({
         <span role="img" aria-label={payload.appDisplayName || payload.toolDisplayName}>
           <AppLogo name={payload.appDisplayName || payload.toolDisplayName} size={36} />
         </span>
-        <div className="min-w-0 flex-1 space-y-1 text-sm">
-          <MarkdownBody externalReferences={externalReferences}>{payload.previewMarkdown || payload.toolDisplayName}</MarkdownBody>
+        <div className="min-w-0 flex-1 space-y-2 text-sm">
+          <div data-testid="tool-action-preview" className="max-h-56 overflow-auto">
+            <MarkdownBody externalReferences={externalReferences}>{payload.previewMarkdown || payload.toolDisplayName}</MarkdownBody>
+          </div>
           {!isPending ? <ToolActionResolution state={state} interaction={interaction} /> : null}
         </div>
       </div>
