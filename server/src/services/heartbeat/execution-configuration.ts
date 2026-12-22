@@ -46,6 +46,7 @@ import { collectRunFailureSecretValues } from "../run-failure-diagnostics.js";
 import { skillVersionSelectionMap } from "../runtime-skill-selections.js";
 import { environmentSkillConfig } from "../environment-skills.js";
 import type { selectHeartbeatEnvironment } from "./environment-selection.js";
+import { heartbeatExternalProvider } from "./external-provider.js";
 import type { createHeartbeatRetries } from "./retries.js";
 import type { createHeartbeatLifecycle } from "./run-lifecycle.js";
 import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
@@ -205,19 +206,18 @@ async function prepareHeartbeatExecutionConfigurationInner(
   // A plugin Runner-task environment runs only managed AI connections or Cloud
   // starter-trial inference. Refuse a new admission before secrets, leases, or
   // provider calls. Resumed native input keeps the contract it was admitted under.
-  const initialHarness = agentHarnessType(agent.adapterType, sourceWorkspaceConfig);
-  if (!["openai_dot", "grok_bot", "muse"].includes(initialHarness) && requiresPluginRunnerAiConnection({
+  if (!persistedNativeExecutionInput && heartbeatExternalProvider({ run, agent }) === null && requiresPluginRunnerAiConnection({
     adapterType: agent.adapterType,
     preconfiguredHome,
     hasAiBinding: Boolean(input.config.aiBinding),
     runtimeConfig: agent.runtimeConfig,
-  }) && !persistedNativeExecutionInput
-    && selectedEnvironmentForConfig && await pluginEnvironmentRunnerTaskDriver(db, selectedEnvironmentForConfig)) {
+  }) && selectedEnvironmentForConfig && await pluginEnvironmentRunnerTaskDriver(db, selectedEnvironmentForConfig)) {
     throw new ConfigurationIncompleteFailure(pluginRunnerAiConnectionRequiredMessage(preconfiguredHome), {
       configurationIncomplete: { reason: PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, actionUrl: `/agents/${agent.id}/runtime`,
         ...(preconfiguredHome ? { homeMode: "preconfigured" } : {}) },
     });
   }
+  const initialHarness = agentHarnessType(agent.adapterType, sourceWorkspaceConfig);
   const observabilityKind = (harness: string) => harness === "codex_local" ? "codex" as const
     : harness === "claude_local" ? "claude" as const
       : harness === "opencode_local" && agent.adapterType === "paperclip_runner" ? "opencode" as const : undefined;
