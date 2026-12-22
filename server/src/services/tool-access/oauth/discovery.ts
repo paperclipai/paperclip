@@ -378,8 +378,10 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
     // this connection, never from the plugin's manifest: the client secret and
     // the refresh token go to the token endpoint. They pass the same gate below.
     const plugin = method.transport === "plugin";
-    const entered = plugin ? connectionSettings : {};
-    const enteredText = (key: string) => typeof entered[key] === "string" && entered[key].trim() ? entered[key].trim() : null;
+    const enteredText = (key: string) => {
+      const value = connectionSettings[key];
+      return typeof value === "string" && value.trim() ? value.trim() : null;
+    };
     let authorizationUrl = plugin ? enteredText("authorizationUrl") : method.defaults?.authorizationEndpoint ?? null;
     let tokenUrl = plugin ? enteredText("tokenUrl") : method.defaults?.tokenEndpoint ?? null;
     const metadataUrl = plugin ? null : method.defaults?.metadataUrl ?? null;
