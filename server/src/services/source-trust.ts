@@ -1,12 +1,14 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, heartbeatRuns, issueComments, issues, projects } from "@paperclipai/db";
+import { agents, documents, heartbeatRuns, issueComments, issueDocuments, issues, projects } from "@paperclipai/db";
 import {
+  isUuidLike,
   LOW_TRUST_REVIEW_PRESET,
   type SchemaBlock,
   type SourceTrustArtifactKind,
   type SourceTrustMetadata,
 } from "@paperclipai/shared";
+import { inUuidArray } from "../database-id-filter.js";
 import { forbidden } from "../errors.js";
 import { readObject } from "../lib/objects.js";
 import { preparedStatement, supportsPreparedStatements } from "./prepared-statements.js";
@@ -444,23 +446,57 @@ export async function redactQuarantinedActivityRowsForAgent<
           const details = readObject(row.details);
           const commentId = typeof details?.commentId === "string" ? details.commentId : null;
           const bodySnippet = typeof details?.bodySnippet === "string" ? details.bodySnippet : null;
-          return commentId && bodySnippet && bodySnippet !== LOW_TRUST_QUARANTINED_BODY ? commentId : null;
+          return commentId && isUuidLike(commentId) && bodySnippet && bodySnippet !== LOW_TRUST_QUARANTINED_BODY
+            ? commentId
+            : null;
         })
         .filter((id): id is string => id !== null),
     ),
   ];
-  if (candidateCommentIds.length === 0) return rows;
+  const candidateDocumentIds = [
+    ...new Set(
+      rows
+        .map((row) => {
+          const details = readObject(row.details);
+          const documentId = typeof details?.documentId === "string" ? details.documentId : null;
+          const hasUnredactedTitle =
+            (typeof details?.title === "string" && details.title !== LOW_TRUST_QUARANTINED_BODY) ||
+            (typeof details?.documentTitle === "string" && details.documentTitle !== LOW_TRUST_QUARANTINED_BODY);
+          return documentId && isUuidLike(documentId) && hasUnredactedTitle ? documentId : null;
+        })
+        .filter((id): id is string => id !== null),
+    ),
+  ];
+  if (candidateCommentIds.length === 0 && candidateDocumentIds.length === 0) return rows;
 
-  const commentRows = await db
-    .select({
-      id: issueComments.id,
-      issueId: issueComments.issueId,
-      sourceTrust: issueComments.sourceTrust,
-      projectId: issues.projectId,
-    })
-    .from(issueComments)
-    .leftJoin(issues, and(eq(issues.id, issueComments.issueId), eq(issues.companyId, companyId)))
-    .where(and(eq(issueComments.companyId, companyId), inArray(issueComments.id, candidateCommentIds)));
+  const [commentRows, documentRows] = await Promise.all([
+    candidateCommentIds.length > 0
+      ? db
+          .select({
+            id: issueComments.id,
+            sourceTrust: issueComments.sourceTrust,
+            projectId: issues.projectId,
+          })
+          .from(issueComments)
+          .leftJoin(issues, and(eq(issues.id, issueComments.issueId), eq(issues.companyId, companyId)))
+          .where(and(eq(issueComments.companyId, companyId), inUuidArray(issueComments.id, candidateCommentIds)))
+      : Promise.resolve([]),
+    candidateDocumentIds.length > 0
+      ? db
+          .select({
+            id: documents.id,
+            sourceTrust: documents.sourceTrust,
+            projectId: issues.projectId,
+          })
+          .from(documents)
+          .leftJoin(
+            issueDocuments,
+            and(eq(issueDocuments.documentId, documents.id), eq(issueDocuments.companyId, companyId)),
+          )
+          .leftJoin(issues, and(eq(issues.id, issueDocuments.issueId), eq(issues.companyId, companyId)))
+          .where(and(eq(documents.companyId, companyId), inUuidArray(documents.id, candidateDocumentIds)))
+      : Promise.resolve([]),
+  ]);
 
   const quarantinedCommentsById = new Map<string, string | null>();
   for (const comment of commentRows) {
@@ -468,17 +504,23 @@ export async function redactQuarantinedActivityRowsForAgent<
       quarantinedCommentsById.set(comment.id, comment.projectId ?? null);
     }
   }
-  if (quarantinedCommentsById.size === 0) return rows;
+  const quarantinedDocumentsById = new Map<string, string | null>();
+  for (const doc of documentRows) {
+    if (isLowTrustQuarantined(doc.sourceTrust)) {
+      quarantinedDocumentsById.set(doc.id, doc.projectId ?? null);
+    }
+  }
+  if (quarantinedCommentsById.size === 0 && quarantinedDocumentsById.size === 0) return rows;
 
   const actorAgentId = actor.agentId ?? null;
   const actorRunId = actor.runId ?? null;
-  const distinctProjectIds = [
-    ...new Set(
-      [...quarantinedCommentsById.values()].filter(
-        (projectId): projectId is string => typeof projectId === "string" && projectId.length > 0,
-      ),
-    ),
-  ];
+  const allProjectIds = new Set<string | null>([
+    ...quarantinedCommentsById.values(),
+    ...quarantinedDocumentsById.values(),
+  ]);
+  const distinctProjectIds = [...allProjectIds].filter(
+    (projectId): projectId is string => typeof projectId === "string" && isUuidLike(projectId),
+  );
   const [agentRow, runRow, projectRows] = await Promise.all([
     actorAgentId
       ? db
@@ -506,7 +548,7 @@ export async function redactQuarantinedActivityRowsForAgent<
             executionWorkspacePolicy: projects.executionWorkspacePolicy,
           })
           .from(projects)
-          .where(and(eq(projects.companyId, companyId), inArray(projects.id, distinctProjectIds)))
+          .where(and(eq(projects.companyId, companyId), inUuidArray(projects.id, distinctProjectIds)))
       : Promise.resolve([]),
   ]);
   const runVerified = !actorRunId || (runRow !== null && runRow.agentId === actorAgentId);
@@ -515,7 +557,7 @@ export async function redactQuarantinedActivityRowsForAgent<
   const projectsById = new Map(projectRows.map((project) => [project.id, project]));
 
   const redactByProjectKey = new Map<string, boolean>();
-  for (const projectId of new Set(quarantinedCommentsById.values())) {
+  for (const projectId of allProjectIds) {
     const key = projectId ?? "";
     if (!actorAgentId || !runVerified) {
       redactByProjectKey.set(key, true);
@@ -534,18 +576,29 @@ export async function redactQuarantinedActivityRowsForAgent<
   let changed = false;
   const nextRows = rows.map((row) => {
     const details = readObject(row.details);
-    const commentId = typeof details?.commentId === "string" ? details.commentId : null;
-    if (!commentId || !quarantinedCommentsById.has(commentId)) return row;
-    const projectKey = quarantinedCommentsById.get(commentId) ?? "";
-    if (!(redactByProjectKey.get(projectKey) ?? true)) return row;
+    if (!details) return row;
+    let nextDetails: Record<string, unknown> | null = null;
+    const commentId = typeof details.commentId === "string" ? details.commentId : null;
+    if (commentId && quarantinedCommentsById.has(commentId)) {
+      const projectKey = quarantinedCommentsById.get(commentId) ?? "";
+      if (redactByProjectKey.get(projectKey) ?? true) {
+        nextDetails = { ...details, bodySnippet: LOW_TRUST_QUARANTINED_BODY };
+      }
+    }
+    const documentId = typeof details.documentId === "string" ? details.documentId : null;
+    if (documentId && quarantinedDocumentsById.has(documentId)) {
+      const projectKey = quarantinedDocumentsById.get(documentId) ?? "";
+      if (redactByProjectKey.get(projectKey) ?? true) {
+        nextDetails = {
+          ...(nextDetails ?? details),
+          ...(typeof details.title === "string" ? { title: LOW_TRUST_QUARANTINED_BODY } : {}),
+          ...(typeof details.documentTitle === "string" ? { documentTitle: LOW_TRUST_QUARANTINED_BODY } : {}),
+        };
+      }
+    }
+    if (!nextDetails) return row;
     changed = true;
-    return {
-      ...row,
-      details: {
-        ...details,
-        bodySnippet: LOW_TRUST_QUARANTINED_BODY,
-      },
-    };
+    return { ...row, details: nextDetails };
   });
   return changed ? nextRows : rows;
 }

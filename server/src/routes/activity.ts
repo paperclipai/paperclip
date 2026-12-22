@@ -426,7 +426,8 @@ export function activityRoutes(db: Db) {
         typeof req.query.commentIds === "string" && req.query.commentIds ? req.query.commentIds.split(",") : [],
       );
       if (!parsed.success) throw badRequest("commentIds must contain at most 100 UUIDs");
-      res.json(await svc.inputFactsForIssue(issue.companyId, issue.id, parsed.data));
+      const inputFacts = await svc.inputFactsForIssue(issue.companyId, issue.id, parsed.data);
+      res.json(await redactQuarantinedActivityRowsForAgent(db, req.actor, issue.companyId, inputFacts));
       return;
     }
     const rows = await (req.query.view === "recent" ? svc.forIssue(issue.id, 50, issue.companyId) : svc.forIssue(issue.id, undefined, issue.companyId));

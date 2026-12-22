@@ -9055,9 +9055,9 @@ export function issueRoutes(
         : resolveVisibleChannelPathForIssue(req, issue),
     ]);
     const hasQuarantinedArtifact =
-      isLowTrustQuarantined(documentPayload.planDocument?.sourceTrust) ||
-      documentPayload.documentSummaries.some((summary) => isLowTrustQuarantined(summary.sourceTrust)) ||
-      workProducts.some((wp) => isLowTrustQuarantined(wp.sourceTrust));
+      isLowTrustQuarantined(documentPayload?.planDocument?.sourceTrust) ||
+      (documentPayload?.documentSummaries ?? []).some((summary) => isLowTrustQuarantined(summary.sourceTrust)) ||
+      (workProducts ?? []).some((wp) => isLowTrustQuarantined(wp.sourceTrust));
     const redactLowTrust =
       hasQuarantinedArtifact && req.actor.type === "agent"
         ? preloaded?.redactLowTrust ?? (await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req)))
@@ -9065,14 +9065,14 @@ export function issueRoutes(
     const visibleDocumentPayload = redactLowTrust
       ? {
           ...documentPayload,
-          planDocument: documentPayload.planDocument
+          planDocument: documentPayload?.planDocument
             ? sanitizeQuarantinedDocumentForHigherTrust(documentPayload.planDocument)
             : null,
-          documentSummaries: documentPayload.documentSummaries.map(sanitizeQuarantinedDocumentForHigherTrust),
+          documentSummaries: (documentPayload?.documentSummaries ?? []).map(sanitizeQuarantinedDocumentForHigherTrust),
         }
       : documentPayload;
     const visibleWorkProducts = redactLowTrust
-      ? workProducts.map(sanitizeQuarantinedWorkProductForHigherTrust)
+      ? (workProducts ?? []).map(sanitizeQuarantinedWorkProductForHigherTrust)
       : workProducts;
     return {
       ...stripIssueClaimTokenHash(issue),
@@ -9590,10 +9590,16 @@ export function issueRoutes(
           comments: recentCommentsAndFacts.recentComments.comments.map(sanitizeQuarantinedCommentForHigherTrust),
         }
       : recentCommentsAndFacts.recentComments;
+    const visibleCommentInputFacts = await redactQuarantinedActivityRowsForAgent(
+      db,
+      req.actor,
+      issue.companyId,
+      recentCommentsAndFacts.commentInputFacts,
+    );
     return {
       issue: issueCore,
       recentComments: visibleRecentComments,
-      commentInputFacts: recentCommentsAndFacts.commentInputFacts,
+      commentInputFacts: visibleCommentInputFacts,
       recentActivity,
       recentRuns,
       interactions: interactions.map(presentReviewQuestion),
@@ -11403,9 +11409,9 @@ export function issueRoutes(
     );
     res.setHeader("Server-Timing", timing.header());
     const hasQuarantinedArtifactInPayload =
-      isLowTrustQuarantined(documentPayload.planDocument?.sourceTrust) ||
-      documentPayload.documentSummaries.some((summary) => isLowTrustQuarantined(summary.sourceTrust)) ||
-      workProducts.some((wp) => isLowTrustQuarantined(wp.sourceTrust));
+      isLowTrustQuarantined(documentPayload?.planDocument?.sourceTrust) ||
+      (documentPayload?.documentSummaries ?? []).some((summary) => isLowTrustQuarantined(summary.sourceTrust)) ||
+      (workProducts ?? []).some((wp) => isLowTrustQuarantined(wp.sourceTrust));
     const redactDocumentPayload =
       hasQuarantinedArtifactInPayload && req.actor.type === "agent"
         ? await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
@@ -11413,14 +11419,14 @@ export function issueRoutes(
     const visibleDocumentPayload = redactDocumentPayload
       ? {
           ...documentPayload,
-          planDocument: documentPayload.planDocument
+          planDocument: documentPayload?.planDocument
             ? sanitizeQuarantinedDocumentForHigherTrust(documentPayload.planDocument)
             : null,
-          documentSummaries: documentPayload.documentSummaries.map(sanitizeQuarantinedDocumentForHigherTrust),
+          documentSummaries: (documentPayload?.documentSummaries ?? []).map(sanitizeQuarantinedDocumentForHigherTrust),
         }
       : documentPayload;
     const visibleWorkProducts = redactDocumentPayload
-      ? workProducts.map(sanitizeQuarantinedWorkProductForHigherTrust)
+      ? (workProducts ?? []).map(sanitizeQuarantinedWorkProductForHigherTrust)
       : workProducts;
     res.json({
       ...stripIssueClaimTokenHash(issue),
