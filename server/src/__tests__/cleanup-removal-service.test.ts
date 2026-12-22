@@ -280,12 +280,18 @@ describeEmbeddedPostgres("cleanup removal services", () => {
       meter.uninstall();
     }
 
-    const released = await db.select().from(routines).where(eq(routines.companyId, many.companyId));
+    const [released, revisions] = await Promise.all([
+      db.select().from(routines).where(eq(routines.companyId, many.companyId)),
+      db.select().from(routineRevisions).where(eq(routineRevisions.companyId, many.companyId)),
+    ]);
     expect(released).toHaveLength(5);
+    expect(revisions).toHaveLength(5);
+    const revisionById = new Map(revisions.map((revision) => [revision.id, revision]));
     for (const routine of released) {
       expect(routine).toMatchObject({ assigneeAgentId: null, status: "paused", latestRevisionNumber: 1 });
-      const [revision] = await db.select().from(routineRevisions).where(eq(routineRevisions.id, routine.latestRevisionId!));
-      expect(revision).toMatchObject({ routineId: routine.id, revisionNumber: 1, changeSummary: "Default agent deleted" });
+      expect(revisionById.get(routine.latestRevisionId!)).toMatchObject({
+        routineId: routine.id, revisionNumber: 1, changeSummary: "Default agent deleted",
+      });
     }
   });
 
