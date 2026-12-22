@@ -700,6 +700,7 @@ export function deriveRecoveryActionViews(params: {
         if (row.status !== "active" && row.status !== "escalated" && !row.hasReplayBlocked) return false;
         const aiOwnedCause =
           row.cause === "configuration_incomplete"
+          || row.cause === "dot_remote_workspace_access_unavailable"
           || row.cause === "stranded_assigned_issue"
           || row.cause === "native_provider_terminal_failed"
           || isAiAuthenticationFailure(row.cause);

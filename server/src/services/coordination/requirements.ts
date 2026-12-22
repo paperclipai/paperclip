@@ -38,6 +38,8 @@ import {
   type RecordServiceActor,
 } from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
+import { shouldRedactQuarantinedRecordForActor } from "../records/trust-policy.js";
+import { LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 import { assertPredicateReferencedResourcesReadableInTx } from "./record-requirements.js";
 import {
   assertAgentCannotWeakenProtectedRequirement,
@@ -293,7 +295,21 @@ export async function hydrateRecordRequirementDtosInTx(params: {
     tasksByRrId.set(link.recordRequirementId, list);
   }
 
+  const distinctRecordIds = [...new Set(refreshedPairs.map((p) => p.rr.recordId))];
+  const recordTrustRows =
+    distinctRecordIds.length > 0
+      ? await tx
+          .select({ id: records.id, sourceTrust: records.sourceTrust })
+          .from(records)
+          .where(and(eq(records.companyId, companyId), inArray(records.id, distinctRecordIds)))
+      : [];
+  const sourceTrustByRecordId = new Map(recordTrustRows.map((r) => [r.id, r.sourceTrust]));
+
   return refreshedPairs.map(({ rr, req }) => {
+    const redactRecord = shouldRedactQuarantinedRecordForActor(
+      sourceTrustByRecordId.get(rr.recordId),
+      actor,
+    );
     const storedPhase = rr.reviewPhase ?? null;
     const effectivePhase =
       req.kind === "quality"
@@ -311,22 +327,38 @@ export async function hydrateRecordRequirementDtosInTx(params: {
       position: rr.position,
       scopeFinalized: rr.scopeFinalized,
       overrideOutcome: rr.overrideOutcome ?? null,
-      resolutionReason: rr.resolutionReason ?? null,
+      resolutionReason: redactRecord
+        ? rr.resolutionReason
+          ? LOW_TRUST_QUARANTINED_BODY
+          : null
+        : (rr.resolutionReason ?? null),
       resolvedByUserId: rr.resolvedByUserId ?? null,
       resolvedByAgentId: rr.resolvedByAgentId ?? null,
       resolvedAt: rr.resolvedAt ? rr.resolvedAt.toISOString() : null,
       reviewPhase: effectivePhase,
       storedReviewPhase: storedPhase,
-      approvedSnapshot: rr.approvedSnapshot ?? null,
+      approvedSnapshot: redactRecord ? null : (rr.approvedSnapshot ?? null),
       approvalId: rr.approvalId ?? null,
-      lastReviewNote: rr.lastReviewNote ?? null,
+      lastReviewNote: redactRecord
+        ? rr.lastReviewNote
+          ? LOW_TRUST_QUARANTINED_BODY
+          : null
+        : (rr.lastReviewNote ?? null),
       lastReviewedByUserId: rr.lastReviewedByUserId ?? null,
       lastReviewedByAgentId: rr.lastReviewedByAgentId ?? null,
       lastReviewedAt: rr.lastReviewedAt ? rr.lastReviewedAt.toISOString() : null,
       outcome: rr.cachedOutcome,
       isStaleReview: rr.cachedIsStaleReview,
-      reason: rr.cachedReason ?? "",
-      progressLabel: rr.cachedProgressLabel ?? null,
+      reason: redactRecord
+        ? rr.cachedReason
+          ? LOW_TRUST_QUARANTINED_BODY
+          : ""
+        : (rr.cachedReason ?? ""),
+      progressLabel: redactRecord
+        ? rr.cachedProgressLabel
+          ? LOW_TRUST_QUARANTINED_BODY
+          : null
+        : (rr.cachedProgressLabel ?? null),
       nextEvalAt: rr.nextEvalAt ? rr.nextEvalAt.toISOString() : null,
       lastEvaluatedAt: rr.lastEvaluatedAt.toISOString(),
       requirement: reqDtos.get(req.id)!,

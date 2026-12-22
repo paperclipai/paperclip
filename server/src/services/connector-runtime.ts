@@ -216,7 +216,7 @@ async function materializeConnectorSkill(connector: ConnectorDefinition, tools: 
   const bundle = await materializeAsset([
     { path: "SKILL.md", content: Buffer.from(`${markdown}\n\n<!-- Connector tools revision: ${toolRevision} -->\n`), mode: 0o444 },
     ...(connector.key === "slack" ? [{ path: "TOOLS.json", content: Buffer.from(JSON.stringify(tools, null, 2)), mode: 0o444 }] : []),
-  ]);
+  ], "skill");
   return { markdown, bundle };
 }
 

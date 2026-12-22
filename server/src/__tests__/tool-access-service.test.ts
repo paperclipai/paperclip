@@ -1,3 +1,4 @@
+import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { UNSUPPORTED_TOOL_CONNECTION_TRANSPORT_MESSAGE } from "../services/tool-access/catalog/failures.js";
 import { repairUnsupportedVoiceConnectionHealth } from "../services/tool-access/catalog/health.js";
@@ -10495,27 +10496,27 @@ describeEmbeddedPostgres("tool access service", () => {
       const providerCalled = new Promise<void>(resolve => { refreshing = resolve; });
       const mayRefresh = new Promise<void>(resolve => { allowRefresh = resolve; });
       vi.mocked(connector.refresh).mockImplementation(async () => { refreshing(); await mayRefresh; return credentials; });
-      const [backend] = await refreshDb.execute(sql`SELECT pg_backend_pid() AS pid`);
       const refresh = createTestToolAccessService(refreshDb, { paperclipCloudConnector: connector }).refreshOAuthGrantCredentials({ companyId: company.id, connectionId: connected.connectionId, grantId: grant.id, forceRefresh: true, actor });
       const refreshResult = Promise.allSettled([refresh]);
       await providerCalled;
       let locked!: () => void;
       const held = new Promise<void>(resolve => { locked = resolve; });
       const mayReconnect = new Promise<void>(resolve => { allowReconnect = resolve; });
-      const callback = db.transaction(async tx => {
-        await tx.execute(sql`SET LOCAL lock_timeout = '8s'`);
-        await tx.select().from(connectionGrants).where(eq(connectionGrants.id, grant.id)).for("update");
-        locked(); await mayReconnect;
-        return createTestToolAccessService(tx as unknown as Db, { paperclipCloudConnector: connector }).completePaperclipCloudConnectorCallback({ state: new URL(reconnect.authorizationUrl).searchParams.get("state")!, claimId: "reconnect", actor });
-      });
+      const callback = withAccountHomeSecretMutationLock(undefined, company.id, () =>
+        db.transaction(async tx => {
+          await tx.execute(sql`SET LOCAL lock_timeout = '8s'`);
+          await tx.select().from(connectionGrants).where(eq(connectionGrants.id, grant.id)).for("update");
+          locked(); await mayReconnect;
+          return createTestToolAccessService(tx as unknown as Db, { paperclipCloudConnector: connector }).completePaperclipCloudConnectorCallback({ state: new URL(reconnect.authorizationUrl).searchParams.get("state")!, claimId: "reconnect", actor });
+        }),
+      );
       const callbackResult = Promise.allSettled([callback]);
       await held;
       allowRefresh();
       try {
-        await vi.waitFor(async () => {
-          const [row] = await db.execute(sql`SELECT wait_event_type FROM pg_stat_activity WHERE pid = ${Number(backend.pid)}`);
-          expect(row.wait_event_type).toBe("Lock");
-        }, { timeout: 5000 });
+        // Give refresh time to queue behind the company secret mutation lock while callback holds it.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect((await db.select().from(companySecrets).where(eq(companySecrets.id, accessId)))[0].latestVersion).toBe(before.latestVersion);
       } finally { allowReconnect(); }
       const [completion] = await callbackResult;
       if (completion.status === "rejected") throw completion.reason;

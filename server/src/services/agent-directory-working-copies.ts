@@ -193,7 +193,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
         const [successor] = await insertCopy({ runId: input.runId, companyId: input.companyId, agentId: input.agentId, responsibleUserId: bound.onBehalfOfUserId!,
           entryFile: current.entryFile, baseHash: current.baseHash, localRoot: current.localRoot, executionRoot: current.executionRoot, location: current.location, state: "prepared", receipt });
         let handedOff = false;
-        try { return await store.locked(input.companyId, input.agentId, bound, false, async (tx, lockedAgent, canonical) => {
+        const completeHandoff = async (tx: Parameters<Parameters<typeof store.locked>[4]>[0], lockedAgent: Parameters<Parameters<typeof store.locked>[4]>[1], canonical: string) => {
           // The reservation's earlier check is only a hint. Serialize this last
           // validation and ownership transfer with every canonical writer.
           if (current.entryFile !== deriveBundleState(lockedAgent).entryFile ||
@@ -212,7 +212,19 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
           transports.delete(key(current));
           await patch(current, { state: "superseded", receipt: { schema: AGENT_FILES_CONTRACT, warm: true, successorRunId: input.runId } }, undefined, tx as unknown as Db);
           return successor!;
-        }); } catch (error) {
+        };
+        try {
+          return await withSharedAgentFileProjectionRead(
+            fileStorageDb(db),
+            { companyId: input.companyId, id: input.agentId },
+            (lockedAgent) => (agentInstructionsBundleMode(lockedAgent) !== "external" ? resolveManagedInstructionsRoot(lockedAgent) : null),
+            async (tx, lockedAgent, canonical) => {
+              await authorizeInstructionRead(tx, bound, lockedAgent);
+              return completeHandoff(tx, lockedAgent, canonical);
+            },
+            () => store.locked(input.companyId, input.agentId, bound, false, completeHandoff),
+          );
+        } catch (error) {
           // No process used this proposed owner. Remove it after the canonical
           // lock releases so the same run can restore a fresh directory.
           if (!handedOff) await db.delete(copies).where(and(eq(copies.companyId, input.companyId), eq(copies.runId, input.runId)));

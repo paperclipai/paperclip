@@ -24,7 +24,7 @@ import { supportsAcpxCredentialFile, validateCodexAuthDocument } from "./credent
 import { stageManagedAntigravityCredential } from "./antigravity-credentials.js";
 import { verifyAntigravityInstallation } from "./antigravity-installation.js";
 import { claudeNativeSkillPrompt } from "./native-skill-prompt.js";
-import { prepareStdioMcpBindings } from "../stdio-mcp.js";
+import { prepareStdioMcpBindings, stdioMcpLaunchBindings } from "../stdio-mcp.js";
 import { antigravityLocalLinkEvents } from "./antigravity-local-links.js";
 import { antigravityRouteChangeRefusal, antigravitySwarmArguments, antigravitySwarmBinding, antigravitySwarmLaunchEnvironment, type AntigravitySwarmChannel, antigravitySwarmTools, antigravitySwarmRouteRefusal, antigravitySwarmStateDirectory, isAntigravitySwarmRoute, verifyAntigravitySwarmInstallation } from "./antigravity-swarm-route.js";
 
@@ -551,6 +551,7 @@ export class AcpxRuntimeHost {
     let admissionSucceeded = false;
     let command: VerifiedAcpxCommandLease | null = null;
     let prefetchedCommand: Promise<VerifiedAcpxCommandLease> | null = null;
+    let prefetchedBridge: Promise<RunnerToolBridge | null> | null = null;
     let credential: AcpxProviderLifetimeLease | null = null;
     let toolBridge: RunnerToolBridge | null = null;
     let runtime: AcpxRuntimePort | null = null;
@@ -627,78 +628,137 @@ export class AcpxRuntimeHost {
         void pending.catch(() => undefined);
         return pending;
       };
+      const startBridge = (stdioMcpServerCount = 0) => options.semanticTools
+        ? acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: () => startRunnerToolBridge({
+              ...options.semanticTools!,
+              ...(swarmRoute && options.semanticTools!.tools ? { tools: antigravitySwarmTools(options.semanticTools!.tools) } : {}),
+              preserveToolNames: options.assignedMcpTransport === "prp",
+              preloadClaudeTaskTools: options.agent === "claude",
+              // The Antigravity CLI checks tool schemas with RE2, adds ~360 B of
+              // per-tool wrapper metadata, and packs MCP declarations smallest-first
+              // under a ~90 KB global cap across all MCP servers, silently dropping
+              // large tools like `paperclip_finish` / `paperclip_block` when combined
+              // catalogs overflow. Reserve headroom for any attached stdio MCP servers
+              // and keep the Runner bridge within the remaining safe budget.
+              ...(options.agent === "antigravity"
+                ? {
+                    schemaPatternDialect: "re2" as const,
+                    compactToolSchemas: true,
+                    toolListBudget: antigravityBridgeToolListBudget(stdioMcpServerCount),
+                  }
+                : {}),
+            }),
+            resource: "tool_bridge",
+            releaseLate: (lateToolBridge) => lateToolBridge.close(),
+            reportFailure: (failure) =>
+              dependencies.reportRetainedCleanupFailure(failure),
+          })
+        : Promise.resolve(null);
       admissionStage = "credential";
       if (options.agent === "antigravity") {
         assertAcpxProfileEnvironment(options.agent, options.environment ?? {});
         antigravityStateDirectory = antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
-        // Antigravity's environment is already validated and its lazy command args
-        // only read the state-directory path; start opening the verified command
-        // closure in parallel with credential staging, configuration, and mkdir.
+        // Antigravity's environment is already validated, its lazy command args
+        // only read the state-directory path, and its stdio MCP count can be
+        // read without mutating shared sandbox files; start opening the verified
+        // command closure and loopback tool bridge in parallel with credential
+        // staging, configuration, and mkdir.
+        const antigravityStdioMcpCount = options.providerPolicy?.readOnly
+          ? 0
+          : stdioMcpLaunchBindings(options.environment ?? {}).length;
         prefetchedCommand = startPrefetchedCommand();
-      } else if (options.agent === "grok") {
-        // Grok's verified command closure does not depend on staged credentials,
-        // owned configuration, or skill materialization; overlap it with them.
+        if (options.semanticTools) {
+          prefetchedBridge = startBridge(antigravityStdioMcpCount);
+          void prefetchedBridge.catch(() => undefined);
+        }
+      } else if (options.agent === "grok" || options.agent === "claude") {
+        // Grok and Claude's verified command closures and loopback tool bridge do
+        // not depend on staged credentials/lifetime leases, owned configuration,
+        // or skill materialization; overlap them with those admission steps.
         prefetchedCommand = startPrefetchedCommand();
+        if (options.semanticTools) {
+          prefetchedBridge = startBridge();
+          void prefetchedBridge.catch(() => undefined);
+        }
       }
-      if (options.agent === "codex" && !preconfigured) {
-        credential = await acquireAbortableAdmissionResource({
-          signal: options.signal,
-          acquire: async () => {
-            const lease = await (dependencies.stageCredential ?? stageManagedCodexCredential)({
-              agentHomeDirectory: sandbox.agentHomeDirectory,
-              environment: options.environment,
-              ...(options.managedCredentialSourcePath === undefined ? {} : {
-                sourcePath: options.managedCredentialSourcePath,
-                validateDocument: validateCodexAuthDocument,
+      credential = await measureBootstrapPhase("acpx.credential", async () => {
+        if (options.agent === "codex" && !preconfigured) {
+          return await acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: async () => {
+              const lease = await (dependencies.stageCredential ?? stageManagedCodexCredential)({
+                agentHomeDirectory: sandbox.agentHomeDirectory,
+                environment: options.environment,
+                ...(options.managedCredentialSourcePath === undefined ? {} : {
+                  sourcePath: options.managedCredentialSourcePath,
+                  validateDocument: validateCodexAuthDocument,
+                }),
+              });
+              return retainAcpxCredentialRefresh({
+                lease, agentHomeDirectory: sandbox.agentHomeDirectory,
+                retainRefresh: () => (admissionSucceeded || options.managedCredentialSourcePath !== undefined) && lease.mode !== "api_key",
+                keepPreviousRefresh: options.managedCredentialSourcePath !== undefined,
+              });
+            },
+            resource: "credential",
+            releaseLate: (lateCredential) => lateCredential.close(),
+            reportFailure: (failure) =>
+              dependencies.reportRetainedCleanupFailure(failure),
+          });
+        } else if (options.agent === "antigravity") {
+          return await acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: () => stageManagedAntigravityCredential({ agentHomeDirectory: sandbox.agentHomeDirectory,
+              environment: options.environment, retainRefresh: () => admissionSucceeded }),
+            resource: "credential", releaseLate: late => late.close(),
+            reportFailure: failure => dependencies.reportRetainedCleanupFailure(failure),
+          });
+        } else if (options.agent === "grok") {
+          return await acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: () => stageManagedGrokCredential({ agentHomeDirectory: sandbox.agentHomeDirectory, environment: options.environment,
+              sourcePath: options.managedCredentialSourcePath,
+              retainRefresh: () => admissionSucceeded || options.managedCredentialSourcePath !== undefined }),
+            resource: "credential", releaseLate: (lease) => lease.close(),
+            reportFailure: (failure) => dependencies.reportRetainedCleanupFailure(failure),
+          });
+        } else {
+          return await acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: () =>
+              acquireAcpxProviderLifetimeLease({
+                agentHomeDirectory: preconfigured ? sandbox.root : sandbox.agentHomeDirectory,
               }),
-            });
-            return retainAcpxCredentialRefresh({
-              lease, agentHomeDirectory: sandbox.agentHomeDirectory,
-              retainRefresh: () => (admissionSucceeded || options.managedCredentialSourcePath !== undefined) && lease.mode !== "api_key",
-              keepPreviousRefresh: options.managedCredentialSourcePath !== undefined,
-            });
-          },
-          resource: "credential",
-          releaseLate: (lateCredential) => lateCredential.close(),
-          reportFailure: (failure) =>
-            dependencies.reportRetainedCleanupFailure(failure),
-        });
-      } else if (options.agent === "antigravity") {
-        credential = await acquireAbortableAdmissionResource({
-          signal: options.signal,
-          acquire: () => stageManagedAntigravityCredential({ agentHomeDirectory: sandbox.agentHomeDirectory,
-            environment: options.environment, retainRefresh: () => admissionSucceeded }),
-          resource: "credential", releaseLate: late => late.close(),
-          reportFailure: failure => dependencies.reportRetainedCleanupFailure(failure),
-        });
-      } else if (options.agent === "grok") {
-        credential = await acquireAbortableAdmissionResource({
-          signal: options.signal,
-          acquire: () => stageManagedGrokCredential({ agentHomeDirectory: sandbox.agentHomeDirectory, environment: options.environment,
-            sourcePath: options.managedCredentialSourcePath,
-            retainRefresh: () => admissionSucceeded || options.managedCredentialSourcePath !== undefined }),
-          resource: "credential", releaseLate: (lease) => lease.close(),
-          reportFailure: (failure) => dependencies.reportRetainedCleanupFailure(failure),
-        });
-      } else {
-        credential = await acquireAbortableAdmissionResource({
-          signal: options.signal,
-          acquire: () =>
-            acquireAcpxProviderLifetimeLease({
-              agentHomeDirectory: preconfigured ? sandbox.root : sandbox.agentHomeDirectory,
-            }),
-          resource: "provider_lifetime",
-          releaseLate: (lateLifetime) => lateLifetime.close(),
-          reportFailure: (failure) =>
-            dependencies.reportRetainedCleanupFailure(failure),
-        });
-      }
+            resource: "provider_lifetime",
+            releaseLate: (lateLifetime) => lateLifetime.close(),
+            reportFailure: (failure) =>
+              dependencies.reportRetainedCleanupFailure(failure),
+          });
+        }
+      });
       options.signal?.throwIfAborted();
       admissionStage = "configuration";
       const configurationLifetime = credential;
-      await runAbortableAdmissionStage(
+      let antigravityStateDirectoryPrepared = false;
+      await measureBootstrapPhase("acpx.configuration", () => runAbortableAdmissionStage(
         options.signal,
-        async () => { await sandbox.initializeOwnedConfiguration?.(); },
+        async () => {
+          if (options.agent === "antigravity") {
+            antigravityStateDirectory ??= antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
+            const targetStateDir = antigravityStateDirectory;
+            const results = await Promise.allSettled([
+              sandbox.initializeOwnedConfiguration ? sandbox.initializeOwnedConfiguration() : Promise.resolve(),
+              mkdir(targetStateDir, { recursive: true, mode: 0o700 }),
+            ]);
+            const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+            if (failed !== undefined) throw failed.reason;
+            antigravityStateDirectoryPrepared = true;
+            return;
+          }
+          await sandbox.initializeOwnedConfiguration?.();
+        },
         cleanup => {
           pendingRuntimeOwnsCredential = true;
           const retained = cleanup.then(() => cleanupAbortedRuntimeAdmission(
@@ -707,7 +767,7 @@ export class AcpxRuntimeHost {
           retainRuntimeHostCleanup(retained);
           dependencies.retainAdmissionCleanup?.(retained);
         },
-      );
+      ));
       options.signal?.throwIfAborted();
       admissionStage = "credential";
       // Antigravity's selected OAuth document has already been validated and
@@ -717,7 +777,9 @@ export class AcpxRuntimeHost {
       let launchEnvironment = sandbox.launchEnvironment;
       if (options.agent === "antigravity") {
         antigravityStateDirectory ??= antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
-        await mkdir(antigravityStateDirectory, { recursive: true, mode: 0o700 });
+        if (!antigravityStateDirectoryPrepared) {
+          await mkdir(antigravityStateDirectory, { recursive: true, mode: 0o700 });
+        }
         if (swarmRoute) {
           launchEnvironment = Object.freeze(antigravitySwarmLaunchEnvironment(launchEnvironment, { agentHomeDirectory: sandbox.agentHomeDirectory }));
         }
@@ -780,6 +842,11 @@ export class AcpxRuntimeHost {
         // The lifetime lease proves the previous provider has stopped. Refresh
         // the assigned snapshot before every launch, including durable resume;
         // Claude discovers user skills beneath its isolated CLAUDE_CONFIG_DIR.
+        // Overlap loopback tool-bridge startup with skill materialization.
+        if (options.semanticTools && prefetchedBridge === null) {
+          prefetchedBridge = startBridge();
+          void prefetchedBridge.catch(() => undefined);
+        }
         const skillsHome = join(sandbox.agentHomeDirectory, "skills");
         await releaseMaterializedNativeRuntimeSkills(skillsHome);
         await materializeNativeRuntimeSkills(
@@ -791,34 +858,6 @@ export class AcpxRuntimeHost {
       const extraStdioMcpServers = options.providerPolicy?.readOnly
         ? []
         : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root);
-      const startBridge = () => options.semanticTools
-        ? acquireAbortableAdmissionResource({
-            signal: options.signal,
-            acquire: () => startRunnerToolBridge({
-              ...options.semanticTools!,
-              ...(swarmRoute && options.semanticTools!.tools ? { tools: antigravitySwarmTools(options.semanticTools!.tools) } : {}),
-              preserveToolNames: options.assignedMcpTransport === "prp",
-              preloadClaudeTaskTools: options.agent === "claude",
-              // The Antigravity CLI checks tool schemas with RE2, adds ~360 B of
-              // per-tool wrapper metadata, and packs MCP declarations smallest-first
-              // under a ~90 KB global cap across all MCP servers, silently dropping
-              // large tools like `paperclip_finish` / `paperclip_block` when combined
-              // catalogs overflow. Reserve headroom for any attached stdio MCP servers
-              // and keep the Runner bridge within the remaining safe budget.
-              ...(options.agent === "antigravity"
-                ? {
-                    schemaPatternDialect: "re2" as const,
-                    compactToolSchemas: true,
-                    toolListBudget: antigravityBridgeToolListBudget(extraStdioMcpServers.length),
-                  }
-                : {}),
-            }),
-            resource: "tool_bridge",
-            releaseLate: (lateToolBridge) => lateToolBridge.close(),
-            reportFailure: (failure) =>
-              dependencies.reportRetainedCleanupFailure(failure),
-          })
-        : Promise.resolve(null);
       // Pi verifies signed command bytes at the command boundary before opening
       // any tool bridge; other agents can overlap command open with tool bridge setup.
       await measureBootstrapPhase("acpx.command_and_bridge", async () => {
@@ -826,14 +865,16 @@ export class AcpxRuntimeHost {
           admissionStage = "command";
           command = await openProviderCommand();
           admissionStage = "tool_bridge";
-          toolBridge = await startBridge();
+          toolBridge = await startBridge(extraStdioMcpServers.length);
         } else {
           admissionStage = "command";
           const commandPromise = prefetchedCommand ?? openProviderCommand();
           prefetchedCommand = null;
+          const bridgePromise = prefetchedBridge ?? startBridge(extraStdioMcpServers.length);
+          prefetchedBridge = null;
           const [commandResult, toolBridgeResult] = await Promise.allSettled([
             commandPromise,
-            startBridge(),
+            bridgePromise,
           ]);
           if (commandResult.status === "fulfilled") command = commandResult.value;
           if (toolBridgeResult.status === "fulfilled") toolBridge = toolBridgeResult.value;
@@ -1002,6 +1043,36 @@ export class AcpxRuntimeHost {
     } catch (error) {
       error = classifyAcpxProfileError(options.agent, error) ?? error;
       recordAcpxAdmissionFailure(error, admissionStage);
+      if (prefetchedBridge !== null && toolBridge === null) {
+        const pendingBridge = prefetchedBridge;
+        prefetchedBridge = null;
+        const settledBridge = await Promise.race([
+          pendingBridge.then(
+            (bridge) => ({ status: "fulfilled" as const, value: bridge }),
+            () => ({ status: "rejected" as const }),
+          ),
+          new Promise<{ status: "pending" }>((resolve) => setTimeout(() => resolve({ status: "pending" }), 0)),
+        ]);
+        if (settledBridge.status === "fulfilled") {
+          toolBridge = settledBridge.value;
+        } else if (settledBridge.status === "pending") {
+          const lateBridgeCleanup = pendingBridge.then(
+            (bridge) =>
+              bridge === null
+                ? undefined
+                : releaseRetainedAdmissionResource({
+                    resource: bridge,
+                    resourceKind: "tool_bridge",
+                    release: (lateToolBridge) => lateToolBridge.close(),
+                    reportFailure: (failure) =>
+                      dependencies.reportRetainedCleanupFailure(failure),
+                  }),
+            () => undefined,
+          );
+          retainRuntimeHostCleanup(lateBridgeCleanup);
+          dependencies.retainAdmissionCleanup?.(lateBridgeCleanup);
+        }
+      }
       if (prefetchedCommand !== null && command === null) {
         const pending = prefetchedCommand;
         prefetchedCommand = null;
