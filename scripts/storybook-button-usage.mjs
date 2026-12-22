@@ -33,21 +33,34 @@ function patternNames(pattern, names = []) {
   return names;
 }
 
-/** Value names a statement list declares in its own scope (enough to detect a shadowed import). */
+/** Lexical names a statement list declares in its own block scope (enough to detect a shadowed import). */
 function declaredNames(statements) {
   return statements.flatMap(statement => {
     const node = statement?.type === "ExportNamedDeclaration" || statement?.type === "ExportDefaultDeclaration" ? statement.declaration : statement;
-    if (node?.type === "VariableDeclaration") return node.declarations.flatMap(declaration => patternNames(declaration.id));
+    // `var` is function-scoped; varNames() hoists it to the enclosing function, static block, or module.
+    if (node?.type === "VariableDeclaration") return node.kind === "var" ? [] : node.declarations.flatMap(declaration => patternNames(declaration.id));
     if ((node?.type === "FunctionDeclaration" || node?.type === "ClassDeclaration") && node.id) return [node.id.name];
     return [];
   });
 }
 
+const varScopeTypes = new Set(["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression", "StaticBlock"]);
+
+/** `var` names hoisted to the scope that owns `node`, without entering nested function or static-block scopes. */
+function varNames(node, names = []) {
+  if (Array.isArray(node)) { node.forEach(child => varNames(child, names)); return names; }
+  if (!node || typeof node.type !== "string" || varScopeTypes.has(node.type)) return names;
+  if (node.type === "VariableDeclaration" && node.kind === "var") node.declarations.forEach(declaration => patternNames(declaration.id, names));
+  for (const key in node) if (key !== "type" && node[key] && typeof node[key] === "object") varNames(node[key], names);
+  return names;
+}
+
 function scopeNames(node) {
   switch (node.type) {
     case "FunctionDeclaration": case "FunctionExpression": case "ArrowFunctionExpression":
-      return [...node.params.flatMap(param => patternNames(param)), ...(node.type === "FunctionExpression" && node.id ? [node.id.name] : [])];
-    case "BlockStatement": case "StaticBlock": return declaredNames(node.body);
+      return [...node.params.flatMap(param => patternNames(param)), ...(node.type === "FunctionExpression" && node.id ? [node.id.name] : []), ...varNames(node.body)];
+    case "StaticBlock": return [...declaredNames(node.body), ...varNames(node.body)];
+    case "BlockStatement": return declaredNames(node.body);
     case "SwitchStatement": return declaredNames(node.cases.flatMap(entry => entry.consequent));
     case "CatchClause": return patternNames(node.param);
     case "ForStatement": return node.init?.type === "VariableDeclaration" ? declaredNames([node.init]) : [];
@@ -85,7 +98,7 @@ export function buttonReferences(source, file, scope) {
   const starts = lineStarts(source);
   const entries = [];
   // Names declared by enclosing non-module scopes; a hit means the import is shadowed.
-  const shadows = [new Set(declaredNames(program.body).filter(name => !imports.has(name)))];
+  const shadows = [new Set([...declaredNames(program.body), ...varNames(program.body)].filter(name => !imports.has(name)))];
   const shadowed = name => shadows.some(names => names.has(name));
   const visit = node => {
     if (Array.isArray(node)) { node.forEach(visit); return; }

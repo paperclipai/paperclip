@@ -38,3 +38,23 @@ test("ignores other modules, aliased non-Button imports, and shadowed locals", (
   ].join("\n");
   assert.deepEqual(pick(buttonReferences(source, file, "app")), [{ line: 5, variant: "outline", size: "default" }]);
 });
+
+test("treats var declared in a nested block as shadowing for the whole enclosing function", () => {
+  const source = [
+    'import { Button } from "@/components/ui/button";',
+    "export function Hoisted(flag: boolean) {",
+    "  const early = <Button />;",
+    "  if (flag) { var Button = () => null; }",
+    "  return <>{early}<Button /></>;",
+    "}",
+    "export function Lexical(flag: boolean) {",
+    "  if (flag) { let Button = () => null; }",
+    '  return <Button size="sm" />;',
+    "}",
+    "export class Holder { static { { var Button = 1; } } render() { return <Button />; } }",
+  ].join("\n");
+  assert.deepEqual(pick(buttonReferences(source, file, "app")), [
+    { line: 9, variant: "default", size: "sm" },
+    { line: 11, variant: "default", size: "default" },
+  ]);
+});
