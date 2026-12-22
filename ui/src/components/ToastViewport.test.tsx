@@ -134,6 +134,42 @@ describe("toast markdown rendering", () => {
     }
   });
 
+  it("keeps /api attachment links as native anchors and preserves table scroll DOM nodes across sibling toast updates", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    let pushRef: ((toast: ToastInput) => string | null) | null = null;
+    function Harness() {
+      const { pushToast } = useToastActions();
+      pushRef = pushToast;
+      return <ToastViewport />;
+    }
+    try {
+      act(() => root.render(<ToastProvider><Harness /></ToastProvider>));
+      act(() => {
+        pushRef?.({
+          title: "Files",
+          body: "Download [report.pdf](/api/attachments/att-1/content)\n\n| A | B |\n| - | - |\n| 1 | 2 |",
+          bodyFormat: "markdown",
+          ttlMs: 0,
+        });
+      });
+
+      const link = container.querySelector("a");
+      expect(link?.getAttribute("href")).toBe("/api/attachments/att-1/content");
+      const scrollWrapperBefore = container.querySelector(".paperclip-markdown-table-scroll");
+      expect(scrollWrapperBefore).not.toBeNull();
+
+      act(() => {
+        pushRef?.({ title: "Second toast", body: "Ping", ttlMs: 0 });
+      });
+
+      const scrollWrapperAfter = container.querySelector(".paperclip-markdown-table-scroll");
+      expect(scrollWrapperAfter).toBe(scrollWrapperBefore);
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
   it("preserves literal markdown characters in toast titles and plain-text toasts", () => {
     const container = document.createElement("div");
     const root = createRoot(container);
