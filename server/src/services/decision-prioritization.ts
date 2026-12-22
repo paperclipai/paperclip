@@ -1238,6 +1238,11 @@ export function decisionPrioritizationService(
         .where(eq(companies.id, companyId))
         .for("share");
       if (!company || company.status !== "active") return null;
+      // Serialize distillation admission + daily cap checks per company under
+      // READ COMMITTED so post-lock reads observe committed concurrent runs.
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext(${`decision_profile_distill:${companyId}`}))`,
+      );
       const { block, policies, observations } = await budgetServiceInTransaction(
         tx,
         [],
@@ -1259,11 +1264,6 @@ export function decisionPrioritizationService(
         }
       }
       if (signal?.aborted) return null;
-      // Serialize daily distillation cap checks per company so overlapping
-      // manual and scheduled runs cannot exceed company or per-user 24h caps.
-      await tx.execute(
-        sql`SELECT pg_advisory_xact_lock(hashtext(${`decision_profile_distill:${companyId}`}))`,
-      );
       const startedAt = nowFn();
       const distillCooldownCutoff = new Date(startedAt.getTime() - DISTILL_INTERVAL_MS);
       const [{ count: dailyCount }] = await tx
@@ -1322,7 +1322,7 @@ export function decisionPrioritizationService(
       });
       await queueBudgetEvaluation(tx, { companyId, agentId: null, projectId: null });
       return { invocationId, startedAt };
-    });
+    }, { isolationLevel: "read committed" });
     if (!admission) return null;
 
     const { invocationId, startedAt } = admission;
