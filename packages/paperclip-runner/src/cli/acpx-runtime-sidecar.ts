@@ -12,6 +12,12 @@ import { toolFileChangesFromAcpContent, workspaceRootsFor, type ToolFileChange }
 import { redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
 import { sidecarToolDetail } from "./acpx-tool-detail-redaction.js";
 import { resolveClaudeEffort } from "../drivers/acpx/claude-effort.js";
+import {
+  applyAcpxStalledToolTerminal,
+  createAcpxStalledToolWatchdog,
+  resolveAcpxStalledToolTimeoutMs,
+  type AcpxStalledToolWatchdog,
+} from "../drivers/acpx/stalled-tool-watchdog.js";
 import { acpxProviderFailure, acpxTerminalResult, type AcpxTerminalSessionFailure } from "../drivers/acpx/provider-failure.js";
 import { providerFailureFromError } from "../drivers/provider-failure.js";
 import { resolveGrokEffort } from "../drivers/acpx/grok-effort.js";
@@ -215,6 +221,7 @@ let providerTurnArming: (() => void) | null = null;
 let providerCycles: AcpxProviderCycleStream | null = null;
 const PROVIDER_TURN_ARMING_WAIT_MS = 5_000;
 let activeCopilotEvidence: CopilotToolEvidence | undefined;
+let activeStalledToolWatchdog: AcpxStalledToolWatchdog | null = null;
 let sequence = 0;
 let requestSequence = 0;
 let closing = false;
@@ -508,7 +515,7 @@ async function dispatch(
       }),
       active: () => turnId === currentTurnId && host === activeHost,
       sessionId: activeHost.identity().backendSessionId,
-      waitForInput: (input, context) => waitForExtensionInput(currentTurnId, input, context),
+      waitForInput: (input, context) => waitForExtensionInput(currentTurnId, input, context).finally(() => activeStalledToolWatchdog?.observeProgress()),
       emit: event => emit("runtime.rich_event", { ...event }, currentTurnId),
     });
     const activity = acpxProfileActivity(activeAgent);
@@ -537,9 +544,9 @@ async function dispatch(
         onExtensionNotification: extensions.onExtensionNotification,
         onPlanProposal: (proposal) => publishPlanProposal(currentTurnId, activeHost, proposal),
         onElicitation: (providerRequest, context) =>
-          waitForInput(currentTurnId, providerRequest, context),
+          waitForInput(currentTurnId, providerRequest, context).finally(() => activeStalledToolWatchdog?.observeProgress()),
         onPermissionRequest: (providerRequest, context) =>
-          waitForPermission(currentTurnId, activeAgent, providerRequest, context, toolEvidence),
+          waitForPermission(currentTurnId, activeAgent, providerRequest, context, toolEvidence).finally(() => activeStalledToolWatchdog?.observeProgress()),
         onTerminalSessionFailure: (failure) => { sessionFailure.value = failure; },
         // Lets a Runner that lost this request prove whether the prompt left.
         dispatchJournal: createAcpxTurnDispatchJournal(openParams!.runtimeDirectory, currentTurnId),
@@ -1033,9 +1040,19 @@ async function pumpTurn(
   let terminal: Record<string, unknown>;
   const compactionGuard = openParams?.agent === "claude" ? createClaudeCompactionLoopGuard() : null;
   const compactionState = { interrupted: false };
+  const stalledToolWatchdog = createAcpxStalledToolWatchdog({
+    timeoutMs: resolveAcpxStalledToolTimeoutMs(process.env),
+    isWaitingForUser: () => permissions.size > 0 || inputs.size > 0,
+    onStall: (trip) => {
+      diagnostic(trip.code, trip.message);
+      void activeHost.interruptActiveTurn(trip.code).catch(() => undefined);
+    },
+  });
+  activeStalledToolWatchdog = stalledToolWatchdog;
   try {
     const step = createRuntimeEventStep(currentTurnId, toolEvidence);
     for await (const event of runtimeTurn.events) {
+      stalledToolWatchdog.observe(event);
       observeSidecarCompactionEvent(
         compactionGuard,
         event,
@@ -1088,9 +1105,12 @@ async function pumpTurn(
       },
     };
   } finally {
+    stalledToolWatchdog.dispose();
+    if (activeStalledToolWatchdog === stalledToolWatchdog) activeStalledToolWatchdog = null;
     rejectTurnWaiters(currentTurnId, "ACPX turn became terminal");
     if (turnId === currentTurnId) turnId = null;
   }
+  terminal = applyAcpxStalledToolTerminal(terminal, stalledToolWatchdog);
   emitSettledTurnTerminal(currentTurnId, terminal, activeHost);
 }
 
@@ -1207,10 +1227,21 @@ async function pumpProviderTurn(currentTurnId: string, cycles: AcpxProviderCycle
   let terminal: Record<string, unknown>;
   const compactionGuard = openParams?.agent === "claude" ? createClaudeCompactionLoopGuard() : null;
   const compactionState = { interrupted: false };
+  const stalledToolWatchdog = createAcpxStalledToolWatchdog({
+    timeoutMs: resolveAcpxStalledToolTimeoutMs(process.env),
+    isWaitingForUser: () => permissions.size > 0 || inputs.size > 0,
+    onStall: (trip) => {
+      diagnostic(trip.code, trip.message);
+      providerCycles?.cancel();
+      void activeHost.close({ reason: trip.code }).catch(() => undefined);
+    },
+  });
+  activeStalledToolWatchdog = stalledToolWatchdog;
   try {
     const step = createRuntimeEventStep(currentTurnId);
     let item = await cycles.next();
     for (; item?.type === "event"; item = await cycles.next()) {
+      stalledToolWatchdog.observe(item.event);
       observeSidecarCompactionEvent(
         compactionGuard,
         item.event,
@@ -1237,10 +1268,13 @@ async function pumpProviderTurn(currentTurnId: string, cycles: AcpxProviderCycle
   } catch (error) {
     terminal = { status: "failed", error: { message: safeMessage(error), retryable: false } };
   } finally {
+    stalledToolWatchdog.dispose();
+    if (activeStalledToolWatchdog === stalledToolWatchdog) activeStalledToolWatchdog = null;
     rejectTurnWaiters(currentTurnId, "ACPX turn became terminal");
     if (turnId === currentTurnId) turnId = null;
     if (providerTurnId === currentTurnId) providerTurnId = null;
   }
+  terminal = applyAcpxStalledToolTerminal(terminal, stalledToolWatchdog);
   emitSettledTurnTerminal(currentTurnId, terminal, activeHost, true);
 }
 
