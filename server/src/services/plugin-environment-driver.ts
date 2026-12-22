@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { agents, plugins, type Db } from "@paperclipai/db";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { conflict } from "../errors.js";
@@ -28,6 +29,13 @@ import {
   defaultPluginTaskDescribeCache,
   type PluginTaskDescribeCache,
 } from "./native-runtime/plugin-task-describe-cache.js";
+import {
+  PREWARM_STANDBY_LEASE_TTL_MS,
+  computePluginStandbyConfigDigest,
+  defaultPrewarmStandbyLeaseRegistry,
+  type PrewarmStandbyLeaseKey,
+  type PrewarmStandbyLeaseRegistry,
+} from "./native-runtime/prewarm-standby-lease-registry.js";
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { ADAPTER_LOGIN_CREDENTIAL_SOURCE, adapterLoginCommandKey } from "@paperclipai/shared";
@@ -877,6 +885,159 @@ export async function describePluginEnvironmentTaskForPrewarm(input: {
   } catch (err) {
     cache.invalidateByLease(input.companyId, input.providerLeaseId);
     throw err;
+  } finally {
+    if (!forwardedToWorker) {
+      input.onWorkerSettled?.();
+    }
+  }
+}
+
+export async function releaseStandbyPluginEnvironmentLease(input: {
+  workerManager: PluginWorkerManager;
+  pluginId: string;
+  companyId: string;
+  environmentId: string;
+  config: PluginEnvironmentConfig;
+  providerLeaseId: string;
+  leaseMetadata?: Record<string, unknown>;
+}): Promise<void> {
+  defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, input.providerLeaseId);
+  const worker = input.workerManager.getWorker(input.pluginId);
+  if (!worker) return;
+  const method = worker.supportedMethods.includes("environmentReleaseLease")
+    ? "environmentReleaseLease"
+    : worker.supportedMethods.includes("environmentDestroyLease")
+      ? "environmentDestroyLease"
+      : null;
+  if (!method) return;
+  await input.workerManager.call(
+    input.pluginId,
+    method,
+    {
+      driverKey: input.config.driverKey,
+      companyId: input.companyId,
+      environmentId: input.environmentId,
+      issueId: null,
+      config: input.config.driverConfig,
+      providerLeaseId: input.providerLeaseId,
+      leaseMetadata: input.leaseMetadata,
+    },
+    10_000,
+  ).catch((err) => {
+    logger.debug(
+      { err, pluginId: input.pluginId, companyId: input.companyId, providerLeaseId: input.providerLeaseId },
+      "failed to release prewarm standby plugin environment lease",
+    );
+  });
+}
+
+/**
+ * Pre-acquires a strictly isolated, user+agent-scoped standby plugin environment
+ * lease during POST /api/agents/:id/prewarm so Turn 1 skips the cold
+ * environmentAcquireLease RPC. Performs zero DB writes, enforces provider-side
+ * expiry <= ttlMs, and immediately releases the lease if aborted while in flight.
+ */
+export async function acquireStandbyPluginEnvironmentLease(input: {
+  db: Db;
+  workerManager: PluginWorkerManager;
+  companyId: string;
+  userId: string;
+  agentId: string;
+  environmentId: string;
+  config: PluginEnvironmentConfig;
+  ttlMs?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  onWorkerSettled?: () => void;
+  standbyRegistry?: PrewarmStandbyLeaseRegistry;
+}): Promise<{ providerLease: PluginEnvironmentLease; key: PrewarmStandbyLeaseKey; standbyRunId: string } | null> {
+  const registry = input.standbyRegistry ?? defaultPrewarmStandbyLeaseRegistry;
+  let forwardedToWorker = false;
+  try {
+    if (input.signal?.aborted) return null;
+    const resolved = await lookupPluginEnvironmentDriver(input);
+    if (!resolved.ok) return null;
+    const { plugin, driver } = resolved;
+    if (driver.supportsTasks !== true) return null;
+    const worker = input.workerManager.getWorker(plugin.id);
+    if (
+      !worker ||
+      !worker.supportedMethods.includes("environmentAcquireLease") ||
+      !worker.supportedMethods.includes("environmentReleaseLease")
+    ) {
+      return null;
+    }
+    const warm =
+      input.config.runnerLifecycleMode === "warm" &&
+      driver.warmTaskVersion === 1 &&
+      worker.supportedMethods.includes("environmentResumeLease");
+    const lifecyclePolicy = warm
+      ? { mode: "warm" as const, idleTimeoutMs: input.config.runnerIdleTimeoutMs ?? 300_000 }
+      : { mode: "per_turn" as const, idleTimeoutMs: null };
+    const key: PrewarmStandbyLeaseKey = {
+      companyId: input.companyId,
+      agentId: input.agentId,
+      environmentId: input.environmentId,
+      pluginId: plugin.id,
+      driverKey: input.config.driverKey,
+      configDigest: computePluginStandbyConfigDigest({
+        driverConfig: input.config.driverConfig,
+        runnerIdleTimeoutMs: input.config.runnerIdleTimeoutMs,
+      }),
+      lifecycleMode: lifecyclePolicy.mode,
+      workerProcessToken: worker.processToken ?? null,
+    };
+    if (registry.hasFresh(key, input.userId)) return null;
+
+    const ttlMs = input.ttlMs ?? PREWARM_STANDBY_LEASE_TTL_MS;
+    const standbyRunId = randomUUID();
+    forwardedToWorker = true;
+    const providerLease = await input.workerManager.call(
+      plugin.id,
+      "environmentAcquireLease",
+      {
+        driverKey: input.config.driverKey,
+        companyId: input.companyId,
+        environmentId: input.environmentId,
+        issueId: null,
+        config: input.config.driverConfig,
+        runId: standbyRunId,
+        agentId: input.agentId,
+        adapterType: "paperclip_runner",
+        ...(lifecyclePolicy.mode === "warm" ? { runnerLifecyclePolicy: lifecyclePolicy } : {}),
+        requestedExpiresAt: new Date(Date.now() + ttlMs).toISOString(),
+      },
+      input.timeoutMs,
+      undefined,
+      input.onWorkerSettled,
+    );
+    if (!providerLease?.providerLeaseId) return null;
+
+    const releaseNow = () =>
+      releaseStandbyPluginEnvironmentLease({
+        workerManager: input.workerManager,
+        pluginId: plugin.id,
+        companyId: input.companyId,
+        environmentId: input.environmentId,
+        config: input.config,
+        providerLeaseId: providerLease.providerLeaseId!,
+        leaseMetadata: providerLease.metadata,
+      });
+
+    if (input.signal?.aborted) {
+      await releaseNow();
+      return null;
+    }
+
+    registry.register({
+      key,
+      userId: input.userId,
+      standbyRunId,
+      providerLease,
+      ttlMs,
+      onRelease: () => releaseNow(),
+    });
+    return { providerLease, key, standbyRunId };
   } finally {
     if (!forwardedToWorker) {
       input.onWorkerSettled?.();

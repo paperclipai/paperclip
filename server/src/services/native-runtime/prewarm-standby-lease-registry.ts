@@ -1,0 +1,292 @@
+import { createHash } from "node:crypto";
+import type { PluginEnvironmentLease } from "@paperclipai/plugin-sdk";
+import { trackIdleWork } from "../task-admission.js";
+
+export const PREWARM_STANDBY_LEASE_TTL_MS = 150_000;
+export const PREWARM_STANDBY_LEASE_MIN_REMAINING_MS = 10_000;
+export const PREWARM_STANDBY_LEASE_MAX_PER_USER = 2;
+export const PREWARM_STANDBY_LEASE_MAX_TOTAL = 128;
+
+export interface PrewarmStandbyLeaseKey {
+  companyId: string;
+  agentId: string;
+  environmentId: string;
+  pluginId: string;
+  driverKey: string;
+  configDigest: string;
+  lifecycleMode: "warm" | "per_turn";
+  workerProcessToken: symbol | string | null;
+}
+
+export interface PrewarmStandbyLeaseRecord {
+  key: PrewarmStandbyLeaseKey;
+  userId: string;
+  standbyRunId: string;
+  providerLease: PluginEnvironmentLease;
+  acquiredAtMs: number;
+  expiresAtMs: number;
+}
+
+export type PrewarmStandbyLeaseReleaseFn = (
+  record: PrewarmStandbyLeaseRecord,
+) => Promise<void> | void;
+
+interface StoredStandbyLeaseEntry {
+  id: string;
+  record: PrewarmStandbyLeaseRecord;
+  timer: ReturnType<typeof setTimeout>;
+  onRelease: PrewarmStandbyLeaseReleaseFn;
+  released: boolean;
+}
+
+function stableJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(",")}}`;
+}
+
+export function computePluginStandbyConfigDigest(input: {
+  driverConfig: Record<string, unknown>;
+  runnerIdleTimeoutMs?: number | null;
+}): string {
+  const canonical = stableJson({
+    driverConfig: input.driverConfig,
+    runnerIdleTimeoutMs: input.runnerIdleTimeoutMs ?? null,
+  });
+  return `sha256:${createHash("sha256").update(canonical, "utf8").digest("hex")}`;
+}
+
+function keyMatches(a: PrewarmStandbyLeaseKey, b: PrewarmStandbyLeaseKey): boolean {
+  return (
+    a.companyId === b.companyId &&
+    a.agentId === b.agentId &&
+    a.environmentId === b.environmentId &&
+    a.pluginId === b.pluginId &&
+    a.driverKey === b.driverKey &&
+    a.configDigest === b.configDigest &&
+    a.lifecycleMode === b.lifecycleMode &&
+    a.workerProcessToken === b.workerProcessToken
+  );
+}
+
+/**
+ * Bounded, strictly isolated in-memory registry for standby plugin leases
+ * pre-acquired during POST /api/agents/:id/prewarm.
+ *
+ * - Never shared across companies, agents, environments, plugins, configs, or worker processes.
+ * - Enforces per-user cap (default 2) and global cap (default 128), immediately releasing
+ *   evicted, cancelled, expired, or mismatched provider leases.
+ * - Claims are one-shot and require at least PREWARM_STANDBY_LEASE_MIN_REMAINING_MS before expiry.
+ */
+export class PrewarmStandbyLeaseRegistry {
+  private readonly now: () => number;
+  private readonly maxPerUser: number;
+  private readonly maxTotal: number;
+  private readonly minRemainingMs: number;
+  private readonly entries = new Map<string, StoredStandbyLeaseEntry>();
+  private nextId = 1;
+
+  constructor(options: {
+    now?: () => number;
+    maxPerUser?: number;
+    maxTotal?: number;
+    minRemainingMs?: number;
+  } = {}) {
+    this.now = options.now ?? (() => Date.now());
+    this.maxPerUser = options.maxPerUser ?? PREWARM_STANDBY_LEASE_MAX_PER_USER;
+    this.maxTotal = options.maxTotal ?? PREWARM_STANDBY_LEASE_MAX_TOTAL;
+    this.minRemainingMs = options.minRemainingMs ?? PREWARM_STANDBY_LEASE_MIN_REMAINING_MS;
+  }
+
+  private releaseEntry(entry: StoredStandbyLeaseEntry): Promise<void> {
+    clearTimeout(entry.timer);
+    this.entries.delete(entry.id);
+    if (entry.released) return Promise.resolve();
+    entry.released = true;
+    return trackIdleWork(
+      Promise.resolve()
+        .then(() => entry.onRelease(entry.record))
+        .catch(() => undefined),
+    );
+  }
+
+  private pruneExpired(nowMs: number): void {
+    for (const entry of [...this.entries.values()]) {
+      if (entry.record.expiresAtMs <= nowMs) {
+        void this.releaseEntry(entry);
+      }
+    }
+  }
+
+  hasFresh(key: PrewarmStandbyLeaseKey, userId?: string): boolean {
+    const nowMs = this.now();
+    this.pruneExpired(nowMs);
+    for (const entry of this.entries.values()) {
+      if (userId !== undefined && entry.record.userId !== userId) continue;
+      if (
+        keyMatches(entry.record.key, key) &&
+        entry.record.expiresAtMs - nowMs >= this.minRemainingMs
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  register(input: {
+    key: PrewarmStandbyLeaseKey;
+    userId: string;
+    standbyRunId: string;
+    providerLease: PluginEnvironmentLease;
+    ttlMs?: number;
+    onRelease: PrewarmStandbyLeaseReleaseFn;
+  }): () => Promise<void> {
+    const nowMs = this.now();
+    this.pruneExpired(nowMs);
+
+    // Replace any existing standby lease for the same (companyId, userId, agentId)
+    for (const existing of [...this.entries.values()]) {
+      if (
+        existing.record.key.companyId === input.key.companyId &&
+        existing.record.userId === input.userId &&
+        existing.record.key.agentId === input.key.agentId
+      ) {
+        void this.releaseEntry(existing);
+      }
+    }
+
+    // Enforce per-user cap by releasing oldest standby lease(s) for this (companyId, userId)
+    const userEntries = [...this.entries.values()].filter(
+      (entry) =>
+        entry.record.key.companyId === input.key.companyId &&
+        entry.record.userId === input.userId,
+    );
+    while (userEntries.length >= this.maxPerUser) {
+      const oldest = userEntries.shift();
+      if (oldest) void this.releaseEntry(oldest);
+    }
+
+    // Enforce global cap
+    while (this.entries.size >= this.maxTotal) {
+      const oldestKey = this.entries.keys().next().value;
+      const oldest = oldestKey ? this.entries.get(oldestKey) : undefined;
+      if (!oldest) break;
+      void this.releaseEntry(oldest);
+    }
+
+    const ttlMs = Math.max(1_000, input.ttlMs ?? PREWARM_STANDBY_LEASE_TTL_MS);
+    const providerExpiresAtMs = input.providerLease.expiresAt
+      ? Date.parse(input.providerLease.expiresAt)
+      : Number.NaN;
+    const expiresAtMs = Number.isFinite(providerExpiresAtMs)
+      ? Math.min(nowMs + ttlMs, providerExpiresAtMs)
+      : nowMs + ttlMs;
+
+    const id = `standby-${this.nextId++}`;
+    const record: PrewarmStandbyLeaseRecord = {
+      key: { ...input.key },
+      userId: input.userId,
+      standbyRunId: input.standbyRunId,
+      providerLease: structuredClone(input.providerLease),
+      acquiredAtMs: nowMs,
+      expiresAtMs,
+    };
+
+    const delayMs = Math.max(1, expiresAtMs - nowMs);
+    const entry: StoredStandbyLeaseEntry = {
+      id,
+      record,
+      timer: setTimeout(() => {
+        if (this.entries.get(id) === entry) {
+          void this.releaseEntry(entry);
+        }
+      }, delayMs),
+      onRelease: input.onRelease,
+      released: false,
+    };
+    entry.timer.unref?.();
+    this.entries.set(id, entry);
+
+    return () => {
+      if (this.entries.get(id) === entry) {
+        return this.releaseEntry(entry);
+      }
+      return Promise.resolve();
+    };
+  }
+
+  claim(
+    key: PrewarmStandbyLeaseKey,
+    options: { actingUserId: string | null | undefined },
+  ): PrewarmStandbyLeaseRecord | null {
+    const actingUserId = options.actingUserId?.trim();
+    if (!actingUserId) return null;
+    const nowMs = this.now();
+    this.pruneExpired(nowMs);
+
+    for (const entry of [...this.entries.values()]) {
+      if (entry.record.userId !== actingUserId) {
+        continue;
+      }
+      if (!keyMatches(entry.record.key, key)) continue;
+      if (entry.record.expiresAtMs - nowMs < this.minRemainingMs) {
+        void this.releaseEntry(entry);
+        continue;
+      }
+      clearTimeout(entry.timer);
+      this.entries.delete(entry.id);
+      // Mark claimed so any stale cancel handle cannot release the live lease.
+      entry.released = true;
+      return {
+        ...entry.record,
+        providerLease: structuredClone(entry.record.providerLease),
+      };
+    }
+    return null;
+  }
+
+  async cancelForUserAgent(companyId: string, userId: string, agentId: string): Promise<number> {
+    const matching = [...this.entries.values()].filter(
+      (entry) =>
+        entry.record.key.companyId === companyId &&
+        entry.record.userId === userId &&
+        entry.record.key.agentId === agentId,
+    );
+    await Promise.allSettled(matching.map((entry) => this.releaseEntry(entry)));
+    return matching.length;
+  }
+
+  async invalidateByEnvironment(companyId: string, environmentId: string): Promise<number> {
+    const matching = [...this.entries.values()].filter(
+      (entry) =>
+        entry.record.key.companyId === companyId &&
+        entry.record.key.environmentId === environmentId,
+    );
+    await Promise.allSettled(matching.map((entry) => this.releaseEntry(entry)));
+    return matching.length;
+  }
+
+  async invalidateByAgent(companyId: string, agentId: string): Promise<number> {
+    const matching = [...this.entries.values()].filter(
+      (entry) =>
+        entry.record.key.companyId === companyId &&
+        entry.record.key.agentId === agentId,
+    );
+    await Promise.allSettled(matching.map((entry) => this.releaseEntry(entry)));
+    return matching.length;
+  }
+
+  async shutdown(): Promise<void> {
+    const all = [...this.entries.values()];
+    await Promise.allSettled(all.map((entry) => this.releaseEntry(entry)));
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+}
+
+export const defaultPrewarmStandbyLeaseRegistry = new PrewarmStandbyLeaseRegistry();

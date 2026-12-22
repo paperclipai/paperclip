@@ -32,6 +32,7 @@ import { freshWorkspaceSchema, environmentTaskOperationSchema, parseEnvironmentT
   type HostToWorkerMethodName, type HostToWorkerMethods, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskResult,
   type PluginEnvironmentTaskErrorCode, type PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import { workspaceProviderFailureMessage } from "./workspace-provider-failure.js";
+import { pluginManifestRevision } from "./plugin-manifest-revision.js";
 import { pluginRegistryService } from "./plugin-registry.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
@@ -134,15 +135,58 @@ export function isSettledReadyRunnerState(state: Record<string, unknown>): boole
     });
 }
 
+const PLUGIN_SUPPORTS_TASKS_CACHE_TTL_MS = 30_000;
+const pluginSupportsTasksCache = new WeakMap<
+  Db,
+  Map<string, { value: boolean; checkedAtMs: number; manifestRevision: number; workerProcessToken: symbol | string | null }>
+>();
+
 export async function pluginEnvironmentSupportsTasks(db: Db, workers: PluginWorkerManager, lease: { companyId: string; metadata: Record<string, unknown> | null }) {
   const metadata = lease.metadata ?? {};
   if (metadata.driver !== "plugin" || typeof metadata.pluginId !== "string" || typeof metadata.driverKey !== "string") return false;
+  const worker = workers.getWorker(metadata.pluginId);
+  const workerProcessToken = worker?.processToken ?? null;
+  const methods = worker?.supportedMethods ?? [];
+  if (!methods.includes("environmentTask")) return false;
+  const manifestRevision = pluginManifestRevision();
+  const nowMs = Date.now();
+  const cacheKey = `${metadata.pluginId}\0${metadata.driverKey}`;
+  let dbCache = pluginSupportsTasksCache.get(db);
+  const cached = dbCache?.get(cacheKey);
+  if (
+    cached &&
+    cached.value === true &&
+    cached.manifestRevision === manifestRevision &&
+    cached.workerProcessToken === workerProcessToken &&
+    nowMs >= cached.checkedAtMs &&
+    nowMs - cached.checkedAtMs < PLUGIN_SUPPORTS_TASKS_CACHE_TTL_MS
+  ) {
+    return true;
+  }
   const plugin = await pluginRegistryService(db).getById(metadata.pluginId);
   const driver = plugin?.manifestJson.environmentDrivers?.find(value => value.driverKey === metadata.driverKey);
-  const methods = workers.getWorker(metadata.pluginId)?.supportedMethods ?? [];
-  return plugin?.status === "ready" && driver?.supportsTasks === true &&
+  const supported = plugin?.status === "ready" && driver?.supportsTasks === true &&
     plugin.manifestJson.capabilities.includes("environment.drivers.register") &&
     methods.includes("environmentTask");
+  if (supported) {
+    if (!dbCache) {
+      dbCache = new Map();
+      pluginSupportsTasksCache.set(db, dbCache);
+    }
+    if (dbCache.size >= 64) {
+      const oldestKey = dbCache.keys().next().value;
+      if (oldestKey !== undefined) dbCache.delete(oldestKey);
+    }
+    dbCache.set(cacheKey, {
+      value: true,
+      checkedAtMs: nowMs,
+      manifestRevision,
+      workerProcessToken,
+    });
+  } else {
+    dbCache?.delete(cacheKey);
+  }
+  return supported;
 }
 
 /** Server-only dispatch for plugin-provided Runner execution.
