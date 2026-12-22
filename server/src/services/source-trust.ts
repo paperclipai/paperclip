@@ -126,11 +126,46 @@ export function redactQuarantinedBodyForHigherTrust<T extends { body?: string | 
   } as T;
 }
 
+export function sanitizeQuarantinedDocumentForHigherTrust<
+  T extends {
+    body?: string | null;
+    title?: string | null;
+    sourceTrust?: SourceTrustMetadata | null;
+  },
+>(doc: T): T {
+  if (!isLowTrustQuarantined(doc.sourceTrust)) return doc;
+  return {
+    ...doc,
+    ...("body" in doc && doc.body !== undefined ? { body: LOW_TRUST_QUARANTINED_BODY } : {}),
+    ...("title" in doc && doc.title !== undefined && doc.title !== null ? { title: LOW_TRUST_QUARANTINED_BODY } : {}),
+  } as T;
+}
+
+export function sanitizeQuarantinedRevisionForHigherTrust<
+  T extends {
+    body?: string | null;
+    title?: string | null;
+    changeSummary?: string | null;
+    sourceTrust?: SourceTrustMetadata | null;
+  },
+>(revision: T): T {
+  if (!isLowTrustQuarantined(revision.sourceTrust)) return revision;
+  return {
+    ...revision,
+    ...("body" in revision && revision.body !== undefined ? { body: LOW_TRUST_QUARANTINED_BODY } : {}),
+    ...("title" in revision && revision.title !== undefined && revision.title !== null ? { title: LOW_TRUST_QUARANTINED_BODY } : {}),
+    ...("changeSummary" in revision ? { changeSummary: null } : {}),
+  } as T;
+}
+
 export function sanitizeQuarantinedCommentForHigherTrust<
   T extends {
     body: string;
     presentation?: unknown;
     metadata?: unknown;
+    schemaBlocks?: unknown;
+    kvLabels?: unknown;
+    actorProfile?: unknown;
     sourceTrust?: SourceTrustMetadata | null;
   },
 >(comment: T): T {
@@ -140,6 +175,9 @@ export function sanitizeQuarantinedCommentForHigherTrust<
     body: LOW_TRUST_QUARANTINED_BODY,
     presentation: null,
     metadata: null,
+    ...("schemaBlocks" in comment ? { schemaBlocks: [] } : {}),
+    ...("kvLabels" in comment ? { kvLabels: {} } : {}),
+    ...("actorProfile" in comment ? { actorProfile: null } : {}),
   };
 }
 

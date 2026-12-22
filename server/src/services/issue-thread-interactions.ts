@@ -6463,11 +6463,39 @@ export function issueThreadInteractionService(
             parentIssueId,
             parentIdentifier,
           });
-          createdWakeTargets.push({
-            id: createdIssue.id,
-            assigneeAgentId: createdIssue.assigneeAgentId ?? null,
-            status: createdIssue.status,
-          });
+          let holdWakeUntilPromotion = false;
+          if (shouldQuarantineSuggestedTasks && createdIssue.assigneeAgentId) {
+            const [assigneeAgent] = await tx
+              .select({
+                companyId: agents.companyId,
+                permissions: agents.permissions,
+              })
+              .from(agents)
+              .where(
+                and(
+                  eq(agents.id, createdIssue.assigneeAgentId),
+                  eq(agents.companyId, issue.companyId),
+                ),
+              )
+              .limit(1);
+            const assigneeTrust = resolveCoreTrustPreset({
+              companyId: issue.companyId,
+              agent: assigneeAgent ?? null,
+            });
+            const assigneeIsLowTrust =
+              assigneeTrust.kind === "low_trust_review" ||
+              assigneeTrust.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET;
+            if (!assigneeIsLowTrust) {
+              holdWakeUntilPromotion = true;
+            }
+          }
+          if (!holdWakeUntilPromotion) {
+            createdWakeTargets.push({
+              id: createdIssue.id,
+              assigneeAgentId: createdIssue.assigneeAgentId ?? null,
+              status: createdIssue.status,
+            });
+          }
         }
 
         const [updated] = await tx

@@ -1233,8 +1233,13 @@ function isActorLowTrustFromCoreResolution(resolution: TrustPresetResolution): b
   );
 }
 
-async function isHigherTrustAgentActor(db: Db | DbTransaction, actor: AuthorizationActor): Promise<boolean> {
-  if (actor.type !== "agent" || !actor.agentId) return false;
+async function resolveQuarantineSqlFilterForActor(
+  db: Db | DbTransaction,
+  actor: AuthorizationActor,
+): Promise<{ hideQuarantined: boolean; allowedTaskScopedIssueId: string | null }> {
+  if (actor.type !== "agent" || !actor.agentId) {
+    return { hideQuarantined: false, allowedTaskScopedIssueId: null };
+  }
   const agentId = actor.agentId;
   const runId = actor.runId ?? null;
   return readOncePerRequest(`quarantine_higher_trust:${agentId}:${runId ?? ""}`, async () => {
@@ -1251,11 +1256,30 @@ async function isHigherTrustAgentActor(db: Db | DbTransaction, actor: Authorizat
           })
           .from(agents)
           .where(eq(agents.id, agentId)));
-    if (!agent) return true;
+    if (!agent) return { hideQuarantined: true, allowedTaskScopedIssueId: null };
     const companyId = actor.companyId ?? agent.companyId;
     let run: { companyId: string; executionPolicy: unknown } | null = null;
+    let boundRunIssueId: string | null = null;
     if (runId) {
       const [runRow] = await (supportsPreparedStatements(db)
+        ? authorizationLoadRunIssueIdStatement(db).execute({ runId })
+        : db
+            .select({
+              issueId: heartbeatRuns.issueId,
+              companyId: heartbeatRuns.companyId,
+              agentId: heartbeatRuns.agentId,
+              contextSnapshot: heartbeatRuns.contextSnapshot,
+            })
+            .from(heartbeatRuns)
+            .where(eq(heartbeatRuns.id, runId)));
+      if (runRow && runRow.companyId === companyId && runRow.agentId === agent.id) {
+        const snapshot = runRow.contextSnapshot as Record<string, unknown> | null;
+        boundRunIssueId =
+          runRow.issueId ??
+          (typeof snapshot?.issueId === "string" ? snapshot.issueId : null) ??
+          (typeof snapshot?.taskId === "string" ? snapshot.taskId : null);
+      }
+      const [runPolicyRow] = await (supportsPreparedStatements(db)
         ? authorizationLoadRunPolicyStatement(db).execute({ runId })
         : db
             .select({
@@ -1266,9 +1290,9 @@ async function isHigherTrustAgentActor(db: Db | DbTransaction, actor: Authorizat
             })
             .from(heartbeatRuns)
             .where(eq(heartbeatRuns.id, runId)));
-      if (runRow && runRow.companyId === companyId && runRow.agentId === agent.id) {
-        const snapshot = runRow.contextSnapshot as Record<string, unknown> | null;
-        run = { companyId: runRow.companyId, executionPolicy: snapshot?.executionPolicy ?? null };
+      if (runPolicyRow && runPolicyRow.companyId === companyId && runPolicyRow.agentId === agent.id) {
+        const snapshot = runPolicyRow.contextSnapshot as Record<string, unknown> | null;
+        run = { companyId: runPolicyRow.companyId, executionPolicy: snapshot?.executionPolicy ?? null };
       }
     }
     const resolution = resolveCoreTrustPreset({
@@ -1276,14 +1300,46 @@ async function isHigherTrustAgentActor(db: Db | DbTransaction, actor: Authorizat
       agent,
       run,
     });
-    return !isActorLowTrustFromCoreResolution(resolution);
+    if (isActorLowTrustFromCoreResolution(resolution)) {
+      return { hideQuarantined: false, allowedTaskScopedIssueId: null };
+    }
+    if (boundRunIssueId) {
+      const [boundIssue] = await (supportsPreparedStatements(db)
+        ? authorizationLoadIssueStatement(db).execute({ issueId: boundRunIssueId })
+        : db
+            .select({
+              id: issues.id,
+              companyId: issues.companyId,
+              assigneeAgentId: issues.assigneeAgentId,
+              executionPolicy: issues.executionPolicy,
+            })
+            .from(issues)
+            .where(eq(issues.id, boundRunIssueId)));
+      if (
+        boundIssue &&
+        boundIssue.companyId === companyId &&
+        boundIssue.assigneeAgentId === agent.id &&
+        resolveCoreTrustPreset({
+          companyId,
+          issue: { companyId: boundIssue.companyId, executionPolicy: boundIssue.executionPolicy },
+        }).kind === "low_trust_review"
+      ) {
+        return { hideQuarantined: true, allowedTaskScopedIssueId: boundIssue.id };
+      }
+    }
+    return { hideQuarantined: true, allowedTaskScopedIssueId: null };
   });
 }
 
 export async function issueReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
   const personal = dashboardConversationCondition(actor);
-  const hideQuarantined = await isHigherTrustAgentActor(db, actor);
-  const base = hideQuarantined ? sql<boolean>`(${personal} and ${issueNotQuarantinedCondition})` : personal;
+  const { hideQuarantined, allowedTaskScopedIssueId } = await resolveQuarantineSqlFilterForActor(db, actor);
+  const quarantineFilter = hideQuarantined
+    ? allowedTaskScopedIssueId
+      ? sql<boolean>`(${issueNotQuarantinedCondition} or ${issues.id} = ${allowedTaskScopedIssueId})`
+      : issueNotQuarantinedCondition
+    : null;
+  const base = quarantineFilter ? sql<boolean>`(${personal} and ${quarantineFilter})` : personal;
   if (actor.authorizingUserId) return sql<boolean>`(${base} and ${issuePrivacyCondition(actor)})`;
   if (issuePrivacyMode() !== "enforce") return base;
   if (actor.source === "local_implicit" || actor.isInstanceAdmin) return base;
@@ -3314,6 +3370,45 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       });
     }
 
+    if (
+      input.resource.type === "issue" &&
+      (input.action === "issue:read" ||
+        input.action === "issue:comment" ||
+        input.action === "issue:mutate" ||
+        input.action === "tasks:assign")
+    ) {
+      const targetIssueId = input.resource.issueId ?? input.resource.parentIssueId ?? null;
+      const targetIssue = targetIssueId ? await loadIssue(targetIssueId) : null;
+      if (targetIssue && targetIssue.companyId === companyId && isLowTrustQuarantined(targetIssue.sourceTrust)) {
+        const actorRun = await loadRunPolicy(input.actor.runId, companyId, actorAgent.id, input.actor);
+        const actorOnlyTrust = resolveCoreTrustPreset({
+          companyId,
+          agent: actorAgent,
+          run: actorRun,
+        });
+        if (!isActorLowTrustFromCoreResolution(actorOnlyTrust)) {
+          const boundRunIssueId = input.actor.runId
+            ? await loadRunIssueId(input.actor.runId, companyId, actorAgent.id)
+            : null;
+          const isBoundTaskScopedLowTrustRun =
+            boundRunIssueId === targetIssue.id &&
+            targetIssue.assigneeAgentId === actorAgent.id &&
+            resolveCoreTrustPreset({
+              companyId,
+              issue: { companyId: targetIssue.companyId, executionPolicy: targetIssue.executionPolicy },
+            }).kind === "low_trust_review";
+          if (!isBoundTaskScopedLowTrustRun) {
+            return deny({
+              action: input.action,
+              reason: "deny_low_trust_quarantined",
+              explanation:
+                "This task is quarantined low-trust output and is hidden from standard agents until a human promotes it.",
+            });
+          }
+        }
+      }
+    }
+
     if (isConnectionManagementAction(input.action) &&
         (input.actor.keyScope?.kind === "skill_test" || input.actor.keyScope?.kind === "task_bridge")) {
       return deny({ action: input.action, reason: "deny_scope", explanation: "Scoped test and task bridge credentials cannot administer connections." });
@@ -3345,33 +3440,6 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         keyId,
       });
       if (taskBridgeDecision) return taskBridgeDecision;
-    }
-
-    if (
-      input.resource.type === "issue" &&
-      (input.action === "issue:read" ||
-        input.action === "issue:comment" ||
-        input.action === "issue:mutate" ||
-        input.action === "tasks:assign")
-    ) {
-      const targetIssueId = input.resource.issueId ?? input.resource.parentIssueId ?? null;
-      const targetIssue = targetIssueId ? await loadIssue(targetIssueId) : null;
-      if (targetIssue && targetIssue.companyId === companyId && isLowTrustQuarantined(targetIssue.sourceTrust)) {
-        const actorRun = await loadRunPolicy(input.actor.runId, companyId, actorAgent.id, input.actor);
-        const actorOnlyTrust = resolveCoreTrustPreset({
-          companyId,
-          agent: actorAgent,
-          run: actorRun,
-        });
-        if (!isActorLowTrustFromCoreResolution(actorOnlyTrust)) {
-          return deny({
-            action: input.action,
-            reason: "deny_low_trust_quarantined",
-            explanation:
-              "This task is quarantined low-trust output and is hidden from standard agents until a human promotes it.",
-          });
-        }
-      }
     }
 
     const trustResolution = await resolveActorTrust({
