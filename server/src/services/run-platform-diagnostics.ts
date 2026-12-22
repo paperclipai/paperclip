@@ -9,6 +9,10 @@ import {
 } from "@paperclipai/shared";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { logger } from "../middleware/logger.js";
+import {
+  emitServerTelemetryPluginEvent,
+  type ServerTelemetryPluginDispatchOutcome,
+} from "../telemetry.js";
 
 export const RUN_PLATFORM_DIAGNOSTIC_EVENT_TYPE = "platform.diagnostic";
 export const RUN_PLATFORM_DIAGNOSTIC_SOURCE_PREFIX = "platform-diagnostic:";
@@ -93,12 +97,45 @@ export interface RecordRunPlatformDiagnosticsInput {
  * and, when running in Cloud with a diagnostics stack capability, emit a
  * bounded, PII-free summary to Paperclip Cloud.
  */
+export interface RunPlatformDiagnosticDeliveryPayload {
+  companyId: string;
+  runId: string;
+  agentId?: string;
+  diagnosticCodes: RunPlatformDiagnosticCode[];
+  runStatus: string;
+  driverKind: string | null;
+  runtimeMode: string;
+  occurredAt: string;
+}
+
+export type RunPlatformDiagnosticSinkResult = boolean | { handled: boolean };
+
+export type RunPlatformDiagnosticSink = (
+  payload: RunPlatformDiagnosticDeliveryPayload,
+) => RunPlatformDiagnosticSinkResult | Promise<RunPlatformDiagnosticSinkResult>;
+
+export interface RunPlatformDiagnosticDeliveryOptions {
+  env?: NodeJS.ProcessEnv;
+  fetcher?: typeof fetch;
+  diagnosticSink?: RunPlatformDiagnosticSink | null;
+  emitTelemetryEvent?: typeof emitServerTelemetryPluginEvent;
+}
+
+let runPlatformDiagnosticSink: RunPlatformDiagnosticSink | null = null;
+
+export function setRunPlatformDiagnosticSink(sink: RunPlatformDiagnosticSink | null): void {
+  runPlatformDiagnosticSink = sink;
+}
+
+function isDiagnosticSinkHandled(result: RunPlatformDiagnosticSinkResult): boolean {
+  if (result === true) return true;
+  return typeof result === "object" && result !== null && result.handled === true;
+}
+
 export async function recordRunPlatformDiagnostics(
   db: Db,
   input: RecordRunPlatformDiagnosticsInput,
-  options: {
-    env?: NodeJS.ProcessEnv;
-    fetcher?: typeof fetch;
+  options: RunPlatformDiagnosticDeliveryOptions & {
     reportToCloud?: boolean;
   } = {},
 ): Promise<RunPlatformDiagnosticCode[]> {
@@ -140,9 +177,11 @@ export async function recordRunPlatformDiagnostics(
   }
 
   if (options.reportToCloud !== false && recorded.length > 0) {
-    await sendRunPlatformDiagnosticsToCloud(
+    await deliverRunPlatformDiagnostics(
       {
+        companyId: input.companyId,
         runId: input.runId,
+        agentId: input.agentId,
         diagnosticCodes: recorded,
         runStatus: input.runStatus ?? "running",
         driverKind: input.driverKind ?? null,
@@ -154,6 +193,58 @@ export async function recordRunPlatformDiagnostics(
   }
 
   return recorded;
+}
+
+export async function deliverRunPlatformDiagnostics(
+  payload: RunPlatformDiagnosticDeliveryPayload,
+  options: RunPlatformDiagnosticDeliveryOptions = {},
+): Promise<boolean> {
+  if (payload.diagnosticCodes.length === 0) return false;
+
+  const sink = options.diagnosticSink !== undefined ? options.diagnosticSink : runPlatformDiagnosticSink;
+  if (sink) {
+    try {
+      const result = await sink(payload);
+      if (isDiagnosticSinkHandled(result)) {
+        return true;
+      }
+    } catch (err) {
+      logger.warn({ err, runId: payload.runId }, "platform diagnostic sink failed; falling back");
+    }
+  }
+
+  const telemetryEmitter = options.emitTelemetryEvent ?? emitServerTelemetryPluginEvent;
+  let telemetryOutcome: ServerTelemetryPluginDispatchOutcome = "refused";
+  try {
+    telemetryOutcome = await telemetryEmitter(
+      RUN_PLATFORM_DIAGNOSTIC_EVENT_TYPE,
+      {
+        run_id: payload.runId,
+        diagnostic_codes: payload.diagnosticCodes.join(","),
+        diagnostic_count: payload.diagnosticCodes.length,
+        run_status: payload.runStatus,
+        driver_kind: payload.driverKind,
+        runtime_mode: payload.runtimeMode,
+      },
+      { companyId: payload.companyId },
+      { occurredAt: payload.occurredAt },
+    );
+  } catch (err) {
+    logger.warn({ err, runId: payload.runId }, "failed to emit platform.diagnostic telemetry event");
+  }
+
+  const directSent = await sendRunPlatformDiagnosticsToCloud(
+    {
+      runId: payload.runId,
+      diagnosticCodes: payload.diagnosticCodes,
+      runStatus: payload.runStatus,
+      driverKind: payload.driverKind,
+      runtimeMode: payload.runtimeMode,
+      occurredAt: payload.occurredAt,
+    },
+    options,
+  );
+  return directSent || telemetryOutcome === "accepted" || telemetryOutcome === "timed_out";
 }
 
 export interface CloudDiagnosticReportPayload {
@@ -272,7 +363,7 @@ export async function reportFinalizedRunDiagnostics(
     runtimeMode?: string | null;
     finishedAt?: Date | null;
   },
-  options: { env?: NodeJS.ProcessEnv; fetcher?: typeof fetch } = {},
+  options: RunPlatformDiagnosticDeliveryOptions = {},
 ): Promise<RunPlatformDiagnosticCode[]> {
   try {
     const needsReload =
@@ -328,9 +419,11 @@ export async function reportFinalizedRunDiagnostics(
       );
     }
 
-    await sendRunPlatformDiagnosticsToCloud(
+    await deliverRunPlatformDiagnostics(
       {
+        companyId: run.companyId,
         runId: run.id,
+        agentId: run.agentId,
         diagnosticCodes: combined,
         runStatus: run.status,
         driverKind,

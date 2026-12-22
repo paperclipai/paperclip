@@ -1,13 +1,22 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import * as schema from "@paperclipai/db";
 import { detectRunPlatformDiagnostics } from "@paperclipai/shared";
+import type { TelemetryPluginEvent } from "@paperclipai/plugin-sdk";
 import {
+  deliverRunPlatformDiagnostics,
   extractRunPlatformDiagnosticsFromEvent,
   listRunPlatformDiagnostics,
   recordRunPlatformDiagnostics,
   reportFinalizedRunDiagnostics,
   RUNTIME_DIAGNOSTICS_CAPABILITY_ENV,
+  setRunPlatformDiagnosticSink,
 } from "../services/run-platform-diagnostics.js";
+import type { PluginWorkerHandle } from "../services/plugin-worker-manager.js";
+import {
+  createPluginWorkerTelemetrySink,
+  resetTelemetryForTests,
+  setServerTelemetryPluginSink,
+} from "../telemetry.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 describe("run platform diagnostics", () => {
@@ -29,6 +38,11 @@ describe("run platform diagnostics", () => {
       .values({ companyId, name: "Codex", adapterType: "codex_local" })
       .returning();
     agentId = agent.id;
+  });
+
+  afterEach(() => {
+    setRunPlatformDiagnosticSink(null);
+    resetTelemetryForTests();
   });
 
   afterAll(async () => {
@@ -276,5 +290,131 @@ describe("run platform diagnostics", () => {
         occurredAt: "2026-11-25T16:00:00.000Z",
       },
     ]);
+  });
+
+  it("emits PII-free platform.diagnostic events to telemetry.events.subscribe workers and keeps direct-POST fallback intact during rollout", async () => {
+    const receivedEvents: TelemetryPluginEvent[] = [];
+    const callMock = vi.fn(async (_pluginId: string, _method: string, event: TelemetryPluginEvent) => {
+      receivedEvents.push(event);
+      return null;
+    });
+    setServerTelemetryPluginSink(
+      createPluginWorkerTelemetrySink(
+        {
+          listRunningWorkers: () => [
+            {
+              pluginId: "plugin-analytics",
+              status: "running",
+              manifest: { capabilities: ["telemetry.events.subscribe"] },
+              supportedMethods: ["emitTelemetryEvent"],
+            } as unknown as PluginWorkerHandle,
+          ],
+          call: callMock as unknown as Parameters<typeof createPluginWorkerTelemetrySink>[0]["call"],
+        },
+        { isPluginAllowed: () => true },
+      ),
+    );
+
+    const directPosts: unknown[] = [];
+    const fetcher: typeof fetch = vi.fn(async (_input, init) => {
+      directPosts.push(JSON.parse(String(init?.body ?? "{}")));
+      return new Response(JSON.stringify({ recorded: 1 }), { status: 200 });
+    });
+
+    const deliveredWithFallback = await deliverRunPlatformDiagnostics(
+      {
+        companyId,
+        runId: "run-telemetry-1",
+        agentId,
+        diagnosticCodes: ["git_storage_limit", "sandbox_disk_full"],
+        runStatus: "failed",
+        driverKind: "codex",
+        runtimeMode: "native",
+        occurredAt: "2026-11-25T17:00:00.000Z",
+      },
+      {
+        env: {
+          PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
+          PAPERCLIP_PRIMARY_HOST: "tenant.example.test",
+          [RUNTIME_DIAGNOSTICS_CAPABILITY_ENV]: "c".repeat(64),
+        },
+        fetcher,
+      },
+    );
+
+    expect(deliveredWithFallback).toBe(true);
+    expect(receivedEvents).toHaveLength(1);
+    expect(receivedEvents[0]).toMatchObject({
+      event: "platform.diagnostic",
+      companyId,
+      properties: {
+        company_id: companyId,
+        run_id: "run-telemetry-1",
+        diagnostic_codes: "git_storage_limit,sandbox_disk_full",
+        diagnostic_count: 2,
+        run_status: "failed",
+        driver_kind: "codex",
+        runtime_mode: "native",
+        $insert_id: expect.any(String),
+      },
+      occurredAt: "2026-11-25T17:00:00.000Z",
+    });
+    expect(directPosts).toHaveLength(1);
+
+    const deliveredPluginOnly = await deliverRunPlatformDiagnostics(
+      {
+        companyId,
+        runId: "run-telemetry-2",
+        agentId,
+        diagnosticCodes: ["github_capability_missing"],
+        runStatus: "running",
+        driverKind: "claude",
+        runtimeMode: "native",
+        occurredAt: "2026-11-25T17:05:00.000Z",
+      },
+      { env: {}, fetcher },
+    );
+    expect(deliveredPluginOnly).toBe(true);
+    expect(receivedEvents).toHaveLength(2);
+    expect(directPosts).toHaveLength(1);
+  });
+
+  it("lets a registered platform diagnostic host sink claim delivery and falls back safely when refused or throwing", async () => {
+    const fetcher: typeof fetch = vi.fn(async () => new Response(JSON.stringify({ recorded: 1 }), { status: 200 }));
+    const env = {
+      PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
+      PAPERCLIP_PRIMARY_HOST: "tenant.example.test",
+      [RUNTIME_DIAGNOSTICS_CAPABILITY_ENV]: "d".repeat(64),
+    };
+    const payload = {
+      companyId,
+      runId: "run-hook-1",
+      agentId,
+      diagnosticCodes: ["git_storage_guard_unavailable" as const],
+      runStatus: "failed",
+      driverKind: "codex",
+      runtimeMode: "native",
+      occurredAt: "2026-11-25T18:00:00.000Z",
+    };
+
+    const claimingSink = vi.fn(async () => ({ handled: true }));
+    setRunPlatformDiagnosticSink(claimingSink);
+    expect(await deliverRunPlatformDiagnostics(payload, { env, fetcher })).toBe(true);
+    expect(claimingSink).toHaveBeenCalledWith(payload);
+    expect(fetcher).not.toHaveBeenCalled();
+
+    const refusingSink = vi.fn(async () => ({ handled: false }));
+    setRunPlatformDiagnosticSink(refusingSink);
+    expect(await deliverRunPlatformDiagnostics(payload, { env, fetcher })).toBe(true);
+    expect(refusingSink).toHaveBeenCalledTimes(1);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    const failingSink = vi.fn(async () => {
+      throw new Error("sink unavailable");
+    });
+    setRunPlatformDiagnosticSink(failingSink);
+    expect(await deliverRunPlatformDiagnostics(payload, { env, fetcher })).toBe(true);
+    expect(failingSink).toHaveBeenCalledTimes(1);
+    expect(fetcher).toHaveBeenCalledTimes(2);
   });
 });

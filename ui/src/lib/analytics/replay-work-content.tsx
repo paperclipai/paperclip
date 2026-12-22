@@ -44,7 +44,11 @@ import {
   type PluginReplayPolicy,
   type ReplayConnectionInput,
 } from "./plugin-replay-bridge";
-import { refreshSessionReplay } from "./product-analytics";
+import {
+  externalProductAnalyticsManagesReplayWorkContent,
+  refreshSessionReplay,
+  subscribeExternalProductAnalyticsClient,
+} from "./product-analytics";
 import {
   isReplayWorkContentSourceChange,
   replayWorkContentQueryKeys,
@@ -336,6 +340,11 @@ export function ReplayWorkContentVisibility() {
     readServerPluginReplayPolicySnapshot,
   );
   void pluginPolicySnapshot;
+  const externalManagesReplayWorkContent = useSyncExternalStore(
+    subscribeExternalProductAnalyticsClient,
+    externalProductAnalyticsManagesReplayWorkContent,
+    () => false,
+  );
   const pluginWorkContentEnabled = readPluginReplayWorkContentEnabled();
   const { data: session } = useQuery({
     queryKey: queryKeys.auth.session,
@@ -344,7 +353,7 @@ export function ReplayWorkContentVisibility() {
   const coreWorkContentEnabled = session?.browserAnalytics?.replayEnabled === true
     && session.browserAnalytics.replayWorkContentEnabled === true;
   const workContentEnabled = coreWorkContentEnabled || pluginWorkContentEnabled;
-  const companyId = workContentEnabled ? selectedCompanyId : null;
+  const companyId = !externalManagesReplayWorkContent && workContentEnabled ? selectedCompanyId : null;
   const connections = useQuery({
     ...SOURCE_LIST_OPTIONS,
     queryKey: replayWorkContentQueryKeys.connections(companyId ?? ""),
@@ -379,6 +388,10 @@ export function ReplayWorkContentVisibility() {
   // switch, so the next company's content is never recorded with the last
   // company's setting.
   useLayoutEffect(() => {
+    if (externalManagesReplayWorkContent) {
+      snapshotCompanyId.current = null;
+      return;
+    }
     setReplayWorkContent(visible);
     if (!visible) {
       if (snapshotCompanyId.current !== companyId) snapshotCompanyId.current = null;
@@ -391,7 +404,11 @@ export function ReplayWorkContentVisibility() {
       snapshotCompanyId.current = companyId;
       refreshSessionReplay();
     }
-  }, [visible, companyId]);
-  useLayoutEffect(() => () => setReplayWorkContent(false), []);
+  }, [externalManagesReplayWorkContent, visible, companyId]);
+  useLayoutEffect(() => () => {
+    if (!externalProductAnalyticsManagesReplayWorkContent()) {
+      setReplayWorkContent(false);
+    }
+  }, []);
   return null;
 }

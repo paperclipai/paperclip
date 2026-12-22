@@ -57,6 +57,7 @@ import { eq } from "drizzle-orm";
 import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-config.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
+import { resolveVisibleExperimentalSettings } from "./settings-visibility.js";
 import { forbidden } from "../errors.js";
 import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
 import { isDatabaseTransaction } from "./membership-read-cache.js";
@@ -521,20 +522,28 @@ export function stripCloudCatalogDefaultEchoes(
 export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "update" | "transaction">, options: InstanceSettingsServiceOptions = {}) {
   // Fail closed: a malformed PAPERCLIP_MANAGED_CONFIG throws here (and at
   // boot in index.ts) rather than silently running without the overlay.
-  const managedConfig = getManagedInstanceConfig(options.runtimeEnv ?? process.env);
-  const staging = isCloudStagingInstance(options.runtimeEnv ?? process.env);
-  const enforcedManagedConfig = staging && managedConfig
+  const runtimeEnv = options.runtimeEnv ?? process.env;
+  const managedConfig = getManagedInstanceConfig(runtimeEnv);
+  const explicitVisible = resolveVisibleExperimentalSettings(runtimeEnv);
+  const stagingFallback = !explicitVisible.configured && isCloudStagingInstance(runtimeEnv);
+  const hasVisibleExperimentalOverrides = explicitVisible.configured
+    ? explicitVisible.keys.size > 0
+    : stagingFallback;
+  const isVisibleExperimentalSetting = explicitVisible.configured
+    ? (key: string) => explicitVisible.keys.has(key)
+    : isCloudStagingExperimentalSetting;
+  const enforcedManagedConfig = hasVisibleExperimentalOverrides && managedConfig
     ? {
       ...managedConfig,
       features: Object.fromEntries(Object.entries(managedConfig.features)
-        .filter(([key, enabled]) => enabled || !isCloudStagingExperimentalSetting(key))),
+        .filter(([key, enabled]) => enabled || !isVisibleExperimentalSetting(key))),
     }
     : managedConfig;
   // Same posture for PAPERCLIP_SETTING_DEFAULTS: parsed once, applied per
   // read, never persisted (see applyOperatorGeneralDefaults) — including on
   // the write path, where a full-GET echo of the overlaid value is stripped
   // back to the schema default (see stripOperatorGeneralEchoes).
-  const operatorDefaults = getOperatorSettingDefaults(options.runtimeEnv ?? process.env);
+  const operatorDefaults = getOperatorSettingDefaults(runtimeEnv);
 
   function toGeneralView(raw: unknown): InstanceGeneralSettings {
     return applyOperatorGeneralDefaults(normalizeGeneralSettings(raw), operatorDefaults);
@@ -542,7 +551,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
 
   function toExperimentalView(raw: unknown): InstanceExperimentalSettingsWithManaged {
     const stored = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-    const defaults = staging ? { ...managedConfig?.features, ...stored } : raw;
+    const defaults = hasVisibleExperimentalOverrides ? { ...managedConfig?.features, ...stored } : raw;
     const { experimental, managedKeys } = applyManagedExperimentalOverlay(
       applyCloudCatalogDefaults(normalizeExperimentalSettings(defaults), defaults, managedConfig),
       enforcedManagedConfig,
@@ -691,7 +700,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       const current = await getOrCreateRow();
       // Guarded Cloud flags stay absent from the row unless chosen, so the
       // read-time catalog default keeps applying (see stripCloudCatalogDefaultEchoes).
-      const nextExperimental = staging
+      const nextExperimental = hasVisibleExperimentalOverrides
         ? applyExperimentalSettingsPatch(toExperimentalView(current.experimental), patch, options)
         : stripCloudCatalogDefaultEchoes(
           current.experimental,
@@ -699,7 +708,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           applyExperimentalSettingsPatch(current.experimental, patch, options),
           managedConfig,
         );
-      if (staging) {
+      if (hasVisibleExperimentalOverrides) {
         const stored = current.experimental as Record<string, unknown> | null;
         for (const key of Object.keys(INSTANCE_FEATURE_CATALOG) as ManagedExperimentalFeatureKey[]) {
           if (typeof stored?.[key] !== "boolean" && !Object.prototype.hasOwnProperty.call(patch, key)) {
