@@ -122,6 +122,10 @@ const transportDiagnostics = new WeakMap<object, RemoteRunnerRecoveryDiagnostic>
 export function attachRemoteRunnerRecoveryDiagnostic(error: unknown, diagnostic: RemoteRunnerRecoveryDiagnostic): unknown {
   if (error && typeof error === "object") {
     transportDiagnostics.set(error, diagnostic);
+    const record = error as Record<string, unknown>;
+    if (record.code === REMOTE_RUNNER_RECOVERY_ERROR_CODE && "remoteRunnerRecovery" in record) {
+      record.remoteRunnerRecovery = diagnostic;
+    }
     return error;
   }
   return new RemoteRunnerRecoveryError(diagnostic);
@@ -171,7 +175,10 @@ function readRelaunchRefusals(value: unknown): Pick<RemoteRunnerRecoveryDiagnost
 
 export function readRemoteRunnerRecoveryError(error: unknown): RemoteRunnerRecoveryDiagnostic | null {
   let candidate = error;
-  for (let depth = 0; depth < 4 && candidate && typeof candidate === "object"; depth++) {
+  const seen = new Set<object>();
+  for (let depth = 0; depth < 8 && candidate && typeof candidate === "object"; depth++) {
+    if (seen.has(candidate)) return null;
+    seen.add(candidate);
     const transportDiagnostic = transportDiagnostics.get(candidate);
     if (transportDiagnostic) return transportDiagnostic;
     try {
@@ -410,4 +417,12 @@ export function runnerStateMatchesSettledExitPolicy(
         || runnerStateRequestsFreshBootstrap(state)
       );
   }
+}
+
+export function formatRemoteRunnerRecoveryLabel(diagnostic: RemoteRunnerRecoveryDiagnostic): string {
+  return (
+    `${diagnostic.stage}/${diagnostic.reason}` +
+    `${diagnostic.runnerLifecycle ? `/${diagnostic.runnerLifecycle}` : ""}` +
+    `${diagnostic.runnerRecoverableFailure ? `:${diagnostic.runnerRecoverableFailure}` : ""}`
+  );
 }

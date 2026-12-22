@@ -1,6 +1,7 @@
 import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
 import type { NativeSession } from "../../vendor/paperclip-runner/index.js";
 import { readNativeSupervisorBusyError } from "./native-supervisor-busy-diagnostics.js";
+import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
 import { onRetainedNativeSessionCleanupRelease } from "../retained-native-session-cleanup-notifications.js";
@@ -27794,6 +27795,155 @@ describe("runnerd provider runtime wiring", () => {
       message: "Could not verify the existing remote runner.",
       payload: { remoteRunnerRecovery: expectedDiagnostic },
     });
+  });
+
+  it("emits native.remote_runner_recovery_failed and exposes redacted cause in NativePredecessorRetirementUnprovenError when remoteWarmRecovery fails", async () => {
+    const basePrevious = scopedNativeExecution("warm-adopted-diag-prev");
+    const previous = {
+      ...basePrevious,
+      session: { ...basePrevious.session, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } },
+    };
+    const current = {
+      ...previous,
+      binding: { ...previous.binding, runId: randomUUID() },
+    };
+    const identity = {
+      runId: previous.binding.runId,
+      normalizedSessionId: previous.session.normalizedSessionId!,
+      runnerInstanceId: "plugin-runner",
+      environmentLeaseId: "same-task-lease",
+      turnId: "admitted-turn",
+      itemId: "admitted-item",
+    };
+    const root = await initializeScopedRunnerRoot(current, identity.runnerInstanceId);
+    const credHome = join(root, "cred");
+    await mkdir(credHome, { recursive: true });
+    await writeFile(join(credHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "synthetic-fixture" }), { mode: 0o600 });
+    await mkdir(join(root, "control-plane"), { recursive: true });
+    await writeFile(join(root, "control-plane/control-plane-state.json"), JSON.stringify({
+      ...durableControlPlaneState(identity),
+      committedEvents: [{ sourceSeq: 1, eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
+    }));
+    const expectedDiagnostic = {
+      stage: "process_verification" as const,
+      reason: "process_not_running" as const,
+      providerTurnIssued: false as const,
+      runnerLifecycle: "recoverable_failure" as const,
+      runnerSettled: true,
+      runnerRecoverableFailure: "transport_reconnect_grace_exceeded",
+      runnerExitEvidence: "== plugin task status\nphase=completed\nexitCode=unreported\nsessionStateAvailable=true\ndurableState=read",
+    };
+    const exitError = new RemoteRunnerRecoveryError(expectedDiagnostic);
+    const transportExitError = Object.assign(
+      new Error("native_adopted_runner_exited: Authorization: Bearer sk-secret-token-value-9999", { cause: exitError }),
+      {
+        code: "runner_remote_process_identity_unavailable",
+        remoteRunnerRecovery: expectedDiagnostic,
+      },
+    );
+    const projection = vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
+    const inspected = vi.spyOn(remoteWarmRecoveryRuntime, "inspectRemoteWarmSessionRecovery").mockResolvedValue({
+      identity,
+      checkpoint: {} as never,
+      previousExecution: previous,
+      reuseProcess: true,
+      remote: { providerLeaseId: "sandbox-lease-diag", remoteCwd: "/workspace" },
+      revalidate: async () => undefined,
+    });
+    state.createBackend.mockReturnValueOnce({
+      kind: "test",
+      recoverSession: async () => ({
+        recovered: false,
+        reason: "native_adopted_runner_exited: Authorization: Bearer sk-secret-token-value-9999",
+        cause: transportExitError,
+      }),
+    } as never);
+    const onEvent = vi.fn(async () => undefined);
+    const task = vi.fn(async (operation: { kind: string }) => {
+      if (operation.kind === "describe") {
+        return {
+          kind: "description",
+          taskId: "sandbox-lease-diag",
+          launchPreparationVersion: 1,
+          projectAuthCheckVersion: 1,
+          warmTaskVersion: 1,
+          runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+        };
+      }
+      if (operation.kind === "read_state") {
+        return {
+          kind: "state",
+          taskId: "sandbox-lease-diag",
+          state: { ...durableRunnerState(identity, "ready"), ...identity },
+        };
+      }
+      if (operation.kind === "status") {
+        return { kind: "status", taskId: "sandbox-lease-diag", phase: "running", executionStopped: false };
+      }
+      return { kind: "accepted", taskId: "sandbox-lease-diag" };
+    });
+    const db = leaseDb(current);
+    const select = db.select.bind(db);
+    db.execute = (async () => []) as unknown as Db["execute"];
+    db.transaction = (async (fn: (tx: Db) => Promise<unknown>) => fn(db)) as unknown as Db["transaction"];
+    db.select = ((fields?: Record<string, unknown>) => {
+      if (fields && Object.keys(fields).length === 2 && fields.status === heartbeatRuns.status && fields.runnerProfileJson === heartbeatRuns.runnerProfileJson) {
+        const rows = [{ status: "succeeded", runnerProfileJson: { nativeExecutionInput: previous } }];
+        const query = {
+          then: Promise.resolve(rows).then.bind(Promise.resolve(rows)),
+          innerJoin: () => query,
+          where: () => query,
+          limit: () => query,
+          for: () => query,
+        };
+        return { from: () => query };
+      }
+      const selected = select(fields as never);
+      return {
+        from: (table: unknown) => {
+          const base = selected.from(table as never) as unknown as Record<string, unknown>;
+          return Object.assign(base, { innerJoin: () => base });
+        },
+      };
+    }) as unknown as Db["select"];
+    try {
+      const caught = await executePaperclipNativeSession({
+        db,
+        execution: current,
+        runnerInstanceId: identity.runnerInstanceId,
+        useRunnerd: true,
+        runnerIngressAuthorized: true,
+        managedAiCredentialHome: credHome,
+        managedAiCredentialIdentity: "revision",
+        managedAiAccountIdentity: "acct-warm",
+        onEvent,
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          remoteCwd: "/workspace",
+          environmentId: "environment",
+          leaseId: identity.environmentLeaseId,
+          providerKey: "daytona",
+          sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox-lease-diag" },
+          runnerTask: task,
+        } as never,
+      }).catch(error => error);
+      expect(caught).toBeInstanceOf(NativePredecessorRetirementUnprovenError);
+      expect((caught as Error).message).toContain("runner_state_identity_mismatch: remote_warm_session_unproven");
+      expect((caught as Error).message).toContain("process_verification/process_not_running");
+      expect((caught as Error).message).toContain("transport_reconnect_grace_exceeded");
+      expect((caught as Error).message).not.toContain("sk-secret-token-value-9999");
+      expect(readRemoteRunnerRecoveryError(caught)).toEqual(expectedDiagnostic);
+      expect(onEvent).toHaveBeenCalledWith({
+        eventType: "native.remote_runner_recovery_failed",
+        level: "error",
+        message: "Could not verify the existing remote runner.",
+        payload: { remoteRunnerRecovery: expectedDiagnostic },
+      });
+    } finally {
+      inspected.mockRestore();
+      projection.mockRestore();
+    }
   });
 
   it.each([true, false])("routes OpenCode credential events with live writeback capability %s", async enabled => {
