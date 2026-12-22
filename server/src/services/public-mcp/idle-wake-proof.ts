@@ -7,8 +7,18 @@ import {
   agents, authUsers, companies, companyMemberships, dotAgentBindings,
   mcpOauthGrants, mcpOauthTokens, type Db,
 } from "@paperclipai/db";
-import { mcpRevocationAuthorityId, parseMcpRevocationIndexReceipt, type McpRevocationIndexReceipt } from "./revocation-index-contract.js";
+import {
+  mcpRevocationAuthorityId,
+  mcpRevocationKeyId,
+  parseMcpRevocationIndexReceipt,
+  type McpRevocationIndexReceipt,
+} from "./revocation-index-contract.js";
 import { createMcpWakeAdmission, type McpWakeAdmission, type McpWakeProfile, type McpWakeTokenKind } from "./wake-admission.js";
+import { cloudStackAuthConfigFromEnv } from "../cloud-stack-jws.js";
+import { createMcpBrokerScopedResolver } from "../mcp-broker-plugin.js";
+import { getRegisteredPluginWorkerManager } from "../plugin-worker-registry.js";
+import type { PluginWorkerManager } from "../plugin-worker-manager.js";
+import { deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
 
 export interface IdleMcpWakeProof {
 
@@ -40,6 +50,8 @@ export interface IdleMcpCredentialRow {
 export interface IdleMcpInspectionBudget { beforeRead(): Promise<void>; check(): void }
 export interface IdleMcpWakeProofInput {
   budget?: IdleMcpInspectionBudget;
+  brokerOwner?: object;
+  workerManager?: PluginWorkerManager | null;
   clientMirror?: McpClientMirrorReceipt;
   discovery?: McpDiscovery;
   stackId: string;
@@ -132,6 +144,7 @@ export async function readIdleMcpWakeProof(tx: Pick<Db, "select">, input: IdleMc
     .where(isNull(mcpOauthGrants.revokedAt)).orderBy(asc(mcpOauthGrants.id)).limit(1001);
   if (authorities.length > 1000) throw new Error("Too many active MCP grant authorities");
   const grantIds: string[] = [], dotBindingIds: string[] = [], revocationAuthorities: McpRevocationIndexReceipt[] = [];
+  const keyIdsByCompany = new Map<string, Set<string>>();
   for (const row of authorities) {
     input.budget?.check();
     const grant = row.grant;
@@ -146,8 +159,77 @@ export async function readIdleMcpWakeProof(tx: Pick<Db, "select">, input: IdleMc
     const receipt = parseMcpRevocationIndexReceipt(grant.revocationIndexReceipt);
     if (receipt.revision !== grant.revocationRevision || receipt.authorityId !== mcpRevocationAuthorityId(grant.id, receipt.keyId)) continue;
     grantIds.push(grant.id); if (dot) dotBindingIds.push(row.dotBindingId!); revocationAuthorities.push(receipt);
+    let companyKeyIds = keyIdsByCompany.get(grant.companyId);
+    if (!companyKeyIds) {
+      companyKeyIds = new Set<string>();
+      keyIdsByCompany.set(grant.companyId, companyKeyIds);
+    }
+    companyKeyIds.add(receipt.keyId);
   }
-  if (new Set(revocationAuthorities.map(receipt => receipt.keyId)).size > 1) throw new Error("MCP revocation key rotation is incomplete");
+  for (const companyKeyIds of keyIdsByCompany.values()) {
+    if (companyKeyIds.size > 1) throw new Error("MCP revocation key rotation is incomplete");
+  }
+  if (revocationAuthorities.length > 0) {
+    const derivedKeyIdCache = new Map<string, string>();
+    const expectedKeyIdForInstance = (instanceId: string): string => {
+      const cached = derivedKeyIdCache.get(instanceId);
+      if (cached !== undefined) return cached;
+      const derived = mcpRevocationKeyId(
+        deriveLocalEncryptedInstanceSecret(`mcp-revocation-index:v1:${instanceId}`, process.env, { readOnly: true }),
+      );
+      derivedKeyIdCache.set(instanceId, derived);
+      return derived;
+    };
+    const brokerOwner = (input.brokerOwner ?? tx) as Db;
+    const workerManager = input.workerManager !== undefined
+      ? input.workerManager
+      : getRegisteredPluginWorkerManager(brokerOwner);
+    let verifiedPerCompany = false;
+    if (workerManager) {
+      await input.budget?.beforeRead();
+      const brokerPass = await createMcpBrokerScopedResolver(tx as Db, {
+        method: "syncMcpRevocationIndex",
+        workerManager,
+      });
+      input.budget?.check();
+      if (brokerPass.hasCandidatePlugins) {
+        verifiedPerCompany = true;
+        const legacyConfig = cloudStackAuthConfigFromEnv();
+        await Promise.all(
+          [...keyIdsByCompany.entries()].map(async ([companyId, companyKeyIds]) => {
+            const pluginResolution = await brokerPass.resolveClientForCompany(companyId);
+            input.budget?.check();
+            if (pluginResolution.transientFailure) {
+              throw new Error("MCP revocation key rotation is incomplete");
+            }
+            const expectedInstanceId = pluginResolution.client
+              ? pluginResolution.client.identity.instanceId
+              : legacyConfig?.instanceId ?? null;
+            if (!expectedInstanceId) {
+              throw new Error("MCP revocation key rotation is incomplete");
+            }
+            const actualKeyId = companyKeyIds.values().next().value;
+            if (actualKeyId !== expectedKeyIdForInstance(expectedInstanceId)) {
+              throw new Error("MCP revocation key rotation is incomplete");
+            }
+          }),
+        );
+      }
+    }
+    if (!verifiedPerCompany) {
+      const legacyConfig = cloudStackAuthConfigFromEnv();
+      if (legacyConfig) {
+        const expectedKeyId = expectedKeyIdForInstance(legacyConfig.instanceId);
+        for (const receipt of revocationAuthorities) {
+          if (receipt.keyId !== expectedKeyId) {
+            throw new Error("MCP revocation key rotation is incomplete");
+          }
+        }
+      } else if (new Set(revocationAuthorities.map(receipt => receipt.keyId)).size > 1) {
+        throw new Error("MCP revocation key rotation is incomplete");
+      }
+    }
+  }
   const allowed = new Set(grantIds);
   const tokensForAdmission = rows.filter(row => allowed.has(row.grantId));
   const rebuilt = createMcpWakeAdmission({ stackId: input.stackId, ownerId: input.ownerId, capabilityGeneration: input.capabilityGeneration,

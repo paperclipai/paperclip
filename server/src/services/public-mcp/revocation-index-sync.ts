@@ -59,7 +59,7 @@ type GrantPublisher =
 type GrantPublisherResolution =
   | { status: "ready"; publisher: GrantPublisher }
   | { status: "deferred" }
-  | { status: "transient_error"; error: unknown };
+  | { status: "transient_error"; error: unknown; retryAtMs?: number };
 
 function isUnsupportedBrokerEndpointError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
@@ -97,30 +97,87 @@ function nextRevocationIndexRetryAt(consecutiveFailures: number, error: unknown,
 }
 
 export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>, "register">,
-  input: { client?: { publish: (request: McpRevocationIndexRequest) => Promise<unknown> }; key?: string; workerManager?: PluginWorkerManager | null } = {}) {
+  input: {
+    client?: { publish: (request: McpRevocationIndexRequest) => Promise<unknown> };
+    key?: string;
+    workerManager?: PluginWorkerManager | null;
+    pageSize?: number;
+    maxPagesPerPass?: number;
+    maxPublishPerPass?: number;
+  } = {}) {
+  const pageSize = Math.max(1, Math.trunc(input.pageSize ?? 20));
+  const maxPagesPerPass = Math.max(1, Math.trunc(input.maxPagesPerPass ?? MAX_GRANT_SCAN_PAGES));
+  const maxPublishPerPass = Math.max(1, Math.trunc(input.maxPublishPerPass ?? 20));
   const startupConfig = cloudStackAuthConfigFromEnv();
   const startupStackClient = startupConfig ? createCloudStackJwsClient({ config: startupConfig }) : undefined;
   const requested = new Set<string>(["*"]);
   const deferred = new Set<string>();
   let consecutiveFailures = 0;
   let retryAt: number | null = null;
+  let scanCursorId: string | undefined;
+  let rescanFromStart = false;
+  let mutationSeq = 0;
+  let scanStartMutationSeq = 0;
+  let continuationPending = false;
+  let sweepHadDeferred = false;
+  let sweepSeenCompanies = new Set<string>();
+  const companyRetryState = new Map<string, { consecutiveFailures: number; retryAt: number }>();
   let unsubscribeBrokerReady: (() => void) | undefined;
-  const nextRunAt = () => retryAt !== null ? retryAt : requested.size ? Date.now() + BASE_RETRY_MS : null;
+  const earliestCompanyRetryAt = (): number | null => {
+    let earliest: number | null = null;
+    for (const entry of companyRetryState.values()) {
+      if (earliest === null || entry.retryAt < earliest) earliest = entry.retryAt;
+    }
+    return earliest;
+  };
+  const resetSweepState = () => {
+    scanCursorId = undefined;
+    rescanFromStart = false;
+    continuationPending = false;
+    sweepHadDeferred = false;
+    sweepSeenCompanies.clear();
+  };
+  const nextRunAt = () => {
+    if (retryAt !== null) return retryAt;
+    if (continuationPending) return Date.now();
+    if (requested.size > 0) return Date.now() + BASE_RETRY_MS;
+    return earliestCompanyRetryAt();
+  };
   const registered = coordinator.register(DELIVERY_QUEUES.mcpRevocationIndex, {
     retryMs: BASE_RETRY_MS, pausePassiveMaintenance: true,
-    onSettled: hints => { for (const hint of hints ?? ["*"]) requested.add(hint); },
+    onSettled: hints => {
+      mutationSeq++;
+      for (const hint of hints ?? ["*"]) requested.add(hint);
+      if (scanCursorId !== undefined) rescanFromStart = true;
+    },
     onStop: () => { unsubscribeBrokerReady?.(); unsubscribeBrokerReady = undefined; },
     async run(signal) {
       const managed = getCloudRuntimeIdentity();
-      if (!managed) { requested.clear(); deferred.clear(); consecutiveFailures = 0; retryAt = null; return; }
+      if (!managed) {
+        requested.clear();
+        deferred.clear();
+        consecutiveFailures = 0;
+        retryAt = null;
+        resetSweepState();
+        companyRetryState.clear();
+        return;
+      }
       if (retryAt !== null && Date.now() < retryAt) return;
       retryAt = null;
+      continuationPending = false;
       const resources = [managed.canonicalOrigin + "/mcp/paperclip", managed.canonicalOrigin + "/mcp/runner"];
       const hints = [...requested]; requested.clear();
       for (const hint of deferred) {
         if (!hints.includes(hint)) hints.push(hint);
       }
       deferred.clear();
+      if (scanCursorId === undefined) {
+        scanStartMutationSeq = mutationSeq;
+        rescanFromStart = false;
+        sweepHadDeferred = false;
+        sweepSeenCompanies = new Set<string>();
+      }
+      let cursorId = scanCursorId;
       try {
         const deriveGrantKey = (instanceId: string | undefined) => {
           const key = input.key ?? deriveLocalEncryptedInstanceSecret(`mcp-revocation-index:v1:${instanceId!}`);
@@ -131,6 +188,8 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
           if (deferred.size === 0) deferred.add("*");
           consecutiveFailures = 0;
           retryAt = null;
+          resetSweepState();
+          companyRetryState.clear();
         };
 
         let uniformKeyId: string | undefined;
@@ -190,6 +249,9 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
             uniformKeyId = legacyPublisher.keyId;
             resolvePublisherForCompany = async () => ({ status: "ready", publisher: legacyPublisher });
           } else {
+            if (input.key !== undefined) {
+              uniformKeyId = mcpRevocationKeyId(input.key);
+            }
             if (!legacyPublisher && brokerPass.allowedCompanyIds !== null) {
               sqlCompanyIds = brokerPass.allowedCompanyIds.filter((id) => isCanonicalUuid(id.toLowerCase()));
               if (sqlCompanyIds.length === 0) {
@@ -202,7 +264,15 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
               const existing = publisherByCompany.get(companyId);
               if (existing) return existing;
               const promise = (async (): Promise<GrantPublisherResolution> => {
-                const pluginResolution = await brokerPass.resolveClientForCompany(companyId);
+                let pluginResolution: Awaited<ReturnType<typeof brokerPass.resolveClientForCompany>>;
+                try {
+                  pluginResolution = await brokerPass.resolveClientForCompany(companyId);
+                } catch (error) {
+                  if (legacyPublisher) {
+                    return { status: "ready", publisher: legacyPublisher };
+                  }
+                  return { status: "transient_error", error };
+                }
                 if (pluginResolution.client) {
                   const pluginClient = pluginResolution.client;
                   const { key, keyId } = deriveGrantKey(pluginClient.identity.instanceId);
@@ -231,6 +301,7 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
                     error: pluginResolution.error instanceof Error
                       ? pluginResolution.error
                       : new CloudStackJwsError("MCP broker plugin is unavailable", "CONNECTOR_UNAVAILABLE"),
+                    ...(pluginResolution.retryAtMs !== undefined ? { retryAtMs: pluginResolution.retryAtMs } : {}),
                   };
                 }
                 return { status: "deferred" };
@@ -276,13 +347,20 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
         ];
         const [configured] = await db.select({ id: grants.id }).from(grants)
           .where(and(...scopeConditions)).limit(1);
-        if (!configured) { consecutiveFailures = 0; retryAt = null; return; }
+        if (!configured) {
+          consecutiveFailures = 0;
+          retryAt = null;
+          resetSweepState();
+          companyRetryState.clear();
+          return;
+        }
 
-        let cursorId: string | undefined;
         let publishedCount = 0;
-        let deferredAny = false;
-        let hasMoreWork = false;
-        for (let pageIndex = 0; pageIndex < MAX_GRANT_SCAN_PAGES && !signal.aborted && publishedCount < 20; pageIndex++) {
+        let reachedEnd = false;
+        const failedCompaniesThisPass = new Set<string>();
+        const resolvedCompaniesThisPass = new Set<string>();
+        for (let pageIndex = 0; pageIndex < maxPagesPerPass && !signal.aborted && publishedCount < maxPublishPerPass; pageIndex++) {
+          const pageStartCursorId = cursorId;
           const pending = await db.select({ grant: grants }).from(grants)
             .where(and(
               ...scopeConditions,
@@ -291,19 +369,55 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
                 : []),
               ...(cursorId ? [gt(grants.id, cursorId)] : []),
             ))
-            .orderBy(asc(grants.id)).limit(20);
-          if (!pending.length) break;
+            .orderBy(asc(grants.id)).limit(pageSize);
+          if (!pending.length) {
+            reachedEnd = true;
+            break;
+          }
 
-          for (const { grant } of pending) {
+          let stoppedEarly = false;
+          for (let rowIndex = 0; rowIndex < pending.length; rowIndex++) {
+            const { grant } = pending[rowIndex]!;
             signal.throwIfAborted();
+            sweepSeenCompanies.add(grant.companyId);
+
+            const existingCompanyRetry = companyRetryState.get(grant.companyId);
+            const nowMs = Date.now();
+            if (existingCompanyRetry && nowMs < existingCompanyRetry.retryAt) {
+              cursorId = grant.id;
+              continue;
+            }
+
             const resolved = await resolvePublisherForCompany(grant.companyId);
             if (resolved.status === "deferred") {
-              deferredAny = true;
+              companyRetryState.delete(grant.companyId);
+              sweepHadDeferred = true;
+              cursorId = grant.id;
               continue;
             }
             if (resolved.status === "transient_error") {
-              throw resolved.error;
+              if (!failedCompaniesThisPass.has(grant.companyId)) {
+                failedCompaniesThisPass.add(grant.companyId);
+                const nextFailures = Math.min((existingCompanyRetry?.consecutiveFailures ?? 0) + 1, 9);
+                const backoffAt = nextRevocationIndexRetryAt(nextFailures, resolved.error, nowMs);
+                const effectiveRetryAt =
+                  resolved.retryAtMs !== undefined && Number.isFinite(resolved.retryAtMs)
+                    ? Math.min(nowMs + MAX_TRANSIENT_RETRY_MS, Math.max(backoffAt, resolved.retryAtMs))
+                    : backoffAt;
+                companyRetryState.set(grant.companyId, {
+                  consecutiveFailures: nextFailures,
+                  retryAt: effectiveRetryAt,
+                });
+              }
+              cursorId = grant.id;
+              continue;
             }
+
+            if (!resolvedCompaniesThisPass.has(grant.companyId)) {
+              resolvedCompaniesThisPass.add(grant.companyId);
+              companyRetryState.delete(grant.companyId);
+            }
+
             const { publisher } = resolved;
             const { key, keyId } = publisher;
             if (
@@ -311,6 +425,7 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
               && grant.revocationIndexReceipt.revision === grant.revocationRevision
               && grant.revocationIndexReceipt.keyId === keyId
             ) {
+              cursorId = grant.id;
               continue;
             }
 
@@ -354,29 +469,59 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
             await db.update(grants).set({ revocationIndexReceipt: result.receipt }).where(and(eq(grants.id, grant.id), eq(grants.revocationRevision, grant.revocationRevision), isNull(grants.revokedAt)));
             publishedCount++;
             consecutiveFailures = 0;
-            if (publishedCount >= 20) {
-              hasMoreWork = true;
+            cursorId = grant.id;
+            if (publishedCount >= maxPublishPerPass) {
+              if (rowIndex < pending.length - 1 || pending.length === pageSize) {
+                stoppedEarly = true;
+              } else {
+                reachedEnd = true;
+              }
               break;
             }
           }
 
-          if (pending.length < 20) break;
-          const lastId = pending.at(-1)!.grant.id;
-          if (lastId === cursorId) break;
-          cursorId = lastId;
-          if (publishedCount >= 20) {
-            hasMoreWork = true;
+          if (stoppedEarly || reachedEnd) break;
+          if (pending.length < pageSize) {
+            reachedEnd = true;
             break;
           }
+          const lastId = pending.at(-1)!.grant.id;
+          if (lastId === pageStartCursorId) {
+            reachedEnd = true;
+            break;
+          }
+          cursorId = lastId;
         }
-        if (deferredAny) {
-          for (const hint of hints) deferred.add(hint);
-          if (deferred.size === 0) deferred.add("*");
+        if (signal.aborted) {
+          scanCursorId = cursorId;
+          continuationPending = true;
+          requested.add("*");
+          return;
+        }
+        if (reachedEnd) {
+          scanCursorId = undefined;
+          for (const companyId of [...companyRetryState.keys()]) {
+            if (!sweepSeenCompanies.has(companyId)) {
+              companyRetryState.delete(companyId);
+            }
+          }
+          sweepSeenCompanies.clear();
+          if (sweepHadDeferred) {
+            for (const hint of hints) deferred.add(hint);
+            if (deferred.size === 0) deferred.add("*");
+          }
+          sweepHadDeferred = false;
+          const needsWraparound = rescanFromStart || mutationSeq !== scanStartMutationSeq;
+          rescanFromStart = false;
+          continuationPending = needsWraparound;
+        } else {
+          scanCursorId = cursorId;
+          continuationPending = true;
         }
         consecutiveFailures = 0;
         retryAt = null;
-        if (hasMoreWork) requested.add("*");
       } catch (error) {
+        scanCursorId = cursorId;
         for (const hint of hints) requested.add(hint);
         if (requested.size === 0) requested.add("*");
         consecutiveFailures = Math.min(consecutiveFailures + 1, 9);
@@ -392,10 +537,13 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
     unsubscribeBrokerReady = subscribeMcpBrokerReadiness(
       db,
       () => {
+        mutationSeq++;
         for (const hint of deferred) requested.add(hint);
         deferred.clear();
         if (requested.size === 0) requested.add("*");
         retryAt = null;
+        companyRetryState.clear();
+        if (scanCursorId !== undefined) rescanFromStart = true;
         registered.wake();
       },
       { workerManager: input.workerManager, method: "syncMcpRevocationIndex" },
@@ -404,9 +552,12 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
   return registered ? {
     ...registered,
     wake() {
+      mutationSeq++;
       for (const hint of deferred) requested.add(hint);
       deferred.clear();
       retryAt = null;
+      companyRetryState.clear();
+      if (scanCursorId !== undefined) rescanFromStart = true;
       registered.wake();
     },
   } : registered;

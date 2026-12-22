@@ -103,6 +103,7 @@ export interface McpBrokerClient {
 export type McpBrokerClientResolution = {
   client: McpBrokerClient | null;
   transientFailure: boolean;
+  retryAtMs?: number;
   error?: unknown;
 };
 
@@ -735,6 +736,7 @@ export async function resolveMcpBrokerClient(
     return {
       client: null,
       transientFailure: identityResolution.transientFailure,
+      ...(identityResolution.retryAtMs !== undefined ? { retryAtMs: identityResolution.retryAtMs } : {}),
       ...(identityResolution.error !== undefined ? { error: identityResolution.error } : {}),
     };
   }
@@ -841,6 +843,7 @@ export async function createMcpBrokerScopedResolver(
         return {
           client: null,
           transientFailure: identityResolution.transientFailure,
+          ...(identityResolution.retryAtMs !== undefined ? { retryAtMs: identityResolution.retryAtMs } : {}),
           ...(identityResolution.error !== undefined ? { error: identityResolution.error } : {}),
         };
       }
