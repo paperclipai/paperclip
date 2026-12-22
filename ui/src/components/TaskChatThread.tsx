@@ -2841,11 +2841,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const runAgentId = tailOwner?.agentId ?? linkedRunMetaById.get(tailRunId ?? "")?.agentId;
   const tailAgentId = runAgentId ?? submissionAgentId ?? issueAssigneeAgentId;
   const tailAgent = tailAgentId ? agentMap?.get(tailAgentId) : undefined;
-  const queueWaitAction = conversationMode && tailStatus === "queued"
+  const grokAwaitingPickup = tailStatus === "running" && liveRun?.execution?.phase === "waiting_for_provider";
+  const waitAction = (grokAwaitingPickup || (conversationMode && tailStatus === "queued"))
     && tailAgent?.adapterType === "paperclip_runner" && tailAgent.adapterConfig?.provider === "grok_bot"
     && !aiConnectionRouterBindingSchema.safeParse(tailAgent.runtimeConfig?.aiConnection).success
     ? <Link to={agentDetailHref(agentRouteRef(tailAgent), "runtime")} className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
-        Check Grok Bot connection
+        {grokAwaitingPickup ? "View Grok Bot connection" : "Check Grok Bot connection"}
       </Link>
     : null;
   const visibleTailAgentName = tailAgentName ?? tailAgent?.name ?? null;
@@ -3930,7 +3931,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                     status={optimisticRunnerStartup ? "queued" : tailStatus}
                                     execution={liveRun?.id === tailRunId ? liveRun.execution : null}
                                     preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
-                                    queueWaitAction={queueWaitAction}
+                                    waitAction={waitAction}
                                     startedAtMs={tailStartedAtMs}
                                     finishedAtMs={tailFinishedAtMs}
                                     continuedAfterSteering={paperclipRunnerTail && tailTimelineAnchors.length > 0}
@@ -3959,7 +3960,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       } : undefined}
                                       items={tailItems}
                                       preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
-                                      queueWaitAction={queueWaitAction}
+                                      waitAction={waitAction}
                                       startupStage={liveRun?.id === tailRunId ? liveRun.startupStage : null}
                                       startupSessionResumed={liveRun?.id === tailRunId && liveRun.startupSessionResumed === true}
                                       allowSummaryFallback={!paperclipRunnerTail ||
