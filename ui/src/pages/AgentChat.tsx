@@ -4,6 +4,7 @@ import { agentChatsApi } from "@/api/agentChats";
 import { agentsApi } from "@/api/agents";
 import { accountSessionQueryOptions } from "@/api/companies-query";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { DOCUMENT_TITLE_SEPARATOR, useOptionalBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
 import { useAgentPrewarm } from "@/hooks/useAgentPrewarm";
@@ -116,6 +117,19 @@ export function AgentChat() {
   const effectiveCompanyId = resolvedCompanyId ?? validEarlyPayload?.companyId ?? null;
   const effectiveUserId = session.isFetched ? userId : (validEarlyPayload?.userId ?? userId);
   const effectiveAgent = agent ?? validEarlyPayload?.agent;
+  const breadcrumbs = useOptionalBreadcrumbs();
+  const setBreadcrumbs = breadcrumbs?.setBreadcrumbs;
+  const effectiveAgentName = effectiveAgent?.name?.trim();
+  useEffect(() => {
+    setBreadcrumbs?.([
+      {
+        label: "Chat",
+        documentTitle: effectiveAgentName
+          ? `${effectiveAgentName}${DOCUMENT_TITLE_SEPARATOR}Chat`
+          : undefined,
+      },
+    ]);
+  }, [effectiveAgentName, setBreadcrumbs]);
   // Start resolving the chat by route ref immediately in parallel with the
   // agent roster and session reads so cold opens avoid a serial waterfall.
   // Keep the in-flight response alive if agent + session settle mid-flight so

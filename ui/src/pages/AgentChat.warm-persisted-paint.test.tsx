@@ -429,7 +429,12 @@ async function flushFrames(count = 6) {
   }
 }
 
-function renderApp(root: Root, client: QueryClient, initialPath = "/ACME/chats/builder") {
+function renderApp(
+  root: Root,
+  client: QueryClient,
+  initialPath = "/ACME/chats/builder",
+  companyName: string | null = null,
+) {
   return act(async () => {
     root.render(
       <QueryClientProvider client={client}>
@@ -439,7 +444,7 @@ function renderApp(root: Root, client: QueryClient, initialPath = "/ACME/chats/b
               <ToastProvider>
                 <CompanyLiveConnectionContext.Provider value={COMPANY_ID}>
                   <TooltipProvider>
-                    <BreadcrumbProvider companyName={null}>
+                    <BreadcrumbProvider companyName={companyName}>
                       <PanelProvider>
                         <PluginLauncherProvider>
                           <DialogProvider>
@@ -879,5 +884,22 @@ describe("AgentChat warm persisted-cache instant paint and fail-closed security"
     expect(container.textContent).not.toContain("Ready to review your release checklist.");
     expect(container.querySelector('[data-testid="task-chat-composer-input"]')).toBeNull();
     expect(container.querySelector("main")).toBeNull();
+  });
+
+  it("prefixes the Chat page title with the active agent name", async () => {
+    const storage = new MemoryStorage();
+    seedPersistedSnapshot(storage);
+
+    cacheHandle = startPersistedQueryCache(client, {
+      storage,
+      buildId: BUILD_ID,
+      eventTarget: null,
+      debounceMs: 100_000,
+    });
+
+    await renderApp(root, client, "/ACME/chats/builder", "Paperclip");
+    await flushFrames(4);
+
+    expect(document.title).toBe("Builder • Chat • Paperclip • Paperclip");
   });
 });
