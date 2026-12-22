@@ -245,6 +245,7 @@ export function SidebarAccountMenu({
                             menuOpen: open,
                           },
                         }}
+                        fallback={null}
                       />
                     ))}
                   </div>

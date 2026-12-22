@@ -5,12 +5,12 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { queryKeys } from "@/lib/queryKeys";
+import { _resetPluginModuleLoader, registerPluginReactComponent } from "@/plugins/slots";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { SidebarAccountMenu } from "./SidebarAccountMenu";
 import { SidebarAccountMenu as ProductionSidebarAccountMenu } from "./SidebarAccountMenu.production";
 
 const mockUsePluginSlots = vi.hoisted(() => vi.fn());
-const mockFailingSlotIds = vi.hoisted(() => new Set<string>());
 
 vi.mock("@/api/auth", () => ({
   authApi: {
@@ -62,34 +62,13 @@ vi.mock("./SidebarServerInfo", () => ({
   SidebarServerInfo: () => null,
 }));
 
-vi.mock("@/plugins/slots", () => ({
-  usePluginSlots: mockUsePluginSlots,
-  PluginSlotMount: ({
-    slot,
-    componentProps,
-    fallback,
-  }: {
-    slot: { id: string; displayName: string };
-    componentProps?: { sidebarAccountMenuHeaderMeta?: { menuOpen?: boolean } };
-    fallback?: React.ReactNode;
-  }) => {
-    if (mockFailingSlotIds.has(slot.id)) {
-      return <>{fallback ?? null}</>;
-    }
-    return (
-      <div
-        data-testid={`plugin-slot-${slot.id}`}
-        data-menu-open={
-          componentProps?.sidebarAccountMenuHeaderMeta
-            ? String(Boolean(componentProps.sidebarAccountMenuHeaderMeta.menuOpen))
-            : undefined
-        }
-      >
-        {slot.displayName}
-      </div>
-    );
-  },
-}));
+vi.mock("@/plugins/slots", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/plugins/slots")>();
+  return {
+    ...actual,
+    usePluginSlots: mockUsePluginSlots,
+  };
+});
 
 describe("SidebarAccountMenu plugin slots", () => {
   let container: HTMLDivElement;
@@ -97,16 +76,28 @@ describe("SidebarAccountMenu plugin slots", () => {
   beforeEach(() => {
     (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
     mockUsePluginSlots.mockReset();
-    mockFailingSlotIds.clear();
+    _resetPluginModuleLoader();
     container = document.createElement("div");
     document.body.appendChild(container);
   });
 
   afterEach(() => {
+    _resetPluginModuleLoader();
     container.remove();
+    vi.restoreAllMocks();
   });
 
   it("renders sidebarFooterAction and sidebarAccountMenuAction plugin slots", async () => {
+    registerPluginReactComponent(
+      "paperclip-cloud.plugin-support",
+      "SlackFeedbackButton",
+      ({ slot }) => <div data-testid={`plugin-slot-${slot.id}`}>{slot.displayName}</div>,
+    );
+    registerPluginReactComponent(
+      "paperclip-cloud.plugin-account",
+      "AccountMenuInviteAction",
+      ({ slot }) => <div data-testid={`plugin-slot-${slot.id}`}>{slot.displayName}</div>,
+    );
     mockUsePluginSlots.mockImplementation(({ slotTypes }: { slotTypes: string[] }) => {
       if (slotTypes.includes("sidebarFooterAction")) {
         return {
@@ -175,6 +166,24 @@ describe("SidebarAccountMenu plugin slots", () => {
   });
 
   it("renders sidebarAccountMenuHeaderMeta with menuOpen in both menu variants", async () => {
+    registerPluginReactComponent(
+      "paperclip-cloud.plugin-observability",
+      "StagingCommitMeta",
+      ({
+        slot,
+        sidebarAccountMenuHeaderMeta,
+      }: {
+        slot: { id: string; displayName: string };
+        sidebarAccountMenuHeaderMeta?: { menuOpen?: boolean };
+      }) => (
+        <div
+          data-testid={`plugin-slot-${slot.id}`}
+          data-menu-open={String(Boolean(sidebarAccountMenuHeaderMeta?.menuOpen))}
+        >
+          {slot.displayName}
+        </div>
+      ),
+    );
     mockUsePluginSlots.mockImplementation(({ slotTypes }: { slotTypes: string[] }) => {
       if (slotTypes.includes("sidebarAccountMenuHeaderMeta")) {
         return {
@@ -227,11 +236,20 @@ describe("SidebarAccountMenu plugin slots", () => {
     }
   });
 
-  it("renders no header metadata when no sidebarAccountMenuHeaderMeta slot is registered or when it fails", async () => {
-    for (const scenario of ["empty", "failed"] as const) {
-      mockFailingSlotIds.clear();
-      if (scenario === "failed") {
-        mockFailingSlotIds.add("staging-commit-meta");
+  it("renders no header metadata when no sidebarAccountMenuHeaderMeta slot is registered or when it throws", async () => {
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    for (const scenario of ["empty", "throws"] as const) {
+      _resetPluginModuleLoader();
+      consoleErrorSpy.mockClear();
+      if (scenario === "throws") {
+        registerPluginReactComponent(
+          "paperclip-cloud.plugin-observability",
+          "StagingCommitMeta",
+          () => {
+            throw new Error("header metadata render failed");
+          },
+        );
         mockUsePluginSlots.mockImplementation(({ slotTypes }: { slotTypes: string[] }) => {
           if (slotTypes.includes("sidebarAccountMenuHeaderMeta")) {
             return {
@@ -264,6 +282,7 @@ describe("SidebarAccountMenu plugin slots", () => {
       }
 
       for (const MenuComponent of [SidebarAccountMenu, ProductionSidebarAccountMenu]) {
+        consoleErrorSpy.mockClear();
         const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
         client.setQueryData(queryKeys.health, {
           status: "ok",
@@ -284,7 +303,20 @@ describe("SidebarAccountMenu plugin slots", () => {
         });
 
         expect(document.body.querySelector('[data-testid="plugin-slot-staging-commit-meta"]')).toBeNull();
+        expect(document.body.textContent).not.toContain("failed to render");
+        expect(document.body.textContent).not.toContain("Paperclip Cloud Observability");
+        expect(document.body.querySelector(".text-destructive")).toBeNull();
         expect(document.body.querySelector('a[href*="github.com/paperclipai/paperclip/commit/"]')).toBeNull();
+        expect(document.body.textContent).toContain("Ada Lovelace");
+        if (scenario === "throws") {
+          expect(consoleErrorSpy).toHaveBeenCalledWith(
+            "Plugin slot render failed",
+            expect.objectContaining({
+              pluginKey: "paperclip-cloud.plugin-observability",
+              slotId: "staging-commit-meta",
+            }),
+          );
+        }
 
         await act(async () => root.unmount());
       }
