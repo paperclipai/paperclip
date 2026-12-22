@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { createDb, issues, type Db } from "@paperclipai/db";
+import { createDb, databaseStatementCount, issues, type Db } from "@paperclipai/db";
 import { nativeProgressPageQuery, nativeProgressPageStatement } from "../services/chat-native-progress.js";
 import { compileSqlTemplate, executeUnsafeSql, getUnsafeSqlClient, preparedStatement } from "../services/prepared-statements.js";
 import { stallWaiterPageQuery, stallWaiterPageStatement } from "../services/recovery/blocker-stall-wakeups.js";
@@ -97,7 +97,9 @@ const support = await getEmbeddedPostgresTestSupport();
     );
     const unsafeClient = getUnsafeSqlClient(db);
     expect(unsafeClient).not.toBeNull();
+    const beforeCount = databaseStatementCount();
     const rows = await executeUnsafeSql<{ parent_id: string | null }>(unsafeClient!, compiled.sql, compiled.bind({ id: randomUUID() }));
     expect(rows).toEqual([]);
+    expect(databaseStatementCount() - beforeCount).toBe(1);
   });
 });

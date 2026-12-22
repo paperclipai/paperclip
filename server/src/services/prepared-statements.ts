@@ -1,6 +1,7 @@
+import { types as utilTypes } from "node:util";
 import { is, Param, sql, type DriverValueEncoder, type SQL } from "drizzle-orm";
 import { PgDialect, PgTransaction } from "drizzle-orm/pg-core";
-import { recordDatabaseStatement, type Db } from "@paperclipai/db";
+import { databaseStatementCount, recordDatabaseStatement, type Db } from "@paperclipai/db";
 
 interface RebindablePreparedQuery {
   query?: { sql: string; params: unknown[] };
@@ -132,14 +133,20 @@ export type UnsafeSqlClient = {
 };
 
 export function getUnsafeSqlClient(db: unknown): UnsafeSqlClient | null {
-  if (!db || typeof db !== "object") return null;
+  if (!db || typeof db !== "object" || utilTypes.isProxy(db)) return null;
   const candidate = db as {
     $client?: { unsafe?: UnsafeSqlClient["unsafe"] };
     session?: {
       client?: { unsafe?: UnsafeSqlClient["unsafe"] };
       logger?: { logQuery?: (query: string, params: unknown[]) => void };
+      prepareQuery?: unknown;
     };
   };
+  // Respect statement-limited or instrumented sessions (e.g. createStatementLimitedDb)
+  // that override `prepareQuery` on the session instance.
+  if (candidate.session && Object.prototype.hasOwnProperty.call(candidate.session, "prepareQuery")) {
+    return null;
+  }
   const logger = candidate.session?.logger;
   const logQuery = typeof logger?.logQuery === "function" ? (q: string, p: unknown[]) => logger.logQuery!(q, p) : undefined;
   const sessionClient = candidate.session?.client;
@@ -191,7 +198,10 @@ export async function executeUnsafeSql<T extends Record<string, unknown>>(
   queryText: string,
   params: unknown[],
 ): Promise<T[]> {
-  recordDatabaseStatement();
+  const beforeCount = databaseStatementCount();
   client.logQuery?.(queryText, params);
+  if (databaseStatementCount() === beforeCount) {
+    recordDatabaseStatement();
+  }
   return client.unsafe<T[]>(queryText, params);
 }
