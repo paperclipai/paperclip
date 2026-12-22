@@ -25,6 +25,7 @@ export class PaperclipApiError extends Error {
 export interface JsonRequestOptions {
   body?: unknown;
   includeRunId?: boolean;
+  runId?: string | null;
 }
 
 function isWriteMethod(method: string): boolean {
@@ -88,8 +89,14 @@ export class PaperclipApiClient {
     if (options.body !== undefined) {
       headers["Content-Type"] = "application/json";
     }
-    if ((options.includeRunId ?? isWriteMethod(method)) && this.config.runId) {
-      headers["X-Paperclip-Run-Id"] = this.config.runId;
+    // Process-pinned PAPERCLIP_RUN_ID takes precedence over per-call runId so
+    // prompt-injected tool arguments cannot override the bound heartbeat run.
+    // When PAPERCLIP_RUN_ID is unset (for example in a long-lived session that
+    // serves multiple runs), the server still validates X-Paperclip-Run-Id in
+    // assertAgentRunContext against the authenticated agent and company.
+    const resolvedRunId = this.config.runId || options.runId?.trim() || null;
+    if ((options.includeRunId ?? isWriteMethod(method)) && resolvedRunId) {
+      headers["X-Paperclip-Run-Id"] = resolvedRunId;
     }
 
     const response = await fetch(url, {

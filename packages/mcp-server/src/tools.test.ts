@@ -464,4 +464,60 @@ describe("paperclip MCP tools", () => {
       resolverPolicy: "human_only",
     });
   });
+
+  it("supports per-call runId on mutating tools when PAPERCLIP_RUN_ID is unset", async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => mockJsonResponse({ ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const persistentClient = new PaperclipApiClient({
+      apiUrl: "http://localhost:3100/api",
+      apiKey: "token-123",
+      companyId: "11111111-1111-1111-1111-111111111111",
+      agentId: "22222222-2222-2222-2222-222222222222",
+      runId: null,
+    });
+    const tools = createToolDefinitions(persistentClient);
+    const byName = (name: string) => {
+      const found = tools.find((candidate) => candidate.name === name);
+      if (!found) throw new Error(`Missing tool ${name}`);
+      return found;
+    };
+
+    const turnRunId = "99999999-9999-4999-8999-999999999999";
+    await byName("paperclipAddComment").execute({ issueId: "PAP-10", body: "Updated from Zulip", runId: turnRunId });
+    await byName("paperclipUpdateIssue").execute({ issueId: "PAP-10", status: "in_review", runId: turnRunId });
+    await byName("paperclipCheckoutIssue").execute({ issueId: "PAP-10", runId: turnRunId });
+    await byName("paperclipReleaseIssue").execute({ issueId: "PAP-10", runId: turnRunId });
+    await byName("paperclipCreateIssue").execute({ title: "Follow-up task", runId: turnRunId });
+
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    for (const [, init] of fetchMock.mock.calls as Array<[string, RequestInit]>) {
+      expect((init.headers as Record<string, string>)["X-Paperclip-Run-Id"]).toBe(turnRunId);
+      expect(JSON.parse(String(init.body))).not.toHaveProperty("runId");
+    }
+  });
+
+  it("keeps process-pinned PAPERCLIP_RUN_ID ahead of per-call runId and rejects malformed runId", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(mockJsonResponse({ ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const attemptedOverrideRunId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    await getTool("paperclipAddComment").execute({
+      issueId: "PAP-11",
+      body: "Per-turn attempt while pinned",
+      runId: attemptedOverrideRunId,
+    });
+    const [, overrideInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect((overrideInit.headers as Record<string, string>)["X-Paperclip-Run-Id"]).toBe(
+      "33333333-3333-3333-3333-333333333333",
+    );
+
+    const invalidResult = await getTool("paperclipAddComment").execute({
+      issueId: "PAP-11",
+      body: "Bad run id",
+      runId: "not-a-uuid",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(invalidResult.content[0]?.text).toContain("Invalid GUID");
+  });
 });
