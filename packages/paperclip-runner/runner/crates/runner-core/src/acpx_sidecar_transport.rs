@@ -321,6 +321,11 @@ impl AcpxSidecarTransport {
                     "PAPERCLIP_GITHUB_BRIDGE_TOKEN",
                 ]);
             }
+            // Core's network decision, which the Claude sandbox follows.
+            keys.extend_from_slice(&[
+                "PAPERCLIP_RUNNER_NETWORK_ACCESS",
+                "PAPERCLIP_RUNNER_NETWORK_ROOTS",
+            ]);
             keys.extend_from_slice(&[
                 // Launcher/controller-owned helper paths; credentials stay behind the broker.
                 "BASH_ENV",

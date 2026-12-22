@@ -115,12 +115,13 @@ describe("ACPX launch environment", () => {
       expect(configuredEnvironmentProjection({ [key]: "/caller/override" })).not.toHaveProperty(key);
     }
   });
-  it("retains an explicit Claude MCP timeout without inheriting an ambient or sibling setting", () => {
-    vi.stubEnv("MCP_TOOL_TIMEOUT", "999999");
-    expect(createSanitizedAcpxSpawnInput(undefined, "claude").env).not.toHaveProperty("MCP_TOOL_TIMEOUT");
-    expect(createSanitizedAcpxSpawnInput({ MCP_TOOL_TIMEOUT: "120000" }, "claude").env.MCP_TOOL_TIMEOUT).toBe("120000");
-    expect(createSanitizedAcpxSpawnInput({ MCP_TOOL_TIMEOUT: "120000" }, "codex").env).not.toHaveProperty("MCP_TOOL_TIMEOUT");
-  });
+  it.each([["MCP_TOOL_TIMEOUT", "120000"], ["PAPERCLIP_RUNNER_NETWORK_ACCESS", "enabled"], ["PAPERCLIP_RUNNER_NETWORK_ROOTS", "[\"/etc/hosts\"]"]])(
+    "retains an explicit Claude %s without inheriting an ambient or sibling setting", (key, value) => {
+      vi.stubEnv(key, value);
+      expect(createSanitizedAcpxSpawnInput(undefined, "claude").env).not.toHaveProperty(key);
+      expect(createSanitizedAcpxSpawnInput({ [key]: value }, "claude").env[key]).toBe(value);
+      expect(createSanitizedAcpxSpawnInput({ [key]: value }, "codex").env).not.toHaveProperty(key);
+    });
 
   it("excludes general IAM from the Pi sidecar and launch, including selected task values", () => {
     const iam = { AWS_ACCESS_KEY_ID: "general-key", AWS_SECRET_ACCESS_KEY: "general-secret", AWS_SESSION_TOKEN: "general-session" };
