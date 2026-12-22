@@ -243,19 +243,23 @@ suite("environment_run_lease_active on the shared ownership path", () => {
       expect((await row(stoppedLease)).status).toBe("pending_cleanup");
       expect((await row(stillRunningLease)).status).toBe("active");
 
-      await heartbeat.cancelRun(stillRunning, "Stopped by a board operator");
-      await runOwnershipReconciliationPass(db, { state: createOwnershipReportState() });
-      expect((await row(stillRunningLease)).status).toBe("pending_cleanup");
-      sshHost.stopVerified.mockClear();
-      await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
-      for (const [id, runId] of [[stoppedLease, stopped], [stillRunningLease, stillRunning]]) {
+      const expectReleasedBySweep = async (id: string, runId: string) => {
+        sshHost.stopVerified.mockClear();
+        await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
         const released = await row(id);
         expect(released).toMatchObject({ status: "expired", cleanupStatus: "success" });
         expect(released.releasedAt).not.toBeNull();
         expect(released.metadata?.remoteExecutionTermination).toMatchObject({ state: "stopped" });
-        expect(sshHost.stopVerified).toHaveBeenCalledWith(expect.objectContaining({ host: "dev.example" }), runId,
-          expect.any(Number));
-      }
+        expect(sshHost.stopVerified.mock.calls.map(([, stoppedRunId]) => stoppedRunId)).toEqual([runId]);
+      };
+
+      await expectReleasedBySweep(stoppedLease, stopped);
+      expect((await row(stillRunningLease)).status).toBe("active");
+
+      await heartbeat.cancelRun(stillRunning, "Stopped by a board operator");
+      await runOwnershipReconciliationPass(db, { state: createOwnershipReportState() });
+      expect((await row(stillRunningLease)).status).toBe("pending_cleanup");
+      await expectReleasedBySweep(stillRunningLease, stillRunning);
     } finally {
       await dropSshEnvironment(environmentId);
     }
