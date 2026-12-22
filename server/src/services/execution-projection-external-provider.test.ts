@@ -20,7 +20,7 @@ const now = new Date("2026-10-13T18:36:00Z");
   }, 60_000);
   afterAll(async () => { await database?.cleanup(); });
 
-  async function fixture(provider: "muse" | "openai_dot", options: {
+  async function fixture(provider: "muse" | "openai_dot" | "grok_bot", options: {
     companyId?: string; generation?: number; revoked?: boolean;
     claimed?: boolean; nativeAccepted?: boolean; assignmentCompanyId?: string;
   } = {}) {
@@ -30,7 +30,7 @@ const now = new Date("2026-10-13T18:36:00Z");
     await db.insert(agents).values({ id: agentId, companyId, name: "External agent", adapterType: "paperclip_runner" });
     await db.insert(issues).values({ id: issueId, companyId, title: "Assigned work", assigneeAgentId: agentId });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId,
-      runtimeMode: "native", status: "running", driverKind: provider === "muse" ? "muse_external" : "openai_dot_mcp", startedAt: now });
+      runtimeMode: "native", status: "running", driverKind: provider === "muse" ? "muse_external" : provider === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp", startedAt: now });
     await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed",
       leaseExpiresAt: new Date(now.getTime() + 60_000), controllerGeneration: 1 });
     const binding = { id: bindingId, companyId, agentId, operatorId: "projection-operator", generation: 1,
@@ -45,33 +45,35 @@ const now = new Date("2026-10-13T18:36:00Z");
         status: options.claimed ? "claimed" : "offered", claimedAt: options.claimed ? now : null,
         nativeAcceptedAt: options.nativeAccepted ? now : null });
     } else {
-      await db.insert(dotAgentBindings).values(binding);
+      await db.insert(dotAgentBindings).values({ ...binding, providerKind: provider });
       await db.insert(dotRunnerAssignments).values({ ...assignment, status: "offered", acceptedAt: options.nativeAccepted ? now : null });
     }
     return { companyId, runId, assignmentId, project: () => executionProjectionsForRuns(db, companyId, [runId], now) };
   }
 
-  it("batches Muse offered/claimed and Dot offered runs without calling them working", async () => {
+  it("batches Muse offered/claimed, Dot offered, and Grok Bot offered runs without calling them working", async () => {
     const muse = await fixture("muse");
     const claimed = await fixture("muse", { companyId: muse.companyId, claimed: true });
     const dot = await fixture("openai_dot", { companyId: muse.companyId });
+    const grok = await fixture("grok_bot", { companyId: muse.companyId });
     // Reservation/claim is not the Runner's native acceptance receipt.
-    for (const [table, assignmentId] of [[museRunnerOperations, claimed.assignmentId], [dotRunnerOperations, dot.assignmentId]] as const) {
+    for (const [table, assignmentId] of [[museRunnerOperations, claimed.assignmentId], [dotRunnerOperations, dot.assignmentId], [dotRunnerOperations, grok.assignmentId]] as const) {
       await db.insert(table).values({ companyId: muse.companyId, assignmentId, requestId: randomUUID(),
         digest: "reserved-accept", command: { action: "accept" }, status: "reserved" });
     }
     const select = vi.spyOn(db, "select");
     try {
-      const projections = await executionProjectionsForRuns(db, muse.companyId, [muse.runId, claimed.runId, dot.runId], now);
+      const projections = await executionProjectionsForRuns(db, muse.companyId, [muse.runId, claimed.runId, dot.runId, grok.runId], now);
       expect(projections.get(muse.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse" });
       expect(projections.get(claimed.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse" });
       expect(projections.get(dot.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Dot" });
-      // Runs, coordinators, recoveries, and one read per provider (interactions are skipped for non-succeeded runs).
+      expect(projections.get(grok.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Grok Bot", canStop: true });
+      // Runs, coordinators, recoveries, and one read per assignment journal.
       expect(select).toHaveBeenCalledTimes(5);
     } finally { select.mockRestore(); }
   });
 
-  it.each(["muse", "openai_dot"] as const)("uses the %s native acceptance timestamp, then respects terminal status", async provider => {
+  it.each(["muse", "openai_dot", "grok_bot"] as const)("uses the %s native acceptance timestamp, then respects terminal status", async provider => {
     const f = await fixture(provider, { claimed: true });
     expect((await f.project()).get(f.runId)?.phase).toBe("waiting_for_provider");
     if (provider === "muse") await db.update(museRunnerAssignments).set({ nativeAcceptedAt: now }).where(eq(museRunnerAssignments.id, f.assignmentId));

@@ -3034,6 +3034,16 @@ function handleLiveEvent(
 
   const nameOf = (id: string) =>
     resolveAgentName(queryClient, expectedCompanyId, id);
+  if (event.type === "heartbeat.run.progress" && event.payload?.executionProjectionChanged === true) {
+    const issueId = readString(event.payload.issueId);
+    if (!issueId) return;
+    for (const ref of resolveIssueQueryRefs(queryClient, expectedCompanyId, issueId, null)) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(ref) });
+    }
+    return;
+  }
+
   // Tool call progress is read by the tool row itself (useToolCallProgress); it
   // changes no cached run state and must not invalidate queries several times a second.
   if (event.type === "heartbeat.run.tool_progress") return;

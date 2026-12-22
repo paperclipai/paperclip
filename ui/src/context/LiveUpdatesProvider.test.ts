@@ -730,6 +730,30 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     ]);
   });
 
+  it("refreshes the task's execution projection when assignment progress changes", () => {
+    const client = new QueryClient();
+    const companyId = "company-1";
+    const issueId = "issue-1";
+    const activeRunKey = queryKeys.issues.activeRun(issueId);
+    const liveRunsKey = queryKeys.issues.liveRuns(issueId);
+    const otherRunKey = queryKeys.issues.activeRun("other-issue");
+    const run = { id: "run-1", status: "running", currentStatusMessage: "Existing activity" };
+    client.setQueryData(activeRunKey, run);
+    client.setQueryData(liveRunsKey, [run]);
+    client.setQueryData(otherRunKey, { id: "other-run", status: "running" });
+
+    __liveUpdatesTestUtils.handleLiveEvent(client, companyId, "/", {
+      id: 1, companyId, type: "heartbeat.run.progress", createdAt: "2026-04-06T12:00:09.000Z",
+      payload: { runId: run.id, issueId, executionProjectionChanged: true },
+    }, () => null, { cooldownHits: new Map<string, number[]>(), suppressUntil: 0, observedRunOutcomes: new Set<string>() }, { userId: null, agentId: null });
+
+    expect(client.getQueryState(activeRunKey)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(liveRunsKey)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(otherRunKey)?.isInvalidated).toBe(false);
+    expect(client.getQueryData(activeRunKey)).toEqual(run);
+    client.clear();
+  });
+
   it("uses the heartbeat event timestamp for run event status patches", () => {
     expect(
       __liveUpdatesTestUtils.readRunLiveStatusPatchFromPayload(
