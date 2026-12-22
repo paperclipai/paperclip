@@ -16,7 +16,7 @@ import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
 import { issueCommentInputFactsQueryKey, recentIssueActivityQueryKey } from "../lib/issue-chat-history-queries";
 import { issueListOlderPageKey, parseMineOlderPageKey, queryKeys } from "../lib/queryKeys";
-import { replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content";
+import { replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content-keys";
 
 describe("LiveUpdatesProvider issue invalidation", () => {
   it.each([1, 20])("refreshes history and only the changed comment in %i mounted batches", async count => {

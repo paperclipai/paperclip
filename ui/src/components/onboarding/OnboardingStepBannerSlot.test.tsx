@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act } from "react";
+import { act, Component, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginOnboardingStepBannerProps } from "@paperclipai/plugin-sdk/ui";
@@ -12,7 +12,31 @@ const capturedMountProps = vi.hoisted(() => [] as Array<{
   slotId: string;
   context: { companyId: string | null; companyPrefix: string | null };
   bannerProps?: PluginOnboardingStepBannerProps["onboardingStepBanner"];
+  fallback?: ReactNode;
 }>);
+
+class TestSlotErrorBoundary extends Component<
+  { fallback?: ReactNode; children: ReactNode },
+  { hasError: boolean }
+> {
+  override state = { hasError: false };
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+  override componentDidCatch() {
+    // Expected in error boundary tests.
+  }
+  override render() {
+    if (this.state.hasError) {
+      return this.props.fallback ?? null;
+    }
+    return this.props.children;
+  }
+}
+
+function ThrowingSlot(): never {
+  throw new Error("onboarding banner plugin crashed");
+}
 
 vi.mock("@/plugins/slots", () => ({
   usePluginSlots: mockUsePluginSlots,
@@ -25,20 +49,24 @@ vi.mock("@/plugins/slots", () => ({
     slot: { id: string; displayName: string };
     context: { companyId: string | null; companyPrefix: string | null };
     componentProps?: { onboardingStepBanner?: PluginOnboardingStepBannerProps["onboardingStepBanner"] };
-    fallback?: React.ReactNode;
+    fallback?: ReactNode;
   }) => {
     capturedMountProps.push({
       slotId: slot.id,
       context,
       bannerProps: componentProps?.onboardingStepBanner,
+      fallback,
     });
-    if (mockFailingSlotIds.has(slot.id)) {
-      return <>{fallback ?? null}</>;
-    }
     return (
-      <div data-testid={`plugin-onboarding-banner-${slot.id}`}>
-        {slot.displayName}
-      </div>
+      <TestSlotErrorBoundary fallback={fallback}>
+        {mockFailingSlotIds.has(slot.id) ? (
+          <ThrowingSlot />
+        ) : (
+          <div data-testid={`plugin-onboarding-banner-${slot.id}`}>
+            {slot.displayName}
+          </div>
+        )}
+      </TestSlotErrorBoundary>
     );
   },
 }));
@@ -98,7 +126,6 @@ describe("OnboardingStepBannerSlot", () => {
           hasCreatedAgent={false}
           dismissed={false}
           onDismiss={onDismiss}
-          fallback={<div data-testid="legacy-mobile-desktop-nudge">Legacy Mobile Nudge</div>}
           {...overrides}
         />,
       );
@@ -106,7 +133,7 @@ describe("OnboardingStepBannerSlot", () => {
     return { onDismiss };
   }
 
-  it("mounts the registered onboardingStepBanner plugin slot with generic context and suppresses the legacy fallback", () => {
+  it("mounts the registered onboardingStepBanner plugin slot with generic context and fallback={null}", () => {
     mockUsePluginSlots.mockReturnValue({
       slots: [PLUGIN_SLOT],
       isLoading: false,
@@ -121,11 +148,11 @@ describe("OnboardingStepBannerSlot", () => {
       companyId: "company-1",
     });
     expect(host.querySelector('[data-testid="plugin-onboarding-banner-mobile-handoff-banner"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="legacy-mobile-desktop-nudge"]')).toBeNull();
     expect(capturedMountProps).toHaveLength(1);
     expect(capturedMountProps[0]).toMatchObject({
       slotId: "mobile-handoff-banner",
       context: { companyId: "company-1", companyPrefix: "ACM" },
+      fallback: null,
       bannerProps: {
         step: 4,
         companyId: "company-1",
@@ -140,44 +167,24 @@ describe("OnboardingStepBannerSlot", () => {
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
-  it("defers the legacy fallback while onboardingStepBanner discovery is loading", () => {
+  it("renders nothing while onboardingStepBanner discovery is loading, empty, or failing", () => {
     mockUsePluginSlots.mockReturnValue({
       slots: [],
       isLoading: true,
       hasDiscoveryFailure: false,
       errorMessage: null,
     });
-
     renderSlot();
+    expect(host.innerHTML).toBe("");
 
-    expect(host.querySelector('[data-testid="legacy-mobile-desktop-nudge"]')).toBeNull();
-    expect(host.textContent).toBe("");
-  });
-
-  it("falls back to the legacy nudge when the onboardingStepBanner plugin slot fails to render", () => {
-    mockFailingSlotIds.add(PLUGIN_SLOT.id);
-    mockUsePluginSlots.mockReturnValue({
-      slots: [PLUGIN_SLOT],
-      isLoading: false,
-      hasDiscoveryFailure: false,
-      errorMessage: null,
-    });
-
-    renderSlot();
-
-    expect(host.querySelector('[data-testid="legacy-mobile-desktop-nudge"]')).not.toBeNull();
-  });
-
-  it("renders the legacy fallback when no plugin registers onboardingStepBanner or discovery fails", () => {
     mockUsePluginSlots.mockReturnValue({
       slots: [],
       isLoading: false,
       hasDiscoveryFailure: false,
       errorMessage: null,
     });
-
     renderSlot();
-    expect(host.querySelector('[data-testid="legacy-mobile-desktop-nudge"]')).not.toBeNull();
+    expect(host.innerHTML).toBe("");
 
     mockUsePluginSlots.mockReturnValue({
       slots: [],
@@ -186,10 +193,50 @@ describe("OnboardingStepBannerSlot", () => {
       errorMessage: "failed",
     });
     renderSlot({ companyId: "company-2" });
-    expect(host.querySelector('[data-testid="legacy-mobile-desktop-nudge"]')).not.toBeNull();
+    expect(host.innerHTML).toBe("");
   });
 
-  it("clears a mounted plugin banner and restores the legacy fallback when a successful discovery no longer includes the plugin", () => {
+  it("isolates a throwing onboardingStepBanner plugin slot via fallback={null} without crashing or rendering legacy UI", () => {
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      mockFailingSlotIds.add(PLUGIN_SLOT.id);
+      mockUsePluginSlots.mockReturnValue({
+        slots: [PLUGIN_SLOT],
+        isLoading: false,
+        hasDiscoveryFailure: false,
+        errorMessage: null,
+      });
+
+      renderSlot();
+
+      expect(capturedMountProps[0]?.fallback).toBeNull();
+      expect(host.innerHTML).toBe("");
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+  });
+
+  it("isolates one failing banner slot while keeping sibling banner slots mounted", () => {
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      mockFailingSlotIds.add(PLUGIN_SLOT.id);
+      mockUsePluginSlots.mockReturnValue({
+        slots: [PLUGIN_SLOT, SECOND_PLUGIN_SLOT],
+        isLoading: false,
+        hasDiscoveryFailure: false,
+        errorMessage: null,
+      });
+
+      renderSlot();
+
+      expect(host.querySelector('[data-testid="plugin-onboarding-banner-mobile-handoff-banner"]')).toBeNull();
+      expect(host.querySelector('[data-testid="plugin-onboarding-banner-secondary-onboarding-banner"]')).not.toBeNull();
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+  });
+
+  it("retains a mounted plugin banner during transient reloads and clears it when discovery returns empty", () => {
     mockUsePluginSlots.mockReturnValue({
       slots: [PLUGIN_SLOT],
       isLoading: false,
@@ -198,9 +245,7 @@ describe("OnboardingStepBannerSlot", () => {
     });
     renderSlot();
     expect(host.querySelector('[data-testid="plugin-onboarding-banner-mobile-handoff-banner"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="legacy-mobile-desktop-nudge"]')).toBeNull();
 
-    // Transient reload while already mounted keeps the plugin banner instead of flashing fallback.
     mockUsePluginSlots.mockReturnValue({
       slots: [],
       isLoading: true,
@@ -209,9 +254,7 @@ describe("OnboardingStepBannerSlot", () => {
     });
     renderSlot();
     expect(host.querySelector('[data-testid="plugin-onboarding-banner-mobile-handoff-banner"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="legacy-mobile-desktop-nudge"]')).toBeNull();
 
-    // Once discovery settles without the disabled/uninstalled plugin, clear the banner and restore fallback.
     mockUsePluginSlots.mockReturnValue({
       slots: [],
       isLoading: false,
@@ -219,57 +262,6 @@ describe("OnboardingStepBannerSlot", () => {
       errorMessage: null,
     });
     renderSlot();
-    expect(host.querySelector('[data-testid="plugin-onboarding-banner-mobile-handoff-banner"]')).toBeNull();
-    expect(host.querySelector('[data-testid="legacy-mobile-desktop-nudge"]')).not.toBeNull();
-  });
-
-  it("suppresses the legacy fallback when one of two registered banner slots fails and the second renders cleanly", () => {
-    mockFailingSlotIds.add(PLUGIN_SLOT.id);
-    mockUsePluginSlots.mockReturnValue({
-      slots: [PLUGIN_SLOT, SECOND_PLUGIN_SLOT],
-      isLoading: false,
-      hasDiscoveryFailure: false,
-      errorMessage: null,
-    });
-
-    renderSlot();
-
-    expect(host.querySelector('[data-testid="plugin-onboarding-banner-mobile-handoff-banner"]')).toBeNull();
-    expect(host.querySelector('[data-testid="plugin-onboarding-banner-secondary-onboarding-banner"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="legacy-mobile-desktop-nudge"]')).toBeNull();
-  });
-
-  it("renders the legacy fallback only when every registered banner slot fails and resets when activeSlots changes", () => {
-    mockFailingSlotIds.add(PLUGIN_SLOT.id);
-    mockFailingSlotIds.add(SECOND_PLUGIN_SLOT.id);
-    mockUsePluginSlots.mockReturnValue({
-      slots: [PLUGIN_SLOT, SECOND_PLUGIN_SLOT],
-      isLoading: false,
-      hasDiscoveryFailure: false,
-      errorMessage: null,
-    });
-
-    renderSlot();
-
-    expect(host.querySelector('[data-testid="plugin-onboarding-banner-mobile-handoff-banner"]')).toBeNull();
-    expect(host.querySelector('[data-testid="plugin-onboarding-banner-secondary-onboarding-banner"]')).toBeNull();
-    expect(host.querySelector('[data-testid="legacy-mobile-desktop-nudge"]')).not.toBeNull();
-
-    // When activeSlots updates to include a working slot, failed slot state resets and fallback is suppressed.
-    mockFailingSlotIds.delete(SECOND_PLUGIN_SLOT.id);
-    mockUsePluginSlots.mockReturnValue({
-      slots: [
-        PLUGIN_SLOT,
-        { ...SECOND_PLUGIN_SLOT, pluginVersion: "1.0.1" },
-      ],
-      isLoading: false,
-      hasDiscoveryFailure: false,
-      errorMessage: null,
-    });
-
-    renderSlot();
-
-    expect(host.querySelector('[data-testid="plugin-onboarding-banner-secondary-onboarding-banner"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="legacy-mobile-desktop-nudge"]')).toBeNull();
+    expect(host.innerHTML).toBe("");
   });
 });
