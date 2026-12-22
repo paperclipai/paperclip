@@ -368,7 +368,7 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
 
   async function oauthProviderEndpoints(
     app: AppDefinition,
-    methodKey?: string | null,
+    methodKey: string | null | undefined,
     connectionSettings: Record<string, unknown>,
   ): Promise<OAuthProviderEndpoints> {
     const method = connectionMethodFor(app, methodKey);
