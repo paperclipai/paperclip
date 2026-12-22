@@ -158,7 +158,7 @@ function isNotFound(err: unknown): boolean {
 }
 
 function createRedactor(secrets: string[]): (text: string) => string {
-  const values = [...new Set(secrets.filter((value) => value.length >= 4))].sort((a, b) => b.length - a.length);
+  const values = [...new Set(secrets.filter((value) => value.length >= 8))].sort((a, b) => b.length - a.length);
   return (text: string) => values.reduce((result, value) => result.split(value).join("[redacted]"), text);
 }
 
@@ -205,17 +205,21 @@ export function buildPaperclipRuntimeEnv(
 }
 
 const SENSITIVE_ENV_KEY = /(^|_)(KEY|TOKEN|SECRET|PASSWORD|CREDENTIALS?)(_|$)/i;
+const NON_SECRET_ENV_KEY = /^GIT_CONFIG_KEY_\d+$/;
+const SENSITIVE_ENV_VALUE = /(authorization:|bearer\s|basic\s|:\/\/[^/\s:@]+:[^/\s@]+@)/i;
 
-export function isSensitiveEnvKey(key: string): boolean {
+export function isSensitiveEnv(key: string, value: string): boolean {
+  if (SENSITIVE_ENV_VALUE.test(value)) return true;
+  if (NON_SECRET_ENV_KEY.test(key)) return false;
   return SENSITIVE_ENV_KEY.test(key);
 }
 
 export function renderRuntimeNote(paperclipValues: Record<string, string>, secretNames: string[]): string {
   const values = Object.entries(paperclipValues)
-    .filter(([key]) => !isSensitiveEnvKey(key))
+    .filter(([key, value]) => !isSensitiveEnv(key, value))
     .sort(([a], [b]) => a.localeCompare(b));
   const lines = [
-    "Paperclip runtime values for this run:",
+    "Runtime values for this run:",
     ...values.map(([key, value]) => `- ${key}=${value}`),
   ];
   if (secretNames.length > 0) {
@@ -395,23 +399,24 @@ export async function execute(
   const pollIntervalMs = Math.max(100, asNumber(config.pollIntervalMs, DEFAULT_POLL_INTERVAL_MS));
 
   const paperclipEnv = buildPaperclipRuntimeEnv(ctx, trimNullable(config.paperclipApiUrl));
-  const passthroughSecrets = Object.fromEntries(
-    Object.entries(configEnv).filter(
-      ([key, value]) =>
-        value.length > 0 &&
-        key !== SESSION_KEY_ENV &&
-        key !== LLM_API_KEY_ENV &&
-        key !== LLM_BASE_URL_ENV &&
-        !key.startsWith("PAPERCLIP_") &&
-        !isForbiddenConfigEnvKey(key),
-    ),
+  const passthroughEnv = Object.entries(configEnv).filter(
+    ([key, value]) =>
+      value.length > 0 &&
+      key !== SESSION_KEY_ENV &&
+      key !== LLM_API_KEY_ENV &&
+      key !== LLM_BASE_URL_ENV &&
+      !key.startsWith("PAPERCLIP_") &&
+      !isForbiddenConfigEnvKey(key),
   );
+  const passthroughSecrets = Object.fromEntries(passthroughEnv.filter(([key, value]) => isSensitiveEnv(key, value)));
+  const passthroughValues = Object.fromEntries(passthroughEnv.filter(([key, value]) => !isSensitiveEnv(key, value)));
   const paperclipSecrets = Object.fromEntries(
-    Object.entries(paperclipEnv).filter(([key]) => isSensitiveEnvKey(key)),
+    Object.entries(paperclipEnv).filter(([key, value]) => isSensitiveEnv(key, value)),
   );
-  const paperclipValues = Object.fromEntries(
-    Object.entries(paperclipEnv).filter(([key]) => !isSensitiveEnvKey(key)),
-  );
+  const paperclipValues = {
+    ...passthroughValues,
+    ...Object.fromEntries(Object.entries(paperclipEnv).filter(([key, value]) => !isSensitiveEnv(key, value))),
+  };
   const secrets: Record<string, string> = { ...passthroughSecrets, ...paperclipSecrets };
   const redact = createRedactor([
     ...Object.values(secrets),

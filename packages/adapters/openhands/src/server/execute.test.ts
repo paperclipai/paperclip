@@ -104,7 +104,7 @@ function makeCtx(overrides: Partial<AdapterExecutionContext> = {}, config: Recor
       model: "anthropic/claude-sonnet-4-5",
       workingDir: "/work/repo",
       promptTemplate: "Do the task.",
-      env: { OPENHANDS_SESSION_API_KEY: "session-key-123", LLM_API_KEY: "llm-key-456", GITHUB_TOKEN: "gh-token-789" },
+      env: { OPENHANDS_SESSION_API_KEY: "session-key-123", LLM_API_KEY: "llm-key-456", GITHUB_TOKEN: "gh-token-789", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.extraheader", GIT_CONFIG_VALUE_0: "Authorization: Basic abcdefgh1234" },
       ...config,
     },
     context: { taskId: "issue-9" },
@@ -155,7 +155,7 @@ describe("openhands execute", () => {
     const create = fake.calls.find((call) => call.method === "createConversation")!.args[0] as Record<string, any>;
     expect(create.agent_settings.llm).toMatchObject({ model: "anthropic/claude-sonnet-4-5", api_key: "llm-key-456" });
     expect(create.workspace).toEqual({ working_dir: "/work/repo" });
-    expect(Object.keys(create.secrets).sort()).toEqual(["GITHUB_TOKEN", "PAPERCLIP_API_KEY"]);
+    expect(Object.keys(create.secrets).sort()).toEqual(["GITHUB_TOKEN", "GIT_CONFIG_VALUE_0", "PAPERCLIP_API_KEY"]);
     expect(create.secrets.PAPERCLIP_API_KEY).toMatchObject({ kind: "StaticSecret", value: "run-jwt-abcdef" });
     expect(create.secrets.OPENHANDS_SESSION_API_KEY).toBeUndefined();
 
@@ -163,6 +163,9 @@ describe("openhands execute", () => {
     const prompt = send[1].content[0].text as string;
     expect(send[2]).toEqual({ run: true });
     expect(prompt).toContain("PAPERCLIP_TASK_ID=issue-9");
+    expect(prompt).toContain("GIT_CONFIG_COUNT=1");
+    expect(prompt).toContain("GIT_CONFIG_KEY_0=http.extraheader");
+    expect(prompt).not.toContain("abcdefgh1234");
     expect(prompt).not.toContain("run-jwt-abcdef");
     expect(prompt).not.toContain("gh-token-789");
 
