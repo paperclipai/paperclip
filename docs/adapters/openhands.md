@@ -69,3 +69,5 @@ Some values are not secrets, and OpenHands would mask them everywhere in the out
 A value that looks like a credential is always a secret. This includes `Authorization` headers, URLs with a password, private keys, and common token formats.
 
 Use a loopback address, a private network, or HTTPS for `serverUrl`, and set `SESSION_API_KEY` on any server that is not on loopback.
+
+Paperclip sends Agent Server requests through its guarded HTTP transport. The transport refuses link-local addresses, such as cloud metadata endpoints, and it pins DNS results. On self-hosted instances, loopback and private addresses are allowed. On cloud-managed instances, a private address must be in `PAPERCLIP_HTTP_ADAPTER_PRIVATE_ENDPOINT_ALLOWLIST`.

@@ -137,6 +137,7 @@ import {
   models as openclawGatewayModels,
 } from "@paperclipai/adapter-openclaw-gateway";
 import { gatewayAdapterNetwork } from "./gateway-network.js";
+import { guardedHttpAdapterFetch } from "./http/remote-fetch.js";
 import { listCodexModels, refreshCodexModels } from "./codex-models.js";
 import { listCursorModels } from "./cursor-models.js";
 import {
@@ -880,9 +881,13 @@ const cursorCloudAdapter: ServerAdapterModule = {
   getConfigSchema: getCursorCloudConfigSchema,
 };
 
-function openHandsNetworkDeps(): { fetch?: (url: string, init: RequestInit) => Promise<Response> } {
+function openHandsNetworkDeps(): { fetch: (url: string, init: RequestInit) => Promise<Response> } {
   const network = gatewayAdapterNetwork();
-  return network ? { fetch: (url, init) => network.fetch(url, init) } : {};
+  if (network) return { fetch: (url, init) => network.fetch(url, init) };
+  return {
+    fetch: (url, init) =>
+      guardedHttpAdapterFetch(url, init, { privateEndpointAllowlist: new Set([new URL(url).origin.toLowerCase()]) }),
+  };
 }
 
 const openHandsAdapter: ServerAdapterModule = {
