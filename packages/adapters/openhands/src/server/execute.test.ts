@@ -469,4 +469,20 @@ describe("openhands execute", () => {
     expect(fake.calls.filter((call) => call.method === "sendEvent")).toHaveLength(1);
     expect(fake.calls.filter((call) => call.method === "runConversation")).toHaveLength(2);
   });
+  it("limits the 429 retry wait to the run deadline", async () => {
+    const fake = createFake({ send429: true, runFailures: Array(50).fill(429) });
+    const waits: number[] = [];
+    const deps = fastDeps(fake.api);
+    const result = await execute(makeCtx({}, { timeoutSec: 3 }).ctx, {
+      ...deps,
+      sleep: async (ms) => {
+        waits.push(ms);
+        await deps.sleep(ms);
+      },
+    });
+    expect(result.errorCode).toBe("openhands_timeout");
+    expect(result.timedOut).toBe(true);
+    expect(Math.max(...waits.slice(0, 1))).toBeLessThanOrEqual(3000);
+    expect(fake.calls.some((call) => call.method === "interruptConversation")).toBe(true);
+  });
 });

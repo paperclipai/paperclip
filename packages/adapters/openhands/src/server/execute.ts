@@ -529,10 +529,11 @@ export async function execute(
       } catch (err) {
         if (isStatus(err, 409)) return;
         if (!isStatus(err, 429)) throw err;
-        const waitMs = Math.min(
+        const preferredWaitMs = Math.min(
           MAX_BUSY_RETRY_MS,
           Math.max(BUSY_RETRY_MS, isOpenHandsHttpError(err) ? err.retryAfterMs ?? 0 : 0),
         );
+        const waitMs = deadline === null ? preferredWaitMs : Math.min(preferredWaitMs, Math.max(0, deadline - now()));
         await onLog("stdout", `${LOG_PREFIX} The Agent Server is at run capacity; the message is saved. Retrying the run in ${Math.round(waitMs / 1000)}s.\n`);
         await sleep(waitMs, ctx.signal);
         if (ctx.signal?.aborted) throw new Error("The run was cancelled.");
