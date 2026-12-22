@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { RequestHandler } from 'express';
 import { and, eq, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
-import { activityLog, companySkills, companySkillSources, projectSkillSources, projects, type Db } from '@paperclipai/db';
-import type { CompanySkill } from '@paperclipai/shared';
-import { textAsUuid } from '../database-id-filter.js';
+import { activityLog, companySkills, companySkillSources, heartbeatRuns, projectSkillSources, projects, type Db } from '@paperclipai/db';
+import { isUuidLike, type CompanySkill } from '@paperclipai/shared';
+import { inUuidArray, textAsUuid } from '../database-id-filter.js';
 import { authorizationService, projectReadSqlCondition, type AuthorizationActor } from './authorization.js';
 import { notFound } from '../errors.js';
 
@@ -12,6 +12,7 @@ import { notFound } from '../errors.js';
 // Background operations must install their stored, revalidated setup identity explicitly.
 type SkillRequestReadCache = {
   visibleSourceIds?: WeakMap<object, Map<string, Promise<string[] | null>>>;
+  runAuthorizedSkillIds?: WeakMap<object, Map<string, Promise<string[]>>>;
   skillsById?: WeakMap<object, Map<string, CompanySkill>>;
   skillsByRouteRef?: WeakMap<object, Map<string, CompanySkill>>;
 };
@@ -165,13 +166,62 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
     byCompany.set(companyId, pending);
     return pending;
   }
-  function skillConditionFromSourceIds(ids: string[] | null) {
+  async function loadRunAuthorizedSkillIds(companyId: string): Promise<string[]> {
+    if (actor?.type !== 'agent' || !actor.agentId || !actor.runId || !isUuidLike(actor.runId)) {
+      return [];
+    }
+    const [row] = await db
+      .select({
+        skillIds: sql<unknown>`${heartbeatRuns.contextSnapshot}->'userAuthorizedSkillIds'`,
+      })
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.id, actor.runId),
+        eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.agentId, actor.agentId),
+      ))
+      .limit(1);
+    if (!Array.isArray(row?.skillIds)) return [];
+    return [...new Set(
+      row.skillIds.filter((id): id is string => typeof id === 'string' && isUuidLike(id)),
+    )];
+  }
+  async function runAuthorizedSkillIds(companyId: string): Promise<string[]> {
+    if (actor?.type !== 'agent' || !actor.agentId || !actor.runId || !isUuidLike(actor.runId)) {
+      return [];
+    }
+    const store = contexts.getStore();
+    if (!store?.readCacheEnabled || actor !== store.actor) {
+      return loadRunAuthorizedSkillIds(companyId);
+    }
+    const readCache = (store.readCache ??= {});
+    const byCompany = ensureDbCacheMap(readCache.runAuthorizedSkillIds, (created) => {
+      readCache.runAuthorizedSkillIds = created;
+    }, db);
+    const existing = byCompany.get(companyId);
+    if (existing) return existing;
+    const pending = loadRunAuthorizedSkillIds(companyId).catch((error) => {
+      if (byCompany.get(companyId) === pending) byCompany.delete(companyId);
+      throw error;
+    });
+    byCompany.set(companyId, pending);
+    return pending;
+  }
+  function skillConditionFromSourceIds(ids: string[] | null, authorizedSkillIds: string[] = []) {
     if (ids === null) return sql`true`;
-    return or(isNull(companySkills.accessSourceId), ids.length ? inArray(companySkills.accessSourceId, ids) : sql`false`)!;
+    return or(
+      isNull(companySkills.accessSourceId),
+      ids.length ? inArray(companySkills.accessSourceId, ids) : sql`false`,
+      ...(authorizedSkillIds.length ? [inUuidArray(companySkills.id, authorizedSkillIds)] : []),
+    )!;
   }
   async function condition(companyId: string) {
     if (!canReadCompany(companyId)) return sql`false`;
-    return skillConditionFromSourceIds(await visibleSourceIds(companyId));
+    const [ids, authorizedSkillIds] = await Promise.all([
+      visibleSourceIds(companyId),
+      runAuthorizedSkillIds(companyId),
+    ]);
+    return skillConditionFromSourceIds(ids, authorizedSkillIds);
   }
   async function assertSkill(companyId: string, skillId: string) {
     const [row] = await db.select({ id: companySkills.id }).from(companySkills)

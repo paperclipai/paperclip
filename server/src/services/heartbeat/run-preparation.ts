@@ -2,6 +2,7 @@ import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
+import { inUuidArray } from "../../database-id-filter.js";
 import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-recovery.js";
 import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
 import type { AuthorizationActor } from "../authorization.js";
@@ -47,6 +48,7 @@ import {
   chatEndpoints,
   chatMessageLinks,
   companyMemberships,
+  companySkillSources,
   companySkillTestRuns,
   companySkillVersions,
   companySkills as companySkillsTable,
@@ -60,6 +62,9 @@ import {
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
+  projectAccessMembers,
+  projectSkillSources,
+  projects,
   toolMcpGateways,
   toolMcpGatewayTokens,
   toolCatalogEntries,
@@ -697,28 +702,42 @@ export function applyRunScopedMentionedSkillKeys(
   ]);
 }
 
-export async function resolveRunScopedMentionedSkillKeys(input: {
+export async function resolveRunScopedMentionedSkills(input: {
   db: Db;
   companyId: string;
   issueId: string | null;
   commentIds?: string[];
   actor?: AuthorizationActor;
-}): Promise<string[]> {
-  if (!input.issueId) return [];
+}): Promise<{ skillKeys: string[]; userAuthorizedSkillIds: string[] }> {
+  if (!input.issueId) return { skillKeys: [], userAuthorizedSkillIds: [] };
 
   const issue = await input.db
     .select({
       title: issues.title,
       description: issues.description,
+      createdByUserId: issues.createdByUserId,
+      createdByAgentId: issues.createdByAgentId,
     })
     .from(issues)
     .where(
       and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)),
     )
     .then((rows) => rows[0] ?? null);
-  if (!issue) return [];
+  if (!issue) return { skillKeys: [], userAuthorizedSkillIds: [] };
 
   let sources: string[];
+  const invokingUserIdsBySkillId = new Map<string, Set<string>>();
+  const recordUserInvocations = (userId: string | null | undefined, texts: string[]) => {
+    if (!userId) return;
+    for (const skillId of extractMentionedSkillIdsFromSources(texts)) {
+      let set = invokingUserIdsBySkillId.get(skillId);
+      if (!set) {
+        set = new Set<string>();
+        invokingUserIdsBySkillId.set(skillId, set);
+      }
+      set.add(userId);
+    }
+  };
   const githubConversations = await input.db.select({ id: chatConversations.id })
     .from(chatConversations)
     .innerJoin(chatEndpoints, and(
@@ -754,41 +773,232 @@ export async function resolveRunScopedMentionedSkillKeys(input: {
       .orderBy(desc(chatDeliveries.createdAt), desc(chatDeliveries.id)).limit(1);
     sources = rows.flatMap((row) => githubConfiguredInstructionSources(row.event));
   } else {
-    const comments = await input.db.select({ body: issueComments.body }).from(issueComments)
+    const comments = await input.db.select({
+      body: issueComments.body,
+      authorUserId: issueComments.authorUserId,
+      authorAgentId: issueComments.authorAgentId,
+      authorType: issueComments.authorType,
+    }).from(issueComments)
       .where(and(
         eq(issueComments.issueId, input.issueId),
         eq(issueComments.companyId, input.companyId),
         isNull(issueComments.deletedAt),
       ));
     sources = [issue.title, issue.description ?? "", ...comments.map((comment) => comment.body)];
+    if (issue.createdByUserId && !issue.createdByAgentId) {
+      recordUserInvocations(issue.createdByUserId, [issue.title, issue.description ?? ""]);
+    }
+    for (const comment of comments) {
+      if (comment.authorUserId && !comment.authorAgentId && comment.authorType === "user") {
+        recordUserInvocations(comment.authorUserId, [comment.body]);
+      }
+    }
   }
   const mentionedSkillIds = extractMentionedSkillIdsFromSources(sources);
-  if (mentionedSkillIds.length === 0) return [];
+  if (mentionedSkillIds.length === 0) return { skillKeys: [], userAuthorizedSkillIds: [] };
 
-  const skillRows = await input.db
-    .select({
-      id: companySkillsTable.id,
-      key: companySkillsTable.key,
-    })
-    .from(companySkillsTable)
-    .where(
-      and(
-        eq(companySkillsTable.companyId, input.companyId),
-        inArray(companySkillsTable.id, mentionedSkillIds),
+  const [skillRows, agentReadableRows] = await Promise.all([
+    input.db
+      .select({
+        id: companySkillsTable.id,
+        key: companySkillsTable.key,
+      })
+      .from(companySkillsTable)
+      .where(
+        and(
+          eq(companySkillsTable.companyId, input.companyId),
+          inUuidArray(companySkillsTable.id, mentionedSkillIds),
+        ),
       ),
-    );
+    input.db
+      .select({ id: companySkillsTable.id })
+      .from(companySkillsTable)
+      .where(
+        and(
+          eq(companySkillsTable.companyId, input.companyId),
+          inUuidArray(companySkillsTable.id, mentionedSkillIds),
+          await skillAccessService(input.db, input.actor).condition(input.companyId),
+        ),
+      ),
+  ]);
+  const agentReadableIds = new Set(agentReadableRows.map((row) => row.id));
+  const missingSkillIds = mentionedSkillIds.filter((skillId) => !agentReadableIds.has(skillId));
+  const userAuthorizedIds = new Set<string>();
+
+  if (missingSkillIds.length > 0 && invokingUserIdsBySkillId.size > 0) {
+    const candidateUserIds = [
+      ...new Set(
+        missingSkillIds.flatMap((skillId) => [...(invokingUserIdsBySkillId.get(skillId) ?? [])]),
+      ),
+    ];
+    if (candidateUserIds.length > 0) {
+      const activeMemberships = await input.db
+        .select({ principalId: companyMemberships.principalId })
+        .from(companyMemberships)
+        .where(
+          and(
+            eq(companyMemberships.companyId, input.companyId),
+            eq(companyMemberships.principalType, "user"),
+            eq(companyMemberships.status, "active"),
+            inArray(companyMemberships.principalId, candidateUserIds),
+          ),
+        );
+      const verifiedUserIds = new Set(activeMemberships.map((row) => row.principalId));
+      const allowLocalBoard = process.env.PAPERCLIP_DEPLOYMENT_MODE !== "authenticated";
+      if (allowLocalBoard && candidateUserIds.includes("local-board")) {
+        verifiedUserIds.add("local-board");
+      }
+      if (verifiedUserIds.size > 0) {
+        const missingSkillRows = await input.db
+          .select({
+            id: companySkillsTable.id,
+            accessSourceId: companySkillsTable.accessSourceId,
+            accessScope: companySkillSources.accessScope,
+            removedAt: companySkillSources.removedAt,
+          })
+          .from(companySkillsTable)
+          .leftJoin(
+            companySkillSources,
+            and(
+              eq(companySkillSources.id, companySkillsTable.accessSourceId),
+              eq(companySkillSources.companyId, input.companyId),
+            ),
+          )
+          .where(
+            and(
+              eq(companySkillsTable.companyId, input.companyId),
+              inUuidArray(companySkillsTable.id, missingSkillIds),
+            ),
+          );
+        const projectScopedSourceIds = [
+          ...new Set(
+            missingSkillRows
+              .filter((row) => row.accessSourceId && row.accessScope === "projects")
+              .map((row) => row.accessSourceId!),
+          ),
+        ];
+        const bindings =
+          projectScopedSourceIds.length > 0
+            ? await input.db
+                .select({
+                  sourceId: projectSkillSources.sourceId,
+                  projectId: projectSkillSources.projectId,
+                  active: projectSkillSources.active,
+                  visibility: projects.visibility,
+                })
+                .from(projectSkillSources)
+                .innerJoin(
+                  projects,
+                  and(
+                    eq(projects.id, projectSkillSources.projectId),
+                    eq(projects.companyId, input.companyId),
+                  ),
+                )
+                .where(
+                  and(
+                    eq(projectSkillSources.companyId, input.companyId),
+                    inUuidArray(projectSkillSources.sourceId, projectScopedSourceIds),
+                  ),
+                )
+            : [];
+        const privateProjectIds = [
+          ...new Set(
+            bindings
+              .filter((binding) => binding.visibility !== "open")
+              .map((binding) => binding.projectId),
+          ),
+        ];
+        const nonLocalVerifiedUserIds = [...verifiedUserIds].filter((id) => id !== "local-board");
+        const memberRows =
+          privateProjectIds.length > 0 && nonLocalVerifiedUserIds.length > 0
+            ? await input.db
+                .select({
+                  projectId: projectAccessMembers.projectId,
+                  subjectId: projectAccessMembers.subjectId,
+                })
+                .from(projectAccessMembers)
+                .where(
+                  and(
+                    eq(projectAccessMembers.companyId, input.companyId),
+                    eq(projectAccessMembers.subjectType, "user"),
+                    inArray(projectAccessMembers.subjectId, nonLocalVerifiedUserIds),
+                    inUuidArray(projectAccessMembers.projectId, privateProjectIds),
+                  ),
+                )
+            : [];
+        const membersByProjectId = new Map<string, Set<string>>();
+        for (const row of memberRows) {
+          let set = membersByProjectId.get(row.projectId);
+          if (!set) {
+            set = new Set<string>();
+            membersByProjectId.set(row.projectId, set);
+          }
+          set.add(row.subjectId);
+        }
+        const bindingsBySourceId = new Map<string, typeof bindings>();
+        for (const binding of bindings) {
+          if (!binding.sourceId) continue;
+          let list = bindingsBySourceId.get(binding.sourceId);
+          if (!list) {
+            list = [];
+            bindingsBySourceId.set(binding.sourceId, list);
+          }
+          list.push(binding);
+        }
+        for (const row of missingSkillRows) {
+          const invokers = [...(invokingUserIdsBySkillId.get(row.id) ?? [])].filter((userId) =>
+            verifiedUserIds.has(userId),
+          );
+          if (invokers.length === 0) continue;
+          if (!row.accessSourceId || row.accessScope === "company") {
+            userAuthorizedIds.add(row.id);
+            continue;
+          }
+          if (row.accessScope !== "projects") continue;
+          const sourceBindings = (bindingsBySourceId.get(row.accessSourceId) ?? []).filter(
+            (binding) => binding.active || row.removedAt !== null,
+          );
+          const canAnyInvokerRead = invokers.some((userId) => {
+            if (userId === "local-board") return true;
+            return sourceBindings.some(
+              (binding) =>
+                binding.visibility === "open" ||
+                (membersByProjectId.get(binding.projectId)?.has(userId) ?? false),
+            );
+          });
+          if (canAnyInvokerRead) {
+            userAuthorizedIds.add(row.id);
+          }
+        }
+      }
+    }
+  }
+
   for (const skillId of mentionedSkillIds) {
-    try { await skillAccessService(input.db, input.actor).assertSkill(input.companyId, skillId); }
-    catch {
+    if (!agentReadableIds.has(skillId) && !userAuthorizedIds.has(skillId)) {
       throw new ConfigurationIncompleteFailure("A referenced skill is unavailable or you do not have project access. Update the task's skill reference or project access.", {
         configurationIncomplete: { reason: "skill_unavailable", companyId: input.companyId, actionUrl: "/skills" },
       });
     }
   }
   const skillKeyById = new Map(skillRows.map((row) => [row.id, row.key]));
-  return mentionedSkillIds
-    .map((skillId) => skillKeyById.get(skillId) ?? null)
-    .filter((skillKey): skillKey is string => Boolean(skillKey));
+  return {
+    skillKeys: mentionedSkillIds
+      .map((skillId) => skillKeyById.get(skillId) ?? null)
+      .filter((skillKey): skillKey is string => Boolean(skillKey)),
+    userAuthorizedSkillIds: mentionedSkillIds.filter((skillId) => userAuthorizedIds.has(skillId)),
+  };
+}
+
+export async function resolveRunScopedMentionedSkillKeys(input: {
+  db: Db;
+  companyId: string;
+  issueId: string | null;
+  commentIds?: string[];
+  actor?: AuthorizationActor;
+}): Promise<string[]> {
+  const { skillKeys } = await resolveRunScopedMentionedSkills(input);
+  return skillKeys;
 }
 
 

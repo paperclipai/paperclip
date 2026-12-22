@@ -13,7 +13,7 @@ import { and, eq, isNull, lt, or, sql } from 'drizzle-orm';
 import { companySkillSources as sources, companySkillSourceEntries as entries, companySkills, companySkillRepositorySnapshots, projectSkillSources, projects, type Db, type SkillPackageRestoreRecipe, authUsers } from '@paperclipai/db';
 import type { CompanySkill, SkillSource, SkillSourceCreateRequest, SkillSourceDiscoveryRequest, SkillSourceSelectionRequest, SkillSourceRefreshResult, SkillSourcePreviewRequest, SkillSourceSettingsRequest, SkillSourceDisconnectRequest, SkillSourceDisconnectResult, SkillSourceBranchesQuery } from '@paperclipai/shared';
 import { normalizeAgentUrlKey } from '@paperclipai/shared';
-import { conflict, notFound, unprocessable } from '../errors.js';
+import { conflict, forbidden, notFound, unprocessable } from '../errors.js';
 import { skillPublisher } from '../modules/skills/index.js';
 import { companySkillService, parseSkillImportSourceInput, toCompanySkill } from './company-skills.js';
 import { scanGitHubSkillsWithPackageFallback as scanGitHubSkills, previewGitHubSkillFile, type GitHubRead, type ScannedSkillSource, type SkillScanOptions } from './github-skill-source.js';
@@ -416,6 +416,18 @@ export function skillSourceService(db: Db) {
     await skillAccessService(db).assertSource(companyId, id);
     const source = await row(companyId, id);
     await context.authorize('skills.edit', { sourceType: 'git', sourceLocator: source.repositoryUrl });
+    if (input.accessScope !== undefined && input.accessScope !== source.accessScope) {
+      if (context.actor.type !== 'user') {
+        throw forbidden('Only a board user can change a skill source access scope.');
+      }
+      if (input.accessScope === 'projects') {
+        const [binding] = await db.select({ id: projectSkillSources.id }).from(projectSkillSources)
+          .where(and(eq(projectSkillSources.companyId, companyId), eq(projectSkillSources.sourceId, id))).limit(1);
+        if (!binding) {
+          throw unprocessable('Attach this skill source to a project before restricting its access scope to projects.');
+        }
+      }
+    }
     // Validate a replacement connection before binding unattended work to it.
     let reader: GitHubRead | undefined;
     if (input.trackingRef !== undefined) {
@@ -448,6 +460,7 @@ export function skillSourceService(db: Db) {
       const [updated] = await tx.update(sources).set({
         ...(input.automaticUpdates !== undefined ? { automaticUpdates: input.automaticUpdates } : {}),
         ...(input.importNewSkills !== undefined ? { importNewSkills: input.importNewSkills } : {}),
+        ...(input.accessScope !== undefined ? { accessScope: input.accessScope } : {}),
         ...(input.connectionId !== undefined ? { connectionId: reader?.connectionId ?? input.connectionId,
           refreshUserId: context.setup?.userId, refreshAgentId: context.setup?.agentId ?? null,
           refreshLocalTrusted: context.setup?.localTrusted ?? false, refreshGrantId: reader?.grantId ?? null, lastError: null } : {}),
@@ -456,6 +469,7 @@ export function skillSourceService(db: Db) {
       }).where(and(scope(companyId, id), eq(sources.revision, input.revision), or(isNull(sources.leaseToken), lt(sources.leaseExpiresAt, new Date())))).returning();
       if (!updated) throw conflict('This source is refreshing or changed. Reload before saving.', { code: 'skill_source_settings_changed' });
       await context.audit(tx, id, 'company.skill_source_settings_updated', { automaticUpdates: updated.automaticUpdates, importNewSkills: updated.importNewSkills, connectionChanged: input.connectionId !== undefined,
+        ...(input.accessScope !== undefined ? { previousAccessScope: source.accessScope, accessScope: updated.accessScope } : {}),
         ...(input.trackingRef !== undefined ? { previousRef: source.trackingRef, trackingRef: updated.trackingRef } : {}) });
       return detail(companyId, id, tx);
     });
