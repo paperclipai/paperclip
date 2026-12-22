@@ -1,7 +1,10 @@
+import { environmentTaskOperationSchema, environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
 import { redactSensitiveText } from "../../redaction.js";
 import {
   formatRemoteRunnerRecoveryLabel,
   readRemoteRunnerRecoveryError,
+  runnerStateMatchesSettledExitPolicy,
+  type SettledRemoteRunnerExitPolicy,
 } from "./remote-runner-recovery-diagnostics.js";
 
 /**
@@ -98,4 +101,71 @@ export function readReplaceBeforeReuseMarker(metadata: Record<string, unknown> |
   const marker = value as Record<string, unknown>;
   return marker.schema === REPLACE_BEFORE_REUSE_SCHEMA && typeof marker.runId === "string"
     ? marker as ReplaceBeforeReuseMarker : null;
+}
+
+const settledAdoptedPluginRunnerExitStates = new WeakMap<object, Record<string, unknown>>();
+
+/** Checks that a plugin Runner state record matches the expected durable recovery identity. */
+export function pluginRunnerStateMatchesIdentity(
+  state: Record<string, unknown>,
+  identity: Record<string, unknown>,
+): boolean {
+  return state.schema === "paperclip.runner.durable.state.v1"
+    && Object.entries(identity).every(([key, value]) => state[key] === value);
+}
+
+/** Records a verified settled Runner state against an exited plugin-task error. */
+export function recordSettledPluginRunnerTaskExitState(
+  error: object,
+  state: Record<string, unknown>,
+): void {
+  settledAdoptedPluginRunnerExitStates.set(error, state);
+}
+
+/**
+ * Returns the verified settled durable Runner state recorded when an adopted
+ * plugin task exited cleanly under an authorized recovery policy.
+ */
+export function readSettledPluginRunnerTaskExitState(
+  error: unknown,
+): Record<string, unknown> | undefined {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current && typeof current === "object" && !seen.has(current)) {
+    seen.add(current);
+    const recorded = settledAdoptedPluginRunnerExitStates.get(current);
+    if (recorded !== undefined) return recorded;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
+/**
+ * Reads a stopped plugin task's durable state via `resumeFrom` and verifies
+ * both its recovery identity and its settled exit policy before reuse.
+ */
+export async function readSettledPluginRunnerTaskResumeState(input: {
+  task: (operation: unknown) => Promise<unknown>;
+  identity: unknown;
+  resumeFrom: string;
+  policy: SettledRemoteRunnerExitPolicy;
+}): Promise<Record<string, unknown> | null> {
+  const operation = environmentTaskOperationSchema.parse({
+    kind: "read_state",
+    identity: input.identity,
+    resumeFrom: input.resumeFrom,
+  });
+  if (operation.kind !== "read_state") return null;
+  let raw: unknown;
+  try {
+    raw = await input.task(operation);
+  } catch {
+    return null;
+  }
+  const parsed = environmentTaskResultSchema.safeParse(raw);
+  if (!parsed.success || parsed.data.kind !== "state") return null;
+  if (!pluginRunnerStateMatchesIdentity(parsed.data.state, operation.identity)) return null;
+  return runnerStateMatchesSettledExitPolicy(parsed.data.state, input.policy)
+    ? parsed.data.state
+    : null;
 }

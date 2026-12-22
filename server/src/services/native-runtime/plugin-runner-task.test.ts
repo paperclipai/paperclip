@@ -4,7 +4,14 @@ import { describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import type { RunnerProviderLaunchRequirements } from "@paperclipai/paperclip-runner";
 import { QUALIFIED_ACPX_PROFILES, runnerLaunchPreparationDigest, runnerLaunchRunDigest, type RunnerProcessLaunchSpec } from "../../vendor/paperclip-runner/index.js";
-import { createPluginRunnerTaskOwner, verifyPluginRunnerTaskReattachment } from "./plugin-runner-task.js";
+import {
+  createPluginRunnerTaskOwner,
+  verifyPluginRunnerTaskReattachment,
+} from "./plugin-runner-task.js";
+import {
+  readSettledPluginRunnerTaskExitState,
+  readSettledPluginRunnerTaskResumeState,
+} from "./predecessor-retirement.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
 import { RemoteRunnerRecoveryError, readRemoteRunnerRecoveryError } from "./remote-runner-recovery-diagnostics.js";
 
@@ -2100,5 +2107,145 @@ describe("verifyPluginRunnerTaskReattachment", () => {
     });
     expect(task).toHaveBeenCalledTimes(1);
     await registration.release("detach");
+  });
+
+  it.each(["ready", "suspended"] as const)(
+    "records settled warm_settled exit state via readSettledPluginRunnerTaskExitState (%s) and unwraps wrapped cause",
+    async lifecycle => {
+      const task = vi.fn(async (operation: any): Promise<unknown> => {
+        if (operation.kind === "status") {
+          return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: true };
+        }
+        if (operation.kind === "read_state") {
+          return {
+            kind: "state",
+            taskId: "task",
+            state: {
+              schema: "paperclip.runner.durable.state.v1",
+              ...requirements.identity,
+              lifecycle,
+              outbox: [],
+              pendingTerminalDelivery: null,
+              pendingProviderCleanup: null,
+              warmTransition: null,
+            },
+          };
+        }
+        throw new Error(`unexpected operation: ${operation.kind}`);
+      });
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        task,
+        projectIds: [],
+        harness: "codex",
+        adoptIdentity: requirements.identity,
+        settledExitPolicy: "warm_settled",
+      });
+      const adopted = owner.driver.adoptExistingRunner!;
+      expect(await adopted.isAlive()).toBe(false);
+      const exitError = await (adopted as { readExitError?: () => Promise<Error | null> }).readExitError?.();
+      expect(readSettledPluginRunnerTaskExitState(exitError)).toMatchObject({
+        lifecycle,
+        runId: requirements.identity.runId,
+      });
+      const wrapped = new Error("native_adopted_runner_exited", { cause: exitError });
+      expect(readSettledPluginRunnerTaskExitState(wrapped)).toMatchObject({ lifecycle });
+
+      await expect(
+        verifyPluginRunnerTaskReattachment(task, requirements.identity, "warm_settled"),
+      ).rejects.toSatisfy((error: unknown) => Boolean(readSettledPluginRunnerTaskExitState(error)));
+    },
+  );
+
+  it.each([
+    "no_policy",
+    "not_retained",
+    "identity_mismatch",
+    "unsettled_outbox",
+    "pending_terminal",
+    "turn_active",
+  ] as const)(
+    "does not record settled exit state when settled warm_settled proof is absent (%s)",
+    async mode => {
+      const task = vi.fn(async (operation: any): Promise<unknown> => {
+        if (operation.kind === "status") {
+          return {
+            kind: "status",
+            taskId: "task",
+            phase: "failed",
+            exitCode: 1,
+            executionStopped: true,
+            sessionStateAvailable: mode !== "not_retained",
+          };
+        }
+        if (operation.kind === "read_state") {
+          return {
+            kind: "state",
+            taskId: "task",
+            state: {
+              schema: "paperclip.runner.durable.state.v1",
+              ...requirements.identity,
+              ...(mode === "identity_mismatch" ? { runId: "other-run" } : {}),
+              lifecycle: mode === "turn_active" ? "turn_active" : "ready",
+              outbox: mode === "unsettled_outbox" ? [{ seq: 1 }] : [],
+              pendingTerminalDelivery: mode === "pending_terminal" ? { turnId: "t1" } : null,
+            },
+          };
+        }
+        throw new Error(`unexpected operation: ${operation.kind}`);
+      });
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        task,
+        projectIds: [],
+        harness: "codex",
+        adoptIdentity: requirements.identity,
+        ...(mode === "no_policy" ? {} : { settledExitPolicy: "warm_settled" as const }),
+      });
+      const adopted = owner.driver.adoptExistingRunner!;
+      expect(await adopted.isAlive()).toBe(false);
+      const exitError = await (adopted as { readExitError?: () => Promise<Error | null> }).readExitError?.();
+      expect(readSettledPluginRunnerTaskExitState(exitError)).toBeUndefined();
+    },
+  );
+
+  it("verifies settled state through readSettledPluginRunnerTaskResumeState and rejects unsettled states", async () => {
+    const task = vi.fn(async (operation: any): Promise<unknown> => {
+      expect(operation.kind).toBe("read_state");
+      expect(operation.resumeFrom).toBe("task-1");
+      return {
+        kind: "state",
+        taskId: "task-2",
+        state: {
+          schema: "paperclip.runner.durable.state.v1",
+          ...requirements.identity,
+          lifecycle: "suspended",
+          outbox: [],
+        },
+      };
+    });
+    await expect(readSettledPluginRunnerTaskResumeState({
+      task,
+      identity: requirements.identity,
+      resumeFrom: "task-1",
+      policy: "warm_settled",
+    })).resolves.toMatchObject({ lifecycle: "suspended" });
+
+    const unsettledTask = vi.fn(async () => ({
+      kind: "state",
+      taskId: "task-2",
+      state: {
+        schema: "paperclip.runner.durable.state.v1",
+        ...requirements.identity,
+        lifecycle: "ready",
+        outbox: [{ seq: 1 }],
+      },
+    }));
+    await expect(readSettledPluginRunnerTaskResumeState({
+      task: unsettledTask,
+      identity: requirements.identity,
+      resumeFrom: "task-1",
+      policy: "warm_settled",
+    })).resolves.toBeNull();
   });
 });
