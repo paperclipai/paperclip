@@ -1,4 +1,16 @@
-import { createHash } from "node:crypto";
+import {
+  createHash,
+  randomBytes,
+  randomUUID,
+  timingSafeEqual,
+} from "node:crypto";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
+import type { Socket } from "node:net";
+import { Readable } from "node:stream";
 import { logger } from "../../middleware/logger.js";
 
 export const FOUNDRY_AGENT_TOKEN_SCOPE = "https://ai.azure.com/.default";
@@ -9,6 +21,9 @@ export const FOUNDRY_STORAGE_TOKEN_SCOPE =
 
 export const DEFAULT_ENTRA_REFRESH_WINDOW_MS = 5 * 60 * 1000;
 export const DEFAULT_ENTRA_HARD_EXPIRY_BUFFER_MS = 30 * 1000;
+export const DEFAULT_ENTRA_LAUNCH_MIN_REMAINING_MS = 15 * 60 * 1000;
+export const DEFAULT_ENTRA_DIRECT_REMOTE_MIN_REMAINING_MS = 30 * 60 * 1000;
+export const DEFAULT_ENTRA_PROXY_REQUEST_MIN_REMAINING_MS = 2 * 60 * 1000;
 const DEFAULT_ENTRA_TOKEN_TIMEOUT_MS = 15_000;
 const MAX_ENTRA_ERROR_BODY_BYTES = 4 * 1024;
 const MAX_CACHE_ENTRIES = 1024;
@@ -31,6 +46,16 @@ export interface CachedEntraToken {
   accessToken: string;
   expiresAtMs: number;
   acquiredAtMs: number;
+  ttlMs: number;
+}
+
+export interface GetEntraTokenOptions {
+  /**
+   * Minimum remaining lifetime (in ms) required to return a cached token
+   * without awaiting a synchronous refresh. Capped at half the token's
+   * original lifetime so short-lived tokens never refresh on every call.
+   */
+  minRemainingMs?: number;
 }
 
 export interface EntraTokenCacheOptions {
@@ -121,7 +146,7 @@ function sanitizeEntraError(
 export class EntraTokenCache {
   private readonly cache = new Map<string, CachedEntraToken>();
   private readonly inFlight = new Map<string, Promise<CachedEntraToken>>();
-  private readonly fetchImpl: typeof fetch;
+  private readonly customFetch?: typeof fetch;
   private readonly now: () => number;
   private readonly refreshWindowMs: number;
   private readonly hardExpiryBufferMs: number;
@@ -129,7 +154,7 @@ export class EntraTokenCache {
   private readonly authorityOrigin: string;
 
   constructor(options: EntraTokenCacheOptions = {}) {
-    this.fetchImpl = options.fetch ?? globalThis.fetch;
+    this.customFetch = options.fetch;
     this.now = options.now ?? Date.now;
     this.refreshWindowMs =
       options.refreshWindowMs ?? DEFAULT_ENTRA_REFRESH_WINDOW_MS;
@@ -149,7 +174,10 @@ export class EntraTokenCache {
       : `${req.companyId}:${req.connectionId}:${secretHash}:${scope}`;
   }
 
-  async getAccessToken(req: EntraTokenRequest): Promise<string> {
+  async getTokenEntry(
+    req: EntraTokenRequest,
+    options?: GetEntraTokenOptions,
+  ): Promise<CachedEntraToken> {
     const scope = req.scope?.trim() || FOUNDRY_AGENT_TOKEN_SCOPE;
     if (!ENTRA_TENANT_PATTERN.test(req.tenantId.trim())) {
       throw new EntraTokenError("Tenant ID must be a valid Entra tenant UUID.", {
@@ -172,15 +200,33 @@ export class EntraTokenCache {
     const nowMs = this.now();
     const cached = this.cache.get(key);
 
-    if (cached && nowMs < cached.expiresAtMs - this.hardExpiryBufferMs) {
-      if (nowMs >= cached.expiresAtMs - this.refreshWindowMs) {
-        this.triggerBackgroundRefresh(key, req, scope);
+    if (cached) {
+      const remainingMs = cached.expiresAtMs - nowMs;
+      const requestedMinMs = options?.minRemainingMs ?? 0;
+      const effectiveMinRemainingMs =
+        requestedMinMs > 0
+          ? Math.max(
+              this.hardExpiryBufferMs,
+              Math.min(requestedMinMs, Math.floor(cached.ttlMs / 2)),
+            )
+          : this.hardExpiryBufferMs;
+      if (remainingMs > effectiveMinRemainingMs) {
+        if (remainingMs <= this.refreshWindowMs) {
+          this.triggerBackgroundRefresh(key, req, scope);
+        }
+        return cached;
       }
-      return cached.accessToken;
     }
 
-    const fresh = await this.fetchDeduplicated(key, req, scope);
-    return fresh.accessToken;
+    return await this.fetchDeduplicated(key, req, scope);
+  }
+
+  async getAccessToken(
+    req: EntraTokenRequest,
+    options?: GetEntraTokenOptions,
+  ): Promise<string> {
+    const entry = await this.getTokenEntry(req, options);
+    return entry.accessToken;
   }
 
   invalidate(companyId: string, connectionId: string): void {
@@ -262,7 +308,8 @@ export class EntraTokenCache {
 
     let response: Response;
     try {
-      response = await this.fetchImpl(tokenUrl, {
+      const fetchFn = this.customFetch ?? globalThis.fetch;
+      response = await fetchFn(tokenUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/x-www-form-urlencoded",
@@ -331,13 +378,370 @@ export class EntraTokenCache {
         ? Math.min(rawExpiresIn, 86_400)
         : 3600;
     const acquiredAtMs = this.now();
+    const ttlMs = expiresInSec * 1000;
 
     return {
       accessToken,
       acquiredAtMs,
-      expiresAtMs: acquiredAtMs + expiresInSec * 1000,
+      expiresAtMs: acquiredAtMs + ttlMs,
+      ttlMs,
     };
   }
 }
 
 export const defaultEntraTokenCache = new EntraTokenCache();
+
+const STRIPPED_PROXY_REQ_HEADERS = new Set([
+  "host",
+  "connection",
+  "keep-alive",
+  "transfer-encoding",
+  "content-length",
+  "authorization",
+  "api-key",
+  "x-api-key",
+  "cookie",
+]);
+
+const STRIPPED_PROXY_RES_HEADERS = new Set([
+  "connection",
+  "keep-alive",
+  "transfer-encoding",
+  "content-encoding",
+  "content-length",
+]);
+
+interface FoundryInferenceProxySession {
+  proxyId: string;
+  proxyToken: string;
+  pathPrefix: "/openai/v1" | "/anthropic";
+  upstreamBaseUrl: string;
+  upstreamOrigin: string;
+  tokenCache: EntraTokenCache;
+  tokenRequest: EntraTokenRequest;
+  upstreamFetch: typeof fetch;
+  revoked: boolean;
+}
+
+export interface StartedFoundryEntraInferenceProxy {
+  baseUrl: string;
+  apiKey: string;
+  release: () => Promise<void>;
+}
+
+export interface StartFoundryEntraInferenceProxyInput {
+  tokenCache: EntraTokenCache;
+  tokenRequest: EntraTokenRequest;
+  upstreamBaseUrl: string;
+  pathPrefix: "/openai/v1" | "/anthropic";
+  isRemoteTarget?: boolean;
+  publicServerBaseUrl?: string | null;
+  upstreamFetch?: typeof fetch;
+}
+
+const ACTIVE_REMOTE_FOUNDRY_PROXIES = new Map<
+  string,
+  FoundryInferenceProxySession
+>();
+
+function safeTokenEquals(expected: string, candidate: string): boolean {
+  const left = Buffer.from(expected, "utf8");
+  const right = Buffer.from(candidate, "utf8");
+  if (left.length === 0 || left.length !== right.length) return false;
+  return timingSafeEqual(left, right);
+}
+
+function extractCallerProxyCredential(req: IncomingMessage): string | null {
+  const auth = req.headers.authorization;
+  if (typeof auth === "string") {
+    const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+    if (match?.[1]?.trim()) return match[1].trim();
+  }
+  for (const headerName of ["api-key", "x-api-key"] as const) {
+    const val = req.headers[headerName];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return null;
+}
+
+function writeJsonProxyError(
+  res: ServerResponse,
+  status: number,
+  message: string,
+  type = "api_error",
+): void {
+  if (res.headersSent) {
+    res.end();
+    return;
+  }
+  const payload = JSON.stringify({ error: { message, type } });
+  res.writeHead(status, {
+    "Content-Type": "application/json",
+    "Cache-Control": "no-store",
+    "Content-Length": Buffer.byteLength(payload),
+  });
+  res.end(payload);
+}
+
+async function forwardFoundryInferenceProxySession(
+  session: FoundryInferenceProxySession,
+  req: IncomingMessage & { rawBody?: Buffer; body?: unknown; originalUrl?: string },
+  res: ServerResponse,
+  relativeSubpath: string,
+  querySuffix: string,
+): Promise<void> {
+  const supplied = extractCallerProxyCredential(req);
+  if (session.revoked || !supplied || !safeTokenEquals(session.proxyToken, supplied)) {
+    writeJsonProxyError(
+      res,
+      401,
+      "Unauthorized or expired Paperclip Foundry inference proxy credential.",
+      "authentication_error",
+    );
+    return;
+  }
+  const cleanRel = relativeSubpath.replace(/^\/+/, "");
+  if (cleanRel.split("/").some((seg) => seg === "..")) {
+    writeJsonProxyError(res, 400, "Invalid Foundry inference request path.");
+    return;
+  }
+  const targetUrl = new URL(
+    `${session.upstreamBaseUrl.replace(/\/+$/, "")}${cleanRel ? `/${cleanRel}` : ""}${querySuffix}`,
+  );
+  if (targetUrl.origin !== session.upstreamOrigin) {
+    writeJsonProxyError(res, 400, "Invalid Foundry inference upstream target.");
+    return;
+  }
+
+  let entraToken: string;
+  try {
+    entraToken = await session.tokenCache.getAccessToken(session.tokenRequest, {
+      minRemainingMs: DEFAULT_ENTRA_PROXY_REQUEST_MIN_REMAINING_MS,
+    });
+  } catch (error) {
+    writeJsonProxyError(
+      res,
+      502,
+      error instanceof EntraTokenError
+        ? error.message
+        : "Failed refreshing Microsoft Entra access token for Foundry inference.",
+    );
+    return;
+  }
+
+  const forwardHeaders: Record<string, string> = {
+    Authorization: `Bearer ${entraToken}`,
+  };
+  for (const [name, rawVal] of Object.entries(req.headers)) {
+    if (!rawVal || STRIPPED_PROXY_REQ_HEADERS.has(name.toLowerCase())) continue;
+    forwardHeaders[name] = Array.isArray(rawVal) ? rawVal.join(", ") : rawVal;
+  }
+
+  const method = (req.method ?? "POST").toUpperCase();
+  const hasBody = method !== "GET" && method !== "HEAD";
+  let bodyInit: BodyInit | undefined;
+  let needsDuplex = false;
+  if (hasBody) {
+    if (Buffer.isBuffer(req.rawBody)) {
+      bodyInit = new Uint8Array(req.rawBody);
+    } else if (Buffer.isBuffer(req.body)) {
+      bodyInit = new Uint8Array(req.body);
+    } else if (typeof req.body === "string") {
+      bodyInit = req.body;
+    } else if (req.body !== undefined) {
+      bodyInit = JSON.stringify(req.body);
+    } else {
+      bodyInit = Readable.toWeb(req) as unknown as BodyInit;
+      needsDuplex = true;
+    }
+  }
+
+  const abortController = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) abortController.abort();
+  };
+  res.on("close", onClose);
+
+  let upstreamRes: Response;
+  try {
+    upstreamRes = await session.upstreamFetch(targetUrl.toString(), {
+      method,
+      headers: forwardHeaders,
+      ...(bodyInit !== undefined ? { body: bodyInit } : {}),
+      ...(needsDuplex ? { duplex: "half" } : {}),
+      redirect: "error",
+      signal: abortController.signal,
+    } as RequestInit);
+  } catch {
+    res.off("close", onClose);
+    if (!abortController.signal.aborted) {
+      writeJsonProxyError(res, 502, "Failed reaching Microsoft Foundry inference endpoint.");
+    }
+    return;
+  }
+
+  const outHeaders: Record<string, string> = { "Cache-Control": "no-store" };
+  upstreamRes.headers.forEach((val, key) => {
+    if (!STRIPPED_PROXY_RES_HEADERS.has(key.toLowerCase())) {
+      outHeaders[key] = val;
+    }
+  });
+  res.writeHead(upstreamRes.status, outHeaders);
+  const reader = upstreamRes.body?.getReader();
+  if (!reader) {
+    res.off("close", onClose);
+    res.end();
+    return;
+  }
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done || res.destroyed) break;
+      if (value && value.byteLength > 0) {
+        if (!res.write(Buffer.from(value))) {
+          await new Promise<void>((resolve) => res.once("drain", resolve));
+        }
+      }
+    }
+  } catch {
+    // Client or upstream stream closed mid-transfer.
+  } finally {
+    res.off("close", onClose);
+    await reader.cancel().catch(() => {});
+    if (!res.writableEnded) res.end();
+  }
+}
+
+export async function handleRemoteFoundryInferenceProxyRequest(
+  proxyId: string | undefined,
+  rawPathAfterProxyId: string,
+  req: IncomingMessage & { rawBody?: Buffer; body?: unknown; originalUrl?: string },
+  res: ServerResponse,
+): Promise<void> {
+  const session = proxyId ? ACTIVE_REMOTE_FOUNDRY_PROXIES.get(proxyId) : undefined;
+  if (!session || session.revoked) {
+    writeJsonProxyError(
+      res,
+      401,
+      "Unauthorized or expired Paperclip Foundry inference proxy session.",
+      "authentication_error",
+    );
+    return;
+  }
+  const normalizedPath = `/${rawPathAfterProxyId.replace(/^\/+/, "")}`;
+  if (
+    normalizedPath !== session.pathPrefix &&
+    !normalizedPath.startsWith(`${session.pathPrefix}/`)
+  ) {
+    writeJsonProxyError(res, 404, "Foundry inference proxy route not found.");
+    return;
+  }
+  const relSubpath = normalizedPath.slice(session.pathPrefix.length);
+  const fullUrl = req.originalUrl ?? req.url ?? "";
+  const qIndex = fullUrl.indexOf("?");
+  const querySuffix = qIndex >= 0 ? fullUrl.slice(qIndex) : "";
+  await forwardFoundryInferenceProxySession(session, req, res, relSubpath, querySuffix);
+}
+
+export async function startFoundryEntraInferenceProxy(
+  input: StartFoundryEntraInferenceProxyInput,
+): Promise<StartedFoundryEntraInferenceProxy> {
+  const normalizedPublicBase = input.publicServerBaseUrl?.trim().replace(/\/+$/, "") || null;
+  if (input.isRemoteTarget && !normalizedPublicBase) {
+    const fresh = await input.tokenCache.getTokenEntry(input.tokenRequest, {
+      minRemainingMs: DEFAULT_ENTRA_DIRECT_REMOTE_MIN_REMAINING_MS,
+    });
+    return {
+      baseUrl: input.upstreamBaseUrl.replace(/\/+$/, ""),
+      apiKey: fresh.accessToken,
+      release: async () => {},
+    };
+  }
+
+  // Pre-warm with >= 15m remaining lifetime so invalid credentials fail fast at
+  // launch and warm cache hits take 0ms.
+  await input.tokenCache.getTokenEntry(input.tokenRequest, {
+    minRemainingMs: DEFAULT_ENTRA_LAUNCH_MIN_REMAINING_MS,
+  });
+
+  const parsedUpstream = new URL(input.upstreamBaseUrl);
+  const proxyId = randomUUID();
+  const proxyToken = `pcfoundry_${randomBytes(32).toString("base64url")}`;
+  const session: FoundryInferenceProxySession = {
+    proxyId,
+    proxyToken,
+    pathPrefix: input.pathPrefix,
+    upstreamBaseUrl: input.upstreamBaseUrl.replace(/\/+$/, ""),
+    upstreamOrigin: parsedUpstream.origin,
+    tokenCache: input.tokenCache,
+    tokenRequest: input.tokenRequest,
+    upstreamFetch: input.upstreamFetch ?? globalThis.fetch,
+    revoked: false,
+  };
+
+  if (input.isRemoteTarget && normalizedPublicBase) {
+    ACTIVE_REMOTE_FOUNDRY_PROXIES.set(proxyId, session);
+    return {
+      baseUrl: `${normalizedPublicBase}/api/mcp/foundry-inference/${proxyId}${input.pathPrefix}`,
+      apiKey: proxyToken,
+      release: async () => {
+        session.revoked = true;
+        ACTIVE_REMOTE_FOUNDRY_PROXIES.delete(proxyId);
+      },
+    };
+  }
+
+  const sockets = new Set<Socket>();
+  const server = createServer((req, res) => {
+    const rawUrl = req.url ?? "/";
+    const qIndex = rawUrl.indexOf("?");
+    const pathname = qIndex >= 0 ? rawUrl.slice(0, qIndex) : rawUrl;
+    const querySuffix = qIndex >= 0 ? rawUrl.slice(qIndex) : "";
+    if (
+      pathname !== session.pathPrefix &&
+      !pathname.startsWith(`${session.pathPrefix}/`)
+    ) {
+      writeJsonProxyError(res, 404, "Foundry inference proxy route not found.");
+      return;
+    }
+    const relSubpath = pathname.slice(session.pathPrefix.length);
+    void forwardFoundryInferenceProxySession(session, req, res, relSubpath, querySuffix);
+  });
+
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject);
+      const addr = server.address();
+      if (!addr || typeof addr === "string") {
+        reject(new Error("Failed to bind local Foundry Entra inference proxy"));
+        return;
+      }
+      resolve(addr.port);
+    });
+  });
+  server.unref();
+
+  let released = false;
+  return {
+    baseUrl: `http://127.0.0.1:${port}${input.pathPrefix}`,
+    apiKey: proxyToken,
+    release: async () => {
+      if (released) return;
+      released = true;
+      session.revoked = true;
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      sockets.clear();
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    },
+  };
+}

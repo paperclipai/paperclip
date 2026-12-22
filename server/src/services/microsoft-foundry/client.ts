@@ -18,6 +18,7 @@ import {
   FOUNDRY_AGENT_TOKEN_SCOPE,
   FOUNDRY_INFERENCE_TOKEN_SCOPE,
   hashSecretForTokenCache,
+  type GetEntraTokenOptions,
 } from "./entra-token-cache.js";
 
 const DEFAULT_FOUNDRY_TIMEOUT_MS = 15_000;
@@ -309,20 +310,27 @@ export class MicrosoftFoundryClient {
     };
   }
 
-  async getAccessToken(scope = FOUNDRY_AGENT_TOKEN_SCOPE): Promise<string> {
+  async getAccessTokenWithExpiry(
+    scope = FOUNDRY_AGENT_TOKEN_SCOPE,
+    options?: GetEntraTokenOptions,
+  ): Promise<{ accessToken: string; expiresAtMs: number | null }> {
     if (this.config.authMode === "api_key") {
-      return this.credential;
+      return { accessToken: this.credential, expiresAtMs: null };
     }
     try {
-      return await this.tokenCache.getAccessToken({
-        companyId: this.identity.companyId,
-        connectionId: this.identity.connectionId,
-        secretRevisionOrHash: this.identity.secretRevisionOrHash,
-        tenantId: this.config.tenantId!,
-        clientId: this.config.clientId!,
-        clientSecret: this.credential,
-        scope,
-      });
+      const entry = await this.tokenCache.getTokenEntry(
+        {
+          companyId: this.identity.companyId,
+          connectionId: this.identity.connectionId,
+          secretRevisionOrHash: this.identity.secretRevisionOrHash,
+          tenantId: this.config.tenantId!,
+          clientId: this.config.clientId!,
+          clientSecret: this.credential,
+          scope,
+        },
+        options,
+      );
+      return { accessToken: entry.accessToken, expiresAtMs: entry.expiresAtMs };
     } catch (error) {
       if (error instanceof EntraTokenError) {
         throw new MicrosoftFoundryClientError(error.message, {
@@ -332,6 +340,14 @@ export class MicrosoftFoundryClient {
       }
       throw error;
     }
+  }
+
+  async getAccessToken(
+    scope = FOUNDRY_AGENT_TOKEN_SCOPE,
+    options?: GetEntraTokenOptions,
+  ): Promise<string> {
+    const { accessToken } = await this.getAccessTokenWithExpiry(scope, options);
+    return accessToken;
   }
 
   async buildAuthHeaders(

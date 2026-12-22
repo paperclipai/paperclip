@@ -13,7 +13,10 @@ import { and, eq } from "drizzle-orm";
 import { type Db, aiProviderDefaults, companySecrets, connectionGrants } from "@paperclipai/db";
 import {
   AI_CONNECTION_CAPABILITIES,
-  aiConnectionMetadataSchema, aiRoutingHarness, supportsYouComInference,
+  aiConnectionMetadataSchema,
+  aiRoutingHarness,
+  parseMicrosoftFoundryProjectEndpoint,
+  supportsYouComInference,
   type AiConnectionBinding,
 } from "@paperclipai/shared";
 import { managedProviderRouting } from "./ai-provider-routing.js";
@@ -38,8 +41,10 @@ import {
   EntraTokenError,
   FOUNDRY_INFERENCE_TOKEN_SCOPE,
   hashSecretForTokenCache,
+  startFoundryEntraInferenceProxy,
   type EntraTokenCache,
 } from "./microsoft-foundry/entra-token-cache.js";
+import { resolvePublicPaperclipBaseUrl } from "./native-runtime/azure-foundry-runtime.js";
 
 export function isAiConnectionBusy(error: unknown): error is HttpError {
   return error instanceof HttpError && error.status === 422 &&
@@ -276,6 +281,8 @@ export async function prepareManagedAiRuntime(
     allowLegacyValidation?: boolean;
     pluginWorkerManager?: PluginWorkerManager;
     foundryTokenCache?: EntraTokenCache;
+    foundryProxyUpstreamFetch?: typeof fetch;
+    isRemoteTarget?: boolean;
     config: Record<string, unknown>;
   },
 ) {
@@ -325,6 +332,7 @@ export async function prepareManagedAiRuntime(
   let home: string | undefined;
   let releaseCredentialHome: (() => void) | undefined;
   let releasePluginAi: (() => Promise<void>) | undefined;
+  let releaseFoundryProxy: (() => Promise<void>) | undefined;
   try {
     const credentialRef = selection.grant.credentialSecretRefs.find((ref) => ref.configPath === "ai.credential");
     const routing = aiConnectionMetadataSchema.parse(selection.connection.config.ai).routing;
@@ -555,7 +563,7 @@ export async function prepareManagedAiRuntime(
       }), { mode: 0o600 });
       if (antigravitySubscription) await writeFile(authFile, originalCredential, { mode: 0o600 });
     }
-    const effectiveRouting = preparedPluginAi && routing
+    let effectiveRouting = preparedPluginAi && routing
       ? { ...routing, baseUrl: preparedPluginAi.baseUrl }
       : routing;
     const effectiveModel = preparedPluginAi?.model
@@ -566,18 +574,45 @@ export async function prepareManagedAiRuntime(
       effectiveRouting.foundry?.authMode === "entra_service_principal"
     ) {
       const tokenCache = input.foundryTokenCache ?? defaultEntraTokenCache;
+      const parsedFoundry = parseMicrosoftFoundryProjectEndpoint(
+        effectiveRouting.foundry.projectEndpoint,
+        {
+          allowLoopbackHttpForTest:
+            process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "1" ||
+            process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "true",
+        },
+      );
+      if (!parsedFoundry) {
+        throw unprocessable("Microsoft Foundry connection has an invalid project endpoint.");
+      }
+      const pathPrefix = harness === "claude_local" ? "/anthropic" : "/openai/v1";
+      const upstreamBaseUrl =
+        harness === "claude_local"
+          ? `${parsedFoundry.accountOrigin}/anthropic`
+          : parsedFoundry.openAiBaseUrl;
       try {
-        runtimeRoutingCredential = await tokenCache.getAccessToken({
-          companyId: input.companyId,
-          connectionId: selection.connection.id,
-          secretRevisionOrHash: freshness
-            ? `v${freshness.version}-e${freshness.epoch}`
-            : hashSecretForTokenCache(value),
-          tenantId: effectiveRouting.foundry.tenantId!,
-          clientId: effectiveRouting.foundry.clientId!,
-          clientSecret: value,
-          scope: FOUNDRY_INFERENCE_TOKEN_SCOPE,
+        const foundryProxy = await startFoundryEntraInferenceProxy({
+          tokenCache,
+          tokenRequest: {
+            companyId: input.companyId,
+            connectionId: selection.connection.id,
+            secretRevisionOrHash: freshness
+              ? `v${freshness.version}-e${freshness.epoch}`
+              : hashSecretForTokenCache(value),
+            tenantId: effectiveRouting.foundry.tenantId!,
+            clientId: effectiveRouting.foundry.clientId!,
+            clientSecret: value,
+            scope: FOUNDRY_INFERENCE_TOKEN_SCOPE,
+          },
+          upstreamBaseUrl,
+          pathPrefix,
+          isRemoteTarget: Boolean(input.isRemoteTarget),
+          publicServerBaseUrl: resolvePublicPaperclipBaseUrl(),
+          upstreamFetch: input.foundryProxyUpstreamFetch,
         });
+        releaseFoundryProxy = foundryProxy.release;
+        runtimeRoutingCredential = foundryProxy.apiKey;
+        effectiveRouting = { ...effectiveRouting, baseUrl: foundryProxy.baseUrl };
       } catch (error) {
         if (error instanceof EntraTokenError) {
           throw unprocessable(error.message, { code: error.code });
@@ -628,6 +663,7 @@ export async function prepareManagedAiRuntime(
     let removalOnly = false;
     let deferredWriteback: { cause: unknown } | undefined;
     const removeHome = async () => {
+      await releaseFoundryProxy?.();
       await releasePluginAi?.();
       if (home) await rm(home, { recursive: true, force: true });
       homeRemoved = true;
@@ -824,6 +860,7 @@ export async function prepareManagedAiRuntime(
       cleanup: cleanupRuntime,
     };
   } catch (error) {
+    await releaseFoundryProxy?.();
     await releasePluginAi?.();
     if (home) await rm(home, { recursive: true, force: true });
     releaseCredentialHome?.();

@@ -2,6 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import {
+  DEFAULT_ENTRA_LAUNCH_MIN_REMAINING_MS,
   FOUNDRY_AGENT_TOKEN_SCOPE,
   resolveCompanyMicrosoftFoundryConnection,
 } from "../microsoft-foundry/index.js";
@@ -108,7 +109,10 @@ export async function prepareAzureFoundryRuntime(input: {
     },
   });
 
-  const token = await resolved.getAccessToken(FOUNDRY_AGENT_TOKEN_SCOPE);
+  const { accessToken: token, expiresAtMs } =
+    await resolved.getAccessTokenWithExpiry(FOUNDRY_AGENT_TOKEN_SCOPE, {
+      minRemainingMs: DEFAULT_ENTRA_LAUNCH_MIN_REMAINING_MS,
+    });
   const authMode =
     resolved.config.authMode === "api_key" ? "api_key" : "bearer";
 
@@ -117,21 +121,45 @@ export async function prepareAzureFoundryRuntime(input: {
     AZURE_FOUNDRY_BEARER_TOKEN: token,
     AZURE_FOUNDRY_AUTH_MODE: authMode,
   };
+  if (expiresAtMs !== null) {
+    environment.AZURE_FOUNDRY_TOKEN_EXPIRES_AT_UNIX = String(
+      Math.floor(expiresAtMs / 1000),
+    );
+  }
 
   let mintedForRun = false;
-  if (profile.enablePaperclipMcp && profile.protocol === "responses") {
-    const baseUrl = resolvePublicPaperclipBaseUrl(input.runnerPublicUrl);
-    if (baseUrl) {
-      const minted = mintFoundryRunMcpToken({
+  const baseUrl = resolvePublicPaperclipBaseUrl(input.runnerPublicUrl);
+  let mcpMinted: ReturnType<typeof mintFoundryRunMcpToken> | null = null;
+  if (
+    baseUrl &&
+    profile.enablePaperclipMcp &&
+    profile.protocol === "responses"
+  ) {
+    mcpMinted = mintFoundryRunMcpToken({
+      runId: execution.binding.runId,
+      companyId: execution.binding.companyId,
+      agentId: execution.binding.agentId,
+      issueId: execution.binding.issueId,
+      purpose: "mcp",
+    });
+    environment.PAPERCLIP_FOUNDRY_MCP_URL = `${baseUrl}${mcpMinted.urlPath}`;
+    environment.PAPERCLIP_FOUNDRY_MCP_BEARER_TOKEN = mcpMinted.token;
+    mintedForRun = true;
+  }
+
+  if (baseUrl && resolved.config.authMode === "entra_service_principal") {
+    const refreshMinted =
+      mcpMinted ??
+      mintFoundryRunMcpToken({
         runId: execution.binding.runId,
         companyId: execution.binding.companyId,
         agentId: execution.binding.agentId,
         issueId: execution.binding.issueId,
+        purpose: "token_refresh",
       });
-      environment.PAPERCLIP_FOUNDRY_MCP_URL = `${baseUrl}${minted.urlPath}`;
-      environment.PAPERCLIP_FOUNDRY_MCP_BEARER_TOKEN = minted.token;
-      mintedForRun = true;
-    }
+    environment.AZURE_FOUNDRY_TOKEN_REFRESH_URL = `${baseUrl}${refreshMinted.urlPath}`;
+    environment.AZURE_FOUNDRY_TOKEN_REFRESH_BEARER = refreshMinted.token;
+    mintedForRun = true;
   }
 
   return {

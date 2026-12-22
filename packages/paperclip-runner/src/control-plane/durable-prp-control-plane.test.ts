@@ -3734,6 +3734,9 @@ it.each([undefined, {}, {
 it.each([undefined, {}, {
   AZURE_FOUNDRY_BEARER_TOKEN: "explicit-foundry-bearer",
   AZURE_FOUNDRY_AUTH_MODE: "entra_service_principal",
+  AZURE_FOUNDRY_TOKEN_REFRESH_URL: "https://relay.example.test/api/mcp/foundry-runs/11111111-1111-4111-8111-111111111111",
+  AZURE_FOUNDRY_TOKEN_REFRESH_BEARER: "explicit-foundry-refresh-token",
+  AZURE_FOUNDRY_TOKEN_EXPIRES_AT_UNIX: "1800000000",
   PAPERCLIP_FOUNDRY_MCP_URL: "https://relay.example.test/api/mcp/foundry-runs/token-1",
   PAPERCLIP_FOUNDRY_MCP_BEARER_TOKEN: "explicit-foundry-mcp-token",
   PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT: "1",
@@ -3742,6 +3745,9 @@ it.each([undefined, {}, {
   const names = [
     "AZURE_FOUNDRY_BEARER_TOKEN",
     "AZURE_FOUNDRY_AUTH_MODE",
+    "AZURE_FOUNDRY_TOKEN_REFRESH_URL",
+    "AZURE_FOUNDRY_TOKEN_REFRESH_BEARER",
+    "AZURE_FOUNDRY_TOKEN_EXPIRES_AT_UNIX",
     "PAPERCLIP_FOUNDRY_MCP_URL",
     "PAPERCLIP_FOUNDRY_MCP_BEARER_TOKEN",
     "PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT",

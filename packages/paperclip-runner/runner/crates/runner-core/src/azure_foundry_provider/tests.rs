@@ -1214,3 +1214,361 @@ fn streaming_rejects_oversized_body_and_cancels_stalled_stream_promptly() {
             if method == "turn/completed" && params["turn"]["status"] == "interrupted"
     )));
 }
+
+#[test]
+fn unmeasured_turns_preserve_null_estimated_cost_and_incomplete_run_delta_while_measured_turns_report_cost(
+) {
+    use crate::durable::{Command, CommandExecutor, DurableRunnerConfig};
+    use crate::managed_provider_backend::{
+        ManagedProviderCommandExecutor, MANAGED_PROVIDER_STATE_FILE,
+    };
+
+    // 1. A2A turn without usage -> estimatedCostUsd must be null, tokenCountsLowerBound: true,
+    //    and managed_provider_backend must report runDeltaAvailable: false (never measured $0.00!).
+    let unmeasured_a2a = json!({
+        "jsonrpc": "2.0",
+        "id": "turn-unmeasured",
+        "result": {
+            "kind": "message",
+            "contextId": "ctx-unmeasured-1",
+            "parts": [{ "kind": "text", "text": "Answered without token metrics." }]
+        }
+    })
+    .to_string();
+    let (endpoint_unmeasured, _cap_unm, handle_unm) =
+        spawn_fake_foundry(vec![("application/json", unmeasured_a2a)]);
+
+    let dir_unm = std::env::temp_dir().join(format!("pc-foundry-unm-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir_unm).expect("mkdir unmeasured");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir_unm, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod unmeasured");
+    }
+    std::env::set_var("PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT", "1");
+    std::env::set_var("AZURE_FOUNDRY_BEARER_TOKEN", "test-unmeasured-token");
+    std::env::set_var("AZURE_FOUNDRY_AUTH_MODE", "bearer");
+
+    let runner_cfg_unm = DurableRunnerConfig {
+        connect_url: "ws://127.0.0.1/runner".to_owned(),
+        ca_bundle_path: None,
+        state_dir: dir_unm.clone(),
+        runner_instance_id: "runner-unm-1".to_owned(),
+        environment_lease_id: "lease-unm-1".to_owned(),
+        run_id: "run-unm-1".to_owned(),
+        normalized_session_id: "session-unm-1".to_owned(),
+        turn_id: "turn-unm-1".to_owned(),
+        item_id: "item-unm-1".to_owned(),
+        runner_version: "0.0.0".to_owned(),
+        runner_digest: "sha256:test".to_owned(),
+        acpx_launch_profile: None,
+        opencode_launch_profile: None,
+        cursor_cloud_launch_profile: None,
+        max_outbox_bytes: 1024 * 1024,
+        p0_reserve_bytes: 64 * 1024,
+        max_frame_bytes: 1024 * 1024,
+        reconnect_delay: Duration::from_millis(1),
+        reconnect_grace: None,
+        max_runtime: Duration::from_secs(60),
+        turn_scoped: false,
+        controller_silence: crate::durable::DEFAULT_CONTROLLER_SILENCE,
+    };
+    let make_cmd = |seq: u64, command_type: &str, payload: Value| Command {
+        schema: "paperclip.prp.command.v1".to_owned(),
+        command_id: format!("c-unm-{seq}"),
+        controller_seq: seq,
+        command_type: command_type.to_owned(),
+        issued_at: "2026-09-01T00:00:00.000Z".to_owned(),
+        deadline_at: None,
+        precondition: None,
+        payload,
+    };
+    let mut executor_unm =
+        ManagedProviderCommandExecutor::with_runner_config(&dir_unm, &runner_cfg_unm);
+    executor_unm
+        .execute(&make_cmd(
+            1,
+            "run.prepare",
+            json!({
+                "provider": {
+                    "kind": "azure_foundry",
+                    "profileId": "foundry-unm",
+                    "connectionId": "11111111-1111-4111-8111-111111111111",
+                    "projectEndpoint": endpoint_unmeasured,
+                    "agentName": "a2a-unmeasured-agent",
+                    "agentVersion": "1",
+                    "protocol": "a2a",
+                    "enablePaperclipMcp": false,
+                    "maxEstimatedSessionCostUsd": 5.0,
+                    "companyContextInstructions": ""
+                },
+                "completionContract": {
+                    "revision": "rev-1",
+                    "criterionIds": ["c1"]
+                }
+            }),
+        ))
+        .expect("prepare unmeasured");
+    executor_unm
+        .execute(&make_cmd(2, "session.open", json!({})))
+        .expect("session.open unmeasured");
+    executor_unm
+        .execute(&make_cmd(
+            3,
+            "turn.start",
+            json!({ "text": "Hello unmeasured agent" }),
+        ))
+        .expect("turn.start unmeasured");
+
+    let mut polled_unm = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let batch = executor_unm.poll_events().expect("poll unmeasured");
+        if !batch.is_empty() {
+            let count = batch.len();
+            let done = batch.iter().any(|ev| ev.event_type == "run.terminal");
+            polled_unm.extend(batch);
+            executor_unm
+                .acknowledge_events(count)
+                .expect("ack unmeasured");
+            if done {
+                break;
+            }
+        } else {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    handle_unm.join().expect("join unmeasured server");
+
+    let usage_ev_unm = polled_unm
+        .iter()
+        .find(|ev| ev.event_type == "usage.reported")
+        .expect("usage.reported event for unmeasured turn");
+    assert_eq!(usage_ev_unm.payload["runDeltaAvailable"], false);
+    assert!(usage_ev_unm.payload["runDelta"].is_null());
+
+    // Durable state snapshot must persist estimatedCostUsd: null and round-trip cleanly.
+    let raw_state = std::fs::read_to_string(dir_unm.join(MANAGED_PROVIDER_STATE_FILE))
+        .expect("read unmeasured state");
+    let state_json: Value = serde_json::from_str(&raw_state).expect("parse state");
+    assert!(state_json["providerUsage"]["estimatedCostUsd"].is_null());
+    assert_eq!(state_json["providerUsage"]["tokenCountsLowerBound"], true);
+    assert_eq!(state_json["accountingLatestComplete"], false);
+    let restored = UsageTotals::from_snapshot(Some(&state_json["providerUsage"]))
+        .expect("restore unmeasured snapshot");
+    assert!(restored.as_value()["estimatedCostUsd"].is_null());
+    let _ = std::fs::remove_dir_all(&dir_unm);
+
+    // 2. Measured A2A turn with usage -> numeric estimatedCostUsd and complete accounting!
+    let measured_a2a = json!({
+        "jsonrpc": "2.0",
+        "id": "turn-measured",
+        "result": {
+            "contextId": "ctx-measured-1",
+            "status": {
+                "state": "TASK_STATE_COMPLETED",
+                "message": {
+                    "role": "agent",
+                    "parts": [{ "kind": "text", "text": "Measured reply" }]
+                }
+            },
+            "metadata": {
+                "usage": {
+                    "input_tokens": 1000,
+                    "output_tokens": 200
+                }
+            }
+        }
+    })
+    .to_string();
+    let (endpoint_meas, _cap_meas, handle_meas) =
+        spawn_fake_foundry(vec![("application/json", measured_a2a)]);
+    let cfg_meas = base_config(endpoint_meas, "a2a");
+    let mut provider_meas = AzureFoundryProvider::start_with_credentials(
+        &cfg_meas,
+        SensitiveCredential("tok".to_owned()),
+        FoundryAuthMode::Bearer,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("start measured");
+    provider_meas
+        .start_turn("Hello measured", "", "turn-measured")
+        .expect("start measured turn");
+    let _ = drain_turn(&mut provider_meas);
+    handle_meas.join().expect("join measured server");
+    let snap_meas = provider_meas.usage_snapshot().expect("measured snapshot");
+    assert!(
+        snap_meas["estimatedCostUsd"].as_f64().unwrap_or(0.0) > 0.0,
+        "measured turn must report positive numeric estimatedCostUsd, got {snap_meas}"
+    );
+    assert!(snap_meas.get("tokenCountsLowerBound").is_none());
+}
+
+#[test]
+fn foundry_provider_refreshes_expiring_and_401_entra_bearer_tokens_mid_run() {
+    // Fake Paperclip run-scoped token refresh endpoint on loopback.
+    let refresh_listener = TcpListener::bind("127.0.0.1:0").expect("bind refresh");
+    let refresh_port = refresh_listener.local_addr().unwrap().port();
+    let refresh_reqs: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let refresh_reqs_clone = Arc::clone(&refresh_reqs);
+    let refresh_handle = thread::spawn(move || {
+        for idx in 1..=2 {
+            let (mut stream, _) = refresh_listener.accept().expect("accept refresh");
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let mut auth_hdr = String::new();
+            let mut action_hdr = String::new();
+            for line in raw_req.lines() {
+                let lower = line.to_ascii_lowercase();
+                if lower.starts_with("authorization:") {
+                    auth_hdr = line.split_once(':').unwrap().1.trim().to_owned();
+                } else if lower.starts_with("x-paperclip-foundry-action:") {
+                    action_hdr = line.split_once(':').unwrap().1.trim().to_owned();
+                }
+            }
+            refresh_reqs_clone
+                .lock()
+                .unwrap()
+                .push((auth_hdr, action_hdr));
+            let far_future = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 3600;
+            let body = json!({
+                "accessToken": format!("refreshed-entra-token-{idx}"),
+                "expiresAtUnix": far_future,
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    // Fake Foundry A2A server:
+    // - Turn 1: provider starts with already-expiring token -> proactively refreshes BEFORE Turn 1 -> receives `Bearer refreshed-entra-token-1` -> returns 200 OK.
+    // - Turn 2: rejects `refreshed-entra-token-1` with HTTP 401 -> provider reactively refreshes -> retries with `Bearer refreshed-entra-token-2` -> returns 200 OK!
+    let foundry_listener = TcpListener::bind("127.0.0.1:0").expect("bind foundry");
+    let foundry_port = foundry_listener.local_addr().unwrap().port();
+    let seen_auth: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_auth_clone = Arc::clone(&seen_auth);
+    let foundry_handle = thread::spawn(move || {
+        for call_no in 1..=3 {
+            let (mut stream, _) = foundry_listener.accept().expect("accept foundry");
+            let mut buf = [0_u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let mut auth_hdr = String::new();
+            for line in raw_req.lines() {
+                if line.to_ascii_lowercase().starts_with("authorization:") {
+                    auth_hdr = line.split_once(':').unwrap().1.trim().to_owned();
+                }
+            }
+            seen_auth_clone.lock().unwrap().push(auth_hdr);
+            if call_no == 2 {
+                let err_body = "{\"error\":{\"message\":\"token expired\"}}";
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else {
+                let ok_body = json!({
+                    "jsonrpc": "2.0",
+                    "id": format!("turn-{call_no}"),
+                    "result": {
+                        "kind": "message",
+                        "contextId": "ctx-refresh-1",
+                        "parts": [{ "kind": "text", "text": format!("ok-{call_no}") }]
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    ok_body.len(),
+                    ok_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+
+    let cfg = base_config(
+        format!("http://127.0.0.1:{foundry_port}/api/projects/demo-proj"),
+        "a2a",
+    );
+    let soon_expiry = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 30;
+    let refresh_binding = TransientTokenRefreshBinding {
+        url: format!(
+            "http://127.0.0.1:{refresh_port}/api/mcp/foundry-runs/11111111-1111-4111-8111-111111111111"
+        ),
+        bearer_token: "run-refresh-hmac-token".to_owned(),
+    };
+    let mut provider = AzureFoundryProvider::start_with_credentials_and_refresh(
+        &cfg,
+        SensitiveCredential("initial-near-expiry-token".to_owned()),
+        FoundryAuthMode::Bearer,
+        Some(soon_expiry),
+        Some(refresh_binding),
+        None,
+        None,
+        None,
+        true,
+        DEFAULT_READ_IDLE_TIMEOUT,
+    )
+    .expect("start with refresh");
+
+    // Turn 1 triggers proactive refresh because remaining lifetime (30s) <= 120s skew.
+    provider
+        .start_turn("First long-run step", "", "turn-1")
+        .expect("start turn 1");
+    let ev1 = drain_turn(&mut provider);
+    assert!(ev1.iter().any(|ev| matches!(
+        ev,
+        ProviderEvent::Notification { method, params }
+            if method == "turn/completed" && params["turn"]["status"] == "completed"
+    )));
+
+    // Turn 2 receives 401 on refreshed-entra-token-1, refreshes to refreshed-entra-token-2, and succeeds!
+    provider
+        .start_turn("Second long-run step after 1h+", "", "turn-2")
+        .expect("start turn 2");
+    let ev2 = drain_turn(&mut provider);
+    assert!(ev2.iter().any(|ev| matches!(
+        ev,
+        ProviderEvent::Notification { method, params }
+            if method == "turn/completed" && params["turn"]["status"] == "completed"
+    )));
+
+    refresh_handle.join().expect("join refresh server");
+    foundry_handle.join().expect("join foundry server");
+
+    let recorded_refreshes = refresh_reqs.lock().unwrap();
+    assert_eq!(recorded_refreshes.len(), 2);
+    assert_eq!(recorded_refreshes[0].0, "Bearer run-refresh-hmac-token");
+    assert_eq!(recorded_refreshes[0].1, "refresh_entra_token");
+
+    let recorded_foundry_auth = seen_auth.lock().unwrap();
+    assert_eq!(
+        *recorded_foundry_auth,
+        vec![
+            "Bearer refreshed-entra-token-1".to_owned(),
+            "Bearer refreshed-entra-token-1".to_owned(),
+            "Bearer refreshed-entra-token-2".to_owned(),
+        ]
+    );
+}

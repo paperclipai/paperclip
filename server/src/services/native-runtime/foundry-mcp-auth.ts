@@ -8,12 +8,15 @@ import type { AuthorizationActor } from "../authorization.js";
 import { issueService } from "../issues.js";
 import { nativeRunKeyScope } from "./native-skill-test-scope.js";
 
+export type FoundryRunTokenPurpose = "mcp" | "token_refresh";
+
 export interface FoundryRunMcpGrant {
   runId: string;
   companyId: string;
   agentId: string;
   issueId: string;
   responsibleUserId: string | null;
+  purpose?: FoundryRunTokenPurpose;
   keyScope?: AgentApiKeyScope;
   workMode?: string;
 }
@@ -29,6 +32,7 @@ interface FoundryRunMcpTokenClaims {
   companyId: string;
   agentId: string;
   issueId: string;
+  purpose?: FoundryRunTokenPurpose;
   iat: number;
 }
 
@@ -97,6 +101,7 @@ export function mintFoundryRunMcpToken(input: {
   companyId: string;
   agentId: string;
   issueId: string;
+  purpose?: FoundryRunTokenPurpose;
   nowMs?: number;
 }): MintedFoundryRunMcpToken {
   const masterSecret = resolveFoundryMcpMasterSecret();
@@ -112,6 +117,7 @@ export function mintFoundryRunMcpToken(input: {
     companyId: input.companyId,
     agentId: input.agentId,
     issueId: input.issueId,
+    ...(input.purpose ? { purpose: input.purpose } : {}),
     iat: input.nowMs ?? Date.now(),
   };
   const payloadB64 = Buffer.from(JSON.stringify(claims), "utf8").toString(
@@ -184,6 +190,7 @@ export async function authenticateFoundryRunMcpToken(
   db: Db,
   pathRunId: string | undefined,
   authorizationHeader: string | undefined,
+  options?: { allowTokenRefreshPurpose?: boolean },
 ): Promise<FoundryRunMcpGrant | null> {
   if (!pathRunId || !UUID_RE.test(pathRunId) || !authorizationHeader) {
     return null;
@@ -217,8 +224,16 @@ export async function authenticateFoundryRunMcpToken(
     typeof parsed.agentId !== "string" ||
     !UUID_RE.test(parsed.agentId) ||
     typeof parsed.issueId !== "string" ||
-    !UUID_RE.test(parsed.issueId)
+    !UUID_RE.test(parsed.issueId) ||
+    (parsed.purpose !== undefined &&
+      parsed.purpose !== "mcp" &&
+      parsed.purpose !== "token_refresh")
   ) {
+    return null;
+  }
+
+  const tokenPurpose: FoundryRunTokenPurpose = parsed.purpose ?? "mcp";
+  if (tokenPurpose === "token_refresh" && !options?.allowTokenRefreshPurpose) {
     return null;
   }
 
@@ -296,6 +311,7 @@ export async function authenticateFoundryRunMcpToken(
       liveRun.responsibleUserId === "local-board"
         ? null
         : (liveRun.responsibleUserId ?? null),
+    purpose: tokenPurpose,
     keyScope,
     workMode,
   };

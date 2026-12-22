@@ -25,6 +25,7 @@ import {
   defaultEntraTokenCache,
   FOUNDRY_AGENT_TOKEN_SCOPE,
   hashSecretForTokenCache,
+  type GetEntraTokenOptions,
 } from "./entra-token-cache.js";
 
 export interface AuthorizedCompanyMicrosoftFoundryConnection {
@@ -46,7 +47,14 @@ export interface ResolvedCompanyMicrosoftFoundryConnection
   extends AuthorizedCompanyMicrosoftFoundryConnection {
   credentialValue: string;
   client: MicrosoftFoundryClient;
-  getAccessToken: (scope?: string) => Promise<string>;
+  getAccessToken: (
+    scope?: string,
+    options?: GetEntraTokenOptions,
+  ) => Promise<string>;
+  getAccessTokenWithExpiry: (
+    scope?: string,
+    options?: GetEntraTokenOptions,
+  ) => Promise<{ accessToken: string; expiresAtMs: number | null }>;
 }
 
 export interface AuthorizeMicrosoftFoundryConnectionInput {
@@ -535,7 +543,9 @@ export async function resolveCompanyMicrosoftFoundryConnection(
     config: client.config,
     parsedEndpoint: client.parsedEndpoint,
     client,
-    getAccessToken: (scope = FOUNDRY_AGENT_TOKEN_SCOPE) =>
-      client.getAccessToken(scope),
+    getAccessToken: (scope = FOUNDRY_AGENT_TOKEN_SCOPE, options) =>
+      client.getAccessToken(scope, options),
+    getAccessTokenWithExpiry: (scope = FOUNDRY_AGENT_TOKEN_SCOPE, options) =>
+      client.getAccessTokenWithExpiry(scope, options),
   };
 }

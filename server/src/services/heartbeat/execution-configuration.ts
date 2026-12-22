@@ -371,6 +371,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
             adapterType: agent.adapterType,
             binding: aiBinding,
             pluginWorkerManager: input.services.pluginWorkerManager,
+            isRemoteTarget: Boolean(selectedEnvironmentForConfig && selectedEnvironmentForConfig.driver !== "local"),
             config: { ...cached.resolvedConfig },
           })));
           onManagedAiRuntimeAcquired(managedAiRuntime);
@@ -706,6 +707,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
           adapterType: agent.adapterType,
           binding: aiBinding,
           pluginWorkerManager: input.services.pluginWorkerManager,
+          isRemoteTarget: Boolean(selectedEnvironmentForConfig && selectedEnvironmentForConfig.driver !== "local"),
           config: { ...resolvedConfig },
         })).then(runtime => {
           onManagedAiRuntimeAcquired(runtime);

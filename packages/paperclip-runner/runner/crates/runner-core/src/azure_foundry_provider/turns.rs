@@ -385,8 +385,190 @@ async fn read_error_snippet(
         .collect::<String>()
 }
 
+const TOKEN_REFRESH_PROACTIVE_SKEW_SECS: u64 = 120;
+const MAX_TOKEN_REFRESH_BODY_BYTES: usize = 16 * 1024;
+const TOKEN_REFRESH_ACTION_HEADER: &str = "x-paperclip-foundry-action";
+const TOKEN_REFRESH_ACTION_VALUE: &str = "refresh_entra_token";
+
+pub(super) fn build_auth_header_value(
+    credential: &SensitiveCredential,
+    auth_mode: FoundryAuthMode,
+) -> Result<(reqwest::header::HeaderName, HeaderValue), LocalRunnerError> {
+    match auth_mode {
+        FoundryAuthMode::Bearer => {
+            let value =
+                HeaderValue::from_str(&format!("Bearer {}", credential.0)).map_err(|_| {
+                    LocalRunnerError::invalid("Azure Foundry bearer token contains invalid bytes")
+                })?;
+            Ok((AUTHORIZATION, value))
+        }
+        FoundryAuthMode::ApiKey => {
+            let value = HeaderValue::from_str(&credential.0).map_err(|_| {
+                LocalRunnerError::invalid("Azure Foundry API key contains invalid bytes")
+            })?;
+            Ok((reqwest::header::HeaderName::from_static("api-key"), value))
+        }
+    }
+}
+
+pub(super) fn classify_token_refresh_url(raw: &str, allow_loopback: bool) -> Option<bool> {
+    let trimmed = raw.trim();
+    let url = reqwest::Url::parse(trimmed).ok()?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.path().starts_with("/api/mcp/foundry-runs/")
+    {
+        return None;
+    }
+    let lower_host = url.host_str()?.to_ascii_lowercase();
+    let is_loopback = matches!(lower_host.as_str(), "localhost" | "127.0.0.1" | "[::1]");
+    if is_loopback {
+        if !allow_loopback || !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        Some(true)
+    } else if url.scheme() == "https" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub(super) fn build_http_client(require_https: bool) -> Result<Client, LocalRunnerError> {
+    let mut builder = Client::builder()
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(require_https);
+    if !require_https {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|error| {
+        LocalRunnerError::invalid(format!("failed to build Foundry HTTP client: {error}"))
+    })
+}
+
+fn current_unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn current_auth_header(
+    auth_state: &Arc<Mutex<FoundryDynamicAuth>>,
+) -> Option<(reqwest::header::HeaderName, HeaderValue)> {
+    let guard = auth_state.lock().ok()?;
+    build_auth_header_value(&guard.credential, guard.auth_mode).ok()
+}
+
+fn should_proactively_refresh_token(auth_state: &Arc<Mutex<FoundryDynamicAuth>>) -> bool {
+    let Ok(guard) = auth_state.lock() else {
+        return false;
+    };
+    if guard.auth_mode != FoundryAuthMode::Bearer || guard.refresh.is_none() {
+        return false;
+    }
+    guard.expires_at_unix.is_some_and(|exp| {
+        current_unix_seconds().saturating_add(TOKEN_REFRESH_PROACTIVE_SKEW_SECS) >= exp
+    })
+}
+
+async fn refresh_foundry_bearer_token(
+    auth_state: &Arc<Mutex<FoundryDynamicAuth>>,
+    read_idle_timeout: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    let (refresh_client, refresh_url, refresh_bearer) = {
+        let Ok(guard) = auth_state.lock() else {
+            return false;
+        };
+        if guard.auth_mode != FoundryAuthMode::Bearer {
+            return false;
+        }
+        let (Some(client), Some(binding)) = (&guard.refresh_client, &guard.refresh) else {
+            return false;
+        };
+        (
+            client.clone(),
+            binding.url.clone(),
+            binding.bearer_token.clone(),
+        )
+    };
+
+    let refresh_timeout = read_idle_timeout.min(Duration::from_secs(15));
+    let send_fut = refresh_client
+        .post(&refresh_url)
+        .header(CONTENT_TYPE, "application/json")
+        .header(ACCEPT, "application/json")
+        .header(AUTHORIZATION, format!("Bearer {refresh_bearer}"))
+        .header(TOKEN_REFRESH_ACTION_HEADER, TOKEN_REFRESH_ACTION_VALUE)
+        .json(&json!({}))
+        .send();
+
+    let mut response =
+        match await_with_cancel_and_timeout(send_fut, refresh_timeout, cancel_rx).await {
+            WaitOutcome::Ready(Ok(resp)) => resp,
+            _ => return false,
+        };
+    if !response.status().is_success() {
+        return false;
+    }
+    let Ok(raw) = read_bounded_body(
+        &mut response,
+        MAX_TOKEN_REFRESH_BODY_BYTES,
+        false,
+        refresh_timeout,
+        cancel_rx,
+    )
+    .await
+    else {
+        return false;
+    };
+    let Ok(payload) = serde_json::from_slice::<Value>(&raw) else {
+        return false;
+    };
+    let Some(access_token) = payload
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|tok| !tok.is_empty())
+    else {
+        return false;
+    };
+    let next_cred = SensitiveCredential(access_token.to_owned());
+    if build_auth_header_value(&next_cred, FoundryAuthMode::Bearer).is_err() {
+        return false;
+    }
+    let next_expires = payload
+        .get("expiresAtUnix")
+        .and_then(Value::as_u64)
+        .filter(|val| *val > 0);
+    let Ok(mut guard) = auth_state.lock() else {
+        return false;
+    };
+    guard.credential = next_cred;
+    if let Some(exp) = next_expires {
+        guard.expires_at_unix = Some(exp);
+    }
+    true
+}
+
+async fn resolve_turn_auth_header(
+    auth_state: &Arc<Mutex<FoundryDynamicAuth>>,
+    read_idle_timeout: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Option<(reqwest::header::HeaderName, HeaderValue)> {
+    if should_proactively_refresh_token(auth_state) {
+        let _ = refresh_foundry_bearer_token(auth_state, read_idle_timeout, cancel_rx).await;
+    }
+    current_auth_header(auth_state)
+}
+
 pub(super) fn create_foundry_conversation(
     client: &Client,
+    auth_state: &Arc<Mutex<FoundryDynamicAuth>>,
     project_endpoint: &str,
     timeout_duration: Duration,
 ) -> Option<FoundrySessionRef> {
@@ -398,8 +580,11 @@ pub(super) fn create_foundry_conversation(
         .ok()?;
     runtime.block_on(async move {
         let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        let (auth_name, auth_val) =
+            resolve_turn_auth_header(auth_state, timeout_duration, &mut cancel_rx).await?;
         let send_fut = client
             .post(&url)
+            .header(auth_name, auth_val)
             .header(CONTENT_TYPE, "application/json")
             .json(&json!({}))
             .send();
@@ -466,17 +651,16 @@ fn read_token_u64(obj: &Value, keys: &[&str]) -> Option<u64> {
     None
 }
 
-pub(super) fn extract_responses_usage(response: &Value) -> (u64, u64, u64) {
-    let Some(usage) = response.get("usage") else {
-        return (0, 0, 0);
-    };
-    let input =
-        read_token_u64(usage, &["input_tokens", "prompt_tokens", "inputTokens"]).unwrap_or(0);
+pub(super) fn extract_responses_usage(response: &Value) -> Option<(u64, u64, u64)> {
+    let usage = response.get("usage").filter(|value| value.is_object())?;
+    let input = read_token_u64(usage, &["input_tokens", "prompt_tokens", "inputTokens"]);
     let output = read_token_u64(
         usage,
         &["output_tokens", "completion_tokens", "outputTokens"],
-    )
-    .unwrap_or(0);
+    );
+    if input.is_none() && output.is_none() {
+        return None;
+    }
     let cached = usage
         .pointer("/input_tokens_details/cached_tokens")
         .and_then(Value::as_u64)
@@ -491,10 +675,10 @@ pub(super) fn extract_responses_usage(response: &Value) -> (u64, u64, u64) {
             )
         })
         .unwrap_or(0);
-    (input, output, cached)
+    Some((input.unwrap_or(0), output.unwrap_or(0), cached))
 }
 
-pub(super) fn extract_a2a_usage(payload: &Value) -> (u64, u64, u64) {
+pub(super) fn extract_a2a_usage(payload: &Value) -> Option<(u64, u64, u64)> {
     let result = payload.get("result").unwrap_or(payload);
     let candidates = [
         result.pointer("/metadata/usage"),
@@ -537,10 +721,10 @@ pub(super) fn extract_a2a_usage(payload: &Value) -> (u64, u64, u64) {
                     )
                 })
                 .unwrap_or(0);
-            return (input.unwrap_or(0), output.unwrap_or(0), cached);
+            return Some((input.unwrap_or(0), output.unwrap_or(0), cached));
         }
     }
-    (0, 0, 0)
+    None
 }
 
 pub(super) fn extract_responses_session_ref(response: &Value) -> Option<FoundrySessionRef> {
@@ -654,9 +838,7 @@ fn process_sse_event_frame(
     accumulated_text: &mut String,
     authoritative_text: &mut Option<String>,
     new_session_ref: &mut Option<FoundrySessionRef>,
-    input_tokens: &mut u64,
-    output_tokens: &mut u64,
-    cache_read_tokens: &mut u64,
+    observed_usage: &mut Option<(u64, u64, u64)>,
     tx: &SyncSender<WorkerEvent>,
 ) -> SseAction {
     if payload_str.trim() == "[DONE]" {
@@ -810,10 +992,7 @@ fn process_sse_event_frame(
             if let Some(session) = extract_responses_session_ref(resp) {
                 *new_session_ref = Some(session);
             }
-            let (in_tok, out_tok, cache_tok) = extract_responses_usage(resp);
-            *input_tokens = in_tok;
-            *output_tokens = out_tok;
-            *cache_read_tokens = cache_tok;
+            *observed_usage = extract_responses_usage(resp);
             let resp_text = extract_responses_text(resp);
             if resp_text.len() > MAX_ACCUMULATED_OUTPUT_BYTES {
                 let _ = tx.send(WorkerEvent::Failed {
@@ -852,6 +1031,7 @@ fn process_sse_event_frame(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_responses_turn(
     client: &Client,
+    auth_state: &Arc<Mutex<FoundryDynamicAuth>>,
     config: &AzureFoundryProviderConfig,
     session_ref: &FoundrySessionRef,
     message: &str,
@@ -868,8 +1048,20 @@ pub(super) async fn run_responses_turn(
         "{base}/agents/{agent}/endpoint/protocols/openai/responses?api-version={RESPONSES_API_VERSION}"
     );
     let body = build_responses_request_body(config, session_ref, message, mcp);
+    let Some((auth_name, auth_val)) =
+        resolve_turn_auth_header(auth_state, read_idle_timeout, cancel_rx).await
+    else {
+        let _ = tx.send(WorkerEvent::Failed {
+            turn_id: turn_id.to_owned(),
+            code: "azure_foundry_auth_failed".to_owned(),
+            message: "Azure Foundry authentication credential is unavailable".to_owned(),
+            retryable: false,
+        });
+        return;
+    };
     let send_fut = client
         .post(&url)
+        .header(auth_name, auth_val)
         .header(CONTENT_TYPE, "application/json")
         .header(ACCEPT, "text/event-stream")
         .json(&body)
@@ -883,9 +1075,7 @@ pub(super) async fn run_responses_turn(
                     item_id: item_id.to_owned(),
                     text: String::new(),
                     new_session_ref: None,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    cache_read_tokens: 0,
+                    usage: None,
                     interrupted: true,
                 });
                 return;
@@ -910,6 +1100,55 @@ pub(super) async fn run_responses_turn(
             }
             WaitOutcome::Ready(Ok(resp)) => resp,
         };
+
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED
+        && refresh_foundry_bearer_token(auth_state, read_idle_timeout, cancel_rx).await
+    {
+        if let Some((retry_auth_name, retry_auth_val)) = current_auth_header(auth_state) {
+            let retry_fut = client
+                .post(&url)
+                .header(retry_auth_name, retry_auth_val)
+                .header(CONTENT_TYPE, "application/json")
+                .header(ACCEPT, "text/event-stream")
+                .json(&body)
+                .send();
+            match await_with_cancel_and_timeout(retry_fut, read_idle_timeout, cancel_rx).await {
+                WaitOutcome::Cancelled => {
+                    let _ = tx.send(WorkerEvent::Completed {
+                        turn_id: turn_id.to_owned(),
+                        item_id: item_id.to_owned(),
+                        text: String::new(),
+                        new_session_ref: None,
+                        usage: None,
+                        interrupted: true,
+                    });
+                    return;
+                }
+                WaitOutcome::TimedOut => {
+                    let _ = tx.send(WorkerEvent::Failed {
+                        turn_id: turn_id.to_owned(),
+                        code: "azure_foundry_timeout".to_owned(),
+                        message: "Timed out waiting for Microsoft Foundry response headers"
+                            .to_owned(),
+                        retryable: true,
+                    });
+                    return;
+                }
+                WaitOutcome::Ready(Err(error)) => {
+                    let _ = tx.send(WorkerEvent::Failed {
+                        turn_id: turn_id.to_owned(),
+                        code: "azure_foundry_transport_error".to_owned(),
+                        message: format!(
+                            "Failed to reach Microsoft Foundry agent endpoint: {error}"
+                        ),
+                        retryable: true,
+                    });
+                    return;
+                }
+                WaitOutcome::Ready(Ok(resp)) => response = resp,
+            }
+        }
+    }
 
     let status = response.status();
     if !status.is_success() {
@@ -950,9 +1189,7 @@ pub(super) async fn run_responses_turn(
                     item_id: item_id.to_owned(),
                     text: String::new(),
                     new_session_ref: None,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    cache_read_tokens: 0,
+                    usage: None,
                     interrupted: true,
                 });
                 return;
@@ -1071,7 +1308,7 @@ pub(super) async fn run_responses_turn(
             None => {}
         }
         let text = extract_responses_text(&parsed);
-        let (input_tokens, output_tokens, cache_read_tokens) = extract_responses_usage(&parsed);
+        let usage = extract_responses_usage(&parsed);
         let new_session_ref = extract_responses_session_ref(&parsed);
         if !text.is_empty() {
             let _ = tx.send(WorkerEvent::Delta {
@@ -1085,9 +1322,7 @@ pub(super) async fn run_responses_turn(
             item_id: item_id.to_owned(),
             text,
             new_session_ref,
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
+            usage,
             interrupted: *cancel_rx.borrow(),
         });
         return;
@@ -1100,9 +1335,7 @@ pub(super) async fn run_responses_turn(
     let mut accumulated_text = String::new();
     let mut authoritative_text: Option<String> = None;
     let mut new_session_ref: Option<FoundrySessionRef> = None;
-    let mut input_tokens = 0_u64;
-    let mut output_tokens = 0_u64;
-    let mut cache_read_tokens = 0_u64;
+    let mut observed_usage: Option<(u64, u64, u64)> = None;
     let mut saw_completed = false;
     let mut stream_done = false;
 
@@ -1113,9 +1346,7 @@ pub(super) async fn run_responses_turn(
                         accumulated_text: &mut String,
                         authoritative_text: &mut Option<String>,
                         new_session_ref: &mut Option<FoundrySessionRef>,
-                        input_tokens: &mut u64,
-                        output_tokens: &mut u64,
-                        cache_read_tokens: &mut u64,
+                        observed_usage: &mut Option<(u64, u64, u64)>,
                         saw_completed: &mut bool|
      -> Result<bool, ()> {
         let line_str = String::from_utf8_lossy(raw_line_bytes);
@@ -1157,9 +1388,7 @@ pub(super) async fn run_responses_turn(
             accumulated_text,
             authoritative_text,
             new_session_ref,
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
+            observed_usage,
             tx,
         ) {
             SseAction::Continue => Ok(false),
@@ -1179,9 +1408,7 @@ pub(super) async fn run_responses_turn(
                 item_id: item_id.to_owned(),
                 text: authoritative_text.unwrap_or(accumulated_text),
                 new_session_ref,
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
+                usage: observed_usage,
                 interrupted: true,
             });
             return;
@@ -1193,9 +1420,7 @@ pub(super) async fn run_responses_turn(
                     item_id: item_id.to_owned(),
                     text: authoritative_text.unwrap_or(accumulated_text),
                     new_session_ref,
-                    input_tokens,
-                    output_tokens,
-                    cache_read_tokens,
+                    usage: observed_usage,
                     interrupted: true,
                 });
                 return;
@@ -1229,9 +1454,7 @@ pub(super) async fn run_responses_turn(
                         &mut accumulated_text,
                         &mut authoritative_text,
                         &mut new_session_ref,
-                        &mut input_tokens,
-                        &mut output_tokens,
-                        &mut cache_read_tokens,
+                        &mut observed_usage,
                         &mut saw_completed,
                     )
                     .is_err()
@@ -1248,9 +1471,7 @@ pub(super) async fn run_responses_turn(
                         &mut accumulated_text,
                         &mut authoritative_text,
                         &mut new_session_ref,
-                        &mut input_tokens,
-                        &mut output_tokens,
-                        &mut cache_read_tokens,
+                        &mut observed_usage,
                         &mut saw_completed,
                     )
                     .is_err()
@@ -1286,9 +1507,7 @@ pub(super) async fn run_responses_turn(
                             &mut accumulated_text,
                             &mut authoritative_text,
                             &mut new_session_ref,
-                            &mut input_tokens,
-                            &mut output_tokens,
-                            &mut cache_read_tokens,
+                            &mut observed_usage,
                             &mut saw_completed,
                         ) {
                             Ok(true) => {
@@ -1342,9 +1561,7 @@ pub(super) async fn run_responses_turn(
         item_id: item_id.to_owned(),
         text: final_text,
         new_session_ref,
-        input_tokens,
-        output_tokens,
-        cache_read_tokens,
+        usage: observed_usage,
         interrupted: *cancel_rx.borrow(),
     });
 }
@@ -1352,6 +1569,7 @@ pub(super) async fn run_responses_turn(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_a2a_turn(
     client: &Client,
+    auth_state: &Arc<Mutex<FoundryDynamicAuth>>,
     config: &AzureFoundryProviderConfig,
     session_ref: &FoundrySessionRef,
     message: &str,
@@ -1366,8 +1584,20 @@ pub(super) async fn run_a2a_turn(
     let agent = percent_encode_path_segment(&config.agent_name);
     let url = format!("{base}/agents/{agent}/endpoint/protocols/a2a");
     let body = build_a2a_request_body(config, session_ref, message, turn_id, mcp);
+    let Some((auth_name, auth_val)) =
+        resolve_turn_auth_header(auth_state, read_idle_timeout, cancel_rx).await
+    else {
+        let _ = tx.send(WorkerEvent::Failed {
+            turn_id: turn_id.to_owned(),
+            code: "azure_foundry_auth_failed".to_owned(),
+            message: "Azure Foundry authentication credential is unavailable".to_owned(),
+            retryable: false,
+        });
+        return;
+    };
     let send_fut = client
         .post(&url)
+        .header(auth_name, auth_val)
         .header(CONTENT_TYPE, "application/json")
         .header("A2A-Version", A2A_VERSION)
         .header("Foundry-Features", FOUNDRY_A2A_FEATURES)
@@ -1382,9 +1612,7 @@ pub(super) async fn run_a2a_turn(
                     item_id: item_id.to_owned(),
                     text: String::new(),
                     new_session_ref: None,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    cache_read_tokens: 0,
+                    usage: None,
                     interrupted: true,
                 });
                 return;
@@ -1409,6 +1637,53 @@ pub(super) async fn run_a2a_turn(
             }
             WaitOutcome::Ready(Ok(resp)) => resp,
         };
+
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED
+        && refresh_foundry_bearer_token(auth_state, read_idle_timeout, cancel_rx).await
+    {
+        if let Some((retry_auth_name, retry_auth_val)) = current_auth_header(auth_state) {
+            let retry_fut = client
+                .post(&url)
+                .header(retry_auth_name, retry_auth_val)
+                .header(CONTENT_TYPE, "application/json")
+                .header("A2A-Version", A2A_VERSION)
+                .header("Foundry-Features", FOUNDRY_A2A_FEATURES)
+                .json(&body)
+                .send();
+            match await_with_cancel_and_timeout(retry_fut, read_idle_timeout, cancel_rx).await {
+                WaitOutcome::Cancelled => {
+                    let _ = tx.send(WorkerEvent::Completed {
+                        turn_id: turn_id.to_owned(),
+                        item_id: item_id.to_owned(),
+                        text: String::new(),
+                        new_session_ref: None,
+                        usage: None,
+                        interrupted: true,
+                    });
+                    return;
+                }
+                WaitOutcome::TimedOut => {
+                    let _ = tx.send(WorkerEvent::Failed {
+                        turn_id: turn_id.to_owned(),
+                        code: "azure_foundry_timeout".to_owned(),
+                        message: "Timed out waiting for Microsoft Foundry A2A response".to_owned(),
+                        retryable: true,
+                    });
+                    return;
+                }
+                WaitOutcome::Ready(Err(error)) => {
+                    let _ = tx.send(WorkerEvent::Failed {
+                        turn_id: turn_id.to_owned(),
+                        code: "azure_foundry_transport_error".to_owned(),
+                        message: format!("Failed to reach Microsoft Foundry A2A endpoint: {error}"),
+                        retryable: true,
+                    });
+                    return;
+                }
+                WaitOutcome::Ready(Ok(resp)) => response = resp,
+            }
+        }
+    }
 
     let status = response.status();
     if !status.is_success() {
@@ -1440,9 +1715,7 @@ pub(super) async fn run_a2a_turn(
                 item_id: item_id.to_owned(),
                 text: String::new(),
                 new_session_ref: None,
-                input_tokens: 0,
-                output_tokens: 0,
-                cache_read_tokens: 0,
+                usage: None,
                 interrupted: true,
             });
             return;
@@ -1562,7 +1835,7 @@ pub(super) async fn run_a2a_turn(
         None => {}
     }
 
-    let (input_tokens, output_tokens, cache_read_tokens) = extract_a2a_usage(&parsed);
+    let usage = extract_a2a_usage(&parsed);
     let new_session_ref = context_id.map(FoundrySessionRef::A2aContext);
     if !text.is_empty() {
         let _ = tx.send(WorkerEvent::Delta {
@@ -1576,9 +1849,7 @@ pub(super) async fn run_a2a_turn(
         item_id: item_id.to_owned(),
         text,
         new_session_ref,
-        input_tokens,
-        output_tokens,
-        cache_read_tokens,
+        usage,
         interrupted: *cancel_rx.borrow(),
     });
 }

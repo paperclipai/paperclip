@@ -265,6 +265,7 @@ export function aiRoutingBaseUrl(
     return harness === "claude_local" ? YOUCOM_API_ORIGIN : `${YOUCOM_API_ORIGIN}/v1`;
   }
   if (route.kind === "microsoft-foundry") {
+    if (route.baseUrl) return route.baseUrl.replace(/\/+$/, "");
     const parsed = route.foundry
       ? parseMicrosoftFoundryProjectEndpoint(route.foundry.projectEndpoint, {
           allowLoopbackHttpForTest: Boolean(options.allowLoopbackHttpForTest),

@@ -274,4 +274,50 @@ describe("EntraTokenCache", () => {
       expect((err as Error).message).toContain("[REDACTED]");
     }
   });
+
+  it("synchronously refreshes near-expiry tokens when minRemainingMs exceeds remaining lifetime (capped at half TTL)", async () => {
+    let nowMs = 1_700_000_000_000;
+    let calls = 0;
+    const fetchMock = vi.fn<typeof fetch>(async () => {
+      calls += 1;
+      return jsonResponse({
+        access_token: `tok-${calls}`,
+        expires_in: 3600,
+      });
+    });
+
+    const cache = new EntraTokenCache({
+      fetch: fetchMock,
+      now: () => nowMs,
+    });
+    const req = {
+      companyId: "comp-1",
+      connectionId: "conn-1",
+      secretRevisionOrHash: "v1",
+      tenantId: TENANT_ID,
+      clientId: CLIENT_ID,
+      clientSecret: CLIENT_SECRET,
+    };
+
+    expect(await cache.getAccessToken(req, { minRemainingMs: 15 * 60_000 })).toBe(
+      "tok-1",
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 40 minutes left (> 15m minRemainingMs) -> warm 0ms hit
+    nowMs += 20 * 60_000;
+    expect(await cache.getAccessToken(req, { minRemainingMs: 15 * 60_000 })).toBe(
+      "tok-1",
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Advance until only 45 seconds remain -> default getAccessToken() would return
+    // tok-1 + background refresh, whereas minRemainingMs: 15m MUST synchronously
+    // await a fresh token before launching a run!
+    nowMs += 39 * 60_000 + 15_000;
+    expect(await cache.getAccessToken(req, { minRemainingMs: 15 * 60_000 })).toBe(
+      "tok-2",
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
 });

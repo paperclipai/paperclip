@@ -4,6 +4,7 @@ import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { conflict, forbidden } from "../../errors.js";
 import { logActivity } from "../activity-log.js";
 import { authorizationService } from "../authorization.js";
+import { assertIssueReviewVerdictActorAllowed } from "../issue-review-policy.js";
 import { issueService } from "../issues.js";
 import { recordsService } from "../records.js";
 import {
@@ -531,19 +532,53 @@ export async function callFoundryMcpTool(
         args.issueId,
         "issue:mutate",
       );
-      const checkedLock = await assertStatusChangeKeepsLiveRunBound(
-        db,
-        grant,
-        issue,
-        status,
-      );
-      const updated = await issuesSvc.update(issue.id, {
-        status,
-        ...(checkedLock ? { expectedExecutionLock: checkedLock } : {}),
-        actorAgentId: grant.agentId,
-        actorRunId: grant.runId,
-        companyGuard: grant.companyId,
-      });
+      const executeLockedStatusUpdate = async (tx?: unknown) => {
+        const txDb = (tx ?? db) as Db;
+        const lockedIssue =
+          tx !== undefined && typeof issuesSvc.getByIdForUpdate === "function"
+            ? await issuesSvc.getByIdForUpdate(issue.id, tx)
+            : await issuesSvc.getById(issue.id);
+        if (!lockedIssue || lockedIssue.companyId !== grant.companyId) {
+          throw new Error("Task not found in this company");
+        }
+        await assertFoundryIssueAccess(txDb, grant, lockedIssue, "issue:mutate");
+        const checkedLock = await assertStatusChangeKeepsLiveRunBound(
+          txDb,
+          grant,
+          lockedIssue,
+          status,
+        );
+        if (
+          lockedIssue.status === "in_review" &&
+          status === "done" &&
+          lockedIssue.reviewPolicy != null &&
+          lockedIssue.reviewPolicy !== "anyone"
+        ) {
+          await assertIssueReviewVerdictActorAllowed(txDb, {
+            issue: lockedIssue,
+            actor: { type: "agent", id: grant.agentId },
+            reviewPolicy: lockedIssue.reviewPolicy,
+          });
+        }
+        const patch = {
+          status,
+          ...(checkedLock ? { expectedExecutionLock: checkedLock } : {}),
+          actorAgentId: grant.agentId,
+          actorRunId: grant.runId,
+          companyGuard: grant.companyId,
+        };
+        return tx !== undefined
+          ? await issuesSvc.update(
+              lockedIssue.id,
+              patch,
+              tx as Parameters<typeof issuesSvc.update>[2],
+            )
+          : await issuesSvc.update(lockedIssue.id, patch);
+      };
+      const updated =
+        typeof (db as { transaction?: unknown }).transaction === "function"
+          ? await db.transaction((tx) => executeLockedStatusUpdate(tx))
+          : await executeLockedStatusUpdate(undefined);
       if (typeof args.comment === "string" && args.comment.trim()) {
         await issuesSvc.addComment(issue.id, args.comment.trim(), {
           agentId: grant.agentId,

@@ -557,6 +557,46 @@ fn valid_agentcore_usage_snapshot(value: &Value) -> bool {
         && object.get("costSource").and_then(Value::as_str) == Some("paperclip_estimate")
 }
 
+fn valid_azure_foundry_usage_snapshot(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    let Some(request_count) = object.get("requestCount").and_then(Value::as_u64) else {
+        return false;
+    };
+    let counters_valid = [
+        "inputTokens",
+        "outputTokens",
+        "cacheReadInputTokens",
+        "cacheWriteInputTokens",
+    ]
+    .iter()
+    .all(|field| object.get(*field).and_then(Value::as_u64).is_some());
+    let estimated_cost_valid = match object.get("estimatedCostUsd") {
+        Some(Value::Null) => true,
+        Some(val) => val
+            .as_f64()
+            .is_some_and(|num| num.is_finite() && num >= 0.0),
+        None => false,
+    };
+    let measured_cost_valid = object.get("measuredCostUsd").is_none_or(|val| {
+        val.as_f64()
+            .is_some_and(|num| num.is_finite() && num >= 0.0)
+    });
+    let measured_requests_valid = object
+        .get("measuredRequestCount")
+        .is_none_or(|val| val.as_u64().is_some_and(|count| count <= request_count));
+    let bool_flags_valid = ["hasUnmeasuredTurns", "tokenCountsLowerBound"]
+        .iter()
+        .all(|field| object.get(*field).is_none_or(|val| val.is_boolean()));
+    counters_valid
+        && estimated_cost_valid
+        && measured_cost_valid
+        && measured_requests_valid
+        && bool_flags_valid
+        && object.get("costSource").and_then(Value::as_str) == Some("paperclip_estimate")
+}
+
 fn valid_claude_managed_skill_ref(value: &ClaudeManagedSkillRef) -> bool {
     let valid_id = |text: &str, limit: usize| {
         !text.is_empty()
@@ -687,7 +727,7 @@ impl ManagedDurableState {
                 ManagedProviderKind::AzureFoundry => self
                     .provider_usage
                     .as_ref()
-                    .is_some_and(|value| !valid_agentcore_usage_snapshot(value)),
+                    .is_some_and(|value| !valid_azure_foundry_usage_snapshot(value)),
                 ManagedProviderKind::AwsAgentcore => {
                     if matches!(self.lifecycle.as_str(), "prepared" | "session_opening") {
                         self.provider_usage
@@ -2268,6 +2308,16 @@ fn zero_managed_usage() -> Value {
 
 fn complete_managed_usage(descriptor: &ManagedProviderDescriptor, params: &Value) -> Option<Value> {
     let usage = params.get("usage").unwrap_or(params);
+    if descriptor.kind() == ManagedProviderKind::AzureFoundry {
+        for report in [params, usage] {
+            if report
+                .get("tokenCountsLowerBound")
+                .is_some_and(|value| value.as_bool() != Some(false))
+            {
+                return None;
+            }
+        }
+    }
     if descriptor.kind() == ManagedProviderKind::AwsAgentcore {
         // An interrupted invocation may return old numeric totals while its
         // metadata is pending, or a ceiling estimate with lower-bound tokens.

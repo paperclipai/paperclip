@@ -3,8 +3,10 @@ import express from "express";
 import request from "supertest";
 import { randomUUID } from "node:crypto";
 import {
+  agents,
   environmentLeases,
   environments,
+  heartbeatRuns,
   sandboxCreationOperations,
   toolConnectionInstalls,
   type Db,
@@ -1797,5 +1799,272 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
       biller: "microsoft_foundry",
       billingType: "metered_api",
     });
+  });
+
+  it("rejects paperclip_update_task_status transitioning in_review -> done when reviewPolicy is human_only under lock", async () => {
+    const companyId = randomUUID();
+    const issueId = randomUUID();
+    const agentId = randomUUID();
+    const runId = randomUUID();
+
+    const baseDb = createMockMcpDb({
+      liveRuns: [
+        {
+          id: runId,
+          companyId,
+          agentId,
+          status: "running",
+          responsibleUserId: "user-1",
+        },
+      ],
+    });
+    let txEntered = false;
+    const mcpDb = {
+      ...baseDb,
+      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => {
+        txEntered = true;
+        return await fn(baseDb);
+      },
+    } as unknown as Db;
+
+    const minted = mintFoundryRunMcpToken({
+      runId,
+      companyId,
+      agentId,
+      issueId,
+    });
+    const grant = (await authenticateFoundryRunMcpToken(
+      mcpDb,
+      runId,
+      `Bearer ${minted.token}`,
+    ))!;
+
+    vi.spyOn(authorizationModule, "authorizationService").mockReturnValue({
+      decide: vi.fn(async () => ({ allowed: true, reason: "allow" })),
+    } as never);
+
+    let currentStatus = "in_review";
+    const humanReviewedIssue = {
+      id: issueId,
+      companyId,
+      identifier: "PAP-501",
+      title: "Human-gated deployment task",
+      description: "Requires human signoff",
+      get status() {
+        return currentStatus;
+      },
+      reviewPolicy: "human_only",
+      priority: "high",
+      parentId: null,
+      projectId: null,
+      assigneeAgentId: agentId,
+      executionRunId: runId,
+      checkoutRunId: runId,
+    };
+    const getByIdForUpdate = vi.fn(async () => humanReviewedIssue);
+    const updateIssue = vi.fn(async () => {
+      currentStatus = "done";
+      return { ...humanReviewedIssue, status: "done" };
+    });
+    vi.spyOn(issuesModule, "issueService").mockReturnValue({
+      getById: vi.fn(async () => humanReviewedIssue),
+      getByIdentifier: vi.fn(async () => null),
+      getByIdForUpdate,
+      update: updateIssue,
+      addComment: vi.fn(),
+    } as never);
+
+    const res = await executeFoundryMcpJsonRpc(mcpDb, grant, {
+      jsonrpc: "2.0",
+      id: 91,
+      method: "tools/call",
+      params: {
+        name: "paperclip_update_task_status",
+        arguments: {
+          issueId,
+          status: "done",
+        },
+      },
+    });
+
+    expect(txEntered).toBe(true);
+    expect(getByIdForUpdate).toHaveBeenCalledTimes(1);
+    expect(updateIssue).not.toHaveBeenCalled();
+    expect(currentStatus).toBe("in_review");
+    expect(
+      (res.body as { result?: { isError?: boolean; content?: Array<{ text?: string }> } })
+        .result?.isError,
+    ).toBe(true);
+    expect(
+      (res.body as { result?: { content?: Array<{ text?: string }> } }).result
+        ?.content?.[0]?.text,
+    ).toMatch(
+      /Only a signed-in person can approve|an agent cannot submit the verdict/i,
+    );
+  });
+
+  it("enforces token_refresh purpose isolation on /api/mcp/foundry-runs/:runId so refresh-only tokens cannot invoke MCP tools", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const connectionId = randomUUID();
+    const grantId = randomUUID();
+    const secretId = randomUUID();
+    const tenantId = "11111111-1111-4111-8111-111111111111";
+    const clientId = "22222222-2222-4222-8222-222222222222";
+
+    const foundryRow = {
+      connection: {
+        id: connectionId,
+        companyId,
+        name: "Foundry Entra Conn",
+        connectionPurpose: "ai",
+        enabled: true,
+        status: "active",
+        healthStatus: "ok",
+        config: {
+          ai: {
+            provider: "openai",
+            method: "api_key",
+            routing: {
+              kind: "microsoft-foundry",
+              protocol: "responses",
+              auth: "bearer",
+              foundry: {
+                projectEndpoint:
+                  "https://demo.services.ai.azure.com/api/projects/p1",
+                authMode: "entra_service_principal",
+                tenantId,
+                clientId,
+              },
+              models: [{ id: "gpt-5.4" }],
+            },
+          },
+        },
+      },
+      grant: {
+        id: grantId,
+        companyId,
+        connectionId,
+        kind: "organization",
+        subjectUserId: null,
+        status: "active",
+        credentialSecretRefs: [
+          {
+            configPath: "ai.credential",
+            secretId,
+            versionSelector: "latest",
+          },
+        ],
+      },
+    };
+
+    const mcpDb = {
+      select: () => ({
+        from: (table: unknown) => ({
+          innerJoin: () => ({
+            where: () => {
+              if (table === heartbeatRuns) {
+                return {
+                  limit: async () => [
+                    {
+                      id: runId,
+                      companyId,
+                      agentId,
+                      status: "running",
+                      responsibleUserId: "user-1",
+                      contextSnapshot: null,
+                      agentStatus: "running",
+                    },
+                  ],
+                };
+              }
+              return Promise.resolve([foundryRow]);
+            },
+          }),
+          where: () => {
+            if (table === toolConnectionInstalls) {
+              return Promise.resolve([
+                {
+                  companyId,
+                  connectionId,
+                  targetType: "agent",
+                  targetId: agentId,
+                },
+              ]);
+            }
+            if (table === agents) {
+              return {
+                limit: async () => [
+                  {
+                    adapterConfig: {
+                      provider: "azure_foundry",
+                      connectionId,
+                      foundryAgentName: "triage-bot",
+                      foundryProtocol: "a2a",
+                      enablePaperclipMcp: false,
+                    },
+                  },
+                ],
+              };
+            }
+            return Object.assign(Promise.resolve([]), {
+              limit: async () => [{ latestVersion: 1, aiSessionEpoch: 1 }],
+            });
+          },
+        }),
+      }),
+    } as unknown as Db;
+
+    vi.spyOn(aiConnectionsModule, "aiConnectionService").mockReturnValue({
+      credential: vi.fn().mockResolvedValue("entra-client-secret-for-refresh"),
+    } as never);
+    const { defaultEntraTokenCache } = await import(
+      "../services/microsoft-foundry/entra-token-cache.js"
+    );
+    defaultEntraTokenCache.clear();
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        Response.json({
+          access_token: "freshly-minted-entra-agent-token",
+          expires_in: 3600,
+        }),
+      );
+
+    const refreshOnly = mintFoundryRunMcpToken({
+      runId,
+      companyId,
+      agentId,
+      issueId,
+      purpose: "token_refresh",
+    });
+
+    const app = express();
+    app.use(express.json());
+    app.use(foundryMcpRoutes(mcpDb));
+
+    // 1. Refresh-only token MUST be rejected with 401 when attempting MCP tools/list!
+    const mcpAttempt = await request(app)
+      .post(refreshOnly.urlPath)
+      .set("Authorization", `Bearer ${refreshOnly.token}`)
+      .send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    expect(mcpAttempt.status).toBe(401);
+
+    // 2. Refresh-only token succeeds on X-Paperclip-Foundry-Action: refresh_entra_token!
+    const refreshRes = await request(app)
+      .post(refreshOnly.urlPath)
+      .set("Authorization", `Bearer ${refreshOnly.token}`)
+      .set("X-Paperclip-Foundry-Action", "refresh_entra_token")
+      .send({});
+    expect(refreshRes.status).toBe(200);
+    expect(refreshRes.body.accessToken).toBe("freshly-minted-entra-agent-token");
+    expect(typeof refreshRes.body.expiresAtUnix).toBe("number");
+    expect(refreshRes.body.expiresAtUnix).toBeGreaterThan(
+      Math.floor(Date.now() / 1000) + 3000,
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    defaultEntraTokenCache.clear();
   });
 });
