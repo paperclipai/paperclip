@@ -4168,6 +4168,42 @@
       "liveProof": "verified-live: Connected live with a vaulted Loops API key against `https://app.loops.so/api/v1`, discovered 8 reviewed REST actions (5 read, 3 write) all defaulted to Allowed with Track D agent instructions enabled, and executed a strictly read-only, privacy-safe Paperclip Runner agent task (`CON-29`) calling only metadata endpoints (`loops_test_api_key`, `loops_list_mailing_lists`, `loops_list_contact_properties`, `loops_list_transactional_emails`) — returning team `Paperclip Labs`, 1 mailing list (`Beta access`), 44 contact properties, and 0 transactional emails with zero contact lookups or mutations. (contact lookup and write actions covered by unit tests rather than mutating the production workspace)"
     },
     {
+      "app": "installtally",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Read apps, links and reports in one workspace. A write key can also create a campaign link.",
+      "evidence": [
+        "https://installtally.com/docs/paperclip/",
+        "https://installtally.com/docs/api/"
+      ],
+      "keyPermissions": "Use Read only for reports and existing links. Read and change data also enables campaign link creation. A key covers one workspace. Store setup requires OAuth.",
+      "reviewedAt": "2026-12-21",
+      "liveProof": "Verified hosted tools/list and get_report for four products with existing workspace keys and the catalog header configuration. Seven tools were available with write keys. No production writes."
+    },
+    {
+      "app": "installtally",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "fpmeasure:read",
+        "fpmeasure:write"
+      ],
+      "capability": "write",
+      "supportedActions": "Read apps, campaign links, aggregate reports and source status. Write access permits campaign link creation, app and link archival, data imports and store report setup or sync.",
+      "evidence": [
+        "https://api.installtally.com/.well-known/oauth-protected-resource/mcp",
+        "https://api.installtally.com/.well-known/oauth-authorization-server",
+        "https://installtally.com/docs/mcp/",
+        "https://installtally.com/contracts/mcp.json"
+      ],
+      "reviewedAt": "2026-12-21",
+      "liveProof": "Verified private registration, browser consent for one read-only workspace, 36 tools on catalog refresh, get_report before and after token rotation, and HTTP 401 after provider revocation. No production writes."
+    },
+    {
       "app": "lovable",
       "method": "mcp-oauth",
       "auth": "oauth",

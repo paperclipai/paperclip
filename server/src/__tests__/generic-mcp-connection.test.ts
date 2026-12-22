@@ -814,6 +814,53 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
     expect(fixture.requests.every(call => call.headers["idempotency-key"] === undefined)).toBe(true);
   });
 
+  it("limits InstallTally reports to selected agents and requires approval for link creation", async () => {
+    const method = APP_DEFINITIONS.find(app => app.slug === "installtally")?.methods.find(m => m.key === "mcp-api-key");
+    expect(method).toBeDefined();
+    const defaults = method!.defaults!;
+    const originalUrl = defaults.serverUrl;
+    defaults.serverUrl = MCP_URL;
+    try {
+      installMcpOAuthFixture({
+        auth: "header",
+        requiredHeader: { name: "Authorization", value: "Bearer fixture-installtally-key" },
+        tools: [{ name: "get_report", annotations: { readOnlyHint: true } }, { name: "create_link" }],
+      });
+      const company = await createCompany(db);
+      const service = toolAccessService(db);
+      const { connectionId, catalog, suggestedDefaults } = await service.connectGalleryApp(company.id, {
+        galleryKey: "installtally", connectionMethodKey: "mcp-api-key",
+        credentialValues: { "credentials.authorization": "fixture-installtally-key" },
+      });
+      expect(suggestedDefaults.askFirstRiskLevels).toEqual(["write", "destructive"]);
+      const [reader, other] = await db.insert(agents).values(["Reader", "Other"].map(name => ({
+        companyId: company.id, name, role: "engineer" as const, status: "active" as const,
+        adapterType: "process" as const, adapterConfig: {}, runtimeConfig: {},
+      }))).returning();
+      const write = catalog.find(entry => entry.toolName === "create_link")!;
+      expect(write.riskLevel).toBe("write");
+      await service.finishGalleryAppConnection(company.id, connectionId, {
+        enabledCatalogEntryIds: catalog.map(entry => entry.id),
+        askFirstCatalogEntryIds: [write.id],
+        access: { agentIds: [reader!.id] },
+      }, { actorType: "user", actorId: "board-user" });
+      const gateway = createToolGatewayService(db, { toolActionSigningSecret: "installtally-test-only-signing-secret" });
+      const read = { companyId: company.id, connectionId, userId: "board-user", toolName: "get_report", parameters: {} };
+      await expect(gateway.executeTestCall({ ...read, agentId: reader!.id })).resolves.toMatchObject({ decision: "allowed" });
+      const policy = toolAccessPolicyService(db);
+      const decide = (agentId: string, entry: typeof write) => policy.decide({
+        companyId: company.id, actor: { actorType: "agent", actorId: agentId, agentId },
+        request: { connectionId, catalogEntryId: entry.id, toolName: entry.toolName },
+      });
+      await expect(decide(reader!.id, write)).resolves.toMatchObject({ allowed: false, decision: "require_approval" });
+      await expect(decide(other!.id, catalog.find(entry => entry.toolName === "get_report")!))
+        .resolves.toMatchObject({ allowed: false, decision: "deny" });
+      await expect(gateway.executeTestCall({ ...read, agentId: reader!.id, companyId: randomUUID() })).rejects.toThrow();
+    } finally {
+      defaults.serverUrl = originalUrl;
+    }
+  });
+
   it.each(["mcp-oauth", "mcp-api-key"])("connects Fireflies through %s with vaulted credentials and its stable meeting tools", async (methodKey) => {
     // Keep the real catalog method and governance identity; redirect only its
     // transport URL to the deterministic protocol fixture.

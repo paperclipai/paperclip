@@ -905,6 +905,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "spreadjam" ||
           app.slug === "okara" ||
           app.slug === "kitful" ||
+          app.slug === "installtally" ||
           app.slug === "lovable" ||
           app.slug === "greptile" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
@@ -1010,7 +1011,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(333);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(334);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -6777,4 +6778,36 @@ it("assigns at least one discovery category to every store-visible app definitio
     .filter((app) => !Array.isArray(app.categories) || app.categories.length === 0)
     .map((app) => app.slug);
   expect(uncategorized).toEqual([]);
+});
+
+it("offers InstallTally personal MCP sign-in and asks before campaign changes", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "installtally");
+  expect(app).toBeDefined();
+  expect(app!.methods.map((method) => method.key)).toEqual(["mcp-oauth", "mcp-api-key"]);
+  expect(app!.methods[1]).toMatchObject({
+    transport: "mcp_remote",
+    auth: "api_key",
+    ownershipModes: ["customer"],
+    defaults: { serverUrl: "https://api.installtally.com/mcp" },
+    credentialFields: [{ type: "password", required: true, secret: true }],
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+    consoleLinks: { keys: "https://installtally.com/docs/paperclip/" },
+  });
+  expect(app!.methods[0].guidanceMd).toContain("private");
+  expect(app!.methods[0]).toMatchObject({
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    defaults: {
+      serverUrl: "https://api.installtally.com/mcp",
+      discoveryUrl: "https://api.installtally.com/.well-known/oauth-protected-resource/mcp",
+      scopesHint: ["fpmeasure:read", "fpmeasure:write"],
+    },
+  });
+  expect(app!.reviewedTools?.read).toEqual(expect.arrayContaining(["list_products", "list_links", "get_report"]));
+  expect(app!.reviewedTools?.write).toContain("create_link");
+  expect(app!.reviewedTools?.destructive).toEqual(expect.arrayContaining(["archive_product", "archive_link"]));
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(recommendedDefaultsForApp(app!).askFirstRiskLevels).toEqual(["write", "destructive"]);
 });

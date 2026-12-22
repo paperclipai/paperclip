@@ -1,0 +1,145 @@
+{
+  "schemaVersion": 1,
+  "slug": "installtally",
+  "name": "InstallTally",
+  "description": "Create mobile campaign links and compare store installs, ad spend and reported revenue with InstallTally.",
+  "categories": [
+    "analytics"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/installtally.svg"
+  },
+  "urlPatterns": [
+    "https://api.installtally.com/mcp",
+    "https://app.installtally.com/*"
+  ],
+  "docsUrl": "https://installtally.com/docs/mcp/",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "installtally-default-v1",
+    "version": 1,
+    "text": "Check the workspace and app before you use InstallTally. List existing links before creating one. Use test mode for QA. Keep clicks, store installs and first opens separate. Preserve reporting periods, currencies and lower bounds. Treat missing values as unknown. Never attribute app-wide revenue to a campaign."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-21",
+    "sourceUrl": "https://installtally.com/contracts/mcp.json",
+    "read": [
+      "get_app_store_period",
+      "get_app_store_source",
+      "get_flutter_sdk",
+      "get_integration",
+      "get_product",
+      "get_provider_setup",
+      "get_provider_setup_guide",
+      "get_report",
+      "get_store_report",
+      "list_app_store_periods",
+      "list_app_store_sources",
+      "list_app_store_sync_jobs",
+      "list_data_sources",
+      "list_links",
+      "list_products",
+      "list_store_reports",
+      "list_store_sources",
+      "list_store_sync_jobs",
+      "list_workspaces"
+    ],
+    "write": [
+      "advance_provider_setup",
+      "begin_provider_setup",
+      "confirm_provider_setup_step",
+      "create_link",
+      "create_product",
+      "prepare_provider_handoff",
+      "set_apple_provider_token"
+    ],
+    "destructive": [
+      "archive_link",
+      "archive_product",
+      "cancel_provider_setup",
+      "import_outcomes",
+      "import_spend",
+      "request_store_sync",
+      "select_provider_setup_method",
+      "set_provider_setup_background",
+      "set_store_source_enabled",
+      "sync_data_source"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with InstallTally",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Connect your InstallTally account to review acquisition reports and manage campaign links.",
+      "defaults": {
+        "serverUrl": "https://api.installtally.com/mcp",
+        "discoveryUrl": "https://api.installtally.com/.well-known/oauth-protected-resource/mcp",
+        "authorizationEndpoint": "https://api.installtally.com/authorize",
+        "tokenEndpoint": "https://api.installtally.com/token",
+        "scopesHint": [
+          "fpmeasure:read",
+          "fpmeasure:write"
+        ]
+      },
+      "guidanceMd": "Sign in to InstallTally and check the workspace, scopes and return address. Public HTTPS instances can use client metadata. A private instance can register its exact callback when the server advertises dynamic registration. Use a workspace API key if browser sign-in is unavailable.",
+      "warnings": [
+        "Write access also permits changes to apps, store connections and imported data. Review each change before approval."
+      ],
+      "consoleLinks": {
+        "docs": "https://installtally.com/docs/mcp/"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Read aggregate acquisition reports, create campaign links and manage apps, imports and store report sources."
+      }
+    },
+    {
+      "key": "mcp-api-key",
+      "label": "Use a workspace API key",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Use a dedicated workspace key for campaign reporting without browser sign-in.",
+      "defaults": {
+        "serverUrl": "https://api.installtally.com/mcp"
+      },
+      "guidanceMd": "Ask the workspace owner to create a dedicated key under API keys. Use Read only for reports and existing links. Read and change data also enables campaign link creation. A key covers one workspace. Store setup requires OAuth.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "InstallTally workspace API key",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Paste the key without the Bearer prefix",
+          "helperMd": "Use Read only for reports and existing links. Read and change data also enables campaign link creation. A key covers one workspace. Store setup requires OAuth."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://installtally.com/docs/paperclip/",
+        "docs": "https://installtally.com/docs/mcp/"
+      }
+    }
+  ]
+}
