@@ -515,12 +515,15 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     const admissionRejection = metadata.runnerTaskAdmissionRejection as { taskId?: unknown } | undefined;
     const stoppedWithoutSession = !!run && metadata.runnerTaskExecutionStopped === true &&
       metadata.runnerTaskSessionRetained !== true && admissionRejection?.taskId !== taskId;
-    if (operation.kind === "describe" && (metadata.runnerTaskReused === true || stoppedWithoutSession)) {
+    const stoppedPredecessorSession = !!run && metadata.runnerTaskExecutionStopped === true &&
+      typeof savedIdentity?.runId === "string" && savedIdentity.runId !== run.id &&
+      admissionRejection?.taskId !== taskId;
+    if (operation.kind === "describe" && (metadata.runnerTaskReused === true || stoppedWithoutSession || stoppedPredecessorSession)) {
       const alreadyStoppedAndCompleted =
         metadata.runnerTaskExecutionStopped === true &&
         metadata.runnerTaskDispatched === false &&
         metadata.runnerTaskCompletedTaskId === taskId &&
-        (metadata.runnerTaskReused === true || metadata.runnerTaskSessionRetained !== true);
+        (metadata.runnerTaskReused === true || stoppedPredecessorSession || metadata.runnerTaskSessionRetained !== true);
       const state = alreadyStoppedAndCompleted
         ? null
         : parseEnvironmentTaskResult({kind:"status"}, taskId, await callWorker("environmentTask", {
@@ -529,7 +532,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
             projectIds, lease: {providerLeaseId: taskId, metadata}, operation:{kind:"status"},
           }));
       if (alreadyStoppedAndCompleted || (state?.kind === "status" && state.executionStopped === true &&
-          (metadata.runnerTaskReused === true || state.sessionStateAvailable !== true))) {
+          (metadata.runnerTaskReused === true || stoppedPredecessorSession || state.sessionStateAvailable !== true))) {
         const sessionStateAvailable = alreadyStoppedAndCompleted
           ? metadata.runnerTaskSessionRetained === true
           : state!.kind === "status" && state!.sessionStateAvailable === true;
@@ -538,21 +541,36 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
           await executeEnvironmentTask(db, workers, {...input, expectedTaskId:taskId, operation:{kind:"complete"}});
         }
         // Preserve the predecessor's stop proof for checkpoint authorization.
+        const predecessorRetention = {
+          runnerTaskExecutionStopped: true,
+          runnerTaskSessionRetained: sessionStateAvailable,
+        };
+        const canPropagateIdentity = sessionStateAvailable && savedIdentity && typeof savedIdentity.runId === "string";
         const predecessorUpdates: Promise<unknown>[] = [];
-        if (typeof metadata.runnerTaskPreviousLeaseId === "string") predecessorUpdates.push(db.update(environmentLeases).set({
-          metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({runnerTaskExecutionStopped:true,
-            runnerTaskSessionRetained:sessionStateAvailable})}::jsonb`,
-        }).where(and(eq(environmentLeases.id, metadata.runnerTaskPreviousLeaseId), eq(environmentLeases.companyId, input.companyId))));
+        if (typeof metadata.runnerTaskPreviousLeaseId === "string") {
+          const previousMetadataPatch = canPropagateIdentity
+            ? sql`case when ${environmentLeases.heartbeatRunId} = ${savedIdentity.runId}
+                then ${JSON.stringify({ ...predecessorRetention, runnerTaskIdentity: savedIdentity })}::jsonb
+                else ${JSON.stringify(predecessorRetention)}::jsonb end`
+            : sql`${JSON.stringify(predecessorRetention)}::jsonb`;
+          predecessorUpdates.push(db.update(environmentLeases).set({
+            metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || (${previousMetadataPatch})`,
+          }).where(and(eq(environmentLeases.id, metadata.runnerTaskPreviousLeaseId), eq(environmentLeases.companyId, input.companyId))));
+        }
         if (typeof savedIdentity?.runId === "string") predecessorUpdates.push(db.update(environmentLeases).set({
-          metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({runnerTaskExecutionStopped:true,
-            runnerTaskSessionRetained:sessionStateAvailable})}::jsonb`,
+          metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
+            ...predecessorRetention,
+            ...(canPropagateIdentity ? { runnerTaskIdentity: savedIdentity } : {}),
+          })}::jsonb`,
         }).where(and(
           eq(environmentLeases.companyId, input.companyId),
           eq(environmentLeases.provider, lease.provider!),
           eq(environmentLeases.providerLeaseId, taskId),
           eq(environmentLeases.heartbeatRunId, savedIdentity.runId),
           ne(environmentLeases.id, lease.id),
-          sql`${environmentLeases.metadata}->'runnerTaskIdentity'->>'runId' = ${savedIdentity.runId}`,
+          canPropagateIdentity
+            ? sql`${environmentLeases.metadata}->'portableTaskSuccessor' is null`
+            : sql`${environmentLeases.metadata}->'runnerTaskIdentity'->>'runId' = ${savedIdentity.runId}`,
         )));
         if (predecessorUpdates.length > 0) await Promise.all(predecessorUpdates);
         const replacementDriverKey = metadata.driverKey;
@@ -785,6 +803,65 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     }
     if ((parsed.kind === "status" || parsed.kind === "copilot_metadata") && parsed.executionStopped === true) {
       await recordTaskStop(parsed);
+    }
+    const retainedTransitionPatch =
+      operation.kind === "release" && operation.identity.runId === run?.id
+        ? {
+            clearCompletedTaskId: false,
+            metadata: {
+              runnerTaskIdentity: {
+                runnerId: operation.identity.runnerInstanceId,
+                leaseId: operation.identity.environmentLeaseId,
+                runId: operation.identity.runId,
+                sessionId: operation.identity.normalizedSessionId,
+                turnId: operation.identity.turnId,
+                itemId: operation.identity.itemId,
+              },
+            },
+          }
+        : operation.kind === "resume" && parsed.kind === "resume" && parsed.outcome === "resumed" &&
+            operation.runner && operation.runner.runId === run?.id
+          ? {
+              clearCompletedTaskId: true,
+              metadata: {
+                runnerTaskDispatched: true,
+                runnerTaskExecutionStopped: false,
+                runnerTaskSessionRetained: false,
+                runnerTaskIdentity: {
+                  runnerId: operation.identity.runnerInstanceId,
+                  leaseId: operation.identity.environmentLeaseId,
+                  runId: operation.runner.runId,
+                  sessionId: operation.identity.normalizedSessionId,
+                  turnId: operation.runner.turnId,
+                  itemId: operation.runner.itemId,
+                },
+              },
+            }
+          : null;
+    if (retainedTransitionPatch &&
+        lease.status === "active" &&
+        !lease.releasedAt &&
+        (!lease.expiresAt || lease.expiresAt.getTime() > Date.now()) &&
+        run?.status === "running" &&
+        metadata.runnerTaskRetiring !== true &&
+        metadata.runnerTaskExecutionStopped !== true &&
+        (!savedIdentity || (
+          savedIdentity.runnerId === (operation as { identity: { runnerInstanceId: string } }).identity.runnerInstanceId &&
+          savedIdentity.leaseId === (operation as { identity: { environmentLeaseId: string } }).identity.environmentLeaseId &&
+          savedIdentity.sessionId === (operation as { identity: { normalizedSessionId: string } }).identity.normalizedSessionId
+        ))) {
+      const baseMetadata = retainedTransitionPatch.clearCompletedTaskId
+        ? sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'runnerTaskCompletedTaskId')`
+        : sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)`;
+      await db.update(environmentLeases).set({
+        metadata: sql`${baseMetadata} || ${JSON.stringify(retainedTransitionPatch.metadata)}::jsonb`,
+      }).where(and(
+        eq(environmentLeases.id, lease.id),
+        eq(environmentLeases.companyId, input.companyId),
+        eq(environmentLeases.providerLeaseId, taskId),
+        eq(environmentLeases.status, "active"),
+        sql`coalesce(${environmentLeases.metadata}->>'runnerTaskRetiring', 'false') != 'true'`,
+      ));
     }
     if (operation.kind === "complete") {
       if (freshWorkspace && metadata.runnerTaskExecutionStopped === true)
