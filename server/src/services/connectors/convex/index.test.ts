@@ -10,6 +10,11 @@ import {
 } from "./index.js";
 import { descriptorHash, stableHash } from "../../tool-catalog-hash.js";
 import { restConnectorFor } from "../rest-registry.js";
+import { HttpError } from "../../../errors.js";
+import {
+  healthFailureHttpStatus,
+  sanitizeHttpFailure,
+} from "../../tool-access/catalog/failures.js";
 
 const VALID_URL = "https://silent-echidna-542.convex.cloud";
 const VALID_KEY = "dev:silent-echidna-542|test-deploy-key-value-0001";
@@ -194,6 +199,29 @@ describe("convex deployment REST connector", () => {
       headers: { "Content-Type": "application/json" },
     }));
     await expect(huge.invoke("convex_get_shapes", {})).rejects.toThrow(/exceeded 4 MiB/);
+  });
+
+  it("reports a deployment name Convex does not know as a setup failure, not a server fault", async () => {
+    // Convex answers 404 with an empty body for a deployment name that does
+    // not exist. That is a typo in the connection, not a Paperclip outage.
+    const missing = convexClient(VALID_URL, AUTH_HEADERS, async () => new Response("", { status: 404 }));
+    const error = await missing.probe().catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(HttpError);
+    expect((error as HttpError).message).toMatch(/no deployment named "silent-echidna-542"/);
+    expect((error as HttpError).message).not.toMatch(/function path/);
+    expect((error as HttpError).message).not.toContain(VALID_KEY);
+
+    const failure = sanitizeHttpFailure(error);
+    expect(failure.message).toBe((error as HttpError).message);
+    expect(healthFailureHttpStatus(failure)).toBe(422);
+
+    // An action call keeps its own message: there the path is the likely cause.
+    await expect(missing.invoke("convex_run_query", { path: "tasks:list" })).rejects.toThrow(/function path/);
+
+    // Real outages still count as server faults.
+    const outage = convexClient(VALID_URL, AUTH_HEADERS, async () => new Response("", { status: 503 }));
+    const outageFailure = sanitizeHttpFailure(await outage.probe().catch((caught: unknown) => caught));
+    expect(healthFailureHttpStatus(outageFailure)).toBe(502);
   });
 
   it("handles stalled requests (timeout/abort) and interrupted responses for both read and write paths", async () => {
