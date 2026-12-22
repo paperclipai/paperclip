@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "slug": "gumroad",
+  "name": "Gumroad",
+  "description": "Inspect Gumroad products, offer codes, subscribers, and sales, and enable or disable products.",
+  "categories": [
+    "commerce",
+    "analytics"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/gumroad.svg"
+  },
+  "urlPatterns": [
+    "https://app.gumroad.com/*",
+    "https://api.gumroad.com/*"
+  ],
+  "docsUrl": "https://gumroad.com/api",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://gumroad.com/api",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "gumroad_get_user",
+      "gumroad_list_products",
+      "gumroad_get_product",
+      "gumroad_list_offer_codes",
+      "gumroad_list_subscribers",
+      "gumroad_list_sales"
+    ],
+    "write": [
+      "gumroad_enable_product",
+      "gumroad_disable_product"
+    ],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "gumroad-default-v1",
+    "version": 1,
+    "title": "Gumroad store management guidance",
+    "text": "Inspect the creator account, product catalog, and current published state before enabling or disabling any product. If a write returns an unknown outcome, re-read the target product to confirm its live published state before retrying."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Gumroad",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Gumroad products, sales, and subscribers with a Gumroad access token.",
+      "defaults": {
+        "serverUrl": "https://api.gumroad.com/v2"
+      },
+      "guidanceMd": "Generate an access token in Gumroad under Settings → Advanced → Applications → Create application → Generate access token (https://app.gumroad.com/settings/advanced) and paste it here. Paperclip stores the token in its encrypted vault.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Gumroad access token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Gumroad access token",
+          "secret": true,
+          "helperMd": "Generate an access token in Gumroad under Settings → Advanced → Applications → Create application → Generate access token (https://app.gumroad.com/settings/advanced)."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://app.gumroad.com/settings/advanced",
+        "docs": "https://gumroad.com/api"
+      }
+    }
+  ]
+}

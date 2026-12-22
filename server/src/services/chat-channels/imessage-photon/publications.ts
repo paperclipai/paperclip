@@ -6,6 +6,7 @@ import type { ChatEndpointRuntime } from "../../voice/voice-runtime.js";
 import { nativePhotonInteraction, publishPhotonPrompt, type PhotonPromptReceipt, type PhotonInteractionBinding } from "../../photon/interactions.js";
 import { PhotonError } from "../../photon/cloud.js";
 import { PhotonChatAdapter } from "../../photon/adapter.js";
+import { mintPhotonLinkPreviewUrl } from "../../photon/link-preview-cards.js";
 import {
   and,
   desc,
@@ -235,7 +236,19 @@ export function createPhotonPublicationDelivery(db: Db, options: PhotonPublicati
         thread.id,
         input.publication.id,
         { markdown: text, files },
-        { assertCurrent, retryUnknown, replyTo: replyTo ?? undefined },
+        {
+          assertCurrent,
+          retryUnknown,
+          replyTo: replyTo ?? undefined,
+          resolvePreviewUrl: (url) =>
+            mintPhotonLinkPreviewUrl(db, {
+              companyId: input.endpoint.companyId,
+              endpointId: input.endpoint.id,
+              assignedAgentId: input.endpoint.assignedAgentId,
+              baseUrl: getTaskBaseUrl(),
+              url,
+            }),
+        },
       );
       if (input.publication.idempotencyKey.startsWith("photon-response:")) {
         const notice = await db

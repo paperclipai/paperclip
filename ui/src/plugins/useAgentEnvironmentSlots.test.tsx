@@ -80,3 +80,42 @@ it.each([503, 403])("uses cached eligibility after a transient error and clears 
   await render();
   expect(result.slots).toEqual(status === 503 ? [view, ordinary] : [ordinary]);
 });
+
+it("reads defaultEnvironmentId from the cached company agents roster without calling agentsApi.get and falls back only when absent from the roster", async () => {
+  client.removeQueries({ queryKey: queryKeys.agents.detail("agent") });
+  client.setQueryData(queryKeys.agents.list("company"), [
+    { id: "agent", companyId: "company", defaultEnvironmentId: "computer" },
+  ]);
+  vi.spyOn(agentsApi, "list").mockResolvedValue([
+    { id: "agent", companyId: "company", defaultEnvironmentId: "computer" } as never,
+  ]);
+  await render();
+  expect(result.slots).toEqual([view, ordinary]);
+  expect(result.isLoading).toBe(false);
+  expect(agentsApi.get).not.toHaveBeenCalled();
+
+  vi.mocked(agentsApi.get).mockResolvedValueOnce({
+    id: "retired-agent",
+    companyId: "company",
+    defaultEnvironmentId: "computer",
+  } as never);
+  agentId = "retired-agent";
+  await render();
+  expect(agentsApi.get).toHaveBeenCalledTimes(1);
+  expect(agentsApi.get).toHaveBeenCalledWith("retired-agent", "company");
+  expect(result.slots).toEqual([view, ordinary]);
+
+  // Refreshed roster must take precedence over an older invalidated detail cache entry
+  agentId = "agent";
+  client.setQueryData([...queryKeys.agents.detail("agent"), "company"], {
+    id: "agent",
+    companyId: "company",
+    defaultEnvironmentId: "local",
+  });
+  await client.invalidateQueries({ queryKey: queryKeys.agents.detail("agent") });
+  client.setQueryData(queryKeys.agents.list("company"), [
+    { id: "agent", companyId: "company", defaultEnvironmentId: "computer" },
+  ]);
+  await render();
+  expect(result.slots).toEqual([view, ordinary]);
+});

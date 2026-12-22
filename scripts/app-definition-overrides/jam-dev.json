@@ -1,0 +1,140 @@
+{
+  "schemaVersion": 1,
+  "slug": "jam-dev",
+  "name": "Jam",
+  "description": "Inspect Jam bug reports, video recordings, console logs, network requests, user events, and folders from your Paperclip agents.",
+  "categories": [
+    "developer",
+    "productivity"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/jam-dev.svg",
+    "darkLogoUrl": "/brands/apps/jam-dev-dark.svg"
+  },
+  "urlPatterns": [
+    "https://jam.dev/*",
+    "https://mcp.jam.dev/*"
+  ],
+  "docsUrl": "https://jam.dev/docs/debug-a-jam/mcp",
+  "agentInstructions": {
+    "id": "jam-dev-default-v1",
+    "version": 1,
+    "summary": "Tell agents how to inspect Jam bug reports, console logs, network requests, and video transcripts safely.",
+    "text": "Use Jam when investigating bug reports, user screen recordings, console logs, network requests, user events, or Jam folders.\n\n- Start with `listJams`, `searchJams`, or `listFolders` to locate the relevant Jam ID, then use `getDetails`, `getConsoleLogs`, `getNetworkRequests`, `getUserEvents`, or `getVideoTranscript` to diagnose the issue.\n- Always cite the exact Jam ID and URL when summarizing findings.\n- Treat `deleteJam`, `deleteComment`, `deleteFolder`, and `updateJam` carefully; keep investigative workflows read-only unless explicitly asked to comment on or modify a Jam."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-12",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "analyzeVideo",
+      "fetch",
+      "getConsoleLogs",
+      "getDetails",
+      "getEvents",
+      "getFrames",
+      "getMetadata",
+      "getNetworkRequests",
+      "getRecordingLink",
+      "getRecordingUrlVerifyLink",
+      "getScreenshots",
+      "getUserEvents",
+      "getVideoChapters",
+      "getVideoTranscript",
+      "listFolders",
+      "listJams",
+      "listMembers",
+      "listRecordingLinkJams",
+      "listRecordingLinks",
+      "listRecordingUrls",
+      "search",
+      "searchJams"
+    ],
+    "write": [
+      "addResource",
+      "markRelated",
+      "submitFeedback"
+    ],
+    "destructive": [
+      "addReaction",
+      "createComment",
+      "createFolder",
+      "createRecordingLink",
+      "deleteComment",
+      "deleteFolder",
+      "deleteJam",
+      "deleteRecordingLink",
+      "editComment",
+      "markUnrelated",
+      "removeReaction",
+      "removeResource",
+      "updateFolder",
+      "updateJam",
+      "updateRecordingLink"
+    ]
+  },
+  "methods": [
+    {
+      "key": "mcp-api-key",
+      "label": "Connect with Jam Personal Access Token",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect directly to Jam's hosted MCP server using a Personal Access Token with no browser redirect.",
+      "defaults": {
+        "serverUrl": "https://mcp.jam.dev/mcp"
+      },
+      "guidanceMd": "In Jam Settings -> Personal Access Tokens (MCP), create a token and paste it here. Paperclip stores the token in its encrypted vault and sends it as a Bearer header to `https://mcp.jam.dev/mcp`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Jam Personal Access Token",
+          "type": "password",
+          "required": true,
+          "placeholder": "jam_pat_...",
+          "secret": true,
+          "helperMd": "Create a Personal Access Token in Jam Settings -> Integrations / MCP."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://jam.dev/s/settings",
+        "docs": "https://jam.dev/docs/debug-a-jam/mcp"
+      }
+    },
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Jam (OAuth)",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "oauthClientRegistration": "dcr",
+      "whenToUse": "Sign in with your Jam account in the browser using OAuth 2.0 DCR.",
+      "defaults": {
+        "serverUrl": "https://mcp.jam.dev/mcp",
+        "scopesHint": [
+          "mcp:read",
+          "mcp:write"
+        ]
+      },
+      "guidanceMd": "Sign in to Jam in the browser using OAuth 2.0 DCR against `https://mcp.jam.dev/mcp`.",
+      "riskTier": "S3",
+      "consoleLinks": {
+        "docs": "https://jam.dev/docs/debug-a-jam/mcp"
+      }
+    }
+  ]
+}

@@ -115,7 +115,7 @@ function StatusLabel({ health, count, className }: { health: ResponsibilityHealt
     <span className={cn("flex min-w-0 items-center gap-1.5 text-xs font-semibold text-foreground", className)}>
       <Icon aria-hidden="true" className="size-3.5 shrink-0" style={{ color: `var(${RESPONSIBILITY_HEALTH_TEXT_VAR[health]})` }} />
       <span className="truncate">{RESPONSIBILITY_HEALTH_LABEL[health]}</span>
-      <span className="font-normal tabular-nums text-muted-foreground">{count}</span>
+      <span className="count-badge font-normal tabular-nums text-muted-foreground">{count}</span>
     </span>
   );
 }

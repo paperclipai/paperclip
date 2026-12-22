@@ -2,11 +2,13 @@
 
 import { describe, expect, it, vi } from "vitest";
 import {
+  findDecisionCardPrimaryAction,
   findPageSearchShortcutTarget,
   focusPageSearchShortcutTarget,
   hasBlockingShortcutDialog,
   isKeyboardShortcutTextInputTarget,
   resolveAttentionQueueKeyAction,
+  resolveCoordinatorDecisionKeyAction,
   resolveIssueDetailGoKeyAction,
   resolveInboxQuickArchiveKeyAction,
   resolveInboxUndoArchiveKeyAction,
@@ -33,6 +35,7 @@ describe("keyboardShortcuts helpers", () => {
       ["ArrowUp", "previous"],
       ["Enter", "toggle"],
       ["x", "dismiss"],
+      ["y", "dismiss"],
     ] as const)("maps %s to %s", (key, expected) => {
       expect(resolveAttentionQueueKeyAction({ ...baseArgs, key })).toBe(expected);
     });
@@ -43,6 +46,91 @@ describe("keyboardShortcuts helpers", () => {
       expect(resolveAttentionQueueKeyAction({ ...baseArgs, key: "j", hasOpenDialog: true })).toBe("ignore");
       expect(resolveAttentionQueueKeyAction({ ...baseArgs, key: "j", metaKey: true })).toBe("ignore");
       expect(resolveAttentionQueueKeyAction({ ...baseArgs, key: "Enter", hasSelection: false })).toBe("ignore");
+    });
+  });
+
+  describe("resolveCoordinatorDecisionKeyAction", () => {
+    const baseArgs = {
+      defaultPrevented: false,
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      target: document.body,
+      hasOpenDialog: false,
+      hasOpenPopoverOrMenu: false,
+      hasSelection: true,
+      hasUndoableArchive: true,
+    };
+
+    it.each([
+      ["j", "next"],
+      ["ArrowDown", "next"],
+      ["k", "previous"],
+      ["ArrowUp", "previous"],
+      ["Escape", "clear_selection"],
+      ["y", "archive"],
+      ["u", "undo_archive"],
+      ["Enter", "open_or_review"],
+      ["o", "open_task"],
+      ["m", "open_menu"],
+    ] as const)("maps bare %s to %s", (key, expected) => {
+      expect(resolveCoordinatorDecisionKeyAction({ ...baseArgs, key })).toBe(expected);
+    });
+
+    it("maps Cmd+Enter and Ctrl+Enter to primary_action even from a textarea", () => {
+      const textarea = document.createElement("textarea");
+      expect(
+        resolveCoordinatorDecisionKeyAction({ ...baseArgs, key: "Enter", metaKey: true, target: textarea }),
+      ).toBe("primary_action");
+      expect(
+        resolveCoordinatorDecisionKeyAction({ ...baseArgs, key: "Enter", ctrlKey: true, target: textarea }),
+      ).toBe("primary_action");
+      expect(
+        resolveCoordinatorDecisionKeyAction({ ...baseArgs, key: "Enter", metaKey: true, hasSelection: false }),
+      ).toBe("ignore");
+    });
+
+    it("ignores bare Enter on interactive buttons/links/radios and ignores shortcuts in text inputs or open menus", () => {
+      const button = document.createElement("button");
+      const input = document.createElement("input");
+      expect(resolveCoordinatorDecisionKeyAction({ ...baseArgs, key: "Enter", target: button })).toBe("ignore");
+      expect(resolveCoordinatorDecisionKeyAction({ ...baseArgs, key: "y", target: input })).toBe("ignore");
+      expect(resolveCoordinatorDecisionKeyAction({ ...baseArgs, key: "j", hasOpenDialog: true })).toBe("ignore");
+      expect(resolveCoordinatorDecisionKeyAction({ ...baseArgs, key: "j", hasOpenPopoverOrMenu: true })).toBe("ignore");
+      expect(resolveCoordinatorDecisionKeyAction({ ...baseArgs, key: "y", hasSelection: false })).toBe("ignore");
+      expect(resolveCoordinatorDecisionKeyAction({ ...baseArgs, key: "u", hasUndoableArchive: false })).toBe("ignore");
+    });
+  });
+
+  describe("findDecisionCardPrimaryAction", () => {
+    it("returns the visible enabled primary button inside [data-decision-actions]", () => {
+      const card = document.createElement("article");
+      card.innerHTML = `
+        <div data-decision-actions>
+          <button type="button" data-slot="button" data-variant="outline">Reject</button>
+          <button type="button" data-slot="button" data-variant="default" disabled>Disabled</button>
+          <button type="button" data-slot="button" data-variant="default" id="primary">Approve</button>
+        </div>
+      `;
+      document.body.appendChild(card);
+
+      expect(findDecisionCardPrimaryAction(card)?.id).toBe("primary");
+      card.remove();
+    });
+
+    it("returns null when only secondary buttons or hidden primary buttons exist", () => {
+      const card = document.createElement("article");
+      card.innerHTML = `
+        <div data-decision-actions>
+          <button type="button" data-slot="button" data-variant="outline">Reject</button>
+          <div hidden><button type="button" data-slot="button" data-variant="default">Hidden</button></div>
+        </div>
+      `;
+      document.body.appendChild(card);
+
+      expect(findDecisionCardPrimaryAction(card)).toBeNull();
+      card.remove();
     });
   });
 
@@ -317,5 +405,33 @@ describe("keyboardShortcuts helpers", () => {
       target: input,
       hasOpenDialog: false,
     })).toBe("disarm");
+  });
+
+  it("ignores repeated keydown events for coordinator decision actions except next/previous", () => {
+    const base = {
+      defaultPrevented: false,
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      repeat: true,
+      target: document.body,
+      hasOpenDialog: false,
+      hasOpenPopoverOrMenu: false,
+      hasSelection: true,
+      hasUndoableArchive: true,
+    };
+
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "j" })).toBe("next");
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "ArrowDown" })).toBe("next");
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "k" })).toBe("previous");
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "ArrowUp" })).toBe("previous");
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "y" })).toBe("ignore");
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "u" })).toBe("ignore");
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "Enter" })).toBe("ignore");
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "Enter", metaKey: true })).toBe("ignore");
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "o" })).toBe("ignore");
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "m" })).toBe("ignore");
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "Escape" })).toBe("ignore");
   });
 });

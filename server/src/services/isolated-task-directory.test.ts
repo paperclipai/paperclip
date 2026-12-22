@@ -19,9 +19,11 @@ const policy = {
 };
 
 describe("repository-free workspace selection", () => {
-  it("selects a private directory for low-trust sandbox tasks without a repository", () => {
+  it("selects a private directory for low-trust sandbox and paperclip_runner plugin tasks without a repository", () => {
     expect(shouldUseIsolatedTaskDirectory(policy)).toBe(true);
+    expect(shouldUseIsolatedTaskDirectory({ ...policy, environmentDriver: "plugin", adapterType: "paperclip_runner" })).toBe(true);
     expect(shouldUseIsolatedTaskDirectory({ ...policy, hasSelectedExecutionWorkspace: true })).toBe(true);
+    expect(shouldUseIsolatedTaskDirectory({ ...policy, environmentDriver: "plugin", adapterType: "paperclip_runner", hasSelectedExecutionWorkspace: true })).toBe(true);
   });
 
   it.each([
@@ -36,6 +38,8 @@ describe("repository-free workspace selection", () => {
   it.each([
     { trustPreset: "low_trust_review", environmentDriver: "local" },
     { trustPreset: "low_trust_review", environmentDriver: "plugin" },
+    { trustPreset: "low_trust_review", environmentDriver: "plugin", adapterType: "claude_local" },
+    { trustPreset: "low_trust_review", environmentDriver: "ssh" },
     { trustPreset: "low_trust_review", environmentDriver: null },
     { trustPreset: "denied", environmentDriver: "sandbox" },
     { environmentDriver: "ssh" },

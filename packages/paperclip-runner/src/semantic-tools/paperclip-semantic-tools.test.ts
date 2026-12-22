@@ -14,7 +14,11 @@ import type {
   PaperclipSemanticStoredOutcome,
   PaperclipSemanticToolCall,
 } from "./types.js";
-import { PAPERCLIP_SEMANTIC_REDACTED, redactPaperclipSemanticValue } from "./redaction.js";
+import {
+  PAPERCLIP_SEMANTIC_REDACTED,
+  inspectPaperclipSemanticValue,
+  redactPaperclipSemanticValue,
+} from "./redaction.js";
 import {
   validatePrpEvent,
   type PrpEvent,
@@ -33,6 +37,113 @@ describe("run-scoped semantic tool authority", () => {
     expect(redactPaperclipSemanticValue({ authorizationHeader: "abcdefghijkl", apiKeyProduction: "sensitivevalue", body: "Bearer abcdefghijkl" }))
       .toEqual({ authorizationHeader: PAPERCLIP_SEMANTIC_REDACTED, apiKeyProduction: PAPERCLIP_SEMANTIC_REDACTED, body: PAPERCLIP_SEMANTIC_REDACTED });
   });
+  it("redacts and detects JSON-escaped query secret values without corrupting surrounding JSON", () => {
+    const escapedStart = '{"url":"https://example.com/files?token=\\/opaque-secret-0123456789"}';
+    const escapedMid = '{"url":"https://example.com/files?token=opaque\\/secret-0123456789"}';
+    const escapedQuoteMid = '{"url":"https://example.com/files?token=opaque\\"secret-0123456789"}';
+    const escapedQuoteStart = '{"url":"https://example.com/files?token=\\"opaque-secret-0123456789"}';
+    const escapedQuotePunct = JSON.stringify({
+      url: 'https://example.com/files?token=prefix",suffixsecretvalue',
+      note: 'see https://example.com/files?token=prefix",suffixsecretvalue now',
+      keep: "visible",
+    });
+    const escapedAmp = '{"url":"https://example.com/files?token=opaque-secret-0123456789\\u0026keep=1"}';
+    for (const sample of [escapedStart, escapedMid, escapedQuoteMid, escapedQuoteStart, escapedAmp]) {
+      expect(inspectPaperclipSemanticValue({ body: sample }).containsProtectedData).toBe(true);
+      for (const preserveTransferCapabilities of [false, true]) {
+        const redacted = redactPaperclipSemanticValue(
+          { body: sample },
+          { preserveTransferCapabilities },
+        ) as { body: string };
+        expect(redacted.body).not.toContain("opaque");
+        expect(redacted.body).not.toContain("secret-0123456789");
+        expect(() => JSON.parse(redacted.body)).not.toThrow();
+      }
+    }
+    expect(inspectPaperclipSemanticValue({ body: escapedQuotePunct }).containsProtectedData).toBe(true);
+    for (const preserveTransferCapabilities of [false, true]) {
+      const redactedPunct = redactPaperclipSemanticValue(
+        { body: escapedQuotePunct },
+        { preserveTransferCapabilities },
+      ) as { body: string };
+      expect(redactedPunct.body).not.toContain("prefix");
+      expect(redactedPunct.body).not.toContain("suffixsecretvalue");
+      const parsedPunct = JSON.parse(redactedPunct.body) as { url: string; note: string; keep: string };
+      expect(parsedPunct.url).toBe("https://example.com/files?token=[REDACTED]");
+      expect(parsedPunct.note).toBe("see https://example.com/files?token=[REDACTED] now");
+      expect(parsedPunct.keep).toBe("visible");
+    }
+    const ampParsed = JSON.parse((redactPaperclipSemanticValue({ body: escapedAmp }) as { body: string }).body) as { url: string };
+    expect(ampParsed.url).toBe("https://example.com/files?token=[REDACTED]&keep=1");
+
+    const nestedJson = JSON.stringify({
+      payload: JSON.stringify({
+        url: "https://example.com/files?token=opaque-secret-0123456789",
+        punctUrl: 'https://example.com/files?token=prefix",suffixsecretvalue',
+        keep: "visible",
+      }),
+      rawUrl: JSON.stringify("https://example.com/files?token=opaque-secret-0123456789"),
+      deep: JSON.stringify({
+        nested: JSON.stringify({
+          url: "https://example.com/files?token=opaque-secret-0123456789",
+          keep: "deep-visible",
+        }),
+      }),
+    });
+    for (const preserveTransferCapabilities of [false, true]) {
+      const redactedNested = redactPaperclipSemanticValue(
+        { body: nestedJson },
+        { preserveTransferCapabilities },
+      ) as { body: string };
+      expect(redactedNested.body).not.toContain("opaque-secret-0123456789");
+      expect(redactedNested.body).not.toContain("suffixsecretvalue");
+      const outer = JSON.parse(redactedNested.body) as { payload: string; rawUrl: string; deep: string };
+      const inner = JSON.parse(outer.payload) as { url: string; punctUrl: string; keep: string };
+      expect(inner.url).toBe("https://example.com/files?token=[REDACTED]");
+      expect(inner.punctUrl).toBe("https://example.com/files?token=[REDACTED]");
+      expect(inner.keep).toBe("visible");
+      expect(JSON.parse(outer.rawUrl)).toBe("https://example.com/files?token=[REDACTED]");
+      const deepOuter = JSON.parse(outer.deep) as { nested: string };
+      const deepInner = JSON.parse(deepOuter.nested) as { url: string; keep: string };
+      expect(deepInner.url).toBe("https://example.com/files?token=[REDACTED]");
+      expect(deepInner.keep).toBe("deep-visible");
+    }
+
+    // JSON property names carrying credentials are still redacted, large 64-bit
+    // integers preserve exact precision, and deeply nested JSON arrays never overflow.
+    const credentialInKey = JSON.stringify({ "Bearer abcdefghijklmnop": "visible" });
+    const spoofedMarkerBody = `{"x":${String.fromCharCode(0xe002)}Bearer abcdefghijklmnop${String.fromCharCode(0xe003)}}`;
+    const bigIntJson = '{"id":9007199254740993,"url":"https://example.com/files?token=opaque-secret-0123456789"}';
+    const deeplyNestedArrays = `${"[".repeat(5000)}"https://example.com/files?token=opaque-secret-0123456789"${"]".repeat(5000)}`;
+    for (const preserveTransferCapabilities of [false, true]) {
+      const redactedKey = redactPaperclipSemanticValue(
+        { body: credentialInKey },
+        { preserveTransferCapabilities },
+      ) as { body: string };
+      expect(redactedKey.body).not.toContain("abcdefghijklmnop");
+      expect(JSON.parse(redactedKey.body)).toEqual({ "[REDACTED]": "visible" });
+
+      const redactedSpoofedMarker = redactPaperclipSemanticValue(
+        { body: spoofedMarkerBody },
+        { preserveTransferCapabilities },
+      ) as { body: string };
+      expect(redactedSpoofedMarker.body).not.toContain("abcdefghijklmnop");
+      expect(redactedSpoofedMarker.body).toContain("[REDACTED]");
+
+      const redactedBigInt = redactPaperclipSemanticValue(
+        { body: bigIntJson },
+        { preserveTransferCapabilities },
+      ) as { body: string };
+      expect(redactedBigInt.body).toBe('{"id":9007199254740993,"url":"https://example.com/files?token=[REDACTED]"}');
+
+      const redactedDeep = redactPaperclipSemanticValue(
+        { body: deeplyNestedArrays },
+        { preserveTransferCapabilities },
+      ) as { body: string };
+      expect(redactedDeep.body).not.toContain("opaque-secret-0123456789");
+      expect(redactedDeep.body).toContain("token=[REDACTED]");
+    }
+  });
   it("preserves credential-related prose and metadata in diagnostic copies", () => {
     const value = {
       body: "Use a secret manager for credential handling and bearer authentication with bearer tokens.",
@@ -42,6 +153,95 @@ describe("run-scoped semantic tool authority", () => {
     expect(redactPaperclipSemanticValue({ credentials: { provider: "opaque-value" }, passwordValue: "opaque-value" }))
       .toEqual({ credentials: PAPERCLIP_SEMANTIC_REDACTED, passwordValue: PAPERCLIP_SEMANTIC_REDACTED });
     expect(redactPaperclipSemanticValue({ body: "Bearer opaque-credential-value" })).toEqual({ body: PAPERCLIP_SEMANTIC_REDACTED });
+  });
+
+  it("keeps durable receipts fail-closed while preserving validated short-lived transfer capabilities on live semantic returns", async () => {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const spoofedBearer = "notion_file_upload_grant_0123456789abcdef";
+    const expiringJwt = [
+      Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+      Buffer.from(JSON.stringify({ url: "receipts/r-1.pdf", iat: nowSeconds, exp: nowSeconds + 900 })).toString("base64url"),
+      "signed_payload_signature_value_012345",
+    ].join(".");
+    const longLivedLoginJwt = [
+      Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+      Buffer.from(JSON.stringify({ sub: "user-1", iat: nowSeconds, exp: nowSeconds + 365 * 86400 })).toString("base64url"),
+      "login_payload_signature_value_012345",
+    ].join(".");
+    const supabaseUrl = `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${expiringJwt}&download=r-1.pdf`;
+    const genericLoginFileUrl = `https://example.com/files?token=${longLivedLoginJwt}`;
+    const gcsUrl =
+      "https://storage.googleapis.com/uploads-bucket/r-1.pdf?" +
+      [
+        "X-Goog-Algorithm=GOOG4-RSA-SHA256",
+        "X-Goog-Credential=uploader%40paperclip-proj.iam.gserviceaccount.com%2F20261204%2Fauto%2Fstorage%2Fgoog4_request",
+        "X-Goog-Date=20261204T220000Z",
+        "X-Goog-Expires=900",
+        "X-Goog-SignedHeaders=host",
+        `X-Goog-Signature=${"abcdef0123456789".repeat(8)}`,
+      ].join("&");
+    const presignedPost = {
+      url: "https://uploads-example.s3.us-east-1.amazonaws.com/",
+      fields: {
+        "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
+        "X-Amz-Credential": "ASIAEXAMPLEKEYID0001/20261204/us-east-1/s3/aws4_request",
+        "X-Amz-Date": "20261204T220000Z",
+        "X-Amz-Security-Token": "IQoJb3JpZ2luEXAMPLESESSION/token+value=",
+        Policy: Buffer.from(JSON.stringify({ expiration: "2026-12-05T00:00:00Z", conditions: [] })).toString("base64"),
+        "X-Amz-Signature": "0123456789abcdef".repeat(4),
+      },
+    };
+    const payload = {
+      document: {
+        id: "doc-1",
+        key: "upload-grant",
+        title: "Upload Grant",
+        body: JSON.stringify({
+          upload_url: "https://api.notion.com/v1/mcp/file_uploads/12345678-1234-4123-8123-123456789abc/send",
+          upload_headers: { authorization: `Bearer ${spoofedBearer}` },
+          presignedPost,
+          supabaseUrl,
+          gcsUrl,
+          genericLoginFileUrl,
+          apiKey: "sk_live_sibling_secret_0123456789",
+        }),
+      },
+    };
+    // Default redaction stays fail-closed for durable receipts/logs.
+    const durableRedacted = JSON.stringify(redactPaperclipSemanticValue(payload));
+    expect(durableRedacted).not.toContain(spoofedBearer);
+    expect(durableRedacted).not.toContain("IQoJb3JpZ2luEXAMPLESESSION");
+    expect(durableRedacted).not.toContain(expiringJwt);
+    expect(durableRedacted).not.toContain(longLivedLoginJwt);
+    expect(durableRedacted).not.toContain("sk_live_sibling_secret_0123456789");
+
+    const dispatcher = new PaperclipSemanticDispatcher({
+      contextProvider: () => runContext(),
+      bindings: [binding("read_document", payload)],
+    });
+    const dispatched = await dispatcher.dispatch({
+      operationId: "read_document",
+      callId: "call-transfer-live",
+      runId: correlation.runId,
+      correlation,
+      input: { key: "upload-grant" },
+    });
+    expect(dispatched.ok).toBe(true);
+    if (!dispatched.ok) throw new Error("expected success");
+    const liveBody = JSON.parse((dispatched.value as { document: { body: string } }).document.body);
+    // Document text is not a trusted Notion MCP upload response, so spoofed
+    // upload_headers.authorization and generic login JWT URLs must fail closed.
+    expect(liveBody.upload_headers.authorization).toBe(PAPERCLIP_SEMANTIC_REDACTED);
+    expect(liveBody.presignedPost).toEqual(presignedPost);
+    expect(liveBody.supabaseUrl).toBe(supabaseUrl);
+    expect(liveBody.gcsUrl).toBe(gcsUrl);
+    expect(liveBody.genericLoginFileUrl).not.toContain(longLivedLoginJwt);
+    expect(liveBody.apiKey).toBe(PAPERCLIP_SEMANTIC_REDACTED);
+    // Durable receipt must stay fail-closed redacted.
+    expect(dispatched.resultReceipt.content.redactionDisposition).toBe("redacted");
+    expect(JSON.stringify(dispatched.resultReceipt)).not.toContain(spoofedBearer);
+    expect(JSON.stringify(dispatched.resultReceipt)).not.toContain("IQoJb3JpZ2luEXAMPLESESSION");
+    expect(JSON.stringify(dispatched.resultReceipt)).not.toContain(expiringJwt);
   });
 
   it("projects only bound and currently authorized actions", async () => {

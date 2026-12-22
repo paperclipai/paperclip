@@ -36,18 +36,25 @@ function event(sourceSeq: number): State["committedEvents"][number] {
 }
 
 it.skipIf(!enabled).each([
-  { name: "10 commands", commands: 10, events: 10 },
-  { name: "500 commands", commands: 500, events: 10 },
-  { name: "4,096 events", commands: 10, events: 4_096 },
-])("measures one checkpoint flush with $name", async ({ name, commands, events }) => {
+  { name: "10 commands", commands: 10, events: 10, templateBytes: 0, mixedStreaming: false },
+  { name: "500 commands", commands: 500, events: 10, templateBytes: 0, mixedStreaming: false },
+  { name: "4,096 events", commands: 10, events: 4_096, templateBytes: 0, mixedStreaming: false },
+  { name: "50 commands + 2,000 mixed events + 32KB header", commands: 50, events: 2_000, templateBytes: 32_768, mixedStreaming: true },
+])("measures one checkpoint flush with $name", async ({ name, commands, events, templateBytes, mixedStreaming }) => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-checkpoint-flush-benchmark-"));
   const core = new DurablePrpControlPlane({ stateDirectory: root, identity,
     expectedRunnerVersion: "0.3.0", expectedRunnerDigest: `sha256:${"a".repeat(64)}` });
   try {
     const working = core.store as WorkingStore;
     working.commit({ ...working.state, ackedSourceSeq: events,
+      ...(templateBytes > 0 ? { runAttachTemplate: { instructions: "r".repeat(templateBytes) } } : {}),
       commands: Array.from({ length: commands }, (_, index) => command(index + 1)),
-      committedEvents: Array.from({ length: events }, (_, index) => event(index + 1)) });
+      committedEvents: Array.from({ length: events }, (_, index) => {
+        const base = event(index + 1);
+        if (!mixedStreaming || index % 4 === 0) return base;
+        const eventType = index % 20 === 1 ? "usage.reported" : "item.delta";
+        return { ...base, eventType, priority: 2 };
+      }) });
     let persisted = 0;
     core.setCheckpointPersistence(async () => { persisted += 1; });
     await core.flushCheckpoint();

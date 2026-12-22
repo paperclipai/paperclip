@@ -159,6 +159,7 @@ export function GitHubRepositoryAccess({
                   companyId={companyId}
                   value={resource.executionDefaults}
                   resource
+                  allowWorkspace={false}
                   onSave={async (executionDefaults) => {
                     await chatEndpointsApi.updateResources(endpointId, [{ id: resource.id, executionDefaults }]);
                     await client.invalidateQueries({ queryKey: ["github-bot-repositories", endpointId] });

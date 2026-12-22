@@ -42,7 +42,7 @@ describe("execution truth projection", () => {
   it.each(["requested", "acknowledged"])("shows a %s operator Stop without calling it a failed attempt", state => {
     const stopped = run({ status: "cancelled", runtimeMode: "legacy", finishedAt: now, errorCode: "cancelled",
       resultJson: { cancellation: { source: "operator", expected: true, initiator: { type: "user", id: "board" },
-        reason: "Cancelled by a board operator", recordedAt: now.toISOString() }, executionCancellation: { state, proof: "preparation_settled" } } });
+        reason: "Cancelled by a user", recordedAt: now.toISOString() }, executionCancellation: { state, proof: "preparation_settled" } } });
     if (state === "acknowledged") {
       expect(project(stopped, undefined)).toMatchObject({ phase: "completed", label: "Stopped", cause: null,
         nextAction: "Send a new message to continue from saved work." });

@@ -5,14 +5,12 @@ type ProjectWorkspaceDefaultSource = {
   executionWorkspacePolicy?: {
     enabled?: boolean;
     defaultMode?: ProjectExecutionWorkspaceDefaultMode | string | null;
-    defaultProjectWorkspaceId?: string | null;
   } | null;
 } | null | undefined;
 
 export function defaultProjectWorkspaceIdForProject(project: ProjectWorkspaceDefaultSource) {
   if (!project) return "";
-  return project.executionWorkspacePolicy?.defaultProjectWorkspaceId
-    ?? project.workspaces?.find((workspace) => workspace.isPrimary)?.id
+  return project.workspaces?.find((workspace) => workspace.isPrimary)?.id
     ?? project.workspaces?.[0]?.id
     ?? "";
 }

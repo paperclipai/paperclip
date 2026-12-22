@@ -11,24 +11,43 @@ export function whenPageSettles(queryClient: QueryClient, start: () => void) {
   const cleanups = new Set<() => void>();
   const add = (cleanup: () => void) => cleanups.add(cleanup);
   let done = false;
-  const cancel = () => {
-    done = true;
+  const clearCleanups = () => {
     for (const cleanup of cleanups) cleanup();
     cleanups.clear();
   };
+  const cancel = () => {
+    done = true;
+    clearCleanups();
+  };
+  const afterTwoFrames = (next: () => void) => {
+    if (done) return;
+    clearCleanups();
+    let second: number | undefined;
+    const first = window.requestAnimationFrame(() => {
+      second = window.requestAnimationFrame(next);
+    });
+    add(() => {
+      window.cancelAnimationFrame(first);
+      if (second !== undefined) window.cancelAnimationFrame(second);
+    });
+  };
   const step = () => {
     if (done) return;
-    for (const cleanup of cleanups) cleanup();
-    cleanups.clear();
+    clearCleanups();
     if (document.visibilityState !== "visible") {
-      const onVisible = () => { if (document.visibilityState === "visible") step(); };
+      const onVisible = () => {
+        if (document.visibilityState === "visible") afterTwoFrames(step);
+      };
       document.addEventListener("visibilitychange", onVisible);
       add(() => document.removeEventListener("visibilitychange", onVisible));
       return;
     }
     if (queryClient.isFetching() > 0) {
       add(queryClient.getQueryCache().subscribe(() => {
-        if (queryClient.isFetching() === 0) step();
+        // Wait two frames after queries drain so React can commit and paint
+        // newly loaded page sections (and register their warmup sources) before
+        // idle work fires.
+        if (queryClient.isFetching() === 0) afterTwoFrames(step);
       }));
       return;
     }
@@ -52,12 +71,7 @@ export function whenPageSettles(queryClient: QueryClient, start: () => void) {
     }
   };
   // Two frames: the page's primary content has painted.
-  let second: number | undefined;
-  const first = window.requestAnimationFrame(() => { second = window.requestAnimationFrame(step); });
-  add(() => {
-    window.cancelAnimationFrame(first);
-    if (second !== undefined) window.cancelAnimationFrame(second);
-  });
+  afterTwoFrames(step);
   return cancel;
 }
 

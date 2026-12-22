@@ -461,6 +461,29 @@ it.each(["absent", "unsupported"])("verifies directory bytes before fallback whe
   expect(verifyUploaded).not.toHaveBeenCalled();
 });
 
+it("falls back to verified directory staging when the runner has no syncIn", async () => {
+  const { root, pack } = await fixture();
+  const remote = { execute: vi.fn().mockResolvedValue({ exitCode: 0, timedOut: false, stdout: "", stderr: "" }) };
+  const verifyDirectory = vi.fn();
+  const stageDirectory = vi.fn().mockResolvedValue(undefined);
+  const verifyUploaded = vi.fn().mockResolvedValue(undefined);
+  await uploadVerifiedProviderPack({
+    root: pack,
+    sourceDigest: digest,
+    expectedDigest: digest,
+    runner: remote,
+    cwd: root,
+    targetPath: path.join(root, "uploaded"),
+    reuseRoots: [],
+    verifyDirectory,
+    stageDirectory,
+    verifyUploaded,
+  });
+  expect(verifyDirectory).toHaveBeenCalledWith(pack);
+  expect(stageDirectory).toHaveBeenCalledWith(pack);
+  expect(verifyUploaded).toHaveBeenCalledOnce();
+});
+
 // A retained continuation can select a pack from an earlier release. The
 // controller's build-time archives then carry a different identity. That is an
 // artifact incompatibility, not archive corruption, and it must not clear the

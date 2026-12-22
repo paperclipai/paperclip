@@ -181,6 +181,10 @@ async function resolveInteractionOnce(
   }
 }
 
+export type IssueCreateResponse = Issue & {
+  pluginAvailabilitySubscription?: "subscribed" | "unavailable";
+};
+
 export type IssueUpdateResponse = Issue & {
   comment?: IssueComment | null;
   changes: IssueChanges;
@@ -238,6 +242,7 @@ export type IssueListFilters = {
 
 function issueListSearchParams(filters?: IssueListFilters) {
   const params = new URLSearchParams();
+  if (filters?.projection) params.set("view", filters.projection);
   if (filters?.attention) params.set("attention", filters.attention);
   if (filters?.status) params.set("status", filters.status);
   if (filters?.displayStatus) params.set("displayStatus", filters.displayStatus);
@@ -325,16 +330,23 @@ export const issuesApi = {
     return api.get<IssueChatBootstrap<RunForIssue, LiveRunForIssue, ActiveRunForIssue>>(path, { ...options, cache: "no-store" });
   },
   /** Fetch every page for bounded task-detail relations, not just the default first page. */
-  listAll: async (companyId: string, filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention">, options?: RequestOptions): Promise<Issue[]> => {
+  listAll: (async (
+    companyId: string,
+    filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention">,
+    options?: RequestOptions,
+  ): Promise<Issue[] | CompactIssue[]> => {
     const pageSize = 500;
-    const tasks = new Map<string, Issue>();
+    const tasks = new Map<string, Issue | CompactIssue>();
     let afterId: string | undefined;
     for (;;) {
       const page = await issuesApi.list(companyId, { ...filters, limit: pageSize, sortField: "id", sortDir: "asc", afterId }, options);
       for (const task of page) tasks.set(task.id, task);
-      if (page.length < pageSize) return [...tasks.values()];
+      if (page.length < pageSize) return [...tasks.values()] as Issue[] | CompactIssue[];
       afterId = page[page.length - 1]!.id;
     }
+  }) as {
+    (companyId: string, filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention"> & { projection: "index" | "rows" }, options?: RequestOptions): Promise<CompactIssue[]>;
+    (companyId: string, filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention"> & { projection?: undefined }, options?: RequestOptions): Promise<Issue[]>;
   },
   list: (
     companyId: string,
@@ -387,8 +399,17 @@ export const issuesApi = {
   },
   listLabels: (companyId: string) =>
     api.get<IssueLabel[]>(`/companies/${companyId}/labels`),
-  createLabel: (companyId: string, data: { name: string; color: string }) =>
-    api.post<IssueLabel>(`/companies/${companyId}/labels`, data),
+  createLabel: (
+    companyId: string,
+    data: {
+      name?: string;
+      labelKey?: string;
+      labelValue?: string | null;
+      color: string;
+    },
+  ) => api.post<IssueLabel>(`/companies/${companyId}/labels`, data),
+  updateLabel: (id: string, data: { name?: string; color?: string }) =>
+    api.patch<IssueLabel>(`/labels/${encodeURIComponent(id)}`, data),
   deleteLabel: (id: string) => api.delete<IssueLabel>(`/labels/${id}`),
   getCore: (id: string, options?: RequestOptions) => api.get<Issue>(`/issues/${id}?view=core`, options),
   recentComments: (id: string, options?: RequestOptions) => api.get<IssueRecentComments>(`/issues/${id}/recent-comments`, options),
@@ -430,7 +451,7 @@ export const issuesApi = {
   setTitle: (id: string, data: SetIssueTitle) =>
     api.put<{ id: string; title: string; titleNeedsGeneration: boolean; changed: boolean }>(`/issues/${id}/title`, data),
   create: (companyId: string, data: Record<string, unknown>) =>
-    api.post<Issue>(`/companies/${companyId}/issues`, data),
+    api.post<IssueCreateResponse>(`/companies/${companyId}/issues`, data),
   update: (id: string, data: Record<string, unknown>) => {
     const response = api.patch<IssueUpdateResponse>(`/issues/${id}`, data);
     return typeof data.comment === "string"
@@ -698,6 +719,15 @@ export const issuesApi = {
       `/issues/${id}/interactions/${interactionId}/verdicts`,
       { verdicts },
     ),
+  submitInteractionDecision: (
+    id: string,
+    interactionId: string,
+    decision: { value: unknown; summary: string },
+  ) =>
+    api.post<IssueThreadInteraction>(
+      `/issues/${id}/interactions/${interactionId}/decision`,
+      decision,
+    ),
   getComment: (id: string, commentId: string, options?: RequestOptions) =>
     api.get<IssueComment>(`/issues/${id}/comments/${encodeURIComponent(commentId)}`, options),
   listFeedbackVotes: (id: string) =>
@@ -799,11 +829,15 @@ export const issuesApi = {
     issueId: string,
     file: File,
     issueCommentId?: string | null,
+    // Marks a file attached to the task itself, not a comment-composer upload.
+    options?: { issueLevel?: boolean },
   ) => {
     const form = new FormData();
     form.append("file", file);
     if (issueCommentId) {
       form.append("issueCommentId", issueCommentId);
+    } else if (options?.issueLevel) {
+      form.append("issueLevel", "true");
     }
     return api.postForm<IssueAttachment>(
       `/companies/${companyId}/issues/${issueId}/attachments`,

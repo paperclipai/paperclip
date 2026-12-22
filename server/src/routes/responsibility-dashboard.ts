@@ -73,7 +73,7 @@ export function responsibilityDashboardRoutes(db: Db, opts: { heartbeat?: IssueA
   /** The overview route's read rule: company access, and agents inside the company-scope boundary. */
   async function assertCompanyRead(req: Request, companyId: string) {
     assertCompanyAccess(req, companyId);
-    if (req.actor.type !== "board" && req.actor.type !== "agent") throw forbidden("Board or agent access required");
+    if (req.actor.type !== "board" && req.actor.type !== "agent") throw forbidden("User or agent access required");
     if (req.actor.type === "agent") {
       const decision = await access.decide({ actor: req.actor, action: "company_scope:read", resource: { type: "company", companyId } });
       if (!decision.allowed) {

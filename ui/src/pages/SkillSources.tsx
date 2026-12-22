@@ -10,15 +10,19 @@ import { RefreshCw, Plus, ExternalLink, Check, Lock, GitBranch, FileText, MoreVe
 import { parseGitHubSkillRepositoryUrl, type SkillSourceDisconnectRequest, type SkillSource, type SkillSourceDiscovery, type SkillSourceRefreshResult, type SkillSourceScanProgress } from '@paperclipai/shared';
 import { Link, useNavigate, useParams } from '@/lib/router';
 import { useCompany } from '@/context/CompanyContext';
+import { trackSkillsSurfaceViewed } from '@/lib/analytics/skills-analytics';
 import { useBreadcrumbs } from '@/context/BreadcrumbContext';
 import { queryKeys } from '@/lib/queryKeys';
 import { skillSourcesApi } from '@/api/skillSources';
 import { ApiError } from '@/api/client';
 import { describeError } from '@/api/errors';
-import { QueryErrorState, useQueryView } from '@/components/QueryView';
+import { isQueryViewSettled, QueryErrorState, useQueryView } from '@/components/QueryView';
+import { usePageContentReady } from '@/hooks/usePageContentReady';
 import { Command, CommandInput, CommandList, CommandEmpty, CommandGroup, CommandItem } from '@/components/ui/command';
 import { appSourceConnectHref } from './apps/app-connect-policy';
 import { Button } from '@/components/ui/button';
+import { InlineBanner } from '@/components/InlineBanner';
+import { RECOMMENDED_MAX_PINNED_SKILLS } from './agent-skills/AgentSkillsTab';
 import { Input } from '@/components/ui/input';
 import { RadioCardGroup } from '@/components/ui/radio-card';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -35,7 +39,7 @@ import { groupProjectSkillRepositories } from '@/lib/project-skill-repositories'
 const sourceKey = (companyId: string) => queryKeys.skillSources.all(companyId);
 export function SkillSources() {
   const sourceActionButtons = useRef<Record<string, HTMLButtonElement | null>>({});
-  const { selectedCompanyId, selectedCompany } = useCompany();
+  const { selectedCompanyId, selectedCompany, loading: companiesLoading } = useCompany();
   const { sourceId } = useParams<{ sourceId: string }>();
   const navigate = useNavigate();
   const client = useQueryClient();
@@ -46,12 +50,16 @@ export function SkillSources() {
   const [disconnectSource, setDisconnectSource] = useState<SkillSource | null>(null);
   const companyId = selectedCompanyId ?? '';
   useEffect(() => { setBreadcrumbs([{ label: 'Skills', href: '/skills' }, { label: 'Sources' }]); }, [setBreadcrumbs]);
+  useEffect(() => { trackSkillsSurfaceViewed({ surface: 'sources' }); }, []);
   const query = useQuery({ queryKey: sourceKey(companyId), queryFn: () => skillSourcesApi.list(companyId), enabled: Boolean(companyId), refetchInterval: 5000 });
   const repairSource = query.data?.find(source => source.id === repairSourceId);
   const branchSource = query.data?.find(source => source.id === branchSourceId);
   const projectRepositories = useQuery({ queryKey: queryKeys.skillSources.projects(companyId), queryFn: () => skillSourcesApi.projectRepositories(companyId), enabled: Boolean(companyId), refetchInterval: 5000 });
   const view = useQueryView(query);
   const projectsView = useQueryView(projectRepositories);
+  usePageContentReady(
+    companyId ? isQueryViewSettled(view.kind) : !companiesLoading,
+  );
   async function invalidate() {
     await Promise.all([client.invalidateQueries({ queryKey: queryKeys.skillSources.projects(companyId) }), client.invalidateQueries({ queryKey: sourceKey(companyId) }), client.invalidateQueries({ queryKey: queryKeys.companySkills.list(companyId) })]);
   }
@@ -104,7 +112,7 @@ export function SkillSources() {
     </header>
     <SkillsPageNavigation activeView="sources" />
     {(view.kind === 'loading' || view.kind === 'reconnecting') && <p role="status" className="text-sm text-muted-foreground">Loading sources…</p>}
-    {view.kind === 'error' && <QueryErrorState error={query.error} action="load skill sources" onRetry={view.retry} retrying={view.isFetching} />}
+    {view.kind === 'error' && <QueryErrorState error={view.error} action="load skill sources" onRetry={view.retry} retrying={view.isFetching} />}
     {query.data?.length === 0 && availableProjects.length === 0 && <div className="flex flex-col items-start gap-3 py-8"><p className="text-sm text-muted-foreground">No repositories added yet. Import your skills to make them available in {selectedCompany?.name ?? 'this company'}.</p><Button variant="outline" onClick={() => navigate('/skills/sources/new')}>Import from GitHub</Button></div>}
     {projectsView.kind === 'error' && <p role="alert" className="text-sm text-destructive">{describeError(projectRepositories.error).body} <Button variant="ghost" size="sm" onClick={() => void projectRepositories.refetch()}>Try again</Button></p>}
     {adopt.error && <p role="alert" className="text-sm text-destructive">{describeError(adopt.error).body}</p>}
@@ -259,6 +267,7 @@ function SourceDialog({ companyId, source, onClose, onSaved }: {
   const [excludedFolders, setExcludedFolders] = useState<string[]>(draft.excludedFolders ?? source?.excludedFolders ?? []);
   const repositories = useQuery({ queryKey: queryKeys.skillSources.repositories(companyId), queryFn: () => skillSourcesApi.repositories(companyId), refetchOnMount: 'always' });
   const repositoriesView = useQueryView(repositories);
+  usePageContentReady(isQueryViewSettled(repositoriesView.kind), null, { enabled: !source });
   const repositoriesLoading = repositories.isPending || repositoriesView.kind === 'reconnecting';
   const availableRepositories = repositories.data?.repositories ?? [];
   const parsedRepository = parseGitHubSkillRepositoryUrl(repositoryUrl);
@@ -372,6 +381,11 @@ function SourceDialog({ companyId, source, onClose, onSaved }: {
           {candidates[0] && <Button variant="outline" size="sm" onClick={() => setPreview({ skill: candidates[0]!, repository: true })}><FileText className="size-4" />View {repositoryPackage?.files.length ?? 0} {repositoryPackage?.files.length === 1 ? 'file' : 'files'}</Button>}
         </> : null}
         {selectionTree}
+        {selectedCount > RECOMMENDED_MAX_PINNED_SKILLS ? (
+          <InlineBanner tone="warning" compact>
+            {selectedCount} skills selected. Imported skills stay in the company library (discoverable on demand by supported Paperclip Runner agents) — if you assign them to an agent later, keep always-on skills to ≤{RECOMMENDED_MAX_PINNED_SKILLS} for fast startup and context quality.
+          </InlineBanner>
+        ) : null}
         <SkillImportWarnings warnings={warnings} />
       </div>}
       {error && <p role="alert" className="text-sm text-destructive">{describeError(error).body}{' '}<Link onClick={rememberReturn} to={connectHref} className="underline">Connect a GitHub account</Link></p>}

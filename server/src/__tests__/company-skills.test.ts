@@ -4,7 +4,7 @@ import { promises as fs } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   discoverProjectWorkspaceSkillDirectories,
-  findMissingLocalSkillIds,
+  isLocalSkillMissing,
   normalizeGitHubSkillDirectory,
   parseSkillImportSourceInput,
   readLocalSkillImportFromDirectory,
@@ -18,7 +18,7 @@ afterEach(async () => {
 });
 
 async function makeTempDir(prefix: string) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  const dir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), prefix));
   cleanupDirs.add(dir);
   return dir;
 }
@@ -398,20 +398,7 @@ describe("missing local skill reconciliation", () => {
     await writeSkillDir(skillDir, "Ghost");
     await fs.rm(skillDir, { recursive: true, force: true });
 
-    const missingIds = await findMissingLocalSkillIds([
-      {
-        id: "skill-1",
-        sourceType: "local_path",
-        sourceLocator: skillDir,
-      },
-      {
-        id: "skill-2",
-        sourceType: "github",
-        sourceLocator: "https://github.com/vercel-labs/agent-browser",
-      },
-    ]);
-
-    expect(missingIds).toEqual(["skill-1"]);
+    expect(await isLocalSkillMissing({ directory: skillDir, project: null })).toBe(true);
   });
 
   it("flags local-path skills whose SKILL.md file was removed", async () => {
@@ -420,14 +407,23 @@ describe("missing local skill reconciliation", () => {
     await writeSkillDir(skillDir, "Ghost");
     await fs.rm(path.join(skillDir, "SKILL.md"), { force: true });
 
-    const missingIds = await findMissingLocalSkillIds([
-      {
-        id: "skill-1",
-        sourceType: "local_path",
-        sourceLocator: skillDir,
-      },
-    ]);
+    expect(await isLocalSkillMissing({ directory: skillDir, project: null })).toBe(true);
+  });
+});
 
-    expect(missingIds).toEqual(["skill-1"]);
+describe("bundled proactive automation skill package", () => {
+  it("imports paperclip-proactive-automation cleanly as a markdown-only skill", async () => {
+    const skillDir = path.resolve(import.meta.dirname, "../../../skills/paperclip-proactive-automation");
+    const imported = await readLocalSkillImportFromDirectory(
+      "11111111-1111-1111-1111-111111111111",
+      skillDir,
+      { metadata: { sourceKind: "paperclip_bundled" } },
+    );
+
+    expect(imported.slug).toBe("paperclip-proactive-automation");
+    expect(imported.key).toBe("paperclipai/paperclip/paperclip-proactive-automation");
+    expect(imported.trustLevel).toBe("markdown_only");
+    expect(imported.description).toContain("Introspect a person's Paperclip usage");
+    expect(imported.fileInventory.map((entry) => entry.path)).toEqual(["SKILL.md"]);
   });
 });

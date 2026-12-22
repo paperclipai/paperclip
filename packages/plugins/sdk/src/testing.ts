@@ -1890,6 +1890,9 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
       async requestCheckboxConfirmation(issueId, interaction, companyId, options) {
         return this.createInteraction(issueId, { ...interaction, kind: "request_checkbox_confirmation" }, companyId, options) as Promise<any>;
       },
+      async requestDecisionView(issueId, interaction, companyId, options) {
+        return this.createInteraction(issueId, { ...interaction, kind: "request_decision_view" }, companyId, options) as Promise<any>;
+      },
       async listInteractions(issueId, companyId) {
         requireCapability(manifest, capabilitySet, "issue.interactions.read");
         if (!isInCompany(issues.get(issueId), companyId)) return [];
@@ -1902,7 +1905,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
           throw new Error(`Issue not found: ${issueId}`);
         }
         if (!input.actorUserId) {
-          throw new Error("actorUserId is required to respond to an interaction on behalf of a board user");
+          throw new Error("actorUserId is required to respond to an interaction on behalf of a user");
         }
         const actorUserId = input.actorUserId;
         // Mirror the host's active-human-member write re-verification.
@@ -2123,7 +2126,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
           throw new Error(`Approval not found: ${approvalId}`);
         }
         if (!input.actorUserId) {
-          throw new Error("actorUserId is required to decide an approval on behalf of a board user");
+          throw new Error("actorUserId is required to decide an approval on behalf of a user");
         }
         const actorUserId = input.actorUserId;
         assertActiveHumanMemberCanWrite(companyId, actorUserId);

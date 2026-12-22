@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  cloudTenantServerCallHeaders,
   getCloudStackContext,
   isCloudManagedInstance,
   isCloudStagingInstance,
@@ -31,6 +32,27 @@ describe("isCloudManagedInstance", () => {
 
   it("does not treat a blank tenant token alone as a managed signal", () => {
     expect(isCloudManagedInstance({ PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "   " })).toBe(false);
+  });
+});
+
+describe("cloudTenantServerCallHeaders", () => {
+  it("presents the shared token and, when issued, this workspace's own credential", () => {
+    expect(cloudTenantServerCallHeaders({})).toBeNull();
+    expect(cloudTenantServerCallHeaders({ PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "shared" })).toEqual({
+      authorization: "Bearer shared",
+    });
+    expect(cloudTenantServerCallHeaders({
+      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "shared",
+      PAPERCLIP_CLOUD_TENANT_STACK_TOKEN: " own ",
+    })).toEqual({ authorization: "Bearer shared", "x-paperclip-cloud-tenant-stack-token": "own" });
+    expect(cloudTenantServerCallHeaders({ PAPERCLIP_CLOUD_TENANT_STACK_TOKEN: "own" })).toEqual({
+      authorization: "Bearer own",
+      "x-paperclip-cloud-tenant-stack-token": "own",
+    });
+  });
+
+  it("treats a per-workspace credential alone as a managed Cloud signal", () => {
+    expect(isCloudManagedInstance({ PAPERCLIP_CLOUD_TENANT_STACK_TOKEN: "own" })).toBe(true);
   });
 });
 

@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { connectionActorUserId } from "../actor.js";
-import { lockManagedAppPolicies, lockToolAssignmentAgents } from "../assignment-locks.js";
+import { lockConnectionManagedProfiles, lockManagedAppPolicies, lockToolAssignmentAgents } from "../assignment-locks.js";
+import { deleteOrphanedConnectionIntentPolicies } from "../connection-intent-policies.js";
 import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -59,6 +60,7 @@ export function createCatalogDefaultAccess(db: Db) {
     if (input.connection.status !== "active" && !input.restoreDraftDefaults)
       return;
     const profileKey = `app:${input.connection.id}`;
+    await lockConnectionManagedProfiles(dbClient, input.connection.companyId, input.connection.id);
     let [profile] = await dbClient
       .select()
       .from(toolProfiles)
@@ -68,7 +70,7 @@ export function createCatalogDefaultAccess(db: Db) {
           eq(toolProfiles.profileKey, profileKey),
         ),
       )
-      .limit(1).for("no key update");
+      .limit(1);
     await lockManagedAppPolicies(dbClient, input.connection.companyId, input.connection.id);
     const createdProfile = !profile;
     const resetToRecommendedDefaults = !profile || profile.status !== "active";
@@ -244,17 +246,23 @@ export function createCatalogDefaultAccess(db: Db) {
     },
     dbClient: ToolAccessMutationDb = db,
   ): Promise<ToolPolicy[]> {
-    const managedPolicies = await dbClient
+    const connectionPolicies = await dbClient
       .select()
       .from(toolPolicies)
       .where(
         and(
           eq(toolPolicies.companyId, input.companyId),
           eq(toolPolicies.policyType, "require_approval"),
-          sql`${toolPolicies.config}->>'source' = 'app_gallery_finish'`,
+          sql`${toolPolicies.config}->>'source' in ('app_gallery_finish', 'connection_intent')`,
           sql`${toolPolicies.config}->>'connectionId' = ${input.connection.id}`,
         ),
       );
+    const managedPolicies = connectionPolicies.filter(
+      (policy) => asRecord(policy.config).source === "app_gallery_finish",
+    );
+    const connectionIntentPolicies = connectionPolicies.filter(
+      (policy) => asRecord(policy.config).source === "connection_intent",
+    );
     const policiesByCatalogEntryId = new Map<
       string,
       typeof toolPolicies.$inferSelect
@@ -329,6 +337,14 @@ export function createCatalogDefaultAccess(db: Db) {
             eq(toolPolicies.companyId, input.companyId),
             inArray(toolPolicies.id, stalePolicies.map(policy => policy.id)),
           ));
+      }
+      if (connectionIntentPolicies.length > 0) {
+        await deleteOrphanedConnectionIntentPolicies(
+          dbClient,
+          input.companyId,
+          input.connection.id,
+          connectionIntentPolicies,
+        );
       }
     }
     return input.askFirstEntries.map(entry => toPolicy(policiesByCatalogEntryId.get(entry.id)!));

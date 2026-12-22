@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "slug": "printify",
+  "name": "Printify",
+  "description": "Inspect Printify shops, products, orders, print providers, and catalog blueprints, and create or publish print-on-demand products via the Printify REST API.",
+  "categories": [
+    "commerce"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/printify.png"
+  },
+  "urlPatterns": [
+    "https://printify.com/*",
+    "https://api.printify.com/*"
+  ],
+  "docsUrl": "https://developers.printify.com/",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Printify",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect your Printify account using a Printify Personal Access Token.",
+      "defaults": {
+        "serverUrl": "https://api.printify.com/v1"
+      },
+      "guidanceMd": "Open Printify, navigate to Account -> Connections -> Generate Personal Access Token, select the scopes your agents need, and copy the token. Paperclip stores the token in its encrypted vault and authenticates requests with `Authorization: Bearer <token>`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Printify Personal Access Token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Printify Personal Access Token",
+          "secret": true,
+          "helperMd": "Generate a Printify Personal Access Token under Account -> Connections with the scopes needed for shops, products, orders, and catalog access."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://printify.com/app/account/api",
+        "docs": "https://developers.printify.com/"
+      }
+    }
+  ],
+  "agentInstructions": {
+    "id": "printify-default-v1",
+    "version": 1,
+    "text": "When using Printify REST API tools, start with printify_list_shops to discover valid numeric shopId values before calling printify_list_products, printify_get_product, printify_list_orders, or printify_get_order. Use printify_list_print_providers and printify_get_blueprint to inspect catalog print providers and individual blueprint metadata. Keep limit small when paging through products or orders. Confirm title, pricing, variants, and sales-channel status before calling printify_create_product or printify_publish_product. If a call fails with 401/403, report that the Printify Personal Access Token is invalid or lacks scopes; if printify_create_product fails with printify_outcome_unknown or a timeout, inspect printify_list_products before retrying so you do not create duplicate products."
+  }
+}

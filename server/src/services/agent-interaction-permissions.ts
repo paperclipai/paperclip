@@ -40,7 +40,7 @@ export async function updateAgentInteractionPermissions(db: Db, actor: Authoriza
     const [agent] = await tx.select().from(agents)
       .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))).for("update");
     if (!agent) throw notFound("Agent not found");
-    if (agent.status === "pending_approval") throw conflict("Pending approval agent permissions cannot be changed before board approval");
+    if (agent.status === "pending_approval") throw conflict("Pending approval agent permissions cannot be changed before approval");
     const before = state(agent).overrides;
     const overrides = { ...before };
     for (const key of Object.keys(patch) as Array<keyof typeof patch>) {

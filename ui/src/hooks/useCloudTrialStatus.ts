@@ -1,7 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
-import { cloudInferenceApi } from "@/api/cloud-inference";
-import { instanceSettingsApi } from "@/api/instanceSettings";
+import { experimentalSettingsQueryOptions } from "@/api/companies-query";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { cloudInferenceStatusQueryOptions } from "@/lib/cloud-inference-status-query";
 import {
   getCloudTrialGateReason,
   getCloudTrialHeldIssueIds,
@@ -11,7 +12,8 @@ import {
   isCloudTrialLlmBlocked,
   type CloudTrialInferenceStatusCompat,
 } from "@/lib/cloud-trial-gate";
-import { queryKeys } from "@/lib/queryKeys";
+
+const CLOUD_TRIAL_STATUS_STALE_TIME_MS = 2 * 60_000;
 
 /**
  * Reads the company's Cloud starter-inference status when running on Paperclip
@@ -19,21 +21,22 @@ import { queryKeys } from "@/lib/queryKeys";
  */
 export function useCloudTrialStatus(companyId: string | null | undefined) {
   const cloudInstance = useCloudInstance();
+  const chatChromeReady = useChatInitialLoadSettled();
   const experimental = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: instanceSettingsApi.getExperimental,
-    enabled: Boolean(companyId),
+    ...experimentalSettingsQueryOptions,
+    enabled: Boolean(companyId) && chatChromeReady,
   });
 
   const shouldQuery =
     Boolean(companyId) &&
+    chatChromeReady &&
     (experimental.data?.enableCloudTrialInference === true || Boolean(cloudInstance));
 
   const statusQuery = useQuery({
-    queryKey: queryKeys.cloudInference.status(companyId ?? "__none__"),
-    queryFn: () => cloudInferenceApi.getStatus(companyId!),
+    ...cloudInferenceStatusQueryOptions(companyId ?? "__none__", {
+      staleTime: CLOUD_TRIAL_STATUS_STALE_TIME_MS,
+    }),
     enabled: shouldQuery,
-    staleTime: 15_000,
   });
 
   const status = statusQuery.data as CloudTrialInferenceStatusCompat | undefined;

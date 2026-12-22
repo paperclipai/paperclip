@@ -53,6 +53,19 @@ publication receipts, binding checks, and lifecycle locks remain authoritative.
 
 ## Project Repository Checkouts
 
+Plugin-managed Git workspaces keep a unique branch for each new reservation.
+An older unfinished reservation can still have the same branch name as an
+earlier workspace. At preparation, Core replaces that task-owned reservation
+with a new workspace and a unique branch. It changes the task binding and records
+the old reservation's removal in one transaction. The provider settles any
+unfinished preparation before cleanup removes that reservation. The worker
+replays the committed removal while the task continues in its replacement
+workspace, after rechecking that no task, lease, or running operation uses the
+old reservation. Failed removals keep their existing identity and backoff. The earlier
+checkout stays intact. Prepared workspaces, explicit existing branches, borrowed
+workspaces, and reservations with live leases or running operations keep their
+existing recovery path.
+
 Tasks use every distinct repository attached to their project, including repository-only sources with no local folder. Paperclip creates a managed checkout when no local folder is configured. The selected repository remains at the task workspace root. Other project repositories have editable Git checkouts under `.paperclip-repositories/<name>-<key>`. Workspace hints expose each checkout path to the agent. A repository without a configured local folder is checked out as a Git worktree of one shared managed clone per project and repository URL, on its own `paperclip/<id>/<branch>` branch tracking `origin/<branch>`, so its objects are stored once; see [Recoverable disk cleanup](recoverable-disk-cleanup.md#nested-project-repository-worktrees). Existing standalone checkouts keep working.
 
 When an additional repository has a configured local checkout, Paperclip seeds the task copy from its current commit and uncommitted files. Git-ignored files stay out of that copy. Subsequent task edits stay in the task copy. They do not overwrite the configured source folder. Existing task copies retain their work across runs.

@@ -51,7 +51,7 @@ export async function findMacRuntimeArtifact({ digest, repository, token, fetchI
     const run = await get(`actions/runs/${artifact.workflow_run.id}`);
     if (!isTrustedMacRuntimeWorkflowRun(run, repository)) continue;
     if (run.conclusion === "success") return { runId: run.id, name };
-    const jobsResult = await get(`actions/runs/${artifact.workflow_run.id}/jobs?per_page=100`);
+    const jobsResult = await get(`actions/runs/${artifact.workflow_run.id}/jobs?per_page=30`);
     if (hasVerifiedMacRuntimeJobs(jobsResult?.jobs)) return { runId: run.id, name };
   }
   return null;

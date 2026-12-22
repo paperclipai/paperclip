@@ -50,10 +50,20 @@ export interface FileDecryptRequest {
   iv: Uint8Array;
   aad: Uint8Array;
   authTag: Uint8Array;
+  /** Also compute the SHA-256 hex digest of the entire `source` file `[0, EOF)`. */
+  digestCiphertext?: boolean;
+  /** Also compute the SHA-256 hex digest and byte count of the decrypted plaintext written to `target`. */
+  digestPlaintext?: boolean;
 }
 export interface FileDecryption {
   /** Set when the ciphertext, key, additional data or tag did not authenticate. */
   authenticationFailure?: { message: string; code?: string };
+  /** Present when `digestCiphertext` was requested. */
+  ciphertextSha256?: string;
+  /** Present when `digestPlaintext` was requested. */
+  plaintextSha256?: string;
+  /** Present when `digestPlaintext` was requested. */
+  plaintextBytes?: number;
 }
 
 type Job = ({ kind: "digest" } & FileDigestRequest) | ({ kind: "encrypt" } & FileEncryptRequest) | ({ kind: "decrypt" } & FileDecryptRequest);
@@ -145,12 +155,39 @@ function fileCryptoWorker(require: NodeJS.Require): void {
         }
         const decipher = crypto.createDecipheriv("aes-256-gcm", key, bytes(job.iv));
         decipher.setAAD(bytes(job.aad)); decipher.setAuthTag(bytes(job.authTag));
-        await pump(input, job.start, job.end, cancel, target, part => decipher.update(part));
+        const ciphertextHash = job.digestCiphertext ? crypto.createHash("sha256") : undefined;
+        const plaintextHash = job.digestPlaintext ? crypto.createHash("sha256") : undefined;
+        let plaintextBytes = 0;
+        if (ciphertextHash && job.start > 0) {
+          await pump(input, 0, job.start, cancel, undefined, part => { ciphertextHash.update(part); return part; });
+        }
+        await pump(input, job.start, job.end, cancel, target, part => {
+          if (ciphertextHash) ciphertextHash.update(part);
+          const plain = decipher.update(part);
+          if (plaintextHash && plain.length > 0) {
+            plaintextHash.update(plain);
+            plaintextBytes += plain.length;
+          }
+          return plain;
+        });
+        if (ciphertextHash && Number.isFinite(job.end)) {
+          await pump(input, job.end, Infinity, cancel, undefined, part => { ciphertextHash.update(part); return part; });
+        }
         let last: Buffer | undefined, authenticationFailure: { message: string; code?: string } | undefined;
         try { last = decipher.final(); }
         catch (error) { authenticationFailure = { message: (error as Error).message, code: (error as NodeJS.ErrnoException).code }; }
-        if (last) await writeAll(target, last);
-        return { authenticationFailure };
+        if (last && last.length > 0) {
+          if (plaintextHash) {
+            plaintextHash.update(last);
+            plaintextBytes += last.length;
+          }
+          await writeAll(target, last);
+        }
+        return {
+          authenticationFailure,
+          ...(ciphertextHash ? { ciphertextSha256: ciphertextHash.digest("hex") } : {}),
+          ...(plaintextHash ? { plaintextSha256: plaintextHash.digest("hex"), plaintextBytes } : {}),
+        };
       } finally { key.fill(0); }
     } finally {
       // A caller's own descriptor stays open for the caller to close.

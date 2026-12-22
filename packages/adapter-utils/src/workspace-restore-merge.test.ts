@@ -125,11 +125,13 @@ describe("workspace restore merge", () => {
     );
 
     await mergeDirectoryWithBaseline({
+      checkRepositories: false,
       baseline,
       sourceDir: sourceADir,
       targetDir,
     });
     await mergeDirectoryWithBaseline({
+      checkRepositories: false,
       baseline,
       sourceDir: sourceBDir,
       targetDir,
@@ -155,7 +157,7 @@ describe("workspace restore merge", () => {
       await rm(path.join(targetDir, "replaced"), { recursive: true });
       await writeFile(path.join(targetDir, "replaced"), "host change");
       await writeFile(path.join(sourceDir, "other.txt"), "sandbox change");
-      await mergeDirectoryWithBaseline({ baseline, sourceDir, targetDir });
+      await mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir, targetDir });
       expect(await readFile(path.join(targetDir, "replaced"), "utf8")).toBe("host change");
       expect(await readFile(path.join(targetDir, "other.txt"), "utf8")).toBe("sandbox change");
     } finally { await disposeDirectorySnapshot(baseline); }
@@ -385,7 +387,7 @@ describe("workspace restore merge", () => {
 
         await chmod(readOnlyParent, 0o500);
         try {
-          await mergeDirectoryWithBaseline({ baseline, sourceDir, targetDir });
+          await mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir, targetDir });
         } finally {
           // Restore write access so the outer afterEach can remove rootDir.
           await chmod(readOnlyParent, 0o700).catch(() => undefined);
@@ -884,11 +886,11 @@ describe("conflict-preserving directory restore", () => {
       await writeFile(path.join(source, "conflict"), "incoming");
       await writeFile(path.join(source, "independent"), "also incoming");
       await writeFile(path.join(target, "conflict"), "board");
-      await expect(mergeDirectoryWithBaseline({ baseline, sourceDir: source, targetDir: target, conflictPolicy: "reject" })).rejects.toMatchObject({ code: "DIRECTORY_MERGE_CONFLICT", paths: ["conflict"] });
+      await expect(mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: source, targetDir: target, conflictPolicy: "reject" })).rejects.toMatchObject({ code: "DIRECTORY_MERGE_CONFLICT", paths: ["conflict"] });
       await expect(stat(path.join(target, "independent"))).rejects.toMatchObject({ code: "ENOENT" });
       await writeFile(path.join(target, "conflict"), "baseline");
-      await expect(mergeDirectoryWithBaseline({ baseline, sourceDir: source, targetDir: target, conflictPolicy: "reject", afterApply: async () => { throw new Error("receipt interrupted"); } })).rejects.toThrow("receipt interrupted");
-      await mergeDirectoryWithBaseline({ baseline, sourceDir: source, targetDir: target, conflictPolicy: "reject" });
+      await expect(mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: source, targetDir: target, conflictPolicy: "reject", afterApply: async () => { throw new Error("receipt interrupted"); } })).rejects.toThrow("receipt interrupted");
+      await mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: source, targetDir: target, conflictPolicy: "reject" });
       expect(await readFile(path.join(target, "independent"), "utf8")).toBe("also incoming");
     } finally { await rm(root, { recursive: true, force: true }); }
   });
@@ -901,7 +903,7 @@ describe("conflict-preserving directory restore", () => {
       const baseline = await captureDirectorySnapshot(target);
       await mkdir(source);
       await writeFile(path.join(target, "folder", "new"), "concurrent");
-      await expect(mergeDirectoryWithBaseline({ baseline, sourceDir: source, targetDir: target, conflictPolicy: "reject" })).rejects.toMatchObject({ paths: ["folder/new"] });
+      await expect(mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: source, targetDir: target, conflictPolicy: "reject" })).rejects.toMatchObject({ paths: ["folder/new"] });
       expect(await readFile(path.join(target, "folder", "new"), "utf8")).toBe("concurrent");
     } finally { await rm(root, { recursive: true, force: true }); }
   });
@@ -918,7 +920,7 @@ it("strict preflight preserves excluded descendants when a directory becomes a f
     await mkdir(source);
     await writeFile(path.join(source, "folder"), "replacement");
     await writeFile(path.join(source, "independent"), "must not partially apply");
-    await expect(mergeDirectoryWithBaseline({ baseline, sourceDir: source, targetDir: target, conflictPolicy: "reject" }))
+    await expect(mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: source, targetDir: target, conflictPolicy: "reject" }))
       .rejects.toMatchObject({ code: "DIRECTORY_MERGE_CONFLICT", paths: expect.arrayContaining(["folder/node_modules/keep"]) });
     expect(await readFile(path.join(target, "folder", "node_modules", "keep"), "utf8")).toBe("excluded contents");
     await expect(stat(path.join(target, "independent"))).rejects.toMatchObject({ code: "ENOENT" });

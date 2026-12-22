@@ -758,6 +758,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let expected_canonical_task_context_file =
         argument(&args, "--expected-canonical-task-context-file");
     let emit_tool_call = args.iter().any(|value| value == "--emit-tool-call");
+    let tool_burst_count = argument(&args, "--tool-burst-count")
+        .map(|value| value.parse::<u64>())
+        .transpose()?
+        .unwrap_or_default();
     let terminal_result = argument(&args, "--terminal-result-file")
         .map(|path| -> Result<Value, Box<dyn std::error::Error>> {
             Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
@@ -977,6 +981,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut turn_start_count = 0_u64;
     let mut interrupt_count = 0_u64;
     let mut delayed_interrupt_terminal_scheduled = false;
+    // A real Codex app-server that resumes a thread whose turn was in flight
+    // when the previous process died reports that turn active in its history,
+    // then interrupts it: no live task in this process owns the turn.
+    let interrupt_restored_turn_after_history = args
+        .iter()
+        .any(|value| value == "--interrupt-restored-turn-after-history");
+    let mut restored_turn_interrupt_pending = false;
     let mut answered_questions = 0u8;
     let mut replayed_completed_tool_calls = 0_u64;
     let mut rejected_helper_requests = 0_u8;
@@ -1172,6 +1183,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     "failed"
                 },
+            )?;
+            continue;
+        }
+        if let Some(id) = message
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| message.get("method").is_none() && id.starts_with("tool-burst-"))
+        {
+            let success = message.pointer("/result/success") == Some(&json!(true));
+            let retryable = message
+                .pointer("/result/contentItems/0/text")
+                .and_then(Value::as_str)
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .is_some_and(|body| body.pointer("/error/retryable") == Some(&json!(true)));
+            log_call(
+                call_log.as_deref(),
+                &format!("{id}:success={success}:retryable={retryable}"),
             )?;
             continue;
         }
@@ -1454,6 +1482,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     return Err("thread/resume omitted the durable completion contract".into());
                 }
+                restored_turn_interrupt_pending =
+                    interrupt_restored_turn_after_history && state.active_turn_id.is_some();
                 let unowned_turn_marker = state_path.with_file_name("resume-unowned-turn");
                 if resume_unowned_turn_when_marked && unowned_turn_marker.exists() {
                     state.active_turn_id = Some("provider-turn-unowned".to_owned());
@@ -1477,6 +1507,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if descendant_notifications {
                     // Restoration must retain lineage without a replay of thread/started.
+                    send(json!({"method": "item/completed", "params": {
+                        "threadId": "descendant-299", "turnId": "child-turn",
+                        "item": {
+                            "id": "restored-child-answer",
+                            "type": "agentMessage",
+                            "phase": "final_answer",
+                            "text": "restored descendant-299 result"
+                        }
+                    }}))?;
                     send(json!({"method": "turn/completed", "params": {
                         "threadId": "descendant-299", "turnId": "child-turn", "status": "completed"
                     }}))?;
@@ -1537,6 +1576,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     })
                     .collect::<Vec<_>>();
                 send(json!({"id": id, "result": {"data": turns, "nextCursor": null}}))?;
+                if restored_turn_interrupt_pending && state.active_turn_id.is_some() {
+                    restored_turn_interrupt_pending = false;
+                    finish_turn(&state_path, &mut state, "interrupted")?;
+                }
             }
             "thread/read" => {
                 if let Some(path) = argument(&args, "--cursor-cloud-terminal-file") {
@@ -2239,7 +2282,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 "version":1,"supersedeOnUserComment":false}
                         }}),
                     )?;
-                } else if let Some(result) = &terminal_result {
+                } else if tool_burst_count > 0 && turn_start_count == 1 {
+                    for index in 0..tool_burst_count {
+                        let id = format!("tool-burst-{index}");
+                        send(json!({
+                            "id": id,
+                            "method": "item/tool/call",
+                            "params": {
+                                "threadId": state.thread_id, "turnId": provider_turn_id,
+                                "callId": id, "tool": "get_task_context", "arguments": {}
+                            }
+                        }))?;
+                    }
+                    if let Some(result) = &terminal_result {
+                        let id = format!("tool-burst-{tool_burst_count}");
+                        send(json!({
+                            "id": id, "method": "item/tool/call",
+                            "params": { "threadId": state.thread_id, "turnId": provider_turn_id,
+                                "callId": id, "tool": "paperclip_finish", "arguments": result }
+                        }))?;
+                    }
+                } else if let Some(result) =
+                    terminal_result.as_ref().filter(|_| tool_burst_count == 0)
+                {
                     send(json!({
                         "id": "terminal-result-request", "method": "item/tool/call",
                         "params": { "threadId": state.thread_id, "turnId": provider_turn_id,

@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, is, Placeholder } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatConversations, chatEndpoints, chatMessageLinks, companies, heartbeatRuns, issueComments, issues, issueThreadInteractions, toolApplications, toolConnections, toolActionRequests, toolActionDeliveries, toolInvocations, type Db } from "@paperclipai/db";
 import { resolveChatOriginPublicationBindings } from "../../services/issues.js";
 
@@ -14,12 +14,31 @@ export function captureLineageReads(db: Db, queries: LineageQuery[]): Db {
       const builder = target.select(...fields), from = builder.from.bind(builder);
       builder.from = ((...args: Parameters<typeof from>) => {
         const query = from(...args), execute = query.execute.bind(query);
-        if (args[0] === heartbeatRuns) query.execute = async (...executeArgs: Parameters<typeof execute>) => {
-          const statement = query.toSQL();
-          const rows = await execute(...executeArgs);
-          if (fields[0] && Object.keys(fields[0]).join(",") === "agentId,responsibleUserId,contextSnapshot") queries.push({ ...statement, rows });
-          return rows;
-        };
+        if (args[0] === heartbeatRuns) {
+          const isLineageRead = Boolean(fields[0] && Object.keys(fields[0]).join(",") === "agentId,responsibleUserId,contextSnapshot");
+          query.execute = async (...executeArgs: Parameters<typeof execute>) => {
+            const statement = query.toSQL();
+            const rows = await execute(...executeArgs);
+            if (isLineageRead) queries.push({ ...statement, rows });
+            return rows;
+          };
+          const prepare = query.prepare.bind(query);
+          query.prepare = ((name: string) => {
+            const prepared = prepare(name);
+            const preparedExecute = prepared.execute.bind(prepared);
+            prepared.execute = (async (...executeArgs: Parameters<typeof preparedExecute>) => {
+              const statement = query.toSQL();
+              const placeholderValues = executeArgs[0] as Record<string, unknown> | undefined;
+              const params = statement.params.map((param) =>
+                is(param, Placeholder) && placeholderValues ? placeholderValues[param.name] : param,
+              );
+              const rows = await preparedExecute(...executeArgs);
+              if (isLineageRead) queries.push({ sql: statement.sql, params, rows });
+              return rows;
+            }) as typeof prepared.execute;
+            return prepared;
+          }) as typeof query.prepare;
+        }
         return query;
       }) as typeof builder.from;
       return builder;

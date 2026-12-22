@@ -221,7 +221,7 @@ describeEmbeddedPostgres("issue creation visibility", () => {
     const svc = issueService(ctx.db);
     await svc.markRead(companyId, issue!.id, userId, new Date("2026-01-02"));
     const interaction = await issueThreadInteractionService(ctx.db).create(issue!, {
-      kind: "ask_user_questions", addresseeUserId: userId, resolverPolicy: "human_only",
+      kind: "ask_user_questions", addresseeUserId: userId,
       payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: [{ id: "answer", prompt: "What result do you need?", answerMode: "text", required: true }] } },
     }, { agentId: agent!.id });
     const [updated] = await ctx.db.select().from(issues).where(eq(issues.id, issue!.id));

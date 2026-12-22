@@ -24,6 +24,7 @@ import {
   type CapabilityCommandResult,
   type CapabilityFixtureState,
   type CapabilityRunContext,
+  type CapabilitySchemaBlock,
   type CapabilitySemanticCommand,
   type SemanticConformanceAdapter,
   type SemanticConformanceObservation,
@@ -297,6 +298,10 @@ class PaperclipRouteSemanticPort {
         status: issue.status as CapabilityFixtureState["tasks"][number]["status"],
         priority: issue.priority as CapabilityFixtureState["tasks"][number]["priority"],
         workMode: issue.workMode as CapabilityFixtureState["tasks"][number]["workMode"],
+        ...(issue.resultSchemaRef !== null ? { resultSchemaRef: issue.resultSchemaRef } : {}),
+        ...(Array.isArray(issue.schemaBlocks) && issue.schemaBlocks.length > 0
+          ? { schemaBlocks: issue.schemaBlocks as CapabilitySchemaBlock[] }
+          : {}),
         parentId: issue.parentId,
         assigneeActorId: issue.assigneeAgentId,
         checkoutRunId: issue.checkoutRunId,
@@ -309,6 +314,9 @@ class PaperclipRouteSemanticPort {
         taskId: comment.issueId,
         authorActorId: comment.authorAgentId,
         body: comment.body,
+        ...(Array.isArray(comment.schemaBlocks) && comment.schemaBlocks.length > 0
+          ? { schemaBlocks: comment.schemaBlocks as CapabilitySchemaBlock[] }
+          : {}),
         createdAt: comment.createdAt.toISOString(),
       })),
       documents: linkedDocuments.map(({ link, document }) => ({
@@ -446,6 +454,13 @@ class PaperclipRouteSemanticPort {
         const response = await this.patch(`/api/issues/${taskId}`, {
           status: "done",
           comment: command.summary,
+          ...(command.output !== undefined ? { output: command.output } : {}),
+          ...(command.schemaBlocks !== undefined
+            ? {
+                schemaBlocks: command.schemaBlocks,
+                commentSchemaBlocks: command.schemaBlocks,
+              }
+            : {}),
         });
         if (!isSuccess(response.status)) return this.routeDenial(command, response.status, response.body);
         return this.success(command, [`task:${taskId}`, `comment:${taskId}`]);

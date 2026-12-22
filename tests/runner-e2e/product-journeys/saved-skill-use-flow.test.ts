@@ -22,7 +22,7 @@ const directories: string[] = [];
 afterEach(async () => { vi.clearAllMocks(); await Promise.all(directories.splice(0).map(directory => rm(directory, { recursive: true, force: true }))); });
 
 async function setup(change: (kind: string, row: any) => any = (_kind, row) => row, campaignId = "campaign", betaSkillsEnabled = false,
-  wrappedRead: boolean | "assigned" | "codex" = false) {
+  wrappedRead: boolean | "assigned" | "codex" | "library" = false) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "saved-skill-flow-")); directories.push(directory);
   let fixture: SavedSkillFixture;
   let skill: Row, assigned = false, issueCreated = false, reloaded = false;
@@ -110,9 +110,19 @@ async function setup(change: (kind: string, row: any) => any = (_kind, row) => r
             Object.assign(p.payload, { name: "paperclip_read_assigned_skill", operation: "unknown", readOnly: true, target: null,
               output: status === "completed" ? output : "", outputBytes: status === "completed" ? Buffer.byteLength(output) : 0 });
           }
+          if (wrappedRead === "library") {
+            const result = { id: skill.id, skillId: skill.id, key: skill.key, name: fixture.name, slug: fixture.slug,
+              sourceType: "managed", versionId: skill.currentVersionId, path: "SKILL.md", text: fixture.markdown,
+              sha256: createHash("sha256").update(fixture.markdown).digest("hex"), byteSize: Buffer.byteLength(fixture.markdown),
+              nextOffset: null, fileCount: 1, files: [{ kind: "skill", path: "SKILL.md" }], nextFileOffset: null };
+            const output = JSON.stringify({ type: "inputText", text: JSON.stringify(change("library-read", result)) });
+            Object.assign(p.payload, { name: "paperclip_load_skill", operation: "unknown", readOnly: false, target: null,
+              output: status === "completed" ? output : "", outputBytes: status === "completed" ? Buffer.byteLength(output) : 0 });
+          }
           return change("event", { runId: "run", companyId: "company", agentId: "agent", seq: i + 1, eventType: p.eventType,
             sourceEventId: `event-${i}`, sourceInstanceId: "instance", sourceSeq: i + 1, protocolSchemaVersion: 1,
             payload: { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", runId: "run", turnId: "turn",
+              ...(wrappedRead === "library" ? { normalizedSessionId: "session", itemId: "item" } : {}),
               eventType: p.eventType, sourceEventId: `event-${i}`, sourceInstanceId: "instance", sourceSeq: i + 1, payload: p.payload } } });
         });
       }
@@ -142,6 +152,24 @@ async function setup(change: (kind: string, row: any) => any = (_kind, row) => r
 }
 
 describe("saved skill journey orchestration", () => {
+  it("verifies all seven checks after a native library load", async () => {
+    const f = await setup(undefined, "campaign", false, "library"); await f.run();
+    expect(f.evidence.checks).toHaveLength(7);
+    expect(f.evidence.checks.every(check => check.passed)).toBe(true);
+    expect(f.page.reload).toHaveBeenCalledOnce();
+    const receipt = JSON.parse(await readFile(path.join(f.directory, "saved-skill-use-checks.json"), "utf8"));
+    expect(receipt.receipts).toEqual([{ runId: "run", executionId: "load", seq: 2 }]);
+    expect(receipt.reopened).toEqual(receipt.document);
+  });
+  it.each([
+    ["incorrect result", "revision", (r: Row) => { r.body = "{}"; }, "saved_skill_result_authored_by_run"],
+    ["foreign output author", "revision", (r: Row) => { r.createdByRunId = "foreign"; }, "saved_skill_result_authored_by_run"],
+    ["changed source", "retained-skill", (r: Row) => { r.markdown += "changed"; }, "saved_skill_source_preserved"],
+    ["wrong loaded version", "library-read", (r: Row) => { r.versionId = "foreign"; }, "saved_skill_native_read_attributed"],
+  ] as const)("still rejects %s after a native library load", async (_label, target, mutate, code) => {
+    const f = await setup((kind, row) => { if (kind === target) mutate(row); return row; }, "campaign", false, "library");
+    await expect(f.run()).rejects.toMatchObject({ outcome: "failed", code });
+  });
   it.each([{ kind: "codex" }, { kind: "acpx", agent: "cursor" }, { kind: "cursor_cloud" }])(
     "binds a common semantic read for provider %j without an OpenCode directory", async provider => {
       const f = await setup((kind, row) => {

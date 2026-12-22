@@ -115,7 +115,6 @@ fn streamed_turn(frames: &[Value], replies: &[Value]) -> StreamedTurn {
     executor.context.provider_turn_id = Some("turn-1".into());
     executor.state = Some(state);
     executor.save_state().unwrap();
-    let streamed = directory.join("streamed");
     let print = |value: &Value| {
         format!(
             "printf '%s\\n' '{}'\n",
@@ -123,7 +122,6 @@ fn streamed_turn(frames: &[Value], replies: &[Value]) -> StreamedTurn {
         )
     };
     let mut script: String = frames.iter().map(print).collect();
-    script.push_str(&format!("touch '{}'\n", streamed.display()));
     for (index, reply) in replies.iter().enumerate() {
         // Record the saved state that the provider could rely on when it
         // received this request.
@@ -144,15 +142,8 @@ fn streamed_turn(frames: &[Value], replies: &[Value]) -> StreamedTurn {
         identity,
         &script_path,
         "turn-1",
+        frames.len(),
     ));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !streamed.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "sidecar did not stream its frames"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
     StreamedTurn {
         directory,
         config,
@@ -169,6 +160,21 @@ fn poll_once(executor: &mut AcpxCommandExecutor) -> (Vec<PolledEvent>, usize) {
     let before = executor.state_writes.get();
     let events = executor.poll_events().unwrap();
     (events, executor.state_writes.get() - before)
+}
+
+#[test]
+fn streamed_turn_waits_for_every_frame_to_reach_the_transport() {
+    let frames: Vec<_> = (1..=48).map(text).collect();
+    let turn = streamed_turn(&frames, &[]);
+    assert_eq!(
+        turn.executor
+            .session
+            .as_ref()
+            .unwrap()
+            .buffered_event_count(),
+        frames.len()
+    );
+    assert_eq!(turn.executor.state_writes.get(), 1);
 }
 
 #[test]

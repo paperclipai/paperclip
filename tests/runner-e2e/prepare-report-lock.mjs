@@ -10,10 +10,11 @@ export async function prepareReportLock(root = path.resolve(import.meta.dirname,
   const policy = JSON.parse(await readFile(path.join(root, 'tests/runner-e2e/report-lock.json'), 'utf8'));
   const lockPath = path.join(root, 'pnpm-lock.yaml');
   const bytes = await readFile(lockPath), current = sha256(bytes);
-  if (current === policy.outputSha256) return 'already-reviewed';
-  if (current !== policy.inputSha256) throw new Error('Reporting lock changed; review the dependency correction before install');
   const patch = await readFile(path.join(root, 'tests/runner-e2e/report-lock.patch'));
   if (sha256(patch) !== policy.patchSha256) throw new Error('Reviewed reporting lock patch changed');
+  if (current === policy.outputSha256) return 'already-reviewed';
+  if (current !== policy.inputSha256) throw new Error('Reporting lock changed; review the dependency correction before install');
+  if (patch.length === 0) throw new Error('Reporting correction must change only the lockfile');
   const result = execFileSync('git', ['apply', '--numstat', '-'], { cwd: root, input: patch, encoding: 'utf8' });
   if (!/^\d+\s+\d+\s+pnpm-lock\.yaml\n$/.test(result)) throw new Error('Reporting correction must change only the lockfile');
   const temporary = await mkdtemp(path.join(tmpdir(), 'eval-reviewed-lock-'));
@@ -59,8 +60,15 @@ export async function refreshReportLock(root = path.resolve(import.meta.dirname,
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const args = process.argv.slice(2);
-  const usage = 'Usage: prepare-report-lock.mjs [--refresh [--trusted-lock-sha256 <sha256>]]';
+  const usage = 'Usage: prepare-report-lock.mjs [--reporting-preflight | --reporting-install -- pnpm install --frozen-lockfile --ignore-scripts [--store-dir PATH] | --refresh [--trusted-lock-sha256 <sha256>]]';
   if (args.length === 0) console.log(await prepareReportLock());
+  else if (args[0] === '--reporting-preflight' || args[0] === '--reporting-install') {
+    const { withReportingDependencies, reportingPnpmArguments } = await import('./report-only-dependencies.mjs');
+    const options = reportingPnpmArguments(args[0], args.slice(1));
+    await prepareReportLock();
+    await withReportingDependencies(path.resolve(import.meta.dirname, '../..'),
+      () => execFileSync('pnpm', options, { cwd: path.resolve(import.meta.dirname, '../..'), stdio: 'inherit' }));
+  }
   else if (args.length === 1 && args[0] === '--refresh') console.log(await refreshReportLock());
   else if (args.length === 3 && args[0] === '--refresh' && args[1] === '--trusted-lock-sha256' && /^[0-9a-f]{64}$/.test(args[2])) {
     console.log(await refreshReportLock(undefined, { trustedLockSha256: args[2] }));

@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "slug": "vidiq",
+  "name": "vidIQ",
+  "description": "Research YouTube, TikTok, and Instagram trends, outlier videos, keywords, transcripts, competitors, and connected channel analytics through vidIQ's official hosted MCP server.",
+  "categories": [
+    "analytics",
+    "content"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/vidiq.png"
+  },
+  "urlPatterns": [
+    "https://vidiq.com/*",
+    "https://app.vidiq.com/*",
+    "https://mcp.vidiq.com/*"
+  ],
+  "docsUrl": "https://vidiq.com",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "vidiq-default-v1",
+    "version": 1,
+    "text": "When using vidIQ, start with focused keyword, trend, outlier, or channel research queries rather than broad repetitive lookups so you conserve the user's vidIQ AI credit pool. Summarize findings with concrete metrics (views, outlier scores, keyword demand/competition) and link back to referenced videos or channels."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-19",
+    "sourceUrl": "https://mcp.vidiq.com/mcp",
+    "read": [
+      "vidiq_channel_analytics",
+      "vidiq_channel_search",
+      "vidiq_comment_insights",
+      "vidiq_keyword_research",
+      "vidiq_outliers",
+      "vidiq_similar_channels",
+      "vidiq_similar_videos",
+      "vidiq_trending_videos",
+      "vidiq_video_stats",
+      "vidiq_video_transcript",
+      "vidiq_video_watch"
+    ],
+    "write": [],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with vidIQ",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Use browser sign-in for vidIQ's official hosted MCP server with automatic OAuth DCR (loopback) and Client ID Metadata Documents (public HTTPS).",
+      "defaults": {
+        "serverUrl": "https://mcp.vidiq.com/mcp",
+        "discoveryUrl": "https://mcp.vidiq.com/.well-known/oauth-protected-resource",
+        "authorizationEndpoint": "https://mcp.vidiq.com/mcp/authorize",
+        "tokenEndpoint": "https://mcp.vidiq.com/mcp/token",
+        "scopesHint": [
+          "api"
+        ]
+      },
+      "guidanceMd": "Sign in with your vidIQ account to authorize access to creator research, keyword demand, video transcripts, and connected channel analytics. Local instances register automatically via OAuth DCR, and public HTTPS instances use Client ID Metadata Documents (CIMD).",
+      "warnings": [
+        "Tool calls consume credits from your vidIQ AI credit pool."
+      ],
+      "consoleLinks": {
+        "docs": "https://vidiq.com"
+      },
+      "riskTier": "S2",
+      "capabilityProfile": {
+        "key": "read",
+        "label": "Read and research",
+        "description": "Query YouTube, TikTok, and Instagram trends, outlier videos, keyword demand, transcripts, competitor channels, and connected channel analytics via vidIQ."
+      }
+    }
+  ]
+}

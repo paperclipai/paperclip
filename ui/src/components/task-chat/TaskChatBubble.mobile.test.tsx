@@ -135,7 +135,7 @@ describe("Responsive media grids and chat bubble table containment", () => {
     );
 
     expect(html).toContain("flex w-full min-w-0 flex-col gap-1");
-    expect(html).toContain("min-w-0 max-w-full break-words py-2 text-sm");
+    expect(html).toContain("min-w-0 max-w-full break-words py-2 text-copy");
     expect(html).toContain("paperclip-markdown-table-scroll max-w-full overflow-x-auto");
     expect(html).toContain("grid grid-cols-2 gap-2 sm:grid-cols-4");
   });

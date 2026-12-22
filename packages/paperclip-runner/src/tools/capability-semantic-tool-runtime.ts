@@ -6,7 +6,9 @@ import type {
   CapabilitySemanticCommand,
 } from "../mock-core/capability-control-plane-types.js";
 import { capabilitySemanticTool } from "./capability-semantic-tool-catalog.js";
+import { withInteractiveDecisionViewRequestHumanInput } from "../protocol-actions/request-human-input.js";
 import { CapabilityToolAuthorizationEngine } from "./capability-tool-authorization.js";
+import { FinishTaskInputError, normalizeFinishTaskPayload } from "../protocol-actions/finish-task-payload.js";
 import type {
   CapabilityAuthorizationRecord,
   CapabilityJsonSchema,
@@ -91,13 +93,11 @@ const RUNTIME_COMPLETION_CAS_ATTEMPTS = 64;
 const REPLAY_SAFE_LEGACY_MOCK_EXTENSIONS = new Set([
   "discovery.projects",
   "discovery.goals",
-  "cases.list",
   "routines.list",
   "company_skills.list",
   "secrets.metadata",
   "company_skills.sync",
   "routines.manage",
-  "cases.upsert",
   "company.admin",
   "test.generic_api",
 ]);
@@ -304,7 +304,14 @@ export class CapabilitySemanticToolRuntime {
       };
     }
 
-    const descriptor = capabilitySemanticTool(invocation.operationId)!;
+    const rawDescriptor = capabilitySemanticTool(invocation.operationId)!;
+    const descriptor =
+      rawDescriptor.operationId === "request_human_input"
+        ? withInteractiveDecisionViewRequestHumanInput(
+            rawDescriptor,
+            this.#policy?.enableInteractiveDecisionViews === true,
+          )
+        : rawDescriptor;
     const validationIssues = validateJsonSchema(descriptor.inputSchema, invocation.input);
     if (validationIssues.length > 0) {
       const denied = this.#authorization.denyInvocation(
@@ -666,13 +673,20 @@ export class CapabilitySemanticToolRuntime {
         authorization: finalAuthorization,
       });
       return { observableResult, modelResult };
-    } catch {
+    } catch (error) {
+      const isInputError = error instanceof FinishTaskInputError;
       const denied = this.#authorization.denyInvocation(
         invocation.operationId,
         context,
-        "mock_operation_rejected",
+        isInputError ? "input_schema_invalid" : "mock_operation_rejected",
       );
-      return { observableResult: this.#denial(invocation.operationId, denied, "operation_unsupported") };
+      return {
+        observableResult: this.#denial(
+          invocation.operationId,
+          denied,
+          isInputError ? "input_invalid" : "operation_unsupported",
+        ),
+      };
     }
   }
 
@@ -1356,7 +1370,6 @@ export class CapabilitySemanticToolRuntime {
       : "") {
       case "discovery.projects":
       case "discovery.goals":
-      case "cases.list":
       case "routines.list":
       case "company_skills.list":
       case "secrets.metadata":
@@ -1383,16 +1396,6 @@ export class CapabilitySemanticToolRuntime {
       case "routines.manage":
         return {
           value: { managed: true },
-          commandResult: null,
-          entityRefs: [],
-        };
-      case "cases.upsert":
-        return {
-          value: {
-            key: requireString(input.key),
-            body: requireString(input.body),
-            upserted: true,
-          },
           commandResult: null,
           entityRefs: [],
         };
@@ -1529,8 +1532,10 @@ function commandForOperation(
     case "report_progress":
     case "answer_status_question":
       return { kind: "report_progress", body: requireString(input.body) };
-    case "finish_task":
-      return { kind: "finish_task", summary: requireString(input.summary) };
+    case "finish_task": {
+      const structured = normalizeFinishTaskPayload(input);
+      return { kind: "finish_task", summary: requireString(input.summary), ...structured };
+    }
     case "block_task":
       return {
         kind: "block_task",

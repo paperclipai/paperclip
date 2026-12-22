@@ -1,6 +1,6 @@
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { nativeEffectiveRunTerminalStateSql, nativeEffectiveRunTerminalStateSqlText } from "./native-runtime/native-accepted-outcome.js";
-import { agentDirectoryPreparationWaitPredicate, isAgentDirectoryPreparationWait } from "./pre-dispatch-execution-evidence.js";
+import { isAgentDirectoryPreparationWait } from "./pre-dispatch-execution-evidence.js";
 import { assertDurableChatWakeupRequest, assertDurableChatWakeupReceipt, type DurableChatWakeupRequest } from "./durable-chat-wakeup.js";
 import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { canSelectFreshWorkspace, freshReadinessSchema, retainedIssueWorkspaceForRetry, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
@@ -15,7 +15,7 @@ import { readNativeWorkspaceSyncReference } from "./native-runtime/native-worksp
 import { preserveNativeFailedWorkspace, preserveTaskRemoteWorkspaceWriter } from "./native-runtime/native-failed-workspace-recovery.js";
 import { createHash } from "node:crypto";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
-import { canContinueCancelledRun, userStopBoundaryAt } from "./run-cancellation.js";
+import { canContinueCancelledRun, readRunCancellation, userStopBoundaryAt } from "./run-cancellation.js";
 import { readQueuedInteractionResponse } from "./queued-interaction-response.js";
 import { isCancelledNativeStartup, isFailedNativePreparation, isFailedNativePreparationRetryAncestor } from "./cancelled-native-startup.js";
 import { hasNativeLocalProcessStop, hasHistoricalSuspendedNativeSession, nativeGatedRunNeverLaunched, nativeRunNeverLaunched, recordedLocalExecutionStopped, recordUnidentifiedLocalRunnerStop } from "./native-local-process-stop.js";
@@ -37,11 +37,14 @@ import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { hasHermesGatewayTerminalStopProof } from "@paperclipai/hermes-paperclip-adapter/gateway/server";
 import { historicalAdapterType, isConversationAdapter } from "./conversation-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
-import { firstTurnDeliveredCommentIds, historyReadDeliveredCommentIds } from "./queued-comment-delivery.js";
+import { CHAT_CONVERSATION_ID_KEY, DEFERRED_WAKE_CONTEXT_KEY, readWakeChatConversationId } from "../lib/queued-comment-context.js";
+import { readObject } from "../lib/objects.js";
+import { undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
 import { canResumePreservedResultFinalization } from "./preserved-result-finalization.js";
 import { isServerReplacementInterruption } from "./server-replacement-interruption.js";
 import { normalizeAgentNameKey } from "./agent-name-key.js";
 import { liftInterruptionBlock } from "./interruption-block-release.js";
+import { COORDINATOR_BUSY_MESSAGE, lockSourceCoordinator } from "./source-coordinator-lock.js";
 
 type Run = Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "agentId" | "status" | "startedAt" | "finishedAt" | "createdAt" |
@@ -49,7 +52,7 @@ type Run = Pick<typeof heartbeatRuns.$inferSelect,
   "runtimeModeResolvedAt" | "errorCode" | "error" | "resultJson" | "contextSnapshot" |
   "runnerProfileJson" | "processPid" | "processGroupId" | "processStartedAt" |
   "sessionIdAfter" | "controllerBootId" | "controllerLeaseExpiresAt" | "executionStage">;
-const continuationContextKeys = ["issueId", "wakeCommentId", "wakeCommentIds", "source",
+const continuationContextKeys = ["issueId", "wakeCommentId", "wakeCommentIds", "source", CHAT_CONVERSATION_ID_KEY,
   "connectionIntentResolution", "interactionKind", "interactionStatus", "mutation", "interactionId"];
 const continuationContext = sql<Run["contextSnapshot"]>`case
   when ${heartbeatRuns.contextSnapshot} is null then null else (
@@ -91,51 +94,20 @@ function processStopped(pid: number): boolean {
   catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
 }
 
-/** Validate the whole saved queue, preserving order and original authors.
- * Call again under the task lock before adopting IDs into a new run.
- */
-export async function undeliveredLegacyUserCommentIds(
-  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[],
-): Promise<string[]> {
-  if (!commentIds.length) return [];
-  const comments = await db.select({ id: issueComments.id }).from(issueComments).where(and(
-    eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
-    inArray(issueComments.id, commentIds), eq(issueComments.authorType, "user"),
-    isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
-    sql`nullif(trim(${issueComments.body}), '') is not null`,
-    sql`nullif(trim(${issueComments.authorUserId}), '') is not null`,
-  ));
-  const valid = new Set(comments.map(comment => comment.id));
-  const previous = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
-    sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
-    // A queued turn cancelled before dispatch has not consumed input, whatever
-    // cancelled it (pause, stale assignment, or rejected admission). Reserved
-    // native identity/process metadata is not proof that its prompt was sent.
-    // Admission separately verifies process termination before a new turn.
-    sql`not (${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null)`,
-    // A claimed turn parked for a busy workspace stopped before provider
-    // dispatch; the host records that it sent no prompt.
-    sql`not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.errorCode} = 'workspace_busy'
-      and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'workspace_wait'
-      and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb, false)`,
-    sql`not coalesce(${agentDirectoryPreparationWaitPredicate()}, false)`,
-    or(...commentIds.map(id => or(
-      sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${id}`,
-      sql`${heartbeatRuns.contextSnapshot}->'wakeCommentIds' @> ${JSON.stringify([id])}::jsonb`,
-    ))),
-  ));
-  for (const { context } of previous) {
-    if (typeof context?.wakeCommentId === "string") valid.delete(context.wakeCommentId);
-    if (Array.isArray(context?.wakeCommentIds)) {
-      for (const id of context.wakeCommentIds) if (typeof id === "string") valid.delete(id);
-    }
-  }
-  // An accepted first turn that took a queued message consumed it too.
-  const firstTurn = await firstTurnDeliveredCommentIds(db, { companyId, issueId, agentId, commentIds: [...valid] });
-  const historyRead = await historyReadDeliveredCommentIds(db, { companyId, issueId, agentId,
-    commentIds: [...valid].filter(id => !firstTurn.has(id)) });
-  return commentIds.filter(id => valid.has(id) && !firstTurn.has(id) && !historyRead.has(id));
+// GitHub supersession stops the stale review after it has a separate queued wake.
+// That authorized wake can predate the system cancellation.
+async function isSavedGitHubReviewReplacement(
+  db: Db, run: Run, issueId: string, commentId: string | null, savedGitHubConversationId: string | null,
+): Promise<boolean> {
+  if (!commentId || !savedGitHubConversationId || run.runtimeMode !== "native" ||
+      run.status !== "cancelled" || run.errorCode !== "github_review_superseded") return false;
+  const cancellation = readRunCancellation(run.resultJson);
+  if (!cancellation?.expected || cancellation.source !== "control_plane" ||
+      cancellation.initiator.type !== "system") return false;
+  if (run.contextSnapshot?.source !== "chat:github" ||
+      readWakeChatConversationId(run.contextSnapshot) !== savedGitHubConversationId) return false;
+  const undelivered = await undeliveredLegacyUserCommentIds(db, run.companyId, issueId, run.agentId, [commentId]);
+  return undelivered.length > 0;
 }
 
 function continuationDecisionHolds(companyId: string, wait: { issueId: SQL; actorId: SQL; taskRetrySourceRunId: SQL }) {
@@ -246,6 +218,7 @@ export async function admitExplicitNativeContinuation(input: {
   if (input.queuedCommentRequestId && !queuedRequest) return null;
   const chatRequest = input.durableChatRequest;
   let savedChatRequestId: string | undefined;
+  let savedGitHubConversationId: string | null = null;
   if (chatRequest) {
     assertDurableChatWakeupRequest(chatRequest, { companyId, issueId, agentId, commentId,
       requestedByActorType: input.actorType ?? undefined, requestedByActorId: actorId });
@@ -258,6 +231,8 @@ export async function admitExplicitNativeContinuation(input: {
     if (!receipt || !commentId || !queuedCommentIdsFromWakePayload(receipt.payload).includes(commentId)) return null;
     assertDurableChatWakeupReceipt(chatRequest, receipt);
     savedChatRequestId = receipt.id;
+    const context = readObject(receipt.payload?.[DEFERRED_WAKE_CONTEXT_KEY]);
+    if (context?.source === "chat:github") savedGitHubConversationId = readWakeChatConversationId(context);
   }
   let partiallyDeliveredQueue = false;
   if (queuedRequest) {
@@ -321,9 +296,8 @@ export async function admitExplicitNativeContinuation(input: {
           sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`)))
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
     if (latest?.status === "succeeded") {
-      const [coordinator] = await db.select().from(nativeRunFinalizations).where(and(
-        eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, latest.id),
-      )).for("update");
+      const { busy, coordinator } = await lockSourceCoordinator(db, companyId, latest.id);
+      if (busy) return blocked("controller_settling", COORDINATOR_BUSY_MESSAGE);
       const [completed] = await db.select({ agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
         runtimeMode: heartbeatRuns.runtimeMode, finishedAt: heartbeatRuns.finishedAt,
         nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId, contextSnapshot: continuationContext,
@@ -348,9 +322,8 @@ export async function admitExplicitNativeContinuation(input: {
     }
   }
   if (taskRetry && !sourceChecks.some(source => (source.evidence.runId ?? source.evidence.sourceRunId) === taskRetry.sourceRunId)) {
-    const [coordinator] = await db.select().from(nativeRunFinalizations).where(and(
-      eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, taskRetry.sourceRunId),
-    )).for("update");
+    const { busy, coordinator } = await lockSourceCoordinator(db, companyId, taskRetry.sourceRunId);
+    if (busy) return blocked("controller_settling", COORDINATOR_BUSY_MESSAGE);
     const [source] = await db.select(continuationRunFields).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, taskRetry.sourceRunId), eq(heartbeatRuns.agentId, agentId),
     )).for("update");
@@ -385,11 +358,9 @@ export async function admitExplicitNativeContinuation(input: {
     if (!run || run.agentId !== agentId || !terminal.includes(run.status) ||
         (run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId) !== issueId ||
         !run.finishedAt) return blocked("source_unavailable", "The previous execution has not finished or its owner changed. Your message is saved.");
-    if (!queuedInterrupt && !queuedRequest && authorizedAt <= userStopBoundaryAt(run)!) return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
     if (adapterExecutionControls.has(run.id)) return blocked("execution_settling", "Waiting for the previous run to stop. Your message will start automatically.");
-    const [coordinator] = await db.select().from(nativeRunFinalizations).where(and(
-      eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, run.id),
-    )).for("update");
+    const { busy, coordinator } = await lockSourceCoordinator(db, companyId, run.id);
+    if (busy) return blocked("controller_settling", COORDINATOR_BUSY_MESSAGE);
     const [lockedRun] = await db.select(continuationRunFields).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id),
     )).for("update");
@@ -399,6 +370,11 @@ export async function admitExplicitNativeContinuation(input: {
     // A user's message written after their Stop request is new direction even
     // when the stopped native run settled later.
     const stoppedAt = userStopBoundaryAt(run)!;
+    if (!queuedInterrupt && !queuedRequest && authorizedAt <= stoppedAt &&
+        !(await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId))) {
+      return blocked("message_predates_stop",
+        "This message arrived before the previous run stopped. Send a new message to continue.");
+    }
     const failedPreparation = await isFailedNativePreparation(db, run, coordinator)
       || taskRetry?.sourceRunId === run.id && run.errorCode === "adapter_failed"
         && await isFailedNativePreparationRetryAncestor(db, run, coordinator);

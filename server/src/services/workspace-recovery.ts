@@ -8,9 +8,11 @@ import { notifyNativeStatusReassessment } from "./native-status-reassessment-not
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { isPendingCleanupInFlight } from "./environment-cleanup-state.js";
 import { resumePreservedResultFinalization } from "./preserved-result-finalization.js";
 import { reclaimInactiveNativeProviderCache } from "./native-runtime/retained-provider-cache.js";
-import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
+import { reclaimManagedSandboxCaches } from "./sandbox-cache-reclaim.js";
+import { isReadOnlyCaptureTimeout, sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { and, asc, eq, gt, inArray, ne, notInArray, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, workspaceOperations, type Db } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema, type Environment, type EnvironmentLease } from "@paperclipai/shared";
@@ -303,12 +305,12 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           const pending = await db.transaction(async tx => {
             const [fresh] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
               eq(environmentLeases.id, lease.id))).for("update");
-            if (!fresh || fresh.metadata?.pendingCleanupInFlight === true) return null;
+            if (!fresh || isPendingCleanupInFlight(fresh.metadata)) return null;
             const prepared = hasStopOnlyCleanup(fresh) ? fresh : fresh.status === "released"
               ? await prepareHistoricalSandboxStopVerification(tx as unknown as Db, fresh)
               : await prepareSandboxStopAndRetain(tx as unknown as Db, fresh);
             if (!prepared) return null;
-            const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} ||
+            const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') ||
               ${JSON.stringify({ pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true,
                 pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 })}::jsonb` })
               .where(eq(environmentLeases.id, lease.id)).returning();
@@ -344,7 +346,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
           const pending = await prepareStoppedSandboxForRecovery(tx as unknown as Db, fresh);
           if (!pending) throw workspaceSourceBindingFailure("recovery_stop_intent_invalid");
-          const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({
+          const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') || ${JSON.stringify({
             pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000,
           })}::jsonb` }).where(eq(environmentLeases.id, fresh.id)).returning();
           return claimed;
@@ -380,7 +382,12 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             let saved: Awaited<ReturnType<typeof save>>;
             try { saved = await save(); }
             catch (error) {
-              if (workspaceSaveRestCause(error) !== "sandbox_disk_full") throw error;
+              // Read-only capture only runs after normal archive capture already hit
+              // REMOTE_WORKSPACE_SANDBOX_DISK_FULL. Reclaim caches on explicit disk-full
+              // or read-only timeouts (so the retry can use the fast archive path); let
+              // transient transport/provider drops rethrow straight to retry_transient
+              // without deleting caches.
+              if (workspaceSaveRestCause(error) !== "sandbox_disk_full" && !isReadOnlyCaptureTimeout(error)) throw error;
               let reclaimed = false;
               try {
                 const reclaim = await reclaimInactiveNativeProviderCache({ db, companyId: input.companyId,
@@ -391,6 +398,16 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
               } catch {
                 cacheReclaimUnconfirmed = true;
                 logger.warn({ runId: input.runId }, "Retained provider cache cleanup could not be confirmed");
+              }
+              if (!reclaimed) {
+                try {
+                  const sandboxReclaim = await reclaimManagedSandboxCaches({ target, assertOwned: ownership.assertHeld, runId: input.runId });
+                  if (sandboxReclaim.changed) reclaimed = true;
+                  if (!sandboxReclaim.confirmed) cacheReclaimUnconfirmed = true;
+                } catch {
+                  cacheReclaimUnconfirmed = true;
+                  logger.warn({ runId: input.runId }, "Managed sandbox cache cleanup could not be confirmed");
+                }
               }
               if (!reclaimed) throw error;
               await ownership.assertHeld();

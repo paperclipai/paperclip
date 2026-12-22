@@ -1,15 +1,27 @@
+import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { and, asc, eq, gt, isNull, lte, or, sql } from "drizzle-orm";
+import { repositorySkillWrapper } from "./skill-repository-package.js";
+import { and, asc, eq, gt, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { companySkillRepositorySnapshots as snapshots, companySkillVersions as versions,
   skillPackageDeletions, type Db } from "@paperclipai/db";
 import { getStorageService, type StorageService } from "../storage/index.js";
-import { skillPackageStore, skillVersionFileMap, skillVersionMetadataColumns } from "./skill-package-store.js";
+import { skillPackageStore, skillVersionFileMap } from "./skill-package-store.js";
+import { projectRuntimeReceipt } from "./skill-runtime-receipt.js";
 import { packageSha256 } from "./skill-package-files.js";
 import { skillFileBytes, skillSnapshotHash } from "./skill-snapshot.js";
 import { runtimeSkillPackageUnreferencedSql } from "./native-runtime/runtime-skill-preservation-reference.js";
 
 type PageOptions = { id?: string; signal?: AbortSignal; companyId?: string; after?: string; limit?: number; apply?: boolean; clearLegacy?: boolean };
 const pageSize = (options: PageOptions) => Math.min(50, Math.max(1, options.limit ?? 10));
+
+// Older publishers may explicitly clear migration_at. Re-enqueue these on
+// startup; leave active jobs and deferred retries on their existing deadlines.
+export const missingSkillRepresentation = or(
+  isNull(versions.runtimeReceipt),
+  and(isNotNull(versions.repositorySnapshotId), isNull(versions.repositoryWrapper)),
+  and(isNotNull(versions.packageSnapshotId), isNull(versions.packageFileMap)),
+  and(isNull(versions.packageSnapshotId), isNull(versions.repositorySnapshotId)),
+);
 
 /** Bounded maintenance shared by automatic delivery and optional operator diagnostics. */
 export function skillPackageMaintenance(db: Db, storage?: StorageService) {
@@ -41,31 +53,63 @@ export function skillPackageMaintenance(db: Db, storage?: StorageService) {
   }
 
   async function migrateVersions(options: PageOptions = {}) {
-    const rows = await db.select(skillVersionMetadataColumns).from(versions).where(and(
+    const pending = options.clearLegacy ? or(missingSkillRepresentation, isNotNull(versions.migrationAt),
+      and(isNull(versions.releaseId), sql`jsonb_array_length(${versions.fileInventory}) > 0`)) : missingSkillRepresentation;
+    const rows = await db.select({ id: versions.id, companyId: versions.companyId }).from(versions).where(and(
       options.companyId ? eq(versions.companyId, options.companyId) : undefined,
       options.id ? eq(versions.id, options.id) : undefined,
-      options.after ? gt(versions.id, options.after) : undefined,
-      options.clearLegacy ? undefined : or(isNull(versions.packageSnapshotId), isNull(versions.packageFileMap)), isNull(versions.releaseId)))
+      options.after ? gt(versions.id, options.after) : undefined, pending))
       .orderBy(asc(versions.id)).limit(pageSize(options));
     let migrated = 0;
-    if (options.apply) for (const row of rows) {
-      const [legacy] = await db.select({ files: versions.fileInventory }).from(versions).where(eq(versions.id, row.id));
-      const files = legacy?.files;
+    if (options.apply) for (const { id, companyId } of rows) {
+      // Read one complete version at a time. Another worker may finish while
+      // storage is in flight. Publish only against the exact row we read.
+      const scope = and(eq(versions.companyId, companyId), eq(versions.id, id));
+      const [saved] = await db.select({ version: versions, token: sql<string>`xmin::text` })
+        .from(versions).where(and(scope, pending));
+      if (!saved) continue;
+      const row = saved.version;
+      const files = row.fileInventory;
+      const unchanged = and(scope, sql`xmin::text = ${saved.token}`);
       options.signal?.throwIfAborted();
-      if (!files?.length) {
-        if (row.packageSnapshotId && !row.packageFileMap) {
-          const manifest = await store.manifest(row.companyId, row.packageSnapshotId, options.signal);
-          const changed = await db.update(versions).set({ packageFileMap: skillVersionFileMap(manifest.files), migrationAt: null })
-            .where(and(eq(versions.companyId, row.companyId), eq(versions.id, row.id),
-              eq(versions.packageSnapshotId, row.packageSnapshotId), isNull(versions.packageFileMap)))
-            .returning({ id: versions.id });
-          migrated += changed.length;
-          continue;
-        }
-        await db.update(versions).set({ migrationAt: null }).where(eq(versions.id, row.id));
+      let repositoryWrapper = row.repositoryWrapper;
+      if (row.repositorySnapshotId && repositoryWrapper == null) {
+        const entry = row.repositorySkillPath;
+        if (!entry) throw new Error(`Missing repository entrypoint: ${row.id}`);
+        await migrateSnapshots({ companyId: row.companyId, id: row.repositorySnapshotId, apply: true, clearLegacy: true, signal: options.signal });
+        // Derive the wrapper only from the exact verified archive, never a
+        // newer checkout, the editable head or a disposable runtime directory.
+        const verified = await store.verifyDurable(row.companyId, row.repositorySnapshotId, options.signal, async (root, manifest) => {
+          const file = manifest.files.find(file => file.path === entry);
+          if (!file) throw new Error(`Missing repository entrypoint: ${row.id}`);
+          const content = await readFile(path.join(root, file.path), file.encoding);
+          repositoryWrapper = repositorySkillWrapper(entry, { content, encoding: file.encoding });
+          return true;
+        });
+        if (!verified) throw new Error(`Package verification failed: ${row.repositorySnapshotId}`);
+      }
+      // Older versions with verified packages need only their manifest. Do not
+      // read the archive or rewrite release bodies to fill the runtime identity.
+      async function runtimeReceipt(id: string, packageFileMap: typeof row.packageFileMap) {
+        const sourceId = row.repositorySnapshotId ?? id;
+        // Retired archives still have a checked restore manifest. Derive the
+        // same receipt without reactivating storage or contacting the source.
+        const manifest = await store.manifest(companyId, sourceId, options.signal);
+        return projectRuntimeReceipt({ ...row, repositoryWrapper, packageFileMap },
+          sourceId, manifest);
+      }
+      if (!files.length || (row.releaseId && row.packageSnapshotId && row.packageFileMap && !row.runtimeReceipt)) {
+        if (!row.packageSnapshotId && !row.repositorySnapshotId) throw new Error(`Missing version content: ${row.id}`);
+        const packageFileMap = row.packageFileMap ?? (row.packageSnapshotId
+          ? skillVersionFileMap((await store.manifest(row.companyId, row.packageSnapshotId, options.signal)).files) : null);
+        options.signal?.throwIfAborted();
+        const receipt = await runtimeReceipt(row.packageSnapshotId ?? row.repositorySnapshotId!, packageFileMap);
+        options.signal?.throwIfAborted();
+        const changed = await db.update(versions).set({ packageFileMap, repositoryWrapper, runtimeReceipt: receipt, migrationAt: null })
+          .where(unchanged).returning({ id: versions.id });
+        migrated += changed.length;
         continue;
       }
-      if (row.repositorySnapshotId) await migrateSnapshots({ id: row.repositorySnapshotId, apply: true, clearLegacy: true, signal: options.signal });
       let packageId = row.packageSnapshotId;
       let fileMap = row.packageFileMap;
       if (packageId && skillSnapshotHash(await store.versionFiles(row, true, options.signal)) !== skillSnapshotHash(files)) throw new Error(`Legacy version differs from its package: ${row.id}`);
@@ -84,10 +128,20 @@ export function skillPackageMaintenance(db: Db, storage?: StorageService) {
       fileMap = fileMap ? fileMap.map(file => ({ ...file, kind: legacyMetadata.get(file.path)?.kind ?? file.kind,
         encoding: legacyMetadata.get(file.path)?.encoding ?? "utf8" })) : skillVersionFileMap(files);
       const receipt = await store.descriptor(row.companyId, packageId);
-      if (!receipt.storage || !await store.verifyDurable(row.companyId, packageId, options.signal)) throw new Error(`Package must be migrated and verified first: ${packageId}`);
-      await db.update(versions).set({ packageSnapshotId: packageId, packageFileMap: fileMap, ...(options.clearLegacy ? { fileInventory: [], migrationAt: null } : {}) })
-        .where(and(eq(versions.companyId, row.companyId), eq(versions.id, row.id), row.packageSnapshotId ? eq(versions.packageSnapshotId, row.packageSnapshotId) : isNull(versions.packageSnapshotId)));
-      migrated++;
+      const verifiedRepository = row.repositorySnapshotId === packageId && row.repositoryWrapper == null;
+      if (!receipt.storage || (!verifiedRepository && !await store.verifyDurable(row.companyId, packageId, options.signal))) {
+        throw new Error(`Package must be migrated and verified first: ${packageId}`);
+      }
+      options.signal?.throwIfAborted();
+      // Preserve the inline release contract for validators on both sides of a rolling upgrade.
+      const projected = await runtimeReceipt(packageId, fileMap);
+      options.signal?.throwIfAborted();
+      const changed = await db.update(versions).set({ packageSnapshotId: packageId, packageFileMap: fileMap, repositoryWrapper,
+        runtimeReceipt: projected,
+        ...(options.clearLegacy && !row.releaseId ? { fileInventory: [] } : {}),
+        ...(options.clearLegacy || row.releaseId ? { migrationAt: null } : {}) })
+        .where(unchanged).returning({ id: versions.id });
+      migrated += changed.length;
     }
     return { inspected: rows.length, migrated, after: rows.at(-1)?.id ?? null };
   }

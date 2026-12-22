@@ -7,6 +7,7 @@ import {
   runChildProcess,
 } from "@paperclipai/adapter-utils/server-utils";
 import { isValidOpenCodeModelId } from "../index.js";
+import { applyOpenCodeProviderEnvAliases } from "./runtime-config.js";
 
 const MODELS_CACHE_TTL_MS = 60_000;
 const MODELS_DISCOVERY_TIMEOUT_MS = 20_000;
@@ -143,6 +144,7 @@ export async function discoverOpenCodeModels(
     refresh?: boolean;
   } = {},
 ): Promise<AdapterModel[]> {
+  const paperclipOwnedCommand = input.command === undefined && input.cwd === undefined && input.env === undefined;
   const command = resolveOpenCodeCommand(input.command);
   const cwd = asString(input.cwd, process.cwd());
   const env = normalizeEnv(input.env);
@@ -159,10 +161,16 @@ export async function discoverOpenCodeModels(
     // image). Fall back to process.env.HOME.
   }
   // Prevent OpenCode from writing an opencode.json into the working directory.
+  // Apply Google alias independently to host and explicit envs before merging so
+  // an explicit blank GOOGLE_GENERATIVE_AI_API_KEY cannot be repopulated by an
+  // ambient host GEMINI_API_KEY, while an explicit GEMINI_API_KEY still overrides
+  // an ambient host GOOGLE_GENERATIVE_AI_API_KEY.
+  const aliasedHostEnv = applyOpenCodeProviderEnvAliases(normalizeEnv(process.env));
+  const aliasedExplicitEnv = applyOpenCodeProviderEnvAliases(env);
   const runtimeEnv = normalizeEnv(
     ensurePathInEnv({
-      ...process.env,
-      ...env,
+      ...aliasedHostEnv,
+      ...aliasedExplicitEnv,
       ...(resolvedHome ? { HOME: resolvedHome } : {}),
       OPENCODE_DISABLE_PROJECT_CONFIG: "true",
     }),
@@ -182,6 +190,7 @@ export async function discoverOpenCodeModels(
         timeoutSec: MODELS_DISCOVERY_TIMEOUT_MS / 1000,
         graceSec: 3,
         onLog: async () => {},
+        paperclipOwnedCommand,
       },
     );
 
@@ -225,7 +234,7 @@ export async function discoverOpenCodeModelsCached(
   const cached = discoveryCache.get(key);
   if (cached && cached.expiresAt > now) return cached.models;
 
-  const models = await discoverOpenCodeModels({ command, cwd, env });
+  const models = await discoverOpenCodeModels(input);
   discoveryCache.set(key, { expiresAt: now + MODELS_CACHE_TTL_MS, models });
   return models;
 }

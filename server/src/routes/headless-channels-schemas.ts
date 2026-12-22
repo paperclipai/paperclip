@@ -99,8 +99,10 @@ import {
   resolveProjectReference,
   serializeCommentView,
   touchChannelsLastActivity,
+  tryResolveFastBoardReadActor,
 } from "../services/headless-common.js";
 import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
+import { emitChatStartedIfFirstOwnerTurn } from "../services/product-telemetry.js";
 import {
   createBatchIssuesPlan,
   mutateIssueKvLabels,
@@ -223,12 +225,23 @@ export function headlessChannelsSchemasRoutes(
     "/companies/:companyId/channels",
     async (req: Request, res: Response) => {
       const companyId = req.params.companyId as string;
+      const prefix =
+        typeof req.query.prefix === "string" ? req.query.prefix : undefined;
+      const fastActor = tryResolveFastBoardReadActor(req, companyId, {
+        deploymentMode,
+        requiredAction: "read",
+      });
+      if (fastActor) {
+        const items = await listChannels(db, companyId, fastActor, prefix, {
+          verifyCompanyExists: true,
+        });
+        res.json({ items });
+        return;
+      }
       const actor = await resolveHeadlessActor(db, req, companyId, {
         deploymentMode,
         requiredAction: "read",
       });
-      const prefix =
-        typeof req.query.prefix === "string" ? req.query.prefix : undefined;
       const items = await listChannels(db, companyId, actor, prefix);
       res.json({ items });
     },
@@ -812,6 +825,14 @@ export function headlessChannelsSchemasRoutes(
           .update(issues)
           .set({ updatedAt: now })
           .where(eq(issues.id, targetIssue.id));
+
+        if (inserted && !actor.agentId) {
+          await emitChatStartedIfFirstOwnerTurn(tx as unknown as Db, {
+            issueId: targetIssue.id,
+            actor: { userId: authorUserId },
+            commentIds: [inserted.id],
+          });
+        }
 
         await touchChannelsLastActivity(tx, [targetIssue.channelId], now);
 

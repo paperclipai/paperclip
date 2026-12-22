@@ -448,7 +448,7 @@ describe("aggregator app events", () => {
   });
 
   it("reports failed when the Composio response is an error or has no result for the app", () => {
-    const call = { companyId: "company-1", provider: "composio", toolName: "COMPOSIO_MANAGE_CONNECTIONS", origin: "agent" as const, pendingAuthorization: false, parameters: { toolkits: [{ name: "slack", action: "add" }] } };
+    const call = { companyId: "company-1", provider: "composio", toolName: "COMPOSIO_MANAGE_CONNECTIONS", origin: "agent" as const, pendingAuthorization: false, parameters: { toolkits: [{ name: "hubspot", action: "add" }] } };
     emitAggregatorAppRequestsFromToolCall({ ...call, response: { jsonrpc: "2.0", id: "1", error: { code: -32000, message: "upstream failed" } } });
     emitAggregatorAppRequestsFromToolCall({ ...call, response: { jsonrpc: "2.0", id: "1", result: { isError: true, content: [] } } });
     emitAggregatorAppRequestsFromToolCall({ ...call, response: { jsonrpc: "2.0", id: "1", result: { structuredContent: { data: { results: {} } } } } });
@@ -459,17 +459,17 @@ describe("aggregator app events", () => {
     const link = "https://connect.composio.dev/link/abc";
     const call = { companyId: "company-1", provider: "composio", toolName: "COMPOSIO_MANAGE_CONNECTIONS", origin: "agent" as const, pendingAuthorization: true };
     emitAggregatorAppRequestsFromToolCall({ ...call,
-      parameters: { toolkits: [{ name: "gmail", action: "add" }, { name: "slack", action: "add" }] },
-      response: { jsonrpc: "2.0", id: "1", result: { structuredContent: { data: { results: { gmail: { redirect_url: link }, slack: { toolkit: "slack", error: "not enabled" } } } } } } });
+      parameters: { toolkits: [{ name: "gmail", action: "add" }, { name: "hubspot", action: "add" }] },
+      response: { jsonrpc: "2.0", id: "1", result: { structuredContent: { data: { results: { gmail: { redirect_url: link }, hubspot: { toolkit: "hubspot", error: "not enabled" } } } } } } });
     emitAggregatorAppRequestsFromToolCall({ ...call,
-      parameters: { toolkits: [{ name: "gmail", action: "add" }, { name: "slack", action: "add" }] },
+      parameters: { toolkits: [{ name: "gmail", action: "add" }, { name: "hubspot", action: "add" }] },
       response: { jsonrpc: "2.0", id: "1", result: { structuredContent: { redirect_url: link } } } });
     emitAggregatorAppRequestsFromToolCall({ ...call,
       parameters: { toolkits: [{ name: "gmail", action: "add" }] },
       response: { jsonrpc: "2.0", id: "1", result: { structuredContent: { redirect_url: link } } } });
     expect(track.mock.calls.map(([, dims]) => `${dims.app}:${dims.outcome}`)).toEqual([
-      "gmail:needs_auth", "slack:failed",
-      "gmail:failed", "slack:failed",
+      "gmail:needs_auth", "hubspot:failed",
+      "gmail:failed", "hubspot:failed",
       "gmail:needs_auth",
     ]);
   });

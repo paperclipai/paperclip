@@ -5,6 +5,7 @@ import { chatActions, chatConversations, chatPublications, type Db } from "@pape
 import type { ResolvedChatQuestionFormOpen } from "../../chat-question-forms.js";
 import { slackThreadChannelId } from "./messages.js";
 import { SlackCloudReceiptError, type SlackCloudEvent } from "./cloud-event.js";
+import { chatConversationColumnsWithoutGuidance } from "../conversation-columns.js";
 
 export type SlackFormBinding = {
   version: 1; instanceId: string; companyId: string; endpointId: string; publicId: string;
@@ -127,7 +128,7 @@ export async function projectSlackIssuedFormGrant(db: Pick<Db, "select">, bindin
   const [publication] = await db.select().from(chatPublications).where(and(eq(chatPublications.id, resolved.publicationId),
     eq(chatPublications.companyId, binding.companyId), eq(chatPublications.endpointId, binding.endpointId), eq(chatPublications.state, "published"))).limit(1);
   if (!publication?.providerMessageId || !publication.publishedAt) return null;
-  const [conversation] = await db.select().from(chatConversations).where(and(eq(chatConversations.id, publication.conversationId),
+  const [conversation] = await db.select(chatConversationColumnsWithoutGuidance).from(chatConversations).where(and(eq(chatConversations.id, publication.conversationId),
     eq(chatConversations.companyId, binding.companyId), eq(chatConversations.endpointId, binding.endpointId), eq(chatConversations.state, "active"))).limit(1);
   if (!conversation) return null;
   const channelId = slackThreadChannelId(conversation.externalThreadId);

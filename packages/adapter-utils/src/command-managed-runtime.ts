@@ -577,6 +577,7 @@ export async function prepareCommandManagedRuntime(input: {
   // Upload progress sink. Forwarded to prepareSandboxManagedRuntime; the child
   // task wires it into the byte-counting writeFile/readFile transport.
   onProgress?: RuntimeProgressSink;
+  onNotice?: RuntimeProgressSink;
   onRuntimeProgress?: RuntimeStatusSink;
   // Optional host span runner for the workspace tarball build. Forwarded to
   // prepareSandboxManagedRuntime so the host pack time rides one `pack` span
@@ -648,6 +649,7 @@ export async function prepareCommandManagedRuntime(input: {
           assets: input.assets,
           additionalSources: input.additionalSources,
           onProgress: input.onProgress,
+          onNotice: input.onNotice,
           onRuntimeProgress: input.onRuntimeProgress,
           runtimeSpan: input.runtimeSpan,
           workspaceRestoreRetryDelaysMs: input.workspaceRestoreRetryDelaysMs,
@@ -702,6 +704,7 @@ export async function prepareCommandManagedRuntime(input: {
     assets: input.assets,
     additionalSources: input.additionalSources,
     onProgress: input.onProgress,
+    onNotice: input.onNotice,
     onRuntimeProgress: input.onRuntimeProgress,
     runtimeSpan: input.runtimeSpan,
     workspaceRestoreRetryDelaysMs: input.workspaceRestoreRetryDelaysMs,

@@ -71,15 +71,20 @@ export type CapabilitySemanticOperationId =
   | "list_routines"
   | "update_routine"
   | "update_skill_details"
+  | "list_record_databases"
+  | "get_record_database"
+  | "create_record_database"
+  | "update_record_database"
+  | "query_records"
+  | "get_record"
+  | "upsert_record"
+  | "update_record"
+  | "attach_record_file"
+  | "upsert_requirement"
+  | "set_record_requirements"
+  | "inspect_work_frontier"
+  | "create_coordinated_tasks"
   | "create_task"
-  | "handoff_case"
-  | "read_case"
-  | "update_case"
-  | "create_case"
-  | "list_workflows"
-  | "read_workflow"
-  | "create_workflow"
-  | "update_workflow"
   | "request_approval"
   | "decide_approval"
   | "comment_on_approval"
@@ -135,6 +140,7 @@ export interface CapabilitySemanticScenarioPolicy {
   readonly allowOperations?: readonly CapabilitySemanticOperationId[];
   readonly denyOperations?: readonly CapabilitySemanticOperationId[];
   readonly allowedInteractionKinds?: readonly CapabilityInteractionKind[];
+  readonly enableInteractiveDecisionViews?: boolean;
   readonly enableGenericApiRequest?: boolean;
 }
 
@@ -258,6 +264,7 @@ export interface PaperclipSemanticRunContext {
   readonly policy?: {
     readonly deniedOperationIds?: readonly PaperclipSemanticActionId[];
     readonly allowedInteractionKinds?: readonly string[];
+    readonly enableInteractiveDecisionViews?: boolean;
   };
 }
 

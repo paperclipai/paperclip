@@ -50,14 +50,15 @@ describe("routine view persistence", () => {
   it("restores changed filters and columns after a remount and isolates other people and companies", async () => {
     await render();
     await act(() => current[1]({ projects: ["p1"], query: "weekly", groupBy: "none", sortField: "created", sortDir: "desc" }));
-    await act(() => current[1]({ columns: ["assignee", "responsibleUser"], collapsedGroups: ["g1"] }));
+    await act(() => current[1]({ columns: ["assignee", "responsibleUser"], collapsedGroups: ["g1"], folderRailCollapsed: true }));
     expect(new URLSearchParams(search).get("projects")).toBe("p1");
     expect(new URLSearchParams(search).get("q")).toBe("weekly");
+    expect(new URLSearchParams(search).has("folderRailCollapsed")).toBe(false);
     expect(JSON.parse(localStorage.getItem(routineViewStorageKey("c1", "u1"))!)).toEqual(current[0]);
     await act(() => root.unmount());
     root = createRoot(container);
     await render();
-    expect(current[0]).toMatchObject({ projects: ["p1"], query: "weekly", columns: ["assignee", "responsibleUser"], collapsedGroups: ["g1"], sortField: "created", sortDir: "desc", groupBy: "none" });
+    expect(current[0]).toMatchObject({ projects: ["p1"], query: "weekly", columns: ["assignee", "responsibleUser"], collapsedGroups: ["g1"], folderRailCollapsed: true, sortField: "created", sortDir: "desc", groupBy: "none" });
     await render("c2");
     expect(current[0]).toEqual(defaultRoutineView);
     await act(() => client.setQueryData(queryKeys.auth.session, { user: { id: "u2" } }));

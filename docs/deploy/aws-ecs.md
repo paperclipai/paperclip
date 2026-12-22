@@ -426,6 +426,8 @@ aws ecs update-service \
 
 Use the invite flow (added in v2026.416.0) to grant access to additional users after sign-up is disabled.
 
+To close email/password sign-in, sign-up and password reset entirely (for example when another sign-in method fronts the instance), set `PAPERCLIP_AUTH_DISABLE_PASSWORD=true`. Those routes then answer 404.
+
 ## Deploying Updates
 
 Build, push, and force a new deployment:

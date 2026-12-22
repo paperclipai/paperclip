@@ -1,5 +1,6 @@
 import { MAX_ACPX_RUNTIME_EXECUTABLE_BYTES, ACPX_PRIVATE_SNAPSHOT_ENV, createAcpxPrivateSnapshot, type AcpxPrivateSnapshot } from "./private-snapshot.js";
 import { createNativeAcpxDistributionSnapshot, NATIVE_ACPX_BOOTSTRAP_NAME, readNativeAcpxDistributionEntries, type NativeAcpxDistributionInput } from "./native-distribution-integrity.js";
+import { admitOpenFileOnTrustedLaunchRoot } from "./trusted-launch-root.js";
 export type { NativeAcpxDistributionInput } from "./native-distribution-integrity.js";
 import { createHash } from "node:crypto";
 import { executableDigestCache, type ExecutableFileIdentity } from "../../executable-digest-cache.js";
@@ -53,44 +54,44 @@ const VERIFIED_PROVIDER_RUNTIME_TARGET_ENV =
 
 const QUALIFIED_CLAUDE_LINUX_X64_RUNTIME = Object.freeze({
   runtimePackageName: "@anthropic-ai/claude-agent-sdk",
-  runtimePackageVersion: "0.3.328",
+  runtimePackageVersion: "0.3.354",
   packageName: "@anthropic-ai/claude-agent-sdk-linux-x64",
-  packageVersion: "0.3.328",
-  dependencyDeclaration: "0.3.328",
+  packageVersion: "0.3.354",
+  dependencyDeclaration: "0.3.354",
   relativeExecutable: "claude",
   executableDigest:
-    "sha256:a982d38030b97e750848add2cbb2df6d9a70d5544a22ca9b216a349ba25865e8",
+    "sha256:90de4f327e39b750d9592f5c5254b398f43b5dbc6faa91dc688b7006966ed7e5",
   environmentVariable: "CLAUDE_CODE_EXECUTABLE",
 });
 
 const QUALIFIED_CLAUDE_LINUX_ARM64_RUNTIME = Object.freeze({
   ...QUALIFIED_CLAUDE_LINUX_X64_RUNTIME,
   packageName: "@anthropic-ai/claude-agent-sdk-linux-arm64",
-  executableDigest: "sha256:307f8bada27b37db7553fac75e86004e3dbff5a931ffc611b54fe710ce1eb521",
+  executableDigest: "sha256:55193c39ec51dd1c4629b69717761f1ce4ff2fa1f119f8d9d99e5a23c27546ef",
 });
 
 const QUALIFIED_CLAUDE_DARWIN_RUNTIMES = {
   arm64: Object.freeze({
     ...QUALIFIED_CLAUDE_LINUX_X64_RUNTIME,
     packageName: "@anthropic-ai/claude-agent-sdk-darwin-arm64",
-    executableDigest: "sha256:e85547190ef8cd983033ba61b17194045a6fea00035da349efeabed86badacc9",
+    executableDigest: "sha256:249230c523fc20284f09e5f944511769cc4662a0e5799b37dbe545bd8d887618",
   }),
   x64: Object.freeze({
     ...QUALIFIED_CLAUDE_LINUX_X64_RUNTIME,
     packageName: "@anthropic-ai/claude-agent-sdk-darwin-x64",
-    executableDigest: "sha256:bf40a5555c01e6afe6c028fbe0782f93580f4f0835fd5d13022e039ec76507e1",
+    executableDigest: "sha256:671920b2761e3bb95c2c2392d7500e1452d49662102b76c9e1125dbd00adf479",
   }),
 };
 
 const QUALIFIED_CODEX_LINUX_X64_RUNTIME = Object.freeze({
   runtimePackageName: "@openai/codex",
-  runtimePackageVersion: "0.170.0",
+  runtimePackageVersion: "0.177.4",
   packageName: "@openai/codex-linux-x64",
-  packageVersion: "0.170.0-linux-x64",
-  dependencyDeclaration: "npm:@openai/codex@0.170.0-linux-x64",
+  packageVersion: "0.177.4-linux-x64",
+  dependencyDeclaration: "npm:@openai/codex@0.177.4-linux-x64",
   relativeExecutable: "vendor/x86_64-unknown-linux-musl/bin/codex",
   executableDigest:
-    "sha256:880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971",
+    "sha256:3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f",
   environmentVariable: "CODEX_PATH",
 });
 
@@ -106,8 +107,8 @@ const QUALIFIED_CLAUDE_PROVIDER_DEPENDENCIES = Object.freeze([
   }),
   Object.freeze({
     packageName: "@anthropic-ai/claude-agent-sdk",
-    packageVersion: "0.3.328",
-    // The package's own package.json still declares 0.3.257 — 0.3.328 is
+    packageVersion: "0.3.354",
+    // The package's own package.json still declares 0.3.257 — 0.3.354 is
     // only what pnpm resolves, forced by the
     // "claude-agent-acp@0.73.0>@anthropic-ai/claude-agent-sdk" override in
     // the workspace root. This field binds the declared string, not the
@@ -116,7 +117,7 @@ const QUALIFIED_CLAUDE_PROVIDER_DEPENDENCIES = Object.freeze([
   }),
   Object.freeze({
     packageName: "zod",
-    packageVersion: "4.4.3",
+    packageVersion: "4.6.7",
     dependencyDeclaration: "^4.0.0",
   }),
 ]);
@@ -505,6 +506,7 @@ export interface VerifiedAcpxInstallation {
  */
 export async function verifyNativeAcpxInstallation(
   input: NativeAcpxDistributionInput,
+  options?: { resolveExtraArguments?: () => readonly string[] },
 ): Promise<VerifiedAcpxInstallation> {
   const declaration: NativeAcpxDistributionInput = Object.freeze({
     ...input, fixedArguments: Object.freeze([...input.fixedArguments]),
@@ -514,8 +516,15 @@ export async function verifyNativeAcpxInstallation(
     commandDigest: `sha256:${declaration.expectedClosureSha256}`,
     agentServerPackageJsonPath: declaration.manifestPath,
     agentRuntimePackageJsonPath: null,
-    async openCommand(options?: { signal?: AbortSignal }): Promise<VerifiedAcpxCommandLease> {
-      const native = await createNativeAcpxDistributionSnapshot(declaration, entries, options?.signal);
+    async openCommand(open?: { signal?: AbortSignal }): Promise<VerifiedAcpxCommandLease> {
+      const extraArgs = options?.resolveExtraArguments ? options.resolveExtraArguments() : [];
+      if (!Array.isArray(extraArgs) || extraArgs.length > 64 || extraArgs.some(arg => typeof arg !== "string" || arg.length > 16_384 || arg.includes("\0"))) {
+        throw new Error("Native ACPX launch arguments are invalid");
+      }
+      const effectiveDeclaration = extraArgs.length > 0
+        ? Object.freeze({ ...declaration, fixedArguments: Object.freeze([...declaration.fixedArguments, ...extraArgs]) })
+        : declaration;
+      const native = await createNativeAcpxDistributionSnapshot(effectiveDeclaration, entries, open?.signal);
       const lease = commandLease(
         native.snapshot.roots[0]!, NATIVE_ACPX_BOOTSTRAP_NAME, "commonjs",
         native.bootstrap, native.commandDirectory, [], 0, "commonjs", [],
@@ -705,137 +714,172 @@ export async function verifyQualifiedAcpxInstallation(
     commandDirectory,
     basename(unresolvedCommandPath),
   );
-  const verifiedDirectory = await openVerifiedCommandDirectory(
-    commandDirectory,
-    profile.agent,
-  );
-  const commandDirectoryIdentity = verifiedDirectory.identity;
-  await verifiedDirectory.handle.close();
-  const command = await inspectCommand(
-    commandPath,
-    profile.commandDigest,
-    profile.agent,
-  );
-
-  let runtimePackageJsonPath: string | null = null;
-  let runtimePackageFormat: AcpxCommandFormat | null = null;
-  let runtimePackage: AcpxPackageMetadata | null = null;
-  let runtimeExecutable: VerifiedAcpxRuntimeExecutable | null = null;
-  if (builtin) {
-    runtimeExecutable = await verifyProvisionedGrokExecutable();
-  } else if (profile.agentRuntimePackage !== null) {
-    if (profile.agentRuntimeVersion === null) {
-      throw new Error("Qualified ACPX runtime package omitted its version");
-    }
-    runtimePackageJsonPath = await realpath(
-      resolvePackageJson(profile.agentRuntimePackage, serverPackageJsonPath!),
-    );
-    runtimePackage = await readPackageJson(
-      runtimePackageJsonPath,
-      profile.agentRuntimePackage,
-    );
-    if (runtimePackage.version !== profile.agentRuntimeVersion) {
-      throw new Error(
-        `ACPX ${profile.agent} runtime version mismatch: expected ${profile.agentRuntimeVersion}, received ${runtimePackage.version ?? "unknown"}`,
+  const [
+    directoryResult,
+    commandResult,
+    runtimeResult,
+    supplementalResult,
+    ancestorsResult,
+  ] = await Promise.allSettled([
+    openVerifiedCommandDirectory(commandDirectory, profile.agent).then(async (verifiedDirectory) => {
+      const identity = verifiedDirectory.identity;
+      await verifiedDirectory.handle.close();
+      return identity;
+    }),
+    inspectCommand(commandPath, profile.commandDigest, profile.agent),
+    (async (): Promise<{
+      runtimePackageJsonPath: string | null;
+      runtimePackageFormat: AcpxCommandFormat | null;
+      runtimeExecutable: VerifiedAcpxRuntimeExecutable | null;
+    }> => {
+      if (builtin) {
+        return {
+          runtimePackageJsonPath: null,
+          runtimePackageFormat: null,
+          runtimeExecutable: await verifyProvisionedGrokExecutable(),
+        };
+      }
+      if (profile.agentRuntimePackage === null) {
+        if (profile.agentRuntimeVersion !== null) {
+          throw new Error("Qualified ACPX runtime version omitted its package");
+        }
+        return {
+          runtimePackageJsonPath: null,
+          runtimePackageFormat: null,
+          runtimeExecutable: null,
+        };
+      }
+      if (profile.agentRuntimeVersion === null) {
+        throw new Error("Qualified ACPX runtime package omitted its version");
+      }
+      const resolvedRuntimePath = await realpath(
+        resolvePackageJson(profile.agentRuntimePackage, serverPackageJsonPath!),
       );
-    }
-    runtimePackageFormat = packageModuleFormat(runtimePackage.type);
-    runtimeExecutable = await verifyQualifiedRuntimeExecutable({
-      profile,
-      runtimePackage,
-      runtimePackageJsonPath,
-      resolvePackageJson,
-    });
-  } else if (profile.agentRuntimeVersion !== null) {
-    throw new Error("Qualified ACPX runtime version omitted its package");
-  }
-
-  const supplementalPackages: Array<{
-    directory: string;
-    format: AcpxCommandFormat;
-  }> = [];
-  if (profile.agent === "claude") {
-    const declaredDependencies = serverPackage.dependencies;
-    if (
-      typeof declaredDependencies !== "object" ||
-      declaredDependencies === null ||
-      Array.isArray(declaredDependencies)
-    ) {
-      throw new Error("ACPX claude package omitted its qualified dependencies");
-    }
-    for (const expected of QUALIFIED_CLAUDE_PROVIDER_DEPENDENCIES) {
-      if (
-        (declaredDependencies as Record<string, unknown>)[
-          expected.packageName
-        ] !== expected.dependencyDeclaration
-      ) {
+      const resolvedRuntimePackage = await readPackageJson(
+        resolvedRuntimePath,
+        profile.agentRuntimePackage,
+      );
+      if (resolvedRuntimePackage.version !== profile.agentRuntimeVersion) {
         throw new Error(
-          `ACPX claude package dependency mismatch for ${expected.packageName}`,
+          `ACPX ${profile.agent} runtime version mismatch: expected ${profile.agentRuntimeVersion}, received ${resolvedRuntimePackage.version ?? "unknown"}`,
         );
       }
-      const dependencyPackageJsonPath = await realpath(
-        resolvePackageJson(expected.packageName, serverPackageJsonPath!),
-      );
-      const dependencyPackage = await readPackageJson(
-        dependencyPackageJsonPath,
-        expected.packageName,
-      );
-      if (dependencyPackage.version !== expected.packageVersion) {
-        throw new Error(
-          `ACPX claude dependency package version mismatch for ${expected.packageName}: expected ${expected.packageVersion}, received ${dependencyPackage.version ?? "unknown"}`,
-        );
-      }
-      supplementalPackages.push({
-        directory: dirname(dependencyPackageJsonPath),
-        format: packageModuleFormat(dependencyPackage.type),
+      const resolvedRuntimeFormat = packageModuleFormat(resolvedRuntimePackage.type);
+      const resolvedRuntimeExecutable = await verifyQualifiedRuntimeExecutable({
+        profile,
+        runtimePackage: resolvedRuntimePackage,
+        runtimePackageJsonPath: resolvedRuntimePath,
+        resolvePackageJson,
       });
-    }
-  }
+      return {
+        runtimePackageJsonPath: resolvedRuntimePath,
+        runtimePackageFormat: resolvedRuntimeFormat,
+        runtimeExecutable: resolvedRuntimeExecutable,
+      };
+    })(),
+    (async (): Promise<Array<{ directory: string; format: AcpxCommandFormat }>> => {
+      if (profile.agent !== "claude") return [];
+      const declaredDependencies = serverPackage.dependencies;
+      if (
+        typeof declaredDependencies !== "object" ||
+        declaredDependencies === null ||
+        Array.isArray(declaredDependencies)
+      ) {
+        throw new Error("ACPX claude package omitted its qualified dependencies");
+      }
+      const dependencyResults = await Promise.allSettled(
+        QUALIFIED_CLAUDE_PROVIDER_DEPENDENCIES.map(async (expected) => {
+          if (
+            (declaredDependencies as Record<string, unknown>)[
+              expected.packageName
+            ] !== expected.dependencyDeclaration
+          ) {
+            throw new Error(
+              `ACPX claude package dependency mismatch for ${expected.packageName}`,
+            );
+          }
+          const dependencyPackageJsonPath = await realpath(
+            resolvePackageJson(expected.packageName, serverPackageJsonPath!),
+          );
+          const dependencyPackage = await readPackageJson(
+            dependencyPackageJsonPath,
+            expected.packageName,
+          );
+          if (dependencyPackage.version !== expected.packageVersion) {
+            throw new Error(
+              `ACPX claude dependency package version mismatch for ${expected.packageName}: expected ${expected.packageVersion}, received ${dependencyPackage.version ?? "unknown"}`,
+            );
+          }
+          return {
+            directory: dirname(dependencyPackageJsonPath),
+            format: packageModuleFormat(dependencyPackage.type),
+          };
+        }),
+      );
+      const resolvedDependencies: Array<{ directory: string; format: AcpxCommandFormat }> = [];
+      for (const result of dependencyResults) {
+        if (result.status === "rejected") throw result.reason;
+        resolvedDependencies.push(result.value);
+      }
+      return resolvedDependencies;
+    })(),
+    inspectDependencyAncestors(commandDirectory, packageDirectory, profile.agent),
+  ]);
 
-  const serverDependencyAncestors = await inspectDependencyAncestors(
-    commandDirectory,
-    packageDirectory,
-    profile.agent,
-  );
+  if (directoryResult.status === "rejected") throw directoryResult.reason;
+  if (commandResult.status === "rejected") throw commandResult.reason;
+  if (runtimeResult.status === "rejected") throw runtimeResult.reason;
+  if (supplementalResult.status === "rejected") throw supplementalResult.reason;
+  if (ancestorsResult.status === "rejected") throw ancestorsResult.reason;
+
+  const commandDirectoryIdentity = directoryResult.value;
+  const command = commandResult.value;
+  const { runtimePackageJsonPath, runtimePackageFormat, runtimeExecutable } = runtimeResult.value;
+  const supplementalPackages = supplementalResult.value;
+  const serverDependencyAncestors = ancestorsResult.value;
   const dependencyAncestors = [...serverDependencyAncestors];
   const dependencyAncestorFormats = serverDependencyAncestors.map(
     () => serverPackageFormat,
   );
+  const explicitRoots: Array<{ directory: string; label: string; format: AcpxCommandFormat }> = [];
+  const seenRoots = new Set<string>([
+    commandDirectory,
+    ...dependencyAncestors.map((ancestor) => ancestor.path),
+  ]);
   if (runtimePackageJsonPath !== null) {
     const runtimeDirectory = dirname(runtimePackageJsonPath);
     // A separately qualified runtime is an explicit trust root. We do not
     // retain arbitrary package-manager ancestors: hoisted dependencies must
     // be qualified by a provider-specific layer instead of becoming ambient
     // executable authority here.
-    if (
-      runtimeDirectory !== commandDirectory &&
-      !dependencyAncestors.some(
-        (ancestor) => ancestor.path === runtimeDirectory,
-      )
-    ) {
-      dependencyAncestors.push(
-        await inspectExplicitDependencyRoot(
-          runtimeDirectory,
-          `${profile.agent} runtime`,
-        ),
-      );
-      dependencyAncestorFormats.push(runtimePackageFormat ?? "commonjs");
+    if (!seenRoots.has(runtimeDirectory)) {
+      seenRoots.add(runtimeDirectory);
+      explicitRoots.push({
+        directory: runtimeDirectory,
+        label: `${profile.agent} runtime`,
+        format: runtimePackageFormat ?? "commonjs",
+      });
     }
   }
   for (const supplemental of supplementalPackages) {
-    if (
-      supplemental.directory !== commandDirectory &&
-      !dependencyAncestors.some(
-        (ancestor) => ancestor.path === supplemental.directory,
-      )
-    ) {
-      dependencyAncestors.push(
-        await inspectExplicitDependencyRoot(
-          supplemental.directory,
-          `${profile.agent} dependency`,
-        ),
-      );
-      dependencyAncestorFormats.push(supplemental.format);
+    if (!seenRoots.has(supplemental.directory)) {
+      seenRoots.add(supplemental.directory);
+      explicitRoots.push({
+        directory: supplemental.directory,
+        label: `${profile.agent} dependency`,
+        format: supplemental.format,
+      });
+    }
+  }
+  if (explicitRoots.length > 0) {
+    const inspectedRootResults = await Promise.allSettled(
+      explicitRoots.map((root) => inspectExplicitDependencyRoot(root.directory, root.label)),
+    );
+    for (let index = 0; index < inspectedRootResults.length; index++) {
+      const result = inspectedRootResults[index]!;
+      if (result.status === "rejected") throw result.reason;
+      dependencyAncestors.push(result.value);
+      dependencyAncestorFormats.push(explicitRoots[index]!.format);
     }
   }
   if (dependencyAncestors.length > MAX_DEPENDENCY_ANCESTORS) {
@@ -850,47 +894,56 @@ export async function verifyQualifiedAcpxInstallation(
     agentServerPackageJsonPath: serverPackageJsonPath,
     agentRuntimePackageJsonPath: runtimePackageJsonPath,
     async openCommand(): Promise<VerifiedAcpxCommandLease> {
-      const currentDirectory = await openVerifiedCommandDirectory(
-        commandDirectory,
-        "provider",
-      );
-      if (
-        !sameDirectoryIdentity(
-          currentDirectory.identity,
-          commandDirectoryIdentity,
-        )
-      ) {
-        await currentDirectory.handle.close();
-        throw new Error(
-          "ACPX provider executable directory identity changed after verification",
-        );
-      }
+      let currentDirectory: Awaited<ReturnType<typeof openVerifiedCommandDirectory>> | null = null;
       let currentDependencyAncestors: FileHandle[] = [];
       let currentRuntimeExecutable: FileHandle | null = null;
+      let currentCommandBytes: Buffer | null = null;
       try {
-        currentDependencyAncestors =
-          await openDependencyAncestors(dependencyAncestors);
-        if (runtimeExecutable !== null) {
-          const current = await openVerifiedRuntimeExecutable(
-            runtimeExecutable.path,
-            runtimeExecutable.digest,
-            profile.agent,
-          );
-          if (!sameIdentity(current.identity, runtimeExecutable.identity)) {
-            await current.handle.close();
-            throw new Error(
-              "ACPX provider runtime executable identity changed after verification",
-            );
-          }
-          currentRuntimeExecutable = current.handle;
+        const [directoryResult, ancestorsResult, runtimeResult, commandResult] =
+          await Promise.allSettled([
+            openVerifiedCommandDirectory(commandDirectory, "provider"),
+            openDependencyAncestors(dependencyAncestors),
+            runtimeExecutable !== null
+              ? openVerifiedRuntimeExecutable(
+                  runtimeExecutable.path,
+                  runtimeExecutable.digest,
+                  profile.agent,
+                )
+              : Promise.resolve(null),
+            inspectCommand(commandPath, commandDigest, "provider"),
+          ]);
+        if (directoryResult.status === "fulfilled") currentDirectory = directoryResult.value;
+        if (ancestorsResult.status === "fulfilled") currentDependencyAncestors = ancestorsResult.value;
+        if (runtimeResult.status === "fulfilled" && runtimeResult.value !== null) {
+          currentRuntimeExecutable = runtimeResult.value.handle;
         }
-        const current = await inspectCommand(
-          commandPath,
-          commandDigest,
-          "provider",
-        );
+        if (commandResult.status === "fulfilled") currentCommandBytes = commandResult.value.bytes;
+
+        if (directoryResult.status === "rejected") throw directoryResult.reason;
+        if (
+          !sameDirectoryIdentity(
+            currentDirectory!.identity,
+            commandDirectoryIdentity,
+          )
+        ) {
+          throw new Error(
+            "ACPX provider executable directory identity changed after verification",
+          );
+        }
+        if (ancestorsResult.status === "rejected") throw ancestorsResult.reason;
+        if (runtimeResult.status === "rejected") throw runtimeResult.reason;
+        if (
+          runtimeExecutable !== null &&
+          runtimeResult.value !== null &&
+          !sameIdentity(runtimeResult.value.identity, runtimeExecutable.identity)
+        ) {
+          throw new Error(
+            "ACPX provider runtime executable identity changed after verification",
+          );
+        }
+        if (commandResult.status === "rejected") throw commandResult.reason;
+        const current = commandResult.value;
         if (!sameIdentity(current.identity, commandIdentity)) {
-          current.bytes.fill(0);
           throw new Error(
             "ACPX provider executable identity changed after verification",
           );
@@ -902,7 +955,7 @@ export async function verifyQualifiedAcpxInstallation(
           try {
             // Bind copied trees to the identities retained by the verified lease.
             const paths = [commandDirectory, ...dependencyAncestors.map((root) => root.path)];
-            const handles = [currentDirectory.handle, ...currentDependencyAncestors];
+            const handles = [currentDirectory!.handle, ...currentDependencyAncestors];
             for (let index = 0; index < paths.length; index++) {
               const lexical = await lstat(paths[index]!, { bigint: true });
               const held = await handles[index]!.stat({ bigint: true });
@@ -916,12 +969,13 @@ export async function verifyQualifiedAcpxInstallation(
             }
           } catch (error) { await privateSnapshot.close(); throw error; }
         }
+        currentCommandBytes = null;
         return commandLease(
           commandDirectory,
           basename(commandPath),
           commandFormat,
           current.bytes,
-          currentDirectory.handle,
+          currentDirectory!.handle,
           currentDependencyAncestors,
           serverDependencyAncestorCount,
           serverPackageFormat,
@@ -931,8 +985,9 @@ export async function verifyQualifiedAcpxInstallation(
           privateSnapshot,
         );
       } catch (error) {
+        currentCommandBytes?.fill(0);
         await Promise.all([
-          currentDirectory.handle.close(),
+          ...(currentDirectory === null ? [] : [currentDirectory.handle.close()]),
           ...currentDependencyAncestors.map((handle) => handle.close()),
           ...(currentRuntimeExecutable === null
             ? []
@@ -1244,27 +1299,60 @@ export async function openVerifiedRuntimeExecutable(
     const cachedDigest = await executableDigestCache.read(fileIdentity(before));
     let digest = cachedDigest;
     let position = 0;
+    let trustedRomAdmitted = false;
+    if (digest === null && (await admitOpenFileOnTrustedLaunchRoot(handle, before, executablePath))) {
+      trustedRomAdmitted = true;
+      digest = expectedDigest;
+    }
     if (digest === null) {
       const hash = createHash("sha256");
-      const buffer = Buffer.alloc(1024 * 1024);
+      const totalSize = Number(before.size);
+      const chunkSize = Math.min(4 * 1024 * 1024, Math.max(1, totalSize));
+      let currentBuffer = Buffer.allocUnsafe(chunkSize);
+      let nextBuffer = totalSize > chunkSize ? Buffer.allocUnsafe(chunkSize) : null;
       try {
-        while (position < Number(before.size)) {
-          const { bytesRead } = await handle.read(
-            buffer,
-            0,
-            Math.min(buffer.length, Number(before.size) - position),
-            position,
-          );
-          if (bytesRead === 0) break;
-          hash.update(buffer.subarray(0, bytesRead));
-          position += bytesRead;
+        let readResult = await handle.read(
+          currentBuffer,
+          0,
+          Math.min(chunkSize, totalSize),
+          0,
+        );
+        while (position < totalSize) {
+          if (readResult.bytesRead === 0) break;
+          const bytesRead = readResult.bytesRead;
+          const nextPosition = position + bytesRead;
+          const hasMore = nextPosition < totalSize;
+          const nextReadPromise = hasMore && nextBuffer !== null
+            ? handle.read(
+                nextBuffer,
+                0,
+                Math.min(chunkSize, totalSize - nextPosition),
+                nextPosition,
+              )
+            : null;
+          hash.update(currentBuffer.subarray(0, bytesRead));
+          position = nextPosition;
+          if (nextReadPromise !== null) {
+            readResult = await nextReadPromise;
+            const swapped = currentBuffer;
+            currentBuffer = nextBuffer!;
+            nextBuffer = swapped;
+          } else if (hasMore) {
+            readResult = await handle.read(
+              currentBuffer,
+              0,
+              Math.min(chunkSize, totalSize - position),
+              position,
+            );
+          }
         }
       } finally {
-        buffer.fill(0);
+        currentBuffer.fill(0);
+        nextBuffer?.fill(0);
       }
       digest = `sha256:${hash.digest("hex")}`;
     }
-    if (cachedDigest === null && position === Number(before.size) && digest === expectedDigest) {
+    if (cachedDigest === null && !trustedRomAdmitted && position === Number(before.size) && digest === expectedDigest) {
       await executableDigestCache.write(fileIdentity(before), digest);
     }
     const after = await handle.stat({ bigint: true });
@@ -1274,7 +1362,7 @@ export async function openVerifiedRuntimeExecutable(
     const beforeIdentity = fileIdentity(before);
     const afterIdentity = fileIdentity(after);
     if (
-      (cachedDigest === null && position !== Number(before.size)) ||
+      (cachedDigest === null && !trustedRomAdmitted && position !== Number(before.size)) ||
       lexicalAfter === null ||
       lexicalAfter.isSymbolicLink() ||
       !lexicalAfter.isFile() ||

@@ -33,6 +33,24 @@ describe("ACPX driver profile", () => {
     },
   );
 
+  it.each([
+    ["claude", "available"],
+    ["antigravity", "available"],
+    ["grok", "available"],
+    ["pi", "unsupported"],
+  ] as const)(
+    "advertises structured delegation for %s as %s",
+    (agent, availability) => {
+      const delegation = acpxCapabilities(agent).typedEventFamilies?.find(
+        (family) => family.family === "delegation",
+      );
+      expect(delegation).toMatchObject({
+        availability,
+        detailLevel: availability === "available" ? "structured" : "summary",
+      });
+    },
+  );
+
   it("describes only implemented ACPX capability boundaries", () => {
     expect(acpxDriverDescriptor("claude")).toMatchObject({
       kind: "acpx_runtime",

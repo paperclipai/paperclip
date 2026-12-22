@@ -8,6 +8,7 @@ import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_A
 import { planNotProducedDecision } from "./plan-mode-status.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE,
   NATIVE_AGENT_BLOCKER_MAX_CONTINUATIONS } from "./native-agent-blocker.js";
+import { RETIRED_CASE_HANDOFF_CONTINUATION_CODE } from "./native-session-resume.js";
 
 export const NATIVE_STATUS_ARBITER_POLICY_VERSION = "phase6-v14";
 
@@ -18,6 +19,9 @@ export const EXTERNAL_CHAT_RESPONSE_WAIT_AUTHORIZATION_LOST = "external_chat_res
 export const NATIVE_BLOCKER_SUPERSEDED_BY_QUEUED_REQUEST_CODE = "native_blocker_superseded_by_queued_request";
 export const NATIVE_RUN_FAILED_CONTINUATION_EXHAUSTED_ACTION =
   "The agent's turn failed again after Paperclip continued it automatically. The saved work is kept. Check the failed run, then Retry the task.";
+export const RETIRED_CASE_HANDOFF_SUPERSEDED_CODE = "retired_case_handoff_continuation_superseded";
+export const RETIRED_CASE_HANDOFF_ACTION =
+  "Cases and case handoffs were retired; continue or reassign the task explicitly.";
 
 export type NativeAuthoritativeIssueStatus =
   | "backlog"
@@ -106,22 +110,10 @@ export interface NativeStatusDecision {
   } | null;
   effects: NativeStatusEffect[];
   blockerOwnerKind?: string;
-  /** Hand the task to this agent when a blocked report names another agent owner. */
-  handoffAgentId?: string;
 }
 
 function humanBlockerOwner(blocker: NativeEvidenceAssessment["blocker"]): IssueUnblockDescriptor["owner"] {
   return blocker?.ownerUserId ? { userId: blocker.ownerUserId } : "board";
-}
-
-/** Resolve the saved unblock owner and optional handoff target for a blocker. */
-function resolveBlockerHandoff(blocker: NativeEvidenceAssessment["blocker"], agentId: string, handoffLocked?: boolean):
-  { owner: IssueUnblockDescriptor["owner"]; handoffAgentId?: string; namedOtherAgent: boolean } {
-  const raw = blocker?.ownerAgentId ? { agentId: blocker.ownerAgentId }
-    : blocker?.boardOwned ? humanBlockerOwner(blocker) : { agentId };
-  const namedOtherAgent = typeof raw === "object" && "agentId" in raw && raw.agentId !== agentId;
-  if (!namedOtherAgent) return { owner: raw, namedOtherAgent: false };
-  return handoffLocked ? { owner: "board", namedOtherAgent: true } : { owner: raw, handoffAgentId: raw.agentId, namedOtherAgent: true };
 }
 
 /**
@@ -212,10 +204,7 @@ export function supersedeHandedOffDecision(
     && !(effect.kind === "record_finalization_error" && effect.cause !== "workspace_finalization_failed"));
   const governed = effects.some(effect => effect.kind === "create_interaction");
   if (decision.statusAction === "preserve" || governed) {
-    const { handoffAgentId: _handoff, ...rest } = decision;
-    return effects.length === decision.effects.length && !decision.handoffAgentId
-      ? decision
-      : { ...rest, effects };
+    return effects.length === decision.effects.length ? decision : { ...decision, effects };
   }
   return {
     policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
@@ -256,7 +245,9 @@ export function arbitrateNativeStatus(input: {
   /** A Plan-mode run settled with no unanswered plan revision to review. */
   planNotProduced?: boolean;
   monitorWaitAuthorized?: boolean;
-  caseHandoffAuthorized?: boolean;
+  /** An accepted result saved by the previous release carried `continuation.kind === "case_handoff"`. */
+  retiredCaseHandoffContinuation?: boolean;
+  retiredCaseHandoffSuperseded?: boolean;
   /** The saved timer already admitted another run and this run no longer owns checkout. */
   monitorWaitDispatched?: boolean;
   monitorWaitPreserved?: boolean;
@@ -290,8 +281,6 @@ export function arbitrateNativeStatus(input: {
   /** The current owner's blocked report names a system-owned environment or tool outage. */
   environmentBlocker?: boolean;
   agentBlockerRecoverable?: boolean;
-  /** The task cannot change agent assignee (conversation, external chat binding, non-owner run, or unassignable owner). */
-  blockerHandoffLocked?: boolean;
   /** A chat request for this task and agent is waiting as a deferred wake behind this run. */
   hasQueuedChatRequest?: boolean;
   failureRetryCount?: number;
@@ -346,11 +335,20 @@ export function arbitrateNativeStatus(input: {
     statusAction: "preserve", toStatus: input.priorIssueStatus,
     reasonCode: "provider_failure_authority_superseded", unblockDescriptor: null, effects: [],
   };
-  if (input.caseHandoffAuthorized) return {
+  if (input.retiredCaseHandoffSuperseded) return {
     policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
     statusAction: "preserve", toStatus: input.priorIssueStatus,
-    reasonCode: "case_handoff_waiting_for_release", unblockDescriptor: null,
-    effects: [{ kind: "release_checkout" }],
+    reasonCode: RETIRED_CASE_HANDOFF_SUPERSEDED_CODE, unblockDescriptor: null, effects: [],
+  };
+  if (input.retiredCaseHandoffContinuation) return {
+    policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+    statusAction: "blocked", toStatus: "blocked",
+    reasonCode: RETIRED_CASE_HANDOFF_CONTINUATION_CODE,
+    unblockDescriptor: { owner: "board", action: RETIRED_CASE_HANDOFF_ACTION },
+    effects: [
+      { kind: "release_checkout" },
+      { kind: "bind_blocker", owner: "board", action: RETIRED_CASE_HANDOFF_ACTION },
+    ],
   };
   if (input.providerModelRejected && input.terminalState === "failed" &&
       input.nativeReviewOutcome !== "stale" && input.nativeReviewOutcome !== "resolved") {
@@ -546,23 +544,25 @@ export function arbitrateNativeStatus(input: {
     input.hasUnresolvedIssueBlockers === true &&
     (["done", "blocked"].includes(input.assessment.reportedDisposition) || unfinishedResponseWait || (input.assessment.continuation?.kind === "monitor" && !authorizedMonitorWait))
   ) {
-    const { owner, handoffAgentId } = resolveBlockerHandoff(
-      input.assessment.blocker, input.agentId, input.blockerHandoffLocked,
-    );
+    // Naming a dependency's agent in blocker.owner is descriptive only; the
+    // reporting assignee keeps this task and resumes when the dependency finishes.
+    const owner =
+      input.assessment.blocker?.boardOwned &&
+      input.assessment.blocker.ownerKind !== "agent"
+        ? humanBlockerOwner(input.assessment.blocker)
+        : { agentId: input.agentId };
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
       statusAction: "blocked",
       toStatus: "blocked",
       reasonCode: "durable_dependency_blocker_bound",
-      ...(handoffAgentId ? { handoffAgentId } : {}),
       unblockDescriptor: {
         owner,
         action:
           input.assessment.blocker?.unblockAction ??
           "Wait for the issue's durable dependency blockers to complete.",
       },
-      // Dependency completion owns the wake (and wakes the current assignee,
-      // which becomes handoffAgentId when a named agent takes over).
+      // Dependency completion owns the wake and resumes the current assignee.
       effects: [],
     };
   }
@@ -742,37 +742,39 @@ export function arbitrateNativeStatus(input: {
     input.assessment.reportedDisposition === "blocked" &&
     input.assessment.blocker
   ) {
-    const { owner, handoffAgentId, namedOtherAgent } = resolveBlockerHandoff(
-      input.assessment.blocker, input.agentId, input.blockerHandoffLocked,
-    );
+    // paperclip_block never reassigns the task to another agent. When a
+    // non-dependency blocker names another agent, leave it blocked for the
+    // board to decide without waking the reporting agent or the named agent.
     const action = input.assessment.blocker.unblockAction;
     if (input.assessment.blocker.scope === "task_wide") {
+      const owner =
+        namedOtherAgent || input.assessment.blocker.boardOwned
+          ? humanBlockerOwner(input.assessment.blocker)
+          : { agentId: input.agentId };
       return {
         policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
         statusAction: "blocked",
         toStatus: "blocked",
         reasonCode: "task_wide_blocker_bound",
         blockerOwnerKind: input.assessment.blocker.ownerKind,
-        ...(handoffAgentId ? { handoffAgentId } : {}),
         unblockDescriptor: { owner, action },
         effects: [
           { kind: "bind_blocker", owner, action },
-          // A named human or other-agent owner owns the next action; do not
-          // also wake the reporting agent to repeat the blocked work.
+          // A named human or other-agent owner means the reporting agent should
+          // not be immediately re-woken to repeat the blocked work.
           ...(input.assessment.blocker.ownerUserId || namedOtherAgent ? [] : [{
             kind: "notify_owner" as const, agentId: input.agentId, reason: "task_wide_blocker_bound",
           }]),
         ],
       };
     }
-    const currentTrackOwner = handoffAgentId ? owner : humanBlockerOwner(input.assessment.blocker);
+    const currentTrackOwner = humanBlockerOwner(input.assessment.blocker);
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
       statusAction: "blocked",
       toStatus: "blocked",
       reasonCode: "current_track_blocker_waiting",
       blockerOwnerKind: input.assessment.blocker.ownerKind,
-      ...(handoffAgentId ? { handoffAgentId } : {}),
       // A provider's current_track label is not evidence that another
       // authorized, productive track exists. Bind the actual unblock request
       // without waking the same agent to repeat the blocked work or old title.
@@ -938,7 +940,6 @@ export function arbitrateNativeStatus(input: {
   if (
     input.assessment.reportedDisposition === "yielded" &&
     input.assessment.continuation &&
-    input.assessment.continuation.kind !== "case_handoff" &&
     !unfinishedResponseWait
   ) {
     return {

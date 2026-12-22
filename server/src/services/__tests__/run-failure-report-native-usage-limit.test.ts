@@ -155,6 +155,48 @@ describeEmbeddedPostgres("reportRunFailure native provider usage limits", () => 
     expect(mockCaptureRunFailure).toHaveBeenCalledTimes(1);
   });
 
+  /** The persisted shape of staging PAPERCLIP-BACKEND-8Z when Grok refused an unsigned-in account. */
+  const startupAuthFailure = {
+    schema: "paperclip.provider-failure.v1", provider: "grok", phase: "startup", category: "authentication",
+    message: "Authentication required", retryability: "requires_action",
+  };
+  function nativeStartupAuthRun(overrides: Partial<typeof heartbeatRuns.$inferSelect> = {}) {
+    return nativeUsageLimitRun({
+      error: "PRP command session.open failed: failed to start ACPX provider: ACPX sidecar command session.open was rejected (retryable=false, classification=provider_authentication)",
+      errorCode: "native_provider_startup_rejected",
+      resultJson: { providerFailure: startupAuthFailure },
+      ...overrides,
+    });
+  }
+
+  it("keeps a native session start refused for authentication on the user's reconnect request", async () => {
+    const run = nativeStartupAuthRun();
+    const before = structuredClone(run);
+    for (const phase of [undefined, "execute"] as const) await reportRunFailure(db, run, { phase });
+    expect(mockCaptureRunFailure).not.toHaveBeenCalled();
+    expect(run).toEqual(before);
+  });
+
+  it.each([
+    { status: "timed_out" }, { signal: "SIGTERM" }, { runtimeMode: "legacy" },
+    { errorCode: "provider_session_open_rejected" }, { resultJson: {} }, { resultJson: null },
+    { resultJson: { providerFailure: { ...startupAuthFailure, phase: "turn" } } },
+    { resultJson: { providerFailure: { ...startupAuthFailure, retryability: "unknown" } } },
+    { resultJson: { providerFailure: { ...startupAuthFailure, category: "permission" } } },
+    { resultJson: { providerFailure: { ...startupAuthFailure, category: "invalid_request" } } },
+    { resultJson: { providerFailure: { ...startupAuthFailure, provider: "sandbox" } } },
+  ])("reports a native startup refusal without a reconnectable authentication failure: %j", async (overrides) => {
+    await reportRunFailure(db, nativeStartupAuthRun(overrides), { phase: "execute" });
+    expect(mockCaptureRunFailure).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports a native startup authentication refusal during setup or when every failure is reported", async () => {
+    await reportRunFailure(db, nativeStartupAuthRun(), { phase: "setup" });
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", "all");
+    await reportRunFailure(db, nativeStartupAuthRun(), { phase: "execute" });
+    expect(mockCaptureRunFailure).toHaveBeenCalledTimes(2);
+  });
+
   it("reports a native usage limit during setup", async () => {
     await reportRunFailure(db, nativeUsageLimitRun(), { phase: "setup" });
     expect(mockCaptureRunFailure).toHaveBeenCalledTimes(1);

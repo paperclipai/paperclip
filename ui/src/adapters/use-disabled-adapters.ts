@@ -1,9 +1,8 @@
 import { useEffect, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { adaptersApi } from "@/api/adapters";
+import { adapterCatalogQueryOptions } from "@/adapters/adapters-query";
 import { setDisabledAdapterTypes } from "@/adapters/disabled-store";
 import { syncExternalAdapters } from "@/adapters/registry";
-import { queryKeys } from "@/lib/queryKeys";
 
 /**
  * Fetch adapters and keep the disabled-adapter store + UI adapter registry
@@ -19,10 +18,8 @@ import { queryKeys } from "@/lib/queryKeys";
 export function useDisabledAdaptersSync(options: { enabled?: boolean } = {}): Set<string> {
   const enabled = options.enabled ?? true;
   const { data: adapters } = useQuery({
-    queryKey: queryKeys.adapters.all,
-    queryFn: () => adaptersApi.list(),
+    ...adapterCatalogQueryOptions(),
     enabled,
-    staleTime: 5 * 60 * 1000,
   });
 
   // Eagerly register external adapter types in the UI registry so that
@@ -78,10 +75,8 @@ export function useDisabledAdaptersSync(options: { enabled?: boolean } = {}): Se
 export function useAdapterRegistryLoaded(options: { enabled?: boolean } = {}): boolean {
   const enabled = options.enabled ?? true;
   const { data: adapters } = useQuery({
-    queryKey: queryKeys.adapters.all,
-    queryFn: () => adaptersApi.list(),
+    ...adapterCatalogQueryOptions(),
     enabled,
-    staleTime: 5 * 60 * 1000,
   });
   return adapters !== undefined;
 }

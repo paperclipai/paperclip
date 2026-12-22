@@ -385,6 +385,7 @@ if [ "$dry_run" = true ]; then
         node "$REPO_ROOT/scripts/prepare-bundled-package.mjs" "$REPO_ROOT/$pkg_dir" "$publish_dir"
         cd "$publish_dir"
         run_bundled_npm_pack pack --pack-destination "$publish_dir" 2>&1 | tail -3
+        cd "$REPO_ROOT"
         rm -rf "$publish_dir"
       else
         pnpm publish --dry-run --no-git-checks --tag "$DIST_TAG" 2>&1 | tail -3
@@ -426,15 +427,18 @@ else
       "$pkg_version" \
       "$publish_tool"; then
       if [ "$publish_tool" = "npm" ]; then
+        cd "$REPO_ROOT"
         rm -rf "$publish_dir"
       fi
       release_fail "stopping release: npm did not accept the publish of ${pkg_name}@${pkg_version}"
     fi
     if [ "$publish_tool" = "npm" ]; then
+      cd "$REPO_ROOT"
       rm -rf "$publish_dir"
     fi
     release_info "    ✓ npm accepted the publish"
   done <<< "$VERSIONED_PACKAGE_INFO"
+  cd "$REPO_ROOT"
   release_info "  ✓ npm accepted every package publish under dist-tag $DIST_TAG"
   if [ "$defer_registry_confirmation" = false ]; then
     release_info "  Waiting for registry visibility of all packages concurrently..."

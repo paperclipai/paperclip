@@ -106,3 +106,28 @@ it('keeps the Stop deadline active after cancellation returns until provider exi
   expect(providerPid).toBeTypeOf('number');
   expect(() => process.kill(providerPid!, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
 }, 10000);
+
+it('starts a fresh persistent ACP session when sessionParams are cleared after reset', async () => {
+  const { root, ctx, abort, started, execute } = await setup();
+  const running = execute({ ...ctx, runId: 'before-reset' });
+  await started;
+  abort.abort(new Error('Operator Stop'));
+  const first = await running;
+  expect(first.resultJson?.executionCancellation).toMatchObject({ state: 'acknowledged' });
+
+  const second = await execute({
+    ...ctx,
+    runId: 'after-reset',
+    signal: undefined,
+    context: { prompt: 'After reset' },
+    runtime: { ...ctx.runtime, sessionParams: null },
+  });
+  expect(second.exitCode, JSON.stringify(second)).toBe(0);
+
+  const prompts = (await fs.readFile(path.join(root, 'prompts'), 'utf8'))
+    .trim()
+    .split('\n')
+    .map(line => JSON.parse(line));
+  expect(prompts).toHaveLength(2);
+  expect(prompts[1].sessionId).not.toBe(prompts[0].sessionId);
+}, 15000);

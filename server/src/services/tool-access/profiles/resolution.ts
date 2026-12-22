@@ -1,15 +1,53 @@
-import { and, asc, eq, inArray, or, sql, type AnyColumn } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or, sql, type AnyColumn, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, toolCatalogEntries, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
-import type { ToolCatalogEntry, ToolConnection, ToolProfileEffectiveSummary, ToolProfileWithDetails } from "@paperclipai/shared";
+import type { ToolCatalogEntry, ToolConnection, ToolProfileEffectiveConnectionsView, ToolProfileEffectiveSummary, ToolProfileEffectiveSummaryView, ToolProfileWithDetails } from "@paperclipai/shared";
 import { effectiveToolProfileBindings, profileIdsInBindingOrder } from "../../tool-profile-binding-precedence.js";
 import { readConnectionAccessBoundaries } from "../connection-access-boundary.js";
-import { buildProfileDetails, profileCatalogColumns, profileCatalogMatcher, toProfileBinding, toProfileEntry, type ProfileCatalogEntry, type ProfileEntryMatch, type ProfileCatalogMatch } from "./projection.js";
+import { buildProfileDetails, createCatalogById, profileCatalogColumns, profileCatalogMatcher, profileEffectiveConnectionsCatalogColumns, profileEffectiveSummaryCatalogColumns, profileSummaryEntryColumns, projectEffectiveToolProfileConnections, projectEffectiveToolProfileSummary, toProfileBinding, toProfileEntry, toSummaryCatalogEntry, type EffectiveConnectionSummary, type ProfileCatalogEntry, type ProfileEntryMatch, type ProfileCatalogMatch } from "./projection.js";
 type ProfileAssignmentDependencies = {
   assertOptionalAgent(companyId: string, agentId: string | null | undefined, label: string): Promise<void>;
-  resolveInstalledConnectionsForAgent(companyId: string, agentId: string): Promise<ToolConnection[]>;
+  resolveInstalledConnectionsForAgent(companyId: string, agentId: string, options?: { agentVerified?: boolean; view?: "full" | "connections" }): Promise<ToolConnection[]>;
   toCatalogEntry(row: typeof toolCatalogEntries.$inferSelect): ToolCatalogEntry;
 };
+
+function columnMatchesValues(column: AnyColumn, values: Array<string | null>): SQL | null {
+  const distinct = [...new Set(values)];
+  if (distinct.length === 0) return null;
+  const nonNull = distinct.filter((value): value is string => value !== null);
+  const includeNull = distinct.includes(null);
+  if (nonNull.length > 0 && includeNull) {
+    return or(inArray(column, nonNull), isNull(column)) ?? null;
+  }
+  if (nonNull.length > 0) {
+    return inArray(column, nonNull);
+  }
+  return isNull(column);
+}
+
+function buildIncludeCatalogFilter(entries: ProfileEntryMatch[]): SQL | null {
+  const connectionIds: Array<string | null> = [];
+  const applicationIds: Array<string | null> = [];
+  const catalogEntryIds: Array<string | null> = [];
+  const toolNames: Array<string | null> = [];
+  const riskLevels: Array<string | null> = [];
+  for (const entry of entries) {
+    if (entry.selectorType === "connection") connectionIds.push(entry.connectionId);
+    else if (entry.selectorType === "application") applicationIds.push(entry.applicationId);
+    else if (entry.selectorType === "catalog_entry") catalogEntryIds.push(entry.catalogEntryId);
+    else if (entry.selectorType === "tool_name") toolNames.push(entry.toolName);
+    else if (entry.selectorType === "risk_level") riskLevels.push(entry.riskLevel);
+  }
+  const predicates = [
+    columnMatchesValues(toolCatalogEntries.connectionId, connectionIds),
+    columnMatchesValues(toolCatalogEntries.applicationId, applicationIds),
+    columnMatchesValues(toolCatalogEntries.id, catalogEntryIds),
+    columnMatchesValues(toolCatalogEntries.toolName, toolNames),
+    columnMatchesValues(toolCatalogEntries.riskLevel, riskLevels),
+  ].filter((predicate): predicate is SQL => predicate !== null);
+  if (predicates.length === 0) return null;
+  return predicates.length === 1 ? predicates[0]! : (or(...predicates) ?? null);
+}
 
 function catalogValuesContain(column: AnyColumn, values: Array<string | null>) {
   const distinct = [...new Set(values)];
@@ -66,22 +104,24 @@ function resolveCatalogAccess(
 
 export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolveInstalledConnectionsForAgent, toCatalogEntry }: ProfileAssignmentDependencies) {
   async function readEffectiveProfileState(companyId: string, agentId: string) {
-    await assertOptionalAgent(
-      companyId,
-      agentId,
-      "Tool profile effective agent",
-    );
-    const matchingBindings = await db
-      .select()
-      .from(toolProfileBindings)
-      .where(and(eq(toolProfileBindings.companyId, companyId), or(
-        and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, companyId)),
-        and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, agentId)),
-      )))
-      .orderBy(
-        asc(toolProfileBindings.priority),
-        asc(toolProfileBindings.createdAt),
-      );
+    const [, matchingBindings] = await Promise.all([
+      assertOptionalAgent(
+        companyId,
+        agentId,
+        "Tool profile effective agent",
+      ),
+      db
+        .select()
+        .from(toolProfileBindings)
+        .where(and(eq(toolProfileBindings.companyId, companyId), or(
+          and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, companyId)),
+          and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, agentId)),
+        )))
+        .orderBy(
+          asc(toolProfileBindings.priority),
+          asc(toolProfileBindings.createdAt),
+        ),
+    ]);
     const candidateProfileIds = profileIdsInBindingOrder(matchingBindings);
     if (candidateProfileIds.length === 0) return { bindings: [], activeProfiles: [] };
     const candidateProfiles = await db
@@ -109,20 +149,17 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     return { bindings, activeProfiles };
   }
 
-  async function filterCatalogByConnectionInstalls<T extends { connectionId: string }>(
+  async function readBlockedConnectionIds(
     companyId: string,
     agentId: string,
-    catalog: T[],
-    installedConnections: ToolConnection[],
-  ): Promise<T[]> {
-    if (catalog.length === 0) return catalog;
+    connectionIds: readonly string[],
+    installedConnections: ReadonlyArray<Pick<EffectiveConnectionSummary, "id">>,
+  ): Promise<Set<string>> {
     const installedIds = new Set(installedConnections.map((connection) => connection.id));
     const uninstalledConnectionIds = [...new Set(
-      catalog
-        .map((entry) => entry.connectionId)
-        .filter((connectionId) => !installedIds.has(connectionId)),
+      connectionIds.filter((connectionId) => !installedIds.has(connectionId)),
     )];
-    if (uninstalledConnectionIds.length === 0) return catalog;
+    if (uninstalledConnectionIds.length === 0) return new Set();
     const boundaries = await readConnectionAccessBoundaries(db, {
       companyId,
       agentId,
@@ -134,8 +171,80 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
         blockedConnectionIds.add(connectionId);
       }
     }
+    return blockedConnectionIds;
+  }
+
+  async function filterCatalogByConnectionInstalls<T extends { connectionId: string }>(
+    companyId: string,
+    agentId: string,
+    catalog: T[],
+    installedConnections: ToolConnection[],
+  ): Promise<T[]> {
+    if (catalog.length === 0) return catalog;
+    const blockedConnectionIds = await readBlockedConnectionIds(
+      companyId,
+      agentId,
+      catalog.map((entry) => entry.connectionId),
+      installedConnections,
+    );
     if (blockedConnectionIds.size === 0) return catalog;
     return catalog.filter((entry) => !blockedConnectionIds.has(entry.connectionId));
+  }
+
+  async function resolveCompanyAgentIdsForBindings(
+    companyId: string,
+    verifiedAgentId: string,
+    bindings: Array<Pick<typeof toolProfileBindings.$inferSelect, "targetType" | "targetId">>,
+  ): Promise<string[]> {
+    const hasCompanyBinding = bindings.some(
+      (binding) => binding.targetType === "company" && binding.targetId === companyId,
+    );
+    if (hasCompanyBinding) {
+      const companyAgents = await db
+        .select({ id: agents.id })
+        .from(agents)
+        .where(eq(agents.companyId, companyId));
+      return companyAgents.map((agent) => agent.id);
+    }
+    return [verifiedAgentId];
+  }
+
+  async function loadEffectiveProfileStateWithInstalled(companyId: string, agentId: string) {
+    const installedConnectionsPromise = resolveInstalledConnectionsForAgent(
+      companyId,
+      agentId,
+      { agentVerified: true },
+    );
+    installedConnectionsPromise.catch(() => undefined);
+    try {
+      const state = await readEffectiveProfileState(companyId, agentId);
+      return { ...state, installedConnectionsPromise };
+    } catch (error) {
+      await installedConnectionsPromise.catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async function resolveEligibleAccess<TEntry extends ProfileCatalogMatch>(input: {
+    companyId: string;
+    agentId: string;
+    activeProfiles: Array<Pick<typeof toolProfiles.$inferSelect, "id" | "defaultAction">>;
+    entries: Array<ProfileEntryMatch & { profileId: string; effect: string }>;
+    catalog: TEntry[];
+    installedConnections: ToolConnection[];
+  }) {
+    const eligibleCatalog = await filterCatalogByConnectionInstalls(
+      input.companyId,
+      input.agentId,
+      input.catalog,
+      input.installedConnections,
+    );
+    const { allowedCatalogIds, allowedToolNames } = resolveCatalogAccess(
+      input.activeProfiles,
+      input.entries,
+      eligibleCatalog,
+    );
+    return { eligibleCatalog, allowedCatalogIds, allowedToolNames };
   }
 
   async function resolveEffectiveProfiles<TEntry extends ProfileCatalogEntry, TAllowedTool>(
@@ -144,7 +253,8 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     loadCatalog: () => PromiseLike<TEntry[]>,
     toAllowedTool: (entry: TEntry) => TAllowedTool,
   ): Promise<Omit<ToolProfileEffectiveSummary, "allowedTools"> & { allowedTools: TAllowedTool[] }> {
-    const { bindings, activeProfiles } = await readEffectiveProfileState(companyId, agentId);
+    const { bindings, activeProfiles, installedConnectionsPromise } =
+      await loadEffectiveProfileStateWithInstalled(companyId, agentId);
     if (activeProfiles.length === 0) {
       return {
         agentId,
@@ -153,14 +263,11 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
         bindings: bindings.map(toProfileBinding),
         allowedTools: [],
         allowedToolNames: [],
-        installedConnections: await resolveInstalledConnectionsForAgent(
-          companyId,
-          agentId,
-        ),
+        installedConnections: await installedConnectionsPromise,
       };
     }
     const activeProfileIds = activeProfiles.map((profile) => profile.id);
-    const [entries, catalog, companyAgents, installedConnections] = await Promise.all([
+    const [entries, catalog, agentIds, installedConnections] = await Promise.all([
       db
         .select()
         .from(toolProfileEntries)
@@ -172,14 +279,8 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
         )
         .orderBy(asc(toolProfileEntries.createdAt)),
       loadCatalog(),
-      db
-        .select({ id: agents.id })
-        .from(agents)
-        .where(eq(agents.companyId, companyId)),
-      resolveInstalledConnectionsForAgent(
-        companyId,
-        agentId,
-      ),
+      resolveCompanyAgentIdsForBindings(companyId, agentId, bindings),
+      installedConnectionsPromise,
     ]);
     const entriesByProfile = new Map<
       string,
@@ -190,17 +291,31 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
       list.push(entry);
       entriesByProfile.set(entry.profileId, list);
     }
-    const eligibleCatalog = await filterCatalogByConnectionInstalls(companyId, agentId, catalog, installedConnections);
-    const { allowedCatalogIds, allowedToolNames } = resolveCatalogAccess(activeProfiles, entries, eligibleCatalog);
-    const agentIds = companyAgents.map((agent) => agent.id);
+    const bindingsByProfile = new Map<
+      string,
+      Array<typeof toolProfileBindings.$inferSelect>
+    >();
+    for (const binding of bindings) {
+      const list = bindingsByProfile.get(binding.profileId) ?? [];
+      list.push(binding);
+      bindingsByProfile.set(binding.profileId, list);
+    }
+    const { eligibleCatalog, allowedCatalogIds, allowedToolNames } = await resolveEligibleAccess({
+      companyId,
+      agentId,
+      activeProfiles,
+      entries,
+      catalog,
+      installedConnections,
+    });
+    const getCatalogById = createCatalogById(eligibleCatalog);
     const details: ToolProfileWithDetails[] = activeProfiles.map((profile) =>
       buildProfileDetails({
         profile,
         entries: entriesByProfile.get(profile.id) ?? [],
-        bindings: bindings.filter(
-          (binding) => binding.profileId === profile.id,
-        ),
+        bindings: bindingsByProfile.get(profile.id) ?? [],
         catalog: eligibleCatalog,
+        catalogById: getCatalogById,
         agentIds,
       }),
     );
@@ -220,31 +335,20 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     };
   }
   async function getConnectionAssignmentsForAgent(companyId: string, agentId: string, connectionIds: string[]) {
-    const { activeProfiles } = await readEffectiveProfileState(companyId, agentId);
+    const { activeProfiles, installedConnectionsPromise } =
+      await loadEffectiveProfileStateWithInstalled(companyId, agentId);
     if (activeProfiles.length === 0 || connectionIds.length === 0) {
-      return { allowedConnectionIds: [], installedConnections: await resolveInstalledConnectionsForAgent(companyId, agentId) };
+      return { allowedConnectionIds: [], installedConnections: await installedConnectionsPromise };
     }
     const [catalog, installedConnections] = await Promise.all([
-      db.select({
-        id: toolCatalogEntries.id,
-        applicationId: toolCatalogEntries.applicationId,
-        connectionId: toolCatalogEntries.connectionId,
-        toolName: toolCatalogEntries.toolName,
-        riskLevel: toolCatalogEntries.riskLevel,
-      }).from(toolCatalogEntries).where(and(
-        eq(toolCatalogEntries.companyId, companyId), eq(toolCatalogEntries.status, "active"), inArray(toolCatalogEntries.connectionId, connectionIds),
+      db.select(profileEffectiveConnectionsCatalogColumns).from(toolCatalogEntries).where(and(
+        eq(toolCatalogEntries.companyId, companyId), sql`${toolCatalogEntries.status} = 'active'`, inArray(toolCatalogEntries.connectionId, connectionIds),
       )),
-      resolveInstalledConnectionsForAgent(companyId, agentId),
+      installedConnectionsPromise,
     ]);
     const entries = catalog.length === 0 ? [] : await db.select({
       profileId: toolProfileEntries.profileId,
-      effect: toolProfileEntries.effect,
-      selectorType: toolProfileEntries.selectorType,
-      applicationId: toolProfileEntries.applicationId,
-      connectionId: toolProfileEntries.connectionId,
-      catalogEntryId: toolProfileEntries.catalogEntryId,
-      toolName: toolProfileEntries.toolName,
-      riskLevel: toolProfileEntries.riskLevel,
+      ...profileSummaryEntryColumns,
     }).from(toolProfileEntries).where(and(
       eq(toolProfileEntries.companyId, companyId), inArray(toolProfileEntries.profileId, activeProfiles.map(profile => profile.id)),
       or(
@@ -255,43 +359,339 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
         and(eq(toolProfileEntries.selectorType, "risk_level"), catalogValuesContain(toolProfileEntries.riskLevel, catalog.map(entry => entry.riskLevel))),
       ),
     ));
-    const eligibleCatalog = await filterCatalogByConnectionInstalls(companyId, agentId, catalog, installedConnections);
-    const { allowedCatalogIds } = resolveCatalogAccess(activeProfiles, entries, eligibleCatalog);
+    const { eligibleCatalog, allowedCatalogIds } = await resolveEligibleAccess({
+      companyId,
+      agentId,
+      activeProfiles,
+      entries,
+      catalog,
+      installedConnections,
+    });
     return {
       allowedConnectionIds: [...new Set(eligibleCatalog.filter(entry => allowedCatalogIds.has(entry.id)).map(entry => entry.connectionId))],
       installedConnections,
     };
   }
 
+  function loadActiveProfileCatalog(companyId: string) {
+    return db
+      .select(profileCatalogColumns)
+      .from(toolCatalogEntries)
+      .where(and(
+        eq(toolCatalogEntries.companyId, companyId),
+        sql`${toolCatalogEntries.status} = 'active'`,
+      ))
+      .orderBy(asc(toolCatalogEntries.toolName));
+  }
+
+  async function filterAllowedConnectionIdsByInstalls(
+    companyId: string,
+    agentId: string,
+    candidateConnectionIds: readonly string[],
+    installedConnections: ReadonlyArray<Pick<EffectiveConnectionSummary, "id">>,
+  ): Promise<string[]> {
+    const uniqueCandidates = [...new Set(candidateConnectionIds)];
+    if (uniqueCandidates.length === 0) return [];
+    const blockedConnectionIds = await readBlockedConnectionIds(
+      companyId,
+      agentId,
+      uniqueCandidates,
+      installedConnections,
+    );
+    if (blockedConnectionIds.size === 0) return uniqueCandidates;
+    return uniqueCandidates.filter((connectionId) => !blockedConnectionIds.has(connectionId));
+  }
+
+  async function readEffectiveProfileConnectionsStateWithInstalled(companyId: string, agentId: string) {
+    const installedConnectionsPromise = resolveInstalledConnectionsForAgent(
+      companyId,
+      agentId,
+      { agentVerified: true, view: "connections" },
+    );
+    installedConnectionsPromise.catch(() => undefined);
+    try {
+      const [, joinedRows] = await Promise.all([
+        assertOptionalAgent(
+          companyId,
+          agentId,
+          "Tool profile effective agent",
+        ),
+        db
+          .select({
+            profileId: toolProfileBindings.profileId,
+            targetType: toolProfileBindings.targetType,
+            targetId: toolProfileBindings.targetId,
+            priority: toolProfileBindings.priority,
+            createdAt: toolProfileBindings.createdAt,
+            profileKey: toolProfiles.profileKey,
+            metadata: toolProfiles.metadata,
+            status: toolProfiles.status,
+            defaultAction: toolProfiles.defaultAction,
+          })
+          .from(toolProfileBindings)
+          .innerJoin(
+            toolProfiles,
+            and(
+              eq(toolProfiles.id, toolProfileBindings.profileId),
+              eq(toolProfiles.companyId, companyId),
+            ),
+          )
+          .where(and(eq(toolProfileBindings.companyId, companyId), or(
+            and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, companyId)),
+            and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, agentId)),
+          )))
+          .orderBy(
+            asc(toolProfileBindings.priority),
+            asc(toolProfileBindings.createdAt),
+          ),
+      ]);
+      if (joinedRows.length === 0) {
+        return { activeProfiles: [], installedConnectionsPromise };
+      }
+      const profilesById = new Map<
+        string,
+        Pick<typeof toolProfiles.$inferSelect, "id" | "profileKey" | "metadata" | "status" | "defaultAction">
+      >();
+      for (const row of joinedRows) {
+        if (!profilesById.has(row.profileId)) {
+          profilesById.set(row.profileId, {
+            id: row.profileId,
+            profileKey: row.profileKey,
+            metadata: row.metadata,
+            status: row.status,
+            defaultAction: row.defaultAction,
+          });
+        }
+      }
+      const bindings = effectiveToolProfileBindings(
+        joinedRows,
+        [...profilesById.values()],
+      );
+      const profileIds = profileIdsInBindingOrder(bindings);
+      const activeProfiles = profileIds
+        .map((profileId) => profilesById.get(profileId) ?? null)
+        .filter((profile): profile is Pick<typeof toolProfiles.$inferSelect, "id" | "profileKey" | "metadata" | "status" | "defaultAction"> =>
+          Boolean(profile && profile.status === "active"),
+        );
+      return { activeProfiles, installedConnectionsPromise };
+    } catch (error) {
+      await installedConnectionsPromise.catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async function getEffectiveProfileConnectionsForAgent(
+    companyId: string,
+    agentId: string,
+  ): Promise<ToolProfileEffectiveConnectionsView> {
+    const { activeProfiles, installedConnectionsPromise } =
+      await readEffectiveProfileConnectionsStateWithInstalled(companyId, agentId);
+    if (activeProfiles.length === 0) {
+      return projectEffectiveToolProfileConnections({
+        agentId,
+        profileIds: [],
+        allowedConnectionIds: [],
+        installedConnections: await installedConnectionsPromise,
+      });
+    }
+    const activeProfileIds = activeProfiles.map((profile) => profile.id);
+    const [entries, installedConnections] = await Promise.all([
+      db
+        .select({
+          profileId: toolProfileEntries.profileId,
+          ...profileSummaryEntryColumns,
+        })
+        .from(toolProfileEntries)
+        .where(
+          and(
+            eq(toolProfileEntries.companyId, companyId),
+            inArray(toolProfileEntries.profileId, activeProfileIds),
+          ),
+        ),
+      installedConnectionsPromise,
+    ]);
+
+    const hasAllowDefault = activeProfiles.some((profile) => profile.defaultAction === "allow");
+    const includeEntries = entries.filter((entry) => entry.effect === "include");
+    const hasPerToolRule = entries.some(
+      (entry) =>
+        entry.selectorType === "catalog_entry"
+        || entry.selectorType === "tool_name"
+        || entry.selectorType === "risk_level",
+    );
+
+    let candidateAllowedConnectionIds: string[];
+    if (!hasAllowDefault && includeEntries.length === 0) {
+      candidateAllowedConnectionIds = [];
+    } else if (!hasPerToolRule) {
+      const includeFilter = hasAllowDefault ? undefined : buildIncludeCatalogFilter(includeEntries);
+      if (!hasAllowDefault && !includeFilter) {
+        candidateAllowedConnectionIds = [];
+      } else {
+        const distinctPairs = await db
+          .selectDistinct({
+            connectionId: toolCatalogEntries.connectionId,
+            applicationId: toolCatalogEntries.applicationId,
+          })
+          .from(toolCatalogEntries)
+          .where(
+            and(
+              eq(toolCatalogEntries.companyId, companyId),
+              sql`${toolCatalogEntries.status} = 'active'`,
+              ...(includeFilter ? [includeFilter] : []),
+            ),
+          );
+        const syntheticCatalog: ProfileCatalogMatch[] = distinctPairs.map((pair, idx) => ({
+          id: `${idx}:${pair.connectionId}`,
+          connectionId: pair.connectionId,
+          applicationId: pair.applicationId,
+          toolName: "",
+          riskLevel: "read",
+        }));
+        const { allowedCatalogIds } = resolveCatalogAccess(
+          activeProfiles,
+          entries,
+          syntheticCatalog,
+        );
+        candidateAllowedConnectionIds = syntheticCatalog
+          .filter((entry) => allowedCatalogIds.has(entry.id))
+          .map((entry) => entry.connectionId);
+      }
+    } else {
+      const includeFilter = hasAllowDefault ? undefined : buildIncludeCatalogFilter(includeEntries);
+      if (!hasAllowDefault && !includeFilter) {
+        candidateAllowedConnectionIds = [];
+      } else if (!hasAllowDefault && entries.every((entry) => entry.effect === "include")) {
+        const distinctConnections = await db
+          .selectDistinct({
+            connectionId: toolCatalogEntries.connectionId,
+          })
+          .from(toolCatalogEntries)
+          .where(
+            and(
+              eq(toolCatalogEntries.companyId, companyId),
+              sql`${toolCatalogEntries.status} = 'active'`,
+              includeFilter!,
+            ),
+          );
+        candidateAllowedConnectionIds = distinctConnections.map((row) => row.connectionId);
+      } else {
+        const catalog = await db
+          .select(profileEffectiveConnectionsCatalogColumns)
+          .from(toolCatalogEntries)
+          .where(
+            and(
+              eq(toolCatalogEntries.companyId, companyId),
+              sql`${toolCatalogEntries.status} = 'active'`,
+              ...(includeFilter ? [includeFilter] : []),
+            ),
+          );
+        const { allowedCatalogIds } = resolveCatalogAccess(
+          activeProfiles,
+          entries,
+          catalog,
+        );
+        candidateAllowedConnectionIds = catalog
+          .filter((entry) => allowedCatalogIds.has(entry.id))
+          .map((entry) => entry.connectionId);
+      }
+    }
+
+    const allowedConnectionIds = await filterAllowedConnectionIdsByInstalls(
+      companyId,
+      agentId,
+      candidateAllowedConnectionIds,
+      installedConnections,
+    );
+
+    return projectEffectiveToolProfileConnections({
+      agentId,
+      profileIds: activeProfileIds,
+      allowedConnectionIds,
+      installedConnections,
+    });
+  }
+
+  async function getEffectiveProfilesForAgent(
+    companyId: string,
+    agentId: string,
+    options: { view: "connections" },
+  ): Promise<ToolProfileEffectiveConnectionsView>;
+  async function getEffectiveProfilesForAgent(
+    companyId: string,
+    agentId: string,
+    options: { view: "summary" },
+  ): Promise<ToolProfileEffectiveSummaryView>;
+  async function getEffectiveProfilesForAgent(
+    companyId: string,
+    agentId: string,
+    options?: { view?: "full" },
+  ): Promise<ToolProfileEffectiveSummary>;
+  async function getEffectiveProfilesForAgent(
+    companyId: string,
+    agentId: string,
+    options?: { view?: "connections" | "summary" | "full" },
+  ): Promise<ToolProfileEffectiveSummary | ToolProfileEffectiveSummaryView | ToolProfileEffectiveConnectionsView>;
+  async function getEffectiveProfilesForAgent(
+    companyId: string,
+    agentId: string,
+    options?: { view?: "connections" | "summary" | "full" },
+  ): Promise<ToolProfileEffectiveSummary | ToolProfileEffectiveSummaryView | ToolProfileEffectiveConnectionsView> {
+    if (options?.view === "connections") {
+      return getEffectiveProfileConnectionsForAgent(companyId, agentId);
+    }
+    const resolved = await resolveEffectiveProfiles(
+      companyId,
+      agentId,
+      () => loadActiveProfileCatalog(companyId),
+      (entry) => entry.id,
+    );
+    const allowedIds = resolved.allowedTools;
+    if (allowedIds.length === 0) {
+      const emptyResult = { ...resolved, allowedTools: [] };
+      return options?.view === "summary"
+        ? projectEffectiveToolProfileSummary(emptyResult)
+        : emptyResult;
+    }
+    if (options?.view === "summary") {
+      const summaryRows = await db
+        .select(profileEffectiveSummaryCatalogColumns)
+        .from(toolCatalogEntries)
+        .where(and(
+          eq(toolCatalogEntries.companyId, companyId),
+          inArray(toolCatalogEntries.id, allowedIds),
+        ));
+      const rowsById = new Map(summaryRows.map((row) => [row.id, row]));
+      const allowedTools = allowedIds
+        .map((id) => rowsById.get(id))
+        .filter((row): row is NonNullable<typeof row> => row !== undefined)
+        .map(toSummaryCatalogEntry);
+      return projectEffectiveToolProfileSummary({ ...resolved, allowedTools });
+    }
+    const fullRows = await db
+      .select()
+      .from(toolCatalogEntries)
+      .where(and(
+        eq(toolCatalogEntries.companyId, companyId),
+        inArray(toolCatalogEntries.id, allowedIds),
+      ));
+    const rowsById = new Map(fullRows.map((row) => [row.id, row]));
+    const allowedTools = allowedIds
+      .map((id) => rowsById.get(id))
+      .filter((row): row is NonNullable<typeof row> => row !== undefined)
+      .map(toCatalogEntry);
+    return { ...resolved, allowedTools };
+  }
+
   return {
     getConnectionAssignmentsForAgent,
-    getEffectiveProfilesForAgent: (companyId: string, agentId: string) =>
-      resolveEffectiveProfiles(
-        companyId,
-        agentId,
-        () => db
-          .select()
-          .from(toolCatalogEntries)
-          .where(and(
-            eq(toolCatalogEntries.companyId, companyId),
-            eq(toolCatalogEntries.status, "active"),
-          ))
-          .orderBy(asc(toolCatalogEntries.toolName)),
-        toCatalogEntry,
-      ),
+    getEffectiveProfilesForAgent,
 
     getEffectiveToolAssignmentsForAgent: (companyId: string, agentId: string) =>
       resolveEffectiveProfiles(
         companyId,
         agentId,
-        () => db
-          .select(profileCatalogColumns)
-          .from(toolCatalogEntries)
-          .where(and(
-            eq(toolCatalogEntries.companyId, companyId),
-            eq(toolCatalogEntries.status, "active"),
-          ))
-          .orderBy(asc(toolCatalogEntries.toolName)),
+        () => loadActiveProfileCatalog(companyId),
         ({ id, applicationId, connectionId, toolName }) => ({ id, applicationId, connectionId, toolName }),
       )
   };

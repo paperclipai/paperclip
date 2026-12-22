@@ -1,3 +1,4 @@
+import { ifGitFails } from "@paperclipai/adapter-utils/server-git";
 import { captureGitWorkspaceContents, assertGitWorkspaceContentsUnchanged, readManagedCheckoutContents, selectRestoredProjectRepositories, type ManagedCheckoutContents } from "./git-workspace-contents.js";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -93,10 +94,10 @@ async function restorePointBoundary(cwd: string, repoUrl: string, headOnRemote: 
   const head = (await gitCacheCommand(cwd, ["rev-parse", "--verify", "HEAD^{commit}"], signal)).trim();
   if (headOnRemote) return [head];
   const upstream = await gitCacheCommand(cwd, ["rev-parse", "--verify", "-q", "refs/remotes/origin/HEAD"], signal)
-    .catch(() => "");
+    .catch(ifGitFails(() => ""));
   const tip = upstream.trim();
   if (!tip) return [];
-  const base = (await gitCacheCommand(cwd, ["merge-base", "HEAD", tip], signal).catch(() => "")).trim();
+  const base = (await gitCacheCommand(cwd, ["merge-base", "HEAD", tip], signal).catch(ifGitFails(() => ""))).trim();
   if (!/^[a-f0-9]{40}$/.test(base)) return [];
   try { await verifyRemoteGitCommit(repoUrl, base, auth, signal); return [base]; }
   catch (error) { if (signal?.aborted) throw error; return []; }

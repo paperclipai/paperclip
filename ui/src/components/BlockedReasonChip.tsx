@@ -1,3 +1,5 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
+import { brandChipBadge } from "../lib/status-colors";
 import { AlertTriangle, Clock, Pause, User, Wrench } from "lucide-react";
 import type { ComponentType } from "react";
 import type { IssueBlockedInboxSeverity } from "@paperclipai/shared";
@@ -18,7 +20,14 @@ interface BlockedReasonChipProps {
 
 type IconComponent = ComponentType<{ className?: string; "aria-hidden"?: boolean | "true" | "false" }>;
 
-const VARIANT_STYLES: Record<BlockedReasonVariant, string> = {
+const VARIANT_STYLES: Record<BlockedReasonVariant, string> = uiRefresh ? {
+  needs_decision: brandChipBadge.violet,
+  recovery_required: brandChipBadge.blue,
+  stalled: brandChipBadge.amber,
+  needs_attention: brandChipBadge.amber,
+  external_wait: brandChipBadge.gray,
+  owner_paused: brandChipBadge.red,
+} : {
   needs_decision:
     "border-violet-300/70 bg-violet-50 text-violet-800 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300",
   recovery_required:
@@ -43,8 +52,8 @@ const VARIANT_ICONS: Record<BlockedReasonVariant, IconComponent> = {
 };
 
 const SEVERITY_DOT: Partial<Record<IssueBlockedInboxSeverity, string>> = {
-  critical: "bg-red-500",
-  high: "bg-orange-500",
+  critical: uiStyle("bg-red-500", "bg-destructive"),
+  high: uiStyle("bg-orange-500", "bg-(--priority-high)"),
 };
 
 export function BlockedReasonChip({

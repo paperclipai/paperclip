@@ -1,3 +1,4 @@
+import { ifGitGivesNoResult } from "@paperclipai/adapter-utils/server-git";
 import { execFile as execFileCallback } from "node:child_process";
 import { lstat, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -58,7 +59,7 @@ export async function describeRetainedPriorWorkspace(db: Db, input: {
   const scan = (args: string[], operation: string) => workspaceGitOperationScheduler.run({
     workspacePath: priorCwd, args, operation, cacheTtlMs: 0, bypassSingleFlight: true, timeoutMs: 15_000,
     maxStdoutBytes: 4 * 1024 * 1024, fairnessKeys: [`company:${input.companyId}`, `workspace:${workspace.id}`],
-  }).then(result => result.stdout, () => null);
+  }).then(result => result.stdout, ifGitGivesNoResult(() => null));
   const status = await scan(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
     "retry.prior_workspace_status");
   const head = status === null ? null : await scan(["symbolic-ref", "--quiet", "--short", "HEAD"], "retry.prior_workspace_branch");
@@ -126,6 +127,7 @@ export async function materializeFreshWorkspaceSeed(input: {
       commit = resolved.stdout.trim();
       if (!/^[a-f0-9]{40,64}$/.test(commit)) throw new Error("Invalid fresh workspace seed commit");
       await execFile("git", ["clone", "--no-local", "--no-checkout", "--", input.sourceCwd, staging], gitOptions);
+      await execFile("git", ["-C", staging, "-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "origin", commit], gitOptions);
       await execFile("git", ["-C", staging, "-c", "core.hooksPath=/dev/null", "checkout", "--detach", commit], gitOptions);
       // The old local directory is not a publication target for this attempt.
       await execFile("git", ["-C", staging, "remote", "remove", "origin"], gitOptions);

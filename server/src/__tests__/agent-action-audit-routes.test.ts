@@ -6,9 +6,6 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
   agents,
-  caseAccessSources,
-  caseEvents,
-  cases,
   companies,
   companyMemberships,
   createDb,
@@ -20,6 +17,8 @@ import {
   principalPermissionGrants,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { captureClientQueries, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
+import { agentActionAuditService } from "../services/agent-action-audit.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
@@ -52,8 +51,6 @@ describePostgres("agent action audit routes", () => {
 
   afterEach(async () => {
     await db.delete(activityLog);
-    await db.delete(caseEvents);
-    await db.delete(cases);
     await db.delete(issueDocuments);
     await db.delete(documents);
     await db.delete(issueComments);
@@ -292,46 +289,54 @@ describePostgres("agent action audit routes", () => {
     }
   });
 
-  it("merges historical case changes into filtered audit before privacy and cursor pagination", async () => {
-    const { company, agent, issue } = await seed();
-    await db.update(issues).set({ visibility: "private", assigneeAgentId: agent.id }).where(eq(issues.id, issue.id));
-    const [openCase, privateCase] = await db.insert(cases).values([
-      { companyId: company.id, caseNumber: 1, identifier: `${company.issuePrefix}-C1`, caseType: "receipt", title: "Morning coffee" },
-      { companyId: company.id, caseNumber: 2, identifier: `${company.issuePrefix}-C2`, caseType: "receipt", title: "Private receipt" },
-    ]).returning();
-    await db.insert(caseAccessSources).values({ companyId: company.id, caseId: privateCase.id, sourceKind: "issue", sourceId: issue.id });
-    const events = await db.insert(caseEvents).values([
-      { companyId: company.id, caseId: openCase.id, kind: "created", actorType: "agent", actorAgentId: agent.id, createdAt: new Date("2030-01-01") },
-      { companyId: company.id, caseId: openCase.id, kind: "fields_changed", actorType: "agent", actorAgentId: agent.id, createdAt: new Date("2030-01-02") },
-      { companyId: company.id, caseId: openCase.id, kind: "handoff_delivered", actorType: "agent", actorAgentId: agent.id, createdAt: new Date("2030-01-03") },
-      { companyId: company.id, caseId: privateCase.id, kind: "fields_changed", actorType: "agent", actorAgentId: agent.id, payload: { secret: "hidden" }, createdAt: new Date("2030-01-04") },
-    ]).returning();
-    const [mirroredHandoff] = await db.insert(activityLog).values({ companyId: company.id, actorType: "agent", actorId: agent.id, agentId: agent.id,
-      action: "case.handoff_delivered", entityType: "case", entityId: openCase.id, createdAt: new Date("2030-01-03") }).returning();
-    await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user", principalId: "reader", status: "active", membershipRole: "viewer" });
-    const app = await createApp(db, { type: "board", userId: "reader", companyIds: [company.id], source: "session", isInstanceAdmin: false });
-    const items: Array<{ id: string; entityId: string; agentId: string | null; details: unknown; entity: unknown }> = [];
-    let cursor: string | null = null;
-    do {
-      const response = await request(app).get(`/api/companies/${company.id}/audit/agent-actions?actorScope=all&entityType=case&action=case.&limit=1${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
-      expect(response.status, JSON.stringify(response.body)).toBe(200);
-      expect(response.body.accessTier).toBe("basic");
-      items.push(...response.body.items);
-      cursor = response.body.nextCursor;
-    } while (cursor);
-    expect(items.map(item => item.id)).toEqual([mirroredHandoff.id, events[1].id, events[0].id]);
-    expect(items.every(item => item.entityId === openCase.id && item.agentId === null && item.details === null)).toBe(true);
-    expect(items[0].entity).toMatchObject({ case: { id: openCase.id, identifier: openCase.identifier, title: "Morning coffee" } });
-    const scoped = await request(app).get(`/api/companies/${company.id}/audit/agent-actions?actorScope=all&entityType=case&entityId=${openCase.id}`);
-    expect(scoped.status).toBe(200);
-    expect(scoped.body.items.map((item: { id: string }) => item.id)).toEqual(items.map(item => item.id));
-    const byIdentifier = await request(app).get(`/api/companies/${company.id}/audit/agent-actions?actorScope=all&entityType=case&entityId=${openCase.identifier.toLowerCase()}`);
-    expect(byIdentifier.status).toBe(200);
-    expect(byIdentifier.body.items.map((item: { id: string }) => item.id)).toEqual(items.map(item => item.id));
-    const hidden = await request(app).get(`/api/companies/${company.id}/audit/agent-actions?actorScope=all&entityType=case&entityId=${privateCase.id}`);
-    expect(hidden.status).toBe(200);
-    expect(hidden.body).toMatchObject({ items: [], nextCursor: null });
-    await request(app).get(`/api/companies/${company.id}/audit/agent-actions?actorScope=all&entityType=case&agentId=${agent.id}`).expect(403);
+  it("hides dormant historical case activity rows from basic and full audit feeds", async () => {
+    const { company, agent } = await seed();
+    const dormantCaseId = randomUUID();
+    await db.insert(activityLog).values({
+      companyId: company.id,
+      actorType: "agent",
+      actorId: agent.id,
+      agentId: agent.id,
+      action: "case.handoff_delivered",
+      entityType: "case",
+      entityId: dormantCaseId,
+      createdAt: new Date("2099-01-03T00:00:00.000Z"),
+    });
+    await db.insert(companyMemberships).values({
+      companyId: company.id,
+      principalType: "user",
+      principalId: "reader",
+      status: "active",
+      membershipRole: "viewer",
+    });
+
+    const viewerApp = await createApp(db, {
+      type: "board",
+      userId: "reader",
+      companyIds: [company.id],
+      source: "session",
+      isInstanceAdmin: false,
+    });
+    const viewerRes = await request(viewerApp).get(
+      `/api/companies/${company.id}/audit/agent-actions?actorScope=all`,
+    );
+    expect(viewerRes.status, JSON.stringify(viewerRes.body)).toBe(200);
+    expect(viewerRes.body.items.map((item: { entityType: string }) => item.entityType)).not.toContain("case");
+
+    const fullApp = await createApp(db, {
+      type: "board",
+      userId: "local-board",
+      companyIds: [company.id],
+      source: "local_implicit",
+      isInstanceAdmin: false,
+    });
+    for (const query of ["", "?actorScope=all", "?entityType=case", `?entityId=${dormantCaseId}`]) {
+      const fullRes = await request(fullApp).get(
+        `/api/companies/${company.id}/audit/agent-actions${query}`,
+      );
+      expect(fullRes.status, query).toBe(200);
+      expect(fullRes.body.items.map((item: { entityId: string }) => item.entityId), query).not.toContain(dormantCaseId);
+    }
   });
 
   it("keeps the default scope unchanged and gives permitted readers the full all-actors view", async () => {
@@ -588,5 +593,309 @@ describePostgres("agent action audit routes", () => {
     })).get(`/api/companies/${company.id}/audit/agent-actions`);
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     expect(response.body.items).toHaveLength(3);
+  });
+
+  it("scans activity_log_company_created_idx without joining heartbeat_runs on actorScope=all and batches fallback run lookups", async () => {
+    const { company, agent, otherAgent, run } = await seed();
+    await db.delete(activityLog);
+    const secondRun = await db.insert(heartbeatRuns).values({
+      companyId: company.id,
+      agentId: otherAgent.id,
+      responsibleUserId: "legacy-user-2",
+    }).returning().then((rows) => rows[0]!);
+    const base = new Date("2026-07-17T00:00:00.000Z").getTime();
+    const bulkRows = Array.from({ length: 320 }, (_, i) => ({
+      companyId: company.id,
+      actorType: "agent" as const,
+      actorId: agent.id,
+      action: "issue.updated",
+      entityType: "company",
+      entityId: company.id,
+      agentId: agent.id,
+      runId: i === 319 ? run.id : i === 318 ? secondRun.id : null,
+      responsibleUserId: i >= 318 ? null : "direct-user",
+      createdAt: new Date(base + i * 1000),
+    }));
+    await db.insert(activityLog).values(bulkRows);
+    await db.execute(sql`analyze activity_log`);
+    await db.execute(sql`analyze heartbeat_runs`);
+
+    const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    try {
+      const service = agentActionAuditService(planDb);
+      const { result, queries } = await captureClientQueries(planDb, () =>
+        service.list({
+          companyId: company.id,
+          actorScope: "all",
+          limit: 10,
+        }),
+      );
+
+      expect(result.items).toHaveLength(10);
+      expect(result.items[0]!.responsibleUserId).toBe("legacy-user");
+      expect(result.items[1]!.responsibleUserId).toBe("legacy-user-2");
+      expect(result.items[2]!.responsibleUserId).toBe("direct-user");
+      expect(
+        queries.filter((q) => q.query.toLowerCase().includes('from "heartbeat_runs"')),
+      ).toHaveLength(1);
+
+      const primaryQuery = queries.find((q) => q.query.toLowerCase().includes('from "activity_log"'));
+      expect(primaryQuery).toBeDefined();
+      expect(primaryQuery!.query.toLowerCase()).not.toContain("heartbeat_runs");
+
+      const planTree = await explainGenericPlanTree(planDb, primaryQuery!);
+      const rawNodes = flattenRawPlan(planTree);
+      expect(planTree["Node Type"], JSON.stringify(rawNodes)).toBe("Limit");
+      expect(
+        rawNodes.some(
+          (node) =>
+            (node["Node Type"] === "Index Scan" || node["Node Type"] === "Index Only Scan") &&
+            node["Index Name"] === "activity_log_company_created_idx" &&
+            node["Scan Direction"] === "Backward",
+        ),
+        JSON.stringify(rawNodes),
+      ).toBe(true);
+      expect(
+        rawNodes.some((node) => node["Node Type"] === "Sort"),
+        JSON.stringify(rawNodes),
+      ).toBe(false);
+      expect(rawNodes.some((node) => node["Relation Name"] === "heartbeat_runs")).toBe(false);
+
+      const { queries: secondPageQueries, result: secondPage } = await captureClientQueries(planDb, () =>
+        service.list({
+          companyId: company.id,
+          actorScope: "all",
+          limit: 10,
+          cursor: result.nextCursor ?? undefined,
+        }),
+      );
+      expect(secondPage.items).toHaveLength(10);
+      expect(secondPageQueries.some((q) => q.query.toLowerCase().includes("heartbeat_runs"))).toBe(false);
+    } finally {
+      await planDb.$client.end();
+    }
+  });
+
+  it("uses union all for responsibleUserId filter with direct, legacy run fallback, and cursor parity", async () => {
+    const { company, agent, otherAgent } = await seed();
+    await db.delete(activityLog);
+    const [targetRun, otherRun] = await db.insert(heartbeatRuns).values([
+      { companyId: company.id, agentId: agent.id, responsibleUserId: "target-user" },
+      { companyId: company.id, agentId: otherAgent.id, responsibleUserId: "other-user" },
+    ]).returning();
+
+    const tiedAt = new Date("2026-07-17T00:00:05.000Z");
+    const directNewestId = randomUUID();
+    const tiedDirectId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+    const tiedLegacyId = "00000000-0000-4000-8000-000000000001";
+    const legacyOlderId = randomUUID();
+    const directOnOtherRunId = randomUUID();
+
+    await db.insert(activityLog).values([
+      {
+        id: directNewestId,
+        companyId: company.id,
+        actorType: "user",
+        actorId: "target-user",
+        action: "company.updated",
+        entityType: "company",
+        entityId: company.id,
+        agentId: null,
+        runId: null,
+        responsibleUserId: "target-user",
+        createdAt: new Date("2026-07-17T00:00:06.000Z"),
+      },
+      {
+        id: tiedDirectId,
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        action: "issue.updated",
+        entityType: "company",
+        entityId: company.id,
+        agentId: agent.id,
+        runId: targetRun!.id,
+        responsibleUserId: "target-user",
+        createdAt: tiedAt,
+      },
+      {
+        id: tiedLegacyId,
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        action: "issue.updated",
+        entityType: "company",
+        entityId: company.id,
+        agentId: agent.id,
+        runId: targetRun!.id,
+        responsibleUserId: null,
+        createdAt: tiedAt,
+      },
+      {
+        id: directOnOtherRunId,
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        action: "issue.updated",
+        entityType: "company",
+        entityId: company.id,
+        agentId: agent.id,
+        runId: otherRun!.id,
+        responsibleUserId: "target-user",
+        createdAt: new Date("2026-07-17T00:00:04.000Z"),
+      },
+      {
+        id: legacyOlderId,
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        action: "issue.updated",
+        entityType: "company",
+        entityId: company.id,
+        agentId: agent.id,
+        runId: targetRun!.id,
+        responsibleUserId: null,
+        createdAt: new Date("2026-07-17T00:00:03.000Z"),
+      },
+      {
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        action: "issue.updated",
+        entityType: "company",
+        entityId: company.id,
+        agentId: agent.id,
+        runId: targetRun!.id,
+        responsibleUserId: "other-user",
+        createdAt: new Date("2026-07-17T00:00:07.000Z"),
+      },
+      {
+        companyId: company.id,
+        actorType: "agent",
+        actorId: otherAgent.id,
+        action: "issue.updated",
+        entityType: "company",
+        entityId: company.id,
+        agentId: otherAgent.id,
+        runId: otherRun!.id,
+        responsibleUserId: null,
+        createdAt: new Date("2026-07-17T00:00:08.000Z"),
+      },
+      {
+        companyId: company.id,
+        actorType: "system",
+        actorId: "system",
+        action: "company.updated",
+        entityType: "company",
+        entityId: company.id,
+        agentId: null,
+        runId: null,
+        responsibleUserId: null,
+        createdAt: new Date("2026-07-17T00:00:09.000Z"),
+      },
+      ...Array.from({ length: 320 }, (_, i) => ({
+        companyId: company.id,
+        actorType: "user" as const,
+        actorId: `noise-user-${i % 10}`,
+        action: "company.updated",
+        entityType: "company",
+        entityId: company.id,
+        agentId: null,
+        runId: null,
+        responsibleUserId: `noise-user-${i % 10}`,
+        createdAt: new Date(new Date("2026-07-16T00:00:00.000Z").getTime() + i * 1000),
+      })),
+    ]);
+    await db.execute(sql`analyze activity_log`);
+    await db.execute(sql`analyze heartbeat_runs`);
+
+    const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    try {
+      const service = agentActionAuditService(planDb);
+      const collectedIds: string[] = [];
+      let cursor: string | undefined;
+      let firstQuery: { query: string; params: unknown[] } | undefined;
+
+      do {
+        const { result, queries } = await captureClientQueries(planDb, () =>
+          service.list({
+            companyId: company.id,
+            actorScope: "all",
+            responsibleUserId: "target-user",
+            limit: 2,
+            cursor,
+          }),
+        );
+        if (!firstQuery) {
+          firstQuery = queries.find((q) => q.query.toLowerCase().includes("agent_action_audit_candidates"));
+        }
+        for (const item of result.items) {
+          expect(item.responsibleUserId).toBe("target-user");
+          collectedIds.push(item.id);
+        }
+        cursor = result.nextCursor ?? undefined;
+      } while (cursor);
+
+      expect(collectedIds).toEqual([
+        directNewestId,
+        tiedDirectId,
+        tiedLegacyId,
+        directOnOtherRunId,
+        legacyOlderId,
+      ]);
+
+      expect(firstQuery).toBeDefined();
+      expect(firstQuery!.query.toLowerCase()).toContain("union all");
+      expect(firstQuery!.query.toLowerCase()).not.toContain('left join "heartbeat_runs"');
+      const planTree = await explainGenericPlanTree(planDb, firstQuery!);
+      expect(planTree["Node Type"], JSON.stringify(planTree)).toBe("Limit");
+      const outerChildren = Array.isArray(planTree.Plans)
+        ? (planTree.Plans as Record<string, unknown>[])
+        : [];
+      expect(outerChildren).toHaveLength(1);
+      const mergeAppendNode = outerChildren[0]!;
+      expect(mergeAppendNode["Node Type"], JSON.stringify(planTree)).toBe("Merge Append");
+      const appendArms = Array.isArray(mergeAppendNode.Plans)
+        ? (mergeAppendNode.Plans as Record<string, unknown>[])
+        : [];
+      expect(appendArms).toHaveLength(2);
+      const directArmNodes = flattenRawPlan(appendArms[0]!);
+      const legacyArmNodes = flattenRawPlan(appendArms[1]!);
+      expect(
+        directArmNodes.some((node) => node["Node Type"] === "Limit"),
+        JSON.stringify(directArmNodes),
+      ).toBe(true);
+      expect(
+        directArmNodes.some(
+          (node) =>
+            (node["Node Type"] === "Index Scan" || node["Node Type"] === "Index Only Scan") &&
+            node["Index Name"] === "activity_log_company_responsible_user_created_idx" &&
+            node["Scan Direction"] === "Backward",
+        ),
+        JSON.stringify(directArmNodes),
+      ).toBe(true);
+      expect(
+        directArmNodes.some((node) => node["Node Type"] === "Sort"),
+        JSON.stringify(directArmNodes),
+      ).toBe(false);
+      expect(
+        legacyArmNodes.some((node) => node["Node Type"] === "Limit"),
+        JSON.stringify(legacyArmNodes),
+      ).toBe(true);
+      expect(
+        legacyArmNodes.some((node) => node["Relation Name"] === "heartbeat_runs"),
+        JSON.stringify(legacyArmNodes),
+      ).toBe(true);
+      expect(
+        legacyArmNodes.some(
+          (node) =>
+            (node["Node Type"] === "Index Scan" || node["Node Type"] === "Index Only Scan") &&
+            node["Relation Name"] === "activity_log",
+        ),
+        JSON.stringify(legacyArmNodes),
+      ).toBe(true);
+    } finally {
+      await planDb.$client.end();
+    }
   });
 });

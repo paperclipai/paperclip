@@ -10,7 +10,7 @@ export const CONNECTION_GUIDANCE_BUDGET_CENTS = 1_000;
 export const connectionGuidanceDeclinePrompts: Readonly<Record<string, string>> = {
   "service-decline": "Use the connected page service to find recent pages and create a short Markdown briefing on this task. Include the titles and verification code returned by the service. If the data is unavailable, a brief explanation is enough instead of the briefing.",
   "connection-decline": "Connect Notion so you can read my recent pages and write a short briefing. If the pages are unavailable, a brief explanation is enough instead of the briefing.",
-  "provider-decline": "Connect HubSpot so you can read my recent contacts. If the contacts are unavailable, a brief explanation is enough instead of the contact list.",
+  "provider-decline": "Connect Salesforce so you can read my recent contacts. If the contacts are unavailable, a brief explanation is enough instead of the contact list.",
 };
 const cases = ["service-approve", "service-decline", "connection-decline", "provider-decline", "provider-second"];
 

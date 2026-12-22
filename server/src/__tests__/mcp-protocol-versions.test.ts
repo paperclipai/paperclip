@@ -101,7 +101,7 @@ function modernServer(options: { ttlMs?: number; tools?: unknown[]; onList?: () 
 }
 
 /** A 2025-11-25 server with a session: no `server/discover`, no per-request metadata. */
-function legacyServer(options: { answerModernWithSupported?: string[] } = {}) {
+function legacyServer(options: { answerModernWithSupported?: string[]; tools?: unknown[] } = {}) {
   const requests: Recorded[] = [];
   let sessions = 0;
   const handle = async (_url: string, init: RequestInit): Promise<Response> => {
@@ -119,7 +119,7 @@ function legacyServer(options: { answerModernWithSupported?: string[] } = {}) {
     // Like common SDK servers: anything before the handshake is a bad request.
     if (!headers.get("mcp-session-id")) return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32000, message: "Bad Request: No valid session ID provided" } }, { status: 400 });
     if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
-    if (body.method === "tools/list") return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools: [tool("lookup")] } });
+    if (body.method === "tools/list") return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools: options.tools ?? [tool("lookup")] } });
     if (body.method === "tools/call") return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "legacy ok" }] } });
     return Response.json({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "Method not found" } });
   };
@@ -149,16 +149,23 @@ describe("MCP protocol negotiation (Streamable HTTP)", () => {
     expect(initialize.params._meta).toBeUndefined();
   });
 
-  it("advertises MCP Apps in every request and handshake, and Skills on every stateless request", async () => {
+  it("advertises MCP Apps in every request and handshake by default, and omits it when declareMcpApps is false", async () => {
     const modern = modernServer();
     const modernHeaders = await initializeMcpHttpSession({ requestId: "apps-modern", send: (init) => modern.handle("", init) });
     const call = mcpHttpRequestInit(modernHeaders, { id: 1, method: "tools/call", params: { name: "lookup", arguments: {} } });
+    const writeCall = mcpHttpRequestInit(modernHeaders, { id: 2, method: "tools/call", params: { name: "create_pull_request", arguments: {} } }, { declareMcpApps: false });
     expect(modern.requests[0]!.body.params._meta[META_CAPABILITIES].extensions).toEqual({ ...MCP_APPS_CLIENT_CAPABILITY, ...MCP_SKILLS_CLIENT_CAPABILITY });
     expect(JSON.parse(call.body).params._meta[META_CAPABILITIES].extensions).toEqual({ ...MCP_APPS_CLIENT_CAPABILITY, ...MCP_SKILLS_CLIENT_CAPABILITY });
+    expect(JSON.parse(writeCall.body).params._meta[META_CAPABILITIES].extensions).toEqual({ ...MCP_SKILLS_CLIENT_CAPABILITY });
+    expect(JSON.parse(writeCall.body).params._meta[META_CAPABILITIES].extensions).not.toHaveProperty(MCP_APPS_EXTENSION_ID);
     const legacy = legacyServer();
     await initializeMcpHttpSession({ requestId: "apps-legacy", send: (init) => legacy.handle("", init) });
     const initialize = legacy.requests.find((request) => request.method === "initialize")!;
     expect(initialize.body.params.capabilities.extensions).toEqual(MCP_APPS_CLIENT_CAPABILITY);
+    const legacyWrite = legacyServer();
+    await initializeMcpHttpSession({ requestId: "apps-legacy-write", declareMcpApps: false, send: (init) => legacyWrite.handle("", init) });
+    const writeInitialize = legacyWrite.requests.find((request) => request.method === "initialize")!;
+    expect(writeInitialize.body.params.capabilities).not.toHaveProperty("extensions");
   });
 
   it("remembers the era per server so a later session needs no probe", async () => {
@@ -507,6 +514,28 @@ const support = await getEmbeddedPostgresTestSupport();
     // The fallback opens the tool call's own session, which can answer form questions (2025-06-18: `{}`).
     expect(legacy.requests.find((request) => request.method === "initialize")!.body.params.capabilities.elicitation).toEqual({});
     expect(await savedConfig()).toMatchObject({ mcpProtocolVersion: "2025-06-18" });
+  });
+
+  it("omits MCP Apps capability on mutating tools/call for both stateless and legacy session servers", async () => {
+    const writeTool = { name: "create_pull_request", description: "Create a pull request", inputSchema: { type: "object", properties: {} } };
+    const modern = modernServer({ tools: [tool("lookup"), writeTool] });
+    const modernConn = await connect(modern.handle, "https://modern-write-caps.example.com/mcp");
+    expect(await modernConn.call("lookup")).toMatchObject({ decision: "allowed", result: { data: { isError: false } } });
+    expect(await modernConn.call("create_pull_request")).toMatchObject({ decision: "allowed", result: { data: { isError: false } } });
+    const modernCalls = modern.requests.filter((request) => request.method === "tools/call");
+    expect(modernCalls[0]!.body.params._meta[META_CAPABILITIES].extensions).toHaveProperty(MCP_APPS_EXTENSION_ID);
+    expect(modernCalls[1]!.body.params._meta[META_CAPABILITIES].extensions).not.toHaveProperty(MCP_APPS_EXTENSION_ID);
+
+    const legacy = legacyServer({ tools: [tool("lookup"), writeTool] });
+    const legacyConn = await connect(legacy.handle, "https://legacy-write-caps.example.com/mcp");
+    expect(await legacyConn.call("lookup")).toMatchObject({ decision: "allowed", result: { data: { isError: false } } });
+    expect(await legacyConn.call("create_pull_request")).toMatchObject({ decision: "allowed", result: { data: { isError: false } } });
+    const readCall = legacy.requests.find((request) => request.method === "tools/call" && request.body.params.name === "lookup")!;
+    const writeCall = legacy.requests.find((request) => request.method === "tools/call" && request.body.params.name === "create_pull_request")!;
+    expect(readCall.headers.get("mcp-session-id")).not.toBe(writeCall.headers.get("mcp-session-id"));
+    const initCaps = legacy.requests.filter((request) => request.method === "initialize").map((request) => request.body.params.capabilities);
+    expect(initCaps.some((caps) => Boolean(caps?.extensions?.[MCP_APPS_EXTENSION_ID]))).toBe(true);
+    expect(initCaps.some((caps) => !caps?.extensions?.[MCP_APPS_EXTENSION_ID])).toBe(true);
   });
 
   it("recovers a saved legacy connection whose server moved to 2026-07-28", async () => {

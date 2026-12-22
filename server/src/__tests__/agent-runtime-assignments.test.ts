@@ -72,7 +72,7 @@ describeDatabase("connection assignment synchronization", () => {
     const held = new Promise<void>(resolve => { locked = resolve; });
     const resume = new Promise<void>(resolve => { release = resolve; });
     const blocker = db.transaction(async tx => {
-      await tx.select().from(agents).where(eq(agents.id, lower)).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + lower}, 0))`);
       locked(); await resume;
     });
     await held;
@@ -267,7 +267,7 @@ describeDatabase("connection assignment synchronization", () => {
     const held = new Promise<void>(resolve => { locked = resolve; });
     const resume = new Promise<void>(resolve => { release = resolve; });
     const blocker = db.transaction(async tx => {
-      await tx.select().from(agents).where(eq(agents.id, [agentId, peerId].sort()[0])).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + [agentId, peerId].sort()[0]}, 0))`);
       locked(); await resume;
     });
     await held;
@@ -325,7 +325,7 @@ describeDatabase("connection assignment synchronization", () => {
       const held = new Promise<void>(resolve => { locked = resolve; });
       const resume = new Promise<void>(resolve => { release = resolve; });
       const blocker = db.transaction(async tx => {
-        await tx.select().from(agents).where(eq(agents.id, lower)).for("no key update");
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + lower}, 0))`);
         locked(); await resume;
       });
       await held;
@@ -374,7 +374,7 @@ describeDatabase("connection assignment synchronization", () => {
     const held = new Promise<void>(resolve => { locked = resolve; });
     const resume = new Promise<void>(resolve => { release = resolve; });
     const blocker = db.transaction(async tx => {
-      await tx.select().from(agents).where(eq(agents.id, lower)).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + lower}, 0))`);
       locked(); await resume;
     });
     await held;

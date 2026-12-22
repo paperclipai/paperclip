@@ -414,4 +414,80 @@ describe("deep per-agent queue: a recovery burst behind 20 busy slots (paperclip
     expect(started.filter(entry => entry.wakeReason === "issue_recovery_action_restored")).toHaveLength(3);
     expect(started[0]!.wakeReason).toBe("issue_assigned");
   });
+
+  it("prioritizes interactive human chat wakes ahead of background issue_monitor_due, timer, and routine wakes even on person tasks without starving them", () => {
+    const monitorOnPersonTask = make({
+      wakeReason: "issue_monitor_due",
+      requestedByUser: false,
+      personTask: true,
+      readinessRank: 0,
+      priorityRank: 0,
+      createdAt: clock("07:10"),
+    });
+    const timerOnPersonTask = make({
+      wakeReason: "heartbeat_timer",
+      requestedByUser: false,
+      personTask: true,
+      readinessRank: 0,
+      priorityRank: 0,
+      createdAt: clock("07:15"),
+    });
+    const routineBackground = make({
+      wakeReason: "routine_triggered",
+      requestedByUser: false,
+      personTask: false,
+      readinessRank: 0,
+      priorityRank: 0,
+      createdAt: clock("07:20"),
+    });
+    const chatComment = make({
+      wakeReason: "issue_commented",
+      requestedByUser: true,
+      personTask: true,
+      readinessRank: 1,
+      priorityRank: 2,
+      createdAt: clock("08:50"),
+    });
+    const chatReopen = make({
+      wakeReason: "issue_reopened_via_comment",
+      requestedByUser: true,
+      personTask: true,
+      readinessRank: 1,
+      priorityRank: 2,
+      createdAt: clock("08:51"),
+    });
+    const userAssigned = make({
+      wakeReason: "issue_assigned",
+      requestedByUser: true,
+      personTask: true,
+      readinessRank: 1,
+      priorityRank: 2,
+      createdAt: clock("08:52"),
+    });
+
+    const queue = [monitorOnPersonTask, timerOnPersonTask, routineBackground, chatReopen, userAssigned, chatComment];
+    const ordered = orderQueuedRunsForDispatch(queue, { now: at, startsSinceRecovery: 0, startsSinceOldest: 0 });
+    expect(ordered.slice(0, 3).map((entry) => entry.id)).toEqual([chatComment.id, chatReopen.id, userAssigned.id]);
+    expect(queuedRunDispatchLine(queue, { now: at, startsSinceRecovery: 0, startsSinceOldest: 0 }).slice(0, 3).map((entry) => entry.id)).toEqual([
+      chatComment.id,
+      chatReopen.id,
+      userAssigned.id,
+    ]);
+
+    const agedQueue = [
+      monitorOnPersonTask,
+      ...Array.from({ length: 6 }, (_, index) =>
+        make({
+          wakeReason: "issue_commented",
+          requestedByUser: true,
+          personTask: true,
+          readinessRank: 0,
+          priorityRank: 2,
+          createdAt: addMinutes(clock("08:45"), index),
+        }),
+      ),
+    ];
+    const agedOrder = orderQueuedRunsForDispatch(agedQueue, { now: at, startsSinceRecovery: 0, startsSinceOldest: 0 });
+    expect(agedOrder.findIndex((entry) => entry.id === monitorOnPersonTask.id)).toBe(OLDEST_DISPATCH_SHARE - 1);
+  });
 });

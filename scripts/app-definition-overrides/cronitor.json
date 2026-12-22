@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 1,
+  "slug": "cronitor",
+  "name": "Cronitor",
+  "description": "Monitor cron jobs, heartbeats, uptime checks, and operational incidents in Cronitor.",
+  "categories": [
+    "developer",
+    "analytics"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/cronitor.png"
+  },
+  "urlPatterns": [
+    "https://cronitor.io/*"
+  ],
+  "docsUrl": "https://cronitor.io/docs/api",
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "quarantineNewEntries": true,
+    "read": [
+      "cronitor_list_monitors",
+      "cronitor_get_monitor",
+      "cronitor_list_issues",
+      "cronitor_list_notification_templates"
+    ],
+    "write": [
+      "cronitor_upsert_monitor",
+      "cronitor_pause_monitor"
+    ],
+    "destructive": [
+      "cronitor_delete_monitor"
+    ]
+  },
+  "agentInstructions": {
+    "id": "cronitor-default-v1",
+    "version": 1,
+    "title": "Cronitor Monitoring Guidance",
+    "text": "Use `cronitor_list_monitors`, `cronitor_get_monitor`, `cronitor_list_issues`, and `cronitor_list_notification_templates` to inspect monitor schedules, passing/paused status, active incidents, and alert routing before making changes.\n\nUse `cronitor_upsert_monitor` to create or update monitors by key, `cronitor_pause_monitor` with `hours` (`1..8760` to pause or `0` to resume), and `cronitor_delete_monitor` only when permanently removing a monitor. If a write or delete times out with `cronitor_outcome_unknown`, re-read the monitor before retrying."
+  },
+  "methods": [
+    {
+      "key": "cronitor-api-key",
+      "label": "Connect Cronitor",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Cronitor monitors, incidents, and alert templates with a Cronitor API key.",
+      "defaults": {
+        "serverUrl": "https://cronitor.io/api"
+      },
+      "guidanceMd": "Create an API key in [Cronitor Settings → API](https://cronitor.io/app/settings/api) with monitor read/write access and paste it below. Paperclip stores the key in your encrypted vault and authenticates requests over HTTP Basic Auth.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Cronitor API Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Cronitor API key",
+          "secret": true,
+          "helperMd": "Create an SDK / API key in Cronitor Settings → API (https://cronitor.io/app/settings/api). Paperclip stores it in its encrypted vault and authenticates over HTTP Basic Auth."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://cronitor.io/app/settings/api",
+        "docs": "https://cronitor.io/docs/api"
+      }
+    }
+  ]
+}

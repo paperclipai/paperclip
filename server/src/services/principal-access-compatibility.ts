@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { agents, companyMemberships, principalPermissionGrants } from "@paperclipai/db";
 import type { PermissionKey, PrincipalType } from "@paperclipai/shared";
 import { grantsForHumanRole, normalizeHumanRole } from "./company-member-roles.js";
+import { invalidateMembershipReadCache, invalidatePermissionGrantReadCache } from "./membership-read-cache.js";
 
 type GrantInput = {
   permissionKey: PermissionKey;
@@ -74,6 +75,14 @@ export async function insertMissingPrincipalGrants(
     })
     .returning({ id: principalPermissionGrants.id });
 
+  if (inserted.length > 0) {
+    invalidatePermissionGrantReadCache(db, {
+      companyId: input.companyId,
+      principalType: input.principalType,
+      principalId: input.principalId,
+    });
+  }
+
   return inserted.length;
 }
 
@@ -132,6 +141,10 @@ export async function backfillPrincipalAccessCompatibility(
       .returning({ id: companyMemberships.id })
       .then((rows) => rows.length)
     : 0;
+
+  if (agentMembershipsInserted > 0) {
+    invalidateMembershipReadCache(db);
+  }
 
   const activeHumanMemberships = await db
     .select({
