@@ -1794,9 +1794,9 @@ describe("durable Dot Runner integration", () => {
     try {
       expect(work.assignmentInstructions).toMatch(/supplied current message/i);
       expect(work.assignmentInstructions).not.toMatch(/one exact task comment/i);
-      expect(work.assignmentInstructions).toMatch(/never use read_current_wake_comments/i);
-      expect(work.assignmentInstructions).toMatch(/get_task_history directly/i);
-      expect(work.assignmentInstructions).toMatch(/before finishing, drain paperclip_grok_inbox.*queued feedback/i);
+      expect(work.tools).not.toContainEqual(expect.objectContaining({ operationId: "read_current_wake_comments" }));
+      const inbox = await call("paperclip_grok_inbox", {});
+      expect(inbox.items).not.toContainEqual(expect.objectContaining({ assignmentId, kind: "follow_up" }));
       const report = {
         reportedWorkDisposition: "completed", summary: answer,
         completionClaim: {
@@ -2193,6 +2193,8 @@ describe("durable Dot Runner integration", () => {
         expect(observed.filter(event => event.eventType === "turn.started")).toHaveLength(0);
         expect(JSON.stringify(work)).not.toContain(root);
         expect((work.tools as Array<{ operationId: string }>).some(tool => tool.operationId === "register_deliverable")).toBe(provider === "openai_dot");
+        expect((work.tools as Array<{ operationId: string }>).some(tool => tool.operationId === "read_current_wake_comments")).toBe(provider === "openai_dot");
+        expect(assignment!.projection.tools).toContainEqual(expect.objectContaining({ operationId: "read_current_wake_comments" }));
         expect(await f.broker.operation(f.principal, assignment!.id, randomUUID(), "tool", { name: "write_document", arguments: {} })).toMatchObject({ status: "rejected" });
         if (provider === "grok_bot") {
           const args = { assignmentId: assignment!.id, requestId: randomUUID() };
