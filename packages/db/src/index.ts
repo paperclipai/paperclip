@@ -25,6 +25,8 @@ export {
   closeCheckpointDb,
   fileStorageDb,
   closeFileStorageDb,
+  healthDb,
+  closeHealthDb,
   closeRegisteredClients,
   getPostgresDataDirectory,
   ensurePostgresDatabase,

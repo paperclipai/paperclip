@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { connectPostgres as postgres } from "./postgres-connection.js";
-import { resolveProcessDatabasePoolMax } from "./pool-budget.js";
+import { resolveProcessDatabasePoolBudget, resolveProcessDatabasePoolMax } from "./pool-budget.js";
 import { installDatabaseWorkSignals } from "./work-signals.js";
 import { installDatabaseResponseCapture } from "./response-capture.js";
 import { createPreparedQueryState, installPreparedQueries, preparedQueryStats, type PreparedQueryState, type PreparedQueryStats } from "./prepared-queries.js";
@@ -147,7 +147,10 @@ export type MigrationState =
 
 export interface DatabaseClientOptions {
   prepare?: boolean;
-  /** postgres.js `max` — connection pool size (driver default: 10). */
+  /**
+   * postgres.js `max` — connection pool size (`createDb` single-process default: 25;
+   * standalone `connectPostgres` and multi-process mode without a cap keep driver default: 10).
+   */
   maxConnections?: number;
   /** postgres.js `idle_timeout` in seconds (driver default: disabled). */
   idleTimeoutSeconds?: number;
@@ -286,10 +289,17 @@ export function databaseClientOptionsFromEnv(env: NodeJS.ProcessEnv = process.en
  * driver default. An explicit value (including `idleTimeoutSeconds: 0`) always
  * wins over the default.
  */
-export function resolveDatabaseClientOptions(options: DatabaseClientOptions): DatabaseClientOptions {
+export function resolveDatabaseClientOptions(
+  options: DatabaseClientOptions,
+  env: NodeJS.ProcessEnv = process.env,
+): DatabaseClientOptions {
+  const defaultMaxConnections = resolveProcessDatabasePoolBudget(env).multiProcess
+    ? undefined
+    : DEFAULT_DATABASE_POOL_MAX;
+  const maxConnections = options.maxConnections ?? defaultMaxConnections;
   return {
     ...options,
-    maxConnections: options.maxConnections ?? DEFAULT_DATABASE_POOL_MAX,
+    ...(maxConnections !== undefined ? { maxConnections } : {}),
     idleTimeoutSeconds: options.idleTimeoutSeconds ?? DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
     connectAttemptTimeoutMs: options.connectAttemptTimeoutMs ?? DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
     applicationName: options.applicationName ?? DEFAULT_DATABASE_APPLICATION_NAME,
@@ -445,7 +455,7 @@ function markOpenTransactions(db: Db) {
 
 export const DRIVER_DEFAULT_POOL_MAX_CONNECTIONS = 10;
 export const PRIVATE_POOL_MAX_CONNECTIONS = {
-  liveness: 2, legacyControllerLease: 1, controllerInstanceLease: 1, checkpoint: 3, fileStorage: 2,
+  liveness: 2, legacyControllerLease: 1, controllerInstanceLease: 1, checkpoint: 3, fileStorage: 2, health: 2,
 } as const;
 export const DATABASE_LISTENER_CONNECTIONS = 2;
 
@@ -659,8 +669,34 @@ export async function closeFileStorageDb(db: Db, timeoutSeconds: number): Promis
   await fileStorageDbs.get(db)?.$client.end({ timeout: timeoutSeconds });
 }
 
+// Health probes (`GET /api/health`) get their own tiny private pool so they
+// neither queue behind primary-pool run bursts nor contend with native
+// execution lease renewals on `livenessDb`.
+const healthDbFactories = new WeakMap<object, () => Db>();
+const healthDbs = new WeakMap<object, Db>();
+
+/** The private health-probe pool for a `createDb` client; other clients (test
+ * doubles, transactions) are returned unchanged. */
+export function healthDb(db: Db): Db {
+  const existing = healthDbs.get(db);
+  if (existing) return existing;
+  const factory = healthDbFactories.get(db);
+  if (!factory) return db;
+  const created = factory();
+  healthDbs.set(db, created);
+  return created;
+}
+
+/** Ends the health pool if one was created, keeping the ended pool cached. */
+export async function closeHealthDb(db: Db, timeoutSeconds: number): Promise<void> {
+  await healthDbs.get(db)?.$client.end({ timeout: timeoutSeconds });
+}
+
 export function createDb(url: string, options?: DatabaseClientOptions) {
-  const resolved = resolveDatabaseClientOptions(options ?? databaseClientOptionsFromEnv());
+  const envOptions = databaseClientOptionsFromEnv();
+  const resolved = resolveDatabaseClientOptions(
+    options ? { ...envOptions, ...options } : envOptions,
+  );
   return createDbClient(url, resolved);
 }
 
@@ -694,6 +730,7 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
     trackClientEnd(db, timeoutSeconds => Promise.all([
       closeDedicatedDbConnections(db, timeoutSeconds ?? 1),
       closeLivenessDb(db, timeoutSeconds ?? 1),
+      closeHealthDb(db, timeoutSeconds ?? 1),
     ]).then(() => undefined));
   }
   ownedDatabaseListenerFactories.set(db, () => createDbClient(url, {
@@ -714,6 +751,9 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
   }, db));
   fileStorageDbFactories.set(db, () => createDbClient(url, {
     ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.fileStorage, applicationName: "paperclip-file-storage",
+  }, db));
+  healthDbFactories.set(db, () => createDbClient(url, {
+    ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.health, applicationName: "paperclip-health",
   }, db));
   return db;
 }
