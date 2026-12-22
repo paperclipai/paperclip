@@ -3600,28 +3600,9 @@ export function heartbeatService(
           },
         );
       }
-      const runReadOnlyDispatchGate = () =>
-        measureRunPhase("execution.dispatch_gate", () =>
-          Promise.allSettled([
-            authorizeFailedChatRetryExecution("dispatching"),
-            withChatControlRecoveryGate(
-              run,
-              "dispatch",
-              async () => run,
-              Boolean(
-                runOptions.nativeLeaseOwner || runOptions.nativeRestartRecovery,
-              ),
-            ),
-            parseObject(context.legacyDispositionEpisode).id
-              ? recovery.legacyRepairDispatchBlock(run.id)
-              : Promise.resolve(null),
-          ]),
-        );
-      type ReadOnlyDispatchGateResult = Awaited<ReturnType<typeof runReadOnlyDispatchGate>>;
       const dispatchResolvedInteractionContinuationAfterAdmission = async <T>(
         dispatch: (markDispatchStarted: () => void) => Promise<T>,
         reservation: { id: string; reused: boolean },
-        precheckedReadOnlyGate?: ReadOnlyDispatchGateResult,
       ): Promise<
         { dispatched: true; resultPromise: Promise<T> } | { dispatched: false }
       > => {
@@ -3630,7 +3611,22 @@ export function heartbeatService(
         let chatGateResult: PromiseSettledResult<typeof run | null>;
         let repairBlockResult: PromiseSettledResult<string | null>;
         if (!needsFailedChatRetryAuthorization) {
-          const [leaseCheckResult, gateRes, repairRes] = precheckedReadOnlyGate ?? await runReadOnlyDispatchGate();
+          const [leaseCheckResult, gateRes, repairRes] = await measureRunPhase("execution.dispatch_gate", () =>
+            Promise.allSettled([
+              authorizeFailedChatRetryExecution("dispatching"),
+              withChatControlRecoveryGate(
+                run,
+                "dispatch",
+                async () => run,
+                Boolean(
+                  runOptions.nativeLeaseOwner || runOptions.nativeRestartRecovery,
+                ),
+              ),
+              parseObject(context.legacyDispositionEpisode).id
+                ? recovery.legacyRepairDispatchBlock(run.id)
+                : Promise.resolve(null),
+            ]),
+          );
           if (leaseCheckResult.status === "rejected") throw leaseCheckResult.reason;
           chatGateResult = gateRes;
           repairBlockResult = repairRes;
@@ -3704,33 +3700,10 @@ export function heartbeatService(
           db, companyId: run.companyId, runId: run.id, leaseOwner: runOptions.nativeLeaseOwner });
         // Admission can wait for accounting locks. Finish that wait before the
         // final ownership gate, whose callback must enter the adapter directly.
-        // When the read-only dispatch gate does not require failed-chat retry
-        // authorization, overlap it with budget reservation while preserving
-        // reservation error precedence and the post-reservation crashPoint.
-        const reservationPromise = measureRunPhase("execution.budget_reservation", () =>
+        const reservation = await measureRunPhase("execution.budget_reservation", () =>
           reserveRunBudget(db, run.companyId, run.id,
-            readNonEmptyString(runLedgerScope.projectId), runLedgerScope, runOptions.nativeLeaseOwner, run.agentId));
-        let reservation: Awaited<typeof reservationPromise>;
-        let precheckedReadOnlyGate: ReadOnlyDispatchGateResult | undefined;
-        if (!needsFailedChatRetryAuthorization) {
-          const [reservationSettled, gateSettled] = await Promise.allSettled([
-            reservationPromise,
-            runReadOnlyDispatchGate(),
-          ]);
-          if (reservationSettled.status === "rejected") {
-            throw await relinquished() ? new NativeControllerDetachedForRestartError() : reservationSettled.reason;
-          }
-          reservation = reservationSettled.value;
-          if (gateSettled.status === "fulfilled") {
-            precheckedReadOnlyGate = gateSettled.value;
-          } else {
-            // Re-run inside the try/finally below so reservation cleanup runs.
-            precheckedReadOnlyGate = undefined;
-          }
-        } else {
-          reservation = await reservationPromise
-            .catch(async (error: unknown) => { throw await relinquished() ? new NativeControllerDetachedForRestartError() : error; });
-        }
+            readNonEmptyString(runLedgerScope.projectId), runLedgerScope, runOptions.nativeLeaseOwner, run.agentId))
+          .catch(async (error: unknown) => { throw await relinquished() ? new NativeControllerDetachedForRestartError() : error; });
         crashPoint("budget.reservation.after_hold_before_dispatch");
         let entered = false, handedOff = false;
         try {
@@ -3738,7 +3711,7 @@ export function heartbeatService(
             entered = true;
             dispatchGateEntered = true;
             return dispatch(markDispatchStarted);
-          }, reservation, precheckedReadOnlyGate);
+          }, reservation);
         } catch (error) {
           if (!entered && await relinquished()) {
             handedOff = true;
