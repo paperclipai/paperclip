@@ -235,7 +235,13 @@ export async function resolveGitHubWorkspacePrepareCredentials(
       env: {} as Record<string, string>,
     };
   }
-  const appCred = await resolveAuthorizedGitHubAppCredentials(db, run, context, input.remoteUrl);
+  const appCred = await resolveAuthorizedGitHubAppCredentials(
+    db,
+    run,
+    context,
+    normalizeGitHubRepositoryIdentity,
+    input.remoteUrl,
+  );
   if (appCred) {
     if (appCred.status === "unavailable") {
       return {
