@@ -201,7 +201,7 @@ function createNativeUsageReceiver(db: Db, input: NativeUsageDeliveryInput, sour
         costUsd: usage ? nativeUsageCostUsd(snapshot.usage, input.provider) ?? null : null,
         costUsdExact: typeof snapshot.usage?.accountingCostUsdExact === "string" ? snapshot.usage.accountingCostUsdExact : undefined,
         costStatus: usage === undefined || snapshot.usage?.accountingCostIncomplete === true ? "unpriced"
-          : input.provider.kind === "aws_agentcore" ? "estimated" : undefined,
+          : input.provider.kind === "aws_agentcore" || input.provider.kind === "azure_foundry" ? "estimated" : undefined,
         ...(snapshot.usage?.accountingUsageLost === true ? { pricingProvenance: {
           source: typeof snapshot.usage.accountingCostUsdExact === "string" ? "provider_reported" as const : "unknown" as const,
           version: "accounting-receipt/v1", evidence: NATIVE_LOST_TURN_USAGE_EVIDENCE } } : {}),

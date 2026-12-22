@@ -2501,6 +2501,23 @@
       "evidenceLimit": "Provider documentation was unavailable or not readable during this review; metadata/registered source only. Account-bound proof remains outstanding."
     },
     {
+      "app": "github",
+      "method": "github-app",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Dedicated GitHub App bot identity for repository contents and pull requests via short-lived server-minted installation tokens (no Workflows permission).",
+      "evidence": [
+        "https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app",
+        "https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps"
+      ],
+      "reviewedAt": "2026-12-21",
+      "liveProof": "not-run",
+      "keyPermissions": "Configure Contents (Read & Write), Pull requests (Read & Write), Metadata (Read), and Workflows (No access) on the GitHub App; install only on target repositories. Paperclip mints short-lived 1-hour repo-scoped installation tokens server-side and never exposes the private key or raw tokens to low-trust sandboxes.",
+      "evidenceLimit": "Verified with unit and integration tests using generated RSA keys and mocked GitHub App token endpoints; live GitHub App install proof remains outstanding."
+    },
+    {
       "app": "gmail",
       "method": "customer-archive-oauth",
       "auth": "oauth",

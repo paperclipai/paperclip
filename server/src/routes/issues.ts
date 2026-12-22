@@ -119,7 +119,7 @@ import {
 } from "../services/execution-recovery-resolution.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { Router, type Request, type Response } from "express";
+import { Router, type Request, type RequestHandler, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
@@ -384,6 +384,7 @@ import {
   getActorInfo,
   hasCompanyAccess,
   issueNotFoundBody,
+  resolveBoardFormalApprovalAuthority,
 } from "./authz.js";
 import {
   assertNoAgentHostWorkspaceCommandMutation,
@@ -3901,6 +3902,17 @@ async function agentWakeHeldByWorkspace(db: Db, input: {
 /** How long a Retry answer waits for admission before it reports the saved request as accepted. */
 const TASK_RETRY_ANSWER_ADMISSION_WAIT_MS = 5_000;
 
+const sharedIssueDetailEtag = privateJsonEtag();
+
+export const issueDetailEtagMiddleware: RequestHandler = (req, res, next) => {
+  const path = req.baseUrl.endsWith("/issues") ? `/issues${req.path}` : req.path;
+  if (/^\/issues\/[^/]+(?:\/|$)/.test(path) && !/^\/issues\/[^/]+\/chat-bootstrap\/?$/.test(path)) {
+    sharedIssueDetailEtag(req, res, next);
+    return;
+  }
+  next();
+};
+
 export function issueRoutes(
   db: Db,
   storage: StorageService,
@@ -3928,7 +3940,11 @@ export function issueRoutes(
       interactionId?: string;
       actionRequestId: string;
       reason?: string;
-      actor: { agentId?: string | null; userId?: string | null };
+      actor: {
+        agentId?: string | null;
+        userId?: string | null;
+        canApproveFormalApproval?: boolean;
+      };
     }) => Promise<unknown>;
     approveToolActionRequest?: (input: {
       rememberAction?: boolean;
@@ -3936,7 +3952,12 @@ export function issueRoutes(
       issueId: string;
       interactionId: string;
       actionRequestId: string;
-      actor: { agentId?: string | null; userId?: string | null; supportSession?: boolean };
+      actor: {
+        agentId?: string | null;
+        userId?: string | null;
+        supportSession?: boolean;
+        canApproveFormalApproval?: boolean;
+      };
     }) => Promise<unknown>;
     approveSecretProposal?: (input: {
       companyId: string;
@@ -4172,15 +4193,7 @@ export function issueRoutes(
     return memoizeQueuedCommentsIssueContext(req, id, () => readQueuedCommentsIssueContext(db, id));
   }
 
-  const issueDetailEtag = privateJsonEtag();
-  router.use((req, res, next) => {
-    // The chat bootstrap is `no-store`: always a fresh body, never a 304.
-    if (/^\/issues\/[^/]+(?:\/|$)/.test(req.path) && !/^\/issues\/[^/]+\/chat-bootstrap\/?$/.test(req.path)) {
-      issueDetailEtag(req, res, next);
-      return;
-    }
-    next();
-  });
+  router.use(issueDetailEtagMiddleware);
 
   const taskWatchdogFactory: TaskWatchdogServiceFactory | undefined =
     Object.prototype.hasOwnProperty.call(serviceIndex, "taskWatchdogService")
@@ -20089,6 +20102,10 @@ export function issueRoutes(
       ) {
         if (!opts.approveToolActionRequest)
           throw unprocessable("Tool review resolution is unavailable");
+        const canApproveFormalApproval = resolveBoardFormalApprovalAuthority(
+          req,
+          issue.companyId,
+        );
         await opts.approveToolActionRequest({
           companyId: issue.companyId,
           issueId: issue.id,
@@ -20099,6 +20116,9 @@ export function issueRoutes(
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
             ...(isCloudSupportSession(req.actor) ? { supportSession: true } : {}),
+            ...(canApproveFormalApproval !== undefined
+              ? { canApproveFormalApproval }
+              : {}),
           },
         });
         res.json(await interactionSvc.getById(current.id));
@@ -20148,6 +20168,10 @@ export function issueRoutes(
         typeof toolAction?.actionRequestId === "string" &&
         opts.approveToolActionRequest
       ) {
+        const canApproveFormalApproval = resolveBoardFormalApprovalAuthority(
+          req,
+          issue.companyId,
+        );
         const approvalResult = await opts.approveToolActionRequest({
           companyId: issue.companyId,
           issueId: issue.id,
@@ -20157,6 +20181,9 @@ export function issueRoutes(
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
             ...(isCloudSupportSession(req.actor) ? { supportSession: true } : {}),
+            ...(canApproveFormalApproval !== undefined
+              ? { canApproveFormalApproval }
+              : {}),
           },
         });
         const approval = readObject(approvalResult);
@@ -20429,6 +20456,10 @@ export function issueRoutes(
         if ((await withoutGoogleReviewsForSupportSession(req, issue.companyId, [current])).length === 0) {
           throw supportSessionGoogleDataRestricted();
         }
+        const canApproveFormalApproval = resolveBoardFormalApprovalAuthority(
+          req,
+          issue.companyId,
+        );
         await opts.declineToolActionRequest({
           companyId: issue.companyId,
           issueId: issue.id,
@@ -20438,6 +20469,9 @@ export function issueRoutes(
           actor: {
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
+            ...(canApproveFormalApproval !== undefined
+              ? { canApproveFormalApproval }
+              : {}),
           },
         });
         res.json(await interactionSvc.getById(current.id));

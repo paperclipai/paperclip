@@ -1279,6 +1279,16 @@
       "localAsset": "/brands/apps/microlink.png"
     },
     {
+      "slug": "microsoft-foundry",
+      "provider": "Microsoft Foundry",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/microsoft-foundry.svg",
+      "aliases": [
+        "azure-foundry",
+        "azure-ai-foundry"
+      ]
+    },
+    {
       "slug": "microsoft-teams",
       "provider": "Microsoft Teams",
       "catalogVisible": true,

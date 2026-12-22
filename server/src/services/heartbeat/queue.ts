@@ -42,7 +42,7 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { normalizeAgentNameKey } from "./retries.js";
-import { publishActiveDotComment } from "../dot-assignment-follow-up.js";
+import { GROK_CHAT_FOLLOW_UP_RUN_KEY, publishActiveDotComment } from "../dot-assignment-follow-up.js";
 import { publishActiveMuseComment } from "../muse-assignment-follow-up.js";
 import {
   type WakeupOptions,
@@ -71,7 +71,6 @@ import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
 import {
   findPendingPluginTaskLeaseCleanup,
-  PLUGIN_RUNNER_TASK_CLEANUP_PENDING_CODE,
 } from "../plugin-runner-task-cleanup-pending-error.js";
 import { nativeManualAdmissionHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import { taskChatRetrySourceCleanupPending } from "../chat-channels/task-retry-authority.js";
@@ -2175,7 +2174,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         hadPredecessorExecutionRun = true;
         const [previous] = await tx.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId,
           issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId,
-          errorCode: heartbeatRuns.errorCode,
           supersededByFreshContinuation: sql<boolean>`${heartbeatRuns.resultJson} ? 'freshContinuationSupersededAt'`,
           contextIssueId: sql<unknown>`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId')`,
         })
@@ -2197,15 +2195,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (!previous?.supersededByFreshContinuation && await hasPendingRunCleanup(tx, run.companyId, previousRunId)) {
           return declined("predecessor_cleanup_pending", previousRunId);
         }
-        if (
-          !previous?.supersededByFreshContinuation &&
-          previous?.errorCode === PLUGIN_RUNNER_TASK_CLEANUP_PENDING_CODE &&
-          issueId
-        ) {
-          const pendingPluginCleanup = await findPendingPluginTaskLeaseCleanup(tx, run.companyId, issueId, run.agentId);
-          if (pendingPluginCleanup) {
-            return declined("predecessor_cleanup_pending", pendingPluginCleanup.heartbeatRunId ?? previousRunId);
-          }
+      }
+      // Regardless of the predecessor's error code, fresh-continuation
+      // supersession, or whether `executionRunId` was already cleared,
+      // `acquireRunLease` still blocks a replacement plugin task on
+      // `(companyId, issueId, agentId)` while a retryable `pending_cleanup`
+      // plugin lease without `portableTaskSuccessor` remains unsettled.
+      if (issueId) {
+        const pendingPluginCleanup = await findPendingPluginTaskLeaseCleanup(tx, run.companyId, issueId, run.agentId);
+        if (pendingPluginCleanup) {
+          return declined("predecessor_cleanup_pending", pendingPluginCleanup.heartbeatRunId ?? undefined);
         }
       }
       if (
@@ -3930,6 +3929,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     };
     const reason = opts.reason ?? null;
     let payload = opts.payload ? { ...opts.payload } : null;
+    if (payload) delete payload[GROK_CHAT_FOLLOW_UP_RUN_KEY];
     // Only the board queue route can record interruption authority on an
     // existing receipt. Never accept this internal marker from a wake caller.
     if (payload) {
@@ -4102,7 +4102,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         ? issuesSvc.listDependencyReadiness(agent.companyId, [prefetchedIssueIdForPauseHold!])
         : Promise.resolve(null),
       isInteractiveDirectClaimCandidate && agent.adapterType === "paperclip_runner"
-        ? nativeCleanupHoldsAdmission(db, { companyId: agent.companyId, issueId: prefetchedIssueIdForPauseHold! })
+        ? Promise.all([
+            nativeCleanupHoldsAdmission(db, { companyId: agent.companyId, issueId: prefetchedIssueIdForPauseHold! }),
+            findPendingPluginTaskLeaseCleanup(db, agent.companyId, prefetchedIssueIdForPauseHold!, agentId),
+          ]).then(([nativeBlock, pluginCleanup]) => nativeBlock ?? (pluginCleanup ? "pending" : null))
         : Promise.resolve(null),
       isInteractiveDirectClaimCandidate
         ? canStartNewExternalBotWork(agent)
@@ -6225,6 +6228,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               return { kind: "deferred" as const };
             }
 
+            // The offer may not exist yet. Remember which execution this
+            // ordinary chat send was deferred behind without consuming it.
+            const grokChatFollowUp = followUpProvider === "grok_bot" && bindingId &&
+              activeExecutionRun.agentId === agentId && issue.conversationAgentId === agentId && issue.assigneeAgentId === agentId &&
+              issue.conversationUserId && opts.requestedByActorType === "user" &&
+              opts.requestedByActorId === issue.conversationUserId &&
+              source === "on_demand" && triggerDetail === "manual" && reason === "issue_commented" &&
+              enrichedContextSnapshot.source === "issue.comment" && wakeCommentId &&
+              opts.idempotencyKey === `conversation-comment:${wakeCommentId}` &&
+              enrichedContextSnapshot.forceFreshSession !== true && !explicitResumeSession && !receiptRequest &&
+              opts.allowRunCoalescing !== false && !opts.manualUserWake && !enrichedContextSnapshot.interactionId && !payload?.interactionId;
             const admission = await busyRecovery.admitBusy({
               companyId: agent.companyId,
               issueId: issue.id,
@@ -6253,7 +6267,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               contextSnapshot: enrichedContextSnapshot,
               source,
               triggerDetail,
-              payload,
+              payload: grokChatFollowUp ? { ...payload, [GROK_CHAT_FOLLOW_UP_RUN_KEY]: activeExecutionRun.id } : payload,
               requestedByActorType: opts.requestedByActorType ?? null,
               requestedByActorId: opts.requestedByActorId ?? null,
               idempotencyKey: opts.idempotencyKey ?? null,

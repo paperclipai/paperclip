@@ -148,7 +148,7 @@ import {
   projects,
   issueThreadInteractions,
 } from "@paperclipai/db";
-import { CAPABILITY_CANONICAL_OPERATIONS, CAPABILITY_SEMANTIC_TOOL_CATALOG, parseNativeExecutionInput, runnerCodexDynamicToolsFit, SemanticToolOutcomeUnknownError, toolInputVariantError } from "../../vendor/paperclip-runner/index.js";
+import { CAPABILITY_CANONICAL_OPERATIONS, CAPABILITY_SEMANTIC_TOOL_CATALOG, parseNativeExecutionInput, runnerCodexDynamicToolsFit, SemanticToolOutcomeUnknownError, toolInputVariantError, withInteractiveDecisionViewRequestHumanInput } from "../../vendor/paperclip-runner/index.js";
 import { agentService } from "../agents.js";
 import { approvalService } from "../approvals.js";
 import { documentService } from "../documents.js";
@@ -357,6 +357,8 @@ type Binding = {
   responsibilitiesEnabled?: boolean;
   /** Instance `enableCodeMode`, pinned when the turn opens. */
   codeModeEnabled?: boolean;
+  /** Instance `enableInteractiveDecisionViews`, pinned when the turn opens. */
+  interactiveDecisionViewsEnabled?: boolean;
   workspaceRoot?: string;
   workspaceBridge?: boolean;
   /** Pinned provider identity; configuration edits cannot remove API file guards. */
@@ -618,38 +620,47 @@ export class PaperclipRunnerToolAuthority {
           (descriptor.operationId !== "register_deliverable" ||
             (Boolean(this.binding.workspaceRoot) &&
               ((this.binding.executionTargetKind ?? "local") === "local" || Boolean(this.binding.readRemoteWorkspaceFile || this.binding.readRemoteTaskFile)))),
-      ).map((descriptor) => ({
-        name: descriptor.operationId,
-        description:
-          descriptor.operationId === "register_deliverable"
-            ? "Prepare one verified workspace file for Paperclip's final task or external-chat response. This records the attachment, work product, and explicit same-run selection; it does not confirm provider delivery."
-            : descriptor.description,
-        inputSchema:
-          descriptor.operationId === "register_deliverable"
-            ? {
-                ...descriptor.inputSchema,
-                properties: {
-                  ...descriptor.inputSchema.properties,
-                  filename: {
-                    ...(descriptor.inputSchema.properties?.filename ?? {}),
-                    description:
-                      "Basename for the prepared attachment. Directory components are rejected.",
+      ).map((rawDescriptor) => {
+        const descriptor =
+          rawDescriptor.operationId === "request_human_input"
+            ? withInteractiveDecisionViewRequestHumanInput(
+                rawDescriptor,
+                this.binding.interactiveDecisionViewsEnabled === true,
+              )
+            : rawDescriptor;
+        return {
+          name: descriptor.operationId,
+          description:
+            descriptor.operationId === "register_deliverable"
+              ? "Prepare one verified workspace file for Paperclip's final task or external-chat response. This records the attachment, work product, and explicit same-run selection; it does not confirm provider delivery."
+              : descriptor.description,
+          inputSchema:
+            descriptor.operationId === "register_deliverable"
+              ? {
+                  ...descriptor.inputSchema,
+                  properties: {
+                    ...descriptor.inputSchema.properties,
+                    filename: {
+                      ...(descriptor.inputSchema.properties?.filename ?? {}),
+                      description:
+                        "Basename for the prepared attachment. Directory components are rejected.",
+                    },
+                    byteSize: {
+                      ...(descriptor.inputSchema.properties?.byteSize ?? {}),
+                      minimum: 1,
+                      maximum: MAX_ATTACHMENT_BYTES,
+                    },
+                    contentRef: {
+                      ...(descriptor.inputSchema.properties?.contentRef ?? {}),
+                      description: this.binding.readRemoteTaskFile
+                        ? "Path to the file on the execution host: workspace-relative or absolute within a location granted to this task, including its agent home."
+                        : "Workspace-relative source path under get_workspace.cwd. Create or copy the file there before registering; AGENT_HOME is for personal instructions and memory. Absolute paths, URLs, traversal, and symlinks are rejected.",
+                    },
                   },
-                  byteSize: {
-                    ...(descriptor.inputSchema.properties?.byteSize ?? {}),
-                    minimum: 1,
-                    maximum: MAX_ATTACHMENT_BYTES,
-                  },
-                  contentRef: {
-                    ...(descriptor.inputSchema.properties?.contentRef ?? {}),
-                    description: this.binding.readRemoteTaskFile
-                      ? "Path to the file on the execution host: workspace-relative or absolute within a location granted to this task, including its agent home."
-                      : "Workspace-relative source path under get_workspace.cwd. Create or copy the file there before registering; AGENT_HOME is for personal instructions and memory. Absolute paths, URLs, traversal, and symlinks are rejected.",
-                  },
-                },
-              }
-            : descriptor.inputSchema,
-      }));
+                }
+              : descriptor.inputSchema,
+        };
+      });
     // Keep the provider session's direct tool catalog stable across ordinary
     // and truncated external-chat turns: Codex thread/resume cannot add tools,
     // so a reader missing at thread/start stays missing. Execution still fails
@@ -1442,7 +1453,8 @@ export class PaperclipRunnerToolAuthority {
         // recent comments retain full blocks and older comments report truncation
         // before reversing into chronological order.
         const historyBlocksBudget = createSchemaBlocksResponseBudget();
-        const projectedNewestFirst = comments.map(({ updatedAt: _updatedAt, ...comment }) => {
+        const includeCommentRevision = this.binding.dotRuntime && context.actor.adapterConfig.provider === "grok_bot";
+        const projectedNewestFirst = comments.map(({ updatedAt, ...comment }) => {
           const redactQuarantined = !readerIsLowTrust && isLowTrustQuarantined(comment.sourceTrust);
           const visible = redactQuarantined ? sanitizeQuarantinedCommentForHigherTrust(comment) : comment;
           const projectedBlocks = redactQuarantined
@@ -1454,6 +1466,7 @@ export class PaperclipRunnerToolAuthority {
           return {
             ...visible,
             body: fastResponseHistoryBody(visible),
+            ...(includeCommentRevision ? { updatedAt: updatedAt.toISOString() } : {}),
             actorProfile: redactQuarantined ? null : (visible.actorProfile ?? null),
             kvLabels: redactQuarantined ? {} : (visible.kvLabels ?? {}),
             ...projectedBlocks,
@@ -4695,6 +4708,9 @@ export class PaperclipRunnerToolAuthority {
 
   async #requestHumanInput(input: Record<string, unknown>, identityContextId: string | null, receiptOnly = false): Promise<unknown> {
     const interactionKind = requiredString(input.interactionKind);
+    if (interactionKind === "decision_view" && this.binding.interactiveDecisionViewsEnabled !== true) {
+      throw notFound("Interactive decision views are not enabled on this instance");
+    }
     const interactionKinds = {
       confirmation: "request_confirmation",
       project_git_authorization: "request_confirmation",
@@ -4702,6 +4718,7 @@ export class PaperclipRunnerToolAuthority {
       questions: "ask_user_questions",
       suggest_tasks: "suggest_tasks",
       item_verdicts: "request_item_verdicts",
+      decision_view: "request_decision_view",
     } as const;
     const kind = interactionKinds[
       interactionKind as keyof typeof interactionKinds

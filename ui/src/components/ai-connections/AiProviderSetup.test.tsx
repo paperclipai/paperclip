@@ -3,12 +3,14 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ApiError } from "@/api/client";
 import { AiProviderSetup } from "./AiProviderSetup";
 
 const appLogoMock = vi.fn((_props: Record<string, unknown>) => null);
 const listAiConnectionsMock = vi.fn();
 const createAiConnectionMock = vi.fn();
 const listAgentsMock = vi.fn();
+const foundryPreflightMock = vi.fn();
 
 vi.mock("@/pages/apps/AppLogo", () => ({
   AppLogo: (props: Record<string, unknown>) => appLogoMock(props),
@@ -17,6 +19,11 @@ vi.mock("@/api/ai-connections", () => ({
   aiConnectionsApi: {
     list: (...args: unknown[]) => listAiConnectionsMock(...args),
     create: (...args: unknown[]) => createAiConnectionMock(...args),
+  },
+}));
+vi.mock("@/api/microsoft-foundry", () => ({
+  microsoftFoundryApi: {
+    preflight: (...args: unknown[]) => foundryPreflightMock(...args),
   },
 }));
 vi.mock("@/api/agents", () => ({
@@ -33,6 +40,7 @@ beforeEach(() => {
   listAiConnectionsMock.mockReset();
   createAiConnectionMock.mockReset();
   listAgentsMock.mockReset();
+  foundryPreflightMock.mockReset();
   listAgentsMock.mockResolvedValue([]);
   container = document.createElement("div");
   document.body.append(container);
@@ -262,4 +270,245 @@ it.each([
     connectionId: "11111111-1111-4111-8111-111111111111",
     grantId: "22222222-2222-4222-8222-222222222222",
   }));
+});
+
+it("tests and saves a Microsoft Foundry connection with Entra Service Principal and optional compute/storage settings", async () => {
+  listAiConnectionsMock.mockResolvedValue({
+    currentUserId: "user-1",
+    canManageConnections: true,
+    connections: [],
+    pluginProviders: [],
+  });
+  foundryPreflightMock.mockResolvedValue({
+    ok: true,
+    projectEndpoint:
+      "https://contoso-ai.services.ai.azure.com/api/projects/demo-project",
+    accountName: "contoso-ai",
+    projectName: "demo-project",
+    openAiBaseUrl: "https://contoso-ai.services.ai.azure.com/openai/v1",
+    portalUrl: "https://ai.azure.com/foundryProject/demo-project",
+    authMode: "entra_service_principal",
+    models: [{ id: "gpt-5.4", label: "GPT-5.4" }],
+    agents: [
+      {
+        name: "ops-agent",
+        displayName: "Ops Agent",
+        description: "Handles ops",
+        kind: "hosted",
+        activeVersion: "v1",
+        protocols: ["responses"],
+        portalUrl: "https://ai.azure.com/foundryProject/demo-project/agents/ops-agent",
+        skills: [],
+      },
+    ],
+    warnings: [],
+  });
+  createAiConnectionMock.mockResolvedValue({
+    connectionId: "11111111-1111-4111-8111-111111111111",
+    grantId: "22222222-2222-4222-8222-222222222222",
+  });
+
+  const onComplete = vi.fn();
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  flushSync(() => {
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <AiProviderSetup
+          companyId="company-1"
+          initialProvider="microsoft-foundry"
+          onCancel={vi.fn()}
+          onComplete={onComplete}
+        />
+      </QueryClientProvider>,
+    );
+  });
+
+  await vi.waitFor(() => {
+    expect(container.textContent).toContain("Connect Microsoft Foundry");
+  });
+
+  const setInput = (label: string, value: string) => {
+    const input = container.querySelector<HTMLInputElement>(
+      `input[aria-label="${label}"]`,
+    );
+    expect(input).not.toBeNull();
+    const setter = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )!.set!;
+    flushSync(() => {
+      setter.call(input, value);
+      input!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+
+  setInput(
+    "Project Endpoint",
+    "https://contoso-ai.services.ai.azure.com/api/projects/demo-project",
+  );
+  setInput("Tenant ID", "11111111-1111-4111-8111-111111111111");
+  setInput("Client ID", "22222222-2222-4222-8222-222222222222");
+  setInput("Client Secret", "entra-secret-xyz");
+  setInput("ACR Login Server", "contoso.azurecr.io");
+
+  const testBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+    (btn) => btn.textContent?.includes("Test connection"),
+  );
+  expect(testBtn).toBeDefined();
+  flushSync(() => {
+    testBtn!.click();
+  });
+
+  await vi.waitFor(() => {
+    expect(foundryPreflightMock).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain(
+      "Connected to demo-project (1 model, 1 agent discovered)",
+    );
+  });
+
+  const form = container.querySelector("form")!;
+  flushSync(() => {
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+
+  await vi.waitFor(() => {
+    expect(createAiConnectionMock).toHaveBeenCalledTimes(1);
+  });
+
+  expect(createAiConnectionMock).toHaveBeenCalledWith(
+    "company-1",
+    expect.objectContaining({
+      provider: "openai",
+      method: "api_key",
+      name: "Company Microsoft Foundry",
+      ownership: "shared",
+      apiKey: "entra-secret-xyz",
+      routing: expect.objectContaining({
+        kind: "microsoft-foundry",
+        protocol: "responses",
+        auth: "bearer",
+        foundry: expect.objectContaining({
+          projectEndpoint:
+            "https://contoso-ai.services.ai.azure.com/api/projects/demo-project",
+          authMode: "entra_service_principal",
+          tenantId: "11111111-1111-4111-8111-111111111111",
+          clientId: "22222222-2222-4222-8222-222222222222",
+          acrLoginServer: "contoso.azurecr.io",
+        }),
+        models: [{ id: "gpt-5.4" }],
+      }),
+    }),
+  );
+  expect(onComplete).toHaveBeenCalled();
+});
+
+it("shows non-destructive Boundless budget guidance with Team vs Member key instructions", async () => {
+  listAiConnectionsMock.mockResolvedValue({
+    currentUserId: "user-1",
+    canManageConnections: true,
+    connections: [],
+    pluginProviders: [],
+  });
+  createAiConnectionMock.mockRejectedValueOnce(
+    new ApiError("This Boundless API key has no available budget. Team keys only spend Team credits and won't use a personal seat plan. Add Team credits in Boundless Billing, or create a Member key in Boundless API keys to use your seat plan.", 422, {
+      error: "This Boundless API key has no available budget. Team keys only spend Team credits and won't use a personal seat plan. Add Team credits in Boundless Billing, or create a Member key in Boundless API keys to use your seat plan.",
+      code: "ai_connection_billing_required",
+      details: { code: "ai_connection_billing_required", reason: "boundless_team_credits_empty" },
+    }),
+  );
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  flushSync(() => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <AiProviderSetup
+          companyId="company-1"
+          initialProvider="boundless"
+          onCancel={vi.fn()}
+          onComplete={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+  });
+
+  await vi.waitFor(() => {
+    expect(container.querySelector('input[aria-label="API key"]')).not.toBeNull();
+  });
+
+  const apiKeyInput = container.querySelector<HTMLInputElement>('input[aria-label="API key"]')!;
+  const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  flushSync(() => {
+    valueSetter.call(apiKeyInput, "sk-boundless-team-key");
+    apiKeyInput.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  flushSync(() => {
+    container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+
+  await vi.waitFor(() => {
+    expect(container.textContent).toContain("This Boundless key has no available budget");
+  });
+  const alert = container.querySelector('[role="alert"]');
+  expect(alert).not.toBeNull();
+  expect(alert!.className).not.toContain("text-destructive");
+  expect(alert!.textContent).toContain("Team keys only spend Team credits");
+  expect(alert!.textContent).toContain("Member key");
+  const links = [...alert!.querySelectorAll("a")].map((a) => a.getAttribute("href"));
+  expect(links).toContain("https://inference.boundless.network/settings/api-keys");
+  expect(links).toContain("https://inference.boundless.network/billing");
+});
+
+it("keeps a rejected Boundless key as a destructive error with separate Team key guidance", async () => {
+  listAiConnectionsMock.mockResolvedValue({
+    currentUserId: "user-1",
+    canManageConnections: true,
+    connections: [],
+    pluginProviders: [],
+  });
+  createAiConnectionMock.mockRejectedValueOnce(
+    new ApiError("The provider rejected this API key.", 422, {
+      error: "The provider rejected this API key.",
+      code: "ai_connection_api_key_rejected",
+      details: { code: "ai_connection_api_key_rejected" },
+    }),
+  );
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  flushSync(() => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <AiProviderSetup
+          companyId="company-1"
+          initialProvider="boundless"
+          onCancel={vi.fn()}
+          onComplete={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+  });
+
+  await vi.waitFor(() => {
+    expect(container.querySelector('input[aria-label="API key"]')).not.toBeNull();
+  });
+
+  const apiKeyInput = container.querySelector<HTMLInputElement>('input[aria-label="API key"]')!;
+  const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  flushSync(() => {
+    valueSetter.call(apiKeyInput, "sk-boundless-bad-key");
+    apiKeyInput.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  flushSync(() => {
+    container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+
+  await vi.waitFor(() => {
+    expect(container.textContent).toContain("The provider rejected this API key.");
+  });
+  const alert = container.querySelector('[role="alert"]');
+  expect(alert?.className).toContain("text-destructive");
+  expect(container.textContent).toContain("Using a Boundless Team key?");
+  expect(container.querySelector('a[href="https://inference.boundless.network/settings/api-keys"]')).not.toBeNull();
 });

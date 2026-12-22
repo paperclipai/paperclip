@@ -57,6 +57,7 @@ import { preparePredecessorRetirementFallback } from "./heartbeat/predecessor-re
 import { prepareHeartbeatRuntimeServiceIntents, startHeartbeatRuntimeServices, recordHeartbeatAdapterRuntimeServices } from "./heartbeat/runtime-services.js";
 import { bindHeartbeatRunnerHomeMode, buildHeartbeatWorkspaceConfiguration, prepareHeartbeatExecutionConfiguration } from "./heartbeat/execution-configuration.js";
 import { prefetchHeartbeatWarmExecutionConfiguration, type WarmPrepareSpeculation } from "./heartbeat/warm-prepare-speculation.js";
+import { defaultWarmTurnPrepareCache, type WarmTurnEarlyFingerprintPrefetch } from "./heartbeat/warm-turn-prepare-cache.js";
 import {
   createAgentPrewarmCoordinator,
   type AgentPrewarmCoordinator,
@@ -2298,6 +2299,7 @@ export function heartbeatService(
       | undefined;
     let managedAiRuntime: Awaited<ReturnType<typeof prepareManagedAiRuntime>> | undefined;
     let cloudTrialRuntimeCleanup: (() => Promise<void>) | undefined;
+    let earlyWarmFingerprintPrefetch: WarmTurnEarlyFingerprintPrefetch | null = null;
     let providerTraceCapture: Awaited<
       ReturnType<typeof traceStore.prepare>
     > | null = null;
@@ -2687,6 +2689,32 @@ export function heartbeatService(
         Awaited<ReturnType<typeof readPostCheckoutWorkspaceScope>>,
         Awaited<ReturnType<typeof resolveSshAuthenticationBeforeRouting>>
       >> | null = null;
+      // Overlap read-only warm-turn fingerprint validation + local skill-bundle
+      // stat checks with `issue_checkout` -> `run_identity` -> `task_context`.
+      // Zero DB work when no fresh candidate exists or when the effective
+      // environment is inherited (not yet known before `selectHeartbeatEnvironment`);
+      // consumers verify exact key/environment match and fall back fail-closed.
+      if (issueId && issueContext && issueContext.workMode !== "skill_test") {
+        const earlyTaskEnvId =
+          parseIssueExecutionWorkspaceSettings(issueContext.executionWorkspaceSettings, {
+            includeEnvironmentId: true,
+          })?.environmentId ?? null;
+        const earlySelectedEnvironmentId = earlyTaskEnvId ?? agent.defaultEnvironmentId ?? null;
+        if (earlySelectedEnvironmentId !== null) {
+          const earlyDerivedCommentId = deriveCommentId(context);
+          const earlyWakeCommentIds = [
+            ...new Set([
+              ...extractWakeCommentIds(context),
+              ...(earlyDerivedCommentId ? [earlyDerivedCommentId] : []),
+            ]),
+          ];
+          earlyWarmFingerprintPrefetch = defaultWarmTurnPrepareCache.startEarlyFingerprintPrefetch(db, {
+            key: { companyId: agent.companyId, agentId: agent.id, issueId },
+            selectedEnvironmentId: earlySelectedEnvironmentId,
+            wakeCommentIds: earlyWakeCommentIds,
+          });
+        }
+      }
       if (
         issueId &&
         issueContext &&
@@ -2741,7 +2769,7 @@ export function heartbeatService(
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
         } catch (error) {
           if (!isCheckoutConflictError(error)) {
-            await checkoutOverlappedPrefetch.drain();
+            await Promise.allSettled([checkoutOverlappedPrefetch.drain(), earlyWarmFingerprintPrefetch?.drain()]);
             throw error;
           }
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = false;
@@ -2751,7 +2779,7 @@ export function heartbeatService(
             ? mergeCheckedOutIssueIntoExecutionContext(issueContext, checkedOutIssue)
             : await timePreparation("issue_context", () => getIssueExecutionContext(agent.companyId, issueId));
         } catch (error) {
-          await checkoutOverlappedPrefetch.drain();
+          await Promise.allSettled([checkoutOverlappedPrefetch.drain(), earlyWarmFingerprintPrefetch?.drain()]);
           throw error;
         }
       }
@@ -3308,6 +3336,7 @@ export function heartbeatService(
             },
             environment: selection,
             pluginWorkerManager,
+            earlyFingerprintPrefetch: earlyWarmFingerprintPrefetch,
             bindHomeMode: bindHeartbeatRunnerHomeMode,
           });
         }
@@ -3350,9 +3379,13 @@ export function heartbeatService(
           onCloudTrialRuntimeCleanup: (cleanup) => { cloudTrialRuntimeCleanup = cleanup; },
           onIdentityRedactorPrepared: (redactor) => { identityRedactor = redactor; },
           prefetchedWarm,
+          earlyFingerprintPrefetch: earlyWarmFingerprintPrefetch,
         }));
       } finally {
-        await (prefetchedWarm as WarmPrepareSpeculation | null)?.dispose();
+        await Promise.allSettled([
+          (prefetchedWarm as WarmPrepareSpeculation | null)?.dispose(),
+          earlyWarmFingerprintPrefetch?.drain(),
+        ]);
       }
       const {
         continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
@@ -4176,6 +4209,7 @@ export function heartbeatService(
               resolvedConfig,
               managedAiRuntime,
               codeModeEnabled: context.paperclipCodeModeEnabled === true,
+              interactiveDecisionViewsEnabled: context.paperclipInteractiveDecisionViewsEnabled === true,
             },
             recovery: runOptions,
             trace: { providerTraceRequested, providerTraceCapture },
@@ -4236,7 +4270,7 @@ export function heartbeatService(
         const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent, onAdapterEventBatch } =
           settledRunStartOutput!;
         if (!runtimeSelection.selected) return;
-        const { nativeExecution, nativeRunnerInstanceId, getNativeFreshSessionHandoff } = runtimeSelection;
+        const { nativeExecution, nativeRunnerInstanceId, brandNewNativeSession, getNativeFreshSessionHandoff } = runtimeSelection;
         if (
           nativeExecution &&
           usesLiveApps(nativeExecution) &&
@@ -4261,6 +4295,7 @@ export function heartbeatService(
             nativeRuntimeResolution,
             nativeExecution,
             nativeRunnerInstanceId,
+            brandNewNativeSession,
             adapter,
             runtimeForAdapter,
             getNativeFreshSessionHandoff,
@@ -4712,6 +4747,7 @@ export function heartbeatService(
       await instructionWorkingCopy?.nativeInstructionReservation?.release().catch(error => logger.warn({ runId: run.id, err: error }, "Managed warm session preparation cleanup failed"));
       if (managedAiRuntime) await managedAiRuntime.cleanup().catch(() => logger.warn({ runId: run.id }, "AI connection refresh or cleanup failed"));
       if (cloudTrialRuntimeCleanup) await cloudTrialRuntimeCleanup().catch(() => logger.warn({ runId: run.id }, "Cloud trial inference proxy cleanup failed"));
+      await earlyWarmFingerprintPrefetch?.drain();
       let latestRun = await getRun(run.id).catch(() => null);
       if (preparationHandedOff() && (!latestRun || latestRun.status === "running")) nativeSessionResumeScheduled = true;
       try {

@@ -106,9 +106,11 @@ export interface AgentWakeRequest {
 }
 
 export type AgentPrewarmSource = "composer" | "onboarding";
+export type AgentPrewarmMode = "memory_only" | "full";
 
 export interface AgentPrewarmRequest {
   source?: AgentPrewarmSource;
+  mode?: AgentPrewarmMode;
   previousAgentId?: string;
   projectId?: string | null;
   mentionedSkillKeys?: string[];

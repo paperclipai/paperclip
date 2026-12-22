@@ -4,16 +4,19 @@ export { managedAiSessionFingerprintConfig } from "@paperclipai/adapter-utils/ma
 import { environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
 import type { ManagedAiCredentialWritebackBinding } from "./managed-ai-credential-writeback.js";
 import { OPENROUTER_ATTRIBUTION_HEADERS, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { HttpError, unprocessable } from "../errors.js";
 import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
-import { type Db, aiProviderDefaults, companySecrets, connectionGrants } from "@paperclipai/db";
+import { type Db, aiProviderDefaults, companySecrets, connectionGrants, environmentLeases } from "@paperclipai/db";
 import {
   AI_CONNECTION_CAPABILITIES,
-  aiConnectionMetadataSchema, aiRoutingHarness, supportsYouComInference,
+  aiConnectionMetadataSchema,
+  aiRoutingHarness,
+  parseMicrosoftFoundryProjectEndpoint,
+  supportsYouComInference,
   type AiConnectionBinding,
 } from "@paperclipai/shared";
 import { managedProviderRouting } from "./ai-provider-routing.js";
@@ -33,6 +36,15 @@ import { prepareAntigravityCredentialWriteback } from "./native-runtime/antigrav
 import { quotaCredentialHash, quotaCredentialRecovery, RetiredCredentialRecoveryError } from "./quota-credential-recovery.js";
 import { bindRetainedAiCredentialHome, reconcileRetainedAiCleanup, retainAiCredentialCleanup } from "./retained-ai-credential-cleanup.js";
 import { ManagedProjectAuthCheckUnavailableError } from "./managed-project-auth-check-unavailable-error.js";
+import {
+  defaultEntraTokenCache,
+  EntraTokenError,
+  FOUNDRY_INFERENCE_TOKEN_SCOPE,
+  hashSecretForTokenCache,
+  resolvePublicPaperclipBaseUrl,
+  startFoundryEntraInferenceProxy,
+  type EntraTokenCache,
+} from "./microsoft-foundry/index.js";
 
 export function isAiConnectionBusy(error: unknown): error is HttpError {
   return error instanceof HttpError && error.status === 422 &&
@@ -268,6 +280,11 @@ export async function prepareManagedAiRuntime(
     allowUninstalledShared?: boolean;
     allowLegacyValidation?: boolean;
     pluginWorkerManager?: PluginWorkerManager;
+    foundryTokenCache?: EntraTokenCache;
+    foundryProxyUpstreamFetch?: typeof fetch;
+    executionTarget?: AdapterExecutionTarget | null;
+    isRemoteTarget?: boolean;
+    runId?: string | null;
     config: Record<string, unknown>;
   },
 ) {
@@ -317,6 +334,7 @@ export async function prepareManagedAiRuntime(
   let home: string | undefined;
   let releaseCredentialHome: (() => void) | undefined;
   let releasePluginAi: (() => Promise<void>) | undefined;
+  let releaseFoundryProxy: (() => Promise<void>) | undefined;
   try {
     const credentialRef = selection.grant.credentialSecretRefs.find((ref) => ref.configPath === "ai.credential");
     const routing = aiConnectionMetadataSchema.parse(selection.connection.config.ai).routing;
@@ -547,12 +565,138 @@ export async function prepareManagedAiRuntime(
       }), { mode: 0o600 });
       if (antigravitySubscription) await writeFile(authFile, originalCredential, { mode: 0o600 });
     }
-    const effectiveRouting = preparedPluginAi && routing
+    let effectiveRouting = preparedPluginAi && routing
       ? { ...routing, baseUrl: preparedPluginAi.baseUrl }
       : routing;
     const effectiveModel = preparedPluginAi?.model
       ?? (typeof input.config.model === "string" ? input.config.model : "");
-    const projected = effectiveRouting ? managedProviderRouting(effectiveRouting, harness, value, effectiveModel) : undefined;
+    let runtimeRoutingCredential = value;
+    if (
+      effectiveRouting?.kind === "microsoft-foundry" &&
+      effectiveRouting.foundry?.authMode === "entra_service_principal"
+    ) {
+      const tokenCache = input.foundryTokenCache ?? defaultEntraTokenCache;
+      const parsedFoundry = parseMicrosoftFoundryProjectEndpoint(
+        effectiveRouting.foundry.projectEndpoint,
+        {
+          allowLoopbackHttpForTest:
+            process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "1" ||
+            process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "true",
+        },
+      );
+      if (!parsedFoundry) {
+        throw unprocessable("Microsoft Foundry connection has an invalid project endpoint.");
+      }
+      const pathPrefix = harness === "claude_local" ? "/anthropic" : "/openai/v1";
+      const upstreamBaseUrl =
+        harness === "claude_local"
+          ? `${parsedFoundry.accountOrigin}/anthropic`
+          : parsedFoundry.openAiBaseUrl;
+      const isRemoteTarget =
+        input.isRemoteTarget ?? input.executionTarget?.kind === "remote";
+      let publicServerBaseUrl: string | null = null;
+      if (isRemoteTarget) {
+        const serverRunEnv = await serverEnvironmentForRuns();
+        const fallbackApiUrl =
+          (typeof configuredEnv.PAPERCLIP_API_URL === "string" &&
+            configuredEnv.PAPERCLIP_API_URL.trim()) ||
+          process.env.PAPERCLIP_RUNNER_PUBLIC_URL?.trim() ||
+          process.env.PUBLIC_BASE_URL?.trim() ||
+          serverRunEnv.PAPERCLIP_API_URL?.trim() ||
+          null;
+        publicServerBaseUrl = resolvePublicPaperclipBaseUrl(fallbackApiUrl);
+        if (!publicServerBaseUrl) {
+          throw unprocessable(
+            "Remote execution with Microsoft Foundry Entra Service Principal requires PAPERCLIP_PUBLIC_URL or PAPERCLIP_API_URL so Paperclip can renew short-lived Entra tokens during runs.",
+            { code: "microsoft_foundry_remote_callback_missing" },
+          );
+        }
+      }
+      let probeLeaseId: string | null = null;
+      let releaseProbeLease: (() => Promise<void>) | undefined;
+      if (isRemoteTarget && !input.runId) {
+        probeLeaseId = randomUUID();
+        await db.insert(environmentLeases).values({
+          id: probeLeaseId,
+          companyId: input.companyId,
+          environmentId: null,
+          status: "active",
+          leasePolicy: "ephemeral",
+          provider: "foundry-ai-probe",
+          providerLeaseId: `foundry-probe:${probeLeaseId}`,
+          expiresAt: new Date(Date.now() + 5 * 60_000),
+        });
+        let probeLeaseDeleted = false;
+        const createdProbeLeaseId = probeLeaseId;
+        releaseProbeLease = async () => {
+          if (probeLeaseDeleted) return;
+          await db
+            .delete(environmentLeases)
+            .where(
+              and(
+                eq(environmentLeases.companyId, input.companyId),
+                eq(environmentLeases.id, createdProbeLeaseId),
+              ),
+            );
+          probeLeaseDeleted = true;
+        };
+        releaseFoundryProxy = releaseProbeLease;
+      }
+      const targetLeaseId =
+        input.executionTarget?.kind === "remote" &&
+        typeof input.executionTarget.leaseId === "string" &&
+        input.executionTarget.leaseId.trim().length > 0
+          ? input.executionTarget.leaseId.trim()
+          : null;
+      try {
+        const foundryProxy = await startFoundryEntraInferenceProxy({
+          tokenCache,
+          tokenRequest: {
+            companyId: input.companyId,
+            connectionId: selection.connection.id,
+            secretRevisionOrHash: freshness
+              ? `v${freshness.version}-e${freshness.epoch}`
+              : hashSecretForTokenCache(value),
+            tenantId: effectiveRouting.foundry.tenantId!,
+            clientId: effectiveRouting.foundry.clientId!,
+            clientSecret: value,
+            scope: FOUNDRY_INFERENCE_TOKEN_SCOPE,
+          },
+          upstreamBaseUrl,
+          pathPrefix,
+          isRemoteTarget,
+          publicServerBaseUrl,
+          remoteBinding: {
+            grantId: selection.grant.id,
+            secretId: credentialRef?.secretId ?? null,
+            secretEpoch: freshness?.epoch ?? null,
+            runId: input.runId ?? null,
+            probeLeaseId,
+            targetLeaseId,
+          },
+          upstreamFetch: input.foundryProxyUpstreamFetch,
+        });
+        releaseFoundryProxy = async () => {
+          await foundryProxy.release();
+          await releaseProbeLease?.();
+        };
+        runtimeRoutingCredential = foundryProxy.apiKey;
+        effectiveRouting = { ...effectiveRouting, baseUrl: foundryProxy.baseUrl };
+      } catch (error) {
+        if (error instanceof EntraTokenError) {
+          throw unprocessable(error.message, { code: error.code });
+        }
+        throw error;
+      }
+    }
+    const projected = effectiveRouting
+      ? managedProviderRouting(
+          effectiveRouting,
+          harness,
+          runtimeRoutingCredential,
+          effectiveModel,
+        )
+      : undefined;
     if (projected) {
       const customHeaders = env.ANTHROPIC_CUSTOM_HEADERS ?? (await serverEnvironmentForRuns()).ANTHROPIC_CUSTOM_HEADERS;
       Object.assign(env, projected.env);
@@ -588,6 +732,7 @@ export async function prepareManagedAiRuntime(
     let removalOnly = false;
     let deferredWriteback: { cause: unknown } | undefined;
     const removeHome = async () => {
+      await releaseFoundryProxy?.();
       await releasePluginAi?.();
       if (home) await rm(home, { recursive: true, force: true });
       homeRemoved = true;
@@ -780,10 +925,19 @@ export async function prepareManagedAiRuntime(
       // The Google account a subscription grant signs in with; the Runner compares only its digest.
       ...(antigravitySubscription && selection.grant.providerTenant?.name ? { accountEmail: selection.grant.providerTenant.name } : {}),
       identity,
+      ...(input.isRemoteTarget !== undefined || input.executionTarget !== undefined
+        ? {
+            preparedForRemoteTarget: Boolean(
+              input.isRemoteTarget ?? input.executionTarget?.kind === "remote",
+            ),
+          }
+        : {}),
+      ...(input.runId !== undefined ? { boundRunId: input.runId } : {}),
       home,
       cleanup: cleanupRuntime,
     };
   } catch (error) {
+    await releaseFoundryProxy?.();
     await releasePluginAi?.();
     if (home) await rm(home, { recursive: true, force: true });
     releaseCredentialHome?.();

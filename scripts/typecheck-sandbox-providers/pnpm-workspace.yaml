@@ -11,6 +11,7 @@
 # installs it from that lockfile (LOCKED_PROVIDERS). A test checks that this list
 # matches SANDBOX_PROVIDERS without LOCKED_PROVIDERS.
 packages:
+  - ../../packages/plugins/sandbox-providers/azure-foundry
   - ../../packages/plugins/sandbox-providers/boxd
   - ../../packages/plugins/sandbox-providers/cloudflare
   - ../../packages/plugins/sandbox-providers/cloudflare/bridge-template

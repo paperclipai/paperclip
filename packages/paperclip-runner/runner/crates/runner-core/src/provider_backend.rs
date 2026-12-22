@@ -3948,20 +3948,31 @@ impl CodexCommandExecutor {
             process_id,
             active_provider_turn_id,
             goal_probe,
+            goal_probe_ms,
             observed_model,
+            bootstrap_timing,
         ) = {
             let provider = self.ensure_provider()?;
+            let goal_probe_started_at = std::time::Instant::now();
+            let goal_probe = if skips_goal_probe {
+                None
+            } else {
+                Some(provider.get_goal())
+            };
+            let goal_probe_ms = if skips_goal_probe {
+                0
+            } else {
+                goal_probe_started_at.elapsed().as_millis() as u64
+            };
             (
                 provider.thread_id().to_owned(),
                 provider.provider_session_id().map(str::to_owned),
                 provider.process_id(),
                 provider.active_provider_turn_id().map(str::to_owned),
-                if skips_goal_probe {
-                    None
-                } else {
-                    Some(provider.get_goal())
-                },
+                goal_probe,
+                goal_probe_ms,
                 provider.observed_model().map(str::to_owned),
+                provider.take_bootstrap_timing(),
             )
         };
         let (goal_capability, goal) = match goal_probe {
@@ -4030,15 +4041,27 @@ impl CodexCommandExecutor {
             )
         };
         self.save_state()?;
-        Ok(CommandExecution {
-            result: json!({
-                "status": if resumed { "resumed" } else { "started" },
+        let mut result = json!({
+            "status": if resumed { "resumed" } else { "started" },
+            "provider": provider_name,
+            "driver": driver,
+            "providerVersion": provider_version,
+            "providerSessionId": thread_id,
+            "processId": process_id,
+        });
+        if let Some(timing) = bootstrap_timing {
+            result["bootstrapTiming"] = json!({
                 "provider": provider_name,
-                "driver": driver,
-                "providerVersion": provider_version,
-                "providerSessionId": thread_id,
-                "processId": process_id,
-            }),
+                "spawnMs": timing.spawn_ms,
+                "initializeMs": timing.initialize_ms,
+                "threadOpenMs": timing.thread_open_ms,
+                "threadReadMs": timing.thread_read_ms,
+                "goalProbeMs": goal_probe_ms,
+                "totalMs": timing.total_ms.saturating_add(goal_probe_ms),
+            });
+        }
+        Ok(CommandExecution {
+            result,
             events: vec![
                 (
                     if resumed {
@@ -10251,6 +10274,59 @@ done
         let mut restarted = CodexCommandExecutor::new(&directory);
         assert!(!restarted.poll_events().unwrap().is_empty());
         assert!(restarted.provider.is_none());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_session_emits_codex_bootstrap_timing_diagnostic() {
+        let directory = std::env::temp_dir().join(format!(
+            "paperclip-codex-bootstrap-timing-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
+    *'"method":"thread/start"'*) printf '%s\n' '{"id":2,"result":{"thread":{"id":"thread-timing"}}}' ;;
+    *'"method":"thread/goal/get"'*) printf '%s\n' '{"id":3,"result":{"goal":null}}' ;;
+  esac
+done
+"#;
+        let mut config = opencode_result_state().config;
+        config.provider = "codex".to_owned();
+        config.driver = "codex_app_server".to_owned();
+        config.command = PathBuf::from("/bin/sh");
+        config.args = vec!["-c".to_owned(), script.to_owned()];
+        config.model = None;
+        let state = CodexProviderState::new(config, None, ProviderToolBridge::default());
+        let mut executor = CodexCommandExecutor::new(&directory);
+        executor.state = Some(state);
+        executor.restore_checked = true;
+
+        let opened = executor.open_session().unwrap();
+        let timing = opened
+            .result
+            .get("bootstrapTiming")
+            .expect("open_session includes bootstrapTiming in result");
+        assert_eq!(timing["provider"], "codex");
+        for field in [
+            "spawnMs",
+            "initializeMs",
+            "threadOpenMs",
+            "threadReadMs",
+            "goalProbeMs",
+            "totalMs",
+        ] {
+            assert!(
+                timing.get(field).and_then(Value::as_u64).is_some(),
+                "missing numeric {field}: {timing}"
+            );
+        }
+        if let Some(mut provider) = executor.provider.take() {
+            let _ = provider.shutdown();
+        }
         fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -398,13 +398,46 @@ export async function publishSkillVersion(db: Db, version: StoredSkillVersion): 
   return preparedSkillSource(await installSkillVersion(db, version));
 }
 
+const MAX_CACHED_INSTRUCTION_BUNDLES = 256;
+const cachedInstructionBundles = new Map<string, {
+  contentKey: string;
+  entryPath: string;
+  bundle: NativeRuntimeAssetReference;
+}>();
+
+function rememberInstructionBundle(
+  cacheKey: string,
+  entry: { contentKey: string; entryPath: string; bundle: NativeRuntimeAssetReference },
+) {
+  cachedInstructionBundles.delete(cacheKey);
+  while (cachedInstructionBundles.size >= MAX_CACHED_INSTRUCTION_BUNDLES) {
+    cachedInstructionBundles.delete(cachedInstructionBundles.keys().next().value!);
+  }
+  cachedInstructionBundles.set(cacheKey, entry);
+}
+
 async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFiles = false) {
+  const cacheKey = `${resolvePaperclipInstanceRoot()}:${agent.companyId}:${agent.id}:${agentFiles ? "agent_files" : "export"}`;
   if (agentFiles) {
     const current = await agentInstructionRevisionService(db).readCommittedForRuntime({ companyId: agent.companyId, agentId: agent.id });
     if (!current) throw new Error("Configured instruction entry is missing");
     const entryPath = safeRelativePath(current.revision.entryFile, "instruction entry path");
-    const files = [{ path: entryPath, content: Buffer.from(current.content, "utf8"), mode: 0o444 }];
+    const contentBuffer = Buffer.from(current.content, "utf8");
+    const contentKey = `${current.revision.id}:${entryPath}:${sha256(contentBuffer)}`;
+    const cached = cachedInstructionBundles.get(cacheKey);
+    const files = [{ path: entryPath, content: contentBuffer, mode: 0o444 }];
+    if (cached && cached.contentKey === contentKey) {
+      const verified = await verifyCachedPublishedAsset(cached.bundle.digest, cached.bundle.manifestDigest);
+      if (verified) {
+        await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, verified.bundle, files, {
+          maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
+        }).catch(() => undefined);
+        return { entryPath, bundle: verified.bundle };
+      }
+      cachedInstructionBundles.delete(cacheKey);
+    }
     const bundle = await materializeAsset(files);
+    rememberInstructionBundle(cacheKey, { contentKey, entryPath, bundle });
     await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, bundle, files, {
       maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
     }).catch(() => undefined);
@@ -427,7 +460,20 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
   const entryPath = safeRelativePath(exported.entryFile, "instruction entry path");
   if (!(entryPath in exported.files)) throw new Error(`configured instruction entry is missing: ${entryPath}`);
   const files = Object.entries(exported.files).map(([relativePath, content]) => ({ path: safeRelativePath(relativePath, "instruction path"), content: Buffer.from(content, "utf8"), mode: 0o444 }));
+  const contentKey = `${entryPath}:${manifestFilesDigest(files.map((file) => ({ path: file.path, sha256: sha256(file.content), size: file.content.byteLength })))}`;
+  const cached = cachedInstructionBundles.get(cacheKey);
+  if (cached && cached.contentKey === contentKey) {
+    const verified = await verifyCachedPublishedAsset(cached.bundle.digest, cached.bundle.manifestDigest);
+    if (verified) {
+      await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, verified.bundle, files, {
+        maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
+      }).catch(() => undefined);
+      return { entryPath, bundle: verified.bundle };
+    }
+    cachedInstructionBundles.delete(cacheKey);
+  }
   const bundle = await materializeAsset(files);
+  rememberInstructionBundle(cacheKey, { contentKey, entryPath, bundle });
   await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, bundle, files, {
     maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
   }).catch(() => undefined);
