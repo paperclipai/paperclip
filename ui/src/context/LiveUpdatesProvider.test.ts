@@ -2409,11 +2409,20 @@ describe("activity toast attribution", () => {
     expect(toast?.body).toBe(body);
     expect(toast?.action).toEqual({ label: "View task", href: "/issues/PAP-1234" });
   });
-  it("shows the commenter as the title and the comment text as the body", () => {
+  it("shows the commenter as the title and preserves comment markdown in the body", () => {
     const toast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", notificationDetails: { commentId: "c", bodySnippet: "## Ready **for review**\nSee [the plan](/plan)." } }, viewer);
     expect(toast?.title).toBe("Alex Example");
-    expect(toast?.body).toBe("Ready for review See the plan.");
+    expect(toast?.body).toBe("## Ready **for review**\nSee [the plan](/plan).");
+    expect(toast?.bodyFormat).toBe("markdown");
     expect(toast?.action).toEqual({ label: "View task", href: "/issues/PAP-1234" });
+
+    const prefix = "a".repeat(100) + " ";
+    const cutoffToast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", notificationDetails: { commentId: "c2", bodySnippet: `${prefix}See [the plan][p] and **bold` } }, viewer);
+    expect(cutoffToast?.body).toBe(`${prefix}See the plan and bold`);
+    expect(cutoffToast?.bodyFormat).toBe("markdown");
+
+    const fallbackToast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added" }, viewer);
+    expect(fallbackToast?.bodyFormat).toBeUndefined();
   });
   it("uses a generic task title when the title and identifier are unavailable", () => {
     const toast = build(new QueryClient(), "company", { ...payload, issueTitle: undefined, issueIdentifier: undefined }, viewer);

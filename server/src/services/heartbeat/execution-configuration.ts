@@ -73,6 +73,7 @@ import {
   resolveWarmPrepareCacheStoreSkipReason,
   type WarmTurnObservabilityCacheMode,
   type WarmTurnPrepareCache,
+  type WarmTurnEarlyFingerprintPrefetch,
   type WarmTurnPrepareCacheKey,
 } from "./warm-turn-prepare-cache.js";
 
@@ -136,6 +137,7 @@ export interface HeartbeatExecutionConfigurationInput {
   onCloudTrialRuntimeCleanup?: (cleanup: () => Promise<void>) => void;
   onIdentityRedactorPrepared: (redactor: ReturnType<typeof createAgentIdentityRedactor>) => void;
   prefetchedWarm?: WarmPrepareSpeculation | null;
+  earlyFingerprintPrefetch?: WarmTurnEarlyFingerprintPrefetch | null;
 }
 
 export function buildHeartbeatWorkspaceConfiguration(
@@ -332,6 +334,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
       pluginWorkerManager: input.services.pluginWorkerManager,
       unsupportedObservability,
       time,
+      earlyFingerprintPrefetch: input.earlyFingerprintPrefetch,
     })!;
     setActiveSpeculation(speculation);
     const {

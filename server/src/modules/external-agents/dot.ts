@@ -14,7 +14,7 @@ import { and, asc, eq, gt, inArray, isNull, notExists, or, sql } from "drizzle-o
 import { z } from "zod";
 import { DOT_AGENT_TOOL_GUIDANCE, GROK_BOT_AGENT_TOOL_GUIDANCE, setAgentAvatarSchema, type SetAgentAvatarInput } from "@paperclipai/shared";
 import { setAgentProfileAvatar } from "../../services/agent-profile-avatar.js";
-import { consumeDotHistoryReceipt } from "../../services/dot-assignment-follow-up.js";
+import { consumeDotHistoryReceipt, publishDeferredGrokChatFeedback } from "../../services/dot-assignment-follow-up.js";
 import { getStorageService } from "../../storage/index.js";
 import { agents, companies, heartbeatRuns, issues, issueAttachments, issueComments, agentWakeupRequests, nativeRunFinalizations, mcpOauthGrants,
   mcpEventSubscriptions, dotAgentBindings as bindings, dotRunnerAssignments as assignments,
@@ -473,6 +473,19 @@ function createBroker(db: Db) {
     },
     async mailbox(principal: McpPrincipal, after = 0) {
       const binding = await principalBinding(principal, false, true);
+      if (binding.providerKind === "grok_bot" && binding.status === "ready") {
+        await publishDeferredGrokChatFeedback(db, binding, async (database, assignmentId) => {
+          try {
+            const current = await authorizeAssignment(principal, assignmentId, false, database);
+            const tools = current.assignment.projection.tools;
+            return Array.isArray(tools) && tools.some(tool => tool?.operationId === "get_task_history") &&
+              await isDirectOperatorChatMessage(database, current.binding, current.issue, current.run);
+          } catch (error) {
+            if (error instanceof McpOAuthError && error.code === "access_denied") return false;
+            throw error;
+          }
+        });
+      }
       return db.transaction(async tx => {
         // Every writer takes this lock before allocating a mailbox ID. Reading
         // under it cannot advance a cursor past an earlier uncommitted item.
