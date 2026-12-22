@@ -499,7 +499,7 @@
     "packages/shared/src/environment-support.test.ts": "664d6cdc670672f15e120c972d1e6d5514d1aeed",
     "packages/shared/src/environment-support.ts": "af4c24d4bf242ce4919745cc419f93f04c6d3143",
     "packages/shared/src/execution-workspace-guards.ts": "5428546ab16ef5cb4d23edd914d0a15a83a94668",
-    "packages/shared/src/external-agent-guidance.ts": "d815fc60b170717f0fdcff61bc30c8a1289f7fcc",
+    "packages/shared/src/external-agent-guidance.ts": "7891022b8d4ad7da0a8f93a6dfe5730c4f0f0d3b",
     "packages/shared/src/external-objects-server.ts": "f323ba3e5e0b1a2ad415bdb5e0ca99bf9d449821",
     "packages/shared/src/external-objects.test.ts": "aa55bd97d918b3bfc8ea3b47526a71684ef61cbd",
     "packages/shared/src/external-objects.ts": "a9953c4e3f77f2bad03cb7832914ffc0b1a1266a",

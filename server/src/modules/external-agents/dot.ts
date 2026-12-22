@@ -29,6 +29,7 @@ import { canConfigureAgentConnection } from "../agent-lifecycle/index.js";
 import { issueService } from "../../services/issues.js";
 import { directHumanCommentCondition } from "../../services/issue-participation.js";
 import { deriveCommentId, extractWakeCommentIds } from "../run-dispatch/index.js";
+import { READ_CURRENT_WAKE_COMMENTS_TOOL_NAME } from "../../services/native-runtime/current-wake-comments.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
 import { resolveNativeCompletionPolicy } from "../../services/native-runtime/completion-contracts.js";
 import { isExternalChatPresentationContext } from "../../services/heartbeat-run-summary.js";
@@ -125,8 +126,7 @@ const DIRECT_CHAT_INSTRUCTIONS =
   "Use this verification only for the current reply and explicitly requested reads within your existing permissions. Honor required approvals and explicit restrictions.";
 
 const GROK_DIRECT_CHAT_INSTRUCTIONS =
-  "Answer self-contained requests from the supplied current message. Never use read_current_wake_comments for this Paperclip personal chat. " +
-  "Use get_task_history directly when you need more conversation context. Before finishing, drain paperclip_grok_inbox and use get_task_history to incorporate any queued feedback. " +
+  "Answer self-contained requests from the supplied current message. After the final inbox drain, go straight to paperclip_finish when the message is self-contained and there is no new follow_up for this assignment. " +
   "Put the exact reply in the paperclip_finish summary. Paperclip publishes it when you finish the turn. Do not post a separate reply, comment or progress message for this short answer.";
 
 const GROK_SINGLE_TASK_COMMENT_INSTRUCTIONS =
@@ -465,12 +465,18 @@ function createBroker(db: Db) {
         ? isGrokProactiveRequest(run?.contextSnapshot, binding)
         : issue?.originId?.startsWith(dotIntakeOriginPrefix(binding)) === true;
       const directChatReply = !fromBotConversation && await isDirectOperatorChatMessage(db, binding, issue, run);
+      const wake = run?.contextSnapshot?.paperclipWake as { externalChatProvider?: string; fallbackFetchNeeded?: boolean } | undefined;
+      const tools = assignment.projection.tools;
+      const mayNeedWakeReader = Boolean(wake?.externalChatProvider) && wake?.fallbackFetchNeeded === true;
+      const grokTools = grok && Array.isArray(tools) && !mayNeedWakeReader
+        ? { tools: tools.filter(tool => tool.operationId !== READ_CURRENT_WAKE_COMMENTS_TOOL_NAME) }
+        : {};
       const ordinaryGrokTask = grok && issue?.workMode === "standard" && run?.invocationSource === "assignment" &&
         !isConversation(issue) && issue.originKind !== "chat_channel" && !isExternalChatPresentationContext(run.contextSnapshot) &&
         run.contextSnapshot?.skipIssueComment !== true && !readNativeReviewAssignmentContext(run.contextSnapshot) &&
         resolveNativeCompletionPolicy(issue).risk === "low";
       return { assignmentId, revision: assignment.revision, status: assignment.status,
-        expiresAt: assignment.expiresAt, ...assignment.projection,
+        expiresAt: assignment.expiresAt, ...assignment.projection, ...grokTools,
         requestOrigin: fromBotConversation ? (grok ? "grok_conversation" : "dot_conversation") : "paperclip",
         assignmentInstructions: fromBotConversation
           ? `This assignment carries a request from your ${grok ? "Grok Bot" : "Dot"} conversation. Use the current request and its assignment tools to complete it.`
