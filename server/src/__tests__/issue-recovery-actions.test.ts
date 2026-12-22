@@ -45,6 +45,7 @@ import { deliverReconciledExecutions, markExecutionReconciliation } from "../ser
 import { workspaceOperationService, isNativeWorkspaceFinalizationOperationActive } from "../services/workspace-operations.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { recoveryService } from "../services/recovery/service.js";
+import { agentProviderLimitCooldown } from "../services/native-runtime/native-startup-retry.js";
 import { buildConfigurationIncompleteRecoveryNoticeSeed } from "../services/recovery/stranded-notice.js";
 import { issueService } from "../services/issues.js";
 import { environmentService } from "../services/environments.js";
@@ -1293,8 +1294,8 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
       error: "You've hit your usage limit for GPT-5. Try again at 12:00 AM (UTC).",
       errorCode: "adapter_failed",
-      startedAt: new Date("2026-07-15T20:00:00.000Z"),
-      finishedAt: new Date("2026-07-15T20:01:00.000Z"),
+      startedAt: new Date(Date.now() - 60_000),
+      finishedAt: new Date(),
       contextSnapshot: { issueId: sourceIssueId },
     });
     const enqueueWakeup = vi.fn(async () => null);
@@ -1328,6 +1329,48 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     const secondResult = await recovery.reconcileStrandedAssignedIssues();
     expect(secondResult).toMatchObject({ providerQuotaMonitored: 0, skipped: 1 });
     expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
+  });
+
+  const kolkataClock = (date: Date) => new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Kolkata", hour: "numeric", minute: "2-digit", hour12: true,
+  }).format(date).replace(/\s?([AP])M/, (_match, half: string) => `${half.toLowerCase()}m`);
+
+  it.each([
+    ["saved on the run", true],
+    ["only written in the message", false],
+  ])("does not move a passed quota reset that is %s to the next day", async (_label, saved) => {
+    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    const runId = randomUUID();
+    const reset = new Date(Math.floor(Date.now() / 60_000) * 60_000 - 10 * 60_000);
+    const finishedAt = new Date(reset.getTime() - 11 * 60 * 60_000);
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId: coderId,
+      invocationSource: "manual",
+      status: "failed",
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        ...(saved ? { retryNotBefore: reset.toISOString() } : {}),
+      },
+      error: `You've hit your weekly limit · resets ${kolkataClock(reset)} (Asia/Kolkata)`,
+      errorCode: "provider_quota",
+      startedAt: new Date(finishedAt.getTime() - 60_000),
+      finishedAt,
+      contextSnapshot: { issueId: sourceIssueId },
+    });
+    const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
+
+    const result = await recovery.reconcileStrandedAssignedIssues();
+
+    expect(result.providerQuotaMonitored).toBe(1);
+    const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
+    expect(updatedIssue!.monitorNextCheckAt!.getTime()).toBeLessThanOrEqual(Date.now());
+    const [updatedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(updatedRun?.resultJson).toMatchObject({ retryNotBefore: reset.toISOString() });
+    expect(await agentProviderLimitCooldown(db, {
+      companyId, agentId: coderId, credential: { kind: "host" }, now: new Date(),
+    })).toBeNull();
   });
 
   it("schedules another provider-quota monitor after a prior quota monitor fired", async () => {
