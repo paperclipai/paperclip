@@ -121,6 +121,19 @@ looks up the exact saved report on that assignment and Runner validates it.
 Older clients can still pass the exact `completionReport` as `result` instead.
 If delivery is uncertain, check the finish request ID before retrying.
 
+You can report and finish in one call to `paperclip_grok_finish`. Provide
+`reportRequestId`, a distinct `requestId` for the finish, and a `report` with
+`name` set to `paperclip_finish` or `paperclip_block` and the tool's
+`arguments`. Omit `result`. Runner must accept the report before Paperclip
+submits the finish.
+
+If the call returns `phase: "report"` and `status: "pending"`, check the report
+request ID with `paperclip_grok_operation_status`. When the report is accepted,
+call `paperclip_grok_finish` with the same assignment and both request IDs.
+Omit `report` on that call. For a pending finish, check the finish request ID.
+If the response is lost, check the finish request ID first. If no finish exists,
+check the report request ID before resuming.
+
 ## Recovery and stop
 
 If work stalls, check the Grok Bot desktop app for pending approvals, especially

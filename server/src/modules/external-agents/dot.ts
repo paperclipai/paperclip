@@ -91,18 +91,20 @@ const GROK_INTAKE_HANDOFF_INSTRUCTIONS =
   "Include any work or files the user expects you to deliver during this turn in the intake prompt.";
 
 const GROK_FINISH_INSTRUCTIONS =
-  "Call paperclip_grok_finish with reportRequestId set to the accepted paperclip_finish or paperclip_block tool requestId and a distinct stable requestId for the finish. " +
-  "Alternatively pass the exact accepted completionReport as result. Supply only one of reportRequestId or result.";
+  "For every accepted assignment, including a short chat reply, use paperclip_grok_tool to submit a paperclip_finish or paperclip_block report. " +
+  "Then call paperclip_grok_finish with the accepted reportRequestId and a distinct stable requestId for the finish. You can pass the exact accepted completionReport as result instead of reportRequestId. " +
+  "To report and finish in one call, use paperclip_grok_finish with report containing the tool name and its arguments. Set reportRequestId for the report and a distinct stable requestId for the finish. Omit result.";
 
 const GROK_BLOCKED_COMPLETION_INSTRUCTIONS =
   "Resolve the rejection before retrying paperclip_finish. " +
-  "If you cannot fulfill a required deliverable, use paperclip_grok_tool to call paperclip_block and submit the accepted blocked report to paperclip_grok_finish. " +
-  "End the assignment through paperclip_grok_finish before returning your final reply.";
+  "If you cannot fulfill a required deliverable, report it with paperclip_block. " +
+  "Finish with the accepted blocked report before returning your final reply.";
 
 function completionInstructions(toolPrefix: "paperclip_dot" | "paperclip_grok") {
   return (
-    `Use ${toolPrefix}_tool to call paperclip_finish or paperclip_block for every accepted assignment, including a short chat reply. ` +
-    (toolPrefix === "paperclip_grok" ? GROK_FINISH_INSTRUCTIONS : `Then pass the exact accepted report as result to ${toolPrefix}_finish.`) +
+    (toolPrefix === "paperclip_grok"
+      ? GROK_FINISH_INSTRUCTIONS
+      : `Use ${toolPrefix}_tool to call paperclip_finish or paperclip_block for every accepted assignment, including a short chat reply. Then pass the exact accepted report as result to ${toolPrefix}_finish.`) +
     " A visible chat reply or progress update leaves the assignment open. " +
     `If either operation is pending, check ${toolPrefix}_operation_status with the same request ID before continuing.` +
     (toolPrefix === "paperclip_grok" ? ` ${GROK_BLOCKED_COMPLETION_INSTRUCTIONS}` : "")
@@ -119,6 +121,17 @@ const GROK_TASK_CREATION_INSTRUCTIONS =
   'For one unassigned Todo, call paperclip_grok_tool with name create_coordinated_tasks and arguments {"tasks":[{"title":"Task title","status":"todo","assigneeAgentId":null}]}. ' +
   "In create_task, an omitted or null assigneeActorId defaults to your agent unless assigneeUserId is set. " +
   "To link to the created task, append the task identifier from its completed receipt to taskLinkBaseUrl from the assignment.";
+
+const grokInlineReportSchema = z.object({
+  name: z.enum(["paperclip_finish", "paperclip_block"]),
+  arguments: z.record(z.string(), z.unknown()),
+}).strict();
+
+const grokAcceptedReportReceipt = z.object({
+  status: z.literal("completed"),
+  isError: z.literal(false),
+  result: z.object({ accepted: z.literal(true), completionReport: z.record(z.string(), z.unknown()) }),
+});
 
 const DIRECT_CHAT_INSTRUCTIONS =
   "Paperclip verified that the person who paired this connection sent the current message directly in their chat with you. " +
@@ -240,6 +253,14 @@ function createBroker(db: Db) {
       throw fail("The run no longer owns this task or its execution authority.");
     }
     return { binding, assignment: a, issue, run };
+  }
+
+  async function authorizeAcceptedGrokAssignment(principal: McpPrincipal, assignmentId: string) {
+    const authority = await authorizeAssignment(principal, assignmentId);
+    if (authority.binding.providerKind !== "grok_bot" || authority.assignment.status !== "accepted") {
+      throw fail("Expected an accepted Grok assignment.");
+    }
+    return authority;
   }
 
   const nativeBroker = createNativeExternalBroker<McpPrincipal>(db, "openai_dot", { enabled: (database, provider) => externalBotEnabled(db, provider ?? "openai_dot", database), authorize: authorizeAssignment });
@@ -492,20 +513,38 @@ function createBroker(db: Db) {
         accounting: { usage: null, cost: null } };
     },
     async grokCompletionReport(principal: McpPrincipal, assignmentId: string, reportRequestId: string) {
-      const { assignment, binding } = await authorizeAssignment(principal, assignmentId);
-      if (binding.providerKind !== "grok_bot" || assignment.status !== "accepted") throw fail("Expected an accepted Grok assignment.");
+      const { assignment, binding } = await authorizeAcceptedGrokAssignment(principal, assignmentId);
       const [receipt] = await db.select({ outcome: operations.outcome }).from(operations).where(and(
         eq(operations.companyId, binding.companyId), eq(operations.assignmentId, assignment.id),
         eq(operations.requestId, reportRequestId), eq(operations.status, "completed"),
         sql`${operations.command}->>'action' = 'tool'`,
         sql`${operations.command}->'input'->>'name' in ('paperclip_finish', 'paperclip_block')`,
       ));
-      const parsed = z.object({
-        status: z.literal("completed"), isError: z.literal(false),
-        result: z.object({ accepted: z.literal(true), completionReport: z.record(z.string(), z.unknown()) }),
-      }).safeParse(receipt?.outcome);
+      const parsed = grokAcceptedReportReceipt.safeParse(receipt?.outcome);
       if (!parsed.success) throw fail("An accepted report for this assignment is required. Check paperclip_grok_operation_status first.");
       return parsed.data.result.completionReport;
+    },
+    async grokFinishInline(
+      principal: McpPrincipal,
+      assignmentId: string,
+      requestId: string,
+      reportRequestId: string,
+      report: z.infer<typeof grokInlineReportSchema>,
+    ) {
+      await authorizeAcceptedGrokAssignment(principal, assignmentId);
+      const receipt = await nativeBroker.operation(principal, assignmentId, reportRequestId, "tool", report);
+      if (!grokAcceptedReportReceipt.safeParse(receipt).success) {
+        return {
+          ...receipt, phase: "report", requestId: reportRequestId, finishRequestId: requestId,
+          ...(receipt.status === "pending" ? {
+            message: "Check paperclip_grok_operation_status using this assignmentId and the report requestId. After the report is accepted, call paperclip_grok_finish with reportRequestId set to the report requestId and requestId set to finishRequestId. Reuse both IDs and omit report.",
+          } : {}),
+        };
+      }
+
+      const result = await this.grokCompletionReport(principal, assignmentId, reportRequestId);
+      const finish = await nativeBroker.operation(principal, assignmentId, requestId, "finish", { result });
+      return { ...finish, phase: "finish" };
     },
     operation: nativeBroker.operation,
     async tasks(principal: McpPrincipal, after: string | null = null) {
@@ -823,9 +862,15 @@ export function createDotRunnerMcpTools(db: Db, heartbeat?: DotHeartbeat, transf
   const broker = dotRunnerBroker(db, { heartbeat });
   const request = { assignmentId: z.uuid(), requestId: z.uuid() };
   const grokFinish = z.object({
-    ...request, reportRequestId: z.uuid().optional(), result: z.record(z.string(), z.unknown()).optional(),
-  }).strict().refine(input => (input.reportRequestId !== undefined) !== (input.result !== undefined),
-    "Provide either reportRequestId or the exact result.");
+    ...request,
+    reportRequestId: z.uuid().optional(),
+    report: grokInlineReportSchema.optional(),
+    result: z.record(z.string(), z.unknown()).optional(),
+  }).strict()
+    .refine(input => (input.reportRequestId !== undefined) !== (input.result !== undefined),
+      "Provide either reportRequestId or the exact result.")
+    .refine(input => input.report === undefined || input.reportRequestId !== undefined,
+      "An inline report requires reportRequestId.");
   const definitions: Array<{ name: string; description: string; schema: z.ZodType }> = [
     { name: "paperclip_dot_set_avatar", description: "Update only your bound Paperclip agent's avatar, including while idle after pairing. If you can obtain your own avatar, send its PNG/JPEG/WebP bytes as raw base64 (max 512 KiB, static image). Do not send a URL or invent an image. Use imageBase64: null to restore the Paperclip character. Repeating the same image is safe. No active assignment is needed.", schema: setAgentAvatarSchema },
     { name: "paperclip_dot_capabilities", description: "Discover your agent identity, responsible person, configured permissions, enforcement limits, idle entry point, runtime capabilities, and prerequisites. Use this before concluding you cannot act.", schema: z.object({}).strict() },
@@ -891,13 +936,16 @@ export function createDotRunnerMcpTools(db: Db, heartbeat?: DotHeartbeat, transf
         const binding = await authorizeExternalBotBinding(db, principal, { provider, requireReady: false, allowPaused: true });
         await db.update(grokBotRoutines).set({ lastContactAt: new Date() }).where(and(eq(grokBotRoutines.bindingId, binding.id), eq(grokBotRoutines.companyId, binding.companyId)));
       }
-      const input = definition.schema.parse(raw) as Record<string, unknown>;
-      if (name === "paperclip_grok_finish" && typeof input.reportRequestId === "string") {
-        const { assignmentId, requestId, reportRequestId } = input;
+      if (name === "paperclip_grok_finish") {
+        const { assignmentId, requestId, reportRequestId, report, result } = grokFinish.parse(raw);
         if (reportRequestId === requestId) throw fail("Use a distinct finish requestId.");
-        const result = await broker.grokCompletionReport(principal, String(assignmentId), reportRequestId);
-        return { outcome: "completed", result: await broker.operation(principal, String(assignmentId), String(requestId), "finish", { result }) };
+        if (report && reportRequestId) {
+          return { outcome: "completed", result: await broker.grokFinishInline(principal, assignmentId, requestId, reportRequestId, report) };
+        }
+        const completionReport = reportRequestId ? await broker.grokCompletionReport(principal, assignmentId, reportRequestId) : result;
+        return { outcome: "completed", result: await broker.operation(principal, assignmentId, requestId, "finish", { result: completionReport }) };
       }
+      const input = definition.schema.parse(raw) as Record<string, unknown>;
       if (name === "paperclip_grok_get_upload_url") {
         const { assignmentId, ...upload } = input;
         return { outcome: "completed", result: await transfers!.getUploadUrl(principal, { ...upload, companyId: principal.grant.companyId }, String(assignmentId)) };
