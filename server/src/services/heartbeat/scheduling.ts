@@ -1000,7 +1000,7 @@ export function createHeartbeatScheduling(
                 and monitor_run.status = 'failed'
                 and exists (
                   with recursive replaced_run(run_id, depth) as (
-                    select retry_run.context_snapshot->>'previousRunId', 1
+                    select ${textAsUuid(sql`retry_run.context_snapshot->>'previousRunId'`)}, 1
                     from ${heartbeatRuns} retry_run
                     where retry_run.company_id = monitor_run.company_id
                       and retry_run.native_issue_id = monitor_run.native_issue_id
@@ -1009,9 +1009,9 @@ export function createHeartbeatScheduling(
                       and retry_run.native_phase = 'committed'
                       and nullif(retry_run.context_snapshot->>'taskRetryRequestId', '') is not null
                     union all
-                    select failed_retry.context_snapshot->>'previousRunId', replaced_run.depth + 1
+                    select ${textAsUuid(sql`failed_retry.context_snapshot->>'previousRunId'`)}, replaced_run.depth + 1
                     from replaced_run
-                    join ${heartbeatRuns} failed_retry on failed_retry.id::text = replaced_run.run_id
+                    join ${heartbeatRuns} failed_retry on failed_retry.id = replaced_run.run_id
                     where replaced_run.depth < ${MAX_REPLACED_RETRY_CHAIN}
                       and failed_retry.company_id = monitor_run.company_id
                       and failed_retry.native_issue_id = monitor_run.native_issue_id
@@ -1019,7 +1019,7 @@ export function createHeartbeatScheduling(
                       and failed_retry.status = 'failed'
                       and nullif(failed_retry.context_snapshot->>'taskRetryRequestId', '') is not null
                   )
-                  select 1 from replaced_run where replaced_run.run_id = monitor_run.id::text))
+                  select 1 from replaced_run where replaced_run.run_id = monitor_run.id))
               and not (monitor_finalization.result_id is null
                 and coalesce(monitor_finalization.failure_detail->>'replacementDenied', '') <> ''))))`;
   }
