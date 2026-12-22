@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, createDb, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
@@ -485,5 +485,112 @@ const support = await getEmbeddedPostgresTestSupport();
       successorRunId: childId,
       recoveryOwner: null,
     });
+  });
+
+  it("uses a bounded partial index on runner_revision_wait successor lookups regardless of company history", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const parentId = randomUUID();
+    const childId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Revision plan check", issuePrefix: `Q${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Runner plan agent", adapterType: "paperclip_runner" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Plan test issue", assigneeAgentId: agentId, status: "in_progress" });
+
+    const history = Array.from({ length: 500 }, () => ({
+      id: randomUUID(),
+      companyId,
+      agentId,
+      issueId,
+      runtimeMode: "native" as const,
+      status: "succeeded" as const,
+      startedAt: now,
+      finishedAt: now,
+    }));
+    await db.insert(heartbeatRuns).values(history);
+
+    await db.insert(heartbeatRuns).values({
+      id: parentId,
+      companyId,
+      agentId,
+      nativeIssueId: issueId,
+      runtimeMode: "native",
+      status: "failed",
+      errorCode: "runner_revision_mismatch",
+      startedAt: now,
+      finishedAt: now,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: childId,
+      companyId,
+      agentId,
+      nativeIssueId: issueId,
+      runtimeMode: "native",
+      status: "succeeded",
+      retryOfRunId: parentId,
+      scheduledRetryReason: "runner_revision_wait",
+      scheduledRetryAttempt: 1,
+      startedAt: now,
+      finishedAt: now,
+    });
+
+    const captured: Array<{ sql: string; params: unknown[] }> = [];
+    const session = (db as unknown as { session: { prepareQuery: (query: { sql: string; params: unknown[] }, ...rest: unknown[]) => unknown } }).session;
+    const originalPrepare = session.prepareQuery.bind(session);
+    session.prepareQuery = (query, ...rest) => {
+      if (
+        query.sql.includes("scheduled_retry_reason") &&
+        (query.sql.includes("runner_revision_wait") || query.params.includes("runner_revision_wait"))
+      ) {
+        captured.push({ sql: query.sql, params: query.params });
+      }
+      return originalPrepare(query, ...rest);
+    };
+    try {
+      const projections = await executionProjectionsForRuns(db, companyId, [parentId], now);
+      expect(projections.get(parentId)?.successorRunId).toBe(childId);
+    } finally {
+      session.prepareQuery = originalPrepare;
+    }
+
+    expect(captured.length).toBe(1);
+    const targetQuery = captured[0]!;
+    await db.execute(sql`ANALYZE heartbeat_runs`);
+
+    const literal = (value: unknown): string => {
+      if (Array.isArray(value)) {
+        const isUuid = value.length > 0 && typeof value[0] === "string" && /^[0-9a-f-]{36}$/i.test(value[0]);
+        return isUuid
+          ? `ARRAY[${value.map((v) => `'${String(v)}'::uuid`).join(",")}]::uuid[]`
+          : `ARRAY[${value.map((v) => `'${String(v).replaceAll("'", "''")}'::text`).join(",")}]::text[]`;
+      }
+      if (typeof value === "string" && /^[0-9a-f-]{36}$/i.test(value)) return `'${value}'::uuid`;
+      return `'${String(value).replaceAll("'", "''")}'::text`;
+    };
+    const paramTypes = targetQuery.params.map((value) => {
+      if (Array.isArray(value)) {
+        const isUuid = value.length > 0 && typeof value[0] === "string" && /^[0-9a-f-]{36}$/i.test(value[0]);
+        return isUuid ? "uuid[]" : "text[]";
+      }
+      if (typeof value === "string" && /^[0-9a-f-]{36}$/i.test(value)) return "uuid";
+      return "text";
+    });
+
+    const client = (db as unknown as {
+      $client: {
+        begin: <T>(fn: (tx: { unsafe: (q: string, p?: unknown[]) => Promise<Array<{ "QUERY PLAN": string }>> }) => Promise<T>) => Promise<T>;
+      };
+    }).$client;
+    const planText = await client.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL plan_cache_mode = 'force_generic_plan'");
+      const prepName = `rev_wait_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      await tx.unsafe(`PREPARE ${prepName} (${paramTypes.join(", ")}) AS ${targetQuery.sql}`);
+      const rows = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS) EXECUTE ${prepName}(${targetQuery.params.map(literal).join(", ")})`);
+      await tx.unsafe(`DEALLOCATE ${prepName}`);
+      return rows.map((r) => r["QUERY PLAN"]).join("\n");
+    });
+
+    expect(planText).toContain("heartbeat_runs_company_revision_wait_retry_of_idx");
+    expect(planText).not.toContain("Seq Scan on heartbeat_runs");
   });
 });

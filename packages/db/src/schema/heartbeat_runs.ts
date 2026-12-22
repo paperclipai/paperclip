@@ -389,6 +389,16 @@ export const heartbeatRuns = pgTable(
       .on(table.companyId, table.retryOfRunId)
       .where(sql`${table.status} IN ('scheduled_retry', 'queued') AND ${table.retryOfRunId} IS NOT NULL`)
       .concurrently(),
+    companyRevisionWaitRetryOfIdx: index("heartbeat_runs_company_revision_wait_retry_of_idx")
+      .on(
+        table.companyId,
+        table.retryOfRunId,
+        table.agentId,
+        table.createdAt.desc().nullsFirst(),
+        table.id.desc().nullsFirst(),
+      )
+      .where(sql`${table.scheduledRetryReason} = 'runner_revision_wait' AND ${table.retryOfRunId} IS NOT NULL`)
+      .concurrently(),
     companyLiveRecoveryActionIdx: index("heartbeat_runs_company_live_recovery_action_idx")
       .on(table.companyId, sql`(${table.contextSnapshot} ->> 'recoveryActionId')`)
       .where(sql`${table.status} IN ('queued', 'running') AND (${table.contextSnapshot} ->> 'recoveryActionId') IS NOT NULL`)

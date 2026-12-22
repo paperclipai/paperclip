@@ -1,4 +1,4 @@
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { inUuidArray, textAsUuid } from "../database-id-filter.js";
 import {
   agents,
@@ -26,7 +26,7 @@ import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
-import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_WAIT_RETRY_REASON } from "./runner-revision-mismatch.js";
+import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import {
   executionRunColumns,
   type ExecutionProjectionRunInput,
@@ -528,7 +528,8 @@ export async function executionProjectionsForRuns(
             eq(heartbeatRuns.companyId, companyId),
             inUuidArray(heartbeatRuns.agentId, revisionWaitAgentIds),
             inUuidArray(heartbeatRuns.retryOfRunId, revisionWaitParentIds),
-            eq(heartbeatRuns.scheduledRetryReason, RUNNER_REVISION_WAIT_RETRY_REASON),
+            isNotNull(heartbeatRuns.retryOfRunId),
+            sql`${heartbeatRuns.scheduledRetryReason} = 'runner_revision_wait'`,
           ),
         )
         .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)))

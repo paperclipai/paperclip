@@ -78,6 +78,11 @@ import { findPermanentWorkspaceProviderFailureCode, findRetryableWorkspaceStorag
   WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
 import {
+  RUNNER_REVISION_MISMATCH_EXHAUSTED_MESSAGE,
+  RUNNER_REVISION_MISMATCH_HELD_MESSAGE,
+  RUNNER_REVISION_MISMATCH_MESSAGE,
+} from "../plugin-task-error.js";
+import {
   isNonRetryablePluginTaskError,
   PLUGIN_TASK_OPERATION_FAILED_CODE,
   PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
@@ -2126,6 +2131,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           nativePreDispatchRetry?.outcome === "scheduled" ||
           fallbackRetry?.outcome === "scheduled";
         await settleStorageWaitMessage(livenessRun, fallbackRetry?.outcome === "scheduled" ? fallbackRetry : storageWait, err);
+        await settleRunnerRevisionWaitMessage(
+          livenessRun,
+          fallbackRetry?.outcome === "scheduled" ? fallbackRetry : runnerRevisionWait,
+        );
         if (broadcastFailedRun) {
           broadcastFailedRun = (await getRun(livenessRun.id).catch(() => null)) ?? livenessRun;
         }
@@ -2232,6 +2241,33 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         eq(heartbeatRunEvents.eventType, "error"),
         inArray(heartbeatRunEvents.message, [STORAGE_UNAVAILABLE_MESSAGE, STORAGE_CREDENTIALS_REJECTED_MESSAGE])))
       .catch((writeError: unknown) => logger.warn({ err: writeError, runId: run.id }, "failed to correct the storage failure event"));
+  }
+
+  /**
+   * A `runner_revision_mismatch` failure initially reports that Paperclip will
+   * check again automatically. Replace that text when automatic retries were
+   * exhausted or no wait was scheduled so the run never promises a retry that
+   * will not happen.
+   */
+  async function settleRunnerRevisionWaitMessage(
+    run: typeof heartbeatRuns.$inferSelect,
+    wait: { outcome: string } | null | undefined,
+  ) {
+    if (run.errorCode !== RUNNER_REVISION_MISMATCH_CODE || wait?.outcome === "scheduled") return;
+    const error = wait?.outcome === "retry_exhausted"
+      ? RUNNER_REVISION_MISMATCH_EXHAUSTED_MESSAGE
+      : RUNNER_REVISION_MISMATCH_HELD_MESSAGE;
+    await db.update(heartbeatRuns).set({ error, updatedAt: new Date() })
+      .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.errorCode, RUNNER_REVISION_MISMATCH_CODE)))
+      .catch((writeError: unknown) => logger.warn({ err: writeError, runId: run.id }, "failed to record why no runner revision wait follows"));
+    await db.update(heartbeatRunEvents).set({ message: error })
+      .where(and(
+        eq(heartbeatRunEvents.companyId, run.companyId),
+        eq(heartbeatRunEvents.runId, run.id),
+        eq(heartbeatRunEvents.eventType, "error"),
+        eq(heartbeatRunEvents.message, RUNNER_REVISION_MISMATCH_MESSAGE),
+      ))
+      .catch((writeError: unknown) => logger.warn({ err: writeError, runId: run.id }, "failed to correct the runner revision failure event"));
   }
 
   async function failRunSetup(input: FailHeartbeatRunSetupInput) {
@@ -2641,6 +2677,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         }
       }
       await settleStorageWaitMessage(livenessRun, storageWait, outerErr);
+      await settleRunnerRevisionWaitMessage(livenessRun, storageWait);
       if (broadcastSetupRun) {
         broadcastSetupRun = (await getRun(livenessRun.id).catch(() => null)) ?? livenessRun;
       }

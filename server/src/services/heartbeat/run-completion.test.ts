@@ -4489,4 +4489,47 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.run.id));
     expect(coordinator?.failureDetail).toMatchObject({ successorRunId: successor!.id });
   });
+
+  it.each(["run", "setup"] as const)(
+    "stops promising automatic runner checks once runner_revision_wait retries are exhausted or not scheduled (%s)",
+    async (phase) => {
+      for (const [outcome, expectedPhrase] of [
+        ["retry_exhausted", /exhausted|stopped|Retry/i],
+        ["not_scheduled", /not retrying automatically|Retry/i],
+      ] as const) {
+        const f = await fixture({ runtimeMode: "native" }, `RV${randomUUID().slice(0, 4)}`);
+        const mismatch = Object.assign(
+          new Error("The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically."),
+          {
+            data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+            pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" },
+          },
+        );
+        f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce(
+          outcome === "retry_exhausted"
+            ? { outcome: "retry_exhausted", attempt: 11, maxAttempts: 10 }
+            : { outcome: "not_scheduled", reason: "unsupported" } as never,
+        );
+        if (phase === "setup") {
+          await f.completion.failRunSetup(f.setup(mismatch));
+        } else {
+          await f.completion.failRun(f.failure(mismatch));
+        }
+        const failed = await read(f.run.id);
+        expect(failed, `${phase}/${outcome}`).toMatchObject({ status: "failed", errorCode: "runner_revision_mismatch" });
+        expect(failed?.error, `${phase}/${outcome}`).not.toContain("Paperclip will check again automatically.");
+        expect(failed?.error, `${phase}/${outcome}`).toMatch(expectedPhrase);
+
+        const errorEvents = await db
+          .select({ message: heartbeatRunEvents.message })
+          .from(heartbeatRunEvents)
+          .where(and(eq(heartbeatRunEvents.runId, f.run.id), eq(heartbeatRunEvents.eventType, "error")));
+        expect(errorEvents.length).toBeGreaterThan(0);
+        for (const event of errorEvents) {
+          expect(event.message, `${phase}/${outcome} event`).not.toContain("Paperclip will check again automatically.");
+          expect(event.message, `${phase}/${outcome} event`).toMatch(expectedPhrase);
+        }
+      }
+    },
+  );
 });

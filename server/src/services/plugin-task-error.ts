@@ -90,6 +90,12 @@ export const DEFAULT_PLUGIN_TASK_UNAVAILABLE_MESSAGE =
 export const RUNNER_REVISION_MISMATCH_MESSAGE =
   "The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically.";
 
+export const RUNNER_REVISION_MISMATCH_EXHAUSTED_MESSAGE =
+  "The remote Runner did not finish updating to match this Paperclip version after automatic retries. Check the Runner and Retry.";
+
+export const RUNNER_REVISION_MISMATCH_HELD_MESSAGE =
+  "The remote Runner does not match this Paperclip version. Paperclip is not retrying automatically. Check the Runner and Retry.";
+
 export interface PluginTaskOperationErrorMetadata {
   operation: PluginEnvironmentTaskOperation["kind"];
   errorCode?: PluginEnvironmentTaskErrorCode;
