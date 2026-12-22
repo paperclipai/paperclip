@@ -1,8 +1,9 @@
 import { readProcessStartedAt } from "./hot-restart.js";
 import { readLeaseReleaseDeferral } from "./environment-lease-release-deferral.js";
 import { runUsedConversationAdapter } from "./conversation-continuation.js";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { inUuidArray } from "../database-id-filter.js";
 import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
@@ -14,26 +15,24 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
 
 export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Promise<string | null> {
   if (!agentIds.length) return null;
-  const runs = await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds));
+  const runs = await db.select().from(heartbeatRuns).where(inUuidArray(heartbeatRuns.agentId, agentIds));
   const runIdList = runs.map(run => run.id);
-  const [runLeasesRows, liveAgentLeases, failedLoginAgentLeases] = await Promise.all([
+  const agentIdMetadataMatch = sql`${environmentLeases.metadata}->>'agentId' = any(${sql.param(agentIds)}::text[])`;
+  const [runLeasesRows, unlinkedAgentLeases, liveAgentLeases] = await Promise.all([
     runIdList.length > 0
-      ? db.select().from(environmentLeases).where(inArray(environmentLeases.heartbeatRunId, runIdList))
+      ? db.select().from(environmentLeases).where(inUuidArray(environmentLeases.heartbeatRunId, runIdList))
       : Promise.resolve([]),
     db.select().from(environmentLeases).where(and(
-      sql`${environmentLeases.status} not in ('released', 'expired', 'failed')`,
-      inArray(sql`${environmentLeases.metadata}->>'agentId'`, agentIds),
+      isNull(environmentLeases.heartbeatRunId),
+      agentIdMetadataMatch,
     )),
     db.select().from(environmentLeases).where(and(
-      sql`(${environmentLeases.status} = 'active' or ${environmentLeases.cleanupStatus} = 'failed')
-        and ${environmentLeases.environmentId} is not null
-        and ${environmentLeases.providerLeaseId} is not null
-        and jsonb_typeof(${environmentLeases.metadata}->'adapterLoginSessionId') = 'string'`,
-      inArray(sql`${environmentLeases.metadata}->>'agentId'`, agentIds),
+      sql`${environmentLeases.status} not in ('released', 'expired', 'failed')`,
+      agentIdMetadataMatch,
     )),
   ]);
   const leasesById = new Map<string, (typeof runLeasesRows)[number]>();
-  for (const lease of [...runLeasesRows, ...liveAgentLeases, ...failedLoginAgentLeases]) {
+  for (const lease of [...runLeasesRows, ...unlinkedAgentLeases, ...liveAgentLeases]) {
     leasesById.set(lease.id, lease);
   }
   const leases = [...leasesById.values()];
@@ -41,7 +40,7 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
   if (deferred) return `environment_lease_release_deferred:${readLeaseReleaseDeferral(deferred.metadata)!.reason}`;
   if (leases.some(lease => (!lease.releasedAt && !(lease.status === "retained" && lease.cleanupStatus === "success")) || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed")) return "environment_lease_unreleased";
   const coordinators = runIdList.length > 0
-    ? await db.select().from(nativeRunFinalizations).where(inArray(nativeRunFinalizations.runId, runIdList))
+    ? await db.select().from(nativeRunFinalizations).where(inUuidArray(nativeRunFinalizations.runId, runIdList))
     : [];
   const now = new Date();
   const abandoned = coordinators.filter(row => row.leaseOwner);

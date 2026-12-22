@@ -17,7 +17,13 @@ import { getStorageService } from "../../storage/index.js";
 import { skillPackageStore, withSkillPackageReadScope } from "../skill-package-store.js";
 import { assertSkillSnapshotPath, snapshotFile, skillSnapshotHash } from "../skill-snapshot.js";
 import { ensureSkillCacheDirectory } from "../skill-package-cache.js";
-import { skillRunNeedsFilesSql } from "../skill-version-pins.js";
+import {
+  skillRunDirectlyActiveConditionSql,
+  skillRunNeedsFilesSql,
+  unsettledEnvironmentLeaseConditionSql,
+  unsettledFinalizationConditionSql,
+} from "../skill-version-pins.js";
+import { inUuidArray } from "../../database-id-filter.js";
 import { inspectFileManifest, verifyFileManifest } from "../file-manifest-cache.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { withRuntimeAssetUse } from "./runtime-asset-retention.js";
@@ -373,18 +379,21 @@ export async function preserveRuntimeSkillAssets(db: Db, input: { companyId: str
 }
 
 const RETAINED_RUNTIME_SKILL_BATCH_SIZE = 100;
+const RETAINED_RUNTIME_SKILL_CANDIDATE_PAGE_SIZE = 500;
 
 /**
- * Collect candidate native run ids that can satisfy `retainedRuntimeSkillsSql()`
- * without detoasting `runner_profile_json` across historical terminal runs.
- * Each branch is a superset of one disjunct of `retainedRuntimeSkillsSql()`;
- * callers still apply `retainedRuntimeSkillsSql()` on the primary-key lookup
- * so exact semantics (including `unstartedAdmission` and JSONB checks) are preserved.
+ * Collect one bounded, keyset-paginated page of candidate native run ids that
+ * can satisfy `retainedRuntimeSkillsSql()` without detoasting
+ * `runner_profile_json` across historical terminal runs. Each branch reuses
+ * the canonical condition builders from `skill-version-pins.ts`; callers still
+ * apply `retainedRuntimeSkillsSql()` on the primary-key lookup so exact
+ * semantics (including `unstartedAdmission` and JSONB checks) are preserved.
  */
-async function listRetainedRuntimeSkillCandidateRunIds(
+async function listRetainedRuntimeSkillCandidateRunIdsPage(
   db: Db,
-  options: { companyId?: string; after?: string } = {},
+  options: { companyId?: string; after?: string; limit?: number } = {},
 ): Promise<string[]> {
+  const limit = Math.max(1, Math.min(RETAINED_RUNTIME_SKILL_CANDIDATE_PAGE_SIZE, options.limit ?? RETAINED_RUNTIME_SKILL_CANDIDATE_PAGE_SIZE));
   const companyFilter = (col: ReturnType<typeof sql>) =>
     options.companyId ? sql`and ${col} = ${options.companyId}::uuid` : sql``;
   const afterFilter = (col: ReturnType<typeof sql>) =>
@@ -395,14 +404,10 @@ async function listRetainedRuntimeSkillCandidateRunIds(
       where r.runtime_mode = 'native'
         ${companyFilter(sql`r.company_id`)}
         ${afterFilter(sql`r.id`)}
-        and (
-          r.status not in ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')
-          or r.finished_at is null
-          or r.controller_lease_expires_at > now()
-        )
+        and ${skillRunDirectlyActiveConditionSql("r")}
       union
       select f.run_id as id from ${nativeRunFinalizations} f
-      where (f.phase <> 'committed' or f.lease_owner is not null or f.recovery_state is not null)
+      where ${unsettledFinalizationConditionSql("f")}
         ${companyFilter(sql`f.company_id`)}
         ${afterFilter(sql`f.run_id`)}
       union
@@ -410,15 +415,7 @@ async function listRetainedRuntimeSkillCandidateRunIds(
       where l.heartbeat_run_id is not null
         ${companyFilter(sql`l.company_id`)}
         ${afterFilter(sql`l.heartbeat_run_id`)}
-        and (
-          l.status = 'pending_cleanup'
-          or l.cleanup_status = 'failed'
-          or l.metadata ? 'nativeWorkspaceExportResume'
-          or (l.released_at is null and not coalesce(
-            l.status = 'retained' and l.lease_policy = 'reuse_by_environment' and l.cleanup_status = 'success',
-            false
-          ))
-        )
+        and ${unsettledEnvironmentLeaseConditionSql("l")}
       union
       select s.last_run_id as id from ${agentTaskSessions} s
       where s.last_run_id is not null
@@ -426,55 +423,64 @@ async function listRetainedRuntimeSkillCandidateRunIds(
         ${afterFilter(sql`s.last_run_id`)}
     ) candidates
     order by id asc
+    limit ${limit}
   `);
   return rows.map((row) => row.id);
 }
 
 /** Retained runs whose admitted local skill bundles have no durable receipt. */
 async function* localRuntimeSkillObligations(db: Db): AsyncGenerator<{ id: string; companyId: string }> {
-  const candidateIds = await listRetainedRuntimeSkillCandidateRunIds(db);
-  if (candidateIds.length === 0) return;
+  let after: string | undefined;
   const checkedPackages = new Map<string, PackageRow>();
   // Metadata only: this scan runs before every volume-free start.
-  for (let offset = 0; offset < candidateIds.length; offset += RETAINED_RUNTIME_SKILL_BATCH_SIZE) {
-    const batchIds = candidateIds.slice(offset, offset + RETAINED_RUNTIME_SKILL_BATCH_SIZE);
-    const rows = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
-      nativeIssueId: heartbeatRuns.nativeIssueId, runnerProfileJson: sql<Record<string, unknown>>`jsonb_build_object(
-        'nativeExecutionInput', ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput',
-        'nativeRuntimeSkillPreservation', ${heartbeatRuns.runnerProfileJson}->'nativeRuntimeSkillPreservation')` })
-      .from(heartbeatRuns).where(and(inArray(heartbeatRuns.id, batchIds), retainedRuntimeSkillsSql()))
-      .orderBy(asc(heartbeatRuns.id));
-    const parsedRows = rows.map((row) => {
-      let receipt: RuntimeSkillPreservation | null;
-      try { receipt = readRuntimeSkillPreservation(row); } catch { receipt = null; }
-      return { row, receipt };
+  for (;;) {
+    const candidateIds = await listRetainedRuntimeSkillCandidateRunIdsPage(db, {
+      after,
+      limit: RETAINED_RUNTIME_SKILL_CANDIDATE_PAGE_SIZE,
     });
-    const missingByCompany = new Map<string, Set<string>>();
-    for (const { row, receipt } of parsedRows) {
-      for (const asset of receipt?.assets ?? []) {
-        const key = `${row.companyId}:${asset.packageSnapshotId}`;
-        if (checkedPackages.has(key)) continue;
-        let ids = missingByCompany.get(row.companyId);
-        if (!ids) {
-          ids = new Set();
-          missingByCompany.set(row.companyId, ids);
+    if (candidateIds.length === 0) return;
+    for (let offset = 0; offset < candidateIds.length; offset += RETAINED_RUNTIME_SKILL_BATCH_SIZE) {
+      const batchIds = candidateIds.slice(offset, offset + RETAINED_RUNTIME_SKILL_BATCH_SIZE);
+      const rows = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+        nativeIssueId: heartbeatRuns.nativeIssueId, runnerProfileJson: sql<Record<string, unknown>>`jsonb_build_object(
+          'nativeExecutionInput', ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput',
+          'nativeRuntimeSkillPreservation', ${heartbeatRuns.runnerProfileJson}->'nativeRuntimeSkillPreservation')` })
+        .from(heartbeatRuns).where(and(inUuidArray(heartbeatRuns.id, batchIds), retainedRuntimeSkillsSql()))
+        .orderBy(asc(heartbeatRuns.id));
+      const parsedRows = rows.map((row) => {
+        let receipt: RuntimeSkillPreservation | null;
+        try { receipt = readRuntimeSkillPreservation(row); } catch { receipt = null; }
+        return { row, receipt };
+      });
+      const missingByCompany = new Map<string, Set<string>>();
+      for (const { row, receipt } of parsedRows) {
+        for (const asset of receipt?.assets ?? []) {
+          const key = `${row.companyId}:${asset.packageSnapshotId}`;
+          if (checkedPackages.has(key)) continue;
+          let ids = missingByCompany.get(row.companyId);
+          if (!ids) {
+            ids = new Set();
+            missingByCompany.set(row.companyId, ids);
+          }
+          ids.add(asset.packageSnapshotId);
         }
-        ids.add(asset.packageSnapshotId);
+      }
+      for (const [companyId, ids] of missingByCompany) {
+        const loaded = await loadPreservedAssetPackageRows(db, companyId, [...ids]);
+        for (const id of ids) {
+          checkedPackages.set(`${companyId}:${id}`, loaded.get(id));
+        }
+      }
+      for (const { row, receipt } of parsedRows) {
+        let settled = receipt !== null;
+        for (const asset of receipt?.assets ?? []) {
+          if (settled) settled = preservedAssetRowDurable(asset, checkedPackages.get(`${row.companyId}:${asset.packageSnapshotId}`));
+        }
+        if (!settled) yield { id: row.id, companyId: row.companyId };
       }
     }
-    for (const [companyId, ids] of missingByCompany) {
-      const loaded = await loadPreservedAssetPackageRows(db, companyId, [...ids]);
-      for (const id of ids) {
-        checkedPackages.set(`${companyId}:${id}`, loaded.get(id));
-      }
-    }
-    for (const { row, receipt } of parsedRows) {
-      let settled = receipt !== null;
-      for (const asset of receipt?.assets ?? []) {
-        if (settled) settled = preservedAssetRowDurable(asset, checkedPackages.get(`${row.companyId}:${asset.packageSnapshotId}`));
-      }
-      if (!settled) yield { id: row.id, companyId: row.companyId };
-    }
+    if (candidateIds.length < RETAINED_RUNTIME_SKILL_CANDIDATE_PAGE_SIZE) return;
+    after = candidateIds.at(-1);
   }
 }
 
@@ -511,21 +517,28 @@ export async function preserveLocalRuntimeSkillObligations(db: Db, options: { si
 export async function migrateRuntimeSkillAssets(db: Db, options: { companyId?: string; after?: string;
   limit?: number; apply?: boolean; signal?: AbortSignal } = {}, storage?: StorageService) {
   const limit = Math.max(1, Math.min(50, options.limit ?? 10));
-  const candidateIds = await listRetainedRuntimeSkillCandidateRunIds(db, {
-    companyId: options.companyId,
-    after: options.after,
-  });
   const rows: Array<{ id: string; companyId: string }> = [];
-  for (let offset = 0; offset < candidateIds.length && rows.length < limit; offset += RETAINED_RUNTIME_SKILL_BATCH_SIZE) {
-    const batchIds = candidateIds.slice(offset, offset + RETAINED_RUNTIME_SKILL_BATCH_SIZE);
-    const matched = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId }).from(heartbeatRuns)
-      .where(and(
-        inArray(heartbeatRuns.id, batchIds),
-        retainedRuntimeSkillsSql(),
-        options.companyId ? eq(heartbeatRuns.companyId, options.companyId) : undefined,
-      )).orderBy(asc(heartbeatRuns.id))
-      .limit(limit - rows.length);
-    rows.push(...matched);
+  let candidateAfter = options.after;
+  while (rows.length < limit) {
+    const candidateIds = await listRetainedRuntimeSkillCandidateRunIdsPage(db, {
+      companyId: options.companyId,
+      after: candidateAfter,
+      limit: RETAINED_RUNTIME_SKILL_CANDIDATE_PAGE_SIZE,
+    });
+    if (candidateIds.length === 0) break;
+    for (let offset = 0; offset < candidateIds.length && rows.length < limit; offset += RETAINED_RUNTIME_SKILL_BATCH_SIZE) {
+      const batchIds = candidateIds.slice(offset, offset + RETAINED_RUNTIME_SKILL_BATCH_SIZE);
+      const matched = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId }).from(heartbeatRuns)
+        .where(and(
+          inUuidArray(heartbeatRuns.id, batchIds),
+          retainedRuntimeSkillsSql(),
+          options.companyId ? eq(heartbeatRuns.companyId, options.companyId) : undefined,
+        )).orderBy(asc(heartbeatRuns.id))
+        .limit(limit - rows.length);
+      rows.push(...matched);
+    }
+    if (candidateIds.length < RETAINED_RUNTIME_SKILL_CANDIDATE_PAGE_SIZE) break;
+    candidateAfter = candidateIds.at(-1);
   }
   const results: Array<{ runId: string; status: "candidate" } | { runId: string; status: "preserved"; preserved: number }
     | { runId: string; status: "unsaved"; code: `runtime_skill_source_absent:${RuntimeSkillSourceAbsent["reason"]}` }> = [];

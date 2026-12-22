@@ -66,7 +66,7 @@ with input as materialized (
   select p.*,
     case when p.pre_reason is null then
       exists (select 1 from (
-        select l.status from environment_leases l where l.heartbeat_run_id = any(p.run_ids)
+        select l.status from environment_leases l where l.company_id = p.company_id and l.heartbeat_run_id = any(p.run_ids)
         union all select l.status from environment_leases l
           where l.metadata->'nativeHarnessBackup'->>'sessionScopeSha256' = p.scope_digest
         union all select l.status from environment_leases l where $3::boolean and l.company_id = p.company_id and l.issue_id = any(p.issue_ids)
@@ -97,6 +97,7 @@ with input as materialized (
   join environment_leases l on l.company_id = c.company_id
   where l.status = 'released'
     and (l.metadata->'nativeHarnessBackup'->>'sessionScopeSha256') is not null
+    and (l.metadata->'nativeHarnessBackup'->>'sessionScopeSha256') > ''
     and c.session_id_set ? (l.metadata->'nativeHarnessBackup'->>'normalizedSessionId')
 )
 select i.key, p.company_id, p.agent_id, p.run_ids, p.issue_ids, p.owner_issue_id, p.lease_ids, p.closed_at,
