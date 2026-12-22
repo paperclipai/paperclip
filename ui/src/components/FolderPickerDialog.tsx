@@ -13,6 +13,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 
+const PAGE_SIZE = 100;
+
 const PATH_PROBLEM_CODES = new Set([
   "folder_not_found",
   "not_a_directory",
@@ -65,10 +67,11 @@ export function FolderPickerDialog({ open, onOpenChange, initialPath, onSelect, 
   const [fallbackArmed, setFallbackArmed] = useState(initial !== null);
   const [showHidden, setShowHidden] = useState(false);
   const [typed, setTyped] = useState("");
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
 
   const listing = useQuery({
     queryKey: ["filesystem", "directories", requested, showHidden],
-    queryFn: () => filesystemApi.listDirectories(requested, showHidden),
+    queryFn: ({ signal }) => filesystemApi.listDirectories(requested, showHidden, { signal }),
     enabled: open,
     gcTime: 0,
     placeholderData: keepPreviousData,
@@ -80,6 +83,7 @@ export function FolderPickerDialog({ open, onOpenChange, initialPath, onSelect, 
 
   useEffect(() => {
     if (data) setTyped(data.path);
+    setVisibleCount(PAGE_SIZE);
   }, [data]);
 
   useEffect(() => {
@@ -190,7 +194,7 @@ export function FolderPickerDialog({ open, onOpenChange, initialPath, onSelect, 
           )}
           {data && data.entries.length > 0 && (
             <ul aria-label="Subfolders">
-              {data.entries.map((entry) => (
+              {data.entries.slice(0, visibleCount).map((entry) => (
                 <li key={entry.path}>
                   <button
                     type="button"
@@ -203,6 +207,13 @@ export function FolderPickerDialog({ open, onOpenChange, initialPath, onSelect, 
                 </li>
               ))}
             </ul>
+          )}
+          {data && data.entries.length > visibleCount && (
+            <div className="border-t border-border p-2">
+              <Button type="button" variant="ghost" size="sm" onClick={() => setVisibleCount((count) => count + PAGE_SIZE)}>
+                Show more folders
+              </Button>
+            </div>
           )}
           {data?.truncated && (
             <p className="border-t border-border p-3 text-xs text-muted-foreground">

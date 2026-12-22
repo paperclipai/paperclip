@@ -53,7 +53,7 @@ export function NewProjectForm({ companyId, onClose, onCreated }: { companyId: s
   const needsGitConsent = !useFolder && selectedGroup?.requiresGitAuthorization === true && repos.some(repo => repo.private);
   const ready = (useFolder || environmentReady) && (!needsGitConsent || Boolean(gitGrantId)) && (!useFolder || Boolean(folder.trim()));
   const create = useMutation({
-    mutationFn: () => projectsApi.create(companyId, { name: name.trim(), color, status: "planned", ...(useFolder ? { workspace: { cwd: folder.trim() } } : { repositoryIds: repos.map((repo) => repo.id) }), ...(needsGitConsent ? { gitAuthorizationGrantId: gitGrantId } : {}), ...(!useFolder && selectedGroup ? { environmentId, expectedStorageProviderPluginId: selectedGroup.storageProviderPluginId } : {}) }),
+    mutationFn: () => projectsApi.create(companyId, { name: name.trim(), color, status: "planned", ...(useFolder ? { workspace: { cwd: folder.trim() }, executionWorkspacePolicy: { enabled: false, storageProviderPluginId: null } } : { repositoryIds: repos.map((repo) => repo.id) }), ...(needsGitConsent ? { gitAuthorizationGrantId: gitGrantId } : {}), ...(!useFolder && selectedGroup ? { environmentId, expectedStorageProviderPluginId: selectedGroup.storageProviderPluginId } : {}) }),
     onSuccess: async (project) => {
       trackRecentProject(project.id, companyId);
       void client.invalidateQueries({ queryKey: queryKeys.projects.all(companyId) });

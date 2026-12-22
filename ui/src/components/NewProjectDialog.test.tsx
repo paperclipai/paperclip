@@ -108,6 +108,7 @@ it("sends no storage environment for a local folder", async () => {
     await typeInto(document.querySelector<HTMLInputElement>("#project-local-folder")!, "/work/site");
     await act(async () => buttonByText("Create project").click());
     const body = vi.mocked(projectsApi.create).mock.calls[0]?.[1];
+    expect(body).toEqual(expect.objectContaining({ executionWorkspacePolicy: { enabled: false, storageProviderPluginId: null } }));
     expect(body).not.toHaveProperty("environmentId");
     expect(body).not.toHaveProperty("expectedStorageProviderPluginId");
   } finally { await unmount(); }

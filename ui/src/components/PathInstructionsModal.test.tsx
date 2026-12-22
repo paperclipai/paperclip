@@ -43,7 +43,7 @@ it("fills the field with the folder picked in the browser, starting at the field
   try {
     await act(async () => button("Choose").click());
     await settle();
-    expect(filesystemApi.listDirectories).toHaveBeenCalledWith("/start", false);
+    expect(filesystemApi.listDirectories).toHaveBeenCalledWith("/start", false, expect.anything());
     await act(async () => button("app").click());
     await settle();
     await act(async () => button("Select this folder").click());

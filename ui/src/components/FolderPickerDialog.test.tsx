@@ -53,7 +53,7 @@ it("starts at the home folder, opens subfolders, goes up and selects the current
   const onOpenChange = vi.fn();
   const unmount = await mount({ onSelect, onOpenChange });
   try {
-    expect(filesystemApi.listDirectories).toHaveBeenCalledWith(null, false);
+    expect(filesystemApi.listDirectories).toHaveBeenCalledWith(null, false, expect.anything());
     expect([...document.querySelectorAll('ul[aria-label="Subfolders"] button')].map((item) => item.textContent)).toEqual(["work", "docs"]);
     expect(document.querySelector('nav[aria-label="Current folder path"] [aria-current="page"]')?.textContent).toBe("me");
 
@@ -93,11 +93,11 @@ it("opens the typed path on Enter and asks for hidden folders when the toggle is
     });
     await act(async () => { input.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
     await settle();
-    expect(filesystemApi.listDirectories).toHaveBeenLastCalledWith("/srv/projects", false);
+    expect(filesystemApi.listDirectories).toHaveBeenLastCalledWith("/srv/projects", false, expect.anything());
 
     await act(async () => document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
     await settle();
-    expect(filesystemApi.listDirectories).toHaveBeenLastCalledWith("/srv/projects", true);
+    expect(filesystemApi.listDirectories).toHaveBeenLastCalledWith("/srv/projects", true, expect.anything());
     expect([...document.querySelectorAll('ul[aria-label="Subfolders"] button')].map((item) => item.textContent)).toEqual([".config", "docs"]);
   } finally { await unmount(); }
 });
@@ -193,7 +193,7 @@ it("keeps the root of a Windows share in the breadcrumbs", async () => {
     expect(crumbs).toEqual(["\\\\server\\share", "work"]);
     await act(async () => (document.querySelector('nav[aria-label="Current folder path"] button') as HTMLButtonElement).click());
     await settle();
-    expect(filesystemApi.listDirectories).toHaveBeenLastCalledWith("\\\\server\\share", false);
+    expect(filesystemApi.listDirectories).toHaveBeenLastCalledWith("\\\\server\\share", false, expect.anything());
   } finally { await unmount(); }
 });
 
@@ -204,20 +204,30 @@ it("sends a folder name with a trailing space unchanged", async () => {
   try {
     await act(async () => button("work ").click());
     await settle();
-    expect(filesystemApi.listDirectories).toHaveBeenLastCalledWith("/home/me/work ", false);
+    expect(filesystemApi.listDirectories).toHaveBeenLastCalledWith("/home/me/work ", false, expect.anything());
   } finally { await unmount(); }
 });
 
-it("renders a full-size listing and keeps toggling hidden folders cheap", async () => {
+it("shows a full-size listing a page at a time", async () => {
   const names = Array.from({ length: 1000 }, (_, index) => `folder-${index}`);
-  vi.mocked(filesystemApi.listDirectories).mockResolvedValue(listing("/big", "/", names, { truncated: true }));
+  vi.mocked(filesystemApi.listDirectories).mockImplementation(async (_path, hidden) => listing("/big", "/", hidden ? [...names, ".hidden"] : names, { truncated: true }));
   const unmount = await mount({});
   try {
-    expect(document.querySelectorAll('ul[aria-label="Subfolders"] li')).toHaveLength(1000);
+    expect(document.querySelectorAll('ul[aria-label="Subfolders"] li')).toHaveLength(100);
     expect(document.body.textContent).toContain("Only the first folders are shown");
+    await act(async () => button("Show more folders").click());
+    expect(document.querySelectorAll('ul[aria-label="Subfolders"] li')).toHaveLength(200);
     await act(async () => document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
     await settle();
-    expect(document.querySelectorAll('ul[aria-label="Subfolders"] li')).toHaveLength(1000);
+    expect(document.querySelectorAll('ul[aria-label="Subfolders"] li')).toHaveLength(100);
     expect(filesystemApi.listDirectories).toHaveBeenCalledTimes(2);
+  } finally { await unmount(); }
+});
+
+it("passes an abort signal to the folder request", async () => {
+  vi.mocked(filesystemApi.listDirectories).mockResolvedValue(listing("/home/me", "/home", []));
+  const unmount = await mount({});
+  try {
+    expect(vi.mocked(filesystemApi.listDirectories).mock.calls[0]?.[2]?.signal).toBeInstanceOf(AbortSignal);
   } finally { await unmount(); }
 });
