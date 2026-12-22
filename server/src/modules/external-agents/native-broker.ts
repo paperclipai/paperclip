@@ -95,15 +95,66 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     }
     if(await budgetServiceInTransaction(database as Db).getInvocationBlock(b.companyId,b.agentId))throw forbidden("External execution budget is exhausted.");
   }
-  async function authorizeController(database:Database,a:Assignment,generation:number) {
-    const [owner]=await database.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId,a.runId),eq(nativeRunFinalizations.companyId,a.companyId),eq(nativeRunFinalizations.controllerGeneration,generation),gt(nativeRunFinalizations.leaseExpiresAt,new Date())));
-    const [run]=await database.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id,a.runId),eq(heartbeatRuns.companyId,a.companyId),eq(heartbeatRuns.agentId,a.agentId),eq(heartbeatRuns.status,"running"),eq(heartbeatRuns.runtimeMode,"native")));
-    if(!owner||!run||run.nativeSessionId!==a.normalizedSessionId||["terminal_failure","turn_stopping","turn_stopped"].includes(run.nativePhase??""))throw forbidden("Native controller no longer owns this exact assignment.");
-    const [binding]=await database.execute<Binding>(sql`select ${bindingColumns} from ${bindingTable} where id=${a.bindingId}::uuid`);
-    const [issue]=run.nativeIssueId?await database.select().from(issues).where(and(eq(issues.id,run.nativeIssueId),eq(issues.companyId,a.companyId),provider==="muse"?await issueReadSqlCondition(database,{type:"agent",agentId:a.agentId,companyId:a.companyId,authorizingUserId:binding?.operatorId,onBehalfOfUserId:run.responsibleUserId}):undefined)):[];
-    const reviewContext=readNativeReviewAssignmentContext(run.contextSnapshot);
-    const review=issue&&reviewContext?await getNativeReviewAssignment(database as Db,{companyId:a.companyId,issueId:issue.id,agentId:a.agentId,contextSnapshot:run.contextSnapshot,actingRunId:run.id,allowResolvedByRunId:run.id}):null;
-    if(!issue||(reviewContext? !review||(review.interaction.status==="pending"&&issue.executionRunId!==run.id): issue.assigneeAgentId!==a.agentId||![issue.checkoutRunId,issue.executionRunId].includes(run.id)))throw forbidden("Native run no longer owns this current task.");
+  async function authorizeController(database: Database, a: Assignment, generation: number) {
+    const validLease = and(
+      eq(nativeRunFinalizations.controllerGeneration, generation),
+      gt(nativeRunFinalizations.leaseExpiresAt, new Date()),
+    );
+    const activeRun = and(
+      eq(heartbeatRuns.id, a.runId),
+      eq(heartbeatRuns.companyId, a.companyId),
+      eq(heartbeatRuns.agentId, a.agentId),
+      eq(heartbeatRuns.status, "running"),
+      eq(heartbeatRuns.runtimeMode, "native"),
+    );
+    const requireCurrentRun = <T extends Pick<typeof heartbeatRuns.$inferSelect, "nativeSessionId" | "nativePhase">>(run: T | undefined): T => {
+      if (!run || run.nativeSessionId !== a.normalizedSessionId ||
+          ["terminal_failure", "turn_stopping", "turn_stopped"].includes(run.nativePhase ?? "")) {
+        throw forbidden("Native controller no longer owns this exact assignment.");
+      }
+      return run;
+    };
+    const readControllerTask = async () => {
+      if (provider === "muse") {
+        const [owner] = await database.select().from(nativeRunFinalizations).where(and(
+          eq(nativeRunFinalizations.runId, a.runId), eq(nativeRunFinalizations.companyId, a.companyId), validLease,
+        ));
+        const [candidate] = await database.select().from(heartbeatRuns).where(activeRun);
+        const run = requireCurrentRun(owner ? candidate : undefined);
+        const [binding] = await database.execute<Binding>(sql`select ${bindingColumns} from ${bindingTable} where id=${a.bindingId}::uuid`);
+        const [issue] = run.nativeIssueId ? await database.select().from(issues).where(and(
+          eq(issues.id, run.nativeIssueId), eq(issues.companyId, a.companyId),
+          await issueReadSqlCondition(database, {
+            type: "agent", agentId: a.agentId, companyId: a.companyId,
+            authorizingUserId: binding?.operatorId, onBehalfOfUserId: run.responsibleUserId,
+          }),
+        )) : [];
+        return { run, issue };
+      }
+
+      const [snapshot] = await database.select({
+        run: { id: heartbeatRuns.id, nativeSessionId: heartbeatRuns.nativeSessionId,
+          nativePhase: heartbeatRuns.nativePhase, contextSnapshot: heartbeatRuns.contextSnapshot },
+        issue: { id: issues.id, assigneeAgentId: issues.assigneeAgentId,
+          checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId },
+      }).from(heartbeatRuns)
+        .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+          eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), validLease))
+        .leftJoin(issues, and(eq(issues.id, heartbeatRuns.nativeIssueId), eq(issues.companyId, heartbeatRuns.companyId)))
+        .where(activeRun);
+      return { run: requireCurrentRun(snapshot?.run), issue: snapshot?.issue };
+    };
+    const { run, issue } = await readControllerTask();
+    const reviewContext = readNativeReviewAssignmentContext(run.contextSnapshot);
+    const review = issue && reviewContext ? await getNativeReviewAssignment(database as Db, {
+      companyId: a.companyId, issueId: issue.id, agentId: a.agentId,
+      contextSnapshot: run.contextSnapshot, actingRunId: run.id, allowResolvedByRunId: run.id,
+    }) : null;
+    if (!issue || (reviewContext
+      ? !review || (review.interaction.status === "pending" && issue.executionRunId !== run.id)
+      : issue.assigneeAgentId !== a.agentId || ![issue.checkoutRunId, issue.executionRunId].includes(run.id))) {
+      throw forbidden("Native run no longer owns this current task.");
+    }
   }
   async function consumeHistory(row:Pick<Receipt,"id">) {
     if(provider==="openai_dot") {const [r]=await db.select().from(dotRunnerOperations).where(eq(dotRunnerOperations.id,row.id));if(r)await consumeDotHistoryReceipt(db,r);}
