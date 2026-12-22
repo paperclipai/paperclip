@@ -159,6 +159,10 @@ async function runReleaseDrain(
     const candidate = await ports.transaction.findNextDeferredWake({
       companyId: run.companyId, issueId: issue.id,
       ...(preservedWakeIds.length ? { excludedWakeIds: preservedWakeIds } : {}),
+      ...(locked.otherAgentsOnly
+        ? { excludedAgentId: run.agentId, skipAgentsWithLiveIssueRun: true,
+          ...(issue.assigneeAgentId ? { preferredAgentId: issue.assigneeAgentId } : {}) }
+        : {}),
     });
     if (!candidate) break;
     if (processedWakeIds.has(candidate.id)) {
@@ -169,11 +173,6 @@ async function runReleaseDrain(
       );
     }
     processedWakeIds.add(candidate.id);
-
-    if (locked.handoffAssigneeAgentId && candidate.agentId !== locked.handoffAssigneeAgentId) {
-      preservedWakeIds.push(candidate.id);
-      continue;
-    }
 
     // An earlier reply in this conversation already reported this wake's
     // outcome. Settle it here so a duplicate report never becomes a run.
@@ -345,7 +344,7 @@ async function runReleaseDrain(
   }
 
   // A stopped run never plans recovery for itself, including after a handoff.
-  if (locked.handoffAssigneeAgentId) return { outcome: { kind: "released" }, postCommitEffects };
+  if (locked.otherAgentsOnly) return { outcome: { kind: "released" }, postCommitEffects };
 
   return runReleaseRecoveryTail(issue, run, ports.host, ports.transaction, input, postCommitEffects);
 }

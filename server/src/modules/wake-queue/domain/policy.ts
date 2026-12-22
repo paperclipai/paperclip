@@ -82,6 +82,7 @@ export type PreDrainFacts = {
 export type PreDrainDecision =
   | { kind: "released" }
   | { kind: "blocked"; noticeKind: ReleaseRecoveryBlockedNoticeKind }
+  | { kind: "drain_other_agents" }
   | { kind: "proceed" };
 
 /**
@@ -116,7 +117,7 @@ export function decidePreDrain(facts: PreDrainFacts): PreDrainDecision {
   }
 
   if (facts.executionCancellationAcknowledged) {
-    return { kind: "released" };
+    return { kind: "drain_other_agents" };
   }
 
   return { kind: "proceed" };
