@@ -2509,7 +2509,7 @@ async function startServerWithDatabaseTeardown(
         step: "telemetry_flush",
         signal,
         timeoutMs: 5_000,
-        // Flushes queued events, then closes the Cloud PostHog client if any.
+        // Flushes queued collector events and drains in-flight plugin dispatches.
         run: () => shutdownTelemetry(),
         log: logger,
       });

@@ -1,22 +1,21 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Request, RequestHandler } from "express";
-import { isPostHogDirectDeliveryEnabled, resolveCloudPostHogConfig } from "../cloud-posthog-config.js";
 import {
   scopedTelemetryCompanyId,
   scopedTelemetryPerson,
   scopedTelemetryRunId,
   scopedTelemetryTaskId,
-} from "../../telemetry-company-scope.js";
+} from "./telemetry-company-scope.js";
 
 /**
- * Request-scoped analytics context for Paperclip Cloud direct delivery.
+ * Request-scoped telemetry context for server telemetry plugin subscribers.
  *
  * The store holds the live request so the acting user is read from the
  * authenticated actor when an event is tracked, whichever middleware set it.
- * The posthog-js tracing headers only link an event to a browser session and
- * window. They never identify a person and never authorize anything.
+ * Optional browser tracing headers only correlate an event with a browser
+ * session and window; they never identify a person and never authorize anything.
  */
-type PostHogRequestStore = {
+type TelemetryRequestStore = {
   req: Request;
   sessionId: string | null;
   windowId: string | null;
@@ -26,24 +25,22 @@ type PostHogRequestStore = {
   active: boolean;
 };
 
-export type PostHogAttribution = "request" | "task_creator" | "task_assigner" | "run_owner" | "none";
+export type TelemetryAttribution = "request" | "task_creator" | "task_assigner" | "run_owner" | "none";
 
-export type PostHogEventContext = {
+export type TelemetryEventContext = {
   userId?: string;
-  attributedVia?: PostHogAttribution;
+  attributedVia?: TelemetryAttribution;
   companyId?: string;
-  // The task and run an event is about. Cloud-only: never part of the
-  // telemetry contract or the self-hosted collector payload.
   taskId?: string;
   runId?: string;
   sessionId?: string;
   windowId?: string;
 };
 
-export const POSTHOG_SESSION_ID_HEADER = "x-posthog-session-id";
-export const POSTHOG_WINDOW_ID_HEADER = "x-posthog-window-id";
+export const TELEMETRY_SESSION_ID_HEADER = "x-posthog-session-id";
+export const TELEMETRY_WINDOW_ID_HEADER = "x-posthog-window-id";
 
-const storage = new AsyncLocalStorage<PostHogRequestStore>();
+const storage = new AsyncLocalStorage<TelemetryRequestStore>();
 const TRACING_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 
 function readTracingHeader(req: Request, name: string): string | null {
@@ -54,16 +51,15 @@ function readTracingHeader(req: Request, name: string): string | null {
 }
 
 /**
- * Express middleware that opens the request-scoped context. Mount it only on
- * a Cloud stack with direct delivery on; self-hosted servers never mount it,
- * so their requests carry no session context and the headers are ignored.
+ * Express middleware that opens the request-scoped telemetry context for the
+ * lifetime of the HTTP response.
  */
-export function postHogRequestContextMiddleware(): RequestHandler {
+export function telemetryRequestContextMiddleware(): RequestHandler {
   return (req, res, next) => {
-    const store: PostHogRequestStore = {
+    const store: TelemetryRequestStore = {
       req,
-      sessionId: readTracingHeader(req, POSTHOG_SESSION_ID_HEADER),
-      windowId: readTracingHeader(req, POSTHOG_WINDOW_ID_HEADER),
+      sessionId: readTracingHeader(req, TELEMETRY_SESSION_ID_HEADER),
+      windowId: readTracingHeader(req, TELEMETRY_WINDOW_ID_HEADER),
       active: true,
     };
     const end = () => {
@@ -76,26 +72,15 @@ export function postHogRequestContextMiddleware(): RequestHandler {
 }
 
 /**
- * The request-context middleware for this process, or null when direct
- * delivery is off and no dynamic plugin-activity predicate is provided (every
- * self-hosted install without telemetry plugins, a Cloud stack without a token
- * or environment, or the PAPERCLIP_POSTHOG_DIRECT=0 kill switch).
- *
- * When `options.isPluginActive` is supplied, direct-off processes still mount
- * a zero-overhead gated wrapper that opens the AsyncLocalStorage context only
+ * Zero-overhead gated middleware that opens the AsyncLocalStorage context only
  * while a server telemetry plugin subscriber is active and telemetry is not
- * opted out.
+ * opted out. Installs without an active telemetry plugin skip context capture
+ * and ignore browser tracing headers.
  */
-export function postHogRequestContextMiddlewareForEnv(
-  env: Record<string, string | undefined> = process.env,
-  options?: { isPluginActive?: () => boolean },
-): RequestHandler | null {
-  if (isPostHogDirectDeliveryEnabled(resolveCloudPostHogConfig(env))) {
-    return postHogRequestContextMiddleware();
-  }
-  const isPluginActive = options?.isPluginActive;
-  if (!isPluginActive) return null;
-  const inner = postHogRequestContextMiddleware();
+export function createGatedTelemetryRequestContextMiddleware(
+  isPluginActive: () => boolean,
+): RequestHandler {
+  const inner = telemetryRequestContextMiddleware();
   return (req, res, next) => {
     if (!isPluginActive()) {
       next();
@@ -116,8 +101,8 @@ function actingUserId(req: Request): string | undefined {
 /**
  * The company the request acts in, when the request itself says so: an agent
  * actor's company, the route's `:companyId`, or else the board actor's only
- * company (a Cloud stack usually has one). A board user with several companies
- * on a route without `:companyId` has no known company.
+ * company. A board user with several companies on a route without `:companyId`
+ * has no known company.
  */
 function knownCompanyId(req: Request): string | undefined {
   if (req.actor?.companyId) return req.actor.companyId;
@@ -127,10 +112,10 @@ function knownCompanyId(req: Request): string | undefined {
   return companyIds?.length === 1 ? companyIds[0] : undefined;
 }
 
-/** Snapshot of the current request's analytics context, taken at track time. */
-export function capturePostHogEventContext(): PostHogEventContext | undefined {
+/** Snapshot of the current request's telemetry context, taken at track time. */
+export function captureTelemetryEventContext(): TelemetryEventContext | undefined {
   const store = storage.getStore();
-  const context: PostHogEventContext = {};
+  const context: TelemetryEventContext = {};
   if (store?.active) {
     const userId = actingUserId(store.req);
     const companyId = knownCompanyId(store.req);

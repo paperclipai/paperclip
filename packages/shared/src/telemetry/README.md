@@ -268,20 +268,17 @@ gateways. The server emits all of them through
   `failed` otherwise. A sign-in link for another app in the same request
   never counts.
 
-## Cloud Direct Delivery
+## Telemetry Transport and Plugin Subscribers
 
-Self-hosted installs are unchanged. They post every batch to the collector,
-private references stay hashed by `hashPrivateRef()`, and the collector and
-its loader apply their anonymization. A self-hosted server never loads
-`posthog-node`.
+Self-hosted installs post every collector batch to the configured collector
+endpoint, keeping private references hashed by `hashPrivateRef()`.
 
-A Paperclip Cloud stack can send telemetry straight to PostHog instead. The
-server turns this on only when the instance is Cloud-managed and
-`PAPERCLIP_POSTHOG_PROJECT_TOKEN`, `PAPERCLIP_CLOUD_STACK_ID`, and
-`PAPERCLIP_POSTHOG_ENVIRONMENT` are set.
-`PAPERCLIP_POSTHOG_DIRECT=0` sends through the collector again. The server owns
-this transport (`server/src/services/posthog-direct/`). This package only
-exposes the `TelemetryTransport` seam on `TelemetryClient`:
+Hosted deployments deliver server-side product and onboarding telemetry through
+deployment-managed plugins declaring the `telemetry.events.subscribe`
+capability rather than a built-in server PostHog transport (the legacy
+`server/src/services/posthog-direct/` sender has been retired from Core). This
+package still exposes the generic `TelemetryTransport` seam on
+`TelemetryClient`:
 
 - With a transport, each flushed batch goes to the transport and never to the
   collector. One batch has exactly one sender.

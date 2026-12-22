@@ -25,10 +25,10 @@ import {
   stripOpenRouterPrefix,
 } from "./cloud-stack-auth.js";
 import {
+  resolveOnboardingVariant,
   setResolvedCloudTrialInferenceEnabled,
   setResolvedOnboardingVariant,
-} from "./cloud-posthog-cohort.js";
-import { resolveOnboardingVariant } from "./cloud-posthog-config.js";
+} from "./cloud-onboarding-state.js";
 import { publishLiveEvent } from "./live-events.js";
 import { trackCloudPostHogEvent } from "../telemetry.js";
 

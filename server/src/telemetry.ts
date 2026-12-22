@@ -2,11 +2,10 @@ import type { RequestHandler } from "express";
 import { pluginCompanySettings, pluginConfig, plugins, type Db } from "@paperclipai/db";
 import { and, eq, inArray } from "drizzle-orm";
 import { PLUGIN_RPC_ERROR_CODES, type TelemetryPluginEvent } from "@paperclipai/plugin-sdk";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import {
   TelemetryClient,
-  type TelemetryConfig,
   type TelemetryState,
   resolveTelemetryConfig,
   loadOrCreateState,
@@ -24,27 +23,20 @@ import {
   type OnboardingVariant,
 } from "@paperclipai/shared";
 import {
+  cloudTrialInferenceCohort,
   getResolvedCloudTrialInferenceEnabled,
   getResolvedOnboardingVariant,
   resetResolvedCloudTrialInferenceEnabledForTests,
   setResolvedCloudTrialInferenceEnabled,
   setResolvedOnboardingVariant,
-} from "./services/cloud-posthog-cohort.js";
-import {
-  cloudTrialInferenceCohort,
-  isPostHogDirectDeliveryEnabled,
-  resolveCloudPostHogConfig,
-} from "./services/cloud-posthog-config.js";
+} from "./services/cloud-onboarding-state.js";
 import { managedPluginEnabledCompanies } from "./services/managed-plugin-worker-env.js";
 import type { PluginWorkerHandle, PluginWorkerManager } from "./services/plugin-worker-manager.js";
 import {
-  capturePostHogEventContext,
-  createPostHogDirectTransport,
-  postHogRequestContextMiddlewareForEnv,
-  type PostHogDirectTransport,
-  type PostHogEventContext,
-  type PostHogNodeFactory,
-} from "./services/posthog-direct/index.js";
+  captureTelemetryEventContext,
+  createGatedTelemetryRequestContextMiddleware,
+  type TelemetryEventContext,
+} from "./telemetry-request-context.js";
 
 export type ServerTelemetryPluginDispatchOutcome = "accepted" | "refused" | "timed_out";
 
@@ -106,7 +98,6 @@ export type CreatePluginWorkerTelemetrySinkOptions = {
 );
 
 let client: TelemetryClient | null = null;
-let directTransport: PostHogDirectTransport | null = null;
 let pluginSink: ServerTelemetryPluginSink | null = null;
 let telemetryOptedOut = false;
 let initializationFailed = false;
@@ -127,8 +118,6 @@ function trackInFlightDispatch(promise: Promise<unknown>): void {
 }
 
 async function drainInFlightTelemetryDispatches(): Promise<void> {
-  // Re-check after each batch because a pending plugin handoff that resolves
-  // to "refused" enqueues its directTransport fallback inside its `.then()`.
   for (let pass = 0; pass < 8 && inFlightTelemetryDispatches.size > 0; pass += 1) {
     await Promise.allSettled(Array.from(inFlightTelemetryDispatches));
   }
@@ -141,9 +130,7 @@ function isTelemetryDisallowed(): boolean {
 }
 
 /**
- * Registers or clears the server-side telemetry plugin sink. When a sink
- * resolves to `true` for an event, Core treats the event as claimed by an active
- * plugin and skips direct PostHog delivery to avoid double-counting.
+ * Registers or clears the server-side telemetry plugin sink.
  */
 export function setServerTelemetryPluginSink(sink: ServerTelemetryPluginSink | null): void {
   pluginSink = sink;
@@ -352,9 +339,9 @@ async function resolveDbAuthorizedTelemetryWorkers(
  *   auto-installed plugins without a narrower `enabledCompanies` restriction.
  *
  * Distinguishes accepted delivery (`"accepted"`), ambiguous post-dispatch RPC
- * timeout (`"timed_out"`, where the worker may still complete in-flight and Core
- * must not double-send), and definite refusal/unavailable failure (`"refused"`,
- * where Core falls back to direct delivery or signals the browser fallback).
+ * timeout (`"timed_out"`, where the worker may still complete in-flight), and
+ * definite refusal/unavailable failure (`"refused"`, where callers such as
+ * `/api/onboarding/telemetry` can signal browser fallback).
  * Never throws or blocks the caller synchronously.
  */
 export function createPluginWorkerTelemetrySink(
@@ -476,10 +463,10 @@ function captureMergedEventContext(
     sessionId?: string | null;
     windowId?: string | null;
   },
-): PostHogEventContext | undefined {
-  const reqCtx = capturePostHogEventContext();
+): TelemetryEventContext | undefined {
+  const reqCtx = captureTelemetryEventContext();
   const explicitNullCompany = hasExplicitNullCompanyOverride(contextOverride);
-  const merged: PostHogEventContext = {
+  const merged: TelemetryEventContext = {
     ...(reqCtx ?? {}),
     ...(contextOverride?.userId ? { userId: contextOverride.userId } : {}),
     ...(contextOverride?.companyId ? { companyId: contextOverride.companyId } : {}),
@@ -510,7 +497,7 @@ function sanitizeTelemetryPluginProperties(
 function buildTelemetryPluginEvent(
   event: string,
   properties?: Record<string, unknown>,
-  mergedContext?: PostHogEventContext,
+  mergedContext?: TelemetryEventContext,
   occurredAt?: string,
   explicitNullCompany = false,
 ): TelemetryPluginEvent {
@@ -558,48 +545,8 @@ function dispatchTelemetryEventToPlugins(
   }
 }
 
-export type InitTelemetryOptions = {
-  env?: Record<string, string | undefined>;
-  /** Test seam for the posthog-node client. */
-  postHogFactory?: PostHogNodeFactory;
-};
-
-/**
- * Picks the one sender for this process. Self-hosted installs (and Cloud
- * stacks without a PostHog token, or with PAPERCLIP_POSTHOG_DIRECT=0) keep the
- * collector. A Cloud stack with a token sends every batch straight to PostHog.
- */
-function resolveDirectTransport(
-  options: InitTelemetryOptions,
-  telemetry: TelemetryConfig,
-  getState: () => TelemetryState,
-): PostHogDirectTransport | null {
-  const env = options.env ?? process.env;
-  const config = resolveCloudPostHogConfig(env);
-  // Every direct event must carry an environment; without one keep the collector.
-  if (!isPostHogDirectDeliveryEnabled(config)) return null;
-  const transport = createPostHogDirectTransport(config, { factory: options.postHogFactory });
-  const stack = getCloudStackContext(env);
-  const { installId } = getState();
-  void transport
-    .announceWorkspace({
-      stackSlug: stack?.stackSlug ?? null,
-      primaryHost: stack?.primaryHost ?? null,
-      app: telemetry.app ?? "paperclip",
-      schemaVersion: telemetry.schemaVersion ?? "1",
-      version: serverVersion,
-      installId,
-      installHash: createHash("sha256").update(installId).digest("hex"),
-    })
-    .catch(() => {
-      console.warn("[telemetry] Could not announce the workspace to PostHog.");
-    });
-  return transport;
-}
-
 export function initTelemetry(
   fileConfig?: { enabled?: boolean },
-  options: InitTelemetryOptions = {},
 ): TelemetryClient | null {
   if (client || initializationFailed) return client;
 
@@ -615,18 +562,14 @@ export function initTelemetry(
     const stateDir = path.join(resolvePaperclipInstanceRoot(), "telemetry");
     let state: TelemetryState | null = null;
     const getState = () => (state ??= loadOrCreateState(stateDir, serverVersion));
-    const transport = resolveDirectTransport(options, config, getState);
     pendingClient = new TelemetryClient(
       config,
       getState,
       serverVersion,
-      Math.random,
-      transport ?? undefined,
     );
     trackServerStarted(pendingClient, { os_platform: process.platform });
     pendingClient.startPeriodicFlush(60_000);
     client = pendingClient;
-    directTransport = transport;
     return client;
   } catch {
     pendingClient?.stop();
@@ -640,37 +583,27 @@ export function getTelemetryClient(): TelemetryClient | null {
   return client;
 }
 
-/** Whether this process sends telemetry straight to PostHog (Cloud only). */
-export function isPostHogDirectTelemetryActive(): boolean {
-  return directTransport !== null;
-}
-
 /** Whether an active server-side telemetry plugin subscriber is registered and telemetry is enabled. */
 export function hasActiveServerTelemetryPlugin(): boolean {
   if (isTelemetryDisallowed() || !pluginSink) return false;
   return typeof pluginSink.hasSubscribers === "function" ? pluginSink.hasSubscribers() : true;
 }
 
-/** Whether server-side onboarding/product telemetry has any active delivery sink (plugin or direct PostHog). */
+/** Whether server-side onboarding/product telemetry has an active plugin delivery sink. */
 export function isServerTelemetryActive(): boolean {
-  return isPostHogDirectTelemetryActive() || hasActiveServerTelemetryPlugin();
+  return hasActiveServerTelemetryPlugin();
 }
 
 /**
- * Selects the Express request-context middleware for server telemetry.
+ * Returns the Express request-context middleware for server telemetry.
  *
- * Mounts unconditionally when direct PostHog delivery is enabled, and mounts a
- * dynamically gated wrapper when direct delivery is off (e.g.
- * `PAPERCLIP_POSTHOG_DIRECT=0`) so plugin-only telemetry still captures request
- * `userId`, `companyId`, and browser `sessionId` while inactive/opted-out and
- * self-hosted installs without telemetry plugins remain zero-overhead no-ops.
+ * Mounts a zero-overhead dynamically gated wrapper that opens the
+ * AsyncLocalStorage context only while a server telemetry plugin subscriber is
+ * active and telemetry is not opted out. Installs without an active telemetry
+ * plugin skip context capture and ignore browser tracing headers.
  */
-export function resolveTelemetryRequestContextMiddleware(
-  env: Record<string, string | undefined> = process.env,
-): RequestHandler | null {
-  return postHogRequestContextMiddlewareForEnv(env, {
-    isPluginActive: hasActiveServerTelemetryPlugin,
-  });
+export function resolveTelemetryRequestContextMiddleware(): RequestHandler {
+  return createGatedTelemetryRequestContextMiddleware(hasActiveServerTelemetryPlugin);
 }
 
 export function emitServerTelemetryPluginEvent(
@@ -709,10 +642,11 @@ export function emitServerTelemetryPluginEvent(
 }
 
 /**
- * Emits a Cloud-only direct PostHog event (never sent through the self-hosted
- * collector). Resolves to `true` when delivered to a server-side sender (either
- * an active telemetry plugin or direct PostHog transport) and `false` when no
- * sender accepted it. Never rejects or throws to callers.
+ * Emits a server-side product/onboarding telemetry event to active telemetry
+ * plugin subscribers (never sent through the open-source collector). Resolves
+ * to `true` when delivered to an active telemetry plugin subscriber (or timed
+ * out after dispatch) and `false` when no subscriber accepted it. Never rejects
+ * or throws to callers.
  */
 export function trackCloudPostHogEvent(
   event: string,
@@ -727,67 +661,16 @@ export function trackCloudPostHogEvent(
     occurredAt?: string;
   },
 ): Promise<boolean> {
-  if (isTelemetryDisallowed()) return Promise.resolve(false);
-  const transport = directTransport;
-  const sink = pluginSink;
-  if (!transport && !sink) return Promise.resolve(false);
-
-  // Capture request-scoped identity synchronously before awaiting any plugin
-  // RPC so delayed fallback keeps the originating user/company/session even if
-  // the HTTP response finishes first.
-  const explicitNullCompany = hasExplicitNullCompanyOverride(contextOverride);
-  const capturedContext = captureMergedEventContext(contextOverride);
-  const directContextOverride = explicitNullCompany
-    ? { ...(capturedContext ?? {}), companyId: null }
-    : capturedContext;
-  // Generate one shared PostHog `$insert_id` before plugin dispatch so plugin
-  // and direct-fallback delivery always carry the same deduplication key.
-  const eventProperties = ensureInsertId(properties);
-
-  const sendDirect = (): boolean => {
-    if (!transport) return false;
-    const capturePromise = transport
-      .captureCloudEvent({
-        event,
-        ...(options?.occurredAt ? { occurredAt: options.occurredAt } : {}),
-        properties: eventProperties,
-        contextOverride: directContextOverride,
-      })
-      .catch(() => {
-        // Best-effort analytics must never break product flows.
-      });
-    trackInFlightDispatch(capturePromise);
-    return true;
-  };
-  if (sink) {
-    const pluginEvent = buildTelemetryPluginEvent(
-      event,
-      eventProperties,
-      capturedContext,
-      options?.occurredAt,
-      explicitNullCompany,
-    );
-    const dispatched = dispatchTelemetryEventToPlugins(pluginEvent, sink);
-    if (typeof dispatched === "string") {
-      if (dispatched === "accepted" || dispatched === "timed_out") {
-        return Promise.resolve(true);
-      }
-      return Promise.resolve(sendDirect());
-    }
-    const handoff = dispatched.then((outcome) => {
-      if (outcome === "accepted" || outcome === "timed_out") return true;
-      return sendDirect();
-    });
-    trackInFlightDispatch(handoff);
-    return handoff;
-  }
-  return Promise.resolve(sendDirect());
+  return emitServerTelemetryPluginEvent(event, properties, contextOverride, options).then(
+    (outcome) => outcome === "accepted" || outcome === "timed_out",
+  );
 }
 
 /**
- * Emits PostHog's `$feature_flag_called` exposure event once per actor per
- * process when a Cloud user enters onboarding (both treatment and control),
- * establishing an exact denominator for A/B experiment funnels.
+ * Emits a `$feature_flag_called` exposure event once per actor per process via
+ * active telemetry plugin subscribers when a Cloud user enters onboarding (both
+ * treatment and control), establishing an exact denominator for experiment
+ * funnels.
  */
 export function trackCloudTrialExposure(input: {
   surface: "onboarding_wizard" | "onboarding_seed";
@@ -797,100 +680,64 @@ export function trackCloudTrialExposure(input: {
   onboardingVariantOverride?: OnboardingVariant;
 }): void {
   if (isTelemetryDisallowed()) return;
-  const transport = directTransport;
   const sink = pluginSink;
-  if (!transport && !sink) return;
+  if (!sink) return;
   const contextOverride = {
     userId: input.userId,
     companyId: input.companyId,
   };
   const explicitNullCompany = hasExplicitNullCompanyOverride(contextOverride);
   const capturedContext = captureMergedEventContext(contextOverride);
-  const directContextOverride = explicitNullCompany
-    ? { ...(capturedContext ?? {}), companyId: null }
-    : capturedContext;
   const dedupeKey = `${capturedContext?.userId ?? "workspace"}:${capturedContext?.companyId ?? ""}`;
   if (exposedTrialActors.has(dedupeKey) || pendingTrialActors.has(dedupeKey)) return;
   const onboardingVariant = input.onboardingVariantOverride
     ? normalizeOnboardingVariant(input.onboardingVariantOverride)
     : typeof input.enabledOverride === "boolean"
       ? (input.enabledOverride ? FREE_INFERENCE_ONBOARDING_VARIANT : DEFAULT_ONBOARDING_VARIANT)
-      : transport
-        ? transport.onboardingVariant
-        : (getResolvedOnboardingVariant() ?? DEFAULT_ONBOARDING_VARIANT);
+      : (getResolvedOnboardingVariant() ?? DEFAULT_ONBOARDING_VARIANT);
   const enabled =
     typeof input.enabledOverride === "boolean"
       ? input.enabledOverride
       : input.onboardingVariantOverride
         ? isFreeInferenceOnboardingVariant(onboardingVariant)
-        : transport
-          ? transport.cloudTrialInferenceEnabled
-          : (getResolvedCloudTrialInferenceEnabled() ?? false);
+        : (getResolvedCloudTrialInferenceEnabled() ?? false);
   setResolvedCloudTrialInferenceEnabled(enabled);
   setResolvedOnboardingVariant(onboardingVariant);
-  transport?.setCloudTrialInferenceEnabled(enabled);
-  transport?.setOnboardingVariant(onboardingVariant);
   const cohort = cloudTrialInferenceCohort(enabled);
   const exposureProperties = ensureInsertId({
     $feature_flag: ONBOARDING_FLOW_FLAG_KEY,
     $feature_flag_response: onboardingVariant,
     surface: input.surface,
   });
-  const sendDirect = () => {
-    if (!transport) return;
-    exposedTrialActors.add(dedupeKey);
-    const capturePromise = transport
-      .captureCloudEvent({
-        event: "$feature_flag_called",
-        properties: exposureProperties,
-        contextOverride: directContextOverride,
-        setOncePersonProperties: {
-          initial_onboarding_variant: onboardingVariant,
-          cloud_trial_inference_cohort: cohort,
-        },
-      })
-      .catch(() => {
-        // Best-effort analytics must never break product flows.
-      });
-    trackInFlightDispatch(capturePromise);
-  };
-  if (sink) {
-    const pluginEvent = buildTelemetryPluginEvent(
-      "$feature_flag_called",
-      {
-        ...exposureProperties,
-        onboarding_variant: onboardingVariant,
-        cloud_trial_inference_cohort: cohort,
-      },
-      capturedContext,
-      undefined,
-      explicitNullCompany,
-    );
-    const dispatched = dispatchTelemetryEventToPlugins(pluginEvent, sink);
-    if (typeof dispatched === "string") {
-      if (dispatched === "accepted" || dispatched === "timed_out") {
-        exposedTrialActors.add(dedupeKey);
-        return;
-      }
-      sendDirect();
-      return;
+  const pluginEvent = buildTelemetryPluginEvent(
+    "$feature_flag_called",
+    {
+      ...exposureProperties,
+      onboarding_variant: onboardingVariant,
+      cloud_trial_inference_cohort: cohort,
+    },
+    capturedContext,
+    undefined,
+    explicitNullCompany,
+  );
+  const dispatched = dispatchTelemetryEventToPlugins(pluginEvent, sink);
+  if (typeof dispatched === "string") {
+    if (dispatched === "accepted" || dispatched === "timed_out") {
+      exposedTrialActors.add(dedupeKey);
     }
-    pendingTrialActors.add(dedupeKey);
-    const handoff = dispatched.then((outcome) => {
-      pendingTrialActors.delete(dedupeKey);
-      if (outcome === "accepted" || outcome === "timed_out") {
-        exposedTrialActors.add(dedupeKey);
-      } else {
-        sendDirect();
-      }
-    });
-    trackInFlightDispatch(handoff);
     return;
   }
-  sendDirect();
+  pendingTrialActors.add(dedupeKey);
+  const handoff = dispatched.then((outcome) => {
+    pendingTrialActors.delete(dedupeKey);
+    if (outcome === "accepted" || outcome === "timed_out") {
+      exposedTrialActors.add(dedupeKey);
+    }
+  });
+  trackInFlightDispatch(handoff);
 }
 
-/** Stops timers, drains in-flight plugin/direct dispatches, sends queued events, then closes PostHog and clears the plugin sink. */
+/** Stops timers, drains in-flight plugin dispatches, flushes queued collector events, then clears the plugin sink. */
 export async function shutdownTelemetry(): Promise<void> {
   const current = client;
   current?.stop();
@@ -901,7 +748,6 @@ export async function shutdownTelemetry(): Promise<void> {
     }
     await drainInFlightTelemetryDispatches();
   } finally {
-    await directTransport?.shutdown();
     pluginSink = null;
   }
 }
@@ -910,7 +756,6 @@ export async function shutdownTelemetry(): Promise<void> {
 export function resetTelemetryForTests(): void {
   client?.stop();
   client = null;
-  directTransport = null;
   pluginSink = null;
   telemetryOptedOut = false;
   initializationFailed = false;
