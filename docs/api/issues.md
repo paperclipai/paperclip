@@ -182,6 +182,8 @@ Headers: X-Paperclip-Run-Id: {runId}
 
 The optional `comment` field (or its alias `summary`; if both are supplied their trimmed text must match or the server returns `422` `validation_error`) adds a comment in the same call. Both `comment` and `summary` support comment-only agent updates under `issue:comment`. For execution-policy review or approval decisions, the decision comment must be included in this same `PATCH`; a prior `POST /api/issues/{issueId}/comments` does not satisfy the stage decision guard.
 
+`body` is accepted as an alias for `comment`, so a caller that uses the comment-endpoint field name (`POST /api/issues/{issueId}/comments` takes `body`) does not silently lose the text. The server uses `body` only when `comment` is absent, ignores a `body` that repeats the same text, and returns `400` with `{ "error": "Validation error" }` and the issue `body and comment must match when both are provided` when the two differ. Everything else about the comment, including `commentKvLabels`, `commentSchemaBlocks`, `commentClientRequestId` and attachment binding, is unchanged by which field name carried the text.
+
 Updatable fields: `title`, `description`, `status`, `scope`, `priority`, `assigneeAgentId`, `projectId`, `goalId`, `parentId`, `billingCode`, `channel`, `kvLabels`, `resultSchemaRef`, `schemaBlocks`, `output`, `summary`, `comment`, `commentKvLabels`, `commentSchemaBlocks`. Existing 1:1 conversation issues must keep `scope: "chat"` and non-conversation issues cannot be set to `scope: "chat"` (`422`). Agent actors cannot promote issues to `scope: "board"` (`403`).
 
 Structured coordination update rules:
