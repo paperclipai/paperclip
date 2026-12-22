@@ -983,4 +983,135 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
       await database.cleanup();
     }
   }, 45_000);
+
+  it("supports memory_only to full mode upgrades without downgrading and exposes auth-gated GET /api/companies/:companyId/prewarm-stats", async () => {
+    const database = await startEmbeddedPostgresTestDatabase("agent-prewarm-stats-");
+    try {
+      const db = createDb(database.connectionString);
+      const companyId = randomUUID();
+      const otherCompanyId = randomUUID();
+      const agentId = randomUUID();
+      const userId = randomUUID();
+      await db.insert(companies).values([
+        { id: companyId, name: "Stats Co", issuePrefix: "STC" },
+        { id: otherCompanyId, name: "Other Co", issuePrefix: "OTC" },
+      ]);
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: userId,
+        status: "active",
+        membershipRole: "owner",
+      });
+      await db.insert(agents).values({
+        id: agentId,
+        companyId,
+        name: "Prewarm Mode Agent",
+        role: "engineer",
+        status: "idle",
+        adapterType: "process",
+        adapterConfig: { command: "echo hi" },
+      });
+
+      const modesSeen: string[] = [];
+      let nowMs = 1_000_000;
+      const coordinator = new AgentPrewarmCoordinator({
+        now: () => nowMs,
+        runner: async (input) => {
+          modesSeen.push(input.mode ?? "full");
+        },
+      });
+
+      const first = coordinator.request({
+        companyId,
+        userId,
+        agentId,
+        source: "composer",
+        mode: "memory_only",
+      });
+      expect(first.status).toBe("started");
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const upgraded = coordinator.request({
+        companyId,
+        userId,
+        agentId,
+        source: "composer",
+        mode: "full",
+      });
+      expect(upgraded.status).toBe("started");
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const downgrade = coordinator.request({
+        companyId,
+        userId,
+        agentId,
+        source: "composer",
+        mode: "memory_only",
+      });
+      expect(downgrade.status).toBe("debounced");
+      expect(modesSeen).toEqual(["memory_only", "full"]);
+
+      const buildApp = (actor: Record<string, unknown>) => {
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, next) => {
+          (req as unknown as { actor: Record<string, unknown> }).actor = actor;
+          next();
+        });
+        app.use("/api", agentRoutes(db, { agentPrewarmCoordinator: coordinator }));
+        app.use(errorHandler);
+        return app;
+      };
+
+      const unauthApp = buildApp({ type: "none" });
+      const unauthRes = await request(unauthApp).get(`/api/companies/${companyId}/prewarm-stats`);
+      expect(unauthRes.status).toBe(401);
+
+      const agentActorApp = buildApp({ type: "agent", agentId, companyId });
+      const agentRes = await request(agentActorApp).get(`/api/companies/${companyId}/prewarm-stats`);
+      expect(agentRes.status).toBe(403);
+
+      const wrongCompanyApp = buildApp({
+        type: "board",
+        userId,
+        source: "session",
+        isInstanceAdmin: false,
+        companyIds: [otherCompanyId],
+      });
+      const wrongCoRes = await request(wrongCompanyApp).get(`/api/companies/${companyId}/prewarm-stats`);
+      expect(wrongCoRes.status).toBe(403);
+
+      const boardApp = buildApp({
+        type: "board",
+        userId,
+        source: "session",
+        isInstanceAdmin: false,
+        companyIds: [companyId],
+      });
+      const okRes = await request(boardApp).get(`/api/companies/${companyId}/prewarm-stats`);
+      expect(okRes.status).toBe(200);
+      expect(okRes.body).toMatchObject({
+        companyId,
+        activeStandbyCount: 0,
+        standbyAcquired: 0,
+        standbyClaimed: 0,
+        hitRate: 0,
+        config: {
+          standbyEnabled: true,
+          standbyTtlMs: 90_000,
+          maxPerUser: 2,
+        },
+      });
+
+      const prewarmModeRes = await request(boardApp)
+        .post(`/api/agents/${agentId}/prewarm`)
+        .send({ source: "composer", mode: "memory_only" });
+      expect(prewarmModeRes.status).toBe(202);
+    } finally {
+      await database.cleanup();
+    }
+  }, 45_000);
 });
