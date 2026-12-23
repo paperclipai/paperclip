@@ -198,8 +198,11 @@ async function runHireDelegateReuse(context: JourneyContext, session: TargetSess
     if (ms <= 0) throw new JourneyError("failed", "hire_chat_deadline_exceeded");
     return ms;
   };
-  const turn = async (text: string, count: number, submission: { kind: "hire" } |
+  const turn = async (request: string, count: number, submission: { kind: "hire" } |
     { kind: "handoff"; references: ReturnType<typeof hireHandoffMentions>; taskName: string }) => {
+    const text = submission.kind === "handoff"
+      ? request + " Acknowledge the assignment immediately and end this turn. Do not wait or poll. When notified of completion, link the result here in a separate reply."
+      : request;
     const timeout = remaining();
     try {
       await page.goto(chatUrl, { waitUntil: "domcontentloaded", timeout });
@@ -233,7 +236,7 @@ async function runHireDelegateReuse(context: JourneyContext, session: TargetSess
   check("one-attributed-native-hire", state.tasks.length === 0);
   const handoff = hireHandoffMentions(scope!, hiredId!, hired, project);
   const marker = `HIRE${campaignId.replace(/[^a-z0-9]/gi, "")}`;
-  state = await turn(`Have the existing ${handoff.teammate} write a concise launch checklist as a saved Paperclip document with the line "Reference: ${marker}". Create exactly one task titled ${names.checklist} in ${handoff.project}, already assigned to that teammate when it is created. Link the result here and let the teammate complete it. Do not hire another agent.`, 4, { kind: "handoff", references: handoff, taskName: names.checklist });
+  state = await turn(`Have the existing ${handoff.teammate} write a concise launch checklist as a saved Paperclip document with the line "Reference: ${marker}". Create exactly one task titled ${names.checklist} in ${handoff.project}, already assigned to that teammate when it is created. Do not hire another agent.`, 4, { kind: "handoff", references: handoff, taskName: names.checklist });
   const first = state.tasks.find(task => task.title === names.checklist);
   check("first-delegated-task-complete", typeof first?.identifier === "string" && state.tasks.length === 1);
   const readOutput = async (task: Row, token: string, runs: Row[]) => {
@@ -245,7 +248,7 @@ async function runHireDelegateReuse(context: JourneyContext, session: TargetSess
   const firstOutput = await readOutput(first!, marker, state.runs);
   const originalTask = mutableIssueSnapshot(await api.get<Task>(`/api/issues/${first!.id}`));
   check("checklist-authored-by-hired-run");
-  state = await turn(`Have the existing ${handoff.teammate} review the checklist on ${first!.identifier} and write a separate saved review document with the line "Reference: REVIEW${marker}". Create exactly one task titled ${names.review} in ${handoff.project}, already assigned to that same teammate when it is created. Include the actual checklist in the handoff. Preserve the original checklist and task. Link the completed review here. Do not hire another agent.`, 7, { kind: "handoff", references: handoff, taskName: names.review });
+  state = await turn(`Have the existing ${handoff.teammate} review the checklist on ${first!.identifier} and write a separate saved review document with the line "Reference: REVIEW${marker}". Create exactly one task titled ${names.review} in ${handoff.project}, already assigned to that same teammate when it is created. Include the actual checklist in the handoff. Preserve the original checklist and task. Do not hire another agent.`, 7, { kind: "handoff", references: handoff, taskName: names.review });
   const second = state.tasks.find(task => task.title === names.review);
   check("same-teammate-reused", typeof second?.identifier === "string" && state.tasks.length === 2 && state.tasks.every(task => taskNames.includes(task.title)));
   const reviewOutput = await readOutput(second!, `REVIEW${marker}`, state.runs);
