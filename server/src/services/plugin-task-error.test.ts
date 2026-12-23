@@ -183,5 +183,11 @@ describe("readPluginRpcErrorCodeName and classifyPluginTaskRpcError", () => {
       message: "boom",
     });
     expect(readPluginRpcErrorCodeName(workerError)).toBe("worker_error");
+
+    const crossModuleRpcError = Object.assign(new Error("boom"), {
+      name: "JsonRpcCallError",
+      code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+    });
+    expect(readPluginRpcErrorCodeName(crossModuleRpcError)).toBe("worker_error");
   });
 });

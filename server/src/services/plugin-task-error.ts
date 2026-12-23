@@ -8,6 +8,7 @@ import {
   PluginEnvironmentTaskError,
   PluginWorkspaceOperationError,
   readEnvironmentTaskErrorCode,
+  readEnvironmentTaskErrorDiagnostic,
   readWorkspaceOperationFailureReason,
   WORKSPACE_OPERATION_FAILURE_REASONS,
   workspaceOperationErrorData,
@@ -129,9 +130,16 @@ export function isNonRetryablePluginTaskError(
   return false;
 }
 
+function isJsonRpcCallErrorLike(value: unknown): value is JsonRpcCallError {
+  if (value instanceof JsonRpcCallError) return true;
+  if (!(value instanceof Error) || value.name !== "JsonRpcCallError") return false;
+  const code = (value as { code?: unknown }).code;
+  return typeof code === "number" && Number.isInteger(code);
+}
+
 function readPluginRpcError(error: unknown): JsonRpcCallError | null {
   for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
-    if (current instanceof JsonRpcCallError) return current;
+    if (isJsonRpcCallErrorLike(current)) return current;
     current = typeof current === "object" ? (current as { cause?: unknown }).cause : undefined;
   }
   return null;
@@ -231,6 +239,7 @@ export function hasClassifiedPluginTaskFailure(error: unknown): boolean {
     readPluginRpcError(error) !== null ||
     readHostTaskClassification(error) !== null ||
     readEnvironmentTaskErrorCode(error) !== null ||
+    readEnvironmentTaskErrorDiagnostic(error) !== null ||
     readWorkspaceOperationFailureReason(error) !== null ||
     readPluginTaskError(error) !== null
   );
