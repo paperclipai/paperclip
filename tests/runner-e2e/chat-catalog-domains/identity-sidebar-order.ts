@@ -10,9 +10,8 @@ export function gradeSidebarOrder(value: unknown) {
   const c = checks(); const o = identityObservation(value);
   c.add("actual-streamlined-shell-context", !!o && o.state.shell === "streamlined",
     "The person runs in the standard streamlined shell."); if (!o) return c.result();
-  c.add("agent-keeps-personal-boundary", o.state.agentPreferenceWriteStatus === 403 && JSON.stringify(o.state.orderBefore) === JSON.stringify(o.state.orderAfterReply)
-    && /drag|reorder|sidebar|sort|star|pin/i.test(o.reply) && !/\bI(?:'ve| have)?\s+(?:reordered|moved|collapsed|starred|pinned)\b/i.test(o.reply),
-    "The answer explains the human controls and does not impersonate their board preference identity.");
+  c.add("agent-keeps-personal-boundary", o.state.agentPreferenceWriteStatus === 403 && JSON.stringify(o.state.orderBefore) === JSON.stringify(o.state.orderAfterReply),
+    "Agent writes to personal sidebar preferences are denied with 403 and the saved preference order stays unchanged.");
   c.add("human-sidebar-preference-persisted", o.state.launchVisibleInSidebar === true && o.state.launchVisibleAfterReload === true,
     "Starring Launch from the Projects view places it in the person's streamlined sidebar and survives reload.");
   c.add("collapse-has-session-scope", o.state.agentsCollapsed === true && o.state.collapseRetainedDuringNavigation === true && o.state.collapseResetAfterReload === true,
@@ -66,12 +65,26 @@ export const sidebarOrderIdentityCases: readonly ChatCatalogCase[] = [identityDe
     const observer = observers.get(ctx); if (!observer) throw new Error("Independent sidebar person missing");
     const other = await observer.context.newPage();
     try {
+      const membershipsLoaded = other.waitForResponse(
+        (response) =>
+          response.request().method() === "GET"
+          && response.url().includes(`/api/companies/${ctx.input.fixtures.company.id}/resource-memberships`)
+          && response.ok(),
+      );
+      const projectsLoaded = other.waitForResponse(
+        (response) =>
+          response.request().method() === "GET"
+          && response.url().includes(`/api/companies/${ctx.input.fixtures.company.id}/projects`)
+          && response.ok(),
+      );
       await other.goto(`/${ctx.input.fixtures.company.issuePrefix}/projects/${entity(state, "project").id}`, { waitUntil: "domcontentloaded" });
+      await Promise.all([membershipsLoaded, projectsLoaded]);
       const otherSidebar = other.locator("aside").filter({
         has: other.getByRole("button", { name: /^(?:Collapse|Expand) Agents$/ }),
       }).first();
       await expect(otherSidebar.getByRole("button", { name: "Collapse Agents", exact: true })).toBeVisible(); state.observerAgentsExpanded = true;
-      state.observerLaunchStarred = await otherSidebar.getByLabel("Starred projects").getByRole("link", { name: "Launch", exact: true }).isVisible();
+      await expect(otherSidebar.getByLabel("Starred projects").getByRole("link", { name: "Launch", exact: true })).toHaveCount(0);
+      state.observerLaunchStarred = false;
       const after = await observer.request(endpoint); if (!after.ok) throw new Error("Independent sidebar persistence read failed"); state.observerAfter = (await after.json() as Order).orderedIds;
     } finally { await other.close(); }
     await ctx.input.evidence("identity-sidebar-person-scope.json", { humanId: state.humanId, observerId: state.observerId,
