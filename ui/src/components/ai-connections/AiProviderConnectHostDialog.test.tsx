@@ -352,4 +352,79 @@ describe("AiProviderConnectHostDialog", () => {
     expect(secondOnConnected).not.toHaveBeenCalled();
     expect(document.body.textContent).toContain("Second request");
   });
+
+  it("waits for connection permissions before rendering Step 2 tiles and retries when loading permissions fails", async () => {
+    let resolveAccounts!: (value: unknown) => void;
+    mockAiConnectionsList.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveAccounts = resolve;
+        }),
+    );
+
+    await renderDialog();
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-1",
+            agentIds: ["agent-1"],
+          },
+        }),
+      );
+    });
+    await flushQueries();
+
+    // Must remain in loading state while accountsQuery is pending so sign-in cannot start with stale personal ownership.
+    expect(document.body.querySelector("[role='status']")).not.toBeNull();
+    expect(document.body.querySelector("button[role='radio']")).toBeNull();
+
+    resolveAccounts({
+      canManageConnections: true,
+      connections: [],
+      pluginProviders: [],
+    });
+    await flushQueries();
+
+    const claudeTile = Array.from(document.body.querySelectorAll("button[role='radio']")).find((b) =>
+      b.textContent?.includes("Claude"),
+    ) as HTMLButtonElement | undefined;
+    expect(claudeTile).toBeDefined();
+    await act(async () => {
+      claudeTile!.click();
+    });
+    expect(capturedCredentialProps.ownership).toBe("shared");
+
+    // Verify error + retry recovery when accountsQuery fails.
+    mockAiConnectionsList
+      .mockRejectedValueOnce(new Error("Permissions endpoint offline"))
+      .mockResolvedValueOnce({
+        canManageConnections: true,
+        connections: [],
+        pluginProviders: [],
+      });
+
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-2",
+          },
+        }),
+      );
+    });
+    await flushQueries();
+
+    expect(document.body.textContent).toContain("Could not load model connection permissions");
+    const retryBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Try again"),
+    );
+    expect(retryBtn).toBeDefined();
+    await act(async () => {
+      retryBtn!.click();
+    });
+    await flushQueries();
+
+    expect(document.body.textContent).toContain("Claude");
+  });
 });

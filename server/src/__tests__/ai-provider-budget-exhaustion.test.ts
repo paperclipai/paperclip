@@ -441,12 +441,25 @@ describe("ai-provider plugin generic budget exhaustion & onboarding contracts", 
     });
     expect(execute).toHaveBeenCalledTimes(1);
 
-    // Connection pools containing a starter connection are detected and rejected.
-    const poolDetectQueue: unknown[][] = [[starterConnection], [starterPluginRow]];
-    const dbPoolDetect = { select: vi.fn(() => createQueryChain(poolDetectQueue.shift() ?? [])) } as never;
-    expect(await findPoolSingleAgentStarterPluginKey(dbPoolDetect, "company-1", ["conn-starter-1"])).toBe(
-      "example.starter-ai",
-    );
+    // Connection pools containing a starter connection are detected with batched plugin queries and rejected.
+    const batchedStarterPluginRow = {
+      pluginKey: "example.starter-ai",
+      manifestJson: starterPluginRow.manifestJson,
+    };
+    const secondMemberConnection = {
+      id: "conn-starter-2",
+      config: starterConnection.config,
+    };
+    const poolDetectQueue: unknown[][] = [[starterConnection, secondMemberConnection], [batchedStarterPluginRow]];
+    const poolSelect = vi.fn(() => createQueryChain(poolDetectQueue.shift() ?? []));
+    const dbPoolDetect = { select: poolSelect } as never;
+    expect(
+      await findPoolSingleAgentStarterPluginKey(dbPoolDetect, "company-1", [
+        "conn-starter-1",
+        "conn-starter-2",
+      ]),
+    ).toBe("example.starter-ai");
+    expect(poolSelect).toHaveBeenCalledTimes(2);
 
     const poolTxQueue: unknown[][] = [
       [{ id: "pool-1", config: { aiRouter: { pluginKey: "example.router" } } }],
@@ -460,7 +473,7 @@ describe("ai-provider plugin generic budget exhaustion & onboarding contracts", 
         },
       ],
       [starterConnection],
-      [starterPluginRow],
+      [batchedStarterPluginRow],
     ];
     const poolTx = {
       select: vi.fn(() => createQueryChain(poolTxQueue.shift() ?? [])),

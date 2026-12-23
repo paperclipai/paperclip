@@ -3595,20 +3595,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
           const selection = await aiConnectionService(db).select({ companyId, agentId, userId, adapterType, binding: member.binding,
             model: runtime.config.model, runnerProvider: runtime.config.provider, acpxAgent: runtime.config.acpxAgent,
             allowUninstalledPersonal: newAgent, allowUninstalledShared });
-          if (await findSingleAgentStarterPluginKey(db, selection.connection)) {
-            throw unprocessable(
-              "Starter inference connections cannot be used in a connection pool.",
-              { code: SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE },
-            );
-          }
           memberConnectionIds.add(selection.connection.id);
         } catch (error) {
-          if (
-            error instanceof HttpError &&
-            asRecord(error.details)?.code === SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE
-          ) {
-            throw error;
-          }
           if (!(error instanceof HttpError && [403, 422].includes(error.status))) throw error;
         }
       }

@@ -226,6 +226,28 @@ export async function findExhaustedBoundAiProviderPluginKey(
   }
 }
 
+function extractPluginKeyFromConnection(
+  connection: { config?: Record<string, unknown> | null } | null | undefined,
+): string | null {
+  if (!connection?.config || typeof connection.config !== "object") return null;
+  const aiMeta = aiConnectionMetadataSchema.safeParse(
+    (connection.config as Record<string, unknown>).ai,
+  );
+  return aiMeta.success && aiMeta.data.routing?.kind === "plugin"
+    ? aiMeta.data.routing.pluginKey ?? null
+    : null;
+}
+
+function isSingleAgentStarterManifest(manifestJson: unknown): boolean {
+  const aiProvider = (manifestJson as { aiProvider?: unknown } | null | undefined)?.aiProvider;
+  const parsed = aiProvider ? aiProviderPluginDescriptorSchema.safeParse(aiProvider) : null;
+  return Boolean(
+    parsed?.success &&
+      parsed.data.managedHarness?.hideFromProviderPicker === true &&
+      parsed.data.managedHarness?.onboardingAutoAssign === true,
+  );
+}
+
 /**
  * Returns the plugin key when `connection` belongs to an AI provider plugin
  * configured as a single-agent starter harness (`hideFromProviderPicker: true`
@@ -235,30 +257,14 @@ export async function findSingleAgentStarterPluginKey(
   db: Db,
   connection: { config?: Record<string, unknown> | null } | null | undefined,
 ): Promise<string | null> {
-  if (!connection?.config || typeof connection.config !== "object") return null;
-  const aiMeta = aiConnectionMetadataSchema.safeParse(
-    (connection.config as Record<string, unknown>).ai,
-  );
-  const pluginKey =
-    aiMeta.success && aiMeta.data.routing?.kind === "plugin"
-      ? aiMeta.data.routing.pluginKey
-      : undefined;
+  const pluginKey = extractPluginKeyFromConnection(connection);
   if (!pluginKey) return null;
   const [pluginRow] = await db
     .select({ manifestJson: plugins.manifestJson })
     .from(plugins)
     .where(eq(plugins.pluginKey, pluginKey))
     .limit(1);
-  const aiProvider = (pluginRow?.manifestJson as { aiProvider?: unknown } | null | undefined)?.aiProvider;
-  const parsed = aiProvider ? aiProviderPluginDescriptorSchema.safeParse(aiProvider) : null;
-  if (
-    parsed?.success &&
-    parsed.data.managedHarness?.hideFromProviderPicker === true &&
-    parsed.data.managedHarness?.onboardingAutoAssign === true
-  ) {
-    return pluginKey;
-  }
-  return null;
+  return isSingleAgentStarterManifest(pluginRow?.manifestJson) ? pluginKey : null;
 }
 
 /**
@@ -301,6 +307,7 @@ export async function hasConflictingSingleAgentStarterBinding(
 /**
  * Returns the starter plugin key if any member connection in a connection pool
  * belongs to a single-agent starter harness, or `null` otherwise.
+ * Batches both connection and plugin lookups so pool size never causes N+1 queries.
  */
 export async function findPoolSingleAgentStarterPluginKey(
   db: Db,
@@ -314,9 +321,22 @@ export async function findPoolSingleAgentStarterPluginKey(
     .select({ id: toolConnections.id, config: toolConnections.config })
     .from(toolConnections)
     .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, uniqueIds)));
-  for (const row of rows) {
-    const starterPluginKey = await findSingleAgentStarterPluginKey(db, row);
-    if (starterPluginKey) return starterPluginKey;
+  const pluginKeys = [
+    ...new Set(
+      rows
+        .map((row) => extractPluginKeyFromConnection(row))
+        .filter((key): key is string => Boolean(key)),
+    ),
+  ];
+  if (pluginKeys.length === 0) return null;
+  const pluginRows = await db
+    .select({ pluginKey: plugins.pluginKey, manifestJson: plugins.manifestJson })
+    .from(plugins)
+    .where(inArray(plugins.pluginKey, pluginKeys));
+  for (const pluginRow of pluginRows) {
+    if (isSingleAgentStarterManifest(pluginRow.manifestJson)) {
+      return pluginRow.pluginKey;
+    }
   }
   return null;
 }

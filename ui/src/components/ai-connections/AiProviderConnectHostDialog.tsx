@@ -152,12 +152,37 @@ function Step2ConnectModelContent({
 
   if (
     (adaptersQuery.isPending && !adaptersQuery.data) ||
+    (accountsQuery.isPending && !accountsQuery.data) ||
     (Boolean(primaryAgentId) && agentsQuery.isPending && !agentsQuery.data)
   ) {
     return (
       <div className="flex items-center justify-center py-8 text-sm text-muted-foreground" role="status">
         <Loader2 className="mr-2 size-4 animate-spin" aria-hidden="true" />
         Loading model providers…
+      </div>
+    );
+  }
+
+  if (accountsQuery.isError && !accountsQuery.data) {
+    return (
+      <div className="space-y-4 py-2">
+        <p className="text-sm text-muted-foreground">
+          Could not load model connection permissions. Try again before connecting a provider.
+        </p>
+        <div className="flex justify-end gap-2">
+          <Button type="button" variant="ghost" onClick={onCancel}>
+            Close
+          </Button>
+          <Button
+            type="button"
+            onClick={() => {
+              void accountsQuery.refetch();
+            }}
+          >
+            <RotateCcw className="mr-1.5 size-3.5" aria-hidden="true" />
+            Try again
+          </Button>
+        </div>
       </div>
     );
   }
