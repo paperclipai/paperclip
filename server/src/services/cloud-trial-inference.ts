@@ -185,6 +185,7 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
     client: NonNullable<Awaited<ReturnType<typeof resolveTrialInferencePluginClient>>>,
     options: { refreshUsage?: boolean; actor?: AuthorizationActor },
   ): Promise<CloudTrialInferenceStatus> {
+    const observedEpoch = proxy.getPluginExhaustionEpoch(companyId);
     const [pluginStatusResult, companyAgents] = await Promise.all([
       client
         .getStatus({ companyId, refreshUsage: Boolean(options.refreshUsage) })
@@ -225,7 +226,7 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
       : DEFAULT_ONBOARDING_VARIANT;
 
     if (pluginStatus) {
-      proxy.syncPluginStatusState(companyId, pluginStatus);
+      proxy.syncPluginStatusState(companyId, pluginStatus, observedEpoch);
     }
 
     const trialAgentRows = companyAgents.filter((a) => isAgentUsingCloudTrialInference(a.runtimeConfig));
@@ -384,11 +385,12 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
         });
         if (client) {
           try {
+            const observedEpoch = proxy.getPluginExhaustionEpoch(options.companyId);
             const status = await client.getStatus({
               companyId: options.companyId,
               refreshUsage: Boolean(options.forceRefresh),
             });
-            proxy.syncPluginStatusState(options.companyId, status);
+            proxy.syncPluginStatusState(options.companyId, status, observedEpoch);
             const trialInferenceEnabled = Boolean(status?.enabled);
             return {
               onboardingVariant: trialInferenceEnabled

@@ -1480,5 +1480,92 @@ describe("trial-inference-plugin", () => {
       ).toBe(false);
       expect(Date.now() - startElig).toBeLessThan(1_000);
     });
+
+    it("does not let a stale in-flight status read clear a newer exhaustion stop", async () => {
+      let releaseStaleStatus!: () => void;
+      let statusCallCount = 0;
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-managed",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+        agentRows: [{ id: "agent-trial-1", runtimeConfig: { cloudTrialInference: true } }],
+      });
+
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+        supportedMethodsByPlugin: {
+          "plugin-managed": [
+            "getTrialInferenceStatus",
+            "resolveTrialInferenceCredentials",
+            "markTrialInferenceExhausted",
+          ],
+        },
+        onCall: async (_pluginId, method) => {
+          if (method === "getTrialInferenceStatus") {
+            statusCallCount += 1;
+            if (statusCallCount === 1) {
+              // First status read starts before exhaustion and finishes afterward.
+              await new Promise<void>((resolve) => {
+                releaseStaleStatus = resolve;
+              });
+            }
+            return {
+              enabled: true,
+              exhausted: false,
+              model: "openrouter/openai/gpt-6-luna",
+              fastResponseModel: "openrouter/google/gemini-2.5-flash-lite",
+            };
+          }
+          if (method === "markTrialInferenceExhausted") {
+            return { acknowledged: true };
+          }
+          return null;
+        },
+      });
+
+      const controller = createCloudTrialInferenceController({
+        env: { ...managedEnv(), PAPERCLIP_API_URL: "http://127.0.0.1:3100" },
+        workerManager,
+      });
+
+      // 1. Start a status read before the exhaustion event happens.
+      const staleReadPromise = controller.getCompanyStatus(db, "comp-race");
+      await vi.waitFor(() => {
+        expect(releaseStaleStatus).toBeDefined();
+      });
+
+      // 2. While the status read is in flight, an upstream 402 marks the company exhausted.
+      await controller.markExhausted(
+        { companyId: "comp-race", reason: "openrouter_http_402", statusCode: 402 },
+        db,
+      );
+      expect(
+        await controller.isCloudTrialFastResponseEligible(db, "comp-race", {
+          allowRemoteFetch: false,
+        }),
+      ).toBe(false);
+
+      // 3. The older status read finishes with exhausted: false — it MUST NOT clear the newer exhaustion!
+      releaseStaleStatus();
+      await staleReadPromise;
+      expect(
+        await controller.isCloudTrialFastResponseEligible(db, "comp-race", {
+          allowRemoteFetch: false,
+        }),
+      ).toBe(false);
+
+      // 4. A fresh status read started AFTER the exhaustion reports exhausted: false and DOES unblock.
+      await controller.getCompanyStatus(db, "comp-race");
+      expect(
+        await controller.isCloudTrialFastResponseEligible(db, "comp-race", {
+          allowRemoteFetch: false,
+        }),
+      ).toBe(true);
+    });
   });
 });

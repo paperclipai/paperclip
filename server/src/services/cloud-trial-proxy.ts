@@ -828,6 +828,7 @@ export function createCloudTrialProxy(
     resolveFastResponseModel: pluginProxy.resolveFastResponseModel,
     getFastResponseModel: pluginProxy.getCachedFastResponseModel,
     recordPluginFastResponseModelFromStatus: pluginProxy.recordFastResponseModelFromStatus,
+    getPluginExhaustionEpoch: pluginProxy.getPluginExhaustionEpoch,
     syncPluginStatusState: pluginProxy.syncPluginStatusState,
     proxyOpenRouterRequest,
     revokeAgentTokens,

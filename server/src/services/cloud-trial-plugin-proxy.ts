@@ -111,8 +111,20 @@ export function createCloudTrialPluginProxyHelper(
 ) {
   const { env, fetchImpl, now } = keyStore;
   const pluginExhaustedCompanies = new Set<string>();
+  const pluginExhaustionEpochs = new Map<string, number>();
   const pluginRequiresModelForWorkCompanies = new Set<string>();
   const pluginFastResponseModels = new Map<string, string>();
+
+  function getPluginExhaustionEpoch(companyId: string): number {
+    return pluginExhaustionEpochs.get(companyId) ?? 0;
+  }
+
+  function recordCompanyPluginExhaustion(companyId: string): void {
+    pluginExhaustionEpochs.set(companyId, getPluginExhaustionEpoch(companyId) + 1);
+    pluginExhaustedCompanies.add(companyId);
+    pluginFastResponseModels.delete(companyId);
+    callbacks.clearCompanyTokens(companyId);
+  }
 
   function isCredentialUnexpired(creds: CloudTrialProxyPluginUpstream | undefined): boolean {
     if (!creds) return false;
@@ -136,21 +148,35 @@ export function createCloudTrialPluginProxyHelper(
    * `pluginRequiresModelForWorkCompanies`, fast-response model) from a fresh
    * plugin status response so restored/reset credits immediately unblock
    * subsequent fast responses and runtime preparation.
+   *
+   * When `observedEpoch` is supplied (captured before the status RPC began), a
+   * response that raced with a newer exhaustion event will not reopen access.
    */
   function syncPluginStatusState(
     companyId: string,
     status: TrialInferenceStatusResult | null,
+    observedEpoch?: number,
   ): void {
     if (!status) return;
-    recordFastResponseModelFromStatus(companyId, status);
+    const currentEpoch = getPluginExhaustionEpoch(companyId);
+    const staleAgainstExhaustion =
+      observedEpoch !== undefined && observedEpoch !== currentEpoch;
+    if (!staleAgainstExhaustion) {
+      recordFastResponseModelFromStatus(companyId, status);
+    }
     if (status.enabled && !status.exhausted) {
-      pluginExhaustedCompanies.delete(companyId);
+      if (!staleAgainstExhaustion) {
+        pluginExhaustedCompanies.delete(companyId);
+      }
     } else if (status.exhausted) {
+      if (!pluginExhaustedCompanies.has(companyId)) {
+        pluginExhaustionEpochs.set(companyId, currentEpoch + 1);
+      }
       pluginExhaustedCompanies.add(companyId);
     }
     if (status.requiresModelForWork === true) {
       pluginRequiresModelForWorkCompanies.add(companyId);
-    } else {
+    } else if (!staleAgainstExhaustion) {
       pluginRequiresModelForWorkCompanies.delete(companyId);
     }
   }
@@ -167,9 +193,7 @@ export function createCloudTrialPluginProxyHelper(
       fallbackMarkExhausted?: (reason: string, statusCode?: number, pluginKey?: string) => Promise<void>;
     },
   ): Promise<void> {
-    pluginExhaustedCompanies.add(params.companyId);
-    pluginFastResponseModels.delete(params.companyId);
-    callbacks.clearCompanyTokens(params.companyId);
+    recordCompanyPluginExhaustion(params.companyId);
     if (params.fallbackMarkExhausted) {
       await params.fallbackMarkExhausted(params.reason, params.statusCode, params.pluginKey).catch(() => undefined);
     } else if (pluginHooks) {
@@ -227,9 +251,10 @@ export function createCloudTrialPluginProxyHelper(
       });
     }
 
+    const observedEpoch = getPluginExhaustionEpoch(input.companyId);
     const pluginStatus = await pluginHooks.getPluginStatus(db, input.companyId, false);
     if (pluginStatus) {
-      syncPluginStatusState(input.companyId, pluginStatus);
+      syncPluginStatusState(input.companyId, pluginStatus, observedEpoch);
       if (!pluginStatus.enabled) {
         throw unprocessable("Cloud starter inference is not enabled on this instance.", {
           code: "cloud_trial_disabled",
@@ -243,7 +268,7 @@ export function createCloudTrialPluginProxyHelper(
           heldIssueIds: [],
         });
       }
-      if (pluginStatus.exhausted) {
+      if (pluginStatus.exhausted || pluginExhaustedCompanies.has(input.companyId)) {
         throw new CloudTrialExhaustedError(undefined, {
           companyId: input.companyId,
           agentId: input.agentId,
@@ -463,13 +488,14 @@ export function createCloudTrialPluginProxyHelper(
     }
     const deadlineAt = options.timeoutMs !== undefined ? now() + options.timeoutMs : undefined;
     if (options.allowRemoteFetch) {
+      const observedEpoch = getPluginExhaustionEpoch(companyId);
       const remaining = deadlineAt !== undefined ? Math.max(0, deadlineAt - now()) : undefined;
       const pluginStatus = await pluginHooks.getPluginStatus(db, companyId, false, {
         ...(remaining !== undefined ? { timeoutMs: remaining } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
       });
       if (pluginStatus) {
-        syncPluginStatusState(companyId, pluginStatus);
+        syncPluginStatusState(companyId, pluginStatus, observedEpoch);
         if (
           !pluginStatus.enabled
           || pluginStatus.exhausted
@@ -513,11 +539,12 @@ export function createCloudTrialPluginProxyHelper(
     const cached = pluginFastResponseModels.get(companyId);
     if (cached) return cached;
     if (options.allowRemoteFetch && !options.signal?.aborted && (options.timeoutMs === undefined || options.timeoutMs > 0)) {
+      const observedEpoch = getPluginExhaustionEpoch(companyId);
       const status = await pluginHooks.getPluginStatus(db, companyId, false, {
         ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
       });
-      syncPluginStatusState(companyId, status);
+      syncPluginStatusState(companyId, status, observedEpoch);
       const fromStatus = pluginFastResponseModels.get(companyId);
       if (fromStatus) return fromStatus;
     }
@@ -608,6 +635,7 @@ export function createCloudTrialPluginProxyHelper(
 
     assertWithinFastResponseBudget();
 
+    const observedEpoch = getPluginExhaustionEpoch(input.companyId);
     const pluginStatus = await pluginHooks.getPluginStatus(
       db,
       input.companyId,
@@ -615,7 +643,7 @@ export function createCloudTrialPluginProxyHelper(
       remainingRpcOptions(),
     );
     if (pluginStatus) {
-      syncPluginStatusState(input.companyId, pluginStatus);
+      syncPluginStatusState(input.companyId, pluginStatus, observedEpoch);
       if (!pluginStatus.enabled) {
         throw unprocessable("Cloud starter inference is not enabled on this instance.", {
           code: "cloud_trial_disabled",
@@ -629,7 +657,7 @@ export function createCloudTrialPluginProxyHelper(
           heldIssueIds: [],
         });
       }
-      if (pluginStatus.exhausted) {
+      if (pluginStatus.exhausted || pluginExhaustedCompanies.has(input.companyId)) {
         throw new CloudTrialExhaustedError(undefined, {
           companyId: input.companyId,
           agentId: input.agentId ?? undefined,
@@ -723,18 +751,18 @@ export function createCloudTrialPluginProxyHelper(
     tryPreparePluginFastResponse,
     notifyPluginExhaustedAndBroadcast,
     recordFastResponseModelFromStatus,
+    getPluginExhaustionEpoch,
     syncPluginStatusState,
     clearPluginExhausted: (companyId: string) => {
       pluginExhaustedCompanies.delete(companyId);
       pluginRequiresModelForWorkCompanies.delete(companyId);
     },
     markCompanyPluginExhausted: (companyId: string) => {
-      pluginExhaustedCompanies.add(companyId);
-      pluginFastResponseModels.delete(companyId);
-      callbacks.clearCompanyTokens(companyId);
+      recordCompanyPluginExhaustion(companyId);
     },
     clearAll: () => {
       pluginExhaustedCompanies.clear();
+      pluginExhaustionEpochs.clear();
       pluginRequiresModelForWorkCompanies.clear();
       pluginFastResponseModels.clear();
     },
