@@ -202,6 +202,10 @@ export function isLowTrustRecordScopeAllowed(
 export function evaluateLowTrustRecordDatabasePermissions(
   actor: RecordServiceActor,
   permissionRows: readonly EvaluableRecordDatabasePermission[],
+  options?: {
+    accessMode?: "company_open" | "restricted";
+    hasStandardTrustReaders?: boolean;
+  },
 ): Record<RecordPermissionAction, boolean> {
   if (actor.trustDeniedDetail || !actor.agentId) {
     return { read: false, create: false, update: false, delete: false, manage_schema: false };
@@ -212,11 +216,14 @@ export function evaluateLowTrustRecordDatabasePermissions(
   if (!directAgentRow) {
     return { read: false, create: false, update: false, delete: false, manage_schema: false };
   }
+  const writesBlocked =
+    (options?.accessMode !== undefined && options.accessMode !== "restricted") ||
+    Boolean(options?.hasStandardTrustReaders);
   return {
     read: directAgentRow.canRead,
-    create: directAgentRow.canCreate,
-    update: directAgentRow.canUpdate,
-    delete: directAgentRow.canDelete,
+    create: writesBlocked ? false : directAgentRow.canCreate,
+    update: writesBlocked ? false : directAgentRow.canUpdate,
+    delete: writesBlocked ? false : directAgentRow.canDelete,
     manage_schema: false,
   };
 }

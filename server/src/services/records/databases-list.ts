@@ -27,6 +27,7 @@ import {
   type DbOrTx,
   type RecordServiceActor,
 } from "./common.js";
+import { hasStandardTrustAgentReaderOnDatabase } from "../low-trust-privacy.js";
 import { isLowTrustRecordActor } from "./trust-policy.js";
 import { enrichColumnRows } from "./columns.js";
 
@@ -319,6 +320,24 @@ export async function listDatabases(
         return eff.read;
       })
     : allRows;
+
+  if (actor && isLowTrustRecordActor(actor) && readableRows.length > 0) {
+    await Promise.all(
+      readableRows.map(async (dbRow) => {
+        const rowsForDb = permByDbId.get(dbRow.id) ?? [];
+        const hasStandardTrustReaders = await hasStandardTrustAgentReaderOnDatabase(
+          db,
+          companyId,
+          dbRow,
+          rowsForDb,
+        );
+        effectivePermsByDbId.set(
+          dbRow.id,
+          evaluateEffectivePermissions(actor, dbRow, rowsForDb, { hasStandardTrustReaders }),
+        );
+      }),
+    );
+  }
 
   const prefixFilteredRows = query.prefix
     ? readableRows.filter((dbRow) => matchesRecordDatabasePrefix(dbRow.path, query.prefix!))

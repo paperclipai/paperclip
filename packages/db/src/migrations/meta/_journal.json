@@ -4033,6 +4033,13 @@
       "when": 1798045678210,
       "tag": "0577_material_living_tribunal",
       "breakpoints": true
+    },
+    {
+      "idx": 578,
+      "version": "7",
+      "when": 1798067800000,
+      "tag": "0578_quarantined_issues_to_private",
+      "breakpoints": true
     }
   ]
 }

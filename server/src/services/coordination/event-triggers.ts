@@ -327,6 +327,7 @@ export async function bufferMatchingRecordEventTriggersInTx(params: {
   const eligibleTriggers = await filterRecordEventTriggersForTrustInTx({
     tx,
     companyId,
+    databaseId,
     triggers,
     recordSourceTrust,
   });
@@ -421,7 +422,7 @@ export async function bufferMatchingReviewEventTriggersInTx(params: {
         .where(and(eq(records.companyId, companyId), eq(records.id, recordId))).limit(1)
         .then((rows) => rows[0]?.sourceTrust ?? null);
   const eligibleTriggers = await filterRecordEventTriggersForTrustInTx({
-    tx, companyId, triggers, recordSourceTrust: resolvedSourceTrust,
+    tx, companyId, databaseId, triggers, recordSourceTrust: resolvedSourceTrust,
   });
   for (const { trigger } of eligibleTriggers) {
     if (trigger.watchRequirementId && trigger.watchRequirementId !== requirementId) continue;
@@ -750,7 +751,11 @@ export function coordinationDeadlinesService(
 
       // 2. Flush due routine_event_triggers batches
       const dueTriggers = await db
-        .select({ trigger: routineEventTriggers })
+        .select({
+          trigger: routineEventTriggers,
+          assigneeAgentId: routines.assigneeAgentId,
+          projectId: routines.projectId,
+        })
         .from(routineEventTriggers)
         .innerJoin(companies, eq(companies.id, routineEventTriggers.companyId))
         .innerJoin(routines, eq(routines.id, routineEventTriggers.routineId))
@@ -767,8 +772,36 @@ export function coordinationDeadlinesService(
         .orderBy(asc(routineEventTriggers.nextFlushAt))
         .limit(50);
 
-      for (const { trigger } of dueTriggers) {
+      for (const { trigger, assigneeAgentId, projectId } of dueTriggers) {
         if (!canContinue()) break;
+
+        // Re-verify assignee DB read permission at flush time so permission
+        // revocation between buffering and flush never dispatches a routine.
+        const allowedAtFlush = await filterRecordEventTriggersForTrustInTx({
+          tx: db,
+          companyId: trigger.companyId,
+          databaseId: trigger.watchDatabaseId,
+          triggers: [{ assigneeAgentId, projectId }],
+        });
+        if (allowedAtFlush.length === 0) {
+          await db.transaction(async (rawTx) => {
+            const tx = rawTx as unknown as DbOrTx;
+            await tx
+              .select({ id: routineEventTriggers.id })
+              .from(routineEventTriggers)
+              .where(eq(routineEventTriggers.id, trigger.id))
+              .for("update")
+              .limit(1);
+            await tx
+              .delete(routineTriggerEventBuffer)
+              .where(eq(routineTriggerEventBuffer.triggerId, trigger.id));
+            await tx
+              .update(routineEventTriggers)
+              .set({ nextFlushAt: null, updatedAt: now })
+              .where(eq(routineEventTriggers.id, trigger.id));
+          });
+          continue;
+        }
 
         // 2a. Non-destructively read the batch under a FOR UPDATE lock on the trigger row.
         // Buffer rows remain durable in Postgres until dispatchRoutineBatch succeeds!

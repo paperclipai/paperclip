@@ -96,6 +96,7 @@ vi.mock("@/api/agents", () => ({
 vi.mock("@/api/access", () => ({
   accessApi: {
     listUserDirectory: vi.fn(),
+    getCurrentBoardAccess: vi.fn(),
   },
 }));
 
@@ -113,6 +114,9 @@ vi.mock("@/api/issues", () => ({
     listLabels: vi.fn(),
     list: vi.fn(),
     getDocument: vi.fn(),
+    listAccessGrants: vi.fn(),
+    privacyConstraints: vi.fn(),
+    setVisibility: vi.fn(),
   },
 }));
 
@@ -177,6 +181,11 @@ beforeEach(() => {
     updatedAt: new Date("2026-01-01T00:00:00Z"),
   } as Awaited<ReturnType<typeof agentsApi.runtimeState>>);
   vi.mocked(accessApi.listUserDirectory).mockResolvedValue({ users: [] } as Awaited<ReturnType<typeof accessApi.listUserDirectory>>);
+  vi.mocked(accessApi.getCurrentBoardAccess).mockResolvedValue({
+    source: "session",
+    isInstanceAdmin: false,
+    memberships: [],
+  } as unknown as Awaited<ReturnType<typeof accessApi.getCurrentBoardAccess>>);
   vi.mocked(projectsApi.list).mockResolvedValue([]);
   vi.mocked(issuesApi.listAcceptedPlanDecompositions).mockResolvedValue([]);
   vi.mocked(issuesApi.listAttachments).mockResolvedValue([]);
@@ -184,6 +193,12 @@ beforeEach(() => {
   vi.mocked(issuesApi.listLabels).mockResolvedValue([]);
   vi.mocked(issuesApi.list).mockResolvedValue([]);
   vi.mocked(issuesApi.getDocument).mockResolvedValue(null as unknown as Awaited<ReturnType<typeof issuesApi.getDocument>>);
+  vi.mocked(issuesApi.listAccessGrants).mockResolvedValue([]);
+  vi.mocked(issuesApi.privacyConstraints).mockResolvedValue({
+    publicBlockedBy: null,
+    leavesPersonalProject: false,
+  });
+  vi.mocked(issuesApi.setVisibility).mockResolvedValue({} as Awaited<ReturnType<typeof issuesApi.setVisibility>>);
 });
 
 afterEach(async () => {
@@ -459,5 +474,113 @@ describe("IssueProperties lazy query gating", () => {
     await flush();
     await setSearchInput("blocker");
     expect(vi.mocked(issuesApi.list).mock.calls.filter((call) => call[1]?.q === "blocker")).toHaveLength(1);
+  });
+});
+
+describe("IssueProperties privacy section", () => {
+  it("shows Public visibility with Make private action for owners/admins on an open task", async () => {
+    vi.mocked(authApi.getSession).mockResolvedValue({
+      user: { id: "user-owner" },
+      session: { userId: "user-owner" },
+    } as Awaited<ReturnType<typeof authApi.getSession>>);
+    vi.mocked(accessApi.getCurrentBoardAccess).mockResolvedValue({
+      source: "session",
+      isInstanceAdmin: false,
+      memberships: [{ companyId: "company-1", status: "active", membershipRole: "owner" }],
+    } as unknown as Awaited<ReturnType<typeof accessApi.getCurrentBoardAccess>>);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <IssueProperties
+              issue={makeIssue({ visibility: "open", responsibleUserId: "user-owner" })}
+              onUpdate={vi.fn()}
+              sidePanelContentOnly
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    const section = container.querySelector('[data-testid="issue-privacy-section"]');
+    expect(section?.textContent).toContain("Public");
+    const makePrivateBtn = Array.from(section?.querySelectorAll("button") ?? []).find(
+      (b) => b.textContent?.includes("Make private"),
+    ) as HTMLButtonElement;
+    expect(makePrivateBtn).toBeDefined();
+
+    await act(async () => {
+      makePrivateBtn.click();
+    });
+    await flush();
+
+    expect(issuesApi.setVisibility).toHaveBeenCalledWith("issue-uuid-1", "private");
+  });
+
+  it("shows Private visibility, compact access summary, Share…, and Make public (disabled for non-setters)", async () => {
+    vi.mocked(authApi.getSession).mockResolvedValue({
+      user: { id: "user-viewer" },
+      session: { userId: "user-viewer" },
+    } as Awaited<ReturnType<typeof authApi.getSession>>);
+    vi.mocked(accessApi.listUserDirectory).mockResolvedValue({
+      users: [
+        {
+          principalId: "user-owner",
+          status: "active",
+          user: { id: "user-owner", name: "Alice Owner", email: "alice@example.com", image: null },
+        },
+      ],
+    } as Awaited<ReturnType<typeof accessApi.listUserDirectory>>);
+    vi.mocked(issuesApi.listAccessGrants).mockResolvedValue([
+      {
+        id: "grant-1",
+        issueId: "issue-uuid-1",
+        subjectType: "user",
+        subjectId: "user-bob",
+        source: "explicit",
+        grantedByUserId: "user-owner",
+        grantedByAgentId: null,
+        createdAt: new Date("2026-01-01T00:00:00Z"),
+        revokedAt: null,
+        subjectDisplayName: "Bob",
+        subjectAvatarUrl: null,
+        subjectInitials: "BO",
+        agentVisibility: null,
+      },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <IssueProperties
+              issue={makeIssue({ visibility: "private", responsibleUserId: "user-owner" })}
+              onUpdate={vi.fn()}
+              sidePanelContentOnly
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    const section = container.querySelector('[data-testid="issue-privacy-section"]');
+    expect(section?.textContent).toContain("Private");
+    const summary = container.querySelector('[data-testid="issue-privacy-access-summary"]');
+    expect(summary?.textContent).toContain("1 shared");
+
+    const shareBtn = Array.from(section?.querySelectorAll("button") ?? []).find(
+      (b) => b.textContent?.includes("Share…"),
+    ) as HTMLButtonElement;
+    expect(shareBtn).toBeDefined();
+    expect(shareBtn.disabled).toBe(false);
+
+    const makePublicBtn = Array.from(section?.querySelectorAll("button") ?? []).find(
+      (b) => b.textContent?.includes("Make public"),
+    ) as HTMLButtonElement;
+    expect(makePublicBtn).toBeDefined();
+    expect(makePublicBtn.disabled).toBe(true);
   });
 });

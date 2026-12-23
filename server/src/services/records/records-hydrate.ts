@@ -35,6 +35,7 @@ import {
 } from "@paperclipai/shared";
 import { notFound } from "../../errors.js";
 import { authorizationService, issueReadSqlCondition } from "../authorization.js";
+import { assertLowTrustTaskWriteAllowed } from "../low-trust-privacy.js";
 import { prepareDocumentRevisionStorageInTx } from "../document-revision-delta.js";
 import {
   assertDatabasePermission,
@@ -762,6 +763,14 @@ export async function linkIssuesToRecordInTx(params: {
 
   for (const item of items) {
     const issue = await resolveIssueInCompanyOrThrow(tx, companyId, item.issueRef, actor);
+    if (actor) {
+      await assertLowTrustTaskWriteAllowed(
+        tx,
+        companyId,
+        { id: issue.id, companyId: issue.companyId },
+        toAuthorizationActorForRecords(actor, companyId),
+      );
+    }
     const relationship = item.relationship ?? "related";
     const note = item.note ?? null;
 
@@ -916,6 +925,14 @@ export async function unlinkIssueFromRecordInTx(params: {
   await assertDatabasePermission(tx, database, actor, "update", permissionRows);
 
   const issue = await resolveIssueInCompanyOrThrow(tx, companyId, issueRef, actor);
+  if (actor) {
+    await assertLowTrustTaskWriteAllowed(
+      tx,
+      companyId,
+      { id: issue.id, companyId: issue.companyId },
+      toAuthorizationActorForRecords(actor, companyId),
+    );
+  }
   const deleted = await tx
     .delete(recordIssueLinks)
     .where(

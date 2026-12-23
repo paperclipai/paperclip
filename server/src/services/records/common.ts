@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Request } from "express";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import {
+  agents,
   companyMemberships,
   recordDatabasePermissions,
   recordDatabases,
@@ -25,6 +26,7 @@ import {
   type RecordColumnConfigInput,
   type RecordColumnKind,
   type RecordDatabase,
+  type RecordDatabaseLowTrustWriteLockWarning,
   type RecordDatabasePermission,
   type RecordDatabasePermissionsResponse,
   type RecordDocumentSummary,
@@ -38,6 +40,10 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, forbidden, unprocessable } from "../../errors.js";
 import { authorizationService, type AuthorizationActor } from "../authorization.js";
+import {
+  areAgentsPositivelyLowTrust,
+  hasStandardTrustAgentReaderOnDatabase,
+} from "../low-trust-privacy.js";
 import {
   buildAgentRecordServiceActor,
   evaluateLowTrustRecordDatabasePermissions,
@@ -731,6 +737,7 @@ export function evaluateEffectivePermissions(
   actor: RecordServiceActor | undefined,
   database: Pick<RecordDatabaseRow, "accessMode" | "createdByUserId">,
   permissionRows: readonly EvaluableRecordDatabasePermission[],
+  options?: { hasStandardTrustReaders?: boolean },
 ): Record<RecordPermissionAction, boolean> {
   if (!actor) return { ...ALL_PERMS };
   if (actor.authActor?.type === "agent" && actor.authActor.keyScope && actor.authActor.keyScope.kind !== "standard") {
@@ -738,7 +745,10 @@ export function evaluateEffectivePermissions(
   }
 
   if (isLowTrustRecordActor(actor)) {
-    return evaluateLowTrustRecordDatabasePermissions(actor, permissionRows);
+    return evaluateLowTrustRecordDatabasePermissions(actor, permissionRows, {
+      accessMode: database.accessMode,
+      hasStandardTrustReaders: options?.hasStandardTrustReaders,
+    });
   }
 
   const isPrivilegedBoardOwner =
@@ -863,6 +873,72 @@ export async function loadDatabasePermissionRowsByDatabaseIds(
   return rowsByDatabaseId;
 }
 
+const LOW_TRUST_WRITE_ACTIONS: ReadonlySet<RecordPermissionAction> = new Set([
+  "create",
+  "update",
+  "delete",
+]);
+
+export async function computeLowTrustWriteLockWarning(
+  tx: DbOrTx,
+  database: Pick<RecordDatabaseRow, "companyId" | "accessMode">,
+  permissionRows: readonly EvaluableRecordDatabasePermission[],
+): Promise<RecordDatabaseLowTrustWriteLockWarning> {
+  const writerAgentIds = [
+    ...new Set(
+      permissionRows
+        .filter(
+          (row) =>
+            row.principalType === "agent" &&
+            (row.canCreate || row.canUpdate || row.canDelete),
+        )
+        .map((row) => row.principalId),
+    ),
+  ];
+  if (writerAgentIds.length === 0) {
+    return {
+      affectedLowTrustAgentIds: [],
+      affectedLowTrustAgentNames: [],
+      blockedByStandardTrustReaders: false,
+    };
+  }
+
+  const lowTrustMap = await areAgentsPositivelyLowTrust(tx, database.companyId, writerAgentIds);
+  const affectedLowTrustAgentIds = writerAgentIds.filter(
+    (agentId) => lowTrustMap.get(agentId) === true,
+  );
+  if (affectedLowTrustAgentIds.length === 0) {
+    return {
+      affectedLowTrustAgentIds: [],
+      affectedLowTrustAgentNames: [],
+      blockedByStandardTrustReaders: false,
+    };
+  }
+
+  const [agentRows, blockedByStandardTrustReaders] = await Promise.all([
+    tx
+      .select({ id: agents.id, name: agents.name })
+      .from(agents)
+      .where(
+        and(
+          eq(agents.companyId, database.companyId),
+          inArray(agents.id, affectedLowTrustAgentIds),
+        ),
+      ),
+    hasStandardTrustAgentReaderOnDatabase(tx, database.companyId, database, permissionRows),
+  ]);
+  const nameById = new Map(agentRows.map((row) => [row.id, row.name]));
+  const affectedLowTrustAgentNames = affectedLowTrustAgentIds.map(
+    (agentId) => nameById.get(agentId) ?? agentId,
+  );
+
+  return {
+    affectedLowTrustAgentIds,
+    affectedLowTrustAgentNames,
+    blockedByStandardTrustReaders,
+  };
+}
+
 export async function assertDatabasePermission(
   tx: DbOrTx,
   database: RecordDatabaseRow,
@@ -872,6 +948,47 @@ export async function assertDatabasePermission(
 ): Promise<Record<RecordPermissionAction, boolean>> {
   const rows =
     preloadedRows ?? (await loadDatabasePermissionRows(tx, database.companyId, database.id));
+  if (isLowTrustRecordActor(actor)) {
+    const directEffective = evaluateLowTrustRecordDatabasePermissions(actor!, rows);
+    const hasStandardTrustReaders = await hasStandardTrustAgentReaderOnDatabase(
+      tx,
+      database.companyId,
+      database,
+      rows,
+    );
+    const effective = evaluateLowTrustRecordDatabasePermissions(actor!, rows, {
+      accessMode: database.accessMode,
+      hasStandardTrustReaders,
+    });
+    if (!effective[action]) {
+      if (
+        LOW_TRUST_WRITE_ACTIONS.has(action) &&
+        directEffective[action] &&
+        (database.accessMode !== "restricted" || hasStandardTrustReaders)
+      ) {
+        throw forbidden(
+          `Low-trust agents cannot "${action}" in record database "${database.path}" while it is open or readable by standard-trust agents`,
+          {
+            code: "low_trust_mixed_trust_db_write_blocked",
+            databaseId: database.id,
+            databasePath: database.path,
+            action,
+          },
+        );
+      }
+      throw forbidden(
+        `Permission denied: missing "${action}" permission on record database "${database.path}"`,
+        {
+          code: "record_database_permission_denied",
+          databaseId: database.id,
+          databasePath: database.path,
+          action,
+        },
+      );
+    }
+    return effective;
+  }
+
   const effective = evaluateEffectivePermissions(actor, database, rows);
   if (!effective[action]) {
     throw forbidden(
@@ -894,11 +1011,13 @@ export async function getPermissionsForDatabase(
 ): Promise<RecordDatabasePermissionsResponse> {
   const rows = await loadDatabasePermissionRows(db, database.companyId, database.id);
   const effective = await assertDatabasePermission(db, database, actor, "read", rows);
+  const lowTrustWriteLockWarning = await computeLowTrustWriteLockWarning(db, database, rows);
   return {
     databaseId: database.id,
     accessMode: database.accessMode,
     permissions: rows.map(mapPermissionRow),
     effectivePermissions: effective,
+    lowTrustWriteLockWarning,
   };
 }
 
@@ -989,12 +1108,18 @@ export async function putPermissionsForDatabase(
       updatedAt: now,
     };
     const effective = evaluateEffectivePermissions(actor, updatedDb, insertedRows);
+    const lowTrustWriteLockWarning = await computeLowTrustWriteLockWarning(
+      tx,
+      updatedDb,
+      insertedRows,
+    );
 
     return {
       databaseId: database.id,
       accessMode: nextAccessMode,
       permissions: insertedRows.map(mapPermissionRow),
       effectivePermissions: effective,
+      lowTrustWriteLockWarning,
     };
   });
 }
