@@ -230,4 +230,55 @@ describe("useRoutineEditItems", () => {
       expect(latestItems[0].presentation.notice.kind).toBe("restricted");
     }
   });
+
+  it("does not resurface an earlier cached diff on a follow-up revision after 403 denial", async () => {
+    const evt1 = makeRoutineEvent("evt-r-1", "rev-2", 2, "rev-1", 0);
+    const evt2 = makeRoutineEvent("evt-r-2", "rev-3", 3, "rev-2", 500);
+    const evt3 = makeRoutineEvent("evt-r-3", "rev-4", 4, "rev-3", 1000);
+
+    vi.mocked(routinesApi.getRevisionDiff)
+      .mockResolvedValueOnce(makeDiffResponse("rev-2", 2, "Secret instructions v2"))
+      .mockRejectedValueOnce(new ApiError("Forbidden", 403, null))
+      .mockImplementationOnce(() => new Promise(() => {}));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    let latestItems: TaskChatRoutineEditItem[] = [];
+    let currentEvents: ActivityEvent[] = [evt1];
+    let rerender!: () => void;
+
+    function Harness() {
+      const [, setTick] = useState(0);
+      rerender = () => setTick((n) => n + 1);
+      latestItems = useRoutineEditItems(currentEvents, COMPANY_ID);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+    await flushMicrotasks();
+    expect(latestItems[0]?.presentation.variant).toBe("diff");
+
+    // rev-3 returns 403 -> restricted notice.
+    currentEvents = [evt1, evt2];
+    act(() => {
+      rerender();
+    });
+    await flushMicrotasks();
+    expect(latestItems[0]?.presentation.variant).toBe("notice");
+
+    // rev-4 arrives and is still pending; must NOT resurface rev-2's cached instructions.
+    currentEvents = [evt1, evt2, evt3];
+    act(() => {
+      rerender();
+    });
+    await flushMicrotasks(2);
+    expect(latestItems).toEqual([]);
+    expect(JSON.stringify(latestItems)).not.toContain("Secret instructions v2");
+  });
 });

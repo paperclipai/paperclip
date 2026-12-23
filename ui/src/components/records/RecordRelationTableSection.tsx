@@ -242,6 +242,7 @@ export function RecordRelationTableSection({
     staleTime: 30_000,
     refetchOnWindowFocus: false,
     placeholderData: (previousData, previousQuery) => {
+      if (visibleItems.length === 0 || !previousData) return undefined;
       const prevKey = previousQuery?.queryKey;
       const prevParams =
         Array.isArray(prevKey) && typeof prevKey[4] === "object" && prevKey[4] !== null
@@ -256,7 +257,14 @@ export function RecordRelationTableSection({
         prevParams?.relationParentRecordId === record.id &&
         prevParams?.relationColumnId === column.id
       ) {
-        return previousData;
+        const readableIds = new Set(visibleItems.map((i) => i.id));
+        return {
+          ...previousData,
+          pages: previousData.pages.map((page) => ({
+            ...page,
+            records: page.records.filter((r) => readableIds.has(r.id)),
+          })),
+        };
       }
       return undefined;
     },
@@ -499,6 +507,7 @@ export function RecordRelationTableSection({
   );
 
   const loadedRecords = useMemo(() => {
+    if (visibleItems.length === 0) return [];
     const pages = linkedRecordsQuery.data?.pages ?? [];
     if (pages.length === 0) return [];
     const seen = new Set<string>();
@@ -511,7 +520,7 @@ export function RecordRelationTableSection({
       }
     }
     return flattened;
-  }, [linkedRecordsQuery.data?.pages]);
+  }, [linkedRecordsQuery.data?.pages, visibleItems.length]);
 
   const hasLoadedRecords = loadedRecords.length > 0;
   const resolvedRecords = hasLoadedRecords ? loadedRecords : fallbackRecords;

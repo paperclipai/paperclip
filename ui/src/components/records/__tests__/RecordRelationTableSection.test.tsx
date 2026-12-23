@@ -956,5 +956,24 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Wave 2: Follow-up");
     });
+
+    // Privatizing all relations must immediately drop retained rows and image candidates.
+    const onImages = vi.fn();
+    await render(
+      <RecordRelationTableSection
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        column={CAMPAIGN_COLUMNS[1]!}
+        items={[
+          { id: "rec-wave-1", recordKey: null, title: "Private record", redacted: true },
+        ]}
+        onLink={vi.fn()}
+        onRelatedImageCandidatesChange={onImages}
+      />,
+    );
+
+    expect(container.textContent).not.toContain("Wave 1: Launch Day");
+    expect(container.textContent).not.toContain("D+0");
+    expect(onImages).toHaveBeenCalledWith("col-camp-waves", []);
   });
 });

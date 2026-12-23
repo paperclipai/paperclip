@@ -52,16 +52,23 @@ export function useRoutineEditItems(
         enabled: Boolean(companyId),
         staleTime: 60_000,
         placeholderData: () => {
-          const cached = queryClient.getQueriesData<RoutineRevisionDiffResponse>({
-            queryKey: queryKeys.routines.revisionDiffPrefix(group.routineId),
-          });
+          const prefix = queryKeys.routines.revisionDiffPrefix(group.routineId);
+          const allQueries = queryClient.getQueryCache().findAll({ queryKey: prefix });
+          // Never surface an earlier cached diff if any revision for this routine
+          // has already failed with 403/404 (access revoked or routine deleted).
+          for (const entry of allQueries) {
+            const err = entry.state.error;
+            if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+              return undefined;
+            }
+          }
           let latest: { data: RoutineRevisionDiffResponse; updatedAt: number } | null = null;
-          for (const [key, data] of cached) {
-            if (!data || key[4] !== baseKeyPart) continue;
-            const state = queryClient.getQueryState(key);
-            if (state?.status !== "success") continue;
-            if (!latest || state.dataUpdatedAt > latest.updatedAt) {
-              latest = { data, updatedAt: state.dataUpdatedAt };
+          for (const entry of allQueries) {
+            const data = entry.state.data as RoutineRevisionDiffResponse | undefined;
+            if (!data || entry.queryKey[4] !== baseKeyPart) continue;
+            if (entry.state.status !== "success") continue;
+            if (!latest || entry.state.dataUpdatedAt > latest.updatedAt) {
+              latest = { data, updatedAt: entry.state.dataUpdatedAt };
             }
           }
           return latest?.data;
