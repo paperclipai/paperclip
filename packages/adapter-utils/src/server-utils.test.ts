@@ -18,6 +18,7 @@ import {
   buildPaperclipEnv,
   buildRuntimeToolsEnv,
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
+  renderTemplate,
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
   isPaperclipExternalChatContractTurn,
   isPaperclipExternalChatQuestionResponseTurn,
@@ -172,11 +173,13 @@ describe("runtime connection tool delivery", () => {
     expect(buildRuntimeToolsEnv(undefined)).toEqual({});
   });
 
-  it("uses the exact same guidance in the default heartbeat prompt", () => {
-    expect(DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE).toContain(
-      CONNECTION_INTENT_AGENT_GUIDANCE,
-    );
-    expect(DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE).toContain(CONNECTION_INTENT_AGENT_GUIDANCE);
+  it("uses the exact same guidance in the default heartbeat prompt when the server asks for it", () => {
+    const agent = { id: "agent-1", name: "Agent" };
+    for (const template of [DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE, DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE]) {
+      expect(renderTemplate(template, { agent, context: { paperclipConnectionGuidance: CONNECTION_INTENT_AGENT_GUIDANCE } }))
+        .toContain(CONNECTION_INTENT_AGENT_GUIDANCE);
+      expect(renderTemplate(template, { agent, context: {} })).not.toContain("Connection tools:");
+    }
     expect(DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE).not.toContain("Execution contract:");
     expect(DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE).not.toContain("child issues");
   });
@@ -1737,7 +1740,7 @@ describe("renderPaperclipWakePrompt", () => {
       DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
     ]) {
       expect(template).toBe(
-        `You are agent {{agent.id}} ({{agent.name}}).\n\n${CONNECTION_INTENT_AGENT_GUIDANCE}`,
+        "You are agent {{agent.id}} ({{agent.name}}).\n\n{{context.paperclipConnectionGuidance}}",
       );
     }
   });
@@ -2296,9 +2299,13 @@ describe("renderPaperclipWakePrompt", () => {
       comments: [],
       fallbackFetchNeeded: false,
     });
-    const composed = [wakePrompt, DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE].join(
-      "\n\n",
-    );
+    const composed = [
+      wakePrompt,
+      renderTemplate(DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE, {
+        agent: { id: "agent-1", name: "Agent" },
+        context: { paperclipConnectionGuidance: CONNECTION_INTENT_AGENT_GUIDANCE },
+      }),
+    ].join("\n\n");
     expect(composed).toContain(CONNECTION_INTENT_AGENT_GUIDANCE);
     expect(composed).not.toContain("Execution contract:");
   });

@@ -6,7 +6,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, promises as fs, type Dirent } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CONNECTION_INTENT_AGENT_GUIDANCE } from "@paperclipai/shared";
 import { sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
 import {
   buildLocalProcessSandboxSpawnTarget,
@@ -201,7 +200,9 @@ const MATERIALIZED_SKILL_LOCK_STALE_MS = 30_000;
 export const DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE = [
   "You are agent {{agent.id}} ({{agent.name}}).",
   "",
-  CONNECTION_INTENT_AGENT_GUIDANCE,
+  // The server sets this only on wakes that may need connection tools.
+  // A wake without it renders no connection block.
+  "{{context.paperclipConnectionGuidance}}",
 ].join("\n");
 
 // Task/chat modes arrive in server-owned context; operational procedures live
@@ -2329,16 +2330,23 @@ export function selectPaperclipPromptSections(
   } = {},
 ): { taskContextNote: string; wakePrompt: string } {
   const taskContextNote = selectPaperclipTaskMarkdown(context, options);
+  const wakePrompt = renderPaperclipWakePrompt(context?.paperclipWake, {
+    resumedSession: options.resumedSession,
+    includeExecutionContract: options.includeExecutionContract,
+    nativeWakeReaderAvailable: options.nativeWakeReaderAvailable,
+    boundContinuationForRunnerTurn: options.boundContinuationForRunnerTurn,
+    conversationMode: context?.conversationMode === true,
+    suppressIssueDescription: taskContextNote.length > 0,
+  });
+  // A resumed turn with a wake prompt skips the prompt template, which is where
+  // fresh turns get the connection block. The server sets the block only on wakes
+  // that may need it, so a resumed session that started on ordinary work gets it here.
+  const connectionGuidance = options.resumedSession && wakePrompt.length > 0
+    ? asString(context?.paperclipConnectionGuidance, "").trim()
+    : "";
   return {
     taskContextNote,
-    wakePrompt: renderPaperclipWakePrompt(context?.paperclipWake, {
-      resumedSession: options.resumedSession,
-      includeExecutionContract: options.includeExecutionContract,
-      nativeWakeReaderAvailable: options.nativeWakeReaderAvailable,
-      boundContinuationForRunnerTurn: options.boundContinuationForRunnerTurn,
-      conversationMode: context?.conversationMode === true,
-      suppressIssueDescription: taskContextNote.length > 0,
-    }),
+    wakePrompt: joinPromptSections([wakePrompt, connectionGuidance]),
   };
 }
 
