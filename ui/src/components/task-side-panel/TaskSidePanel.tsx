@@ -1080,6 +1080,7 @@ function TaskSidePanelForScope({
       />
     ) : (
       <TaskDocumentPanel
+        key={`${documentIssueId ?? issue.id}:${documentKey}:${revisionId ?? revisionNumber ?? "latest"}`}
         companyId={issue.companyId}
         issueId={documentIssueId ?? issue.id}
         documentKey={documentKey}

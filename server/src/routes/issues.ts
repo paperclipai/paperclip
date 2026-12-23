@@ -13622,6 +13622,7 @@ export function issueRoutes(
           documentId: result.document.id,
           title: result.document.title,
           format: result.document.format,
+          revisionId: result.document.latestRevisionId,
           revisionNumber: result.document.latestRevisionNumber,
           restoredFromRevisionId: result.restoredFromRevisionId,
           restoredFromRevisionNumber: result.restoredFromRevisionNumber,

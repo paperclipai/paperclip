@@ -6,6 +6,7 @@ import type { TaskChatProtocolItem } from "./task-chat-model";
 const DOCUMENT_ACTIVITY_ACTIONS = new Set([
   "issue.document_created",
   "issue.document_updated",
+  "issue.document_restored",
 ]);
 
 const BURST_WINDOW_MS = 60_000;
@@ -101,7 +102,14 @@ export function buildDocumentThreadEntries(
     const details = event.details ?? null;
     const key = readString(details, "key");
     const documentId = readString(details, "documentId");
-    const doc = (documentId ? docById.get(documentId) : undefined) ?? (key ? docByKey.get(key) : undefined);
+    // Only fall back to key matching when the activity event predates documentId.
+    // If documentId is present and does not match, the event belongs to a deleted
+    // document that previously used the same key.
+    const doc = documentId
+      ? docById.get(documentId)
+      : key
+        ? docByKey.get(key)
+        : undefined;
     if (!doc) continue;
     const revisionNumber = readPositiveInt(details, "revisionNumber");
     if (revisionNumber == null) continue;

@@ -1,5 +1,7 @@
-import { ChevronDown, Diff } from "lucide-react";
+import { useEffect, useState } from "react";
+import { ChevronDown, Diff, RotateCcw } from "lucide-react";
 import type { Agent, DocumentRevision, IssueDocument } from "@paperclipai/shared";
+import { describeError } from "@/api/errors";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import type { DocumentFrameHeaderRevisionActor } from "@/components/DocumentFrameHeader";
 import { deriveInitials } from "@/components/Identity";
@@ -20,6 +22,9 @@ import type { CompanyUserProfile } from "@/lib/company-members";
 import { deriveDocumentRevisionState } from "@/lib/document-revisions";
 import { uiStyle } from "@/lib/ui-refresh";
 import { cn, relativeTime } from "@/lib/utils";
+
+const INITIAL_VISIBLE_REVISIONS = 25;
+const REVISIONS_PAGE_STEP = 25;
 
 export type DocumentRevisionActorMaps = {
   agentMap?: ReadonlyMap<string, Pick<Agent, "id" | "name"> & Partial<Pick<Agent, "icon" | "appearance">>>;
@@ -68,6 +73,8 @@ export interface DocumentRevisionPickerProps {
   currentDocument: IssueDocument;
   revisions: DocumentRevision[];
   loading: boolean;
+  error?: unknown;
+  onRetry?: () => void;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   displayedRevisionNumber: number;
@@ -83,6 +90,8 @@ export function DocumentRevisionPicker({
   currentDocument,
   revisions,
   loading,
+  error = null,
+  onRetry,
   open,
   onOpenChange,
   displayedRevisionNumber,
@@ -93,11 +102,20 @@ export function DocumentRevisionPicker({
   agentMap,
   userProfileMap,
 }: DocumentRevisionPickerProps) {
+  const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_REVISIONS);
+  useEffect(() => {
+    if (!open) setVisibleCount(INITIAL_VISIBLE_REVISIONS);
+  }, [open]);
+
   const revisionState = deriveDocumentRevisionState(currentDocument, revisions);
   const currentRevisionId = revisionState.currentRevision.id;
   const activeValue = selectedRevisionId ?? currentRevisionId;
+  const visibleRevisions = revisionState.revisions.slice(0, visibleCount);
+  const remainingCount = Math.max(0, revisionState.revisions.length - visibleRevisions.length);
+  const hasError = Boolean(error);
+  const errorMessage = hasError ? describeError(error, { action: "load revision history" }).body : null;
   const canDiff = Boolean(
-    onOpenDiff && (currentDocument.latestRevisionNumber > 1 || revisionState.revisions.length > 1),
+    !hasError && onOpenDiff && (currentDocument.latestRevisionNumber > 1 || revisionState.revisions.length > 1),
   );
 
   return (
@@ -124,48 +142,78 @@ export function DocumentRevisionPicker({
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-72">
         <DropdownMenuLabel>Revision history</DropdownMenuLabel>
-        {loading && revisionState.revisions.length <= 1 ? (
+        {hasError ? (
+          <div className="space-y-1.5 px-2 py-2 text-xs">
+            <p className="text-destructive">{errorMessage ?? "Couldn't load revision history."}</p>
+            {onRetry ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 gap-1.5 px-2 text-xs"
+                onClick={() => onRetry()}
+                disabled={loading}
+              >
+                <RotateCcw className="h-3 w-3" aria-hidden />
+                {loading ? "Retrying…" : "Retry"}
+              </Button>
+            ) : null}
+          </div>
+        ) : loading && revisionState.revisions.length <= 1 ? (
           <DropdownMenuItem disabled>Loading revisions…</DropdownMenuItem>
-        ) : revisionState.revisions.length > 0 ? (
-          <DropdownMenuRadioGroup value={activeValue}>
-            {revisionState.revisions.map((revision) => {
-              const isCurrentRevision = revision.id === currentRevisionId;
-              const actor = resolveDocumentRevisionActor(revision, { agentMap, userProfileMap });
-              return (
-                <DropdownMenuRadioItem
-                  key={revision.id}
-                  value={revision.id}
-                  onSelect={() => onSelectRevision(revision, isCurrentRevision)}
-                  className="items-start"
-                >
-                  <div className="flex min-w-0 flex-col">
-                    <div className="flex items-center gap-2">
-                      <span className="font-medium">{`Revision ${revision.revisionNumber}`}</span>
-                      {isCurrentRevision ? (
-                        <Badge
-                          variant="outline"
-                          className="border-border px-1.5 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-muted-foreground"
-                        >
-                          Current
-                        </Badge>
+        ) : visibleRevisions.length > 0 ? (
+          <div className="max-h-72 overflow-y-auto">
+            <DropdownMenuRadioGroup value={activeValue}>
+              {visibleRevisions.map((revision) => {
+                const isCurrentRevision = revision.id === currentRevisionId;
+                const actor = resolveDocumentRevisionActor(revision, { agentMap, userProfileMap });
+                return (
+                  <DropdownMenuRadioItem
+                    key={revision.id}
+                    value={revision.id}
+                    onSelect={() => onSelectRevision(revision, isCurrentRevision)}
+                    className="items-start"
+                  >
+                    <div className="flex min-w-0 flex-col">
+                      <div className="flex items-center gap-2">
+                        <span className="font-medium">{`Revision ${revision.revisionNumber}`}</span>
+                        {isCurrentRevision ? (
+                          <Badge
+                            variant="outline"
+                            className="border-border px-1.5 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-muted-foreground"
+                          >
+                            Current
+                          </Badge>
+                        ) : null}
+                      </div>
+                      <div className="mt-1 flex min-w-0 items-center gap-1.5 text-(length:--text-micro) text-muted-foreground">
+                        <RevisionActorAvatar actor={actor} />
+                        <span className="truncate">
+                          {relativeTime(revision.createdAt)} · {actor.name}
+                        </span>
+                      </div>
+                      {revision.changeSummary ? (
+                        <p className="mt-1 line-clamp-2 text-(length:--text-micro) text-muted-foreground">
+                          {revision.changeSummary}
+                        </p>
                       ) : null}
                     </div>
-                    <div className="mt-1 flex min-w-0 items-center gap-1.5 text-(length:--text-micro) text-muted-foreground">
-                      <RevisionActorAvatar actor={actor} />
-                      <span className="truncate">
-                        {relativeTime(revision.createdAt)} · {actor.name}
-                      </span>
-                    </div>
-                    {revision.changeSummary ? (
-                      <p className="mt-1 line-clamp-2 text-(length:--text-micro) text-muted-foreground">
-                        {revision.changeSummary}
-                      </p>
-                    ) : null}
-                  </div>
-                </DropdownMenuRadioItem>
-              );
-            })}
-          </DropdownMenuRadioGroup>
+                  </DropdownMenuRadioItem>
+                );
+              })}
+            </DropdownMenuRadioGroup>
+            {remainingCount > 0 ? (
+              <DropdownMenuItem
+                onSelect={(event) => {
+                  event.preventDefault();
+                  setVisibleCount((count) => count + REVISIONS_PAGE_STEP);
+                }}
+                className="justify-center text-xs text-muted-foreground"
+              >
+                {`Show more revisions (${remainingCount} remaining)`}
+              </DropdownMenuItem>
+            ) : null}
+          </div>
         ) : (
           <DropdownMenuItem disabled>No revisions yet</DropdownMenuItem>
         )}

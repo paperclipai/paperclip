@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { DocumentRevision, ExactDocumentRevision, IssueDocument } from "@paperclipai/shared";
 import { ArrowUpRight, FileQuestion, Loader2 } from "lucide-react";
@@ -98,6 +98,8 @@ export function TaskDocumentPanel({
   const [diffModalOpen, setDiffModalOpen] = useState(false);
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [selection, setSelection] = useState<RevisionSelection>({ mode: "initial" });
+  const activeTargetRef = useRef({ issueId, documentKey });
+  activeTargetRef.current = { issueId, documentKey };
 
   useEffect(() => {
     setSelection({ mode: "initial" });
@@ -156,25 +158,43 @@ export function TaskDocumentPanel({
   });
 
   const restoreMutation = useMutation({
-    mutationFn: (targetRevisionId: string) =>
-      issuesApi.restoreDocumentRevision(issueId, documentKey, targetRevisionId),
-    onSuccess: (restored) => {
-      setRestoreError(null);
-      setSelection({ mode: "latest" });
+    mutationFn: (vars: {
+      targetIssueId: string;
+      targetDocumentKey: string;
+      targetCompanyId?: string;
+      targetDocumentIssueId?: string;
+      targetRevisionId: string;
+    }) =>
+      issuesApi.restoreDocumentRevision(vars.targetIssueId, vars.targetDocumentKey, vars.targetRevisionId),
+    onSuccess: (restored, vars) => {
       queryClient.setQueryData<IssueDocument | null>(
         [
-          ...queryKeys.issues.documents(issueId),
-          documentKey,
-          ...(documentIssueId && companyId ? ["company", companyId] : []),
+          ...queryKeys.issues.documents(vars.targetIssueId),
+          vars.targetDocumentKey,
+          ...(vars.targetDocumentIssueId && vars.targetCompanyId ? ["company", vars.targetCompanyId] : []),
         ],
         restored,
       );
-      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.documents(issueId) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(issueId) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.documentRevisions(issueId, documentKey) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.documents(vars.targetIssueId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(vars.targetIssueId) });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.issues.documentRevisions(vars.targetIssueId, vars.targetDocumentKey),
+      });
+      if (
+        activeTargetRef.current.issueId === vars.targetIssueId &&
+        activeTargetRef.current.documentKey === vars.targetDocumentKey
+      ) {
+        setRestoreError(null);
+        setSelection({ mode: "latest" });
+      }
     },
-    onError: (error) => {
-      setRestoreError(describeError(error, { action: "restore the revision" }).body);
+    onError: (error, vars) => {
+      if (
+        activeTargetRef.current.issueId === vars.targetIssueId &&
+        activeTargetRef.current.documentKey === vars.targetDocumentKey
+      ) {
+        setRestoreError(describeError(error, { action: "restore the revision" }).body);
+      }
     },
   });
 
@@ -333,6 +353,8 @@ export function TaskDocumentPanel({
             currentDocument={currentDoc}
             revisions={revisionsQuery.data ?? []}
             loading={revisionsQuery.isFetching}
+            error={revisionsQuery.error}
+            onRetry={() => void revisionsQuery.refetch()}
             open={revisionMenuOpen}
             onOpenChange={setRevisionMenuOpen}
             displayedRevisionNumber={displayedRevisionNumber}
@@ -372,7 +394,15 @@ export function TaskDocumentPanel({
             setSelection({ mode: "latest" });
           }}
           canRestore={canRestore}
-          onRestore={() => restoreMutation.mutate(selectedHistoricalRevision.id)}
+          onRestore={() =>
+            restoreMutation.mutate({
+              targetIssueId: issueId,
+              targetDocumentKey: documentKey,
+              targetCompanyId: companyId,
+              targetDocumentIssueId: documentIssueId,
+              targetRevisionId: selectedHistoricalRevision.id,
+            })
+          }
           restoring={restoreMutation.isPending}
           restoreError={restoreError}
         />

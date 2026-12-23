@@ -180,4 +180,88 @@ describe("buildDocumentThreadEntries", () => {
     expect(entries[0]?.id).toBe("resource:document:doc-1");
     expect(entries[0]?.item.href).toBe("#document-teams-design-v1&revision=rev-2");
   });
+
+  it("does not attach revisions from a deleted document when its key is recreated with a new documentId", () => {
+    const recreatedDoc = makeDoc({
+      id: "doc-new",
+      latestRevisionId: "rev-new-1",
+      latestRevisionNumber: 1,
+      title: "Recreated Spec",
+      createdAt: new Date("2026-12-23T17:00:00.000Z"),
+      updatedAt: new Date("2026-12-23T17:00:00.000Z"),
+    });
+    const events: ActivityEvent[] = [
+      makeEvent({
+        id: "evt-deleted-1",
+        action: "issue.document_created",
+        runId: "run-1",
+        createdAt: new Date("2026-12-23T16:00:00.000Z"),
+        details: {
+          key: "teams-design-v1",
+          documentId: "doc-deleted",
+          title: "Old Deleted Spec",
+          revisionId: "rev-deleted-1",
+          revisionNumber: 1,
+        },
+      }),
+      makeEvent({
+        id: "evt-new-1",
+        action: "issue.document_created",
+        runId: "run-2",
+        createdAt: new Date("2026-12-23T17:00:00.000Z"),
+        details: {
+          key: "teams-design-v1",
+          documentId: "doc-new",
+          title: "Recreated Spec",
+          revisionId: "rev-new-1",
+          revisionNumber: 1,
+        },
+      }),
+    ];
+
+    const entries = buildDocumentThreadEntries([recreatedDoc], events);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.id).toBe("resource:document:doc-new:rev:1");
+    expect(entries[0]?.item.title).toBe("Recreated Spec");
+    expect(entries[0]?.item.href).toBe("#document-teams-design-v1&revision=rev-new-1");
+  });
+
+  it("includes issue.document_restored events so restored revisions keep their own cards", () => {
+    const doc = makeDoc({ latestRevisionId: "rev-3", latestRevisionNumber: 3 });
+    const events: ActivityEvent[] = [
+      makeEvent({
+        id: "evt-1",
+        action: "issue.document_created",
+        runId: "run-1",
+        createdAt: new Date("2026-12-23T16:09:03.000Z"),
+        details: { key: "teams-design-v1", documentId: "doc-1", title: "Spec v1", revisionId: "rev-1", revisionNumber: 1 },
+      }),
+      makeEvent({
+        id: "evt-2",
+        action: "issue.document_updated",
+        runId: "run-2",
+        createdAt: new Date("2026-12-23T16:20:00.000Z"),
+        details: { key: "teams-design-v1", documentId: "doc-1", title: "Spec v2", revisionId: "rev-2", revisionNumber: 2 },
+      }),
+      makeEvent({
+        id: "evt-3",
+        action: "issue.document_restored",
+        actorType: "user",
+        actorId: "user-1",
+        runId: null,
+        createdAt: new Date("2026-12-23T16:30:00.000Z"),
+        details: { key: "teams-design-v1", documentId: "doc-1", title: "Spec v1", revisionId: "rev-3", revisionNumber: 3 },
+      }),
+    ];
+
+    const entries = buildDocumentThreadEntries([doc], events);
+    expect(entries).toHaveLength(3);
+    expect(entries[2]).toMatchObject({
+      id: "resource:document:doc-1:rev:3",
+      item: {
+        subtitle: "Document · rev 3",
+        href: "#document-teams-design-v1&revision=rev-3",
+      },
+    });
+  });
 });

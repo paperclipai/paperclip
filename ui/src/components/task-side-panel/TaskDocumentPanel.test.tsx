@@ -230,4 +230,30 @@ describe("TaskDocumentPanel", () => {
     expect(container.textContent).toContain("Reviewed revision unavailable");
     expect(container.querySelector('[data-testid="doc-body"]')).toBeNull();
   });
+
+  it("shows an inline error and retry button in the revision menu when loading revision history fails", async () => {
+    mockIssuesApi.listDocumentRevisions.mockRejectedValueOnce(new Error("Network error"));
+    renderPanel();
+    await flushTicks();
+
+    const trigger = container.querySelector('[data-testid="document-revision-trigger"]') as HTMLButtonElement;
+    await act(async () => {
+      trigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+      trigger.click();
+    });
+    await flushTicks();
+
+    expect(document.body.textContent).toContain("Retry");
+    mockIssuesApi.listDocumentRevisions.mockResolvedValueOnce([rev2, rev1]);
+    const retryBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Retry"),
+    );
+    expect(retryBtn).toBeTruthy();
+    await act(async () => {
+      retryBtn!.click();
+    });
+    await flushTicks();
+
+    expect(document.body.textContent).toContain("Revision 1");
+  });
 });

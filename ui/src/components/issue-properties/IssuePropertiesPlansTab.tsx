@@ -147,6 +147,8 @@ export function IssuePropertiesPlansTab({
               currentDocument={planDocument}
               revisions={revisionsQuery.data ?? []}
               loading={revisionsQuery.isFetching}
+              error={revisionsQuery.error}
+              onRetry={() => void revisionsQuery.refetch()}
               open={revisionMenuOpen}
               onOpenChange={setRevisionMenuOpen}
               displayedRevisionNumber={displayedRevisionNumber}
