@@ -1,4 +1,4 @@
-import { and, eq, gte, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE } from "./stranded-succeeded-in-progress.js";
 
@@ -54,18 +54,12 @@ function toValidDate(value: unknown): Date | null {
 }
 
 /**
- * Counts consecutive fresh continuations recorded for an issue since the most
- * recent real progress or explicit human intervention (a succeeded run, a user
- * comment, or a user-initiated retry/wakeup). Bounded by `limit` so the query
- * remains O(1) on long-lived issues.
+ * The most recent real progress or explicit human intervention on an issue (a
+ * succeeded run, a user comment, or a user-initiated retry/wakeup), in epoch
+ * milliseconds. Fresh continuations recorded before it no longer count toward
+ * the consecutive caps.
  */
-export async function consecutiveFreshContinuationCount(
-  db: Db,
-  companyId: string,
-  issueId: string,
-  limit: number,
-): Promise<number> {
-  if (limit <= 0) return 0;
+export async function freshContinuationResetAt(db: Db, companyId: string, issueId: string): Promise<number | null> {
   const runForIssue = or(
     eq(heartbeatRuns.nativeIssueId, issueId),
     eq(heartbeatRuns.issueId, issueId),
@@ -106,13 +100,75 @@ export async function consecutiveFreshContinuationCount(
       lastResetMs = parsed.getTime();
     }
   }
-  const recordedAtSql = sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}'`;
-  const rows = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+  return lastResetMs;
+}
+
+const recordedAtSql = sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}'`;
+
+function freshContinuationsSince(companyId: string, issueId: string, lastResetMs: number | null) {
+  return and(
     eq(issueRecoveryActions.companyId, companyId),
     eq(issueRecoveryActions.sourceIssueId, issueId),
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`,
     sql`${recordedAtSql} ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'`,
     lastResetMs !== null ? sql`(${recordedAtSql})::timestamptz > ${new Date(lastResetMs).toISOString()}::timestamptz` : undefined,
-  )).limit(limit);
+  );
+}
+
+/**
+ * Counts consecutive fresh continuations recorded for an issue since the most
+ * recent real progress or explicit human intervention (see
+ * `freshContinuationResetAt`). Bounded by `limit` so the query remains O(1) on
+ * long-lived issues.
+ */
+export async function consecutiveFreshContinuationCount(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  limit: number,
+): Promise<number> {
+  if (limit <= 0) return 0;
+  const lastResetMs = await freshContinuationResetAt(db, companyId, issueId);
+  const rows = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+    .where(freshContinuationsSince(companyId, issueId, lastResetMs)).limit(limit);
   return rows.length;
+}
+
+const UUID_PATTERN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
+
+/**
+ * A stable identity for how a run failed: its error code plus its error text
+ * with run-specific values (UUIDs, long hex ids, numbers) removed, so the same
+ * deterministic failure on two runs has the same signature. `null` when the run
+ * recorded neither, which never counts as identical to anything.
+ */
+export function runFailureSignature(run: { errorCode?: string | null; error?: string | null }): string | null {
+  const code = run.errorCode?.trim() ?? "";
+  const text = (run.error ?? "").toLowerCase().replace(UUID_PATTERN, "<id>").replace(/\b[0-9a-f]{8,}\b/g, "<hex>")
+    .replace(/[0-9]+/g, "#").replace(/\s+/g, " ").trim().slice(0, 240);
+  return code || text ? `${code}|${text}` : null;
+}
+
+/**
+ * Failure signatures of the source runs of the most recent fresh continuations
+ * of an issue since its last reset (`freshContinuationResetAt`), newest first.
+ * A source run that is missing yields `null`.
+ */
+export async function recentFreshContinuationFailureSignatures(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  limit: number,
+): Promise<Array<string | null>> {
+  if (limit <= 0) return [];
+  const lastResetMs = await freshContinuationResetAt(db, companyId, issueId);
+  const records = await db.select({ sourceRunId: sql<string | null>`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}'` })
+    .from(issueRecoveryActions).where(freshContinuationsSince(companyId, issueId, lastResetMs))
+    .orderBy(desc(sql`(${recordedAtSql})::timestamptz`), desc(issueRecoveryActions.id)).limit(limit);
+  const runIds = [...new Set(records.map(record => record.sourceRunId)
+    .filter((id): id is string => typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)))];
+  const runs = runIds.length ? await db.select({ id: heartbeatRuns.id, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, runIds))) : [];
+  const byId = new Map(runs.map(run => [run.id.toLowerCase(), runFailureSignature(run)]));
+  return records.map(record => (record.sourceRunId ? byId.get(record.sourceRunId.toLowerCase()) : undefined) ?? null);
 }

@@ -15,7 +15,7 @@ import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./ex
 import { PENDING_CONTINUATION_BOUND_MS } from "./recovery-continuation-pacing.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
 import {
-  FRESH_CONTINUATIONS_PER_HOUR, FRESH_CONTINUATION_SCHEMA, PERSON_OWNED_FAILURE_CODES, continueHeldExecutions, ensureFreshContinuation,
+  FRESH_CONTINUATIONS_PER_HOUR, FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES, FRESH_CONTINUATION_SCHEMA, PERSON_OWNED_FAILURE_CODES, continueHeldExecutions, ensureFreshContinuation,
   rearmLimitReachedFreshContinuationChecks, resetBacklogContinuationPacingForTests,
   continueFreshInTransaction, expediteFreshContinuationChecks, freshContinuationNote, heldExecutionsAwaitingFreshContinuation, runsAwaitingSystemContinuation, nextFreshContinuationCheckAt, recordFreshContinuationCheck, FRESH_CONTINUATION_PENDING_BOUND_MS, FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS,
 } from "./fresh-continuation-fallback.js";
@@ -2398,6 +2398,70 @@ suite("fresh-continuation fallback", () => {
     }
     expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused", now }))
       .toEqual({ kind: "person_owned", reason: "fresh_continuation_limit_reached" });
+  }, 60_000);
+
+  // paperclip.staging, PAPERCLIP-BACKEND-13: a plugin environment whose Runner
+  // operation failed the same way on every run (PAP-7791, ~1150 Sentry events;
+  // the 12-22 ACPX profile skew burned 7 runs per task in minutes). A fresh
+  // session cannot fix a failure that repeats identically, so the fallback stops
+  // after FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES instead of the general cap.
+  async function seedPriorContinuationOf(issueId: string, input: { minutesAgo: number; errorCode: string; error: string }) {
+    const now = Date.now();
+    const sourceRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, invocationSource: "automation", issueId,
+      nativeIssueId: issueId, runtimeMode: "native", status: "failed", errorCode: input.errorCode, error: input.error,
+      createdAt: new Date(now - (input.minutesAgo + 2) * 60_000), startedAt: new Date(now - (input.minutesAgo + 2) * 60_000),
+      finishedAt: new Date(now - input.minutesAgo * 60_000), contextSnapshot: { issueId }, nativePhase: "terminal_failure" });
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "resolved",
+      outcome: "restored", ownerType: "system", cause: "fresh_continuation", fingerprint: `fresh-continuation:${sourceRunId}`,
+      nextAction: "continued", evidence: { runId: sourceRunId, continuationDelivery: "delivered", freshContinuation: {
+        schema: FRESH_CONTINUATION_SCHEMA, sourceRunId, failureCode: input.errorCode,
+        recordedAt: new Date(now - (input.minutesAgo - 1) * 60_000).toISOString() } } });
+  }
+  const pluginFailure = (runId: string) =>
+    `Plugin-provided Runner execution operation unavailable (operation=describe, run ${runId}, attempt 2)`;
+
+  it("stops fresh continuations once the task failed the same way on consecutive runs", async () => {
+    const now = new Date();
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(f.issueId, { minutesAgo: 40, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(f.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    expect(FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES).toBe(3);
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused", now }))
+      .toEqual({ kind: "person_owned", reason: "fresh_continuation_limit_reached" });
+
+    // The task is left blocked for a person, with no automatic recheck.
+    await settleUnrecoverableExecutions(db, now);
+    expect(await issue(f.issueId)).toMatchObject({ status: "blocked" });
+    expect(await successors(f.runId)).toHaveLength(0);
+    expect(await nextFreshContinuationCheckAt(db, now)).toBeNull();
+    expect(await continueHeldExecutions(db, new Date(now.getTime() + 2 * 60 * 60_000))).toMatchObject({ continued: 0 });
+  }, 60_000);
+
+  it("keeps continuing while consecutive failures differ, or before the identical-failure bound", async () => {
+    const now = new Date();
+    // Fewer identical failures than the bound.
+    const early = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(early.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    expect(await ensureFreshContinuation(db, { companyId, runId: early.runId, trigger: "recovery_refused", now }))
+      .toMatchObject({ kind: "continued" });
+
+    // Same error code, different failure text (independent transient failures).
+    const mixed = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(mixed.issueId, { minutesAgo: 40, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(mixed.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted",
+      error: "runner_ingress_unavailable: PRP command session.open timed out" });
+    expect(await ensureFreshContinuation(db, { companyId, runId: mixed.runId, trigger: "recovery_refused", now }))
+      .toMatchObject({ kind: "continued" });
+
+    // Identical failures before a person's comment no longer count.
+    const reset = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(reset.issueId, { minutesAgo: 40, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(reset.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await db.insert(issueComments).values({ companyId, issueId: reset.issueId, authorType: "user", authorUserId: userId,
+      body: "The plugin environment is fixed now", createdAt: new Date(now.getTime() - 5 * 60_000), updatedAt: new Date(now.getTime() - 5 * 60_000) });
+    expect(await ensureFreshContinuation(db, { companyId, runId: reset.runId, trigger: "recovery_refused", now }))
+      .toMatchObject({ kind: "continued" });
   }, 60_000);
 
   it("resets the consecutive fresh-continuation cap after real progress (succeeded run, human comment, or human retry)", async () => {
