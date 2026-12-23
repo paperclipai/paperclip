@@ -12,8 +12,31 @@ import {
   SCRIPT_CHILD_HEAP_MIB,
   SCRIPT_MAX_LOG_BYTES,
 } from "./run-paperclip-script-child.js";
+import {
+  SCRIPT_WORKER_IDLE_TTL_MS,
+  SCRIPT_WORKER_MAX_EXECUTIONS,
+  SCRIPT_WORKER_POOL_MAX_IDLE,
+  getPaperclipScriptWorkerPoolStats,
+  isScriptChildAlive,
+  killScriptWorkerChild,
+  recordScriptWorkerSpawn,
+  releasePaperclipScriptWorker,
+  returnIdleScriptWorker,
+  shutdownPaperclipScriptWorkers,
+  takeIdleScriptWorker,
+  type PooledScriptWorker,
+} from "./run-paperclip-script-worker-pool.js";
 
-export { SCRIPT_CHILD_HEAP_MIB, SCRIPT_MAX_LOG_BYTES };
+export {
+  SCRIPT_CHILD_HEAP_MIB,
+  SCRIPT_MAX_LOG_BYTES,
+  SCRIPT_WORKER_IDLE_TTL_MS,
+  SCRIPT_WORKER_MAX_EXECUTIONS,
+  SCRIPT_WORKER_POOL_MAX_IDLE,
+  getPaperclipScriptWorkerPoolStats,
+  releasePaperclipScriptWorker,
+  shutdownPaperclipScriptWorkers,
+};
 export const RUN_PAPERCLIP_SCRIPT = "run_paperclip_script";
 export const SCRIPT_MAX_TOOL_CALLS = 50;
 export const SCRIPT_MAX_CONCURRENT_TOOL_CALLS = 8;
@@ -23,7 +46,7 @@ export const SCRIPT_MAX_TIMEOUT_MS = 60_000;
 const SCRIPT_MAX_STDOUT_LINE_BYTES = 2 * 1024 * 1024;
 const SCRIPT_MAX_STDERR_BYTES = 16 * 1024;
 const SCRIPT_MAX_CHILD_RSS_BYTES = 256 * 1024 * 1024;
-const SCRIPT_RSS_POLL_INTERVAL_MS = 50;
+const SCRIPT_RSS_POLL_INTERVAL_MS = 100;
 const SCRIPT_STOP_POLL_INTERVAL_MS = 500;
 const BWRAP_PATH = "/usr/bin/bwrap";
 const BWRAP_PROBE_TIMEOUT_MS = 2_000;
@@ -139,6 +162,16 @@ export interface ExecutePaperclipScriptInput {
   checkNotStopped?: () => Promise<void>;
   signal?: AbortSignal;
   stopPollIntervalMs?: number;
+  /**
+   * Optional run-scoped key (e.g. `${companyId}:${runId}`) enabling warm child
+   * worker reuse strictly within the same run. When omitted, each execution
+   * spawns an ephemeral single-use child process.
+   */
+  scopeKey?: string;
+  /** Optional override for idle worker TTL in milliseconds (defaults to SCRIPT_WORKER_IDLE_TTL_MS). */
+  workerIdleTtlMs?: number;
+  /** Optional override for max sequential scripts per warm worker (defaults to SCRIPT_WORKER_MAX_EXECUTIONS). */
+  workerMaxExecutions?: number;
   tools: readonly ScriptAvailableTool[];
   input: RunPaperclipScriptInput;
 }
@@ -458,10 +491,11 @@ async function readProcVmRssBytes(pid: number): Promise<number> {
 }
 
 /**
- * Execute a script in an isolated ephemeral Node process locked with `env: {}`,
+ * Execute a script in an isolated Node process locked with `env: {}`,
  * `--permission` (no `--allow-*`), `--disallow-code-generation-from-strings`,
- * optional Linux `bwrap`, a locked `node:vm` realm, and token-authenticated
- * stdio RPC.
+ * optional Linux `bwrap`, a fresh locked `node:vm` realm per script, and
+ * per-invocation token-authenticated stdio RPC. When `scopeKey` is supplied,
+ * healthy workers may be reused strictly within that same run scope.
  */
 export async function executePaperclipScript(
   context: ExecutePaperclipScriptInput,
@@ -470,21 +504,50 @@ export async function executePaperclipScript(
     throw forbidden("paperclip_runner_script_run_stopped: Run closed or cancelled.");
   }
   const startedAt = Date.now();
-  const launch = await buildScriptChildLaunchSpec();
+  const scopeKey =
+    typeof context.scopeKey === "string" && context.scopeKey.trim().length > 0
+      ? context.scopeKey.trim()
+      : null;
+  const rawMaxExecutions = context.workerMaxExecutions;
+  const maxExecutions =
+    typeof rawMaxExecutions === "number" && Number.isFinite(rawMaxExecutions)
+      ? Math.max(1, Math.trunc(rawMaxExecutions))
+      : SCRIPT_WORKER_MAX_EXECUTIONS;
+  const rawIdleTtlMs = context.workerIdleTtlMs;
+  const idleTtlMs =
+    typeof rawIdleTtlMs === "number" && Number.isFinite(rawIdleTtlMs)
+      ? Math.max(50, Math.trunc(rawIdleTtlMs))
+      : SCRIPT_WORKER_IDLE_TTL_MS;
   const frameToken = randomBytes(24).toString("hex");
   const semaphore = new ConcurrencySemaphore(SCRIPT_MAX_CONCURRENT_TOOL_CALLS);
   const queueAbortController = new AbortController();
   const abortController = new AbortController();
 
-  const child = spawn(launch.command, launch.args, {
-    cwd: launch.cwd,
-    env: launch.env,
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-
-  child.stdin.on("error", () => {});
-  child.stdout.on("error", () => {});
-  child.stderr.on("error", () => {});
+  let worker: PooledScriptWorker | null = scopeKey ? takeIdleScriptWorker(scopeKey) : null;
+  if (!worker) {
+    const launch = await buildScriptChildLaunchSpec();
+    if (context.signal?.aborted) {
+      throw forbidden("paperclip_runner_script_run_stopped: Run closed or cancelled.");
+    }
+    const spawned = spawn(launch.command, launch.args, {
+      cwd: launch.cwd,
+      env: launch.env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    spawned.stdin.on("error", () => {});
+    spawned.stdout.on("error", () => {});
+    spawned.stderr.on("error", () => {});
+    recordScriptWorkerSpawn();
+    worker = {
+      child: spawned,
+      executions: 0,
+      idleTimer: null,
+      idleCleanup: null,
+    };
+  }
+  worker.executions += 1;
+  const child = worker.child;
+  const allowPersistent = Boolean(scopeKey) && worker.executions < maxExecutions;
 
   const writeFrame = (payload: Record<string, unknown>) => {
     if (terminating || abortController.signal.aborted || child.killed || child.stdin.destroyed) return;
@@ -507,6 +570,11 @@ export async function executePaperclipScript(
   return new Promise<ScriptExecutionEnvelope>((resolve, reject) => {
     let rssMonitor: ReturnType<typeof setInterval> | null = null;
     let stopPollTimer: ReturnType<typeof setInterval> | null = null;
+    let listenersAttached = false;
+    let onStdoutData: ((chunk: Buffer) => void) | null = null;
+    let onStderrData: ((chunk: Buffer) => void) | null = null;
+    let onChildError: ((error: Error) => void) | null = null;
+    let onChildClose: ((code: number | null, signal: NodeJS.Signals | null) => void) | null = null;
     const onExternalAbort = () => {
       fail(forbidden("paperclip_runner_script_run_stopped: Run closed or cancelled."));
     };
@@ -521,6 +589,21 @@ export async function executePaperclipScript(
         stopPollTimer = null;
       }
     };
+    const detachExecutionListeners = () => {
+      if (!listenersAttached) return;
+      listenersAttached = false;
+      if (onStdoutData) child.stdout.off("data", onStdoutData);
+      if (onStderrData) child.stderr.off("data", onStderrData);
+      if (onChildError) child.off("error", onChildError);
+      if (onChildClose) child.off("close", onChildClose);
+    };
+    const canReturnWorkerToPool = () =>
+      allowPersistent &&
+      scopeKey !== null &&
+      !context.signal?.aborted &&
+      stdoutBuffer.length === 0 &&
+      isScriptChildAlive(child);
+
     const cleanup = (killChild: boolean, abortInFlight: boolean) => {
       if (rssMonitor) {
         clearInterval(rssMonitor);
@@ -537,9 +620,8 @@ export async function executePaperclipScript(
         abortController.abort(new Error("Script execution terminated"));
       }
       if (killChild) {
-        try {
-          child.kill("SIGKILL");
-        } catch {}
+        detachExecutionListeners();
+        killScriptWorkerChild(child);
       }
     };
 
@@ -557,6 +639,7 @@ export async function executePaperclipScript(
       failing = true;
       terminating = true;
       cleanup(killChild, true);
+      if (!killChild) detachExecutionListeners();
       awaitDispatchesThen(() => {
         if (settled) return;
         settled = true;
@@ -577,14 +660,30 @@ export async function executePaperclipScript(
       });
     };
 
-    const succeed = (envelope: ScriptExecutionEnvelope) => {
+    const succeed = (envelope: ScriptExecutionEnvelope, reusable: boolean) => {
       if (terminating || failing || settled) return;
       terminating = true;
-      cleanup(true, false);
+      const shouldReuse = reusable && canReturnWorkerToPool();
+      cleanup(!shouldReuse, false);
       awaitDispatchesThen(() => {
-        if (settled || failing) return;
+        if (settled || failing) {
+          if (shouldReuse) {
+            detachExecutionListeners();
+            killScriptWorkerChild(child);
+          }
+          return;
+        }
         clearTimers();
         context.signal?.removeEventListener("abort", onExternalAbort);
+        detachExecutionListeners();
+        if (shouldReuse && canReturnWorkerToPool() && scopeKey !== null) {
+          returnIdleScriptWorker(scopeKey, worker, {
+            idleTtlMs,
+            signal: context.signal,
+          });
+        } else {
+          killScriptWorkerChild(child);
+        }
         settled = true;
         resolve(envelope);
       });
@@ -763,7 +862,7 @@ export async function executePaperclipScript(
           );
           return;
         }
-        succeed(envelope);
+        succeed(envelope, allowPersistent && frame.reusable === true);
         return;
       }
       if (frame.type === "error") {
@@ -780,7 +879,7 @@ export async function executePaperclipScript(
       }
     };
 
-    child.stdout.on("data", (chunk: Buffer) => {
+    onStdoutData = (chunk: Buffer) => {
       if (terminating || settled) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       if (stdoutBuffer.length + buf.length > SCRIPT_MAX_STDOUT_LINE_BYTES) {
@@ -800,21 +899,21 @@ export async function executePaperclipScript(
         stdoutBuffer = stdoutBuffer.subarray(nl + 1);
         handleFrame(line);
       }
-    });
+    };
 
-    child.stderr.on("data", (chunk: Buffer) => {
+    onStderrData = (chunk: Buffer) => {
       if (stderrBytes >= SCRIPT_MAX_STDERR_BYTES) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       const take = Math.min(buf.length, SCRIPT_MAX_STDERR_BYTES - stderrBytes);
       stderr += buf.subarray(0, take).toString("utf8");
       stderrBytes += take;
-    });
+    };
 
-    child.once("error", (error) => {
+    onChildError = (error: Error) => {
       fail(new Error(`paperclip_runner_script_spawn_failed: ${error.message}`));
-    });
+    };
 
-    child.once("close", (code, signal) => {
+    onChildClose = (code: number | null, signal: NodeJS.Signals | null) => {
       if (terminating || settled) return;
       if (
         stderr.includes("JavaScript heap out of memory") ||
@@ -836,7 +935,13 @@ export async function executePaperclipScript(
         ),
         false,
       );
-    });
+    };
+
+    child.stdout.on("data", onStdoutData);
+    child.stderr.on("data", onStderrData);
+    child.once("error", onChildError);
+    child.once("close", onChildClose);
+    listenersAttached = true;
 
     writeFrame({
       type: "init",
@@ -844,6 +949,7 @@ export async function executePaperclipScript(
       args: context.input.args ?? {},
       tools: context.tools,
       maxToolCalls: SCRIPT_MAX_TOOL_CALLS,
+      persistent: allowPersistent,
     });
   });
 }

@@ -178,6 +178,16 @@ managed-only and Kubernetes execution policies):
   or `plugin`) fails with `422` and `details.code` set to `dot_workspace`.
 - Local non-sandbox Dot agents keep `dotWorkspaceAccess: true` support.
 
+### Microsoft Foundry experimental gate
+
+Creating an agent with `adapterType: "paperclip_runner"` and
+`adapterConfig.provider: "azure_foundry"` (or switching an existing agent to
+`provider: "azure_foundry"`) requires `enableAzureFoundry: true` in instance
+experimental settings (`enableAzureFoundry` defaults to `false`). When disabled,
+create, hire, import, and provider-switch requests fail with `422` and
+`details.code` set to `paperclip_runner_azure_foundry_disabled`. Existing
+`azure_foundry` agents can still be edited without changing their provider.
+
 ## Pause Agent
 
 ```
@@ -240,14 +250,16 @@ Asynchronously warms the caller's agent-scoped runtime snapshot (`WarmTurnPrepar
   "mode": "full",
   "previousAgentId": "00000000-0000-4000-8000-000000000001",
   "projectId": "00000000-0000-4000-8000-000000000002",
+  "issueId": "00000000-0000-4000-8000-000000000003",
   "mentionedSkillKeys": ["company/deploy-checklist"]
 }
 ```
 
 - `source` (`"composer" | "onboarding"`, optional, default `"composer"`): Selects the matching default new-issue snapshot scope (`manual` vs `onboarding_first_task`).
-- `mode` (`"memory_only" | "full"`, optional, default `"full"`): `"memory_only"` warms only the in-memory runtime snapshot and mentioned skill assets with zero plugin/standby environment allocation; `"full"` also wakes a retained reusable lease or pre-acquires a user+agent-scoped standby plugin lease (unless disabled via `PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED=false`). Upgrading `"memory_only"` to `"full"` within the 60-second debounce window starts `"full"` immediately, while sending `"memory_only"` after `"full"` for the same scope is debounced.
+- `mode` (`"memory_only" | "full"`, optional, default `"full"`): `"memory_only"` warms only the in-memory runtime snapshot and mentioned skill assets with zero plugin/standby environment allocation; `"full"` also resumes a matching retained lease (when `issueId` is supplied) or pre-acquires a user+agent-scoped standby plugin lease for a brand-new task (unless disabled via `PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED=false`). Upgrading `"memory_only"` to `"full"` within the 60-second debounce window starts `"full"` immediately, while sending `"memory_only"` after `"full"` for the same scope is debounced.
 - `previousAgentId` (UUID, optional): Cancels any in-flight pre-warm for the previously selected agent for the same `(companyId, userId)` immediately, even when the new target agent is skipped as non-invokable.
 - `projectId` (UUID or `null`, optional): Scopes the pre-warmed runtime snapshot and plugin task describe cache to the specified project. Returns `404` if the project does not exist in the agent's company.
+- `issueId` (UUID or `null`, optional): When targeting an existing chat or task, allows `"full"` pre-warming to wake a retained reusable plugin lease belonging to that exact issue. When omitted or `null` (brand-new task pre-warm), unrelated retained leases from prior issues are never woken and a claimable standby lease is acquired instead. Returns `404` if the issue does not exist in the agent's company or is not readable by the caller.
 - `mentionedSkillKeys` (string array, optional, max 20 keys, max 160 chars each): Pre-materializes the referenced company skill bundles into the server skill asset cache (strictly read-only on DB issue/run state). Changing `projectId` or the sorted set of `mentionedSkillKeys` cancels any stale in-flight pre-warm for the same agent and triggers a new pre-warm for the updated scope.
 - Unknown properties or invalid values return `400`.
 
