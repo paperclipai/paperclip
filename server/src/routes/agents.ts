@@ -3688,7 +3688,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         if (error instanceof PaperclipRunnerProviderProfileError) throw unprocessable(error.message, { code: error.code });
         throw error;
       }
-      if (providerApiTest) assertProviderApiPlacementPolicy(await instanceSettings.getGeneral());
+      if (providerApiTest) assertProviderApiPlacementPolicy(await instanceSettings.getGeneral(), providerApiTest.provider);
       const requestedEnvironmentId = providerApiTest ? null : await resolveAdapterTestEnvironmentId(
         companyId,
         // Omission tests the saved selection. Explicit null tests a prospective

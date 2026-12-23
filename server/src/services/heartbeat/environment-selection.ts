@@ -343,7 +343,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   };
   const executionForcedToKubernetes =
     isExecutionForcedToKubernetes(executionPolicy);
-  if (providerApiPlacement) assertProviderApiPlacementPolicy(executionPolicy);
+  if (providerApiPlacement) assertProviderApiPlacementPolicy(executionPolicy, providerApiPlacement.provider);
   let selectedEnvironmentId = environmentResolution.environmentId;
   let kubernetesEnvironment: Awaited<ReturnType<typeof environmentsSvc.findKubernetesEnvironment>> = null;
   if (executionForcedToKubernetes && !providerApiPlacement && !startsNoHostProcess) {
