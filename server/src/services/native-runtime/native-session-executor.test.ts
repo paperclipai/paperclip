@@ -7951,8 +7951,10 @@ describe("retained native cleanup activation", () => {
         expect(transactionOpen).toBe(true);
         expect(statement.params).toContain(run.companyId);
         if (statement.sql.includes("from heartbeat_runs")) return [{ id: run.nativeIssueId }];
-        if (statement.sql.includes("origin_kind")) return [{ id: run.nativeIssueId, originKind: null, originId: null }];
-        if (statement.sql.includes("with recursive affected")) return [{ issueId: run.nativeIssueId }];
+        if (statement.sql.includes("affected(id) as")) {
+          expect(statement.params).toContainEqual([run.nativeIssueId]);
+          return [{ issueId: run.nativeIssueId, isSeed: true, originKind: null, originId: null }];
+        }
         throw new Error(`Unexpected cleanup fixture query: ${statement.sql}`);
       },
       select: () => ({

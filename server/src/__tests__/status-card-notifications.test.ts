@@ -1,11 +1,20 @@
 import { expect, it, vi } from "vitest";
+import type { SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { installDatabaseWorkSignals, subscribeDatabaseWork } from "../../../packages/db/src/work-signals.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { notifyExecutionRunWork, writeExecutionControl } from "../services/execution-control-notifications.js";
 
 it.each([false, true])("keeps execution queue consumers intact and emits only a known status-card company scope (%s)", async scoped => {
   const owner = installDatabaseWorkSignals({ execute: vi.fn(async () => []), transaction: async (fn: (tx: object) => Promise<unknown>) =>
-    fn({ execute: async () => [{ xid: "1" }] }) });
+    fn({ execute: async (query: SQL) => {
+      const statement = new PgDialect().sqlToQuery(query);
+      if (statement.sql.includes("pg_current_xact_id")) return [{ xid: "1" }];
+      expect(statement.sql).toContain("from heartbeat_runs");
+      expect(statement.params).toContain("changed-company");
+      expect(statement.params).toContain("changed-run");
+      return [];
+    } }) });
   const queues = [DELIVERY_QUEUES.executionStatus, DELIVERY_QUEUES.executionFinalization, DELIVERY_QUEUES.executionReplacement,
     DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.issueMonitors];
   const settled: Array<{ queue: string; hints?: string[] }> = [];

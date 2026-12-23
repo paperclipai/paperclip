@@ -367,7 +367,7 @@ describe.skipIf(!support.supported)("issue checkout stale-lock consolidation and
 
   it.each(["checkout", "recovery"] as const)("publishes a company-wide retention hint when the %s graph exceeds its issue limit", async (graph) => {
     const f = await seedIssueFixture();
-    let sourceIssueId = f.issueId;
+    let sourceIssueId: string = f.issueId;
     if (graph === "recovery") {
       const [referenced] = await db.insert(issues).values({
         companyId: f.companyId,
