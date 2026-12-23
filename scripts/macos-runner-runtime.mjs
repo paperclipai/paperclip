@@ -179,9 +179,6 @@ export function extractRunnerArtifactsImage(buildContexts) {
 }
 
 export function extractCrossArchLinuxRuntime({ platform, runnerImage, stageDir, emptyDir, dockerfilePath }) {
-  // Stream a single tar archive out of BuildKit instead of `--output type=local`:
-  // `type=local` syncs every file in the ~2 GB provider-pack individually over gRPC
-  // fsutil, which timed out after 10 minutes on hosted ubuntu-24.04-arm runners.
   execFileSync("bash", [
     "-o", "pipefail",
     "-c",
