@@ -226,44 +226,51 @@ describeEmbeddedPostgres("round 4: tool_profile_entries and chat_actions scan el
     try {
       const { companyId, agentId, connectionId, catalogEntryId, profileId } = await seedBaseFixtures("cache");
 
-      // Warm the tool_profile_entries cache for profileId.
-      const warmed = await readCachedToolProfileEntriesByProfileIds(isolatedDb, companyId, [profileId]);
-      expect(warmed).toHaveLength(1);
-
       const access = toolAccessService(isolatedDb);
 
-      const countProfileEntryQueries = async (fn: () => Promise<unknown>) => {
+      const countProfileEntryQueries = async <T>(fn: () => Promise<T>): Promise<{ result: T; count: number }> => {
         meter.startLog();
+        let result: T;
         try {
-          await fn();
+          result = await fn();
         } finally {
-          // stopLog called below
+          // stopLog called after try block
         }
         const statements = meter.stopLog();
-        return statements.filter((s) => s.sql.includes("tool_profile_entries")).length;
+        return {
+          result,
+          count: statements.filter((s) => s.sql.includes("tool_profile_entries")).length,
+        };
       };
+
+      // Prove the statement meter observes cold tool_profile_entries queries before asserting 0 on warm reads.
+      const coldWarmup = await countProfileEntryQueries(() =>
+        readCachedToolProfileEntriesByProfileIds(isolatedDb, companyId, [profileId]),
+      );
+      expect(coldWarmup.result).toHaveLength(1);
+      expect(coldWarmup.count).toBe(1);
 
       // 1. profiles/resolution.ts: all 3 uncached callers now hit readCachedToolProfileEntriesByProfileIds
       expect(
-        await countProfileEntryQueries(() =>
+        (await countProfileEntryQueries(() =>
           access.getEffectiveProfilesForAgent(companyId, agentId, { view: "connections" }),
-        ),
+        )).count,
       ).toBe(0);
       expect(
-        await countProfileEntryQueries(() =>
+        (await countProfileEntryQueries(() =>
           access.getEffectiveProfilesForAgent(companyId, agentId),
-        ),
+        )).count,
       ).toBe(0);
       expect(
-        await countProfileEntryQueries(() =>
+        (await countProfileEntryQueries(() =>
           access.getConnectionAssignmentsForAgent(companyId, agentId, [connectionId]),
-        ),
+        )).count,
       ).toBe(0);
 
       // 2. token-broker/admission.ts: hasExplicitConnectionTokenMintProfileGrant
       const admission = createTokenBrokerAdmission(isolatedDb, () => new Date());
       expect(
-        await countProfileEntryQueries(() =>
+        (await countProfileEntryQueries(() =>
           admission.hasExplicitConnectionTokenMintProfileGrant({
             companyId,
             agentId,
@@ -271,7 +278,7 @@ describeEmbeddedPostgres("round 4: tool_profile_entries and chat_actions scan el
             issueId: null,
             routineId: null,
           }),
-        ),
+        )).count,
       ).toBe(0);
 
       // 3. connection-intent-policies.ts: syncConnectionIntentPoliciesForProfile & deleteOrphanedConnectionIntentPolicies
@@ -308,24 +315,28 @@ describeEmbeddedPostgres("round 4: tool_profile_entries and chat_actions scan el
         config: { source: "connection_intent", connectionId, agentId },
       }).returning();
 
-      // Prime cache for intentProfileId.
-      await readCachedToolProfileEntriesByProfileIds(isolatedDb, companyId, [intentProfileId]);
+      // Prime cache for intentProfileId and prove cold read hits the DB.
+      const coldIntentWarmup = await countProfileEntryQueries(() =>
+        readCachedToolProfileEntriesByProfileIds(isolatedDb, companyId, [intentProfileId]),
+      );
+      expect(coldIntentWarmup.result).toHaveLength(1);
+      expect(coldIntentWarmup.count).toBe(1);
 
       expect(
-        await countProfileEntryQueries(() =>
+        (await countProfileEntryQueries(() =>
           syncConnectionIntentPoliciesForProfile(isolatedDb, companyId, {
             id: intentProfileId,
             profileKey: intentProfileKey,
             metadata: intentProfileMeta,
             defaultAction: "deny",
           }),
-        ),
+        )).count,
       ).toBe(0);
 
       expect(
-        await countProfileEntryQueries(() =>
+        (await countProfileEntryQueries(() =>
           deleteOrphanedConnectionIntentPolicies(isolatedDb, companyId, connectionId, [policy!]),
-        ),
+        )).count,
       ).toBe(0);
 
       // Inside a transaction, readCachedToolProfileEntriesByProfileIds bypasses cache and observes uncommitted deletes.
