@@ -320,9 +320,21 @@ Maintenance ignores originating run/agent context and uses project consent only.
 A Runner task's `prepare` and `resume` (`environmentTask`) may also request a
 repository of the task's own project or of a project it mentions, so the provider
 can refresh secondary checkouts. The project must be one of the task's projects,
-which Core resolved when it admitted the task. Each request rechecks that the run
+which Core resolved when it admitted the run. Each request rechecks that the run
 is active and that the run's actor may read the project, then uses the run's GitHub credential for that repository, as a
 local run's referenced-project checkout does. Project consent is never lent there.
+
+Mentions are read once per run, at admission, and not again on each credential
+request. Core takes the permissions a mention grants at the moment it reads the
+title, description and comments for that run. The same admitted list already
+chose the repositories mounted into the run, so a later credential request can
+only refresh a checkout the run can already see. If a person removes a mention
+while the run is active, the run keeps that project until it ends; the next run
+reads the current mentions and drops it. This settles the race between editing a
+mention and a preparation in progress without a second mention lookup per request.
+A removed mention does not bypass any other check: the active-run, `project:read`
+and trust-policy checks still run on every request, so revoking the actor's
+project access or lowering the project's trust stops the credential at once.
 Core delivery-proof cleanup uses the same project consent before contacting GitHub,
 bound to the provider's stored source project and repository. It repeats authorization
 for the final proof before removal; a changed source or revoked grant retains storage.
