@@ -31,6 +31,11 @@ const STORES = {
 const MUSE_OPERATION_HINT = "muse-native-operations";
 type Provider=keyof typeof STORES;
 type Database=Db|ExternalAdmissionTransaction;
+export const GROK_CONNECTED_RECEIPT_WAIT_MS = 12_000;
+export type NativeOperationOptions = {
+  deadline: number;
+  beforeReserve?: (tx: ExternalAdmissionTransaction) => Promise<void>;
+};
 interface Binding extends Record<string,unknown> {id:string;companyId:string;agentId:string;generation:number;operatorId:string;status:string;revokedAt:Date|null;grantId:string|null;providerKind:"openai_dot"|"grok_bot"|null}
 interface Assignment extends Record<string,unknown> {id:string;companyId:string;agentId:string;bindingId:string;bindingGeneration:number;runId:string;normalizedSessionId:string;turnId:string;revision:number;controllerGeneration:number;status:string;acceptBy:Date|string;expiresAt:Date|string;createdAt:Date|string;offeredAt:Date|string;claimedAt:Date|string|null}
 interface Receipt extends Record<string,unknown> {id:string;companyId:string;assignmentId:string;requestId:string;digest:string;command:Record<string,unknown>;status:string;outcome:Record<string,unknown>|null;continuationReceiptId:string|null}
@@ -215,7 +220,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       else throw error;
     }
   }
-  async function reserveNativeOperation(subject:S,authority:Authority,command:ExternalProviderOperation,proof?:{continuationReceiptId:string;continuationPersisted:true}) {
+  async function reserveNativeOperation(subject:S,authority:Authority,command:ExternalProviderOperation,proof?:{continuationReceiptId:string;continuationPersisted:true},beforeReserve?:NativeOperationOptions["beforeReserve"]) {
     const id=authority.assignment.id;
     return db.transaction(tx=>withExecutionAdmission(tx,authority.binding.companyId,authority.binding.agentId,authority.assignment.runId,async()=>{
       const b=await currentBinding(tx,authority.binding.id,authority.binding.generation);await assertCurrentAuthority(tx,b);
@@ -261,6 +266,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
           if(!delivery||proof?.continuationPersisted!==true||!z.uuid().safeParse(proof.continuationReceiptId).success)throw conflict("Persist input in this exact turn before consumption.");
         }
       }
+      await beforeReserve?.(tx);
       const [created]=await tx.execute<Receipt>(sql`insert into ${operationTable} (company_id,assignment_id,request_id,digest,command${provider==="muse"?sql`,continuation_receipt_id`:sql``}) values (${a.companyId}::uuid,${id}::uuid,${command.requestId}::uuid,${command.digest},${JSON.stringify(command)}::jsonb${provider==="muse"?sql`,${proof?.continuationReceiptId??null}::uuid`:sql``}) returning ${receiptColumns}`);
       if(!created)throw conflict("Operation reservation failed.");
       // Only a hint to a running controller. The reservation is durable, the
@@ -272,14 +278,14 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       return {reserved:created, inserted:true};
     }));
   }
-  async function operation(subject:S,id:string,requestId:string,action:ExternalProviderOperation["action"],input:Record<string,unknown>,proof?:{continuationReceiptId:string;continuationPersisted:true}) {
+  async function operation(subject:S,id:string,requestId:string,action:ExternalProviderOperation["action"],input:Record<string,unknown>,proof?:{continuationReceiptId:string;continuationPersisted:true},options?:NativeOperationOptions) {
     const authority=await identity.authorize(subject,id),{binding:b,assignment:a}=authority;
     if(!z.uuid().safeParse(requestId).success||Buffer.byteLength(JSON.stringify(input))>256*1024)throw conflict("Use a UUID requestId and bounded arguments.");
     if(provider==="openai_dot"&&["request_user_input","consume_input"].includes(action))throw forbidden("Dot-family runtime questions remain disabled.");
     if(action==="request_user_input")parsePaperclipQuestionSet(input.questionSet);
     if(action==="renew"&&(!Number.isSafeInteger(input.expiresAtUnixMs)||Number(input.expiresAtUnixMs)<=Date.now()||Number(input.expiresAtUnixMs)>Date.now()+2*60*60_000||Number(input.expiresAtUnixMs)>a.createdAt.getTime()+24*60*60_000))throw conflict("Renewal must stay within the two-hour rolling and 24-hour total lease bounds.");
     const command:ExternalProviderOperation={requestId,bindingId:b.id,bindingGeneration:b.generation,runId:a.runId,normalizedSessionId:a.normalizedSessionId,turnId:a.turnId,assignmentRevision:a.revision,action,input,digest:externalOperationDigest(action,input)};
-    const {reserved, inserted}=await reserveNativeOperation(subject,authority,command,proof);
+    const {reserved, inserted}=await reserveNativeOperation(subject,authority,command,proof,options?.beforeReserve);
     if (inserted && provider === "muse" && action === "accept") recordMuseHandoff("claim", a.runId, a.offeredAt ?? a.createdAt);
     // The attached native controller is process-local. A request on another
     // replica cannot forward directly and must cover one owner drain cycle.
@@ -291,9 +297,10 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     const localMuseWait = provider === "muse" && localController;
     const runnerConnected = () => ports.get(a.runId)?.isRunnerConnected?.() === true;
     const grokWait = provider === "openai_dot" && b.providerKind === "grok_bot" &&
-      (action === "accept" || action === "tool") && runnerConnected();
+      (action === "accept" || action === "tool" || (action === "finish" && options !== undefined)) && runnerConnected();
     const waitStartedAt = performance.now();
-    const deadline = waitStartedAt + (grokWait ? 12_000 : crossReplicaMuseWait ? 2_500 : 1_500);
+    const deadline = Math.min(waitStartedAt + (grokWait ? GROK_CONNECTED_RECEIPT_WAIT_MS : crossReplicaMuseWait ? 2_500 : 1_500),
+      options?.deadline ?? Infinity);
     // Subscribe before the first read. Signals only wake readers. Each one
     // still checks the durable outcome and current authority on return.
     const observer = grokWait || localMuseWait ? receiptSignals.observe(reserved.id) : null;
@@ -550,8 +557,8 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
   }
   return {
     operation, operationStatus, port,
-    submitInlineGrokReport: (subject:S, assignmentId:string, requestId:string, report:Record<string,unknown>) =>
-      operation(subject, assignmentId, requestId, "tool", report),
+    submitInlineGrokReport: (subject:S, assignmentId:string, requestId:string, report:Record<string,unknown>, wait?:NativeOperationOptions) =>
+      operation(subject, assignmentId, requestId, "tool", report, undefined, wait),
     revokeRun:async(runId:string)=>{await ports.get(runId)?.revoke?.().catch(()=>{});},
   };
 }
