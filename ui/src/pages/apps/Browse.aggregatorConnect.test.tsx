@@ -46,10 +46,6 @@ vi.mock("@/hooks/useChatConnectorsEnabled", async (importOriginal) => {
   return { ...actual, useChatConnectorsEnabled: () => ({ enabled: fixtures.chatEnabled }) };
 });
 
-vi.mock("@/hooks/useMemoryConnectorsEnabled", () => ({
-  useMemoryConnectorsEnabled: () => ({ enabled: false }),
-}));
-
 vi.mock("@/hooks/useConnectorAvailability", () => ({
   useConnectorAvailability: () => ({ enabled: fixtures.connectorEnabled }),
 }));
