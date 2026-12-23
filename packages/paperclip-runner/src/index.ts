@@ -97,6 +97,14 @@ export {
   readGeneratedAntigravitySwarmCredentialFacts, type GeneratedAntigravitySwarmChannel, type GeneratedAntigravitySwarmCredentialFacts,
 } from "./drivers/acpx/generated-sidecar-contract.js";
 export { AntigravityModelDiscoveryCleanupError, discoverAntigravityModels, type AntigravityModelCatalog } from "./drivers/acpx/antigravity-models.js";
+export {
+  AntigravityUsageError,
+  antigravityUsageArgs,
+  readAntigravityUsage,
+  type AntigravityUsageErrorCode,
+  type AntigravityUsageProcessHandle,
+  type ReadAntigravityUsageOptions,
+} from "./drivers/acpx/antigravity-usage.js";
 export { AntigravityCliRuntimeError, resolveAntigravityCliLaunch, type AntigravityCliLaunch, type AntigravityCliLaunchOptions, type AntigravityCliRuntimeErrorCode } from "./drivers/acpx/antigravity-cli-installation.js";
 export { acpxRuntimeSessionDirectoryName, resolveAcpxRuntimeRoot } from "./drivers/acpx/recovery-identity.js";
 export {

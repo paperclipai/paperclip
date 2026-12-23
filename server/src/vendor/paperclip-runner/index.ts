@@ -12,6 +12,9 @@ type RunnerModule = typeof import("@paperclipai/paperclip-runner");
 export type {
   AntigravityBrowserLoginFailureReason,
   AntigravityBrowserLoginState,
+  AntigravityUsageErrorCode,
+  AntigravityUsageProcessHandle,
+  ReadAntigravityUsageOptions,
   GeneratedAntigravitySwarmChannel,
   GeneratedAntigravitySwarmCredentialFacts,
   NativeCursorCloudConfig,
@@ -266,6 +269,9 @@ export const GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD = runner.GENERAT
 export const GENERATED_ANTIGRAVITY_SWARM_DEFAULT_CHANNEL = runner.GENERATED_ANTIGRAVITY_SWARM_DEFAULT_CHANNEL;
 export const readGeneratedAntigravitySwarmCredentialFacts = runner.readGeneratedAntigravitySwarmCredentialFacts;
 export const discoverAntigravityModels = runner.discoverAntigravityModels;
+export const AntigravityUsageError = runner.AntigravityUsageError;
+export const antigravityUsageArgs = runner.antigravityUsageArgs;
+export const readAntigravityUsage = runner.readAntigravityUsage;
 export const AntigravityModelDiscoveryCleanupError = runner.AntigravityModelDiscoveryCleanupError;
 export const AntigravityRuntimeUnavailableError = runner.AntigravityRuntimeUnavailableError;
 export const PROVIDER_PACK_COMPATIBILITY = runner.PROVIDER_PACK_COMPATIBILITY;
