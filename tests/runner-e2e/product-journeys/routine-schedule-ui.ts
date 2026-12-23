@@ -15,7 +15,12 @@ export async function fillRoutineCreateForm(page: Page, input: {
   await dialog.getByRole("button", { name: "No project", exact: true }).focus();
   await dialog.getByPlaceholder("Search projects…", { exact: true }).fill(input.projectName);
   await dialog.getByRole("button", { name: input.projectName, exact: true }).click();
-  await fillTaskPrompt(dialog.getByRole("textbox", { name: "Instructions", exact: true }), input.prompt);
+  // A locator can switch from the lazy textarea to the rich editor between
+  // fillTaskPrompt's probe and fill, which escapes the Markdown fences.
+  const instructions = dialog.getByRole("textbox", { name: "Instructions", exact: true });
+  await instructions.focus();
+  await dialog.getByTestId("lazy-markdown-editor-fallback").waitFor({ state: "detached", timeout: 20_000 });
+  await fillTaskPrompt(instructions, input.prompt);
 }
 
 /** The fixture owns exactly one schedule; use its normal page popover. */
