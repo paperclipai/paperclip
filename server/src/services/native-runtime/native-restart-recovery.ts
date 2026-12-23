@@ -1614,6 +1614,26 @@ export async function claimNativeRestartRecoveries(input: {
         const deferred = await deferRemoteRetry("native_retry_admission_ineligible", ["done", "cancelled"].includes(issue.status));
         if (deferred) return deferred;
       }
+      // A person cancelled the task while this run waited for its same-run
+      // bootstrap retry. The cancel released the task's lock, and no provider
+      // session exists to keep, so nothing remains to resume. Settle it as an
+      // acknowledged Stop does, instead of exhausting its admission and
+      // reporting a run failure for work the person chose to stop.
+      if (lockLostBootstrapRetry && issue.status === "cancelled" && !admission.exhausted
+        && row.coordinator.failureDetail?.providerSessionEstablished !== true) {
+        if (input.liveRunExecutions?.has(row.run.id)) {
+          return { kind: "awaiting_evidence", runId: row.run.id, reason: "current_controller_preparing" } as const;
+        }
+        return await retireRetryableNativeRun(tx as unknown as Db, {
+          run: row.run,
+          coordinator: row.coordinator,
+          controller,
+          restartKind: input.restartKind,
+          recoveryRequestId: input.recoveryRequestId ?? null,
+          now,
+          outcome: { kind: "cancelled" },
+        });
+      }
       if (lockLostBootstrapRetry && !admission.exhausted) {
         const deferred = await deferRemoteRetry("issue_execution_lock_changed");
         if (deferred) return deferred;

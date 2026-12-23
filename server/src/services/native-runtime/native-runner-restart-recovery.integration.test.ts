@@ -4049,6 +4049,66 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
     }
   });
 
+  it("settles a bootstrap retry whose task a person cancelled as cancelled, without a run failure report", async () => {
+    // The executor parked the run as a same-run bootstrap retry, then the
+    // person cancelled the task: the cancel cleared the task's execution lock
+    // but left the parked retry. Nothing remains to resume.
+    const fixture = await seedUnlaunchedRemoteClaim("CANCELLED-TASK-RETRY", { bootstrapRetry: true });
+    await fixture.db.update(issues).set({ status: "cancelled", cancelledAt: new Date(),
+      executionRunId: null, checkoutRunId: null }).where(eq(issues.id, fixture.issueId));
+    const captureCallsBefore = mockCaptureRunFailure.mock.calls.length;
+
+    expect(await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
+      restartKind: "hard", runIds: [fixture.runId] })).toEqual([
+      { kind: "blocked", runId: fixture.runId, reason: "native_retry_cancelled" },
+    ]);
+    await waitForPendingRunFailureReports();
+
+    const [run] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    expect(run).toMatchObject({ status: "cancelled", error: null });
+    expect(run.errorCode).not.toBe("native_restart_recovery_blocked");
+    const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, fixture.runId));
+    expect(coordinator).toMatchObject({ phase: "terminal_failure", failureCode: "native_retry_cancelled",
+      nextAttemptAt: null, leaseOwner: null });
+    const [issue] = await fixture.db.select().from(issues).where(eq(issues.id, fixture.issueId));
+    expect(issue).toMatchObject({ status: "cancelled", executionRunId: null });
+    expect(await fixture.db.select().from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, fixture.issueId))).toHaveLength(0);
+    expect(mockCaptureRunFailure.mock.calls.slice(captureCallsBefore)).toHaveLength(0);
+  });
+
+  it("does not settle a cancelled task's retry as cancelled when its failure recorded a provider session", async () => {
+    const fixture = await seedUnlaunchedRemoteClaim("CANCELLED-TASK-SESSION-RETRY", { bootstrapRetry: true });
+    const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, fixture.runId));
+    await fixture.db.update(nativeRunFinalizations).set({ failureDetail: {
+      ...coordinator.failureDetail, providerSessionEstablished: true,
+    } }).where(eq(nativeRunFinalizations.runId, fixture.runId));
+    await fixture.db.update(issues).set({ status: "cancelled", cancelledAt: new Date(),
+      executionRunId: null, checkoutRunId: null }).where(eq(issues.id, fixture.issueId));
+
+    const [disposition] = await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
+      restartKind: "hard", runIds: [fixture.runId] });
+    expect(disposition).toMatchObject({ kind: "blocked", reason: "issue_execution_lock_changed" });
+    const [run] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    expect(run.status).not.toBe("cancelled");
+  });
+
+  it("still defers a bootstrap retry whose open task's lock moved to another run", async () => {
+    const fixture = await seedUnlaunchedRemoteClaim("LOCK-MOVED-OPEN-RETRY", { bootstrapRetry: true });
+    await fixture.db.update(issues).set({ executionRunId: null }).where(eq(issues.id, fixture.issueId));
+
+    expect(await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
+      restartKind: "hard", runIds: [fixture.runId] })).toEqual([expect.objectContaining({
+      kind: "blocked", runId: fixture.runId, reason: "issue_execution_lock_changed" })]);
+    const [run] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    expect(run.status).toBe("failed");
+    const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, fixture.runId));
+    expect(coordinator.phase).toBe("retryable_failure");
+  });
+
   it("leaves a remote exact-checkpoint retry to its own admission path", async () => {
     const fixture = await seedUnlaunchedRemoteClaim("EXACT-RETRY", { bootstrapRetry: true });
     await fixture.db.update(nativeRunFinalizations).set({ failureDetail: { recoveryMode: "exact_checkpoint_resume" } })
