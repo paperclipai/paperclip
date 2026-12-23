@@ -1352,11 +1352,18 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
     });
     if (!committed) {
       // The reaper or a user cancel already terminated the row. Leave its
-      // terminal in place. Read the saved outcome before reporting so user
-      // cancellations never inflate timeout error counts.
+      // terminal in place. Read and decode the saved outcome (including
+      // `cleanup_pending`) before reporting so user cancellations never
+      // inflate timeout counts while real reaper timeouts are still recorded.
       const saved = await store.get(sessionId).catch(() => null);
+      const savedOutcome =
+        saved?.status === "cleanup_pending"
+          ? decodePendingTerminal(saved.failureReason)
+          : saved
+            ? { terminal: saved.status, reason: saved.failureReason }
+            : null;
       activity("timed_out");
-      if (saved?.status === "timed_out" || saved?.status === "failed") {
+      if (savedOutcome?.terminal === "timed_out" || savedOutcome?.terminal === "failed") {
         emitConnectionError({
           companyId,
           userId,
@@ -1366,7 +1373,7 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
           authMethod: "device_login",
           stage: stage ?? "callback",
           flow: "api",
-          errorCode: saved.status === "timed_out" ? "timeout" : (saved.failureReason ?? "device_login_failed"),
+          errorCode: savedOutcome.terminal === "timed_out" ? "timeout" : (savedOutcome.reason ?? "device_login_failed"),
         });
       }
       return {
