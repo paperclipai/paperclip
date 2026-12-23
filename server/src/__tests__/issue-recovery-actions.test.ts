@@ -1373,6 +1373,65 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     })).toBeNull();
   });
 
+  it("does not move a review participant's passed quota reset to the next day", async () => {
+    const { companyId, managerId, coderId, sourceIssueId } = await seedCompany();
+    const stageId = randomUUID();
+    await db.update(issues).set({
+      status: "in_review",
+      assigneeAgentId: coderId,
+      executionPolicy: {
+        mode: "normal",
+        commentRequired: true,
+        stages: [{
+          id: stageId,
+          type: "review",
+          approvalsNeeded: 1,
+          participants: [{ id: randomUUID(), type: "agent", agentId: managerId, userId: null }],
+        }],
+      },
+      executionState: {
+        status: "pending",
+        currentStageId: stageId,
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: managerId, userId: null },
+        returnAssignee: { type: "agent", agentId: coderId, userId: null },
+        reviewRequest: null,
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    }).where(eq(issues.id, sourceIssueId));
+    const runId = randomUUID();
+    const reset = new Date(Math.floor(Date.now() / 60_000) * 60_000 - 10 * 60_000);
+    const finishedAt = new Date(reset.getTime() - 11 * 60 * 60_000);
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId: managerId,
+      invocationSource: "automation",
+      status: "failed",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      error: `You've hit your weekly limit · resets ${kolkataClock(reset)} (Asia/Kolkata)`,
+      errorCode: "provider_quota",
+      startedAt: new Date(finishedAt.getTime() - 60_000),
+      finishedAt,
+      contextSnapshot: { issueId: sourceIssueId },
+    });
+    const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
+
+    const result = await recovery.reconcileStrandedAssignedIssues();
+
+    expect(result.providerQuotaMonitored).toBe(1);
+    const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
+    expect(updatedIssue!.monitorNextCheckAt!.getTime()).toBeLessThanOrEqual(Date.now());
+    const [updatedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(updatedRun?.resultJson).toMatchObject({ retryNotBefore: reset.toISOString() });
+    expect(await agentProviderLimitCooldown(db, {
+      companyId, agentId: managerId, credential: { kind: "host" }, now: new Date(),
+    })).toBeNull();
+  });
+
   it("schedules another provider-quota monitor after a prior quota monitor fired", async () => {
     const { companyId, coderId, sourceIssueId } = await seedCompany();
     await db.update(issues).set({ monitorAttemptCount: 1 }).where(eq(issues.id, sourceIssueId));

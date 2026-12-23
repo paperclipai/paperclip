@@ -319,6 +319,7 @@ const latestIssueRunForAgentStatement = preparedStatement((db: Db) =>
       resultJson: recoveryRunResultColumn,
       startedAt: heartbeatRuns.startedAt,
       createdAt: heartbeatRuns.createdAt,
+      finishedAt: heartbeatRuns.finishedAt,
     })
     .from(heartbeatRuns)
     .where(
@@ -347,6 +348,7 @@ const latestIssueRunSinceStatement = preparedStatement((db: Db) =>
       resultJson: recoveryRunResultColumn,
       startedAt: heartbeatRuns.startedAt,
       createdAt: heartbeatRuns.createdAt,
+      finishedAt: heartbeatRuns.finishedAt,
     })
     .from(heartbeatRuns)
     .where(
@@ -603,10 +605,10 @@ type LatestIssueRun =
       | "livenessState"
       | "startedAt"
       | "createdAt"
+      | "finishedAt"
     > & {
       resultJson?: unknown;
       rowVersion?: string;
-      finishedAt?: Date | null;
       retryOfRunId?: string | null;
       scheduledRetryReason?: string | null;
       runnerProfileJson?: unknown;
@@ -1477,6 +1479,7 @@ export function recoveryService(
         resultJson: recoveryRunResultColumn,
         startedAt: heartbeatRuns.startedAt,
         createdAt: heartbeatRuns.createdAt,
+        finishedAt: heartbeatRuns.finishedAt,
       })
       .from(heartbeatRuns)
       .where(
@@ -2505,6 +2508,7 @@ export function recoveryService(
         resultJson: recoveryRunResultColumn,
         startedAt: heartbeatRuns.startedAt,
         createdAt: heartbeatRuns.createdAt,
+        finishedAt: heartbeatRuns.finishedAt,
       })
       .from(heartbeatRuns)
       .where(
