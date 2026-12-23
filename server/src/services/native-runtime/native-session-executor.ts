@@ -102,6 +102,7 @@ import { environmentTaskOperationSchema, environmentTaskResultSchema } from "@pa
 import { preparePluginRunnerCredentials } from "./plugin-runner-credentials.js";
 import {
   createPluginRunnerTaskOwner,
+  retireResumedPluginRunnerTask,
   verifyPluginRunnerTaskReattachment,
 } from "./plugin-runner-task.js";
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
@@ -11534,21 +11535,95 @@ function formatRemoteWarmSessionUnprovenDetail(
   return redactSensitiveText(parts.join(" ")).trim();
 }
 
-async function retireSettledPluginRunnerTask(
-  runnerTask: PluginRunnerTask,
-  taskId: string,
-): Promise<void> {
-  await runnerTask({ kind: "stop" }, { expectedTaskId: taskId });
-  const stopped = environmentTaskResultSchema.parse(
-    await runnerTask({ kind: "status" }, { expectedTaskId: taskId }),
-  );
-  if (stopped.kind !== "status" || stopped.executionStopped !== true) {
-    throw new Error("Plugin Runner termination is unconfirmed; reconcile the saved task");
+export async function retireAndRelaunchSettledWarmPluginTask<TBackend>(input: {
+  target: AdapterExecutionTarget | null | undefined;
+  warmConfigDigest: string | null;
+  pluginTaskDescriptionTaskId?: string;
+  recovery: Pick<RemoteWarmSessionRecovery, "identity" | "portableSourceTaskId" | "remote">;
+  recovered?: { reason?: string; failureClass?: string; cause?: unknown } | null;
+  failureCause: unknown;
+  controlPlaneStatePath: string | null | undefined;
+  preRecoveryControlPlaneStateBytes: Buffer | null;
+  finishStartupContext: () => Promise<void>;
+  activateRelaunch: (options: {
+    resumeFrom: string;
+    replacementDescription: PluginTaskDescription;
+  }) => Promise<void>;
+  createBackend: () => Promise<TBackend>;
+  signal?: AbortSignal;
+  pollMs?: number;
+  stopTimeoutMs?: number;
+}): Promise<
+  | { kind: "not_applicable" }
+  | { kind: "relaunched"; backend: TBackend }
+  | { kind: "unproven"; error: Error }
+> {
+  if (
+    input.warmConfigDigest === null ||
+    input.target?.kind !== "remote" ||
+    input.target.transport !== "sandbox" ||
+    !input.target.runnerTask
+  ) {
+    return { kind: "not_applicable" };
   }
-  if (stopped.sessionStateAvailable === false) {
-    throw new Error("Plugin Runner retained session state is unavailable after stop");
+  const runnerTask = input.target.runnerTask;
+  const retainedTaskId =
+    input.pluginTaskDescriptionTaskId ?? input.target.sandboxLeaseAcquisition?.providerLeaseId;
+  const unprovenResult = (errorOverride?: unknown): { kind: "unproven"; error: Error } => ({
+    kind: "unproven",
+    error: createRemoteWarmSessionUnprovenError(
+      input.recovery,
+      errorOverride !== undefined
+        ? {
+            reason: errorOverride instanceof Error ? errorOverride.message : String(errorOverride),
+            cause: errorOverride,
+          }
+        : input.recovered ?? {
+            reason: input.failureCause instanceof Error ? input.failureCause.message : String(input.failureCause),
+            cause: input.failureCause,
+          },
+    ),
+  });
+  if (!retainedTaskId) {
+    return unprovenResult();
   }
-  await runnerTask({ kind: "complete" }, { expectedTaskId: taskId });
+  // Release any startup context locked to `retainedTaskId` (e.g. via prefetchEndpoint
+  // during `runner.resume.claim_released`) and explicitly retire the resumed/exited
+  // task before `describe` replaces it.
+  await input.finishStartupContext();
+  try {
+    const retired = await retireResumedPluginRunnerTask(runnerTask, {
+      expectedTaskId: retainedTaskId,
+      requireRetainedSession: true,
+      signal: input.signal,
+      pollMs: input.pollMs,
+      stopTimeoutMs: input.stopTimeoutMs,
+    });
+    if (!retired) {
+      return unprovenResult(new Error("Plugin Runner retirement cancelled"));
+    }
+    const description = environmentTaskResultSchema.parse(await runnerTask({ kind: "describe" }));
+    if (description.kind !== "description" || description.taskId === retainedTaskId) {
+      return unprovenResult();
+    }
+    if (input.controlPlaneStatePath) {
+      if (input.preRecoveryControlPlaneStateBytes) {
+        mkdirSync(dirname(input.controlPlaneStatePath), { recursive: true, mode: 0o700 });
+        const temporary = `${input.controlPlaneStatePath}.${randomUUID()}.tmp`;
+        writeFileSync(temporary, input.preRecoveryControlPlaneStateBytes, { flag: "wx", mode: 0o600 });
+        renameSync(temporary, input.controlPlaneStatePath);
+      } else {
+        rmSync(input.controlPlaneStatePath, { force: true });
+      }
+    }
+    await input.activateRelaunch({
+      resumeFrom: retainedTaskId,
+      replacementDescription: description,
+    });
+    return { kind: "relaunched", backend: await input.createBackend() };
+  } catch (retirementError) {
+    return unprovenResult(retirementError);
+  }
 }
 
 /**
@@ -16495,60 +16570,33 @@ async function executePaperclipNativeSessionAttempt(
             ? readSettledPluginRunnerTaskExitState(failureCause)
             : undefined;
         const target = input.runnerExecutionTarget;
-        if (settledExitState && warmConfigDigest !== null && target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask) {
-          const retainedTaskId = pluginTaskDescription?.taskId ?? target.sandboxLeaseAcquisition?.providerLeaseId;
-          const failRemoteWarmSessionUnproven = (errorOverride?: unknown): never => {
-            throw createRemoteWarmSessionUnprovenError(
-              recovery,
-              errorOverride !== undefined
-                ? {
-                    recovered: false,
-                    reason: errorOverride instanceof Error ? errorOverride.message : String(errorOverride),
-                    cause: errorOverride,
-                  }
-                : recovered ?? {
-                    recovered: false,
-                    reason: failureCause instanceof Error ? failureCause.message : String(failureCause),
-                    cause: failureCause,
-                  },
-            );
-          };
-          if (!retainedTaskId) {
-            failRemoteWarmSessionUnproven();
-          }
-          const activeRetainedTaskId = retainedTaskId!;
-          // Release any startup context locked to `retainedTaskId` (e.g. via prefetchEndpoint
-          // during `runner.resume.claim_released`) and explicitly retire the resumed/exited
-          // task before `describe` replaces it.
-          await finishStartupContextForFallback();
-          const description = await (async () => {
-            try {
-              await retireSettledPluginRunnerTask(target.runnerTask!, activeRetainedTaskId);
-              return environmentTaskResultSchema.parse(await target.runnerTask!({ kind: "describe" }));
-            } catch (retirementError) {
-              return failRemoteWarmSessionUnproven(retirementError);
-            }
-          })();
-          if (description.kind === "description" && description.taskId !== activeRetainedTaskId) {
-            if (controlPlaneStatePath) {
-              if (preRecoveryControlPlaneStateBytes) {
-                mkdirSync(dirname(controlPlaneStatePath), { recursive: true, mode: 0o700 });
-                const temporary = `${controlPlaneStatePath}.${randomUUID()}.tmp`;
-                writeFileSync(temporary, preRecoveryControlPlaneStateBytes, { flag: "wx", mode: 0o600 });
-                renameSync(temporary, controlPlaneStatePath);
-              } else {
-                rmSync(controlPlaneStatePath, { force: true });
-              }
-            }
-            await activateSettledWarmPluginTaskRelaunch({
-              recovery,
-              resumeFrom: activeRetainedTaskId,
-              replacementDescription: description,
-            });
-            runnerdBackend = await createExecutionBackend();
+        if (settledExitState) {
+          const relaunchResult = await retireAndRelaunchSettledWarmPluginTask({
+            target,
+            warmConfigDigest,
+            pluginTaskDescriptionTaskId: pluginTaskDescription?.taskId,
+            recovery,
+            recovered,
+            failureCause,
+            controlPlaneStatePath,
+            preRecoveryControlPlaneStateBytes,
+            finishStartupContext: finishStartupContextForFallback,
+            activateRelaunch: ({ resumeFrom, replacementDescription }) =>
+              activateSettledWarmPluginTaskRelaunch({
+                recovery,
+                resumeFrom,
+                replacementDescription,
+              }),
+            createBackend: createExecutionBackend,
+            signal: executionContext?.signal,
+          });
+          if (relaunchResult.kind === "relaunched") {
+            runnerdBackend = relaunchResult.backend;
             settledWarmRunnerRelaunchBackends.add(runnerdBackend);
-          } else {
-            failRemoteWarmSessionUnproven();
+          } else if (relaunchResult.kind === "unproven") {
+            throw relaunchResult.error;
+          } else if (recoverThrown !== undefined) {
+            throw recoverThrown;
           }
         } else if (recoverThrown !== undefined) {
           throw recoverThrown;
@@ -21565,16 +21613,10 @@ async function createRunnerdBackendWithinSessionClaim(
         if (needsResumedStopBeforeDescribe) {
           let stoppedCleanly = false;
           await timeController("plugin_task_resumed_reset", async () => {
-            if (pluginTaskPrefetchCancelled) return;
-            await pluginTask!({ kind: "stop" });
-            if (pluginTaskPrefetchCancelled) return;
-            const stopped = environmentTaskResultSchema.parse(await pluginTask!({ kind: "status" }));
-            if (stopped.kind !== "status" || stopped.executionStopped !== true) {
-              throw new Error("Plugin Runner termination is unconfirmed; reconcile the saved task");
-            }
-            if (pluginTaskPrefetchCancelled) return;
-            await pluginTask!({ kind: "complete" });
-            stoppedCleanly = true;
+            stoppedCleanly = await retireResumedPluginRunnerTask(pluginTask!, {
+              shouldContinue: () => !pluginTaskPrefetchCancelled,
+              signal: input.executionContext?.signal,
+            });
           });
           if (pluginTaskPrefetchCancelled || !stoppedCleanly) return undefined;
         }
@@ -22027,12 +22069,9 @@ async function createRunnerdBackendWithinSessionClaim(
       && !input.relaunchReleased) {
       if (!prefetched?.resumedStopApplied) {
         // A new logical session (including fresh retries) cannot inherit the old process authority.
-        await timeController("plugin_task_resumed_reset", async () => {
-          await pluginTask({kind:"stop"});
-          const stopped=environmentTaskResultSchema.parse(await pluginTask({kind:"status"}));
-          if(stopped.kind!=="status" || stopped.executionStopped!==true) throw new Error("Plugin Runner termination is unconfirmed; reconcile the saved task");
-          await pluginTask({kind:"complete"});
-        });
+        await timeController("plugin_task_resumed_reset", () =>
+          retireResumedPluginRunnerTask(pluginTask, { signal: input.executionContext?.signal }),
+        );
       }
       priorDescription = undefined;
     }

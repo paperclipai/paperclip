@@ -36329,6 +36329,7 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
         let task1Stopped = false;
         let resumedTask1 = false;
         let stoppedAfterResume = false;
+        let postStopStatusReads = 0;
         let completedAfterResume = false;
         let acquireLeaseCount = 0;
         const recordedOps: Array<{ kind: string; taskId: string }> = [];
@@ -36353,6 +36354,7 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
               case "resume":
                 resumedTask1 = true;
                 stoppedAfterResume = false;
+                postStopStatusReads = 0;
                 completedAfterResume = false;
                 return { kind: "resume", taskId: params.taskId, outcome: "resumed" };
               case "stop":
@@ -36361,15 +36363,24 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
               case "complete":
                 if (params.taskId === "task-1" && resumedTask1) completedAfterResume = true;
                 return { kind: "accepted", taskId: params.taskId };
-              case "status":
+              case "status": {
+                if (params.taskId === "task-1" && stoppedAfterResume) {
+                  postStopStatusReads += 1;
+                }
+                // First post-stop probe reports async stop still settling; second probe confirms stopped.
+                const stopped =
+                  params.taskId === "task-1" &&
+                  task1Stopped &&
+                  (!stoppedAfterResume || postStopStatusReads >= 2);
                 return {
                   kind: "status",
                   taskId: params.taskId,
-                  phase: params.taskId === "task-1" && task1Stopped ? "failed" : "running",
-                  ...(params.taskId === "task-1" && task1Stopped ? { exitCode: 1 } : {}),
-                  executionStopped: params.taskId === "task-1" && task1Stopped,
+                  phase: stopped ? "failed" : "running",
+                  ...(stopped ? { exitCode: 1 } : {}),
+                  executionStopped: stopped,
                   sessionStateAvailable: true,
                 };
+              }
               case "read_state": {
                 const id = op.identity as Record<string, unknown>;
                 return {
@@ -36428,6 +36439,7 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
         const envSvc = environmentService(fixture.pgDb);
         const inspected = vi.spyOn(remoteWarmRecoveryRuntime, "inspectRemoteWarmSessionRecovery");
         const projection = vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
+        const ownerSpy = vi.spyOn(pluginTaskRuntime, "createPluginRunnerTaskOwner");
         const originalCreateBackend = state.createBackend.getMockImplementation()!;
 
         try {
@@ -36590,6 +36602,7 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
             revalidate: async () => undefined,
           }));
 
+          ownerSpy.mockClear();
           let replacementBackendVerified = false;
           state.createBackend
             .mockImplementationOnce((backendExec, backendOpts) => {
@@ -36665,6 +36678,8 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
             runnerExecutionTarget: target2,
           })).resolves.toMatchObject({ exitCode: 0 });
           expect(replacementBackendVerified).toBe(true);
+          expect(postStopStatusReads).toBeGreaterThanOrEqual(2);
+          expect(ownerSpy.mock.calls.at(-1)?.[0]).toMatchObject({ taskId: "task-2", resumeFrom: "task-1" });
           const resumeIdx = recordedOps.findIndex(entry => entry.kind === "resume" && entry.taskId === "task-1");
           const stopIdx = recordedOps.findIndex((entry, idx) => idx > resumeIdx && entry.kind === "stop" && entry.taskId === "task-1");
           const completeIdx = recordedOps.findIndex((entry, idx) => idx > stopIdx && entry.kind === "complete" && entry.taskId === "task-1");
@@ -36676,6 +36691,7 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
           expect(acquireLeaseCount).toBe(1);
         } finally {
           state.createBackend.mockReset().mockImplementation(originalCreateBackend);
+          ownerSpy.mockRestore();
           inspected.mockRestore();
           projection.mockRestore();
           await fixture.cleanup();
@@ -36689,8 +36705,12 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
       async mode => {
         let task1Stopped = false;
         let stopAttempted = false;
+        let postStopStatusReads = 0;
         let completeCalled = false;
         let acquireCalled = false;
+        let clockOffsetMs = 0;
+        const realDateNow = Date.now;
+        const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => realDateNow() + clockOffsetMs);
         const runnerInstanceId = randomUUID();
         const fixture = await seedReusablePluginLeaseFixture({
           prefix: `settled-warm-retire-unsafe-${mode}`,
@@ -36711,6 +36731,12 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
                 completeCalled = true;
                 return { kind: "accepted", taskId: params.taskId };
               case "status": {
+                if (stopAttempted) {
+                  postStopStatusReads += 1;
+                  if (mode === "execution_unstopped" && postStopStatusReads >= 2) {
+                    clockOffsetMs = 16_000;
+                  }
+                }
                 const stopped =
                   mode === "execution_unstopped"
                     ? task1Stopped && !stopAttempted
@@ -36957,6 +36983,7 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
           expect(completeCalled).toBe(false);
           expect(acquireCalled).toBe(false);
         } finally {
+          nowSpy.mockRestore();
           state.createBackend.mockReset().mockImplementation(originalCreateBackend);
           inspected.mockRestore();
           projection.mockRestore();
