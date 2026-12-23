@@ -166,12 +166,14 @@ export function AuditRuns({
 
   const agentId = lockedAgentId ?? searchParams.get("agentId") ?? ALL;
   const status = searchParams.get("runStatus") ?? ALL;
+  const runDay = searchParams.get("runDay");
   const runScopeKey = `${companyId}:${agentId}`;
   const [runLimitState, setRunLimitState] = useState<{ scopeKey: string; limit: number }>({
     scopeKey: runScopeKey,
     limit: RUN_PAGE_SIZE,
   });
-  const runLimit = runLimitState.scopeKey === runScopeKey ? runLimitState.limit : RUN_PAGE_SIZE;
+  const pagedLimit = runLimitState.scopeKey === runScopeKey ? runLimitState.limit : RUN_PAGE_SIZE;
+  const runLimit = runDay ? MAX_RUN_LIMIT : pagedLimit;
   const agents = useQuery({
     ...companyAgentsQuery(companyId),
     enabled: Boolean(companyId) && !routineId && !lockedAgentId,
@@ -233,8 +235,13 @@ export function AuditRuns({
     [loadedRuns],
   );
   const visibleRuns = useMemo(
-    () => loadedRuns.filter((run) => status === ALL || run.status === status),
-    [loadedRuns, status],
+    () =>
+      loadedRuns.filter(
+        (run) =>
+          (status === ALL || run.status === status) &&
+          (!runDay || new Date(run.createdAt).toISOString().startsWith(runDay)),
+      ),
+    [loadedRuns, status, runDay],
   );
 
   const updateFilter = (key: "agentId" | "runStatus", value: string) => {
@@ -255,6 +262,7 @@ export function AuditRuns({
         const next = new URLSearchParams(current);
         next.delete("agentId");
         next.delete("runStatus");
+        next.delete("runDay");
         return next;
       },
       { replace: true },
@@ -329,7 +337,8 @@ export function AuditRuns({
             </SelectContent>
           </Select>
         </label>
-        {(!lockedAgentId && agentId !== ALL) || status !== ALL ? (
+        {runDay ? <span className="pb-2 text-xs text-foreground">Day: {runDay}</span> : null}
+        {(!lockedAgentId && agentId !== ALL) || status !== ALL || runDay ? (
           <Button variant="ghost" size="sm" onClick={clearFilters}>
             Clear filters
           </Button>
@@ -349,8 +358,8 @@ export function AuditRuns({
         />
       ) : visibleRuns.length === 0 ? (
         <EmptyState
-          icon={agentId !== ALL || status !== ALL ? CircleDotDashed : Activity}
-          message={agentId !== ALL || status !== ALL ? "No runs match these filters." : "No runs yet."}
+          icon={agentId !== ALL || status !== ALL || runDay ? CircleDotDashed : Activity}
+          message={agentId !== ALL || status !== ALL || runDay ? "No runs match these filters." : "No runs yet."}
         />
       ) : lockedAgentId ? (
         <AgentScopedRuns companyId={companyId} runs={visibleRuns} />

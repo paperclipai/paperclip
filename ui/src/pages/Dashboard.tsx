@@ -34,6 +34,7 @@ import { Bot, CircleDot, DollarSign, ShieldCheck, LayoutDashboard, PauseCircle }
 import { ActiveAgentsPanel } from "../components/ActiveAgentsPanel";
 import { usePageContentReady } from "../hooks/usePageContentReady";
 import { ChartCard, RunActivityChart, PriorityChart, IssueStatusChart, SuccessRateChart } from "../components/ActivityCharts";
+import { countCreatedSince, successRate } from "../lib/activity-summary";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { Card } from "@/components/ui/card";
@@ -681,8 +682,12 @@ export function Dashboard() {
           </div>
 
           <div className={cn("grid grid-cols-1 gap-4 sm:grid-cols-2", SHOW_TASK_PRIORITY_UI ? "lg:grid-cols-4" : "lg:grid-cols-3")}>
-            <ChartCard title="Run Activity" subtitle="Last 14 days">
-              <RunActivityChart activity={data.runActivity} />
+            <ChartCard
+              title="Run Activity"
+              subtitle="Runs, last 14 days"
+              value={data.runActivity.reduce((sum, day) => sum + day.total, 0)}
+            >
+              <RunActivityChart activity={data.runActivity} dayHref={(day) => `/activity/runs?runDay=${day}`} />
             </ChartCard>
             {/* PAP-411: "Tasks by Priority" chart hidden behind SHOW_TASK_PRIORITY_UI. */}
             {SHOW_TASK_PRIORITY_UI && (
@@ -690,11 +695,19 @@ export function Dashboard() {
                 <PriorityChart issues={issues ?? []} />
               </ChartCard>
             )}
-            <ChartCard title="Tasks by Status" subtitle="Last 14 days">
+            <ChartCard
+              title="Tasks by Status"
+              subtitle="Created in the last 14 days"
+              value={countCreatedSince(issues ?? [], data.runActivity[0]?.date ?? "")}
+            >
               <IssueStatusChart issues={issues ?? []} />
             </ChartCard>
-            <ChartCard title="Success Rate" subtitle="Last 14 days">
-              <SuccessRateChart activity={data.runActivity} />
+            <ChartCard
+              title="Success Rate"
+              subtitle="Finished runs, last 14 days"
+              value={successRate(data.runActivity) === null ? undefined : `${successRate(data.runActivity)}%`}
+            >
+              <SuccessRateChart activity={data.runActivity} dayHref={(day) => `/activity/runs?runDay=${day}`} />
             </ChartCard>
           </div>
 

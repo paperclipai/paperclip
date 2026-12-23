@@ -22,6 +22,7 @@ export interface DashboardRunActivityDay {
    * included here. Runs with no error code are bucketed under `unknown`.
    */
   failedByErrorCode: Record<string, number>;
+  pending?: number;
 }
 
 export interface DashboardSummary {

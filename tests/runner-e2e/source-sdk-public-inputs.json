@@ -708,7 +708,7 @@
     "packages/shared/src/types/connection-intent.ts": "af61aa843df40fddc4b9c474ef7e5e46cf247dd8",
     "packages/shared/src/types/coordination.ts": "9af839d6a1ec06c1d7aad8e1360b97f6ae755bdc",
     "packages/shared/src/types/cost.ts": "e8a0c6e9d598e1c352b7bd74b4a37339298ae756",
-    "packages/shared/src/types/dashboard.ts": "cdeaebdb7774b3b039dc5199a5ed8bc6cf32ce40",
+    "packages/shared/src/types/dashboard.ts": "31560d8e427bc85318008061f9ea14e0a1593365",
     "packages/shared/src/types/decision-queue.ts": "029b8c252913700287892b277d5353f00d2ef484",
     "packages/shared/src/types/decision-training.ts": "23a6485b82e1cd1125ec2002285e0a29cd73d485",
     "packages/shared/src/types/decision.ts": "b0d40077d481ce6180de6b02bad6df5bb0fbf977",

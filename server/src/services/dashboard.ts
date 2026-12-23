@@ -179,6 +179,7 @@ export function dashboardService(db: Db) {
             other: 0,
             total: 0,
             failedByErrorCode: {} as Record<string, number>,
+            pending: 0,
           },
         ]),
       );
@@ -207,6 +208,9 @@ export function dashboardService(db: Db) {
           }
         } else {
           bucket.other += count;
+          if (status === "queued" || status === "scheduled_retry" || status === "running") {
+            bucket.pending += count;
+          }
         }
         bucket.total += count;
       }
