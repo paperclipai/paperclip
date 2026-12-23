@@ -1,5 +1,6 @@
 """Exercise the shipped client with synthetic responses; never contacts a provider."""
 import copy
+from email.message import Message
 import hashlib
 import importlib.util
 import json
@@ -12,6 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 import urllib.error
+import urllib.request
 
 sys.dont_write_bytecode = True
 client_path = Path(sys.argv.pop(1))
@@ -1255,6 +1257,89 @@ class WorkerRoundTrips(unittest.TestCase):
     report = {"schema": "paperclip.run_result.v1", "summary": "Exact reply ✅", "reportedWorkDisposition": "done"}
     empty = {"bindingId": BINDING, "generation": 1, "items": [], "nextCursor": 12}
 
+    def test_missing_admission_receipt_replays_exact_original_command_once(self):
+        command = {"command": "accept", "assignmentId": ASSIGNMENT}
+        with patch.object(client_module, "http", side_effect=RuntimeError("Synthetic command never reached admission")):
+            with self.assertRaisesRegex(RuntimeError, "never reached admission"):
+                self.client.command("accept:missing-before-admission", command)
+        original = json.loads(self.client.journal_path("accept:missing-before-admission").read_text())["command"]
+        self.reopen()
+        requests = []
+        def transport(url, body=None, token=None):
+            requests.append(copy.deepcopy(body))
+            if body.get("query") == "operation.receipt":
+                raise client_module.OperationReceiptMissing("definitive test receipt absence")
+            return {"status": "accepted", "requestId": original["requestId"]}
+        with patch.object(client_module, "http", side_effect=transport):
+            result = self.client.run_step("accept:missing-before-admission", command)
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0]["query"], "operation.receipt")
+        self.assertEqual(requests[1], original)
+        self.assertEqual(requests[1]["requestId"], original["requestId"])
+        self.assertEqual(json.loads(self.client.journal_path("accept:missing-before-admission").read_text())["state"], "received")
+
+    def test_missing_receipt_never_replays_after_a_durable_unsettled_receipt(self):
+        key = "accept:durable-pending"
+        command = {"version": 1, "command": "accept", "assignmentId": ASSIGNMENT, "requestId": "50000000-0000-4000-8000-000000000002"}
+        digest = hashlib.sha256(client_module.canonical({k: v for k, v in command.items() if k != "requestId"})).hexdigest()
+        client_module.save(self.client.journal_path(key), {"command": command, "digest": digest, "state": "sending", "receipt": {"status": "pending"}})
+        def transport(url, body=None, token=None):
+            if body.get("query") == "operation.receipt": raise client_module.OperationReceiptMissing("marker")
+            raise AssertionError("A durable pending receipt must block replay")
+        with patch.object(client_module, "http", side_effect=transport):
+            with self.assertRaises(client_module.OperationReceiptMissing):
+                self.client.run_step(key, {"command": "accept", "assignmentId": ASSIGNMENT})
+
+    def test_missing_receipt_marker_requires_exact_http_status_path_query_and_code(self):
+        import io
+        url = ORIGIN + "/api/muse/v1/queries"
+        request = urllib.request.Request(url, client_module.canonical({"version": 1, "query": "operation.receipt", "assignmentId": ASSIGNMENT, "requestId": "50000000-0000-4000-8000-000000000001"}))
+        def response(status, payload, content_type="application/json"):
+            headers = Message(); headers["Content-Type"] = content_type
+            body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+            return urllib.error.HTTPError(url, status, "Synthetic", headers, io.BytesIO(body))
+        with patch.object(client_module.HTTP, "open", side_effect=response(409, {"error": "Operation does not exist.", "code": "muse_operation_not_found"})):
+            with self.assertRaises(client_module.OperationReceiptMissing):
+                client_module.request_json(request, lambda stream: json.loads(stream.read()))
+        cases = (
+            (urllib.request.Request(ORIGIN + "/api/muse/v1/commands", request.data), 409, {"error": "Synthetic", "code": "muse_operation_not_found"}, "application/json"),
+            (urllib.request.Request(url, client_module.canonical({"version": 1, "query": "assignment.read"})), 409, {"error": "Synthetic", "code": "muse_operation_not_found"}, "application/json"),
+            (request, 403, {"error": "Synthetic", "code": "muse_operation_not_found"}, "application/json"),
+            (request, 409, {"error": "Synthetic", "code": "another_conflict"}, "application/json"),
+            (request, 409, b"not-json", "application/json"),
+            (request, 409, b'{"code":"bad","code":"muse_operation_not_found"}', "application/json"),
+            (request, 409, b'{"code":"muse_operation_not_found","value":NaN}', "application/json"),
+            (request, 409, b'{"code":"muse_operation_not_found"}' + b" " * client_module.MAX_BYTES, "application/json"),
+            (request, 409, {"error": "Synthetic", "code": "muse_operation_not_found"}, "text/plain"),
+        )
+        for other_request, status, payload, content_type in cases:
+            with self.subTest(status=status, code=str(payload)[:20]), patch.object(client_module.HTTP, "open", side_effect=response(status, payload, content_type)):
+                with self.assertRaisesRegex(RuntimeError, "Paperclip HTTP") as failure:
+                    client_module.request_json(other_request, lambda stream: json.loads(stream.read()))
+                self.assertNotIn("Synthetic", str(failure.exception))
+
+    def test_new_mailbox_item_blocks_replay_of_missing_completion_proposal(self):
+        assignment = ASSIGNMENT
+        with patch.object(client_module, "http", return_value={"status": "accepted"}):
+            self.client.command("accept:" + assignment, {"command": "accept", "assignmentId": assignment})
+        arguments = {"reportedWorkDisposition": "completed", "summary": "Synthetic answer"}
+        tool = {"command": "tool", "assignmentId": assignment, "name": "paperclip_finish", "arguments": arguments}
+        with patch.object(client_module, "http", side_effect=RuntimeError("Synthetic completion never reached admission")):
+            with self.assertRaisesRegex(RuntimeError, "never reached admission"):
+                self.client.command("native-completion:" + assignment, tool)
+        self.reopen()
+        def missing_receipt(url, body=None, token=None):
+            if body.get("query") == "operation.receipt":
+                raise client_module.OperationReceiptMissing("explicit missing receipt marker")
+            raise AssertionError("No command may be sent before the fresh mailbox check")
+        page = {"items": [{"kind": "input_available"}]}
+        with patch.object(client_module, "http", side_effect=missing_receipt) as transport, patch.object(self.client, "mailbox", return_value=page) as mailbox:
+            result = self.client.complete(assignment, arguments)
+        self.assertEqual(result, {"status": "mailbox_pending", "mailbox": page})
+        mailbox.assert_called_once_with()
+        self.assertEqual(transport.call_count, 1)
+
     def page(self):
         run = "50000000-0000-4000-8000-000000000001"
         return {**self.empty, "items": [{"id": 12, "companyId": SCOPE["companyId"], "bindingId": BINDING,
@@ -1304,7 +1389,7 @@ class WorkerRoundTrips(unittest.TestCase):
     def test_brief_chat_only_folds_an_exact_builtin_reference_and_preserves_the_saved_task(self):
         page = self.direct_page()
         offer = page["offer"]
-        reference = "When the person declined an approval card " + "reference " * 3000
+        reference = "When the person declined an approval card " + "reference " * 3000 + "日本語 ✓"
         guide = "Conversation rules.\n\n" + reference
         terminal = "\n\nWhen the person asks for a terminal or CLI command, keep [REDACTED] private."
         directive = guide + terminal + "\n\nThis conversation and your credentials belong to one company. Keep private."
@@ -1314,6 +1399,7 @@ class WorkerRoundTrips(unittest.TestCase):
                     "completionContract": {"criteria": ["do not drop"]}}
         offer["text"] = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
         offer["chatGuideSha256"] = hashlib.sha256(guide.encode()).hexdigest()
+        offer["chatGuideReferenceBytes"] = len(guide.encode("utf-8"))
         with patch.object(client_module, "http", return_value=page):
             brief = self.client.pickup(brief=True)
         self.assertEqual(next(iter(brief)), "directReply")
@@ -1330,11 +1416,13 @@ class WorkerRoundTrips(unittest.TestCase):
         with patch.object(client_module, "http", return_value={**page, "directReply": {"accept": "unsafe"}}):
             with self.assertRaisesRegex(RuntimeError, "generated locally"):
                 self.client.pickup(brief=True)
-        for case in ("changed", "missing", "ambiguous", "plan", "task", "unknown", "malformed"):
+        for case in ("changed", "missing", "missing_boundary", "changed_boundary", "ambiguous", "plan", "task", "unknown", "malformed"):
             other = copy.deepcopy(page)
             task = other["offer"]
             if case == "changed": task["text"] = task["text"].replace(reference, "New rules")
             if case == "missing": del task["chatGuideSha256"]
+            if case == "missing_boundary": del task["chatGuideReferenceBytes"]
+            if case == "changed_boundary": task["chatGuideReferenceBytes"] -= 1
             if case == "ambiguous": task["text"] = task["text"].replace("Chat mode directive:", "Chat mode directive:\\nChat mode directive:")
             if case == "unknown": task["text"] = task["text"].replace(".v3", ".v4")
             if case == "malformed": task["text"] = task["text"][:-1]

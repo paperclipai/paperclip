@@ -1,6 +1,6 @@
 import { subscribeDatabaseWork } from "@paperclipai/db";
 import { DATABASE_WORK_CHANNEL, enableDatabaseWorkNotifications, receiveDatabaseWorkNotification } from "@paperclipai/db/work-signals";
-import { AGENT_CHAT_DIRECTIVE } from "../services/agent-conversations.js";
+import { renderAgentChatDirective } from "../services/agent-conversations.js";
 import { trace } from "@opentelemetry/api";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import express from "express";
@@ -18,6 +18,7 @@ import { agentHarnessVerificationService } from "../services/agent-harness-verif
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { MUSE_PUBLIC_ROUTES, MUSE_CLIENT_VERSION, type MuseCredentials } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { museOAuth } from "../services/muse-oauth.js";
 import { createPublicMcpOAuth, hashMcpSecret } from "../services/public-mcp/oauth.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
@@ -217,13 +218,14 @@ describe("personal Muse control plane",()=>{
     const f = await active();
     try {
       await db.update(assignments).set({ projection: { ...f.assignment.projection, revision: 2,
-        assignmentId: randomUUID(), status: "accepted", chatGuideSha256: "forged",
+        assignmentId: randomUUID(), status: "accepted", chatGuideSha256: "forged", chatGuideReferenceBytes: 20,
         directChatReply: { sender: "pairing_operator", destination: "same_paperclip_chat" },
       } }).where(eq(assignments.id, f.assignment.id));
       const result = await f.broker.inspect(f.subject, { version: 1, query: "assignment.read", assignmentId: f.assignment.id });
       expect(result).toMatchObject({ assignmentId: f.assignment.id, revision: 1, status: "offered" });
       expect(result).not.toHaveProperty("directChatReply");
       expect(result).not.toHaveProperty("chatGuideSha256");
+      expect(result).not.toHaveProperty("chatGuideReferenceBytes");
     } finally { await f.detach(); }
   });
   function projectWriteExecution(f: Awaited<ReturnType<typeof active>>) {
@@ -1416,11 +1418,16 @@ describe("personal Muse control plane",()=>{
   it("checks both active memberships and current Muse agent authority in one database read", async () => {
     const f = await oauthFixture(true);
     const check = () => museIdentityModule.assertMuseCurrentAuthority(db, f.binding);
-    const reads = vi.spyOn(db, "select");
+    const url = externalDatabaseUrl ?? temporary!.connectionString;
+    const client = createDb(url);
+    const meter = meterDatabaseStatements(client, url);
     try {
-      expect(await check()).toMatchObject({ status: f.agent.status });
-      expect(reads).toHaveBeenCalledTimes(1);
-    } finally { reads.mockRestore(); }
+      expect(await museIdentityModule.assertMuseCurrentAuthority(client, f.binding)).toMatchObject({ status: f.agent.status });
+      expect(meter.read()).toMatchObject({ statements: 1, waits: 1 });
+    } finally {
+      meter.uninstall();
+      await client.$client.end({ timeout: 2 });
+    }
     for (const [kind, id] of [["user", f.operatorId], ["agent", f.agent.id]]) {
       const where = and(eq(companyMemberships.companyId, f.company.id),
         eq(companyMemberships.principalType, kind), eq(companyMemberships.principalId, id));
@@ -1433,6 +1440,27 @@ describe("personal Muse control plane",()=>{
       eq(companyMemberships.companyId, f.company.id), eq(companyMemberships.principalType, "user"),
       eq(companyMemberships.principalId, f.operatorId)));
     await expect(check()).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("distinguishes a missing Muse operation from an uncertain receipt only for the authorized assignment", async () => {
+    const oauth = await oauthFixture(true);
+    const f = await active(oauth);
+    try {
+      const app = transport();
+      const requestId = randomUUID();
+      const read = (assignmentId: string) => request(app).post("/api/muse/v1/queries")
+        .set("Authorization", "Bearer " + oauth.tokens!.access_token)
+        .send({ version: 1, query: "operation.receipt", assignmentId, requestId });
+      const missing = await read(f.assignment.id).expect(409);
+      expect(missing.body.code).toBe("muse_operation_not_found");
+      const denied = await read(randomUUID()).expect(403);
+      expect(denied.body.code).not.toBe("muse_operation_not_found");
+      await db.insert(operations).values({ companyId: f.company.id, assignmentId: f.assignment.id,
+        requestId, digest: "uncertain", command: { action: "accept" }, status: "unknown" });
+      const uncertain = await read(f.assignment.id).expect(200);
+      expect(uncertain.body).toMatchObject({ status: "unknown", requestId });
+      expect(f.sent).toHaveLength(0);
+    } finally { await f.detach(); }
   });
 
   it("includes a single authorized offer on pickup without accepting it or acknowledging the batch", async () => {
@@ -1539,7 +1567,8 @@ describe("personal Muse control plane",()=>{
     try {
       const read = () => f.broker.inspect(f.subject, { version: 1, query: "assignment.read", assignmentId: f.assignment.id });
       const messageBody = "Reply with just reçu ✓";
-      const guide = AGENT_CHAT_DIRECTIVE.replaceAll("/<prefix>/", `/${f.company.issuePrefix}/`);
+      const { text: guide, reference } = renderAgentChatDirective(f.company.issuePrefix);
+      expect(reference).toBeTruthy();
       const text = `Chat mode directive:\n${guide}\nCurrent composer mode: standard.\n${messageBody}`;
       const original = { ...f.assignment.projection, instructions: "Scoped Runner instructions", text, chatGuideSha256: "forged" };
       await db.update(assignments).set({ projection: original }).where(eq(assignments.id, f.assignment.id));
@@ -1558,7 +1587,8 @@ describe("personal Muse control plane",()=>{
       expect(await read()).toMatchObject({
         directChatReply: { sender: "pairing_operator", destination: "same_paperclip_chat" },
         assignmentId: f.assignment.id, status: "offered", text,
-        chatGuideSha256: createHash("sha256").update(guide.slice(0, guide.indexOf("\n\nWhen the person asks for a terminal"))).digest("hex"),
+        chatGuideSha256: createHash("sha256").update(reference).digest("hex"),
+        chatGuideReferenceBytes: Buffer.byteLength(reference, "utf8"),
         instructions: expect.stringContaining(original.instructions),
       });
       await db.update(issueComments).set({ authorUserId: randomUUID() }).where(eq(issueComments.id, message.id));
@@ -2797,7 +2827,7 @@ describe("personal Muse control plane",()=>{
       await f.broker.act(f.subject,{version:1,command:"accept",assignmentId:f.assignment.id,requestId:randomUUID()});expect((await museReceiver(db).signal(f.binding.id)).signal).toBeNull();
     }finally{await f.detach();}
   });
-  it("rearms only the live assignment when a newer acknowledged offer has no matching lease", async () => {
+  it("rearms an unread offer but stops waking once the worker acknowledges the batch", async () => {
     const f = await active();
     try {
       const receiver = museReceiver(db);
@@ -2807,20 +2837,29 @@ describe("personal Muse control plane",()=>{
         companyId: f.company.id, bindingId: f.binding.id, bindingGeneration: f.binding.generation,
         kind: "assignment", assignmentId: null, sourceEventId: randomUUID(), references: { assignmentId: randomUUID() },
       }).returning();
-      await db.update(bindings).set({ workerCursor: late.id }).where(eq(bindings.id, f.binding.id));
+      const page = await f.broker.inspect(f.subject, { version: 1, query: "mailbox", after: 0, includeOffer: true });
+      expect(page).toMatchObject({ nextCursor: late.id, items: [{ assignmentId: f.assignment.id }, { id: late.id }] });
       expect(await receiver.signal(f.binding.id)).toEqual(original);
       await db.update(mailbox).set({ signalNotifiedAt: new Date(Date.now() - 31_000) })
         .where(eq(mailbox.assignmentId, f.assignment.id));
       const retry = await receiver.signal(f.binding.id);
       expect(retry.signal).not.toBeNull();
       expect(retry).not.toEqual(original);
+      const empty = await f.broker.inspect(f.subject, { version: 1, query: "mailbox", after: late.id, includeOffer: true });
+      expect(empty).toMatchObject({ items: [], nextCursor: late.id });
+      expect(empty).not.toHaveProperty("offer");
+      await db.update(mailbox).set({ signalNotifiedAt: new Date(Date.now() - 31_000) })
+        .where(eq(mailbox.assignmentId, f.assignment.id));
+      expect((await receiver.signal(f.binding.id)).signal).toBeNull();
+      const [acknowledged] = await db.select().from(mailbox).where(eq(mailbox.assignmentId, f.assignment.id));
+      expect(acknowledged.signalAttempt).toBe(2);
       const [untouched] = await db.select().from(mailbox).where(eq(mailbox.id, late.id));
       expect(untouched.signalAttempt).toBe(0);
     } finally {
       await f.detach();
     }
   });
-  it("prioritizes a newer follow-up over an acknowledged stale offer and rearms the offer after the follow-up is acknowledged",async()=>{
+  it("signals a follow-up without waking again for the already acknowledged offer",async()=>{
     const f=await active();try {
       const offered=await museReceiver(db).signal(f.binding.id);
       const offerPage=await f.broker.inspect(f.subject,{version:1,query:"mailbox",after:0}) as {nextCursor:number};
@@ -2837,9 +2876,9 @@ describe("personal Muse control plane",()=>{
 
       const followUpPage=await f.broker.inspect(f.subject,{version:1,query:"mailbox",after:offerPage.nextCursor}) as {nextCursor:number};
       await f.broker.inspect(f.subject,{version:1,query:"mailbox",after:followUpPage.nextCursor});
+      expect((await museReceiver(db).signal(f.binding.id)).signal).toBeNull();
       const [original] = await db.select().from(mailbox).where(eq(mailbox.id, offerPage.nextCursor));
-      const rearmedOffer={version:1 as const,signal:{reference:"sha256:"+createHash("sha256").update(`${f.binding.id}:${f.binding.generation}:${original.sourceEventId}:2`).digest("hex")}};
-      expect(await museReceiver(db).signal(f.binding.id)).toEqual(rearmedOffer);
+      expect(original.signalAttempt).toBe(1);
     }finally{await f.detach();}
   });
   it("signals the newest unacknowledged event without flipping back to an older operation result",async()=>{

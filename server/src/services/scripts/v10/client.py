@@ -25,6 +25,10 @@ MAX_BYTES = 2_000_000
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl): return None
 HTTP = urllib.request.build_opener(NoRedirect)
+
+class OperationReceiptMissing(RuntimeError):
+    """The authenticated receipt endpoint returned its explicit not-found marker."""
+
 def canonical(value): return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 def save(path, value):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -105,6 +109,26 @@ def http(url, body=None, credential_name=None):
     return request_json(request, helper.read_json_response)
 def timeout_failure():
     return RuntimeError("transport_timeout_or_permission_wait: review any pending Muse site approval; then repeat the same read or inspect the original command receipt")
+
+def strict_json(content):
+    def unique_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result: raise ValueError()
+            result[key] = value
+        return result
+    def reject_constant(value): raise ValueError()
+    return json.loads(content, object_pairs_hook=unique_keys, parse_constant=reject_constant)
+
+def is_operation_receipt_query(request):
+    parsed = urlparse(request.full_url)
+    if parsed.path != "/api/muse/v1/queries" or not isinstance(request.data, bytes): return False
+    try: body = strict_json(request.data)
+    except (ValueError, TypeError, RecursionError, OverflowError): return False
+    return (isinstance(body, dict) and set(body) == {"version", "query", "assignmentId", "requestId"}
+            and body.get("version") == 1 and body.get("query") == "operation.receipt"
+            and isinstance(body.get("assignmentId"), str) and isinstance(body.get("requestId"), str))
+
 def request_json(request, decode):
     try:
         with HTTP.open(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
@@ -115,7 +139,19 @@ def request_json(request, decode):
             if not isinstance(value, dict): raise RuntimeError("Invalid Paperclip protocol response")
             return value
     except urllib.error.HTTPError as error:
-        raise RuntimeError("Paperclip HTTP %d; inspect connection or receipt before retrying" % error.code) from None
+        try:
+            if error.code == 409 and is_operation_receipt_query(request):
+                try:
+                    if error.headers is None or error.headers.get_content_type() != "application/json": raise ValueError()
+                    content = error.read(MAX_BYTES + 1)
+                    if len(content) > MAX_BYTES: raise ValueError()
+                    payload = strict_json(content)
+                except (ValueError, TypeError, RecursionError, OverflowError, OSError): payload = None
+                if isinstance(payload, dict) and payload.get("code") == "muse_operation_not_found":
+                    raise OperationReceiptMissing("The original operation receipt is absent") from None
+            raise RuntimeError("Paperclip HTTP %d; inspect connection or receipt before retrying" % error.code) from None
+        finally:
+            error.close()
     except TimeoutError:
         raise timeout_failure() from None
     except urllib.error.URLError as error:
@@ -168,17 +204,10 @@ def input_bytes(path, maximum):
     except (OSError, ValueError): raise input_receipt_invalid() from None
 
 def input_json(path, maximum=MAX_INPUT_RECEIPT_BYTES, content=None):
-    def unique_keys(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result: raise ValueError()
-            result[key] = value
-        return result
     try:
         if content is None: content = input_bytes(path, maximum)
         if len(content) > maximum: raise ValueError()
-        def reject_constant(value): raise ValueError()
-        return json.loads(content, object_pairs_hook=unique_keys, parse_constant=reject_constant)
+        return strict_json(content)
     except (OSError, ValueError, TypeError, RecursionError, OverflowError):
         raise input_receipt_invalid() from None
 
@@ -367,7 +396,9 @@ class Client:
         # Only fold the exact server-owned reference. Never cut on a heading
         # supplied by a user, truncate a message or rewrite the saved offer.
         raw, digest = offer.get("text"), offer.get("chatGuideSha256")
-        if not isinstance(raw, str) or not digest: return
+        reference_bytes = offer.get("chatGuideReferenceBytes")
+        if not isinstance(raw, str) or not isinstance(digest, str) or not digest: return
+        if type(reference_bytes) is not int or reference_bytes <= 0: return
         try:
             envelope = json.loads(raw)
             # Only modify a losslessly round-trippable native model envelope.
@@ -383,14 +414,20 @@ class Client:
             return
         before, _, rest = text.partition(start)
         guide, boundary, after = rest.partition(end)
-        reference, terminal, rules = guide.partition("\n\nWhen the person asks for a terminal or CLI command,")
-        if not boundary or not terminal or hashlib.sha256(reference.encode()).hexdigest() != digest:
+        if not boundary: return
+        guide_bytes = guide.encode("utf-8")
+        if reference_bytes >= len(guide_bytes): return
+        try:
+            reference = guide_bytes[:reference_bytes].decode("utf-8")
+            remainder = guide_bytes[reference_bytes:].decode("utf-8")
+        except UnicodeDecodeError: return
+        if hashlib.sha256(guide_bytes[:reference_bytes]).hexdigest() != digest:
             return
         opening, _, _ = reference.partition("\n\n")
         note = ("For a routine answer, reply here in plain language. Honor privacy, permissions and approvals. "
                 "Before other work read the full chat instructions in mailbox.json (batch.offer.text) "
                 "or the saved offer after acceptance.")
-        task["prompt"] = before + start + opening + "\n\n" + note + terminal + rules + end + after
+        task["prompt"] = before + start + opening + "\n\n" + note + remainder + end + after
         offer["text"] = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
 
     @staticmethod
@@ -415,16 +452,21 @@ class Client:
             raise RuntimeError("Stable command key reused with different input")
         return journal
 
-    def run_step(self, key, value):
-        # Never resubmit a send with a missing ACK. The durable request is
-        # authoritative even across process exits between the two finish steps.
+    def run_step(self, key, value, *, replay_if_missing=None):
+        # A durable journal is authoritative across process exits. Missing ACKs
+        # stay barriers except for the server's exact receipt-not-found marker.
         journal = self.saved_operation(key, value)
         if journal is None or journal["state"] == "prepared":
             result = self.command(key, value)
         elif journal["state"] == "sending" or (value["command"] == "accept" and journal.get("receipt", {}).get("status") == "accepted"):
             # A previously accepted lease may have been revoked while the
             # process was down. Recheck it before exposing tools on resume.
-            result = self.receipt(key)["receipt"]
+            try: result = self.receipt(key)["receipt"]
+            except OperationReceiptMissing:
+                if journal["state"] != "sending" or journal.get("receipt") is not None: raise
+                # Only the exact receipt marker permits reaching server admission
+                # again with the persisted body and ID; ambiguity stays blocked.
+                result = replay_if_missing() if replay_if_missing else self.command(key, value)
         else:
             result = journal["receipt"]
         deadline = time.monotonic() + 4
@@ -496,8 +538,10 @@ class Client:
         accept = self.saved_operation("accept:" + assignment, {"command": "accept", "assignmentId": assignment})
         if accept and (accept["state"] == "sending" or accept.get("receipt", {}).get("status") in UNSETTLED):
             # The worker must see acceptance and do the work before proposing a
-            # report. Never issue an accept or an effect from this recovery path.
-            return {"status": "acceptance_check", "receipt": self.receipt("accept:" + assignment)["receipt"]}
+            # report. Only a saved, exact accept identity may be replayed after
+            # definitive missing; this path cannot create a new acceptance.
+            receipt = self.run_step("accept:" + assignment, {"command": "accept", "assignmentId": assignment})
+            return {"status": "acceptance_check", "receipt": receipt}
         if not accept or accept.get("receipt", {}).get("status") != "accepted":
             raise RuntimeError("Observe native acceptance before completing work")
         key = "native-completion:" + assignment
@@ -508,7 +552,12 @@ class Client:
         if previous is None or previous["state"] == "prepared":
             page = self.mailbox()
             if page["items"]: return {"status": "mailbox_pending", "mailbox": page}
-        receipt = self.run_step(key, tool)
+        def replay_completion_if_missing():
+            page = self.mailbox()
+            if page["items"]: return {"status": "mailbox_pending", "mailbox": page}
+            return self.command(key, tool)
+        receipt = self.run_step(key, tool, replay_if_missing=replay_completion_if_missing)
+        if receipt.get("status") == "mailbox_pending": return receipt
         if receipt.get("status") in UNSETTLED: return {"step": "paperclip_finish", **receipt}
         result = receipt.get("result")
         if (receipt.get("status") != "completed" or receipt.get("isError") is not False

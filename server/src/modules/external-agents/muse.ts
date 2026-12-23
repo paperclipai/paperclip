@@ -1,5 +1,5 @@
 import { budgetServiceInTransaction } from "../../services/budgets.js";
-import { AGENT_CHAT_DIRECTIVE } from "../../services/agent-conversations.js";
+import { renderAgentChatDirective } from "../../services/agent-conversations.js";
 import { recordMuseHandoff } from "../../services/muse-handoff-timing.js";
 import { pendingMuseTerminalAssignmentCondition, releaseCommittedMuseResult } from "./muse-terminal-settlement.js";
 import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage } from "./direct-chat.js";
@@ -206,13 +206,15 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     // The brief display may fold only Paperclip's own standard chat reference.
     // Never use an agent-supplied digest or hash a substring of the task.
     delete projection.chatGuideSha256;
+    delete projection.chatGuideReferenceBytes;
     if (direct && issue?.workMode === "standard" && companyPrefix) {
       // Runner can redact the CLI examples. Keep those and the privacy rules
       // visible, and fingerprint only the preceding built-in reference.
-      const [reference, terminal] = AGENT_CHAT_DIRECTIVE.split("\n\nWhen the person asks for a terminal or CLI command,");
-      if (reference && terminal) {
+      const { reference } = renderAgentChatDirective(companyPrefix);
+      if (reference) {
+        projection.chatGuideReferenceBytes = Buffer.byteLength(reference, "utf8");
         projection.chatGuideSha256 = createHash("sha256")
-          .update(reference.replaceAll("/<prefix>/", `/${companyPrefix}/`)).digest("hex");
+          .update(reference, "utf8").digest("hex");
       }
     }
     return {

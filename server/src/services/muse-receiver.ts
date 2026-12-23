@@ -136,7 +136,9 @@ function createReceiver(db:Db) {
       const challengeLive = !!current.challengeHash && !!current.challengeExpiresAt && current.challengeExpiresAt.getTime() > now;
       // Signal the newest eligible reference. The private mailbox still drains
       // oldest first, including all older controls and unprocessed corrections.
-      const unreadId = tx.select({ id: mailbox.id }).from(mailbox).leftJoin(assignments, eq(assignments.id, mailbox.assignmentId))
+      // Once the worker acknowledges a batch, its continuation owns any
+      // unaccepted offer. A signal behind that cursor would wake an empty inbox.
+      const [item] = await tx.select({ item: mailbox }).from(mailbox).leftJoin(assignments, eq(assignments.id, mailbox.assignmentId))
         .where(and(scope, sql`${mailbox.id} > ${current.workerCursor}`,
           stopOnly
             ? and(eq(mailbox.kind, "authority_revoked"), inArray(sql`${mailbox.references}->'boundary'`, boundaries))
@@ -145,22 +147,6 @@ function createReceiver(db:Db) {
                 and encode(sha256(convert_to(${mailbox.references}->>'nonce','UTF8')),'hex') = ${current.challengeHash})
               or ${mailbox.kind} not in ('assignment','readiness_challenge'))`))
         .orderBy(desc(mailbox.id)).limit(1);
-      // A lost offer can rearm beyond the worker cursor. Start at the unique
-      // live assignment. The cursor index can find the latest offer cheaply,
-      // but filtering by assignment_id first can scan the entire history.
-      // Check its identity and fall back to an exact search for a late replay.
-      const liveOfferId = sql`select coalesce((
-          select recent.id from (
-            select ${mailbox.id}, ${mailbox.assignmentId} from ${mailbox} where ${scope}
-              and ${mailbox.kind} = 'assignment' order by ${mailbox.id} desc limit 1
-          ) recent where recent.assignment_id = ${assignments.id}
-        ), (
-          select ${mailbox.id} from ${mailbox} where ${scope} and ${mailbox.assignmentId} = ${assignments.id}
-            and ${mailbox.kind} = 'assignment' order by ${mailbox.id} desc limit 1
-        )) from ${assignments} where ${liveOffer} limit 1`;
-      const selectedId = stopOnly ? sql`(${unreadId})` : sql`coalesce((${unreadId}), (${liveOfferId}))`;
-      const [item] = await tx.select({ item: mailbox }).from(mailbox)
-        .where(and(scope, sql`${mailbox.id} = ${selectedId}`)).limit(1);
       if (!item) return idle;
       const rearm = !item.item.signalNotifiedAt || item.item.signalNotifiedAt.getTime() <= now - 30_000;
       const attempt = item.item.signalAttempt + (rearm ? 1 : 0);
