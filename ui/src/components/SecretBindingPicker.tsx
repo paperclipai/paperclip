@@ -47,6 +47,7 @@ interface SecretBindingPickerProps {
   value: SecretBindingValue | null;
   onChange: (next: SecretBindingValue | null) => void;
   label?: string;
+  ariaLabel?: string;
   placeholder?: string;
   allowVersionSelector?: boolean;
   emptyHint?: string;
@@ -88,6 +89,7 @@ export function SecretBindingPicker({
   value,
   onChange,
   label = "Secret",
+  ariaLabel,
   placeholder = "Select secret",
   allowVersionSelector = true,
   emptyHint = "No matching secrets. Create one to bind it here.",
@@ -183,6 +185,7 @@ export function SecretBindingPicker({
               `h-9 w-full rounded-md border ${uiStyle("border-border bg-background pl-7 pr-2 text-sm outline-none", "field-outline bg-background pl-7 pr-2 text-sm")} disabled:cursor-not-allowed disabled:opacity-60`,
               selectedMissing && !calmMissing && "border-destructive text-destructive",
             )}
+            aria-label={ariaLabel ?? (label || undefined)}
             value={value?.secretId ?? ""}
             onChange={(event) => {
               const next = event.target.value;

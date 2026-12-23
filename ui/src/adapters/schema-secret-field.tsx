@@ -64,6 +64,7 @@ export function SchemaSecretField({
           value={binding}
           onChange={(next) => onChange(next ? schemaSecretRef(next) : undefined)}
           label=""
+          ariaLabel={field.label}
           placeholder="Select an existing secret"
           allowVersionSelector={false}
           emptyHint="No active secrets yet. Create one or enter a value below."

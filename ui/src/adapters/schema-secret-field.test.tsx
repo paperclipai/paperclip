@@ -84,6 +84,7 @@ describe("schema secret fields", () => {
     const set = vi.fn();
     const container = await renderFields({ set });
     const select = container.querySelector("select") as HTMLSelectElement;
+    expect(select.getAttribute("aria-label")).toBe("Token");
     await act(async () => changeValue(select, SECRET_ID));
     expect(set).toHaveBeenCalledWith({
       adapterSchemaValues: { token: { type: "secret_ref", secretId: SECRET_ID, version: "latest" } },
