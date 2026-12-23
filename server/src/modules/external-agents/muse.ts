@@ -116,15 +116,18 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
   async function heartbeat() { const configured=heartbeatContexts.get(db); if(configured)return configured; return (await import("../../services/heartbeat.js")).heartbeatService(db); }
   function agentActor(s:AgentConnectionSubject,runId?:string,responsibleUserId?:string|null):AuthorizationActor {return {type:"agent",agentId:s.agentId,companyId:s.companyId,runId,authorizingUserId:s.authorizingUserId,onBehalfOfUserId:responsibleUserId};}
   function authorizerActor(s:AgentConnectionSubject):AuthorizationActor { return {type:"board",userId:s.authorizingUserId,source:"session",ignoreInstanceAdmin:true}; }
-  async function subjectBinding(s:AgentConnectionSubject,ready=true,paused=false,stopControl=false) {
+  async function subjectContext(s:AgentConnectionSubject,ready=true,paused=false,stopControl=false) {
     const b=await assertMuseSubjectCredential(db,s,s.credentialSource==="oauth"?connectionResource():undefined);
     if(!await identity.enabled()) {
       if(!stopControl)throw forbidden("Muse normal authority is unavailable.");
       await assertMuseDisabledStopControlCredential(db,s,s.credentialSource==="oauth"?connectionResource():undefined);
     }
     if(b.qualificationExpiresAt && b.qualificationExpiresAt<=new Date()) { await broker.endQualification({companyId:b.companyId,agentId:b.agentId,bindingId:b.id,qualificationId:b.qualificationId!,operatorId:b.operatorId}); throw forbidden("Qualification deadline elapsed."); }
-    await assertMuseCurrentAuthority(db,b,!ready,paused);
-    return b;
+    const agent = await assertMuseCurrentAuthority(db,b,!ready,paused);
+    return { binding: b, agent };
+  }
+  async function subjectBinding(s:AgentConnectionSubject,ready=true) {
+    return (await subjectContext(s,ready)).binding;
   }
   async function canReadIssue(authorization:ReturnType<typeof authorizationService>,actor:AuthorizationActor,issue:Pick<typeof issues.$inferSelect,"id"|"companyId"|"projectId"|"parentId"|"assigneeAgentId"|"assigneeUserId"|"status"|"originKind"|"originId">) {
     const scope={issueId:issue.id,projectId:issue.projectId,parentIssueId:issue.parentId,assigneeAgentId:issue.assigneeAgentId,assigneeUserId:issue.assigneeUserId};
@@ -594,7 +597,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         if (current.a.status === "offered") recordMuseHandoff("read", current.a.runId, current.a.offeredAt);
         return result;
       }
-      const b=await subjectBinding(s,q.query!=="mailbox"&&q.query!=="identify",q.query==="mailbox",q.query==="mailbox");
+      const { binding: b, agent } = await subjectContext(s,q.query!=="mailbox"&&q.query!=="identify",q.query==="mailbox",q.query==="mailbox");
       if(q.query==="identify") {
         if(q.clientVersion)await db.transaction(tx=>withExternalAdmissionGuard(tx,b.companyId,b.agentId,async()=>{
           const [current]=await tx.select().from(bindings).where(and(eq(bindings.id,b.id),eq(bindings.companyId,s.companyId),eq(bindings.agentId,s.agentId),eq(bindings.generation,s.generation),isNull(bindings.revokedAt))).for("update");
@@ -602,7 +605,15 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
           await assertMuseSubjectCredential(tx,s,connectionResource());await assertMuseCurrentAuthority(tx,current,true);
           await tx.update(bindings).set({clientVersion:q.clientVersion}).where(and(eq(bindings.id,current.id),eq(bindings.generation,s.generation),isNull(bindings.revokedAt)));
         }));
-        return {companyId:b.companyId,agentId:b.agentId,bindingId:b.id,generation:b.generation,authorizingUserId:b.operatorId,idleOperations:["identify","task.list","task.search","task.read","task.history","task.document.read","task.create","task.comment"],usage:null,cost:null};
+        // The challenge verifies a reply before the hire finishes. Reuse the
+        // authenticated snapshot so status can distinguish these two milestones.
+        const backgroundReplyVerified = b.verifiedReplyAt !== null;
+        const setupComplete = backgroundReplyVerified && b.status === "ready" && b.revokedAt === null
+          && agent.lifecycleState === "ready" && agent.status !== "paused" && agent.noLifecycleHolds;
+        return { companyId:b.companyId, agentId:b.agentId, bindingId:b.id, generation:b.generation,
+          authorizingUserId:b.operatorId, backgroundReplyVerified, setupComplete,
+          idleOperations:["identify","task.list","task.search","task.read","task.history","task.document.read","task.create","task.comment"],
+          usage:null, cost:null };
       }
       if(q.query==="mailbox") {
         const page = await db.transaction(async tx => {

@@ -155,10 +155,10 @@ async function command(body: Json): Promise<Json> {
   evidence.operations = operationEvidence;
   return outcome;
 }
-async function until<T>(name: string, read: () => Promise<T>, predicate: (value: T) => boolean): Promise<T> {
+async function until<T>(name: string, read: () => Promise<T>, predicate: (value: T) => boolean, intervalMs = 250): Promise<T> {
   while (Date.now() < deadline) {
     const value = await read(); if (predicate(value)) return value;
-    await delay(250);
+    await delay(intervalMs);
   }
   throw new Error(`Deadline while waiting for ${name}`);
 }
@@ -337,6 +337,18 @@ async function finish(work: Json, summary: string, directReply = false, targetIs
     assert.deepEqual(finals.map(item => item.text), [summary], "Expected exactly one readable final reply in the persisted event stream");
     step("final-reply-verified", { turn: runIds.length, directReply, finalCount: finals.length });
   }
+  if (directReply) {
+    // The board publishes the comment asynchronously after native commit.
+    const readbackStarted = Date.now();
+    const savedReplies = await until("same-chat reply publication",
+      async () => rows(await board(`/api/issues/${targetIssueId}/comments`)).filter(comment => comment.body === summary),
+      matches => matches.length > 0);
+    assert.equal(savedReplies.length, 1, "Expected exactly one persisted reply by this agent in the same chat");
+    const [reply] = savedReplies;
+    assert.ok(reply && reply.authorType === "agent" && reply.authorAgentId === agentId && reply.authorUserId === null);
+    evidence.directReplyReadbackMs = Date.now() - readbackStarted;
+    step("same-chat-agent-comment-reloaded", { turn: runIds.length, commentId: reply.id, elapsedMs: evidence.directReplyReadbackMs });
+  }
   const issue = object(await board(`/api/issues/${targetIssueId}`));
   if (!directReply) { assert.equal(issue.status, "done"); assert.equal(issue.executionRunId, null); }
   await until("released Muse assignment", async () => object(object(await board(bindingPath)).binding), value =>
@@ -417,13 +429,19 @@ try {
   // The challenge commits a lifecycle recheck. A verified receiver may
   // still be waiting on the hire before ordinary operator actions can run.
   const active = await until("Muse agent setup", async () => object(await board(bindingPath)), value =>
-    value.agentLifecycleState === "ready" && value.canConfigureConnection === true && value.enabled === true);
+    value.agentLifecycleState === "ready" && value.agentStatus === "idle"
+      && value.canConfigureConnection === true && value.enabled === true, 1000);
   const binding = object(active.binding);
   assert.equal(binding.id, createdBindingId);
   assert.equal(binding.generation, pairing.generation);
   assert.equal(binding.status, "ready");
   assert.equal(binding.credentialState, "active");
-  step("agent-ready");
+  const workerStatus = await query({ query: "identify" });
+  assert.equal(workerStatus.bindingId, createdBindingId);
+  assert.equal(workerStatus.generation, pairing.generation);
+  assert.equal(workerStatus.backgroundReplyVerified, true);
+  assert.equal(workerStatus.setupComplete, true);
+  step("agent-ready", { status: active.agentStatus, lifecycleState: active.agentLifecycleState, workerConfirmed: true });
   if (workflowPickup) {
     const history = await workerStep("configure", { challenge: object(challenge.references).nonce,
       scope: { companyId, agentId, companyName: "Disposable workflow", agentName: "Local Muse qualification" } });

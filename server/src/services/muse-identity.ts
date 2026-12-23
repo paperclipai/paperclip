@@ -43,6 +43,7 @@ export async function assertMuseCurrentAuthority(db: MuseIdentityDatabase, b: ty
   // the five-second public signal path. Both joins use the company/principal key.
   const [row] = await db.select({
     status: agents.status, lifecycleState: agents.lifecycleState, adapterType: agents.adapterType,
+    noLifecycleHolds: sql<boolean>`${agents.lifecycleHolds} = '[]'::jsonb`,
     adapterConfig: agents.adapterConfig, membershipRole: companyMemberships.membershipRole,
   }).from(agents)
     .innerJoin(companies, and(eq(companies.id, agents.companyId), eq(companies.status, "active")))
@@ -60,7 +61,7 @@ export async function assertMuseCurrentAuthority(db: MuseIdentityDatabase, b: ty
     || ["terminated","pending_approval"].includes(row.status)
     || (!allowPaused && (allowSetup ? !canConfigureAgentConnection(row) : row.status==="paused"))
     || (!allowSetup && b.status!=="ready")) throw forbidden("Muse connection authority is unavailable.");
-  return { status: row.status, lifecycleState: row.lifecycleState };
+  return { status: row.status, lifecycleState: row.lifecycleState, noLifecycleHolds: row.noLifecycleHolds };
 }
 
 function expectedMuseResource(value?:string) {

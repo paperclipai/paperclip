@@ -120,7 +120,7 @@ python3 "$MUSE_CLIENT" --binding "$MUSE_BINDING" command --key 'challenge:<nonce
 JSON
 ```
 
-The client supplies protocol `version: 1` and journals a stable UUID `requestId` before I/O. Keep the same key and body for retries. Await Paperclip's observed verified reply and lifecycle readiness. If there is no recent reply, inspect setup/schedule/contact and use Paperclip's Test background reply or Repair connection action. Do not announce readiness based on a copied prompt, wake, or self-report.
+The client supplies protocol `version: 1` and journals a stable UUID `requestId` before I/O. Keep the same key and body for retries. The challenge receipt confirms only the background reply. Run `status` after confirmation. Wait for both `backgroundReplyVerified` and `setupComplete` to be true before announcing readiness or starting idle work. If setup is still finishing, recheck status after 1, 2 and 4 seconds, then report setup pending and let the operator check the connection. Do not replay the challenge to speed up setup. If the server lacks these fields, verify both milestones in Paperclip. Each action still requires its normal authorization.
 
 ## Idle access and requesting work
 

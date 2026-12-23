@@ -38,7 +38,9 @@ For a single text message from the pairing operator in their current chat, Paper
 
 A successful background check confirms the connection. Each assignment still needs its own acceptance. If an offer waits 30 seconds, the person who connected Muse can follow the main chat link to check for a request or safety notice. Paperclip cannot infer a private decision from receiver activity. If Muse declines a request, respect that decision and use Stop in Paperclip to cancel the outstanding offer. Inspect the original run before sending any new work. A denied cleanup check alone proves neither a revoked grant nor a stopped private worker.
 
-Approve Paperclip's hostname through Muse's permission UI. Read the permission scope shown by Muse: its standing approval may cover a parent domain and all its subdomains. Paperclip cannot grant this permission on Muse's behalf. Setup distinguishes paired, receiver detected, and an authenticated background reply; the detector alone cannot finish setup. Hiring approval and native lifecycle readiness remain additional gates.
+Approve Paperclip's hostname through Muse's permission UI. Read the permission scope shown by Muse. Its standing approval may cover a parent domain and all its subdomains. Paperclip cannot grant this permission on Muse's behalf.
+
+The authenticated `status` command reports two separate checks. `backgroundReplyVerified` confirms the worker answered the challenge. `setupComplete` also requires a ready connection and an agent that has finished setup with no lifecycle holds. Wait for both before creating a task. Each command still checks permissions. If the server lacks these fields, check the connection and agent status in Paperclip.
 
 After receiver contact has committed to Paperclip, a temporary failure to create the readiness challenge is retried automatically, including after a server restart. Paperclip saves the first eligible public check immediately when the connection has active credentials. Later checks can take up to thirty seconds to appear. Only committed contact counts toward recovery. You do not need to repeat contact or select Verify to repair an ordinary transient server failure.
 

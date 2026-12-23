@@ -1652,6 +1652,26 @@ describe("personal Muse control plane",()=>{
     expect(history.body.comments).toMatchObject([{ id: first.body.commentId, authorAgentId: owner.agent.id, body }]);
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, owner.company.id))).toHaveLength(0);
   }, 30000);
+  it("reports setup completion separately from Muse background verification on authenticated status", async () => {
+    const f = await oauthFixture(true);
+    const app = transport();
+    const status = () => request(app).post("/api/muse/v1/queries")
+      .set("Authorization", "Bearer " + f.tokens!.access_token)
+      .send({ version: 1, query: "identify", clientVersion: MUSE_CLIENT_VERSION });
+    const agent = and(eq(agents.id, f.agent.id), eq(agents.companyId, f.company.id));
+    await db.update(agents).set({ status: "paused", lifecycleState: "verifying", lifecycleHolds: [] }).where(agent);
+    const verifying = await status().expect(200);
+    expect(verifying.body).toMatchObject({ backgroundReplyVerified: true, setupComplete: false });
+    await db.update(agents).set({ status: "idle", lifecycleState: "ready" }).where(agent);
+    expect((await status().expect(200)).body).toMatchObject({ backgroundReplyVerified: true, setupComplete: true });
+    await db.update(agents).set({ lifecycleHolds: ["manual"] }).where(agent);
+    expect((await status().expect(200)).body).toMatchObject({ backgroundReplyVerified: true, setupComplete: false });
+    await db.update(agents).set({ lifecycleHolds: [] }).where(agent);
+    await db.update(bindings).set({ verifiedReplyAt: null }).where(eq(bindings.id, f.binding.id));
+    expect((await status().expect(200)).body).toMatchObject({ backgroundReplyVerified: false, setupComplete: false });
+    await db.update(agents).set({ status: "paused", lifecycleState: "paused", lifecycleHolds: ["manual"] }).where(agent);
+    await status().expect(403);
+  });
   it("waits briefly for Muse invitation setup before idle intake, without relaxing paused-agent authority", async () => {
     const f = await active(await oauthFixture(true));
     let setup: Promise<void> | undefined;
@@ -3067,7 +3087,9 @@ describe("personal Muse control plane",()=>{
       const items=await f.broker.inspect(f.subject,{version:1,query:"mailbox",after:0}) as {items:Array<{references:{nonce:string}}>};
       await f.broker.act(f.subject,{version:1,command:"challenge.confirm",nonce:items.items[0].references.nonce,requestId:randomUUID()});
       await expect.poll(async()=> (await db.select().from(agents).where(eq(agents.id,f.agent.id)))[0].lifecycleState,{timeout:8000,interval:100}).toBe("ready");
-      expect((await db.select().from(agents).where(eq(agents.id,f.agent.id)))[0].status).toBe("idle");expect(onReady).toHaveBeenCalledOnce();
+      expect((await db.select().from(agents).where(eq(agents.id,f.agent.id)))[0].status).toBe("idle");
+      // The coordinator can also resume other hires in this suite's database.
+      expect(onReady.mock.calls.filter(([agent]) => agent.id === f.agent.id && agent.companyId === f.company.id)).toHaveLength(1);
       expect(deliveryErrors).not.toHaveBeenCalled();
     }finally{await coordinator.stop();await lifecycle.stop();}
   });
