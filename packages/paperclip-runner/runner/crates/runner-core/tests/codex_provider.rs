@@ -9690,8 +9690,6 @@ fn same_run_resume_turn_start_expires_calls_left_pending_by_closed_turn() {
     first.shutdown().unwrap();
     drop(first);
 
-    // Same-run exact_checkpoint_resume: restore the session via session.open
-    // (emitting session.resumed) and continue with turn.start without run.attach.
     let mut resumed = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
     let opened = resumed
         .execute(&command("open-resumed", 4, "session.open", json!({})))
@@ -9714,24 +9712,32 @@ fn same_run_resume_turn_start_expires_calls_left_pending_by_closed_turn() {
         .events
         .iter()
         .any(|(event_type, _, _)| event_type == "turn.accepted"));
-    let expired = started
-        .events
+
+    let mut resumed_events = Vec::new();
+    let mut second_turn_completed = false;
+    let deadline = event_deadline();
+    while !second_turn_completed && std::time::Instant::now() < deadline {
+        let batch = poll_and_ack(&mut resumed).unwrap();
+        second_turn_completed |= batch
+            .iter()
+            .any(|event| event.event_type == "turn.completed");
+        resumed_events.extend(batch);
+    }
+    assert!(second_turn_completed);
+    let expired = resumed_events
         .iter()
-        .find(|(event_type, _, payload)| {
-            event_type == "harness.diagnostic" && payload["code"] == "semantic_tool_result_expired"
+        .find(|event| {
+            event.event_type == "harness.diagnostic"
+                && event.payload["code"] == "semantic_tool_result_expired"
         })
-        .map(|(_, _, payload)| payload.clone())
+        .map(|event| event.payload.clone())
         .expect("expired closed-turn call diagnostic is emitted");
     assert_eq!(
         expired["calls"],
         json!([{"callId": first_call_id, "operationId": "get_task_context"}])
     );
-
-    drain_completed_turn(&mut resumed, "resumed continuation turn");
     assert_eq!(call_count(&directory, "turn/start"), 2);
 
-    // The expired call keeps its tombstone across the turn boundary, so a late
-    // delivery cannot replay or reopen it.
     let late = resumed
         .execute(&command(
             "late-expired-result",
@@ -9782,7 +9788,6 @@ fn same_run_resume_turn_start_expires_pending_call_after_offline_turn_loss() {
     let first_call_id = first_call_id.expect("first turn emitted semantic_tool.input");
     drop(first);
 
-    // Simulate the in-flight turn ending while runnerd was offline.
     fs::write(
         directory.join("fake-state.json"),
         serde_json::to_vec_pretty(&json!({
@@ -9823,24 +9828,34 @@ fn same_run_resume_turn_start_expires_pending_call_after_offline_turn_loss() {
         ))
         .expect("turn.start after offline turn loss must expire closed-turn pending calls");
     assert_eq!(started.result["status"], "accepted");
-    let expired = started
-        .events
+
+    let mut post_start_events = Vec::new();
+    let mut second_call_id = None;
+    let deadline = event_deadline();
+    while second_call_id.is_none() && std::time::Instant::now() < deadline {
+        for event in poll_and_ack(&mut resumed).unwrap() {
+            if event.event_type == "semantic_tool.input" {
+                second_call_id = event.payload["semantic_tool"]["callId"]
+                    .as_str()
+                    .map(str::to_owned);
+            }
+            post_start_events.push(event);
+        }
+    }
+    let expired = post_start_events
         .iter()
-        .find(|(event_type, _, payload)| {
-            event_type == "harness.diagnostic" && payload["code"] == "semantic_tool_result_expired"
+        .find(|event| {
+            event.event_type == "harness.diagnostic"
+                && event.payload["code"] == "semantic_tool_result_expired"
         })
-        .map(|(_, _, payload)| payload.clone())
+        .map(|event| event.payload.clone())
         .expect("expired closed-turn call diagnostic is emitted");
     assert_eq!(
         expired["calls"],
         json!([{"callId": first_call_id, "operationId": "get_task_context"}])
     );
 
-    let second_call = wait_for_executor_event(&mut resumed, "semantic_tool.input");
-    let second_call_id = second_call.payload["semantic_tool"]["callId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let second_call_id = second_call_id.expect("second turn emitted semantic_tool.input");
     assert_ne!(second_call_id, first_call_id);
     resumed
         .execute(&command(
