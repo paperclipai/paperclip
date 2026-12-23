@@ -666,6 +666,125 @@ export const pendingToolActionLongProposalInteraction = createToolActionConfirma
   },
 });
 
+const plainReplyMarkdown = [
+  "Hi Alex,",
+  "",
+  "We reviewed invoice **#INV-4092** and confirmed the duplicate seat charge from last week's workspace upgrade.",
+  "",
+  "- Refunded **$240.00** to the card on file (arrives in 3–5 business days).",
+  "- Updated your active seat count to **18 seats** for the next billing cycle.",
+  "- Sent an updated PDF receipt to `billing@acme.com`.",
+  "",
+  "Reply here if anything on the updated statement still looks off and we will adjust it right away.",
+].join("\n");
+
+export const pendingToolActionPlainReplyInteraction = createToolActionConfirmationInteraction({
+  id: "interaction-tool-action-plain-reply",
+  title: "Allow Plain · Reply to thread?",
+  toolAction: {
+    actionRequestId: "aaaaaaa2-1111-4111-8111-1111111111a2",
+    invocationId: "bbbbbbb3-2222-4222-8222-2222222222b3",
+    toolName: "mcp.plain.replyToThread",
+    toolDisplayName: "Reply to thread",
+    appDisplayName: "Plain",
+    risk: "write",
+    previewMarkdown: `Reply to thread\n\n**Markdown Content:**\n\n${plainReplyMarkdown}`,
+    argumentsSummaryJson: JSON.stringify(
+      {
+        input: {
+          threadId: "th_01JXYZ88412",
+          textContent: plainReplyMarkdown.replace(/\*\*/g, "").replace(/`/g, ""),
+          markdownContent: plainReplyMarkdown,
+        },
+      },
+      null,
+      2,
+    ),
+    argumentsHash: "sha256:4a8d91c0e2f7b612",
+    expiresAt: expiresInMinutes(28),
+  },
+});
+
+const gmailProposalBody = [
+  "Hi Priya,",
+  "",
+  "Attached is the revised Q3 enterprise proposal reflecting the 45-seat rollout, SSO setup, and dedicated onboarding sessions.",
+  "",
+  "Key updates since Tuesday's call:",
+  "1. Annual billing discount applied across all 45 seats.",
+  "2. Security questionnaire and SOC 2 bridge letter linked in the appendix.",
+  "3. Target kickoff moved to Monday morning Pacific time.",
+  "",
+  "Let us know if you would like a quick 15-minute walkthrough with your finance lead tomorrow.",
+].join("\n");
+
+export const pendingToolActionGmailSendInteraction = createToolActionConfirmationInteraction({
+  id: "interaction-tool-action-gmail-send",
+  title: "Allow Gmail · Send email?",
+  toolAction: {
+    actionRequestId: "aaaaaaa3-1111-4111-8111-1111111111a3",
+    invocationId: "bbbbbbb4-2222-4222-8222-2222222222b4",
+    toolName: "app.gmail.send_email",
+    toolDisplayName: "Send email",
+    appDisplayName: "Gmail",
+    risk: "write",
+    previewMarkdown:
+      "Send email · **To:** priya@northwind.io, finance@northwind.io · **Recipient Name:** Priya Anand · **Recipient Email:** priya@northwind.io · **Subject:** Revised Q3 enterprise proposal\n\n"
+      + `**Body:**\n\n${gmailProposalBody}`,
+    argumentsSummaryJson: JSON.stringify(
+      {
+        to: ["priya@northwind.io", "finance@northwind.io"],
+        recipient: {
+          id: "usr_northwind_42",
+          name: "Priya Anand",
+          email: "priya@northwind.io",
+        },
+        subject: "Revised Q3 enterprise proposal",
+        body: gmailProposalBody,
+      },
+      null,
+      2,
+    ),
+    argumentsHash: "sha256:7c2f03b8d9a1e554",
+    expiresAt: expiresInMinutes(35),
+  },
+});
+
+const slackLaunchMessage = [
+  "Heads up team — the EU webhook retry fix is live in production.",
+  "",
+  "- Backlog drained from 1,420 to 0 queued deliveries in 4 minutes.",
+  "- P95 delivery latency is back under 320 ms across all shards.",
+  "- Customer-facing status page has been updated to Operational.",
+  "",
+  "Please flag any remaining customer tickets in this thread before 5pm PT.",
+].join("\n");
+
+export const pendingToolActionSlackPostInteraction = createToolActionConfirmationInteraction({
+  id: "interaction-tool-action-slack-post",
+  title: "Allow Slack · Post message?",
+  toolAction: {
+    actionRequestId: "aaaaaaa4-1111-4111-8111-1111111111a4",
+    invocationId: "bbbbbbb5-2222-4222-8222-2222222222b5",
+    toolName: "app.slack.post_message",
+    toolDisplayName: "Post message",
+    appDisplayName: "Slack",
+    risk: "write",
+    previewMarkdown:
+      `Post message · **Channel:** #customer-support\n\n**Text:**\n\n${slackLaunchMessage}`,
+    argumentsSummaryJson: JSON.stringify(
+      {
+        channel: "#customer-support",
+        text: slackLaunchMessage,
+      },
+      null,
+      2,
+    ),
+    argumentsHash: "sha256:b3e190f5c4d2a871",
+    expiresAt: expiresInMinutes(50),
+  },
+});
+
 export const pendingToolActionDestructiveInteraction = createToolActionConfirmationInteraction({
   id: "interaction-tool-action-pending-destructive",
   toolAction: {

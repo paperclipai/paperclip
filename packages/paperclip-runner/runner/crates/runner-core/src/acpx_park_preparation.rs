@@ -1,26 +1,31 @@
 use std::time::Instant;
 
 use super::{
-    await_provider_lifetime_fence, goal_is_dormant, AcpxCommandExecutor, AcpxProviderDescriptor,
-    AcpxProviderSession,
+    await_provider_lifetime_fence, goal_is_dormant, AcpxCommandExecutor, AcpxDurableState,
+    AcpxProviderDescriptor, AcpxProviderSession,
 };
 use crate::durable::DurableRunnerError;
 use crate::provider_bridge::AuthorizedToolSet;
 
 impl AcpxCommandExecutor {
+    pub(super) fn host_parkable_settled_state(&self, state: &AcpxDurableState) -> bool {
+        state.descriptor.supports_host_parking()
+            && state.lifecycle == "session_open"
+            && state.descriptor.run_id == self.context.run_id
+            && state.identity.is_some()
+            && state.active_turn_id.is_none()
+            && !state.provider_exit_unconfirmed
+            && state.pending_events.is_empty()
+            && state.pending_runtime_requests.is_empty()
+            && (state.goal_projection.is_null() || goal_is_dormant(&state.goal_projection))
+    }
+
     fn generation_restartable(&self, session_ready: fn(&AcpxProviderSession) -> bool) -> bool {
         self.candidate_admission().is_none()
-            && self.state.as_ref().is_some_and(|state| {
-                state.descriptor.agent == "claude"
-                    && state.lifecycle == "session_open"
-                    && state.descriptor.run_id == self.context.run_id
-                    && state.identity.is_some()
-                    && state.active_turn_id.is_none()
-                    && !state.provider_exit_unconfirmed
-                    && state.pending_events.is_empty()
-                    && state.pending_runtime_requests.is_empty()
-                    && (state.goal_projection.is_null() || goal_is_dormant(&state.goal_projection))
-            })
+            && self
+                .state
+                .as_ref()
+                .is_some_and(|state| self.host_parkable_settled_state(state))
             && self.session.as_ref().is_some_and(session_ready)
     }
 

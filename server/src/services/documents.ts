@@ -15,6 +15,7 @@ import {
   resolveDocumentRestoreSourceTrust,
   resolveDocumentWriteSourceTrust,
 } from "./document-source-trust.js";
+import { reconstructDocumentRevisionBodiesInTx } from "./document-revision-delta.js";
 
 // Stay below download_artifact's 10 MiB limit, including JSON escaping and metadata.
 export const ISSUE_DOCUMENT_BATCH_MAX_BYTES = 8 * 1024 * 1024;
@@ -125,7 +126,7 @@ export function documentService(db: Db) {
 
   return {
     getIssueDocumentPayload: async (
-      issue: { id: string; description: string | null },
+      issue: { id: string; companyId?: string; description: string | null },
       options: { includeSystem?: boolean } = {},
     ) => {
       const rows = await db
@@ -134,8 +135,15 @@ export function documentService(db: Db) {
           latestBody: sql<string>`case when ${issueDocuments.key} = 'plan' then ${documents.latestBody} else '' end`,
         })
         .from(issueDocuments)
-        .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
-        .where(eq(issueDocuments.issueId, issue.id))
+        .innerJoin(
+          documents,
+          issue.companyId
+            ? and(eq(issueDocuments.documentId, documents.id), eq(documents.companyId, issue.companyId))
+            : eq(issueDocuments.documentId, documents.id),
+        )
+        .where(issue.companyId
+          ? and(eq(issueDocuments.companyId, issue.companyId), eq(issueDocuments.issueId, issue.id))
+          : eq(issueDocuments.issueId, issue.id))
         .orderBy(asc(issueDocuments.key), desc(documents.updatedAt));
       const planDocument = rows.find((row) => row.key === "plan") ?? null;
 
@@ -155,23 +163,93 @@ export function documentService(db: Db) {
       };
     },
 
-    listIssueDocuments: async (issueId: string, options: { includeSystem?: boolean } = {}) => {
+    getIssueDocumentPayloads: async (
+      companyId: string,
+      issuesList: ReadonlyArray<{ id: string; description: string | null }>,
+      options: { includeSystem?: boolean } = {},
+    ) => {
+      const uniqueIds = [...new Set(issuesList.map((issue) => issue.id))];
+      const rowsByIssue = new Map<string, Array<Parameters<typeof mapIssueDocumentRow>[0]>>();
+      if (uniqueIds.length > 0) {
+        const rows = await db
+          .select({
+            ...issueDocumentSelect,
+            latestBody: sql<string>`case when ${issueDocuments.key} = 'plan' then ${documents.latestBody} else '' end`,
+          })
+          .from(issueDocuments)
+          .innerJoin(documents, and(eq(issueDocuments.documentId, documents.id), eq(documents.companyId, companyId)))
+          .where(and(eq(issueDocuments.companyId, companyId), inArray(issueDocuments.issueId, uniqueIds)))
+          .orderBy(asc(issueDocuments.key), desc(documents.updatedAt));
+        for (const row of rows) {
+          const group = rowsByIssue.get(row.issueId);
+          if (group) group.push(row);
+          else rowsByIssue.set(row.issueId, [row]);
+        }
+      }
+      const includeSystem = options.includeSystem ?? false;
+      const payloads = new Map<
+        string,
+        {
+          planDocument: ReturnType<typeof mapIssueDocumentRow> | null;
+          documentSummaries: Array<ReturnType<typeof mapIssueDocumentRow>>;
+          legacyPlanDocument: { key: "plan"; body: string; source: "issue_description" } | null;
+        }
+      >();
+      for (const issue of issuesList) {
+        if (payloads.has(issue.id)) continue;
+        const rows = rowsByIssue.get(issue.id) ?? [];
+        const planDocument = rows.find((row) => row.key === "plan") ?? null;
+        const legacyPlanBody = planDocument ? null : extractLegacyPlanBody(issue.description);
+        payloads.set(issue.id, {
+          planDocument: planDocument ? mapIssueDocumentRow(planDocument, true) : null,
+          documentSummaries: filterSystemDocuments(rows, includeSystem).map((row) => mapIssueDocumentRow(row, false)),
+          legacyPlanDocument: legacyPlanBody
+            ? {
+                key: "plan" as const,
+                body: legacyPlanBody,
+                source: "issue_description" as const,
+              }
+            : null,
+        });
+      }
+      return payloads;
+    },
+
+    listIssueDocuments: async (issueId: string, options: { includeSystem?: boolean; companyId?: string } = {}) => {
       const rows = await db
         .select(issueDocumentSelect)
         .from(issueDocuments)
-        .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
-        .where(eq(issueDocuments.issueId, issueId))
+        .innerJoin(
+          documents,
+          options.companyId
+            ? and(eq(issueDocuments.documentId, documents.id), eq(documents.companyId, options.companyId))
+            : eq(issueDocuments.documentId, documents.id),
+        )
+        .where(options.companyId
+          ? and(eq(issueDocuments.companyId, options.companyId), eq(issueDocuments.issueId, issueId))
+          : eq(issueDocuments.issueId, issueId))
         .orderBy(asc(issueDocuments.key), desc(documents.updatedAt));
       return filterSystemDocuments(rows, options.includeSystem ?? false).map((row) => mapIssueDocumentRow(row, true));
     },
 
-    getIssueDocumentByKey: async (issueId: string, rawKey: string) => {
+    getIssueDocumentByKey: async (issueId: string, rawKey: string, options: { companyId?: string } = {}) => {
       const key = normalizeDocumentKey(rawKey);
+      // With companyId the lookup seeks issue_documents_company_issue_key_uq on
+      // its leading column instead of scanning issue_documents.
       const row = await db
         .select(issueDocumentSelect)
         .from(issueDocuments)
-        .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
-        .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, key)))
+        .innerJoin(
+          documents,
+          options.companyId
+            ? and(eq(issueDocuments.documentId, documents.id), eq(documents.companyId, options.companyId))
+            : eq(issueDocuments.documentId, documents.id),
+        )
+        .where(and(
+          ...(options.companyId ? [eq(issueDocuments.companyId, options.companyId)] : []),
+          eq(issueDocuments.issueId, issueId),
+          eq(issueDocuments.key, key),
+        ))
         .then((rows) => rows[0] ?? null);
       return row ? mapIssueDocumentRow(row, true) : null;
     },
@@ -211,18 +289,24 @@ export function documentService(db: Db) {
         id: documentRevisions.id, companyId: documentRevisions.companyId,
         documentId: documentRevisions.documentId, issueId: issueDocuments.issueId, key: issueDocuments.key,
         revisionNumber: documentRevisions.revisionNumber, title: documentRevisions.title,
-        format: documentRevisions.format, body: documentRevisions.body, changeSummary: documentRevisions.changeSummary,
+        format: documentRevisions.format, body: documentRevisions.body,
+        storageMode: documentRevisions.storageMode, baseRevisionNumber: documentRevisions.baseRevisionNumber,
+        changeSummary: documentRevisions.changeSummary,
         createdByAgentId: documentRevisions.createdByAgentId, createdByUserId: documentRevisions.createdByUserId,
         createdByRunId: documentRevisions.createdByRunId, createdAt: documentRevisions.createdAt,
         latestRevisionId: documents.latestRevisionId, latestRevisionNumber: documents.latestRevisionNumber,
+        sourceTrust: documents.sourceTrust,
       }).from(issueDocuments)
         .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
         .innerJoin(documentRevisions, and(eq(documentRevisions.documentId, documents.id), eq(documentRevisions.companyId, documents.companyId)))
         .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, key), eq(documentRevisions.id, revisionId))).limit(1);
-      return revision ? { ...revision, isLatest: revision.latestRevisionId === revision.id } : null;
+      if (!revision) return null;
+      const bodies = await reconstructDocumentRevisionBodiesInTx(db, revision.documentId, [revision]);
+      const { storageMode: _sm, baseRevisionNumber: _brn, ...rest } = revision;
+      return { ...rest, body: bodies.get(revision.id) ?? revision.body, isLatest: revision.latestRevisionId === revision.id };
     },
 
-    listIssueDocumentRevisions: async (issueId: string, rawKey: string, options: { limit?: number } = {}) => {
+    listIssueDocumentRevisions: async (issueId: string, rawKey: string, options: { limit?: number; companyId?: string } = {}) => {
       const key = normalizeDocumentKey(rawKey);
       const query = db
         .select({
@@ -235,19 +319,32 @@ export function documentService(db: Db) {
           title: documentRevisions.title,
           format: documentRevisions.format,
           body: documentRevisions.body,
+          storageMode: documentRevisions.storageMode,
+          baseRevisionNumber: documentRevisions.baseRevisionNumber,
           changeSummary: documentRevisions.changeSummary,
           createdByAgentId: documentRevisions.createdByAgentId,
           createdByUserId: documentRevisions.createdByUserId,
           createdByRunId: documentRevisions.createdByRunId,
           createdAt: documentRevisions.createdAt,
+          sourceTrust: documents.sourceTrust,
         })
         .from(issueDocuments)
         .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
         .innerJoin(documentRevisions, eq(documentRevisions.documentId, documents.id))
-        .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, key)))
+        .where(and(
+          ...(options.companyId ? [eq(issueDocuments.companyId, options.companyId), eq(documents.companyId, options.companyId)] : []),
+          eq(issueDocuments.issueId, issueId),
+          eq(issueDocuments.key, key),
+        ))
         .orderBy(desc(documentRevisions.revisionNumber));
       // Newest first, so a limit keeps the most recent revisions.
-      return options.limit === undefined ? query : query.limit(options.limit);
+      const rows = await (options.limit === undefined ? query : query.limit(options.limit));
+      if (rows.length === 0) return [];
+      const bodies = await reconstructDocumentRevisionBodiesInTx(db, rows[0]!.documentId, rows);
+      return rows.map(({ storageMode: _sm, baseRevisionNumber: _brn, ...row }) => ({
+        ...row,
+        body: bodies.get(row.id) ?? row.body,
+      }));
     },
 
     upsertIssueDocument: async (input: {
@@ -309,7 +406,11 @@ export function documentService(db: Db) {
             })
             .from(issueDocuments)
             .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
-            .where(and(eq(issueDocuments.issueId, issue.id), eq(issueDocuments.key, key)))
+            .where(and(
+              eq(issueDocuments.companyId, issue.companyId),
+              eq(issueDocuments.issueId, issue.id),
+              eq(issueDocuments.key, key),
+            ))
             .then((rows) => rows[0] ?? null);
 
           await assertAgentInteraction(tx, {
@@ -336,7 +437,7 @@ export function documentService(db: Db) {
                 const issueDocumentKeys = await tx
                   .select({ key: issueDocuments.key })
                   .from(issueDocuments)
-                  .where(eq(issueDocuments.issueId, issue.id));
+                  .where(and(eq(issueDocuments.companyId, issue.companyId), eq(issueDocuments.issueId, issue.id)));
                 const fallbackKey = nextAvailableDocumentKey(key, issueDocumentKeys.map((row) => row.key));
 
                 await notifyIssueGraphRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
@@ -717,7 +818,7 @@ export function documentService(db: Db) {
           });
         }
 
-        const revision = await tx
+        const revisionRow = await tx
           .select({
             id: documentRevisions.id,
             companyId: documentRevisions.companyId,
@@ -726,6 +827,8 @@ export function documentService(db: Db) {
             title: documentRevisions.title,
             format: documentRevisions.format,
             body: documentRevisions.body,
+            storageMode: documentRevisions.storageMode,
+            baseRevisionNumber: documentRevisions.baseRevisionNumber,
             createdByAgentId: documentRevisions.createdByAgentId,
             createdByRunId: documentRevisions.createdByRunId,
           })
@@ -733,7 +836,16 @@ export function documentService(db: Db) {
           .where(and(eq(documentRevisions.id, input.revisionId), eq(documentRevisions.documentId, existing.id)))
           .then((rows) => rows[0] ?? null);
 
-        if (!revision) throw notFound("Document revision not found");
+        if (!revisionRow) throw notFound("Document revision not found");
+        const reconstructedBodies = await reconstructDocumentRevisionBodiesInTx(
+          tx as unknown as Db,
+          existing.id,
+          [revisionRow],
+        );
+        const revision = {
+          ...revisionRow,
+          body: reconstructedBodies.get(revisionRow.id) ?? revisionRow.body,
+        };
         await assertAgentInteraction(tx, {
           companyId: existing.companyId, actorAgentId: input.createdByAgentId,
           operation: "edit", issueId: input.issueId, texts: [revision.body, revision.title ?? ""], lock: true,

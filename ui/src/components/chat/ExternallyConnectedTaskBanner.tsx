@@ -122,9 +122,9 @@ const filePhaseLabels: Record<ChatFileTransferPhase, string> = {
   conflict: "File delivery needs review",
 };
 
-export function useIssueChatBinding(companyId: string, issueId: string) {
+export function useIssueChatBinding(companyId: string, issueId: string, skipExternalBinding = false) {
   const { enabled } = useChatConnectorsEnabled();
-  const queryEnabled = Boolean(companyId && issueId) && !issueId.startsWith("chat:");
+  const queryEnabled = !skipExternalBinding && Boolean(companyId && issueId) && !issueId.startsWith("chat:");
   const query = useQuery({
     queryKey: ["issue-chat-binding", companyId, issueId],
     queryFn: () => chatEndpointsApi.getIssueBinding(issueId),
@@ -151,10 +151,11 @@ type ConnectedTaskProps = {
   issueCacheRefs?: string[];
   assigneeAgentId?: string | null;
   composerDraftRef?: { current: ExternalComposerDraft | null };
+  skipExternalBinding?: boolean;
 };
 
 export function ExternallyConnectedTaskBanner(props: ConnectedTaskProps) {
-  const { binding } = useIssueChatBinding(props.companyId, props.issueId);
+  const { binding } = useIssueChatBinding(props.companyId, props.issueId, props.skipExternalBinding);
   const draftOwner = useDraftOwner();
   return <>
     {draftOwner !== undefined && binding && binding.provider !== "speko" && binding.provider !== "agentmail" && <ConnectedTaskComposer

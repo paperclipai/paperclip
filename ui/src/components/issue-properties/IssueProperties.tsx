@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { isLockedIssueStub } from "@/components/LockedIssueChip";
 import { IssuePullRequestLinks } from "../IssuePullRequestLinks";
@@ -20,11 +21,11 @@ import {
   isArtifactReviewDocumentKey,
   type ExecutionWorkspace,
   type Issue,
-  type IssueLabel,
 } from "@paperclipai/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { accessApi } from "../../api/access";
 import { agentsApi } from "../../api/agents";
+import { agentRuntimeStateQueryOptions } from "../../lib/agent-runtime-state-query";
 import { authApi } from "../../api/auth";
 import { executionWorkspacesApi } from "../../api/execution-workspaces";
 import { instanceSettingsApi } from "../../api/instanceSettings";
@@ -34,6 +35,7 @@ import { useIssueDocuments } from "@/hooks/useIssueDocuments";
 import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
 import { selectArtifactAttachments } from "@/lib/issue-artifacts";
 import { useCompany } from "../../context/CompanyContext";
+import { usePanel } from "../../context/PanelContext";
 import { useSidebar } from "../../context/SidebarContext";
 import { queryKeys } from "../../lib/queryKeys";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOptions } from "../../lib/native-model-catalog";
@@ -79,7 +81,7 @@ import { SHOW_TASK_PRIORITY_UI } from "../../lib/ui-flags";
 import { Identity } from "../Identity";
 import { ProjectTile } from "../ProjectTile";
 import { IssueReferencePill } from "../IssueReferencePill";
-import { formatDate, formatDateTime, cn, projectUrl, agentUrl } from "../../lib/utils";
+import { formatDate, formatDateTime, cn, projectUrl, agentUrl, issueOriginRoutineId } from "../../lib/utils";
 import { AgentRateLimitPropertyValue } from "../AgentRateLimitGauge";
 import type { IssueExternalObjectGroup } from "../../hooks/useIssueExternalObjects";
 import { timeAgo } from "../../lib/timeAgo";
@@ -117,11 +119,11 @@ import { ExternalObjectRows } from "./external-object-rows";
 import {
   IssueChannelRow,
   IssueClaimLeaseRow,
-  IssueKvLabelsRow,
   IssueProfileAttributionRow,
   IssueResultSchemaRow,
   type KvLabelMutationPayload,
 } from "./structured-task-rows";
+import { IssueUnifiedLabelsRow } from "../UnifiedLabels";
 import {
   asRecord,
   compactRecord,
@@ -146,7 +148,6 @@ import {
   reusableWorkspaceOptionMatches,
 } from "../../lib/reusable-execution-workspaces";
 import { issueReviewPolicyBadge } from "../../lib/review-policy";
-import { IssueCasesPanel } from "../IssueCasesPanel";
 import { ExpandRelationListButton, RemovableIssueReferencePill } from "./relation-controls";
 import { RoutineOriginRow } from "./routine-origin-row";
 import { Badge } from "@/components/ui/badge";
@@ -156,6 +157,7 @@ import {
   type TaskDetailRelationItem,
 } from "../task-detail/TaskDetailRelationsPanel";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 
 function splitMiddleTruncation(value: string): { prefix: string; suffix: string } | null {
   const splitAt = Math.max(value.lastIndexOf("/"), value.lastIndexOf("\\"));
@@ -254,6 +256,7 @@ export interface IssuePropertiesDocumentDeepLink {
 
 const ISSUE_BLOCKER_SEARCH_LIMIT = 50;
 const ISSUE_PROPERTY_RELATION_PREVIEW_COUNT = 5;
+const ISSUE_PROPERTIES_DETAIL_STALE_TIME_MS = 30_000;
 const STREAMLINED_PANE_TAB_CLASS =
   "task-detail-pane-tab h-7 rounded-md text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
@@ -293,7 +296,9 @@ export function IssueProperties({
   const policyAvailable = policyResult.success;
   const executionPolicy = policyResult.success ? policyResult.data : null;
   const { selectedCompanyId } = useCompany();
+  const { panelVisible } = usePanel();
   const { isMobile } = useSidebar();
+  const isPanelSurfaceVisible = Boolean(inline) || panelVisible;
   const queryClient = useQueryClient();
   const companyId = issue.companyId ?? selectedCompanyId;
   const { data: experimentalSettings } = useQuery({
@@ -317,6 +322,7 @@ export function IssueProperties({
   // boundary. Streamlined UI layers new relationship tabs and visual treatment
   // onto master's tabbed task-chat pane without changing that boundary.
   const taskChatShellEnabled = experimentalSettings?.enableClassicTaskInterface !== true;
+  const ownsPaneTabs = taskChatShellEnabled && !sidePanelContentOnly;
   const streamlinedPropertiesEnabled = streamlinedUiEnabled && taskChatShellEnabled;
   // When hosted by the resizable PropertiesPanel, the tab strip portals into
   // the pane's header bar (left of the window controls). The slot only exists
@@ -324,39 +330,66 @@ export function IssueProperties({
   // keep the tab strip in place.
   const [paneHeaderSlot, setPaneHeaderSlot] = useState<HTMLElement | null>(null);
   useEffect(() => {
-    if (!taskChatShellEnabled || inline) {
+    if (!ownsPaneTabs || inline) {
       setPaneHeaderSlot(null);
       return;
     }
     setPaneHeaderSlot(document.getElementById(PROPERTIES_PANE_HEADER_SLOT_ID));
-  }, [taskChatShellEnabled, inline]);
+  }, [ownsPaneTabs, inline]);
   // A Plan tab represents materialized plan content, not merely planning mode.
   // Same query keys as the tab bodies, so these share their cached fetches.
+  // Skip these tab-only queries when a parent (e.g. TaskSidePanel) owns the
+  // side-panel tabs and IssueProperties only renders the Properties body.
   const { data: paneTabPlanDocument } = useIssuePlanDocument(
-    taskChatShellEnabled ? issue.id : null,
+    ownsPaneTabs ? issue.id : null,
   );
+  const { data: paneTabDocuments } = useIssueDocuments(
+    ownsPaneTabs ? issue.id : null,
+    { enabled: ownsPaneTabs && issue.documentSummaries === undefined },
+  );
+  // Proxy `artifact-review-*` documents surface only through their Work
+  // product row, so they must not summon the Plan or Documents surfaces.
+  const issueDocumentsList = paneTabDocuments ?? issue.documentSummaries;
+  const paneTabStandaloneDocuments = (issueDocumentsList ?? []).filter(
+    (doc) => !isArtifactReviewDocumentKey(doc.key),
+  );
+  const hasKnownPlanDocument =
+    Boolean(paneTabPlanDocument)
+    || Boolean(issue.planDocument)
+    || Boolean(issueDocumentsList?.some((doc) => doc.key === "plan"));
+  const hasPlanOrStandaloneDoc =
+    Boolean(paneTabPlanDocument) || paneTabStandaloneDocuments.length > 0;
+  const [paneTab, setPaneTab] = useState<IssuePaneTab>(() => (
+    ownsPaneTabs && (hasKnownPlanDocument || hasPlanOrStandaloneDoc)
+      ? "plans"
+      : "properties"
+  ));
+  const [closedPaneTabs, setClosedPaneTabs] = useState<Set<IssuePaneTab>>(() => new Set());
+  const shouldFetchAcceptedPlans =
+    ownsPaneTabs
+    && isPanelSurfaceVisible
+    && (hasKnownPlanDocument || (hasPlanOrStandaloneDoc && paneTab === "plans" && !closedPaneTabs.has("plans")));
   const { data: paneTabAcceptedPlans } = useQuery({
     queryKey: queryKeys.issues.acceptedPlanDecompositions(issue.id),
     queryFn: () => issuesApi.listAcceptedPlanDecompositions(issue.id),
-    enabled: taskChatShellEnabled,
+    enabled: shouldFetchAcceptedPlans,
+    staleTime: ISSUE_PROPERTIES_DETAIL_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
   const { data: paneTabAttachments } = useQuery({
     queryKey: queryKeys.issues.attachments(issue.id),
     queryFn: () => issuesApi.listAttachments(issue.id),
-    enabled: taskChatShellEnabled,
+    enabled: ownsPaneTabs,
   });
-  const { data: paneTabWorkProducts, isError: workProductsError, refetch: refetchWorkProducts } = useIssueWorkProducts(issue.id);
+  const { data: paneTabWorkProducts, isError: workProductsError, refetch: refetchWorkProducts } = useIssueWorkProducts(
+    issue.id,
+    { enableProviderRefresh: false },
+  );
   const pullRequests = useMemo(() => getIssuePullRequests(paneTabWorkProducts), [paneTabWorkProducts]);
   const remainingExternalObjects = useMemo(() => {
     const identities = new Set(pullRequests.map((product) => pullRequestIdentity(pullRequestHref(product))).filter(Boolean));
     return externalObjects?.filter((entry) => !identities.has(pullRequestIdentity(entry.pill.url)));
   }, [externalObjects, pullRequests]);
-  const { data: paneTabDocuments } = useIssueDocuments(taskChatShellEnabled ? issue.id : null);
-  // Proxy `artifact-review-*` documents surface only through their Work
-  // product row, so they must not summon the Plan or Documents surfaces.
-  const paneTabStandaloneDocuments = (paneTabDocuments ?? []).filter(
-    (doc) => !isArtifactReviewDocumentKey(doc.key),
-  );
   const hasPlanTab =
     Boolean(paneTabPlanDocument)
     || (paneTabAcceptedPlans?.length ?? 0) > 0
@@ -368,8 +401,6 @@ export function IssueProperties({
     (paneTabWorkProducts?.length ?? 0) > 0
     || paneTabStandaloneDocuments.length > 0
     || selectArtifactAttachments(paneTabAttachments, paneTabWorkProducts).length > 0;
-  const [paneTab, setPaneTab] = useState<IssuePaneTab>("properties");
-  const [closedPaneTabs, setClosedPaneTabs] = useState<Set<IssuePaneTab>>(() => new Set());
   // Once a plan document exists, surface it: switch the pane to the Plan tab so
   // the write-up is exposed alongside the plan-approval card, instead of leaving
   // the user on Properties. Only auto-switch until the user picks a tab by hand —
@@ -383,10 +414,10 @@ export function IssueProperties({
     setClosedPaneTabs(new Set());
   }, [issue.id]);
   useEffect(() => {
-    if (hasPlanTab && !paneTabUserChosenRef.current) {
+    if (ownsPaneTabs && hasPlanTab && !paneTabUserChosenRef.current) {
       setPaneTab("plans");
     }
-  }, [hasPlanTab]);
+  }, [ownsPaneTabs, hasPlanTab]);
   useEffect(() => {
     if (!documentDeepLink) return;
     const targetTab = documentDeepLink.tab;
@@ -431,12 +462,7 @@ export function IssueProperties({
   const [monitorOpen, setMonitorOpen] = useState(false);
   const [monitorDetailsOpen, setMonitorDetailsOpen] = useState(false);
   const [scheduledRetryOpen, setScheduledRetryOpen] = useState(false);
-  const [labelsOpen, setLabelsOpen] = useState(false);
   const [assigneeOptionsOpen, setAssigneeOptionsOpen] = useState(false);
-  const [labelSearch, setLabelSearch] = useState("");
-  const [newLabelName, setNewLabelName] = useState("");
-  // token-extraction: allowlisted — color-picker seed state, persisted into label-create payload; a var() string would break that payload.
-  const [newLabelColor, setNewLabelColor] = useState("#6366f1");
   const [monitorAtInput, setMonitorAtInput] = useState(() => toDateTimeLocalValue(executionPolicy?.monitor?.nextCheckAt));
   const [monitorNotesInput, setMonitorNotesInput] = useState(executionPolicy?.monitor?.notes ?? "");
   const [monitorServiceInput, setMonitorServiceInput] = useState(executionPolicy?.monitor?.serviceName ?? "");
@@ -459,28 +485,24 @@ export function IssueProperties({
   const { data: session } = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId;
 
   const { data: agents } = useQuery({
     queryKey: queryKeys.agents.list(companyId!),
-    queryFn: () => agentsApi.list(companyId!),
+    queryFn: ({ signal }) => agentsApi.list(companyId!, { signal }),
     enabled: !!companyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
-  const assigneeRuntimeAgentId = issue.assigneeAgentId ?? null;
-  const { data: assigneeRuntimeState, isLoading: assigneeRuntimeStateLoading } = useQuery({
-    queryKey: queryKeys.agents.runtimeState(assigneeRuntimeAgentId ?? ""),
-    queryFn: () => agentsApi.runtimeState(assigneeRuntimeAgentId!, companyId ?? undefined),
-    // Optional detail: a 403 for board users without agent management access
-    // is not retried by the shared policy and simply hides the row.
-    enabled: !!assigneeRuntimeAgentId && !!companyId,
-  });
-  const assigneeRateLimits = readProviderRateLimits(assigneeRuntimeState?.stateJson);
-  const assigneeRateLimitAgent = assigneeRuntimeAgentId ? agents?.find((agent) => agent.id === assigneeRuntimeAgentId) : null;
   const { data: companyMembers } = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId!),
-    queryFn: () => accessApi.listUserDirectory(companyId!),
+    queryFn: ({ signal }) => accessApi.listUserDirectory(companyId!, { signal }),
     enabled: !!companyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const { data: projects } = useQuery({
     ...companyProjectsQuery(companyId!, { includeArchived: true }),
@@ -500,51 +522,33 @@ export function IssueProperties({
     queryKey: queryKeys.issues.labels(companyId!),
     queryFn: () => issuesApi.listLabels(companyId!),
     enabled: !!companyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const { data: allIssues, isFetching: isFetchingIssuePickerIssues } = useQuery({
     queryKey: queryKeys.issues.list(companyId!),
-    queryFn: () => issuesApi.list(companyId!),
+    queryFn: ({ signal }) => issuesApi.list(companyId!, undefined, { signal }),
     enabled: !!companyId && (parentOpen || (blockedByOpen && normalizedBlockedBySearch.length === 0)),
+    staleTime: 30_000,
   });
 
   const { data: searchedBlockedByIssues, isFetching: isFetchingSearchedBlockedByIssues } = useQuery({
     queryKey: companyId
       ? queryKeys.issues.search(companyId, normalizedBlockedBySearch, undefined, ISSUE_BLOCKER_SEARCH_LIMIT)
       : ["issues", "blocker-search", normalizedBlockedBySearch, ISSUE_BLOCKER_SEARCH_LIMIT],
-    queryFn: () => issuesApi.list(companyId!, {
-      q: normalizedBlockedBySearch,
-      limit: ISSUE_BLOCKER_SEARCH_LIMIT,
-    }),
+    queryFn: ({ signal }) => issuesApi.list(companyId!, { q: normalizedBlockedBySearch, limit: ISSUE_BLOCKER_SEARCH_LIMIT }, { signal }),
     enabled: !!companyId && blockedByOpen && normalizedBlockedBySearch.length > 0,
+    staleTime: 30_000,
   });
 
   const { data: searchedParentIssues, isFetching: isFetchingSearchedParentIssues } = useQuery({
     queryKey: companyId
       ? queryKeys.issues.search(companyId, normalizedParentSearch, undefined, ISSUE_BLOCKER_SEARCH_LIMIT)
       : ["issues", "blocker-search", normalizedParentSearch, ISSUE_BLOCKER_SEARCH_LIMIT],
-    queryFn: () => issuesApi.list(companyId!, {
-      q: normalizedParentSearch,
-      limit: ISSUE_BLOCKER_SEARCH_LIMIT,
-    }),
+    queryFn: ({ signal }) => issuesApi.list(companyId!, { q: normalizedParentSearch, limit: ISSUE_BLOCKER_SEARCH_LIMIT }, { signal }),
     enabled: !!companyId && parentOpen && normalizedParentSearch.length > 0,
-  });
-
-  const createLabel = useMutation({
-    mutationFn: (data: { name: string; color: string }) => issuesApi.createLabel(companyId!, data),
-    onSuccess: async (created) => {
-      queryClient.setQueryData<IssueLabel[] | undefined>(
-        queryKeys.issues.labels(companyId!),
-        (current) => {
-          if (!current) return [created];
-          if (current.some((label) => label.id === created.id)) return current;
-          return [...current, created];
-        },
-      );
-      onUpdate({ labelIds: [...(issue.labelIds ?? []), created.id] });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.labels(companyId!) });
-      setNewLabelName("");
-    },
+    staleTime: 30_000,
   });
 
   const unarchiveFromInbox = useMutation({
@@ -567,14 +571,6 @@ export function IssueProperties({
     },
   });
 
-  const toggleLabel = (labelId: string) => {
-    const ids = issue.labelIds ?? [];
-    const next = ids.includes(labelId)
-      ? ids.filter((id) => id !== labelId)
-      : [...ids, labelId];
-    onUpdate({ labelIds: next });
-  };
-
   const agentName = (id: string | null) => {
     if (!id || !agents) return null;
     const agent = agents.find((a) => a.id === id);
@@ -590,6 +586,7 @@ export function IssueProperties({
     ? orderedProjects.find((project) => project.id === issue.projectId) ?? null
     : null;
   const issueProject = issue.project ?? currentProject;
+  const originRoutineId = issueOriginRoutineId(issue);
   const { visible: workspaceIsolationControlsVisible } = useWorkspaceIsolationControls();
   const workspacePickerEligible = workspaceIsolationControlsVisible && experimentalSettings?.enableIsolatedWorkspaces === true
     && Boolean(issueProject?.executionWorkspacePolicy?.enabled);
@@ -756,6 +753,29 @@ export function IssueProperties({
     })) ?? [],
     [issue.relatedWork?.inbound],
   );
+  const hasSubtasksTab = streamlinedPropertiesEnabled && childIssues.length > 0;
+  const hasReferencesTab = streamlinedPropertiesEnabled
+    && (panelReferencedTasks.length > 0 || panelMentionedInTasks.length > 0);
+  const activePaneTab: IssuePaneTab =
+    (paneTab === "plans" && !hasPlanTab)
+    || (paneTab === "artifacts" && !hasArtifactsTab)
+    || (paneTab === "subtasks" && !hasSubtasksTab)
+    || (paneTab === "references" && !hasReferencesTab)
+    || closedPaneTabs.has(paneTab)
+      ? "properties"
+      : paneTab;
+  const propertiesTabActive = !ownsPaneTabs || activePaneTab === "properties";
+  const assigneeRuntimeAgentId = issue.assigneeAgentId ?? null;
+  const { data: assigneeRuntimeState, isLoading: assigneeRuntimeStateLoading } = useQuery(
+    agentRuntimeStateQueryOptions({
+      agentId: assigneeRuntimeAgentId,
+      companyId,
+      enabled: Boolean(companyId && propertiesTabActive && isPanelSurfaceVisible),
+      staleTime: ISSUE_PROPERTIES_DETAIL_STALE_TIME_MS,
+    }),
+  );
+  const assigneeRateLimits = readProviderRateLimits(assigneeRuntimeState?.stateJson);
+  const assigneeRateLimitAgent = assigneeRuntimeAgentId ? agents?.find((agent) => agent.id === assigneeRuntimeAgentId) : null;
   const projectLink = (id: string | null) => {
     if (!id) return null;
     const project = projects?.find((p) => p.id === id) ?? null;
@@ -1241,18 +1261,6 @@ export function IssueProperties({
   ) : (
     <span className="text-sm text-muted-foreground">None</span>
   );
-  const labelsExtra = !streamlinedPropertiesEnabled && (issue.labelIds ?? []).length > 0 ? (
-    <button
-      type="button"
-      className="inline-flex items-center gap-1 rounded-full border border-border px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
-      onClick={() => setLabelsOpen(true)}
-      aria-label="Add label"
-      title="Add label"
-    >
-      <Plus className="h-3 w-3" />
-      Add label
-    </button>
-  ) : undefined;
   const watchdogContent = (
     <div className="space-y-3 p-2">
       <div className="space-y-1.5">
@@ -1640,13 +1648,13 @@ export function IssueProperties({
       <div className="flex flex-col gap-2 md:flex-row">
         <input
           type="datetime-local"
-          className="rounded-md border border-border bg-transparent px-2 py-1 text-xs"
+          className={`rounded-md border ${uiStyle("border-border", "field-outline")} bg-transparent px-2 py-1 text-xs`}
           value={monitorAtInput}
           onChange={(e) => setMonitorAtInput(e.target.value)}
         />
         <input
           type="text"
-          className="min-w-0 flex-1 rounded-md border border-border bg-transparent px-2 py-1 text-xs"
+          className={`min-w-0 flex-1 rounded-md border ${uiStyle("border-border", "field-outline")} bg-transparent px-2 py-1 text-xs`}
           placeholder="What should the agent re-check?"
           value={monitorNotesInput}
           onChange={(e) => setMonitorNotesInput(e.target.value)}
@@ -1655,7 +1663,7 @@ export function IssueProperties({
       <div className="flex flex-col gap-2 md:flex-row">
         <input
           type="text"
-          className="min-w-0 flex-1 rounded-md border border-border bg-transparent px-2 py-1 text-xs"
+          className={`min-w-0 flex-1 rounded-md border ${uiStyle("border-border", "field-outline")} bg-transparent px-2 py-1 text-xs`}
           placeholder="External service"
           value={monitorServiceInput}
           onChange={(e) => setMonitorServiceInput(e.target.value)}
@@ -1681,107 +1689,6 @@ export function IssueProperties({
         </div>
       </div>
     </div>
-  );
-
-  const selectedIssueLabels = useMemo(() => {
-    const selectedIds = issue.labelIds ?? [];
-    if (selectedIds.length === 0) return issue.labels ?? [];
-
-    const labelById = new Map<string, IssueLabel>();
-    for (const label of labels ?? []) labelById.set(label.id, label);
-    for (const label of issue.labels ?? []) labelById.set(label.id, label);
-
-    return selectedIds
-      .map((id) => labelById.get(id))
-      .filter((label): label is IssueLabel => Boolean(label));
-  }, [issue.labelIds, issue.labels, labels]);
-
-  const labelsTrigger = selectedIssueLabels.length > 0 ? (
-    <div className="flex min-w-0 flex-col items-start gap-1">
-      {selectedIssueLabels.slice(0, 3).map((label) => (
-        <PropertyChip
-          key={label.id}
-          className="border-0"
-          style={{
-            backgroundColor: `${label.color}22`,
-            color: label.color,
-          }}
-        >
-          {label.name}
-        </PropertyChip>
-      ))}
-      {selectedIssueLabels.length > 3 && (
-        <Badge variant="outline" className="border-border text-muted-foreground">
-          +{selectedIssueLabels.length - 3} more
-        </Badge>
-      )}
-    </div>
-  ) : (
-    <span className="text-sm text-muted-foreground">None</span>
-  );
-  const labelsContent = (
-    <>
-      <input
-        className="w-full px-2 py-1.5 text-xs bg-transparent outline-none border-b border-border mb-1 placeholder:text-muted-foreground/50"
-        placeholder="Search labels..."
-        value={labelSearch}
-        onChange={(e) => setLabelSearch(e.target.value)}
-        autoFocus={!inline}
-      />
-      <div className="max-h-44 overflow-y-auto overscroll-contain space-y-0.5">
-        {(labels ?? [])
-          .filter((label) => {
-            if (!labelSearch.trim()) return true;
-            return label.name.toLowerCase().includes(labelSearch.toLowerCase());
-          })
-          .map((label) => {
-            const selected = (issue.labelIds ?? []).includes(label.id);
-            return (
-              <button
-                key={label.id}
-                className={cn(
-                  "flex items-center gap-2 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50 text-left",
-                  selected && "bg-accent"
-                )}
-                onClick={() => toggleLabel(label.id)}
-              >
-                <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ backgroundColor: label.color }} />
-                <span className="truncate flex-1">{label.name}</span>
-                {selected && <Check className="h-3.5 w-3.5 shrink-0 text-foreground" aria-hidden="true" />}
-              </button>
-            );
-          })}
-      </div>
-      <div className="mt-2 border-t border-border pt-2 space-y-1">
-        <div className="flex items-center gap-1">
-          <input
-            className="h-7 w-7 p-0 rounded bg-transparent"
-            type="color"
-            value={newLabelColor}
-            onChange={(e) => setNewLabelColor(e.target.value)}
-          />
-          <input
-            className="flex-1 px-2 py-1.5 text-xs bg-transparent outline-none rounded placeholder:text-muted-foreground/50"
-            placeholder="New label"
-            value={newLabelName}
-            onChange={(e) => setNewLabelName(e.target.value)}
-          />
-        </div>
-        <button
-          className="flex items-center justify-center gap-1.5 w-full px-2 py-1.5 text-xs rounded border border-border hover:bg-accent/50 disabled:opacity-50"
-          disabled={!newLabelName.trim() || createLabel.isPending}
-          onClick={() =>
-            createLabel.mutate({
-              name: newLabelName.trim(),
-              color: newLabelColor,
-            })
-          }
-        >
-          <Plus className="h-3 w-3" />
-          {createLabel.isPending ? "Creating…" : "Create label"}
-        </button>
-      </div>
-    </>
   );
 
   const assigneeTrigger = assignee ? (
@@ -2372,7 +2279,7 @@ export function IssueProperties({
             <StatusIcon {...taskStatusIconProps(child)} className="h-3 w-3" />
             <span className="min-w-0 truncate">
               {child.identifier ? `${child.identifier} ` : ""}
-              {child.title}
+              <span className={ANALYTICS_WORK_CONTENT_CLASS}>{child.title}</span>
             </span>
           </Link>
         )) : (
@@ -2506,27 +2413,16 @@ export function IssueProperties({
           {projectContent}
         </PropertyPicker>
 
-        <PropertyPicker
-          inline={inline}
-          label="Labels"
-          open={labelsOpen}
-          onOpenChange={(open) => { setLabelsOpen(open); if (!open) setLabelSearch(""); }}
-          triggerContent={labelsTrigger}
-          triggerClassName="min-w-0 max-w-full"
-          popoverClassName="w-64"
-          extra={labelsExtra}
-          stacked
-        >
-          {labelsContent}
-        </PropertyPicker>
-
-        <IssueChannelRow issue={issue} />
-
-        <IssueKvLabelsRow
+        <IssueUnifiedLabelsRow
           issue={issue}
+          companyId={companyId}
+          catalog={labels}
           canEdit={canEditKvLabels}
           onUpdateKvLabels={onUpdateKvLabels}
+          onUpdateLegacyIssue={onUpdate}
         />
+
+        <IssueChannelRow issue={issue} />
       </PropertySection>
 
       <PropertySection title="Relationships" streamlined={streamlinedPropertiesEnabled}>
@@ -2546,8 +2442,8 @@ export function IssueProperties({
           {parentContent}
         </PropertyPicker>
 
-        {issue.originKind === "routine_execution" && issue.originId ? (
-          <RoutineOriginRow routineId={issue.originId} />
+        {originRoutineId ? (
+          <RoutineOriginRow routineId={originRoutineId} />
         ) : null}
 
         {streamlinedPropertiesEnabled ? (
@@ -3163,21 +3059,12 @@ export function IssueProperties({
           </PropertyRow>
         )}
       </PropertySection>
-
-      {/* Experimental Cases rail (PAP-12969) — self-gates on the flag and
-          renders nothing when no cases are linked. */}
-      <div className="pt-3">
-        <IssueCasesPanel issueId={issue.id} />
-      </div>
     </div>
   );
 
   // Classic Task Interface ON: the legacy stacked pane, byte-for-byte.
-  if (!taskChatShellEnabled || sidePanelContentOnly) return propertiesBody;
+  if (!ownsPaneTabs) return propertiesBody;
 
-  const hasSubtasksTab = streamlinedPropertiesEnabled && childIssues.length > 0;
-  const hasReferencesTab = streamlinedPropertiesEnabled
-    && (panelReferencedTasks.length > 0 || panelMentionedInTasks.length > 0);
   const availablePaneTabs: IssuePaneTabDescriptor[] = [
     { value: "properties", label: "Properties", closable: false },
     ...(hasSubtasksTab
@@ -3232,14 +3119,6 @@ export function IssueProperties({
   // portals keep React context, so the Tabs root still drives it.
   // Fall back to Properties if the selected tab's content went away (or the
   // selection was made on another issue).
-  const activePaneTab =
-    (paneTab === "plans" && !hasPlanTab)
-    || (paneTab === "artifacts" && !hasArtifactsTab)
-    || (paneTab === "subtasks" && !hasSubtasksTab)
-    || (paneTab === "references" && !hasReferencesTab)
-    || closedPaneTabs.has(paneTab)
-      ? "properties"
-      : paneTab;
   const closePaneTab = (value: IssuePaneTab) => {
     if (value === "properties") return;
     paneTabUserChosenRef.current = true;

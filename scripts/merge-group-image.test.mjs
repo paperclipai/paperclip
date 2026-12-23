@@ -130,6 +130,7 @@ test("a push that changes the merge-group pipeline is built from source, not pro
     "scripts/runner-image-oci.mjs",
     "scripts/standard-image-contract.mjs",
     "scripts/merge-group-image.mjs",
+    "scripts/docker-pid1-prewarm.sh",
     "scripts/assert-orphan-reaping.sh",
   ]) {
     assert.throws(() => assertPipelineUnchanged(["server/src/index.ts", file]), /changes the merge-group image pipeline/, file);
@@ -202,6 +203,10 @@ test("the merge-queue build has no publishing credentials or AWS release fleet a
   assert.match(workflow, /scripts\/assert-orphan-reaping\.sh/);
   assert.ok(workflow.indexOf("assert-orphan-reaping.sh") < workflow.indexOf("merge-group-image.mjs record"),
     "the record is written only after the probe passes");
+  for (const jobName of ["macos_runner_runtime", "runner_image", "build"]) {
+    const jobBlock = workflow.split(`\n  ${jobName}:\n`)[1].split(/\n  [\w-]+:\n/)[0];
+    assert.doesNotMatch(jobBlock, /CORE_RELEASE_AWS_ENABLED/, `${jobName} runs on merge_group even when AWS release builders are active`);
+  }
 });
 
 test("master promotes only after proof and otherwise builds exactly as before", () => {
@@ -213,7 +218,7 @@ test("master promotes only after proof and otherwise builds exactly as before", 
   assert.match(step("Find the merge-queue build of this commit"),
     /if: github.repository == 'paperclipai\/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs\/heads\/master'/);
   assert.match(step("Find the merge-queue build of this commit"),
-    /MERGE_GROUP_FIND_WAIT_MS: \$\{\{ vars\.CORE_RELEASE_AWS_ENABLED == 'true' && '0' \|\| '180000' \}\}/);
+    /MERGE_GROUP_FIND_WAIT_MS: \$\{\{ vars\.CORE_RELEASE_AWS_ENABLED == 'true' && '90000' \|\| '180000' \}\}/);
   assert.equal(resolveFindWaitMs({}), 180_000);
   assert.equal(resolveFindWaitMs({ MERGE_GROUP_FIND_WAIT_MS: "0" }), 0);
   assert.equal(resolveFindWaitMs({ MERGE_GROUP_FIND_WAIT_MS: "45000" }), 45_000);
@@ -238,7 +243,15 @@ test("master promotes only after proof and otherwise builds exactly as before", 
   assert.match(promote, /GITHUB_OUTPUT='' node "\$trusted" verify/);
   assert.ok(promote.indexOf("command -v skopeo") < promote.indexOf('"$trusted" verify'),
     "a runner without skopeo reports that promotion is unavailable before it tries");
-  for (const name of ["Set up Docker Buildx", "Compute schema migration labels", "Docker meta", "Build and push by digest"]) {
+  for (const name of [
+    "Download the native macOS SSH runtime",
+    "Compute build version",
+    "Compute tool cache epoch",
+    "Set up Docker Buildx",
+    "Compute schema migration labels",
+    "Docker meta",
+    "Build and push by digest",
+  ]) {
     assert.match(step(name), /if: steps.promote.outputs.digest == ''/, `${name} runs whenever nothing was promoted`);
     assert.ok(order(name) > order("Promote the merge-queue image"));
   }
@@ -249,7 +262,19 @@ test("master promotes only after proof and otherwise builds exactly as before", 
   assert.match(leg, /permissions:\n\s+contents: read\n\s+packages: write\n\s+actions: read/);
 });
 
-function runPublishedImageProbe(t, { failures = 0, error = "manifest unknown", probeStatus = 0 } = {}) {
+function runPublishedImageProbe(t, {
+  failures = 0,
+  error = "manifest unknown",
+  probeStatus = 0,
+  inspectJson = JSON.stringify({
+    "linux/arm64": {
+      os: "linux",
+      architecture: "arm64",
+      config: { Entrypoint: ["/usr/bin/tini", "-s", "--", "docker-entrypoint.sh"] },
+    },
+  }),
+  prewarmed = true,
+} = {}) {
   const directory = mkdtempSync(path.join(tmpdir(), "image-probe-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const callsPath = path.join(directory, "calls.jsonl"), sleepsPath = path.join(directory, "sleeps.txt");
@@ -258,11 +283,25 @@ function runPublishedImageProbe(t, { failures = 0, error = "manifest unknown", p
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 fs.appendFileSync(process.env.PROBE_CALLS, JSON.stringify(args) + "\\n");
-const pulls = fs.readFileSync(process.env.PROBE_CALLS, "utf8").trim().split("\\n").map(JSON.parse).filter(call => call[0] === "pull").length;
-if (args[0] === "pull" && pulls <= Number(process.env.PROBE_PULL_FAILURES)) {
-  console.error(process.env.PROBE_PULL_ERROR); process.exit(125);
+if (args[0] === "buildx" && args[1] === "imagetools" && args[2] === "inspect") {
+  const inspects = fs.readFileSync(process.env.PROBE_CALLS, "utf8").trim().split("\\n").map(JSON.parse)
+    .filter(call => call[0] === "buildx" && call[1] === "imagetools" && call[2] === "inspect").length;
+  if (inspects <= Number(process.env.PROBE_INSPECT_FAILURES)) {
+    console.error(process.env.PROBE_INSPECT_ERROR); process.exit(1);
+  }
+  process.stdout.write(process.env.PROBE_INSPECT_JSON);
+  process.exit(0);
 }
+if (args[0] === "image" && args[1] === "inspect") {
+  if (process.env.PROBE_PREWARMED === "true") {
+    process.stdout.write(process.env.PLATFORM);
+    process.exit(0);
+  }
+  process.exit(1);
+}
+if (args[0] === "buildx" && args[1] === "build") process.exit(0);
 if (args[0] === "run") process.exit(Number(process.env.PROBE_RUN_STATUS));
+process.exit(99);
 `, { mode: 0o755 });
   writeFileSync(path.join(directory, "sleep"), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$PROBE_SLEEPS"\n', { mode: 0o755 });
   const workflow = readFileSync(path.join(root, ".github/workflows/docker.yml"), "utf8");
@@ -271,53 +310,83 @@ if (args[0] === "run") process.exit(Number(process.env.PROBE_RUN_STATUS));
   const result = spawnSync("bash", ["-c", script], {
     cwd: root, encoding: "utf8", timeout: 10_000,
     env: { ...process.env, PATH: `${directory}${path.delimiter}${process.env.PATH}`,
+      RUNNER_TEMP: directory,
       IMAGE_NAME: "ghcr.io/example/image", IMAGE_DIGEST: `sha256:${"a".repeat(64)}`, PLATFORM: "linux/arm64",
+      PROBE_IMAGE: "paperclip-pid1-probe:arm64",
       PID_FILE: path.join(directory, "absent.pid"), PROBE_CALLS: callsPath, PROBE_SLEEPS: sleepsPath,
-      PROBE_PULL_FAILURES: String(failures), PROBE_PULL_ERROR: error, PROBE_RUN_STATUS: String(probeStatus) },
+      PROBE_INSPECT_FAILURES: String(failures), PROBE_INSPECT_ERROR: error, PROBE_INSPECT_JSON: inspectJson,
+      PROBE_PREWARMED: String(prewarmed), PROBE_RUN_STATUS: String(probeStatus) },
   });
   const calls = readFileSync(callsPath, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
-  return { result, pulls: calls.filter(call => call[0] === "pull"), runs: calls.filter(call => call[0] === "run"),
-    sleeps: readFileSync(sleepsPath, "utf8").trim().split("\n").filter(Boolean) };
+  return {
+    result,
+    pulls: calls.filter(call => call[0] === "pull"),
+    inspects: calls.filter(call => call[0] === "buildx" && call[1] === "imagetools" && call[2] === "inspect"),
+    runs: calls.filter(call => call[0] === "run"),
+    sleeps: readFileSync(sleepsPath, "utf8").trim().split("\n").filter(Boolean),
+  };
 }
 
-test("the published-image probe explicitly pulls its exact platform and digest before running once", t => {
-  const { result, pulls, runs, sleeps } = runPublishedImageProbe(t);
+test("the published-image probe inspects remote OCI entrypoint without pulling 4 GB and runs orphan-reaping once", t => {
+  const { result, pulls, inspects, runs, sleeps } = runPublishedImageProbe(t);
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(pulls, [["pull", "--platform", "linux/arm64", `ghcr.io/example/image@sha256:${"a".repeat(64)}`]]);
+  assert.deepEqual(pulls, []);
+  assert.deepEqual(inspects, [["buildx", "imagetools", "inspect", `ghcr.io/example/image@sha256:${"a".repeat(64)}`, "--format", "{{json .Image}}"]]);
   assert.equal(runs.length, 1);
-  assert.deepEqual(runs[0], ["run", "--rm", "-i", "--pull", "never", "--platform", "linux/arm64", pulls[0][3], "sh", "-s"]);
+  assert.equal(runs[0][0], "run");
+  assert.ok(runs[0].includes("--pull") && runs[0][runs[0].indexOf("--pull") + 1] === "never");
+  assert.ok(runs[0].includes("--platform") && runs[0][runs[0].indexOf("--platform") + 1] === "linux/arm64");
+  assert.deepEqual(runs[0].slice(-6), ["paperclip-pid1-probe:arm64", "-s", "--", "docker-entrypoint.sh", "sh", "-s"]);
   assert.deepEqual(sleeps, []);
 });
 
 test("the published-image probe retries a manifest visibility delay against the same digest", t => {
-  const { result, pulls, runs, sleeps } = runPublishedImageProbe(t, { failures: 2 });
+  const { result, inspects, runs, sleeps } = runPublishedImageProbe(t, { failures: 2 });
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(pulls.length, 3);
-  assert.ok(pulls.every(call => JSON.stringify(call) === JSON.stringify(pulls[0])));
+  assert.equal(inspects.length, 3);
+  assert.ok(inspects.every(call => JSON.stringify(call) === JSON.stringify(inspects[0])));
   assert.equal(runs.length, 1);
   assert.deepEqual(sleeps, ["5", "5"]);
 });
 
-test("the published-image probe fails after six unavailable-manifest pulls without running", t => {
-  const { result, pulls, runs, sleeps } = runPublishedImageProbe(t, { failures: 99 });
-  assert.equal(result.status, 125);
-  assert.equal(pulls.length, 6);
+test("the published-image probe fails after six unavailable-manifest checks without running", t => {
+  const { result, inspects, runs, sleeps } = runPublishedImageProbe(t, { failures: 99 });
+  assert.equal(result.status, 1);
+  assert.equal(inspects.length, 6);
   assert.equal(runs.length, 0);
   assert.deepEqual(sleeps, ["5", "5", "5", "5", "5"]);
 });
 
+test("the published-image probe fails closed when the pushed OCI config lacks the tini subreaper entrypoint", t => {
+  const { result, inspects, runs } = runPublishedImageProbe(t, {
+    inspectJson: JSON.stringify({
+      "linux/arm64": {
+        os: "linux",
+        architecture: "arm64",
+        config: { Entrypoint: ["docker-entrypoint.sh"] },
+      },
+    }),
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Unexpected Entrypoint for linux\/arm64/);
+  assert.equal(inspects.length, 1);
+  assert.equal(runs.length, 0);
+});
+
 test("the published-image probe does not retry authentication failures", t => {
-  const { result, pulls, runs, sleeps } = runPublishedImageProbe(t, { failures: 99, error: "unauthorized: authentication required" });
-  assert.equal(result.status, 125);
-  assert.equal(pulls.length, 1);
+  const { result, pulls, inspects, runs, sleeps } = runPublishedImageProbe(t, { failures: 99, error: "unauthorized: authentication required" });
+  assert.equal(result.status, 1);
+  assert.equal(pulls.length, 0);
+  assert.equal(inspects.length, 1);
   assert.equal(runs.length, 0);
   assert.deepEqual(sleeps, []);
 });
 
 test("the published-image probe never retries an orphan-reaping failure", t => {
-  const { result, pulls, runs, sleeps } = runPublishedImageProbe(t, { probeStatus: 42 });
+  const { result, pulls, inspects, runs, sleeps } = runPublishedImageProbe(t, { probeStatus: 42 });
   assert.equal(result.status, 42);
-  assert.equal(pulls.length, 1);
+  assert.equal(pulls.length, 0);
+  assert.equal(inspects.length, 1);
   assert.equal(runs.length, 1);
   assert.deepEqual(sleeps, []);
 });

@@ -88,6 +88,8 @@ export {
   DUPLEX_CHANNEL_EXIT_NOTIFICATION,
   encodeChannelBytes,
   decodeChannelBytes,
+  oauthBrokerErrorData,
+  mcpBrokerErrorData,
   _resetIdCounter,
 } from "./protocol.js";
 
@@ -164,6 +166,8 @@ export type {
   ExecuteToolParams,
   ListConnectorToolsParams,
   ListConnectorToolsResult,
+  PluginAvailabilityNotice,
+  PluginAvailabilityNotifyResult,
   PluginExternalObjectUrlCandidate,
   PluginExternalObjectSourceContext,
   DetectExternalObjectsParams,
@@ -225,6 +229,14 @@ export type {
   PluginLoginPtyStopParams,
   PluginLoginPtyCloseParams,
   PluginLoginPtyCloseResult,
+  PluginWebhookBrokerSetBindingParams,
+  PluginWebhookBrokerEvent,
+  PluginWebhookBrokerLeaseEventsParams,
+  PluginWebhookBrokerLeaseEventsResult,
+  PluginWebhookBrokerAckEventsParams,
+  PluginWebhookBrokerFormReceipt,
+  PluginWebhookBrokerAckEventsResult,
+  PluginChannelBrokerOperationParams,
   PluginModalBoundsRequest,
   PluginRenderCloseEvent,
   PluginLauncherRenderContextSnapshot,
@@ -238,6 +250,32 @@ export type {
   WorkerToHostResponse,
   WorkerToHostNotifications,
   WorkerToHostNotificationName,
+  OAuthBrokerMcpRelayConfig,
+  OAuthBrokerInstanceIdentity,
+  OAuthBrokerStatusParams,
+  OAuthBrokerStatusResult,
+  OAuthBrokerStartAuthorizationParams,
+  OAuthBrokerAuthorizationHandoff,
+  OAuthBrokerStartAuthorizationResult,
+  OAuthBrokerStartMcpOAuthRelaySessionParams,
+  OAuthBrokerStartMcpOAuthRelaySessionResult,
+  OAuthBrokerClaimCredentialsParams,
+  OAuthBrokerCredentialsPayload,
+  OAuthBrokerMcpRelayCallbackPayload,
+  OAuthBrokerClaimCredentialsResult,
+  OAuthBrokerRefreshCredentialsParams,
+  OAuthBrokerRevokeTokenParams,
+  OAuthBrokerRevokeTokenResult,
+  OAuthBrokerErrorData,
+  McpBrokerIdentityParams,
+  McpBrokerIdentityResult,
+  McpBrokerSyncClientMirrorParams,
+  McpBrokerSyncClientMirrorResult,
+  McpBrokerSyncRevocationIndexParams,
+  McpBrokerSyncRevocationIndexResult,
+  McpBrokerVerifySubscriptionAuthorityParams,
+  McpBrokerVerifySubscriptionAuthorityResult,
+  McpBrokerErrorData,
 } from "./protocol.js";
 
 // Plugin context and all client interfaces
@@ -316,6 +354,7 @@ export type {
   ConnectorToolRunContext,
   PluginMetricsClient,
   PluginTelemetryClient,
+  TelemetryPluginEvent,
   PluginLogger,
   PluginTracer,
   PluginSpan,
@@ -337,6 +376,7 @@ export type {
   PluginEntityRecord,
   PluginEntityQuery,
   PluginWorkspace,
+  PluginWorkspaceRepository,
   PluginProjectSnapshot,
   PluginExecutionWorkspaceMetadata,
   Company,
@@ -398,6 +438,7 @@ export type {
   PluginStatus,
   PluginCategory,
   PluginCapability,
+  WebhookBrokerChannel,
   PluginUiSlotType,
   PluginUiSlotEntityType,
   PluginLauncherPlacementZone,
@@ -459,6 +500,7 @@ export {
   PLUGIN_STATUSES,
   PLUGIN_CATEGORIES,
   PLUGIN_CAPABILITIES,
+  WEBHOOK_BROKER_CHANNELS,
   PLUGIN_UI_SLOT_TYPES,
   PLUGIN_UI_SLOT_ENTITY_TYPES,
   PLUGIN_RESERVED_COMPANY_SETTINGS_ROUTE_SEGMENTS,
@@ -498,12 +540,31 @@ export type { PluginEnvironmentAcquireErrorDiagnostic } from "./environment-acqu
 export { environmentTaskErrorData, readEnvironmentTaskErrorDiagnostic } from "./environment-task-error.js";
 export type { PluginEnvironmentTaskErrorDiagnostic } from "./environment-task-error.js";
 
-export type { AiConnectionPool, AiConnectionPoolConfig, AiConnectionPoolMember, AiConnectionRouterRequest, AiConnectionRouterResult, AiConnectionRouterSelection } from "@paperclipai/shared";
+export type {
+  AiConnectionPool,
+  AiConnectionPoolConfig,
+  AiConnectionPoolMember,
+  AiConnectionRouterRequest,
+  AiConnectionRouterResult,
+  AiConnectionRouterSelection,
+  AiProviderCatalogModel,
+  AiProviderCatalogResult,
+  AiProviderFastResponseRequest,
+  AiProviderFastResponseResult,
+  AiProviderPluginDescriptor,
+  AiProviderPluginHarness,
+  AiProviderPluginProtocol,
+  AiProviderPluginSummary,
+  AiProviderRevokeRequest,
+  AiProviderRuntimeRequest,
+  AiProviderRuntimeResult,
+} from "@paperclipai/shared";
 
 export { MAX_ENVIRONMENT_TASK_FILE_BYTES, ENVIRONMENT_TASK_AUTH_FILE_PROVIDERS, ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS, environmentRunnerLaunchRequirementsSchema, environmentTaskOperationSchema, environmentTaskResultSchema, environmentTaskCredentialSchema, environmentTaskConfiguredEnvironmentSchema, MAX_CONFIGURED_ENVIRONMENT_KEYS, MAX_CONFIGURED_ENVIRONMENT_ENTRY_BYTES, MAX_CONFIGURED_ENVIRONMENT_BYTES, parseEnvironmentTaskResult } from "./environment-tasks.js";
 export type { PluginEnvironmentTaskOperation, PluginEnvironmentTaskParams, PluginEnvironmentTaskResult, PluginEnvironmentTaskCredential, PluginEnvironmentTaskAuthFileProvider, PluginEnvironmentTaskCredentialProvider, PluginEnvironmentTaskConfiguredEnvironment, PluginEnvironmentTaskExecutionContext } from "./environment-tasks.js";
 export type { AgentLifecycleRequest, AgentLifecycleResult } from "@paperclipai/shared";
 
-export type { PluginEnvironmentRunnerLaunchRequirements, PluginEnvironmentPreparedLaunch } from "./environment-tasks.js";
+export { environmentTaskAssetsSchema } from "./environment-tasks.js";
+export type { PluginEnvironmentTaskAssets, PluginEnvironmentRunnerLaunchRequirements, PluginEnvironmentPreparedLaunch } from "./environment-tasks.js";
 
 export * from "./workspace-provider.js";

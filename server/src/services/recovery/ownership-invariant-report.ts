@@ -155,6 +155,21 @@ const MAX_RECORDS_PER_KIND = 2_000;
 const MAX_WRITE_ATTEMPTS = 5;
 /** First I4 scan after boot looks back this far. */
 const INTENT_LOOKBACK_MS = 60 * 60_000;
+/** Overlap window retained when advancing empty keyset cursors so late-committing
+ * transactions with slightly earlier updated_at timestamps are never skipped. */
+const CURSOR_OVERLAP_MS = 60_000;
+
+function advanceCursorFloor(
+  position: { at: string; id: string },
+  now: Date,
+): { at: string; id: string } {
+  const floorMs = now.getTime() - CURSOR_OVERLAP_MS;
+  const posMs = Date.parse(position.at);
+  if (!Number.isFinite(posMs) || posMs < floorMs) {
+    return { at: new Date(floorMs).toISOString(), id: "00000000-0000-0000-0000-000000000000" };
+  }
+  return position;
+}
 
 type Classification = { verdict: OwnerProof["verdict"]; reason: string; legacyHostFallback?: true; localExecutionsKnown?: true };
 
@@ -343,38 +358,42 @@ async function checkAdmissionIndependence(db: Db, state: OwnershipReportState, n
   const violations: InvariantViolation[] = [];
   // Each table pages by (updated_at, id) from its own cursor, as rule I4
   // does, so a busy window is read in full across passes.
-  let backlog = false;
+  let wakeBacklog = false;
   let position = state.admissionWakeCursor ?? start;
   for (let page = 0; page < 10; page++) {
     const rows = await db.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId, runId: agentWakeupRequests.runId,
       issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'`, updatedAt: sql<string>`${agentWakeupRequests.updatedAt}::text` })
       .from(agentWakeupRequests).where(and(
         sql`(${agentWakeupRequests.updatedAt}, ${agentWakeupRequests.id}) > (${position.at}::timestamptz, ${position.id}::uuid)`,
+        sql`(${agentWakeupRequests.error} IS NOT NULL OR (${agentWakeupRequests.payload}->'executionWait'->>'message') IS NOT NULL)`,
         sql`${wakeText} ~* ${ACCOUNTING_HOLD_PATTERN}`))
       .orderBy(asc(agentWakeupRequests.updatedAt), asc(agentWakeupRequests.id)).limit(limit);
     for (const row of rows) violations.push({ rule: "I3_admission_independent", kind: "wake_request", recordId: row.id,
       companyId: row.companyId, runId: row.runId, issueId: row.issueId, reason: "refused_for_accounting_hold" });
     if (rows.length > 0) position = { at: rows[rows.length - 1]!.updatedAt, id: rows[rows.length - 1]!.id };
     if (rows.length < limit) break;
-    if (page === 9) backlog = true;
+    if (page === 9) wakeBacklog = true;
   }
-  state.admissionWakeCursor = position;
+  state.admissionWakeCursor = wakeBacklog ? position : advanceCursorFloor(position, now);
+  let runBacklog = false;
   position = state.admissionRunCursor ?? start;
   for (let page = 0; page < 10; page++) {
     const rows = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, issueId: heartbeatRuns.issueId,
       updatedAt: sql<string>`${heartbeatRuns.updatedAt}::text` })
       .from(heartbeatRuns).where(and(
         sql`(${heartbeatRuns.updatedAt}, ${heartbeatRuns.id}) > (${position.at}::timestamptz, ${position.id}::uuid)`,
-        inArray(heartbeatRuns.status, ["cancelled", "failed"]), sql`${runText} ~* ${ACCOUNTING_HOLD_PATTERN}`))
+        sql`${heartbeatRuns.status} IN ('cancelled', 'failed')`,
+        sql`(${heartbeatRuns.error} IS NOT NULL OR (${heartbeatRuns.resultJson}->>'admissionBlockReason') IS NOT NULL)`,
+        sql`${runText} ~* ${ACCOUNTING_HOLD_PATTERN}`))
       .orderBy(asc(heartbeatRuns.updatedAt), asc(heartbeatRuns.id)).limit(limit);
     for (const row of rows) violations.push({ rule: "I3_admission_independent", kind: "queued_run", recordId: row.id,
       companyId: row.companyId, runId: row.id, issueId: row.issueId, reason: "refused_for_accounting_hold" });
     if (rows.length > 0) position = { at: rows[rows.length - 1]!.updatedAt, id: rows[rows.length - 1]!.id };
     if (rows.length < limit) break;
-    if (page === 9) backlog = true;
+    if (page === 9) runBacklog = true;
   }
-  state.admissionRunCursor = position;
-  state.admissionBacklog = backlog;
+  state.admissionRunCursor = runBacklog ? position : advanceCursorFloor(position, now);
+  state.admissionBacklog = wakeBacklog || runBacklog;
   return violations;
 }
 
@@ -567,7 +586,7 @@ async function checkExactlyOnceIntents(db: Db, state: OwnershipReportState, now:
   for (let page = 0; page < 10; page++) {
     const rows = await db.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId,
       runId: agentWakeupRequests.runId, updatedAt: sql<string>`${agentWakeupRequests.updatedAt}::text` })
-      .from(agentWakeupRequests).where(and(inArray(agentWakeupRequests.status, ["skipped", "failed"]),
+      .from(agentWakeupRequests).where(and(sql`${agentWakeupRequests.status} IN ('skipped', 'failed')`,
         sql`(${agentWakeupRequests.updatedAt}, ${agentWakeupRequests.id}) > (${position.at}::timestamptz, ${position.id}::uuid)`,
         inArray(agentWakeupRequests.reason, Object.keys(TEMPORARY_REFUSAL_TRIGGERS)),
         // A reached hard stop is a terminal outcome that shares the budget code.
@@ -586,7 +605,7 @@ async function checkExactlyOnceIntents(db: Db, state: OwnershipReportState, now:
     // Ten full pages: the rest of a busy window waits for the next pass.
     state.intentBacklog = page === 9;
   }
-  state.intentCursor = position;
+  state.intentCursor = state.intentBacklog ? position : advanceCursorFloor(position, now);
   return violations;
 }
 

@@ -1,4 +1,5 @@
 import { pullRequestSeedProductCondition } from "./decision-queue-seed-rules.js";
+import { decisionPrioritizationService } from "./decision-prioritization.js";
 import { notifyApprovalQueueWork } from "./approval-work-notifications.js";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -27,8 +28,9 @@ import type {
   DecisionQueueSeedRule,
   DecisionTriage,
 } from "@paperclipai/shared";
+import { inUuidArray } from "../database-id-filter.js";
 import { notFound, unprocessable } from "../errors.js";
-import { logActivity } from "./activity-log.js";
+import { logActivitiesBatch, logActivity } from "./activity-log.js";
 import {
   authorizationService,
   type AuthorizationActor,
@@ -404,7 +406,7 @@ export function decisionQueueService(db: Db) {
       .from(issueWorkProducts)
       .where(and(
         pullRequestSeedProductCondition(companyId),
-        inArray(issueWorkProducts.issueId, issueIds),
+        inUuidArray(issueWorkProducts.issueId, issueIds),
       )).then((rows) => rows.map((row) => row.issueId)));
 
     const matches = new Map<string, DecisionQueueSeedSource[]>();
@@ -468,8 +470,8 @@ export function decisionQueueService(db: Db) {
           }).returning();
           if (inserted.length === 0) continue;
           insertedAnyItem = true;
-          for (const item of inserted) {
-            await txDb.insert(decisionTriageEvents).values({
+          await txDb.insert(decisionTriageEvents).values(
+            inserted.map((item) => ({
               companyId,
               queueId: queue.id,
               sourceKind: item.sourceKind,
@@ -477,15 +479,24 @@ export function decisionQueueService(db: Db) {
               action: "queue_item.seeded",
               ...eventActorColumns(SYSTEM_ACTOR),
               details: { seedKey: seed.key },
-            });
-            await recordActivity(txDb, SYSTEM_ACTOR, {
+            })),
+          );
+          await logActivitiesBatch(
+            txDb,
+            inserted.map((item) => ({
               companyId,
+              actorType: SYSTEM_ACTOR.actorType,
+              actorId: SYSTEM_ACTOR.actorId,
+              agentId: SYSTEM_ACTOR.agentId,
+              runId: SYSTEM_ACTOR.runId,
+              agentApiKeyId: SYSTEM_ACTOR.agentApiKeyId,
+              responsibleUserIdOverride: SYSTEM_ACTOR.responsibleUserId,
               action: "decision_queue_item.seeded",
               entityType: "decision_queue",
               entityId: queue.id,
               details: { sourceKind: item.sourceKind, sourceId: item.sourceId, seedKey: seed.key },
-            });
-          }
+            })),
+          );
         }
         if (insertedAnyItem) {
           await txDb.update(decisionQueues).set({ updatedAt: new Date() })
@@ -734,7 +745,7 @@ export function decisionQueueService(db: Db) {
       actor: DecisionMutationActor;
     }) => {
       await requireSourceRead(db, input.authActor, input.companyId, input.sourceKind, input.sourceId);
-      return db.transaction(async (tx) => {
+      const triage = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
         const lockKey = `decision-triage:${input.companyId}:${input.sourceKind}:${input.sourceId}`;
         await txDb.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
@@ -800,6 +811,35 @@ export function decisionQueueService(db: Db) {
         });
         return toTriage(row);
       });
+      if (input.actor.actorType === "user" && input.actor.userId) {
+        const isTodayOrPast =
+          input.decideBy === "today" ||
+          (Boolean(input.decideBy && /^\d{4}-\d{2}-\d{2}$/.test(input.decideBy)) &&
+            Date.parse(`${input.decideBy}T23:59:59.999Z`) <=
+              Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate(), 23, 59, 59, 999));
+        if (isTodayOrPast) {
+          void decisionPrioritizationService(db)
+            .recordBehaviorForCard({
+              companyId: input.companyId,
+              userId: input.actor.userId,
+              sourceKind: input.sourceKind,
+              sourceId: input.sourceId,
+              action: "decide_by_today",
+            })
+            .catch(() => {});
+        } else if (input.snoozedUntil) {
+          void decisionPrioritizationService(db)
+            .recordBehaviorForCard({
+              companyId: input.companyId,
+              userId: input.actor.userId,
+              sourceKind: input.sourceKind,
+              sourceId: input.sourceId,
+              action: "snoozed",
+            })
+            .catch(() => {});
+        }
+      }
+      return triage;
     },
 
     materializeSeedSources,

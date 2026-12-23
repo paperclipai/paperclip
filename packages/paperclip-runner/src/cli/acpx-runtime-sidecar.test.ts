@@ -2,8 +2,10 @@ import { bindAcpxCandidateAdmission } from "../drivers/acpx/candidate-admission.
 import { toolFileChangesFromAcpContent } from "../tool-file-changes.js";
 import { KIMI_DISTRIBUTION_CLOSURE_SHA256 } from "../drivers/acpx/kimi-closure-pins.js";
 import { ANTIGRAVITY_DISTRIBUTION_PINS } from "../drivers/acpx/generated-profiles.js";
+import { assertSemanticInputJsonBounds } from "../contracts/semantic-input-bounds.js";
 import { canonicalNativeRuntimeContextDigest } from "../contracts/runtime-context.js";
 import { acpxProfileActivity } from "../drivers/acpx/profile-activity.js";
+import { createCursorTaskSubagentTracker, cursorDelegationId } from "../drivers/acpx/cursor-extensions.js";
 import { redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
 import { appendSemanticToolReceipt, readNativeSemanticReceipt, semanticInputSha256 } from "../drivers/semantic-tool-receipt.js";
 import { startRunnerToolBridge, type RunnerToolCall } from "../drivers/runner-tool-bridge.js";
@@ -91,7 +93,9 @@ import { ACPX_CAPABILITY_PROFILES } from "../drivers/acpx/capability-profiles.js
 import { readGeneratedAcpxBackgroundTasks } from "../drivers/acpx/generated-sidecar-contract.js";
 import { resolveQualifiedAcpxProfile } from "../drivers/acpx/qualified-profiles.js";
 import { ACPX_SIDECAR_PROTOCOL_VERSION, ACPX_SIDECAR_MAX_FRAME_BYTES, stringifyAcpxSidecarFrame, parseAcpxSidecarRequest, record, text } from "../drivers/acpx/sidecar-protocol.js";
-import { canonicalProviderEventsFromAcpxRuntimeEvent } from "../provider-events.js";
+import { createGrokSubagentLineageTracker } from "../grok-subagent-lineage.js";
+import { acpxOpaqueToolItemId } from "../claude-subagent-lineage.js";
+import { boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, createGrokMessageNormalizer } from "../provider-events.js";
 import { createPiMessageProjection } from "../drivers/acpx/pi-message-projection.js";
 import { createCopilotToolEvidence } from "../drivers/acpx/copilot-tool-evidence.js";
 import { createCursorToolEvidence } from "../drivers/acpx/cursor-tool-evidence.js";
@@ -237,6 +241,151 @@ describe("qualified ACPX runtime sidecar", () => {
     project(after, after, "cursor");
     project(before, { ...after, lastRequestId: "stale" }, "cursor");
     expect(emitted).toEqual([]);
+  });
+
+  it("emits only runtime.rich_event for tracked Cursor task calls in the sidecar without duplicate runtime.event", () => {
+    const source = readFileSync(new URL("./acpx-runtime-sidecar.ts", import.meta.url), "utf8");
+    const start = source.indexOf("function createRuntimeEventStep(");
+    const end = source.indexOf("/** Turns whose native plan approval", start);
+    expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
+    const emitted: Array<{ kind: string; event: Record<string, unknown>; turnId: string }> = [];
+    const buildStep = new Function(
+      "initializedAgent", "openParams", "acpxProfileActivity", "createAcpxToolEventNormalizer",
+      "createCursorTaskSubagentTracker", "claudeHookCanonicalEvent", "validateAcpxRichEvent",
+      "sanitizeRuntimeEvent", "withSidecarToolDetail", "boundRuntimeEventForNormalization",
+      "toolUseAdmission", "emit",
+      `${stripTypeScriptTypes(source.slice(start, end))}; return createRuntimeEventStep;`,
+    );
+    const createStep = buildStep(
+      "cursor", { agent: "cursor" }, acpxProfileActivity, () => (e: unknown) => e,
+      createCursorTaskSubagentTracker, () => null, validateAcpxRichEvent,
+      (e: unknown) => e, (e: unknown) => e, (e: unknown) => e,
+      null,
+      (kind: string, event: Record<string, unknown>, turnId: string) => emitted.push({ kind, event, turnId }),
+    );
+    const step = createStep("turn-1");
+    const toolCallId = "0_tool_57cf4165-6295-4ada-b751-5588de3fb";
+    step.accept({
+      type: "tool_call", tag: "tool_call", toolCallId,
+      title: "Task: Read alpha.txt", status: "pending",
+      rawInput: { _toolName: "task", description: "Read alpha.txt", prompt: "Read alpha.txt" },
+    });
+    step.accept({ type: "tool_call", tag: "tool_call_update", toolCallId, status: "in_progress" });
+    step.accept({
+      type: "tool_call", tag: "tool_call_update", toolCallId, status: "completed",
+      rawOutput: { durationMs: 31898, isBackground: false },
+    });
+    step.accept({
+      type: "tool_call", tag: "tool_call", toolCallId: "read-1",
+      title: "Read alpha.txt", status: "pending",
+      rawInput: { _toolName: "read_file", path: "alpha.txt" },
+    });
+    expect(emitted.map((entry) => [entry.kind, entry.event.eventType ?? entry.event.toolCallId])).toEqual([
+      ["runtime.rich_event", "delegation.started"],
+      ["runtime.rich_event", "delegation.updated"],
+      ["runtime.rich_event", "delegation.completed"],
+      ["runtime.event", "read-1"],
+    ]);
+    expect(emitted[0]!.event.itemId).toBe(cursorDelegationId(toolCallId));
+  });
+
+  it("suppresses Grok subagent wait runtime.event rows, keeps shell waits, and deduplicates identical delegation updates in the sidecar", () => {
+    const source = readFileSync(new URL("./acpx-runtime-sidecar.ts", import.meta.url), "utf8");
+    const start = source.indexOf("function createRuntimeEventStep(");
+    const end = source.indexOf("/** Turns whose native plan approval", start);
+    const withIdentityStart = source.indexOf("function withDelegationIdentity(");
+    const withIdentityEnd = source.indexOf("\nlet cachedWorkspaceRoots", withIdentityStart);
+    expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
+    expect(withIdentityStart).toBeGreaterThan(0); expect(withIdentityEnd).toBeGreaterThan(withIdentityStart);
+    const emitted: Array<{ kind: string; event: Record<string, unknown>; turnId: string }> = [];
+    const buildStep = new Function(
+      "initializedAgent", "openParams", "acpxProfileActivity", "createAcpxToolEventNormalizer",
+      "createGrokMessageNormalizer", "createGrokSubagentLineageTracker", "grokSubagents",
+      "createCursorTaskSubagentTracker", "claudeHookCanonicalEvent", "validateAcpxRichEvent",
+      "sanitizeRuntimeEvent", "withSidecarToolDetail", "boundRuntimeEventForNormalization",
+      "boundedAcpMeta", "canonicalProviderEventsFromAcpxRuntimeEvent", "acpxOpaqueToolItemId",
+      "stableProviderIdentity", "toolUseAdmission", "emit",
+      `${stripTypeScriptTypes(source.slice(withIdentityStart, withIdentityEnd))}\n${stripTypeScriptTypes(source.slice(start, end))}; return createRuntimeEventStep;`,
+    );
+    const createStep = buildStep(
+      "grok", { agent: "grok" }, acpxProfileActivity, () => (e: unknown) => e,
+      createGrokMessageNormalizer, createGrokSubagentLineageTracker, null,
+      createCursorTaskSubagentTracker, () => null, validateAcpxRichEvent,
+      (e: unknown) => e, (e: unknown) => e, (e: unknown) => e,
+      boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, acpxOpaqueToolItemId,
+      (id: string) => id, null,
+      (kind: string, event: Record<string, unknown>, turnId: string) => emitted.push({ kind, event, turnId }),
+    );
+    const step = createStep("turn-1");
+    step.accept({
+      type: "tool_call", tag: "tool_call", toolCallId: "call-spawn-1",
+      title: "spawn_subagent", status: "pending",
+      rawInput: { subagent_type: "explore", description: "Read alpha", background: true },
+      _meta: { "x.ai/tool": { name: "spawn_subagent" }, subagentBackground: true },
+    });
+    // Synthetic subagent_spawned update between parent text chunks does not split the parent messageId.
+    step.accept({ type: "text_delta", text: "Checking " });
+    step.accept({
+      type: "tool_call", tag: "tool_call_update", toolCallId: "call-spawn-1",
+      _meta: {
+        paperclipGrokSubagent: {
+          parentToolCallId: "call-spawn-1",
+          childSessionId: "sub-alpha",
+          event: "spawned",
+          model: "grok-4.7",
+        },
+      },
+    });
+    step.accept({ type: "text_delta", text: "alpha..." });
+    // Identical background launch update is deduplicated.
+    step.accept({
+      type: "tool_call", tag: "tool_call_update", toolCallId: "call-spawn-1",
+      status: "completed",
+      rawOutput: { type: "Text", text: "Subagent started in background.\nsubagent_id: sub-alpha" },
+    });
+    // Subagent-only get_command_or_subagent_output suppresses runtime.event and settles delegation.
+    step.accept({
+      type: "tool_call", tag: "tool_call", toolCallId: "call-wait-sub",
+      title: "get_command_or_subagent_output", status: "pending",
+      rawInput: { task_ids: ["sub-alpha"] },
+      _meta: { "x.ai/tool": { name: "get_command_or_subagent_output" } },
+    });
+    step.accept({
+      type: "tool_call", tag: "tool_call_update", toolCallId: "call-wait-sub",
+      title: "multi-wait (wait_all)", status: "completed",
+      rawOutput: {
+        type: "TaskOutput",
+        MultiResult: {
+          mode: "wait_all",
+          results: [{ task_id: "sub-alpha", status: "completed", output: "ALPHA_42\n<subagent_meta>id=sub-alpha</subagent_meta>" }],
+        },
+      },
+    });
+    // Non-subagent shell command wait keeps its runtime.event rows.
+    step.accept({
+      type: "tool_call", tag: "tool_call", toolCallId: "call-wait-cmd",
+      title: "get_command_or_subagent_output", status: "pending",
+      rawInput: { task_id: "cmd-1" },
+      _meta: { "x.ai/tool": { name: "get_command_or_subagent_output" } },
+    });
+
+    expect(emitted.map((entry) => [entry.kind, entry.event.eventType ?? entry.event.toolCallId ?? entry.event.type])).toEqual([
+      ["runtime.event", "call-spawn-1"],
+      ["runtime.rich_event", "delegation.started"],
+      ["runtime.event", "text_delta"],
+      ["runtime.rich_event", "delegation.updated"],
+      ["runtime.event", "text_delta"],
+      ["runtime.rich_event", "delegation.completed"],
+      ["runtime.event", "call-wait-cmd"],
+    ]);
+    expect(emitted[2]!.event.messageId).toBe(emitted[4]!.event.messageId);
+    expect(emitted[3]!.event.payload).toMatchObject({
+      children: [{ model: "grok-4.7" }],
+    });
+    expect(emitted[5]!.event.payload).toMatchObject({
+      status: "completed",
+      children: [{ model: "grok-4.7", result: "ALPHA_42" }],
+    });
   });
 
   it.each(["projection", "validation", "emission"])("preserves standard usage when optional Cursor notice %s fails", async failure => {
@@ -409,17 +558,17 @@ describe("qualified ACPX runtime sidecar", () => {
     const create = new Function("params", "activeCopilotEvidence", "waitForTool", "diagnostic", "RUNNER_TOOL_BRIDGE_DIAGNOSTIC_CODE", "CLAUDE_TOOL_USE_META_KEY",
       `return ({ ${source.slice(start, end)} }).semanticTools;`);
     const handler = vi.fn(async () => ({ ok: true }));
-    const bridge = await startRunnerToolBridge(create({ agent: "claude", tools: [{ name: "update_case", inputSchema: {
+    const bridge = await startRunnerToolBridge(create({ agent: "claude", tools: [{ name: "update_task", inputSchema: {
       type: "object", required: ["patch"], properties: { patch: { type: "object" } } } }] }, undefined, handler,
       (code: string, message: string) => diagnostics.push([code, message]), "runner_tool_bridge_diagnostic", CLAUDE_TOOL_USE_META_KEY));
     try {
       const body = await fetch(bridge.url, { method: "POST", headers: { Authorization: `Bearer ${bridge.secret}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "update_case", arguments: { patch: '{"status":"done"}' } } }) }).then(response => response.json() as Promise<{ result: { isError?: boolean } }>);
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "update_task", arguments: { patch: '{"status":"done"}' } } }) }).then(response => response.json() as Promise<{ result: { isError?: boolean } }>);
       expect(body.result.isError).not.toBe(true);
       expect(handler).toHaveBeenCalledOnce();
       expect(diagnostics).toHaveLength(1);
       expect(diagnostics[0]![0]).toBe("runner_tool_bridge_diagnostic");
-      expect(JSON.parse(diagnostics[0]![1])).toMatchObject({ schema: "paperclip.runner.tool-input-coerced/v1", tool: "update_case", paths: ["/patch"] });
+      expect(JSON.parse(diagnostics[0]![1])).toMatchObject({ schema: "paperclip.runner.tool-input-coerced/v1", tool: "update_task", paths: ["/patch"] });
     } finally { await bridge.close(); }
   });
 
@@ -1506,6 +1655,56 @@ describe("qualified ACPX runtime sidecar", () => {
     } finally { await sidecar.close(); rmSync(root,{recursive:true,force:true}); }
   }, 15000);
 
+  it("rejects depth-over-limit ACPX tool arguments as a tool error and allows corrected calls", async () => {
+    const root = mkdtempSync(join(tmpdir(), "acpx-deep-arguments-"));
+    const loader = join(root, "loader.mjs"), fixture = join(root, "host.mjs");
+    const base = new URL("../test-support/acpx-blocked-output-host.mjs", import.meta.url).href;
+    writeFileSync(fixture, `import { AcpxRuntimeHost as Base } from ${JSON.stringify(base)};
+      import { appendFileSync } from "node:fs";
+      import { join } from "node:path";
+      export class AcpxRuntimeHost extends Base {
+        static async open(options) { const host = await Base.open(options); Object.setPrototypeOf(host, this.prototype); return host; }
+        startTurn({ requestId }) {
+          let deep = {};
+          for (let depth = 0; depth < 65; depth += 1) deep = { child: deep };
+          this.options.semanticTools.handler({callId:"too-deep", tool:"run_paperclip_script", arguments:deep, signal:new AbortController().signal})
+            .then(() => appendFileSync(join(process.env.PAPERCLIP_TEST_OUTPUT_ROOT,"outcomes"), "too-deep:resolved\\n"),
+              error => appendFileSync(join(process.env.PAPERCLIP_TEST_OUTPUT_ROOT,"outcomes"), "too-deep:"+error.message+"\\n"));
+          this.options.semanticTools.handler({callId:"corrected", tool:"run_paperclip_script", arguments:{code:"return 1;"}, signal:new AbortController().signal})
+            .then(() => appendFileSync(join(process.env.PAPERCLIP_TEST_OUTPUT_ROOT,"outcomes"), "corrected:resolved\\n"),
+              error => appendFileSync(join(process.env.PAPERCLIP_TEST_OUTPUT_ROOT,"outcomes"), "corrected:"+error.message+"\\n"));
+          return {requestId, promptStarted:Promise.resolve(), result:this.result, events:(async function*(){})()};
+        }
+      }`);
+    writeFileSync(loader, `import { registerHooks } from "node:module"; import { pathToFileURL } from "node:url";
+      registerHooks({resolve(specifier,context,next){
+        if(context.parentURL?.includes("/acpx-runtime-sidecar.") && specifier.endsWith("/runtime-host.js"))
+          return {url:pathToFileURL(${JSON.stringify(fixture)}).href,shortCircuit:true};
+        return next(specifier,context);
+      }});`);
+    const sidecar = new SidecarProcess({loader, environment:{PAPERCLIP_TEST_OUTPUT_ROOT:root}});
+    children.add(sidecar);
+    const send = async (id:number, command:string, params:Record<string,unknown>) => {
+      sidecar.write({protocolVersion:ACPX_SIDECAR_PROTOCOL_VERSION,id,command,params});
+      expect(await sidecar.next(frame=>frame.id === id)).toMatchObject({ok:true});
+    };
+    try {
+      sidecar.write(initializeRequest(1,"codex"));
+      expect(await sidecar.next(frame=>frame.id === 1)).toMatchObject({ok:true});
+      await send(2,"session.open",{agent:"codex",model:"gpt-5.6-sol",runtimeDirectory:root,workingDirectory:root,
+        normalizedSessionId:"deep-arguments-session",permissionMode:"deny-all",systemInstructions:"Test deep arguments.",tools:[]});
+      await send(3,"run.attach",{runId:"deep-arguments-run",catalogRevision:1,tools:[]});
+      await send(4,"turn.start",{turnId:"deep-arguments-turn",message:"Run script."});
+      await vi.waitFor(() => expect(readFileSync(join(root,"outcomes"),"utf8"))
+        .toContain("too-deep:ACPX tool arguments exceed the 64-level canonical JSON depth limit"));
+      const called = await sidecar.next(frame=>frame.eventType === "runtime.tool_called");
+      expect(called.payload).toEqual({callId:"corrected",operationId:"run_paperclip_script",input:{code:"return 1;"}});
+      expect(sidecar.pending(frame=>frame.eventType === "runtime.tool_called")).toBe(0);
+      await send(5,"tool.resolve",{turnId:"deep-arguments-turn",callId:"corrected",result:{ok:true}});
+      await vi.waitFor(() => expect(readFileSync(join(root,"outcomes"),"utf8")).toContain("corrected:resolved"));
+    } finally { await sidecar.close(); rmSync(root,{recursive:true,force:true}); }
+  }, 15000);
+
   it("finishes cleanup when the controller closed the output pipe before shutdown", async () => {
     const root = mkdtempSync(join(tmpdir(), "acpx-shutdown-"));
     const loader = join(root, "loader.mjs"), fixture = join(root, "host.mjs");
@@ -2326,7 +2525,7 @@ function loadWaitForTool(input: {
     "boundedIdentity", "tools", "abortedTools", "turnId", "emit", "PRP_COMPLETION_TOOL_NAME",
     "PRP_BLOCK_TOOL_NAME", "validatePrpStructuredRunResult", "boundedSidecarValue", "record", "MAX_PENDING_TOOLS", "stringifyAcpxSidecarFrame",
     "resolveCompletionContinuation", "runId", "normalizingTools", "randomUUID", "callIdNamespace", "toolUseAdmission", "MAX_EVENT_PAYLOAD_BYTES",
-    "providerCycles",
+    "providerCycles", "assertSemanticInputJsonBounds",
     `return (${functionSource});`,
   );
   return factory(
@@ -2353,6 +2552,7 @@ function loadWaitForTool(input: {
     input.toolUseAdmission ?? null,
     256 * 1024,
     null,
+    assertSemanticInputJsonBounds,
   );
 }
 

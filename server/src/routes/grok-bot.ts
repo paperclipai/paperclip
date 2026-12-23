@@ -1,3 +1,4 @@
+import { assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
 import { Router, type Request } from "express";
 import { z } from "zod";
 import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
@@ -39,6 +40,7 @@ export function grokBotRoutes(db: Db, resource: LiveOrigin) {
     res.set("Cache-Control", "no-store").json(await invitations.resume(companyId, operatorId));
   });
   router.post("/companies/:companyId/grok-invitations", async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     const { companyId, operatorId } = await companyScope(req, true);
     const details = createGrokInvitationSchema.parse(req.body);
     if (details.reportsTo) { const manager = await agentService(db).getById(details.reportsTo); if (!manager || manager.companyId !== companyId || manager.status === "terminated") throw notFound("Manager not found"); }
@@ -57,6 +59,7 @@ export function grokBotRoutes(db: Db, resource: LiveOrigin) {
       binding });
   });
   router.post(path, async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     const { companyId, agentId, operatorId } = await scope(req, true);
     if (!currentResourceUrl().startsWith("https://")) throw forbidden("Grok Bot requires an authenticated public HTTPS instance.");
     const body = pairGrokBindingSchema.parse(req.body ?? {});
@@ -90,7 +93,9 @@ export function grokBotRoutes(db: Db, resource: LiveOrigin) {
   });
   router.delete(path, async (req, res) => {
     const { companyId, agentId, operatorId } = await scope(req, true);
-    await broker.revoke(companyId, agentId, operatorId); res.status(204).end();
+    const expectedBindingId = z.uuid().optional().parse(req.query.expectedBindingId);
+    await broker.revoke(companyId, agentId, operatorId, undefined, expectedBindingId);
+    res.status(204).end();
   });
   router.use((error: unknown, _req: Request, _res: unknown, next: (error: unknown) => void) => next(error instanceof McpOAuthError ? new HttpError(error.status, error.message) : error));
   return router;

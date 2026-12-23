@@ -98,7 +98,7 @@ export function TaskChatInteractionCard({
         onClick={() => onReviewRequest?.(interaction.id)}
         className="group flex w-full items-center gap-2 rounded-sm px-1 py-1.5 text-left text-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
-        <CircleHelp aria-hidden className="h-3.5 w-3.5 shrink-0" />
+        <CircleHelp aria-hidden className="tc-question-icon h-3.5 w-3.5 shrink-0" />
         <span className="min-w-0 flex-1"><span className="block text-xs">Unanswered question</span><span className="block truncate">{markdownToPlainText(prompt)}</span></span>
         <ChevronRight aria-hidden className="h-3 w-3 shrink-0" />
       </button>
@@ -109,12 +109,33 @@ export function TaskChatInteractionCard({
     if (presentation === "takeover") {
       return <IssueThreadInteractionCard interaction={interaction} {...cardProps} />;
     }
+    const paragraphs = action.previewMarkdown
+      .split(/\n\s*\n/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    const firstParagraph = paragraphs[0] || action.toolDisplayName;
+    const bodyExcerpt =
+      paragraphs.length > 1
+        ? markdownToPlainText(
+            paragraphs
+              .slice(1)
+              .filter((part) => !/^\*\*[^*\n]+:\*\*$/.test(part))
+              .join(" "),
+          )
+            .replace(/\s+/g, " ")
+            .trim()
+        : "";
     return (
       <div id={anchorId} data-interaction-id={interaction.id} data-testid="task-chat-tool-review" className="w-full space-y-2">
         {interaction.status === "pending" ? (
           <div className="flex flex-wrap items-center gap-2 text-sm">
             <AppLogo name={action.appDisplayName || action.toolDisplayName} size={36} />
-            <div className="min-w-0 flex-1"><MarkdownBody>{action.previewMarkdown.split(/\n\s*\n/)[0] || action.toolDisplayName}</MarkdownBody></div>
+            <div className="min-w-0 flex-1">
+              <MarkdownBody>{firstParagraph}</MarkdownBody>
+              {bodyExcerpt ? (
+                <p className="mt-0.5 truncate text-xs text-muted-foreground">{bodyExcerpt}</p>
+              ) : null}
+            </div>
             <Button className="ml-auto" size="sm" variant="outline" disabled={!onReviewRequest} onClick={() => onReviewRequest?.(interaction.id)}>Review request</Button>
           </div>
         ) : (
@@ -143,7 +164,7 @@ export function TaskChatInteractionCard({
           aria-label={`Open request: ${label}`} disabled={!onReviewRequest}
           onClick={() => onReviewRequest?.(interaction.id)}
           className="group flex w-full items-center gap-2 rounded-sm px-1 py-1.5 text-left text-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-          <CircleHelp aria-hidden className="h-3.5 w-3.5 shrink-0" />
+          <CircleHelp aria-hidden className="tc-question-icon h-3.5 w-3.5 shrink-0" />
           <span className="min-w-0 flex-1"><span className="block text-xs">{label}</span><span className="block truncate">{previewText}</span></span>
           <ChevronRight aria-hidden className="h-3 w-3 shrink-0" />
         </button>

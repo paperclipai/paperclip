@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import { taskDocumentKeySchema } from "../protocol-actions/task-document-key-schema.js";
-import { compactToolDescription, re2Incompatibility, re2PortableSchema } from "./re2-schema-patterns.js";
+import { compactToolDescription, compactToolInputSchema, re2Incompatibility, re2PortableSchema } from "./re2-schema-patterns.js";
 import { startRunnerToolBridge, type RunnerToolBridge } from "./runner-tool-bridge.js";
 
 const bridges: RunnerToolBridge[] = [];
@@ -181,7 +181,7 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   expect(JSON.stringify(humanInput!.inputSchema)).not.toContain('"allOf"');
   expect(JSON.stringify(finish!.inputSchema)).not.toContain('"if"');
 
-  // Full live capability catalog (all 74 tools including request_human_input's full questionSet) must also stay under budget.
+  // Full live capability catalog (all 77 tools including request_human_input's full questionSet) must also stay under budget.
   const { CAPABILITY_SEMANTIC_TOOL_CATALOG } = await import("../semantic-tools/catalog.js");
   const liveBridge = await startRunnerToolBridge({
     preserveToolNames: true,
@@ -197,7 +197,7 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   bridges.push(liveBridge);
   const liveListed = (await rpc(liveBridge, { id: 1, method: "tools/list" })).result.tools!;
   const liveTotalBytes = liveListed.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool), "utf8"), 0);
-  expect(liveTotalBytes).toBeLessThan(36_000);
+  expect(liveTotalBytes).toBeLessThan(36_500);
   const liveHumanInput = liveListed.find(tool => tool.name === "request_human_input")!;
   expect(Buffer.byteLength(JSON.stringify(liveHumanInput), "utf8")).toBeLessThan(2_500);
   expect(((liveHumanInput.inputSchema.properties as Record<string, { properties?: Record<string, unknown> }>).payload?.properties)).not.toHaveProperty("questions");
@@ -410,6 +410,7 @@ it("enforces ANTIGRAVITY_MCP_TOOL_LIST_BUDGET so large connector catalogs never 
     "paperclip_call_assigned_tool", "get_identity", "list_people", "get_task",
     "comment_on_task", "list_task_documents", "read_task_document", "write_task_document",
     "save_api_response", "list_assigned_skills", "read_assigned_skill", "read_tool_result",
+    "run_paperclip_script",
   ].map(name => ({
     name,
     description: `Paperclip server bridge tool ${name}.`,
@@ -456,9 +457,9 @@ it("enforces ANTIGRAVITY_MCP_TOOL_LIST_BUDGET so large connector catalogs never 
     "call_api",
     "search_api",
     "create_project",
-    "handoff_case",
     "paperclip_search_assigned_tools",
     "paperclip_call_assigned_tool",
+    "run_paperclip_script",
   ]) {
     expect(listedNames.has(required)).toBe(true);
   }
@@ -504,4 +505,297 @@ it("enforces ANTIGRAVITY_MCP_TOOL_LIST_BUDGET so large connector catalogs never 
   expect(canonicalNames.has("paperclip_block")).toBe(true);
   expect(canonicalNames.has("search_assigned_tools")).toBe(true);
   expect(canonicalNames.has("call_assigned_tool")).toBe(true);
+});
+
+it("adds Gemini-compatible items to array schemas lacking a non-empty object items schema while preserving original call validation", async () => {
+  const rawSchema = {
+    type: "object",
+    $defs: {
+      Block: { type: "object", description: "Block def", properties: { id: { type: "string" } } },
+      Tag: { type: "string", description: "Tag def" },
+      Node: {
+        type: "object",
+        properties: {
+          children: { type: "array", items: { $ref: "#/$defs/Node" } },
+        },
+      },
+    },
+    properties: {
+      blocks: { type: "array" },
+      ops: { type: "array" },
+      nullableList: { type: ["array", "null"] },
+      emptyItems: { type: "array", items: {} },
+      metadataOnlyItems: { type: "array", items: { description: "Any value" } },
+      booleanItems: { type: "array", items: true },
+      tupleItems: { type: "array", items: [{ type: "string" }, { type: "number" }] },
+      homogeneousTupleItems: { type: "array", items: [{ type: "string" }, { type: "string" }] },
+      nullableStringItems: { type: "array", items: { type: ["string", "null"] } },
+      multiTypePrimitiveItems: { type: "array", items: { type: ["number", "string"] } },
+      nullableAnyOfNumberItems: { type: "array", items: { anyOf: [{ type: "number" }, { type: "null" }] } },
+      nullableOneOfBooleanItems: { type: "array", items: { oneOf: [{ type: "boolean" }, { type: "null" }] } },
+      heterogeneousAnyOfItems: { type: "array", items: { anyOf: [{ type: "string" }, { type: "number" }] } },
+      enumUnionItems: { type: "array", items: { anyOf: [{ enum: ["a"] }, { enum: ["b", "a"] }] } },
+      constUnionItems: { type: "array", items: { oneOf: [{ const: "x" }, { const: "y" }, { type: "null" }] } },
+      constStringItems: { type: "array", items: { type: "string", const: "only" } },
+      constNumberItems: { type: "array", items: { const: 42 } },
+      nestedArray: { type: "array", items: { type: "array" } },
+      refItems: { type: "array", items: { $ref: "#/$defs/Block" } },
+      refPrimitiveItems: { type: "array", items: { $ref: "#/$defs/Tag" } },
+      recursiveRefItems: { type: "array", items: { $ref: "#/$defs/Node" } },
+      unresolvedRefItems: { type: "array", items: { $ref: "#/$defs/Missing" } },
+      propertiesOnlyItems: { type: "array", items: { properties: { id: { type: "string" } } } },
+      typedStrings: { type: "array", items: { type: "string", description: "Tag" } },
+      enumStrings: { type: "array", items: { type: "string", enum: ["a", "b"] } },
+      items: { type: "array" },
+      literalEnum: { enum: [{ type: "array" }] },
+      literalConst: { const: { type: "array" } },
+    },
+    additionalProperties: false,
+  };
+
+  const compacted = compactToolInputSchema(rawSchema) as { properties: Record<string, unknown> };
+  expect(compacted.properties.blocks).toEqual({ type: "array", items: { type: "object" } });
+  expect(compacted.properties.ops).toEqual({ type: "array", items: { type: "object" } });
+  expect(compacted.properties.nullableList).toEqual({ type: ["array", "null"], items: { type: "object" } });
+  expect(compacted.properties.emptyItems).toEqual({ type: "array", items: { type: "object" } });
+  expect(compacted.properties.metadataOnlyItems).toEqual({ type: "array", items: { type: "object" } });
+  expect(compacted.properties.booleanItems).toEqual({ type: "array", items: { type: "object" } });
+  expect(compacted.properties.tupleItems).toEqual({ type: "array", items: { type: "string" } });
+  expect(compacted.properties.homogeneousTupleItems).toEqual({ type: "array", items: { type: "string" } });
+  expect(compacted.properties.nullableStringItems).toEqual({ type: "array", items: { type: "string" } });
+  expect(compacted.properties.multiTypePrimitiveItems).toEqual({ type: "array", items: { type: "number" } });
+  expect(compacted.properties.nullableAnyOfNumberItems).toEqual({ type: "array", items: { type: "number" } });
+  expect(compacted.properties.nullableOneOfBooleanItems).toEqual({ type: "array", items: { type: "boolean" } });
+  expect(compacted.properties.heterogeneousAnyOfItems).toEqual({ type: "array", items: { type: "string" } });
+  expect(compacted.properties.enumUnionItems).toEqual({ type: "array", items: { enum: ["a", "b"] } });
+  expect(compacted.properties.constUnionItems).toEqual({ type: "array", items: { enum: ["x", "y"] } });
+  expect(compacted.properties.constStringItems).toEqual({ type: "array", items: { type: "string", const: "only" } });
+  expect(compacted.properties.constNumberItems).toEqual({ type: "array", items: { type: "number", const: 42 } });
+  expect(compacted.properties.nestedArray).toEqual({
+    type: "array",
+    items: { type: "array", items: { type: "object" } },
+  });
+  expect(compacted.properties.refItems).toEqual({
+    type: "array",
+    items: { type: "object", properties: { id: { type: "string" } } },
+  });
+  expect(compacted.properties.refPrimitiveItems).toEqual({
+    type: "array",
+    items: { type: "string" },
+  });
+  expect(compacted.properties.recursiveRefItems).toEqual({
+    type: "array",
+    items: {
+      type: "object",
+      properties: {
+        children: { type: "array", items: { type: "object" } },
+      },
+    },
+  });
+  expect(compacted.properties.unresolvedRefItems).toEqual({
+    type: "array",
+    items: { type: "object" },
+  });
+  expect(compacted.properties.propertiesOnlyItems).toEqual({
+    type: "array",
+    items: { type: "object", properties: { id: { type: "string" } } },
+  });
+  expect(compacted.properties.typedStrings).toEqual({ type: "array", items: { type: "string" } });
+  expect(compacted.properties.enumStrings).toEqual({ type: "array", items: { enum: ["a", "b"] } });
+  expect(compacted.properties.items).toEqual({ type: "array", items: { type: "object" } });
+  expect(compacted.properties.literalEnum).toEqual({ enum: [{ type: "array" }] });
+  expect(compacted.properties.literalConst).toEqual({ const: { type: "array" } });
+  expect(rawSchema.properties.blocks).toEqual({ type: "array" });
+
+  const calls: unknown[] = [];
+  const bridge = await startRunnerToolBridge({
+    preserveToolNames: true,
+    schemaPatternDialect: "re2",
+    compactToolSchemas: true,
+    tools: [{
+      name: "app_mcp_app_gallery_21st_create_fixture",
+      description: "Create a 21st Dev component.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          blocks: { type: "array" },
+          ops: { type: "array" },
+        },
+        additionalProperties: false,
+      },
+    }],
+    handler: async call => {
+      calls.push(call.arguments);
+      return { ok: true };
+    },
+  });
+  bridges.push(bridge);
+
+  const listed = (await rpc(bridge, { id: 1, method: "tools/list" })).result.tools!;
+  const served = listed.find(tool => tool.name === "app_mcp_app_gallery_21st_create_fixture")!;
+  expect((served.inputSchema.properties as Record<string, unknown>).blocks).toEqual({
+    type: "array",
+    items: { type: "object" },
+  });
+  expect((served.inputSchema.properties as Record<string, unknown>).ops).toEqual({
+    type: "array",
+    items: { type: "object" },
+  });
+
+  const accepted = await rpc(bridge, {
+    id: 2,
+    method: "tools/call",
+    params: {
+      name: "app_mcp_app_gallery_21st_create_fixture",
+      arguments: { blocks: ["hero", { id: 1 }], ops: ["insert"] },
+    },
+  });
+  expect(accepted.result.isError).not.toBe(true);
+  expect(calls).toEqual([{ blocks: ["hero", { id: 1 }], ops: ["insert"] }]);
+
+  const rejected = await rpc(bridge, {
+    id: 3,
+    method: "tools/call",
+    params: {
+      name: "app_mcp_app_gallery_21st_create_fixture",
+      arguments: { blocks: "not-an-array" },
+    },
+  });
+  expect(rejected.result.isError).toBe(true);
+});
+
+it("bounds DAG and duplicate anyOf $ref expansion in compactToolInputSchema to prevent exponential blowup", () => {
+  const objectDagDefs: Record<string, unknown> = {};
+  const levels = 14;
+  for (let i = 0; i < levels; i += 1) {
+    objectDagDefs[`D${i}`] = {
+      type: "object",
+      properties: {
+        left: { type: "array", items: { $ref: `#/$defs/D${i + 1}` } },
+        right: { type: "array", items: { $ref: `#/$defs/D${i + 1}` } },
+      },
+    };
+  }
+  objectDagDefs[`D${levels}`] = { type: "string" };
+  objectDagDefs.Legit = { type: "object", properties: { id: { type: "string" } } };
+
+  const objectDagSchema = {
+    type: "object",
+    $defs: objectDagDefs,
+    properties: {
+      root: { type: "array", items: { $ref: "#/$defs/D0" } },
+      legit: { type: "array", items: { $ref: "#/$defs/Legit" } },
+    },
+  };
+
+  const compactedDag = compactToolInputSchema(objectDagSchema) as {
+    properties: {
+      root: { type: string; items: Record<string, unknown> };
+      legit: { type: string; items: Record<string, unknown> };
+    };
+  };
+  expect(JSON.stringify(compactedDag).length).toBeLessThan(32_000);
+  expect(compactedDag.properties.root.items).toEqual({ type: "object" });
+  expect(compactedDag.properties.legit.items).toEqual({
+    type: "object",
+    properties: { id: { type: "string" } },
+  });
+
+  const anyOfDagDefs: Record<string, unknown> = {};
+  for (let i = 0; i < levels; i += 1) {
+    anyOfDagDefs[`U${i}`] = {
+      type: "array",
+      items: {
+        anyOf: [
+          { $ref: `#/$defs/U${i + 1}` },
+          { $ref: `#/$defs/U${i + 1}` },
+        ],
+      },
+    };
+  }
+  anyOfDagDefs[`U${levels}`] = { type: "string" };
+
+  const anyOfDagSchema = {
+    type: "object",
+    $defs: anyOfDagDefs,
+    properties: {
+      root: { type: "array", items: { $ref: "#/$defs/U0" } },
+    },
+  };
+
+  const compactedAnyOf = compactToolInputSchema(anyOfDagSchema) as {
+    properties: { root: { type: string; items: Record<string, unknown> } };
+  };
+  expect(JSON.stringify(compactedAnyOf).length).toBeLessThan(32_000);
+  expect(compactedAnyOf.properties.root.items.type).toBe("array");
+});
+
+it("preserves all legitimate moderate $ref array item shapes across many properties within resource limits", () => {
+  const expectedItem = {
+    type: "object",
+    properties: {
+      id: { type: "string" },
+      name: { type: "string" },
+      status: { enum: ["open", "closed"] },
+      priority: { type: "integer" },
+      active: { type: "boolean" },
+      tags: { type: "array", items: { type: "string" } },
+    },
+    required: ["id", "name"],
+  };
+
+  const defs: Record<string, unknown> = {
+    SharedItem: {
+      type: "object",
+      description: "Moderate shared object definition",
+      properties: {
+        id: { type: "string", description: "Identifier" },
+        name: { type: "string", description: "Display name" },
+        status: { type: "string", enum: ["open", "closed"] },
+        priority: { type: "integer", minimum: 0 },
+        active: { type: "boolean" },
+        tags: { type: "array", items: { type: "string" } },
+      },
+      required: ["id", "name"],
+    },
+  };
+
+  const properties: Record<string, unknown> = {};
+  for (let i = 0; i < 30; i += 1) {
+    properties[`shared_${i}`] = { type: "array", items: { $ref: "#/$defs/SharedItem" } };
+  }
+  for (let i = 0; i < 10; i += 1) {
+    defs[`DistinctItem${i}`] = {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        name: { type: "string" },
+        status: { type: "string", enum: ["open", "closed"] },
+        priority: { type: "integer" },
+        active: { type: "boolean" },
+        tags: { type: "array", items: { type: "string" } },
+      },
+      required: ["id", "name"],
+    };
+    properties[`distinct_${i}`] = { type: "array", items: { $ref: `#/$defs/DistinctItem${i}` } };
+  }
+
+  const compacted = compactToolInputSchema({
+    type: "object",
+    $defs: defs,
+    properties,
+  }) as { properties: Record<string, { type: string; items: Record<string, unknown> }> };
+
+  for (let i = 0; i < 30; i += 1) {
+    expect(compacted.properties[`shared_${i}`]).toEqual({
+      type: "array",
+      items: expectedItem,
+    });
+  }
+  for (let i = 0; i < 10; i += 1) {
+    expect(compacted.properties[`distinct_${i}`]).toEqual({
+      type: "array",
+      items: expectedItem,
+    });
+  }
 });

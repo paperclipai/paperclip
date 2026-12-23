@@ -5,6 +5,43 @@ import { getCloudRuntimeIdentity } from "./cloud-runtime-identity.js";
 /** In-memory predicate. Calling it never opens a database connection. */
 export type CloudWarmStandby = () => boolean;
 
+const DEFAULT_BOOTSTRAP_BACKGROUND_HOLD_MAX_MS = 30_000;
+let activeBootstrapBackgroundHolds = 0;
+
+/**
+ * Holds background workers while a signed Cloud claim bootstrap request is
+ * still completing its auth and `/api/health` response. Without this hold,
+ * committing the runtime identity flips `isWarmStandby()` to false mid-request
+ * and releases dozens of background workers onto the shared database pool and
+ * event loop before the claim response can finish.
+ */
+export function beginCloudBootstrapBackgroundHold(
+  maxHoldMs: number = DEFAULT_BOOTSTRAP_BACKGROUND_HOLD_MAX_MS,
+): () => void {
+  activeBootstrapBackgroundHolds += 1;
+  let released = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const release = () => {
+    if (released) return;
+    released = true;
+    activeBootstrapBackgroundHolds = Math.max(0, activeBootstrapBackgroundHolds - 1);
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  if (Number.isFinite(maxHoldMs) && maxHoldMs > 0) {
+    timer = setTimeout(release, maxHoldMs);
+    timer.unref?.();
+  }
+  return release;
+}
+
+/** True while a signed Cloud claim bootstrap request is still completing. */
+export function isCloudBootstrapBackgroundHeld(): boolean {
+  return activeBootstrapBackgroundHolds > 0;
+}
+
 /**
  * Call after initializeCloudRuntimeIdentity and before starting any pollers.
  * Only explicitly marked, empty, unclaimed Cloud instances may stand by.

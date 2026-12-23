@@ -8,6 +8,7 @@ import type { MouseEvent as ReactMouseEvent } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as sdkUi from "../../../packages/plugins/sdk/src/ui/index";
 import {
   FileTree as SdkFileTree,
   ManagedRoutinesList as SdkManagedRoutinesList,
@@ -273,17 +274,29 @@ describe("plugin SDK FileTree bridge", () => {
   });
 });
 
-describe("plugin SDK markdown component bridge", () => {
-  it("injects markdown display and editor components through the bridge runtime", () => {
+describe("plugin SDK UI bridge", () => {
+  it("provides the public SDK hooks and components through the host bridge", () => {
     initPluginBridge(React, ReactDOM);
 
     const registry = globalThis.__paperclipPluginBridge__?.sdkUi ?? {};
-    expect(registry.MarkdownBlock).toBeTypeOf("function");
-    expect(registry.MarkdownEditor).toBeTypeOf("function");
-    expect(registry.IssuesList).toBeTypeOf("function");
-    expect(registry.AssigneePicker).toBeTypeOf("function");
-    expect(registry.ProjectPicker).toBeTypeOf("function");
-    expect(registry.ManagedRoutinesList).toBeTypeOf("function");
+    // These three SDK placeholders can still use the host's missing-component fallback.
+    const placeholders = new Set(["ActionBar", "LogView", "TimeseriesChart"]);
+    for (const name of Object.keys(registry)) expect(sdkUi).toHaveProperty(name);
+    for (const name of Object.keys(sdkUi)) {
+      if (!placeholders.has(name)) expect(registry[name], name).toBeTypeOf("function");
+    }
+  });
+
+  it("does not leak unmasked customer text while MarkdownBlock is still loading", () => {
+    initPluginBridge(React, ReactDOM);
+
+    const html = renderToStaticMarkup(
+      React.createElement(SdkMarkdownBlock, {
+        content: "Confidential customer wiki body",
+      }),
+    );
+
+    expect(html).not.toContain("Confidential customer wiki body");
   });
 
   it("renders plugin-provided markdown components when registered by the host", () => {

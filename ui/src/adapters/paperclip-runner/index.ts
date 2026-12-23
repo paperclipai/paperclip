@@ -371,45 +371,8 @@ function nullableNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
-export function workspaceChangeEntry(payload: JsonRecord, ts: string): TranscriptEntry {
-  const totals = record(payload.totals);
-  const files = (Array.isArray(payload.files) ? payload.files : [])
-    .map(record)
-    .filter((file) => SAFE_WORKSPACE_PATH.test(text(file.path)))
-    .slice(0, 2000)
-    .map((file) => {
-      const rawOperation = text(file.operation);
-      const operation: "create" | "modify" | "delete" | "rename" | "mode_change" = rawOperation === "create" || rawOperation === "delete" || rawOperation === "rename" || rawOperation === "mode_change"
-        ? rawOperation
-        : "modify";
-      const previousPath = nullableText(file.previousPath);
-      return {
-        path: text(file.path),
-        operation,
-        previousPath: previousPath && SAFE_WORKSPACE_PATH.test(previousPath) ? previousPath : null,
-        additions: nullableNumber(file.additions),
-        deletions: nullableNumber(file.deletions),
-        binary: file.binary === true,
-        diff: nullableText(file.diff),
-        ...(file.diffTruncated === true ? { diffTruncated: true } : {}),
-      };
-    });
-  return {
-    kind: "workspace_change",
-    ts,
-    changeSetId: text(payload.changeSetId, "workspace-change"),
-    revision: Math.max(1, number(payload.revision)),
-    source: payload.source === "runner_verified" ? "runner_verified" : "harness_reported",
-    complete: payload.complete === true,
-    files,
-    totals: {
-      files: Math.max(files.length, number(totals.files)),
-      additions: nullableNumber(totals.additions),
-      deletions: nullableNumber(totals.deletions),
-    },
-    patchArtifactRef: nullableText(payload.patchArtifactRef),
-  };
-}
+import { workspaceChangeEntry } from "./workspace-change-entry";
+export { workspaceChangeEntry };
 
 function workspaceFileReferenceEntry(payload: JsonRecord, ts: string): TranscriptEntry | null {
   const path = text(payload.path);
@@ -585,8 +548,8 @@ function parseQuestionSet(value: unknown): PaperclipQuestionSet | null {
       required: question.required === true,
       answerMode,
       ...(answerMode !== "text" ? { options } : {}),
-      ...(customAnswer.enabled === true ? { customAnswer: {
-        enabled: true as const,
+      ...(typeof customAnswer.enabled === "boolean" ? { customAnswer: {
+        enabled: customAnswer.enabled,
         ...(nullableText(customAnswer.label) ? { label: text(customAnswer.label).slice(0, 1_000) } : {}),
         ...(nullableText(customAnswer.placeholder) ? { placeholder: text(customAnswer.placeholder).slice(0, 1_000) } : {}),
       } } : {}),

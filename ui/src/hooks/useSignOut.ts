@@ -5,6 +5,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { invalidateAccountScope } from "@/lib/account-scope";
 import { clearPersistedQueryCache } from "@/lib/persisted-query-cache";
 import { clearAgentSetupHandoffs } from "@/lib/agent-setup-handoff-storage";
+import { clearBrowserDataForSignOut } from "@/lib/account-browser-data";
 import { resetProductAnalyticsIdentity } from "@/lib/analytics/product-analytics";
 import { useCloudInstance } from "./useCloudInstance";
 
@@ -56,6 +57,8 @@ export function useSignOut({ onSignedOut }: UseSignOutOptions = {}) {
       if (cloud) {
         clearPersistedQueryCache(queryClient);
         clearAgentSetupHandoffs();
+        // Drafts and staged files go before the page leaves for the Cloud logout.
+        await clearBrowserDataForSignOut();
         invalidateAccountScope(queryClient);
         onSignedOut?.();
         navigateTopLevel(CLOUD_SIGN_OUT_PATH);
@@ -71,6 +74,8 @@ export function useSignOut({ onSignedOut }: UseSignOutOptions = {}) {
       clearPersistedQueryCache(queryClient);
       // A stored agent setup token is a write credential for one checklist: never leave it for the next account.
       clearAgentSetupHandoffs();
+      // Unsent drafts and staged task files belong to the account that signed out.
+      await clearBrowserDataForSignOut();
       invalidateAccountScope(queryClient);
       onSignedOut?.();
 
