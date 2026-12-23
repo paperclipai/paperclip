@@ -97,7 +97,7 @@ export type MuseConnectionState = {
 export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) {
   const milestones = [
     { title: "Paired with Paperclip", done: state.paired, description: "Paperclip authorized the scoped Muse agent connection." },
-    { title: "Receiver detected", done: state.receiverDetected, description: "Paperclip observed a public receiver check. Only an authenticated reply confirms Muse can work." },
+    { title: "Receiver detected", done: state.receiverDetected, description: "Paperclip received a public check from the detector. The background test verifies the connection." },
     { title: "Background reply verified", done: state.backgroundReplyVerified, description: "Muse replied to an independent background test." },
   ];
   const checksPassed = milestones.every(item => item.done);
@@ -109,7 +109,7 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
     : state.problem === "agent_unavailable" ? "Connection checks passed. Resolve this agent’s setup or approval blocker before assigning tasks."
     : state.problem === "no_recent_response" ? "No recent response. Open Muse to check the current conversation and hostname permission, then test again. Silence does not identify a permission problem."
     : state.testing ? "Waiting for Muse to reply to the current background test."
-    : checksPassed && state.ready ? "Muse is ready for tasks. All connection checks and agent setup passed."
+    : checksPassed && state.ready ? "Muse is connected. Check each task to see whether Muse has accepted it."
     : checksPassed ? "All connection checks passed. Paperclip is finishing agent setup."
     : !state.paired ? "Watching for Muse to pair. Copy the setup prompt into your current Muse conversation."
     : !state.receiverDetected ? "Muse is paired. Waiting for the first persisted receiver contact."
@@ -134,10 +134,11 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
 
 /** Shared presentation for the invitation flow. The caller owns invitations and watching. */
 export function ExternalAgentInviteContent({
-  preset, prompt, companyName, connection, onSelect, onBack, onClose, onCopied, onRetry, onNewPrompt,
+  preset, prompt, companyName, museAgentName, connection, onSelect, onBack, onClose, onCopied, onRetry, onNewPrompt,
   dotDisabledReason, grokDisabledReason, busy = false, error, approvalHref, museEnabled = false, museConnection, museDraft, onMuseDraftChange, onMuseContinue,
 }: {
   museEnabled?: boolean;
+  museAgentName?: string;
   museConnection?: MuseConnectionState;
   museDraft?: MuseInvitationDraft;
   onMuseDraftChange?: (draft: MuseInvitationDraft) => void;
@@ -218,6 +219,9 @@ export function ExternalAgentInviteContent({
           <p className="text-xs text-muted-foreground">Muse uses its own approved tools. Provider usage and cost are unavailable to Paperclip.</p>
         </form>
         : muse && museConnection ? <>
+          {(museConnection.problem === "disconnected" || museConnection.problem === "connection_expired") && museAgentName && <p className="text-sm text-muted-foreground">
+            Reconnect {museAgentName} in {companyName} to your personal Muse. This keeps the same Paperclip agent.
+          </p>}
           <MuseConnectionChecks state={museConnection} />
           {museConnection.problem === "no_recent_response" && <Button variant="outline" disabled={busy} onClick={onRetry}>Test background reply</Button>}
           {museConnection.problem === "offline" && <Button variant="outline" disabled={busy} onClick={onRetry}>Refresh connection</Button>}

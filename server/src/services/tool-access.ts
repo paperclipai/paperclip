@@ -1245,13 +1245,14 @@ export function toolAccessService(
     companyId: string,
     agentId: string | null | undefined,
     label: string,
-  ) {
-    if (!agentId) return;
+  ): Promise<{ id: string; permissions: unknown } | undefined> {
+    if (!agentId) return undefined;
     const [row] = await db
-      .select({ id: agents.id })
+      .select({ id: agents.id, permissions: agents.permissions })
       .from(agents)
       .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
     if (!row) throw unprocessable(`${label} must belong to the same company`);
+    return row;
   }
 
   async function assertOptionalPlugin(pluginId: string | null | undefined) {

@@ -72,7 +72,7 @@ describe("instance settings service", () => {
     }
     const enabled = applyExperimentalSettingsPatch({}, { enablePaperclipNotebook: true });
     const restored = normalizeExperimentalSettings(JSON.parse(JSON.stringify(enabled)));
-    expect(restored).toMatchObject({ enablePaperclipNotebook: true, enableMemoryConnectors: false });
+    expect(restored).toMatchObject({ enablePaperclipNotebook: true, enableMemoryConnectors: true });
     const disabled = applyExperimentalSettingsPatch(restored, { enablePaperclipNotebook: false });
     expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(disabled))).enablePaperclipNotebook).toBe(false);
   });
@@ -101,6 +101,25 @@ describe("instance settings service", () => {
     expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(saved)))).toMatchObject({
       enableChatConnectors: false,
       enableGitHubReviewBots: true,
+    });
+  });
+  it("always enables Dreamdata and memory connectors and ignores stored or patched off values", () => {
+    for (const stored of [
+      undefined,
+      null,
+      {},
+      { enableDreamdataConnector: false, enableMemoryConnectors: false },
+      { enableDreamdataConnector: "invalid", enableMemoryConnectors: "invalid" },
+    ]) {
+      expect(normalizeExperimentalSettings(stored)).toMatchObject({
+        enableDreamdataConnector: true,
+        enableMemoryConnectors: true,
+      });
+    }
+    const saved = applyExperimentalSettingsPatch({}, { enableDreamdataConnector: false, enableMemoryConnectors: false });
+    expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(saved)))).toMatchObject({
+      enableDreamdataConnector: true,
+      enableMemoryConnectors: true,
     });
   });
   it("ignores retired experimental flags without resetting current settings", () => {
@@ -143,10 +162,10 @@ describe("instance settings service", () => {
       enableArtifactsV1: true,
       enableChatConnectors: false,
       enableGitHubReviewBots: true,
-      enableMemoryConnectors: false,
+      enableMemoryConnectors: true,
       enablePaperclipNotebook: false,
       enableGoogleWorkspaceConnector: false,
-      enableDreamdataConnector: false,
+      enableDreamdataConnector: true,
       enableGoogleWorkspaceSelfManagedConnector: true,
       enableAwsConnector: true,
       enableAzureFoundry: false,
@@ -171,7 +190,6 @@ describe("instance settings service", () => {
       enableServerInfoDebugView: true,
       enablePaperclipDeveloperMode: true,
       enableSimplifiedEnglishInteractions: false,
-      enableFirstTaskPlanProposal: false,
       autoRestartDevServerWhenIdle: true,
       enableWorkspaceBranchReconcileForward: true,
       enableWorkspaceDirtyQuarantineRepair: false,
@@ -209,6 +227,15 @@ describe("instance settings service", () => {
       normalizeExperimentalSettings({ enableRunnerPreviewIngress: true })
         .enableRunnerPreviewIngress,
     ).toBe(true);
+  });
+
+  it("strips the removed enableFirstTaskPlanProposal key from stored settings", () => {
+    const normalized = normalizeExperimentalSettings({
+      enableFirstTaskPlanProposal: true,
+      enablePaperclipDeveloperMode: true,
+    });
+    expect(normalized).not.toHaveProperty("enableFirstTaskPlanProposal");
+    expect(normalized.enablePaperclipDeveloperMode).toBe(true);
   });
 
   it("defaults enableConferenceRoomChat to false for empty and legacy stored settings", () => {

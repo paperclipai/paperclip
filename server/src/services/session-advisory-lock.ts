@@ -1,4 +1,10 @@
-import { recordDatabaseStatement, withDedicatedDbConnection, type Db, type DedicatedDbConnectionOptions } from "@paperclipai/db";
+import {
+  hasDirectDedicatedConnection,
+  recordDatabaseStatement,
+  withDedicatedDbConnection,
+  type Db,
+  type DedicatedDbConnectionOptions,
+} from "@paperclipai/db";
 import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
@@ -20,6 +26,11 @@ export function isTransactionPooledDb(db: Pick<Db, "$client"> | HostOptionsShape
   const rawHost = (db as HostOptionsShape).$client?.options?.host;
   const hosts = Array.isArray(rawHost) ? rawHost : typeof rawHost === "string" ? [rawHost] : [];
   return hosts.some((host) => typeof host === "string" && TRANSACTION_POOLER_HOST.test(host));
+}
+
+export function isDedicatedLockConnectionPooled(db: Pick<Db, "$client"> | HostOptionsShape): boolean {
+  if (hasDirectDedicatedConnection(db as Db)) return false;
+  return isTransactionPooledDb(db);
 }
 
 export interface SessionAdvisoryLockTracker {
@@ -316,12 +327,12 @@ export async function withSingleAdvisoryLock<T>(
   key: string,
   options: {
     tryOnly?: boolean;
-    onBusy?: () => T | Promise<T>;
+    onBusy?: (lock: Db) => T | Promise<T>;
     dedicatedOptions?: DedicatedDbConnectionOptions;
   },
   action: (context: { lock: Db; assertHeld: () => Promise<boolean> }) => Promise<T>,
 ): Promise<T> {
-  if (isTransactionPooledDb(db)) {
+  if (isDedicatedLockConnectionPooled(db)) {
     return withDedicatedDbConnection(
       db,
       (dedicated) =>
@@ -332,11 +343,11 @@ export async function withSingleAdvisoryLock<T>(
           const rows = await tx.execute(sql`select ${lockExpr} as acquired,
             (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`);
           const row = rows[0] as { acquired?: unknown; idle_timeout_ms?: unknown } | undefined;
+          const lockHandle = tx as unknown as Db;
           if (options.tryOnly && row?.acquired !== true) {
-            if (options.onBusy) return options.onBusy();
+            if (options.onBusy) return options.onBusy(lockHandle);
             throw new Error("advisory_lock_busy");
           }
-          const lockHandle = tx as unknown as Db;
           return withWorkspaceLockKeepalive(lockHandle, Number(row?.idle_timeout_ms), () =>
             action({
               lock: lockHandle,
@@ -362,7 +373,7 @@ export async function withSingleAdvisoryLock<T>(
         coalesce((select setting::bigint from pg_settings where name = 'idle_session_timeout'), 0) as idle_timeout_ms`);
       const row = rows[0] as { acquired?: unknown; pid?: unknown; idle_timeout_ms?: unknown } | undefined;
       if (options.tryOnly && row?.acquired !== true) {
-        if (options.onBusy) return options.onBusy();
+        if (options.onBusy) return options.onBusy(sessionDb);
         throw new Error("advisory_lock_busy");
       }
       const pid = Number(row?.pid);

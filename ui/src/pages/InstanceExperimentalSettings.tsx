@@ -291,8 +291,6 @@ export function InstanceExperimentalSettings() {
     experimentalQuery.data?.enablePaperclipDeveloperMode === true;
   const enableSimplifiedEnglishInteractions =
     experimentalQuery.data?.enableSimplifiedEnglishInteractions === true;
-  const enableFirstTaskPlanProposal =
-    experimentalQuery.data?.enableFirstTaskPlanProposal === true;
   const enableCloudTrialInference =
     experimentalQuery.data?.enableCloudTrialInference === true;
   const enableCodeMode = experimentalQuery.data?.enableCodeMode === true;
@@ -528,19 +526,6 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
-          title="First task: propose with a plan document"
-          description="When the user's first request is a single task, the chief of staff writes a short plan document and a checkbox card instead of a one-card confirmation. Applies to organizations created after the toggle is flipped."
-          checked={enableFirstTaskPlanProposal}
-          onCheckedChange={(checked) =>
-            toggleMutation.mutate({ enableFirstTaskPlanProposal: checked })
-          }
-          disabled={toggleMutation.isPending}
-          settingKey="enableFirstTaskPlanProposal"
-          managed={managedKeys.enableFirstTaskPlanProposal}
-          ariaLabel="Toggle first task plan proposal experimental setting"
-        />
-
-        <ExperimentalToggleCard
           title="Azure Foundry"
           description="Connect Azure Microsoft Foundry projects for model inference, hire custom Foundry agents into your org chart, and run agents on Azure Foundry Hosted Agents or BYO AKS."
           footnote="Off by default. Turning this off hides Microsoft Foundry from Onboarding, New Agent setup, Connectors, and Environments."
@@ -550,18 +535,6 @@ export function InstanceExperimentalSettings() {
           settingKey="enableAzureFoundry"
           managed={managedKeys.enableAzureFoundry}
           ariaLabel="Toggle Azure Foundry experimental setting"
-        />
-
-        <ExperimentalToggleCard
-          title="Dreamdata connector"
-          description="Show the built-in Dreamdata MCP connector while Dreamdata OAuth client allowlist approval is pending."
-          footnote="Off by default. While off, Dreamdata is hidden from Apps and cannot be set up or run."
-          checked={experimentalQuery.data?.enableDreamdataConnector === true}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableDreamdataConnector: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableDreamdataConnector"
-          managed={managedKeys.enableDreamdataConnector}
-          ariaLabel="Toggle Dreamdata connector experimental setting"
         />
 
         <ExperimentalToggleCard
@@ -586,31 +559,6 @@ export function InstanceExperimentalSettings() {
           settingKey="enableGoogleWorkspaceSelfManagedConnector"
           managed={managedKeys.enableGoogleWorkspaceSelfManagedConnector}
           ariaLabel="Toggle Google Workspace Paperclip Closed Beta connector setting"
-        />
-
-
-        <ExperimentalToggleCard
-          title="Grok Bot"
-          description="Connect an existing Grok Bot as an agent. Verify routine delivery and an authenticated reply before assigning work."
-          footnote="Requires Paperclip Runner and authenticated public HTTPS. Usage is not reported. Turning this off blocks Grok calls and new dispatch."
-          checked={experimentalQuery.data?.enableGrokBot === true}
-          onCheckedChange={checked => toggleMutation.mutate({ enableGrokBot: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableGrokBot" managed={managedKeys.enableGrokBot}
-          ariaLabel="Toggle Grok Bot experimental setting"
-        />
-
-
-        <ExperimentalToggleCard
-          title="Memory connectors"
-          description="Connect Mem0, Zep, Supermemory, Cognee, and Honcho for long-term memory and context."
-          footnote="Turning this off hides setup for these connectors. Existing connections keep running."
-          checked={experimentalQuery.data?.enableMemoryConnectors === true}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableMemoryConnectors: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableMemoryConnectors"
-          managed={managedKeys.enableMemoryConnectors}
-          ariaLabel="Toggle memory connectors experimental setting"
         />
 
         <ExperimentalToggleCard

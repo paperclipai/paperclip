@@ -139,7 +139,7 @@ const adapterDisplayMap: Record<string, AdapterDisplayInfo> = {
     description: "Custom agent hosted in Microsoft Foundry",
     icon: Cloud,
   },
-  grok_bot: { label: "Grok Bot", experimental: true, icon: Bot, description: "An existing external Bot in Grok" },
+  grok_bot: { label: "Grok Bot", icon: Bot, description: "An existing external Bot in Grok" },
   openai_dot: {
     label: "OpenAI Dot",
     description: "Your Dot in ChatGPT",

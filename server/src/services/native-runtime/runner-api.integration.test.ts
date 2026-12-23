@@ -903,6 +903,9 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
     vi.stubEnv("PAPERCLIP_RUNNER_API_TOOLS_ENABLED", "false");
     try {
       expect(fixture.authority.definitions().some(tool => tool.name === "search_api")).toBe(false);
+      expect(fixture.authority.definitions().some(tool => tool.name === "get_task")).toBe(false);
+      await expect(fixture.authority.execute({ tool: "get_task", callId: "revoked-read", arguments: { taskId: fixture.blockerId } }))
+        .rejects.toMatchObject({ status: 403 });
       await expect(fixture.authority.execute({ tool: "call_api", callId: "revoked", arguments: {
         operationId: "POST /api/companies/{companyId}/projects", body: { name: "Must not exist" },
       } })).rejects.toThrow("not_advertised");

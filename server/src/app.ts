@@ -309,6 +309,13 @@ import { COMPANY_IMPORT_API_PATH } from "./routes/company-import-paths.js";
 import { apiCompression } from "./middleware/api-compression.js";
 import { apiServerTiming } from "./middleware/api-server-timing.js";
 import { instanceServerMetricsRoutes } from "./routes/instance-server-metrics.js";
+import { runtimePerfDiagnosticsRoutes } from "./routes/runtime-perf-diagnostics.js";
+import {
+  runtimePerfActivityMiddleware,
+  runtimePerfExcludedStatementMiddleware,
+  startRuntimePerfTelemetry,
+  stopRuntimePerfTelemetry,
+} from "./services/runtime-perf-telemetry.js";
 import {
   serverMetricsAgentPreHandler,
   serverMetricsArrival,
@@ -568,6 +575,8 @@ export async function createApp(
   app.use("/api", apiDefaultSecurityHeadersMiddleware());
   const serverMetrics = (opts.serverMetricsEnabled ?? serverMetricsEnabledFromEnv(process.env)) ? startServerMetrics(() => dedicatedDbConnectionStats(db)) : null;
   if (serverMetrics) app.use("/api", serverMetricsArrival());
+  const runtimePerfTelemetry = startRuntimePerfTelemetry(db);
+  app.use("/api", runtimePerfExcludedStatementMiddleware(runtimePerfTelemetry));
   // First, so the reported server time includes admission and database waits.
   app.use("/api", apiServerTiming());
   app.use(databaseOperationMiddleware);
@@ -759,6 +768,7 @@ export async function createApp(
   // REPLACES whatever actor the request otherwise resolved to, and only on
   // the one endpoint it authorizes (see the middleware for the contract).
   app.use(cloudControlMiddleware());
+  app.use("/api", runtimePerfActivityMiddleware(runtimePerfTelemetry));
   app.use(authorizationReadScope);
   app.use(supportSessionAnswers(db));
   app.use(runnerCallOutcomeMiddleware(db));
@@ -1060,6 +1070,7 @@ export async function createApp(
     apiDispatch.use(instanceDatabaseBackupRoutes(opts.databaseBackupService));
   }
   if (serverMetrics) apiDispatch.use(instanceServerMetricsRoutes(serverMetrics));
+  apiDispatch.use(runtimePerfDiagnosticsRoutes(runtimePerfTelemetry));
   const pluginRegistry = pluginRegistryService(db);
   const eventBus = createPluginEventBus();
   setPluginEventBus(eventBus);
@@ -1693,6 +1704,7 @@ export async function createApp(
         // fails stays a durable record for the startup reaper.
         await setupTokenLoginService?.shutdown();
         if (serverMetrics) stopServerMetrics(serverMetrics);
+        stopRuntimePerfTelemetry(runtimePerfTelemetry);
         await prewarmShutdown;
       });
     });

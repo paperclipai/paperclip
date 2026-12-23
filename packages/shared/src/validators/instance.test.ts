@@ -31,6 +31,18 @@ describe("instance experimental settings validators", () => {
     expect(patchInstanceExperimentalSettingsSchema.parse({ enableGitHubReviewBots: false })).toEqual({ enableGitHubReviewBots: false });
     expect(patchInstanceExperimentalSettingsSchema.parse({ enableGitHubReviewBots: true })).toEqual({ enableGitHubReviewBots: true });
   });
+  it("defaults the retired Dreamdata and memory connector compatibility keys on and accepts explicit patches", () => {
+    expect(instanceExperimentalSettingsSchema.parse({}).enableDreamdataConnector).toBe(true);
+    expect(instanceExperimentalSettingsSchema.parse({}).enableMemoryConnectors).toBe(true);
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableDreamdataConnector: false, enableMemoryConnectors: false })).toEqual({
+      enableDreamdataConnector: false,
+      enableMemoryConnectors: false,
+    });
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableDreamdataConnector: true, enableMemoryConnectors: true })).toEqual({
+      enableDreamdataConnector: true,
+      enableMemoryConnectors: true,
+    });
+  });
   it("defaults chat connectors off independently of Apps and accepts only explicit boolean patches", () => {
     expect(instanceExperimentalSettingsSchema.parse({}).enableChatConnectors).toBe(false);
     expect(instanceExperimentalSettingsSchema.parse({ enableApps: true }).enableChatConnectors).toBe(false);
@@ -66,6 +78,7 @@ describe("instance experimental settings validators", () => {
         enableTaskWatchdogs: false,
         enableIssueGraphLivenessAutoRecovery: true,
         issueGraphLivenessAutoRecoveryLookbackHours: 24,
+        enableFirstTaskPlanProposal: true,
       }),
     ).toEqual({});
   });

@@ -556,4 +556,45 @@ describe("teamsCatalogService", () => {
     ]);
     expect(result.preparations.map((entry) => entry.action)).toEqual(["blocked", "blocked"]);
   });
+
+  it("blocks skills_sh requirements even when external sources are allowed", () => {
+    const fakeTeam: CatalogTeam = {
+      id: "paperclipai:optional:test:skills-sh",
+      key: "paperclipai/optional/test/skills-sh",
+      kind: "optional",
+      category: "test",
+      slug: "skills-sh",
+      name: "Legacy Skills.sh Team",
+      description: "Legacy Skills.sh Team",
+      path: "catalog/optional/test/skills-sh",
+      entrypoint: "TEAM.md",
+      schema: "agentcompanies/v1",
+      defaultInstall: false,
+      recommendedForCompanyTypes: [],
+      tags: [],
+      counts: { agents: 0, projects: 0, tasks: 0, routines: 0, localSkills: 0, catalogSkills: 0, externalSkillSources: 1 },
+      rootAgentSlugs: [],
+      agentSlugs: [],
+      projectSlugs: [],
+      requiredSkills: [
+        { type: "skills_sh", ref: "https://skills.sh/vercel-labs/skills", agentSlugs: ["agent"], resolved: true, sourceLocator: "https://skills.sh/vercel-labs/skills" },
+      ],
+      envInputs: [],
+      sourceRefs: [],
+      files: [],
+      trustLevel: "external_sources",
+      compatibility: "compatible",
+      contentHash: "sha256:test",
+    };
+
+    const result = collectCatalogTeamSkillPreparations(fakeTeam, {
+      allowExternalSources: true,
+      allowUnpinnedOptionalSources: true,
+    });
+
+    expect(result.errors).toEqual([
+      'skills.sh skill source "https://skills.sh/vercel-labs/skills" is not supported. Use a GitHub URL, HTTPS URL, or local path instead.',
+    ]);
+    expect(result.preparations.map((entry) => entry.action)).toEqual(["blocked"]);
+  });
 });
