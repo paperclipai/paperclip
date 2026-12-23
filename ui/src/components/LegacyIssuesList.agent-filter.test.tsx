@@ -77,7 +77,7 @@ const issues: Issue[] = [
     createdAt: new Date("2026-04-15T00:00:00.000Z"),
     updatedAt: new Date("2026-04-15T00:00:00.000Z"),
     workMode: "standard",
-  } as Issue,
+  } as unknown as Issue,
 ];
 
 describe("LegacyIssuesList agent filter integration", () => {
